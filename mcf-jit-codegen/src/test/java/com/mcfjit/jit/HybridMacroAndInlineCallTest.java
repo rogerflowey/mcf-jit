@@ -232,10 +232,14 @@ class HybridMacroAndInlineCallTest {
                 op -> op instanceof IrOp.Intrinsic ins && ins.desc() == OpRegistry.MACRO_TEMPLATE_LINE);
         assertEquals(1, macroLines, "Expected partial interpolation minecraft:$(partial_blk) to use MACRO_TEMPLATE_LINE");
 
-        // Verify inline SNBT predicate `{condition:...}` fell back cleanly to OPAQUE_ACTION
+        // === PREDICATE IR V2 ===
+        // Inline SNBT predicate `{condition:"minecraft:random_chance",chance:1.0}` now compiles natively to PRED_RANDOM_CHANCE!
         long opaquePreds = countOpsRecursive(pack.function(predId).body(),
                 op -> op instanceof IrOp.Intrinsic ins && ins.desc() == OpRegistry.OPAQUE_ACTION);
-        assertEquals(1, opaquePreds, "Expected inline SNBT predicate to fall back to OPAQUE_ACTION");
+        assertEquals(0, opaquePreds, "Expected inline SNBT random_chance predicate to compile natively (0 OPAQUE_ACTION)");
+        long nativeRngPreds = countExprsRecursive(pack.function(predId).body(),
+                e -> e instanceof Expr.Query q && q.desc() == OpRegistry.PRED_RANDOM_CHANCE);
+        assertEquals(1, nativeRngPreds, "Expected inline SNBT random_chance predicate to lower to PRED_RANDOM_CHANCE");
 
         TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
                 IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);

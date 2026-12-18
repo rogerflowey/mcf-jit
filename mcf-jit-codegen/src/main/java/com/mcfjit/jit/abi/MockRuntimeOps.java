@@ -1052,4 +1052,88 @@ public final class MockRuntimeOps {
         if (v instanceof NbtValue nv) return nv.asDouble();
         return Double.parseDouble(String.valueOf(v));
     }
+
+    // === PREDICATE IR V2 ===
+
+    public static boolean evalPredicateInline(
+            JitExecState state,
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            String json
+    ) {
+        return level.evalInlinePredicateFallback(json, exec);
+    }
+
+    public static int predDayTime(MockWorld level, Object periodObj) {
+        long period = ((Number) periodObj).longValue();
+        long dt = level.dayTime();
+        return (int) (period > 0L ? (dt % period) : dt);
+    }
+
+    public static boolean predIsRaining(MockWorld level) {
+        return level.isRaining();
+    }
+
+    public static boolean predIsThundering(MockWorld level) {
+        return level.isThundering();
+    }
+
+    public static boolean predRandomChance(MockWorld level, float chance) {
+        return level.nextRandomFloat() < chance;
+    }
+
+    public static int predRoundScaled(int val, float scale) {
+        return Math.round(val * scale);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean predBiomeMatches(MockWorld level, double x, double y, double z, Object biomeSpecsObj) {
+        return level.matchesBiomes(x, y, z, (List<String>) biomeSpecsObj);
+    }
+
+    public static boolean predBlockMatches(
+            JitExecState state, MockWorld level, double x, double y, double z, Object specObj
+    ) {
+        return level.matchesBlockSet(x, y, z, (com.mcfjit.ir.parser.PredicateLowerer.BlockSetSpec) specObj);
+    }
+
+    public static int predLightLevel(MockWorld level, double x, double y, double z) {
+        return level.getLightLevel(x, y, z);
+    }
+
+    public static boolean predCanSeeSky(MockWorld level, double x, double y, double z) {
+        return level.canSeeSky(x, y, z);
+    }
+
+    public static boolean predIsSmokey(MockWorld level, double x, double y, double z, boolean expected) {
+        return level.isSmokey(x, y, z, expected);
+    }
+
+    public static boolean predEntityType(MockWorld level, MockEntity exec, Object specObj) {
+        return level.matchesEntityTypeSpec(exec, (com.mcfjit.ir.parser.PredicateLowerer.EntityTypeSpec) specObj);
+    }
+
+    public static boolean predEntityFlags(MockEntity exec, int reqMask, int expMask) {
+        return MockWorld.matchesEntityFlags(exec, reqMask, expMask);
+    }
+
+    public static boolean predEntityNbt(MockEntity exec, String snbt) {
+        return MockWorld.matchesEntityNbt(exec, snbt);
+    }
+
+    public static boolean predEntityDistance(MockEntity exec, double ox, double oy, double oz, Object specObj) {
+        if (exec == null) return false;
+        var spec = (com.mcfjit.ir.parser.PredicateLowerer.DistanceSpec) specObj;
+        return spec.matches(ox, oy, oz, exec.x(), exec.y(), exec.z());
+    }
+
+    public static boolean predPlayerGamemode(MockEntity exec, int mask) {
+        return MockWorld.matchesPlayerGamemode(exec, mask);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean predEntityEffects(MockEntity exec, Object effectIdsObj) {
+        return MockWorld.matchesEntityEffects(exec, (List<String>) effectIdsObj);
+    }
 }

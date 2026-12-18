@@ -32,16 +32,44 @@ public final class McFunctionParser {
 
     private final AtomicInteger callSiteSeq = new AtomicInteger(1);
     private final AtomicInteger localSeq = new AtomicInteger(1);
+    // === PREDICATE IR V2 ===
+    private java.util.function.Function<String, String> activePredicateResolver;
 
     public IrFunction parseFunction(ResourceId id, String content) {
-        return parseFunction(id, content, Map.of(), null);
+        return parseFunction(id, content, Map.of(), null, null);
     }
 
     public IrFunction parseFunction(ResourceId id, String content, Map<String, ObjectiveKind> objectiveKinds) {
-        return parseFunction(id, content, objectiveKinds, null);
+        return parseFunction(id, content, objectiveKinds, null, null);
     }
 
     public IrFunction parseFunction(
+            ResourceId id,
+            String content,
+            Map<String, ObjectiveKind> objectiveKinds,
+            String sourceFile
+    ) {
+        return parseFunction(id, content, objectiveKinds, sourceFile, null);
+    }
+
+    // === PREDICATE IR V2 ===
+    public IrFunction parseFunction(
+            ResourceId id,
+            String content,
+            Map<String, ObjectiveKind> objectiveKinds,
+            String sourceFile,
+            java.util.function.Function<String, String> predicateJsonResolver
+    ) {
+        java.util.function.Function<String, String> prevResolver = this.activePredicateResolver;
+        this.activePredicateResolver = predicateJsonResolver;
+        try {
+            return parseFunctionInternal(id, content, objectiveKinds, sourceFile);
+        } finally {
+            this.activePredicateResolver = prevResolver;
+        }
+    }
+
+    private IrFunction parseFunctionInternal(
             ResourceId id,
             String content,
             Map<String, ObjectiveKind> objectiveKinds,
@@ -239,6 +267,8 @@ public final class McFunctionParser {
         private final Map<ResourceId, FunctionSource> sources = new LinkedHashMap<>();
         private final Map<ResourceId, List<ResourceId>> tags = new LinkedHashMap<>();
         private final Map<ResourceId, PredExpr> predicates = new LinkedHashMap<>();
+        // === PREDICATE IR V2 ===
+        private final Map<ResourceId, String> predicateJsons = new LinkedHashMap<>();
         private final Map<String, ObjectiveKind> objectiveKinds = new LinkedHashMap<>();
 
         private record FunctionSource(String content, String sourceFile) {}
@@ -289,9 +319,20 @@ public final class McFunctionParser {
         }
 
         public PackSourceBuilder predicateJson(ResourceId predId, String json) {
-            Object parsed = MiniJson.parse(json);
-            predicates.put(predId, liftPredicateJson(predId, parsed));
+            // === PREDICATE IR V2 ===
+            predicateJsons.put(predId, json);
+            try {
+                Object parsed = MiniJson.parse(json);
+                predicates.put(predId, liftPredicateJson(predId, parsed));
+            } catch (RuntimeException ignored) {
+                predicates.put(predId, new PredExpr.OpaquePredicate(predId, -1));
+            }
             return this;
+        }
+
+        // === PREDICATE IR V2 ===
+        public PackSourceBuilder predicateJson(String id, String json) {
+            return predicateJson(ResourceId.parse(id), json);
         }
 
         public PackSourceBuilder objectiveKind(String objective, ObjectiveKind kind) {
@@ -332,9 +373,14 @@ public final class McFunctionParser {
             for (var e : resolvedKinds.entrySet()) {
                 packBuilder.objectiveKind(e.getKey(), e.getValue());
             }
+            // === PREDICATE IR V2 ===
+            java.util.function.Function<String, String> predResolver = predicateJsons.isEmpty()
+                    ? null
+                    : idStr -> predicateJsons.get(ResourceId.parse(idStr));
             Map<ResourceId, IrFunction> parsedFns = new LinkedHashMap<>();
             for (var e : sources.entrySet()) {
-                IrFunction fn = parser.parseFunction(e.getKey(), e.getValue().content(), resolvedKinds, e.getValue().sourceFile());
+                IrFunction fn = parser.parseFunction(e.getKey(), e.getValue().content(), resolvedKinds,
+                        e.getValue().sourceFile(), predResolver);
                 parsedFns.put(e.getKey(), fn);
             }
 
@@ -911,12 +957,21 @@ public final class McFunctionParser {
                             i++;
                         }
                         case "predicate" -> {
+                            // === PREDICATE IR V2 ===
                             String predRaw = t.get(++i);
-                            if (containsMacroVar(predRaw) || predRaw.startsWith("{") || predRaw.startsWith("[")) {
+                            if (containsMacroVar(predRaw)) {
                                 return List.of(makeFallback(raw, line, isMacroLine));
                             }
-                            ResourceId predId = ResourceId.parse(predRaw);
-                            cond = new Expr.Query(OpRegistry.PREDICATE_EVAL, List.of(Expr.Const.ofObj(predId)));
+                            if (predRaw.startsWith("{") || predRaw.startsWith("[")) {
+                                cond = PredicateLowerer.lowerInline(predRaw, activePredicateResolver, objKinds,
+                                        PredicateLowerer.ContextMode.COMMAND).expr();
+                            } else {
+                                ResourceId predId = ResourceId.parse(predRaw);
+                                cond = (activePredicateResolver != null)
+                                        ? PredicateLowerer.lowerNamed(predId, activePredicateResolver, objKinds,
+                                                PredicateLowerer.ContextMode.COMMAND).expr()
+                                        : new Expr.Query(OpRegistry.PREDICATE_EVAL, List.of(Expr.Const.ofObj(predId)));
+                            }
                             i++;
                         }
                         case "items" -> {

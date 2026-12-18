@@ -1668,6 +1668,35 @@ public final class McfBytecodeCompiler {
                     mv.visitMethodInsn(INVOKESTATIC, "java/util/Objects", "equals", "(Ljava/lang/Object;Ljava/lang/Object;)Z", false);
                     mv.visitJumpInsn(b.op() == Expr.BinaryOp.EQ ? IFNE : IFEQ, onTrue);
                     mv.visitJumpInsn(GOTO, onFalse);
+                // === PREDICATE IR V2 ===
+                } else if (b.lhs().type() == ValueType.DOUBLE || b.rhs().type() == ValueType.DOUBLE) {
+                    emitExprAsDouble(c, b.lhs());
+                    emitExprAsDouble(c, b.rhs());
+                    mv.visitInsn((b.op() == Expr.BinaryOp.LT || b.op() == Expr.BinaryOp.LE) ? DCMPG : DCMPL);
+                    mv.visitJumpInsn(switch (b.op()) {
+                        case EQ -> IFEQ;
+                        case NE -> IFNE;
+                        case LT -> IFLT;
+                        case LE -> IFLE;
+                        case GT -> IFGT;
+                        case GE -> IFGE;
+                        default -> IFEQ;
+                    }, onTrue);
+                    mv.visitJumpInsn(GOTO, onFalse);
+                } else if (b.lhs().type() == ValueType.FLOAT || b.rhs().type() == ValueType.FLOAT) {
+                    emitExprAsFloat(c, b.lhs());
+                    emitExprAsFloat(c, b.rhs());
+                    mv.visitInsn((b.op() == Expr.BinaryOp.LT || b.op() == Expr.BinaryOp.LE) ? FCMPG : FCMPL);
+                    mv.visitJumpInsn(switch (b.op()) {
+                        case EQ -> IFEQ;
+                        case NE -> IFNE;
+                        case LT -> IFLT;
+                        case LE -> IFLE;
+                        case GT -> IFGT;
+                        case GE -> IFGE;
+                        default -> IFEQ;
+                    }, onTrue);
+                    mv.visitJumpInsn(GOTO, onFalse);
                 } else {
                     emitExprAsInt(c, b.lhs());
                     emitExprAsInt(c, b.rhs());
@@ -2124,6 +2153,12 @@ public final class McfBytecodeCompiler {
             }
             case Expr.Load ld -> emitLoadAsFloat(c, ld.loc());
             case Expr.Unary u when u.op() == Expr.UnaryOp.NEG -> { emitExprAsFloat(c, u.operand()); mv.visitInsn(FNEG); }
+            // === PREDICATE IR V2 ===
+            case Expr.Unary u when u.op() == Expr.UnaryOp.TO_FLOAT -> {
+                if (u.operand().type() == ValueType.INT) { emitExprAsInt(c, u.operand()); mv.visitInsn(I2F); }
+                else if (u.operand().type() == ValueType.DOUBLE) { emitExprAsDouble(c, u.operand()); mv.visitInsn(D2F); }
+                else emitExprAsFloat(c, u.operand());
+            }
             case Expr.Binary b -> {
                 emitExprAsFloat(c, b.lhs());
                 emitExprAsFloat(c, b.rhs());

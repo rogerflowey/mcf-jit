@@ -210,6 +210,9 @@ public final class Mc12111RuntimeOps {
         for (Map<String, ContextChain<CommandSourceStack>> shard : MACRO_CMD_CACHE) {
             shard.clear();
         }
+        // === PREDICATE IR V2 ===
+        PredicateRuntimeBridge.clearCaches();
+        McfJitPredicateFastPathProvider.INSTANCE.clearCaches();
     }
 
     public static long getFilteredEntityNbtReads() {
@@ -625,14 +628,19 @@ public final class Mc12111RuntimeOps {
         final boolean fastPath;
         final EntityType<?> resolvedType;
         final List<FastNbtFilter> nbtFilters;
+        // === PREDICATE IR V2 ===
+        final List<PredicateRuntimeBridge.SelectorPredicateFilter> predicateFilters;
         final EntitySelector vanillaSelector;
 
         CompiledSelector(SelectorPlan plan, boolean fastPath, EntityType<?> resolvedType,
-                         List<FastNbtFilter> nbtFilters, EntitySelector vanillaSelector) {
+                         List<FastNbtFilter> nbtFilters,
+                         List<PredicateRuntimeBridge.SelectorPredicateFilter> predicateFilters,
+                         EntitySelector vanillaSelector) {
             this.plan = plan;
             this.fastPath = fastPath;
             this.resolvedType = resolvedType;
             this.nbtFilters = nbtFilters;
+            this.predicateFilters = predicateFilters;
             this.vanillaSelector = vanillaSelector;
         }
     }
@@ -647,6 +655,8 @@ public final class Mc12111RuntimeOps {
         String raw = plan.rawSelector();
         boolean needsVanilla = false;
         List<FastNbtFilter> nbtFilters = List.of();
+        // === PREDICATE IR V2 ===
+        List<PredicateRuntimeBridge.SelectorPredicateFilter> predicateFilters = List.of();
 
         if (plan.entityType() != null && plan.entityType().contains("#")) {
             needsVanilla = true;
@@ -685,6 +695,17 @@ public final class Mc12111RuntimeOps {
                                     needsVanilla = true;
                                 }
                             }
+                            // === PREDICATE IR V2 ===
+                            case "predicate" -> {
+                                PredicateRuntimeBridge.SelectorPredicateFilter pf =
+                                        PredicateRuntimeBridge.tryParseSelectorPredicate(v);
+                                if (pf != null) {
+                                    if (predicateFilters.isEmpty()) predicateFilters = new ArrayList<>(2);
+                                    predicateFilters.add(pf);
+                                } else {
+                                    needsVanilla = true;
+                                }
+                            }
                             default -> needsVanilla = true;
                         }
                     }
@@ -697,9 +718,9 @@ public final class Mc12111RuntimeOps {
             try {
                 EntitySelectorParser parser = new EntitySelectorParser(new StringReader(raw), true);
                 EntitySelector es = parser.parse();
-                return new CompiledSelector(plan, false, null, List.of(), es);
+                return new CompiledSelector(plan, false, null, List.of(), List.of(), es);
             } catch (Exception e) {
-                return new CompiledSelector(plan, false, null, List.of(), null);
+                return new CompiledSelector(plan, false, null, List.of(), List.of(), null);
             }
         }
 
@@ -710,7 +731,7 @@ public final class Mc12111RuntimeOps {
                 resolvedType = BuiltInRegistries.ENTITY_TYPE.getOptional(tid).orElse(null);
             }
         }
-        return new CompiledSelector(plan, true, resolvedType, nbtFilters, null);
+        return new CompiledSelector(plan, true, resolvedType, nbtFilters, predicateFilters, null);
     }
 
     /**
@@ -980,6 +1001,14 @@ public final class Mc12111RuntimeOps {
                 FastNbtFilter f = cs.nbtFilters.get(i);
                 boolean hit = f.predicate().test(e);
                 if (f.negated() ? hit : !hit) return false;
+            }
+        }
+        // === PREDICATE IR V2 ===
+        if (!cs.predicateFilters.isEmpty()) {
+            for (int i = 0; i < cs.predicateFilters.size(); i++) {
+                if (!PredicateRuntimeBridge.testSelectorPredicate(level, e, cs.predicateFilters.get(i))) {
+                    return false;
+                }
             }
         }
         return true;
@@ -3227,5 +3256,91 @@ public final class Mc12111RuntimeOps {
         if (v instanceof NumericTag nt) return nt.intValue() != 0;
         if (v instanceof NbtValue nv) return nv.asBoolean();
         return Boolean.parseBoolean(String.valueOf(v));
+    }
+
+    // === PREDICATE IR V2 ===
+
+    static BlockState getBlockStateCachedPackage(JitExecState state, ServerLevel level, int bx, int by, int bz) {
+        return getBlockStateCached(state, level, bx, by, bz);
+    }
+
+    static Predicate<Entity> compileFastNbtPredicatePackage(String snbt) {
+        String trimmed = snbt == null ? "" : snbt.trim();
+        if (!trimmed.startsWith("{")) return e -> false;
+        FastNbtFilter filter = tryCompileFastNbtFilter(trimmed);
+        if (filter == null) return e -> false;
+        return filter.predicate();
+    }
+
+    public static boolean evalPredicateInline(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z, String leafJson
+    ) {
+        return PredicateRuntimeBridge.evalPredicateInline(state, level, exec, x, y, z, leafJson);
+    }
+
+    public static int predDayTime(ServerLevel level, Object periodObj) {
+        return PredicateRuntimeBridge.predDayTime(level, periodObj);
+    }
+
+    public static boolean predIsRaining(ServerLevel level) {
+        return PredicateRuntimeBridge.predIsRaining(level);
+    }
+
+    public static boolean predIsThundering(ServerLevel level) {
+        return PredicateRuntimeBridge.predIsThundering(level);
+    }
+
+    public static boolean predRandomChance(ServerLevel level, float chance) {
+        return PredicateRuntimeBridge.predRandomChance(level, chance);
+    }
+
+    public static int predRoundScaled(int val, float scale) {
+        return PredicateRuntimeBridge.predRoundScaled(val, scale);
+    }
+
+    public static boolean predBiomeMatches(ServerLevel level, double x, double y, double z, Object biomeSpecsObj) {
+        return PredicateRuntimeBridge.predBiomeMatches(level, x, y, z, biomeSpecsObj);
+    }
+
+    public static boolean predBlockMatches(
+            JitExecState state, ServerLevel level, double x, double y, double z, Object specObj
+    ) {
+        return PredicateRuntimeBridge.predBlockMatches(state, level, x, y, z, specObj);
+    }
+
+    public static int predLightLevel(ServerLevel level, double x, double y, double z) {
+        return PredicateRuntimeBridge.predLightLevel(level, x, y, z);
+    }
+
+    public static boolean predCanSeeSky(ServerLevel level, double x, double y, double z) {
+        return PredicateRuntimeBridge.predCanSeeSky(level, x, y, z);
+    }
+
+    public static boolean predIsSmokey(ServerLevel level, double x, double y, double z, boolean expected) {
+        return PredicateRuntimeBridge.predIsSmokey(level, x, y, z, expected);
+    }
+
+    public static boolean predEntityType(ServerLevel level, Entity exec, Object specObj) {
+        return PredicateRuntimeBridge.predEntityType(level, exec, specObj);
+    }
+
+    public static boolean predEntityFlags(Entity exec, int reqMask, int expMask) {
+        return PredicateRuntimeBridge.predEntityFlags(exec, reqMask, expMask);
+    }
+
+    public static boolean predEntityNbt(Entity exec, String snbt) {
+        return PredicateRuntimeBridge.predEntityNbt(exec, snbt);
+    }
+
+    public static boolean predEntityDistance(Entity exec, double ox, double oy, double oz, Object specObj) {
+        return PredicateRuntimeBridge.predEntityDistance(exec, ox, oy, oz, specObj);
+    }
+
+    public static boolean predPlayerGamemode(Entity exec, int mask) {
+        return PredicateRuntimeBridge.predPlayerGamemode(exec, mask);
+    }
+
+    public static boolean predEntityEffects(Entity exec, Object effectIdsObj) {
+        return PredicateRuntimeBridge.predEntityEffects(exec, effectIdsObj);
     }
 }

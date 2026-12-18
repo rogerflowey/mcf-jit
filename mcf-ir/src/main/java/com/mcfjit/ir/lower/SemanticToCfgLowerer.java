@@ -692,7 +692,8 @@ public final class SemanticToCfgLowerer {
             if (expr == null) return false;
             return switch (expr) {
                 case Expr.Query q -> {
-                    if (q.desc().equals(OpRegistry.PREDICATE_EVAL)) yield true;
+                    if (q.desc().equals(OpRegistry.PREDICATE_EVAL)
+                            || q.desc().equals(OpRegistry.PREDICATE_EVAL_INLINE)) yield true;
                     if (q.desc().equals(OpRegistry.ENTITY_COUNT)
                             && !q.args().isEmpty()
                             && q.args().get(0) instanceof Expr.Const c

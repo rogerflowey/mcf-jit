@@ -38,6 +38,15 @@ public final class MockEntity {
     private boolean customNameVisible;
     private boolean onGround = true;
     private boolean sneaking;
+    // === PREDICATE IR V2 ===
+    private boolean sprinting;
+    private boolean swimming;
+    private boolean flying;
+    private boolean baby;
+    private boolean inWater;
+    private boolean fallFlying;
+    private String gameMode = "survival";
+    private final LinkedHashSet<String> activeEffects = new LinkedHashSet<>();
     private int air = 300;
     private float fallDistance = 0.0f;
     private int selectedItemSlot = 0;
@@ -100,6 +109,16 @@ public final class MockEntity {
     public boolean customNameVisible() { return customNameVisible; }
     public boolean onGround() { return onGround; }
     public boolean sneaking() { return sneaking; }
+    // === PREDICATE IR V2 ===
+    public boolean sprinting() { return sprinting; }
+    public boolean swimming() { return swimming; }
+    public boolean flying() { return flying; }
+    public boolean baby() { return baby; }
+    public boolean inWater() { return inWater; }
+    public boolean fallFlying() { return fallFlying; }
+    public String gameMode() { return gameMode; }
+    public Set<String> activeEffects() { return Collections.unmodifiableSet(activeEffects); }
+    public boolean hasEffect(String effectId) { return activeEffects.contains(com.mcfjit.ir.model.ResourceId.parse(effectId).toString()); }
     public int air() { return air; }
     public float fallDistance() { return fallDistance; }
     public int selectedItemSlot() { return selectedItemSlot; }
@@ -127,6 +146,16 @@ public final class MockEntity {
     public void setCustomNameVisible(boolean v) { this.customNameVisible = v; }
     public void setOnGround(boolean v) { this.onGround = v; }
     public void setSneaking(boolean v) { this.sneaking = v; }
+    // === PREDICATE IR V2 ===
+    public void setSprinting(boolean v) { this.sprinting = v; }
+    public void setSwimming(boolean v) { this.swimming = v; }
+    public void setFlying(boolean v) { this.flying = v; }
+    public void setBaby(boolean v) { this.baby = v; }
+    public void setInWater(boolean v) { this.inWater = v; }
+    public void setFallFlying(boolean v) { this.fallFlying = v; }
+    public void setGameMode(String gm) { this.gameMode = gm == null ? "survival" : gm; }
+    public void addEffect(String effectId) { this.activeEffects.add(com.mcfjit.ir.model.ResourceId.parse(effectId).toString()); }
+    public void removeEffect(String effectId) { this.activeEffects.remove(com.mcfjit.ir.model.ResourceId.parse(effectId).toString()); }
     public void setAir(int v) { this.air = v; }
     public void setFallDistance(float v) { this.fallDistance = v; }
     public void setSelectedItemSlot(int v) { this.selectedItemSlot = v; }
@@ -394,6 +423,15 @@ public final class MockEntity {
         copy.customNameVisible = customNameVisible;
         copy.onGround = onGround;
         copy.sneaking = sneaking;
+        // === PREDICATE IR V2 ===
+        copy.sprinting = sprinting;
+        copy.swimming = swimming;
+        copy.flying = flying;
+        copy.baby = baby;
+        copy.inWater = inWater;
+        copy.fallFlying = fallFlying;
+        copy.gameMode = gameMode;
+        copy.activeEffects.addAll(activeEffects);
         copy.air = air;
         copy.fallDistance = fallDistance;
         copy.selectedItemSlot = selectedItemSlot;
@@ -442,6 +480,14 @@ public final class MockEntity {
                 && customNameVisible == o.customNameVisible
                 && onGround == o.onGround
                 && sneaking == o.sneaking
+                && sprinting == o.sprinting
+                && swimming == o.swimming
+                && flying == o.flying
+                && baby == o.baby
+                && inWater == o.inWater
+                && fallFlying == o.fallFlying
+                && Objects.equals(gameMode, o.gameMode)
+                && Objects.equals(activeEffects, o.activeEffects)
                 && air == o.air
                 && Float.compare(fallDistance, o.fallDistance) == 0
                 && selectedItemSlot == o.selectedItemSlot
