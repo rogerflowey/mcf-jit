@@ -62,6 +62,183 @@ public final class MockWorld {
     private long scoreMapAccessCount = 0;
     private long snapshotAllocCount = 0;
 
+    // === PREDICATE IR V2 ===
+    private long dayTime = 0L;
+    private boolean raining = false;
+    private boolean thundering = false;
+    private final Map<Long, String> biomes = new HashMap<>();
+    private final Map<String, Set<String>> biomeTags = new HashMap<>();
+    private final Map<String, Set<String>> entityTypeTags = new HashMap<>();
+    private final Map<Long, Integer> lightLevels = new HashMap<>();
+    private final Map<Long, Boolean> skyVisibility = new HashMap<>();
+    private final Set<Long> smokeyPositions = new HashSet<>();
+    private java.util.Random rng = new java.util.Random(42L);
+    private long rngCallCount = 0L;
+    private java.util.function.BiPredicate<String, MockEntity> inlinePredicateHandler;
+
+    public long dayTime() { return dayTime; }
+    public void setDayTime(long dayTime) { this.dayTime = dayTime; }
+    public boolean isRaining() { return raining; }
+    public void setRaining(boolean raining) { this.raining = raining; }
+    public boolean isThundering() { return thundering; }
+    public void setThundering(boolean thundering) { this.thundering = thundering; }
+    public void setBiome(int x, int y, int z, String biomeId) {
+        biomes.put(packBlockPos(x, y, z), ResourceId.parse(biomeId).toString());
+    }
+    public String getBiome(int x, int y, int z) {
+        return biomes.getOrDefault(packBlockPos(x, y, z), "minecraft:plains");
+    }
+    public void defineBiomeTag(String tagId, String... members) {
+        Set<String> set = biomeTags.computeIfAbsent(ResourceId.parse(tagId).toString(), k -> new LinkedHashSet<>());
+        for (String m : members) set.add(ResourceId.parse(m).toString());
+    }
+    public boolean matchesBiomes(double x, double y, double z, List<String> specs) {
+        if (!isLoaded(x, y, z)) return false;
+        String actual = getBiome((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
+        for (String s : specs) {
+            if (s.startsWith("#")) {
+                Set<String> members = biomeTags.get(ResourceId.parse(s.substring(1)).toString());
+                if (members != null && members.contains(actual)) return true;
+            } else if (actual.equals(ResourceId.parse(s).toString())) {
+                return true;
+            }
+        }
+        return false;
+    }
+    public void defineEntityTypeTag(String tagId, String... members) {
+        Set<String> set = entityTypeTags.computeIfAbsent(ResourceId.parse(tagId).toString(), k -> new LinkedHashSet<>());
+        for (String m : members) set.add(SelectorPlan.normalizeEntityType(m));
+    }
+    public boolean matchesEntityTypeSpec(MockEntity entity, com.mcfjit.ir.parser.PredicateLowerer.EntityTypeSpec spec) {
+        if (entity == null) return false;
+        String actual = entity.type();
+        for (String t : spec.entityTypes()) {
+            if (actual.equals(SelectorPlan.normalizeEntityType(t))) return true;
+        }
+        for (String tag : spec.entityTypeTags()) {
+            Set<String> members = entityTypeTags.get(ResourceId.parse(tag).toString());
+            if (members != null && members.contains(actual)) return true;
+        }
+        return false;
+    }
+    public boolean matchesBlockSet(double x, double y, double z, com.mcfjit.ir.parser.PredicateLowerer.BlockSetSpec spec) {
+        if (!isLoaded(x, y, z)) return false;
+        String actual = getBlock((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
+        if (spec.blockIds().isEmpty() && spec.blockTags().isEmpty()) {
+            return true;
+        }
+        for (String id : spec.blockIds()) {
+            if (actual.equals(ResourceId.parse(id).toString())) return true;
+        }
+        for (String tag : spec.blockTags()) {
+            Set<String> members = blockTags.get(ResourceId.parse(tag).toString());
+            if (members != null && members.contains(actual)) return true;
+        }
+        return false;
+    }
+    public void setLightLevel(int x, int y, int z, int level) {
+        lightLevels.put(packBlockPos(x, y, z), level);
+    }
+    public int getLightLevel(double x, double y, double z) {
+        if (!isLoaded(x, y, z)) return -1;
+        return lightLevels.getOrDefault(packBlockPos((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z)), 15);
+    }
+    public void setCanSeeSky(int x, int y, int z, boolean canSee) {
+        skyVisibility.put(packBlockPos(x, y, z), canSee);
+    }
+    public boolean canSeeSky(double x, double y, double z) {
+        return skyVisibility.getOrDefault(packBlockPos((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z)), true);
+    }
+    public void setSmokey(int x, int y, int z, boolean smokey) {
+        long key = packBlockPos(x, y, z);
+        if (smokey) smokeyPositions.add(key);
+        else smokeyPositions.remove(key);
+    }
+    public boolean isSmokey(double x, double y, double z, boolean expected) {
+        if (!isLoaded(x, y, z)) return false;
+        return smokeyPositions.contains(packBlockPos((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z))) == expected;
+    }
+    public void setRngSeed(long seed) {
+        this.rng = new java.util.Random(seed);
+        this.rngCallCount = 0L;
+    }
+    public float nextRandomFloat() {
+        rngCallCount++;
+        return rng.nextFloat();
+    }
+    public long rngCallCount() { return rngCallCount; }
+    public void setInlinePredicateHandler(java.util.function.BiPredicate<String, MockEntity> handler) {
+        this.inlinePredicateHandler = handler;
+    }
+    public boolean evalInlinePredicateFallback(String json, MockEntity exec) {
+        return inlinePredicateHandler != null && inlinePredicateHandler.test(json, exec);
+    }
+    public static boolean matchesEntityFlags(MockEntity e, int reqMask, int expMask) {
+        if (e == null) return false;
+        if ((reqMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_ON_GROUND) != 0
+                && e.onGround() != ((expMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_ON_GROUND) != 0)) return false;
+        if ((reqMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_ON_FIRE) != 0
+                && (e.onFire() > 0) != ((expMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_ON_FIRE) != 0)) return false;
+        if ((reqMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_SNEAKING) != 0
+                && e.sneaking() != ((expMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_SNEAKING) != 0)) return false;
+        if ((reqMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_SPRINTING) != 0
+                && e.sprinting() != ((expMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_SPRINTING) != 0)) return false;
+        if ((reqMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_SWIMMING) != 0
+                && e.swimming() != ((expMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_SWIMMING) != 0)) return false;
+        if ((reqMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_FLYING) != 0
+                && e.flying() != ((expMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_FLYING) != 0)) return false;
+        if ((reqMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_BABY) != 0
+                && e.baby() != ((expMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_BABY) != 0)) return false;
+        if ((reqMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_IN_WATER) != 0
+                && e.inWater() != ((expMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_IN_WATER) != 0)) return false;
+        if ((reqMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_FALL_FLYING) != 0
+                && e.fallFlying() != ((expMask & com.mcfjit.ir.parser.PredicateLowerer.FLAG_FALL_FLYING) != 0)) return false;
+        return true;
+    }
+    public static boolean matchesEntityNbt(MockEntity e, String snbt) {
+        if (e == null || snbt == null) return false;
+        try {
+            NbtValue parsed = NbtValue.parseSnbt(snbt);
+            if (!(parsed instanceof NbtValue.NbtCompound cmp)) return false;
+            for (var entry : cmp.entries().entrySet()) {
+                String k = entry.getKey();
+                NbtValue want = entry.getValue();
+                if ("OnGround".equals(k)) {
+                    if (e.onGround() != want.asBoolean()) return false;
+                } else if ("NoGravity".equals(k)) {
+                    if (e.noGravity() != want.asBoolean()) return false;
+                } else if ("Tags".equals(k) && want instanceof NbtValue.NbtList lt) {
+                    for (NbtValue tv : lt.elements()) {
+                        if (!e.hasTag(tv.asString())) return false;
+                    }
+                } else {
+                    NbtValue actual = e.customData().get(k);
+                    if (actual == null) return false;
+                    if (actual instanceof NbtValue.NbtCompound ac && want instanceof NbtValue.NbtCompound wc) {
+                        if (!ac.matchesFilter(wc.entries())) return false;
+                    } else if (!actual.equals(want)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        } catch (RuntimeException ex) {
+            return false;
+        }
+    }
+    public static boolean matchesPlayerGamemode(MockEntity e, int mask) {
+        if (e == null || !"minecraft:player".equals(e.type())) return false;
+        int bit = com.mcfjit.ir.parser.PredicateLowerer.gameModeBit(e.gameMode());
+        return bit != 0 && (mask & bit) != 0;
+    }
+    public static boolean matchesEntityEffects(MockEntity e, List<String> effectIds) {
+        if (e == null) return false;
+        for (String id : effectIds) {
+            if (!e.hasEffect(id)) return false;
+        }
+        return true;
+    }
+
     // ---- Entity Management & Type+Tag Index ----
 
     public MockEntity spawnEntity(String type, String name, double x, double y, double z, String... initialTags) {
@@ -597,6 +774,17 @@ public final class MockWorld {
         }
         copy.opaqueLog.addAll(this.opaqueLog);
         copy.opaqueHandler = this.opaqueHandler;
+        // === PREDICATE IR V2 ===
+        copy.dayTime = this.dayTime;
+        copy.raining = this.raining;
+        copy.thundering = this.thundering;
+        copy.biomes.putAll(this.biomes);
+        for (var e : this.biomeTags.entrySet()) copy.biomeTags.put(e.getKey(), new LinkedHashSet<>(e.getValue()));
+        for (var e : this.entityTypeTags.entrySet()) copy.entityTypeTags.put(e.getKey(), new LinkedHashSet<>(e.getValue()));
+        copy.lightLevels.putAll(this.lightLevels);
+        copy.skyVisibility.putAll(this.skyVisibility);
+        copy.smokeyPositions.addAll(this.smokeyPositions);
+        copy.inlinePredicateHandler = this.inlinePredicateHandler;
         return copy;
     }
 

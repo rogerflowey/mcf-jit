@@ -70,7 +70,7 @@ public final class ConditionCostReorderPass implements IrPass {
             if (!cur.elseBody().isEmpty() || cur.thenBody().isEmpty() || !cur.countsQuota()) {
                 break;
             }
-            if (!effects.analyzeExpr(cur.cond()).isSideEffectFree()) {
+            if (!effects.analyzeExpr(cur.cond()).isSideEffectFree() || OpRegistry.containsImpureRng(cur.cond())) {
                 break;
             }
             links.add(new GuardLink(cur.cond(), cur.countsQuota(), cur.sourceLine()));
@@ -78,7 +78,8 @@ public final class ConditionCostReorderPass implements IrPass {
                     && cur.thenBody().ops().get(0) instanceof IrOp.If next
                     && next.elseBody().isEmpty() && !next.thenBody().isEmpty()
                     && next.countsQuota()
-                    && effects.analyzeExpr(next.cond()).isSideEffectFree()) {
+                    && effects.analyzeExpr(next.cond()).isSideEffectFree()
+                    && !OpRegistry.containsImpureRng(next.cond())) {
                 cur = next;
             } else {
                 Region innerBody = transformRegion(cur.thenBody(), effects);

@@ -497,4 +497,213 @@ public final class OpRegistry {
                 return eff != null ? eff : EffectSummary.OPAQUE_BARRIER;
             })
             .build());
+
+    // === PREDICATE IR V2 ===
+
+    /** Alias for {@link #PREDICATE_EVAL}: named predicate reference fallback (missing/cyclic/opaque root). */
+    public static final OpDesc PREDICATE_EVAL_REF = PREDICATE_EVAL;
+
+    /**
+     * Per-leaf inline predicate fallback: evaluates a single unsupported/modded/complex predicate JSON/SNBT leaf
+     * while the surrounding boolean tree compiles natively in IR v2!
+     * {@code args = [leafJson (STRING)]}.
+     */
+    public static final OpDesc PREDICATE_EVAL_INLINE = register(OpDesc.builder("query.predicate_eval_inline", "evalPredicateInline")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.STRING)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(false).queryCost(25)
+            .effect(EffectSummary.OPAQUE_BARRIER)
+            .build());
+
+    /**
+     * Pure world day-time query ({@code minecraft:time_check}): returns {@code (int)(period > 0 ? dayTime % period : dayTime)}.
+     * Marked {@link OpCategory#PURE_FUNC} so {@code LicmPass} automatically hoists it out of loops!
+     * {@code args = [period (CONST_OBJ Long)]}.
+     */
+    public static final OpDesc PRED_DAY_TIME = register(OpDesc.builder("pred.day_time", "predDayTime")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.CONST_OBJ)
+            .needsLevel(true).countsQuota(false).queryCost(2)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    false, false, false, false))
+            .build());
+
+    /**
+     * Pure world raining query ({@code minecraft:weather_check}): automatically hoistable by {@code LicmPass}!
+     */
+    public static final OpDesc PRED_WEATHER_RAINING = register(OpDesc.builder("pred.weather_raining", "predIsRaining")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.BOOL)
+            .needsLevel(true).countsQuota(false).queryCost(1)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    false, false, false, false))
+            .build());
+
+    /**
+     * Pure world thundering query ({@code minecraft:weather_check}): automatically hoistable by {@code LicmPass}!
+     */
+    public static final OpDesc PRED_WEATHER_THUNDERING = register(OpDesc.builder("pred.weather_thundering", "predIsThundering")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.BOOL)
+            .needsLevel(true).countsQuota(false).queryCost(1)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    false, false, false, false))
+            .build());
+
+    /**
+     * Impure RNG query ({@code minecraft:random_chance}): evaluates {@code level.getRandom().nextFloat() < chance}.
+     * Marked {@link OpCategory#IMPURE_RNG} so {@code LicmPass}, CSE, {@code ConditionCostReorderPass}, and DSE
+     * NEVER hoist, deduplicate, reorder, or drop it!
+     * {@code args = [chance (FLOAT)]}.
+     */
+    public static final OpDesc PRED_RANDOM_CHANCE = register(OpDesc.builder("pred.random_chance", "predRandomChance")
+            .category(OpCategory.IMPURE_RNG)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.FLOAT)
+            .needsLevel(true).countsQuota(false).queryCost(3)
+            .effect(EffectSummary.PURE)
+            .build());
+
+    /** Pure scaled scoreboard value rounding helper ({@code Math.round(val * scale)} for {@code ScoreboardValue}). */
+    public static final OpDesc PRED_ROUND_SCALED = register(OpDesc.builder("pred.round_scaled", "predRoundScaled")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.INT, ArgKind.FLOAT)
+            .countsQuota(false).queryCost(1)
+            .effect(EffectSummary.PURE)
+            .build());
+
+    /** Location biome check ({@code biomes} list/id/#tag) with Vanilla {@code isLoaded} guard. */
+    public static final OpDesc PRED_BIOME_MATCHES = register(OpDesc.builder("pred.biome_matches", "predBiomeMatches")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.CONST_OBJ)
+            .needsLevel(true).countsQuota(false).queryCost(18)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    true, false, false, false))
+            .build());
+
+    /** Location block-set check (list of block IDs / {@code #tags} + optional exact state props) using 16^3 chunk cache. */
+    public static final OpDesc PRED_BLOCK_MATCHES = register(OpDesc.builder("pred.block_matches", "predBlockMatches")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.CONST_OBJ)
+            .needsState(true).needsLevel(true).countsQuota(false).queryCost(15)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    true, false, false, false))
+            .build());
+
+    /** Location max local raw brightness ({@code 0..15}, or {@code -1} if unloaded) for {@code LightPredicate}. */
+    public static final OpDesc PRED_LIGHT_LEVEL = register(OpDesc.builder("pred.light_level", "predLightLevel")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE)
+            .needsLevel(true).countsQuota(false).queryCost(12)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    true, false, false, false))
+            .build());
+
+    /** Location sky visibility ({@code level.canSeeSky(pos)}) for {@code LocationPredicate.can_see_sky}. */
+    public static final OpDesc PRED_CAN_SEE_SKY = register(OpDesc.builder("pred.can_see_sky", "predCanSeeSky")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE)
+            .needsLevel(true).countsQuota(false).queryCost(10)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    true, false, false, false))
+            .build());
+
+    /** Location smokey campfire check ({@code isLoaded && CampfireBlock.isSmokeyPos == expected}). */
+    public static final OpDesc PRED_IS_SMOKEY = register(OpDesc.builder("pred.is_smokey", "predIsSmokey")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.BOOL)
+            .needsLevel(true).countsQuota(false).queryCost(15)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    true, false, false, false))
+            .build());
+
+    /** Entity type / {@code #entity_type_tag} / type-list check for {@code entity_properties.type}. */
+    public static final OpDesc PRED_ENTITY_TYPE = register(OpDesc.builder("pred.entity_type", "predEntityType")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.CONST_OBJ)
+            .needsLevel(true).needsExecutor(true).countsQuota(false).queryCost(2)
+            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L, 0L, false), false, false, false, false))
+            .build());
+
+    /** Packed bitmask check for {@code entity_properties.flags} (all 9 MC 1.21.11 flags in one call). */
+    public static final OpDesc PRED_ENTITY_FLAGS = register(OpDesc.builder("pred.entity_flags", "predEntityFlags")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.INT, ArgKind.INT)
+            .needsExecutor(true).countsQuota(false).queryCost(2)
+            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L, -1L, false), false, false, false, false))
+            .build());
+
+    /** Filtered entity NBT check routed through {@code EntityNbtFilterBridge} for {@code entity_properties.nbt}. */
+    public static final OpDesc PRED_ENTITY_NBT = register(OpDesc.builder("pred.entity_nbt", "predEntityNbt")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.STRING)
+            .needsExecutor(true).countsQuota(false).queryCost(20)
+            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L, -1L, false), false, false, false, false))
+            .build());
+
+    /** Exact float-cast origin-to-entity distance check matching Vanilla {@code DistancePredicate.matches}. */
+    public static final OpDesc PRED_ENTITY_DISTANCE = register(OpDesc.builder("pred.entity_distance", "predEntityDistance")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.CONST_OBJ)
+            .needsExecutor(true).needsPos(true).countsQuota(false).queryCost(3)
+            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L, EntityFieldId.ALL_POS_MASK, false), false, false, false, false))
+            .build());
+
+    /** Player gamemode bitmask check for {@code entity_properties.type_specific.player.gamemode}. */
+    public static final OpDesc PRED_PLAYER_GAMEMODE = register(OpDesc.builder("pred.player_gamemode", "predPlayerGamemode")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.INT)
+            .needsExecutor(true).countsQuota(false).queryCost(2)
+            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L, 0L, false), false, false, false, false))
+            .build());
+
+    /** LivingEntity status-effect presence check for {@code entity_properties.effects}. */
+    public static final OpDesc PRED_ENTITY_EFFECTS = register(OpDesc.builder("pred.entity_effects", "predEntityEffects")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.CONST_OBJ)
+            .needsExecutor(true).countsQuota(false).queryCost(4)
+            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L, -1L, false), false, false, false, false))
+            .build());
+
+    /** Returns {@code true} iff {@code expr} contains any {@link OpCategory#IMPURE_RNG} query. */
+    public static boolean containsImpureRng(Expr expr) {
+        if (expr == null) return false;
+        return switch (expr) {
+            case Expr.Query q -> {
+                if (q.desc().isImpureRng()) yield true;
+                for (Expr a : q.args()) {
+                    if (containsImpureRng(a)) yield true;
+                }
+                yield false;
+            }
+            case Expr.Unary u -> containsImpureRng(u.operand());
+            case Expr.Binary b -> containsImpureRng(b.lhs()) || containsImpureRng(b.rhs());
+            case Expr.InRange ir -> containsImpureRng(ir.value());
+            case Expr.LocalDir ld -> containsImpureRng(ld.yaw()) || containsImpureRng(ld.pitch())
+                    || containsImpureRng(ld.lx()) || containsImpureRng(ld.ly()) || containsImpureRng(ld.lz());
+            case Expr.Vec3 v -> containsImpureRng(v.x()) || containsImpureRng(v.y()) || containsImpureRng(v.z());
+            default -> false;
+        };
+    }
 }

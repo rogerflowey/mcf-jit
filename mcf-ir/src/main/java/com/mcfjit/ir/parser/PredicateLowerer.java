@@ -1,0 +1,1639 @@
+package com.mcfjit.ir.parser;
+
+import com.mcfjit.ir.model.*;
+
+import java.util.*;
+import java.util.function.Function;
+
+/**
+ * Pure-Java, MC-version-independent predicate compiler lowering BOTH Minecraft Predicate JSON
+ * ({@code data/<ns>/predicate/*.json}) AND inline SNBT ({@code execute if/unless predicate {...}})
+ * into Orthogonal IR v2 {@link Expr} boolean expressions.
+ * <p>
+ * Architecture properties:
+ * <ul>
+ *   <li><b>ZERO {@code net.minecraft.*} dependencies</b> and <b>ZERO new {@link IrOp}s</b> (uses
+ *       existing {@link Expr} combinators + {@link OpRegistry} declarative queries).</li>
+ *   <li><b>Automatic LICM synergy</b>: {@code time_check} and {@code weather_check} lower to
+ *       {@link OpDesc.OpCategory#PURE_FUNC} queries automatically hoisted out of loops by {@code LicmPass}.</li>
+ *   <li><b>Impure RNG safety</b>: {@code random_chance} lowers to {@link OpDesc.OpCategory#IMPURE_RNG},
+ *       which {@code LicmPass}, CSE, {@code ConditionCostReorderPass}, and DSE strictly never hoist,
+ *       deduplicate, reorder, or eliminate.</li>
+ *   <li><b>Per-leaf hybrid fallback</b>: unknown, modded, or complex subfields (e.g. {@code structures},
+ *       {@code fluid}, {@code slots}, {@code equipment}, {@code damage_source_properties}, {@code killed_by_player})
+ *       fall back cleanly per leaf via {@link OpRegistry#PREDICATE_EVAL_REF} or
+ *       {@link OpRegistry#PREDICATE_EVAL_INLINE} while the rest of the boolean tree compiles natively!</li>
+ *   <li><b>Reference expansion with cycle &amp; budget guard</b>: expands {@code minecraft:reference}
+ *       recursively while breaking cycles and oversized DAGs safely via {@link OpRegistry#PREDICATE_EVAL_REF}.</li>
+ * </ul>
+ */
+public final class PredicateLowerer {
+
+    /** Maximum recursive {@code minecraft:reference} nesting depth before falling back to runtime ref eval. */
+    public static final int MAX_REF_DEPTH = 16;
+
+    /** Maximum AST nodes expanded per root predicate to bound bytecode size on diamond reference DAGs. */
+    public static final int MAX_EXPANDED_NODES = 512;
+
+    // ---- Packed bitmasks for PRED_ENTITY_FLAGS ----
+    public static final int FLAG_ON_GROUND   = 1 << 0;
+    public static final int FLAG_ON_FIRE     = 1 << 1;
+    public static final int FLAG_SNEAKING    = 1 << 2;
+    public static final int FLAG_SPRINTING   = 1 << 3;
+    public static final int FLAG_SWIMMING    = 1 << 4;
+    public static final int FLAG_FLYING      = 1 << 5;
+    public static final int FLAG_BABY        = 1 << 6;
+    public static final int FLAG_IN_WATER    = 1 << 7;
+    public static final int FLAG_FALL_FLYING = 1 << 8;
+
+    // ---- Packed bitmasks for PRED_PLAYER_GAMEMODE ----
+    public static final int GAMEMODE_SURVIVAL  = 1 << 0;
+    public static final int GAMEMODE_CREATIVE  = 1 << 1;
+    public static final int GAMEMODE_ADVENTURE = 1 << 2;
+    public static final int GAMEMODE_SPECTATOR = 1 << 3;
+    public static final int GAMEMODE_ALL       = 0xF;
+
+    /** Execution context in which the lowered predicate will run. */
+    public enum ContextMode {
+        /**
+         * {@code execute if/unless predicate} or {@code @e[predicate=...]}:
+         * {@code ORIGIN} is always present; only {@code "this"} entity target exists so non-{@code "this"}
+         * targets ({@code "attacker"}, {@code "direct_attacker"}, {@code "attacking_player"}, ...)
+         * statically fold to {@link Expr#FALSE}.
+         */
+        COMMAND,
+        /**
+         * Standalone {@code LootContext} (e.g. {@code PredicateFastPathSpi} for advancements / loot tables):
+         * non-{@code "this"} targets and missing {@code ORIGIN} are preserved conservatively via fallback metadata.
+         */
+        LOOT_CONTEXT
+    }
+
+    /** Result of lowering a predicate JSON/SNBT document into an IR v2 boolean {@link Expr}. */
+    public record LowerResult(
+            Expr expr,
+            int nativeLeafCount,
+            int fallbackLeafCount,
+            boolean usesRng,
+            boolean usesOrigin,
+            boolean usesThisEntity,
+            boolean usesNonThisEntity
+    ) {
+        public boolean fullyNative() {
+            return fallbackLeafCount == 0;
+        }
+    }
+
+    /** Pure-Java descriptor for multi-block / state-filtered {@code LocationPredicate.block} checks. */
+    public record BlockSetSpec(
+            List<String> blockIds,
+            List<String> blockTags,
+            Map<String, String> exactStateProps
+    ) {
+        public BlockSetSpec {
+            blockIds = List.copyOf(blockIds == null ? List.of() : blockIds);
+            blockTags = List.copyOf(blockTags == null ? List.of() : blockTags);
+            exactStateProps = Map.copyOf(exactStateProps == null ? Map.of() : exactStateProps);
+        }
+    }
+
+    /** Pure-Java descriptor for {@code EntityTypePredicate} (single type, {@code #tag}, or type list). */
+    public record EntityTypeSpec(
+            List<String> entityTypes,
+            List<String> entityTypeTags
+    ) {
+        public EntityTypeSpec {
+            entityTypes = List.copyOf(entityTypes == null ? List.of() : entityTypes);
+            entityTypeTags = List.copyOf(entityTypeTags == null ? List.of() : entityTypeTags);
+        }
+    }
+
+    /**
+     * Pure-Java descriptor for {@code DistancePredicate} using primitive {@code double} fields
+     * ({@link Double#NaN} represents an unbounded side) with exact Vanilla MC 1.21.11 float-cast matching.
+     */
+    public record DistanceSpec(
+            double minX, double maxX,
+            double minY, double maxY,
+            double minZ, double maxZ,
+            double minHorizSq, double maxHorizSq,
+            double minAbsSq, double maxAbsSq
+    ) {
+        /** Exact parity with Vanilla {@code DistancePredicate.matches(double, double, double, double, double, double)}. */
+        public boolean matches(double ox, double oy, double oz, double ex, double ey, double ez) {
+            float dx = (float) (ox - ex);
+            float dy = (float) (oy - ey);
+            float dz = (float) (oz - ez);
+            double ax = Math.abs(dx);
+            if (!Double.isNaN(minX) && ax < minX) return false;
+            if (!Double.isNaN(maxX) && ax > maxX) return false;
+            double ay = Math.abs(dy);
+            if (!Double.isNaN(minY) && ay < minY) return false;
+            if (!Double.isNaN(maxY) && ay > maxY) return false;
+            double az = Math.abs(dz);
+            if (!Double.isNaN(minZ) && az < minZ) return false;
+            if (!Double.isNaN(maxZ) && az > maxZ) return false;
+            if (!Double.isNaN(minHorizSq) || !Double.isNaN(maxHorizSq)) {
+                double hSq = (double) (dx * dx + dz * dz);
+                if (!Double.isNaN(minHorizSq) && hSq < minHorizSq) return false;
+                if (!Double.isNaN(maxHorizSq) && hSq > maxHorizSq) return false;
+            }
+            if (!Double.isNaN(minAbsSq) || !Double.isNaN(maxAbsSq)) {
+                double aSq = (double) (dx * dx + dy * dy + dz * dz);
+                if (!Double.isNaN(minAbsSq) && aSq < minAbsSq) return false;
+                if (!Double.isNaN(maxAbsSq) && aSq > maxAbsSq) return false;
+            }
+            return true;
+        }
+    }
+
+    private PredicateLowerer() {}
+
+    // ---- Public Entry Points ----
+
+    /** Lowers a named predicate {@code predId} using {@code jsonResolver} (maps {@code "ns:path"} -> JSON string). */
+    public static LowerResult lowerNamed(
+            ResourceId predId,
+            Function<String, String> jsonResolver,
+            Map<String, ObjectiveKind> objectiveKinds,
+            ContextMode mode
+    ) {
+        Objects.requireNonNull(predId, "predId");
+        State st = new State(jsonResolver, objectiveKinds == null ? Map.of() : objectiveKinds,
+                mode == null ? ContextMode.COMMAND : mode);
+        if (jsonResolver == null) {
+            return st.finish(st.fallbackRef(predId));
+        }
+        String rawJson = jsonResolver.apply(predId.toString());
+        if (rawJson == null) {
+            return st.finish(st.fallbackRef(predId));
+        }
+        Object tree;
+        try {
+            tree = parseJsonOrSnbt(rawJson);
+        } catch (RuntimeException ex) {
+            return st.finish(st.fallbackRef(predId));
+        }
+        st.visiting.add(predId);
+        try {
+            Expr expr = lowerNode(tree, predId, st, 0);
+            return st.finish(expr);
+        } catch (RuntimeException ex) {
+            return new LowerResult(refFallbackExpr(predId), 0, 1, false, true, true, false);
+        } finally {
+            st.visiting.remove(predId);
+        }
+    }
+
+    /** Lowers an inline JSON or SNBT predicate string ({@code {...}} or {@code [...]}). */
+    public static LowerResult lowerInline(
+            String rawJsonOrSnbt,
+            Function<String, String> jsonResolver,
+            Map<String, ObjectiveKind> objectiveKinds,
+            ContextMode mode
+    ) {
+        Objects.requireNonNull(rawJsonOrSnbt, "rawJsonOrSnbt");
+        State st = new State(jsonResolver, objectiveKinds == null ? Map.of() : objectiveKinds,
+                mode == null ? ContextMode.COMMAND : mode);
+        Object tree;
+        try {
+            tree = parseJsonOrSnbt(rawJsonOrSnbt);
+        } catch (RuntimeException ex) {
+            return st.finish(st.fallbackInlineRaw(rawJsonOrSnbt));
+        }
+        try {
+            Expr expr = lowerNode(tree, null, st, 0);
+            return st.finish(expr);
+        } catch (RuntimeException ex) {
+            return new LowerResult(inlineFallbackExpr(rawJsonOrSnbt), 0, 1, false, true, true, false);
+        }
+    }
+
+    /** Convenience overload with {@link ContextMode#COMMAND} and no external predicate resolver. */
+    public static LowerResult lowerInline(String rawJsonOrSnbt) {
+        return lowerInline(rawJsonOrSnbt, null, Map.of(), ContextMode.COMMAND);
+    }
+
+    /** Convenience overload using a {@link Map} of named predicate JSONs. */
+    public static LowerResult lowerNamed(ResourceId predId, Map<String, String> predicateJsons) {
+        return lowerNamed(predId, predicateJsons == null ? null : predicateJsons::get, Map.of(), ContextMode.COMMAND);
+    }
+
+    // ---- Internal Lowering State ----
+
+    private static final class State {
+        final Function<String, String> resolver;
+        final Map<String, ObjectiveKind> objKinds;
+        final ContextMode mode;
+        final Set<ResourceId> visiting = new HashSet<>();
+        int expandedNodes = 0;
+        int nativeLeaves = 0;
+        int fallbackLeaves = 0;
+        boolean usesRng = false;
+        boolean usesOrigin = false;
+        boolean usesThisEntity = false;
+        boolean usesNonThisEntity = false;
+
+        State(Function<String, String> resolver, Map<String, ObjectiveKind> objKinds, ContextMode mode) {
+            this.resolver = resolver;
+            this.objKinds = objKinds;
+            this.mode = mode;
+        }
+
+        boolean isDummy(String obj) {
+            return objKinds.getOrDefault(obj, ObjectiveKind.DUMMY) == ObjectiveKind.DUMMY;
+        }
+
+        Expr fallbackRef(ResourceId predId) {
+            fallbackLeaves++;
+            usesOrigin = true;
+            usesThisEntity = true;
+            return refFallbackExpr(predId);
+        }
+
+        Expr fallbackInlineNode(Object node, ResourceId namedRoot) {
+            if (namedRoot != null) {
+                return fallbackRef(namedRoot);
+            }
+            return fallbackInlineRaw(toJsonString(node));
+        }
+
+        Expr fallbackInlineRaw(String json) {
+            fallbackLeaves++;
+            usesOrigin = true;
+            usesThisEntity = true;
+            return inlineFallbackExpr(json);
+        }
+
+        LowerResult finish(Expr expr) {
+            return new LowerResult(expr, nativeLeaves, fallbackLeaves, usesRng, usesOrigin, usesThisEntity, usesNonThisEntity);
+        }
+    }
+
+    private static Expr refFallbackExpr(ResourceId predId) {
+        return new Expr.Query(OpRegistry.PREDICATE_EVAL_REF, List.of(Expr.Const.ofObj(predId)));
+    }
+
+    private static Expr inlineFallbackExpr(String json) {
+        return new Expr.Query(OpRegistry.PREDICATE_EVAL_INLINE, List.of(Expr.Const.ofString(json)));
+    }
+
+    // ---- Core Recursive Condition Lowering ----
+
+    @SuppressWarnings("unchecked")
+    private static Expr lowerNode(Object node, ResourceId namedRoot, State st, int refDepth) {
+        if (++st.expandedNodes > MAX_EXPANDED_NODES) {
+            return st.fallbackInlineNode(node, namedRoot);
+        }
+        // JSON array shorthand `[term1, term2, ...]` == `minecraft:all_of`
+        if (node instanceof List<?> list) {
+            Expr acc = Expr.TRUE;
+            for (Object item : list) {
+                acc = Expr.and(acc, lowerNode(item, null, st, refDepth));
+                if (acc.equals(Expr.FALSE)) break;
+            }
+            return acc;
+        }
+        if (!(node instanceof Map<?, ?> rawMap)) {
+            return st.fallbackInlineNode(node, namedRoot);
+        }
+        Map<String, Object> map = (Map<String, Object>) rawMap;
+        Object condObj = map.get("condition");
+        if (!(condObj instanceof String condRaw) || condRaw.isEmpty()) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        String cond = normalizeId(condRaw);
+        return switch (cond) {
+            case "minecraft:all_of" -> lowerAllOf(map, namedRoot, st, refDepth);
+            case "minecraft:any_of", "minecraft:alternative" -> lowerAnyOf(map, namedRoot, st, refDepth);
+            case "minecraft:inverted" -> lowerInverted(map, namedRoot, st, refDepth);
+            case "minecraft:reference" -> lowerReference(map, namedRoot, st, refDepth);
+            case "minecraft:time_check" -> lowerTimeCheck(map, namedRoot, st);
+            case "minecraft:weather_check" -> lowerWeatherCheck(map, namedRoot, st);
+            case "minecraft:entity_scores" -> lowerEntityScores(map, namedRoot, st);
+            case "minecraft:value_check" -> lowerValueCheck(map, namedRoot, st);
+            case "minecraft:random_chance" -> lowerRandomChance(map, namedRoot, st);
+            case "minecraft:location_check" -> lowerLocationCheck(map, namedRoot, st);
+            case "minecraft:entity_properties" -> lowerEntityProperties(map, namedRoot, st);
+            default -> st.fallbackInlineNode(map, namedRoot);
+        };
+    }
+
+    private static Expr lowerAllOf(Map<String, Object> map, ResourceId namedRoot, State st, int refDepth) {
+        if (!(map.get("terms") instanceof List<?> terms)) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        Expr acc = Expr.TRUE;
+        for (Object t : terms) {
+            acc = Expr.and(acc, lowerNode(t, null, st, refDepth));
+            if (acc.equals(Expr.FALSE)) break;
+        }
+        return acc;
+    }
+
+    private static Expr lowerAnyOf(Map<String, Object> map, ResourceId namedRoot, State st, int refDepth) {
+        if (!(map.get("terms") instanceof List<?> terms)) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        Expr acc = Expr.FALSE;
+        for (Object t : terms) {
+            acc = Expr.or(acc, lowerNode(t, null, st, refDepth));
+            if (acc.equals(Expr.TRUE)) break;
+        }
+        return acc;
+    }
+
+    private static Expr lowerInverted(Map<String, Object> map, ResourceId namedRoot, State st, int refDepth) {
+        Object term = map.get("term");
+        if (term == null) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        return Expr.not(lowerNode(term, null, st, refDepth));
+    }
+
+    private static Expr lowerReference(Map<String, Object> map, ResourceId namedRoot, State st, int refDepth) {
+        if (!(map.get("name") instanceof String nameRaw) || nameRaw.isEmpty()) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        ResourceId targetId;
+        try {
+            targetId = ResourceId.parse(nameRaw);
+        } catch (RuntimeException ex) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        if (st.resolver == null || refDepth >= MAX_REF_DEPTH
+                || st.expandedNodes >= MAX_EXPANDED_NODES
+                || st.visiting.contains(targetId)) {
+            // Cycle, depth limit, budget limit, or unresolved ref -> clean runtime ref fallback!
+            return st.fallbackRef(targetId);
+        }
+        String rawJson = st.resolver.apply(targetId.toString());
+        if (rawJson == null) {
+            return st.fallbackRef(targetId);
+        }
+        Object parsed;
+        try {
+            parsed = parseJsonOrSnbt(rawJson);
+        } catch (RuntimeException ex) {
+            return st.fallbackRef(targetId);
+        }
+        st.visiting.add(targetId);
+        try {
+            return lowerNode(parsed, targetId, st, refDepth + 1);
+        } finally {
+            st.visiting.remove(targetId);
+        }
+    }
+
+    // ---- World / Global Pure Checks (Hoistable by LicmPass!) ----
+
+    private static Expr lowerTimeCheck(Map<String, Object> map, ResourceId namedRoot, State st) {
+        Object valObj = map.get("value");
+        if (valObj == null) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        long period = 0L;
+        if (map.containsKey("period")) {
+            Long p = asLongOrNull(map.get("period"));
+            if (p == null || p <= 0L) {
+                return st.fallbackInlineNode(map, namedRoot);
+            }
+            period = p;
+        }
+        Expr dayTime = new Expr.Query(OpRegistry.PRED_DAY_TIME, List.of(Expr.Const.ofObj(period)));
+        Expr rangeCheck = lowerIntRange(dayTime, valObj, st);
+        if (rangeCheck == null) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        st.nativeLeaves++;
+        return rangeCheck;
+    }
+
+    private static Expr lowerWeatherCheck(Map<String, Object> map, ResourceId namedRoot, State st) {
+        Boolean raining = null;
+        Boolean thundering = null;
+        if (map.containsKey("raining")) {
+            raining = asBoolOrNull(map.get("raining"));
+            if (raining == null) return st.fallbackInlineNode(map, namedRoot);
+        }
+        if (map.containsKey("thundering")) {
+            thundering = asBoolOrNull(map.get("thundering"));
+            if (thundering == null) return st.fallbackInlineNode(map, namedRoot);
+        }
+        Expr acc = Expr.TRUE;
+        if (raining != null) {
+            Expr q = new Expr.Query(OpRegistry.PRED_WEATHER_RAINING, List.of());
+            acc = Expr.and(acc, raining ? q : Expr.not(q));
+        }
+        if (thundering != null) {
+            Expr q = new Expr.Query(OpRegistry.PRED_WEATHER_THUNDERING, List.of());
+            acc = Expr.and(acc, thundering ? q : Expr.not(q));
+        }
+        st.nativeLeaves++;
+        return acc;
+    }
+
+    // ---- Score & Value Checks ----
+
+    @SuppressWarnings("unchecked")
+    private static Expr lowerEntityScores(Map<String, Object> map, ResourceId namedRoot, State st) {
+        if (!(map.get("entity") instanceof String target) || !(map.get("scores") instanceof Map<?, ?> scoresRaw)) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        if (!"this".equals(target)) {
+            st.usesNonThisEntity = true;
+            if (st.mode == ContextMode.COMMAND) {
+                st.nativeLeaves++;
+                return Expr.FALSE;
+            }
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        st.usesThisEntity = true;
+        Expr acc = new Expr.Unary(Expr.UnaryOp.NOT_NULL,
+                new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY), ValueType.BOOL);
+        Map<String, Object> residualScores = null;
+
+        for (var e : ((Map<String, Object>) scoresRaw).entrySet()) {
+            String objective = e.getKey();
+            ScoreSlot slot = new ScoreSlot(ScoreHolder.SELF, objective, st.isDummy(objective));
+            StateLoc.Score scoreLoc = new StateLoc.Score(slot);
+            Expr loadScore = new Expr.Load(scoreLoc, ValueType.INT);
+            Expr rangeCheck = lowerIntRange(loadScore, e.getValue(), st);
+            if (rangeCheck == null) {
+                if (residualScores == null) residualScores = new LinkedHashMap<>();
+                residualScores.put(objective, e.getValue());
+            } else {
+                acc = Expr.and(acc, Expr.and(new Expr.HasState(scoreLoc), rangeCheck));
+                st.nativeLeaves++;
+            }
+        }
+        if (residualScores != null) {
+            Map<String, Object> residual = new LinkedHashMap<>();
+            residual.put("condition", "minecraft:entity_scores");
+            residual.put("entity", "this");
+            residual.put("scores", residualScores);
+            acc = Expr.and(acc, st.fallbackInlineNode(residual, scoresRaw.size() == residualScores.size() ? namedRoot : null));
+        } else if (scoresRaw.isEmpty()) {
+            st.nativeLeaves++;
+        }
+        return acc;
+    }
+
+    private static Expr lowerValueCheck(Map<String, Object> map, ResourceId namedRoot, State st) {
+        Object valueObj = map.get("value");
+        Object rangeObj = map.get("range");
+        if (valueObj == null || rangeObj == null) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        Expr valExpr = lowerIntNumberProvider(valueObj, st);
+        if (valExpr == null) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        Expr check = lowerIntRange(valExpr, rangeObj, st);
+        if (check == null) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        st.nativeLeaves++;
+        return check;
+    }
+
+    // ---- Impure RNG ----
+
+    private static Expr lowerRandomChance(Map<String, Object> map, ResourceId namedRoot, State st) {
+        Object chanceObj = map.get("chance");
+        if (chanceObj == null) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        Expr chanceExpr = lowerFloatNumberProvider(chanceObj, st);
+        if (chanceExpr == null) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        st.usesRng = true;
+        st.nativeLeaves++;
+        return new Expr.Query(OpRegistry.PRED_RANDOM_CHANCE, List.of(chanceExpr));
+    }
+
+    // ---- Location Check ----
+
+    @SuppressWarnings("unchecked")
+    private static Expr lowerLocationCheck(Map<String, Object> map, ResourceId namedRoot, State st) {
+        st.usesOrigin = true;
+        int ox = 0, oy = 0, oz = 0;
+        if (map.containsKey("offsetX")) {
+            Integer v = asIntOrNull(map.get("offsetX"));
+            if (v == null) return st.fallbackInlineNode(map, namedRoot);
+            ox = v;
+        }
+        if (map.containsKey("offsetY")) {
+            Integer v = asIntOrNull(map.get("offsetY"));
+            if (v == null) return st.fallbackInlineNode(map, namedRoot);
+            oy = v;
+        }
+        if (map.containsKey("offsetZ")) {
+            Integer v = asIntOrNull(map.get("offsetZ"));
+            if (v == null) return st.fallbackInlineNode(map, namedRoot);
+            oz = v;
+        }
+        Object predObj = map.get("predicate");
+        if (predObj == null) {
+            st.nativeLeaves++;
+            return Expr.TRUE;
+        }
+        if (!(predObj instanceof Map<?, ?> predRaw)) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        Map<String, Object> predMap = (Map<String, Object>) predRaw;
+        if (predMap.isEmpty()) {
+            st.nativeLeaves++;
+            return Expr.TRUE;
+        }
+
+        Expr lx = offsetCoord(StateLoc.CTX_X, ox);
+        Expr ly = offsetCoord(StateLoc.CTX_Y, oy);
+        Expr lz = offsetCoord(StateLoc.CTX_Z, oz);
+
+        Map<String, Object> residualLoc = new LinkedHashMap<>();
+        Expr nativeExpr = lowerLocationPredicate(predMap, lx, ly, lz, residualLoc, st);
+
+        if (residualLoc.isEmpty()) {
+            return nativeExpr;
+        }
+        // If ALL fields ended up in residual, fall back the whole leaf cleanly
+        if (residualLoc.size() == predMap.size()) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        Map<String, Object> residualCheck = new LinkedHashMap<>();
+        residualCheck.put("condition", "minecraft:location_check");
+        if (ox != 0) residualCheck.put("offsetX", ox);
+        if (oy != 0) residualCheck.put("offsetY", oy);
+        if (oz != 0) residualCheck.put("offsetZ", oz);
+        residualCheck.put("predicate", residualLoc);
+        return Expr.and(nativeExpr, st.fallbackInlineNode(residualCheck, null));
+    }
+
+    private static Expr offsetCoord(StateLoc.Ctx ctxSlot, int offset) {
+        Expr base = new Expr.Load(ctxSlot, ValueType.DOUBLE);
+        return offset == 0 ? base : Expr.add(base, Expr.Const.ofDouble(offset), ValueType.DOUBLE);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Expr lowerLocationPredicate(
+            Map<String, Object> predMap,
+            Expr lx, Expr ly, Expr lz,
+            Map<String, Object> residualLoc,
+            State st
+    ) {
+        Expr acc = Expr.TRUE;
+        for (var entry : predMap.entrySet()) {
+            String key = entry.getKey();
+            Object val = entry.getValue();
+            switch (key) {
+                case "position" -> {
+                    Expr posExpr = lowerPositionPredicate(val, lx, ly, lz);
+                    if (posExpr == null) {
+                        residualLoc.put(key, val);
+                    } else {
+                        acc = Expr.and(acc, posExpr);
+                        st.nativeLeaves++;
+                    }
+                }
+                case "dimension" -> {
+                    if (val instanceof String dimRaw && !dimRaw.isEmpty()) {
+                        String normDim = normalizeId(dimRaw);
+                        acc = Expr.and(acc, Expr.eq(new Expr.Load(StateLoc.CTX_DIM, ValueType.STRING), Expr.Const.ofString(normDim)));
+                        st.nativeLeaves++;
+                    } else {
+                        residualLoc.put(key, val);
+                    }
+                }
+                case "biomes", "biome" -> {
+                    List<String> biomes = parseIdOrTagList(val);
+                    if (biomes == null) {
+                        residualLoc.put(key, val);
+                    } else {
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_BIOME_MATCHES,
+                                List.of(lx, ly, lz, Expr.Const.ofObj(biomes))));
+                        st.nativeLeaves++;
+                    }
+                }
+                case "block" -> {
+                    Expr blkExpr = lowerBlockPredicate(val, lx, ly, lz);
+                    if (blkExpr == null) {
+                        residualLoc.put(key, val);
+                    } else {
+                        acc = Expr.and(acc, blkExpr);
+                        st.nativeLeaves++;
+                    }
+                }
+                case "light" -> {
+                    Expr lightExpr = lowerLightPredicate(val, lx, ly, lz);
+                    if (lightExpr == null) {
+                        residualLoc.put(key, val);
+                    } else {
+                        acc = Expr.and(acc, lightExpr);
+                        st.nativeLeaves++;
+                    }
+                }
+                case "can_see_sky" -> {
+                    Boolean want = asBoolOrNull(val);
+                    if (want == null) {
+                        residualLoc.put(key, val);
+                    } else {
+                        Expr q = new Expr.Query(OpRegistry.PRED_CAN_SEE_SKY, List.of(lx, ly, lz));
+                        acc = Expr.and(acc, want ? q : Expr.not(q));
+                        st.nativeLeaves++;
+                    }
+                }
+                case "smokey", "smoky" -> {
+                    Boolean want = asBoolOrNull(val);
+                    if (want == null) {
+                        residualLoc.put(key, val);
+                    } else {
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_IS_SMOKEY,
+                                List.of(lx, ly, lz, Expr.Const.ofBool(want))));
+                        st.nativeLeaves++;
+                    }
+                }
+                default -> {
+                    // structures, fluid, or any unknown/modded LocationPredicate field -> per-leaf fallback!
+                    residualLoc.put(key, val);
+                }
+            }
+        }
+        return acc;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Expr lowerPositionPredicate(Object val, Expr lx, Expr ly, Expr lz) {
+        if (!(val instanceof Map<?, ?> rawMap)) return null;
+        Map<String, Object> m = (Map<String, Object>) rawMap;
+        Expr acc = Expr.TRUE;
+        for (var e : m.entrySet()) {
+            Expr axis = switch (e.getKey()) {
+                case "x" -> lx;
+                case "y" -> ly;
+                case "z" -> lz;
+                default -> null;
+            };
+            if (axis == null) return null;
+            Expr check = lowerDoubleBounds(axis, e.getValue());
+            if (check == null) return null;
+            acc = Expr.and(acc, check);
+        }
+        return acc;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Expr lowerBlockPredicate(Object val, Expr lx, Expr ly, Expr lz) {
+        if (!(val instanceof Map<?, ?> rawMap)) return null;
+        Map<String, Object> m = (Map<String, Object>) rawMap;
+        List<String> blockIds = new ArrayList<>();
+        List<String> blockTags = new ArrayList<>();
+        Map<String, String> exactStateProps = new LinkedHashMap<>();
+
+        for (var e : m.entrySet()) {
+            String k = e.getKey();
+            Object v = e.getValue();
+            switch (k) {
+                case "blocks" -> {
+                    List<String> specs = parseIdOrTagList(v);
+                    if (specs == null) return null;
+                    for (String s : specs) {
+                        if (s.startsWith("#")) blockTags.add(s.substring(1));
+                        else blockIds.add(s);
+                    }
+                }
+                case "tag" -> {
+                    if (!(v instanceof String s) || s.isEmpty()) return null;
+                    String norm = s.startsWith("#") ? normalizeId(s.substring(1)) : normalizeId(s);
+                    blockTags.add(norm);
+                }
+                case "state" -> {
+                    if (!(v instanceof Map<?, ?> sm)) return null;
+                    for (var se : ((Map<String, Object>) sm).entrySet()) {
+                        Object sv = se.getValue();
+                        // Ranged blockstate property `{min, max}` falls back cleanly per-leaf!
+                        if (sv instanceof Map<?, ?> || sv instanceof List<?> || sv == null) return null;
+                        exactStateProps.put(se.getKey(), String.valueOf(sv));
+                    }
+                }
+                case "nbt" -> {
+                    // Block entity NBT check falls back cleanly per-leaf!
+                    return null;
+                }
+                default -> {
+                    return null;
+                }
+            }
+        }
+        // Single block ID or single #tag -> reuse OpRegistry.BLOCK_MATCHES directly!
+        if (blockIds.size() == 1 && blockTags.isEmpty()) {
+            BlockMatcher bm = new BlockMatcher(ResourceId.parse(blockIds.get(0)), false, exactStateProps);
+            return new Expr.Query(OpRegistry.BLOCK_MATCHES, List.of(lx, ly, lz, Expr.Const.ofObj(bm)));
+        }
+        if (blockTags.size() == 1 && blockIds.isEmpty()) {
+            BlockMatcher bm = new BlockMatcher(ResourceId.parse(blockTags.get(0)), true, exactStateProps);
+            return new Expr.Query(OpRegistry.BLOCK_MATCHES, List.of(lx, ly, lz, Expr.Const.ofObj(bm)));
+        }
+        // Multiple blocks/tags or state-only wildcard -> PRED_BLOCK_MATCHES (shares 16^3 chunk cache!)
+        BlockSetSpec spec = new BlockSetSpec(blockIds, blockTags, exactStateProps);
+        return new Expr.Query(OpRegistry.PRED_BLOCK_MATCHES, List.of(lx, ly, lz, Expr.Const.ofObj(spec)));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Expr lowerLightPredicate(Object val, Expr lx, Expr ly, Expr lz) {
+        if (!(val instanceof Map<?, ?> rawMap)) return null;
+        Map<String, Object> m = (Map<String, Object>) rawMap;
+        for (String k : m.keySet()) {
+            if (!"light".equals(k)) return null;
+        }
+        ScoreRange range = m.containsKey("light") ? parseConstantIntRange(m.get("light")) : new ScoreRange(null, null);
+        if (range == null) return null;
+        // Vanilla LightPredicate checks `isLoaded(pos)` and `0 <= brightness <= 15`.
+        // PRED_LIGHT_LEVEL returns -1 when unloaded; clamping effectiveMin >= 0 rejects unloaded chunks automatically!
+        if (range.max() != null && range.max() < 0) {
+            return Expr.FALSE;
+        }
+        int effMin = (range.min() == null || range.min() < 0) ? 0 : range.min();
+        ScoreRange effective = new ScoreRange(effMin, range.max());
+        Expr lightQuery = new Expr.Query(OpRegistry.PRED_LIGHT_LEVEL, List.of(lx, ly, lz));
+        return new Expr.InRange(lightQuery, effective);
+    }
+
+    // ---- Entity Properties ----
+
+    @SuppressWarnings("unchecked")
+    private static Expr lowerEntityProperties(Map<String, Object> map, ResourceId namedRoot, State st) {
+        if (!(map.get("entity") instanceof String target) || target.isEmpty()) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        if (!"this".equals(target)) {
+            st.usesNonThisEntity = true;
+            if (st.mode == ContextMode.COMMAND) {
+                st.nativeLeaves++;
+                return Expr.FALSE;
+            }
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        st.usesThisEntity = true;
+        Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL,
+                new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY), ValueType.BOOL);
+
+        Object predObj = map.get("predicate");
+        if (predObj == null) {
+            st.nativeLeaves++;
+            return notNull;
+        }
+        if (!(predObj instanceof Map<?, ?> predRaw)) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        Map<String, Object> predMap = (Map<String, Object>) predRaw;
+        if (predMap.isEmpty()) {
+            st.nativeLeaves++;
+            return notNull;
+        }
+
+        Expr acc = notNull;
+        Map<String, Object> residualPred = new LinkedHashMap<>();
+
+        for (var entry : predMap.entrySet()) {
+            String key = entry.getKey();
+            Object val = entry.getValue();
+            switch (key) {
+                case "type" -> {
+                    List<String> specs = parseIdOrTagList(val);
+                    if (specs == null) {
+                        residualPred.put(key, val);
+                    } else {
+                        List<String> types = new ArrayList<>();
+                        List<String> tags = new ArrayList<>();
+                        for (String s : specs) {
+                            if (s.startsWith("#")) tags.add(s.substring(1));
+                            else types.add(s);
+                        }
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_TYPE,
+                                List.of(Expr.Const.ofObj(new EntityTypeSpec(types, tags)))));
+                        st.nativeLeaves++;
+                    }
+                }
+                case "flags" -> {
+                    if (!(val instanceof Map<?, ?> flagsRaw)) {
+                        residualPred.put(key, val);
+                        break;
+                    }
+                    int reqMask = 0;
+                    int expMask = 0;
+                    Map<String, Object> residualFlags = null;
+                    for (var fe : ((Map<String, Object>) flagsRaw).entrySet()) {
+                        int bit = flagBitForName(fe.getKey());
+                        Boolean want = asBoolOrNull(fe.getValue());
+                        if (bit != 0 && want != null) {
+                            reqMask |= bit;
+                            if (want) expMask |= bit;
+                        } else {
+                            if (residualFlags == null) residualFlags = new LinkedHashMap<>();
+                            residualFlags.put(fe.getKey(), fe.getValue());
+                        }
+                    }
+                    if (reqMask != 0) {
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_FLAGS,
+                                List.of(Expr.Const.ofInt(reqMask), Expr.Const.ofInt(expMask))));
+                        st.nativeLeaves++;
+                    } else if (residualFlags == null) {
+                        st.nativeLeaves++;
+                    }
+                    if (residualFlags != null) {
+                        residualPred.put(key, residualFlags);
+                    }
+                }
+                case "nbt" -> {
+                    if (val instanceof String snbt) {
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_NBT,
+                                List.of(Expr.Const.ofString(snbt))));
+                        st.nativeLeaves++;
+                    } else {
+                        residualPred.put(key, val);
+                    }
+                }
+                case "distance" -> {
+                    st.usesOrigin = true;
+                    DistanceParseResult dpr = parseDistanceSpec(val);
+                    if (dpr == null) {
+                        residualPred.put(key, val);
+                    } else if (dpr.alwaysFalse) {
+                        acc = Expr.FALSE;
+                        st.nativeLeaves++;
+                    } else if (dpr.alwaysTrue) {
+                        st.nativeLeaves++;
+                    } else {
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_DISTANCE,
+                                List.of(Expr.Const.ofObj(dpr.spec))));
+                        st.nativeLeaves++;
+                    }
+                }
+                case "location" -> {
+                    if (!(val instanceof Map<?, ?> locRaw)) {
+                        residualPred.put(key, val);
+                        break;
+                    }
+                    Map<String, Object> locMap = (Map<String, Object>) locRaw;
+                    if (locMap.isEmpty()) {
+                        st.nativeLeaves++;
+                        break;
+                    }
+                    Expr ex = new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_X), ValueType.DOUBLE);
+                    Expr ey = new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Y), ValueType.DOUBLE);
+                    Expr ez = new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Z), ValueType.DOUBLE);
+                    Map<String, Object> residualLoc = new LinkedHashMap<>();
+                    Expr locExpr = lowerLocationPredicate(locMap, ex, ey, ez, residualLoc, st);
+                    acc = Expr.and(acc, locExpr);
+                    if (!residualLoc.isEmpty()) {
+                        residualPred.put(key, residualLoc);
+                    }
+                }
+                case "type_specific" -> {
+                    if (!(val instanceof Map<?, ?> tsRaw)) {
+                        residualPred.put(key, val);
+                        break;
+                    }
+                    Map<String, Object> tsMap = (Map<String, Object>) tsRaw;
+                    Object tsTypeObj = tsMap.get("type");
+                    if (tsTypeObj instanceof String tsType && "minecraft:player".equals(normalizeId(tsType))) {
+                        Map<String, Object> residualTs = null;
+                        int gmMask = GAMEMODE_ALL;
+                        boolean gmValid = true;
+                        for (var tse : tsMap.entrySet()) {
+                            String tk = tse.getKey();
+                            if ("type".equals(tk)) continue;
+                            if ("gamemode".equals(tk)) {
+                                Integer parsedGm = parseGameModeMask(tse.getValue());
+                                if (parsedGm != null) {
+                                    gmMask = parsedGm;
+                                } else {
+                                    gmValid = false;
+                                    if (residualTs == null) residualTs = new LinkedHashMap<>();
+                                    residualTs.put(tk, tse.getValue());
+                                }
+                            } else {
+                                if (residualTs == null) residualTs = new LinkedHashMap<>();
+                                residualTs.put(tk, tse.getValue());
+                            }
+                        }
+                        if (gmValid) {
+                            acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_PLAYER_GAMEMODE,
+                                    List.of(Expr.Const.ofInt(gmMask))));
+                            st.nativeLeaves++;
+                        }
+                        if (residualTs != null) {
+                            Map<String, Object> wrapped = new LinkedHashMap<>();
+                            wrapped.put("type", "minecraft:player");
+                            wrapped.putAll(residualTs);
+                            residualPred.put(key, wrapped);
+                        }
+                    } else {
+                        residualPred.put(key, val);
+                    }
+                }
+                case "effects" -> {
+                    if (!(val instanceof Map<?, ?> effRaw)) {
+                        residualPred.put(key, val);
+                        break;
+                    }
+                    List<String> simpleEffects = new ArrayList<>();
+                    Map<String, Object> complexEffects = null;
+                    for (var ee : ((Map<String, Object>) effRaw).entrySet()) {
+                        String effId = normalizeId(ee.getKey());
+                        Object effCrit = ee.getValue();
+                        if (effCrit instanceof Map<?, ?> cm && cm.isEmpty()) {
+                            simpleEffects.add(effId);
+                        } else {
+                            if (complexEffects == null) complexEffects = new LinkedHashMap<>();
+                            complexEffects.put(ee.getKey(), effCrit);
+                        }
+                    }
+                    if (!simpleEffects.isEmpty()) {
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_EFFECTS,
+                                List.of(Expr.Const.ofObj(List.copyOf(simpleEffects)))));
+                        st.nativeLeaves++;
+                    } else if (complexEffects == null) {
+                        st.nativeLeaves++;
+                    }
+                    if (complexEffects != null) {
+                        residualPred.put(key, complexEffects);
+                    }
+                }
+                default -> {
+                    // slots, equipment, passenger, vehicle, targeted_entity, movement, stepping_on, components, etc.
+                    residualPred.put(key, val);
+                }
+            }
+        }
+
+        if (acc.equals(Expr.FALSE)) {
+            return Expr.FALSE;
+        }
+        if (residualPred.isEmpty()) {
+            return acc;
+        }
+        if (residualPred.size() == predMap.size() && acc.equals(notNull)) {
+            return st.fallbackInlineNode(map, namedRoot);
+        }
+        Map<String, Object> residualCondition = new LinkedHashMap<>();
+        residualCondition.put("condition", "minecraft:entity_properties");
+        residualCondition.put("entity", "this");
+        residualCondition.put("predicate", residualPred);
+        return Expr.and(acc, st.fallbackInlineNode(residualCondition, null));
+    }
+
+    // ---- NumberProvider, IntRange, DoubleBounds & Spec Helpers ----
+
+    @SuppressWarnings("unchecked")
+    private static Expr lowerIntRange(Expr valueExpr, Object rangeObj, State st) {
+        if (rangeObj instanceof Number n) {
+            int exact = (int) Math.round(n.doubleValue());
+            return Expr.eq(valueExpr, Expr.Const.ofInt(exact));
+        }
+        if (!(rangeObj instanceof Map<?, ?> rawMap)) return null;
+        Map<String, Object> m = (Map<String, Object>) rawMap;
+        for (String k : m.keySet()) {
+            if (!"min".equals(k) && !"max".equals(k)) return null;
+        }
+        Object minObj = m.get("min");
+        Object maxObj = m.get("max");
+        if (minObj == null && maxObj == null) {
+            return Expr.TRUE;
+        }
+        Integer cMin = minObj == null ? null : extractConstantInt(minObj);
+        Integer cMax = maxObj == null ? null : extractConstantInt(maxObj);
+        if ((minObj == null || cMin != null) && (maxObj == null || cMax != null)) {
+            if (cMin != null && cMin.equals(cMax)) {
+                return Expr.eq(valueExpr, Expr.Const.ofInt(cMin));
+            }
+            return new Expr.InRange(valueExpr, new ScoreRange(cMin, cMax));
+        }
+        // Dynamic IntRange (e.g. ScoreboardValue bounds)
+        Expr acc = Expr.TRUE;
+        if (minObj != null) {
+            Expr minExpr = lowerIntNumberProvider(minObj, st);
+            if (minExpr == null) return null;
+            acc = Expr.and(acc, new Expr.Binary(Expr.BinaryOp.GE, valueExpr, minExpr, ValueType.BOOL));
+        }
+        if (maxObj != null) {
+            Expr maxExpr = lowerIntNumberProvider(maxObj, st);
+            if (maxExpr == null) return null;
+            acc = Expr.and(acc, new Expr.Binary(Expr.BinaryOp.LE, valueExpr, maxExpr, ValueType.BOOL));
+        }
+        return acc;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Expr lowerIntNumberProvider(Object obj, State st) {
+        if (obj instanceof Number n) {
+            return Expr.Const.ofInt((int) Math.round(n.doubleValue()));
+        }
+        if (!(obj instanceof Map<?, ?> rawMap)) return null;
+        Map<String, Object> m = (Map<String, Object>) rawMap;
+        Object typeObj = m.get("type");
+        if (!(typeObj instanceof String typeRaw)) return null;
+        String type = normalizeId(typeRaw);
+        return switch (type) {
+            case "minecraft:constant" -> {
+                Double d = asDoubleOrNull(m.get("value"));
+                yield d == null ? null : Expr.Const.ofInt((int) Math.round(d));
+            }
+            case "minecraft:score" -> lowerScoreboardValueInt(m, st);
+            default -> null;
+        };
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Expr lowerFloatNumberProvider(Object obj, State st) {
+        if (obj instanceof Number n) {
+            return Expr.Const.ofFloat(n.floatValue());
+        }
+        if (!(obj instanceof Map<?, ?> rawMap)) return null;
+        Map<String, Object> m = (Map<String, Object>) rawMap;
+        Object typeObj = m.get("type");
+        if (!(typeObj instanceof String typeRaw)) return null;
+        String type = normalizeId(typeRaw);
+        return switch (type) {
+            case "minecraft:constant" -> {
+                Double d = asDoubleOrNull(m.get("value"));
+                yield d == null ? null : Expr.Const.ofFloat(d.floatValue());
+            }
+            case "minecraft:score" -> {
+                Expr rawScore = lowerScoreboardRawLoad(m, st);
+                if (rawScore == null) yield null;
+                float scale = 1.0f;
+                if (m.containsKey("scale")) {
+                    Double sd = asDoubleOrNull(m.get("scale"));
+                    if (sd == null) yield null;
+                    scale = sd.floatValue();
+                }
+                Expr asFloat = new Expr.Unary(Expr.UnaryOp.TO_FLOAT, rawScore, ValueType.FLOAT);
+                yield scale == 1.0f ? asFloat : Expr.mul(asFloat, Expr.Const.ofFloat(scale), ValueType.FLOAT);
+            }
+            default -> null;
+        };
+    }
+
+    private static Expr lowerScoreboardValueInt(Map<String, Object> m, State st) {
+        Expr rawScore = lowerScoreboardRawLoad(m, st);
+        if (rawScore == null) return null;
+        float scale = 1.0f;
+        if (m.containsKey("scale")) {
+            Double sd = asDoubleOrNull(m.get("scale"));
+            if (sd == null) return null;
+            scale = sd.floatValue();
+        }
+        if (scale == 1.0f) {
+            return rawScore;
+        }
+        return new Expr.Query(OpRegistry.PRED_ROUND_SCALED, List.of(rawScore, Expr.Const.ofFloat(scale)));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Expr lowerScoreboardRawLoad(Map<String, Object> m, State st) {
+        if (!(m.get("score") instanceof String objective) || objective.isEmpty()) return null;
+        Object targetObj = m.get("target");
+        ScoreHolder holder;
+        if (targetObj instanceof String s) {
+            if ("this".equals(s)) {
+                st.usesThisEntity = true;
+                holder = ScoreHolder.SELF;
+            } else {
+                st.usesNonThisEntity = true;
+                if (st.mode == ContextMode.COMMAND) return Expr.ZERO_INT;
+                return null;
+            }
+        } else if (targetObj instanceof Map<?, ?> tmRaw) {
+            Map<String, Object> tm = (Map<String, Object>) tmRaw;
+            String tType = tm.get("type") instanceof String s ? normalizeId(s) : "";
+            if ("minecraft:fixed".equals(tType) && tm.get("name") instanceof String name && !name.isEmpty()) {
+                holder = new ScoreHolder.Named(name);
+            } else if ("minecraft:context".equals(tType) && tm.get("target") instanceof String ctxTarget) {
+                if ("this".equals(ctxTarget)) {
+                    st.usesThisEntity = true;
+                    holder = ScoreHolder.SELF;
+                } else {
+                    st.usesNonThisEntity = true;
+                    if (st.mode == ContextMode.COMMAND) return Expr.ZERO_INT;
+                    return null;
+                }
+            } else {
+                return null;
+            }
+        } else {
+            return null;
+        }
+        ScoreSlot slot = new ScoreSlot(holder, objective, st.isDummy(objective));
+        return new Expr.Load(new StateLoc.Score(slot), ValueType.INT);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Integer extractConstantInt(Object obj) {
+        if (obj instanceof Number n) return (int) Math.round(n.doubleValue());
+        if (obj instanceof Map<?, ?> rawMap) {
+            Map<String, Object> m = (Map<String, Object>) rawMap;
+            if (m.get("type") instanceof String s && "minecraft:constant".equals(normalizeId(s))) {
+                Double d = asDoubleOrNull(m.get("value"));
+                return d == null ? null : (int) Math.round(d);
+            }
+        }
+        return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static ScoreRange parseConstantIntRange(Object obj) {
+        if (obj instanceof Number n) {
+            return ScoreRange.exact((int) Math.round(n.doubleValue()));
+        }
+        if (!(obj instanceof Map<?, ?> rawMap)) return null;
+        Map<String, Object> m = (Map<String, Object>) rawMap;
+        for (String k : m.keySet()) {
+            if (!"min".equals(k) && !"max".equals(k)) return null;
+        }
+        Integer min = m.containsKey("min") ? asIntOrNull(m.get("min")) : null;
+        Integer max = m.containsKey("max") ? asIntOrNull(m.get("max")) : null;
+        if (m.containsKey("min") && min == null) return null;
+        if (m.containsKey("max") && max == null) return null;
+        return new ScoreRange(min, max);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Expr lowerDoubleBounds(Expr valueExpr, Object boundsObj) {
+        if (boundsObj instanceof Number n) {
+            double v = n.doubleValue();
+            return Expr.and(
+                    new Expr.Binary(Expr.BinaryOp.GE, valueExpr, Expr.Const.ofDouble(v), ValueType.BOOL),
+                    new Expr.Binary(Expr.BinaryOp.LE, valueExpr, Expr.Const.ofDouble(v), ValueType.BOOL));
+        }
+        if (!(boundsObj instanceof Map<?, ?> rawMap)) return null;
+        Map<String, Object> m = (Map<String, Object>) rawMap;
+        for (String k : m.keySet()) {
+            if (!"min".equals(k) && !"max".equals(k)) return null;
+        }
+        Expr acc = Expr.TRUE;
+        if (m.containsKey("min")) {
+            Double min = asDoubleOrNull(m.get("min"));
+            if (min == null) return null;
+            acc = Expr.and(acc, new Expr.Binary(Expr.BinaryOp.GE, valueExpr, Expr.Const.ofDouble(min), ValueType.BOOL));
+        }
+        if (m.containsKey("max")) {
+            Double max = asDoubleOrNull(m.get("max"));
+            if (max == null) return null;
+            acc = Expr.and(acc, new Expr.Binary(Expr.BinaryOp.LE, valueExpr, Expr.Const.ofDouble(max), ValueType.BOOL));
+        }
+        return acc;
+    }
+
+    private record DistanceParseResult(DistanceSpec spec, boolean alwaysTrue, boolean alwaysFalse) {}
+
+    @SuppressWarnings("unchecked")
+    private static DistanceParseResult parseDistanceSpec(Object val) {
+        if (!(val instanceof Map<?, ?> rawMap)) return null;
+        Map<String, Object> m = (Map<String, Object>) rawMap;
+        double minX = Double.NaN, maxX = Double.NaN;
+        double minY = Double.NaN, maxY = Double.NaN;
+        double minZ = Double.NaN, maxZ = Double.NaN;
+        double minHSq = Double.NaN, maxHSq = Double.NaN;
+        double minASq = Double.NaN, maxASq = Double.NaN;
+        boolean anyBound = false;
+
+        for (var e : m.entrySet()) {
+            double[] mm = parseDoubleMinMax(e.getValue());
+            if (mm == null) return null;
+            double lo = mm[0], hi = mm[1];
+            // Distances (abs(dx), hypot, 3d dist) are always >= 0!
+            if (!Double.isNaN(hi) && hi < 0.0) {
+                return new DistanceParseResult(null, false, true);
+            }
+            if (!Double.isNaN(lo) && lo <= 0.0) {
+                lo = Double.NaN;
+            }
+            if (!Double.isNaN(lo) && !Double.isNaN(hi) && lo > hi) {
+                return new DistanceParseResult(null, false, true);
+            }
+            switch (e.getKey()) {
+                case "x" -> { minX = lo; maxX = hi; if (!Double.isNaN(lo) || !Double.isNaN(hi)) anyBound = true; }
+                case "y" -> { minY = lo; maxY = hi; if (!Double.isNaN(lo) || !Double.isNaN(hi)) anyBound = true; }
+                case "z" -> { minZ = lo; maxZ = hi; if (!Double.isNaN(lo) || !Double.isNaN(hi)) anyBound = true; }
+                case "horizontal" -> {
+                    minHSq = Double.isNaN(lo) ? Double.NaN : lo * lo;
+                    maxHSq = Double.isNaN(hi) ? Double.NaN : hi * hi;
+                    if (!Double.isNaN(minHSq) || !Double.isNaN(maxHSq)) anyBound = true;
+                }
+                case "absolute" -> {
+                    minASq = Double.isNaN(lo) ? Double.NaN : lo * lo;
+                    maxASq = Double.isNaN(hi) ? Double.NaN : hi * hi;
+                    if (!Double.isNaN(minASq) || !Double.isNaN(maxASq)) anyBound = true;
+                }
+                default -> { return null; }
+            }
+        }
+        if (!anyBound) {
+            return new DistanceParseResult(null, true, false);
+        }
+        return new DistanceParseResult(
+                new DistanceSpec(minX, maxX, minY, maxY, minZ, maxZ, minHSq, maxHSq, minASq, maxASq),
+                false, false);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static double[] parseDoubleMinMax(Object obj) {
+        if (obj instanceof Number n) {
+            double v = n.doubleValue();
+            return new double[]{v, v};
+        }
+        if (!(obj instanceof Map<?, ?> rawMap)) return null;
+        Map<String, Object> m = (Map<String, Object>) rawMap;
+        for (String k : m.keySet()) {
+            if (!"min".equals(k) && !"max".equals(k)) return null;
+        }
+        double lo = Double.NaN, hi = Double.NaN;
+        if (m.containsKey("min")) {
+            Double d = asDoubleOrNull(m.get("min"));
+            if (d == null) return null;
+            lo = d;
+        }
+        if (m.containsKey("max")) {
+            Double d = asDoubleOrNull(m.get("max"));
+            if (d == null) return null;
+            hi = d;
+        }
+        return new double[]{lo, hi};
+    }
+
+    private static List<String> parseIdOrTagList(Object val) {
+        if (val instanceof String s && !s.isEmpty()) {
+            return List.of(normalizeIdOrTag(s));
+        }
+        if (val instanceof List<?> list) {
+            List<String> out = new ArrayList<>(list.size());
+            for (Object item : list) {
+                if (!(item instanceof String s) || s.isEmpty()) return null;
+                out.add(normalizeIdOrTag(s));
+            }
+            return List.copyOf(out);
+        }
+        return null;
+    }
+
+    private static Integer parseGameModeMask(Object val) {
+        if (val instanceof String s) {
+            int bit = gameModeBit(s);
+            return bit == 0 ? null : bit;
+        }
+        if (val instanceof List<?> list) {
+            int mask = 0;
+            for (Object item : list) {
+                if (!(item instanceof String s)) return null;
+                int bit = gameModeBit(s);
+                if (bit == 0) return null;
+                mask |= bit;
+            }
+            return mask;
+        }
+        return null;
+    }
+
+    public static int gameModeBit(String mode) {
+        return switch (mode) {
+            case "survival" -> GAMEMODE_SURVIVAL;
+            case "creative" -> GAMEMODE_CREATIVE;
+            case "adventure" -> GAMEMODE_ADVENTURE;
+            case "spectator" -> GAMEMODE_SPECTATOR;
+            default -> 0;
+        };
+    }
+
+    public static int flagBitForName(String name) {
+        return switch (name) {
+            case "is_on_ground" -> FLAG_ON_GROUND;
+            case "is_on_fire" -> FLAG_ON_FIRE;
+            case "is_sneaking" -> FLAG_SNEAKING;
+            case "is_sprinting" -> FLAG_SPRINTING;
+            case "is_swimming" -> FLAG_SWIMMING;
+            case "is_flying" -> FLAG_FLYING;
+            case "is_baby" -> FLAG_BABY;
+            case "is_in_water" -> FLAG_IN_WATER;
+            case "is_fall_flying" -> FLAG_FALL_FLYING;
+            default -> 0;
+        };
+    }
+
+    private static String normalizeId(String raw) {
+        int colon = raw.indexOf(':');
+        return colon >= 0 ? raw : "minecraft:" + raw;
+    }
+
+    private static String normalizeIdOrTag(String raw) {
+        if (raw.startsWith("#")) {
+            return "#" + normalizeId(raw.substring(1));
+        }
+        return normalizeId(raw);
+    }
+
+    private static Boolean asBoolOrNull(Object o) {
+        if (o instanceof Boolean b) return b;
+        // SNBT byte booleans `1b` / `0b`
+        if (o instanceof Byte b && (b == 0 || b == 1)) return b == 1;
+        return null;
+    }
+
+    private static Integer asIntOrNull(Object o) {
+        if (o instanceof Integer i) return i;
+        if (o instanceof Long l && l >= Integer.MIN_VALUE && l <= Integer.MAX_VALUE) return l.intValue();
+        if (o instanceof Byte b) return b.intValue();
+        if (o instanceof Short s) return s.intValue();
+        if (o instanceof Number n) {
+            double d = n.doubleValue();
+            if (Double.isFinite(d) && d == Math.rint(d) && d >= Integer.MIN_VALUE && d <= Integer.MAX_VALUE) {
+                return (int) d;
+            }
+        }
+        return null;
+    }
+
+    private static Long asLongOrNull(Object o) {
+        if (o instanceof Long l) return l;
+        if (o instanceof Integer i) return i.longValue();
+        if (o instanceof Byte b) return b.longValue();
+        if (o instanceof Short s) return s.longValue();
+        return null;
+    }
+
+    private static Double asDoubleOrNull(Object o) {
+        if (o instanceof Number n) {
+            double d = n.doubleValue();
+            return Double.isFinite(d) ? d : null;
+        }
+        return null;
+    }
+
+    // ---- Unified JSON + SNBT Parser & Canonical JSON Serializer ----
+
+    /**
+     * Parses BOTH standard JSON and Minecraft inline SNBT (unquoted keys, single quotes,
+     * numeric suffixes {@code b/s/l/f/d}, trailing commas) into a canonical Java value tree
+     * ({@code Map<String, Object>}, {@code List<Object>}, {@code String}, {@code Boolean}, {@code Number}).
+     */
+    public static Object parseJsonOrSnbt(String input) {
+        JsonSnbtParser p = new JsonSnbtParser(input);
+        Object val = p.parseValue();
+        p.skipWs();
+        if (!p.eof()) {
+            throw new IllegalArgumentException("Trailing content at pos " + p.pos);
+        }
+        return val;
+    }
+
+    private static final class JsonSnbtParser {
+        private final String s;
+        private final int len;
+        int pos;
+
+        JsonSnbtParser(String s) {
+            this.s = Objects.requireNonNull(s, "input");
+            this.len = s.length();
+            this.pos = 0;
+        }
+
+        boolean eof() { return pos >= len; }
+        char peek() { return s.charAt(pos); }
+
+        void skipWs() {
+            while (pos < len) {
+                char c = s.charAt(pos);
+                if (Character.isWhitespace(c) || c == '\uFEFF') {
+                    pos++;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        Object parseValue() {
+            skipWs();
+            if (eof()) throw new IllegalArgumentException("Unexpected EOF");
+            char c = peek();
+            if (c == '{') return parseObject();
+            if (c == '[') return parseArray();
+            if (c == '"' || c == '\'') return parseQuotedString();
+            return parseLiteralOrNumber();
+        }
+
+        Map<String, Object> parseObject() {
+            expect('{');
+            Map<String, Object> map = new LinkedHashMap<>();
+            skipWs();
+            if (!eof() && peek() == '}') {
+                pos++;
+                return map;
+            }
+            while (!eof()) {
+                skipWs();
+                String key = (peek() == '"' || peek() == '\'') ? parseQuotedString() : parseUnquotedKey();
+                skipWs();
+                expect(':');
+                Object val = parseValue();
+                map.put(key, val);
+                skipWs();
+                if (!eof() && peek() == ',') {
+                    pos++;
+                    skipWs();
+                    if (!eof() && peek() == '}') {
+                        pos++;
+                        break;
+                    }
+                } else {
+                    expect('}');
+                    break;
+                }
+            }
+            return map;
+        }
+
+        List<Object> parseArray() {
+            expect('[');
+            skipWs();
+            // Skip SNBT typed array prefix `[B;`, `[I;`, `[L;`
+            if (pos + 1 < len && s.charAt(pos + 1) == ';'
+                    && (peek() == 'B' || peek() == 'I' || peek() == 'L')) {
+                pos += 2;
+                skipWs();
+            }
+            List<Object> list = new ArrayList<>();
+            if (!eof() && peek() == ']') {
+                pos++;
+                return list;
+            }
+            while (!eof()) {
+                list.add(parseValue());
+                skipWs();
+                if (!eof() && peek() == ',') {
+                    pos++;
+                    skipWs();
+                    if (!eof() && peek() == ']') {
+                        pos++;
+                        break;
+                    }
+                } else {
+                    expect(']');
+                    break;
+                }
+            }
+            return list;
+        }
+
+        String parseQuotedString() {
+            char quote = s.charAt(pos++);
+            StringBuilder sb = new StringBuilder();
+            while (pos < len) {
+                char c = s.charAt(pos++);
+                if (c == quote) return sb.toString();
+                if (c == '\\' && pos < len) {
+                    char esc = s.charAt(pos++);
+                    switch (esc) {
+                        case '"', '\'', '\\', '/' -> sb.append(esc);
+                        case 'n' -> sb.append('\n');
+                        case 'r' -> sb.append('\r');
+                        case 't' -> sb.append('\t');
+                        case 'b' -> sb.append('\b');
+                        case 'f' -> sb.append('\f');
+                        case 'u' -> {
+                            if (pos + 4 > len) throw new IllegalArgumentException("Bad unicode escape");
+                            int code = Integer.parseInt(s.substring(pos, pos + 4), 16);
+                            pos += 4;
+                            sb.append((char) code);
+                        }
+                        default -> sb.append(esc);
+                    }
+                } else {
+                    sb.append(c);
+                }
+            }
+            throw new IllegalArgumentException("Unterminated string");
+        }
+
+        String parseUnquotedKey() {
+            int start = pos;
+            while (pos < len) {
+                char c = s.charAt(pos);
+                if (c == ':' || c == '}' || c == ',' || Character.isWhitespace(c)) break;
+                pos++;
+            }
+            if (pos == start) throw new IllegalArgumentException("Empty key at pos " + pos);
+            return s.substring(start, pos);
+        }
+
+        Object parseLiteralOrNumber() {
+            int start = pos;
+            while (pos < len) {
+                char c = s.charAt(pos);
+                if (c == ',' || c == '}' || c == ']' || Character.isWhitespace(c)) break;
+                pos++;
+            }
+            String tok = s.substring(start, pos);
+            if (tok.isEmpty()) throw new IllegalArgumentException("Empty token at pos " + start);
+            if ("true".equals(tok)) return Boolean.TRUE;
+            if ("false".equals(tok)) return Boolean.FALSE;
+            if ("null".equals(tok)) return null;
+            try {
+                char last = tok.charAt(tok.length() - 1);
+                if (tok.length() >= 2 && (last == 'b' || last == 'B')) {
+                    return Byte.parseByte(tok.substring(0, tok.length() - 1));
+                }
+                if (tok.length() >= 2 && (last == 's' || last == 'S')) {
+                    return Short.parseShort(tok.substring(0, tok.length() - 1));
+                }
+                if (tok.length() >= 2 && (last == 'l' || last == 'L')) {
+                    return Long.parseLong(tok.substring(0, tok.length() - 1));
+                }
+                if (tok.length() >= 2 && (last == 'f' || last == 'F')) {
+                    return Float.parseFloat(tok.substring(0, tok.length() - 1));
+                }
+                if (tok.length() >= 2 && (last == 'd' || last == 'D')) {
+                    return Double.parseDouble(tok.substring(0, tok.length() - 1));
+                }
+                if (tok.indexOf('.') >= 0 || tok.indexOf('e') >= 0 || tok.indexOf('E') >= 0) {
+                    return Double.parseDouble(tok);
+                }
+                return Long.parseLong(tok);
+            } catch (NumberFormatException ignored) {
+                return tok;
+            }
+        }
+
+        void expect(char expected) {
+            if (pos >= len || s.charAt(pos) != expected) {
+                throw new IllegalArgumentException("Expected '" + expected + "' at pos " + pos);
+            }
+            pos++;
+        }
+    }
+
+    /** Serializes a canonical Java JSON tree back into compact RFC-8259 JSON for per-leaf Vanilla fallback. */
+    public static String toJsonString(Object node) {
+        StringBuilder sb = new StringBuilder();
+        writeJson(sb, node);
+        return sb.toString();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void writeJson(StringBuilder sb, Object node) {
+        if (node == null) {
+            sb.append("null");
+        } else if (node instanceof Boolean b) {
+            sb.append(b ? "true" : "false");
+        } else if (node instanceof Number n) {
+            sb.append(n);
+        } else if (node instanceof String s) {
+            writeJsonString(sb, s);
+        } else if (node instanceof Map<?, ?> m) {
+            sb.append('{');
+            boolean first = true;
+            for (var e : ((Map<String, Object>) m).entrySet()) {
+                if (!first) sb.append(',');
+                first = false;
+                writeJsonString(sb, e.getKey());
+                sb.append(':');
+                writeJson(sb, e.getValue());
+            }
+            sb.append('}');
+        } else if (node instanceof List<?> list) {
+            sb.append('[');
+            for (int i = 0; i < list.size(); i++) {
+                if (i > 0) sb.append(',');
+                writeJson(sb, list.get(i));
+            }
+            sb.append(']');
+        } else {
+            writeJsonString(sb, String.valueOf(node));
+        }
+    }
+
+    private static void writeJsonString(StringBuilder sb, String s) {
+        sb.append('"');
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"' -> sb.append("\\\"");
+                case '\\' -> sb.append("\\\\");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                case '\b' -> sb.append("\\b");
+                case '\f' -> sb.append("\\f");
+                default -> {
+                    if (c < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                }
+            }
+        }
+        sb.append('"');
+    }
+}

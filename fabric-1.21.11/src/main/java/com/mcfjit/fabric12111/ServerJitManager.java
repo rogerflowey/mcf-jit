@@ -31,6 +31,15 @@ import net.minecraft.world.phys.Vec2;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.criteria.ObjectiveCriteria;
+// === PREDICATE IR V2 ===
+import com.google.gson.JsonElement;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.core.Holder;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.RegistryOps;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 import org.objectweb.asm.Type;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -127,7 +136,11 @@ public final class ServerJitManager implements CallSiteResolver {
             ServerFunctionLibrary library,
             SwitchPoint switchPoint,
             Map<Identifier, List<String>> rawSources,
-            ConcurrentHashMap<ResourceId, IrFunction> rawIrCache
+            ConcurrentHashMap<ResourceId, IrFunction> rawIrCache,
+            // === PREDICATE IR V2 ===
+            HolderLookup.Provider reloadableRegistries,
+            RegistryOps<JsonElement> predicateJsonOps,
+            ConcurrentHashMap<String, Optional<String>> predicateJsonCache
     ) {}
 
     private static final MethodHandle MH_PLAIN_TRAMPOLINE;
@@ -203,7 +216,8 @@ public final class ServerJitManager implements CallSiteResolver {
     private final Object pendingMonitor = new Object();
     private final AtomicLong generationSeq = new AtomicLong(1);
     private volatile ServerGeneration activeGeneration =
-            new ServerGeneration(1L, null, new SwitchPoint(), Map.of(), new ConcurrentHashMap<>());
+            new ServerGeneration(1L, null, new SwitchPoint(), Map.of(), new ConcurrentHashMap<>(),
+                    null, null, new ConcurrentHashMap<>());
     private volatile ExecutorService compilerExecutor;
     private volatile boolean closed = false;
 
@@ -307,8 +321,14 @@ public final class ServerJitManager implements CallSiteResolver {
                 newLibrary != null ? newLibrary.getFunctions() : Map.of();
         Map<Identifier, List<String>> snappedSources = FunctionSourceCapture.snapshotAndPrune(loadedFns.keySet());
         SwitchPoint newSp = new SwitchPoint();
+        // === PREDICATE IR V2 ===
+        HolderLookup.Provider regLookup = server != null ? server.reloadableRegistries().lookup() : null;
+        RegistryOps<JsonElement> predOps = (server != null && server.registryAccess() != null)
+                ? RegistryOps.create(JsonOps.INSTANCE, server.registryAccess())
+                : null;
         ServerGeneration newGen = new ServerGeneration(
-                generationSeq.incrementAndGet(), newLibrary, newSp, snappedSources, new ConcurrentHashMap<>());
+                generationSeq.incrementAndGet(), newLibrary, newSp, snappedSources, new ConcurrentHashMap<>(),
+                regLookup, predOps, new ConcurrentHashMap<>());
 
         SwitchPoint oldSp;
         synchronized (installLock) {
@@ -375,7 +395,8 @@ public final class ServerJitManager implements CallSiteResolver {
         synchronized (installLock) {
             oldSp = this.activeGeneration.switchPoint();
             this.activeGeneration = new ServerGeneration(
-                    generationSeq.incrementAndGet(), null, new SwitchPoint(), Map.of(), new ConcurrentHashMap<>());
+                    generationSeq.incrementAndGet(), null, new SwitchPoint(), Map.of(), new ConcurrentHashMap<>(),
+                    null, null, new ConcurrentHashMap<>());
             plainSlots.clear();
             macroSlots.clear();
             tagCallSites.clear();
@@ -936,9 +957,50 @@ public final class ServerJitManager implements CallSiteResolver {
         List<String> lines = gen.rawSources().get(toIdentifier(fnId));
         if (lines == null) return null;
         String joined = String.join("\n", lines);
-        IrFunction parsed = new McFunctionParser().parseFunction(fnId, joined, objKinds);
+        // === PREDICATE IR V2 ===
+        java.util.function.Function<String, String> predResolver = (gen.reloadableRegistries() != null && gen.predicateJsonOps() != null)
+                ? idStr -> resolvePredicateJson(gen, idStr)
+                : null;
+        IrFunction parsed = new McFunctionParser().parseFunction(fnId, joined, objKinds, null, predResolver);
         gen.rawIrCache().put(fnId, parsed);
         return parsed;
+    }
+
+    // === PREDICATE IR V2 ===
+
+    public String resolvePredicateJson(String idStr) {
+        return resolvePredicateJson(this.activeGeneration, idStr);
+    }
+
+    private static String resolvePredicateJson(ServerGeneration gen, String idStr) {
+        if (gen == null || idStr == null || gen.reloadableRegistries() == null || gen.predicateJsonOps() == null) {
+            return null;
+        }
+        Optional<String> cached = gen.predicateJsonCache().get(idStr);
+        if (cached != null) return cached.orElse(null);
+        Optional<String> encoded = gen.predicateJsonCache().computeIfAbsent(idStr, keyStr -> {
+            try {
+                ResourceId rid = ResourceId.parse(keyStr);
+                Identifier mcId = Identifier.tryBuild(rid.namespace(), rid.path());
+                if (mcId == null) return Optional.empty();
+                ResourceKey<LootItemCondition> rk = ResourceKey.create(Registries.PREDICATE, mcId);
+                Optional<Holder.Reference<LootItemCondition>> opt = gen.reloadableRegistries()
+                        .lookup(Registries.PREDICATE)
+                        .flatMap(reg -> reg.get(rk));
+                if (opt.isEmpty()) return Optional.empty();
+                return LootItemCondition.DIRECT_CODEC
+                        .encodeStart(gen.predicateJsonOps(), opt.get().value())
+                        .result()
+                        .map(JsonElement::toString);
+            } catch (RuntimeException ex) {
+                return Optional.empty();
+            }
+        });
+        return encoded.orElse(null);
+    }
+
+    public Map<String, ObjectiveKind> snapshotObjectiveKindsPublic() {
+        return server != null ? snapshotObjectiveKinds() : Map.of();
     }
 
     private IrPack buildLazyClosurePack(

@@ -616,10 +616,39 @@ public final class Mem2RegAndDsePass implements IrPass {
 
         // Full constant folding
         if (l instanceof Expr.Const cl && r instanceof Expr.Const cr) {
-            if (b.op() == Expr.BinaryOp.EQ) {
+            // === PREDICATE IR V2 ===
+            if (b.op().isComparison()) {
                 if (cl.type() == ValueType.STRING || cr.type() == ValueType.STRING) {
-                    return Expr.Const.ofBool(String.valueOf(cl.value()).equals(String.valueOf(cr.value())));
+                    boolean eq = String.valueOf(cl.value()).equals(String.valueOf(cr.value()));
+                    if (b.op() == Expr.BinaryOp.EQ) return Expr.Const.ofBool(eq);
+                    if (b.op() == Expr.BinaryOp.NE) return Expr.Const.ofBool(!eq);
                 }
+                if (cl.type() == ValueType.DOUBLE || cr.type() == ValueType.DOUBLE) {
+                    double x = cl.asDouble(), y = cr.asDouble();
+                    return switch (b.op()) {
+                        case EQ -> Expr.Const.ofBool(x == y);
+                        case NE -> Expr.Const.ofBool(x != y);
+                        case LT -> Expr.Const.ofBool(x < y);
+                        case LE -> Expr.Const.ofBool(x <= y);
+                        case GT -> Expr.Const.ofBool(x > y);
+                        case GE -> Expr.Const.ofBool(x >= y);
+                        default -> b;
+                    };
+                }
+                if (cl.type() == ValueType.FLOAT || cr.type() == ValueType.FLOAT) {
+                    float x = cl.asFloat(), y = cr.asFloat();
+                    return switch (b.op()) {
+                        case EQ -> Expr.Const.ofBool(x == y);
+                        case NE -> Expr.Const.ofBool(x != y);
+                        case LT -> Expr.Const.ofBool(x < y);
+                        case LE -> Expr.Const.ofBool(x <= y);
+                        case GT -> Expr.Const.ofBool(x > y);
+                        case GE -> Expr.Const.ofBool(x >= y);
+                        default -> b;
+                    };
+                }
+            }
+            if (b.op() == Expr.BinaryOp.EQ) {
                 return Expr.Const.ofBool(cl.asInt() == cr.asInt());
             }
             if (b.op() == Expr.BinaryOp.NE) {
@@ -721,7 +750,7 @@ public final class Mem2RegAndDsePass implements IrPass {
                 case IrOp.WriteState ws -> {
                     StateLoc dst = ws.target();
                     EffectSummary valEff = effects.analyzeExpr(ws.value());
-                    boolean pureVal = valEff.isSideEffectFree();
+                    boolean pureVal = valEff.isSideEffectFree() && !OpRegistry.containsImpureRng(ws.value());
 
                     // 1. Dead Ctx write!
                     if (dst instanceof StateLoc.Ctx c) {

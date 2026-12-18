@@ -693,6 +693,85 @@ public final class VanillaReferenceInterpreter {
                 if (ctx.callback != null) ctx.callback.onResult(res[0] != 0, res[1]);
                 yield null;
             }
+            // === PREDICATE IR V2 ===
+            case "query.predicate_eval_inline" -> {
+                String json = String.valueOf(evalExpr(args.get(0), world, ctx, macroArgs));
+                yield world.evalInlinePredicateFallback(json, ctx.executor);
+            }
+            case "pred.day_time" -> {
+                long period = ((Number) ((Expr.Const) args.get(0)).value()).longValue();
+                long dt = world.dayTime();
+                yield (int) (period > 0L ? (dt % period) : dt);
+            }
+            case "pred.weather_raining" -> world.isRaining();
+            case "pred.weather_thundering" -> world.isThundering();
+            case "pred.random_chance" -> {
+                float chance = (float) toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
+                yield world.nextRandomFloat() < chance;
+            }
+            case "pred.round_scaled" -> {
+                int v = toInt(evalExpr(args.get(0), world, ctx, macroArgs));
+                float s = (float) toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                yield Math.round(v * s);
+            }
+            case "pred.biome_matches" -> {
+                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                List<String> specs = (List<String>) ((Expr.Const) args.get(3)).value();
+                yield world.matchesBiomes(bx, by, bz, specs);
+            }
+            case "pred.block_matches" -> {
+                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                var spec = (com.mcfjit.ir.parser.PredicateLowerer.BlockSetSpec) ((Expr.Const) args.get(3)).value();
+                yield world.matchesBlockSet(bx, by, bz, spec);
+            }
+            case "pred.light_level" -> {
+                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                yield world.getLightLevel(bx, by, bz);
+            }
+            case "pred.can_see_sky" -> {
+                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                yield world.canSeeSky(bx, by, bz);
+            }
+            case "pred.is_smokey" -> {
+                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                boolean exp = toBool(evalExpr(args.get(3), world, ctx, macroArgs));
+                yield world.isSmokey(bx, by, bz, exp);
+            }
+            case "pred.entity_type" -> {
+                var spec = (com.mcfjit.ir.parser.PredicateLowerer.EntityTypeSpec) ((Expr.Const) args.get(0)).value();
+                yield world.matchesEntityTypeSpec(ctx.executor, spec);
+            }
+            case "pred.entity_flags" -> {
+                int req = toInt(evalExpr(args.get(0), world, ctx, macroArgs));
+                int exp = toInt(evalExpr(args.get(1), world, ctx, macroArgs));
+                yield MockWorld.matchesEntityFlags(ctx.executor, req, exp);
+            }
+            case "pred.entity_nbt" -> {
+                String snbt = String.valueOf(evalExpr(args.get(0), world, ctx, macroArgs));
+                yield MockWorld.matchesEntityNbt(ctx.executor, snbt);
+            }
+            case "pred.entity_distance" -> {
+                var spec = (com.mcfjit.ir.parser.PredicateLowerer.DistanceSpec) ((Expr.Const) args.get(0)).value();
+                yield ctx.executor != null && spec.matches(ctx.x, ctx.y, ctx.z, ctx.executor.x(), ctx.executor.y(), ctx.executor.z());
+            }
+            case "pred.player_gamemode" -> {
+                int mask = toInt(evalExpr(args.get(0), world, ctx, macroArgs));
+                yield MockWorld.matchesPlayerGamemode(ctx.executor, mask);
+            }
+            case "pred.entity_effects" -> {
+                List<String> ids = (List<String>) ((Expr.Const) args.get(0)).value();
+                yield MockWorld.matchesEntityEffects(ctx.executor, ids);
+            }
             default -> throw new UnsupportedOperationException("No interpreter handler for intrinsic: " + desc.name());
         };
     }
@@ -885,16 +964,41 @@ public final class VanillaReferenceInterpreter {
                 }
                 Object lv = evalExpr(b.lhs(), world, ctx, macroArgs);
                 Object rv = evalExpr(b.rhs(), world, ctx, macroArgs);
-                if (b.op() == Expr.BinaryOp.EQ) {
+                // === PREDICATE IR V2 ===
+                if (b.op().isComparison()) {
                     if (b.lhs().type() == ValueType.STRING || b.rhs().type() == ValueType.STRING) {
-                        yield Objects.equals(String.valueOf(lv), String.valueOf(rv));
+                        boolean eq = Objects.equals(String.valueOf(lv), String.valueOf(rv));
+                        yield b.op() == Expr.BinaryOp.NE ? !eq : eq;
                     }
+                    if (b.lhs().type() == ValueType.DOUBLE || b.rhs().type() == ValueType.DOUBLE) {
+                        double dx = toDouble(lv), dy = toDouble(rv);
+                        yield switch (b.op()) {
+                            case EQ -> dx == dy;
+                            case NE -> dx != dy;
+                            case LT -> dx < dy;
+                            case LE -> dx <= dy;
+                            case GT -> dx > dy;
+                            case GE -> dx >= dy;
+                            default -> false;
+                        };
+                    }
+                    if (b.lhs().type() == ValueType.FLOAT || b.rhs().type() == ValueType.FLOAT) {
+                        float fx = (float) toDouble(lv), fy = (float) toDouble(rv);
+                        yield switch (b.op()) {
+                            case EQ -> fx == fy;
+                            case NE -> fx != fy;
+                            case LT -> fx < fy;
+                            case LE -> fx <= fy;
+                            case GT -> fx > fy;
+                            case GE -> fx >= fy;
+                            default -> false;
+                        };
+                    }
+                }
+                if (b.op() == Expr.BinaryOp.EQ) {
                     yield toInt(lv) == toInt(rv);
                 }
                 if (b.op() == Expr.BinaryOp.NE) {
-                    if (b.lhs().type() == ValueType.STRING || b.rhs().type() == ValueType.STRING) {
-                        yield !Objects.equals(String.valueOf(lv), String.valueOf(rv));
-                    }
                     yield toInt(lv) != toInt(rv);
                 }
                 if (b.type() == ValueType.DOUBLE) {

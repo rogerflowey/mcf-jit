@@ -22,6 +22,9 @@ public final class OpDesc {
         QUERY,
         /** Pure mathematical/functional intrinsic eligible for generic LICM &amp; DSE! */
         PURE_FUNC,
+        // === PREDICATE IR V2 ===
+        /** Non-deterministic RNG query (e.g. {@code random_chance}): NEVER hoisted by LICM, CSE'd, or reordered! */
+        IMPURE_RNG,
         /** Explicit synchronization fence (e.g. {@code entity.sync}) handled by {@code RedundantFenceElimPass}. */
         FENCE,
         /** Non-mutating client visual/audio feedback ({@code particle}, {@code playsound}, {@code tellraw}, {@code title}). */
@@ -120,6 +123,11 @@ public final class OpDesc {
 
     public boolean isPure() {
         return category == OpCategory.PURE_FUNC;
+    }
+
+    // === PREDICATE IR V2 ===
+    public boolean isImpureRng() {
+        return category == OpCategory.IMPURE_RNG;
     }
 
     public boolean isFence() {
