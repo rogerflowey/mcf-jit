@@ -213,6 +213,8 @@ public final class Mc12111RuntimeOps {
         // === PREDICATE IR V2 ===
         PredicateRuntimeBridge.clearCaches();
         McfJitPredicateFastPathProvider.INSTANCE.clearCaches();
+        // === VANILLA COMMAND COVERAGE ===
+        VanillaCommandRuntimeOps.clearCaches();
     }
 
     public static long getFilteredEntityNbtReads() {
@@ -491,7 +493,7 @@ public final class Mc12111RuntimeOps {
         return 0;
     }
 
-    private static Objective getObjectiveCached(ServerScoreboard sb, String objName) {
+    static Objective getObjectiveCached(ServerScoreboard sb, String objName) {
         if (sb instanceof CachedServerScoreboard csb) {
             ScoreSlotCache cache = scoreCache();
             cache.ensureValid(sb, csb.mcfjit$getGeneration());
@@ -874,7 +876,7 @@ public final class Mc12111RuntimeOps {
         return selectEntitiesTyped(level, exec, x, y, z, (SelectorPlan) selectorPlanObj, snapshot);
     }
 
-    private static List<Entity> selectEntitiesTyped(
+    static List<Entity> selectEntitiesTyped(
             ServerLevel level,
             Entity exec,
             double x, double y, double z,
@@ -1259,13 +1261,18 @@ public final class Mc12111RuntimeOps {
     private static void applyEntityFieldWrite(Entity target, EntityFieldId field, Object val) {
         switch (field) {
             case DISPLAY_TRANSFORMATION -> {
-                if (target instanceof Display display && val instanceof NbtValue nv) {
-                    Transformation t = TRANSFORMATION_CACHE.computeIfAbsent(nv, key -> {
-                        Tag mcTag = irNbtToMcTag(key);
-                        return Transformation.EXTENDED_CODEC.parse(NbtOps.INSTANCE, mcTag).result().orElse(null);
-                    });
-                    if (t != null) {
-                        display.setTransformation(t);
+                if (target instanceof Display display) {
+                    if (val instanceof NbtValue nv) {
+                        Transformation t = TRANSFORMATION_CACHE.computeIfAbsent(nv, key -> {
+                            Tag mcTag = irNbtToMcTag(key);
+                            return Transformation.EXTENDED_CODEC.parse(NbtOps.INSTANCE, mcTag).result().orElse(null);
+                        });
+                        if (t != null) {
+                            display.setTransformation(t);
+                        }
+                    } else if (val instanceof Tag mcTag) {
+                        Transformation.EXTENDED_CODEC.parse(NbtOps.INSTANCE, mcTag).result()
+                                .ifPresent(display::setTransformation);
                     }
                 }
             }
@@ -1290,6 +1297,10 @@ public final class Mc12111RuntimeOps {
                         int b = cmp.get("block") != null ? cmp.get("block").asInt() : 0;
                         int s = cmp.get("sky") != null ? cmp.get("sky").asInt() : 0;
                         display.setBrightnessOverride(new Brightness(b, s));
+                    } else if (val instanceof CompoundTag cmp) {
+                        int b = cmp.getIntOr("block", 0);
+                        int s = cmp.getIntOr("sky", 0);
+                        display.setBrightnessOverride(new Brightness(b, s));
                     } else {
                         display.setBrightnessOverride(Brightness.unpack(toInt(val)));
                     }
@@ -1298,6 +1309,10 @@ public final class Mc12111RuntimeOps {
             case POS_XYZ -> {
                 if (val instanceof double[] d && d.length == 3) {
                     target.setPos(d[0], d[1], d[2]);
+                } else if (val instanceof ListTag lt && lt.size() == 3) {
+                    target.setPos(toDouble(lt.get(0)), toDouble(lt.get(1)), toDouble(lt.get(2)));
+                } else if (val instanceof NbtValue.NbtList nl && nl.size() == 3) {
+                    target.setPos(nl.get(0).asDouble(), nl.get(1).asDouble(), nl.get(2).asDouble());
                 }
             }
             case POS_X -> target.setPos(toDouble(val), target.getY(), target.getZ());
@@ -1310,6 +1325,12 @@ public final class Mc12111RuntimeOps {
                 } else if (val instanceof float[] f && f.length == 2) {
                     target.setYRot(f[0]);
                     target.setXRot(f[1]);
+                } else if (val instanceof ListTag lt && lt.size() == 2) {
+                    target.setYRot((float) toDouble(lt.get(0)));
+                    target.setXRot((float) toDouble(lt.get(1)));
+                } else if (val instanceof NbtValue.NbtList nl && nl.size() == 2) {
+                    target.setYRot((float) nl.get(0).asDouble());
+                    target.setXRot((float) nl.get(1).asDouble());
                 }
             }
             case ROT_YAW -> target.setYRot((float) toDouble(val));
@@ -1317,6 +1338,10 @@ public final class Mc12111RuntimeOps {
             case MOTION_XYZ -> {
                 if (val instanceof double[] d && d.length == 3) {
                     target.setDeltaMovement(d[0], d[1], d[2]);
+                } else if (val instanceof ListTag lt && lt.size() == 3) {
+                    target.setDeltaMovement(toDouble(lt.get(0)), toDouble(lt.get(1)), toDouble(lt.get(2)));
+                } else if (val instanceof NbtValue.NbtList nl && nl.size() == 3) {
+                    target.setDeltaMovement(nl.get(0).asDouble(), nl.get(1).asDouble(), nl.get(2).asDouble());
                 }
             }
             case MOTION_X -> {
@@ -1355,12 +1380,19 @@ public final class Mc12111RuntimeOps {
             case CUSTOM_MERGE -> {
                 if (val instanceof NbtValue.NbtCompound cmp) {
                     mergeEntityNbt(target, (CompoundTag) irNbtToMcTag(cmp));
+                } else if (val instanceof CompoundTag mcCmp) {
+                    mergeEntityNbt(target, mcCmp);
                 }
             }
             case TAGS -> {
                 if (val instanceof NbtValue.NbtList list) {
                     for (String old : new ArrayList<>(target.getTags())) target.removeTag(old);
                     for (NbtValue el : list.elements()) target.addTag(el.asString());
+                } else if (val instanceof ListTag lt) {
+                    for (String old : new ArrayList<>(target.getTags())) target.removeTag(old);
+                    for (Tag el : lt) {
+                        if (el instanceof StringTag st) target.addTag(st.value());
+                    }
                 }
             }
             default -> {}
@@ -1771,7 +1803,7 @@ public final class Mc12111RuntimeOps {
         return total;
     }
 
-    private static Predicate<ItemStack> resolveItemPredicate(ServerLevel level, String raw) {
+    static Predicate<ItemStack> resolveItemPredicate(ServerLevel level, String raw) {
         return ITEM_PRED_CACHE.computeIfAbsent(raw, s -> {
             try {
                 CommandBuildContext ctx = Commands.createValidationContext(level.registryAccess());
@@ -1812,7 +1844,7 @@ public final class Mc12111RuntimeOps {
         return null;
     }
 
-    private static CompoundTag saveEntityForCompiledPath(Entity entity, CompiledPath path) {
+    static CompoundTag saveEntityForCompiledPath(Entity entity, CompiledPath path) {
         return EntityNbtFilterBridge.saveForTopKey(entity, extractTopLevelKey(path));
     }
 
@@ -1835,7 +1867,7 @@ public final class Mc12111RuntimeOps {
      * Direct base-{@link Entity} primitive extraction (plus hot {@link Display}/{@link Display.ItemDisplay}
      * paths) without {@code Entity.saveWithoutId}. All other paths fall through to {@link EntityNbtFilterBridge}.
      */
-    private static Tag tryFastReadEntityNbtPath(Entity e, CompiledPath path) {
+    static Tag tryFastReadEntityNbtPath(Entity e, CompiledPath path) {
         List<CompiledPath.PathSegment> segs = path.segments();
         if (segs.isEmpty()) return null;
         if (!(segs.get(0) instanceof CompiledPath.PathSegment.FieldKey fk)) return null;
@@ -1997,7 +2029,7 @@ public final class Mc12111RuntimeOps {
             state.lastResult = 0;
             return;
         }
-        boolean ok = modifyMcTagPath(root, path, op, val);
+        boolean ok = modifyMcTagPath(root, path, op, val, op == StorageOpKind.INSERT ? (int) scale : 0);
         if (ok) {
             storage.set(storageId, root);
         }
@@ -2060,6 +2092,8 @@ public final class Mc12111RuntimeOps {
                     }
                 }
             }
+            case StateLoc.BlockPath bp -> VanillaCommandRuntimeOps.commitBlockPathStore(level, x, y, z, bp, numType, scale, val);
+            case StateLoc.Bossbar bb -> VanillaCommandRuntimeOps.commitBossbarStore(level, bb, val);
             default -> {}
         }
     }
@@ -2574,7 +2608,7 @@ public final class Mc12111RuntimeOps {
         state.invalidateBlockCache();
     }
 
-    private static void executeCachedCommand(JitExecState state, ServerLevel fallbackLevel, String rawCmd, boolean useMacroShards) {
+    static void executeCachedCommand(JitExecState state, ServerLevel fallbackLevel, String rawCmd, boolean useMacroShards) {
         String cmd = Commands.trimOptionalPrefix(rawCmd.trim());
         if (cmd.isEmpty()) {
             state.lastSuccess = false;
@@ -2725,7 +2759,7 @@ public final class Mc12111RuntimeOps {
         return css;
     }
 
-    private static ServerLevel resolveMaterializedLevel(JitExecState state, ServerLevel fallback) {
+    static ServerLevel resolveMaterializedLevel(JitExecState state, ServerLevel fallback) {
         if (state.matLevel instanceof ServerLevel sl) {
             fallback = sl;
         }
@@ -2744,7 +2778,7 @@ public final class Mc12111RuntimeOps {
     // 9. MC NBT PATH TRAVERSAL & CONVERSION HELPERS
     // =========================================================================
 
-    private static Tag readMcTagPath(CompoundTag root, CompiledPath path) {
+    static Tag readMcTagPath(CompoundTag root, CompiledPath path) {
         if (root == null) return null;
         if (path == null || path.isEmpty()) return root;
         if (hasComplexSegment(path)) {
@@ -2784,7 +2818,7 @@ public final class Mc12111RuntimeOps {
         return cur;
     }
 
-    private static boolean removeMcTagPath(CompoundTag root, CompiledPath path) {
+    static boolean removeMcTagPath(CompoundTag root, CompiledPath path) {
         if (root == null || path == null || path.isEmpty()) return false;
         if (hasComplexSegment(path)) {
             try {
@@ -2825,7 +2859,11 @@ public final class Mc12111RuntimeOps {
         return false;
     }
 
-    private static boolean modifyMcTagPath(CompoundTag root, CompiledPath path, StorageOpKind op, Tag value) {
+    static boolean modifyMcTagPath(CompoundTag root, CompiledPath path, StorageOpKind op, Tag value) {
+        return modifyMcTagPath(root, path, op, value, 0);
+    }
+
+    static boolean modifyMcTagPath(CompoundTag root, CompiledPath path, StorageOpKind op, Tag value, int insertIdx) {
         if (root == null) return false;
         if (path == null || path.isEmpty()) {
             if (op == StorageOpKind.MERGE && value instanceof CompoundTag cmp) {
@@ -2853,6 +2891,7 @@ public final class Mc12111RuntimeOps {
                     }
                     case APPEND -> p.insert(-1, root, List.of(value.copy())) > 0;
                     case PREPEND -> p.insert(0, root, List.of(value.copy())) > 0;
+                    case INSERT -> p.insert(insertIdx, root, List.of(value.copy())) > 0;
                     default -> false;
                 };
             } catch (Exception e) {
@@ -2919,6 +2958,15 @@ public final class Mc12111RuntimeOps {
                     list.add(0, value.copy());
                     yield true;
                 }
+                case INSERT -> {
+                    Tag existing = cmp.get(fk.key());
+                    ListTag list;
+                    if (existing instanceof ListTag lt) list = lt;
+                    else { list = new ListTag(); cmp.put(fk.key(), list); }
+                    int idxPos = insertIdx < 0 ? Math.max(0, list.size() + insertIdx + 1) : Math.min(list.size(), insertIdx);
+                    list.add(idxPos, value.copy());
+                    yield true;
+                }
                 default -> false;
             };
         }
@@ -2956,7 +3004,7 @@ public final class Mc12111RuntimeOps {
         return parsed;
     }
 
-    private static int mcTagDataGetResult(Tag tag, double scale) {
+    static int mcTagDataGetResult(Tag tag, double scale) {
         if (tag instanceof NumericTag nt) return Mth.floor(nt.doubleValue() * scale);
         if (tag instanceof StringTag st) return st.value().length();
         if (tag instanceof ListTag lt) return lt.size();
@@ -2971,7 +3019,7 @@ public final class Mc12111RuntimeOps {
     // 10. ENTITY & UNIFIED IR v2 EXPR EVALUATION HELPERS
     // =========================================================================
 
-    private static Entity resolveEntityRef(
+    static Entity resolveEntityRef(
             EntityRef ref,
             ServerLevel level,
             Entity exec,
@@ -3029,7 +3077,7 @@ public final class Mc12111RuntimeOps {
         return null;
     }
 
-    private static List<ScoreHolder> resolveScoreHolders(
+    static List<ScoreHolder> resolveScoreHolders(
             com.mcfjit.ir.model.ScoreHolder holder,
             ServerLevel level,
             Entity exec,
@@ -3055,7 +3103,7 @@ public final class Mc12111RuntimeOps {
         };
     }
 
-    private static Object evalExpr(
+    static Object evalExpr(
             Expr expr,
             ServerLevel level,
             Entity exec,
@@ -3099,7 +3147,7 @@ public final class Mc12111RuntimeOps {
         };
     }
 
-    private static Tag evalMcNbtExpr(
+    static Tag evalMcNbtExpr(
             NbtValueExpr expr,
             ServerLevel level,
             Entity exec,
@@ -3123,10 +3171,37 @@ public final class Mc12111RuntimeOps {
                 Tag t = readMcTagPath(partial, fe.path());
                 yield t == null ? null : t.copy();
             }
+            case NbtValueExpr.FromBlock fb -> {
+                CoordExpr bp = fb.pos();
+                double bx = bp.x().kind() == CoordExpr.CoordKind.RELATIVE ? x + bp.x().value() : bp.x().value();
+                double by = bp.y().kind() == CoordExpr.CoordKind.RELATIVE ? y + bp.y().value() : bp.y().value();
+                double bz = bp.z().kind() == CoordExpr.CoordKind.RELATIVE ? z + bp.z().value() : bp.z().value();
+                BlockEntity be = level.getBlockEntity(BlockPos.containing(bx, by, bz));
+                if (be == null) yield null;
+                CompoundTag tag = be.saveWithFullMetadata(level.registryAccess());
+                Tag t = fb.path().isEmpty() ? tag : readMcTagPath(tag, fb.path());
+                yield t == null ? null : t.copy();
+            }
+            case NbtValueExpr.StringSlice ss -> {
+                Tag src = evalMcNbtExpr(ss.source(), level, exec, x, y, z, macroArgs, paramNames);
+                if (src == null) yield null;
+                String str = (src instanceof StringTag st) ? st.value() : src.toString();
+                int len = str.length();
+                int start = ss.start() == null ? 0 : toInt(evalExpr(ss.start(), level, exec, x, y, z, macroArgs, paramNames));
+                int end = ss.end() == null ? len : toInt(evalExpr(ss.end(), level, exec, x, y, z, macroArgs, paramNames));
+                if (start < 0) start += len;
+                if (end < 0) end += len;
+                if (start < 0 || end > len || start > end) yield null;
+                yield StringTag.valueOf(str.substring(start, end));
+            }
             case NbtValueExpr.MacroParam mp -> {
                 int idx = paramNames.indexOf(mp.paramName());
                 Object v = (macroArgs != null && idx >= 0 && idx < macroArgs.length) ? macroArgs[idx] : null;
-                yield v == null ? null : javaToMcTag(v);
+                if (v == null) yield null;
+                if (mp.numericHint() != null) {
+                    yield irNbtToMcTag(mp.numericHint().boxScaled(1, toDouble(v)));
+                }
+                yield javaToMcTag(v);
             }
             case NbtValueExpr.MacroTemplateCompound c -> {
                 CompoundTag cmp = new CompoundTag();
@@ -3221,13 +3296,13 @@ public final class Mc12111RuntimeOps {
         return String.valueOf(val);
     }
 
-    private static Identifier toIdentifier(ResourceId id) {
+    static Identifier toIdentifier(ResourceId id) {
         Identifier cached = IDENTIFIER_CACHE.get(id);
         if (cached != null) return cached;
         return IDENTIFIER_CACHE.computeIfAbsent(id, k -> Identifier.fromNamespaceAndPath(k.namespace(), k.path()));
     }
 
-    private static Identifier parseIdentifierCached(String raw) {
+    static Identifier parseIdentifierCached(String raw) {
         if (raw == null || raw.isEmpty()) return null;
         Identifier cached = STRING_ID_CACHE.get(raw);
         if (cached != null) return cached;
@@ -3342,5 +3417,283 @@ public final class Mc12111RuntimeOps {
 
     public static boolean predEntityEffects(Entity exec, Object effectIdsObj) {
         return PredicateRuntimeBridge.predEntityEffects(exec, effectIdsObj);
+    }
+
+    // === VANILLA COMMAND COVERAGE ===
+
+    public static float computeFacingPosYaw(Entity exec, double sx, double sy, double sz,
+                                            int anchorBit, double tx, double ty, double tz) {
+        return VanillaCommandRuntimeOps.computeFacingPosYaw(exec, sx, sy, sz, anchorBit, tx, ty, tz);
+    }
+
+    public static float computeFacingPosPitch(Entity exec, double sx, double sy, double sz,
+                                              int anchorBit, double tx, double ty, double tz) {
+        return VanillaCommandRuntimeOps.computeFacingPosPitch(exec, sx, sy, sz, anchorBit, tx, ty, tz);
+    }
+
+    public static float computeFacingEntityYaw(Entity exec, double sx, double sy, double sz,
+                                               int srcAnchorBit, Entity target, int tgtAnchorBit) {
+        return VanillaCommandRuntimeOps.computeFacingEntityYaw(exec, sx, sy, sz, srcAnchorBit, target, tgtAnchorBit);
+    }
+
+    public static float computeFacingEntityPitch(Entity exec, double sx, double sy, double sz,
+                                                 int srcAnchorBit, Entity target, int tgtAnchorBit) {
+        return VanillaCommandRuntimeOps.computeFacingEntityPitch(exec, sx, sy, sz, srcAnchorBit, target, tgtAnchorBit);
+    }
+
+    public static boolean hasChunk(ServerLevel level, double x, double z) {
+        return VanillaCommandRuntimeOps.hasChunk(level, x, z);
+    }
+
+    public static double getHeightmapY(ServerLevel level, int typeOrd, double x, double z) {
+        return VanillaCommandRuntimeOps.getHeightmapY(level, typeOrd, x, z);
+    }
+
+    public static boolean checkBiome(ServerLevel level, double x, double y, double z, Object biomeObj) {
+        return VanillaCommandRuntimeOps.checkBiome(level, x, y, z, biomeObj);
+    }
+
+    public static int checkBlocksRegion(ServerLevel level, double x1, double y1, double z1,
+                                        double x2, double y2, double z2,
+                                        double dx, double dy, double dz, boolean masked) {
+        return VanillaCommandRuntimeOps.checkBlocksRegion(level, x1, y1, z1, x2, y2, z2, dx, dy, dz, masked);
+    }
+
+    public static boolean blockDataExists(ServerLevel level, double x, double y, double z, Object pathObj) {
+        return VanillaCommandRuntimeOps.blockDataExists(level, x, y, z, pathObj);
+    }
+
+    public static void teleportEntityToEntity(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object srcRefObj, Object dstRefObj, Object[] macroArgs, Object paramNamesObj
+    ) {
+        VanillaCommandRuntimeOps.teleportEntityToEntity(state, level, exec, x, y, z, srcRefObj, dstRefObj, macroArgs, paramNamesObj);
+    }
+
+    public static void teleportEntityFacing(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object srcRefObj, double tx, double ty, double tz,
+            boolean isEnt, Object faceRefObj, int faceAnchorBit,
+            double fx, double fy, double fz, Object[] macroArgs, Object paramNamesObj
+    ) {
+        VanillaCommandRuntimeOps.teleportEntityFacing(state, level, exec, x, y, z, srcRefObj, tx, ty, tz,
+                isEnt, faceRefObj, faceAnchorBit, fx, fy, fz, macroArgs, paramNamesObj);
+    }
+
+    public static void rotateEntityFacing(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object refObj, boolean isEnt, Object faceRefObj, int faceAnchorBit,
+            double fx, double fy, double fz, Object[] macroArgs, Object paramNamesObj
+    ) {
+        VanillaCommandRuntimeOps.rotateEntityFacing(state, level, exec, x, y, z, refObj,
+                isEnt, faceRefObj, faceAnchorBit, fx, fy, fz, macroArgs, paramNamesObj);
+    }
+
+    public static void scoreResetAll(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object holderObj, String optObj, Object[] macroArgs, Object paramNamesObj
+    ) {
+        VanillaCommandRuntimeOps.scoreResetAll(state, level, exec, x, y, z, holderObj, optObj, macroArgs, paramNamesObj);
+    }
+
+    public static void scoreDisplay(JitExecState state, ServerLevel level, Object rawCmdObj) {
+        VanillaCommandRuntimeOps.scoreDisplay(state, level, rawCmdObj);
+    }
+
+    public static void triggerScore(JitExecState state, ServerLevel level, Entity exec,
+                                    String obj, int mode, int val) {
+        VanillaCommandRuntimeOps.triggerScore(state, level, exec, obj, mode, val);
+    }
+
+    public static void entityDataGetPath(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object refObj, Object pathObj, boolean hasScale, double scale,
+            Object[] macroArgs, Object paramNamesObj
+    ) {
+        VanillaCommandRuntimeOps.entityDataGetPath(state, level, exec, x, y, z, refObj, pathObj, hasScale, scale, macroArgs, paramNamesObj);
+    }
+
+    public static void entityDataModifyPath(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object refObj, Object pathObj, int opOrd, int insertIdx, Object valExprObj,
+            Object[] macroArgs, Object paramNamesObj
+    ) {
+        VanillaCommandRuntimeOps.entityDataModifyPath(state, level, exec, x, y, z, refObj, pathObj, opOrd, insertIdx, valExprObj, macroArgs, paramNamesObj);
+    }
+
+    public static void entityDataRemovePath(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object refObj, Object pathObj, Object[] macroArgs, Object paramNamesObj
+    ) {
+        VanillaCommandRuntimeOps.entityDataRemovePath(state, level, exec, x, y, z, refObj, pathObj, macroArgs, paramNamesObj);
+    }
+
+    public static void blockDataGet(
+            JitExecState state, ServerLevel level, double bx, double by, double bz,
+            Object pathObj, boolean hasScale, double scale
+    ) {
+        VanillaCommandRuntimeOps.blockDataGet(state, level, bx, by, bz, pathObj, hasScale, scale);
+    }
+
+    public static void blockDataModify(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            double bx, double by, double bz, Object pathObj, int opOrd, int insertIdx,
+            Object valExprObj, Object[] macroArgs, Object paramNamesObj
+    ) {
+        VanillaCommandRuntimeOps.blockDataModify(state, level, exec, x, y, z, bx, by, bz, pathObj, opOrd, insertIdx, valExprObj, macroArgs, paramNamesObj);
+    }
+
+    public static void blockDataRemove(
+            JitExecState state, ServerLevel level, double bx, double by, double bz, Object pathObj
+    ) {
+        VanillaCommandRuntimeOps.blockDataRemove(state, level, bx, by, bz, pathObj);
+    }
+
+    public static void invokeItemEntityOp(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object refObj, boolean nonPlayer, int opMode, String slot, String itemSpec, int count, Object rawCmdObj
+    ) {
+        VanillaCommandRuntimeOps.invokeItemEntityOp(state, level, exec, x, y, z, refObj, nonPlayer, opMode, slot, itemSpec, count, rawCmdObj);
+    }
+
+    public static void invokeItemBlockOp(JitExecState state, ServerLevel level, boolean readsEntity, Object rawCmdObj) {
+        VanillaCommandRuntimeOps.invokeItemBlockOp(state, level, readsEntity, rawCmdObj);
+    }
+
+    public static void effectGive(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object refObj, boolean nonPlayer, String effectId, int seconds, int amplifier, boolean hideParticles,
+            Object[] macroArgs, Object paramNamesObj
+    ) {
+        VanillaCommandRuntimeOps.effectGive(state, level, exec, x, y, z, refObj, nonPlayer, effectId, seconds, amplifier, hideParticles, macroArgs, paramNamesObj);
+    }
+
+    public static void effectClear(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object refObj, boolean nonPlayer, String effectId, Object[] macroArgs, Object paramNamesObj
+    ) {
+        VanillaCommandRuntimeOps.effectClear(state, level, exec, x, y, z, refObj, nonPlayer, effectId, macroArgs, paramNamesObj);
+    }
+
+    public static void attributeOp(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object refObj, String attrId, int mode, String modId, double valOrScale,
+            Object[] macroArgs, Object paramNamesObj
+    ) {
+        VanillaCommandRuntimeOps.attributeOp(state, level, exec, x, y, z, refObj, attrId, mode, modId, valOrScale, macroArgs, paramNamesObj);
+    }
+
+    public static void scheduleFunction(JitExecState state, ServerLevel level,
+                                        Object resIdObj, boolean isTag, int delayTicks, boolean replace) {
+        VanillaCommandRuntimeOps.scheduleFunction(state, level, resIdObj, isTag, delayTicks, replace);
+    }
+
+    public static void scheduleClear(JitExecState state, ServerLevel level, Object resIdObj, boolean isTag) {
+        VanillaCommandRuntimeOps.scheduleClear(state, level, resIdObj, isTag);
+    }
+
+    public static void worldSetBlock(JitExecState state, ServerLevel level,
+                                     double bx, double by, double bz, String blockSpec, int mode, boolean strict) {
+        VanillaCommandRuntimeOps.worldSetBlock(state, level, bx, by, bz, blockSpec, mode, strict);
+    }
+
+    public static void worldFill(JitExecState state, ServerLevel level,
+                                 boolean isDestroy, boolean readsBlocks, Object rawCmdObj) {
+        VanillaCommandRuntimeOps.worldFill(state, level, isDestroy, readsBlocks, rawCmdObj);
+    }
+
+    public static void worldClone(JitExecState state, ServerLevel level, Object rawCmdObj) {
+        VanillaCommandRuntimeOps.worldClone(state, level, rawCmdObj);
+    }
+
+    public static void worldRandom(JitExecState state, ServerLevel level, Entity exec,
+                                   int min, int max, boolean hasMin, boolean hasMax, String seqId, boolean isRoll) {
+        VanillaCommandRuntimeOps.worldRandom(state, level, exec, min, max, hasMin, hasMax, seqId, isRoll);
+    }
+
+    public static void worldSummon(JitExecState state, ServerLevel level, Object typeIdObj,
+                                   double sx, double sy, double sz, String nbtStr, boolean hasPassengers) {
+        VanillaCommandRuntimeOps.worldSummon(state, level, typeIdObj, sx, sy, sz, nbtStr, hasPassengers);
+    }
+
+    public static void advancementRevoke(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object refObj, int mode, String advId, String criterion, Object rawCmdObj
+    ) {
+        VanillaCommandRuntimeOps.advancementRevoke(state, level, exec, x, y, z, refObj, mode, advId, criterion, rawCmdObj);
+    }
+
+    public static void playerClearItems(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object refObj, String itemPred, int maxCount
+    ) {
+        VanillaCommandRuntimeOps.playerClearItems(state, level, exec, x, y, z, refObj, itemPred, maxCount);
+    }
+
+    public static void playerGiveItem(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object refObj, String itemSpec, int count
+    ) {
+        VanillaCommandRuntimeOps.playerGiveItem(state, level, exec, x, y, z, refObj, itemSpec, count);
+    }
+
+    public static void entityDamage(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object refObj, float amount, String dmgType, boolean hasExtra, Object rawCmdObj,
+            Object[] macroArgs, Object paramNamesObj
+    ) {
+        VanillaCommandRuntimeOps.entityDamage(state, level, exec, x, y, z, refObj, amount, dmgType, hasExtra, rawCmdObj, macroArgs, paramNamesObj);
+    }
+
+    public static void playerXp(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object refObj, int mode, int amount, Object[] macroArgs, Object paramNamesObj
+    ) {
+        VanillaCommandRuntimeOps.playerXp(state, level, exec, x, y, z, refObj, mode, amount, macroArgs, paramNamesObj);
+    }
+
+    public static void playerGameMode(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object refObj, int gameModeId
+    ) {
+        VanillaCommandRuntimeOps.playerGameMode(state, level, exec, x, y, z, refObj, gameModeId);
+    }
+
+    public static void entityRide(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object targetRefObj, boolean nonPlayer, boolean isMount, Object vehRefObj,
+            Object[] macroArgs, Object paramNamesObj
+    ) {
+        VanillaCommandRuntimeOps.entityRide(state, level, exec, x, y, z, targetRefObj, nonPlayer, isMount, vehRefObj, macroArgs, paramNamesObj);
+    }
+
+    public static void worldBossbar(
+            JitExecState state, ServerLevel level, int actionCode, Object resIdObj, int intArg, Object rawCmdObj
+    ) {
+        VanillaCommandRuntimeOps.worldBossbar(state, level, actionCode, resIdObj, intArg, rawCmdObj);
+    }
+
+    public static void scoreTeam(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            int actionCode, String teamName, Object holderObj, Object rawCmdObj
+    ) {
+        VanillaCommandRuntimeOps.scoreTeam(state, level, exec, x, y, z, actionCode, teamName, holderObj, rawCmdObj);
+    }
+
+    public static void entityEnchant(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
+            Object refObj, String enchantId, int levelInt
+    ) {
+        VanillaCommandRuntimeOps.entityEnchant(state, level, exec, x, y, z, refObj, enchantId, levelInt);
+    }
+
+    public static void worldTimeQuery(JitExecState state, ServerLevel level, int queryKind) {
+        VanillaCommandRuntimeOps.worldTimeQuery(state, level, queryKind);
+    }
+
+    public static void invokeTagMacro(
+            JitExecState state, ServerLevel level, Object descObj, Object[] callerArgs, Object callerParamNamesObj
+    ) {
+        VanillaCommandRuntimeOps.invokeTagMacro(state, level, descObj, callerArgs, callerParamNamesObj);
     }
 }

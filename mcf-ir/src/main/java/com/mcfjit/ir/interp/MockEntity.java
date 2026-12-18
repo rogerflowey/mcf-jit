@@ -45,8 +45,6 @@ public final class MockEntity {
     private boolean baby;
     private boolean inWater;
     private boolean fallFlying;
-    private String gameMode = "survival";
-    private final LinkedHashSet<String> activeEffects = new LinkedHashSet<>();
     private int air = 300;
     private float fallDistance = 0.0f;
     private int selectedItemSlot = 0;
@@ -74,6 +72,17 @@ public final class MockEntity {
 
     // Equipment / inventory slots for `execute if items entity ...`
     private final Map<String, String> itemSlots = new LinkedHashMap<>();
+
+    // === VANILLA COMMAND COVERAGE ===
+    private double eyeHeight = 1.62;
+    private final Map<String, int[]> activeEffects = new LinkedHashMap<>();
+    private final Map<String, Double> attributeBases = new LinkedHashMap<>();
+    private final Map<String, Map<String, double[]>> attributeModifiers = new LinkedHashMap<>();
+    private int xpPoints = 0;
+    private int xpLevels = 0;
+    private int gameMode = 0;
+    private String team = null;
+    private final Map<String, Integer> enchantments = new LinkedHashMap<>();
 
     /** Performance counter tracking entity dirty-sync notifications (ignored by semantic equality). */
     private int dirtySyncCount = 0;
@@ -116,9 +125,15 @@ public final class MockEntity {
     public boolean baby() { return baby; }
     public boolean inWater() { return inWater; }
     public boolean fallFlying() { return fallFlying; }
-    public String gameMode() { return gameMode; }
-    public Set<String> activeEffects() { return Collections.unmodifiableSet(activeEffects); }
-    public boolean hasEffect(String effectId) { return activeEffects.contains(com.mcfjit.ir.model.ResourceId.parse(effectId).toString()); }
+    public String gameModeName() {
+        return switch (gameMode) {
+            case 1 -> "creative";
+            case 2 -> "adventure";
+            case 3 -> "spectator";
+            default -> "survival";
+        };
+    }
+    public boolean hasEffect(String effectId) { return activeEffects.containsKey(com.mcfjit.ir.model.ResourceId.parse(effectId).toString()); }
     public int air() { return air; }
     public float fallDistance() { return fallDistance; }
     public int selectedItemSlot() { return selectedItemSlot; }
@@ -153,9 +168,15 @@ public final class MockEntity {
     public void setBaby(boolean v) { this.baby = v; }
     public void setInWater(boolean v) { this.inWater = v; }
     public void setFallFlying(boolean v) { this.fallFlying = v; }
-    public void setGameMode(String gm) { this.gameMode = gm == null ? "survival" : gm; }
-    public void addEffect(String effectId) { this.activeEffects.add(com.mcfjit.ir.model.ResourceId.parse(effectId).toString()); }
-    public void removeEffect(String effectId) { this.activeEffects.remove(com.mcfjit.ir.model.ResourceId.parse(effectId).toString()); }
+    public void setGameMode(String gm) {
+        this.gameMode = switch (gm == null ? "survival" : gm) {
+            case "creative" -> 1;
+            case "adventure" -> 2;
+            case "spectator" -> 3;
+            default -> 0;
+        };
+    }
+    public void addEffect(String effectId) { addEffect(effectId, 600, 0, false); }
     public void setAir(int v) { this.air = v; }
     public void setFallDistance(float v) { this.fallDistance = v; }
     public void setSelectedItemSlot(int v) { this.selectedItemSlot = v; }
@@ -179,6 +200,102 @@ public final class MockEntity {
 
     public void setVehicle(MockEntity vehicle) { this.vehicleId = vehicle == null ? -1 : vehicle.id(); }
     public void addPassenger(MockEntity passenger) { if (passenger != null && !passengerIds.contains(passenger.id())) passengerIds.add(passenger.id()); }
+    public void removePassenger(int passengerId) { passengerIds.remove(Integer.valueOf(passengerId)); }
+    public double eyeHeight() { return eyeHeight; }
+    public void setEyeHeight(double h) { this.eyeHeight = h; }
+    public int xpPoints() { return xpPoints; }
+    public int xpLevels() { return xpLevels; }
+    public void setXpPoints(int p) { this.xpPoints = Math.max(0, p); }
+    public void setXpLevels(int l) { this.xpLevels = Math.max(0, l); }
+    public void addXpPoints(int d) { this.xpPoints = Math.max(0, this.xpPoints + d); }
+    public void addXpLevels(int d) { this.xpLevels = Math.max(0, this.xpLevels + d); }
+    public int gameMode() { return gameMode; }
+    public void setGameMode(int gm) { this.gameMode = gm; }
+    public String team() { return team; }
+    public void setTeam(String t) { this.team = t; }
+    public Map<String, int[]> activeEffects() { return activeEffects; }
+    public boolean addEffect(String effectId, int duration, int amplifier, boolean hideParticles) {
+        String norm = com.mcfjit.ir.model.ResourceId.parse(effectId).toString();
+        activeEffects.put(norm, new int[]{duration, amplifier, hideParticles ? 1 : 0});
+        return true;
+    }
+    public boolean removeEffect(String effectId) {
+        if (effectId == null || effectId.isEmpty()) {
+            boolean had = !activeEffects.isEmpty();
+            activeEffects.clear();
+            return had;
+        }
+        return activeEffects.remove(com.mcfjit.ir.model.ResourceId.parse(effectId).toString()) != null;
+    }
+    public double getAttributeBase(String attrId) {
+        return attributeBases.getOrDefault(com.mcfjit.ir.model.ResourceId.parse(attrId).toString(), 1.0);
+    }
+    public void setAttributeBase(String attrId, double val) {
+        attributeBases.put(com.mcfjit.ir.model.ResourceId.parse(attrId).toString(), val);
+    }
+    public void resetAttributeBase(String attrId) {
+        attributeBases.remove(com.mcfjit.ir.model.ResourceId.parse(attrId).toString());
+    }
+    public double getAttributeValue(String attrId) {
+        String k = com.mcfjit.ir.model.ResourceId.parse(attrId).toString();
+        double base = attributeBases.getOrDefault(k, 1.0);
+        Map<String, double[]> mods = attributeModifiers.get(k);
+        if (mods == null || mods.isEmpty()) return base;
+        double d0 = base;
+        for (double[] m : mods.values()) if (m[1] == 0.0) d0 += m[0];
+        double d1 = d0;
+        for (double[] m : mods.values()) if (m[1] == 1.0) d1 += d0 * m[0];
+        for (double[] m : mods.values()) if (m[1] == 2.0) d1 *= 1.0 + m[0];
+        return d1;
+    }
+    public boolean addAttributeModifier(String attrId, String modId, double amount, int op) {
+        String k = com.mcfjit.ir.model.ResourceId.parse(attrId).toString();
+        String mk = com.mcfjit.ir.model.ResourceId.parse(modId).toString();
+        Map<String, double[]> mods = attributeModifiers.computeIfAbsent(k, x -> new LinkedHashMap<>());
+        if (mods.containsKey(mk)) return false;
+        mods.put(mk, new double[]{amount, op});
+        return true;
+    }
+    public boolean removeAttributeModifier(String attrId, String modId) {
+        String k = com.mcfjit.ir.model.ResourceId.parse(attrId).toString();
+        String mk = com.mcfjit.ir.model.ResourceId.parse(modId).toString();
+        Map<String, double[]> mods = attributeModifiers.get(k);
+        return mods != null && mods.remove(mk) != null;
+    }
+    public Double getAttributeModifierValue(String attrId, String modId) {
+        String k = com.mcfjit.ir.model.ResourceId.parse(attrId).toString();
+        String mk = com.mcfjit.ir.model.ResourceId.parse(modId).toString();
+        Map<String, double[]> mods = attributeModifiers.get(k);
+        if (mods == null) return null;
+        double[] m = mods.get(mk);
+        return m == null ? null : m[0];
+    }
+    public boolean enchantMainhand(String enchId, int level) {
+        if (!itemSlots.containsKey("weapon.mainhand")) return false;
+        enchantments.put(com.mcfjit.ir.model.ResourceId.parse(enchId).toString(), level);
+        return true;
+    }
+    public int clearMatchingItems(String itemPred, int maxCount) {
+        if (itemSlots.isEmpty()) return 0;
+        boolean any = itemPred == null || itemPred.isEmpty() || itemPred.equals("*");
+        String norm = any ? "*" : (itemPred.startsWith("#") ? itemPred : com.mcfjit.ir.model.ResourceId.parse(stripItemComponents(itemPred)).toString());
+        int matched = 0;
+        List<String> toRemove = new ArrayList<>();
+        for (var e : itemSlots.entrySet()) {
+            if (any || e.getValue().equals(norm)) {
+                if (maxCount == 0) {
+                    matched++;
+                } else if (maxCount < 0 || matched < maxCount) {
+                    toRemove.add(e.getKey());
+                    matched++;
+                }
+            }
+        }
+        if (maxCount != 0) {
+            for (String k : toRemove) itemSlots.remove(k);
+        }
+        return matched;
+    }
     public void setOwner(MockEntity owner) { this.ownerId = owner == null ? -1 : owner.id(); }
     public void setAttacker(MockEntity attacker) { this.attackerId = attacker == null ? -1 : attacker.id(); }
     public void setTarget(MockEntity target) { this.targetId = target == null ? -1 : target.id(); }
@@ -293,6 +410,61 @@ public final class MockEntity {
      * Applies a single canonical entity field mutation WITHOUT marking dirty sync
      * (callers performing a single write call {@link #markDirtySync()}; batched writes call it once!).
      */
+    /** Reads either a canonical entity field or custom NBT path as an {@link NbtValue}. */
+    public NbtValue readEntityPath(com.mcfjit.ir.model.CompiledPath path) {
+        if (path == null || path.isEmpty()) return customData.deepCopy();
+        EntityFieldId field = EntityFieldId.fromNbtPath(path.rawPath());
+        if (field != null) {
+            return switch (field) {
+                case POS_XYZ -> {
+                    NbtValue.NbtList l = new NbtValue.NbtList();
+                    l.add(new NbtValue.NbtDouble(x));
+                    l.add(new NbtValue.NbtDouble(y));
+                    l.add(new NbtValue.NbtDouble(z));
+                    yield l;
+                }
+                case ROT_YP -> {
+                    NbtValue.NbtList l = new NbtValue.NbtList();
+                    l.add(new NbtValue.NbtFloat(yaw));
+                    l.add(new NbtValue.NbtFloat(pitch));
+                    yield l;
+                }
+                case MOTION_XYZ -> {
+                    NbtValue.NbtList l = new NbtValue.NbtList();
+                    l.add(new NbtValue.NbtDouble(mx));
+                    l.add(new NbtValue.NbtDouble(my));
+                    l.add(new NbtValue.NbtDouble(mz));
+                    yield l;
+                }
+                case DISPLAY_TRANSFORMATION -> {
+                    NbtValue.NbtList l = new NbtValue.NbtList();
+                    for (double d : displayTransformation) l.add(new NbtValue.NbtFloat((float) d));
+                    yield l;
+                }
+                case TAGS -> {
+                    NbtValue.NbtList l = new NbtValue.NbtList();
+                    for (String t : tags) l.add(new NbtValue.NbtString(t));
+                    yield l;
+                }
+                case HEALTH -> new NbtValue.NbtFloat(health);
+                case ABSORPTION -> new NbtValue.NbtFloat(absorption);
+                case NO_GRAVITY -> NbtValue.NbtByte.of(noGravity);
+                case INVULNERABLE -> NbtValue.NbtByte.of(invulnerable);
+                case SILENT -> NbtValue.NbtByte.of(silent);
+                case GLOWING -> NbtValue.NbtByte.of(glowing);
+                case ON_FIRE -> new NbtValue.NbtShort((short) onFire);
+                case AIR -> new NbtValue.NbtShort((short) air);
+                case POS_X -> new NbtValue.NbtDouble(x);
+                case POS_Y -> new NbtValue.NbtDouble(y);
+                case POS_Z -> new NbtValue.NbtDouble(z);
+                case ROT_YAW -> new NbtValue.NbtFloat(yaw);
+                case ROT_PITCH -> new NbtValue.NbtFloat(pitch);
+                default -> MockWorld.readPath(customData, path);
+            };
+        }
+        return MockWorld.readPath(customData, path);
+    }
+
     public void writeFieldUnchecked(EntityFieldId field, Object value) {
         switch (field) {
             case POS_XYZ -> {
@@ -398,6 +570,11 @@ public final class MockEntity {
 
     private static double[] toDoubleVec(Object v, int len) {
         if (v instanceof double[] arr) return arr;
+        if (v instanceof float[] arr) {
+            double[] out = new double[len];
+            for (int i = 0; i < Math.min(len, arr.length); i++) out[i] = arr[i];
+            return out;
+        }
         if (v instanceof NbtValue.NbtList l) {
             double[] out = new double[len];
             for (int i = 0; i < Math.min(len, l.size()); i++) out[i] = l.get(i).asDouble();
@@ -430,8 +607,6 @@ public final class MockEntity {
         copy.baby = baby;
         copy.inWater = inWater;
         copy.fallFlying = fallFlying;
-        copy.gameMode = gameMode;
-        copy.activeEffects.addAll(activeEffects);
         copy.air = air;
         copy.fallDistance = fallDistance;
         copy.selectedItemSlot = selectedItemSlot;
@@ -453,12 +628,39 @@ public final class MockEntity {
         copy.leasherId = leasherId;
         copy.controllerId = controllerId;
         copy.itemSlots.putAll(itemSlots);
+        copy.eyeHeight = eyeHeight;
+        for (var e : activeEffects.entrySet()) {
+            copy.activeEffects.put(e.getKey(), Arrays.copyOf(e.getValue(), e.getValue().length));
+        }
+        copy.attributeBases.putAll(attributeBases);
+        for (var e : attributeModifiers.entrySet()) {
+            Map<String, double[]> m = new LinkedHashMap<>();
+            for (var me : e.getValue().entrySet()) m.put(me.getKey(), Arrays.copyOf(me.getValue(), me.getValue().length));
+            copy.attributeModifiers.put(e.getKey(), m);
+        }
+        copy.xpPoints = xpPoints;
+        copy.xpLevels = xpLevels;
+        copy.gameMode = gameMode;
+        copy.team = team;
+        copy.enchantments.putAll(enchantments);
         return copy;
     }
 
     public boolean semanticallyEquals(MockEntity o) {
         if (this == o) return true;
         if (o == null) return false;
+        if (activeEffects.size() != o.activeEffects.size()) return false;
+        for (var e : activeEffects.entrySet()) {
+            if (!Arrays.equals(e.getValue(), o.activeEffects.get(e.getKey()))) return false;
+        }
+        if (attributeModifiers.size() != o.attributeModifiers.size()) return false;
+        for (var e : attributeModifiers.entrySet()) {
+            Map<String, double[]> om = o.attributeModifiers.get(e.getKey());
+            if (om == null || om.size() != e.getValue().size()) return false;
+            for (var me : e.getValue().entrySet()) {
+                if (!Arrays.equals(me.getValue(), om.get(me.getKey()))) return false;
+            }
+        }
         return id == o.id
                 && Objects.equals(type, o.type)
                 && Objects.equals(name, o.name)
@@ -486,8 +688,6 @@ public final class MockEntity {
                 && baby == o.baby
                 && inWater == o.inWater
                 && fallFlying == o.fallFlying
-                && Objects.equals(gameMode, o.gameMode)
-                && Objects.equals(activeEffects, o.activeEffects)
                 && air == o.air
                 && Float.compare(fallDistance, o.fallDistance) == 0
                 && selectedItemSlot == o.selectedItemSlot
@@ -508,7 +708,14 @@ public final class MockEntity {
                 && originId == o.originId
                 && leasherId == o.leasherId
                 && controllerId == o.controllerId
-                && Objects.equals(itemSlots, o.itemSlots);
+                && Objects.equals(itemSlots, o.itemSlots)
+                && Double.compare(eyeHeight, o.eyeHeight) == 0
+                && Objects.equals(attributeBases, o.attributeBases)
+                && xpPoints == o.xpPoints
+                && xpLevels == o.xpLevels
+                && gameMode == o.gameMode
+                && Objects.equals(team, o.team)
+                && Objects.equals(enchantments, o.enchantments);
     }
 
     @Override

@@ -58,16 +58,26 @@ public final class MockWorld {
     private final List<OpaqueRecord> opaqueLog = new ArrayList<>();
     private OpaqueHandler opaqueHandler;
 
+    // === VANILLA COMMAND COVERAGE ===
+    private final Map<Long, NbtValue.NbtCompound> blockData = new HashMap<>();
+    private final Map<Long, String> biomes = new HashMap<>();
+    private final Map<String, Set<String>> biomeTags = new HashMap<>();
+    private final Map<Long, Integer> heightmapOverrides = new HashMap<>();
+    private final Map<ResourceId, int[]> bossbars = new LinkedHashMap<>();
+    private final Map<String, Set<String>> teams = new LinkedHashMap<>();
+    private final Map<String, Long> scheduledFunctions = new LinkedHashMap<>();
+    private long dayTime = 1000L;
+    private long gameTime = 1000L;
+    private long randomState = 0x5DEECE66DL;
+    private final Map<String, Long> randomSeqStates = new LinkedHashMap<>();
+
     // Performance counters (excluded from semantic world equality)
     private long scoreMapAccessCount = 0;
     private long snapshotAllocCount = 0;
 
     // === PREDICATE IR V2 ===
-    private long dayTime = 0L;
     private boolean raining = false;
     private boolean thundering = false;
-    private final Map<Long, String> biomes = new HashMap<>();
-    private final Map<String, Set<String>> biomeTags = new HashMap<>();
     private final Map<String, Set<String>> entityTypeTags = new HashMap<>();
     private final Map<Long, Integer> lightLevels = new HashMap<>();
     private final Map<Long, Boolean> skyVisibility = new HashMap<>();
@@ -228,7 +238,7 @@ public final class MockWorld {
     }
     public static boolean matchesPlayerGamemode(MockEntity e, int mask) {
         if (e == null || !"minecraft:player".equals(e.type())) return false;
-        int bit = com.mcfjit.ir.parser.PredicateLowerer.gameModeBit(e.gameMode());
+        int bit = com.mcfjit.ir.parser.PredicateLowerer.gameModeBit(e.gameModeName());
         return bit != 0 && (mask & bit) != 0;
     }
     public static boolean matchesEntityEffects(MockEntity e, List<String> effectIds) {
@@ -583,6 +593,10 @@ public final class MockWorld {
     }
 
     public boolean modifyStoragePath(ResourceId ns, CompiledPath path, StorageOpKind op, NbtValue value) {
+        return modifyStoragePath(ns, path, op, value, 0);
+    }
+
+    public boolean modifyStoragePath(ResourceId ns, CompiledPath path, StorageOpKind op, NbtValue value, int insertIndex) {
         NbtValue.NbtCompound root = getOrCreateStorage(ns);
         if (op == StorageOpKind.REMOVE) {
             return removePath(root, path);
@@ -598,7 +612,7 @@ public final class MockWorld {
             }
             return false;
         }
-        return writePath(root, path, value.deepCopy(), op);
+        return writeCompoundPath(root, path, value.deepCopy(), op, insertIndex);
     }
 
     public static NbtValue readPath(NbtValue root, CompiledPath path) {
@@ -640,6 +654,17 @@ public final class MockWorld {
     }
 
     private static boolean writePath(NbtValue.NbtCompound root, CompiledPath path, NbtValue value, StorageOpKind op) {
+        return writeCompoundPath(root, path, value, op, 0);
+    }
+
+    public static boolean writeCompoundPath(NbtValue.NbtCompound root, CompiledPath path, NbtValue value, StorageOpKind op, int insertIndex) {
+        if (path.isEmpty()) {
+            if (op == StorageOpKind.MERGE && value instanceof NbtValue.NbtCompound cmp) {
+                root.mergeFrom(cmp);
+                return true;
+            }
+            return false;
+        }
         List<CompiledPath.PathSegment> segs = path.segments();
         NbtValue cur = root;
         for (int i = 0; i < segs.size() - 1; i++) {
@@ -692,6 +717,15 @@ public final class MockWorld {
                     list.mutableElements().add(0, value);
                     yield true;
                 }
+                case INSERT -> {
+                    NbtValue ex = cmp.get(fk.key());
+                    NbtValue.NbtList list;
+                    if (ex instanceof NbtValue.NbtList l) list = l;
+                    else { list = new NbtValue.NbtList(); cmp.put(fk.key(), list); }
+                    int pos = insertIndex < 0 ? Math.max(0, list.size() + insertIndex + 1) : Math.min(list.size(), insertIndex);
+                    list.mutableElements().add(pos, value);
+                    yield true;
+                }
                 default -> false;
             };
         }
@@ -702,6 +736,10 @@ public final class MockWorld {
             return true;
         }
         return false;
+    }
+
+    public static boolean removeCompoundPath(NbtValue.NbtCompound root, CompiledPath path) {
+        return removePath(root, path);
     }
 
     private static boolean removePath(NbtValue.NbtCompound root, CompiledPath path) {
@@ -728,6 +766,239 @@ public final class MockWorld {
             }
         }
         return false;
+    }
+
+    // === VANILLA COMMAND COVERAGE ===
+
+    public static float wrapDegrees(float deg) {
+        float f = deg % 360.0f;
+        if (f >= 180.0f) f -= 360.0f;
+        if (f < -180.0f) f += 360.0f;
+        return f == 0.0f ? 0.0f : f;
+    }
+
+    /** Exact Vanilla {@code CommandSourceStack.facing(Vec3)} angle math. */
+    public static float[] computeFacingAngles(
+            MockEntity exec, double sx, double sy, double sz, int anchorBit,
+            double tx, double ty, double tz
+    ) {
+        double oy = sy + (anchorBit == AnchorKind.EYES.flagBit() && exec != null ? exec.eyeHeight() : 0.0);
+        double dx = tx - sx;
+        double dy = ty - oy;
+        double dz = tz - sz;
+        double horiz = Math.sqrt(dx * dx + dz * dz);
+        float pitch = wrapDegrees((float) (-(Math.atan2(dy, horiz) * 57.2957763671875)));
+        float yaw = wrapDegrees((float) (Math.atan2(dz, dx) * 57.2957763671875) - 90.0f);
+        return new float[]{yaw, pitch};
+    }
+
+    public static NbtValue sliceNbtString(NbtValue src, Integer startOpt, Integer endOpt) {
+        if (src == null) return null;
+        String s = src.asString();
+        int len = s.length();
+        int start = startOpt == null ? 0 : (startOpt < 0 ? len + startOpt : startOpt);
+        int end = endOpt == null ? len : (endOpt < 0 ? len + endOpt : endOpt);
+        if (start < 0 || end > len || start > end) return null;
+        return new NbtValue.NbtString(s.substring(start, end));
+    }
+
+    public NbtValue.NbtCompound getBlockData(int x, int y, int z) {
+        return blockData.get(packBlockPos(x, y, z));
+    }
+
+    public NbtValue.NbtCompound getOrCreateBlockData(int x, int y, int z) {
+        return blockData.computeIfAbsent(packBlockPos(x, y, z), k -> new NbtValue.NbtCompound());
+    }
+
+    public void setBlockData(int x, int y, int z, NbtValue.NbtCompound data) {
+        blockData.put(packBlockPos(x, y, z), data.deepCopy());
+    }
+
+    public boolean matchesBiome(double x, double y, double z, String biomeOrTag) {
+        String actual = biomes.getOrDefault(packBlockPos((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z)), "minecraft:plains");
+        if (biomeOrTag.startsWith("#")) {
+            Set<String> members = biomeTags.get(ResourceId.parse(biomeOrTag).toString());
+            return members != null && members.contains(actual);
+        }
+        return actual.equals(ResourceId.parse(biomeOrTag).toString());
+    }
+
+    public void setHeightmapY(int typeOrd, int bx, int bz, int y) {
+        heightmapOverrides.put((((long) typeOrd) << 56) ^ packChunk(bx, bz), y);
+    }
+
+    public double getHeightmapY(int typeOrd, double x, double z) {
+        int bx = (int) Math.floor(x);
+        int bz = (int) Math.floor(z);
+        Integer ov = heightmapOverrides.get((((long) typeOrd) << 56) ^ packChunk(bx, bz));
+        if (ov != null) return ov;
+        int maxY = -64;
+        for (var e : blocks.entrySet()) {
+            long k = e.getKey();
+            int ex = (int) (k >> 38);
+            int ez = (int) ((k << 26) >> 38);
+            int ey = (int) ((k << 52) >> 52);
+            if (ex == bx && ez == bz && ey + 1 > maxY) {
+                maxY = ey + 1;
+            }
+        }
+        return maxY;
+    }
+
+    public int checkBlocksRegion(double sx1, double sy1, double sz1, double sx2, double sy2, double sz2,
+                                 double dx, double dy, double dz, boolean masked) {
+        int x1 = (int) Math.floor(sx1), y1 = (int) Math.floor(sy1), z1 = (int) Math.floor(sz1);
+        int x2 = (int) Math.floor(sx2), y2 = (int) Math.floor(sy2), z2 = (int) Math.floor(sz2);
+        int minX = Math.min(x1, x2), maxX = Math.max(x1, x2);
+        int minY = Math.min(y1, y2), maxY = Math.max(y1, y2);
+        int minZ = Math.min(z1, z2), maxZ = Math.max(z1, z2);
+        int ox = (int) Math.floor(dx), oy = (int) Math.floor(dy), oz = (int) Math.floor(dz);
+        int count = 0;
+        for (int z = minZ; z <= maxZ; z++) {
+            for (int y = minY; y <= maxY; y++) {
+                for (int x = minX; x <= maxX; x++) {
+                    String src = getBlock(x, y, z);
+                    if (masked && src.equals("minecraft:air")) continue;
+                    String dst = getBlock(ox + (x - minX), oy + (y - minY), oz + (z - minZ));
+                    if (!src.equals(dst)) return 0;
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
+    public boolean setBlockWithMode(double x, double y, double z, String blockSpec, int mode) {
+        int bx = (int) Math.floor(x), by = (int) Math.floor(y), bz = (int) Math.floor(z);
+        if (mode == 2 && !getBlock(bx, by, bz).equals("minecraft:air")) {
+            return false;
+        }
+        String baseBlock = blockSpec;
+        int br = baseBlock.indexOf('[');
+        if (br > 0) baseBlock = baseBlock.substring(0, br);
+        int cb = baseBlock.indexOf('{');
+        if (cb > 0) baseBlock = baseBlock.substring(0, cb);
+        setBlock(bx, by, bz, baseBlock);
+        return true;
+    }
+
+    public int resetAllScores(String holderOrWildcard, String optObjective) {
+        scoreMapAccessCount++;
+        boolean wildcard = "*".equals(holderOrWildcard);
+        int removed = 0;
+        if (optObjective != null && !optObjective.isEmpty()) {
+            Map<String, Integer> map = scores.get(optObjective);
+            if (map == null) return 0;
+            if (wildcard) {
+                removed = map.size();
+                map.clear();
+            } else if (map.remove(holderOrWildcard) != null) {
+                removed = 1;
+            }
+            return removed;
+        }
+        for (Map<String, Integer> map : scores.values()) {
+            if (wildcard) {
+                removed += map.size();
+                map.clear();
+            } else if (map.remove(holderOrWildcard) != null) {
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    public Integer triggerScore(String holder, String obj, int mode, int val) {
+        String key = holder + "|" + obj;
+        if (!enabledTriggers.remove(key)) return null;
+        int cur = getScore(holder, obj);
+        int next = mode == 2 ? val : cur + val;
+        setScore(holder, obj, next);
+        return next;
+    }
+
+    public int[] getBossbar(ResourceId id) {
+        return bossbars.get(id);
+    }
+
+    public int[] getOrCreateBossbar(ResourceId id) {
+        return bossbars.computeIfAbsent(id, k -> new int[]{0, 100, 1});
+    }
+
+    public Map<ResourceId, int[]> bossbars() { return bossbars; }
+
+    public int joinTeam(String teamName, List<String> members) {
+        Set<String> set = teams.computeIfAbsent(teamName, k -> new LinkedHashSet<>());
+        int added = 0;
+        for (String m : members) {
+            for (Set<String> other : teams.values()) other.remove(m);
+            if (set.add(m)) added++;
+        }
+        return added;
+    }
+
+    public int leaveTeam(List<String> members) {
+        int removed = 0;
+        for (String m : members) {
+            for (Set<String> s : teams.values()) {
+                if (s.remove(m)) removed++;
+            }
+        }
+        return removed;
+    }
+
+    public int emptyTeam(String teamName) {
+        Set<String> s = teams.get(teamName);
+        if (s == null) return 0;
+        int n = s.size();
+        s.clear();
+        return n;
+    }
+
+    public long scheduleFunction(ResourceId id, boolean isTag, int delayTicks, boolean replace) {
+        if (delayTicks <= 0) return -1L;
+        String key = (isTag ? "#" : "") + id;
+        long trigger = gameTime + delayTicks;
+        scheduledFunctions.put(key, trigger);
+        return trigger;
+    }
+
+    public int scheduleClear(ResourceId id, boolean isTag) {
+        String key = (isTag ? "#" : "") + id;
+        return scheduledFunctions.remove(key) != null ? 1 : 0;
+    }
+
+    public Map<String, Long> scheduledFunctions() { return scheduledFunctions; }
+
+    public void setGameTime(long t) { this.gameTime = t; }
+
+    public int queryTime(int kind) {
+        return switch (kind) {
+            case 0 -> (int) (dayTime % 24000L);
+            case 1 -> (int) (gameTime % 2147483647L);
+            case 2 -> (int) ((dayTime / 24000L) % 2147483647L);
+            default -> 0;
+        };
+    }
+
+    public Integer nextRandom(int min, int max, boolean hasMin, boolean hasMax, String seqId) {
+        int lo = hasMin ? min : Integer.MIN_VALUE;
+        int hi = hasMax ? max : Integer.MAX_VALUE;
+        long span = (long) hi - (long) lo;
+        if (span <= 0L || span >= 2147483647L) return null;
+        long s;
+        if (seqId != null && !seqId.isEmpty()) {
+            String k = ResourceId.parse(seqId).toString();
+            s = randomSeqStates.getOrDefault(k, k.hashCode() * 0x9E3779B97F4A7C15L ^ 0xBF58476D1CE4E5B9L);
+            s = (s * 6364136223846793005L) + 1442695040888963407L;
+            randomSeqStates.put(k, s);
+        } else {
+            randomState = (randomState * 6364136223846793005L) + 1442695040888963407L;
+            s = randomState;
+        }
+        int bound = (int) (span + 1L);
+        int r = Math.floorMod((int) (s >>> 33), bound);
+        return lo + r;
     }
 
     // ---- Opaque Action Log & Hook ----
@@ -775,16 +1046,25 @@ public final class MockWorld {
         copy.opaqueLog.addAll(this.opaqueLog);
         copy.opaqueHandler = this.opaqueHandler;
         // === PREDICATE IR V2 ===
-        copy.dayTime = this.dayTime;
         copy.raining = this.raining;
         copy.thundering = this.thundering;
-        copy.biomes.putAll(this.biomes);
-        for (var e : this.biomeTags.entrySet()) copy.biomeTags.put(e.getKey(), new LinkedHashSet<>(e.getValue()));
         for (var e : this.entityTypeTags.entrySet()) copy.entityTypeTags.put(e.getKey(), new LinkedHashSet<>(e.getValue()));
         copy.lightLevels.putAll(this.lightLevels);
         copy.skyVisibility.putAll(this.skyVisibility);
         copy.smokeyPositions.addAll(this.smokeyPositions);
         copy.inlinePredicateHandler = this.inlinePredicateHandler;
+        // === VANILLA COMMAND COVERAGE ===
+        for (var e : this.blockData.entrySet()) copy.blockData.put(e.getKey(), e.getValue().deepCopy());
+        copy.biomes.putAll(this.biomes);
+        for (var e : this.biomeTags.entrySet()) copy.biomeTags.put(e.getKey(), new LinkedHashSet<>(e.getValue()));
+        copy.heightmapOverrides.putAll(this.heightmapOverrides);
+        for (var e : this.bossbars.entrySet()) copy.bossbars.put(e.getKey(), Arrays.copyOf(e.getValue(), e.getValue().length));
+        for (var e : this.teams.entrySet()) copy.teams.put(e.getKey(), new LinkedHashSet<>(e.getValue()));
+        copy.scheduledFunctions.putAll(this.scheduledFunctions);
+        copy.dayTime = this.dayTime;
+        copy.gameTime = this.gameTime;
+        copy.randomState = this.randomState;
+        copy.randomSeqStates.putAll(this.randomSeqStates);
         return copy;
     }
 
@@ -832,6 +1112,26 @@ public final class MockWorld {
         }
         if (!this.blockItemSlots.equals(other.blockItemSlots)) {
             throw new AssertionError("Block item slots differ!\nExpected: " + this.blockItemSlots + "\nActual:   " + other.blockItemSlots);
+        }
+        if (!this.blockData.equals(other.blockData)) {
+            throw new AssertionError("Block data differs!\nExpected: " + this.blockData + "\nActual:   " + other.blockData);
+        }
+        if (this.bossbars.size() != other.bossbars.size()) {
+            throw new AssertionError("Bossbars differ!");
+        }
+        for (var e : this.bossbars.entrySet()) {
+            if (!Arrays.equals(e.getValue(), other.bossbars.get(e.getKey()))) {
+                throw new AssertionError("Bossbar " + e.getKey() + " differs!");
+            }
+        }
+        if (!this.teams.equals(other.teams)) {
+            throw new AssertionError("Teams differ!\nExpected: " + this.teams + "\nActual:   " + other.teams);
+        }
+        if (!this.scheduledFunctions.equals(other.scheduledFunctions)) {
+            throw new AssertionError("Scheduled functions differ!\nExpected: " + this.scheduledFunctions + "\nActual:   " + other.scheduledFunctions);
+        }
+        if (this.randomState != other.randomState || !this.randomSeqStates.equals(other.randomSeqStates)) {
+            throw new AssertionError("Random state differs!");
         }
     }
 

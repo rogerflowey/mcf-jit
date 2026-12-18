@@ -24,7 +24,10 @@ public sealed interface StateLoc permits
         StateLoc.EntityField,
         StateLoc.EntityTag,
         StateLoc.EntityPath,
-        StateLoc.Block {
+        StateLoc.Block,
+        // === VANILLA COMMAND COVERAGE ===
+        StateLoc.BlockPath,
+        StateLoc.Bossbar {
 
     // 5D Execution Context bitmasks
     int CTX_EXECUTOR_MASK = 1 << 0;
@@ -117,6 +120,18 @@ public sealed interface StateLoc permits
         public Block { Objects.requireNonNull(pos, "pos"); }
     }
 
+    // === VANILLA COMMAND COVERAGE ===
+    record BlockPath(CoordExpr pos, CompiledPath path) implements StateLoc {
+        public BlockPath {
+            Objects.requireNonNull(pos, "pos");
+            Objects.requireNonNull(path, "path");
+        }
+    }
+
+    record Bossbar(ResourceId id, boolean isMax) implements StateLoc {
+        public Bossbar { Objects.requireNonNull(id, "id"); }
+    }
+
     /**
      * Returns the canonical {@link ValueType} stored at this location.
      */
@@ -138,6 +153,8 @@ public sealed interface StateLoc permits
             case EntityTag ignored -> ValueType.BOOL;
             case EntityPath ignored -> ValueType.NBT;
             case Block ignored -> ValueType.OBJECT;
+            case BlockPath ignored -> ValueType.NBT;
+            case Bossbar ignored -> ValueType.INT;
         };
     }
 
@@ -175,6 +192,14 @@ public sealed interface StateLoc permits
                 yield new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                         true, false, false, false);
             }
+            case BlockPath bp -> {
+                int ctx = CTX_DIM_MASK;
+                if (bp.pos().readsPosition()) ctx |= CTX_POS_MASK;
+                if (bp.pos().readsRotation()) ctx |= CTX_ROT_MASK | CTX_ANCHOR_MASK;
+                yield new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                        true, false, false, false);
+            }
+            case Bossbar ignored -> EffectSummary.PURE;
         };
     }
 
@@ -212,6 +237,14 @@ public sealed interface StateLoc permits
                 yield new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                         false, true, false, false);
             }
+            case BlockPath bp -> {
+                int ctx = CTX_DIM_MASK;
+                if (bp.pos().readsPosition()) ctx |= CTX_POS_MASK;
+                if (bp.pos().readsRotation()) ctx |= CTX_ROT_MASK | CTX_ANCHOR_MASK;
+                yield new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                        false, true, false, false);
+            }
+            case Bossbar ignored -> EffectSummary.PURE;
         };
     }
 

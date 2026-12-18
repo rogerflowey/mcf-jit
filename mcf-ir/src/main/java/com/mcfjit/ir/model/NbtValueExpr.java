@@ -12,6 +12,8 @@ public sealed interface NbtValueExpr permits
         NbtValueExpr.Literal,
         NbtValueExpr.FromStorage,
         NbtValueExpr.FromEntity,
+        NbtValueExpr.FromBlock,
+        NbtValueExpr.StringSlice,
         NbtValueExpr.MacroParam,
         NbtValueExpr.MacroTemplateCompound,
         NbtValueExpr.MacroTemplateList,
@@ -37,7 +39,24 @@ public sealed interface NbtValueExpr permits
         }
     }
 
-    record MacroParam(String paramName) implements NbtValueExpr {
+    // === VANILLA COMMAND COVERAGE ===
+    record FromBlock(CoordExpr pos, CompiledPath path) implements NbtValueExpr {
+        public FromBlock {
+            Objects.requireNonNull(pos, "pos");
+            Objects.requireNonNull(path, "path");
+        }
+    }
+
+    record StringSlice(NbtValueExpr source, Expr start, Expr end) implements NbtValueExpr {
+        public StringSlice {
+            Objects.requireNonNull(source, "source");
+        }
+    }
+
+    record MacroParam(String paramName, NumericType numericHint) implements NbtValueExpr {
+        public MacroParam(String paramName) {
+            this(paramName, null);
+        }
         public MacroParam { Objects.requireNonNull(paramName, "paramName"); }
     }
 

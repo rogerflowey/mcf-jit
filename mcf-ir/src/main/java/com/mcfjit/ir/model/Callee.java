@@ -11,6 +11,7 @@ import java.util.Objects;
 public sealed interface Callee permits
         Callee.Direct,
         Callee.Tag,
+        Callee.TagMacro,
         Callee.ParamMacro,
         Callee.DynamicMacro {
 
@@ -23,6 +24,25 @@ public sealed interface Callee permits
 
     record Tag(ResourceId tagId) implements Callee {
         public Tag { Objects.requireNonNull(tagId, "tagId"); }
+        @Override public ResourceId targetId() { return tagId; }
+    }
+
+    // === VANILLA COMMAND COVERAGE ===
+    /** Function tag call with macro arguments ({@code function #ns:tag {...}} or {@code with storage/entity/block ...}). */
+    record TagMacro(
+            ResourceId tagId,
+            List<String> boundArgNames,
+            ResourceId argStorageNs,
+            CompiledPath argStoragePath,
+            EntityRef argEntityTarget,
+            CompiledPath argEntityPath,
+            CoordExpr argBlockPos,
+            CompiledPath argBlockPath
+    ) implements Callee {
+        public TagMacro {
+            Objects.requireNonNull(tagId, "tagId");
+            boundArgNames = List.copyOf(boundArgNames == null ? List.of() : boundArgNames);
+        }
         @Override public ResourceId targetId() { return tagId; }
     }
 

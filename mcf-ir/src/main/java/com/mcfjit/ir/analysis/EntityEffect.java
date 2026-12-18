@@ -89,6 +89,12 @@ public final class EntityEffect {
         return new EntityEffect(typeMask, 0L, tags, Set.of(), false, false, fieldMask, 0L, false, false, nonSelf);
     }
 
+    // === VANILLA COMMAND COVERAGE ===
+    /** Typed entity spawn: proves spawning a {@code marker} / {@code item_display} cannot alias {@code @a} or unrelated types. */
+    public static EntityEffect spawnType(long typeMask) {
+        return new EntityEffect(0L, typeMask, Set.of(), Set.of(), false, false, 0L, 0L, true, false, true);
+    }
+
     public EntityEffect merge(EntityEffect other) {
         if (this == NONE) return other;
         if (other == NONE) return this;

@@ -27,12 +27,13 @@ class ParserAndPackTest {
                 execute store result score #out2 obj if score #cond obj matches 1 run scoreboard players get #a obj
                 execute as @e[type=item_display,tag=bone] at @s run data merge entity @s {NoGravity:1b,Invulnerable:1b}
                 say hello world
+                gamerule doDaylightCycle false
                 """;
         McFunctionParser parser = new McFunctionParser();
         IrFunction fn = parser.parseFunction(ResourceId.parse("demo:test"), src);
 
         assertEquals(FunctionKind.PLAIN, fn.kind());
-        assertEquals(6, fn.body().ops().size());
+        assertEquals(7, fn.body().ops().size());
 
         // Line 4: if ... store -> If wraps CaptureResult
         IrOp.If g = assertInstanceOf(IrOp.If.class, fn.body().ops().get(2));
@@ -42,10 +43,15 @@ class ParserAndPackTest {
         IrOp.CaptureResult s = assertInstanceOf(IrOp.CaptureResult.class, fn.body().ops().get(3));
         assertInstanceOf(IrOp.If.class, s.body().ops().get(0));
 
-        // Unrecognized command lifts to declarative Intrinsic(OPAQUE_ACTION)
-        IrOp.Intrinsic opaque = assertInstanceOf(IrOp.Intrinsic.class, fn.body().ops().get(5));
+        // Non-mutating chat command lifts to declarative VisualAudio op (non-barrier)
+        IrOp.Intrinsic sayOp = assertInstanceOf(IrOp.Intrinsic.class, fn.body().ops().get(5));
+        assertEquals(OpRegistry.visualAudioFor(VisualAudioKind.SAY), sayOp.desc());
+        assertEquals("say hello world", ((Expr.Const) sayOp.args().get(1)).value());
+
+        // Tier-3 admin command lifts to declarative Intrinsic(OPAQUE_ACTION)
+        IrOp.Intrinsic opaque = assertInstanceOf(IrOp.Intrinsic.class, fn.body().ops().get(6));
         assertEquals(OpRegistry.OPAQUE_ACTION, opaque.desc());
-        assertEquals("say hello world", ((Expr.Const) opaque.args().get(0)).value());
+        assertEquals("gamerule doDaylightCycle false", ((Expr.Const) opaque.args().get(0)).value());
     }
 
     @Test

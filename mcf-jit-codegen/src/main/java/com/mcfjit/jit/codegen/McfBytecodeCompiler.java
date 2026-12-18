@@ -1937,6 +1937,15 @@ public final class McfBytecodeCompiler {
                 mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "invokeDynamicMacro",
                         "(" + abi.execStateDesc() + abi.levelDesc() + "Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V", false);
             }
+            case Callee.TagMacro tm -> {
+                mv.visitVarInsn(ALOAD, L_STATE);
+                mv.visitVarInsn(ALOAD, L_LEVEL);
+                emitConstDynamic(mv, c.pool.add(ci.macroDesc()), "Ljava/lang/Object;");
+                emitMacroArgsOrNull(c);
+                emitConstDynamic(mv, c.paramNamesConstId, "Ljava/lang/Object;");
+                mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "invokeTagMacro",
+                        "(" + abi.execStateDesc() + abi.levelDesc() + "Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V", false);
+            }
         }
         if (!ci.captureResult()) emitClearStateReturn(c);
     }
@@ -2153,10 +2162,9 @@ public final class McfBytecodeCompiler {
             }
             case Expr.Load ld -> emitLoadAsFloat(c, ld.loc());
             case Expr.Unary u when u.op() == Expr.UnaryOp.NEG -> { emitExprAsFloat(c, u.operand()); mv.visitInsn(FNEG); }
-            // === PREDICATE IR V2 ===
             case Expr.Unary u when u.op() == Expr.UnaryOp.TO_FLOAT -> {
-                if (u.operand().type() == ValueType.INT) { emitExprAsInt(c, u.operand()); mv.visitInsn(I2F); }
-                else if (u.operand().type() == ValueType.DOUBLE) { emitExprAsDouble(c, u.operand()); mv.visitInsn(D2F); }
+                if (u.operand().type() == ValueType.DOUBLE) { emitExprAsDouble(c, u.operand()); mv.visitInsn(D2F); }
+                else if (u.operand().type() == ValueType.INT) { emitExprAsInt(c, u.operand()); mv.visitInsn(I2F); }
                 else emitExprAsFloat(c, u.operand());
             }
             case Expr.Binary b -> {
@@ -2168,6 +2176,11 @@ public final class McfBytecodeCompiler {
                     case MUL -> mv.visitInsn(FMUL);
                     default -> mv.visitInsn(FADD);
                 }
+            }
+            case Expr.Query q -> {
+                emitGenericOpDescCall(c, q.desc(), q.args());
+                if (q.type() == ValueType.DOUBLE) mv.visitInsn(D2F);
+                else if (q.type() == ValueType.INT) mv.visitInsn(I2F);
             }
             default -> { emitExprAsDouble(c, expr); mv.visitInsn(D2F); }
         }

@@ -212,6 +212,7 @@ public final class ContextLivenessAnalysis {
                         }
                         yield acc;
                     }
+                    case Callee.TagMacro ignored -> BIT_ALL;
                     case Callee.ParamMacro pm -> {
                         int m = fnLive.getOrDefault(pm.target(), BIT_ALL);
                         if (pm.argEntityTarget() != null) {

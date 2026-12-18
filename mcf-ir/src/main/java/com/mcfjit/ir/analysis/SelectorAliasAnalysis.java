@@ -98,7 +98,8 @@ public final class SelectorAliasAnalysis {
         if (bodyEffects.opaqueWorldBarrier()) return true;
 
         EntityEffect ent = bodyEffects.entities();
-        if (ent.spawnsEntities() || ent.killsEntities()) return true;
+        if (ent.killsEntities()) return true;
+        if (ent.spawnsEntities() && (ent.writeTypeMask() & selector.entityTypeMask()) != 0L) return true;
 
         if (selector.readsTags()) {
             if (ent.writeAllTags()) return true;

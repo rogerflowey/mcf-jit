@@ -359,6 +359,25 @@ public final class EffectAnalyzer {
                 }
                 yield tagAcc;
             }
+            case Callee.TagMacro tm -> {
+                List<ResourceId> targets = pack.tagTargets(tm.tagId());
+                EffectSummary tmAcc = targets.isEmpty() ? EffectSummary.OPAQUE_BARRIER : EffectSummary.PURE;
+                for (ResourceId tid : targets) {
+                    tmAcc = tmAcc.merge(fnMap.getOrDefault(tid, EffectSummary.OPAQUE_BARRIER));
+                }
+                if (tm.argStorageNs() != null && tm.argStoragePath() != null) {
+                    tmAcc = tmAcc.merge(new StateLoc.Storage(tm.argStorageNs(), tm.argStoragePath()).readEffect());
+                }
+                if (tm.argEntityTarget() != null) {
+                    tmAcc = tmAcc.merge(new StateLoc.EntityPath(tm.argEntityTarget(),
+                            tm.argEntityPath() == null ? CompiledPath.ROOT : tm.argEntityPath()).readEffect());
+                }
+                if (tm.argBlockPos() != null) {
+                    tmAcc = tmAcc.merge(new StateLoc.BlockPath(tm.argBlockPos(),
+                            tm.argBlockPath() == null ? CompiledPath.ROOT : tm.argBlockPath()).readEffect());
+                }
+                yield tmAcc;
+            }
             case Callee.ParamMacro pm -> {
                 EffectSummary pmAcc = fnMap.getOrDefault(pm.target(), EffectSummary.OPAQUE_BARRIER);
                 if (pm.argStorageNs() != null && pm.argStoragePath() != null) {
@@ -465,6 +484,10 @@ public final class EffectAnalyzer {
             case NbtValueExpr.None ignored -> EffectSummary.PURE;
             case NbtValueExpr.FromStorage fs -> new StateLoc.Storage(fs.ns(), fs.path()).readEffect();
             case NbtValueExpr.FromEntity fe -> new StateLoc.EntityPath(fe.target(), fe.path()).readEffect();
+            case NbtValueExpr.FromBlock fb -> new StateLoc.BlockPath(fb.pos(), fb.path()).readEffect();
+            case NbtValueExpr.StringSlice ss -> analyzeNbtExpr(ss.source())
+                    .merge(analyzeExprStatic(ss.start(), null))
+                    .merge(analyzeExprStatic(ss.end(), null));
             case NbtValueExpr.MacroTemplateCompound c -> {
                 EffectSummary acc = EffectSummary.PURE;
                 for (NbtValueExpr v : c.entries().values()) acc = acc.merge(analyzeNbtExpr(v));
@@ -510,5 +533,24 @@ public final class EffectAnalyzer {
         if (ref instanceof EntityRef.Self) return false;
         if (ref instanceof EntityRef.EntityLocal el) return !el.isSelfEntity();
         return true;
+    }
+
+    // === VANILLA COMMAND COVERAGE ===
+    public static boolean canBePlayer(EntityRef ref) {
+        if (ref instanceof EntityRef.SingleSelector ss) {
+            SelectorPlan sp = ss.selector();
+            if (sp.entityType() != null && !sp.entityType().contains("#")) {
+                boolean isPlayerType = "minecraft:player".equals(sp.entityType());
+                if (!sp.entityTypeNegated() && !isPlayerType) return false;
+                if (sp.entityTypeNegated() && isPlayerType) return false;
+            }
+        }
+        return true;
+    }
+
+    public static ScoreEffect entityRefScoreEffect(EntityRef ref) {
+        return ref instanceof EntityRef.SingleSelector ss
+                ? selectorReadEffect(ss.selector()).scores()
+                : ScoreEffect.NONE;
     }
 }
