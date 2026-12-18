@@ -25,4 +25,17 @@ public record Region(List<IrOp> ops) {
     public int size() {
         return ops.size();
     }
+
+    /**
+     * Recursively counts all {@link IrOp} nodes in this region and all nested child regions.
+     */
+    public int totalOpCount() {
+        int count = ops.size();
+        for (IrOp op : ops) {
+            for (Region child : op.childRegions()) {
+                count += child.totalOpCount();
+            }
+        }
+        return count;
+    }
 }

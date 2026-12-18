@@ -51,7 +51,8 @@ public final class Mem2RegAndDsePass implements IrPass {
                     continue;
                 }
                 boolean[] changed = new boolean[1];
-                Region fwd = forwardOptimizeRegion(fn.body(), current, effects, false, changed);
+                Region pruned = pruneUnreachableRegion(fn.body(), changed);
+                Region fwd = forwardOptimizeRegion(pruned, current, effects, false, changed);
                 Set<Integer> liveOutLocals = new HashSet<>();
                 Region dse = backwardDseRegion(fwd, 0, liveOutLocals, 0, 0, Set.of(), Set.of(), current, effects, liveness, false, changed);
                 if (changed[0]) anyChanged = true;
@@ -61,6 +62,77 @@ public final class Mem2RegAndDsePass implements IrPass {
             if (!anyChanged) break;
         }
         return current;
+    }
+
+    // ---- Unreachable Post-Terminator Statement Pruning ----
+
+    /**
+     * Returns {@code true} iff every execution path through {@code region} unconditionally
+     * transfers control out via {@link IrOp.Return} or {@link IrOp.LoopControl} (never falling through).
+     */
+    public static boolean regionAlwaysTerminates(Region region) {
+        for (IrOp op : region.ops()) {
+            if (alwaysTerminates(op)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Returns {@code true} iff {@code op} unconditionally terminates its enclosing {@link Region}
+     * (never falls through to a following sibling op).
+     */
+    public static boolean alwaysTerminates(IrOp op) {
+        return switch (op) {
+            case IrOp.Return ignored -> true;
+            case IrOp.LoopControl ignored -> true;
+            case IrOp.CaptureResult cr -> regionAlwaysTerminates(cr.body());
+            case IrOp.If g -> !g.thenBody().isEmpty() && !g.elseBody().isEmpty()
+                    && regionAlwaysTerminates(g.thenBody())
+                    && regionAlwaysTerminates(g.elseBody());
+            case IrOp.Switch sw -> !sw.defaultBody().isEmpty()
+                    && regionAlwaysTerminates(sw.defaultBody())
+                    && sw.cases().stream().allMatch(c -> regionAlwaysTerminates(c.body()));
+            // ForEachEntity may match 0 entities; Loop may break or fall through; WriteState/Call/Intrinsic fall through.
+            case IrOp.ForEachEntity ignored -> false;
+            case IrOp.Loop ignored -> false;
+            case IrOp.WriteState ignored -> false;
+            case IrOp.Call ignored -> false;
+            case IrOp.Intrinsic ignored -> false;
+        };
+    }
+
+    /**
+     * Recursively eliminates all unreachable statements following an unconditional terminator
+     * ({@link IrOp.Return}, {@link IrOp.LoopControl}, or unconditionally terminating nested
+     * {@link IrOp.If}/{@link IrOp.Switch}/{@link IrOp.CaptureResult}) across every nested region
+     * ({@code If}, {@code Switch}, {@code Loop}, {@code ForEachEntity}, {@code CaptureResult}, {@code Return.runBody}).
+     * <p>
+     * Prevents DSE from deleting pre-terminator local definitions (e.g. {@code positioned} context saves)
+     * while leaving dead post-terminator restores referencing those deleted locals.
+     */
+    public static Region pruneUnreachableRegion(Region region, boolean[] changed) {
+        List<IrOp> ops = region.ops();
+        if (ops.isEmpty()) return region;
+        List<IrOp> out = null;
+        for (int i = 0; i < ops.size(); i++) {
+            IrOp orig = ops.get(i);
+            IrOp pruned = orig.mapRegions(child -> pruneUnreachableRegion(child, changed));
+            boolean term = alwaysTerminates(pruned);
+            boolean dropTail = term && (i + 1 < ops.size());
+            if (pruned != orig || dropTail) {
+                if (out == null) {
+                    out = new ArrayList<>(ops.size());
+                    for (int j = 0; j < i; j++) out.add(ops.get(j));
+                }
+                out.add(pruned);
+                if (changed != null) changed[0] = true;
+                if (dropTail) break;
+            } else if (out != null) {
+                out.add(pruned);
+                if (term) break;
+            }
+        }
+        return out == null ? region : new Region(out);
     }
 
     // ---- Promotable Dummy Score Slot Discovery (Frequency-Ranked, Strictly Excludes Criterion Objectives!) ----
@@ -92,7 +164,9 @@ public final class Mem2RegAndDsePass implements IrPass {
     }
 
     private static void collectPromotableRegion(Region region, IrPack pack, Map<ScoreSlot, Integer> out, int weight) {
-        for (IrOp op : region.ops()) {
+        List<IrOp> ops = region.ops();
+        for (int idx = 0; idx < ops.size(); idx++) {
+            IrOp op = ops.get(idx);
             switch (op) {
                 case IrOp.If g -> {
                     collectPromotableExpr(g.cond(), pack, out, weight);
@@ -184,7 +258,9 @@ public final class Mem2RegAndDsePass implements IrPass {
         Map<StateLoc, Integer> savedAliasLocal = new HashMap<>();
         List<IrOp> out = new ArrayList<>(region.ops().size());
 
-        for (IrOp op : region.ops()) {
+        List<IrOp> ops = region.ops();
+        for (int idx = 0; idx < ops.size(); idx++) {
+            IrOp op = ops.get(idx);
             switch (op) {
                 case IrOp.WriteState ws -> {
                     Expr val = foldExpr(substituteKnown(ws.value(), known, pack));
@@ -346,11 +422,15 @@ public final class Mem2RegAndDsePass implements IrPass {
                     known.clear();
                     savedAliasLocal.clear();
                     out.add(new IrOp.Return(val, r.isFail(), r.isRunWrapper(), runR, r.sourceLine()));
+                    if (idx + 1 < ops.size()) changed[0] = true;
+                    return new Region(out);
                 }
                 case IrOp.LoopControl lc -> {
                     known.clear();
                     savedAliasLocal.clear();
                     out.add(lc);
+                    if (idx + 1 < ops.size()) changed[0] = true;
+                    return new Region(out);
                 }
             }
         }
@@ -957,7 +1037,24 @@ public final class Mem2RegAndDsePass implements IrPass {
                 collectExprUsedLocals(ld.lx(), out); collectExprUsedLocals(ld.ly(), out); collectExprUsedLocals(ld.lz(), out);
             }
             case Expr.Vec3 v -> { collectExprUsedLocals(v.x(), out); collectExprUsedLocals(v.y(), out); collectExprUsedLocals(v.z(), out); }
+            case Expr.NbtTemplate nt -> collectNbtExprUsedLocals(nt.template(), out);
             case Expr.Query q -> { for (Expr a : q.args()) collectExprUsedLocals(a, out); }
+            default -> {}
+        }
+    }
+
+    private static void collectNbtExprUsedLocals(NbtValueExpr expr, Set<Integer> out) {
+        if (expr == null) return;
+        switch (expr) {
+            case NbtValueExpr.FromEntity fe -> {
+                if (fe.target() instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
+            }
+            case NbtValueExpr.MacroTemplateCompound c -> {
+                for (NbtValueExpr v : c.entries().values()) collectNbtExprUsedLocals(v, out);
+            }
+            case NbtValueExpr.MacroTemplateList l -> {
+                for (NbtValueExpr v : l.elements()) collectNbtExprUsedLocals(v, out);
+            }
             default -> {}
         }
     }

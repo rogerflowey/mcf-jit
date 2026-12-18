@@ -106,4 +106,65 @@ class ParserAndPackTest {
         IrPack fromZip = parser.parsePack(zipPath);
         assertNotNull(fromZip.function(ResourceId.parse("legacy:main")));
     }
+
+    @Test
+    void parsePackDiscoversPackMcmetaOverlaysInDeclaredOrder(@TempDir Path tmp) throws Exception {
+        // UTF-8 BOM + multiple overlays matching Minecraft 1.20.2-1.21+ overlay layout (e.g. amh.zip)
+        String packMcmeta = "\uFEFF" + """
+                {
+                  "pack": { "pack_format": 16, "description": "Overlay test pack" },
+                  "overlays": {
+                    "entries": [
+                      { "formats": { "min_inclusive": 16, "max_inclusive": 44 }, "directory": "overlay-16-44" },
+                      { "formats": { "min_inclusive": 45, "max_inclusive": 999 }, "directory": "overlay-45-999" },
+                      { "formats": { "min_inclusive": 72, "max_inclusive": 999 }, "directory": "overlay-72-" }
+                    ]
+                  }
+                }
+                """;
+
+        Path zipPath = tmp.resolve("overlay_pack.zip");
+        try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(zipPath))) {
+            writeZipEntry(zos, "pack.mcmeta", packMcmeta);
+            // Base function (will be overridden by overlay-16-44 and overlay-45-999)
+            writeZipEntry(zos, "data/ov/function/shared.mcfunction", "scoreboard players set #ver obj 1\n");
+            writeZipEntry(zos, "data/ov/function/base_only.mcfunction", "scoreboard players set #base obj 10\n");
+            // Overlay 1 (legacy plural `functions/` + `tags/functions/`)
+            writeZipEntry(zos, "overlay-16-44/data/ov/functions/shared.mcfunction", "scoreboard players set #ver obj 16\n");
+            writeZipEntry(zos, "overlay-16-44/data/ov/functions/from_early.mcfunction", "scoreboard players set #early obj 16\n");
+            writeZipEntry(zos, "overlay-16-44/data/minecraft/tags/functions/load.json", "{\"values\": [\"ov:from_early\"]}\n");
+            // Overlay 2 (1.21+ singular `function/` overrides Overlay 1!)
+            writeZipEntry(zos, "overlay-45-999/data/ov/function/shared.mcfunction", "scoreboard players set #ver obj 45\n");
+            writeZipEntry(zos, "overlay-45-999/data/minecraft/tags/function/load.json", "{\"values\": [\"ov:shared\"]}\n");
+            // Overlay 3 (adds a brand new function)
+            writeZipEntry(zos, "overlay-72-/data/ov/function/extra_new.mcfunction", "scoreboard players set #new obj 72\n");
+            // Undeclared overlay directory MUST NOT be loaded!
+            writeZipEntry(zos, "undeclared-overlay/data/ov/function/ignored.mcfunction", "scoreboard players set #bad obj 999\n");
+        }
+
+        McFunctionParser parser = new McFunctionParser();
+        IrPack pack = parser.parsePack(zipPath);
+
+        assertEquals(4, pack.functions().size(), "Expected base + 3 overlay functions, ignoring undeclared dir");
+        assertNotNull(pack.function(ResourceId.parse("ov:base_only")));
+        assertNotNull(pack.function(ResourceId.parse("ov:from_early")));
+        assertNotNull(pack.function(ResourceId.parse("ov:extra_new")));
+        assertNull(pack.function(ResourceId.parse("ov:ignored")), "Undeclared overlay directory must not be loaded");
+
+        // Verify later overlay (`overlay-45-999`) overrode earlier (`overlay-16-44`) and base (`data/`)
+        IrFunction shared = pack.function(ResourceId.parse("ov:shared"));
+        assertNotNull(shared);
+        assertEquals("overlay-45-999/data/ov/function/shared.mcfunction", shared.sourceFile());
+        IrOp.WriteState ws = assertInstanceOf(IrOp.WriteState.class, shared.body().ops().get(0));
+        assertEquals(Expr.Const.ofInt(45), ws.value(), "Later overlay must override earlier overlay and base");
+
+        // Verify tag override in overlay order
+        assertEquals(List.of(ResourceId.parse("ov:shared")), pack.tagTargets(ResourceId.parse("minecraft:load")));
+    }
+
+    private static void writeZipEntry(ZipOutputStream zos, String name, String content) throws Exception {
+        zos.putNextEntry(new ZipEntry(name));
+        zos.write(content.getBytes(StandardCharsets.UTF_8));
+        zos.closeEntry();
+    }
 }

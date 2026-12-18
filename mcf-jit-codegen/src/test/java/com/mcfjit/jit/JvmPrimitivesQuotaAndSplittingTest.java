@@ -226,4 +226,97 @@ class JvmPrimitivesQuotaAndSplittingTest {
         jit.execute(fnId, new JitExecState(), jitWorld, jitWorld.allEntities().get(0), 0, 64, 0, 0, 0);
         interpWorld.assertEquivalentTo(jitWorld);
     }
+
+    @Test
+    void findBellPositionedReturnRunPatternSplitsUnder5500BytesWithZeroDanglingLocals() {
+        // Reproduces the real-world `sky-void-additions` `find_bell` bug pattern (+ top-level positioned
+        // so buildReplayableSplitPlan executes its full liveness + symbolic-replay pass rather than fast-pathing):
+        // 150x `execute if block ~dx ~dy ~dz minecraft:bell positioned ~dx ~dy ~dz run return run function demo:replace_bell`
+        StringBuilder sb = new StringBuilder();
+        sb.append("execute positioned ~ ~1 ~ run scoreboard players set #scan bell 1\n");
+        int count = 0;
+        for (int dx = -2; dx <= 2 && count < 150; dx++) {
+            for (int dy = -2; dy <= 2 && count < 150; dy++) {
+                for (int dz = -3; dz <= 2 && count < 150; dz++) {
+                    sb.append(String.format(
+                            "execute if block ~%d ~%d ~%d minecraft:bell positioned ~%d ~%d ~%d run return run function demo:replace_bell\n",
+                            dx, dy, dz, dx, dy, dz));
+                    count++;
+                }
+            }
+        }
+        assertEquals(150, count);
+
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("bell")
+                .function("demo:replace_bell", """
+                        setblock ~ ~ ~ minecraft:air
+                        scoreboard players add #replaced bell 1
+                        return 42
+                        """)
+                .function("demo:find_bell", sb.toString())
+                .build();
+
+        ResourceId findId = ResourceId.parse("demo:find_bell");
+        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+                IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
+        jit.compileNow(findId);
+        jit.compileNow(ResourceId.parse("demo:replace_bell"));
+
+        // Verify optimized IR contains ZERO dangling post-Return Local references
+        IrFunction optFn = jit.currentPack().function(findId);
+        for (IrOp op : optFn.body().ops()) {
+            if (op instanceof IrOp.If g) {
+                var ops = g.thenBody().ops();
+                assertInstanceOf(IrOp.Return.class, ops.get(ops.size() - 1));
+            }
+        }
+
+        McfBytecodeCompiler.CompiledArtifact art = jit.compiledArtifact(findId);
+        HiddenClassLoader.verifyBytecode(art.bytecode());
+        assertTrue(art.methodCount() > 1, "150x positioned-return-run MUST split into multiple methods, got: " + art.methodCount());
+        for (Map.Entry<String, Integer> e : art.methodBytecodeSizes().entrySet()) {
+            assertTrue(e.getValue() <= McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES,
+                    "Method " + e.getKey() + " exceeded 5500-byte split budget: " + e.getValue() + " B (sizes=" + art.methodBytecodeSizes() + ")");
+        }
+
+        // Differential execution: place a bell at (12, 63, 12) relative to (10, 64, 10) -> offset (+2, -1, +2)
+        MockWorld interpWorld = new MockWorld();
+        interpWorld.spawnEntity("minecraft:player", "P", 10, 64, 10);
+        interpWorld.setBlock(12, 63, 12, "minecraft:bell");
+        MockWorld jitWorld = interpWorld.deepCopy();
+
+        VanillaReferenceInterpreter.ExecResult iRes = new VanillaReferenceInterpreter(pack).execute(
+                findId, interpWorld, interpWorld.allEntities().get(0), 10, 64, 10, 0, 0,
+                VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
+
+        JitExecState st = new JitExecState();
+        jit.execute(findId, st, jitWorld, jitWorld.allEntities().get(0), 10, 64, 10, 0, 0);
+
+        interpWorld.assertEquivalentTo(jitWorld);
+        assertEquals(iRes.hasReturned(), st.hasReturned);
+        assertEquals(iRes.returnSuccess(), st.returnSuccess);
+        assertEquals(iRes.returnValue(), st.returnValue);
+        assertEquals(42, st.returnValue);
+        assertEquals(1, jitWorld.getScore("#replaced", "bell"));
+        assertEquals(1, jitWorld.opaqueLog().size());
+        MockWorld.OpaqueRecord rec = jitWorld.opaqueLog().get(0);
+        assertEquals("setblock ~ ~ ~ minecraft:air", rec.rawText());
+        assertEquals(12.0, rec.x());
+        assertEquals(63.0, rec.y());
+        assertEquals(12.0, rec.z());
+
+        // Also test miss path (no bell present anywhere in scan volume)
+        MockWorld missInterp = new MockWorld();
+        missInterp.spawnEntity("minecraft:player", "P", 10, 64, 10);
+        MockWorld missJit = missInterp.deepCopy();
+        VanillaReferenceInterpreter.ExecResult mRes = new VanillaReferenceInterpreter(pack).execute(
+                findId, missInterp, missInterp.allEntities().get(0), 10, 64, 10, 0, 0,
+                VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
+        JitExecState mSt = new JitExecState();
+        jit.execute(findId, mSt, missJit, missJit.allEntities().get(0), 10, 64, 10, 0, 0);
+        missInterp.assertEquivalentTo(missJit);
+        assertEquals(mRes.hasReturned(), mSt.hasReturned);
+        assertFalse(mSt.hasReturned);
+    }
 }

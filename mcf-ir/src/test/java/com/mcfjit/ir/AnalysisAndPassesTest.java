@@ -204,4 +204,73 @@ class AnalysisAndPassesTest {
         assertTrue(lowered.blocks().stream().flatMap(b -> b.instructions().stream())
                 .anyMatch(i -> i instanceof LoweredInst.IntrinsicInst ii && ii.desc().equals(OpRegistry.OPAQUE_ACTION)));
     }
+
+    @Test
+    void mem2RegPrunesUnreachablePostTerminatorOpsAndLeavesZeroDanglingLocals() {
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .function("demo:replace", "setblock ~ ~ ~ minecraft:air")
+                .function("demo:find_pattern", """
+                        execute if block ~ ~ ~-1 minecraft:bell positioned ~ ~ ~-1 run return run function demo:replace
+                        execute if block ~1 ~ ~ minecraft:bell positioned ~1 ~ ~ run return run function demo:replace
+                        execute as @e[tag=a] positioned ~ ~2 ~ run return 7
+                        """)
+                .build();
+
+        IrPack opt = IrPassPipeline.allEnabled().run(pack);
+        IrFunction fn = opt.function(ResourceId.parse("demo:find_pattern"));
+
+        // Verify ZERO ops appear after Return in any nested region, and ZERO references to Local survive!
+        for (IrOp op : fn.body().ops()) {
+            assertNoOpsAfterTerminator(Region.of(op));
+        }
+        // In the two `if block ... positioned ... run return run` ops, the thenBody must end at Return
+        // with ZERO dangling `WriteState(Ctx.*, Load(Local[deleted]))` restores after Return!
+        IrOp.If firstIf = assertInstanceOf(IrOp.If.class, fn.body().ops().get(0));
+        List<IrOp> thenOps = firstIf.thenBody().ops();
+        assertInstanceOf(IrOp.Return.class, thenOps.get(thenOps.size() - 1));
+        assertFalse(firstIf.thenBody().toString().contains("Local["),
+                "Expected zero dead save locals or dangling post-Return restore reads, got: " + firstIf.thenBody());
+
+        // Also test LoopControl, Switch, and CaptureResult unreachable pruning directly via Region
+        StateLoc.Local saved = new StateLoc.Local(99, ValueType.DOUBLE);
+        Region loopBody = Region.of(
+                new IrOp.WriteState(saved, new Expr.Load(StateLoc.CTX_X, ValueType.DOUBLE), false, 1),
+                new IrOp.WriteState(StateLoc.CTX_X, Expr.Const.ofDouble(1.0), false, 1),
+                new IrOp.LoopControl(IrOp.ControlKind.CONTINUE, false, 1),
+                new IrOp.WriteState(StateLoc.CTX_X, new Expr.Load(saved, ValueType.DOUBLE), false, 1)
+        );
+        Region swCaseBody = Region.of(
+                new IrOp.Return(Expr.Const.ofInt(1), false, false, 2),
+                new IrOp.WriteState(StateLoc.CTX_Y, new Expr.Load(saved, ValueType.DOUBLE), false, 2)
+        );
+        IrFunction synthetic = new IrFunction(
+                ResourceId.parse("demo:synth"),
+                FunctionKind.PLAIN,
+                List.of(),
+                Region.of(
+                        new IrOp.Loop(loopBody, 1),
+                        new IrOp.Switch(Expr.ZERO_INT, List.of(new IrOp.SwitchCase(0, swCaseBody)), Region.EMPTY, 2)
+                ),
+                ConstPool.EMPTY
+        );
+        IrPack synPack = IrPack.builder().addFunction(synthetic).build();
+        IrFunction synOpt = new Mem2RegAndDsePass().run(synPack).function(ResourceId.parse("demo:synth"));
+        assertNoOpsAfterTerminator(synOpt.body());
+        assertFalse(synOpt.body().toString().contains("Local[id=99"),
+                "Dead save/restore around LoopControl/Return must be fully eliminated: " + synOpt.body());
+    }
+
+    private static void assertNoOpsAfterTerminator(Region region) {
+        List<IrOp> ops = region.ops();
+        for (int i = 0; i < ops.size(); i++) {
+            IrOp op = ops.get(i);
+            for (Region child : op.childRegions()) {
+                assertNoOpsAfterTerminator(child);
+            }
+            if (Mem2RegAndDsePass.alwaysTerminates(op)) {
+                assertEquals(ops.size() - 1, i,
+                        "Found unreachable op(s) after terminator " + op + " in " + region);
+            }
+        }
+    }
 }

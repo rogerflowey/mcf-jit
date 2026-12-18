@@ -734,13 +734,30 @@ public final class McfBytecodeCompiler {
     private static void collectRegionFreeUsedLocals(Region r, Set<Integer> out) {
         Set<Integer> live = new HashSet<>();
         List<IrOp> ops = r.ops();
-        for (int i = ops.size() - 1; i >= 0; i--) {
+        // Ignore unreachable statements after any unconditional terminator (even on unoptimized IR!)
+        int effectiveLen = ops.size();
+        for (int i = 0; i < ops.size(); i++) {
+            if (Mem2RegAndDsePass.alwaysTerminates(ops.get(i))) {
+                effectiveLen = i + 1;
+                break;
+            }
+        }
+        for (int i = effectiveLen - 1; i >= 0; i--) {
             IrOp op = ops.get(i);
             if (op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Local l) live.remove(l.id());
             else if (op instanceof IrOp.Intrinsic intr && intr.dstLocal() >= 0) live.remove(intr.dstLocal());
             collectOpFreeUsedLocals(op, live);
         }
         out.addAll(live);
+    }
+
+    private static List<IrOp> truncateAtTopLevelTerminator(List<IrOp> ops) {
+        for (int i = 0; i < ops.size(); i++) {
+            if (Mem2RegAndDsePass.alwaysTerminates(ops.get(i))) {
+                return (i + 1 < ops.size()) ? ops.subList(0, i + 1) : ops;
+            }
+        }
+        return ops;
     }
 
     private CompiledArtifact compileSplitFunction(
@@ -754,7 +771,7 @@ public final class McfBytecodeCompiler {
             LoweredFunction fullLowered,
             int estimatedTotalSize
     ) {
-        List<IrOp> allOps = expandLargeSwitches(fn.body().ops(), 40);
+        List<IrOp> allOps = truncateAtTopLevelTerminator(expandLargeSwitches(fn.body().ops(), 40));
         SplitPlan plan = buildReplayableSplitPlan(allOps, liveness);
         List<int[]> units = plan.unitRanges();
 
@@ -2411,7 +2428,24 @@ public final class McfBytecodeCompiler {
                 collectExprLocals(ld.lx(), out); collectExprLocals(ld.ly(), out); collectExprLocals(ld.lz(), out);
             }
             case Expr.Vec3 v -> { collectExprLocals(v.x(), out); collectExprLocals(v.y(), out); collectExprLocals(v.z(), out); }
+            case Expr.NbtTemplate nt -> collectNbtExprLocals(nt.template(), out);
             case Expr.Query q -> { for (Expr a : q.args()) collectExprLocals(a, out); }
+            default -> {}
+        }
+    }
+
+    private static void collectNbtExprLocals(NbtValueExpr expr, Set<Integer> out) {
+        if (expr == null) return;
+        switch (expr) {
+            case NbtValueExpr.FromEntity fe -> {
+                if (fe.target() instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
+            }
+            case NbtValueExpr.MacroTemplateCompound c -> {
+                for (NbtValueExpr v : c.entries().values()) collectNbtExprLocals(v, out);
+            }
+            case NbtValueExpr.MacroTemplateList l -> {
+                for (NbtValueExpr v : l.elements()) collectNbtExprLocals(v, out);
+            }
             default -> {}
         }
     }
