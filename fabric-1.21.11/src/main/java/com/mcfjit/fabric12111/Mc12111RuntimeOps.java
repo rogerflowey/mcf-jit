@@ -25,6 +25,7 @@ import net.minecraft.commands.execution.Frame;
 import net.minecraft.commands.execution.tasks.BuildContexts;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
+import net.minecraft.core.UUIDUtil;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
@@ -115,6 +116,7 @@ public final class Mc12111RuntimeOps {
     private static final int MACRO_CACHE_SHARDS = 16;
     private static final int MACRO_CACHE_PER_SHARD = 256;
     private static final int OPAQUE_CACHE_MAX = 4096;
+    private static final int DATA_GET_ENTITY_CACHE_MAX = 2048;
 
     // Monotonic cache epoch incremented on /reload so ThreadLocal caches reset lazily with 0 locks
     private static volatile long CACHE_EPOCH = 1L;
@@ -137,6 +139,13 @@ public final class Mc12111RuntimeOps {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<String, ContextChain<CommandSourceStack>> eldest) {
                     return size() > OPAQUE_CACHE_MAX;
+                }
+            });
+    private static final Map<String, ParsedDataGetEntity> DATA_GET_ENTITY_CACHE =
+            Collections.synchronizedMap(new LinkedHashMap<>(128, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, ParsedDataGetEntity> eldest) {
+                    return size() > DATA_GET_ENTITY_CACHE_MAX;
                 }
             });
 
@@ -192,9 +201,22 @@ public final class Mc12111RuntimeOps {
         PREDICATE_CACHE.clear();
         ITEM_PRED_CACHE.clear();
         OPAQUE_CMD_CACHE.clear();
+        DATA_GET_ENTITY_CACHE.clear();
         for (Map<String, ContextChain<CommandSourceStack>> shard : MACRO_CMD_CACHE) {
             shard.clear();
         }
+    }
+
+    public static long getFilteredEntityNbtReads() {
+        return EntityNbtFilterBridge.getFilteredEntityNbtReads();
+    }
+
+    public static long getFilteredEntityNbtPredicates() {
+        return EntityNbtFilterBridge.getFilteredEntityNbtPredicates();
+    }
+
+    public static long getUnfilteredEntityNbtFallbacks() {
+        return EntityNbtFilterBridge.getUnfilteredEntityNbtFallbacks();
     }
 
     private Mc12111RuntimeOps() {}
@@ -687,9 +709,18 @@ public final class Mc12111RuntimeOps {
     }
 
     /**
-     * Gap 5: Compiles literal {@code nbt={...}} / {@code nbt=!{...}} selector predicates into direct
-     * Java entity field checks (zero {@code Entity.saveWithoutId} allocation per entity!) whenever all
-     * keys in the compound are supported hot fields. Returns {@code null} to fall back to Vanilla cleanly.
+     * Compiles literal {@code nbt={...}} / {@code nbt=!{...}} selector predicates using:
+     * <ol>
+     *   <li>Empty compound {@code {}} &rarr; instant {@code true} without calling {@code saveWithoutId}.</li>
+     *   <li>Universal base-{@link Entity} primitive fields ({@code OnGround}, {@code Invulnerable}, {@code Fire},
+     *       {@code Air}, {@code NoGravity}, {@code Silent}, {@code Glowing}, {@code Tags}, {@code UUID}) &rarr;
+     *       zero-allocation direct checks matching {@code Entity.saveWithoutId} bit-for-bit.</li>
+     *   <li>ALL remaining keys (any subclass/nested/modded NBT such as {@code VillagerData}, {@code Offers},
+     *       {@code Inventory}, {@code SelectedItem}, {@code Item}, {@code Health}, {@code data}, etc.) &rarr;
+     *       general {@link FilteringValueOutput} via {@link EntityNbtFilterBridge} + {@link NbtUtils#compareNbt},
+     *       guaranteeing 100% bit-exact Vanilla {@link net.minecraft.advancements.criterion.NbtPredicate} parity
+     *       without ever falling back to full unfiltered {@code Entity.saveWithoutId}!</li>
+     * </ol>
      */
     private static FastNbtFilter tryCompileFastNbtFilter(String rawVal) {
         boolean negated = rawVal.startsWith("!");
@@ -704,12 +735,27 @@ public final class Mc12111RuntimeOps {
         if (cmp.isEmpty()) return new FastNbtFilter(negated, e -> true);
 
         List<Predicate<Entity>> checks = new ArrayList<>(cmp.size());
+        CompoundTag filteredRemainder = null;
         for (String key : cmp.keySet()) {
             Tag expected = cmp.get(key);
             if (expected == null) return null;
-            Predicate<Entity> check = compileSingleFastNbtFieldCheck(key, expected);
-            if (check == null) return null;
-            checks.add(check);
+            Predicate<Entity> baseCheck = compileBaseEntityNbtFieldCheck(key, expected);
+            if (baseCheck != null) {
+                checks.add(baseCheck);
+            } else {
+                if (filteredRemainder == null) filteredRemainder = new CompoundTag();
+                filteredRemainder.put(key, expected);
+            }
+        }
+        if (filteredRemainder != null && !filteredRemainder.isEmpty()) {
+            final CompoundTag rem = filteredRemainder;
+            if (rem.size() == 1) {
+                final String singleKey = rem.keySet().iterator().next();
+                checks.add(e -> EntityNbtFilterBridge.matchesNbtPredicateSingle(e, rem, singleKey));
+            } else {
+                final Set<String> wantedKeys = Set.copyOf(rem.keySet());
+                checks.add(e -> EntityNbtFilterBridge.matchesNbtPredicateMulti(e, rem, wantedKeys));
+            }
         }
         Predicate<Entity> combined = checks.size() == 1 ? checks.get(0) : e -> {
             for (int i = 0; i < checks.size(); i++) {
@@ -720,88 +766,72 @@ public final class Mc12111RuntimeOps {
         return new FastNbtFilter(negated, combined);
     }
 
-    private static Predicate<Entity> compileSingleFastNbtFieldCheck(String key, Tag expected) {
+    /**
+     * Direct base-{@link Entity} primitive checks with 100% parity to {@code Entity.saveWithoutId(ValueOutput)}
+     * and {@link NbtUtils#compareNbt}. Returns {@code null} for any non-base or ambiguous tag so the caller
+     * routes it through general {@link FilteringValueOutput}.
+     */
+    private static Predicate<Entity> compileBaseEntityNbtFieldCheck(String key, Tag expected) {
         return switch (key) {
             case "OnGround" -> {
-                if (!(expected instanceof ByteTag bt)) yield null;
-                boolean want = bt.byteValue() != 0;
-                yield e -> e.onGround() == want;
-            }
-            case "NoAI" -> {
-                if (!(expected instanceof ByteTag bt)) yield null;
-                boolean want = bt.byteValue() != 0;
-                yield e -> (e instanceof Mob m) && (m.isNoAi() == want);
-            }
-            case "NoGravity" -> {
-                if (!(expected instanceof ByteTag bt)) yield null;
-                boolean want = bt.byteValue() != 0;
-                yield e -> e.isNoGravity() == want;
+                if (!(expected instanceof ByteTag bt)) yield e -> false;
+                byte bv = bt.byteValue();
+                if (bv == 1) yield Entity::onGround;
+                if (bv == 0) yield e -> !e.onGround();
+                yield e -> false;
             }
             case "Invulnerable" -> {
-                if (!(expected instanceof ByteTag bt)) yield null;
-                boolean want = bt.byteValue() != 0;
-                yield e -> e.isInvulnerable() == want;
+                if (!(expected instanceof ByteTag bt)) yield e -> false;
+                byte bv = bt.byteValue();
+                if (bv == 1) yield Entity::isInvulnerable;
+                if (bv == 0) yield e -> !e.isInvulnerable();
+                yield e -> false;
+            }
+            case "NoGravity" -> {
+                // Entity.saveWithoutId ONLY writes NoGravity when true (ByteTag 1b)
+                if (expected instanceof ByteTag bt && bt.byteValue() == 1) yield Entity::isNoGravity;
+                yield e -> false;
             }
             case "Silent" -> {
-                if (!(expected instanceof ByteTag bt)) yield null;
-                boolean want = bt.byteValue() != 0;
-                yield e -> e.isSilent() == want;
+                // Entity.saveWithoutId ONLY writes Silent when true (ByteTag 1b)
+                if (expected instanceof ByteTag bt && bt.byteValue() == 1) yield Entity::isSilent;
+                yield e -> false;
             }
             case "Glowing" -> {
-                if (!(expected instanceof ByteTag bt)) yield null;
-                boolean want = bt.byteValue() != 0;
-                yield e -> e.hasGlowingTag() == want;
+                // Entity.saveWithoutId ONLY writes Glowing when true (ByteTag 1b)
+                if (expected instanceof ByteTag bt && bt.byteValue() == 1) yield Entity::hasGlowingTag;
+                yield e -> false;
             }
             case "Fire" -> {
-                if (!(expected instanceof ShortTag st)) yield null;
-                int want = st.shortValue();
-                yield e -> e.getRemainingFireTicks() == want;
+                if (!(expected instanceof ShortTag st)) yield e -> false;
+                short want = st.shortValue();
+                yield e -> (short) e.getRemainingFireTicks() == want;
             }
             case "Air" -> {
-                if (!(expected instanceof ShortTag st)) yield null;
-                int want = st.shortValue();
-                yield e -> e.getAirSupply() == want;
+                if (!(expected instanceof ShortTag st)) yield e -> false;
+                short want = st.shortValue();
+                yield e -> (short) e.getAirSupply() == want;
             }
-            case "Health" -> {
-                if (!(expected instanceof FloatTag ft)) yield null;
-                float want = ft.floatValue();
-                yield e -> (e instanceof LivingEntity le) && Float.compare(le.getHealth(), want) == 0;
-            }
-            case "SelectedItemSlot" -> {
-                if (!(expected instanceof IntTag it)) yield null;
-                int want = it.intValue();
-                yield e -> (e instanceof Player p) && p.getInventory().getSelectedSlot() == want;
+            case "UUID" -> {
+                if (!(expected instanceof IntArrayTag ia) || ia.getAsIntArray().length != 4) yield e -> false;
+                UUID wantUuid = UUIDUtil.uuidFromIntArray(ia.getAsIntArray());
+                yield e -> wantUuid.equals(e.getUUID());
             }
             case "Tags" -> {
-                if (!(expected instanceof ListTag lt)) yield null;
-                List<String> reqTags = new ArrayList<>(lt.size());
-                for (Tag el : lt) {
-                    if (!(el instanceof StringTag st)) yield null;
-                    reqTags.add(st.value());
+                if (!(expected instanceof ListTag lt) || lt.isEmpty()) yield null;
+                String[] reqTags = new String[lt.size()];
+                for (int i = 0; i < lt.size(); i++) {
+                    if (!(lt.get(i) instanceof StringTag st)) yield null;
+                    reqTags[i] = st.value();
                 }
                 yield e -> {
                     Set<String> tags = e.getTags();
-                    for (int i = 0; i < reqTags.size(); i++) {
-                        if (!tags.contains(reqTags.get(i))) return false;
+                    if (tags.size() < reqTags.length) return false;
+                    for (String req : reqTags) {
+                        if (!tags.contains(req)) return false;
                     }
                     return true;
                 };
-            }
-            case "SelectedItem" -> {
-                if (!(expected instanceof CompoundTag itemCmp)) yield null;
-                // Fast-path simple `{id:"minecraft:...", count:N}` item checks without full saveWithoutId
-                if (itemCmp.size() == 1 && itemCmp.get("id") instanceof StringTag idTag) {
-                    Identifier wantId = Identifier.tryParse(idTag.value());
-                    if (wantId == null) yield null;
-                    var wantItem = BuiltInRegistries.ITEM.getOptional(wantId).orElse(null);
-                    if (wantItem == null) yield null;
-                    yield e -> {
-                        if (!(e instanceof Player p)) return false;
-                        ItemStack stack = p.getInventory().getSelectedItem();
-                        return !stack.isEmpty() && stack.is(wantItem);
-                    };
-                }
-                yield null;
             }
             default -> null;
         };
@@ -1718,7 +1748,7 @@ public final class Mc12111RuntimeOps {
         });
     }
 
-    /** Gap 5: Direct Java field fast-path for {@code execute if data entity <ref> <path>}. */
+    /** Direct base-Entity fast-path + universal {@link FilteringValueOutput} for {@code execute if data entity}. */
     public static boolean entityDataExists(
             ServerLevel level,
             Entity exec,
@@ -1731,25 +1761,36 @@ public final class Mc12111RuntimeOps {
         CompiledPath path = (CompiledPath) pathObj;
         Boolean fast = tryFastEntityDataExists(e, path);
         if (fast != null) return fast;
-        TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, e.registryAccess());
-        e.saveWithoutId(out);
-        CompoundTag full = out.buildResult();
-        return readMcTagPath(full, path) != null;
+        CompoundTag partial = saveEntityForCompiledPath(e, path);
+        return readMcTagPath(partial, path) != null;
+    }
+
+    static String extractTopLevelKey(CompiledPath path) {
+        if (path == null || path.isEmpty()) return null;
+        String raw = path.rawPath();
+        if (raw != null && !raw.isEmpty() && raw.charAt(0) == '\'') {
+            return EntityNbtFilterBridge.extractTopLevelKey(raw);
+        }
+        if (path.segments().get(0) instanceof CompiledPath.PathSegment.FieldKey fk) {
+            String key = fk.key();
+            return (key == null || key.isEmpty()) ? null : key;
+        }
+        return null;
+    }
+
+    private static CompoundTag saveEntityForCompiledPath(Entity entity, CompiledPath path) {
+        return EntityNbtFilterBridge.saveForTopKey(entity, extractTopLevelKey(path));
     }
 
     private static Boolean tryFastEntityDataExists(Entity e, CompiledPath path) {
         List<CompiledPath.PathSegment> segs = path.segments();
         if (segs.size() == 1 && segs.get(0) instanceof CompiledPath.PathSegment.FieldKey fk) {
             return switch (fk.key()) {
-                case "Pos", "Rotation", "Motion", "OnGround", "Invulnerable", "Fire", "Air", "FallDistance" -> Boolean.TRUE;
-                case "NoGravity" -> e.isNoGravity() ? Boolean.TRUE : null; // Vanilla only saves NoGravity when true
-                case "Silent" -> e.isSilent() ? Boolean.TRUE : null;
-                case "Glowing" -> e.hasGlowingTag() ? Boolean.TRUE : null;
+                case "Pos", "Rotation", "Motion", "OnGround", "Invulnerable", "Fire", "Air", "UUID", "fall_distance" -> Boolean.TRUE;
+                case "NoGravity" -> e.isNoGravity();
+                case "Silent" -> e.isSilent();
+                case "Glowing" -> e.hasGlowingTag();
                 case "Tags" -> !e.getTags().isEmpty();
-                case "Health", "AbsorptionAmount" -> (e instanceof LivingEntity);
-                case "NoAI" -> (e instanceof Mob m && m.isNoAi()) ? Boolean.TRUE : null;
-                case "SelectedItemSlot" -> (e instanceof Player);
-                case "SelectedItem" -> (e instanceof Player p) && !p.getInventory().getSelectedItem().isEmpty();
                 default -> null;
             };
         }
@@ -1757,8 +1798,8 @@ public final class Mc12111RuntimeOps {
     }
 
     /**
-     * Gap 5: Direct Java field extraction for {@code data modify storage ... set from entity @s <path>}
-     * (e.g., {@code bookshelfs bs.raycast:recurse/init}: {@code set from entity @s Pos}!) without {@code Entity.saveWithoutId}.
+     * Direct base-{@link Entity} primitive extraction (plus hot {@link Display}/{@link Display.ItemDisplay}
+     * paths) without {@code Entity.saveWithoutId}. All other paths fall through to {@link EntityNbtFilterBridge}.
      */
     private static Tag tryFastReadEntityNbtPath(Entity e, CompiledPath path) {
         List<CompiledPath.PathSegment> segs = path.segments();
@@ -1768,10 +1809,11 @@ public final class Mc12111RuntimeOps {
         if (segs.size() == 1) {
             return switch (k) {
                 case "Pos" -> {
+                    Entity veh = e.getVehicle();
                     ListTag lt = new ListTag();
-                    lt.add(DoubleTag.valueOf(e.getX()));
+                    lt.add(DoubleTag.valueOf(veh != null ? veh.getX() : e.getX()));
                     lt.add(DoubleTag.valueOf(e.getY()));
-                    lt.add(DoubleTag.valueOf(e.getZ()));
+                    lt.add(DoubleTag.valueOf(veh != null ? veh.getZ() : e.getZ()));
                     yield lt;
                 }
                 case "Rotation" -> {
@@ -1790,12 +1832,13 @@ public final class Mc12111RuntimeOps {
                 }
                 case "OnGround" -> ByteTag.valueOf(e.onGround());
                 case "Invulnerable" -> ByteTag.valueOf(e.isInvulnerable());
+                case "NoGravity" -> e.isNoGravity() ? ByteTag.ONE : null;
+                case "Silent" -> e.isSilent() ? ByteTag.ONE : null;
+                case "Glowing" -> e.hasGlowingTag() ? ByteTag.ONE : null;
                 case "Fire" -> ShortTag.valueOf((short) e.getRemainingFireTicks());
                 case "Air" -> ShortTag.valueOf((short) e.getAirSupply());
-                case "FallDistance" -> DoubleTag.valueOf(e.fallDistance);
-                case "Health" -> (e instanceof LivingEntity le) ? FloatTag.valueOf(le.getHealth()) : null;
-                case "AbsorptionAmount" -> (e instanceof LivingEntity le) ? FloatTag.valueOf(le.getAbsorptionAmount()) : null;
-                case "SelectedItemSlot" -> (e instanceof Player p) ? IntTag.valueOf(p.getInventory().getSelectedSlot()) : null;
+                case "fall_distance" -> DoubleTag.valueOf(e.fallDistance);
+                case "UUID" -> new IntArrayTag(UUIDUtil.uuidToIntArray(e.getUUID()));
                 case "Tags" -> {
                     Set<String> tags = e.getTags();
                     if (tags.isEmpty()) yield null;
@@ -1814,9 +1857,10 @@ public final class Mc12111RuntimeOps {
             return switch (k) {
                 case "Pos" -> {
                     int pos = i < 0 ? 3 + i : i;
-                    yield pos == 0 ? DoubleTag.valueOf(e.getX())
+                    Entity veh = e.getVehicle();
+                    yield pos == 0 ? DoubleTag.valueOf(veh != null ? veh.getX() : e.getX())
                             : (pos == 1 ? DoubleTag.valueOf(e.getY())
-                            : (pos == 2 ? DoubleTag.valueOf(e.getZ()) : null));
+                            : (pos == 2 ? DoubleTag.valueOf(veh != null ? veh.getZ() : e.getZ()) : null));
                 }
                 case "Rotation" -> {
                     int pos = i < 0 ? 2 + i : i;
@@ -1829,6 +1873,11 @@ public final class Mc12111RuntimeOps {
                     yield pos == 0 ? DoubleTag.valueOf(m.x)
                             : (pos == 1 ? DoubleTag.valueOf(m.y)
                             : (pos == 2 ? DoubleTag.valueOf(m.z) : null));
+                }
+                case "UUID" -> {
+                    int pos = i < 0 ? 4 + i : i;
+                    if (pos < 0 || pos >= 4) yield null;
+                    yield IntTag.valueOf(UUIDUtil.uuidToIntArray(e.getUUID())[pos]);
                 }
                 default -> null;
             };
@@ -2011,10 +2060,23 @@ public final class Mc12111RuntimeOps {
         if (desc.argEntityTarget() != null) {
             Entity ent = resolveEntityRef(desc.argEntityTarget(), level, exec, x, y, z, callerArgs, callerParams);
             if (ent != null) {
-                TagValueOutput tOut = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, ent.registryAccess());
-                ent.saveWithoutId(tOut);
-                CompoundTag full = tOut.buildResult();
-                Tag raw = readMcTagPath(full, desc.argEntityPath() == null ? CompiledPath.ROOT : desc.argEntityPath());
+                CompiledPath ep = desc.argEntityPath() == null ? CompiledPath.ROOT : desc.argEntityPath();
+                CompoundTag saved;
+                if (ep.isEmpty()) {
+                    Set<String> needed = null;
+                    List<String> boundNames = desc.boundArgNames();
+                    for (int i = 0; i < targetParams.size(); i++) {
+                        String pname = targetParams.get(i);
+                        if (!boundNames.contains(pname)) {
+                            if (needed == null) needed = new HashSet<>(targetParams.size());
+                            needed.add(pname);
+                        }
+                    }
+                    saved = needed == null ? new CompoundTag() : EntityNbtFilterBridge.saveFilteredForRead(ent, needed);
+                } else {
+                    saved = saveEntityForCompiledPath(ent, ep);
+                }
+                Tag raw = readMcTagPath(saved, ep);
                 if (raw instanceof CompoundTag cmp) {
                     entityCmp = cmp;
                 }
@@ -2090,10 +2152,14 @@ public final class Mc12111RuntimeOps {
     }
 
     public static void invokeOpaque(JitExecState state, ServerLevel level, Object rawTextObj) {
+        String rawText = (String) rawTextObj;
+        if (tryFastDataGetEntityDispatch(state, level, rawText)) {
+            return;
+        }
         if (state.runtimeHost instanceof ServerJitManager mgr) {
             mgr.recordOpaqueFallback();
         }
-        executeCachedCommand(state, level, (String) rawTextObj, false);
+        executeCachedCommand(state, level, rawText, false);
         state.invalidateBlockCache();
     }
 
@@ -2129,8 +2195,154 @@ public final class Mc12111RuntimeOps {
             return;
         }
 
+        // Fast path 3: expanded line is `data get entity <target> <path> [scale]` via FilteringValueOutput
+        if (tryFastDataGetEntityDispatch(state, level, expanded)) {
+            if (state.runtimeHost instanceof ServerJitManager mgr) mgr.recordMacroTemplateFastDispatch();
+            return;
+        }
+
         executeCachedCommand(state, level, expanded, true);
         state.invalidateBlockCache();
+    }
+
+    private record ParsedDataGetEntity(
+            boolean supported,
+            boolean isPlainSelf,
+            SelectorPlan selectorPlan,
+            EntitySelector vanillaSelector,
+            NbtPathArgument.NbtPath nbtPath,
+            boolean hasScale,
+            double scale
+    ) {
+        static final ParsedDataGetEntity UNSUPPORTED =
+                new ParsedDataGetEntity(false, false, null, null, null, false, 1.0);
+    }
+
+    private static ParsedDataGetEntity parseDataGetEntityCached(String cmd) {
+        ParsedDataGetEntity cached = DATA_GET_ENTITY_CACHE.get(cmd);
+        if (cached != null) return cached;
+        ParsedDataGetEntity parsed = parseDataGetEntity(cmd);
+        DATA_GET_ENTITY_CACHE.put(cmd, parsed);
+        return parsed;
+    }
+
+    private static ParsedDataGetEntity parseDataGetEntity(String cmd) {
+        if (!cmd.startsWith("data get entity ") || cmd.contains("$(")) {
+            return ParsedDataGetEntity.UNSUPPORTED;
+        }
+        String rest = cmd.substring("data get entity ".length());
+        try {
+            StringReader reader = new StringReader(rest);
+            int targetStart = reader.getCursor();
+            EntitySelector selector = new EntitySelectorParser(reader, true).parse();
+            if (selector.getMaxResults() > 1) {
+                return ParsedDataGetEntity.UNSUPPORTED;
+            }
+            String targetRaw = rest.substring(targetStart, reader.getCursor());
+            if (!reader.canRead() || reader.peek() != ' ') {
+                return ParsedDataGetEntity.UNSUPPORTED;
+            }
+            reader.skip();
+            NbtPathArgument.NbtPath nbtPath = new NbtPathArgument().parse(reader);
+            boolean hasScale = false;
+            double scale = 1.0;
+            if (reader.canRead()) {
+                if (reader.peek() != ' ') return ParsedDataGetEntity.UNSUPPORTED;
+                reader.skip();
+                scale = reader.readDouble();
+                if (!Double.isFinite(scale) || reader.canRead()) {
+                    return ParsedDataGetEntity.UNSUPPORTED;
+                }
+                hasScale = true;
+            }
+            boolean isPlainSelf = "@s".equals(targetRaw);
+            SelectorPlan plan = null;
+            if (!isPlainSelf) {
+                try {
+                    plan = SelectorPlan.parse(targetRaw);
+                } catch (Exception ignored) {
+                    plan = null;
+                }
+            }
+            return new ParsedDataGetEntity(true, isPlainSelf, plan, selector, nbtPath, hasScale, scale);
+        } catch (Exception e) {
+            return ParsedDataGetEntity.UNSUPPORTED;
+        }
+    }
+
+    /**
+     * Fast-path dispatch for {@code data get entity <target> <path> [scale]} using {@link FilteringValueOutput}
+     * via {@link EntityNbtFilterBridge#saveForPath(Entity, NbtPathArgument.NbtPath)}.
+     * Matches MC 1.21.11 {@code DataCommands.getData} / {@code getNumeric} / {@code getSingleTag} bit-for-bit.
+     */
+    private static boolean tryFastDataGetEntityDispatch(
+            JitExecState state,
+            ServerLevel fallbackLevel,
+            String rawCmd
+    ) {
+        if (rawCmd == null) return false;
+        String cmd = Commands.trimOptionalPrefix(rawCmd.trim());
+        if (!cmd.startsWith("data get entity ")) return false;
+        ParsedDataGetEntity parsed = parseDataGetEntityCached(cmd);
+        if (!parsed.supported()) return false;
+
+        ServerLevel execLevel = resolveMaterializedLevel(state, fallbackLevel);
+        Entity exec = (Entity) state.matExecutor;
+        Entity target;
+        if (parsed.isPlainSelf()) {
+            target = exec;
+        } else if (parsed.selectorPlan() != null && compileSelector(parsed.selectorPlan()).fastPath) {
+            target = selectSingleEntity(execLevel, exec, state.matX, state.matY, state.matZ, parsed.selectorPlan());
+        } else {
+            try {
+                CommandSourceStack css = materializeSource(
+                        execLevel, exec, state.matX, state.matY, state.matZ,
+                        state.matYaw, state.matPitch, state.matAnchor, state.matDimension,
+                        CommandResultCallback.EMPTY);
+                target = parsed.vanillaSelector().findSingleEntity(css);
+            } catch (Exception e) {
+                target = null;
+            }
+        }
+        if (target == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return true;
+        }
+
+        CompoundTag partial = EntityNbtFilterBridge.saveForPath(target, parsed.nbtPath());
+        List<Tag> matches;
+        try {
+            matches = parsed.nbtPath().get(partial);
+        } catch (Exception e) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return true;
+        }
+        if (matches.size() != 1) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return true;
+        }
+        Tag found = matches.get(0);
+        if (parsed.hasScale()) {
+            if (!(found instanceof NumericTag nt)) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return true;
+            }
+            state.lastSuccess = true;
+            state.lastResult = Mth.floor(nt.doubleValue() * parsed.scale());
+            return true;
+        }
+        if (found instanceof EndTag) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return true;
+        }
+        state.lastSuccess = true;
+        state.lastResult = mcTagDataGetResult(found, 1.0);
+        return true;
     }
 
     private static boolean tryFastStorageCopyMacroDispatch(
@@ -2301,10 +2513,9 @@ public final class Mc12111RuntimeOps {
         if (desc.argEntityTarget() != null) {
             Entity ent = resolveEntityRef(desc.argEntityTarget(), execLevel, exec, state.matX, state.matY, state.matZ, callerArgs, callerParams);
             if (ent != null) {
-                TagValueOutput tOut = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, ent.registryAccess());
-                ent.saveWithoutId(tOut);
-                CompoundTag full = tOut.buildResult();
-                Tag raw = readMcTagPath(full, desc.argEntityPath() == null ? CompiledPath.ROOT : desc.argEntityPath());
+                CompiledPath ep = desc.argEntityPath() == null ? CompiledPath.ROOT : desc.argEntityPath();
+                CompoundTag saved = saveEntityForCompiledPath(ent, ep);
+                Tag raw = readMcTagPath(saved, ep);
                 if (raw instanceof CompoundTag cmp) {
                     argTag.merge(cmp);
                 }
@@ -2872,12 +3083,10 @@ public final class Mc12111RuntimeOps {
             case NbtValueExpr.FromEntity fe -> {
                 Entity e = resolveEntityRef(fe.target(), level, exec, x, y, z, macroArgs, paramNames);
                 if (e == null) yield null;
-                // Gap 5: Direct Java field extraction (ZERO Entity.saveWithoutId for Pos, Rotation, Motion, etc.!)
                 Tag fast = tryFastReadEntityNbtPath(e, fe.path());
                 if (fast != null) yield fast;
-                TagValueOutput tOut = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, e.registryAccess());
-                e.saveWithoutId(tOut);
-                Tag t = readMcTagPath(tOut.buildResult(), fe.path());
+                CompoundTag partial = saveEntityForCompiledPath(e, fe.path());
+                Tag t = readMcTagPath(partial, fe.path());
                 yield t == null ? null : t.copy();
             }
             case NbtValueExpr.MacroParam mp -> {
