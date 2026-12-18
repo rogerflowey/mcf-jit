@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "datapack_indices",
+  "version": "${version}",
+  "name": "Datapack Indices",
+  "description": "Zero-JIT pure-mechanism secondary entity and advancement trigger indices for Minecraft 1.21.11 datapacks",
+  "authors": ["MCF-JIT"],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.mcfjit.indices.DatapackIndicesMod"
+    ]
+  },
+  "mixins": [
+    "datapack_indices.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.18.0",
+    "minecraft": "1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
