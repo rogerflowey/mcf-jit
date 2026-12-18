@@ -184,7 +184,7 @@ class AnalysisAndPassesTest {
                         scoreboard players set #a tmp 10
                         scoreboard players add #a tmp 5
                         scoreboard players set #p health_crit 20
-                        say checkpoint
+                        gamerule doDaylightCycle false
                         scoreboard players add #a tmp 1
                         """)
                 .build();

@@ -38,7 +38,14 @@ public enum EntityFieldId {
     CUSTOM_DATA,
     CUSTOM_MERGE,
     TAGS,
-    PASSENGERS;
+    PASSENGERS,
+    // === VANILLA COMMAND COVERAGE ===
+    EQUIPMENT,
+    ACTIVE_EFFECTS,
+    ATTRIBUTES,
+    GAMEMODE,
+    TEAM,
+    XP;
 
     public long bitMask() {
         return 1L << this.ordinal();

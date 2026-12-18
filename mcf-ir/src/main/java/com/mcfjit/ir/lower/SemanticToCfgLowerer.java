@@ -39,8 +39,25 @@ public final class SemanticToCfgLowerer {
             CompiledPath argStoragePath,
             EntityRef argEntityTarget,
             CompiledPath argEntityPath,
-            List<String> targetParamNames
-    ) {}
+            List<String> targetParamNames,
+            boolean isTag,
+            CoordExpr argBlockPos,
+            CompiledPath argBlockPath
+    ) {
+        public MacroCallDesc(
+                ResourceId target,
+                List<String> boundArgNames,
+                List<Expr> boundArgExprs,
+                ResourceId argStorageNs,
+                CompiledPath argStoragePath,
+                EntityRef argEntityTarget,
+                CompiledPath argEntityPath,
+                List<String> targetParamNames
+        ) {
+            this(target, boundArgNames, boundArgExprs, argStorageNs, argStoragePath,
+                    argEntityTarget, argEntityPath, targetParamNames, false, null, null);
+        }
+    }
 
     private final boolean enableSlotPromotion;
     private final boolean enableSnapshotElimination;
@@ -592,6 +609,11 @@ public final class SemanticToCfgLowerer {
                         emit(new LoweredInst.CtxMaterialize(line));
                         desc = new MacroCallDesc(dm.target(), dm.inlineArgNames(), call.args(),
                                 dm.argStorageNs(), dm.argStoragePath(), dm.argEntityTarget(), dm.argEntityPath(), List.of());
+                    } else if (call.target() instanceof Callee.TagMacro tm) {
+                        emit(new LoweredInst.CtxMaterialize(line));
+                        desc = new MacroCallDesc(tm.tagId(), tm.boundArgNames(), call.args(),
+                                tm.argStorageNs(), tm.argStoragePath(), tm.argEntityTarget(), tm.argEntityPath(),
+                                List.of(), true, tm.argBlockPos(), tm.argBlockPath());
                     }
 
                     emit(new LoweredInst.CallInst(call.target(), call.args(), call.callSiteId(),

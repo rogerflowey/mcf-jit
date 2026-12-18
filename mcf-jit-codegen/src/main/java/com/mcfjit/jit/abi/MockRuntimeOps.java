@@ -621,7 +621,7 @@ public final class MockRuntimeOps {
             state.lastResult = 0;
             return;
         }
-        boolean ok = level.modifyStoragePath(ns, path, op, val);
+        boolean ok = level.modifyStoragePath(ns, path, op, val, op == StorageOpKind.INSERT ? (int) scale : 0);
         state.lastSuccess = ok;
         state.lastResult = ok ? 1 : 0;
     }
@@ -657,6 +657,16 @@ public final class MockRuntimeOps {
                     e.customData().put(ep.path().rawPath(), numType.boxScaled(val, scale));
                     e.markDirtySync();
                 }
+            }
+            case StateLoc.BlockPath bp -> {
+                int[] bpos = evalCoordBlockPos(bp.pos(), x, y, z);
+                NbtValue.NbtCompound cmp = level.getOrCreateBlockData(bpos[0], bpos[1], bpos[2]);
+                MockWorld.writeCompoundPath(cmp, bp.path(), numType.boxScaled(val, scale), StorageOpKind.SET, 0);
+            }
+            case StateLoc.Bossbar bb -> {
+                int[] bar = level.getOrCreateBossbar(bb.id());
+                if (bb.isMax()) bar[1] = Math.max(1, val);
+                else bar[0] = val;
             }
             default -> {}
         }
@@ -984,14 +994,30 @@ public final class MockRuntimeOps {
                 yield v == null ? null : v.deepCopy();
             }
             case NbtValueExpr.FromEntity fe -> {
-                MockEntity e = resolveEntityRef(fe.target(), level, exec, x, y, z);
+                MockEntity e = resolveEntityRef(fe.target(), level, exec, x, y, z, macroArgs, paramNames);
                 if (e == null) yield null;
-                NbtValue v = MockWorld.readPath(e.customData(), fe.path());
+                NbtValue v = e.readEntityPath(fe.path());
                 yield v == null ? null : v.deepCopy();
+            }
+            case NbtValueExpr.FromBlock fb -> {
+                int[] bpos = evalCoordBlockPos(fb.pos(), x, y, z);
+                NbtValue.NbtCompound cmp = level.getBlockData(bpos[0], bpos[1], bpos[2]);
+                if (cmp == null) yield null;
+                NbtValue v = fb.path().isEmpty() ? cmp : MockWorld.readPath(cmp, fb.path());
+                yield v == null ? null : v.deepCopy();
+            }
+            case NbtValueExpr.StringSlice ss -> {
+                NbtValue src = evalNbtExpr(ss.source(), level, exec, x, y, z, macroArgs, paramNames);
+                Integer startOpt = ss.start() == null ? null : asInt(evalExpr(ss.start(), level, exec, x, y, z, macroArgs, paramNames));
+                Integer endOpt = ss.end() == null ? null : asInt(evalExpr(ss.end(), level, exec, x, y, z, macroArgs, paramNames));
+                yield MockWorld.sliceNbtString(src, startOpt, endOpt);
             }
             case NbtValueExpr.MacroParam mp -> {
                 int idx = paramNames.indexOf(mp.paramName());
                 Object v = (macroArgs != null && idx >= 0 && idx < macroArgs.length) ? macroArgs[idx] : null;
+                if (mp.numericHint() != null && v != null) {
+                    yield mp.numericHint().boxScaled(1, asDouble(v));
+                }
                 yield toNbt(v);
             }
             case NbtValueExpr.MacroTemplateCompound c -> {
@@ -1051,5 +1077,683 @@ public final class MockRuntimeOps {
         if (v instanceof Number n) return n.doubleValue();
         if (v instanceof NbtValue nv) return nv.asDouble();
         return Double.parseDouble(String.valueOf(v));
+    }
+
+    // === VANILLA COMMAND COVERAGE ===
+
+    private static int[] evalCoordBlockPos(CoordExpr pos, double x, double y, double z) {
+        double bx = pos.x().kind() == CoordExpr.CoordKind.RELATIVE ? x + pos.x().value() : pos.x().value();
+        double by = pos.y().kind() == CoordExpr.CoordKind.RELATIVE ? y + pos.y().value() : pos.y().value();
+        double bz = pos.z().kind() == CoordExpr.CoordKind.RELATIVE ? z + pos.z().value() : pos.z().value();
+        return new int[]{(int) Math.floor(bx), (int) Math.floor(by), (int) Math.floor(bz)};
+    }
+
+    private static List<MockEntity> resolveEntities(
+            EntityRef ref, MockWorld level, MockEntity exec,
+            double x, double y, double z, Object[] macroArgs, List<String> paramNames
+    ) {
+        if (ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal) {
+            return exec == null ? List.of() : List.of(exec);
+        }
+        if (ref instanceof EntityRef.SingleSelector ss) {
+            return level.selectEntities(ss.selector(), exec, x, y, z, true);
+        }
+        MockEntity e = resolveEntityRef(ref, level, exec, x, y, z, macroArgs, paramNames);
+        return e == null ? List.of() : List.of(e);
+    }
+
+    public static float computeFacingPosYaw(MockEntity exec, double sx, double sy, double sz,
+                                            int anchorBit, double tx, double ty, double tz) {
+        return MockWorld.computeFacingAngles(exec, sx, sy, sz, anchorBit, tx, ty, tz)[0];
+    }
+
+    public static float computeFacingPosPitch(MockEntity exec, double sx, double sy, double sz,
+                                              int anchorBit, double tx, double ty, double tz) {
+        return MockWorld.computeFacingAngles(exec, sx, sy, sz, anchorBit, tx, ty, tz)[1];
+    }
+
+    public static float computeFacingEntityYaw(MockEntity exec, double sx, double sy, double sz,
+                                               int srcAnchorBit, MockEntity target, int tgtAnchorBit) {
+        if (target == null) return 0.0f;
+        double ty = target.y() + (tgtAnchorBit == AnchorKind.EYES.flagBit() ? target.eyeHeight() : 0.0);
+        return MockWorld.computeFacingAngles(exec, sx, sy, sz, srcAnchorBit, target.x(), ty, target.z())[0];
+    }
+
+    public static float computeFacingEntityPitch(MockEntity exec, double sx, double sy, double sz,
+                                                 int srcAnchorBit, MockEntity target, int tgtAnchorBit) {
+        if (target == null) return 0.0f;
+        double ty = target.y() + (tgtAnchorBit == AnchorKind.EYES.flagBit() ? target.eyeHeight() : 0.0);
+        return MockWorld.computeFacingAngles(exec, sx, sy, sz, srcAnchorBit, target.x(), ty, target.z())[1];
+    }
+
+    public static boolean hasChunk(MockWorld level, double x, double z) {
+        return level.isLoaded(x, 0.0, z);
+    }
+
+    public static double getHeightmapY(MockWorld level, int typeOrd, double x, double z) {
+        return level.getHeightmapY(typeOrd, x, z);
+    }
+
+    public static boolean checkBiome(MockWorld level, double x, double y, double z, Object biomeObj) {
+        return level.matchesBiome(x, y, z, String.valueOf(biomeObj));
+    }
+
+    public static int checkBlocksRegion(MockWorld level, double x1, double y1, double z1,
+                                        double x2, double y2, double z2,
+                                        double dx, double dy, double dz, boolean masked) {
+        return level.checkBlocksRegion(x1, y1, z1, x2, y2, z2, dx, dy, dz, masked);
+    }
+
+    public static boolean blockDataExists(MockWorld level, double x, double y, double z, Object pathObj) {
+        CompiledPath p = (CompiledPath) pathObj;
+        NbtValue.NbtCompound cmp = level.getBlockData((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
+        return cmp != null && (p.isEmpty() || MockWorld.readPath(cmp, p) != null);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void teleportEntityToEntity(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object srcRefObj, Object dstRefObj, Object[] macroArgs, Object paramNamesObj
+    ) {
+        List<String> params = (List<String>) paramNamesObj;
+        List<MockEntity> srcs = resolveEntities((EntityRef) srcRefObj, level, exec, x, y, z, macroArgs, params);
+        MockEntity dst = resolveEntityRef((EntityRef) dstRefObj, level, exec, x, y, z, macroArgs, params);
+        if (!srcs.isEmpty() && dst != null) {
+            for (MockEntity s : srcs) {
+                s.setPos(dst.x(), dst.y(), dst.z());
+                s.setRot(dst.yaw(), dst.pitch());
+                s.markDirtySync();
+            }
+            state.lastSuccess = true;
+            state.lastResult = srcs.size();
+        } else {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void teleportEntityFacing(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object srcRefObj, double tx, double ty, double tz,
+            boolean isEnt, Object faceRefObj, int faceAnchorBit,
+            double fx, double fy, double fz, Object[] macroArgs, Object paramNamesObj
+    ) {
+        List<String> params = (List<String>) paramNamesObj;
+        List<MockEntity> srcs = resolveEntities((EntityRef) srcRefObj, level, exec, x, y, z, macroArgs, params);
+        if (isEnt) {
+            MockEntity fe = resolveEntityRef((EntityRef) faceRefObj, level, exec, x, y, z, macroArgs, params);
+            if (fe == null) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            fx = fe.x();
+            fy = fe.y() + (faceAnchorBit == AnchorKind.EYES.flagBit() ? fe.eyeHeight() : 0.0);
+            fz = fe.z();
+        }
+        if (!srcs.isEmpty()) {
+            for (MockEntity s : srcs) {
+                s.setPos(tx, ty, tz);
+                float[] yp = MockWorld.computeFacingAngles(s, tx, ty, tz, state.matAnchor, fx, fy, fz);
+                s.setRot(yp[0], yp[1]);
+                s.markDirtySync();
+            }
+            state.lastSuccess = true;
+            state.lastResult = srcs.size();
+        } else {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void rotateEntityFacing(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object refObj, boolean isEnt, Object faceRefObj, int faceAnchorBit,
+            double fx, double fy, double fz, Object[] macroArgs, Object paramNamesObj
+    ) {
+        List<String> params = (List<String>) paramNamesObj;
+        MockEntity target = resolveEntityRef((EntityRef) refObj, level, exec, x, y, z, macroArgs, params);
+        if (isEnt) {
+            MockEntity fe = resolveEntityRef((EntityRef) faceRefObj, level, exec, x, y, z, macroArgs, params);
+            if (fe == null) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            fx = fe.x();
+            fy = fe.y() + (faceAnchorBit == AnchorKind.EYES.flagBit() ? fe.eyeHeight() : 0.0);
+            fz = fe.z();
+        }
+        if (target != null) {
+            float[] yp = MockWorld.computeFacingAngles(target, target.x(), target.y(), target.z(),
+                    state.matAnchor, fx, fy, fz);
+            target.setRot(yp[0], yp[1]);
+            target.markDirtySync();
+            state.lastSuccess = true;
+            state.lastResult = 1;
+        } else {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void scoreResetAll(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object holderObj, String optObj, Object[] macroArgs, Object paramNamesObj
+    ) {
+        ScoreHolder holder = (ScoreHolder) holderObj;
+        List<String> params = (List<String>) paramNamesObj;
+        int count = 0;
+        if (holder instanceof ScoreHolder.Named n && "*".equals(n.name())) {
+            count = level.resetAllScores("*", optObj);
+        } else {
+            for (String h : resolveScoreHolders(holder, level, exec, x, y, z, macroArgs, params)) {
+                count += level.resetAllScores(h, optObj);
+            }
+        }
+        state.lastSuccess = count > 0;
+        state.lastResult = count;
+    }
+
+    public static void scoreDisplay(JitExecState state, MockWorld level, Object rawCmdObj) {
+        invokeOpaque(state, level, rawCmdObj);
+    }
+
+    public static void triggerScore(JitExecState state, MockWorld level, MockEntity exec,
+                                    String obj, int mode, int val) {
+        if (exec == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        Integer next = level.triggerScore(exec.name(), obj, mode, val);
+        state.lastSuccess = next != null;
+        state.lastResult = next != null ? next : 0;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void entityDataGetPath(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object refObj, Object pathObj, boolean hasScale, double scale,
+            Object[] macroArgs, Object paramNamesObj
+    ) {
+        MockEntity e = resolveEntityRef((EntityRef) refObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        NbtValue nv = e == null ? null : e.readEntityPath((CompiledPath) pathObj);
+        if (nv != null) {
+            state.lastSuccess = true;
+            state.lastResult = hasScale ? (int) Math.floor(nv.asDouble() * scale) : nv.dataGetResult(1.0);
+        } else {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void entityDataModifyPath(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object refObj, Object pathObj, int opOrd, int insertIdx, Object valExprObj,
+            Object[] macroArgs, Object paramNamesObj
+    ) {
+        List<String> params = (List<String>) paramNamesObj;
+        MockEntity e = resolveEntityRef((EntityRef) refObj, level, exec, x, y, z, macroArgs, params);
+        NbtValue nv = evalNbtExpr((NbtValueExpr) valExprObj, level, exec, x, y, z, macroArgs, params);
+        if (e != null && nv != null && !"minecraft:player".equals(e.type())) {
+            boolean ok = MockWorld.writeCompoundPath(e.customData(), (CompiledPath) pathObj,
+                    nv.deepCopy(), StorageOpKind.values()[opOrd], insertIdx);
+            if (ok) e.markDirtySync();
+            state.lastSuccess = ok;
+            state.lastResult = ok ? 1 : 0;
+        } else {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void entityDataRemovePath(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object refObj, Object pathObj, Object[] macroArgs, Object paramNamesObj
+    ) {
+        MockEntity e = resolveEntityRef((EntityRef) refObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        if (e != null && !"minecraft:player".equals(e.type())) {
+            boolean ok = MockWorld.removeCompoundPath(e.customData(), (CompiledPath) pathObj);
+            if (ok) e.markDirtySync();
+            state.lastSuccess = ok;
+            state.lastResult = ok ? 1 : 0;
+        } else {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+        }
+    }
+
+    public static void blockDataGet(
+            JitExecState state, MockWorld level, double bx, double by, double bz,
+            Object pathObj, boolean hasScale, double scale
+    ) {
+        CompiledPath p = (CompiledPath) pathObj;
+        NbtValue.NbtCompound cmp = level.getBlockData((int) Math.floor(bx), (int) Math.floor(by), (int) Math.floor(bz));
+        NbtValue nv = cmp == null ? null : (p.isEmpty() ? cmp : MockWorld.readPath(cmp, p));
+        if (nv != null) {
+            state.lastSuccess = true;
+            state.lastResult = hasScale ? (int) Math.floor(nv.asDouble() * scale) : nv.dataGetResult(1.0);
+        } else {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void blockDataModify(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            double bx, double by, double bz, Object pathObj, int opOrd, int insertIdx,
+            Object valExprObj, Object[] macroArgs, Object paramNamesObj
+    ) {
+        NbtValue nv = evalNbtExpr((NbtValueExpr) valExprObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        if (nv != null) {
+            NbtValue.NbtCompound cmp = level.getOrCreateBlockData((int) Math.floor(bx), (int) Math.floor(by), (int) Math.floor(bz));
+            boolean ok = MockWorld.writeCompoundPath(cmp, (CompiledPath) pathObj,
+                    nv.deepCopy(), StorageOpKind.values()[opOrd], insertIdx);
+            state.lastSuccess = ok;
+            state.lastResult = ok ? 1 : 0;
+        } else {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+        }
+    }
+
+    public static void blockDataRemove(
+            JitExecState state, MockWorld level, double bx, double by, double bz, Object pathObj
+    ) {
+        NbtValue.NbtCompound cmp = level.getBlockData((int) Math.floor(bx), (int) Math.floor(by), (int) Math.floor(bz));
+        boolean ok = cmp != null && MockWorld.removeCompoundPath(cmp, (CompiledPath) pathObj);
+        state.lastSuccess = ok;
+        state.lastResult = ok ? 1 : 0;
+    }
+
+    public static void invokeItemEntityOp(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object refObj, boolean nonPlayer, int opMode, String slot, String itemSpec, int count, Object rawCmdObj
+    ) {
+        if (opMode == 0 && itemSpec != null && !itemSpec.isEmpty()) {
+            List<MockEntity> targets = resolveEntities((EntityRef) refObj, level, exec, x, y, z, null, List.of());
+            String base = itemSpec.contains("[") ? itemSpec.substring(0, itemSpec.indexOf('[')) : itemSpec;
+            for (MockEntity e : targets) e.setItemSlot(slot, base);
+            state.lastSuccess = !targets.isEmpty();
+            state.lastResult = targets.size();
+        } else {
+            invokeOpaque(state, level, rawCmdObj);
+        }
+    }
+
+    public static void invokeItemBlockOp(JitExecState state, MockWorld level, boolean readsEntity, Object rawCmdObj) {
+        invokeOpaque(state, level, rawCmdObj);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void effectGive(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object refObj, boolean nonPlayer, String effectId, int seconds, int amplifier, boolean hideParticles,
+            Object[] macroArgs, Object paramNamesObj
+    ) {
+        int ticks = seconds == -2 ? 600 : (seconds == -1 ? -1 : seconds * 20);
+        List<MockEntity> targets = resolveEntities((EntityRef) refObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        int count = 0;
+        for (MockEntity e : targets) if (e.addEffect(effectId, ticks, amplifier, hideParticles)) count++;
+        state.lastSuccess = count > 0;
+        state.lastResult = count;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void effectClear(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object refObj, boolean nonPlayer, String effectId, Object[] macroArgs, Object paramNamesObj
+    ) {
+        List<MockEntity> targets = resolveEntities((EntityRef) refObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        int count = 0;
+        for (MockEntity e : targets) if (e.removeEffect(effectId)) count++;
+        state.lastSuccess = count > 0;
+        state.lastResult = count;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void attributeOp(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object refObj, String attrId, int mode, String modId, double valOrScale,
+            Object[] macroArgs, Object paramNamesObj
+    ) {
+        MockEntity e = resolveEntityRef((EntityRef) refObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        if (e == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        switch (mode) {
+            case 0 -> { state.lastSuccess = true; state.lastResult = (int) (e.getAttributeValue(attrId) * valOrScale); }
+            case 1 -> { state.lastSuccess = true; state.lastResult = (int) (e.getAttributeBase(attrId) * valOrScale); }
+            case 2 -> { e.setAttributeBase(attrId, valOrScale); state.lastSuccess = true; state.lastResult = 1; }
+            case 3 -> { e.resetAttributeBase(attrId); state.lastSuccess = true; state.lastResult = 1; }
+            case 4, 5, 6 -> {
+                boolean ok = e.addAttributeModifier(attrId, modId, valOrScale, mode - 4);
+                state.lastSuccess = ok; state.lastResult = ok ? 1 : 0;
+            }
+            case 7 -> {
+                boolean ok = e.removeAttributeModifier(attrId, modId);
+                state.lastSuccess = ok; state.lastResult = ok ? 1 : 0;
+            }
+            case 8 -> {
+                Double mv = e.getAttributeModifierValue(attrId, modId);
+                state.lastSuccess = mv != null;
+                state.lastResult = mv != null ? (int) (mv * valOrScale) : 0;
+            }
+            default -> { state.lastSuccess = false; state.lastResult = 0; }
+        }
+    }
+
+    public static void scheduleFunction(JitExecState state, MockWorld level,
+                                        Object resIdObj, boolean isTag, int delayTicks, boolean replace) {
+        long trig = level.scheduleFunction((ResourceId) resIdObj, isTag, delayTicks, replace);
+        state.lastSuccess = trig >= 0;
+        state.lastResult = trig >= 0 ? (int) trig : 0;
+    }
+
+    public static void scheduleClear(JitExecState state, MockWorld level, Object resIdObj, boolean isTag) {
+        int n = level.scheduleClear((ResourceId) resIdObj, isTag);
+        state.lastSuccess = n > 0;
+        state.lastResult = n;
+    }
+
+    public static void worldSetBlock(JitExecState state, MockWorld level,
+                                     double bx, double by, double bz, String blockSpec, int mode, boolean strict) {
+        boolean ok = level.setBlockWithMode(bx, by, bz, blockSpec, mode);
+        state.lastSuccess = ok;
+        state.lastResult = ok ? 1 : 0;
+    }
+
+    public static void worldFill(JitExecState state, MockWorld level,
+                                 boolean isDestroy, boolean readsBlocks, Object rawCmdObj) {
+        invokeOpaque(state, level, rawCmdObj);
+    }
+
+    public static void worldClone(JitExecState state, MockWorld level, Object rawCmdObj) {
+        invokeOpaque(state, level, rawCmdObj);
+    }
+
+    public static void worldRandom(JitExecState state, MockWorld level, MockEntity exec,
+                                   int min, int max, boolean hasMin, boolean hasMax, String seqId, boolean isRoll) {
+        Integer r = level.nextRandom(min, max, hasMin, hasMax, seqId);
+        state.lastSuccess = r != null;
+        state.lastResult = r != null ? r : 0;
+    }
+
+    public static void worldSummon(JitExecState state, MockWorld level, Object typeIdObj,
+                                   double sx, double sy, double sz, String nbtStr, boolean hasPassengers) {
+        ResourceId typeId = (ResourceId) typeIdObj;
+        MockEntity spawned = level.spawnEntity(typeId.toString(), "summoned_" + level.allEntities().size(), sx, sy, sz);
+        if (nbtStr != null && !nbtStr.isEmpty()) {
+            NbtValue parsed = NbtValue.parseSnbt(nbtStr);
+            if (parsed instanceof NbtValue.NbtCompound cmp) {
+                if (cmp.get("Tags") instanceof NbtValue.NbtList tl) {
+                    for (NbtValue tv : tl.elements()) level.addEntityTag(spawned, tv.asString());
+                }
+                spawned.customData().mergeFrom(cmp);
+            }
+        }
+        state.lastSuccess = true;
+        state.lastResult = 1;
+    }
+
+    public static void advancementRevoke(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object refObj, int mode, String advId, String criterion, Object rawCmdObj
+    ) {
+        invokeOpaque(state, level, rawCmdObj);
+    }
+
+    public static void playerClearItems(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object refObj, String itemPred, int maxCount
+    ) {
+        List<MockEntity> targets = resolveEntities((EntityRef) refObj, level, exec, x, y, z, null, List.of());
+        int total = 0;
+        for (MockEntity e : targets) total += e.clearMatchingItems(itemPred, maxCount);
+        state.lastSuccess = total > 0;
+        state.lastResult = total;
+    }
+
+    public static void playerGiveItem(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object refObj, String itemSpec, int count
+    ) {
+        List<MockEntity> targets = resolveEntities((EntityRef) refObj, level, exec, x, y, z, null, List.of());
+        String base = itemSpec.contains("[") ? itemSpec.substring(0, itemSpec.indexOf('[')) : itemSpec;
+        for (MockEntity e : targets) e.setItemSlot("inventory.0", base);
+        state.lastSuccess = !targets.isEmpty();
+        state.lastResult = targets.size();
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void entityDamage(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object refObj, float amount, String dmgType, boolean hasExtra, Object rawCmdObj,
+            Object[] macroArgs, Object paramNamesObj
+    ) {
+        MockEntity e = resolveEntityRef((EntityRef) refObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        if (e != null && !e.invulnerable()) {
+            e.setHealth(Math.max(0.0f, e.health() - amount));
+            if (e.health() <= 0.0f) e.setAlive(false);
+            state.lastSuccess = true;
+            state.lastResult = 1;
+        } else {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void playerXp(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object refObj, int mode, int amount, Object[] macroArgs, Object paramNamesObj
+    ) {
+        List<String> params = (List<String>) paramNamesObj;
+        if (mode >= 4) {
+            MockEntity e = resolveEntityRef((EntityRef) refObj, level, exec, x, y, z, macroArgs, params);
+            if (e != null) {
+                state.lastSuccess = true;
+                state.lastResult = mode == 4 ? e.xpPoints() : e.xpLevels();
+            } else {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+            }
+            return;
+        }
+        List<MockEntity> targets = resolveEntities((EntityRef) refObj, level, exec, x, y, z, macroArgs, params);
+        for (MockEntity e : targets) {
+            switch (mode) {
+                case 0 -> e.addXpPoints(amount);
+                case 1 -> e.addXpLevels(amount);
+                case 2 -> e.setXpPoints(amount);
+                case 3 -> e.setXpLevels(amount);
+            }
+        }
+        state.lastSuccess = !targets.isEmpty();
+        state.lastResult = targets.size();
+    }
+
+    public static void playerGameMode(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object refObj, int gameModeId
+    ) {
+        List<MockEntity> targets = resolveEntities((EntityRef) refObj, level, exec, x, y, z, null, List.of());
+        int changed = 0;
+        for (MockEntity e : targets) {
+            if (e.gameMode() != gameModeId) { e.setGameMode(gameModeId); changed++; }
+        }
+        state.lastSuccess = changed > 0;
+        state.lastResult = changed;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void entityRide(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object targetRefObj, boolean nonPlayer, boolean isMount, Object vehRefObj,
+            Object[] macroArgs, Object paramNamesObj
+    ) {
+        List<String> params = (List<String>) paramNamesObj;
+        MockEntity target = resolveEntityRef((EntityRef) targetRefObj, level, exec, x, y, z, macroArgs, params);
+        if (target == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        if (isMount) {
+            MockEntity veh = resolveEntityRef((EntityRef) vehRefObj, level, exec, x, y, z, macroArgs, params);
+            if (veh != null && veh != target) {
+                target.setVehicle(veh);
+                veh.addPassenger(target);
+                state.lastSuccess = true;
+                state.lastResult = 1;
+            } else {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+            }
+        } else {
+            int vid = target.vehicleId();
+            if (vid >= 0) {
+                MockEntity oldVeh = level.entityById(vid);
+                if (oldVeh != null) oldVeh.removePassenger(target.id());
+                target.setVehicle(null);
+                state.lastSuccess = true;
+                state.lastResult = 1;
+            } else {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+            }
+        }
+    }
+
+    public static void worldBossbar(
+            JitExecState state, MockWorld level, int actionCode, Object resIdObj, int intArg, Object rawCmdObj
+    ) {
+        if (actionCode == 99) {
+            invokeOpaque(state, level, rawCmdObj);
+            return;
+        }
+        int[] bar = level.getOrCreateBossbar((ResourceId) resIdObj);
+        switch (actionCode) {
+            case 0 -> { state.lastSuccess = true; state.lastResult = bar[0]; }
+            case 1 -> { state.lastSuccess = true; state.lastResult = bar[1]; }
+            case 2 -> { state.lastSuccess = true; state.lastResult = bar[2]; }
+            case 3 -> { state.lastSuccess = true; state.lastResult = 0; }
+            case 10 -> { bar[0] = intArg; state.lastSuccess = true; state.lastResult = intArg; }
+            case 11 -> { bar[1] = Math.max(1, intArg); state.lastSuccess = true; state.lastResult = bar[1]; }
+            case 12 -> { bar[2] = intArg != 0 ? 1 : 0; state.lastSuccess = true; state.lastResult = 1; }
+            default -> { state.lastSuccess = false; state.lastResult = 0; }
+        }
+    }
+
+    public static void scoreTeam(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            int actionCode, String teamName, Object holderObj, Object rawCmdObj
+    ) {
+        ScoreHolder holder = (ScoreHolder) holderObj;
+        if (actionCode == 0) {
+            int n = level.joinTeam(teamName, resolveScoreHolders(holder, level, exec, x, y, z, null, List.of()));
+            state.lastSuccess = n > 0; state.lastResult = n;
+        } else if (actionCode == 1) {
+            int n = level.leaveTeam(resolveScoreHolders(holder, level, exec, x, y, z, null, List.of()));
+            state.lastSuccess = n > 0; state.lastResult = n;
+        } else if (actionCode == 2) {
+            int n = level.emptyTeam(teamName);
+            state.lastSuccess = n > 0; state.lastResult = n;
+        } else {
+            invokeOpaque(state, level, rawCmdObj);
+        }
+    }
+
+    public static void entityEnchant(
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
+            Object refObj, String enchantId, int lvl
+    ) {
+        List<MockEntity> targets = resolveEntities((EntityRef) refObj, level, exec, x, y, z, null, List.of());
+        int count = 0;
+        for (MockEntity e : targets) if (e.enchantMainhand(enchantId, lvl)) count++;
+        state.lastSuccess = count > 0;
+        state.lastResult = count;
+    }
+
+    public static void worldTimeQuery(JitExecState state, MockWorld level, int queryKind) {
+        state.lastSuccess = true;
+        state.lastResult = level.queryTime(queryKind);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void invokeTagMacro(
+            JitExecState state,
+            MockWorld level,
+            Object descObj,
+            Object[] callerArgs,
+            Object callerParamNamesObj
+    ) {
+        if (!(state.runtimeHost instanceof TieredJitEngine engine)) return;
+        SemanticToCfgLowerer.MacroCallDesc desc = (SemanticToCfgLowerer.MacroCallDesc) descObj;
+        List<String> callerParams = (List<String>) callerParamNamesObj;
+        MockEntity exec = (MockEntity) state.matExecutor;
+
+        Map<String, Object> argMap = new LinkedHashMap<>();
+        if (desc.argStorageNs() != null) {
+            NbtValue raw = level.getStoragePath(desc.argStorageNs(), desc.argStoragePath() == null ? CompiledPath.ROOT : desc.argStoragePath());
+            if (raw instanceof NbtValue.NbtCompound cmp) {
+                for (var e : cmp.entries().entrySet()) argMap.put(e.getKey(), nbtToJava(e.getValue()));
+            }
+        }
+        if (desc.argEntityTarget() != null) {
+            MockEntity ent = resolveEntityRef(desc.argEntityTarget(), level, exec, state.matX, state.matY, state.matZ, callerArgs, callerParams);
+            if (ent != null) {
+                NbtValue raw = (desc.argEntityPath() == null || desc.argEntityPath().isEmpty())
+                        ? ent.customData()
+                        : ent.readEntityPath(desc.argEntityPath());
+                if (raw instanceof NbtValue.NbtCompound cmp) {
+                    for (var e : cmp.entries().entrySet()) argMap.put(e.getKey(), nbtToJava(e.getValue()));
+                }
+            }
+        }
+        if (desc.argBlockPos() != null) {
+            int[] bpos = evalCoordBlockPos(desc.argBlockPos(), state.matX, state.matY, state.matZ);
+            NbtValue.NbtCompound bcmp = level.getBlockData(bpos[0], bpos[1], bpos[2]);
+            if (bcmp != null) {
+                NbtValue raw = (desc.argBlockPath() == null || desc.argBlockPath().isEmpty())
+                        ? bcmp : MockWorld.readPath(bcmp, desc.argBlockPath());
+                if (raw instanceof NbtValue.NbtCompound cmp) {
+                    for (var e : cmp.entries().entrySet()) argMap.put(e.getKey(), nbtToJava(e.getValue()));
+                }
+            }
+        }
+        for (int i = 0; i < desc.boundArgNames().size() && i < desc.boundArgExprs().size(); i++) {
+            argMap.put(desc.boundArgNames().get(i),
+                    evalExpr(desc.boundArgExprs().get(i), level, exec, state.matX, state.matY, state.matZ, callerArgs, callerParams));
+        }
+
+        AnchorKind anchor = AnchorKind.fromFlagBit(state.matAnchor);
+        VanillaReferenceInterpreter interp = new VanillaReferenceInterpreter(engine.currentPack());
+        List<ResourceId> targets = engine.currentPack().tagTargets(desc.target());
+        for (int i = 0; i < targets.size(); i++) {
+            if (state.remainingQuota <= 0) break;
+            VanillaReferenceInterpreter.ExecResult res = interp.execute(
+                    targets.get(i), level, exec,
+                    state.matX, state.matY, state.matZ,
+                    state.matYaw, state.matPitch,
+                    state.matDimension, anchor, argMap,
+                    new VanillaReferenceInterpreter.ExecConfig(Math.max(0, state.remainingQuota), Math.max(0, state.remainingForks))
+            );
+            state.remainingQuota -= res.commandsExecuted();
+            if (res.hasReturned()) {
+                state.hasReturned = true;
+                state.returnSuccess = res.returnSuccess();
+                state.returnValue = res.returnValue();
+            }
+        }
     }
 }

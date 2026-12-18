@@ -10,7 +10,13 @@ public enum VisualAudioKind {
     PARTICLE,
     PLAYSOUND,
     TELLRAW,
-    TITLE;
+    TITLE,
+    // === VANILLA COMMAND COVERAGE ===
+    STOPSOUND,
+    SAY,
+    ME,
+    MSG,
+    TEAMMSG;
 
     public static VisualAudioKind fromVerb(String verb) {
         if (verb == null) return null;
@@ -19,6 +25,12 @@ public enum VisualAudioKind {
             case "playsound" -> PLAYSOUND;
             case "tellraw" -> TELLRAW;
             case "title" -> TITLE;
+            // === VANILLA COMMAND COVERAGE ===
+            case "stopsound" -> STOPSOUND;
+            case "say" -> SAY;
+            case "me" -> ME;
+            case "msg", "tell", "w" -> MSG;
+            case "teammsg", "tm" -> TEAMMSG;
             default -> null;
         };
     }

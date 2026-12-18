@@ -299,12 +299,8 @@ class JvmPrimitivesQuotaAndSplittingTest {
         assertEquals(iRes.returnValue(), st.returnValue);
         assertEquals(42, st.returnValue);
         assertEquals(1, jitWorld.getScore("#replaced", "bell"));
-        assertEquals(1, jitWorld.opaqueLog().size());
-        MockWorld.OpaqueRecord rec = jitWorld.opaqueLog().get(0);
-        assertEquals("setblock ~ ~ ~ minecraft:air", rec.rawText());
-        assertEquals(12.0, rec.x());
-        assertEquals(63.0, rec.y());
-        assertEquals(12.0, rec.z());
+        assertEquals("minecraft:air", jitWorld.getBlock(12, 63, 12));
+        assertEquals(0, jitWorld.opaqueLog().size());
 
         // Also test miss path (no bell present anywhere in scan volume)
         MockWorld missInterp = new MockWorld();

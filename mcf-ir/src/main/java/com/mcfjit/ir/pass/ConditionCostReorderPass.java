@@ -113,6 +113,8 @@ public final class ConditionCostReorderPass implements IrPass {
                 case StateLoc.EntityTag ignored -> 5;
                 case StateLoc.EntityPath ignored -> 30;
                 case StateLoc.Block ignored -> 15;
+                case StateLoc.BlockPath ignored -> 20;
+                case StateLoc.Bossbar ignored -> 5;
             };
             case Expr.HasState hs -> switch (hs.loc()) {
                 case StateLoc.Score ignored -> 1;

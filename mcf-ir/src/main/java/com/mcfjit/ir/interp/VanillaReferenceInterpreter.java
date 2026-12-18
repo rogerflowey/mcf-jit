@@ -345,11 +345,25 @@ public final class VanillaReferenceInterpreter {
                             clearFrameReturn(frame);
                         }
                     }
+                    case Callee.TagMacro tm -> {
+                        Map<String, Object> callArgs = resolveMacroCallArgs(
+                                tm.boundArgNames(), call.args(),
+                                tm.argStorageNs(), tm.argStoragePath(),
+                                tm.argEntityTarget(), tm.argEntityPath(),
+                                tm.argBlockPos(), tm.argBlockPath(),
+                                world, ctx, macroArgs);
+                        for (ResourceId target : pack.tagTargets(tm.tagId())) {
+                            if (frame.remainingQuota <= 0) break;
+                            invokeFunction(target, world, ctx, callArgs, frame);
+                            clearFrameReturn(frame);
+                        }
+                    }
                     case Callee.ParamMacro pm -> {
                         Map<String, Object> callArgs = resolveMacroCallArgs(
                                 pm.boundArgNames(), call.args(),
                                 pm.argStorageNs(), pm.argStoragePath(),
                                 pm.argEntityTarget(), pm.argEntityPath(),
+                                null, null,
                                 world, ctx, macroArgs);
                         invokeFunction(pm.target(), world, ctx, callArgs, frame);
                         clearFrameReturn(frame);
@@ -359,6 +373,7 @@ public final class VanillaReferenceInterpreter {
                                 dm.inlineArgNames(), call.args(),
                                 dm.argStorageNs(), dm.argStoragePath(),
                                 dm.argEntityTarget(), dm.argEntityPath(),
+                                null, null,
                                 world, ctx, macroArgs);
                         invokeFunction(dm.target(), world, ctx, callArgs, frame);
                         clearFrameReturn(frame);
@@ -438,6 +453,19 @@ public final class VanillaReferenceInterpreter {
             }
             case StateLoc.Block ignored -> {
                 if (ctx.callback != null) ctx.callback.onResult(true, 1);
+            }
+            case StateLoc.BlockPath bp -> {
+                int[] bpos = evalCoordBlockPos(bp.pos(), ctx);
+                NbtValue.NbtCompound cmp = world.getOrCreateBlockData(bpos[0], bpos[1], bpos[2]);
+                boolean ok = MockWorld.writeCompoundPath(cmp, bp.path(), toNbtValue(val), StorageOpKind.SET, 0);
+                if (ctx.callback != null) ctx.callback.onResult(ok, ok ? 1 : 0);
+            }
+            case StateLoc.Bossbar bb -> {
+                int[] bar = world.getOrCreateBossbar(bb.id());
+                int iv = toInt(val);
+                if (bb.isMax()) bar[1] = Math.max(1, iv);
+                else bar[0] = iv;
+                if (ctx.callback != null) ctx.callback.onResult(true, iv);
             }
         }
     }
@@ -669,10 +697,582 @@ public final class VanillaReferenceInterpreter {
                 double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
                 yield world.isLoaded(bx, by, bz);
             }
-            case "visual.particle", "visual.playsound", "visual.tellraw", "visual.title" -> {
+            case "visual.particle", "visual.playsound", "visual.tellraw", "visual.title",
+                 "visual.stopsound", "visual.say", "visual.me", "visual.msg", "visual.teammsg" -> {
                 String rawText = String.valueOf(((Expr.Const) args.get(1)).value());
                 int[] res = recordOpaque(rawText, world, ctx);
                 if (ctx.callback != null) ctx.callback.onResult(res[0] != 0, res[1]);
+                yield null;
+            }
+            // === VANILLA COMMAND COVERAGE ===
+            case "query.facing_pos_yaw", "query.facing_pos_pitch" -> {
+                int anchorBit = toInt(evalExpr(args.get(0), world, ctx, macroArgs));
+                double tx = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double ty = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                double tz = toDouble(evalExpr(args.get(3), world, ctx, macroArgs));
+                float[] yp = MockWorld.computeFacingAngles(ctx.executor, ctx.x, ctx.y, ctx.z, anchorBit, tx, ty, tz);
+                yield desc.name().endsWith("_yaw") ? yp[0] : yp[1];
+            }
+            case "query.facing_entity_yaw", "query.facing_entity_pitch" -> {
+                int srcAnchor = toInt(evalExpr(args.get(0), world, ctx, macroArgs));
+                MockEntity tgt = (MockEntity) evalExpr(args.get(1), world, ctx, macroArgs);
+                int tgtAnchor = toInt(evalExpr(args.get(2), world, ctx, macroArgs));
+                if (tgt == null) yield desc.name().endsWith("_yaw") ? ctx.yaw : ctx.pitch;
+                double ty = tgt.y() + (tgtAnchor == AnchorKind.EYES.flagBit() ? tgt.eyeHeight() : 0.0);
+                float[] yp = MockWorld.computeFacingAngles(ctx.executor, ctx.x, ctx.y, ctx.z, srcAnchor, tgt.x(), ty, tgt.z());
+                yield desc.name().endsWith("_yaw") ? yp[0] : yp[1];
+            }
+            case "query.has_chunk" -> {
+                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                yield world.isLoaded(bx, 0.0, bz);
+            }
+            case "query.heightmap_y" -> {
+                int ord = toInt(evalExpr(args.get(0), world, ctx, macroArgs));
+                double bx = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                yield world.getHeightmapY(ord, bx, bz);
+            }
+            case "query.biome_matches" -> {
+                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                String biome = String.valueOf(((Expr.Const) args.get(3)).value());
+                yield world.matchesBiome(bx, by, bz, biome);
+            }
+            case "query.blocks_match" -> {
+                double x1 = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
+                double y1 = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double z1 = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                double x2 = toDouble(evalExpr(args.get(3), world, ctx, macroArgs));
+                double y2 = toDouble(evalExpr(args.get(4), world, ctx, macroArgs));
+                double z2 = toDouble(evalExpr(args.get(5), world, ctx, macroArgs));
+                double dx = toDouble(evalExpr(args.get(6), world, ctx, macroArgs));
+                double dy = toDouble(evalExpr(args.get(7), world, ctx, macroArgs));
+                double dz = toDouble(evalExpr(args.get(8), world, ctx, macroArgs));
+                boolean masked = toBool(evalExpr(args.get(9), world, ctx, macroArgs));
+                yield world.checkBlocksRegion(x1, y1, z1, x2, y2, z2, dx, dy, dz, masked);
+            }
+            case "query.block_data_exists" -> {
+                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                CompiledPath p = (CompiledPath) ((Expr.Const) args.get(3)).value();
+                NbtValue.NbtCompound cmp = world.getBlockData((int) Math.floor(bx), (int) Math.floor(by), (int) Math.floor(bz));
+                yield cmp != null && (p.isEmpty() || MockWorld.readPath(cmp, p) != null);
+            }
+            case "entity.teleport_entity" -> {
+                EntityRef srcRef = (EntityRef) ((Expr.Const) args.get(0)).value();
+                EntityRef dstRef = (EntityRef) ((Expr.Const) args.get(1)).value();
+                List<MockEntity> srcs = resolveEntitiesForRefWithMacro(srcRef, world, ctx, macroArgs);
+                MockEntity dst = resolveSingleEntity(dstRef, world, ctx, macroArgs);
+                if (!srcs.isEmpty() && dst != null) {
+                    for (MockEntity s : srcs) {
+                        s.setPos(dst.x(), dst.y(), dst.z());
+                        s.setRot(dst.yaw(), dst.pitch());
+                        s.markDirtySync();
+                    }
+                    if (ctx.callback != null) ctx.callback.onResult(true, srcs.size());
+                } else if (ctx.callback != null) {
+                    ctx.callback.onResult(false, 0);
+                }
+                yield null;
+            }
+            case "entity.teleport_facing" -> {
+                EntityRef srcRef = (EntityRef) ((Expr.Const) args.get(0)).value();
+                double tx = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double ty = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                double tz = toDouble(evalExpr(args.get(3), world, ctx, macroArgs));
+                boolean isEnt = toBool(evalExpr(args.get(4), world, ctx, macroArgs));
+                EntityRef faceRef = (EntityRef) ((Expr.Const) args.get(5)).value();
+                int faceAnchor = toInt(evalExpr(args.get(6), world, ctx, macroArgs));
+                double fx = toDouble(evalExpr(args.get(7), world, ctx, macroArgs));
+                double fy = toDouble(evalExpr(args.get(8), world, ctx, macroArgs));
+                double fz = toDouble(evalExpr(args.get(9), world, ctx, macroArgs));
+                List<MockEntity> srcs = resolveEntitiesForRefWithMacro(srcRef, world, ctx, macroArgs);
+                if (isEnt) {
+                    MockEntity fe = resolveSingleEntity(faceRef, world, ctx, macroArgs);
+                    if (fe == null) {
+                        if (ctx.callback != null) ctx.callback.onResult(false, 0);
+                        yield null;
+                    }
+                    fx = fe.x();
+                    fy = fe.y() + (faceAnchor == AnchorKind.EYES.flagBit() ? fe.eyeHeight() : 0.0);
+                    fz = fe.z();
+                }
+                if (!srcs.isEmpty()) {
+                    for (MockEntity s : srcs) {
+                        s.setPos(tx, ty, tz);
+                        float[] yp = MockWorld.computeFacingAngles(s, tx, ty, tz, ctx.anchor.flagBit(), fx, fy, fz);
+                        s.setRot(yp[0], yp[1]);
+                        s.markDirtySync();
+                    }
+                    if (ctx.callback != null) ctx.callback.onResult(true, srcs.size());
+                } else if (ctx.callback != null) {
+                    ctx.callback.onResult(false, 0);
+                }
+                yield null;
+            }
+            case "entity.rotate_facing" -> {
+                EntityRef srcRef = (EntityRef) ((Expr.Const) args.get(0)).value();
+                boolean isEnt = toBool(evalExpr(args.get(1), world, ctx, macroArgs));
+                EntityRef faceRef = (EntityRef) ((Expr.Const) args.get(2)).value();
+                int faceAnchor = toInt(evalExpr(args.get(3), world, ctx, macroArgs));
+                double fx = toDouble(evalExpr(args.get(4), world, ctx, macroArgs));
+                double fy = toDouble(evalExpr(args.get(5), world, ctx, macroArgs));
+                double fz = toDouble(evalExpr(args.get(6), world, ctx, macroArgs));
+                MockEntity target = resolveSingleEntity(srcRef, world, ctx, macroArgs);
+                if (isEnt) {
+                    MockEntity fe = resolveSingleEntity(faceRef, world, ctx, macroArgs);
+                    if (fe == null) {
+                        if (ctx.callback != null) ctx.callback.onResult(false, 0);
+                        yield null;
+                    }
+                    fx = fe.x();
+                    fy = fe.y() + (faceAnchor == AnchorKind.EYES.flagBit() ? fe.eyeHeight() : 0.0);
+                    fz = fe.z();
+                }
+                if (target != null) {
+                    float[] yp = MockWorld.computeFacingAngles(target, target.x(), target.y(), target.z(),
+                            ctx.anchor.flagBit(), fx, fy, fz);
+                    target.setRot(yp[0], yp[1]);
+                    target.markDirtySync();
+                    if (ctx.callback != null) ctx.callback.onResult(true, 1);
+                } else if (ctx.callback != null) {
+                    ctx.callback.onResult(false, 0);
+                }
+                yield null;
+            }
+            case "score.reset_all" -> {
+                ScoreHolder holder = (ScoreHolder) ((Expr.Const) args.get(0)).value();
+                String optObj = String.valueOf(evalExpr(args.get(1), world, ctx, macroArgs));
+                int count = 0;
+                if (holder instanceof ScoreHolder.Named n && "*".equals(n.name())) {
+                    count = world.resetAllScores("*", optObj);
+                } else {
+                    List<String> hs = resolveScoreHolders(holder, world, ctx, macroArgs);
+                    for (String h : hs) count += world.resetAllScores(h, optObj);
+                }
+                if (ctx.callback != null) ctx.callback.onResult(count > 0, count);
+                yield null;
+            }
+            case "score.display" -> {
+                String rawText = String.valueOf(((Expr.Const) args.get(0)).value());
+                int[] res = recordOpaque(rawText, world, ctx);
+                if (ctx.callback != null) ctx.callback.onResult(res[0] != 0, res[1]);
+                yield null;
+            }
+            case "score.trigger" -> {
+                String obj = String.valueOf(evalExpr(args.get(0), world, ctx, macroArgs));
+                int mode = toInt(evalExpr(args.get(1), world, ctx, macroArgs));
+                int val = toInt(evalExpr(args.get(2), world, ctx, macroArgs));
+                if (ctx.executor == null) {
+                    if (ctx.callback != null) ctx.callback.onResult(false, 0);
+                } else {
+                    Integer next = world.triggerScore(ctx.executor.name(), obj, mode, val);
+                    if (ctx.callback != null) ctx.callback.onResult(next != null, next != null ? next : 0);
+                }
+                yield null;
+            }
+            case "entity.data_get_path" -> {
+                EntityRef ref = (EntityRef) ((Expr.Const) args.get(0)).value();
+                CompiledPath path = (CompiledPath) ((Expr.Const) args.get(1)).value();
+                boolean hasScale = toBool(evalExpr(args.get(2), world, ctx, macroArgs));
+                double scale = toDouble(evalExpr(args.get(3), world, ctx, macroArgs));
+                MockEntity e = resolveSingleEntity(ref, world, ctx, macroArgs);
+                NbtValue nv = e == null ? null : e.readEntityPath(path);
+                if (nv != null) {
+                    int res = hasScale ? (int) Math.floor(nv.asDouble() * scale) : nv.dataGetResult(1.0);
+                    if (ctx.callback != null) ctx.callback.onResult(true, res);
+                } else if (ctx.callback != null) {
+                    ctx.callback.onResult(false, 0);
+                }
+                yield null;
+            }
+            case "entity.data_modify_path" -> {
+                EntityRef ref = (EntityRef) ((Expr.Const) args.get(0)).value();
+                CompiledPath path = (CompiledPath) ((Expr.Const) args.get(1)).value();
+                StorageOpKind kind = StorageOpKind.values()[toInt(evalExpr(args.get(2), world, ctx, macroArgs))];
+                int insertIdx = toInt(evalExpr(args.get(3), world, ctx, macroArgs));
+                NbtValueExpr valExpr = (NbtValueExpr) ((Expr.Const) args.get(4)).value();
+                MockEntity e = resolveSingleEntity(ref, world, ctx, macroArgs);
+                NbtValue nv = evalNbtExpr(valExpr, world, ctx, macroArgs);
+                if (e != null && nv != null && !"minecraft:player".equals(e.type())) {
+                    boolean ok = MockWorld.writeCompoundPath(e.customData(), path, nv.deepCopy(), kind, insertIdx);
+                    if (ok) e.markDirtySync();
+                    if (ctx.callback != null) ctx.callback.onResult(ok, ok ? 1 : 0);
+                } else if (ctx.callback != null) {
+                    ctx.callback.onResult(false, 0);
+                }
+                yield null;
+            }
+            case "entity.data_remove_path" -> {
+                EntityRef ref = (EntityRef) ((Expr.Const) args.get(0)).value();
+                CompiledPath path = (CompiledPath) ((Expr.Const) args.get(1)).value();
+                MockEntity e = resolveSingleEntity(ref, world, ctx, macroArgs);
+                if (e != null && !"minecraft:player".equals(e.type())) {
+                    boolean ok = MockWorld.removeCompoundPath(e.customData(), path);
+                    if (ok) e.markDirtySync();
+                    if (ctx.callback != null) ctx.callback.onResult(ok, ok ? 1 : 0);
+                } else if (ctx.callback != null) {
+                    ctx.callback.onResult(false, 0);
+                }
+                yield null;
+            }
+            case "block.data_get" -> {
+                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                CompiledPath path = (CompiledPath) ((Expr.Const) args.get(3)).value();
+                boolean hasScale = toBool(evalExpr(args.get(4), world, ctx, macroArgs));
+                double scale = toDouble(evalExpr(args.get(5), world, ctx, macroArgs));
+                NbtValue.NbtCompound cmp = world.getBlockData((int) Math.floor(bx), (int) Math.floor(by), (int) Math.floor(bz));
+                NbtValue nv = cmp == null ? null : (path.isEmpty() ? cmp : MockWorld.readPath(cmp, path));
+                if (nv != null) {
+                    int res = hasScale ? (int) Math.floor(nv.asDouble() * scale) : nv.dataGetResult(1.0);
+                    if (ctx.callback != null) ctx.callback.onResult(true, res);
+                } else if (ctx.callback != null) {
+                    ctx.callback.onResult(false, 0);
+                }
+                yield null;
+            }
+            case "block.data_modify" -> {
+                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                CompiledPath path = (CompiledPath) ((Expr.Const) args.get(3)).value();
+                StorageOpKind kind = StorageOpKind.values()[toInt(evalExpr(args.get(4), world, ctx, macroArgs))];
+                int insertIdx = toInt(evalExpr(args.get(5), world, ctx, macroArgs));
+                NbtValueExpr valExpr = (NbtValueExpr) ((Expr.Const) args.get(6)).value();
+                NbtValue nv = evalNbtExpr(valExpr, world, ctx, macroArgs);
+                if (nv != null) {
+                    NbtValue.NbtCompound cmp = world.getOrCreateBlockData((int) Math.floor(bx), (int) Math.floor(by), (int) Math.floor(bz));
+                    boolean ok = MockWorld.writeCompoundPath(cmp, path, nv.deepCopy(), kind, insertIdx);
+                    if (ctx.callback != null) ctx.callback.onResult(ok, ok ? 1 : 0);
+                } else if (ctx.callback != null) {
+                    ctx.callback.onResult(false, 0);
+                }
+                yield null;
+            }
+            case "block.data_remove" -> {
+                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                CompiledPath path = (CompiledPath) ((Expr.Const) args.get(3)).value();
+                NbtValue.NbtCompound cmp = world.getBlockData((int) Math.floor(bx), (int) Math.floor(by), (int) Math.floor(bz));
+                boolean ok = cmp != null && MockWorld.removeCompoundPath(cmp, path);
+                if (ctx.callback != null) ctx.callback.onResult(ok, ok ? 1 : 0);
+                yield null;
+            }
+            case "item.entity_op" -> {
+                EntityRef ref = (EntityRef) ((Expr.Const) args.get(0)).value();
+                int opMode = toInt(evalExpr(args.get(2), world, ctx, macroArgs));
+                String slot = String.valueOf(evalExpr(args.get(3), world, ctx, macroArgs));
+                String itemSpec = String.valueOf(evalExpr(args.get(4), world, ctx, macroArgs));
+                String rawCmd = String.valueOf(((Expr.Const) args.get(6)).value());
+                if (opMode == 0 && !itemSpec.isEmpty()) {
+                    List<MockEntity> targets = resolveEntitiesForRefWithMacro(ref, world, ctx, macroArgs);
+                    String baseItem = itemSpec.contains("[") ? itemSpec.substring(0, itemSpec.indexOf('[')) : itemSpec;
+                    for (MockEntity e : targets) e.setItemSlot(slot, baseItem);
+                    if (ctx.callback != null) ctx.callback.onResult(!targets.isEmpty(), targets.size());
+                } else {
+                    int[] res = recordOpaque(rawCmd, world, ctx);
+                    if (ctx.callback != null) ctx.callback.onResult(res[0] != 0, res[1]);
+                }
+                yield null;
+            }
+            case "item.block_op" -> {
+                String rawCmd = String.valueOf(((Expr.Const) args.get(1)).value());
+                int[] res = recordOpaque(rawCmd, world, ctx);
+                if (ctx.callback != null) ctx.callback.onResult(res[0] != 0, res[1]);
+                yield null;
+            }
+            case "entity.effect_give" -> {
+                EntityRef ref = (EntityRef) ((Expr.Const) args.get(0)).value();
+                String effId = String.valueOf(evalExpr(args.get(2), world, ctx, macroArgs));
+                int sec = toInt(evalExpr(args.get(3), world, ctx, macroArgs));
+                int amp = toInt(evalExpr(args.get(4), world, ctx, macroArgs));
+                boolean hide = toBool(evalExpr(args.get(5), world, ctx, macroArgs));
+                int ticks = sec == -2 ? 600 : (sec == -1 ? -1 : sec * 20);
+                List<MockEntity> targets = resolveEntitiesForRefWithMacro(ref, world, ctx, macroArgs);
+                int count = 0;
+                for (MockEntity e : targets) if (e.addEffect(effId, ticks, amp, hide)) count++;
+                if (ctx.callback != null) ctx.callback.onResult(count > 0, count);
+                yield null;
+            }
+            case "entity.effect_clear" -> {
+                EntityRef ref = (EntityRef) ((Expr.Const) args.get(0)).value();
+                String effId = String.valueOf(evalExpr(args.get(2), world, ctx, macroArgs));
+                List<MockEntity> targets = resolveEntitiesForRefWithMacro(ref, world, ctx, macroArgs);
+                int count = 0;
+                for (MockEntity e : targets) if (e.removeEffect(effId)) count++;
+                if (ctx.callback != null) ctx.callback.onResult(count > 0, count);
+                yield null;
+            }
+            case "entity.attribute_op" -> {
+                EntityRef ref = (EntityRef) ((Expr.Const) args.get(0)).value();
+                String attrId = String.valueOf(evalExpr(args.get(1), world, ctx, macroArgs));
+                int mode = toInt(evalExpr(args.get(2), world, ctx, macroArgs));
+                String modId = String.valueOf(evalExpr(args.get(3), world, ctx, macroArgs));
+                double val = toDouble(evalExpr(args.get(4), world, ctx, macroArgs));
+                MockEntity e = resolveSingleEntity(ref, world, ctx, macroArgs);
+                if (e == null) {
+                    if (ctx.callback != null) ctx.callback.onResult(false, 0);
+                    yield null;
+                }
+                switch (mode) {
+                    case 0 -> { if (ctx.callback != null) ctx.callback.onResult(true, (int) (e.getAttributeValue(attrId) * val)); }
+                    case 1 -> { if (ctx.callback != null) ctx.callback.onResult(true, (int) (e.getAttributeBase(attrId) * val)); }
+                    case 2 -> { e.setAttributeBase(attrId, val); if (ctx.callback != null) ctx.callback.onResult(true, 1); }
+                    case 3 -> { e.resetAttributeBase(attrId); if (ctx.callback != null) ctx.callback.onResult(true, 1); }
+                    case 4, 5, 6 -> {
+                        boolean ok = e.addAttributeModifier(attrId, modId, val, mode - 4);
+                        if (ctx.callback != null) ctx.callback.onResult(ok, ok ? 1 : 0);
+                    }
+                    case 7 -> {
+                        boolean ok = e.removeAttributeModifier(attrId, modId);
+                        if (ctx.callback != null) ctx.callback.onResult(ok, ok ? 1 : 0);
+                    }
+                    case 8 -> {
+                        Double mv = e.getAttributeModifierValue(attrId, modId);
+                        if (ctx.callback != null) ctx.callback.onResult(mv != null, mv != null ? (int) (mv * val) : 0);
+                    }
+                    default -> { if (ctx.callback != null) ctx.callback.onResult(false, 0); }
+                }
+                yield null;
+            }
+            case "world.schedule_function" -> {
+                ResourceId id = (ResourceId) ((Expr.Const) args.get(0)).value();
+                boolean isTag = toBool(evalExpr(args.get(1), world, ctx, macroArgs));
+                int delay = toInt(evalExpr(args.get(2), world, ctx, macroArgs));
+                boolean replace = toBool(evalExpr(args.get(3), world, ctx, macroArgs));
+                long trig = world.scheduleFunction(id, isTag, delay, replace);
+                if (ctx.callback != null) ctx.callback.onResult(trig >= 0, trig >= 0 ? (int) trig : 0);
+                yield null;
+            }
+            case "world.schedule_clear" -> {
+                ResourceId id = (ResourceId) ((Expr.Const) args.get(0)).value();
+                boolean isTag = toBool(evalExpr(args.get(1), world, ctx, macroArgs));
+                int n = world.scheduleClear(id, isTag);
+                if (ctx.callback != null) ctx.callback.onResult(n > 0, n);
+                yield null;
+            }
+            case "world.setblock" -> {
+                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                String spec = String.valueOf(evalExpr(args.get(3), world, ctx, macroArgs));
+                int mode = toInt(evalExpr(args.get(4), world, ctx, macroArgs));
+                boolean ok = world.setBlockWithMode(bx, by, bz, spec, mode);
+                if (ctx.callback != null) ctx.callback.onResult(ok, ok ? 1 : 0);
+                yield null;
+            }
+            case "world.fill" -> {
+                String rawCmd = String.valueOf(((Expr.Const) args.get(2)).value());
+                int[] res = recordOpaque(rawCmd, world, ctx);
+                if (ctx.callback != null) ctx.callback.onResult(res[0] != 0, res[1]);
+                yield null;
+            }
+            case "world.clone" -> {
+                String rawCmd = String.valueOf(((Expr.Const) args.get(0)).value());
+                int[] res = recordOpaque(rawCmd, world, ctx);
+                if (ctx.callback != null) ctx.callback.onResult(res[0] != 0, res[1]);
+                yield null;
+            }
+            case "world.random" -> {
+                int min = toInt(evalExpr(args.get(0), world, ctx, macroArgs));
+                int max = toInt(evalExpr(args.get(1), world, ctx, macroArgs));
+                boolean hasMin = toBool(evalExpr(args.get(2), world, ctx, macroArgs));
+                boolean hasMax = toBool(evalExpr(args.get(3), world, ctx, macroArgs));
+                String seqId = String.valueOf(evalExpr(args.get(4), world, ctx, macroArgs));
+                Integer r = world.nextRandom(min, max, hasMin, hasMax, seqId);
+                if (ctx.callback != null) ctx.callback.onResult(r != null, r != null ? r : 0);
+                yield null;
+            }
+            case "world.summon" -> {
+                ResourceId typeId = (ResourceId) ((Expr.Const) args.get(0)).value();
+                double sx = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double sy = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                double sz = toDouble(evalExpr(args.get(3), world, ctx, macroArgs));
+                String nbtStr = String.valueOf(evalExpr(args.get(4), world, ctx, macroArgs));
+                MockEntity spawned = world.spawnEntity(typeId.toString(), "summoned_" + world.allEntities().size(), sx, sy, sz);
+                if (nbtStr != null && !nbtStr.isEmpty()) {
+                    NbtValue parsed = NbtValue.parseSnbt(nbtStr);
+                    if (parsed instanceof NbtValue.NbtCompound cmp) {
+                        if (cmp.get("Tags") instanceof NbtValue.NbtList tl) {
+                            for (NbtValue tv : tl.elements()) world.addEntityTag(spawned, tv.asString());
+                        }
+                        spawned.customData().mergeFrom(cmp);
+                    }
+                }
+                if (ctx.callback != null) ctx.callback.onResult(true, 1);
+                yield null;
+            }
+            case "player.advancement_revoke" -> {
+                String rawCmd = String.valueOf(((Expr.Const) args.get(4)).value());
+                int[] res = recordOpaque(rawCmd, world, ctx);
+                if (ctx.callback != null) ctx.callback.onResult(res[0] != 0, res[1]);
+                yield null;
+            }
+            case "player.clear_items" -> {
+                EntityRef ref = (EntityRef) ((Expr.Const) args.get(0)).value();
+                String itemPred = String.valueOf(evalExpr(args.get(1), world, ctx, macroArgs));
+                int maxCount = toInt(evalExpr(args.get(2), world, ctx, macroArgs));
+                List<MockEntity> targets = resolveEntitiesForRefWithMacro(ref, world, ctx, macroArgs);
+                int total = 0;
+                for (MockEntity e : targets) total += e.clearMatchingItems(itemPred, maxCount);
+                if (ctx.callback != null) ctx.callback.onResult(total > 0, total);
+                yield null;
+            }
+            case "player.give_item" -> {
+                EntityRef ref = (EntityRef) ((Expr.Const) args.get(0)).value();
+                String itemSpec = String.valueOf(evalExpr(args.get(1), world, ctx, macroArgs));
+                List<MockEntity> targets = resolveEntitiesForRefWithMacro(ref, world, ctx, macroArgs);
+                String baseItem = itemSpec.contains("[") ? itemSpec.substring(0, itemSpec.indexOf('[')) : itemSpec;
+                for (MockEntity e : targets) e.setItemSlot("inventory.0", baseItem);
+                if (ctx.callback != null) ctx.callback.onResult(!targets.isEmpty(), targets.size());
+                yield null;
+            }
+            case "entity.damage" -> {
+                EntityRef ref = (EntityRef) ((Expr.Const) args.get(0)).value();
+                float amt = (float) toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                MockEntity e = resolveSingleEntity(ref, world, ctx, macroArgs);
+                if (e != null && !e.invulnerable()) {
+                    e.setHealth(Math.max(0.0f, e.health() - amt));
+                    if (e.health() <= 0.0f) e.setAlive(false);
+                    if (ctx.callback != null) ctx.callback.onResult(true, 1);
+                } else if (ctx.callback != null) {
+                    ctx.callback.onResult(false, 0);
+                }
+                yield null;
+            }
+            case "player.xp" -> {
+                EntityRef ref = (EntityRef) ((Expr.Const) args.get(0)).value();
+                int mode = toInt(evalExpr(args.get(1), world, ctx, macroArgs));
+                int amt = toInt(evalExpr(args.get(2), world, ctx, macroArgs));
+                if (mode >= 4) {
+                    MockEntity e = resolveSingleEntity(ref, world, ctx, macroArgs);
+                    if (e != null) {
+                        int r = mode == 4 ? e.xpPoints() : e.xpLevels();
+                        if (ctx.callback != null) ctx.callback.onResult(true, r);
+                    } else if (ctx.callback != null) {
+                        ctx.callback.onResult(false, 0);
+                    }
+                } else {
+                    List<MockEntity> targets = resolveEntitiesForRefWithMacro(ref, world, ctx, macroArgs);
+                    for (MockEntity e : targets) {
+                        switch (mode) {
+                            case 0 -> e.addXpPoints(amt);
+                            case 1 -> e.addXpLevels(amt);
+                            case 2 -> e.setXpPoints(amt);
+                            case 3 -> e.setXpLevels(amt);
+                        }
+                    }
+                    if (ctx.callback != null) ctx.callback.onResult(!targets.isEmpty(), targets.size());
+                }
+                yield null;
+            }
+            case "player.gamemode" -> {
+                EntityRef ref = (EntityRef) ((Expr.Const) args.get(0)).value();
+                int gm = toInt(evalExpr(args.get(1), world, ctx, macroArgs));
+                List<MockEntity> targets = resolveEntitiesForRefWithMacro(ref, world, ctx, macroArgs);
+                int changed = 0;
+                for (MockEntity e : targets) {
+                    if (e.gameMode() != gm) { e.setGameMode(gm); changed++; }
+                }
+                if (ctx.callback != null) ctx.callback.onResult(changed > 0, changed);
+                yield null;
+            }
+            case "entity.ride" -> {
+                EntityRef targetRef = (EntityRef) ((Expr.Const) args.get(0)).value();
+                boolean isMount = toBool(evalExpr(args.get(2), world, ctx, macroArgs));
+                EntityRef vehRef = (EntityRef) ((Expr.Const) args.get(3)).value();
+                MockEntity target = resolveSingleEntity(targetRef, world, ctx, macroArgs);
+                if (target == null) {
+                    if (ctx.callback != null) ctx.callback.onResult(false, 0);
+                    yield null;
+                }
+                if (isMount) {
+                    MockEntity veh = resolveSingleEntity(vehRef, world, ctx, macroArgs);
+                    if (veh != null && veh != target) {
+                        target.setVehicle(veh);
+                        veh.addPassenger(target);
+                        if (ctx.callback != null) ctx.callback.onResult(true, 1);
+                    } else if (ctx.callback != null) {
+                        ctx.callback.onResult(false, 0);
+                    }
+                } else {
+                    int vid = target.vehicleId();
+                    if (vid >= 0) {
+                        MockEntity oldVeh = world.entityById(vid);
+                        if (oldVeh != null) oldVeh.removePassenger(target.id());
+                        target.setVehicle(null);
+                        if (ctx.callback != null) ctx.callback.onResult(true, 1);
+                    } else if (ctx.callback != null) {
+                        ctx.callback.onResult(false, 0);
+                    }
+                }
+                yield null;
+            }
+            case "world.bossbar" -> {
+                int code = toInt(evalExpr(args.get(0), world, ctx, macroArgs));
+                ResourceId id = (ResourceId) ((Expr.Const) args.get(1)).value();
+                int iv = toInt(evalExpr(args.get(2), world, ctx, macroArgs));
+                String rawCmd = String.valueOf(((Expr.Const) args.get(3)).value());
+                if (code == 99) {
+                    int[] res = recordOpaque(rawCmd, world, ctx);
+                    if (ctx.callback != null) ctx.callback.onResult(res[0] != 0, res[1]);
+                } else {
+                    int[] bar = world.getOrCreateBossbar(id);
+                    switch (code) {
+                        case 0 -> { if (ctx.callback != null) ctx.callback.onResult(true, bar[0]); }
+                        case 1 -> { if (ctx.callback != null) ctx.callback.onResult(true, bar[1]); }
+                        case 2 -> { if (ctx.callback != null) ctx.callback.onResult(true, bar[2]); }
+                        case 3 -> { if (ctx.callback != null) ctx.callback.onResult(true, 0); }
+                        case 10 -> { bar[0] = iv; if (ctx.callback != null) ctx.callback.onResult(true, iv); }
+                        case 11 -> { bar[1] = Math.max(1, iv); if (ctx.callback != null) ctx.callback.onResult(true, bar[1]); }
+                        case 12 -> { bar[2] = iv != 0 ? 1 : 0; if (ctx.callback != null) ctx.callback.onResult(true, 1); }
+                        default -> { if (ctx.callback != null) ctx.callback.onResult(false, 0); }
+                    }
+                }
+                yield null;
+            }
+            case "score.team" -> {
+                int code = toInt(evalExpr(args.get(0), world, ctx, macroArgs));
+                String teamName = String.valueOf(evalExpr(args.get(1), world, ctx, macroArgs));
+                ScoreHolder holder = (ScoreHolder) ((Expr.Const) args.get(2)).value();
+                String rawCmd = String.valueOf(((Expr.Const) args.get(3)).value());
+                if (code == 0) {
+                    List<String> ms = resolveScoreHolders(holder, world, ctx, macroArgs);
+                    int n = world.joinTeam(teamName, ms);
+                    if (ctx.callback != null) ctx.callback.onResult(n > 0, n);
+                } else if (code == 1) {
+                    List<String> ms = resolveScoreHolders(holder, world, ctx, macroArgs);
+                    int n = world.leaveTeam(ms);
+                    if (ctx.callback != null) ctx.callback.onResult(n > 0, n);
+                } else if (code == 2) {
+                    int n = world.emptyTeam(teamName);
+                    if (ctx.callback != null) ctx.callback.onResult(n > 0, n);
+                } else {
+                    int[] res = recordOpaque(rawCmd, world, ctx);
+                    if (ctx.callback != null) ctx.callback.onResult(res[0] != 0, res[1]);
+                }
+                yield null;
+            }
+            case "entity.enchant" -> {
+                EntityRef ref = (EntityRef) ((Expr.Const) args.get(0)).value();
+                String enchId = String.valueOf(evalExpr(args.get(1), world, ctx, macroArgs));
+                int lvl = toInt(evalExpr(args.get(2), world, ctx, macroArgs));
+                List<MockEntity> targets = resolveEntitiesForRefWithMacro(ref, world, ctx, macroArgs);
+                int count = 0;
+                for (MockEntity e : targets) if (e.enchantMainhand(enchId, lvl)) count++;
+                if (ctx.callback != null) ctx.callback.onResult(count > 0, count);
+                yield null;
+            }
+            case "world.time_query" -> {
+                int kind = toInt(evalExpr(args.get(0), world, ctx, macroArgs));
+                int res = world.queryTime(kind);
+                if (ctx.callback != null) ctx.callback.onResult(true, res);
                 yield null;
             }
             case "macro.template_line" -> {
@@ -808,7 +1408,7 @@ public final class VanillaReferenceInterpreter {
             if (ctx.callback != null) ctx.callback.onResult(false, 0);
             return;
         }
-        boolean ok = world.modifyStoragePath(ns, path, kind, val);
+        boolean ok = world.modifyStoragePath(ns, path, kind, val, kind == StorageOpKind.INSERT ? (int) scale : 0);
         if (ctx.callback != null) ctx.callback.onResult(ok, ok ? 1 : 0);
     }
 
@@ -833,6 +1433,16 @@ public final class VanillaReferenceInterpreter {
                     e.customData().put(ep.path().rawPath(), numType.boxScaled(val, scale));
                     e.markDirtySync();
                 }
+            }
+            case StateLoc.BlockPath bp -> {
+                int[] bpos = evalCoordBlockPos(bp.pos(), ctx);
+                NbtValue.NbtCompound cmp = world.getOrCreateBlockData(bpos[0], bpos[1], bpos[2]);
+                MockWorld.writeCompoundPath(cmp, bp.path(), numType.boxScaled(val, scale), StorageOpKind.SET, 0);
+            }
+            case StateLoc.Bossbar bb -> {
+                int[] bar = world.getOrCreateBossbar(bb.id());
+                if (bb.isMax()) bar[1] = Math.max(1, val);
+                else bar[0] = val;
             }
             default -> {}
         }
@@ -993,9 +1603,18 @@ public final class VanillaReferenceInterpreter {
             }
             case StateLoc.EntityPath ep -> {
                 MockEntity e = resolveSingleEntity(ep.entity(), world, ctx, macroArgs);
-                yield e == null ? null : MockWorld.readPath(e.customData(), ep.path());
+                yield e == null ? null : e.readEntityPath(ep.path());
             }
             case StateLoc.Block ignored -> null;
+            case StateLoc.BlockPath bp -> {
+                int[] bpos = evalCoordBlockPos(bp.pos(), ctx);
+                NbtValue.NbtCompound cmp = world.getBlockData(bpos[0], bpos[1], bpos[2]);
+                yield cmp == null ? null : MockWorld.readPath(cmp, bp.path());
+            }
+            case StateLoc.Bossbar bb -> {
+                int[] bar = world.getBossbar(bb.id());
+                yield bar == null ? 0 : (bb.isMax() ? bar[1] : bar[0]);
+            }
         };
     }
 
@@ -1008,7 +1627,12 @@ public final class VanillaReferenceInterpreter {
             case StateLoc.Storage st -> world.storagePathExists(st.ns(), st.path());
             case StateLoc.EntityPath ep -> {
                 MockEntity e = resolveSingleEntity(ep.entity(), world, ctx, macroArgs);
-                yield e != null && MockWorld.readPath(e.customData(), ep.path()) != null;
+                yield e != null && e.readEntityPath(ep.path()) != null;
+            }
+            case StateLoc.BlockPath bp -> {
+                int[] bpos = evalCoordBlockPos(bp.pos(), ctx);
+                NbtValue.NbtCompound cmp = world.getBlockData(bpos[0], bpos[1], bpos[2]);
+                yield cmp != null && MockWorld.readPath(cmp, bp.path()) != null;
             }
             case StateLoc.Local l -> ctx.locals.get(l.id()) != null;
             default -> true;
@@ -1052,6 +1676,8 @@ public final class VanillaReferenceInterpreter {
             CompiledPath storagePath,
             EntityRef entityTarget,
             CompiledPath entityPath,
+            CoordExpr blockPos,
+            CompiledPath blockPath,
             MockWorld world,
             MutableCtx ctx,
             Map<String, Object> callerArgs
@@ -1068,7 +1694,17 @@ public final class VanillaReferenceInterpreter {
             if (ent != null) {
                 NbtValue raw = (entityPath == null || entityPath.isEmpty())
                         ? ent.customData()
-                        : MockWorld.readPath(ent.customData(), entityPath);
+                        : ent.readEntityPath(entityPath);
+                if (raw instanceof NbtValue.NbtCompound cmp) {
+                    for (var e : cmp.entries().entrySet()) out.put(e.getKey(), nbtToJavaArg(e.getValue()));
+                }
+            }
+        }
+        if (blockPos != null) {
+            int[] bpos = evalCoordBlockPos(blockPos, ctx);
+            NbtValue.NbtCompound bcmp = world.getBlockData(bpos[0], bpos[1], bpos[2]);
+            if (bcmp != null) {
+                NbtValue raw = (blockPath == null || blockPath.isEmpty()) ? bcmp : MockWorld.readPath(bcmp, blockPath);
                 if (raw instanceof NbtValue.NbtCompound cmp) {
                     for (var e : cmp.entries().entrySet()) out.put(e.getKey(), nbtToJavaArg(e.getValue()));
                 }
@@ -1078,6 +1714,21 @@ public final class VanillaReferenceInterpreter {
             out.put(argNames.get(i), evalExpr(argExprs.get(i), world, ctx, callerArgs));
         }
         return out;
+    }
+
+    private static int[] evalCoordBlockPos(CoordExpr pos, MutableCtx ctx) {
+        double bx = pos.x().kind() == CoordExpr.CoordKind.RELATIVE ? ctx.x + pos.x().value() : pos.x().value();
+        double by = pos.y().kind() == CoordExpr.CoordKind.RELATIVE ? ctx.y + pos.y().value() : pos.y().value();
+        double bz = pos.z().kind() == CoordExpr.CoordKind.RELATIVE ? ctx.z + pos.z().value() : pos.z().value();
+        return new int[]{(int) Math.floor(bx), (int) Math.floor(by), (int) Math.floor(bz)};
+    }
+
+    private List<MockEntity> resolveEntitiesForRefWithMacro(EntityRef ref, MockWorld world, MutableCtx ctx, Map<String, Object> macroArgs) {
+        if (ref instanceof EntityRef.MacroEntity) {
+            MockEntity e = resolveSingleEntity(ref, world, ctx, macroArgs);
+            return e == null ? List.of() : List.of(e);
+        }
+        return resolveEntitiesForRef(ref, world, ctx);
     }
 
     private NbtValue evalNbtExpr(NbtValueExpr expr, MockWorld world, MutableCtx ctx, Map<String, Object> macroArgs) {
@@ -1090,10 +1741,29 @@ public final class VanillaReferenceInterpreter {
             case NbtValueExpr.FromEntity fe -> {
                 MockEntity e = resolveSingleEntity(fe.target(), world, ctx, macroArgs);
                 if (e == null) yield null;
-                NbtValue v = MockWorld.readPath(e.customData(), fe.path());
+                NbtValue v = e.readEntityPath(fe.path());
                 yield v == null ? null : v.deepCopy();
             }
-            case NbtValueExpr.MacroParam mp -> toNbtValue(macroArgs.get(mp.paramName()));
+            case NbtValueExpr.FromBlock fb -> {
+                int[] bpos = evalCoordBlockPos(fb.pos(), ctx);
+                NbtValue.NbtCompound cmp = world.getBlockData(bpos[0], bpos[1], bpos[2]);
+                if (cmp == null) yield null;
+                NbtValue v = fb.path().isEmpty() ? cmp : MockWorld.readPath(cmp, fb.path());
+                yield v == null ? null : v.deepCopy();
+            }
+            case NbtValueExpr.StringSlice ss -> {
+                NbtValue src = evalNbtExpr(ss.source(), world, ctx, macroArgs);
+                Integer startOpt = ss.start() == null ? null : toInt(evalExpr(ss.start(), world, ctx, macroArgs));
+                Integer endOpt = ss.end() == null ? null : toInt(evalExpr(ss.end(), world, ctx, macroArgs));
+                yield MockWorld.sliceNbtString(src, startOpt, endOpt);
+            }
+            case NbtValueExpr.MacroParam mp -> {
+                Object raw = macroArgs.get(mp.paramName());
+                if (mp.numericHint() != null && raw != null) {
+                    yield mp.numericHint().boxScaled(1, toDouble(raw));
+                }
+                yield toNbtValue(raw);
+            }
             case NbtValueExpr.MacroTemplateCompound c -> {
                 NbtValue.NbtCompound cmp = new NbtValue.NbtCompound();
                 for (var e : c.entries().entrySet()) {

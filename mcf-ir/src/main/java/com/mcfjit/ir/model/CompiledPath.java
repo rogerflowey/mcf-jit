@@ -55,6 +55,9 @@ public record CompiledPath(List<PathSegment> segments, String rawPath) {
             return ROOT;
         }
         String s = raw.trim();
+        if (s.equals("{}")) {
+            return ROOT;
+        }
         List<PathSegment> segs = new ArrayList<>();
         int i = 0;
         int n = s.length();
@@ -81,10 +84,11 @@ public record CompiledPath(List<PathSegment> segments, String rawPath) {
                 NbtValue.NbtCompound cmp = (NbtValue.NbtCompound) NbtValue.parseSnbt(s.substring(i, close + 1));
                 segs.add(new PathSegment.FilteredCompound(cmp.entries()));
                 i = close + 1;
-            } else if (c == '"') {
-                int start = ++i;
+            } else if (c == '"' || c == '\'') {
+                char q = c;
+                i++;
                 StringBuilder sb = new StringBuilder();
-                while (i < n && s.charAt(i) != '"') {
+                while (i < n && s.charAt(i) != q) {
                     if (s.charAt(i) == '\\' && i + 1 < n) i++;
                     sb.append(s.charAt(i++));
                 }

@@ -6,5 +6,7 @@ public enum StorageOpKind {
     MERGE,
     APPEND,
     PREPEND,
-    REMOVE
+    REMOVE,
+    // === VANILLA COMMAND COVERAGE ===
+    INSERT
 }

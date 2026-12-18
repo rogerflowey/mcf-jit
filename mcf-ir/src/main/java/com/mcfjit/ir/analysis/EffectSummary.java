@@ -47,6 +47,20 @@ public record EffectSummary(
             StateLoc.CTX_ALL_MASK, 0, ScoreEffect.ALL, StorageEffect.ALL, EntityEffect.ALL,
             true, true, true, false);
 
+    // === VANILLA COMMAND COVERAGE ===
+    /**
+     * Sound effect for a lifted Vanilla command that may synchronously invoke datapack callbacks
+     * (e.g. player {@code CriteriaTriggers.INVENTORY_CHANGED}/{@code EFFECTS_CHANGED}/{@code START_RIDING_TRIGGER}
+     * advancement {@code rewards.function}, or MC 1.21+ enchantment {@code post_attack} {@code run_function}).
+     * <p>
+     * Flushes &amp; reloads promoted scores, blocks unsound cross-op score/storage/entity/block reordering or
+     * loop fusion/snapshot elimination, while preserving exact caller 5D {@code Ctx} liveness and {@code LocalDir} LICM.
+     */
+    public static EffectSummary callbackCapable(int ctxReadMask) {
+        return new EffectSummary(ctxReadMask, 0, ScoreEffect.ALL, StorageEffect.ALL, EntityEffect.ALL,
+                true, true, false, false);
+    }
+
     public EffectSummary {
         Objects.requireNonNull(scores, "scores");
         Objects.requireNonNull(storage, "storage");

@@ -1012,6 +1012,7 @@ public final class ServerJitManager implements CallSiteResolver {
                     case Callee.ParamMacro pm -> direct.add(pm.target());
                     case Callee.DynamicMacro dm -> direct.add(dm.target());
                     case Callee.Tag t -> tags.add(t.tagId());
+                    case Callee.TagMacro tm -> tags.add(tm.tagId());
                 }
             } else if (op instanceof IrOp.Intrinsic intr
                     && intr.desc() == OpRegistry.CALL_FUNCTION_PRED
@@ -1129,6 +1130,31 @@ public final class ServerJitManager implements CallSiteResolver {
             }
         }
         runVanillaSubFunction(fnId, state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim, tag);
+    }
+
+    // === VANILLA COMMAND COVERAGE ===
+    public void invokeTagWithMacroArgs(
+            ResourceId tagId,
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim,
+            CompoundTag macroArgs
+    ) {
+        List<ResourceId> targets = resolveTagTargetIds(tagId);
+        for (int i = 0; i < targets.size(); i++) {
+            if (state.remainingQuota <= 0) break;
+            ResourceId target = targets.get(i);
+            state.hasReturned = false;
+            state.returnSuccess = false;
+            state.returnValue = 0;
+            if (!tryInvokeFromRuntime(target, state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs)) {
+                runVanillaSubFunction(target, state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+            }
+        }
     }
 
     private void tagDispatch(
