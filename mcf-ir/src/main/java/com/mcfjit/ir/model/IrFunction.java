@@ -47,6 +47,13 @@ public record IrFunction(
     }
 
     /**
+     * Returns the recursive total {@link IrOp} count across this function's body and all nested regions.
+     */
+    public int totalOpCount() {
+        return body.totalOpCount();
+    }
+
+    /**
      * Returns {@code true} if this function is a per-line hybrid {@link FunctionKind#STRUCTURED_MACRO}
      * containing at least one {@link OpRegistry#MACRO_TEMPLATE_LINE} intrinsic.
      */

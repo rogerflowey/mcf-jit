@@ -114,7 +114,9 @@ public final class McFunctionParser {
     }
 
     /**
-     * Parses a datapack directory or {@code .zip} archive into an {@link IrPack}.
+     * Parses a datapack directory or {@code .zip} archive into an {@link IrPack},
+     * including any {@code overlays.entries[].directory} overlays declared in {@code pack.mcmeta}
+     * (applied in declared order after base {@code data/}, with later overlays overriding earlier ones).
      */
     public IrPack parsePack(Path datapackPath) throws IOException {
         Map<String, String> files = new LinkedHashMap<>();
@@ -122,8 +124,10 @@ public final class McFunctionParser {
             try (Stream<Path> walk = Files.walk(datapackPath)) {
                 List<Path> sorted = walk.filter(Files::isRegularFile).sorted().toList();
                 for (Path p : sorted) {
-                    String rel = datapackPath.relativize(p).toString().replace('\\', '/');
-                    files.put(rel, Files.readString(p, StandardCharsets.UTF_8));
+                    String rel = normalizeRelPath(datapackPath.relativize(p).toString());
+                    if (isRelevantPackEntry(rel)) {
+                        files.put(rel, Files.readString(p, StandardCharsets.UTF_8));
+                    }
                 }
             }
         } else if (Files.isRegularFile(datapackPath) && datapackPath.toString().endsWith(".zip")) {
@@ -131,8 +135,10 @@ public final class McFunctionParser {
                 ZipEntry entry;
                 while ((entry = zis.getNextEntry()) != null) {
                     if (!entry.isDirectory()) {
-                        String rel = entry.getName().replace('\\', '/');
-                        files.put(rel, new String(zis.readAllBytes(), StandardCharsets.UTF_8));
+                        String rel = normalizeRelPath(entry.getName());
+                        if (isRelevantPackEntry(rel)) {
+                            files.put(rel, new String(zis.readAllBytes(), StandardCharsets.UTF_8));
+                        }
                     }
                 }
             }
@@ -140,31 +146,89 @@ public final class McFunctionParser {
             throw new IOException("Unsupported datapack path: " + datapackPath);
         }
 
-        PackSourceBuilder builder = new PackSourceBuilder();
-        for (var e : files.entrySet()) {
-            String rel = e.getKey();
-            if (!rel.startsWith("data/")) continue;
-            String rest = rel.substring("data/".length());
-            int slash = rest.indexOf('/');
-            if (slash <= 0) continue;
-            String ns = rest.substring(0, slash);
-            String sub = rest.substring(slash + 1);
+        // Build ordered list of data roots: base "data/" first, then each pack.mcmeta overlay "<dir>/data/"
+        List<String> dataRoots = new ArrayList<>();
+        dataRoots.add("data/");
+        String packMcmeta = files.get("pack.mcmeta");
+        if (packMcmeta != null) {
+            for (String overlayDir : parseOverlayDirectories(packMcmeta)) {
+                dataRoots.add(overlayDir + "/data/");
+            }
+        }
 
-            if ((sub.startsWith("function/") || sub.startsWith("functions/")) && sub.endsWith(".mcfunction")) {
-                String prefix = sub.startsWith("function/") ? "function/" : "functions/";
-                String fnPath = sub.substring(prefix.length(), sub.length() - ".mcfunction".length());
-                builder.function(new ResourceId(ns, fnPath), e.getValue(), rel);
-            } else if ((sub.startsWith("tags/function/") || sub.startsWith("tags/functions/")) && sub.endsWith(".json")) {
-                String prefix = sub.startsWith("tags/function/") ? "tags/function/" : "tags/functions/";
-                String tagPath = sub.substring(prefix.length(), sub.length() - ".json".length());
-                builder.functionTagJson(new ResourceId(ns, tagPath), e.getValue());
-            } else if ((sub.startsWith("predicate/") || sub.startsWith("predicates/")) && sub.endsWith(".json")) {
-                String prefix = sub.startsWith("predicate/") ? "predicate/" : "predicates/";
-                String predPath = sub.substring(prefix.length(), sub.length() - ".json".length());
-                builder.predicateJson(new ResourceId(ns, predPath), e.getValue());
+        PackSourceBuilder builder = new PackSourceBuilder();
+        for (String dataRoot : dataRoots) {
+            for (var e : files.entrySet()) {
+                String rel = e.getKey();
+                if (!rel.startsWith(dataRoot)) continue;
+                String rest = rel.substring(dataRoot.length());
+                int slash = rest.indexOf('/');
+                if (slash <= 0) continue;
+                String ns = rest.substring(0, slash);
+                String sub = rest.substring(slash + 1);
+
+                if ((sub.startsWith("function/") || sub.startsWith("functions/")) && sub.endsWith(".mcfunction")) {
+                    String prefix = sub.startsWith("function/") ? "function/" : "functions/";
+                    String fnPath = sub.substring(prefix.length(), sub.length() - ".mcfunction".length());
+                    builder.function(new ResourceId(ns, fnPath), e.getValue(), rel);
+                } else if ((sub.startsWith("tags/function/") || sub.startsWith("tags/functions/")) && sub.endsWith(".json")) {
+                    String prefix = sub.startsWith("tags/function/") ? "tags/function/" : "tags/functions/";
+                    String tagPath = sub.substring(prefix.length(), sub.length() - ".json".length());
+                    builder.functionTagJson(new ResourceId(ns, tagPath), e.getValue());
+                } else if ((sub.startsWith("predicate/") || sub.startsWith("predicates/")) && sub.endsWith(".json")) {
+                    String prefix = sub.startsWith("predicate/") ? "predicate/" : "predicates/";
+                    String predPath = sub.substring(prefix.length(), sub.length() - ".json".length());
+                    builder.predicateJson(new ResourceId(ns, predPath), e.getValue());
+                }
             }
         }
         return builder.build(this);
+    }
+
+    private static String normalizeRelPath(String raw) {
+        String rel = raw.replace('\\', '/');
+        while (rel.startsWith("./")) rel = rel.substring(2);
+        while (rel.startsWith("/")) rel = rel.substring(1);
+        return rel;
+    }
+
+    private static boolean isRelevantPackEntry(String rel) {
+        if (rel.equals("pack.mcmeta") || rel.endsWith(".mcfunction")) {
+            return true;
+        }
+        return rel.endsWith(".json")
+                && (rel.contains("/tags/function/")
+                || rel.contains("/tags/functions/")
+                || rel.contains("/predicate/")
+                || rel.contains("/predicates/"));
+    }
+
+    /**
+     * Parses {@code overlays.entries[].directory} from a datapack's {@code pack.mcmeta} JSON
+     * in declared order using {@link MiniJson} (zero external dependencies).
+     */
+    static List<String> parseOverlayDirectories(String packMcmetaJson) {
+        List<String> dirs = new ArrayList<>();
+        try {
+            Object parsed = MiniJson.parse(packMcmetaJson);
+            if (!(parsed instanceof Map<?, ?> root)) return dirs;
+            Object overlaysObj = root.get("overlays");
+            if (!(overlaysObj instanceof Map<?, ?> overlays)) return dirs;
+            Object entriesObj = overlays.get("entries");
+            if (!(entriesObj instanceof List<?> entries)) return dirs;
+            for (Object item : entries) {
+                if (item instanceof Map<?, ?> entry && entry.get("directory") instanceof String rawDir) {
+                    String dir = normalizeRelPath(rawDir);
+                    while (dir.endsWith("/")) dir = dir.substring(0, dir.length() - 1);
+                    if (!dir.isEmpty() && !dir.equals(".") && !dir.contains("..")) {
+                        dirs.add(dir);
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Malformed pack.mcmeta: fall back cleanly to base data/ only
+        }
+        return dirs;
     }
 
     /**

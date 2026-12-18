@@ -27,7 +27,7 @@ final class MiniJson {
     }
 
     private void skipWs() {
-        while (pos < s.length() && Character.isWhitespace(s.charAt(pos))) pos++;
+        while (pos < s.length() && (Character.isWhitespace(s.charAt(pos)) || s.charAt(pos) == '\uFEFF')) pos++;
     }
 
     private Object parseValue() {

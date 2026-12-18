@@ -29,11 +29,12 @@ public final class McfJitCommand {
     private static int status(CommandSourceStack src) {
         ServerJitManager mgr = ServerJitManager.getOrCreate(src.getServer());
         String msg = String.format(
-                "[mcf-jit] enabled=%s | loadedSources=%d | compiled=%d | failures=%d | reloads=%d | " +
+                "[mcf-jit] enabled=%s | loadedSources=%d | compiled=%d | pendingAsync=%d | failures=%d | reloads=%d | " +
                         "entries=%d (jit=%d, tier0=%d) | opaqueFallbacks=%d | macroFastDispatches=%d | compileMs=%.2f",
                 mgr.isEnabled(),
                 mgr.rawSourceCount(),
                 mgr.compiledCount(),
+                mgr.pendingAsyncCompiles(),
                 mgr.compileFailures(),
                 mgr.reloadCount(),
                 mgr.totalEntryInvocations(),
@@ -59,8 +60,9 @@ public final class McfJitCommand {
         List<ServerJitManager.FunctionSlot> top = mgr.topCompiledSlots(15);
         StringBuilder sb = new StringBuilder();
         sb.append(String.format(
-                "[mcf-jit stats] compiled=%d/%d | compileMs=%.2f | jitEntries=%d | opaque=%d | macroFast=%d",
+                "[mcf-jit stats] compiled=%d/%d | pendingAsync=%d | compileMs=%.2f | jitEntries=%d | opaque=%d | macroFast=%d",
                 mgr.compiledCount(), mgr.rawSourceCount(),
+                mgr.pendingAsyncCompiles(),
                 mgr.totalCompileNanos() / 1_000_000.0,
                 mgr.jitEntryInvocations(),
                 mgr.opaqueFallbackCount(),
