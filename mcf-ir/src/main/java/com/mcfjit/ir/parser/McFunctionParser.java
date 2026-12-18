@@ -340,6 +340,8 @@ public final class McFunctionParser {
                 case "execute" -> parseExecute(tokens, trimmed, lineNum, isMacroLine, objKinds, pool, paramTypes);
                 case "data" -> parseData(tokens, trimmed, lineNum, isMacroLine, paramTypes);
                 case "tp", "teleport" -> parseTeleport(tokens, trimmed, lineNum, isMacroLine, paramTypes);
+                case "rotate" -> parseRotate(tokens, trimmed, lineNum, isMacroLine, paramTypes);
+                case "kill" -> parseKill(tokens, trimmed, lineNum, isMacroLine, paramTypes);
                 case "tag" -> parseTag(tokens, trimmed, lineNum, isMacroLine);
                 case "function" -> parseFunctionCall(tokens, trimmed, lineNum, isMacroLine, paramTypes);
                 case "return" -> parseReturn(tokens, trimmed, lineNum, isMacroLine, objKinds, pool, paramTypes);
@@ -677,6 +679,7 @@ public final class McFunctionParser {
                 }
                 case "anchored" -> {
                     String a = t.get(++i);
+                    if (containsMacroVar(a)) return List.of(makeFallback(raw, line, isMacroLine));
                     AnchorKind kind = a.equals("eyes") ? AnchorKind.EYES : AnchorKind.FEET;
                     frames.add(body -> wrapCtxWrites(
                             List.of(StateLoc.CTX_ANCHOR),
@@ -684,7 +687,9 @@ public final class McFunctionParser {
                     i++;
                 }
                 case "align" -> {
-                    int mask = StateLoc.parseAlignMask(t.get(++i));
+                    String al = t.get(++i);
+                    if (containsMacroVar(al)) return List.of(makeFallback(raw, line, isMacroLine));
+                    int mask = StateLoc.parseAlignMask(al);
                     List<StateLoc> slots = new ArrayList<>(3);
                     List<Expr> vals = new ArrayList<>(3);
                     if ((mask & StateLoc.ALIGN_X) != 0) {
@@ -703,26 +708,82 @@ public final class McFunctionParser {
                     i++;
                 }
                 case "in" -> {
-                    ResourceId dim = ResourceId.parse(t.get(++i));
+                    String dimRaw = t.get(++i);
+                    if (containsMacroVar(dimRaw)) return List.of(makeFallback(raw, line, isMacroLine));
+                    ResourceId dim = ResourceId.parse(dimRaw);
                     frames.add(body -> wrapCtxWrites(
                             List.of(StateLoc.CTX_DIM),
                             List.of(Expr.Const.ofString(dim.toString())), body, line));
                     i++;
                 }
+                case "summon" -> {
+                    String typeRaw = t.get(++i);
+                    if (containsMacroVar(typeRaw)) return List.of(makeFallback(raw, line, isMacroLine));
+                    ResourceId typeId = ResourceId.parse(typeRaw);
+                    int savedExec = localSeq.getAndIncrement();
+                    int spawned = localSeq.getAndIncrement();
+                    frames.add(body -> {
+                        List<IrOp> inner = new ArrayList<>(body.ops().size() + 3);
+                        inner.add(IrOp.readState(StateLoc.CTX_EXECUTOR, savedExec, ValueType.ENTITY, line));
+                        inner.add(new IrOp.WriteState(StateLoc.CTX_EXECUTOR,
+                                new Expr.Load(new StateLoc.Local(spawned, ValueType.ENTITY), ValueType.ENTITY),
+                                false, line));
+                        inner.addAll(body.ops());
+                        inner.add(new IrOp.WriteState(StateLoc.CTX_EXECUTOR,
+                                new Expr.Load(new StateLoc.Local(savedExec, ValueType.ENTITY), ValueType.ENTITY),
+                                false, line));
+                        IrOp summon = new IrOp.Intrinsic(OpRegistry.SUMMON_ENTITY,
+                                List.of(Expr.Const.ofObj(typeId)), spawned, line);
+                        Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL,
+                                new Expr.Load(new StateLoc.Local(spawned, ValueType.ENTITY), ValueType.ENTITY), ValueType.BOOL);
+                        return Region.of(summon, new IrOp.If(notNull, new Region(inner), Region.EMPTY, false, line));
+                    });
+                    i++;
+                }
                 case "if", "unless" -> {
                     boolean negated = kw.equals("unless");
                     String condKind = t.get(++i);
+                    if (containsMacroVar(condKind)) return List.of(makeFallback(raw, line, isMacroLine));
+                    if (condKind.equals("function")) {
+                        String fnTok = t.get(++i);
+                        if (containsMacroVar(fnTok)) return List.of(makeFallback(raw, line, isMacroLine));
+                        Callee callee = fnTok.startsWith("#")
+                                ? new Callee.Tag(ResourceId.parse(fnTok.substring(1)))
+                                : new Callee.Direct(ResourceId.parse(fnTok));
+                        int predLocal = localSeq.getAndIncrement();
+                        frames.add(body -> {
+                            IrOp callPred = new IrOp.Intrinsic(OpRegistry.CALL_FUNCTION_PRED,
+                                    List.of(Expr.Const.ofObj(callee)), predLocal, line);
+                            Expr resExpr = new Expr.Load(new StateLoc.Local(predLocal, ValueType.BOOL), ValueType.BOOL);
+                            Expr condExpr = negated ? Expr.not(resExpr) : resExpr;
+                            return Region.of(callPred, new IrOp.If(condExpr, body, Region.EMPTY, true, line));
+                        });
+                        i++;
+                        continue;
+                    }
                     Expr cond;
                     switch (condKind) {
                         case "score" -> {
-                            ScoreSlot lhs = makeSlot(ScoreHolder.parse(t.get(++i)), t.get(++i), objKinds);
+                            String lh = t.get(++i);
+                            String lo = t.get(++i);
                             String op = t.get(++i);
+                            if (containsMacroVar(lh) || containsMacroVar(lo) || containsMacroVar(op)) {
+                                return List.of(makeFallback(raw, line, isMacroLine));
+                            }
+                            ScoreSlot lhs = makeSlot(ScoreHolder.parse(lh), lo, objKinds);
                             if (op.equals("matches")) {
-                                ScoreRange range = ScoreRange.parse(t.get(++i));
+                                String rangeRaw = t.get(++i);
+                                if (containsMacroVar(rangeRaw)) return List.of(makeFallback(raw, line, isMacroLine));
+                                ScoreRange range = ScoreRange.parse(rangeRaw);
                                 cond = Expr.scoreMatches(lhs, range);
                             } else {
+                                String rh = t.get(++i);
+                                String ro = t.get(++i);
+                                if (containsMacroVar(rh) || containsMacroVar(ro)) {
+                                    return List.of(makeFallback(raw, line, isMacroLine));
+                                }
                                 CompareOp cmp = CompareOp.parse(op);
-                                ScoreSlot rhs = makeSlot(ScoreHolder.parse(t.get(++i)), t.get(++i), objKinds);
+                                ScoreSlot rhs = makeSlot(ScoreHolder.parse(rh), ro, objKinds);
                                 StateLoc.Score lLoc = new StateLoc.Score(lhs);
                                 StateLoc.Score rLoc = new StateLoc.Score(rhs);
                                 cond = Expr.and(
@@ -744,21 +805,41 @@ public final class McFunctionParser {
                         }
                         case "block" -> {
                             CoordExpr pos = parseCoord(t.get(i + 1), t.get(i + 2), t.get(i + 3), paramTypes);
-                            BlockMatcher matcher = BlockMatcher.parse(t.get(i + 4));
+                            String blkRaw = t.get(i + 4);
                             Expr[] xyz = coordToExprs(pos);
-                            cond = new Expr.Query(OpRegistry.BLOCK_MATCHES,
-                                    List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(matcher)));
+                            if (blkRaw.startsWith("$(") && blkRaw.endsWith(")") && countMacroVars(blkRaw) == 1) {
+                                String pname = blkRaw.substring(2, blkRaw.length() - 1);
+                                paramTypes.putIfAbsent(pname, MacroParamSchema.MacroParamType.STRING);
+                                cond = new Expr.Query(OpRegistry.BLOCK_MATCHES_DYNAMIC,
+                                        List.of(xyz[0], xyz[1], xyz[2], new Expr.MacroArg(pname, ValueType.STRING)));
+                            } else if (containsMacroVar(blkRaw)) {
+                                return List.of(makeFallback(raw, line, isMacroLine));
+                            } else {
+                                BlockMatcher matcher = BlockMatcher.parse(blkRaw);
+                                cond = new Expr.Query(OpRegistry.BLOCK_MATCHES,
+                                        List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(matcher)));
+                            }
                             i += 5;
                         }
                         case "data" -> {
                             String dataKind = t.get(++i);
                             if (dataKind.equals("storage")) {
-                                ResourceId ns = ResourceId.parse(t.get(++i));
-                                CompiledPath path = CompiledPath.parse(t.get(++i));
+                                String nsRaw = t.get(++i);
+                                String pathRaw = t.get(++i);
+                                if (containsMacroVar(nsRaw) || containsMacroVar(pathRaw)) {
+                                    return List.of(makeFallback(raw, line, isMacroLine));
+                                }
+                                ResourceId ns = ResourceId.parse(nsRaw);
+                                CompiledPath path = CompiledPath.parse(pathRaw);
                                 cond = new Expr.HasState(new StateLoc.Storage(ns, path));
                             } else if (dataKind.equals("entity")) {
-                                SelectorPlan sel = SelectorPlan.parse(t.get(++i));
-                                CompiledPath path = CompiledPath.parse(t.get(++i));
+                                String selRaw = t.get(++i);
+                                String pathRaw = t.get(++i);
+                                if (containsMacroVar(selRaw) || containsMacroVar(pathRaw)) {
+                                    return List.of(makeFallback(raw, line, isMacroLine));
+                                }
+                                SelectorPlan sel = SelectorPlan.parse(selRaw);
+                                CompiledPath path = CompiledPath.parse(pathRaw);
                                 cond = new Expr.HasState(new StateLoc.EntityPath(EntityRef.fromSelector(sel), path));
                             } else {
                                 return List.of(makeFallback(raw, line, isMacroLine));
@@ -766,7 +847,11 @@ public final class McFunctionParser {
                             i++;
                         }
                         case "predicate" -> {
-                            ResourceId predId = ResourceId.parse(t.get(++i));
+                            String predRaw = t.get(++i);
+                            if (containsMacroVar(predRaw) || predRaw.startsWith("{") || predRaw.startsWith("[")) {
+                                return List.of(makeFallback(raw, line, isMacroLine));
+                            }
+                            ResourceId predId = ResourceId.parse(predRaw);
                             cond = new Expr.Query(OpRegistry.PREDICATE_EVAL, List.of(Expr.Const.ofObj(predId)));
                             i++;
                         }
@@ -821,30 +906,54 @@ public final class McFunctionParser {
                     frames.add(body -> Region.of(new IrOp.If(finalCond, body, Region.EMPTY, true, line)));
                 }
                 case "store" -> {
-                    StoreMode mode = t.get(++i).equals("success") ? StoreMode.SUCCESS : StoreMode.RESULT;
+                    String modeTok = t.get(++i);
                     String targetKind = t.get(++i);
+                    if (containsMacroVar(modeTok) || containsMacroVar(targetKind)) {
+                        return List.of(makeFallback(raw, line, isMacroLine));
+                    }
+                    StoreMode mode = modeTok.equals("success") ? StoreMode.SUCCESS : StoreMode.RESULT;
                     StateLoc sink;
                     NumericType numType = NumericType.INT;
                     double scale = 1.0;
                     switch (targetKind) {
                         case "score" -> {
-                            ScoreSlot slot = makeSlot(ScoreHolder.parse(t.get(++i)), t.get(++i), objKinds);
+                            String sh = t.get(++i);
+                            String so = t.get(++i);
+                            if (containsMacroVar(sh) || containsMacroVar(so)) {
+                                return List.of(makeFallback(raw, line, isMacroLine));
+                            }
+                            ScoreSlot slot = makeSlot(ScoreHolder.parse(sh), so, objKinds);
                             sink = new StateLoc.Score(slot);
                             i++;
                         }
                         case "storage" -> {
-                            ResourceId ns = ResourceId.parse(t.get(++i));
-                            CompiledPath path = CompiledPath.parse(t.get(++i));
-                            numType = NumericType.parse(t.get(++i));
-                            scale = Double.parseDouble(t.get(++i));
+                            String nsRaw = t.get(++i);
+                            String pathRaw = t.get(++i);
+                            String typeRaw = t.get(++i);
+                            String scaleRaw = t.get(++i);
+                            if (containsMacroVar(nsRaw) || containsMacroVar(pathRaw)
+                                    || containsMacroVar(typeRaw) || containsMacroVar(scaleRaw)) {
+                                return List.of(makeFallback(raw, line, isMacroLine));
+                            }
+                            ResourceId ns = ResourceId.parse(nsRaw);
+                            CompiledPath path = CompiledPath.parse(pathRaw);
+                            numType = NumericType.parse(typeRaw);
+                            scale = Double.parseDouble(scaleRaw);
                             sink = new StateLoc.Storage(ns, path);
                             i++;
                         }
                         case "entity" -> {
-                            SelectorPlan sel = SelectorPlan.parse(t.get(++i));
+                            String selRaw = t.get(++i);
                             String pathRaw = t.get(++i);
-                            numType = NumericType.parse(t.get(++i));
-                            scale = Double.parseDouble(t.get(++i));
+                            String typeRaw = t.get(++i);
+                            String scaleRaw = t.get(++i);
+                            if (containsMacroVar(selRaw) || containsMacroVar(pathRaw)
+                                    || containsMacroVar(typeRaw) || containsMacroVar(scaleRaw)) {
+                                return List.of(makeFallback(raw, line, isMacroLine));
+                            }
+                            SelectorPlan sel = SelectorPlan.parse(selRaw);
+                            numType = NumericType.parse(typeRaw);
+                            scale = Double.parseDouble(scaleRaw);
                             EntityFieldId fieldId = EntityFieldId.fromNbtPath(pathRaw);
                             EntityRef ref = EntityRef.fromSelector(sel);
                             sink = fieldId != null
@@ -1171,8 +1280,9 @@ public final class McFunctionParser {
     private static MacroParamSchema.MacroParamType fieldParamType(EntityFieldId field) {
         return switch (field) {
             case POS_X, POS_Y, POS_Z, MOTION_X, MOTION_Y, MOTION_Z -> MacroParamSchema.MacroParamType.DOUBLE;
-            case ROT_YAW, ROT_PITCH, HEALTH, ABSORPTION, DISPLAY_VIEW_RANGE -> MacroParamSchema.MacroParamType.FLOAT;
-            case DISPLAY_INTERPOLATION, DISPLAY_BRIGHTNESS, ON_FIRE -> MacroParamSchema.MacroParamType.INT;
+            case ROT_YAW, ROT_PITCH, HEALTH, ABSORPTION, DISPLAY_VIEW_RANGE, FALL_DISTANCE -> MacroParamSchema.MacroParamType.FLOAT;
+            case DISPLAY_INTERPOLATION, DISPLAY_START_INTERPOLATION, DISPLAY_BRIGHTNESS, ON_FIRE, AIR, SELECTED_ITEM_SLOT ->
+                    MacroParamSchema.MacroParamType.INT;
             default -> MacroParamSchema.MacroParamType.NBT;
         };
     }
@@ -1183,9 +1293,10 @@ public final class McFunctionParser {
 
     private static Expr nbtToExpr(EntityFieldId field, NbtValue v) {
         return switch (field) {
-            case NO_GRAVITY, INVULNERABLE, SILENT, GLOWING, CUSTOM_NAME_VISIBLE -> Expr.Const.ofBool(v.asBoolean());
-            case DISPLAY_INTERPOLATION, DISPLAY_BRIGHTNESS, ON_FIRE -> Expr.Const.ofInt(v.asInt());
-            case POS_X, POS_Y, POS_Z, MOTION_X, MOTION_Y, MOTION_Z, HEALTH, ABSORPTION, DISPLAY_VIEW_RANGE, ROT_YAW, ROT_PITCH ->
+            case NO_GRAVITY, INVULNERABLE, SILENT, GLOWING, CUSTOM_NAME_VISIBLE, ON_GROUND, NO_AI -> Expr.Const.ofBool(v.asBoolean());
+            case DISPLAY_INTERPOLATION, DISPLAY_START_INTERPOLATION, DISPLAY_BRIGHTNESS, ON_FIRE, AIR, SELECTED_ITEM_SLOT ->
+                    Expr.Const.ofInt(v.asInt());
+            case POS_X, POS_Y, POS_Z, MOTION_X, MOTION_Y, MOTION_Z, HEALTH, ABSORPTION, DISPLAY_VIEW_RANGE, ROT_YAW, ROT_PITCH, FALL_DISTANCE ->
                     Expr.Const.ofDouble(v.asDouble());
             case POS_XYZ, MOTION_XYZ -> {
                 if (v instanceof NbtValue.NbtList l && l.size() == 3) {
@@ -1252,6 +1363,64 @@ public final class McFunctionParser {
         return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_TELEPORT,
                 List.of(Expr.Const.ofObj(ref), xyz[0], xyz[1], xyz[2], yp[0], yp[1], Expr.Const.ofBool(rot != null)),
                 -1, line));
+    }
+
+    private List<IrOp> parseRotate(
+            List<String> t,
+            String raw,
+            int line,
+            boolean isMacroLine,
+            Map<String, MacroParamSchema.MacroParamType> paramTypes
+    ) {
+        // Lift MC 1.21.2+ `rotate <target> <yaw> <pitch>` (absolute or relative `~`).
+        // `rotate <target> facing ...` falls back cleanly.
+        if (t.size() != 4 || t.get(2).equals("facing")) {
+            return List.of(makeFallback(raw, line, isMacroLine));
+        }
+        String targetTok = t.get(1);
+        EntityRef ref;
+        if (targetTok.startsWith("$(") && targetTok.endsWith(")") && countMacroVars(targetTok) == 1) {
+            String pname = targetTok.substring(2, targetTok.length() - 1);
+            paramTypes.putIfAbsent(pname, MacroParamSchema.MacroParamType.STRING);
+            ref = new EntityRef.MacroEntity(pname);
+        } else if (containsMacroVar(targetTok)) {
+            return List.of(makeFallback(raw, line, isMacroLine));
+        } else {
+            ref = EntityRef.fromSelector(SelectorPlan.parse(targetTok));
+        }
+        RotExpr rot = parseRot(t.get(2), t.get(3), paramTypes);
+        Expr[] yp = rotToExprs(rot);
+        return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_ROTATE,
+                List.of(Expr.Const.ofObj(ref), yp[0], yp[1],
+                        Expr.Const.ofBool(rot.yaw().relative()), Expr.Const.ofBool(rot.pitch().relative())),
+                -1, line));
+    }
+
+    private List<IrOp> parseKill(
+            List<String> t,
+            String raw,
+            int line,
+            boolean isMacroLine,
+            Map<String, MacroParamSchema.MacroParamType> paramTypes
+    ) {
+        EntityRef ref;
+        if (t.size() == 1) {
+            ref = EntityRef.SELF;
+        } else if (t.size() == 2) {
+            String targetTok = t.get(1);
+            if (targetTok.startsWith("$(") && targetTok.endsWith(")") && countMacroVars(targetTok) == 1) {
+                String pname = targetTok.substring(2, targetTok.length() - 1);
+                paramTypes.putIfAbsent(pname, MacroParamSchema.MacroParamType.STRING);
+                ref = new EntityRef.MacroEntity(pname);
+            } else if (containsMacroVar(targetTok)) {
+                return List.of(makeFallback(raw, line, isMacroLine));
+            } else {
+                ref = EntityRef.fromSelector(SelectorPlan.parse(targetTok));
+            }
+        } else {
+            return List.of(makeFallback(raw, line, isMacroLine));
+        }
+        return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_KILL, List.of(Expr.Const.ofObj(ref)), -1, line));
     }
 
     private List<IrOp> parseTag(List<String> t, String raw, int line, boolean isMacroLine) {

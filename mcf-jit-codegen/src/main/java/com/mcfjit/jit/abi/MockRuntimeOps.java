@@ -284,6 +284,7 @@ public final class MockRuntimeOps {
     public static float getEntityYaw(MockEntity e) { return e == null ? 0.0f : e.yaw(); }
     public static float getEntityPitch(MockEntity e) { return e == null ? 0.0f : e.pitch(); }
 
+    @SuppressWarnings("unchecked")
     public static int readEntityField(
             JitExecState state,
             MockWorld level,
@@ -291,9 +292,11 @@ public final class MockRuntimeOps {
             double x, double y, double z,
             Object targetRefObj,
             Object fieldIdObj,
-            double scale
+            double scale,
+            Object[] macroArgs,
+            Object paramNamesObj
     ) {
-        MockEntity target = resolveEntityRef((EntityRef) targetRefObj, level, exec, x, y, z);
+        MockEntity target = resolveEntityRef((EntityRef) targetRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
         if (target == null) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -388,6 +391,98 @@ public final class MockRuntimeOps {
         state.lastResult = 1;
     }
 
+    public static MockEntity summonEntity(
+            JitExecState state,
+            MockWorld level,
+            double x, double y, double z,
+            Object entityTypeIdObj
+    ) {
+        ResourceId typeId = (ResourceId) entityTypeIdObj;
+        return level.spawnEntity(typeId.toString(), "summoned_" + level.allEntities().size(), x, y, z);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void rotateEntity(
+            JitExecState state,
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object targetRefObj,
+            float yaw, float pitch,
+            boolean yawRel, boolean pitchRel,
+            Object[] macroArgs,
+            Object paramNamesObj
+    ) {
+        MockEntity target = resolveEntityRef((EntityRef) targetRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        if (target == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        target.setRot(yaw, pitch);
+        target.markDirtySync();
+        state.lastSuccess = true;
+        state.lastResult = 1;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void killEntities(
+            JitExecState state,
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object targetRefObj,
+            Object[] macroArgs,
+            Object paramNamesObj
+    ) {
+        EntityRef ref = (EntityRef) targetRefObj;
+        List<MockEntity> targets;
+        if (ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal) {
+            targets = exec == null ? List.of() : List.of(exec);
+        } else if (ref instanceof EntityRef.SingleSelector ss) {
+            targets = level.selectEntities(ss.selector(), exec, x, y, z, true);
+        } else {
+            MockEntity e = resolveEntityRef(ref, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+            targets = e == null ? List.of() : List.of(e);
+        }
+        int killed = 0;
+        for (int i = 0; i < targets.size(); i++) {
+            MockEntity e = targets.get(i);
+            if (e.alive()) {
+                e.setAlive(false);
+                killed++;
+            }
+        }
+        state.lastSuccess = killed > 0;
+        state.lastResult = killed;
+    }
+
+    public static boolean evalFunctionPredicate(
+            JitExecState state,
+            MockWorld level,
+            Object calleeObj
+    ) {
+        if (!(state.runtimeHost instanceof TieredJitEngine engine)) return false;
+        Callee callee = (Callee) calleeObj;
+        MockEntity exec = (MockEntity) state.matExecutor;
+        boolean matched = false;
+        List<ResourceId> targets = (callee instanceof Callee.Tag t)
+                ? engine.currentPack().tagTargets(t.tagId())
+                : List.of(((Callee.Direct) callee).target());
+        for (int i = 0; i < targets.size(); i++) {
+            JitExecState sub = new JitExecState();
+            sub.reset(state.remainingQuota, state.remainingForks, state.strictQuota);
+            sub.runtimeHost = engine;
+            engine.execute(targets.get(i), sub, level, exec,
+                    state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
+                    state.matAnchor, state.matDimension);
+            state.remainingQuota = sub.remainingQuota;
+            state.remainingForks = sub.remainingForks;
+            if (sub.hasReturned && sub.returnValue != 0) matched = true;
+        }
+        return matched;
+    }
+
     public static void modifyTag(
             JitExecState state,
             MockWorld level,
@@ -416,8 +511,13 @@ public final class MockRuntimeOps {
 
     // ---- Blocks & Predicates ----
 
-    public static boolean checkBlock(MockWorld level, double x, double y, double z, Object blockMatcherObj) {
+    public static boolean checkBlock(JitExecState state, MockWorld level, double x, double y, double z, Object blockMatcherObj) {
         return level.matchesBlock(x, y, z, (BlockMatcher) blockMatcherObj);
+    }
+
+    public static boolean checkBlockDynamic(JitExecState state, MockWorld level, double x, double y, double z, String matcherRaw) {
+        if (matcherRaw == null || matcherRaw.isEmpty()) return false;
+        return level.matchesBlock(x, y, z, BlockMatcher.parse(matcherRaw));
     }
 
     public static boolean evalPredicateById(
@@ -640,6 +740,14 @@ public final class MockRuntimeOps {
         if (v instanceof Number n) return n.floatValue();
         if (v instanceof NbtValue nv) return (float) nv.asDouble();
         return Float.parseFloat(String.valueOf(v));
+    }
+
+    public static String macroArgAsString(Object[] args, int idx) {
+        if (args == null || idx < 0 || idx >= args.length || args[idx] == null) return "";
+        Object v = args[idx];
+        if (v instanceof String s) return s;
+        if (v instanceof NbtValue nv) return nv.asString();
+        return String.valueOf(v);
     }
 
     // ---- Visual/Audio, Per-Line Hybrid Macro, Opaque Barrier & Dynamic Macro Dispatch ----

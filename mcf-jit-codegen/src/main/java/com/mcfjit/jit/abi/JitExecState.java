@@ -30,11 +30,26 @@ public final class JitExecState {
     public int matAnchor;
     public String matDimension;
 
-    /** Optional host reference (e.g. TieredJitEngine / IrPack) for predicates and dynamic macros. */
+    /** Optional host reference (e.g. TieredJitEngine / ServerJitManager) for predicates and dynamic macros. */
     public Object runtimeHost;
+
+    // Intra-LevelChunkSection 16^3 block lookup cache (MC-version-independent Object ref, invalidated per reset & world barrier)
+    public Object cachedChunkLevel;
+    public int cachedSecX = Integer.MIN_VALUE;
+    public int cachedSecY = Integer.MIN_VALUE;
+    public int cachedSecZ = Integer.MIN_VALUE;
+    public Object cachedChunkSection;
 
     public JitExecState() {
         reset(65536, 65536, false);
+    }
+
+    public void invalidateBlockCache() {
+        this.cachedChunkSection = null;
+        this.cachedChunkLevel = null;
+        this.cachedSecX = Integer.MIN_VALUE;
+        this.cachedSecY = Integer.MIN_VALUE;
+        this.cachedSecZ = Integer.MIN_VALUE;
     }
 
     public void reset(int maxQuota, int maxForks, boolean strictQuota) {
@@ -55,5 +70,6 @@ public final class JitExecState {
         this.matLevel = null;
         this.matAnchor = AnchorKind.FEET.flagBit();
         this.matDimension = "minecraft:overworld";
+        invalidateBlockCache();
     }
 }

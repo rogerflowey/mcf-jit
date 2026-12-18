@@ -1,0 +1,19 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.mcfjit.fabric12111.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": [
+    "AccessorCommands",
+    "MixinCommandFunction",
+    "MixinServerFunctionManager",
+    "MixinFunctionCommand",
+    "MixinServerLevel",
+    "MixinServerLevelEntityCallbacks",
+    "MixinEntity",
+    "MixinServerScoreboard"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

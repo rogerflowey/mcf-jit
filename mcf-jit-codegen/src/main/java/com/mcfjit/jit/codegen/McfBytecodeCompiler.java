@@ -150,13 +150,14 @@ public final class McfBytecodeCompiler {
             SelectorAliasAnalysis.SnapshotAnalysis snapshots,
             CallSiteResolver resolver
     ) {
+        if (fn.body().ops().size() > 160) {
+            return compileSplitFunction(fn, pack, lowerer, effects, liveness, snapshots, resolver, null,
+                    fn.body().ops().size() * 44);
+        }
+
         LoweredFunction full = lowerer.lower(fn, pack, effects, liveness, snapshots);
 
         if (fn.body().ops().size() >= 2) {
-            if (fn.body().ops().size() > 160) {
-                return compileSplitFunction(fn, pack, lowerer, effects, liveness, snapshots, resolver, full,
-                        fn.body().ops().size() * 80);
-            }
             try {
                 CompiledArtifact single = compileLowered(full, resolver);
                 int entrySize = single.methodBytecodeSizes().getOrDefault(single.entryMethodName(), 0);
@@ -386,6 +387,23 @@ public final class McfBytecodeCompiler {
     @SuppressWarnings("unchecked")
     private static SplitPlan buildReplayableSplitPlan(List<IrOp> allOps, ContextLivenessAnalysis liveness) {
         int n = allOps.size();
+        // Fast O(N) path for functions with NO top-level Local/Ctx writes or local-producing Intrinsics
+        // (e.g., 6,108-op neural-network scoreboard functions): every boundary is cleanly splittable with ZERO maps!
+        boolean hasTopLevelLocalOrCtx = false;
+        for (int i = 0; i < n; i++) {
+            IrOp op = allOps.get(i);
+            if ((op instanceof IrOp.WriteState ws && (ws.target() instanceof StateLoc.Local || ws.target() instanceof StateLoc.Ctx))
+                    || (op instanceof IrOp.Intrinsic intr && intr.dstLocal() >= 0)) {
+                hasTopLevelLocalOrCtx = true;
+                break;
+            }
+        }
+        if (!hasTopLevelLocalOrCtx) {
+            List<int[]> trivialUnits = new ArrayList<>(n);
+            for (int i = 0; i < n; i++) trivialUnits.add(new int[]{i, i + 1});
+            return new SplitPlan(trivialUnits, null, Map.of(), 0);
+        }
+
         // Pass 1: Backward exact live-in at every top-level boundary 0..n
         Set<Integer>[] liveLocalsAt = new Set[n + 1];
         int[] liveCtxAt = new int[n + 1];
@@ -503,7 +521,7 @@ public final class McfBytecodeCompiler {
             ContextLivenessAnalysis liveness
     ) {
         List<IrOp> slice = allOps.subList(startIdx, endIdx);
-        if (startIdx == 0) {
+        if (startIdx == 0 || plan.symAt() == null) {
             return slice;
         }
         Map<StateLoc, Expr> sym = plan.symAt()[startIdx];
@@ -741,10 +759,11 @@ public final class McfBytecodeCompiler {
         List<int[]> units = plan.unitRanges();
 
         if (units.size() <= 1) {
-            return compileLowered(fullLowered, resolver);
+            LoweredFunction lf = fullLowered != null ? fullLowered : lowerer.lower(fn, pack, effects, liveness, snapshots);
+            return compileLowered(lf, resolver);
         }
 
-        int targetChunks = Math.max(2, (int) Math.ceil((double) estimatedTotalSize / (splitBudgetBytes * 0.65)));
+        int targetChunks = Math.max(2, (int) Math.ceil((double) estimatedTotalSize / (splitBudgetBytes * 0.62)));
         int unitsPerChunk = Math.max(1, (int) Math.ceil((double) units.size() / targetChunks));
 
         List<int[]> chunkUnitSpans = new ArrayList<>();
@@ -752,74 +771,122 @@ public final class McfBytecodeCompiler {
             chunkUnitSpans.add(new int[]{i, Math.min(units.size(), i + unitsPerChunk)});
         }
 
-        List<LoweredFunction> loweredChunks = new ArrayList<>();
-        for (int c = 0; c < chunkUnitSpans.size(); c++) {
-            int uStart = chunkUnitSpans.get(c)[0];
-            int uEnd = chunkUnitSpans.get(c)[1];
-            int opStart = units.get(uStart)[0];
-            int opEnd = units.get(uEnd - 1)[1];
-            List<IrOp> chunkOps = materializeChunkWithPrologue(allOps, opStart, opEnd, plan, liveness);
-            IrFunction subFn = fn.withBody(new Region(chunkOps));
-            LoweredFunction lf = lowerer.lower(subFn, pack, effects, liveness, snapshots);
-            if (uEnd - uStart > 1) {
-                boolean oversized;
-                try {
-                    CompiledArtifact probe = compileLowered(lf, resolver);
-                    int sz = probe.methodBytecodeSizes().getOrDefault(probe.entryMethodName(), 0);
-                    oversized = sz > splitBudgetBytes;
-                } catch (MethodTooLargeException tooLarge) {
-                    oversized = true;
-                }
-                if (oversized) {
-                    int uMid = (uStart + uEnd) >>> 1;
-                    chunkUnitSpans.set(c, new int[]{uStart, uMid});
-                    chunkUnitSpans.add(c + 1, new int[]{uMid, uEnd});
-                    c--;
-                    continue;
-                }
-            }
-            loweredChunks.add(lf);
-        }
-
         boolean isMacro = fn.kind() == FunctionKind.STRUCTURED_MACRO;
         String entryName = isMacro ? "runMacro" : "run";
         String methodDesc = isMacro ? abi.macroMethodDesc() : abi.plainMethodDesc();
         String className = makeClassName(fn.id());
 
-        ConstPool.Builder sharedPool = ConstPool.builder();
-        ClassWriter cw = new SafeClassWriter();
-        cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
-        cw.visitSource(fn.sourceFile(), null);
+        // Single-pass emit + targeted bisect ONLY for any chunk that actually exceeds splitBudgetBytes
+        // (reusing already-lowered chunks that did NOT need splitting!)
+        List<LoweredFunction> loweredChunks = new ArrayList<>(chunkUnitSpans.size());
+        for (int c = 0; c < chunkUnitSpans.size(); c++) loweredChunks.add(null);
 
-        // Emit directly into sharedPool — ZERO remapConstPool boilerplate!
-        List<String> currentLevelNames = new ArrayList<>(loweredChunks.size());
-        for (int i = 0; i < loweredChunks.size(); i++) {
-            String chunkName = "chunk$" + i;
-            emitLoweredMethod(cw, chunkName, methodDesc, isMacro, loweredChunks.get(i), sharedPool, resolver);
-            currentLevelNames.add(chunkName);
-        }
-
-        int maxFanout = 80;
-        int levelIdx = 0;
-        while (currentLevelNames.size() > maxFanout) {
-            List<String> nextLevel = new ArrayList<>();
-            for (int start = 0; start < currentLevelNames.size(); start += maxFanout) {
-                int end = Math.min(currentLevelNames.size(), start + maxFanout);
-                String groupName = "group$" + levelIdx + "$" + (start / maxFanout);
-                emitDispatcherMethod(cw, ACC_PRIVATE | ACC_STATIC, className, groupName, methodDesc, isMacro,
-                        currentLevelNames.subList(start, end));
-                nextLevel.add(groupName);
+        for (int attempt = 0; attempt < 16; attempt++) {
+            for (int c = 0; c < chunkUnitSpans.size(); c++) {
+                if (loweredChunks.get(c) == null) {
+                    int uStart = chunkUnitSpans.get(c)[0];
+                    int uEnd = chunkUnitSpans.get(c)[1];
+                    int opStart = units.get(uStart)[0];
+                    int opEnd = units.get(uEnd - 1)[1];
+                    List<IrOp> chunkOps = materializeChunkWithPrologue(allOps, opStart, opEnd, plan, liveness);
+                    IrFunction subFn = fn.withBody(new Region(chunkOps));
+                    loweredChunks.set(c, lowerer.lower(subFn, pack, effects, liveness, snapshots));
+                }
             }
-            currentLevelNames = nextLevel;
-            levelIdx++;
+
+            ConstPool.Builder sharedPool = ConstPool.builder();
+            ClassWriter cw = new SafeClassWriter();
+            cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+            cw.visitSource(fn.sourceFile(), null);
+
+            List<String> currentLevelNames = new ArrayList<>(loweredChunks.size());
+            int oversizedIdx = -1;
+            for (int i = 0; i < loweredChunks.size(); i++) {
+                String chunkName = "chunk$" + i;
+                try {
+                    emitLoweredMethod(cw, chunkName, methodDesc, isMacro, loweredChunks.get(i), sharedPool, resolver);
+                } catch (MethodTooLargeException tooLarge) {
+                    oversizedIdx = i;
+                    break;
+                }
+                currentLevelNames.add(chunkName);
+            }
+
+            if (oversizedIdx >= 0) {
+                int uStart = chunkUnitSpans.get(oversizedIdx)[0];
+                int uEnd = chunkUnitSpans.get(oversizedIdx)[1];
+                if (uEnd - uStart > 1) {
+                    int uMid = (uStart + uEnd) >>> 1;
+                    chunkUnitSpans.set(oversizedIdx, new int[]{uStart, uMid});
+                    chunkUnitSpans.add(oversizedIdx + 1, new int[]{uMid, uEnd});
+                    loweredChunks.set(oversizedIdx, null);
+                    loweredChunks.add(oversizedIdx + 1, null);
+                    continue;
+                }
+            }
+
+            int maxFanout = 80;
+            int levelIdx = 0;
+            while (currentLevelNames.size() > maxFanout) {
+                List<String> nextLevel = new ArrayList<>();
+                for (int start = 0; start < currentLevelNames.size(); start += maxFanout) {
+                    int end = Math.min(currentLevelNames.size(), start + maxFanout);
+                    String groupName = "group$" + levelIdx + "$" + (start / maxFanout);
+                    emitDispatcherMethod(cw, ACC_PRIVATE | ACC_STATIC, className, groupName, methodDesc, isMacro,
+                            currentLevelNames.subList(start, end));
+                    nextLevel.add(groupName);
+                }
+                currentLevelNames = nextLevel;
+                levelIdx++;
+            }
+
+            emitDispatcherMethod(cw, ACC_PUBLIC | ACC_STATIC, className, entryName, methodDesc, isMacro, currentLevelNames);
+            cw.visitEnd();
+
+            byte[] bytes;
+            try {
+                bytes = cw.toByteArray();
+            } catch (MethodTooLargeException tooLarge) {
+                boolean splitAny = false;
+                for (int c = chunkUnitSpans.size() - 1; c >= 0; c--) {
+                    int uStart = chunkUnitSpans.get(c)[0], uEnd = chunkUnitSpans.get(c)[1];
+                    if (uEnd - uStart > 1) {
+                        int uMid = (uStart + uEnd) >>> 1;
+                        chunkUnitSpans.set(c, new int[]{uStart, uMid});
+                        chunkUnitSpans.add(c + 1, new int[]{uMid, uEnd});
+                        loweredChunks.set(c, null);
+                        loweredChunks.add(c + 1, null);
+                        splitAny = true;
+                    }
+                }
+                if (splitAny) continue;
+                throw tooLarge;
+            }
+
+            Map<String, Integer> sizes = HiddenClassLoader.measureMethodBytecodeSizes(bytes);
+            boolean splitAny = false;
+            for (int c = chunkUnitSpans.size() - 1; c >= 0; c--) {
+                int sz = sizes.getOrDefault("chunk$" + c, 0);
+                int uStart = chunkUnitSpans.get(c)[0], uEnd = chunkUnitSpans.get(c)[1];
+                if (sz > splitBudgetBytes && uEnd - uStart > 1) {
+                    int pieces = Math.max(2, (int) Math.ceil((double) sz / (splitBudgetBytes * 0.65)));
+                    int step = Math.max(1, (uEnd - uStart) / pieces);
+                    chunkUnitSpans.remove(c);
+                    loweredChunks.remove(c);
+                    int ins = c;
+                    for (int u = uStart; u < uEnd; u += step) {
+                        chunkUnitSpans.add(ins, new int[]{u, Math.min(uEnd, u + step)});
+                        loweredChunks.add(ins, null);
+                        ins++;
+                    }
+                    splitAny = true;
+                }
+            }
+            if (!splitAny) {
+                return new CompiledArtifact(fn.id(), className, entryName, isMacro, bytes, sharedPool.build(), fullLowered, sizes.size(), sizes);
+            }
         }
-
-        emitDispatcherMethod(cw, ACC_PUBLIC | ACC_STATIC, className, entryName, methodDesc, isMacro, currentLevelNames);
-
-        cw.visitEnd();
-        byte[] bytes = cw.toByteArray();
-        Map<String, Integer> sizes = HiddenClassLoader.measureMethodBytecodeSizes(bytes);
-        return new CompiledArtifact(fn.id(), className, entryName, isMacro, bytes, sharedPool.build(), fullLowered, sizes.size(), sizes);
+        throw new IllegalStateException("Exceeded max split attempts for " + fn.id());
     }
 
     private void emitDispatcherMethod(
@@ -1249,6 +1316,13 @@ public final class McfBytecodeCompiler {
         // 100% Generic Table-Driven OpDesc Invocation (works for EVERY built-in AND custom OpDesc!)
         emitGenericOpDescCall(c, ii.desc(), ii.args());
 
+        // If an opaque/macro-template command executed `/return ...`, exit the enclosing function immediately!
+        if (ii.desc() == OpRegistry.OPAQUE_ACTION || ii.desc() == OpRegistry.MACRO_TEMPLATE_LINE) {
+            c.mv.visitVarInsn(ALOAD, L_STATE);
+            c.mv.visitFieldInsn(GETFIELD, abi.execStateInternalName(), "hasReturned", "Z");
+            c.mv.visitJumpInsn(IFNE, c.blockLabels[c.lf.exitBlockId()]);
+        }
+
         ValueType ret = ii.desc().returnType();
         if (ret != ValueType.VOID) {
             if (ii.dstLocal() >= 0 && c.layout.irLocals.containsKey(ii.dstLocal())) {
@@ -1392,7 +1466,34 @@ public final class McfBytecodeCompiler {
                 } else mv.visitInsn(POP);
             }
             case "score.div", "score.mod" -> {
-                emitExprAsInt(c, ii.args().get(1));
+                Expr rhsArg = ii.args().get(1);
+                // Fast branchless path when divisor is a compile-time non-zero constant (e.g., pool_nn `/= 1111`!)
+                if (rhsArg instanceof Expr.Const con && con.asInt() != 0) {
+                    if (pIdx >= 0) mv.visitVarInsn(ILOAD, c.layout.promotedSlot(pIdx));
+                    else emitReadScoreSlot(c, slot);
+                    pushInt(mv, con.asInt());
+                    mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math",
+                            name.equals("score.div") ? "floorDiv" : "floorMod", "(II)I", false);
+                    if (pIdx >= 0) {
+                        if (ii.captureResult()) {
+                            mv.visitInsn(DUP);
+                            mv.visitVarInsn(ISTORE, c.layout.lastResult);
+                            mv.visitInsn(ICONST_1);
+                            mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
+                        }
+                        mv.visitVarInsn(ISTORE, c.layout.promotedSlot(pIdx));
+                        emitMarkPromotedWritten(c, pIdx);
+                    } else {
+                        mv.visitVarInsn(ISTORE, c.layout.scratchInt0);
+                        emitWriteNonPromotedScore(c, slot, c.layout.scratchInt0);
+                        if (ii.captureResult()) {
+                            mv.visitInsn(ICONST_1); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
+                            mv.visitVarInsn(ILOAD, c.layout.scratchInt0); mv.visitVarInsn(ISTORE, c.layout.lastResult);
+                        }
+                    }
+                    break;
+                }
+                emitExprAsInt(c, rhsArg);
                 mv.visitVarInsn(ISTORE, c.layout.scratchInt1);
                 Label zero = new Label(), done = new Label();
                 mv.visitVarInsn(ILOAD, c.layout.scratchInt1);
@@ -2040,6 +2141,12 @@ public final class McfBytecodeCompiler {
             emitConstDynamic(mv, c.pool.add(String.valueOf(con.value())), "Ljava/lang/String;");
             return;
         }
+        if (expr instanceof Expr.MacroArg ma) {
+            emitMacroArgsOrNull(c);
+            pushInt(mv, c.lf.paramIndex(ma.paramName()));
+            mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "macroArgAsString", "([Ljava/lang/Object;I)Ljava/lang/String;", false);
+            return;
+        }
         if (expr instanceof Expr.Load ld) {
             if (ld.loc().equals(StateLoc.CTX_DIM)) { mv.visitVarInsn(ALOAD, L_DIM); return; }
             if (ld.loc() instanceof StateLoc.Local l) {
@@ -2091,6 +2198,12 @@ public final class McfBytecodeCompiler {
         }
         if (expr instanceof Expr.Const con) {
             emitConstDynamic(mv, c.pool.add(con.value()), "Ljava/lang/Object;");
+            return;
+        }
+        if (expr instanceof Expr.MacroArg ma) {
+            emitMacroArgsOrNull(c);
+            pushInt(mv, c.lf.paramIndex(ma.paramName()));
+            mv.visitInsn(AALOAD);
             return;
         }
         mv.visitInsn(ACONST_NULL);

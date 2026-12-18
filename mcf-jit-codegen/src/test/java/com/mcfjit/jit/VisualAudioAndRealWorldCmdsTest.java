@@ -174,15 +174,15 @@ class VisualAudioAndRealWorldCmdsTest {
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
 
-        // Verify `data merge entity @n[type=shulker] {...}` resolves entity once, emits 3 field writes + 1 ENTITY_LOCAL_SYNC!
+        // Verify `data merge entity @n[type=shulker] {...}` resolves entity once, emits 4 field writes (Glowing+Invulnerable+NoAI+CUSTOM_MERGE) + 1 ENTITY_LOCAL_SYNC!
         int entityLocalWrites = countOpsRecursive(jit.currentPack().function(fnId).body(),
                 op -> op instanceof IrOp.WriteState ws
                         && ws.target() instanceof StateLoc.EntityField ef
                         && ef.entity() instanceof EntityRef.EntityLocal);
         int entityLocalSyncs = countOpsRecursive(jit.currentPack().function(fnId).body(),
                 op -> op instanceof IrOp.Intrinsic ins && ins.desc() == OpRegistry.ENTITY_LOCAL_SYNC);
-        assertEquals(3, entityLocalWrites, "Expected Glowing+Invulnerable+CUSTOM_MERGE writes on resolved @n[type=shulker]");
-        assertEquals(1, entityLocalSyncs, "Expected single ENTITY_LOCAL_SYNC fence after all 3 writes");
+        assertEquals(4, entityLocalWrites, "Expected Glowing+Invulnerable+NoAI+CUSTOM_MERGE writes on resolved @n[type=shulker]");
+        assertEquals(1, entityLocalSyncs, "Expected single ENTITY_LOCAL_SYNC fence after all 4 writes");
 
         w2.resetPerfCounters();
         jit.execute(fnId, new JitExecState(), w2, w2.allEntities().get(0), 0, 64, 0, 0, 0);

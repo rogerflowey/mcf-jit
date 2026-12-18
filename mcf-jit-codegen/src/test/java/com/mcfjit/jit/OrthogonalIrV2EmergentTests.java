@@ -381,4 +381,172 @@ class OrthogonalIrV2EmergentTests {
         w1.assertEquivalentTo(w2);
         assertEquals(3, w2.getScore("#hits", "sp"));
     }
+
+    @Test
+    void irOpHierarchyRemainsStrictlyTenOrthogonalOps() {
+        Class<?>[] permitted = IrOp.class.getPermittedSubclasses();
+        assertNotNull(permitted);
+        assertEquals(10, permitted.length,
+                "IrOp must remain fixed at exactly 10 orthogonal ops (new commands go in OpRegistry!)");
+    }
+
+    @Test
+    void gapsTwoThreeFourFiveMatchVanillaDifferentially() {
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("g")
+                .function("demo:ret_pos", "return 7")
+                .function("demo:ret_zero", "return 0")
+                .function("demo:ret_fail", "return fail")
+                .functionTag("demo:checks", "demo:ret_zero", "demo:ret_pos")
+                .function("demo:gaps", """
+                        # Gap 2: execute summon + kill @s (lexical executor save/restore!)
+                        execute positioned ~1 ~ ~ summon minecraft:marker run tag @s add tmp_marker
+                        execute as @e[type=minecraft:marker,tag=tmp_marker] run kill @s
+
+                        # Gap 3: MC 1.21.2+ /rotate (relative ~ ~ inside execute on passengers + absolute)
+                        execute on passengers run rotate @s ~ ~
+                        rotate @s 135.5 -22.5
+
+                        # Gap 4: execute if/unless function <id|#tag>
+                        execute if function demo:ret_pos run scoreboard players add #fn_ok g 1
+                        execute if function demo:ret_zero run scoreboard players add #fn_bad g 1
+                        execute unless function demo:ret_fail run scoreboard players add #fn_ok g 10
+                        execute if function #demo:checks run scoreboard players add #fn_ok g 100
+
+                        # Gap 5: direct entity field reads (OnGround, Air, FallDistance, SelectedItemSlot, NoAI, start_interpolation vs interpolation_duration)
+                        execute store result score #og g run data get entity @s OnGround
+                        execute store result score #air g run data get entity @s Air
+                        execute store result score #fall g run data get entity @s FallDistance 10
+                        execute store result score #slot g run data get entity @s SelectedItemSlot
+                        execute store result score #noai g run data get entity @s NoAI
+                        execute store result score #interp g run data get entity @n[type=item_display] interpolation_duration
+                        execute store result score #sinterp g run data get entity @n[type=item_display] start_interpolation
+                        """)
+                .build();
+
+        ResourceId fnId = ResourceId.parse("demo:gaps");
+
+        // Verify ZERO opaque fallbacks across all 4 gaps!
+        long opaques = countOpsRec(pack.function(fnId).body(),
+                op -> op instanceof IrOp.Intrinsic ins && ins.desc() == OpRegistry.OPAQUE_ACTION);
+        assertEquals(0, opaques, "All Gap 2-5 commands must lift natively via OpRegistry with ZERO OPAQUE_ACTIONs!");
+
+        MockWorld w1 = new MockWorld();
+        MockEntity player = w1.spawnEntity("minecraft:player", "Hero", 0, 64, 0);
+        player.setRot(45.0f, 12.0f);
+        player.setOnGround(true);
+        player.setAir(280);
+        player.setFallDistance(3.5f);
+        player.setSelectedItemSlot(4);
+        player.setNoAi(true);
+
+        MockEntity passenger = w1.spawnEntity("minecraft:item_display", "Bone", 0, 64, 0);
+        passenger.setRot(0.0f, 0.0f);
+        passenger.setDisplayInterpolation(5);
+        passenger.setDisplayStartInterpolation(1);
+        player.addPassenger(passenger);
+
+        MockWorld w2 = w1.deepCopy();
+
+        new VanillaReferenceInterpreter(pack).execute(fnId, w1, player, 0, 64, 0, 45.0f, 12.0f,
+                VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
+
+        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+                IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
+        jit.compileNow(fnId);
+        jit.compileNow(ResourceId.parse("demo:ret_pos"));
+        jit.compileNow(ResourceId.parse("demo:ret_zero"));
+        jit.compileNow(ResourceId.parse("demo:ret_fail"));
+        HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
+
+        JitExecState st = new JitExecState();
+        st.cachedChunkLevel = new Object();
+        st.cachedChunkSection = new Object();
+        st.invalidateBlockCache();
+        assertNull(st.cachedChunkLevel);
+        assertNull(st.cachedChunkSection);
+
+        jit.execute(fnId, st, w2, w2.allEntities().get(0), 0, 64, 0, 45.0f, 12.0f);
+
+        w1.assertEquivalentTo(w2);
+        assertEquals(111, w2.getScore("#fn_ok", "g"));
+        assertFalse(w2.hasScore("#fn_bad", "g"));
+        assertEquals(135.5f, w2.entityById(player.id()).yaw(), 1e-4f);
+        assertEquals(-22.5f, w2.entityById(player.id()).pitch(), 1e-4f);
+        assertEquals(45.0f, w2.entityById(passenger.id()).yaw(), 1e-4f);
+        assertEquals(12.0f, w2.entityById(passenger.id()).pitch(), 1e-4f);
+        assertEquals(1, w2.getScore("#og", "g"));
+        assertEquals(280, w2.getScore("#air", "g"));
+        assertEquals(35, w2.getScore("#fall", "g"));
+        assertEquals(4, w2.getScore("#slot", "g"));
+        assertEquals(1, w2.getScore("#noai", "g"));
+        assertEquals(5, w2.getScore("#interp", "g"));
+        assertEquals(1, w2.getScore("#sinterp", "g"));
+    }
+
+    @Test
+    void gapOneLarge6108OpScoreboardCompilesUnder500MsAndMatchesVanilla() {
+        // Simulate pool_nn's 6,108-op neural-network layer touching 300 distinct fake-player weights!
+        StringBuilder sb = new StringBuilder(6108 * 48);
+        for (int i = 0; i < 1527; i++) {
+            String h = "#h" + (i % 16);
+            String w = "#w" + (i % 300);
+            sb.append("scoreboard players operation #tmp nn = ").append(w).append(" nn\n");
+            sb.append("scoreboard players operation #tmp nn *= #in").append(i % 8).append(" nn\n");
+            sb.append("scoreboard players operation ").append(h).append(" nn += #tmp nn\n");
+            sb.append("scoreboard players add #cnt nn 1\n");
+        }
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("nn")
+                .function("demo:nn_6108", sb.toString())
+                .build();
+        ResourceId fnId = ResourceId.parse("demo:nn_6108");
+        assertEquals(6108, pack.function(fnId).body().ops().size());
+
+        // Warm JIT compiler once on a tiny function, then time full 6,108-op compile!
+        TieredJitEngine warmup = new TieredJitEngine(
+                new McFunctionParser.PackSourceBuilder().dummyObjective("nn").function("demo:w", "scoreboard players add #a nn 1").build(),
+                RuntimeAbiSpec.forMock(), IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
+        warmup.compileNow(ResourceId.parse("demo:w"));
+
+        long t0 = System.nanoTime();
+        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+                IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
+        long t1 = System.nanoTime();
+        jit.compileNow(fnId);
+        long t2 = System.nanoTime();
+        long compileMs = (t2 - t0) / 1_000_000L;
+
+        McfBytecodeCompiler.CompiledArtifact art = jit.compiledArtifact(fnId);
+        System.out.printf("6,108-op scoreboard compile: total=%d ms (opt=%d ms, codegen+define=%d ms | %d chunks, maxChunk=%d B)%n",
+                compileMs, (t1 - t0) / 1_000_000L, (t2 - t1) / 1_000_000L, art.methodCount(),
+                art.methodBytecodeSizes().values().stream().mapToInt(Integer::intValue).max().orElse(0));
+        HiddenClassLoader.verifyBytecode(art.bytecode());
+        assertTrue(compileMs < 500, "Expected 6,108-op scoreboard compile < 500 ms, took " + compileMs + " ms!");
+        for (var entry : art.methodBytecodeSizes().entrySet()) {
+            assertTrue(entry.getValue() <= 5500, "Chunk " + entry.getKey() + " exceeded 5500B: " + entry.getValue());
+        }
+
+        MockWorld w1 = new MockWorld();
+        MockEntity p1 = w1.spawnEntity("minecraft:player", "P", 0, 64, 0);
+        for (int i = 0; i < 300; i++) w1.setScore("#w" + i, "nn", (i % 7) - 3);
+        for (int i = 0; i < 8; i++) w1.setScore("#in" + i, "nn", i + 1);
+        MockWorld w2 = w1.deepCopy();
+
+        new VanillaReferenceInterpreter(pack).execute(fnId, w1, p1, 0, 64, 0, 0, 0,
+                VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
+        jit.execute(fnId, new JitExecState(), w2, w2.allEntities().get(0), 0, 64, 0, 0, 0);
+
+        w1.assertEquivalentTo(w2);
+        assertEquals(1527, w2.getScore("#cnt", "nn"));
+    }
+
+    private static long countOpsRec(Region r, java.util.function.Predicate<IrOp> pred) {
+        long n = 0;
+        for (IrOp op : r.ops()) {
+            if (pred.test(op)) n++;
+            for (Region child : op.childRegions()) n += countOpsRec(child, pred);
+        }
+        return n;
+    }
 }

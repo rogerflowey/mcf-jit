@@ -38,12 +38,14 @@ public final class IrPassPipeline {
     private final List<IrPass> passes;
     private final RedundantFenceElimPass fenceElimPass;
     private final LicmPass licmPass;
+    private final IrPass postCleanupMem2RegPass;
 
     public IrPassPipeline(Options options) {
         this.options = options;
         List<IrPass> list = new ArrayList<>();
         RedundantFenceElimPass fence = null;
         LicmPass licm = null;
+        IrPass postMem2Reg = null;
 
         if (options.tagDevirtualize()) list.add(new TagDevirtualizePass());
         if (options.selectorCanonicalize()) list.add(new SelectorCanonicalizePass());
@@ -57,8 +59,10 @@ public final class IrPassPipeline {
             list.add(fence);
         }
         // Post-fusion / post-fence-elim Mem2Reg+DSE cleans up duplicate Ctx writes & overwritten EntityFields
+        // (skipped automatically in run() when TailRec/ForEachFusion/RedundantFenceElim made zero edits!)
         if (options.mem2RegAndDse() && (options.forEachFusion() || options.redundantFenceElim() || options.tailRecToLoop())) {
-            list.add(new Mem2RegAndDsePass());
+            postMem2Reg = new Mem2RegAndDsePass();
+            list.add(postMem2Reg);
         }
         if (options.licm()) {
             licm = new LicmPass();
@@ -67,6 +71,7 @@ public final class IrPassPipeline {
 
         this.fenceElimPass = fence;
         this.licmPass = licm;
+        this.postCleanupMem2RegPass = postMem2Reg;
         this.passes = List.copyOf(list);
     }
 
@@ -83,8 +88,18 @@ public final class IrPassPipeline {
 
     public IrPack run(IrPack pack) {
         IrPack current = pack;
+        boolean stage2Changed = false;
         for (IrPass pass : passes) {
-            current = pass.run(current);
+            if (pass == postCleanupMem2RegPass) {
+                if (!stage2Changed) continue;
+                current = pass.run(current);
+                continue;
+            }
+            IrPack next = pass.run(current);
+            if (pass instanceof TailRecToLoopPass || pass instanceof ForEachFusionPass || pass instanceof RedundantFenceElimPass) {
+                if (next != current) stage2Changed = true;
+            }
+            current = next;
         }
         return current;
     }

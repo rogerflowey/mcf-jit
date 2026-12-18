@@ -34,17 +34,28 @@ public final class SwitchFormationPass implements IrPass {
 
     @Override
     public IrPack run(IrPack pack) {
-        EffectAnalyzer effects = new EffectAnalyzer(pack);
+        EffectAnalyzer effects = null;
         Map<ResourceId, IrFunction> out = new LinkedHashMap<>();
+        boolean anyCandidate = false;
         for (var e : pack.functions().entrySet()) {
             IrFunction fn = e.getValue();
-            if (fn.kind() == FunctionKind.DYNAMIC_MACRO) {
+            if (fn.kind() == FunctionKind.DYNAMIC_MACRO || !containsIf(fn.body())) {
                 out.put(e.getKey(), fn);
                 continue;
             }
+            if (effects == null) effects = new EffectAnalyzer(pack);
+            anyCandidate = true;
             out.put(e.getKey(), fn.withBody(transformRegion(fn.body(), effects)));
         }
-        return pack.withFunctions(out);
+        return anyCandidate ? pack.withFunctions(out) : pack;
+    }
+
+    private static boolean containsIf(Region r) {
+        for (IrOp op : r.ops()) {
+            if (op instanceof IrOp.If) return true;
+            for (Region child : op.childRegions()) if (containsIf(child)) return true;
+        }
+        return false;
     }
 
     private static Region transformRegion(Region region, EffectAnalyzer effects) {

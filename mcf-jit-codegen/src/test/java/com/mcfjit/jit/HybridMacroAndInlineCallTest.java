@@ -198,6 +198,93 @@ class HybridMacroAndInlineCallTest {
         assertEquals(1, w2.entityById(b0.id()).dirtySyncCount());
         assertEquals(1, w2.entityById(b1.id()).dirtySyncCount());
         assertEquals(2, w2.entityById(b0.id()).displayInterpolation());
+        assertEquals(0, w2.entityById(b0.id()).displayStartInterpolation());
+    }
+
+    @Test
+    void macroOpaqueReturnExitsImmediatelyInlinePredicateFallbackAndDynamicMacroBlockWork() {
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("mb")
+                .function("demo:dyn_block", """
+                        $execute unless block ~ ~ ~ $(ignored_blocks) run scoreboard players add #hits mb 1
+                        $execute if block ~ ~ ~ $(ignored_blocks) run scoreboard players add #ignored mb 1
+                        $execute if block ~ ~ ~ minecraft:$(partial_blk) run scoreboard players add #partial mb 1
+                        $execute if score #do_ret mb matches 1 run return $(ret_val)
+                        scoreboard players set #after_ret mb 1
+                        """)
+                .function("demo:inline_pred", """
+                        execute if predicate {condition:"minecraft:random_chance",chance:1.0} run scoreboard players set #p mb 1
+                        """)
+                .build();
+
+        ResourceId dynId = ResourceId.parse("demo:dyn_block");
+        ResourceId predId = ResourceId.parse("demo:inline_pred");
+        IrFunction dynFn = pack.function(dynId);
+        assertEquals(FunctionKind.STRUCTURED_MACRO, dynFn.kind());
+
+        // Verify `$execute unless/if block ~ ~ ~ $(ignored_blocks)` lifted to pure BLOCK_MATCHES_DYNAMIC (NOT MACRO_TEMPLATE_LINE!)
+        long dynamicBlockQueries = countExprsRecursive(dynFn.body(),
+                e -> e instanceof Expr.Query q && q.desc() == OpRegistry.BLOCK_MATCHES_DYNAMIC);
+        assertEquals(2, dynamicBlockQueries, "Expected both $(ignored_blocks) checks to lift to BLOCK_MATCHES_DYNAMIC");
+
+        // Verify partial interpolation `minecraft:$(partial_blk)` fell back cleanly to MACRO_TEMPLATE_LINE
+        long macroLines = countOpsRecursive(dynFn.body(),
+                op -> op instanceof IrOp.Intrinsic ins && ins.desc() == OpRegistry.MACRO_TEMPLATE_LINE);
+        assertEquals(1, macroLines, "Expected partial interpolation minecraft:$(partial_blk) to use MACRO_TEMPLATE_LINE");
+
+        // Verify inline SNBT predicate `{condition:...}` fell back cleanly to OPAQUE_ACTION
+        long opaquePreds = countOpsRecursive(pack.function(predId).body(),
+                op -> op instanceof IrOp.Intrinsic ins && ins.desc() == OpRegistry.OPAQUE_ACTION);
+        assertEquals(1, opaquePreds, "Expected inline SNBT predicate to fall back to OPAQUE_ACTION");
+
+        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+                IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
+        jit.compileNow(dynId);
+        jit.compileNow(predId);
+        HiddenClassLoader.verifyBytecode(jit.compiledArtifact(dynId).bytecode());
+        HiddenClassLoader.verifyBytecode(jit.compiledArtifact(predId).bytecode());
+
+        MockWorld w1 = new MockWorld();
+        MockEntity p1 = w1.spawnEntity("minecraft:player", "P", 0.5, 64.5, 0.5);
+        w1.setBlock(0, 64, 0, "minecraft:stone");
+        w1.setScore("#do_ret", "mb", 1);
+        MockWorld w2 = w1.deepCopy();
+
+        Map<String, Object> args = Map.of("ignored_blocks", "minecraft:air", "partial_blk", "stone", "ret_val", 42);
+        VanillaReferenceInterpreter.ExecResult ir = new VanillaReferenceInterpreter(pack).execute(
+                dynId, w1, p1, 0.5, 64.5, 0.5, 0, 0, "minecraft:overworld", AnchorKind.FEET, args,
+                VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
+
+        JitExecState st = new JitExecState();
+        jit.executeMacro(dynId, st, w2, w2.allEntities().get(0), 0.5, 64.5, 0.5, 0, 0, jit.bindMacroArgs(dynId, args));
+
+        w1.assertEquivalentTo(w2);
+        assertTrue(st.hasReturned && st.returnSuccess);
+        assertEquals(42, ir.returnValue());
+        assertEquals(42, st.returnValue);
+        assertEquals(1, w2.getScore("#hits", "mb"));
+        assertEquals(1, w2.getScore("#partial", "mb"));
+        assertFalse(w2.hasScore("#after_ret", "mb"), "Early return must skip #after_ret!");
+    }
+
+    private static long countExprsRecursive(Region region, java.util.function.Predicate<Expr> pred) {
+        long n = 0;
+        for (IrOp op : region.ops()) {
+            if (op instanceof IrOp.If g) n += countInExpr(g.cond(), pred);
+            else if (op instanceof IrOp.WriteState ws) n += countInExpr(ws.value(), pred);
+            for (Region child : op.childRegions()) n += countExprsRecursive(child, pred);
+        }
+        return n;
+    }
+
+    private static long countInExpr(Expr e, java.util.function.Predicate<Expr> pred) {
+        if (e == null) return 0;
+        long n = pred.test(e) ? 1 : 0;
+        if (e instanceof Expr.Unary u) n += countInExpr(u.operand(), pred);
+        else if (e instanceof Expr.Binary b) n += countInExpr(b.lhs(), pred) + countInExpr(b.rhs(), pred);
+        else if (e instanceof Expr.InRange ir) n += countInExpr(ir.value(), pred);
+        else if (e instanceof Expr.Query q) for (Expr a : q.args()) n += countInExpr(a, pred);
+        return n;
     }
 
     private static int countOpsRecursive(Region region, java.util.function.Predicate<IrOp> pred) {

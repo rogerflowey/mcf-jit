@@ -41,15 +41,18 @@ public final class LicmPass implements IrPass {
 
     @Override
     public IrPack run(IrPack pack) {
-        EffectAnalyzer effects = new EffectAnalyzer(pack);
+        EffectAnalyzer effects = null;
         int totalHoisted = 0;
         Map<ResourceId, IrFunction> out = new LinkedHashMap<>();
+        boolean anyCandidate = false;
         for (var e : pack.functions().entrySet()) {
             IrFunction fn = e.getValue();
-            if (fn.kind() == FunctionKind.DYNAMIC_MACRO) {
+            if (fn.kind() == FunctionKind.DYNAMIC_MACRO || !containsLoop(fn.body())) {
                 out.put(e.getKey(), fn);
                 continue;
             }
+            if (effects == null) effects = new EffectAnalyzer(pack);
+            anyCandidate = true;
             int[] nextLocal = new int[]{findMaxLocalId(fn.body()) + 1};
             int[] hoistCount = new int[1];
             Region opt = transformRegion(fn.body(), pack, effects, nextLocal, hoistCount);
@@ -57,7 +60,15 @@ public final class LicmPass implements IrPass {
             out.put(e.getKey(), fn.withBody(opt));
         }
         lastHoistedCount.set(totalHoisted);
-        return pack.withFunctions(out);
+        return anyCandidate ? pack.withFunctions(out) : pack;
+    }
+
+    private static boolean containsLoop(Region r) {
+        for (IrOp op : r.ops()) {
+            if (op instanceof IrOp.Loop || op instanceof IrOp.ForEachEntity) return true;
+            for (Region child : op.childRegions()) if (containsLoop(child)) return true;
+        }
+        return false;
     }
 
     private static Region transformRegion(

@@ -52,6 +52,13 @@ public final class CallGraph {
                     case Callee.ParamMacro pm -> out.add(pm.target());
                     case Callee.DynamicMacro dm -> out.add(dm.target());
                 }
+            } else if (op instanceof IrOp.Intrinsic intr
+                    && intr.desc() == OpRegistry.CALL_FUNCTION_PRED
+                    && !intr.args().isEmpty()
+                    && intr.args().get(0) instanceof Expr.Const con
+                    && con.value() instanceof Callee callee) {
+                if (callee instanceof Callee.Direct d) out.add(d.target());
+                else if (callee instanceof Callee.Tag t) out.addAll(pack.tagTargets(t.tagId()));
             }
             for (Region child : op.childRegions()) {
                 collectCalls(child, pack, out);

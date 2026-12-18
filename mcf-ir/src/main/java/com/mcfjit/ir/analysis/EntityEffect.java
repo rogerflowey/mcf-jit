@@ -17,6 +17,12 @@ public final class EntityEffect {
     public static final EntityEffect ALL = new EntityEffect(
             -1L, -1L, Set.of(), Set.of(), true, true, -1L, -1L, true, true, true);
 
+    public static final EntityEffect SPAWN = new EntityEffect(
+            0L, -1L, Set.of(), Set.of(), false, false, 0L, 0L, true, false, true);
+
+    public static final EntityEffect KILL = new EntityEffect(
+            -1L, -1L, Set.of(), Set.of(), false, false, 0L, 0L, false, true, true);
+
     private final long readTypeMask;
     private final long writeTypeMask;
     private final Set<String> readTags;

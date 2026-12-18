@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "mcf_jit",
+  "version": "${version}",
+  "name": "MCF-JIT",
+  "description": "Tiered JVM bytecode JIT compiler for Minecraft .mcfunction datapacks (Orthogonal IR v2, 1.21.11)",
+  "authors": ["MCF-JIT"],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.mcfjit.fabric12111.McfJitMod"
+    ]
+  },
+  "mixins": [
+    "mcf_jit.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.18.0",
+    "minecraft": "1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}

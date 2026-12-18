@@ -21,6 +21,7 @@ public enum EntityFieldId {
     ABSORPTION,
     DISPLAY_TRANSFORMATION,
     DISPLAY_INTERPOLATION,
+    DISPLAY_START_INTERPOLATION,
     DISPLAY_BRIGHTNESS,
     DISPLAY_VIEW_RANGE,
     NO_GRAVITY,
@@ -28,6 +29,11 @@ public enum EntityFieldId {
     SILENT,
     GLOWING,
     ON_FIRE,
+    ON_GROUND,
+    AIR,
+    FALL_DISTANCE,
+    SELECTED_ITEM_SLOT,
+    NO_AI,
     CUSTOM_NAME_VISIBLE,
     CUSTOM_DATA,
     CUSTOM_MERGE,
@@ -66,7 +72,8 @@ public enum EntityFieldId {
             case "Health" -> HEALTH;
             case "AbsorptionAmount" -> ABSORPTION;
             case "transformation", "transformation.translation" -> DISPLAY_TRANSFORMATION;
-            case "interpolation_duration", "start_interpolation" -> DISPLAY_INTERPOLATION;
+            case "interpolation_duration" -> DISPLAY_INTERPOLATION;
+            case "start_interpolation" -> DISPLAY_START_INTERPOLATION;
             case "brightness" -> DISPLAY_BRIGHTNESS;
             case "view_range" -> DISPLAY_VIEW_RANGE;
             case "NoGravity" -> NO_GRAVITY;
@@ -74,6 +81,11 @@ public enum EntityFieldId {
             case "Silent" -> SILENT;
             case "Glowing" -> GLOWING;
             case "Fire" -> ON_FIRE;
+            case "OnGround" -> ON_GROUND;
+            case "Air" -> AIR;
+            case "FallDistance" -> FALL_DISTANCE;
+            case "SelectedItemSlot" -> SELECTED_ITEM_SLOT;
+            case "NoAI" -> NO_AI;
             case "CustomNameVisible" -> CUSTOM_NAME_VISIBLE;
             case "custom_data", "data" -> CUSTOM_DATA;
             case "Tags" -> TAGS;

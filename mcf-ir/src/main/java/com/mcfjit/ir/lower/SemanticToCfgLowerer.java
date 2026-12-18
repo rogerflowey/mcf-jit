@@ -101,8 +101,13 @@ public final class SemanticToCfgLowerer {
         ctx.exitBlockId = exitId;
 
         ctx.setCurrent(entryId);
+        // Must-def-before-use SlotLoad elimination: skip hasNamedScore + getNamedScore at entry for
+        // any promoted slot whose first access in the straight-line prefix is an unconditional WriteState!
+        long mustDefMask = computeMustDefBeforeUseMask(fn.body(), promotedMap);
         for (PromotedSlot p : promoted) {
-            ctx.emit(new LoweredInst.SlotLoad(p.promotedIdx(), p.slot(), 0));
+            if ((mustDefMask & (1L << p.promotedIdx())) == 0L) {
+                ctx.emit(new LoweredInst.SlotLoad(p.promotedIdx(), p.slot(), 0));
+            }
         }
 
         ctx.lowerRegion(fn.body(), false);
@@ -142,6 +147,91 @@ public final class SemanticToCfgLowerer {
 
     private record ActiveStore(StoreMode mode, StateLoc sink, NumericType numType, double scale, int promotedIdx, int sourceLine) {}
     private record LoopTarget(int loopId, int headerBlockId, int exitBlockId, boolean propagateReturn) {}
+
+    /**
+     * Computes a 64-bit bitmask of promoted slots guaranteed to be unconditionally overwritten
+     * by a top-level {@link IrOp.WriteState} before any possible read, branch, call, or barrier.
+     * Sound even under {@code strictQuota} bailouts because {@code dirtyMask} starts at {@code 0L}.
+     */
+    private static long computeMustDefBeforeUseMask(Region body, Map<ScoreSlot, Integer> promotedMap) {
+        if (promotedMap.isEmpty()) return 0L;
+        long seenRead = 0L;
+        long mustDef = 0L;
+        for (IrOp op : body.ops()) {
+            if (op instanceof IrOp.WriteState ws) {
+                seenRead |= collectExprScoreReadsMask(ws.value(), promotedMap);
+                if (ws.target() instanceof StateLoc.Score sc) {
+                    Integer idx = promotedMap.get(sc.slot());
+                    if (idx != null) {
+                        long bit = 1L << idx;
+                        if ((seenRead & bit) == 0L) {
+                            mustDef |= bit;
+                        }
+                    }
+                }
+            } else if (op instanceof IrOp.Intrinsic intr) {
+                String n = intr.desc().name();
+                if (n.equals("score.div") || n.equals("score.mod") || n.equals("score.get")
+                        || n.equals("score.reset") || n.equals("score.enable") || n.equals("score.swap")) {
+                    for (Expr a : intr.args()) {
+                        if (a instanceof Expr.Const c && c.value() instanceof ScoreSlot ss) {
+                            Integer idx = promotedMap.get(ss);
+                            if (idx != null) seenRead |= (1L << idx);
+                        } else {
+                            seenRead |= collectExprScoreReadsMask(a, promotedMap);
+                        }
+                    }
+                } else if (intr.desc().category() == OpDesc.OpCategory.VISUAL_AUDIO
+                        || intr.desc().category() == OpDesc.OpCategory.FENCE) {
+                    // Pure visual/audio or entity sync fences never read scoreboards
+                } else {
+                    break;
+                }
+            } else {
+                // Control-flow, call, fork, or capture boundary: stop straight-line prefix scan
+                break;
+            }
+        }
+        return mustDef;
+    }
+
+    private static long collectExprScoreReadsMask(Expr expr, Map<ScoreSlot, Integer> promotedMap) {
+        if (expr == null) return 0L;
+        return switch (expr) {
+            case Expr.Load ld -> {
+                if (ld.loc() instanceof StateLoc.Score sc) {
+                    Integer idx = promotedMap.get(sc.slot());
+                    yield idx != null ? (1L << idx) : 0L;
+                }
+                yield 0L;
+            }
+            case Expr.HasState hs -> {
+                if (hs.loc() instanceof StateLoc.Score sc) {
+                    Integer idx = promotedMap.get(sc.slot());
+                    yield idx != null ? (1L << idx) : 0L;
+                }
+                yield 0L;
+            }
+            case Expr.Unary u -> collectExprScoreReadsMask(u.operand(), promotedMap);
+            case Expr.Binary b -> collectExprScoreReadsMask(b.lhs(), promotedMap)
+                    | collectExprScoreReadsMask(b.rhs(), promotedMap);
+            case Expr.InRange ir -> collectExprScoreReadsMask(ir.value(), promotedMap);
+            case Expr.LocalDir ld -> collectExprScoreReadsMask(ld.yaw(), promotedMap)
+                    | collectExprScoreReadsMask(ld.pitch(), promotedMap)
+                    | collectExprScoreReadsMask(ld.lx(), promotedMap)
+                    | collectExprScoreReadsMask(ld.ly(), promotedMap)
+                    | collectExprScoreReadsMask(ld.lz(), promotedMap);
+            case Expr.Vec3 v -> collectExprScoreReadsMask(v.x(), promotedMap)
+                    | collectExprScoreReadsMask(v.y(), promotedMap)
+                    | collectExprScoreReadsMask(v.z(), promotedMap);
+            case Expr.Query q -> {
+                long m = 0L;
+                for (Expr a : q.args()) m |= collectExprScoreReadsMask(a, promotedMap);
+                yield m;
+            }
+            default -> 0L;
+        };
+    }
 
     private static final class Builder {
         final IrFunction fn;

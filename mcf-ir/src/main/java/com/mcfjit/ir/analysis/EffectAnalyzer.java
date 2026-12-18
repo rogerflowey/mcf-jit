@@ -3,6 +3,7 @@ package com.mcfjit.ir.analysis;
 import com.mcfjit.ir.model.*;
 
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -52,6 +53,7 @@ public final class EffectAnalyzer {
         for (ResourceId id : pack.functions().keySet()) {
             map.put(id, EffectSummary.PURE);
         }
+        boolean hasCalls = pack.functions().size() > 1 || anyFunctionHasCall(pack);
         boolean changed = true;
         int iter = 0;
         while (changed && iter++ < 64) {
@@ -76,35 +78,210 @@ public final class EffectAnalyzer {
                     changed = true;
                 }
             }
+            if (!hasCalls) break;
         }
         return map;
     }
 
+    private static boolean anyFunctionHasCall(IrPack pack) {
+        for (IrFunction fn : pack.functions().values()) {
+            if (regionHasCall(fn.body())) return true;
+        }
+        return false;
+    }
+
+    private static boolean regionHasCall(Region r) {
+        for (IrOp op : r.ops()) {
+            if (op instanceof IrOp.Call) return true;
+            for (Region child : op.childRegions()) {
+                if (regionHasCall(child)) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * O(N) mutable effect accumulator replacing O(N * K) repeated immutable Set.copyOf merges
+     * inside large regions (e.g., 6,108-op neural-network scoreboard layers touching 300+ holders!).
+     */
+    private static final class MutableEffectAcc {
+        int ctxWriteMask;
+        boolean readsBlocks, writesBlocks, opaqueWorldBarrier, mayReturn;
+
+        boolean scoreAll;
+        boolean dummyReadAll, dummyWriteAll, criterionReadAll, criterionWriteAll;
+        Set<ScoreEffect.DummyKey> dummyReads, dummyWrites;
+        Set<String> criterionReads, criterionWrites;
+
+        boolean storageAll;
+        boolean stReadAll, stWriteAll;
+        Set<StorageEffect.StorageKey> stReads, stWrites;
+
+        boolean entityAll;
+        long entReadTypeMask, entWriteTypeMask, entReadFieldMask, entWriteFieldMask;
+        boolean entReadAllTags, entWriteAllTags, entSpawns, entKills, entNonSelf;
+        Set<String> entReadTags, entWrittenTags;
+
+        void merge(EffectSummary e) {
+            if (e == EffectSummary.PURE) return;
+            ctxWriteMask |= e.ctxWriteMask();
+            readsBlocks |= e.readsBlocks();
+            writesBlocks |= e.writesBlocks();
+            opaqueWorldBarrier |= e.opaqueWorldBarrier();
+            mayReturn |= e.mayReturn();
+
+            ScoreEffect se = e.scores();
+            if (!scoreAll && se != ScoreEffect.NONE) {
+                if (se == ScoreEffect.ALL) {
+                    scoreAll = true;
+                } else {
+                    dummyReadAll |= se.dummyReadAll();
+                    dummyWriteAll |= se.dummyWriteAll();
+                    criterionReadAll |= se.criterionReadAll();
+                    criterionWriteAll |= se.criterionWriteAll();
+                    if (!dummyReadAll && !se.dummyReads().isEmpty()) {
+                        if (dummyReads == null) dummyReads = new HashSet<>();
+                        dummyReads.addAll(se.dummyReads());
+                    }
+                    if (!dummyWriteAll && !se.dummyWrites().isEmpty()) {
+                        if (dummyWrites == null) dummyWrites = new HashSet<>();
+                        dummyWrites.addAll(se.dummyWrites());
+                    }
+                    if (!criterionReadAll && !se.criterionReads().isEmpty()) {
+                        if (criterionReads == null) criterionReads = new HashSet<>();
+                        criterionReads.addAll(se.criterionReads());
+                    }
+                    if (!criterionWriteAll && !se.criterionWrites().isEmpty()) {
+                        if (criterionWrites == null) criterionWrites = new HashSet<>();
+                        criterionWrites.addAll(se.criterionWrites());
+                    }
+                }
+            }
+
+            StorageEffect st = e.storage();
+            if (!storageAll && st != StorageEffect.NONE) {
+                if (st == StorageEffect.ALL) {
+                    storageAll = true;
+                } else {
+                    stReadAll |= st.readAll();
+                    stWriteAll |= st.writeAll();
+                    if (!stReadAll && !st.reads().isEmpty()) {
+                        if (stReads == null) stReads = new HashSet<>();
+                        stReads.addAll(st.reads());
+                    }
+                    if (!stWriteAll && !st.writes().isEmpty()) {
+                        if (stWrites == null) stWrites = new HashSet<>();
+                        stWrites.addAll(st.writes());
+                    }
+                }
+            }
+
+            EntityEffect ee = e.entities();
+            if (!entityAll && ee != EntityEffect.NONE) {
+                if (ee == EntityEffect.ALL) {
+                    entityAll = true;
+                } else {
+                    entReadTypeMask |= ee.readTypeMask();
+                    entWriteTypeMask |= ee.writeTypeMask();
+                    entReadFieldMask |= ee.readFieldMask();
+                    entWriteFieldMask |= ee.writeFieldMask();
+                    entReadAllTags |= ee.readAllTags();
+                    entWriteAllTags |= ee.writeAllTags();
+                    entSpawns |= ee.spawnsEntities();
+                    entKills |= ee.killsEntities();
+                    entNonSelf |= ee.touchesNonSelfEntities();
+                    if (!entReadAllTags && !ee.readTags().isEmpty()) {
+                        if (entReadTags == null) entReadTags = new HashSet<>();
+                        entReadTags.addAll(ee.readTags());
+                    }
+                    if (!entWriteAllTags && !ee.writtenTags().isEmpty()) {
+                        if (entWrittenTags == null) entWrittenTags = new HashSet<>();
+                        entWrittenTags.addAll(ee.writtenTags());
+                    }
+                }
+            }
+        }
+
+        EffectSummary build(int ctxReadMask) {
+            ScoreEffect se;
+            if (scoreAll) {
+                se = ScoreEffect.ALL;
+            } else if (!dummyReadAll && !dummyWriteAll && !criterionReadAll && !criterionWriteAll
+                    && dummyReads == null && dummyWrites == null && criterionReads == null && criterionWrites == null) {
+                se = ScoreEffect.NONE;
+            } else {
+                se = new ScoreEffect(
+                        dummyReads == null ? Set.of() : dummyReads,
+                        dummyWrites == null ? Set.of() : dummyWrites,
+                        dummyReadAll, dummyWriteAll,
+                        criterionReads == null ? Set.of() : criterionReads,
+                        criterionWrites == null ? Set.of() : criterionWrites,
+                        criterionReadAll, criterionWriteAll);
+            }
+
+            StorageEffect st;
+            if (storageAll) {
+                st = StorageEffect.ALL;
+            } else if (!stReadAll && !stWriteAll && stReads == null && stWrites == null) {
+                st = StorageEffect.NONE;
+            } else {
+                st = new StorageEffect(
+                        stReads == null ? Set.of() : stReads,
+                        stWrites == null ? Set.of() : stWrites,
+                        stReadAll, stWriteAll);
+            }
+
+            EntityEffect ee;
+            if (entityAll) {
+                ee = EntityEffect.ALL;
+            } else if (entReadTypeMask == 0L && entWriteTypeMask == 0L && entReadFieldMask == 0L && entWriteFieldMask == 0L
+                    && !entReadAllTags && !entWriteAllTags && !entSpawns && !entKills && !entNonSelf
+                    && entReadTags == null && entWrittenTags == null) {
+                ee = EntityEffect.NONE;
+            } else {
+                ee = new EntityEffect(
+                        entReadTypeMask, entWriteTypeMask,
+                        entReadTags == null ? Set.of() : entReadTags,
+                        entWrittenTags == null ? Set.of() : entWrittenTags,
+                        entReadAllTags, entWriteAllTags,
+                        entReadFieldMask, entWriteFieldMask,
+                        entSpawns, entKills, entNonSelf);
+            }
+
+            if (ctxReadMask == 0 && ctxWriteMask == 0 && se == ScoreEffect.NONE && st == StorageEffect.NONE
+                    && ee == EntityEffect.NONE && !readsBlocks && !writesBlocks && !opaqueWorldBarrier && !mayReturn) {
+                return EffectSummary.PURE;
+            }
+            return new EffectSummary(ctxReadMask, ctxWriteMask, se, st, ee,
+                    readsBlocks, writesBlocks, opaqueWorldBarrier, mayReturn);
+        }
+    }
+
     private static EffectSummary analyzeRegionStatic(Region region, Map<ResourceId, EffectSummary> fnMap, IrPack pack) {
-        EffectSummary acc = EffectSummary.PURE;
+        List<IrOp> ops = region.ops();
+        if (ops.isEmpty()) return EffectSummary.PURE;
+        if (ops.size() == 1) {
+            return analyzeOpStatic(ops.get(0), fnMap, pack);
+        }
+
+        MutableEffectAcc acc = new MutableEffectAcc();
         int writtenCtxSlots = 0; // Fine-grained 8-bit CtxSlot mask written unconditionally earlier in this region
         int readCtxBeforeWrite = 0;
 
-        for (IrOp op : region.ops()) {
+        for (int i = 0; i < ops.size(); i++) {
+            IrOp op = ops.get(i);
             EffectSummary opEff = analyzeOpStatic(op, fnMap, pack);
-            // Any Ctx read of a slot NOT already written in this region counts as live-in read
             int opCtxReads = opEff.ctxReadMask();
-            int coveredMask = ContextLivenessAnalysis.fineToCoarseMask(writtenCtxSlots);
-            readCtxBeforeWrite |= (opCtxReads & ~coveredMask);
-
-            acc = acc.merge(opEff);
-
+            if (opCtxReads != 0) {
+                int coveredMask = ContextLivenessAnalysis.fineToCoarseMask(writtenCtxSlots);
+                readCtxBeforeWrite |= (opCtxReads & ~coveredMask);
+            }
+            acc.merge(opEff);
             if (op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Ctx c) {
                 writtenCtxSlots |= ContextLivenessAnalysis.slotBit(c.slot());
             }
         }
-        return new EffectSummary(
-                readCtxBeforeWrite,
-                acc.ctxWriteMask(),
-                acc.scores(), acc.storage(), acc.entities(),
-                acc.readsBlocks(), acc.writesBlocks(),
-                acc.opaqueWorldBarrier(), acc.mayReturn()
-        );
+        return acc.build(readCtxBeforeWrite);
     }
 
     private static EffectSummary analyzeOpStatic(IrOp op, Map<ResourceId, EffectSummary> fnMap, IrPack pack) {
@@ -116,12 +293,19 @@ public final class EffectAnalyzer {
                 yield ce.merge(te).merge(ee);
             }
             case IrOp.Switch sw -> {
-                EffectSummary acc = analyzeExprStatic(sw.scrutinee(), pack);
+                MutableEffectAcc acc = new MutableEffectAcc();
+                EffectSummary se = analyzeExprStatic(sw.scrutinee(), pack);
+                int ctxReads = se.ctxReadMask();
+                acc.merge(se);
                 for (IrOp.SwitchCase sc : sw.cases()) {
-                    acc = acc.merge(analyzeRegionStatic(sc.body(), fnMap, pack));
+                    EffectSummary ce = analyzeRegionStatic(sc.body(), fnMap, pack);
+                    ctxReads |= ce.ctxReadMask();
+                    acc.merge(ce);
                 }
-                acc = acc.merge(analyzeRegionStatic(sw.defaultBody(), fnMap, pack));
-                yield acc;
+                EffectSummary de = analyzeRegionStatic(sw.defaultBody(), fnMap, pack);
+                ctxReads |= de.ctxReadMask();
+                acc.merge(de);
+                yield acc.build(ctxReads);
             }
             case IrOp.Loop l -> analyzeRegionStatic(l.body(), fnMap, pack);
             case IrOp.LoopControl ignored -> EffectSummary.PURE;

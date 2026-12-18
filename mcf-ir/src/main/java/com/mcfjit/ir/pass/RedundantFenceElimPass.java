@@ -37,22 +37,36 @@ public final class RedundantFenceElimPass implements IrPass {
 
     @Override
     public IrPack run(IrPack pack) {
-        EffectAnalyzer effects = new EffectAnalyzer(pack);
+        EffectAnalyzer effects = null;
         int eliminated = 0;
         Map<ResourceId, IrFunction> out = new LinkedHashMap<>();
+        boolean anyCandidate = false;
         for (var e : pack.functions().entrySet()) {
             IrFunction fn = e.getValue();
-            if (fn.kind() == FunctionKind.DYNAMIC_MACRO) {
+            if (fn.kind() == FunctionKind.DYNAMIC_MACRO || !containsSyncFence(fn.body())) {
                 out.put(e.getKey(), fn);
                 continue;
             }
+            if (effects == null) effects = new EffectAnalyzer(pack);
+            anyCandidate = true;
             int[] counter = new int[1];
             Region opt = elimRegion(fn.body(), effects, counter);
             eliminated += counter[0];
             out.put(e.getKey(), fn.withBody(opt));
         }
         lastEliminatedCount.set(eliminated);
-        return pack.withFunctions(out);
+        return anyCandidate ? pack.withFunctions(out) : pack;
+    }
+
+    private static boolean containsSyncFence(Region r) {
+        for (IrOp op : r.ops()) {
+            if (op instanceof IrOp.Intrinsic intr
+                    && (intr.desc() == OpRegistry.ENTITY_SYNC || intr.desc() == OpRegistry.ENTITY_LOCAL_SYNC)) {
+                return true;
+            }
+            for (Region child : op.childRegions()) if (containsSyncFence(child)) return true;
+        }
+        return false;
     }
 
     private static Region elimRegion(Region region, EffectAnalyzer effects, int[] counter) {

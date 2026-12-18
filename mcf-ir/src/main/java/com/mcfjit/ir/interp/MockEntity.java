@@ -38,9 +38,14 @@ public final class MockEntity {
     private boolean customNameVisible;
     private boolean onGround = true;
     private boolean sneaking;
+    private int air = 300;
+    private float fallDistance = 0.0f;
+    private int selectedItemSlot = 0;
+    private boolean noAi = false;
 
     private double[] displayTransformation = new double[]{0, 0, 0, 1, 1, 1};
     private int displayInterpolation;
+    private int displayStartInterpolation;
     private int displayBrightness = -1;
     private float displayViewRange = 1.0f;
 
@@ -95,8 +100,13 @@ public final class MockEntity {
     public boolean customNameVisible() { return customNameVisible; }
     public boolean onGround() { return onGround; }
     public boolean sneaking() { return sneaking; }
+    public int air() { return air; }
+    public float fallDistance() { return fallDistance; }
+    public int selectedItemSlot() { return selectedItemSlot; }
+    public boolean noAi() { return noAi; }
     public double[] displayTransformation() { return Arrays.copyOf(displayTransformation, displayTransformation.length); }
     public int displayInterpolation() { return displayInterpolation; }
+    public int displayStartInterpolation() { return displayStartInterpolation; }
     public int displayBrightness() { return displayBrightness; }
     public float displayViewRange() { return displayViewRange; }
     public Set<String> tags() { return Collections.unmodifiableSet(tags); }
@@ -117,8 +127,13 @@ public final class MockEntity {
     public void setCustomNameVisible(boolean v) { this.customNameVisible = v; }
     public void setOnGround(boolean v) { this.onGround = v; }
     public void setSneaking(boolean v) { this.sneaking = v; }
+    public void setAir(int v) { this.air = v; }
+    public void setFallDistance(float v) { this.fallDistance = v; }
+    public void setSelectedItemSlot(int v) { this.selectedItemSlot = v; }
+    public void setNoAi(boolean v) { this.noAi = v; }
     public void setDisplayTransformation(double[] t) { this.displayTransformation = Arrays.copyOf(t, t.length); }
     public void setDisplayInterpolation(int v) { this.displayInterpolation = v; }
+    public void setDisplayStartInterpolation(int v) { this.displayStartInterpolation = v; }
     public void setDisplayBrightness(int v) { this.displayBrightness = v; }
     public void setDisplayViewRange(float v) { this.displayViewRange = v; }
     public void setCustomData(NbtValue.NbtCompound c) { this.customData = c; }
@@ -228,8 +243,14 @@ public final class MockEntity {
             case SILENT -> silent ? 1 : 0;
             case GLOWING -> glowing ? 1 : 0;
             case ON_FIRE -> onFire;
+            case ON_GROUND -> onGround ? 1 : 0;
+            case AIR -> air;
+            case FALL_DISTANCE -> fallDistance;
+            case SELECTED_ITEM_SLOT -> selectedItemSlot;
+            case NO_AI -> noAi ? 1 : 0;
             case CUSTOM_NAME_VISIBLE -> customNameVisible ? 1 : 0;
             case DISPLAY_INTERPOLATION -> displayInterpolation;
+            case DISPLAY_START_INTERPOLATION -> displayStartInterpolation;
             case DISPLAY_BRIGHTNESS -> displayBrightness;
             case DISPLAY_VIEW_RANGE -> displayViewRange;
             case DISPLAY_TRANSFORMATION -> displayTransformation.length;
@@ -272,8 +293,14 @@ public final class MockEntity {
             case SILENT -> this.silent = toBool(value);
             case GLOWING -> this.glowing = toBool(value);
             case ON_FIRE -> this.onFire = toInt(value);
+            case ON_GROUND -> this.onGround = toBool(value);
+            case AIR -> this.air = toInt(value);
+            case FALL_DISTANCE -> this.fallDistance = (float) toDouble(value);
+            case SELECTED_ITEM_SLOT -> this.selectedItemSlot = toInt(value);
+            case NO_AI -> this.noAi = toBool(value);
             case CUSTOM_NAME_VISIBLE -> this.customNameVisible = toBool(value);
             case DISPLAY_INTERPOLATION -> this.displayInterpolation = toInt(value);
+            case DISPLAY_START_INTERPOLATION -> this.displayStartInterpolation = toInt(value);
             case DISPLAY_BRIGHTNESS -> this.displayBrightness = toInt(value);
             case DISPLAY_VIEW_RANGE -> this.displayViewRange = (float) toDouble(value);
             case DISPLAY_TRANSFORMATION -> {
@@ -367,8 +394,13 @@ public final class MockEntity {
         copy.customNameVisible = customNameVisible;
         copy.onGround = onGround;
         copy.sneaking = sneaking;
+        copy.air = air;
+        copy.fallDistance = fallDistance;
+        copy.selectedItemSlot = selectedItemSlot;
+        copy.noAi = noAi;
         copy.displayTransformation = Arrays.copyOf(displayTransformation, displayTransformation.length);
         copy.displayInterpolation = displayInterpolation;
+        copy.displayStartInterpolation = displayStartInterpolation;
         copy.displayBrightness = displayBrightness;
         copy.displayViewRange = displayViewRange;
         copy.tags.addAll(tags);
@@ -410,8 +442,13 @@ public final class MockEntity {
                 && customNameVisible == o.customNameVisible
                 && onGround == o.onGround
                 && sneaking == o.sneaking
+                && air == o.air
+                && Float.compare(fallDistance, o.fallDistance) == 0
+                && selectedItemSlot == o.selectedItemSlot
+                && noAi == o.noAi
                 && Arrays.equals(displayTransformation, o.displayTransformation)
                 && displayInterpolation == o.displayInterpolation
+                && displayStartInterpolation == o.displayStartInterpolation
                 && displayBrightness == o.displayBrightness
                 && Float.compare(displayViewRange, o.displayViewRange) == 0
                 && Objects.equals(tags, o.tags)

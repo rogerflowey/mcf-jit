@@ -1,0 +1,3017 @@
+package com.mcfjit.fabric12111;
+
+import com.mcfjit.fabric12111.mixin.AccessorCommands;
+import com.mcfjit.ir.lower.SemanticToCfgLowerer;
+import com.mcfjit.ir.model.*;
+import com.mcfjit.jit.abi.JitExecState;
+import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.ParseResults;
+import com.mojang.brigadier.StringReader;
+import com.mojang.brigadier.context.ContextChain;
+import com.mojang.math.Transformation;
+import net.minecraft.commands.CommandBuildContext;
+import net.minecraft.commands.CommandResultCallback;
+import net.minecraft.commands.CommandSource;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
+import net.minecraft.commands.arguments.EntityAnchorArgument;
+import net.minecraft.commands.arguments.NbtPathArgument;
+import net.minecraft.commands.arguments.item.ItemPredicateArgument;
+import net.minecraft.commands.arguments.selector.EntitySelector;
+import net.minecraft.commands.arguments.selector.EntitySelectorParser;
+import net.minecraft.commands.execution.CommandQueueEntry;
+import net.minecraft.commands.execution.ExecutionContext;
+import net.minecraft.commands.execution.Frame;
+import net.minecraft.commands.execution.tasks.BuildContexts;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.nbt.*;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.ServerScoreboard;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.permissions.LevelBasedPermissionSet;
+import net.minecraft.tags.TagKey;
+import net.minecraft.util.Brightness;
+import net.minecraft.util.Mth;
+import net.minecraft.util.ProblemReporter;
+import net.minecraft.util.profiling.Profiler;
+import net.minecraft.world.Container;
+import net.minecraft.world.Difficulty;
+import net.minecraft.world.entity.Attackable;
+import net.minecraft.world.entity.Display;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.Leashable;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.OwnableEntity;
+import net.minecraft.world.entity.SlotAccess;
+import net.minecraft.world.entity.Targeting;
+import net.minecraft.world.entity.TraceableEntity;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.inventory.SlotRange;
+import net.minecraft.world.inventory.SlotRanges;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.CustomData;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.gamerules.GameRules;
+import net.minecraft.world.level.storage.CommandStorage;
+import net.minecraft.world.level.storage.TagValueInput;
+import net.minecraft.world.level.storage.TagValueOutput;
+import net.minecraft.world.level.storage.ValueInput;
+import net.minecraft.world.level.storage.loot.LootContext;
+import net.minecraft.world.level.storage.loot.LootParams;
+import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
+import net.minecraft.world.level.storage.loot.parameters.LootContextParams;
+import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
+import net.minecraft.world.phys.Vec2;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.scores.Objective;
+import net.minecraft.world.scores.ReadOnlyScoreInfo;
+import net.minecraft.world.scores.Score;
+import net.minecraft.world.scores.ScoreAccess;
+import net.minecraft.world.scores.ScoreHolder;
+import net.minecraft.world.scores.criteria.ObjectiveCriteria;
+
+import java.text.DecimalFormat;
+import java.text.DecimalFormatSymbols;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
+
+/**
+ * Real Minecraft 1.21.11 static bridge implementing the Orthogonal IR v2
+ * {@link com.mcfjit.jit.abi.RuntimeAbiSpec} and declarative {@link OpRegistry} table.
+ * <p>
+ * Closes all 5 real-server &amp; Holdout-48 gaps natively:
+ * <ol>
+ *   <li><b>Gap 1</b>: O(1) generation-validated {@link ScoreSlotCache} direct {@link Score} handle cache
+ *       (eliminating double HashMap lookups &amp; {@code ScoreAccess} allocations on 300+ unpromoted fake-player weights).</li>
+ *   <li><b>Gap 2</b>: Dynamic parameterized {@code BLOCK_MATCHES_DYNAMIC}, native {@code SUMMON_ENTITY}, and {@code ENTITY_KILL}.</li>
+ *   <li><b>Gap 3</b>: Native MC 1.21.2+ {@code ENTITY_ROTATE} with zero-allocation non-player fast path.</li>
+ *   <li><b>Gap 4</b>: Native {@code CALL_FUNCTION_PRED} ({@code execute if/unless function}) and 16&sup3; {@link LevelChunkSection} block cache.</li>
+ *   <li><b>Gap 5</b>: Direct Java field fast-paths for {@code data get entity}, {@code FromEntity}, {@code entityDataExists},
+ *       and literal {@code @e[nbt={...}]} selectors without {@code Entity.saveWithoutId}.</li>
+ * </ol>
+ */
+public final class Mc12111RuntimeOps {
+
+    private static final int MACRO_CACHE_SHARDS = 16;
+    private static final int MACRO_CACHE_PER_SHARD = 256;
+    private static final int OPAQUE_CACHE_MAX = 4096;
+
+    // Monotonic cache epoch incremented on /reload so ThreadLocal caches reset lazily with 0 locks
+    private static volatile long CACHE_EPOCH = 1L;
+
+    // Reusable per-reload caches
+    private static final ConcurrentHashMap<String, ScoreHolder> SCORE_HOLDER_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<ResourceId, Identifier> IDENTIFIER_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Identifier> STRING_ID_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Optional<UUID>> UUID_PARSE_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<ResourceId, Optional<EntityType<?>>> ENTITY_TYPE_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<SelectorPlan, CompiledSelector> SELECTOR_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<BlockMatcher, ResolvedBlockMatcher> BLOCK_MATCHER_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, ResolvedBlockMatcher> DYNAMIC_BLOCK_MATCHER_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, NbtPathArgument.NbtPath> NBT_PATH_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<NbtValue, Transformation> TRANSFORMATION_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<ResourceId, Optional<Holder.Reference<LootItemCondition>>> PREDICATE_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Predicate<ItemStack>> ITEM_PRED_CACHE = new ConcurrentHashMap<>();
+    private static final Map<String, ContextChain<CommandSourceStack>> OPAQUE_CMD_CACHE =
+            Collections.synchronizedMap(new LinkedHashMap<>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, ContextChain<CommandSourceStack>> eldest) {
+                    return size() > OPAQUE_CACHE_MAX;
+                }
+            });
+
+    @SuppressWarnings("unchecked")
+    private static final Map<String, ContextChain<CommandSourceStack>>[] MACRO_CMD_CACHE = new Map[MACRO_CACHE_SHARDS];
+
+    private static final ThreadLocal<ScoreSlotCache> TL_SCORE_CACHE = ThreadLocal.withInitial(ScoreSlotCache::new);
+    // Single-server-thread fast-path avoids ThreadLocalMap probe on every score op (~3 ns saved per op!)
+    private static volatile Thread FAST_SCORE_THREAD;
+    private static ScoreSlotCache FAST_SCORE_CACHE;
+
+    private static ScoreSlotCache scoreCache() {
+        Thread cur = Thread.currentThread();
+        if (cur == FAST_SCORE_THREAD) {
+            return FAST_SCORE_CACHE;
+        }
+        ScoreSlotCache c = TL_SCORE_CACHE.get();
+        if (FAST_SCORE_THREAD == null) {
+            FAST_SCORE_CACHE = c;
+            FAST_SCORE_THREAD = cur;
+        }
+        return c;
+    }
+
+    private static final ThreadLocal<BlockPos.MutableBlockPos> TL_MUTABLE_POS =
+            ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
+
+    private static final ThreadLocal<DecimalFormat> TL_DECIMAL_FORMAT = ThreadLocal.withInitial(() -> {
+        DecimalFormat df = new DecimalFormat("#", DecimalFormatSymbols.getInstance(Locale.ROOT));
+        df.setMaximumFractionDigits(15);
+        return df;
+    });
+
+    static {
+        for (int i = 0; i < MACRO_CACHE_SHARDS; i++) {
+            MACRO_CMD_CACHE[i] = Collections.synchronizedMap(new LinkedHashMap<>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, ContextChain<CommandSourceStack>> eldest) {
+                    return size() > MACRO_CACHE_PER_SHARD;
+                }
+            });
+        }
+    }
+
+    public static void clearCaches() {
+        CACHE_EPOCH++;
+        SCORE_HOLDER_CACHE.clear();
+        ENTITY_TYPE_CACHE.clear();
+        SELECTOR_CACHE.clear();
+        BLOCK_MATCHER_CACHE.clear();
+        DYNAMIC_BLOCK_MATCHER_CACHE.clear();
+        NBT_PATH_CACHE.clear();
+        PREDICATE_CACHE.clear();
+        ITEM_PRED_CACHE.clear();
+        OPAQUE_CMD_CACHE.clear();
+        for (Map<String, ContextChain<CommandSourceStack>> shard : MACRO_CMD_CACHE) {
+            shard.clear();
+        }
+    }
+
+    private Mc12111RuntimeOps() {}
+
+    // =========================================================================
+    // 1. SCOREBOARDS + GAP 1: O(1) DIRECT SCORE HANDLE CACHE
+    // =========================================================================
+
+    /**
+     * Thread-local open-addressed direct {@link Score} handle cache validated against
+     * {@link CachedServerScoreboard#mcfjit$getGeneration()} and {@link #CACHE_EPOCH}.
+     * Zero allocations and single field read/write on hit (~3 ns vs ~100 ns double HashMap + ScoreAccess).
+     */
+    private static final class ScoreSlotCache {
+        private static final int CAP = 16384; // power of 2; <10% load even for 1,600+ neural-net weights
+        private static final int MASK = CAP - 1;
+        private static final int MAX_PROBE = 4;
+
+        private static final int OBJ_CAP = 256;
+        private static final int OBJ_MASK = OBJ_CAP - 1;
+
+        long epoch = 0L;
+        ServerScoreboard lastSb;
+        long lastGen = -1L;
+
+        final String[] holderStrs = new String[CAP];
+        final String[] objStrs = new String[CAP];
+        final ScoreHolder[] holders = new ScoreHolder[CAP];
+        final Objective[] objectives = new Objective[CAP];
+        final Score[] scores = new Score[CAP];
+        final boolean[] tracked = new boolean[CAP];
+        final boolean[] readOnly = new boolean[CAP];
+
+        final String[] objCacheNames = new String[OBJ_CAP];
+        final Objective[] objCacheVals = new Objective[OBJ_CAP];
+
+        void ensureValid(ServerScoreboard sb, long gen) {
+            long ep = CACHE_EPOCH;
+            if (this.epoch != ep || this.lastSb != sb || this.lastGen != gen) {
+                Arrays.fill(scores, null);
+                Arrays.fill(objCacheVals, null);
+                this.epoch = ep;
+                this.lastSb = sb;
+                this.lastGen = gen;
+            }
+        }
+
+        Objective getObjectiveFast(ServerScoreboard sb, String objName) {
+            int idx = mix(objName.hashCode()) & OBJ_MASK;
+            Objective cached = objCacheVals[idx];
+            if (cached != null) {
+                String k = objCacheNames[idx];
+                if (k == objName || k.equals(objName)) return cached;
+            }
+            Objective obj = sb.getObjective(objName);
+            if (obj != null) {
+                objCacheNames[idx] = objName;
+                objCacheVals[idx] = obj;
+            }
+            return obj;
+        }
+
+        int findSlot(String holder, String obj) {
+            int base = mix(holder.hashCode() * 31 + obj.hashCode());
+            for (int p = 0; p < MAX_PROBE; p++) {
+                int idx = (base + p) & MASK;
+                if (scores[idx] == null) return -1;
+                String hs = holderStrs[idx];
+                String os = objStrs[idx];
+                if ((hs == holder || hs.equals(holder)) && (os == obj || os.equals(obj))) {
+                    return idx;
+                }
+            }
+            return -1;
+        }
+
+        void put(String holderStr, String objStr, ScoreHolder holder, Objective obj, Score score, boolean isTracked) {
+            int base = mix(holderStr.hashCode() * 31 + objStr.hashCode());
+            int target = base & MASK;
+            for (int p = 0; p < MAX_PROBE; p++) {
+                int idx = (base + p) & MASK;
+                Score existing = scores[idx];
+                if (existing == null) {
+                    target = idx;
+                    break;
+                }
+                String hs = holderStrs[idx];
+                String os = objStrs[idx];
+                if ((hs == holderStr || hs.equals(holderStr)) && (os == objStr || os.equals(objStr))) {
+                    target = idx;
+                    break;
+                }
+            }
+            holderStrs[target] = holderStr;
+            objStrs[target] = objStr;
+            holders[target] = holder;
+            objectives[target] = obj;
+            scores[target] = score;
+            tracked[target] = isTracked;
+            readOnly[target] = obj.getCriteria().isReadOnly();
+        }
+
+        private static int mix(int h) {
+            h ^= (h >>> 16);
+            return h;
+        }
+    }
+
+    private static ScoreHolder holderForName(String name) {
+        ScoreHolder h = SCORE_HOLDER_CACHE.get(name);
+        if (h == null) {
+            h = ScoreHolder.forNameOnly(name);
+            ScoreHolder prev = SCORE_HOLDER_CACHE.putIfAbsent(name, h);
+            if (prev != null) return prev;
+        }
+        return h;
+    }
+
+    public static int getNamedScore(ServerLevel level, String holder, String objective) {
+        ServerScoreboard sb = level.getScoreboard();
+        if (sb instanceof CachedServerScoreboard csb) {
+            ScoreSlotCache cache = scoreCache();
+            cache.ensureValid(sb, csb.mcfjit$getGeneration());
+            int idx = cache.findSlot(holder, objective);
+            if (idx >= 0) {
+                return cache.scores[idx].value();
+            }
+            Objective obj = cache.getObjectiveFast(sb, objective);
+            if (obj == null) return 0;
+            ScoreHolder sh = holderForName(holder);
+            ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(sh, obj);
+            if (info == null) return 0;
+            if (info instanceof Score score) {
+                cache.put(holder, objective, sh, obj, score, csb.mcfjit$isTracked(obj));
+            }
+            return info.value();
+        }
+        Objective obj = sb.getObjective(objective);
+        if (obj == null) return 0;
+        ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(holderForName(holder), obj);
+        return info == null ? 0 : info.value();
+    }
+
+    public static boolean hasNamedScore(ServerLevel level, String holder, String objective) {
+        ServerScoreboard sb = level.getScoreboard();
+        if (sb instanceof CachedServerScoreboard csb) {
+            ScoreSlotCache cache = scoreCache();
+            cache.ensureValid(sb, csb.mcfjit$getGeneration());
+            if (cache.findSlot(holder, objective) >= 0) {
+                return true;
+            }
+            Objective obj = cache.getObjectiveFast(sb, objective);
+            if (obj == null) return false;
+            ScoreHolder sh = holderForName(holder);
+            ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(sh, obj);
+            if (info == null) return false;
+            if (info instanceof Score score) {
+                cache.put(holder, objective, sh, obj, score, csb.mcfjit$isTracked(obj));
+            }
+            return true;
+        }
+        Objective obj = sb.getObjective(objective);
+        return obj != null && sb.getPlayerScoreInfo(holderForName(holder), obj) != null;
+    }
+
+    public static void setNamedScore(ServerLevel level, String holder, String objective, int value) {
+        ServerScoreboard sb = level.getScoreboard();
+        if (sb instanceof CachedServerScoreboard csb) {
+            ScoreSlotCache cache = scoreCache();
+            cache.ensureValid(sb, csb.mcfjit$getGeneration());
+            int idx = cache.findSlot(holder, objective);
+            if (idx >= 0 && !cache.readOnly[idx]) {
+                Score s = cache.scores[idx];
+                if (s.value() != value) {
+                    s.value(value);
+                    if (cache.tracked[idx]) {
+                        csb.mcfjit$notifyScoreChanged(cache.holders[idx], cache.objectives[idx], s);
+                    } else {
+                        csb.mcfjit$markDirty();
+                    }
+                }
+                return;
+            }
+            Objective obj = cache.getObjectiveFast(sb, objective);
+            if (obj == null) return;
+            ScoreHolder sh = holderForName(holder);
+            sb.getOrCreatePlayerScore(sh, obj).set(value);
+            ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(sh, obj);
+            if (info instanceof Score score) {
+                cache.put(holder, objective, sh, obj, score, csb.mcfjit$isTracked(obj));
+            }
+            return;
+        }
+        Objective obj = sb.getObjective(objective);
+        if (obj != null) {
+            sb.getOrCreatePlayerScore(holderForName(holder), obj).set(value);
+        }
+    }
+
+    public static int resetNamedScore(ServerLevel level, String holder, String objective) {
+        ServerScoreboard sb = level.getScoreboard();
+        Objective obj = sb.getObjective(objective);
+        if (obj == null) return 0;
+        sb.resetSinglePlayerScore(holderForName(holder), obj);
+        return 1;
+    }
+
+    public static int getEntityScore(ServerLevel level, Entity entity, String objective) {
+        if (entity == null) return 0;
+        ServerScoreboard sb = level.getScoreboard();
+        Objective obj = getObjectiveCached(sb, objective);
+        if (obj == null) return 0;
+        ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(entity, obj);
+        return info == null ? 0 : info.value();
+    }
+
+    public static boolean hasEntityScore(ServerLevel level, Entity entity, String objective) {
+        if (entity == null) return false;
+        ServerScoreboard sb = level.getScoreboard();
+        Objective obj = getObjectiveCached(sb, objective);
+        return obj != null && sb.getPlayerScoreInfo(entity, obj) != null;
+    }
+
+    public static void setEntityScore(ServerLevel level, Entity entity, String objective, int value) {
+        if (entity == null) return;
+        ServerScoreboard sb = level.getScoreboard();
+        Objective obj = getObjectiveCached(sb, objective);
+        if (obj != null) {
+            sb.getOrCreatePlayerScore(entity, obj).set(value);
+        }
+    }
+
+    public static int resetEntityScore(ServerLevel level, Entity entity, String objective) {
+        if (entity == null) return 0;
+        ServerScoreboard sb = level.getScoreboard();
+        Objective obj = getObjectiveCached(sb, objective);
+        if (obj == null) return 0;
+        sb.resetSinglePlayerScore(entity, obj);
+        return 1;
+    }
+
+    public static int enableNamedTrigger(ServerLevel level, String holder, String objective) {
+        ServerScoreboard sb = level.getScoreboard();
+        Objective obj = getObjectiveCached(sb, objective);
+        if (obj == null || obj.getCriteria() != ObjectiveCriteria.TRIGGER) return 0;
+        ScoreAccess acc = sb.getOrCreatePlayerScore(holderForName(holder), obj);
+        if (acc.locked()) {
+            acc.unlock();
+            return 1;
+        }
+        return 0;
+    }
+
+    public static int enableEntityTrigger(ServerLevel level, Entity entity, String objective) {
+        if (entity == null) return 0;
+        ServerScoreboard sb = level.getScoreboard();
+        Objective obj = getObjectiveCached(sb, objective);
+        if (obj == null || obj.getCriteria() != ObjectiveCriteria.TRIGGER) return 0;
+        ScoreAccess acc = sb.getOrCreatePlayerScore(entity, obj);
+        if (acc.locked()) {
+            acc.unlock();
+            return 1;
+        }
+        return 0;
+    }
+
+    private static Objective getObjectiveCached(ServerScoreboard sb, String objName) {
+        if (sb instanceof CachedServerScoreboard csb) {
+            ScoreSlotCache cache = scoreCache();
+            cache.ensureValid(sb, csb.mcfjit$getGeneration());
+            return cache.getObjectiveFast(sb, objName);
+        }
+        return sb.getObjective(objName);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void scoreOpComplex(
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object dstSlotObj,
+            int opOrdinal,
+            Object rhsExprObj,
+            Object[] macroArgs,
+            Object paramNamesObj
+    ) {
+        ScoreSlot dst = (ScoreSlot) dstSlotObj;
+        ScoreArithKind kind = ScoreArithKind.values()[opOrdinal];
+        Expr rhs = (Expr) rhsExprObj;
+        List<String> paramNames = (List<String>) paramNamesObj;
+        ServerScoreboard sb = level.getScoreboard();
+        Objective obj = getObjectiveCached(sb, dst.objective());
+        if (obj == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        List<ScoreHolder> dstHolders = resolveScoreHolders(dst.holder(), level, exec, x, y, z, macroArgs, paramNames);
+        if (dstHolders.isEmpty()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        boolean anySuccess = false;
+        int lastVal = 0;
+        for (int i = 0; i < dstHolders.size(); i++) {
+            ScoreHolder h = dstHolders.get(i);
+            switch (kind) {
+                case GET -> {
+                    ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(h, obj);
+                    if (info != null) { anySuccess = true; lastVal = info.value(); }
+                }
+                case ENABLE -> {
+                    if (obj.getCriteria() == ObjectiveCriteria.TRIGGER) {
+                        ScoreAccess acc = sb.getOrCreatePlayerScore(h, obj);
+                        if (acc.locked()) { acc.unlock(); anySuccess = true; lastVal++; }
+                    }
+                }
+                case RESET -> {
+                    sb.resetSinglePlayerScore(h, obj);
+                    anySuccess = true;
+                    lastVal++;
+                }
+                case SET, ASSIGN -> {
+                    int v = toInt(evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames));
+                    sb.getOrCreatePlayerScore(h, obj).set(v);
+                    anySuccess = true;
+                    lastVal = v;
+                }
+                case ADD -> {
+                    ScoreAccess acc = sb.getOrCreatePlayerScore(h, obj);
+                    int v = acc.get() + toInt(evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames));
+                    acc.set(v); anySuccess = true; lastVal = v;
+                }
+                case SUB -> {
+                    ScoreAccess acc = sb.getOrCreatePlayerScore(h, obj);
+                    int v = acc.get() - toInt(evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames));
+                    acc.set(v); anySuccess = true; lastVal = v;
+                }
+                case MUL -> {
+                    ScoreAccess acc = sb.getOrCreatePlayerScore(h, obj);
+                    int v = acc.get() * toInt(evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames));
+                    acc.set(v); anySuccess = true; lastVal = v;
+                }
+                case DIV -> {
+                    int r = toInt(evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames));
+                    if (r != 0) {
+                        ScoreAccess acc = sb.getOrCreatePlayerScore(h, obj);
+                        int v = Math.floorDiv(acc.get(), r);
+                        acc.set(v); anySuccess = true; lastVal = v;
+                    }
+                }
+                case MOD -> {
+                    int r = toInt(evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames));
+                    if (r != 0) {
+                        ScoreAccess acc = sb.getOrCreatePlayerScore(h, obj);
+                        int v = Math.floorMod(acc.get(), r);
+                        acc.set(v); anySuccess = true; lastVal = v;
+                    }
+                }
+                case MIN -> {
+                    ScoreAccess acc = sb.getOrCreatePlayerScore(h, obj);
+                    int v = Math.min(acc.get(), toInt(evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames)));
+                    acc.set(v); anySuccess = true; lastVal = v;
+                }
+                case MAX -> {
+                    ScoreAccess acc = sb.getOrCreatePlayerScore(h, obj);
+                    int v = Math.max(acc.get(), toInt(evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames)));
+                    acc.set(v); anySuccess = true; lastVal = v;
+                }
+                case SWAP -> {
+                    if (rhs instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sr) {
+                        Objective rhsObj = getObjectiveCached(sb, sr.slot().objective());
+                        if (rhsObj != null) {
+                            List<ScoreHolder> shs = resolveScoreHolders(sr.slot().holder(), level, exec, x, y, z, macroArgs, paramNames);
+                            if (!shs.isEmpty()) {
+                                ScoreAccess a = sb.getOrCreatePlayerScore(h, obj);
+                                ScoreAccess b = sb.getOrCreatePlayerScore(shs.get(0), rhsObj);
+                                int av = a.get(), bv = b.get();
+                                a.set(bv); b.set(av);
+                                anySuccess = true; lastVal = bv;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        state.lastSuccess = anySuccess;
+        state.lastResult = anySuccess ? lastVal : 0;
+    }
+
+    // =========================================================================
+    // 2. SELECTORS (WITH GAP 5 DIRECT @e[nbt={...}] FAST-PATH) & RELATIONS
+    // =========================================================================
+
+    private record FastNbtFilter(boolean negated, Predicate<Entity> predicate) {}
+
+    private static final class CompiledSelector {
+        final SelectorPlan plan;
+        final boolean fastPath;
+        final EntityType<?> resolvedType;
+        final List<FastNbtFilter> nbtFilters;
+        final EntitySelector vanillaSelector;
+
+        CompiledSelector(SelectorPlan plan, boolean fastPath, EntityType<?> resolvedType,
+                         List<FastNbtFilter> nbtFilters, EntitySelector vanillaSelector) {
+            this.plan = plan;
+            this.fastPath = fastPath;
+            this.resolvedType = resolvedType;
+            this.nbtFilters = nbtFilters;
+            this.vanillaSelector = vanillaSelector;
+        }
+    }
+
+    private static CompiledSelector compileSelector(SelectorPlan plan) {
+        CompiledSelector cached = SELECTOR_CACHE.get(plan);
+        if (cached != null) return cached;
+        return SELECTOR_CACHE.computeIfAbsent(plan, Mc12111RuntimeOps::buildCompiledSelector);
+    }
+
+    private static CompiledSelector buildCompiledSelector(SelectorPlan plan) {
+        String raw = plan.rawSelector();
+        boolean needsVanilla = false;
+        List<FastNbtFilter> nbtFilters = List.of();
+
+        if (plan.entityType() != null && plan.entityType().contains("#")) {
+            needsVanilla = true;
+        } else if (raw.startsWith("@") && raw.length() > 2 && raw.charAt(2) == '[') {
+            String inner = raw.substring(3, raw.length() - 1);
+            int depth = 0;
+            boolean inStr = false;
+            char strQuote = 0;
+            int start = 0;
+            for (int i = 0; i <= inner.length(); i++) {
+                char c = i < inner.length() ? inner.charAt(i) : ',';
+                if (inStr) {
+                    if (c == '\\' && i + 1 < inner.length()) { i++; continue; }
+                    if (c == strQuote) inStr = false;
+                    continue;
+                }
+                if (c == '"' || c == '\'') { inStr = true; strQuote = c; continue; }
+                if (c == '{' || c == '[') depth++;
+                else if (c == '}' || c == ']') depth--;
+                else if (c == ',' && depth == 0) {
+                    String part = inner.substring(start, i).trim();
+                    int eq = part.indexOf('=');
+                    if (eq > 0) {
+                        String k = part.substring(0, eq).trim();
+                        String v = part.substring(eq + 1).trim();
+                        switch (k) {
+                            case "type", "tag", "distance", "limit", "sort", "scores", "name" -> {
+                                if (k.equals("name") && v.startsWith("!")) needsVanilla = true;
+                            }
+                            case "nbt" -> {
+                                FastNbtFilter f = tryCompileFastNbtFilter(v);
+                                if (f != null) {
+                                    if (nbtFilters.isEmpty()) nbtFilters = new ArrayList<>(2);
+                                    nbtFilters.add(f);
+                                } else {
+                                    needsVanilla = true;
+                                }
+                            }
+                            default -> needsVanilla = true;
+                        }
+                    }
+                    start = i + 1;
+                }
+            }
+        }
+
+        if (needsVanilla) {
+            try {
+                EntitySelectorParser parser = new EntitySelectorParser(new StringReader(raw), true);
+                EntitySelector es = parser.parse();
+                return new CompiledSelector(plan, false, null, List.of(), es);
+            } catch (Exception e) {
+                return new CompiledSelector(plan, false, null, List.of(), null);
+            }
+        }
+
+        EntityType<?> resolvedType = null;
+        if (plan.entityType() != null) {
+            Identifier tid = parseIdentifierCached(plan.entityType());
+            if (tid != null) {
+                resolvedType = BuiltInRegistries.ENTITY_TYPE.getOptional(tid).orElse(null);
+            }
+        }
+        return new CompiledSelector(plan, true, resolvedType, nbtFilters, null);
+    }
+
+    /**
+     * Gap 5: Compiles literal {@code nbt={...}} / {@code nbt=!{...}} selector predicates into direct
+     * Java entity field checks (zero {@code Entity.saveWithoutId} allocation per entity!) whenever all
+     * keys in the compound are supported hot fields. Returns {@code null} to fall back to Vanilla cleanly.
+     */
+    private static FastNbtFilter tryCompileFastNbtFilter(String rawVal) {
+        boolean negated = rawVal.startsWith("!");
+        String snbt = negated ? rawVal.substring(1).trim() : rawVal;
+        if (!snbt.startsWith("{") || !snbt.endsWith("}")) return null;
+        CompoundTag cmp;
+        try {
+            cmp = TagParser.parseCompoundFully(snbt);
+        } catch (Exception e) {
+            return null;
+        }
+        if (cmp.isEmpty()) return new FastNbtFilter(negated, e -> true);
+
+        List<Predicate<Entity>> checks = new ArrayList<>(cmp.size());
+        for (String key : cmp.keySet()) {
+            Tag expected = cmp.get(key);
+            if (expected == null) return null;
+            Predicate<Entity> check = compileSingleFastNbtFieldCheck(key, expected);
+            if (check == null) return null;
+            checks.add(check);
+        }
+        Predicate<Entity> combined = checks.size() == 1 ? checks.get(0) : e -> {
+            for (int i = 0; i < checks.size(); i++) {
+                if (!checks.get(i).test(e)) return false;
+            }
+            return true;
+        };
+        return new FastNbtFilter(negated, combined);
+    }
+
+    private static Predicate<Entity> compileSingleFastNbtFieldCheck(String key, Tag expected) {
+        return switch (key) {
+            case "OnGround" -> {
+                if (!(expected instanceof ByteTag bt)) yield null;
+                boolean want = bt.byteValue() != 0;
+                yield e -> e.onGround() == want;
+            }
+            case "NoAI" -> {
+                if (!(expected instanceof ByteTag bt)) yield null;
+                boolean want = bt.byteValue() != 0;
+                yield e -> (e instanceof Mob m) && (m.isNoAi() == want);
+            }
+            case "NoGravity" -> {
+                if (!(expected instanceof ByteTag bt)) yield null;
+                boolean want = bt.byteValue() != 0;
+                yield e -> e.isNoGravity() == want;
+            }
+            case "Invulnerable" -> {
+                if (!(expected instanceof ByteTag bt)) yield null;
+                boolean want = bt.byteValue() != 0;
+                yield e -> e.isInvulnerable() == want;
+            }
+            case "Silent" -> {
+                if (!(expected instanceof ByteTag bt)) yield null;
+                boolean want = bt.byteValue() != 0;
+                yield e -> e.isSilent() == want;
+            }
+            case "Glowing" -> {
+                if (!(expected instanceof ByteTag bt)) yield null;
+                boolean want = bt.byteValue() != 0;
+                yield e -> e.hasGlowingTag() == want;
+            }
+            case "Fire" -> {
+                if (!(expected instanceof ShortTag st)) yield null;
+                int want = st.shortValue();
+                yield e -> e.getRemainingFireTicks() == want;
+            }
+            case "Air" -> {
+                if (!(expected instanceof ShortTag st)) yield null;
+                int want = st.shortValue();
+                yield e -> e.getAirSupply() == want;
+            }
+            case "Health" -> {
+                if (!(expected instanceof FloatTag ft)) yield null;
+                float want = ft.floatValue();
+                yield e -> (e instanceof LivingEntity le) && Float.compare(le.getHealth(), want) == 0;
+            }
+            case "SelectedItemSlot" -> {
+                if (!(expected instanceof IntTag it)) yield null;
+                int want = it.intValue();
+                yield e -> (e instanceof Player p) && p.getInventory().getSelectedSlot() == want;
+            }
+            case "Tags" -> {
+                if (!(expected instanceof ListTag lt)) yield null;
+                List<String> reqTags = new ArrayList<>(lt.size());
+                for (Tag el : lt) {
+                    if (!(el instanceof StringTag st)) yield null;
+                    reqTags.add(st.value());
+                }
+                yield e -> {
+                    Set<String> tags = e.getTags();
+                    for (int i = 0; i < reqTags.size(); i++) {
+                        if (!tags.contains(reqTags.get(i))) return false;
+                    }
+                    return true;
+                };
+            }
+            case "SelectedItem" -> {
+                if (!(expected instanceof CompoundTag itemCmp)) yield null;
+                // Fast-path simple `{id:"minecraft:...", count:N}` item checks without full saveWithoutId
+                if (itemCmp.size() == 1 && itemCmp.get("id") instanceof StringTag idTag) {
+                    Identifier wantId = Identifier.tryParse(idTag.value());
+                    if (wantId == null) yield null;
+                    var wantItem = BuiltInRegistries.ITEM.getOptional(wantId).orElse(null);
+                    if (wantItem == null) yield null;
+                    yield e -> {
+                        if (!(e instanceof Player p)) return false;
+                        ItemStack stack = p.getInventory().getSelectedItem();
+                        return !stack.isEmpty() && stack.is(wantItem);
+                    };
+                }
+                yield null;
+            }
+            default -> null;
+        };
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static List selectEntities(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object selectorPlanObj,
+            boolean snapshot
+    ) {
+        return selectEntitiesTyped(level, exec, x, y, z, (SelectorPlan) selectorPlanObj, snapshot);
+    }
+
+    private static List<Entity> selectEntitiesTyped(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            SelectorPlan plan,
+            boolean snapshot
+    ) {
+        CompiledSelector cs = compileSelector(plan);
+        if (!cs.fastPath) {
+            if (cs.vanillaSelector == null) return List.of();
+            try {
+                CommandSourceStack css = materializeSource(level, exec, x, y, z, 0f, 0f, 0,
+                        level.dimension().identifier().toString(), CommandResultCallback.EMPTY);
+                List<? extends Entity> found = cs.vanillaSelector.findEntities(css);
+                if (found.isEmpty()) return List.of();
+                return snapshot ? new ArrayList<>(found) : Collections.unmodifiableList(found);
+            } catch (Exception e) {
+                return List.of();
+            }
+        }
+
+        switch (plan.base()) {
+            case SELF -> {
+                if (exec == null || !exec.isAlive()) return List.of();
+                return matchesFast(level, exec, x, y, z, cs) ? List.of(exec) : List.of();
+            }
+            case NAMED_ENTITY -> {
+                Entity target = findByNameOrUuid(level, plan.namedTarget());
+                if (target == null || !target.isAlive()) return List.of();
+                return List.of(target);
+            }
+            case ALL_PLAYERS, NEAREST_PLAYER, RANDOM_PLAYER -> {
+                List<ServerPlayer> players = level.players();
+                if (players.isEmpty()) return List.of();
+                List<Entity> matched = new ArrayList<>(players.size());
+                for (int i = 0; i < players.size(); i++) {
+                    ServerPlayer p = players.get(i);
+                    if (p.isAlive() && matchesFast(level, p, x, y, z, cs)) {
+                        matched.add(p);
+                    }
+                }
+                return finalizeSelection(matched, plan, x, y, z);
+            }
+            case ALL_ENTITIES, NEAREST_ENTITY -> {
+                EntityType<?> positiveType = (!plan.entityTypeNegated()) ? cs.resolvedType : null;
+                if (plan.entityType() != null && !plan.entityTypeNegated() && positiveType == null) {
+                    return List.of();
+                }
+
+                Collection<Entity> bucket = null;
+                if (level instanceof IndexedServerLevel isl) {
+                    TypeTagEntityIndex idx = isl.mcfjit$getEntityIndex();
+                    if (idx.isActive()) {
+                        bucket = idx.smallestCandidateBucket(positiveType, plan.requiredTags());
+                    }
+                }
+
+                List<Entity> matched = new ArrayList<>();
+                if (bucket != null) {
+                    if (bucket.isEmpty()) return List.of();
+                    for (Entity e : bucket) {
+                        if (e.isAlive() && matchesFast(level, e, x, y, z, cs)) {
+                            matched.add(e);
+                        }
+                    }
+                } else {
+                    for (Entity e : level.getAllEntities()) {
+                        if (e.isAlive() && matchesFast(level, e, x, y, z, cs)) {
+                            matched.add(e);
+                        }
+                    }
+                }
+                return finalizeSelection(matched, plan, x, y, z);
+            }
+        }
+        return List.of();
+    }
+
+    private static boolean matchesFast(ServerLevel level, Entity e, double x, double y, double z, CompiledSelector cs) {
+        SelectorPlan plan = cs.plan;
+        if (plan.entityType() != null) {
+            boolean eq = cs.resolvedType != null && e.getType() == cs.resolvedType;
+            if (plan.entityTypeNegated() ? eq : !eq) return false;
+        }
+        if (!plan.requiredTags().isEmpty()) {
+            Set<String> tags = e.getTags();
+            for (String req : plan.requiredTags()) {
+                if (!tags.contains(req)) return false;
+            }
+        }
+        if (!plan.excludedTags().isEmpty()) {
+            Set<String> tags = e.getTags();
+            for (String exc : plan.excludedTags()) {
+                if (tags.contains(exc)) return false;
+            }
+        }
+        if (plan.minDistance() != null || plan.maxDistance() != null) {
+            double dx = e.getX() - x;
+            double dy = e.getY() - y;
+            double dz = e.getZ() - z;
+            double distSq = dx * dx + dy * dy + dz * dz;
+            if (plan.minDistance() != null) {
+                double min = plan.minDistance();
+                if (distSq < min * min) return false;
+            }
+            if (plan.maxDistance() != null) {
+                double max = plan.maxDistance();
+                if (distSq > max * max) return false;
+            }
+        }
+        if (plan.namedTarget() != null && plan.base() != SelectorPlan.SelectorBase.NAMED_ENTITY) {
+            if (!e.getName().getString().equals(plan.namedTarget())) return false;
+        }
+        if (!plan.scoreFilters().isEmpty()) {
+            ServerScoreboard sb = level.getScoreboard();
+            for (var entry : plan.scoreFilters().entrySet()) {
+                Objective obj = getObjectiveCached(sb, entry.getKey());
+                if (obj == null) return false;
+                ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(e, obj);
+                if (info == null || !entry.getValue().matches(info.value())) return false;
+            }
+        }
+        if (!cs.nbtFilters.isEmpty()) {
+            for (int i = 0; i < cs.nbtFilters.size(); i++) {
+                FastNbtFilter f = cs.nbtFilters.get(i);
+                boolean hit = f.predicate().test(e);
+                if (f.negated() ? hit : !hit) return false;
+            }
+        }
+        return true;
+    }
+
+    private static List<Entity> finalizeSelection(List<Entity> matched, SelectorPlan plan, double x, double y, double z) {
+        if (matched.isEmpty()) return List.of();
+        if (matched.size() > 1) {
+            switch (plan.sort()) {
+                case NEAREST -> matched.sort(Comparator.comparingDouble(e -> e.distanceToSqr(x, y, z)));
+                case FURTHEST -> matched.sort(Comparator.comparingDouble((Entity e) -> e.distanceToSqr(x, y, z)).reversed());
+                case RANDOM -> Collections.shuffle(matched);
+                case ARBITRARY -> {}
+            }
+        }
+        Integer limit = plan.limit();
+        if (limit != null && matched.size() > limit) {
+            return new ArrayList<>(matched.subList(0, Math.max(0, limit)));
+        }
+        return matched;
+    }
+
+    public static int countEntities(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object selectorPlanObj
+    ) {
+        SelectorPlan plan = (SelectorPlan) selectorPlanObj;
+        CompiledSelector cs = compileSelector(plan);
+        if (cs.fastPath && plan.base() == SelectorPlan.SelectorBase.SELF) {
+            return (exec != null && exec.isAlive() && matchesFast(level, exec, x, y, z, cs)) ? 1 : 0;
+        }
+        return selectEntitiesTyped(level, exec, x, y, z, plan, false).size();
+    }
+
+    public static Entity selectSingleEntity(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object selectorPlanObj
+    ) {
+        SelectorPlan plan = (SelectorPlan) selectorPlanObj;
+        CompiledSelector cs = compileSelector(plan);
+        if (cs.fastPath && plan.base() == SelectorPlan.SelectorBase.SELF) {
+            return (exec != null && exec.isAlive() && matchesFast(level, exec, x, y, z, cs)) ? exec : null;
+        }
+        List<Entity> list = selectEntitiesTyped(level, exec, x, y, z, plan, false);
+        return list.isEmpty() ? null : list.get(0);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static Entity resolveEntity(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object entityRefObj,
+            Object[] macroArgs,
+            Object paramNamesObj
+    ) {
+        return resolveEntityRef((EntityRef) entityRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static List resolveEntityRelation(
+            ServerLevel level,
+            Entity exec,
+            Object relationObj,
+            boolean snapshot
+    ) {
+        if (exec == null) return List.of();
+        EntityRelation rel = (EntityRelation) relationObj;
+        return switch (rel) {
+            case PASSENGERS -> {
+                List<Entity> ps = exec.getPassengers();
+                if (ps.isEmpty()) yield List.of();
+                yield snapshot ? new ArrayList<>(ps) : ps;
+            }
+            case VEHICLE -> {
+                Entity v = exec.getVehicle();
+                yield v == null ? List.of() : List.of(v);
+            }
+            case CONTROLLER -> {
+                Entity c = exec.getControllingPassenger();
+                yield c == null ? List.of() : List.of(c);
+            }
+            case OWNER -> {
+                Entity o = (exec instanceof OwnableEntity oe) ? oe.getOwner() : null;
+                yield o == null ? List.of() : List.of(o);
+            }
+            case ORIGIN -> {
+                Entity o = (exec instanceof TraceableEntity te) ? te.getOwner() : null;
+                yield o == null ? List.of() : List.of(o);
+            }
+            case ATTACKER -> {
+                Entity a = (exec instanceof Attackable at) ? at.getLastAttacker() : null;
+                yield a == null ? List.of() : List.of(a);
+            }
+            case TARGET -> {
+                Entity t = (exec instanceof Targeting tg) ? tg.getTarget() : null;
+                yield t == null ? List.of() : List.of(t);
+            }
+            case LEASHER -> {
+                Entity l = (exec instanceof Leashable le) ? le.getLeashHolder() : null;
+                yield l == null ? List.of() : List.of(l);
+            }
+        };
+    }
+
+    public static double getEntityX(Entity e) { return e == null ? 0.0 : e.getX(); }
+    public static double getEntityY(Entity e) { return e == null ? 0.0 : e.getY(); }
+    public static double getEntityZ(Entity e) { return e == null ? 0.0 : e.getZ(); }
+    public static float getEntityYaw(Entity e) { return e == null ? 0.0f : e.getYRot(); }
+    public static float getEntityPitch(Entity e) { return e == null ? 0.0f : e.getXRot(); }
+
+    // =========================================================================
+    // 3. DECOUPLED ENTITY FIELD READS / WRITES & SYNC FENCES (IR v2 + GAP 5)
+    // =========================================================================
+
+    @SuppressWarnings("unchecked")
+    public static int readEntityField(
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object targetRefObj,
+            Object fieldIdObj,
+            double scale,
+            Object[] macroArgs,
+            Object paramNamesObj
+    ) {
+        Entity target = resolveEntityRef((EntityRef) targetRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        if (target == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return 0;
+        }
+        EntityFieldId field = (EntityFieldId) fieldIdObj;
+        double raw = switch (field) {
+            case POS_X -> target.getX();
+            case POS_Y -> target.getY();
+            case POS_Z -> target.getZ();
+            case POS_XYZ -> 3.0;
+            case ROT_YAW -> target.getYRot();
+            case ROT_PITCH -> target.getXRot();
+            case ROT_YP -> 2.0;
+            case MOTION_X -> target.getDeltaMovement().x;
+            case MOTION_Y -> target.getDeltaMovement().y;
+            case MOTION_Z -> target.getDeltaMovement().z;
+            case MOTION_XYZ -> 3.0;
+            case HEALTH -> (target instanceof LivingEntity le) ? le.getHealth() : 0.0;
+            case ABSORPTION -> (target instanceof LivingEntity le) ? le.getAbsorptionAmount() : 0.0;
+            case DISPLAY_INTERPOLATION -> (target instanceof Display d) ? d.getTransformationInterpolationDuration() : 0.0;
+            case DISPLAY_START_INTERPOLATION -> (target instanceof Display d) ? d.getTransformationInterpolationDelay() : 0.0;
+            case DISPLAY_VIEW_RANGE -> (target instanceof Display d) ? d.getViewRange() : 0.0;
+            case DISPLAY_BRIGHTNESS -> (target instanceof Display d && d.getBrightnessOverride() != null) ? d.getBrightnessOverride().pack() : 0.0;
+            case NO_GRAVITY -> target.isNoGravity() ? 1.0 : 0.0;
+            case INVULNERABLE -> target.isInvulnerable() ? 1.0 : 0.0;
+            case SILENT -> target.isSilent() ? 1.0 : 0.0;
+            case GLOWING -> target.hasGlowingTag() ? 1.0 : 0.0;
+            case ON_FIRE -> target.getRemainingFireTicks();
+            case CUSTOM_NAME_VISIBLE -> target.isCustomNameVisible() ? 1.0 : 0.0;
+            case TAGS -> target.getTags().size();
+            case PASSENGERS -> target.getPassengers().size();
+            case ON_GROUND -> target.onGround() ? 1.0 : 0.0;
+            case AIR -> target.getAirSupply();
+            case FALL_DISTANCE -> (float) target.fallDistance;
+            case SELECTED_ITEM_SLOT -> (target instanceof Player p) ? p.getInventory().getSelectedSlot() : 0.0;
+            case NO_AI -> (target instanceof Mob m && m.isNoAi()) ? 1.0 : 0.0;
+            default -> 0.0;
+        };
+        // Non-living entities have no Health, non-mobs have no NoAI, non-players have no SelectedItemSlot,
+        // non-displays have no display fields: mirror Vanilla `data get` failure on absent field.
+        if ((field == EntityFieldId.HEALTH || field == EntityFieldId.ABSORPTION) && !(target instanceof LivingEntity)
+                || (field == EntityFieldId.NO_AI && !(target instanceof Mob))
+                || (field == EntityFieldId.SELECTED_ITEM_SLOT && !(target instanceof Player))
+                || ((field == EntityFieldId.DISPLAY_INTERPOLATION || field == EntityFieldId.DISPLAY_START_INTERPOLATION
+                        || field == EntityFieldId.DISPLAY_VIEW_RANGE || field == EntityFieldId.DISPLAY_BRIGHTNESS)
+                        && !(target instanceof Display))) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return 0;
+        }
+        int res = Mth.floor(raw * scale);
+        state.lastSuccess = true;
+        state.lastResult = res;
+        return res;
+    }
+
+    /** Ultra-fast decoupled constant field write on an already-resolved entity local (ZERO selector lookup!). */
+    public static void writeEntityLocalConstFieldNoSync(Entity target, Object fieldIdObj, Object constVal) {
+        if (target != null) {
+            applyEntityFieldWrite(target, (EntityFieldId) fieldIdObj, constVal);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void writeEntityLocalFieldNoSync(
+            ServerLevel level,
+            Entity target,
+            Entity exec,
+            double x, double y, double z,
+            Object fieldIdObj,
+            Object exprObj,
+            Object[] macroArgs,
+            Object paramNamesObj
+    ) {
+        if (target == null) return;
+        Object val = evalExpr((Expr) exprObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        applyEntityFieldWrite(target, (EntityFieldId) fieldIdObj, val);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void writeEntityFieldNoSync(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object targetRefObj,
+            Object fieldIdObj,
+            Object exprObj,
+            Object[] macroArgs,
+            Object paramNamesObj
+    ) {
+        List<String> paramNames = (List<String>) paramNamesObj;
+        Entity target = resolveEntityRef((EntityRef) targetRefObj, level, exec, x, y, z, macroArgs, paramNames);
+        if (target == null) return;
+        Object val = evalExpr((Expr) exprObj, level, exec, x, y, z, macroArgs, paramNames);
+        applyEntityFieldWrite(target, (EntityFieldId) fieldIdObj, val);
+    }
+
+    /** Explicit sync fence ({@link OpRegistry#ENTITY_SYNC}): entity setters in MC 1.21.11 already sync SynchedEntityData. */
+    public static void syncEntity(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object targetRefObj,
+            Object[] macroArgs,
+            Object paramNamesObj
+    ) {
+        // Intentional no-op on MC 1.21.11 (RedundantFenceElimPass already coalesced fences to <= 1 per batch).
+    }
+
+    /** Fast-path explicit sync fence ({@link OpRegistry#ENTITY_LOCAL_SYNC}). */
+    public static void syncEntityLocal(Entity target) {
+        // Intentional no-op on MC 1.21.11.
+    }
+
+    private static void applyEntityFieldWrite(Entity target, EntityFieldId field, Object val) {
+        switch (field) {
+            case DISPLAY_TRANSFORMATION -> {
+                if (target instanceof Display display && val instanceof NbtValue nv) {
+                    Transformation t = TRANSFORMATION_CACHE.computeIfAbsent(nv, key -> {
+                        Tag mcTag = irNbtToMcTag(key);
+                        return Transformation.EXTENDED_CODEC.parse(NbtOps.INSTANCE, mcTag).result().orElse(null);
+                    });
+                    if (t != null) {
+                        display.setTransformation(t);
+                    }
+                }
+            }
+            case DISPLAY_INTERPOLATION -> {
+                if (target instanceof Display display) {
+                    display.setTransformationInterpolationDuration(toInt(val));
+                }
+            }
+            case DISPLAY_START_INTERPOLATION -> {
+                if (target instanceof Display display) {
+                    display.setTransformationInterpolationDelay(toInt(val));
+                }
+            }
+            case DISPLAY_VIEW_RANGE -> {
+                if (target instanceof Display display) {
+                    display.setViewRange((float) toDouble(val));
+                }
+            }
+            case DISPLAY_BRIGHTNESS -> {
+                if (target instanceof Display display) {
+                    if (val instanceof NbtValue.NbtCompound cmp) {
+                        int b = cmp.get("block") != null ? cmp.get("block").asInt() : 0;
+                        int s = cmp.get("sky") != null ? cmp.get("sky").asInt() : 0;
+                        display.setBrightnessOverride(new Brightness(b, s));
+                    } else {
+                        display.setBrightnessOverride(Brightness.unpack(toInt(val)));
+                    }
+                }
+            }
+            case POS_XYZ -> {
+                if (val instanceof double[] d && d.length == 3) {
+                    target.setPos(d[0], d[1], d[2]);
+                }
+            }
+            case POS_X -> target.setPos(toDouble(val), target.getY(), target.getZ());
+            case POS_Y -> target.setPos(target.getX(), toDouble(val), target.getZ());
+            case POS_Z -> target.setPos(target.getX(), target.getY(), toDouble(val));
+            case ROT_YP -> {
+                if (val instanceof double[] d && d.length == 2) {
+                    target.setYRot((float) d[0]);
+                    target.setXRot((float) d[1]);
+                } else if (val instanceof float[] f && f.length == 2) {
+                    target.setYRot(f[0]);
+                    target.setXRot(f[1]);
+                }
+            }
+            case ROT_YAW -> target.setYRot((float) toDouble(val));
+            case ROT_PITCH -> target.setXRot((float) toDouble(val));
+            case MOTION_XYZ -> {
+                if (val instanceof double[] d && d.length == 3) {
+                    target.setDeltaMovement(d[0], d[1], d[2]);
+                }
+            }
+            case MOTION_X -> {
+                Vec3 m = target.getDeltaMovement();
+                target.setDeltaMovement(toDouble(val), m.y, m.z);
+            }
+            case MOTION_Y -> {
+                Vec3 m = target.getDeltaMovement();
+                target.setDeltaMovement(m.x, toDouble(val), m.z);
+            }
+            case MOTION_Z -> {
+                Vec3 m = target.getDeltaMovement();
+                target.setDeltaMovement(m.x, m.y, toDouble(val));
+            }
+            case HEALTH -> {
+                if (target instanceof LivingEntity le) le.setHealth((float) toDouble(val));
+            }
+            case ABSORPTION -> {
+                if (target instanceof LivingEntity le) le.setAbsorptionAmount((float) toDouble(val));
+            }
+            case NO_GRAVITY -> target.setNoGravity(toBool(val));
+            case INVULNERABLE -> target.setInvulnerable(toBool(val));
+            case SILENT -> target.setSilent(toBool(val));
+            case GLOWING -> target.setGlowingTag(toBool(val));
+            case ON_FIRE -> target.setRemainingFireTicks(toInt(val));
+            case CUSTOM_NAME_VISIBLE -> target.setCustomNameVisible(toBool(val));
+            case ON_GROUND -> target.setOnGround(toBool(val));
+            case AIR -> target.setAirSupply(toInt(val));
+            case FALL_DISTANCE -> target.fallDistance = toDouble(val);
+            case SELECTED_ITEM_SLOT -> {
+                if (target instanceof Player p) p.getInventory().setSelectedSlot(toInt(val));
+            }
+            case NO_AI -> {
+                if (target instanceof Mob m) m.setNoAi(toBool(val));
+            }
+            case CUSTOM_MERGE -> {
+                if (val instanceof NbtValue.NbtCompound cmp) {
+                    mergeEntityNbt(target, (CompoundTag) irNbtToMcTag(cmp));
+                }
+            }
+            case TAGS -> {
+                if (val instanceof NbtValue.NbtList list) {
+                    for (String old : new ArrayList<>(target.getTags())) target.removeTag(old);
+                    for (NbtValue el : list.elements()) target.addTag(el.asString());
+                }
+            }
+            default -> {}
+        }
+    }
+
+    private static void mergeEntityNbt(Entity entity, CompoundTag patch) {
+        if (entity instanceof ServerPlayer) return;
+        UUID savedUuid = entity.getUUID();
+        TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, entity.registryAccess());
+        entity.saveWithoutId(out);
+        CompoundTag full = out.buildResult();
+        full.merge(patch);
+        ValueInput in = TagValueInput.create(ProblemReporter.DISCARDING, entity.registryAccess(), full);
+        entity.load(in);
+        entity.setUUID(savedUuid);
+    }
+
+    // =========================================================================
+    // 4. TELEPORT, TAGS, SUMMON (GAP 2), ROTATE (GAP 3), KILL (GAP 2), IF FUNCTION (GAP 4)
+    // =========================================================================
+
+    public static void teleportEntity(
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object targetRefObj,
+            double tx, double ty, double tz,
+            float tyaw, float tpitch,
+            boolean hasRot
+    ) {
+        Entity target = resolveEntityRef((EntityRef) targetRefObj, level, exec, x, y, z, null, List.of());
+        if (target == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        float yaw = hasRot ? tyaw : target.getYRot();
+        float pitch = hasRot ? tpitch : target.getXRot();
+        if (target instanceof ServerPlayer) {
+            target.teleportTo(level, tx, ty, tz, Set.of(), yaw, pitch, false);
+        } else {
+            if (target.level() == level) {
+                target.setPos(tx, ty, tz);
+                if (hasRot) {
+                    target.setYRot(yaw);
+                    target.setXRot(pitch);
+                    target.setYHeadRot(yaw);
+                }
+            } else {
+                target.teleportTo(level, tx, ty, tz, Set.of(), yaw, pitch, false);
+            }
+        }
+        state.lastSuccess = true;
+        state.lastResult = 1;
+    }
+
+    /** Gap 2: Native {@code execute summon <entity_type> run ...} with zero-NBT fast-path for markers &amp; displays. */
+    public static Entity summonEntity(
+            JitExecState state,
+            ServerLevel level,
+            double x, double y, double z,
+            Object entityTypeIdObj
+    ) {
+        BlockPos.MutableBlockPos bp = TL_MUTABLE_POS.get();
+        bp.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
+        if (!Level.isInSpawnableBounds(bp)) return null;
+
+        ResourceId typeId = (ResourceId) entityTypeIdObj;
+        Optional<EntityType<?>> optType = ENTITY_TYPE_CACHE.get(typeId);
+        if (optType == null) {
+            optType = ENTITY_TYPE_CACHE.computeIfAbsent(typeId,
+                    id -> BuiltInRegistries.ENTITY_TYPE.getOptional(toIdentifier(id)));
+        }
+        if (optType.isEmpty()) return null;
+        EntityType<?> type = optType.get();
+        if (!type.canSummon()) return null;
+        if (level.getDifficulty() == Difficulty.PEACEFUL && !type.isAllowedInPeaceful()) return null;
+
+        Entity entity = type.create(level, EntitySpawnReason.COMMAND);
+        if (entity == null) return null;
+        entity.snapTo(x, y, z, entity.getYRot(), entity.getXRot());
+        if (entity instanceof Mob mob) {
+            mob.finalizeSpawn(level, level.getCurrentDifficultyAt(mob.blockPosition()), EntitySpawnReason.COMMAND, null);
+        }
+        if (!level.tryAddFreshEntityWithPassengers(entity)) {
+            return null;
+        }
+        return entity;
+    }
+
+    /** Gap 3: Native MC 1.21.2+ {@code /rotate <target> <yaw> <pitch>} with zero-alloc non-player fast-path. */
+    @SuppressWarnings("unchecked")
+    public static void rotateEntity(
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object targetRefObj,
+            float yaw, float pitch,
+            boolean yawRel, boolean pitchRel,
+            Object[] macroArgs,
+            Object paramNamesObj
+    ) {
+        Entity target = resolveEntityRef((EntityRef) targetRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        if (target == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        if (target instanceof ServerPlayer) {
+            float yArg = yawRel ? (yaw - target.getYRot()) : yaw;
+            float xArg = pitchRel ? (pitch - target.getXRot()) : pitch;
+            target.forceSetRotation(yArg, yawRel, xArg, pitchRel);
+        } else {
+            // Bit-exact with Entity.forceSetRotation -> PositionMoveRotation.calculateAbsolute, ZERO allocations!
+            float newYaw = yawRel ? (target.getYRot() + (yaw - target.getYRot())) : yaw;
+            float newPitch = pitchRel ? (target.getXRot() + (pitch - target.getXRot())) : pitch;
+            target.setYRot(newYaw);
+            target.setYHeadRot(newYaw);
+            target.setXRot(newPitch);
+            target.setOldRot();
+        }
+        state.lastSuccess = true;
+        state.lastResult = 1;
+    }
+
+    /** Gap 2: Native {@code /kill [<target>]} matching {@code KillCommand.kill} exactly. */
+    @SuppressWarnings("unchecked")
+    public static void killEntities(
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object targetRefObj,
+            Object[] macroArgs,
+            Object paramNamesObj
+    ) {
+        EntityRef ref = (EntityRef) targetRefObj;
+        List<Entity> targets;
+        if (ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal) {
+            targets = exec == null ? List.of() : List.of(exec);
+        } else if (ref instanceof EntityRef.SingleSelector ss) {
+            targets = selectEntitiesTyped(level, exec, x, y, z, ss.selector(), true);
+        } else {
+            Entity e = resolveEntityRef(ref, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+            targets = e == null ? List.of() : List.of(e);
+        }
+        int count = targets.size();
+        for (int i = 0; i < count; i++) {
+            targets.get(i).kill(level);
+        }
+        state.lastSuccess = count > 0;
+        state.lastResult = count;
+    }
+
+    /** Gap 4: Native {@code execute if/unless function <id|#tag>} via JIT call sites. */
+    public static boolean evalFunctionPredicate(
+            JitExecState state,
+            ServerLevel level,
+            Object calleeObj
+    ) {
+        if (!(state.runtimeHost instanceof ServerJitManager mgr)) return false;
+        ServerLevel execLevel = resolveMaterializedLevel(state, level);
+        Entity exec = (Entity) state.matExecutor;
+        return mgr.evalFunctionPredicate(
+                (Callee) calleeObj, state, execLevel, exec,
+                state.matX, state.matY, state.matZ,
+                state.matYaw, state.matPitch,
+                state.matAnchor, state.matDimension);
+    }
+
+    public static void modifyTag(
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object targetRefObj,
+            String tag,
+            boolean add
+    ) {
+        EntityRef ref = (EntityRef) targetRefObj;
+        List<Entity> targets;
+        if (ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal) {
+            targets = (exec == null) ? List.of() : List.of(exec);
+        } else if (ref instanceof EntityRef.SingleSelector ss) {
+            targets = selectEntitiesTyped(level, exec, x, y, z, ss.selector(), true);
+        } else {
+            Entity e = resolveEntityRef(ref, level, exec, x, y, z, null, List.of());
+            targets = e == null ? List.of() : List.of(e);
+        }
+        int changed = 0;
+        for (int i = 0; i < targets.size(); i++) {
+            Entity e = targets.get(i);
+            boolean ok = add ? e.addTag(tag) : e.removeTag(tag);
+            if (ok) changed++;
+        }
+        state.lastSuccess = changed > 0;
+        state.lastResult = changed;
+    }
+
+    // =========================================================================
+    // 5. BLOCKS (GAP 4 16^3 SECTION CACHE + GAP 2 DYNAMIC MATCHER), PREDICATES & ITEMS
+    // =========================================================================
+
+    private record ResolvedBlockMatcher(Block block, TagKey<Block> tag, Map<String, String> stateProps) {}
+
+    private static ResolvedBlockMatcher resolveBlockMatcher(BlockMatcher bm) {
+        ResolvedBlockMatcher cached = BLOCK_MATCHER_CACHE.get(bm);
+        if (cached != null) return cached;
+        return BLOCK_MATCHER_CACHE.computeIfAbsent(bm, Mc12111RuntimeOps::buildResolvedBlockMatcher);
+    }
+
+    private static ResolvedBlockMatcher buildResolvedBlockMatcher(BlockMatcher m) {
+        Identifier id = toIdentifier(m.blockId());
+        if (m.isTag()) {
+            return new ResolvedBlockMatcher(null, TagKey.create(Registries.BLOCK, id), m.stateProps());
+        }
+        Block b = BuiltInRegistries.BLOCK.getOptional(id).orElse(null);
+        return new ResolvedBlockMatcher(b, null, m.stateProps());
+    }
+
+    private static ResolvedBlockMatcher resolveDynamicBlockMatcher(String raw) {
+        ResolvedBlockMatcher cached = DYNAMIC_BLOCK_MATCHER_CACHE.get(raw);
+        if (cached != null) return cached;
+        return DYNAMIC_BLOCK_MATCHER_CACHE.computeIfAbsent(raw, s -> {
+            try {
+                return buildResolvedBlockMatcher(BlockMatcher.parse(s.trim()));
+            } catch (Exception e) {
+                return new ResolvedBlockMatcher(null, null, Map.of());
+            }
+        });
+    }
+
+    /**
+     * Gap 4: Intra-{@link LevelChunkSection} 16&sup3; block state cache in {@link JitExecState}.
+     * Preserves exact Vanilla {@code Level.isLoaded} horizontal/vertical bounds and unloaded-chunk checks.
+     * Returns {@code null} when out of bounds or chunk is unloaded.
+     */
+    private static BlockState getBlockStateCached(JitExecState state, ServerLevel level, int bx, int by, int bz) {
+        if (bx < -30000000 || bx >= 30000000 || bz < -30000000 || bz >= 30000000 || level.isOutsideBuildHeight(by)) {
+            return null;
+        }
+        int secX = bx >> 4;
+        int secY = by >> 4;
+        int secZ = bz >> 4;
+        if (state != null && state.cachedChunkLevel == level
+                && state.cachedSecX == secX && state.cachedSecY == secY && state.cachedSecZ == secZ) {
+            LevelChunkSection sec = (LevelChunkSection) state.cachedChunkSection;
+            return sec.hasOnlyAir() ? Blocks.AIR.defaultBlockState() : sec.getBlockState(bx & 15, by & 15, bz & 15);
+        }
+        LevelChunk chunk = level.getChunkSource().getChunkNow(secX, secZ);
+        if (chunk == null) return null;
+        if (level.isDebug()) {
+            BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
+            pos.set(bx, by, bz);
+            return chunk.getBlockState(pos);
+        }
+        int secIdx = chunk.getSectionIndex(by);
+        LevelChunkSection[] sections = chunk.getSections();
+        if (secIdx < 0 || secIdx >= sections.length) {
+            return Blocks.AIR.defaultBlockState();
+        }
+        LevelChunkSection sec = sections[secIdx];
+        if (state != null) {
+            state.cachedChunkLevel = level;
+            state.cachedSecX = secX;
+            state.cachedSecY = secY;
+            state.cachedSecZ = secZ;
+            state.cachedChunkSection = sec;
+        }
+        return sec.hasOnlyAir() ? Blocks.AIR.defaultBlockState() : sec.getBlockState(bx & 15, by & 15, bz & 15);
+    }
+
+    private static boolean matchesResolvedBlock(BlockState blockState, ResolvedBlockMatcher rbm) {
+        if (rbm.tag != null) {
+            if (!blockState.is(rbm.tag)) return false;
+        } else {
+            if (rbm.block == null || !blockState.is(rbm.block)) return false;
+        }
+        if (!rbm.stateProps.isEmpty()) {
+            for (var e : rbm.stateProps.entrySet()) {
+                Property<?> prop = blockState.getBlock().getStateDefinition().getProperty(e.getKey());
+                if (prop == null) return false;
+                Optional<?> parsed = prop.getValue(e.getValue());
+                if (parsed.isEmpty() || !Objects.equals(blockState.getValue(prop), parsed.get())) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    public static boolean checkBlock(JitExecState state, ServerLevel level, double x, double y, double z, Object blockMatcherObj) {
+        BlockState bs = getBlockStateCached(state, level, Mth.floor(x), Mth.floor(y), Mth.floor(z));
+        if (bs == null) return false;
+        return matchesResolvedBlock(bs, resolveBlockMatcher((BlockMatcher) blockMatcherObj));
+    }
+
+    /** Gap 2: Parameterized macro {@code $execute if/unless block ~ ~ ~ $(ignored_blocks)} (non-barrier!). */
+    public static boolean checkBlockDynamic(JitExecState state, ServerLevel level, double x, double y, double z, String rawMatcher) {
+        if (rawMatcher == null || rawMatcher.isEmpty()) return false;
+        BlockState bs = getBlockStateCached(state, level, Mth.floor(x), Mth.floor(y), Mth.floor(z));
+        if (bs == null) return false;
+        return matchesResolvedBlock(bs, resolveDynamicBlockMatcher(rawMatcher));
+    }
+
+    public static boolean isChunkLoaded(ServerLevel level, double x, double y, double z) {
+        BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
+        pos.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
+        return level.isLoaded(pos);
+    }
+
+    public static boolean evalPredicateById(
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object predIdObj
+    ) {
+        ResourceId predId = (ResourceId) predIdObj;
+        Optional<Holder.Reference<LootItemCondition>> opt = PREDICATE_CACHE.computeIfAbsent(predId, id -> {
+            Identifier mcId = Identifier.tryBuild(id.namespace(), id.path());
+            if (mcId == null) return Optional.empty();
+            ResourceKey<LootItemCondition> key = ResourceKey.create(Registries.PREDICATE, mcId);
+            return level.getServer().reloadableRegistries().lookup()
+                    .lookup(Registries.PREDICATE)
+                    .flatMap(reg -> reg.get(key));
+        });
+        if (opt.isEmpty()) return false;
+        LootParams params = new LootParams.Builder(level)
+                .withParameter(LootContextParams.ORIGIN, new Vec3(x, y, z))
+                .withOptionalParameter(LootContextParams.THIS_ENTITY, exec)
+                .create(LootContextParamSets.COMMAND);
+        LootContext ctx = new LootContext.Builder(params).create(Optional.empty());
+        ctx.pushVisitedElement(LootContext.createVisitedEntry(opt.get().value()));
+        return opt.get().value().test(ctx);
+    }
+
+    public static int checkEntityItems(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object targetRefObj,
+            String slotSpec,
+            String itemPredRaw
+    ) {
+        SlotRange slotRange = SlotRanges.nameToIds(slotSpec);
+        if (slotRange == null) return 0;
+        Predicate<ItemStack> pred = resolveItemPredicate(level, itemPredRaw);
+        if (pred == null) return 0;
+
+        EntityRef ref = (EntityRef) targetRefObj;
+        List<Entity> targets;
+        if (ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal) {
+            targets = exec == null ? List.of() : List.of(exec);
+        } else if (ref instanceof EntityRef.SingleSelector ss) {
+            targets = selectEntitiesTyped(level, exec, x, y, z, ss.selector(), false);
+        } else {
+            Entity e = resolveEntityRef(ref, level, exec, x, y, z, null, List.of());
+            targets = e == null ? List.of() : List.of(e);
+        }
+
+        int total = 0;
+        var slotIds = slotRange.slots();
+        for (int t = 0; t < targets.size(); t++) {
+            Entity e = targets.get(t);
+            for (int i = 0; i < slotIds.size(); i++) {
+                SlotAccess sa = e.getSlot(slotIds.getInt(i));
+                if (sa != null) {
+                    ItemStack stack = sa.get();
+                    if (!stack.isEmpty() && pred.test(stack)) {
+                        total += stack.getCount();
+                    }
+                }
+            }
+        }
+        return total;
+    }
+
+    public static int checkBlockItems(
+            ServerLevel level,
+            double bx, double by, double bz,
+            String slotSpec,
+            String itemPredRaw
+    ) {
+        SlotRange slotRange = SlotRanges.nameToIds(slotSpec);
+        if (slotRange == null) return 0;
+        Predicate<ItemStack> pred = resolveItemPredicate(level, itemPredRaw);
+        if (pred == null) return 0;
+
+        BlockPos pos = BlockPos.containing(bx, by, bz);
+        BlockEntity be = level.getBlockEntity(pos);
+        if (!(be instanceof Container container)) return 0;
+
+        int total = 0;
+        var slotIds = slotRange.slots();
+        for (int i = 0; i < slotIds.size(); i++) {
+            int idx = slotIds.getInt(i);
+            if (idx >= 0 && idx < container.getContainerSize()) {
+                ItemStack stack = container.getItem(idx);
+                if (!stack.isEmpty() && pred.test(stack)) {
+                    total += stack.getCount();
+                }
+            }
+        }
+        return total;
+    }
+
+    private static Predicate<ItemStack> resolveItemPredicate(ServerLevel level, String raw) {
+        return ITEM_PRED_CACHE.computeIfAbsent(raw, s -> {
+            try {
+                CommandBuildContext ctx = Commands.createValidationContext(level.registryAccess());
+                return ItemPredicateArgument.itemPredicate(ctx).parse(new StringReader(s));
+            } catch (Exception e) {
+                return stack -> false;
+            }
+        });
+    }
+
+    /** Gap 5: Direct Java field fast-path for {@code execute if data entity <ref> <path>}. */
+    public static boolean entityDataExists(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object targetRefObj,
+            Object pathObj
+    ) {
+        Entity e = resolveEntityRef((EntityRef) targetRefObj, level, exec, x, y, z, null, List.of());
+        if (e == null) return false;
+        CompiledPath path = (CompiledPath) pathObj;
+        Boolean fast = tryFastEntityDataExists(e, path);
+        if (fast != null) return fast;
+        TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, e.registryAccess());
+        e.saveWithoutId(out);
+        CompoundTag full = out.buildResult();
+        return readMcTagPath(full, path) != null;
+    }
+
+    private static Boolean tryFastEntityDataExists(Entity e, CompiledPath path) {
+        List<CompiledPath.PathSegment> segs = path.segments();
+        if (segs.size() == 1 && segs.get(0) instanceof CompiledPath.PathSegment.FieldKey fk) {
+            return switch (fk.key()) {
+                case "Pos", "Rotation", "Motion", "OnGround", "Invulnerable", "Fire", "Air", "FallDistance" -> Boolean.TRUE;
+                case "NoGravity" -> e.isNoGravity() ? Boolean.TRUE : null; // Vanilla only saves NoGravity when true
+                case "Silent" -> e.isSilent() ? Boolean.TRUE : null;
+                case "Glowing" -> e.hasGlowingTag() ? Boolean.TRUE : null;
+                case "Tags" -> !e.getTags().isEmpty();
+                case "Health", "AbsorptionAmount" -> (e instanceof LivingEntity);
+                case "NoAI" -> (e instanceof Mob m && m.isNoAi()) ? Boolean.TRUE : null;
+                case "SelectedItemSlot" -> (e instanceof Player);
+                case "SelectedItem" -> (e instanceof Player p) && !p.getInventory().getSelectedItem().isEmpty();
+                default -> null;
+            };
+        }
+        return null;
+    }
+
+    /**
+     * Gap 5: Direct Java field extraction for {@code data modify storage ... set from entity @s <path>}
+     * (e.g., {@code bookshelfs bs.raycast:recurse/init}: {@code set from entity @s Pos}!) without {@code Entity.saveWithoutId}.
+     */
+    private static Tag tryFastReadEntityNbtPath(Entity e, CompiledPath path) {
+        List<CompiledPath.PathSegment> segs = path.segments();
+        if (segs.isEmpty()) return null;
+        if (!(segs.get(0) instanceof CompiledPath.PathSegment.FieldKey fk)) return null;
+        String k = fk.key();
+        if (segs.size() == 1) {
+            return switch (k) {
+                case "Pos" -> {
+                    ListTag lt = new ListTag();
+                    lt.add(DoubleTag.valueOf(e.getX()));
+                    lt.add(DoubleTag.valueOf(e.getY()));
+                    lt.add(DoubleTag.valueOf(e.getZ()));
+                    yield lt;
+                }
+                case "Rotation" -> {
+                    ListTag lt = new ListTag();
+                    lt.add(FloatTag.valueOf(e.getYRot()));
+                    lt.add(FloatTag.valueOf(e.getXRot()));
+                    yield lt;
+                }
+                case "Motion" -> {
+                    Vec3 m = e.getDeltaMovement();
+                    ListTag lt = new ListTag();
+                    lt.add(DoubleTag.valueOf(m.x));
+                    lt.add(DoubleTag.valueOf(m.y));
+                    lt.add(DoubleTag.valueOf(m.z));
+                    yield lt;
+                }
+                case "OnGround" -> ByteTag.valueOf(e.onGround());
+                case "Invulnerable" -> ByteTag.valueOf(e.isInvulnerable());
+                case "Fire" -> ShortTag.valueOf((short) e.getRemainingFireTicks());
+                case "Air" -> ShortTag.valueOf((short) e.getAirSupply());
+                case "FallDistance" -> DoubleTag.valueOf(e.fallDistance);
+                case "Health" -> (e instanceof LivingEntity le) ? FloatTag.valueOf(le.getHealth()) : null;
+                case "AbsorptionAmount" -> (e instanceof LivingEntity le) ? FloatTag.valueOf(le.getAbsorptionAmount()) : null;
+                case "SelectedItemSlot" -> (e instanceof Player p) ? IntTag.valueOf(p.getInventory().getSelectedSlot()) : null;
+                case "Tags" -> {
+                    Set<String> tags = e.getTags();
+                    if (tags.isEmpty()) yield null;
+                    ListTag lt = new ListTag();
+                    for (String t : tags) lt.add(StringTag.valueOf(t));
+                    yield lt;
+                }
+                case "interpolation_duration" -> (e instanceof Display d) ? IntTag.valueOf(d.getTransformationInterpolationDuration()) : null;
+                case "start_interpolation" -> (e instanceof Display d) ? IntTag.valueOf(d.getTransformationInterpolationDelay()) : null;
+                case "view_range" -> (e instanceof Display d) ? FloatTag.valueOf(d.getViewRange()) : null;
+                default -> null;
+            };
+        }
+        if (segs.size() == 2 && segs.get(1) instanceof CompiledPath.PathSegment.Index idx) {
+            int i = idx.index();
+            return switch (k) {
+                case "Pos" -> {
+                    int pos = i < 0 ? 3 + i : i;
+                    yield pos == 0 ? DoubleTag.valueOf(e.getX())
+                            : (pos == 1 ? DoubleTag.valueOf(e.getY())
+                            : (pos == 2 ? DoubleTag.valueOf(e.getZ()) : null));
+                }
+                case "Rotation" -> {
+                    int pos = i < 0 ? 2 + i : i;
+                    yield pos == 0 ? FloatTag.valueOf(e.getYRot())
+                            : (pos == 1 ? FloatTag.valueOf(e.getXRot()) : null);
+                }
+                case "Motion" -> {
+                    int pos = i < 0 ? 3 + i : i;
+                    Vec3 m = e.getDeltaMovement();
+                    yield pos == 0 ? DoubleTag.valueOf(m.x)
+                            : (pos == 1 ? DoubleTag.valueOf(m.y)
+                            : (pos == 2 ? DoubleTag.valueOf(m.z) : null));
+                }
+                default -> null;
+            };
+        }
+        // Gap 5: Direct ItemDisplay / ItemEntity `item.components."minecraft:custom_data"[...]` fast-path
+        // (eliminates 22,944+ Entity.saveWithoutId calls in bookshelf bs.hitbox:get_block_shape!)
+        if (segs.size() >= 3 && "item".equals(k)
+                && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey fk1 && "components".equals(fk1.key())
+                && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey fk2
+                && ("minecraft:custom_data".equals(fk2.key()) || "custom_data".equals(fk2.key()))) {
+            ItemStack stack = null;
+            if (e instanceof Display.ItemDisplay id) {
+                SlotAccess sa = id.getSlot(0);
+                if (sa != null) stack = sa.get();
+            } else if (e instanceof ItemEntity ie) {
+                stack = ie.getItem();
+            }
+            if (stack == null || stack.isEmpty()) return null;
+            CustomData cd = stack.get(DataComponents.CUSTOM_DATA);
+            if (cd == null) return null;
+            CompoundTag customTag = cd.copyTag();
+            if (segs.size() == 3) return customTag;
+            CompiledPath tail = new CompiledPath(segs.subList(3, segs.size()), path.rawPath());
+            return readMcTagPath(customTag, tail);
+        }
+        return null;
+    }
+
+    // =========================================================================
+    // 6. COMMAND STORAGE & UNIFIED CAPTURE-RESULT SINK (IR v2 StateLoc)
+    // =========================================================================
+
+    public static boolean storageExists(ServerLevel level, Object nsObj, Object pathObj) {
+        Identifier id = toIdentifier((ResourceId) nsObj);
+        CompoundTag root = level.getServer().getCommandStorage().get(id);
+        return readMcTagPath(root, (CompiledPath) pathObj) != null;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void storageAccess(
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object nsObj,
+            Object pathObj,
+            int opOrdinal,
+            Object valueExprObj,
+            double scale,
+            Object[] macroArgs,
+            Object paramNamesObj
+    ) {
+        ResourceId ns = (ResourceId) nsObj;
+        CompiledPath path = (CompiledPath) pathObj;
+        StorageOpKind op = StorageOpKind.values()[opOrdinal];
+        Identifier storageId = toIdentifier(ns);
+        CommandStorage storage = level.getServer().getCommandStorage();
+        CompoundTag root = storage.get(storageId);
+
+        if (op == StorageOpKind.GET) {
+            Tag found = readMcTagPath(root, path);
+            if (found != null) {
+                state.lastSuccess = true;
+                state.lastResult = mcTagDataGetResult(found, scale);
+            } else {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+            }
+            return;
+        }
+        if (op == StorageOpKind.REMOVE) {
+            boolean ok = removeMcTagPath(root, path);
+            if (ok) storage.set(storageId, root);
+            state.lastSuccess = ok;
+            state.lastResult = ok ? 1 : 0;
+            return;
+        }
+
+        List<String> paramNames = (List<String>) paramNamesObj;
+        Tag val = evalMcNbtExpr((NbtValueExpr) valueExprObj, level, exec, x, y, z, macroArgs, paramNames);
+        if (val == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        boolean ok = modifyMcTagPath(root, path, op, val);
+        if (ok) {
+            storage.set(storageId, root);
+        }
+        state.lastSuccess = ok;
+        state.lastResult = ok ? 1 : 0;
+    }
+
+    public static void commitStoreSink(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object sinkLocObj,
+            Object numTypeObj,
+            double scale,
+            int val
+    ) {
+        StateLoc sink = (StateLoc) sinkLocObj;
+        NumericType numType = (NumericType) numTypeObj;
+        switch (sink) {
+            case StateLoc.Score st -> {
+                if (st.slot().holder() instanceof com.mcfjit.ir.model.ScoreHolder.Named n) {
+                    setNamedScore(level, n.name(), st.slot().objective(), val);
+                } else {
+                    ServerScoreboard sb = level.getScoreboard();
+                    Objective obj = getObjectiveCached(sb, st.slot().objective());
+                    if (obj == null) return;
+                    List<ScoreHolder> holders = resolveScoreHolders(st.slot().holder(), level, exec, x, y, z, null, List.of());
+                    for (int i = 0; i < holders.size(); i++) {
+                        sb.getOrCreatePlayerScore(holders.get(i), obj).set(val);
+                    }
+                }
+            }
+            case StateLoc.Storage st -> {
+                Identifier sid = toIdentifier(st.ns());
+                CommandStorage storage = level.getServer().getCommandStorage();
+                CompoundTag root = storage.get(sid);
+                Tag boxed = irNbtToMcTag(numType.boxScaled(val, scale));
+                if (modifyMcTagPath(root, st.path(), StorageOpKind.SET, boxed)) {
+                    storage.set(sid, root);
+                }
+            }
+            case StateLoc.EntityField ef -> {
+                Entity e = resolveEntityRef(ef.entity(), level, exec, x, y, z, null, List.of());
+                if (e != null) {
+                    applyEntityFieldWrite(e, ef.field(), val * scale);
+                }
+            }
+            case StateLoc.EntityPath ep -> {
+                Entity e = resolveEntityRef(ep.entity(), level, exec, x, y, z, null, List.of());
+                if (e != null && !(e instanceof ServerPlayer)) {
+                    UUID savedUuid = e.getUUID();
+                    TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, e.registryAccess());
+                    e.saveWithoutId(out);
+                    CompoundTag full = out.buildResult();
+                    Tag boxed = irNbtToMcTag(numType.boxScaled(val, scale));
+                    if (modifyMcTagPath(full, ep.path(), StorageOpKind.SET, boxed)) {
+                        ValueInput in = TagValueInput.create(ProblemReporter.DISCARDING, e.registryAccess(), full);
+                        e.load(in);
+                        e.setUUID(savedUuid);
+                    }
+                }
+            }
+            default -> {}
+        }
+    }
+
+    // =========================================================================
+    // 7. MACRO ARGUMENT BINDING & COERCION
+    // =========================================================================
+
+    @SuppressWarnings("unchecked")
+    public static Object[] extractMacroArgs(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object descObj,
+            Object[] callerArgs,
+            Object callerParamNamesObj
+    ) {
+        SemanticToCfgLowerer.MacroCallDesc desc = (SemanticToCfgLowerer.MacroCallDesc) descObj;
+        List<String> callerParams = (List<String>) callerParamNamesObj;
+        List<String> targetParams = desc.targetParamNames();
+        Object[] out = new Object[targetParams.size()];
+
+        CompoundTag storageCmp = null;
+        if (desc.argStorageNs() != null) {
+            CompoundTag root = level.getServer().getCommandStorage().get(toIdentifier(desc.argStorageNs()));
+            Tag raw = readMcTagPath(root, desc.argStoragePath() == null ? CompiledPath.ROOT : desc.argStoragePath());
+            if (raw instanceof CompoundTag cmp) {
+                storageCmp = cmp;
+            }
+        }
+        CompoundTag entityCmp = null;
+        if (desc.argEntityTarget() != null) {
+            Entity ent = resolveEntityRef(desc.argEntityTarget(), level, exec, x, y, z, callerArgs, callerParams);
+            if (ent != null) {
+                TagValueOutput tOut = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, ent.registryAccess());
+                ent.saveWithoutId(tOut);
+                CompoundTag full = tOut.buildResult();
+                Tag raw = readMcTagPath(full, desc.argEntityPath() == null ? CompiledPath.ROOT : desc.argEntityPath());
+                if (raw instanceof CompoundTag cmp) {
+                    entityCmp = cmp;
+                }
+            }
+        }
+
+        List<String> boundNames = desc.boundArgNames();
+        List<Expr> boundExprs = desc.boundArgExprs();
+
+        for (int i = 0; i < targetParams.size(); i++) {
+            String name = targetParams.get(i);
+            Expr bound = null;
+            for (int b = 0; b < boundNames.size() && b < boundExprs.size(); b++) {
+                if (boundNames.get(b).equals(name)) {
+                    bound = boundExprs.get(b);
+                    break;
+                }
+            }
+            if (bound != null) {
+                out[i] = evalExpr(bound, level, exec, x, y, z, callerArgs, callerParams);
+            } else if (storageCmp != null) {
+                Tag t = storageCmp.get(name);
+                out[i] = t == null ? null : mcTagToJava(t);
+            } else if (entityCmp != null) {
+                Tag t = entityCmp.get(name);
+                out[i] = t == null ? null : mcTagToJava(t);
+            }
+        }
+        return out;
+    }
+
+    public static int macroArgAsInt(Object[] args, int idx) {
+        if (args == null || idx < 0 || idx >= args.length || args[idx] == null) return 0;
+        Object v = args[idx];
+        if (v instanceof Integer i) return i;
+        if (v instanceof Number n) return n.intValue();
+        if (v instanceof NumericTag nt) return nt.intValue();
+        if (v instanceof NbtValue nv) return nv.asInt();
+        return Integer.parseInt(String.valueOf(v));
+    }
+
+    public static double macroArgAsDouble(Object[] args, int idx) {
+        if (args == null || idx < 0 || idx >= args.length || args[idx] == null) return 0.0;
+        Object v = args[idx];
+        if (v instanceof Double d) return d;
+        if (v instanceof Number n) return n.doubleValue();
+        if (v instanceof NumericTag nt) return nt.doubleValue();
+        if (v instanceof NbtValue nv) return nv.asDouble();
+        return Double.parseDouble(String.valueOf(v));
+    }
+
+    public static float macroArgAsFloat(Object[] args, int idx) {
+        if (args == null || idx < 0 || idx >= args.length || args[idx] == null) return 0.0f;
+        Object v = args[idx];
+        if (v instanceof Float f) return f;
+        if (v instanceof Number n) return n.floatValue();
+        if (v instanceof NumericTag nt) return nt.floatValue();
+        if (v instanceof NbtValue nv) return (float) nv.asDouble();
+        return Float.parseFloat(String.valueOf(v));
+    }
+
+    public static String macroArgAsString(Object[] args, int idx) {
+        if (args == null || idx < 0 || idx >= args.length || args[idx] == null) return "";
+        return stringifyMacroArg(args[idx]);
+    }
+
+    // =========================================================================
+    // 8. VISUAL/AUDIO, OPAQUE FALLBACK, HYBRID MACRO LINE & DYNAMIC MACRO
+    // =========================================================================
+
+    public static void invokeVisualAudio(JitExecState state, ServerLevel level, int kindOrdinal, Object rawTextObj) {
+        executeCachedCommand(state, level, (String) rawTextObj, false);
+    }
+
+    public static void invokeOpaque(JitExecState state, ServerLevel level, Object rawTextObj) {
+        if (state.runtimeHost instanceof ServerJitManager mgr) {
+            mgr.recordOpaqueFallback();
+        }
+        executeCachedCommand(state, level, (String) rawTextObj, false);
+        state.invalidateBlockCache();
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void invokeMacroTemplateLine(
+            JitExecState state,
+            ServerLevel level,
+            Object rawTemplateObj,
+            Object lineParamNamesObj,
+            Object[] macroArgs,
+            Object fnParamNamesObj
+    ) {
+        String expanded = (String) rawTemplateObj;
+        List<String> lineParams = (List<String>) lineParamNamesObj;
+        List<String> fnParams = (List<String>) fnParamNamesObj;
+        for (int i = 0; i < lineParams.size(); i++) {
+            String pname = lineParams.get(i);
+            int idx = fnParams.indexOf(pname);
+            if (macroArgs != null && idx >= 0 && idx < macroArgs.length && macroArgs[idx] != null) {
+                expanded = expanded.replace("$(" + pname + ")", stringifyMacroArg(macroArgs[idx]));
+            }
+        }
+
+        // Fast path 1: expanded line is `function <id> [with storage <ns> <path> | {...}]`
+        if (state.runtimeHost instanceof ServerJitManager mgr && tryFastFunctionMacroDispatch(mgr, state, level, expanded)) {
+            mgr.recordMacroTemplateFastDispatch();
+            return;
+        }
+
+        // Fast path 2: expanded line is `data modify storage <dstNs> <dstPath> set from storage <srcNs> <srcPath>`
+        if (tryFastStorageCopyMacroDispatch(state, level, expanded)) {
+            if (state.runtimeHost instanceof ServerJitManager mgr) mgr.recordMacroTemplateFastDispatch();
+            return;
+        }
+
+        executeCachedCommand(state, level, expanded, true);
+        state.invalidateBlockCache();
+    }
+
+    private static boolean tryFastStorageCopyMacroDispatch(
+            JitExecState state,
+            ServerLevel fallbackLevel,
+            String expanded
+    ) {
+        String s = expanded.trim();
+        if (s.startsWith("/")) s = s.substring(1).trim();
+        if (!s.startsWith("data modify storage ") || s.contains("$(")) return false;
+        int setFromIdx = s.indexOf(" set from storage ");
+        if (setFromIdx < 0) return false;
+
+        String dstPart = s.substring("data modify storage ".length(), setFromIdx).trim();
+        String srcPart = s.substring(setFromIdx + " set from storage ".length()).trim();
+        int sp1 = dstPart.indexOf(' ');
+        int sp2 = srcPart.indexOf(' ');
+        if (sp1 <= 0 || sp2 <= 0) return false;
+
+        Identifier dstId = parseIdentifierCached(dstPart.substring(0, sp1));
+        Identifier srcId = parseIdentifierCached(srcPart.substring(0, sp2));
+        if (dstId == null || srcId == null) return false;
+
+        try {
+            CompiledPath dstPath = CompiledPath.parse(dstPart.substring(sp1 + 1).trim());
+            CompiledPath srcPath = CompiledPath.parse(srcPart.substring(sp2 + 1).trim());
+            ServerLevel execLevel = resolveMaterializedLevel(state, fallbackLevel);
+            CommandStorage storage = execLevel.getServer().getCommandStorage();
+            CompoundTag srcRoot = storage.get(srcId);
+            Tag srcVal = readMcTagPath(srcRoot, srcPath);
+            if (srcVal == null) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return true;
+            }
+            CompoundTag dstRoot = storage.get(dstId);
+            boolean ok = modifyMcTagPath(dstRoot, dstPath, StorageOpKind.SET, srcVal);
+            if (ok) storage.set(dstId, dstRoot);
+            state.lastSuccess = ok;
+            state.lastResult = ok ? 1 : 0;
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static boolean tryFastFunctionMacroDispatch(
+            ServerJitManager mgr,
+            JitExecState state,
+            ServerLevel fallbackLevel,
+            String expanded
+    ) {
+        String s = expanded.trim();
+        if (s.startsWith("/")) s = s.substring(1).trim();
+        if (s.contains("$(")) return false;
+
+        // Support optional `execute store (result|success) score <holder> <obj> run ` prefix
+        // (e.g., Bookshelf's `$execute store result score $raycast.hit_flag bs.lambda run $(blocks)`!)
+        String storeHolder = null;
+        String storeObj = null;
+        boolean storeSuccessMode = false;
+        if (s.startsWith("execute store ")) {
+            int runIdx = s.indexOf(" run function ");
+            if (runIdx < 0) return false;
+            String prefix = s.substring("execute store ".length(), runIdx).trim();
+            String[] parts = prefix.split("\\s+");
+            if (parts.length != 4 || !parts[1].equals("score")) return false;
+            if (parts[0].equals("result")) storeSuccessMode = false;
+            else if (parts[0].equals("success")) storeSuccessMode = true;
+            else return false;
+            if (parts[2].startsWith("@")) return false;
+            storeHolder = parts[2];
+            storeObj = parts[3];
+            s = s.substring(runIdx + 5).trim(); // starts with "function ..."
+        }
+
+        if (!s.startsWith("function ")) return false;
+
+        String rest = s.substring(9).trim();
+        int sp = rest.indexOf(' ');
+        String fnToken = sp < 0 ? rest : rest.substring(0, sp);
+        if (fnToken.isEmpty()) return false;
+
+        ServerLevel execLevel = resolveMaterializedLevel(state, fallbackLevel);
+        Entity exec = (Entity) state.matExecutor;
+
+        if (fnToken.startsWith("#")) {
+            if (sp >= 0) return false; // tags cannot take macro args
+            String tagStr = fnToken.substring(1);
+            if (Identifier.tryParse(tagStr) == null) return false;
+            ResourceId tagId;
+            try {
+                tagId = ResourceId.parse(tagStr);
+            } catch (Exception e) {
+                return false;
+            }
+            return mgr.tryInvokeTagFromRuntime(
+                    tagId, state, execLevel, exec,
+                    state.matX, state.matY, state.matZ,
+                    state.matYaw, state.matPitch,
+                    state.matAnchor, state.matDimension,
+                    storeHolder, storeObj, storeSuccessMode);
+        }
+
+        if (Identifier.tryParse(fnToken) == null) return false;
+
+        ResourceId fnId;
+        try {
+            fnId = ResourceId.parse(fnToken);
+        } catch (Exception e) {
+            return false;
+        }
+
+        CompoundTag argTag = null;
+
+        if (sp >= 0) {
+            String tail = rest.substring(sp + 1).trim();
+            if (tail.startsWith("with storage ")) {
+                String stSpec = tail.substring(13).trim();
+                int sp2 = stSpec.indexOf(' ');
+                ResourceId stNs = ResourceId.parse(sp2 < 0 ? stSpec : stSpec.substring(0, sp2));
+                CompiledPath stPath = sp2 < 0 ? CompiledPath.ROOT : CompiledPath.parse(stSpec.substring(sp2 + 1).trim());
+                CompoundTag root = execLevel.getServer().getCommandStorage().get(toIdentifier(stNs));
+                Tag raw = readMcTagPath(root, stPath);
+                if (!(raw instanceof CompoundTag cmp)) return false;
+                argTag = cmp;
+            } else if (tail.startsWith("{")) {
+                try {
+                    argTag = TagParser.parseCompoundFully(tail);
+                } catch (Exception e) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+
+        return mgr.tryInvokeFromRuntime(
+                fnId, state, execLevel, exec,
+                state.matX, state.matY, state.matZ,
+                state.matYaw, state.matPitch,
+                state.matAnchor, state.matDimension,
+                argTag, storeHolder, storeObj, storeSuccessMode);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void invokeDynamicMacro(
+            JitExecState state,
+            ServerLevel level,
+            Object descObj,
+            Object[] callerArgs,
+            Object callerParamNamesObj
+    ) {
+        if (!(state.runtimeHost instanceof ServerJitManager mgr)) return;
+        SemanticToCfgLowerer.MacroCallDesc desc = (SemanticToCfgLowerer.MacroCallDesc) descObj;
+        List<String> callerParams = (List<String>) callerParamNamesObj;
+        ServerLevel execLevel = resolveMaterializedLevel(state, level);
+        Entity exec = (Entity) state.matExecutor;
+
+        CompoundTag argTag = new CompoundTag();
+        if (desc.argStorageNs() != null) {
+            CompoundTag root = execLevel.getServer().getCommandStorage().get(toIdentifier(desc.argStorageNs()));
+            Tag raw = readMcTagPath(root, desc.argStoragePath() == null ? CompiledPath.ROOT : desc.argStoragePath());
+            if (raw instanceof CompoundTag cmp) {
+                argTag.merge(cmp);
+            }
+        }
+        if (desc.argEntityTarget() != null) {
+            Entity ent = resolveEntityRef(desc.argEntityTarget(), execLevel, exec, state.matX, state.matY, state.matZ, callerArgs, callerParams);
+            if (ent != null) {
+                TagValueOutput tOut = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, ent.registryAccess());
+                ent.saveWithoutId(tOut);
+                CompoundTag full = tOut.buildResult();
+                Tag raw = readMcTagPath(full, desc.argEntityPath() == null ? CompiledPath.ROOT : desc.argEntityPath());
+                if (raw instanceof CompoundTag cmp) {
+                    argTag.merge(cmp);
+                }
+            }
+        }
+        List<String> boundNames = desc.boundArgNames();
+        List<Expr> boundExprs = desc.boundArgExprs();
+        for (int i = 0; i < boundNames.size() && i < boundExprs.size(); i++) {
+            Object v = evalExpr(boundExprs.get(i), execLevel, exec, state.matX, state.matY, state.matZ, callerArgs, callerParams);
+            if (v != null) {
+                argTag.put(boundNames.get(i), javaToMcTag(v));
+            }
+        }
+
+        if (!mgr.tryInvokeFromRuntime(desc.target(), state, execLevel, exec,
+                state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
+                state.matAnchor, state.matDimension, argTag)) {
+            mgr.runVanillaSubFunction(desc.target(), state, execLevel, exec,
+                    state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
+                    state.matAnchor, state.matDimension, argTag);
+        }
+        state.invalidateBlockCache();
+    }
+
+    private static void executeCachedCommand(JitExecState state, ServerLevel fallbackLevel, String rawCmd, boolean useMacroShards) {
+        String cmd = Commands.trimOptionalPrefix(rawCmd.trim());
+        if (cmd.isEmpty()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        ServerLevel execLevel = resolveMaterializedLevel(state, fallbackLevel);
+        MinecraftServer server = execLevel.getServer();
+        CommandDispatcher<CommandSourceStack> dispatcher = server.getCommands().getDispatcher();
+
+        ContextChain<CommandSourceStack> chain;
+        if (useMacroShards) {
+            Map<String, ContextChain<CommandSourceStack>> shard = MACRO_CMD_CACHE[Math.floorMod(cmd.hashCode(), MACRO_CACHE_SHARDS)];
+            chain = shard.get(cmd);
+            if (chain == null) {
+                chain = parseCommandChain(dispatcher, server, cmd);
+                if (chain != null) shard.put(cmd, chain);
+            }
+        } else {
+            chain = OPAQUE_CMD_CACHE.get(cmd);
+            if (chain == null) {
+                chain = parseCommandChain(dispatcher, server, cmd);
+                if (chain != null) OPAQUE_CMD_CACHE.put(cmd, chain);
+            }
+        }
+
+        if (chain == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+
+        Entity exec = (Entity) state.matExecutor;
+        final boolean[] ok = {false};
+        final int[] resVal = {0};
+        final boolean[] didReturn = {false};
+        final boolean[] retSucc = {false};
+        final int[] retVal = {0};
+        CommandSourceStack css = materializeSource(
+                execLevel, exec,
+                state.matX, state.matY, state.matZ,
+                state.matYaw, state.matPitch,
+                state.matAnchor, state.matDimension,
+                (success, result) -> {
+                    ok[0] = success;
+                    resVal[0] = result;
+                });
+
+        final ContextChain<CommandSourceStack> finalChain = chain;
+        runSynchronouslyInFreshContext(execLevel, state, ctx -> {
+            Frame topFrame = new Frame(
+                    0,
+                    (success, result) -> {
+                        retSucc[0] = success;
+                        retVal[0] = result;
+                    },
+                    () -> {
+                        didReturn[0] = true;
+                        ctx.discardAtDepthOrHigher(0);
+                    }
+            );
+            ctx.queueNext(new CommandQueueEntry<>(topFrame, new BuildContexts.TopLevel<>(cmd, finalChain, css)));
+        });
+
+        state.lastSuccess = ok[0];
+        state.lastResult = resVal[0];
+        if (didReturn[0]) {
+            state.hasReturned = true;
+            state.returnSuccess = retSucc[0];
+            state.returnValue = retVal[0];
+        }
+    }
+
+    public static void runSynchronouslyInFreshContext(
+            ServerLevel level,
+            JitExecState state,
+            java.util.function.Consumer<ExecutionContext<CommandSourceStack>> action
+    ) {
+        int maxSeq = state != null && state.remainingQuota > 0
+                ? state.remainingQuota
+                : Math.max(1, level.getGameRules().get(GameRules.MAX_COMMAND_SEQUENCE_LENGTH));
+        int maxForks = state != null && state.remainingForks > 0
+                ? state.remainingForks
+                : Math.max(1, level.getGameRules().get(GameRules.MAX_COMMAND_FORKS));
+
+        ThreadLocal<ExecutionContext<CommandSourceStack>> tl = AccessorCommands.mcfjit$getCurrentExecutionContext();
+        ExecutionContext<CommandSourceStack> saved = tl.get();
+        try (ExecutionContext<CommandSourceStack> fresh = new ExecutionContext<>(maxSeq, maxForks, Profiler.get())) {
+            tl.set(fresh);
+            action.accept(fresh);
+            fresh.runCommandQueue();
+        } finally {
+            tl.set(saved);
+        }
+    }
+
+    private static ContextChain<CommandSourceStack> parseCommandChain(
+            CommandDispatcher<CommandSourceStack> dispatcher,
+            MinecraftServer server,
+            String cmd
+    ) {
+        try {
+            CommandSourceStack compSource = server.getFunctions().getGameLoopSender();
+            ParseResults<CommandSourceStack> parsed = dispatcher.parse(cmd, compSource);
+            if (Commands.getParseException(parsed) != null) return null;
+            return ContextChain.tryFlatten(parsed.getContext().build(cmd)).orElse(null);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    public static CommandSourceStack materializeSource(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int anchorFlags,
+            String dim,
+            CommandResultCallback callback
+    ) {
+        ServerLevel actualLevel = level;
+        if (dim != null && !dim.isEmpty() && !dim.equals(level.dimension().identifier().toString())) {
+            Identifier dimId = parseIdentifierCached(dim);
+            if (dimId != null) {
+                ServerLevel target = level.getServer().getLevel(ResourceKey.create(Registries.DIMENSION, dimId));
+                if (target != null) actualLevel = target;
+            }
+        }
+        String textName = exec != null ? exec.getScoreboardName() : "Server";
+        Component displayName = exec != null ? exec.getDisplayName() : Component.literal("Server");
+        CommandSourceStack css = new CommandSourceStack(
+                CommandSource.NULL,
+                new Vec3(x, y, z),
+                new Vec2(pitch, yaw),
+                actualLevel,
+                LevelBasedPermissionSet.GAMEMASTER,
+                textName,
+                displayName,
+                actualLevel.getServer(),
+                exec
+        ).withSuppressedOutput();
+        if ((anchorFlags & 1) == 1) {
+            css = css.withAnchor(EntityAnchorArgument.Anchor.EYES);
+        }
+        if (callback != null && callback != CommandResultCallback.EMPTY) {
+            css = css.withCallback(callback);
+        }
+        return css;
+    }
+
+    private static ServerLevel resolveMaterializedLevel(JitExecState state, ServerLevel fallback) {
+        if (state.matLevel instanceof ServerLevel sl) {
+            fallback = sl;
+        }
+        if (state.matDimension != null && !state.matDimension.isEmpty()
+                && !state.matDimension.equals(fallback.dimension().identifier().toString())) {
+            Identifier dimId = parseIdentifierCached(state.matDimension);
+            if (dimId != null) {
+                ServerLevel target = fallback.getServer().getLevel(ResourceKey.create(Registries.DIMENSION, dimId));
+                if (target != null) return target;
+            }
+        }
+        return fallback;
+    }
+
+    // =========================================================================
+    // 9. MC NBT PATH TRAVERSAL & CONVERSION HELPERS
+    // =========================================================================
+
+    private static Tag readMcTagPath(CompoundTag root, CompiledPath path) {
+        if (root == null) return null;
+        if (path == null || path.isEmpty()) return root;
+        if (hasComplexSegment(path)) {
+            try {
+                NbtPathArgument.NbtPath p = getCachedNbtPath(path.rawPath());
+                List<Tag> found = p.get(root);
+                return found.isEmpty() ? null : found.get(0);
+            } catch (Exception e) {
+                return null;
+            }
+        }
+        Tag cur = root;
+        List<CompiledPath.PathSegment> segs = path.segments();
+        for (int i = 0; i < segs.size(); i++) {
+            CompiledPath.PathSegment seg = segs.get(i);
+            if (seg instanceof CompiledPath.PathSegment.FieldKey fk) {
+                if (!(cur instanceof CompoundTag cmp)) return null;
+                cur = cmp.get(fk.key());
+                if (cur == null) return null;
+            } else if (seg instanceof CompiledPath.PathSegment.Index idx) {
+                if (cur instanceof ListTag list) {
+                    int pos = idx.index() < 0 ? list.size() + idx.index() : idx.index();
+                    if (pos < 0 || pos >= list.size()) return null;
+                    cur = list.get(pos);
+                } else if (cur instanceof IntArrayTag arr) {
+                    int[] a = arr.getAsIntArray();
+                    int pos = idx.index() < 0 ? a.length + idx.index() : idx.index();
+                    if (pos < 0 || pos >= a.length) return null;
+                    cur = IntTag.valueOf(a[pos]);
+                } else {
+                    return null;
+                }
+            } else {
+                return null;
+            }
+        }
+        return cur;
+    }
+
+    private static boolean removeMcTagPath(CompoundTag root, CompiledPath path) {
+        if (root == null || path == null || path.isEmpty()) return false;
+        if (hasComplexSegment(path)) {
+            try {
+                return getCachedNbtPath(path.rawPath()).remove(root) > 0;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        List<CompiledPath.PathSegment> segs = path.segments();
+        Tag parent = root;
+        for (int i = 0; i < segs.size() - 1; i++) {
+            CompiledPath.PathSegment seg = segs.get(i);
+            if (seg instanceof CompiledPath.PathSegment.FieldKey fk) {
+                if (!(parent instanceof CompoundTag cmp)) return false;
+                parent = cmp.get(fk.key());
+                if (parent == null) return false;
+            } else if (seg instanceof CompiledPath.PathSegment.Index idx) {
+                if (!(parent instanceof ListTag list)) return false;
+                int pos = idx.index() < 0 ? list.size() + idx.index() : idx.index();
+                if (pos < 0 || pos >= list.size()) return false;
+                parent = list.get(pos);
+            } else {
+                return false;
+            }
+        }
+        CompiledPath.PathSegment last = segs.get(segs.size() - 1);
+        if (last instanceof CompiledPath.PathSegment.FieldKey fk && parent instanceof CompoundTag cmp) {
+            if (!cmp.contains(fk.key())) return false;
+            cmp.remove(fk.key());
+            return true;
+        }
+        if (last instanceof CompiledPath.PathSegment.Index idx && parent instanceof ListTag list) {
+            int pos = idx.index() < 0 ? list.size() + idx.index() : idx.index();
+            if (pos < 0 || pos >= list.size()) return false;
+            list.remove(pos);
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean modifyMcTagPath(CompoundTag root, CompiledPath path, StorageOpKind op, Tag value) {
+        if (root == null) return false;
+        if (path == null || path.isEmpty()) {
+            if (op == StorageOpKind.MERGE && value instanceof CompoundTag cmp) {
+                root.merge(cmp);
+                return true;
+            }
+            return false;
+        }
+        if (hasComplexSegment(path)) {
+            try {
+                NbtPathArgument.NbtPath p = getCachedNbtPath(path.rawPath());
+                return switch (op) {
+                    case SET -> p.set(root, value.copy()) > 0;
+                    case MERGE -> {
+                        if (!(value instanceof CompoundTag cmp)) yield false;
+                        List<Tag> targets = p.getOrCreate(root, CompoundTag::new);
+                        boolean changed = false;
+                        for (Tag t : targets) {
+                            if (t instanceof CompoundTag tc) {
+                                tc.merge(cmp);
+                                changed = true;
+                            }
+                        }
+                        yield changed;
+                    }
+                    case APPEND -> p.insert(-1, root, List.of(value.copy())) > 0;
+                    case PREPEND -> p.insert(0, root, List.of(value.copy())) > 0;
+                    default -> false;
+                };
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        List<CompiledPath.PathSegment> segs = path.segments();
+        Tag parent = root;
+        for (int i = 0; i < segs.size() - 1; i++) {
+            CompiledPath.PathSegment seg = segs.get(i);
+            if (seg instanceof CompiledPath.PathSegment.FieldKey fk) {
+                if (!(parent instanceof CompoundTag cmp)) return false;
+                Tag next = cmp.get(fk.key());
+                if (next == null) {
+                    boolean nextIsIndex = segs.get(i + 1) instanceof CompiledPath.PathSegment.Index;
+                    next = nextIsIndex ? new ListTag() : new CompoundTag();
+                    cmp.put(fk.key(), next);
+                }
+                parent = next;
+            } else if (seg instanceof CompiledPath.PathSegment.Index idx) {
+                if (!(parent instanceof ListTag list)) return false;
+                int pos = idx.index() < 0 ? list.size() + idx.index() : idx.index();
+                if (pos < 0 || pos >= list.size()) return false;
+                parent = list.get(pos);
+            } else {
+                return false;
+            }
+        }
+
+        CompiledPath.PathSegment last = segs.get(segs.size() - 1);
+        if (last instanceof CompiledPath.PathSegment.FieldKey fk && parent instanceof CompoundTag cmp) {
+            return switch (op) {
+                case SET -> {
+                    Tag old = cmp.get(fk.key());
+                    Tag copy = value.copy();
+                    if (Objects.equals(old, copy)) yield false;
+                    cmp.put(fk.key(), copy);
+                    yield true;
+                }
+                case MERGE -> {
+                    if (!(value instanceof CompoundTag srcCmp)) yield false;
+                    Tag existing = cmp.get(fk.key());
+                    if (existing instanceof CompoundTag ec) {
+                        ec.merge(srcCmp);
+                    } else {
+                        cmp.put(fk.key(), srcCmp.copy());
+                    }
+                    yield true;
+                }
+                case APPEND -> {
+                    Tag existing = cmp.get(fk.key());
+                    ListTag list;
+                    if (existing instanceof ListTag lt) list = lt;
+                    else { list = new ListTag(); cmp.put(fk.key(), list); }
+                    list.addAndUnwrap(value.copy());
+                    yield true;
+                }
+                case PREPEND -> {
+                    Tag existing = cmp.get(fk.key());
+                    ListTag list;
+                    if (existing instanceof ListTag lt) list = lt;
+                    else { list = new ListTag(); cmp.put(fk.key(), list); }
+                    list.add(0, value.copy());
+                    yield true;
+                }
+                default -> false;
+            };
+        }
+        if (last instanceof CompiledPath.PathSegment.Index idx && parent instanceof ListTag list) {
+            int pos = idx.index() < 0 ? list.size() + idx.index() : idx.index();
+            if (pos < 0 || pos >= list.size()) return false;
+            if (op == StorageOpKind.SET) {
+                list.set(pos, value.copy());
+                return true;
+            }
+            if (op == StorageOpKind.MERGE && value instanceof CompoundTag srcCmp && list.get(pos) instanceof CompoundTag dstCmp) {
+                dstCmp.merge(srcCmp);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasComplexSegment(CompiledPath path) {
+        List<CompiledPath.PathSegment> segs = path.segments();
+        for (int i = 0; i < segs.size(); i++) {
+            CompiledPath.PathSegment s = segs.get(i);
+            if (!(s instanceof CompiledPath.PathSegment.FieldKey) && !(s instanceof CompiledPath.PathSegment.Index)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static NbtPathArgument.NbtPath getCachedNbtPath(String raw) throws Exception {
+        NbtPathArgument.NbtPath cached = NBT_PATH_CACHE.get(raw);
+        if (cached != null) return cached;
+        NbtPathArgument.NbtPath parsed = NbtPathArgument.NbtPath.of(raw);
+        NBT_PATH_CACHE.put(raw, parsed);
+        return parsed;
+    }
+
+    private static int mcTagDataGetResult(Tag tag, double scale) {
+        if (tag instanceof NumericTag nt) return Mth.floor(nt.doubleValue() * scale);
+        if (tag instanceof StringTag st) return st.value().length();
+        if (tag instanceof ListTag lt) return lt.size();
+        if (tag instanceof CompoundTag ct) return ct.size();
+        if (tag instanceof IntArrayTag ia) return ia.size();
+        if (tag instanceof ByteArrayTag ba) return ba.size();
+        if (tag instanceof LongArrayTag la) return la.size();
+        return 0;
+    }
+
+    // =========================================================================
+    // 10. ENTITY & UNIFIED IR v2 EXPR EVALUATION HELPERS
+    // =========================================================================
+
+    private static Entity resolveEntityRef(
+            EntityRef ref,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object[] macroArgs,
+            List<String> paramNames
+    ) {
+        return switch (ref) {
+            case EntityRef.Self ignored -> exec;
+            case EntityRef.EntityLocal ignored -> exec;
+            case EntityRef.SingleSelector ss -> selectSingleEntity(level, exec, x, y, z, ss.selector());
+            case EntityRef.MacroEntity me -> {
+                int idx = paramNames.indexOf(me.paramName());
+                if (macroArgs == null || idx < 0 || idx >= macroArgs.length || macroArgs[idx] == null) yield null;
+                String targetName = stringifyMacroArg(macroArgs[idx]);
+                yield findByNameOrUuid(level, targetName);
+            }
+        };
+    }
+
+    private static Entity findByNameOrUuid(ServerLevel level, String nameOrUuid) {
+        if (nameOrUuid == null || nameOrUuid.isEmpty()) return null;
+        if (nameOrUuid.indexOf('-') > 0) {
+            Optional<UUID> optUuid = UUID_PARSE_CACHE.computeIfAbsent(nameOrUuid, s -> {
+                try {
+                    return Optional.of(UUID.fromString(s));
+                } catch (IllegalArgumentException e) {
+                    return Optional.empty();
+                }
+            });
+            if (optUuid.isPresent()) {
+                UUID uuid = optUuid.get();
+                Entity e = level.getEntity(uuid);
+                if (e != null) return e;
+                for (ServerLevel other : level.getServer().getAllLevels()) {
+                    if (other != level) {
+                        e = other.getEntity(uuid);
+                        if (e != null) return e;
+                    }
+                }
+                return null;
+            }
+        }
+        ServerPlayer player = level.getServer().getPlayerList().getPlayerByName(nameOrUuid);
+        if (player != null) return player;
+        if (nameOrUuid.startsWith("@")) {
+            try {
+                EntitySelector es = new EntitySelectorParser(new StringReader(nameOrUuid), true).parse();
+                CommandSourceStack css = materializeSource(level, null, 0, 0, 0, 0, 0, 0,
+                        level.dimension().identifier().toString(), CommandResultCallback.EMPTY);
+                List<? extends Entity> found = es.findEntities(css);
+                return found.isEmpty() ? null : found.get(0);
+            } catch (Exception ignored) {}
+        }
+        return null;
+    }
+
+    private static List<ScoreHolder> resolveScoreHolders(
+            com.mcfjit.ir.model.ScoreHolder holder,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object[] macroArgs,
+            List<String> paramNames
+    ) {
+        return switch (holder) {
+            case com.mcfjit.ir.model.ScoreHolder.Named n -> List.of(holderForName(n.name()));
+            case com.mcfjit.ir.model.ScoreHolder.SelfEntity ignored -> exec == null ? List.of() : List.of(exec);
+            case com.mcfjit.ir.model.ScoreHolder.Selected sel -> {
+                List<Entity> ents = selectEntitiesTyped(level, exec, x, y, z, sel.selector(), true);
+                if (ents.isEmpty()) yield List.of();
+                List<ScoreHolder> out = new ArrayList<>(ents.size());
+                out.addAll(ents);
+                yield out;
+            }
+            case com.mcfjit.ir.model.ScoreHolder.MacroHolder mh -> {
+                int idx = paramNames.indexOf(mh.paramName());
+                Object val = (macroArgs != null && idx >= 0 && idx < macroArgs.length) ? macroArgs[idx] : "";
+                yield List.of(holderForName(stringifyMacroArg(val)));
+            }
+        };
+    }
+
+    private static Object evalExpr(
+            Expr expr,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object[] macroArgs,
+            List<String> paramNames
+    ) {
+        if (expr == null) return 0;
+        return switch (expr) {
+            case Expr.Const c -> c.value();
+            case Expr.MacroArg ma -> {
+                int idx = paramNames.indexOf(ma.paramName());
+                yield (macroArgs != null && idx >= 0 && idx < macroArgs.length) ? macroArgs[idx] : null;
+            }
+            case Expr.Load ld -> switch (ld.loc()) {
+                case StateLoc.Score sc -> {
+                    if (sc.slot().holder() instanceof com.mcfjit.ir.model.ScoreHolder.Named n) {
+                        yield getNamedScore(level, n.name(), sc.slot().objective());
+                    }
+                    Objective obj = getObjectiveCached(level.getScoreboard(), sc.slot().objective());
+                    if (obj == null) yield 0;
+                    List<ScoreHolder> hs = resolveScoreHolders(sc.slot().holder(), level, exec, x, y, z, macroArgs, paramNames);
+                    if (hs.isEmpty()) yield 0;
+                    ReadOnlyScoreInfo info = level.getScoreboard().getPlayerScoreInfo(hs.get(0), obj);
+                    yield info == null ? 0 : info.value();
+                }
+                case StateLoc.Storage st -> {
+                    CompoundTag root = level.getServer().getCommandStorage().get(toIdentifier(st.ns()));
+                    Tag t = readMcTagPath(root, st.path());
+                    yield t == null ? null : mcTagToJava(t);
+                }
+                default -> 0;
+            };
+            case Expr.Vec3 v -> new double[]{
+                    toDouble(evalExpr(v.x(), level, exec, x, y, z, macroArgs, paramNames)),
+                    toDouble(evalExpr(v.y(), level, exec, x, y, z, macroArgs, paramNames)),
+                    toDouble(evalExpr(v.z(), level, exec, x, y, z, macroArgs, paramNames))
+            };
+            case Expr.NbtTemplate nt -> evalMcNbtExpr(nt.template(), level, exec, x, y, z, macroArgs, paramNames);
+            default -> 0;
+        };
+    }
+
+    private static Tag evalMcNbtExpr(
+            NbtValueExpr expr,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object[] macroArgs,
+            List<String> paramNames
+    ) {
+        return switch (expr) {
+            case NbtValueExpr.Literal l -> irNbtToMcTag(l.value());
+            case NbtValueExpr.FromStorage fs -> {
+                CompoundTag root = level.getServer().getCommandStorage().get(toIdentifier(fs.ns()));
+                Tag t = readMcTagPath(root, fs.path());
+                yield t == null ? null : t.copy();
+            }
+            case NbtValueExpr.FromEntity fe -> {
+                Entity e = resolveEntityRef(fe.target(), level, exec, x, y, z, macroArgs, paramNames);
+                if (e == null) yield null;
+                // Gap 5: Direct Java field extraction (ZERO Entity.saveWithoutId for Pos, Rotation, Motion, etc.!)
+                Tag fast = tryFastReadEntityNbtPath(e, fe.path());
+                if (fast != null) yield fast;
+                TagValueOutput tOut = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, e.registryAccess());
+                e.saveWithoutId(tOut);
+                Tag t = readMcTagPath(tOut.buildResult(), fe.path());
+                yield t == null ? null : t.copy();
+            }
+            case NbtValueExpr.MacroParam mp -> {
+                int idx = paramNames.indexOf(mp.paramName());
+                Object v = (macroArgs != null && idx >= 0 && idx < macroArgs.length) ? macroArgs[idx] : null;
+                yield v == null ? null : javaToMcTag(v);
+            }
+            case NbtValueExpr.MacroTemplateCompound c -> {
+                CompoundTag cmp = new CompoundTag();
+                for (var e : c.entries().entrySet()) {
+                    Tag v = evalMcNbtExpr(e.getValue(), level, exec, x, y, z, macroArgs, paramNames);
+                    if (v != null) cmp.put(e.getKey(), v);
+                }
+                yield cmp;
+            }
+            case NbtValueExpr.MacroTemplateList l -> {
+                ListTag list = new ListTag();
+                for (NbtValueExpr el : l.elements()) {
+                    Tag v = evalMcNbtExpr(el, level, exec, x, y, z, macroArgs, paramNames);
+                    if (v != null) list.addAndUnwrap(v);
+                }
+                yield list;
+            }
+            case NbtValueExpr.None ignored -> null;
+        };
+    }
+
+    public static Tag irNbtToMcTag(NbtValue v) {
+        return switch (v) {
+            case NbtValue.NbtByte b -> ByteTag.valueOf(b.value());
+            case NbtValue.NbtShort s -> ShortTag.valueOf(s.value());
+            case NbtValue.NbtInt i -> IntTag.valueOf(i.value());
+            case NbtValue.NbtLong l -> LongTag.valueOf(l.value());
+            case NbtValue.NbtFloat f -> FloatTag.valueOf(f.value());
+            case NbtValue.NbtDouble d -> DoubleTag.valueOf(d.value());
+            case NbtValue.NbtString s -> StringTag.valueOf(s.value());
+            case NbtValue.NbtIntArray a -> new IntArrayTag(a.values());
+            case NbtValue.NbtDoubleArray a -> {
+                ListTag lt = new ListTag();
+                for (double d : a.values()) lt.add(DoubleTag.valueOf(d));
+                yield lt;
+            }
+            case NbtValue.NbtCompound c -> {
+                CompoundTag cmp = new CompoundTag();
+                for (var e : c.entries().entrySet()) {
+                    cmp.put(e.getKey(), irNbtToMcTag(e.getValue()));
+                }
+                yield cmp;
+            }
+            case NbtValue.NbtList l -> {
+                ListTag lt = new ListTag();
+                for (NbtValue el : l.elements()) {
+                    lt.addAndUnwrap(irNbtToMcTag(el));
+                }
+                yield lt;
+            }
+        };
+    }
+
+    public static Object mcTagToJava(Tag t) {
+        if (t instanceof IntTag i) return i.value();
+        if (t instanceof ByteTag b) return (int) b.value();
+        if (t instanceof ShortTag s) return (int) s.value();
+        if (t instanceof LongTag l) return l.value();
+        if (t instanceof FloatTag f) return (double) f.value();
+        if (t instanceof DoubleTag d) return d.value();
+        if (t instanceof StringTag s) return s.value();
+        return t.copy();
+    }
+
+    public static Tag javaToMcTag(Object v) {
+        if (v == null) return StringTag.valueOf("");
+        if (v instanceof Tag t) return t.copy();
+        if (v instanceof NbtValue nv) return irNbtToMcTag(nv);
+        if (v instanceof Integer i) return IntTag.valueOf(i);
+        if (v instanceof Long l) return LongTag.valueOf(l);
+        if (v instanceof Double d) return DoubleTag.valueOf(d);
+        if (v instanceof Float f) return FloatTag.valueOf(f);
+        if (v instanceof Boolean b) return ByteTag.valueOf(b);
+        return StringTag.valueOf(String.valueOf(v));
+    }
+
+    private static String stringifyMacroArg(Object val) {
+        if (val == null) return "";
+        if (val instanceof String s) return s;
+        if (val instanceof Integer i) return Integer.toString(i);
+        if (val instanceof Long l) return Long.toString(l);
+        if (val instanceof Double d) return TL_DECIMAL_FORMAT.get().format(d);
+        if (val instanceof Float f) return TL_DECIMAL_FORMAT.get().format(f);
+        if (val instanceof StringTag st) return st.value();
+        if (val instanceof FloatTag ft) return TL_DECIMAL_FORMAT.get().format(ft.value());
+        if (val instanceof DoubleTag dt) return TL_DECIMAL_FORMAT.get().format(dt.value());
+        if (val instanceof ByteTag bt) return Integer.toString(bt.value());
+        if (val instanceof ShortTag st) return Integer.toString(st.value());
+        if (val instanceof LongTag lt) return Long.toString(lt.value());
+        if (val instanceof IntTag it) return Integer.toString(it.value());
+        if (val instanceof NbtValue nv) return nv.asString();
+        return String.valueOf(val);
+    }
+
+    private static Identifier toIdentifier(ResourceId id) {
+        Identifier cached = IDENTIFIER_CACHE.get(id);
+        if (cached != null) return cached;
+        return IDENTIFIER_CACHE.computeIfAbsent(id, k -> Identifier.fromNamespaceAndPath(k.namespace(), k.path()));
+    }
+
+    private static Identifier parseIdentifierCached(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        Identifier cached = STRING_ID_CACHE.get(raw);
+        if (cached != null) return cached;
+        return STRING_ID_CACHE.computeIfAbsent(raw, Identifier::tryParse);
+    }
+
+    private static int toInt(Object v) {
+        if (v instanceof Integer i) return i;
+        if (v instanceof Number n) return n.intValue();
+        if (v instanceof NumericTag nt) return nt.intValue();
+        if (v instanceof NbtValue nv) return nv.asInt();
+        return v == null ? 0 : Integer.parseInt(String.valueOf(v));
+    }
+
+    private static double toDouble(Object v) {
+        if (v instanceof Double d) return d;
+        if (v instanceof Number n) return n.doubleValue();
+        if (v instanceof NumericTag nt) return nt.doubleValue();
+        if (v instanceof NbtValue nv) return nv.asDouble();
+        return v == null ? 0.0 : Double.parseDouble(String.valueOf(v));
+    }
+
+    private static boolean toBool(Object v) {
+        if (v instanceof Boolean b) return b;
+        if (v instanceof Number n) return n.intValue() != 0;
+        if (v instanceof NumericTag nt) return nt.intValue() != 0;
+        if (v instanceof NbtValue nv) return nv.asBoolean();
+        return Boolean.parseBoolean(String.valueOf(v));
+    }
+}

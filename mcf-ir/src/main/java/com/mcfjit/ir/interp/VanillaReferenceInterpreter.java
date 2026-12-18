@@ -486,6 +486,59 @@ public final class VanillaReferenceInterpreter {
                 }
                 yield null;
             }
+            case "entity.summon" -> {
+                ResourceId typeId = (ResourceId) ((Expr.Const) args.get(0)).value();
+                yield world.spawnEntity(typeId.toString(), "summoned_" + world.allEntities().size(), ctx.x, ctx.y, ctx.z);
+            }
+            case "entity.rotate" -> {
+                EntityRef ref = (EntityRef) ((Expr.Const) args.get(0)).value();
+                float tyaw = (float) toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                float tpitch = (float) toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                MockEntity target = resolveSingleEntity(ref, world, ctx, macroArgs);
+                if (target != null) {
+                    target.setRot(tyaw, tpitch);
+                    target.markDirtySync();
+                    if (ctx.callback != null) ctx.callback.onResult(true, 1);
+                } else if (ctx.callback != null) {
+                    ctx.callback.onResult(false, 0);
+                }
+                yield null;
+            }
+            case "entity.kill" -> {
+                EntityRef ref = (EntityRef) ((Expr.Const) args.get(0)).value();
+                List<MockEntity> targets = resolveEntitiesForRef(ref, world, ctx);
+                int killed = 0;
+                for (MockEntity e : targets) {
+                    if (e.alive()) {
+                        e.setAlive(false);
+                        killed++;
+                    }
+                }
+                if (ctx.callback != null) ctx.callback.onResult(killed > 0, killed);
+                yield null;
+            }
+            case "query.call_function" -> {
+                Callee callee = (Callee) ((Expr.Const) args.get(0)).value();
+                boolean matched = false;
+                if (callee instanceof Callee.Direct d) {
+                    ExecFrame sub = new ExecFrame(frame.remainingQuota, frame.remainingForks);
+                    MutableCtx subCtx = ctx.copyWithNewLocals(null);
+                    invokeFunction(d.target(), world, subCtx, Map.of(), sub);
+                    frame.remainingQuota = sub.remainingQuota;
+                    frame.remainingForks = sub.remainingForks;
+                    matched = sub.hasReturned && sub.returnValue != 0;
+                } else if (callee instanceof Callee.Tag t) {
+                    for (ResourceId tid : pack.tagTargets(t.tagId())) {
+                        ExecFrame sub = new ExecFrame(frame.remainingQuota, frame.remainingForks);
+                        MutableCtx subCtx = ctx.copyWithNewLocals(null);
+                        invokeFunction(tid, world, subCtx, Map.of(), sub);
+                        frame.remainingQuota = sub.remainingQuota;
+                        frame.remainingForks = sub.remainingForks;
+                        if (sub.hasReturned && sub.returnValue != 0) matched = true;
+                    }
+                }
+                yield matched;
+            }
             case "entity.field_read" -> {
                 EntityRef ref = (EntityRef) ((Expr.Const) args.get(0)).value();
                 EntityFieldId field = (EntityFieldId) ((Expr.Const) args.get(1)).value();
@@ -576,6 +629,13 @@ public final class VanillaReferenceInterpreter {
                 double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
                 BlockMatcher matcher = (BlockMatcher) ((Expr.Const) args.get(3)).value();
                 yield world.matchesBlock(bx, by, bz, matcher);
+            }
+            case "query.block_matches_dynamic" -> {
+                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                String rawMatcher = String.valueOf(evalExpr(args.get(3), world, ctx, macroArgs));
+                yield world.matchesBlock(bx, by, bz, BlockMatcher.parse(rawMatcher));
             }
             case "query.entity_count" -> {
                 SelectorPlan sel = (SelectorPlan) ((Expr.Const) args.get(0)).value();

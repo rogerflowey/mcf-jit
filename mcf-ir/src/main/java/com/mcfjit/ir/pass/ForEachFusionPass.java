@@ -27,17 +27,28 @@ public final class ForEachFusionPass implements IrPass {
 
     @Override
     public IrPack run(IrPack pack) {
-        EffectAnalyzer effects = new EffectAnalyzer(pack);
+        EffectAnalyzer effects = null;
         Map<ResourceId, IrFunction> out = new LinkedHashMap<>();
+        boolean anyChanged = false;
         for (var e : pack.functions().entrySet()) {
             IrFunction fn = e.getValue();
-            if (fn.kind() == FunctionKind.DYNAMIC_MACRO) {
+            if (fn.kind() == FunctionKind.DYNAMIC_MACRO || !containsForEach(fn.body())) {
                 out.put(e.getKey(), fn);
                 continue;
             }
+            if (effects == null) effects = new EffectAnalyzer(pack);
             out.put(e.getKey(), fn.withBody(fuseRegion(fn.body(), effects)));
+            anyChanged = true;
         }
-        return pack.withFunctions(out);
+        return anyChanged ? pack.withFunctions(out) : pack;
+    }
+
+    private static boolean containsForEach(Region r) {
+        for (IrOp op : r.ops()) {
+            if (op instanceof IrOp.ForEachEntity) return true;
+            for (Region child : op.childRegions()) if (containsForEach(child)) return true;
+        }
+        return false;
     }
 
     private static Region fuseRegion(Region region, EffectAnalyzer effects) {

@@ -1,0 +1,1022 @@
+package com.mcfjit.fabric12111;
+
+import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
+import com.mcfjit.ir.analysis.EffectAnalyzer;
+import com.mcfjit.ir.analysis.SelectorAliasAnalysis;
+import com.mcfjit.ir.lower.SemanticToCfgLowerer;
+import com.mcfjit.ir.model.*;
+import com.mcfjit.ir.parser.McFunctionParser;
+import com.mcfjit.ir.pass.IrPassPipeline;
+import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.RuntimeAbiSpec;
+import com.mcfjit.jit.codegen.CallSiteResolver;
+import com.mcfjit.jit.codegen.HiddenClassLoader;
+import com.mcfjit.jit.codegen.McfBytecodeCompiler;
+import net.minecraft.commands.CommandResultCallback;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.arguments.EntityAnchorArgument;
+import net.minecraft.commands.execution.ExecutionContext;
+import net.minecraft.commands.functions.CommandFunction;
+import net.minecraft.commands.functions.InstantiatedFunction;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.Tag;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.ServerFunctionLibrary;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.gamerules.GameRules;
+import net.minecraft.world.phys.Vec2;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.scores.Objective;
+import net.minecraft.world.scores.criteria.ObjectiveCriteria;
+import org.objectweb.asm.Type;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.invoke.MutableCallSite;
+import java.lang.invoke.SwitchPoint;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Lazy, tiered Orthogonal IR v2 JVM bytecode JIT engine integrated into Minecraft 1.21.11.
+ * <p>
+ * Key properties:
+ * <ul>
+ *   <li><b>Zero eager compilation on {@code /reload}</b>: cold functions (e.g., 5,230+ advancement rewards in BACAP)
+ *       are never parsed or compiled; raw lines are lifted lazily once a function hits {@link #T1_THRESHOLD}.</li>
+ *   <li><b>Orthogonal IR v2 + External SnapshotAnalysis</b>: compiles via the 10-op orthogonal core,
+ *       table-driven {@link OpRegistry}, emergent LICM / RedundantFenceElim / Mem2Reg+DSE / SwitchFormation,
+ *       and replayable-Ctx method splitting.</li>
+ *   <li><b>Unloadable HiddenClasses</b>: retired compiled classes release strong refs and invalidate via
+ *       {@link SwitchPoint#invalidateAll} on {@code /reload}.</li>
+ *   <li><b>Re-entrant execution</b>: uses a pooled stack of {@link JitExecState} frames so nested
+ *       JIT &rarr; OpaqueAction / {@code if function} &rarr; JIT calls share quota cleanly without clobbering.</li>
+ * </ul>
+ */
+public final class ServerJitManager implements CallSiteResolver {
+
+    public static final Logger LOGGER = LoggerFactory.getLogger("mcf-jit");
+
+    /** Invocations before a function promotes from Vanilla Tier-0 to JIT Tier-1 bytecode. */
+    public static final int T1_THRESHOLD = 4;
+
+    /** Maximum static call-graph closure parsed lazily per compilation unit. */
+    private static final int CLOSURE_MAX_FNS = 96;
+
+    public static final RuntimeAbiSpec ABI = new RuntimeAbiSpec(
+            Type.getInternalName(Mc12111RuntimeOps.class),
+            Type.getInternalName(JitExecState.class),
+            Type.getInternalName(ServerLevel.class),
+            Type.getInternalName(Entity.class),
+            Type.getInternalName(Tag.class),
+            ServerLevel.class,
+            Entity.class
+    );
+
+    public enum Tier {
+        TIER_0_VANILLA,
+        TIER_1_COMPILED,
+        FAILED_FALLBACK
+    }
+
+    public static final class FunctionSlot {
+        public final ResourceId id;
+        public final boolean isMacro;
+        public final MutableCallSite callSite;
+        public final AtomicLong invocations = new AtomicLong(0);
+        public volatile Tier tier = Tier.TIER_0_VANILLA;
+        public volatile HiddenClassLoader.LoadedClass loadedClass;
+        public volatile IrFunction irFunction;
+
+        FunctionSlot(ResourceId id, boolean isMacro, MethodType mt) {
+            this.id = id;
+            this.isMacro = isMacro;
+            this.callSite = new MutableCallSite(mt);
+        }
+    }
+
+    private static final MethodHandle MH_PLAIN_TRAMPOLINE;
+    private static final MethodHandle MH_MACRO_TRAMPOLINE;
+    private static final MethodHandle MH_TAG_DISPATCH;
+
+    static {
+        try {
+            MethodHandles.Lookup l = MethodHandles.lookup();
+            MH_PLAIN_TRAMPOLINE = l.findVirtual(ServerJitManager.class, "plainTrampoline",
+                    MethodType.methodType(void.class, ResourceId.class,
+                            JitExecState.class, ServerLevel.class, Entity.class,
+                            double.class, double.class, double.class,
+                            float.class, float.class, int.class, String.class));
+            MH_MACRO_TRAMPOLINE = l.findVirtual(ServerJitManager.class, "macroTrampoline",
+                    MethodType.methodType(void.class, ResourceId.class,
+                            JitExecState.class, ServerLevel.class, Entity.class,
+                            double.class, double.class, double.class,
+                            float.class, float.class, int.class, String.class, Object[].class));
+            MH_TAG_DISPATCH = l.findVirtual(ServerJitManager.class, "tagDispatch",
+                    MethodType.methodType(void.class, ResourceId.class,
+                            JitExecState.class, ServerLevel.class, Entity.class,
+                            double.class, double.class, double.class,
+                            float.class, float.class, int.class, String.class));
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    private static volatile ServerJitManager ACTIVE_INSTANCE;
+
+    public static ServerJitManager active() {
+        return ACTIVE_INSTANCE;
+    }
+
+    public static ServerJitManager getOrCreate(MinecraftServer server) {
+        ServerJitManager inst = ACTIVE_INSTANCE;
+        if (inst != null && inst.server == server) {
+            return inst;
+        }
+        synchronized (ServerJitManager.class) {
+            inst = ACTIVE_INSTANCE;
+            if (inst != null && inst.server == server) {
+                return inst;
+            }
+            inst = new ServerJitManager(server);
+            ACTIVE_INSTANCE = inst;
+            return inst;
+        }
+    }
+
+    public static void shutdown(MinecraftServer server) {
+        synchronized (ServerJitManager.class) {
+            ServerJitManager inst = ACTIVE_INSTANCE;
+            if (inst != null && (server == null || inst.server == server)) {
+                inst.invalidateAll();
+                ACTIVE_INSTANCE = null;
+            }
+            FunctionSourceCapture.clear();
+            Mc12111RuntimeOps.clearCaches();
+        }
+    }
+
+    private final MinecraftServer server;
+    private final IrPassPipeline pipeline = IrPassPipeline.allEnabled();
+    private final SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true);
+    private final McfBytecodeCompiler compiler = new McfBytecodeCompiler(ABI, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES);
+
+    private volatile boolean enabled = true;
+    private volatile ServerFunctionLibrary library;
+    private volatile SwitchPoint reloadSwitchPoint = new SwitchPoint();
+    private volatile Map<Identifier, List<String>> rawSources = Map.of();
+
+    private final Map<ResourceId, IrFunction> rawIrCache = new ConcurrentHashMap<>();
+    private final Map<ResourceId, FunctionSlot> plainSlots = new ConcurrentHashMap<>();
+    private final Map<ResourceId, FunctionSlot> macroSlots = new ConcurrentHashMap<>();
+    private final Map<ResourceId, MutableCallSite> tagCallSites = new ConcurrentHashMap<>();
+
+    // Re-entrant JitExecState pool (server-thread local)
+    private final ThreadLocal<ArrayDeque<JitExecState>> statePool = ThreadLocal.withInitial(ArrayDeque::new);
+    private final ThreadLocal<ArrayDeque<JitExecState>> activeStack = ThreadLocal.withInitial(ArrayDeque::new);
+
+    // Telemetry
+    private final AtomicInteger reloadCount = new AtomicInteger(0);
+    private final AtomicInteger compiledCount = new AtomicInteger(0);
+    private final AtomicInteger compileFailures = new AtomicInteger(0);
+    private final AtomicLong totalCompileNanos = new AtomicLong(0);
+    private final AtomicLong totalEntryInvocations = new AtomicLong(0);
+    private final AtomicLong jitEntryInvocations = new AtomicLong(0);
+    private final AtomicLong tier0VanillaInvocations = new AtomicLong(0);
+    private final AtomicLong opaqueFallbackCount = new AtomicLong(0);
+    private final AtomicLong macroTemplateFastDispatches = new AtomicLong(0);
+
+    private ServerJitManager(MinecraftServer server) {
+        this.server = server;
+    }
+
+    public MinecraftServer server() { return server; }
+    public ServerFunctionLibrary library() { return library; }
+    public boolean isEnabled() { return enabled; }
+    public void setEnabled(boolean enabled) { this.enabled = enabled; }
+    public int reloadCount() { return reloadCount.get(); }
+    public int compiledCount() { return compiledCount.get(); }
+    public int compileFailures() { return compileFailures.get(); }
+    public long totalCompileNanos() { return totalCompileNanos.get(); }
+    public long totalEntryInvocations() { return totalEntryInvocations.get(); }
+    public long jitEntryInvocations() { return jitEntryInvocations.get(); }
+    public long tier0VanillaInvocations() { return tier0VanillaInvocations.get(); }
+    public long opaqueFallbackCount() { return opaqueFallbackCount.get(); }
+    public long macroTemplateFastDispatches() { return macroTemplateFastDispatches.get(); }
+    public void recordOpaqueFallback() { opaqueFallbackCount.incrementAndGet(); }
+    public void recordMacroTemplateFastDispatch() { macroTemplateFastDispatches.incrementAndGet(); }
+
+    public synchronized void onReload(ServerFunctionLibrary newLibrary) {
+        this.library = newLibrary;
+        SwitchPoint oldSp = this.reloadSwitchPoint;
+        SwitchPoint newSp = new SwitchPoint();
+        this.reloadSwitchPoint = newSp;
+
+        // Snapshot raw source lines captured by MixinCommandFunction (ZERO parsing!)
+        Map<Identifier, CommandFunction<CommandSourceStack>> loadedFns =
+                newLibrary != null ? newLibrary.getFunctions() : Map.of();
+        this.rawSources = FunctionSourceCapture.snapshotAndPrune(loadedFns.keySet());
+        this.rawIrCache.clear();
+
+        // Release all strong references to retired hidden classes & re-point callsites to Tier-0 trampoline
+        List<MutableCallSite> toSync = new ArrayList<>();
+        for (FunctionSlot slot : plainSlots.values()) {
+            slot.loadedClass = null;
+            slot.irFunction = null;
+            slot.tier = Tier.TIER_0_VANILLA;
+            slot.invocations.set(0);
+            MethodHandle tramp = boundPlainTrampoline(slot.id);
+            slot.callSite.setTarget(newSp.guardWithTest(tramp, tramp));
+            toSync.add(slot.callSite);
+        }
+        for (FunctionSlot slot : macroSlots.values()) {
+            slot.loadedClass = null;
+            slot.irFunction = null;
+            slot.tier = Tier.TIER_0_VANILLA;
+            slot.invocations.set(0);
+            MethodHandle tramp = boundMacroTrampoline(slot.id);
+            slot.callSite.setTarget(newSp.guardWithTest(tramp, tramp));
+            toSync.add(slot.callSite);
+        }
+        for (var e : tagCallSites.entrySet()) {
+            MethodHandle disp = boundTagHandle(e.getKey());
+            e.getValue().setTarget(newSp.guardWithTest(disp, disp));
+            toSync.add(e.getValue());
+        }
+        if (!toSync.isEmpty()) {
+            MutableCallSite.syncAll(toSync.toArray(new MutableCallSite[0]));
+        }
+        SwitchPoint.invalidateAll(new SwitchPoint[]{oldSp});
+        Mc12111RuntimeOps.clearCaches();
+
+        compiledCount.set(0);
+        compileFailures.set(0);
+        totalCompileNanos.set(0);
+        reloadCount.incrementAndGet();
+    }
+
+    private synchronized void invalidateAll() {
+        SwitchPoint oldSp = this.reloadSwitchPoint;
+        this.reloadSwitchPoint = new SwitchPoint();
+        plainSlots.clear();
+        macroSlots.clear();
+        tagCallSites.clear();
+        rawIrCache.clear();
+        rawSources = Map.of();
+        SwitchPoint.invalidateAll(new SwitchPoint[]{oldSp});
+    }
+
+    // ---- Entrypoint Interception (ServerFunctionManager.execute & FunctionCommand) ----
+
+    /**
+     * Checks whether {@code fn} should execute in JIT right now (promoting lazily at {@link #T1_THRESHOLD}).
+     * Returns the compiled {@link FunctionSlot}, or {@code null} if Vanilla Tier-0 should execute instead.
+     */
+    public FunctionSlot prepareEntrySlot(CommandFunction<CommandSourceStack> fn, boolean isMacroCall) {
+        if (!enabled || fn == null) return null;
+        totalEntryInvocations.incrementAndGet();
+
+        ResourceId fnId = toResourceId(fn.id());
+        FunctionSlot slot = getOrCreateSlot(fnId, isMacroCall);
+        if (slot.tier == Tier.FAILED_FALLBACK) {
+            tier0VanillaInvocations.incrementAndGet();
+            return null;
+        }
+
+        long count = slot.invocations.incrementAndGet();
+        if (slot.tier == Tier.TIER_0_VANILLA) {
+            if (count < T1_THRESHOLD) {
+                tier0VanillaInvocations.incrementAndGet();
+                return null;
+            }
+            if (!compileLazy(fnId, isMacroCall)) {
+                tier0VanillaInvocations.incrementAndGet();
+                return null;
+            }
+        }
+        if (slot.loadedClass == null) {
+            tier0VanillaInvocations.incrementAndGet();
+            return null;
+        }
+        return slot;
+    }
+
+    /**
+     * Executes a prepared compiled slot, returning {@code true} if execution completed via JIT.
+     */
+    public boolean executePreparedSlot(
+            FunctionSlot slot,
+            CommandSourceStack source,
+            CompoundTag macroArgsTag,
+            CommandResultCallback callback,
+            net.minecraft.commands.execution.Frame returnParentFrame
+    ) {
+        HiddenClassLoader.LoadedClass loaded = slot.loadedClass;
+        if (loaded == null || source == null) return false;
+
+        jitEntryInvocations.incrementAndGet();
+
+        ServerLevel level = source.getLevel();
+        Entity executor = source.getEntity();
+        Vec3 pos = source.getPosition();
+        Vec2 rot = source.getRotation();
+        int ctxFlags = source.getAnchor() == EntityAnchorArgument.Anchor.EYES
+                ? AnchorKind.EYES.flagBit()
+                : AnchorKind.FEET.flagBit();
+        String dim = level.dimension().identifier().toString();
+
+        JitExecState state = borrowState(level);
+        try {
+            if (slot.isMacro) {
+                Object[] boundArgs = bindCompoundToMacroArgs(slot.irFunction, macroArgsTag);
+                loaded.entryHandle().invoke(state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, dim, boundArgs);
+            } else {
+                loaded.entryHandle().invoke(state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, dim);
+            }
+            if (state.hasReturned) {
+                if (callback != null && callback != CommandResultCallback.EMPTY) {
+                    callback.onResult(state.returnSuccess, state.returnValue);
+                }
+                if (returnParentFrame != null) {
+                    returnParentFrame.discard();
+                }
+            }
+            return true;
+        } catch (Throwable t) {
+            LOGGER.error("JIT execution error in {}, permanently falling back to Vanilla", slot.id, t);
+            slot.tier = Tier.FAILED_FALLBACK;
+            slot.loadedClass = null;
+            return false;
+        } finally {
+            releaseState(state);
+        }
+    }
+
+    /**
+     * Attempts to execute {@code fn} via the JIT engine.
+     */
+    public boolean tryExecuteEntry(
+            CommandFunction<CommandSourceStack> fn,
+            CommandSourceStack source,
+            CompoundTag macroArgsTag,
+            CommandResultCallback callback
+    ) {
+        if (!enabled || fn == null || source == null) return false;
+        FunctionSlot slot = prepareEntrySlot(fn, macroArgsTag != null);
+        if (slot == null) return false;
+        return executePreparedSlot(slot, source, macroArgsTag, callback, null);
+    }
+
+    /**
+     * Direct invocation from {@link Mc12111RuntimeOps#invokeMacroTemplateLine} or
+     * {@link Mc12111RuntimeOps#invokeDynamicMacro} when a dynamic macro line expands to a
+     * {@code function <id> [with storage ... | {...}]} call.
+     */
+    public boolean tryInvokeFromRuntime(
+            ResourceId fnId,
+            JitExecState state,
+            ServerLevel level,
+            Entity executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim,
+            CompoundTag macroArgsTag
+    ) {
+        return tryInvokeFromRuntime(fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, macroArgsTag,
+                null, null, false);
+    }
+
+    public boolean tryInvokeFromRuntime(
+            ResourceId fnId,
+            JitExecState state,
+            ServerLevel level,
+            Entity executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim,
+            CompoundTag macroArgsTag,
+            String storeHolder,
+            String storeObj,
+            boolean storeSuccessMode
+    ) {
+        if (!enabled) return false;
+        boolean hasArgs = macroArgsTag != null;
+
+        ServerFunctionLibrary lib = this.library;
+        if (lib == null) return false;
+        Identifier mcId = Identifier.tryBuild(fnId.namespace(), fnId.path());
+        if (mcId == null) return false;
+        Optional<CommandFunction<CommandSourceStack>> optFn = lib.getFunction(mcId);
+        if (optFn.isEmpty()) return false;
+
+        IrFunction rawIr = getOrParseRawIr(fnId);
+        if (rawIr == null || rawIr.kind() == FunctionKind.DYNAMIC_MACRO) {
+            return false;
+        }
+        boolean isMacroTarget = rawIr.kind() == FunctionKind.STRUCTURED_MACRO;
+        if (isMacroTarget && !hasArgs) {
+            return false;
+        }
+
+        FunctionSlot slot = getOrCreateSlot(fnId, isMacroTarget);
+        if (slot.tier == Tier.FAILED_FALLBACK) return false;
+
+        long count = slot.invocations.incrementAndGet();
+        if (slot.tier == Tier.TIER_0_VANILLA) {
+            if (count < T1_THRESHOLD) {
+                return false;
+            }
+            if (!compileLazy(fnId, isMacroTarget)) {
+                return false;
+            }
+        }
+        HiddenClassLoader.LoadedClass loaded = slot.loadedClass;
+        if (loaded == null) return false;
+
+        boolean savedHasRet = state.hasReturned;
+        boolean savedRetSucc = state.returnSuccess;
+        int savedRetVal = state.returnValue;
+        state.hasReturned = false;
+        state.returnSuccess = false;
+        state.returnValue = 0;
+
+        try {
+            if (isMacroTarget) {
+                Object[] boundArgs = bindCompoundToMacroArgs(slot.irFunction, macroArgsTag);
+                loaded.entryHandle().invoke(state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, boundArgs);
+            } else {
+                loaded.entryHandle().invoke(state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim);
+            }
+            boolean didReturn = state.hasReturned;
+            boolean retSucc = state.returnSuccess;
+            int retVal = state.returnValue;
+            state.lastSuccess = didReturn && retSucc;
+            state.lastResult = didReturn ? retVal : 0;
+            state.hasReturned = savedHasRet;
+            state.returnSuccess = savedRetSucc;
+            state.returnValue = savedRetVal;
+            if (didReturn && storeHolder != null) {
+                Mc12111RuntimeOps.setNamedScore(level, storeHolder, storeObj,
+                        storeSuccessMode ? (retSucc ? 1 : 0) : retVal);
+            }
+            return true;
+        } catch (Throwable t) {
+            LOGGER.error("JIT runtime macro-dispatch error in {}, falling back to Vanilla", fnId, t);
+            slot.tier = Tier.FAILED_FALLBACK;
+            slot.loadedClass = null;
+            state.hasReturned = savedHasRet;
+            state.returnSuccess = savedRetSucc;
+            state.returnValue = savedRetVal;
+            return false;
+        }
+    }
+
+    /**
+     * Direct invocation of a {@code #tag} from {@link Mc12111RuntimeOps#invokeMacroTemplateLine}
+     * (e.g., Bookshelf's {@code $execute store result score $raycast.hit_flag bs.lambda run $(blocks)}
+     * expanding to {@code ... run function #bs.hitbox:callback/get_block_shape}!).
+     * Captures exact callback {@code lastSuccess}/{@code lastResult} without Brigadier overhead.
+     */
+    public boolean tryInvokeTagFromRuntime(
+            ResourceId tagId,
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim,
+            String storeHolder,
+            String storeObj,
+            boolean storeSuccessMode
+    ) {
+        if (!enabled) return false;
+        List<ResourceId> targets = resolveTagTargetIds(tagId);
+        if (targets.isEmpty()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return true;
+        }
+        boolean savedHasRet = state.hasReturned;
+        boolean savedRetSucc = state.returnSuccess;
+        int savedRetVal = state.returnValue;
+        boolean anyRet = false;
+        boolean lastSucc = false;
+        int lastVal = 0;
+        try {
+            for (int i = 0; i < targets.size(); i++) {
+                if (state.remainingQuota <= 0) break;
+                state.hasReturned = false;
+                state.returnSuccess = false;
+                state.returnValue = 0;
+                MethodHandle targetMh = getOrCreateSlot(targets.get(i), false).callSite.dynamicInvoker();
+                targetMh.invoke(state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim);
+                if (state.hasReturned) {
+                    anyRet = true;
+                    lastSucc = state.returnSuccess;
+                    lastVal = state.returnValue;
+                    if (storeHolder != null) {
+                        Mc12111RuntimeOps.setNamedScore(level, storeHolder, storeObj,
+                                storeSuccessMode ? (lastSucc ? 1 : 0) : lastVal);
+                    }
+                }
+            }
+            state.lastSuccess = anyRet && lastSucc;
+            state.lastResult = anyRet ? lastVal : 0;
+            return true;
+        } catch (Throwable t) {
+            LOGGER.warn("JIT runtime tag-dispatch error in #{}: {}", tagId, t.toString());
+            return false;
+        } finally {
+            state.hasReturned = savedHasRet;
+            state.returnSuccess = savedRetSucc;
+            state.returnValue = savedRetVal;
+        }
+    }
+
+    /**
+     * Evaluates {@code execute if/unless function <id|#tag>} directly through JIT callsites
+     * (falling back to Vanilla Tier-0 trampoline when cold or non-compilable), returning
+     * {@code true} iff any target function returned a non-zero value.
+     */
+    public boolean evalFunctionPredicate(
+            Callee callee,
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim
+    ) {
+        ServerFunctionLibrary lib = this.library;
+        if (lib == null) return false;
+        List<ResourceId> targets;
+        if (callee instanceof Callee.Tag t) {
+            targets = resolveTagTargetIds(t.tagId());
+        } else if (callee instanceof Callee.Direct d) {
+            if (lib.getFunction(toIdentifier(d.target())).isEmpty()) return false;
+            targets = List.of(d.target());
+        } else {
+            return false;
+        }
+        if (targets.isEmpty()) return false;
+
+        boolean savedHasRet = state.hasReturned;
+        boolean savedRetSucc = state.returnSuccess;
+        int savedRetVal = state.returnValue;
+        boolean matched = false;
+        try {
+            for (int i = 0; i < targets.size(); i++) {
+                if (state.remainingQuota <= 0) break;
+                state.hasReturned = false;
+                state.returnSuccess = false;
+                state.returnValue = 0;
+                MethodHandle targetMh = getOrCreateSlot(targets.get(i), false).callSite.dynamicInvoker();
+                targetMh.invoke(state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim);
+                if (state.hasReturned && state.returnValue != 0) {
+                    matched = true;
+                }
+            }
+            return matched;
+        } catch (Throwable t) {
+            LOGGER.warn("JIT execute if function error on {}: {}", callee, t.toString());
+            return matched;
+        } finally {
+            state.hasReturned = savedHasRet;
+            state.returnSuccess = savedRetSucc;
+            state.returnValue = savedRetVal;
+            state.invalidateBlockCache();
+        }
+    }
+
+    // ---- CallSiteResolver (INVOKEDYNAMIC linking for compiled functions) ----
+
+    @Override
+    public MutableCallSite resolveDirectCallSite(ResourceId target) {
+        return getOrCreateSlot(target, false).callSite;
+    }
+
+    @Override
+    public MutableCallSite resolveMacroCallSite(ResourceId target) {
+        return getOrCreateSlot(target, true).callSite;
+    }
+
+    @Override
+    public MutableCallSite resolveTagCallSite(ResourceId tagId) {
+        return tagCallSites.computeIfAbsent(tagId, id -> {
+            MutableCallSite mcs = new MutableCallSite(ABI.plainMethodType());
+            MethodHandle disp = boundTagHandle(id);
+            mcs.setTarget(reloadSwitchPoint.guardWithTest(disp, disp));
+            return mcs;
+        });
+    }
+
+    private FunctionSlot getOrCreateSlot(ResourceId id, boolean isMacro) {
+        Map<ResourceId, FunctionSlot> map = isMacro ? macroSlots : plainSlots;
+        return map.computeIfAbsent(id, key -> {
+            MethodType mt = isMacro ? ABI.macroMethodType() : ABI.plainMethodType();
+            FunctionSlot slot = new FunctionSlot(key, isMacro, mt);
+            MethodHandle tramp = isMacro ? boundMacroTrampoline(key) : boundPlainTrampoline(key);
+            slot.callSite.setTarget(reloadSwitchPoint.guardWithTest(tramp, tramp));
+            return slot;
+        });
+    }
+
+    private MethodHandle boundPlainTrampoline(ResourceId id) {
+        return MH_PLAIN_TRAMPOLINE.bindTo(this).bindTo(id);
+    }
+
+    private MethodHandle boundMacroTrampoline(ResourceId id) {
+        return MH_MACRO_TRAMPOLINE.bindTo(this).bindTo(id);
+    }
+
+    private MethodHandle boundTagHandle(ResourceId tagId) {
+        return MH_TAG_DISPATCH.bindTo(this).bindTo(tagId);
+    }
+
+    // ---- Lazy Compilation (Orthogonal IR v2) ----
+
+    private synchronized boolean compileLazy(ResourceId fnId, boolean expectMacro) {
+        FunctionSlot slot = getOrCreateSlot(fnId, expectMacro);
+        if (slot.tier == Tier.TIER_1_COMPILED && slot.loadedClass != null) {
+            return true;
+        }
+        if (slot.tier == Tier.FAILED_FALLBACK) {
+            return false;
+        }
+
+        long t0 = System.nanoTime();
+        try {
+            IrFunction rawRoot = getOrParseRawIr(fnId);
+            if (rawRoot == null) {
+                slot.tier = Tier.FAILED_FALLBACK;
+                return false;
+            }
+            if (rawRoot.kind() == FunctionKind.DYNAMIC_MACRO) {
+                slot.tier = Tier.FAILED_FALLBACK;
+                return false;
+            }
+            boolean actualMacro = rawRoot.kind() == FunctionKind.STRUCTURED_MACRO;
+            if (actualMacro != expectMacro) {
+                slot.tier = Tier.FAILED_FALLBACK;
+                return false;
+            }
+
+            IrPack closurePack = buildLazyClosurePack(fnId, rawRoot);
+            IrPack optPack = pipeline.run(closurePack);
+            IrFunction optFn = optPack.function(fnId);
+            if (optFn == null) {
+                slot.tier = Tier.FAILED_FALLBACK;
+                return false;
+            }
+
+            EffectAnalyzer effectAnalyzer = new EffectAnalyzer(optPack);
+            ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(optPack, effectAnalyzer);
+            SelectorAliasAnalysis.SnapshotAnalysis snapshots =
+                    SelectorAliasAnalysis.analyzeFunctionSnapshots(optFn, effectAnalyzer);
+            McfBytecodeCompiler.CompiledArtifact artifact = compiler.compileFunction(
+                    optFn, optPack, lowerer, effectAnalyzer, liveness, snapshots, this);
+
+            MethodType mt = artifact.isMacro() ? ABI.macroMethodType() : ABI.plainMethodType();
+            HiddenClassLoader.LoadedClass loaded = HiddenClassLoader.defineHidden(
+                    artifact.bytecode(), artifact.constPool(), artifact.entryMethodName(), mt);
+
+            MethodHandle fallback = artifact.isMacro() ? boundMacroTrampoline(fnId) : boundPlainTrampoline(fnId);
+            MethodHandle guarded = reloadSwitchPoint.guardWithTest(loaded.entryHandle(), fallback);
+
+            slot.irFunction = optFn;
+            slot.loadedClass = loaded;
+            slot.tier = Tier.TIER_1_COMPILED;
+            slot.callSite.setTarget(guarded);
+            MutableCallSite.syncAll(new MutableCallSite[]{slot.callSite});
+
+            compiledCount.incrementAndGet();
+            totalCompileNanos.addAndGet(System.nanoTime() - t0);
+            return true;
+        } catch (Throwable t) {
+            LOGGER.warn("Failed to JIT-compile {} ({}), using Vanilla fallback", fnId, t.toString());
+            slot.tier = Tier.FAILED_FALLBACK;
+            compileFailures.incrementAndGet();
+            return false;
+        }
+    }
+
+    private IrFunction getOrParseRawIr(ResourceId fnId) {
+        IrFunction cached = rawIrCache.get(fnId);
+        if (cached != null) return cached;
+        List<String> lines = rawSources.get(toIdentifier(fnId));
+        if (lines == null) return null;
+        Map<String, ObjectiveKind> objKinds = snapshotObjectiveKinds();
+        String joined = String.join("\n", lines);
+        IrFunction parsed = new McFunctionParser().parseFunction(fnId, joined, objKinds);
+        rawIrCache.put(fnId, parsed);
+        return parsed;
+    }
+
+    private IrPack buildLazyClosurePack(ResourceId rootId, IrFunction rootFn) {
+        IrPack.Builder builder = IrPack.builder();
+        for (var e : snapshotObjectiveKinds().entrySet()) {
+            builder.objectiveKind(e.getKey(), e.getValue());
+        }
+
+        // Fast-path for leaf functions (e.g. 6,108-op neural-network scoreboard layers with zero callees)
+        List<ResourceId> rootDirect = new ArrayList<>();
+        List<ResourceId> rootTags = new ArrayList<>();
+        collectCalleeDeps(rootFn.body(), rootDirect, rootTags);
+        if (rootDirect.isEmpty() && rootTags.isEmpty()) {
+            builder.addFunction(rootFn);
+            return builder.build();
+        }
+
+        Set<ResourceId> visited = new HashSet<>();
+        ArrayDeque<IrFunction> queue = new ArrayDeque<>();
+        visited.add(rootId);
+        queue.add(rootFn);
+
+        boolean first = true;
+        while (!queue.isEmpty() && visited.size() < CLOSURE_MAX_FNS) {
+            IrFunction fn = queue.poll();
+            builder.addFunction(fn);
+            List<ResourceId> directDeps;
+            List<ResourceId> tagDeps;
+            if (first) {
+                first = false;
+                directDeps = rootDirect;
+                tagDeps = rootTags;
+            } else {
+                directDeps = new ArrayList<>();
+                tagDeps = new ArrayList<>();
+                collectCalleeDeps(fn.body(), directDeps, tagDeps);
+            }
+
+            for (ResourceId tagId : tagDeps) {
+                List<ResourceId> tagTargets = resolveTagTargetIds(tagId);
+                builder.addFunctionTag(tagId, tagTargets);
+                directDeps.addAll(tagTargets);
+            }
+            for (ResourceId dep : directDeps) {
+                if (visited.size() >= CLOSURE_MAX_FNS) break;
+                if (visited.add(dep)) {
+                    List<String> depLines = rawSources.get(toIdentifier(dep));
+                    if (depLines != null && depLines.size() > 500) {
+                        continue;
+                    }
+                    IrFunction depIr = getOrParseRawIr(dep);
+                    if (depIr != null) {
+                        queue.add(depIr);
+                    }
+                }
+            }
+        }
+        return builder.build();
+    }
+
+    private static void collectCalleeDeps(Region region, List<ResourceId> direct, List<ResourceId> tags) {
+        for (IrOp op : region.ops()) {
+            if (op instanceof IrOp.Call call) {
+                switch (call.target()) {
+                    case Callee.Direct d -> direct.add(d.target());
+                    case Callee.ParamMacro pm -> direct.add(pm.target());
+                    case Callee.DynamicMacro dm -> direct.add(dm.target());
+                    case Callee.Tag t -> tags.add(t.tagId());
+                }
+            } else if (op instanceof IrOp.Intrinsic intr
+                    && intr.desc() == OpRegistry.CALL_FUNCTION_PRED
+                    && !intr.args().isEmpty()
+                    && intr.args().get(0) instanceof Expr.Const con
+                    && con.value() instanceof Callee callee) {
+                if (callee instanceof Callee.Direct d) direct.add(d.target());
+                else if (callee instanceof Callee.Tag t) tags.add(t.tagId());
+            } else {
+                for (Region child : op.childRegions()) {
+                    collectCalleeDeps(child, direct, tags);
+                }
+            }
+        }
+    }
+
+    private List<ResourceId> resolveTagTargetIds(ResourceId tagId) {
+        ServerFunctionLibrary lib = this.library;
+        if (lib == null) return List.of();
+        List<CommandFunction<CommandSourceStack>> fns = lib.getTag(toIdentifier(tagId));
+        if (fns.isEmpty()) return List.of();
+        List<ResourceId> ids = new ArrayList<>(fns.size());
+        for (CommandFunction<CommandSourceStack> f : fns) {
+            ids.add(toResourceId(f.id()));
+        }
+        return ids;
+    }
+
+    private Map<String, ObjectiveKind> snapshotObjectiveKinds() {
+        Map<String, ObjectiveKind> map = new HashMap<>();
+        for (Objective obj : server.getScoreboard().getObjectives()) {
+            map.put(obj.getName(),
+                    obj.getCriteria() == ObjectiveCriteria.DUMMY ? ObjectiveKind.DUMMY : ObjectiveKind.CRITERION);
+        }
+        return map;
+    }
+
+    // ---- Internal Tier-0 Trampolines & #Tag Dispatcher ----
+
+    private void plainTrampoline(
+            ResourceId fnId,
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim
+    ) throws Throwable {
+        FunctionSlot slot = getOrCreateSlot(fnId, false);
+        long count = slot.invocations.incrementAndGet();
+        if (enabled && slot.tier == Tier.TIER_0_VANILLA && count >= T1_THRESHOLD) {
+            if (compileLazy(fnId, false) && slot.loadedClass != null) {
+                slot.loadedClass.entryHandle().invoke(state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim);
+                return;
+            }
+        }
+        if (enabled && slot.tier == Tier.TIER_1_COMPILED && slot.loadedClass != null) {
+            slot.loadedClass.entryHandle().invoke(state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim);
+            return;
+        }
+        runVanillaSubFunction(fnId, state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim, null);
+    }
+
+    private void macroTrampoline(
+            ResourceId fnId,
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim,
+            Object[] macroArgs
+    ) throws Throwable {
+        FunctionSlot slot = getOrCreateSlot(fnId, true);
+        long count = slot.invocations.incrementAndGet();
+        if (enabled && slot.tier == Tier.TIER_0_VANILLA && count >= T1_THRESHOLD) {
+            if (compileLazy(fnId, true) && slot.loadedClass != null) {
+                slot.loadedClass.entryHandle().invoke(state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+                return;
+            }
+        }
+        if (enabled && slot.tier == Tier.TIER_1_COMPILED && slot.loadedClass != null) {
+            slot.loadedClass.entryHandle().invoke(state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+            return;
+        }
+        IrFunction rawIr = getOrParseRawIr(fnId);
+        CompoundTag tag = new CompoundTag();
+        if (rawIr != null && macroArgs != null) {
+            List<MacroParamSchema> params = rawIr.params();
+            for (int i = 0; i < params.size() && i < macroArgs.length; i++) {
+                if (macroArgs[i] != null) {
+                    tag.put(params.get(i).name(), Mc12111RuntimeOps.javaToMcTag(macroArgs[i]));
+                }
+            }
+        }
+        runVanillaSubFunction(fnId, state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim, tag);
+    }
+
+    private void tagDispatch(
+            ResourceId tagId,
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim
+    ) throws Throwable {
+        List<ResourceId> targets = resolveTagTargetIds(tagId);
+        for (int i = 0; i < targets.size(); i++) {
+            if (state.remainingQuota <= 0) break;
+            state.hasReturned = false;
+            MethodHandle targetMh = getOrCreateSlot(targets.get(i), false).callSite.dynamicInvoker();
+            targetMh.invoke(state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim);
+            state.hasReturned = false;
+        }
+    }
+
+    public void runVanillaSubFunction(
+            ResourceId fnId,
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim,
+            CompoundTag macroArgs
+    ) {
+        ServerFunctionLibrary lib = this.library;
+        if (lib == null) return;
+        Optional<CommandFunction<CommandSourceStack>> opt = lib.getFunction(toIdentifier(fnId));
+        if (opt.isEmpty()) return;
+
+        CommandSourceStack css = Mc12111RuntimeOps.materializeSource(
+                level, exec, x, y, z, yaw, pitch, ctxFlags, dim,
+                (success, value) -> {
+                    state.hasReturned = true;
+                    state.returnSuccess = success;
+                    state.returnValue = value;
+                });
+        try {
+            InstantiatedFunction<CommandSourceStack> inst = opt.get().instantiate(macroArgs, server.getCommands().getDispatcher());
+            Mc12111RuntimeOps.runSynchronouslyInFreshContext(level, state,
+                    ctx -> ExecutionContext.queueInitialFunctionCall(ctx, inst, css, css.callback()));
+        } catch (Throwable t) {
+            LOGGER.warn("Vanilla fallback execution failed for {}: {}", fnId, t.toString());
+        } finally {
+            state.invalidateBlockCache();
+        }
+    }
+
+    // ---- Helpers ----
+
+    public static Object[] bindCompoundToMacroArgs(IrFunction fn, CompoundTag compound) {
+        if (fn == null || fn.params().isEmpty()) return new Object[0];
+        List<MacroParamSchema> params = fn.params();
+        Object[] out = new Object[params.size()];
+        if (compound == null) return out;
+        for (int i = 0; i < params.size(); i++) {
+            Tag t = compound.get(params.get(i).name());
+            out[i] = t == null ? null : Mc12111RuntimeOps.mcTagToJava(t);
+        }
+        return out;
+    }
+
+    private JitExecState borrowState(ServerLevel level) {
+        ArrayDeque<JitExecState> pool = statePool.get();
+        ArrayDeque<JitExecState> stack = activeStack.get();
+        JitExecState state = pool.isEmpty() ? new JitExecState() : pool.pop();
+        JitExecState parent = stack.peek();
+        if (parent != null) {
+            state.reset(Math.max(0, parent.remainingQuota), Math.max(0, parent.remainingForks), false);
+        } else {
+            int maxSeq = level.getGameRules().get(GameRules.MAX_COMMAND_SEQUENCE_LENGTH);
+            int maxForks = level.getGameRules().get(GameRules.MAX_COMMAND_FORKS);
+            state.reset(maxSeq, maxForks, false);
+        }
+        state.runtimeHost = this;
+        stack.push(state);
+        return state;
+    }
+
+    private void releaseState(JitExecState state) {
+        ArrayDeque<JitExecState> stack = activeStack.get();
+        if (!stack.isEmpty()) stack.pop();
+        JitExecState parent = stack.peek();
+        if (parent != null) {
+            parent.remainingQuota = Math.min(parent.remainingQuota, state.remainingQuota);
+        }
+        state.runtimeHost = null;
+        state.matExecutor = null;
+        state.matLevel = null;
+        state.invalidateBlockCache();
+        statePool.get().push(state);
+    }
+
+    public List<FunctionSlot> topCompiledSlots(int limit) {
+        List<FunctionSlot> all = new ArrayList<>();
+        for (FunctionSlot s : plainSlots.values()) {
+            if (s.tier == Tier.TIER_1_COMPILED) all.add(s);
+        }
+        for (FunctionSlot s : macroSlots.values()) {
+            if (s.tier == Tier.TIER_1_COMPILED) all.add(s);
+        }
+        all.sort(Comparator.comparingLong((FunctionSlot s) -> s.invocations.get()).reversed());
+        return all.size() <= limit ? all : all.subList(0, limit);
+    }
+
+    public int rawSourceCount() {
+        return rawSources.size();
+    }
+
+    public static ResourceId toResourceId(Identifier id) {
+        return ResourceId.of(id.getNamespace(), id.getPath());
+    }
+
+    public static Identifier toIdentifier(ResourceId id) {
+        return Identifier.fromNamespaceAndPath(id.namespace(), id.path());
+    }
+}
