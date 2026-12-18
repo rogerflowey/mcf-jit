@@ -725,6 +725,8 @@ public final class Mc12111RuntimeOps {
         final boolean worldLimited;
         final EntityType<?> positiveType;
         final List<EntityType<?>> excludedTypes;
+        final List<TagKey<EntityType<?>>> positiveTypeTags;
+        final List<TagKey<EntityType<?>>> excludedTypeTags;
         final boolean requireNoTags;
         final boolean requireAnyTag;
         final List<FastNbtFilter> nbtFilters;
@@ -734,6 +736,8 @@ public final class Mc12111RuntimeOps {
 
         CompiledSelector(SelectorPlan plan, boolean fastPath, boolean worldLimited,
                          EntityType<?> positiveType, List<EntityType<?>> excludedTypes,
+                         List<TagKey<EntityType<?>>> positiveTypeTags,
+                         List<TagKey<EntityType<?>>> excludedTypeTags,
                          boolean requireNoTags, boolean requireAnyTag,
                          List<FastNbtFilter> nbtFilters,
                          List<PredicateRuntimeBridge.SelectorPredicateFilter> predicateFilters,
@@ -743,6 +747,8 @@ public final class Mc12111RuntimeOps {
             this.worldLimited = worldLimited;
             this.positiveType = positiveType;
             this.excludedTypes = excludedTypes;
+            this.positiveTypeTags = positiveTypeTags;
+            this.excludedTypeTags = excludedTypeTags;
             this.requireNoTags = requireNoTags;
             this.requireAnyTag = requireAnyTag;
             this.nbtFilters = nbtFilters;
@@ -765,13 +771,13 @@ public final class Mc12111RuntimeOps {
         EntityType<?> positiveType = null;
         boolean hasPositiveType = false;
         List<EntityType<?>> excludedTypes = List.of();
+        List<TagKey<EntityType<?>>> positiveTypeTags = List.of();
+        List<TagKey<EntityType<?>>> excludedTypeTags = List.of();
         List<FastNbtFilter> nbtFilters = List.of();
         // === PREDICATE IR V2 ===
         List<PredicateRuntimeBridge.SelectorPredicateFilter> predicateFilters = List.of();
 
-        if (plan.entityType() != null && plan.entityType().contains("#")) {
-            needsVanilla = true;
-        } else if (raw.startsWith("@") && raw.length() > 2 && raw.charAt(2) == '[') {
+        if (raw.startsWith("@") && raw.length() > 2 && raw.charAt(2) == '[') {
             String inner = raw.substring(3, raw.length() - 1);
             int depth = 0;
             boolean inStr = false;
@@ -797,9 +803,32 @@ public final class Mc12111RuntimeOps {
                             case "type" -> {
                                 if (plan.base() == SelectorPlan.SelectorBase.ALL_PLAYERS
                                         || plan.base() == SelectorPlan.SelectorBase.NEAREST_PLAYER
-                                        || plan.base() == SelectorPlan.SelectorBase.RANDOM_PLAYER
-                                        || v.contains("#")) {
+                                        || plan.base() == SelectorPlan.SelectorBase.RANDOM_PLAYER) {
                                     needsVanilla = true;
+                                } else if (v.startsWith("!#")) {
+                                    if (hasPositiveType) {
+                                        needsVanilla = true;
+                                    } else {
+                                        Identifier tid = parseIdentifierCached(v.substring(2).trim());
+                                        if (tid == null) {
+                                            needsVanilla = true;
+                                        } else {
+                                            if (excludedTypeTags.isEmpty()) excludedTypeTags = new ArrayList<>(2);
+                                            excludedTypeTags.add(TagKey.create(Registries.ENTITY_TYPE, tid));
+                                        }
+                                    }
+                                } else if (v.startsWith("#")) {
+                                    if (hasPositiveType) {
+                                        needsVanilla = true;
+                                    } else {
+                                        Identifier tid = parseIdentifierCached(v.substring(1).trim());
+                                        if (tid == null) {
+                                            needsVanilla = true;
+                                        } else {
+                                            if (positiveTypeTags.isEmpty()) positiveTypeTags = new ArrayList<>(2);
+                                            positiveTypeTags.add(TagKey.create(Registries.ENTITY_TYPE, tid));
+                                        }
+                                    }
                                 } else if (v.startsWith("!")) {
                                     if (hasPositiveType) {
                                         needsVanilla = true;
@@ -815,7 +844,8 @@ public final class Mc12111RuntimeOps {
                                         }
                                     }
                                 } else {
-                                    if (hasPositiveType || !excludedTypes.isEmpty()) {
+                                    if (hasPositiveType || !excludedTypes.isEmpty()
+                                            || !positiveTypeTags.isEmpty() || !excludedTypeTags.isEmpty()) {
                                         needsVanilla = true;
                                     } else {
                                         hasPositiveType = true;
@@ -874,10 +904,10 @@ public final class Mc12111RuntimeOps {
                 EntitySelectorParser parser = new EntitySelectorParser(new StringReader(raw), true);
                 EntitySelector es = parser.parse();
                 return new CompiledSelector(plan, false, es.isWorldLimited(), null, List.of(),
-                        false, false, List.of(), List.of(), es);
+                        List.of(), List.of(), false, false, List.of(), List.of(), es);
             } catch (Exception e) {
                 return new CompiledSelector(plan, false, false, null, List.of(),
-                        false, false, List.of(), List.of(), null);
+                        List.of(), List.of(), false, false, List.of(), List.of(), null);
             }
         }
 
@@ -886,6 +916,8 @@ public final class Mc12111RuntimeOps {
         boolean worldLimited = plan.minDistance() != null || plan.maxDistance() != null;
         return new CompiledSelector(plan, true, worldLimited, positiveType,
                 excludedTypes.isEmpty() ? List.of() : List.copyOf(excludedTypes),
+                positiveTypeTags.isEmpty() ? List.of() : List.copyOf(positiveTypeTags),
+                excludedTypeTags.isEmpty() ? List.of() : List.copyOf(excludedTypeTags),
                 requireNoTags, requireAnyTag, nbtFilters, predicateFilters, null);
     }
 
@@ -1130,6 +1162,18 @@ public final class Mc12111RuntimeOps {
             EntityType<?> et = e.getType();
             for (int i = 0; i < cs.excludedTypes.size(); i++) {
                 if (et == cs.excludedTypes.get(i)) return false;
+            }
+        }
+        if (!cs.positiveTypeTags.isEmpty()) {
+            EntityType<?> et = e.getType();
+            for (int i = 0; i < cs.positiveTypeTags.size(); i++) {
+                if (!et.is(cs.positiveTypeTags.get(i))) return false;
+            }
+        }
+        if (!cs.excludedTypeTags.isEmpty()) {
+            EntityType<?> et = e.getType();
+            for (int i = 0; i < cs.excludedTypeTags.size(); i++) {
+                if (et.is(cs.excludedTypeTags.get(i))) return false;
             }
         }
         if (cs.requireNoTags && !e.getTags().isEmpty()) {

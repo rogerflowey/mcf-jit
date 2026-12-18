@@ -1007,4 +1007,100 @@ class FabricAuditFixesRegressionTest {
         assertNull(provider.tryEvaluate(cond, fakeCtx));
         assertEquals(0, provider.cacheSize(), "Disabled ServerJitManager must prevent SPI promotion/caching");
     }
+
+    // =========================================================================
+    // 17. Stage 5 — Fast selector EntityType TagKey (#tag / !#tag) & silent macro rejection
+    // =========================================================================
+
+    @Test
+    void fastSelectorHandlesPositiveAndNegatedEntityTypeTags() {
+        var negTagSel = Mc12111RuntimeOps.compileSelector(
+                SelectorPlan.parse("@e[type=!#thepa:unaffected,distance=..3]"));
+        assertTrue(negTagSel.fastPath, "@e[type=!#tag,distance=..3] should stay on fastPath");
+        assertTrue(negTagSel.worldLimited);
+        assertEquals(1, negTagSel.excludedTypeTags.size());
+        assertEquals("thepa:unaffected", negTagSel.excludedTypeTags.get(0).location().toString());
+        assertTrue(negTagSel.positiveTypeTags.isEmpty());
+
+        // Unbound custom tag does not contain MARKER -> !#thepa:unaffected matches, #thepa:unaffected rejects
+        Entity marker = stubEntity(EntityType.MARKER);
+        assertTrue(Mc12111RuntimeOps.matchesFast(null, marker, 0, 0, 0, negTagSel));
+
+        var posTagSel = Mc12111RuntimeOps.compileSelector(
+                SelectorPlan.parse("@e[type=#thepa:unaffected,distance=..3]"));
+        assertTrue(posTagSel.fastPath);
+        assertEquals(1, posTagSel.positiveTypeTags.size());
+        assertFalse(Mc12111RuntimeOps.matchesFast(null, marker, 0, 0, 0, posTagSel));
+
+        // Combined positive + negated tags + negated single type all supported on fastPath
+        var combined = Mc12111RuntimeOps.compileSelector(
+                SelectorPlan.parse("@e[type=!#thepa:a,type=!#thepa:b,type=!zombie]"));
+        assertTrue(combined.fastPath);
+        assertEquals(2, combined.excludedTypeTags.size());
+        assertEquals(1, combined.excludedTypes.size());
+        assertFalse(Mc12111RuntimeOps.matchesFast(null, stubEntity(EntityType.ZOMBIE), 0, 0, 0, combined));
+        assertTrue(Mc12111RuntimeOps.matchesFast(null, marker, 0, 0, 0, combined));
+    }
+
+    @Test
+    void runVanillaSubFunctionHandlesFunctionInstantiationExceptionAsFailure() {
+        ServerJitManager mgr = ServerJitManager.getOrCreate(null);
+
+        Identifier fnId = Identifier.fromNamespaceAndPath("demo", "missing_arg_macro");
+        CommandFunction<CommandSourceStack> throwingMacro = new CommandFunction<>() {
+            @Override
+            public Identifier id() { return fnId; }
+            @Override
+            public net.minecraft.commands.functions.InstantiatedFunction<CommandSourceStack> instantiate(
+                    CompoundTag args, com.mojang.brigadier.CommandDispatcher<CommandSourceStack> dispatcher
+            ) throws net.minecraft.commands.FunctionInstantiationException {
+                throw new net.minecraft.commands.FunctionInstantiationException(
+                        net.minecraft.network.chat.Component.literal("Missing argument uuid"));
+            }
+        };
+
+        ServerFunctionLibrary fakeLib = alloc(ServerFunctionLibrary.class);
+        setField(fakeLib, ServerFunctionLibrary.class, "functions", Map.of(fnId, throwingMacro));
+        setField(fakeLib, ServerFunctionLibrary.class, "tags", Map.of());
+        mgr.onReload(fakeLib);
+
+        // Attach a minimal server stub with Commands dispatcher so instantiate() is actually invoked
+        MinecraftServer dummyServer = alloc(DedicatedServer.class);
+        net.minecraft.commands.Commands fakeCommands = alloc(net.minecraft.commands.Commands.class);
+        setField(fakeCommands, net.minecraft.commands.Commands.class, "dispatcher",
+                new com.mojang.brigadier.CommandDispatcher<CommandSourceStack>());
+        try {
+            var resourcesField = MinecraftServer.class.getDeclaredField("resources");
+            resourcesField.setAccessible(true);
+            Object reloadableResources = alloc(net.minecraft.server.ReloadableServerResources.class);
+            setField(reloadableResources, net.minecraft.server.ReloadableServerResources.class, "commands", fakeCommands);
+            var ctor = resourcesField.getType().getDeclaredConstructors()[0];
+            ctor.setAccessible(true);
+            Object[] ctorArgs = new Object[ctor.getParameterCount()];
+            Class<?>[] ptypes = ctor.getParameterTypes();
+            for (int i = 0; i < ptypes.length; i++) {
+                if (ptypes[i].equals(net.minecraft.server.ReloadableServerResources.class)) {
+                    ctorArgs[i] = reloadableResources;
+                }
+            }
+            resourcesField.set(dummyServer, ctor.newInstance(ctorArgs));
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+        setField(mgr, ServerJitManager.class, "server", dummyServer);
+
+        JitExecState state = new JitExecState();
+        state.reset(1000, 1000, false);
+        state.lastSuccess = true;
+        state.lastResult = 99;
+        ServerLevelWithEntities dummyLevel = alloc(ServerLevelWithEntities.class);
+        setField(dummyLevel, ServerLevelWithEntities.class, "stubServer", dummyServer);
+        setField(dummyLevel, net.minecraft.world.level.Level.class, "dimension", net.minecraft.world.level.Level.OVERWORLD);
+        mgr.runVanillaSubFunction(
+                ResourceId.parse("demo:missing_arg_macro"),
+                state, dummyLevel, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld",
+                new CompoundTag());
+        assertFalse(state.lastSuccess, "FunctionInstantiationException must set lastSuccess=false");
+        assertEquals(0, state.lastResult, "FunctionInstantiationException must set lastResult=0");
+    }
 }

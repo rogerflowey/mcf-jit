@@ -1477,6 +1477,11 @@ public final class ServerJitManager implements CallSiteResolver {
             InstantiatedFunction<CommandSourceStack> inst = opt.get().instantiate(macroArgs, server.getCommands().getDispatcher());
             Mc12111RuntimeOps.runSynchronouslyInFreshContext(level, state,
                     ctx -> ExecutionContext.queueInitialFunctionCall(ctx, inst, css, css.callback()));
+        } catch (net.minecraft.commands.FunctionInstantiationException e) {
+            // Expected Vanilla gameplay rejection (e.g. missing/unconvertible macro argument):
+            // mirror Vanilla FunctionCommand by failing silently without spamming server WARN logs.
+            state.lastSuccess = false;
+            state.lastResult = 0;
         } catch (Throwable t) {
             LOGGER.warn("Vanilla fallback execution failed for {}: {}", fnId, t.toString());
         } finally {
