@@ -59,11 +59,13 @@ import java.util.Set;
  *     </li>
  *     <li>Multi-item predicate ({@code items.size() > 1}):
  *         <ul>
- *             <li>If {@code player.isPresent()} -> {@code wildcardListeners} (because Vanilla scans the
- *                 full inventory even on an unrelated {@code changedStack} when {@code player} becomes true!).</li>
- *             <li>If {@code player.isEmpty()} and every predicate has concrete {@code items()} with
- *                 non-zero count -> indexed under ALL items across all predicates, plus tracked in
- *                 {@code multiItemListeners} so empty-stack or post-revoke triggers remain 100% bit-exact!</li>
+ *             <li>If {@code player.isPresent()} or any predicate has a bounded {@code max} count,
+ *                 zero-allowing {@code min}, or missing/empty {@code items()} -> {@code wildcardListeners}.</li>
+ *             <li>Otherwise (no {@code player} predicate, every predicate has concrete non-empty {@code items()}
+ *                 with {@code min >= 1} / unbounded {@code max}) -> enqueued in {@code pendingInitialMultiItemScan}
+ *                 when added (login / {@code /reload} / {@code revoke}) or when a pending tag resolves,
+ *                 evaluated &amp; drained ONCE on the next {@code INVENTORY_CHANGED} trigger, and thereafter
+ *                 indexed in {@code byItem} under every item of every predicate.</li>
  *         </ul>
  *     </li>
  * </ul>
@@ -114,7 +116,7 @@ public final class InventoryChangeTriggerIndex implements TriggerIndex<Inventory
     public void onAdvancementRevoked(PlayerAdvancements pa, Identifier advancementId) {
         PlayerBucket bucket = perPlayer.get(pa);
         if (bucket != null && !bucket.multiItemListeners.isEmpty()) {
-            bucket.checkMultiItemOnNextTrigger = true;
+            bucket.pendingInitialMultiItemScan.addAll(bucket.multiItemListeners);
         }
     }
 
@@ -324,6 +326,8 @@ public final class InventoryChangeTriggerIndex implements TriggerIndex<Inventory
                 new LinkedHashSet<>();
         final LinkedHashSet<CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance>> multiItemListeners =
                 new LinkedHashSet<>();
+        final LinkedHashSet<CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance>> pendingInitialMultiItemScan =
+                new LinkedHashSet<>();
 
         final Map<CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance>, EntryRecord> records =
                 new HashMap<>();
@@ -331,7 +335,6 @@ public final class InventoryChangeTriggerIndex implements TriggerIndex<Inventory
         int totalCount;
         int itemIndexedCount;
         int nonAnySlotsCount;
-        boolean checkMultiItemOnNextTrigger;
 
         void add(CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance> listener) {
             if (records.containsKey(listener)) {
@@ -408,13 +411,22 @@ public final class InventoryChangeTriggerIndex implements TriggerIndex<Inventory
             List<HolderSet<Item>> allSets = new ArrayList<>(items.size());
             boolean allBound = true;
             for (ItemPredicate pred : items) {
-                if ((!pred.count().isAny() && pred.count().matches(0)) || pred.items().isEmpty()) {
+                var count = pred.count();
+                boolean validCount = count.max().isEmpty()
+                        && (count.min().isEmpty() || count.min().get() >= 1);
+                if (!validCount || pred.items().isEmpty()) {
                     rec.kind = BucketKind.WILDCARD;
                     wildcardListeners.add(listener);
                     records.put(listener, rec);
                     return;
                 }
                 HolderSet<Item> hs = pred.items().get();
+                if (hs.isBound() && hs.size() == 0) {
+                    rec.kind = BucketKind.WILDCARD;
+                    wildcardListeners.add(listener);
+                    records.put(listener, rec);
+                    return;
+                }
                 allSets.add(hs);
                 if (!hs.isBound()) {
                     allBound = false;
@@ -423,6 +435,7 @@ public final class InventoryChangeTriggerIndex implements TriggerIndex<Inventory
             rec.multiItem = true;
             rec.holderSets = allSets;
             multiItemListeners.add(listener);
+            pendingInitialMultiItemScan.add(listener);
             if (allBound) {
                 bindItems(listener, rec, allSets);
             } else {
@@ -472,6 +485,24 @@ public final class InventoryChangeTriggerIndex implements TriggerIndex<Inventory
                 }
                 if (allBound) {
                     it.remove();
+                    if (rec.multiItem) {
+                        boolean anyEmpty = false;
+                        for (HolderSet<Item> hs : rec.holderSets) {
+                            if (hs.size() == 0) {
+                                anyEmpty = true;
+                                break;
+                            }
+                        }
+                        if (anyEmpty) {
+                            rec.multiItem = false;
+                            multiItemListeners.remove(listener);
+                            pendingInitialMultiItemScan.remove(listener);
+                            rec.kind = BucketKind.WILDCARD;
+                            wildcardListeners.add(listener);
+                            continue;
+                        }
+                        pendingInitialMultiItemScan.add(listener);
+                    }
                     bindItems(listener, rec, rec.holderSets);
                 }
             }
@@ -486,6 +517,7 @@ public final class InventoryChangeTriggerIndex implements TriggerIndex<Inventory
             }
             if (rec.multiItem) {
                 multiItemListeners.remove(listener);
+                pendingInitialMultiItemScan.remove(listener);
             }
             switch (rec.kind) {
                 case BY_ITEM -> {
@@ -516,12 +548,11 @@ public final class InventoryChangeTriggerIndex implements TriggerIndex<Inventory
                 int equippedMask
         ) {
             boolean emptyStack = changedStack.isEmpty();
-            boolean forceMulti = checkMultiItemOnNextTrigger;
-            if (forceMulti) {
-                checkMultiItemOnNextTrigger = false;
-            }
 
             if (emptyStack) {
+                if (!pendingInitialMultiItemScan.isEmpty()) {
+                    pendingInitialMultiItemScan.clear();
+                }
                 int cap = wildcardListeners.size()
                         + pendingTagListeners.size()
                         + multiItemListeners.size()
@@ -567,7 +598,7 @@ public final class InventoryChangeTriggerIndex implements TriggerIndex<Inventory
                     + wildcardListeners.size()
                     + pendingTagListeners.size()
                     + (equippedMask != 0 ? equipmentGatedListeners.size() : 0)
-                    + (forceMulti ? multiItemListeners.size() : 0);
+                    + pendingInitialMultiItemScan.size();
 
             if (cap == 0) {
                 return List.of();
@@ -588,12 +619,13 @@ public final class InventoryChangeTriggerIndex implements TriggerIndex<Inventory
                     }
                 }
             }
-            if (forceMulti && !multiItemListeners.isEmpty()) {
-                for (var l : multiItemListeners) {
+            if (!pendingInitialMultiItemScan.isEmpty()) {
+                for (var l : pendingInitialMultiItemScan) {
                     if ((itemSet == null || !itemSet.contains(l)) && !pendingTagListeners.contains(l)) {
                         out.add(l);
                     }
                 }
+                pendingInitialMultiItemScan.clear();
             }
             return out;
         }

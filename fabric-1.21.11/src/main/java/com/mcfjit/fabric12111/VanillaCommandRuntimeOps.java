@@ -5,6 +5,7 @@ import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mojang.brigadier.StringReader;
 import net.minecraft.commands.arguments.EntityAnchorArgument;
+import net.minecraft.commands.arguments.blocks.BlockInput;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
 import net.minecraft.commands.arguments.item.ItemInput;
 import net.minecraft.commands.arguments.item.ItemParser;
@@ -260,17 +261,24 @@ final class VanillaCommandRuntimeOps {
             return;
         }
         double dx = dst.getX(), dy = dst.getY(), dz = dst.getZ();
-        float yaw = dst.getYRot(), pitch = dst.getXRot();
+        if (!Level.isInSpawnableBounds(BlockPos.containing(dx, dy, dz))) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        float yaw = Mth.wrapDegrees(dst.getYRot());
+        float pitch = Mth.wrapDegrees(dst.getXRot());
         for (int i = 0; i < srcs.size(); i++) {
             Entity s = srcs.get(i);
             if (s instanceof ServerPlayer || s.level() != dstLevel) {
-                s.teleportTo(dstLevel, dx, dy, dz, Set.of(), yaw, pitch, false);
+                if (!s.teleportTo(dstLevel, dx, dy, dz, Set.of(), yaw, pitch, true)) continue;
             } else {
                 s.setPos(dx, dy, dz);
                 s.setYRot(yaw);
                 s.setXRot(pitch);
                 s.setYHeadRot(yaw);
             }
+            Mc12111RuntimeOps.applyPostTeleportState(s);
         }
         state.lastSuccess = true;
         state.lastResult = srcs.size();
@@ -294,7 +302,7 @@ final class VanillaCommandRuntimeOps {
                 return;
             }
         }
-        if (srcs.isEmpty()) {
+        if (srcs.isEmpty() || !Level.isInSpawnableBounds(BlockPos.containing(tx, ty, tz))) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return;
@@ -308,7 +316,10 @@ final class VanillaCommandRuntimeOps {
         for (int i = 0; i < srcs.size(); i++) {
             Entity s = srcs.get(i);
             if (s instanceof ServerPlayer || s.level() != level) {
-                s.teleportTo(level, tx, ty, tz, Set.of(), s.getYRot(), s.getXRot(), false);
+                if (!s.teleportTo(level, tx, ty, tz, Set.of(),
+                        Mth.wrapDegrees(s.getYRot()), Mth.wrapDegrees(s.getXRot()), true)) {
+                    continue;
+                }
             } else {
                 s.setPos(tx, ty, tz);
             }
@@ -317,6 +328,7 @@ final class VanillaCommandRuntimeOps {
             } else {
                 s.lookAt(srcAnchor, targetVec);
             }
+            Mc12111RuntimeOps.applyPostTeleportState(s);
         }
         state.lastSuccess = true;
         state.lastResult = srcs.size();
@@ -854,6 +866,11 @@ final class VanillaCommandRuntimeOps {
             JitExecState state, ServerLevel level, double bx, double by, double bz,
             String blockSpec, int mode, boolean strict
     ) {
+        if (level.isDebug()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
         BlockPos pos = BlockPos.containing(bx, by, bz);
         if (!level.isLoaded(pos)) {
             state.lastSuccess = false;
@@ -871,37 +888,30 @@ final class VanillaCommandRuntimeOps {
             state.lastResult = 0;
             return;
         }
+        BlockStateParser.BlockResult parsed = opt.get();
+        BlockInput blockInput = new BlockInput(parsed.blockState(), parsed.properties().keySet(), parsed.nbt());
+        boolean shouldPlace;
         if (mode == 1) {
             level.destroyBlock(pos, true);
-            if (opt.get().blockState().isAir() && level.getBlockState(pos).isAir()) {
-                state.invalidateBlockCache();
-                state.lastSuccess = true;
-                state.lastResult = 1;
+            shouldPlace = !blockInput.getState().isAir() || !level.getBlockState(pos).isAir();
+        } else {
+            shouldPlace = true;
+        }
+        BlockState oldState = level.getBlockState(pos);
+        if (shouldPlace) {
+            int flags = 2 | (strict ? 816 : 256);
+            if (!blockInput.place(level, pos, flags)) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
                 return;
             }
         }
-        BlockState targetState = opt.get().blockState();
-        CompoundTag nbt = opt.get().nbt();
-        if (nbt != null) {
-            BlockEntity oldBe = level.getBlockEntity(pos);
-            if (oldBe instanceof Clearable c) c.clearContent();
+        if (!strict) {
+            level.updateNeighboursOnBlockSet(pos, oldState);
         }
-        int flags = 2 | (strict ? 816 : 256);
-        boolean placed = level.setBlock(pos, targetState, flags);
-        if (placed) {
-            if (nbt != null) {
-                BlockEntity be = level.getBlockEntity(pos);
-                if (be != null) {
-                    be.loadWithComponents(TagValueInput.create(ProblemReporter.DISCARDING, level.registryAccess(), nbt));
-                }
-            }
-            if (!strict) {
-                level.updateNeighboursOnBlockSet(pos, targetState);
-            }
-            state.invalidateBlockCache();
-        }
-        state.lastSuccess = placed;
-        state.lastResult = placed ? 1 : 0;
+        state.invalidateBlockCache();
+        state.lastSuccess = true;
+        state.lastResult = 1;
     }
 
     static void worldFill(JitExecState state, ServerLevel level, boolean isDestroy, boolean readsBlocks, Object rawCmdObj) {
@@ -1053,6 +1063,15 @@ final class VanillaCommandRuntimeOps {
         state.lastResult = total;
     }
 
+    /** Exact Vanilla {@code GiveCommand.MAX_ALLOWED_ITEMSTACKS}. */
+    static final int MAX_ALLOWED_GIVE_STACKS = 100;
+
+    static boolean isValidGiveCount(ItemStack sample, int count) {
+        int maxStack = Math.max(1, sample.getMaxStackSize());
+        long maxAllowed = (long) maxStack * MAX_ALLOWED_GIVE_STACKS;
+        return count > 0 && count <= maxAllowed;
+    }
+
     static void playerGiveItem(
             JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
             Object refObj, String itemSpec, int count
@@ -1063,11 +1082,19 @@ final class VanillaCommandRuntimeOps {
             state.lastResult = 0;
             return;
         }
-        List<Entity> targets = resolveEntities((EntityRef) refObj, level, exec, x, y, z, null, List.of());
         int playersGiven = 0;
         try {
             ItemInput input = optItem.get();
-            int maxStack = input.getItem().getDefaultMaxStackSize();
+            // Construct sample ItemStack FIRST so component overrides (e.g. max_stack_size) are respected
+            // and enforce Vanilla's 100-stack limit BEFORE any player mutation!
+            ItemStack sample = input.createItemStack(1, false);
+            int maxStack = Math.max(1, sample.getMaxStackSize());
+            if (!isValidGiveCount(sample, count)) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            List<Entity> targets = resolveEntities((EntityRef) refObj, level, exec, x, y, z, null, List.of());
             for (int i = 0; i < targets.size(); i++) {
                 if (!(targets.get(i) instanceof ServerPlayer sp)) continue;
                 int remaining = count;

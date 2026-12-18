@@ -51,6 +51,7 @@ public final class McfJitCommand {
     private static int setEnabled(CommandSourceStack src, boolean enable) {
         ServerJitManager mgr = ServerJitManager.getOrCreate(src.getServer());
         mgr.setEnabled(enable);
+        McfJitPredicateFastPathProvider.INSTANCE.setEnabled(enable);
         src.sendSuccess(() -> Component.literal("[mcf-jit] JIT execution " + (enable ? "ENABLED" : "DISABLED")), true);
         return 1;
     }

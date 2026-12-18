@@ -17,9 +17,11 @@ import net.minecraft.advancements.criterion.ItemUsedOnLocationTrigger;
 import net.minecraft.advancements.criterion.KilledTrigger;
 import net.minecraft.advancements.criterion.LocationPredicate;
 import net.minecraft.advancements.criterion.MinMaxBounds;
+import net.minecraft.advancements.criterion.PlayerInteractTrigger;
 import net.minecraft.advancements.criterion.PlayerPredicate;
 import net.minecraft.advancements.criterion.PlayerTrigger;
 import net.minecraft.advancements.criterion.RecipeCraftedTrigger;
+import net.minecraft.world.level.storage.loot.predicates.MatchTool;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.component.DataComponents;
@@ -182,7 +184,13 @@ class AdvancementIndexTest {
         assertEquals(1, cov.gatedListeners());
         assertEquals(3, cov.wildcardListeners());
 
-        // Cobblestone: only the 3 wildcards should be returned (NOT diamond, multi, dup, trim!)
+        // First Cobblestone trigger after add (/reload): runs one-shot initial multi-item scan,
+        // so wildcards + lMulti + lMultiDup are returned (still NOT diamond or trim!).
+        var firstCobbleCands = idx.candidateListenersFor(pa, new ItemStack(Items.COBBLESTONE));
+        assertEquals(Set.of(lSlots, lEmptyItems, lZeroCount, lMulti, lMultiDup), new HashSet<>(firstCobbleCands));
+
+        // Second Cobblestone trigger (steady state after initial scan drained):
+        // ONLY the 3 wildcards should be returned (NOT diamond, multi, dup, trim!)
         var cobbleCands = idx.candidateListenersFor(pa, new ItemStack(Items.COBBLESTONE));
         assertEquals(Set.of(lSlots, lEmptyItems, lZeroCount), new HashSet<>(cobbleCands));
 
@@ -468,5 +476,180 @@ class AdvancementIndexTest {
         locBlockIdx.addListener(pa, listener(blockInst, "b1"));
         locBlockIdx.removeListener(pa, listener(blockInst, "b1"));
         assertEquals(0, locBlockIdx.coverageSnapshot().totalListeners());
+    }
+
+    @Test
+    void testMultiItemInitialScanAfterReloadRevokeAndBoundedMaxWildcard() {
+        InventoryChangeTriggerIndex idx = new InventoryChangeTriggerIndex("inventory_changed");
+        PlayerAdvancements pa = stubPA();
+
+        // Eligible multi-item: no player predicate, min >= 1, unbounded max, non-empty HolderSet
+        var lDiamondEmerald = listener(new InventoryChangeTrigger.TriggerInstance(
+                Optional.empty(),
+                InventoryChangeTrigger.TriggerInstance.Slots.ANY,
+                List.of(itemPred(Items.DIAMOND), itemPred(Items.EMERALD))
+        ), "diamond_and_emerald");
+
+        // Bounded max on multi-item -> MUST go to wildcardListeners (always evaluated)
+        var lBoundedMax = listener(new InventoryChangeTrigger.TriggerInstance(
+                Optional.empty(),
+                InventoryChangeTrigger.TriggerInstance.Slots.ANY,
+                List.of(
+                        new ItemPredicate(
+                                Optional.of(HolderSet.direct(Items.DIAMOND.builtInRegistryHolder())),
+                                MinMaxBounds.Ints.between(1, 3),
+                                DataComponentMatchers.ANY
+                        ),
+                        itemPred(Items.EMERALD)
+                )
+        ), "bounded_max_multi");
+
+        // Empty HolderSet on multi-item -> MUST go to wildcardListeners
+        var lEmptyHolderSet = listener(new InventoryChangeTrigger.TriggerInstance(
+                Optional.empty(),
+                InventoryChangeTrigger.TriggerInstance.Slots.ANY,
+                List.of(
+                        new ItemPredicate(Optional.of(HolderSet.empty()), MinMaxBounds.Ints.ANY, DataComponentMatchers.ANY),
+                        itemPred(Items.EMERALD)
+                )
+        ), "empty_holderset_multi");
+
+        // Multi-item with player predicate -> MUST go to wildcardListeners
+        var lWithPlayer = listener(new InventoryChangeTrigger.TriggerInstance(
+                Optional.of(EntityPredicate.wrap(EntityPredicate.Builder.entity().build())),
+                InventoryChangeTrigger.TriggerInstance.Slots.ANY,
+                List.of(itemPred(Items.DIAMOND), itemPred(Items.EMERALD))
+        ), "with_player_multi");
+
+        idx.addListener(pa, lDiamondEmerald);
+        idx.addListener(pa, lBoundedMax);
+        idx.addListener(pa, lEmptyHolderSet);
+        idx.addListener(pa, lWithPlayer);
+
+        IndexCoverageSnapshot cov = idx.coverageSnapshot();
+        assertEquals(4, cov.totalListeners());
+        assertEquals(1, cov.indexedListeners());
+        assertEquals(3, cov.wildcardListeners());
+
+        // 1st unrelated trigger (dirt) after add / reload: MUST include lDiamondEmerald once!
+        var dirt1 = idx.candidateListenersFor(pa, new ItemStack(Items.DIRT));
+        assertTrue(dirt1.contains(lDiamondEmerald), "Initial one-shot scan must check multi-item on unrelated stack");
+        assertTrue(dirt1.contains(lBoundedMax));
+        assertTrue(dirt1.contains(lEmptyHolderSet));
+        assertTrue(dirt1.contains(lWithPlayer));
+
+        // 2nd unrelated trigger (dirt): lDiamondEmerald is now drained and skipped in O(1),
+        // while bounded-max, empty-holderset, and player-predicated listeners remain wildcards.
+        var dirt2 = idx.candidateListenersFor(pa, new ItemStack(Items.DIRT));
+        assertFalse(dirt2.contains(lDiamondEmerald), "Steady-state unrelated trigger must skip multi-item in O(1)");
+        assertEquals(Set.of(lBoundedMax, lEmptyHolderSet, lWithPlayer), new HashSet<>(dirt2));
+
+        // Trigger on indexed item (diamond or emerald) wakes lDiamondEmerald
+        assertTrue(idx.candidateListenersFor(pa, new ItemStack(Items.DIAMOND)).contains(lDiamondEmerald));
+        assertTrue(idx.candidateListenersFor(pa, new ItemStack(Items.EMERALD)).contains(lDiamondEmerald));
+
+        // After revoke: re-enqueued into one-shot scan, then drained again
+        idx.onAdvancementRevoked(pa, DUMMY_ADV.id());
+        assertTrue(idx.candidateListenersFor(pa, new ItemStack(Items.DIRT)).contains(lDiamondEmerald));
+        assertFalse(idx.candidateListenersFor(pa, new ItemStack(Items.DIRT)).contains(lDiamondEmerald));
+    }
+
+    @Test
+    void testEmptyStackMatchesAirIndexedCriteriaAcrossTriggers() {
+        PlayerAdvancements pa = stubPA();
+        ItemPredicate airPred = itemPred(Items.AIR);
+        assertTrue(airPred.test(ItemStack.EMPTY), "Vanilla ItemPredicate(minecraft:air) matches ItemStack.EMPTY");
+
+        // 1. PlayerInteractTrigger via EntityEventTriggerIndex
+        EntityEventTriggerIndex<PlayerInteractTrigger.TriggerInstance> interactIdx = new EntityEventTriggerIndex<>(
+                "player_interacted_with_entity",
+                inst -> new EntityEventTriggerIndex.ExtractedConstraint(
+                        null,
+                        inst.item().flatMap(ItemPredicate::items).orElse(null)
+                )
+        );
+        var lInteractAir = listener(
+                new PlayerInteractTrigger.TriggerInstance(Optional.empty(), Optional.of(airPred), Optional.empty()),
+                "interact_air"
+        );
+        interactIdx.addListener(pa, lInteractAir);
+        assertEquals(1, interactIdx.coverageSnapshot().indexedListeners());
+        assertTrue(
+                interactIdx.candidateListenersFor(pa, EntityType.OAK_BOAT, ItemStack.EMPTY.getItem()).contains(lInteractAir),
+                "Empty-handed interaction must look up Items.AIR bucket"
+        );
+
+        // 2. ConsumeItemTriggerIndex
+        ConsumeItemTriggerIndex consumeIdx = new ConsumeItemTriggerIndex("consume_item");
+        var lConsumeAir = listener(
+                new ConsumeItemTrigger.TriggerInstance(Optional.empty(), Optional.of(airPred)),
+                "consume_air"
+        );
+        consumeIdx.addListener(pa, lConsumeAir);
+        assertTrue(
+                consumeIdx.candidateListenersFor(pa, ItemStack.EMPTY).contains(lConsumeAir),
+                "Empty stack consume must look up Items.AIR bucket"
+        );
+
+        // 3. ItemUsedOnLocationTriggerIndex (match_tool minecraft:air)
+        ItemUsedOnLocationTriggerIndex locIdx = new ItemUsedOnLocationTriggerIndex("item_used_on_block");
+        var lLocAir = listener(
+                new ItemUsedOnLocationTrigger.TriggerInstance(
+                        Optional.empty(),
+                        Optional.of(ContextAwarePredicate.create(new MatchTool(Optional.of(airPred))))
+                ),
+                "use_air"
+        );
+        locIdx.addListener(pa, lLocAir);
+        assertEquals(1, locIdx.coverageSnapshot().indexedListeners());
+        assertTrue(
+                locIdx.candidateListenersFor(pa, Blocks.STONE, ItemStack.EMPTY).contains(lLocAir),
+                "Empty-handed item_used_on_block must look up Items.AIR tool bucket"
+        );
+    }
+
+    @Test
+    void testTriggerEvalCachePackableBoundsPreventYWraparoundAliasing() {
+        BlockPos p1 = new BlockPos(0, 1, 0);
+        BlockPos pAliased = new BlockPos(0, 4097, 0);
+        assertEquals(p1.asLong(), pAliased.asLong(), "Vanilla BlockPos.asLong aliases y=1 and y=4097");
+
+        assertTrue(TriggerEvalCache.isPackable(p1));
+        assertTrue(TriggerEvalCache.isPackable(new BlockPos(0, 2047, 0)));
+        assertTrue(TriggerEvalCache.isPackable(new BlockPos(0, -2048, 0)));
+        assertTrue(TriggerEvalCache.isPackable(new BlockPos(33554431, 0, -33554432)));
+
+        assertFalse(TriggerEvalCache.isPackable(pAliased));
+        assertFalse(TriggerEvalCache.isPackable(new BlockPos(0, 2048, 0)));
+        assertFalse(TriggerEvalCache.isPackable(new BlockPos(0, -2049, 0)));
+        assertFalse(TriggerEvalCache.isPackable(new BlockPos(33554432, 0, 0)));
+        assertFalse(TriggerEvalCache.isPackable(new BlockPos(-33554433, 0, 0)));
+        assertFalse(TriggerEvalCache.isPackable(new BlockPos(0, 0, 33554432)));
+        assertFalse(TriggerEvalCache.isPackable(new BlockPos(0, 0, -33554433)));
+    }
+
+    @Test
+    void testMixinPlayerAdvancementsWakesBeforeRewardsGrantAndVillagerGuardRemoved() throws Exception {
+        var method = com.mcfjit.turbo.mixin.MixinPlayerAdvancements.class.getDeclaredMethod(
+                "dpturbo$onAwardCompletedBeforeRewards",
+                AdvancementHolder.class,
+                String.class,
+                org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable.class
+        );
+        var inject = method.getAnnotation(org.spongepowered.asm.mixin.injection.Inject.class);
+        assertNotNull(inject);
+        assertEquals(1, inject.at().length);
+        assertEquals("INVOKE", inject.at()[0].value());
+        assertEquals(
+                "Lnet/minecraft/advancements/AdvancementRewards;grant(Lnet/minecraft/server/level/ServerPlayer;)V",
+                inject.at()[0].target()
+        );
+
+        try (var in = AdvancementIndexTest.class.getResourceAsStream("/datapack_turbo.mixins.json")) {
+            assertNotNull(in);
+            String json = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            assertFalse(json.contains("MixinAbstractVillagerFilterGuard"),
+                    "MixinAbstractVillagerFilterGuard must be removed to preserve Vanilla getOffers() init");
+        }
     }
 }

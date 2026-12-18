@@ -35,7 +35,7 @@ public abstract class MixinPlayerInteractTrigger {
             if (idx.dispatch(
                     player,
                     entity != null ? entity.getType() : null,
-                    (item != null && !item.isEmpty()) ? item.getItem() : null,
+                    item != null ? item.getItem() : null,
                     () -> {
                         LootContext entityCtx = EntityPredicate.createContext(player, entity);
                         return inst -> inst.matches(item, entityCtx);

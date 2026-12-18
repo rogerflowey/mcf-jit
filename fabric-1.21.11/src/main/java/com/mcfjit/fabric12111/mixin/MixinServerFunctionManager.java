@@ -32,7 +32,10 @@ public abstract class MixinServerFunctionManager {
             CallbackInfo ci
     ) {
         ServerJitManager mgr = ServerJitManager.getOrCreate(this.server);
-        if (mgr.tryExecuteEntry(function, source, null, source.callback())) {
+        ServerJitManager.ExecOutcome outcome = mgr.tryExecuteEntry(function, source, null, source.callback());
+        // Cancel Vanilla on EXECUTED_OK and MID_EXEC_FAILED (NEVER re-execute partially completed JIT code!).
+        // Only fall back to Vanilla on PRE_EXEC_FALLBACK (cold, disabled, compiling, or pre-exec rejected).
+        if (outcome != ServerJitManager.ExecOutcome.PRE_EXEC_FALLBACK) {
             ci.cancel();
         }
     }

@@ -84,6 +84,7 @@ public final class PredicateRuntimeBridge {
         EFFECT_LIST_CACHE.clear();
         INLINE_COND_CACHE.clear();
         SELECTOR_PRED_CACHE.clear();
+        TL_PRED_STATE.remove();
     }
 
     public static long selectorCompiledHits() { return SELECTOR_COMPILED_HITS.get(); }
@@ -312,20 +313,25 @@ public final class PredicateRuntimeBridge {
         return false;
     }
 
-    private record ResolvedBlockSet(
+    record ResolvedBlockSet(
             boolean matchAnyBlock,
             Set<Block> blocks,
             List<TagKey<Block>> tags,
             Map<String, String> stateProps
     ) {}
 
-    private static ResolvedBlockSet resolveBlockSet(PredicateLowerer.BlockSetSpec spec) {
+    static ResolvedBlockSet resolveBlockSet(PredicateLowerer.BlockSetSpec spec) {
         ResolvedBlockSet cached = BLOCK_SET_CACHE.get(spec);
         if (cached != null) return cached;
         return BLOCK_SET_CACHE.computeIfAbsent(spec, s -> {
+            // Note: an empty list paired with no tags represents an omitted block constraint ONLY
+            // when PredicateLowerer had no explicit `"blocks":[]` key (state-only wildcard).
+            // Any explicit sentinel/blank or unregistered entry in blockIds/blockTags disables
+            // matchAnyBlock so it matches NO blocks (false).
             boolean any = s.blockIds().isEmpty() && s.blockTags().isEmpty();
             Set<Block> blocks = new HashSet<>();
             for (String idStr : s.blockIds()) {
+                if (idStr == null || idStr.isEmpty()) continue;
                 Identifier id = Identifier.tryParse(idStr);
                 if (id != null) {
                     BuiltInRegistries.BLOCK.getOptional(id).ifPresent(blocks::add);
@@ -333,6 +339,7 @@ public final class PredicateRuntimeBridge {
             }
             List<TagKey<Block>> tags = new ArrayList<>(s.blockTags().size());
             for (String tagStr : s.blockTags()) {
+                if (tagStr == null || tagStr.isEmpty()) continue;
                 Identifier id = Identifier.tryParse(tagStr);
                 if (id != null) tags.add(TagKey.create(Registries.BLOCK, id));
             }

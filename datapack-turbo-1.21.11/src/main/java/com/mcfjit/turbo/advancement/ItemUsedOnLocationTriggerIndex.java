@@ -97,7 +97,7 @@ public final class ItemUsedOnLocationTriggerIndex
         ServerLevel level = player.level();
         BlockState state = level.getBlockState(pos);
         Block block = state.getBlock();
-        Item toolItem = stack.isEmpty() ? null : stack.getItem();
+        Item toolItem = stack != null ? stack.getItem() : null;
 
         List<CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> candidates =
                 bucket.collectCandidates(block, toolItem);
@@ -150,6 +150,21 @@ public final class ItemUsedOnLocationTriggerIndex
             }
         }
         return true;
+    }
+
+    /**
+     * Package-private lookup helper for unit tests verifying candidate bucketing directly.
+     */
+    List<CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> candidateListenersFor(
+            PlayerAdvancements pa,
+            Block block,
+            @Nullable ItemStack stack
+    ) {
+        PlayerBucket bucket = perPlayer.get(pa);
+        if (bucket == null) return List.of();
+        bucket.tryResolvePendingTags();
+        Item toolItem = stack != null ? stack.getItem() : null;
+        return bucket.collectCandidates(block, toolItem);
     }
 
     @Override

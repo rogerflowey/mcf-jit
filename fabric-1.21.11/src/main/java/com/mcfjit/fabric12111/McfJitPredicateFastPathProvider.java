@@ -124,6 +124,7 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     /** Clears all cached compiled hidden classes and unsupported markers (called on {@code /reload} &amp; stop). */
     public void clearCaches() {
         cache.clear();
+        TL_STATE.remove();
         reloadClearCount.incrementAndGet();
     }
 
@@ -131,6 +132,10 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     @Nullable
     public Boolean tryEvaluate(LootItemCondition condition, LootContext context) {
         if (!enabled || condition == null || context == null) {
+            return null;
+        }
+        ServerJitManager activeMgr = ServerJitManager.active();
+        if (activeMgr != null && !activeMgr.isEnabled()) {
             return null;
         }
         IdentityKey key = new IdentityKey(condition);

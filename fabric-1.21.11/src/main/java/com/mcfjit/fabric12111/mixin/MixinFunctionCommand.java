@@ -6,7 +6,9 @@ import net.minecraft.commands.CommandResultCallback;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.ExecutionCommandSource;
 import net.minecraft.commands.execution.ExecutionControl;
+import net.minecraft.commands.execution.tasks.CallFunction;
 import net.minecraft.commands.functions.CommandFunction;
+import net.minecraft.commands.functions.InstantiatedFunction;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.commands.FunctionCommand;
@@ -41,9 +43,33 @@ public abstract class MixinFunctionCommand {
         ServerJitManager.FunctionSlot slot = mgr.prepareEntrySlot(mcFn, arguments != null);
         if (slot == null) return;
 
+        // Validate macro arguments BEFORE cancelling Vanilla so missing/invalid args throw exact Vanilla errors!
+        Object[] preparedArgs = null;
+        if (slot.isMacro) {
+            preparedArgs = ServerJitManager.bindCompoundToMacroArgsStrict(slot.irFunction, arguments);
+            if (preparedArgs == null) {
+                return;
+            }
+        }
+
+        final Object[] finalPreparedArgs = preparedArgs;
+        final CommandDispatcher<CommandSourceStack> cssDispatcher = (CommandDispatcher<CommandSourceStack>) dispatcher;
         ExecutionControl<CommandSourceStack> cssControl = (ExecutionControl<CommandSourceStack>) control;
-        cssControl.queueNext((execCtx, frame) ->
-                mgr.executePreparedSlot(slot, css, arguments, returnValueConsumer, isReturn ? frame : null));
+        cssControl.queueNext((execCtx, frame) -> {
+            ServerJitManager.ExecOutcome outcome = mgr.executePreparedSlot(
+                    slot, css, arguments, finalPreparedArgs, returnValueConsumer, isReturn ? frame : null, execCtx);
+            if (outcome == ServerJitManager.ExecOutcome.PRE_EXEC_FALLBACK) {
+                // Safe pre-exec fallback (e.g., /reload retired slot between queueing and execution):
+                // delegate to Vanilla CallFunction inside this exact frame instead of silently dropping!
+                try {
+                    InstantiatedFunction<CommandSourceStack> inst = mcFn.instantiate(arguments, cssDispatcher);
+                    new CallFunction<>(inst, returnValueConsumer, isReturn).execute(css, execCtx, frame);
+                } catch (Throwable ignored) {
+                    // Instantiation failed (missing/invalid arguments) — matches Vanilla failure behavior
+                }
+            }
+            // On MID_EXEC_FAILED: slot & callsite are already invalidated; NEVER re-execute in Vanilla!
+        });
         ci.cancel();
     }
 }

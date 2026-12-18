@@ -82,7 +82,7 @@ public final class ConsumeItemTriggerIndex implements TriggerIndex<ConsumeItemTr
         }
 
         bucket.tryResolvePendingTags();
-        Item item = stack.isEmpty() ? null : stack.getItem();
+        Item item = stack != null ? stack.getItem() : null;
         List<CriterionTrigger.Listener<ConsumeItemTrigger.TriggerInstance>> candidates =
                 bucket.collectCandidates(item);
         TurboStats.recordTriggerDispatch(name, bucket.totalCount, candidates.size());
@@ -129,6 +129,20 @@ public final class ConsumeItemTriggerIndex implements TriggerIndex<ConsumeItemTr
             }
         }
         return true;
+    }
+
+    /**
+     * Package-private lookup helper for unit tests verifying candidate bucketing directly.
+     */
+    List<CriterionTrigger.Listener<ConsumeItemTrigger.TriggerInstance>> candidateListenersFor(
+            PlayerAdvancements pa,
+            @Nullable ItemStack stack
+    ) {
+        PlayerBucket bucket = perPlayer.get(pa);
+        if (bucket == null) return List.of();
+        bucket.tryResolvePendingTags();
+        Item item = stack != null ? stack.getItem() : null;
+        return bucket.collectCandidates(item);
     }
 
     @Override

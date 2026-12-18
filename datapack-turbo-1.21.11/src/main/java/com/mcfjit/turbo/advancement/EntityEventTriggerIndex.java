@@ -150,6 +150,20 @@ public final class EntityEventTriggerIndex<T extends SimpleCriterionTrigger.Simp
         return true;
     }
 
+    /**
+     * Package-private lookup helper for unit tests verifying candidate bucketing directly.
+     */
+    List<CriterionTrigger.Listener<T>> candidateListenersFor(
+            PlayerAdvancements pa,
+            @Nullable EntityType<?> entityType,
+            @Nullable Item item
+    ) {
+        PlayerBucket<T> bucket = perPlayer.get(pa);
+        if (bucket == null) return List.of();
+        bucket.tryResolvePendingTags();
+        return bucket.collectCandidates(entityType, item);
+    }
+
     @Override
     public IndexCoverageSnapshot coverageSnapshot() {
         int total = 0;

@@ -10,7 +10,6 @@
     "AccessorIntRange",
     "AccessorPlayerAdvancements",
     "InvokerRecipeCraftedInstance",
-    "MixinAbstractVillagerFilterGuard",
     "MixinAdvancementDonePredicate",
     "MixinConditionReference",
     "MixinConsumeItemTrigger",

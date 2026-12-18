@@ -111,8 +111,27 @@ public final class TriggerEvalCache {
         return this.evaluatingRef;
     }
 
+    /**
+     * Checks whether {@code pos} fits losslessly into {@link BlockPos#asLong()}'s 26/12/26-bit
+     * signed packing (X/Z in {@code [-33554432, 33554431]}, Y in {@code [-2048, 2047]}).
+     * Coordinates outside this range wrap around in {@code BlockPos.asLong()} and must bypass
+     * packed-long caching to prevent aliasing distinct positions.
+     */
+    static boolean isPackable(BlockPos pos) {
+        int y = pos.getY();
+        if (y < -2048 || y > 2047) {
+            return false;
+        }
+        int x = pos.getX();
+        if (x < -33554432 || x > 33554431) {
+            return false;
+        }
+        int z = pos.getZ();
+        return z >= -33554432 && z <= 33554431;
+    }
+
     public boolean isLoaded(ServerLevel lvl, BlockPos pos) {
-        if (lvl != this.level) {
+        if (lvl != this.level || !isPackable(pos)) {
             return lvl.isLoaded(pos);
         }
         long key = pos.asLong();
@@ -143,7 +162,7 @@ public final class TriggerEvalCache {
     }
 
     public Holder<Biome> getBiome(ServerLevel lvl, BlockPos pos) {
-        if (lvl != this.level) {
+        if (lvl != this.level || !isPackable(pos)) {
             return lvl.getBiome(pos);
         }
         long key = pos.asLong();
@@ -174,7 +193,7 @@ public final class TriggerEvalCache {
     }
 
     public boolean hasAnyStructureReference(ServerLevel lvl, BlockPos pos) {
-        if (lvl != this.level) {
+        if (lvl != this.level || !isPackable(pos)) {
             return !lvl.structureManager().getAllStructuresAt(pos).isEmpty();
         }
         long key = pos.asLong();
@@ -209,7 +228,7 @@ public final class TriggerEvalCache {
             BlockPos pos,
             HolderSet<Structure> structures
     ) {
-        if (this.level == null || this.level.structureManager() != structureManager) {
+        if (this.level == null || this.level.structureManager() != structureManager || !isPackable(pos)) {
             return structureManager.getStructureWithPieceAt(pos, structures);
         }
         if (!hasAnyStructureReference(this.level, pos)) {
