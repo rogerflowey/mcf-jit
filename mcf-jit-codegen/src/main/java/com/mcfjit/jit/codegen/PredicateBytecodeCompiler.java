@@ -238,7 +238,14 @@ public final class PredicateBytecodeCompiler {
             }
             case Expr.Query q -> {
                 emitOpDescCall(mv, pool, q.desc(), q.args());
-                mv.visitJumpInsn(q.type() == ValueType.INT ? IFGT : IFNE, onTrue);
+                switch (q.type()) {
+                    case INT -> mv.visitJumpInsn(IFGT, onTrue);
+                    case BOOL -> mv.visitJumpInsn(IFNE, onTrue);
+                    case DOUBLE -> { mv.visitInsn(DCONST_0); mv.visitInsn(DCMPL); mv.visitJumpInsn(IFNE, onTrue); }
+                    case FLOAT -> { mv.visitInsn(FCONST_0); mv.visitInsn(FCMPL); mv.visitJumpInsn(IFNE, onTrue); }
+                    case VOID -> {}
+                    default -> mv.visitJumpInsn(IFNONNULL, onTrue);
+                }
                 mv.visitJumpInsn(GOTO, onFalse);
             }
             default -> {
@@ -309,6 +316,9 @@ public final class PredicateBytecodeCompiler {
             case Expr.Load ld -> {
                 if (ld.loc() instanceof StateLoc.Score sc) {
                     emitReadScoreSlot(mv, pool, sc.slot());
+                } else if (ld.loc() instanceof StateLoc.Ctx || ld.loc() instanceof StateLoc.EntityField) {
+                    emitAsDouble(mv, pool, ld);
+                    mv.visitInsn(D2I);
                 } else {
                     mv.visitInsn(ICONST_0);
                 }
@@ -316,7 +326,13 @@ public final class PredicateBytecodeCompiler {
             case Expr.HasState hs -> emitHasState(mv, pool, hs.loc());
             case Expr.Unary u -> {
                 switch (u.op()) {
-                    case NEG -> { emitAsInt(mv, pool, u.operand()); mv.visitInsn(INEG); }
+                    case NEG -> {
+                        if (u.type() == ValueType.DOUBLE) { emitAsDouble(mv, pool, u); mv.visitInsn(D2I); }
+                        else if (u.type() == ValueType.FLOAT) { emitAsFloat(mv, pool, u); mv.visitInsn(F2I); }
+                        else { emitAsInt(mv, pool, u.operand()); mv.visitInsn(INEG); }
+                    }
+                    case FLOOR, SCALE, TO_DOUBLE -> { emitAsDouble(mv, pool, u); mv.visitInsn(D2I); }
+                    case TO_FLOAT -> { emitAsFloat(mv, pool, u); mv.visitInsn(F2I); }
                     case TO_INT -> {
                         if (u.operand().type() == ValueType.DOUBLE) { emitAsDouble(mv, pool, u.operand()); mv.visitInsn(D2I); }
                         else if (u.operand().type() == ValueType.FLOAT) { emitAsFloat(mv, pool, u.operand()); mv.visitInsn(F2I); }
@@ -328,6 +344,12 @@ public final class PredicateBytecodeCompiler {
             case Expr.Binary b -> {
                 if (b.op().isComparison() || b.op().isLogical()) {
                     emitAsBool(mv, pool, b);
+                } else if (b.type() == ValueType.DOUBLE) {
+                    emitAsDouble(mv, pool, b);
+                    mv.visitInsn(D2I);
+                } else if (b.type() == ValueType.FLOAT) {
+                    emitAsFloat(mv, pool, b);
+                    mv.visitInsn(F2I);
                 } else {
                     emitAsInt(mv, pool, b.lhs());
                     emitAsInt(mv, pool, b.rhs());
@@ -345,7 +367,10 @@ public final class PredicateBytecodeCompiler {
                     }
                 }
             }
-            case Expr.Query q -> emitOpDescCall(mv, pool, q.desc(), q.args());
+            case Expr.Query q -> {
+                emitOpDescCall(mv, pool, q.desc(), q.args());
+                convertStackType(mv, q.type(), ValueType.INT);
+            }
             default -> emitAsBool(mv, pool, expr);
         }
     }
@@ -383,6 +408,7 @@ public final class PredicateBytecodeCompiler {
                     default -> mv.visitInsn(DCONST_0);
                 }
             }
+            case Expr.HasState hs -> { emitHasState(mv, pool, hs.loc()); mv.visitInsn(I2D); }
             case Expr.Unary u -> {
                 switch (u.op()) {
                     case NEG -> { emitAsDouble(mv, pool, u.operand()); mv.visitInsn(DNEG); }
@@ -396,26 +422,41 @@ public final class PredicateBytecodeCompiler {
                         mv.visitInsn(DMUL);
                     }
                     case TO_DOUBLE -> {
-                        if (u.operand().type() == ValueType.INT) { emitAsInt(mv, pool, u.operand()); mv.visitInsn(I2D); }
+                        if (u.operand().type() == ValueType.INT || u.operand().type() == ValueType.BOOL) { emitAsInt(mv, pool, u.operand()); mv.visitInsn(I2D); }
                         else if (u.operand().type() == ValueType.FLOAT) { emitAsFloat(mv, pool, u.operand()); mv.visitInsn(F2D); }
                         else emitAsDouble(mv, pool, u.operand());
                     }
-                    default -> emitAsDouble(mv, pool, u.operand());
+                    case TO_INT -> { emitAsInt(mv, pool, u); mv.visitInsn(I2D); }
+                    case TO_FLOAT -> { emitAsFloat(mv, pool, u); mv.visitInsn(F2D); }
+                    default -> { emitAsBool(mv, pool, u); mv.visitInsn(I2D); }
                 }
             }
             case Expr.Binary b -> {
-                emitAsDouble(mv, pool, b.lhs());
-                emitAsDouble(mv, pool, b.rhs());
-                switch (b.op()) {
-                    case ADD -> mv.visitInsn(DADD);
-                    case SUB -> mv.visitInsn(DSUB);
-                    case MUL -> mv.visitInsn(DMUL);
-                    case MIN -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "min", "(DD)D", false);
-                    case MAX -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "max", "(DD)D", false);
-                    default -> mv.visitInsn(DADD);
+                if (b.op().isComparison() || b.op().isLogical()) {
+                    emitAsBool(mv, pool, b);
+                    mv.visitInsn(I2D);
+                } else if (b.type() == ValueType.INT
+                        && (b.op() == Expr.BinaryOp.FLOOR_DIV || b.op() == Expr.BinaryOp.FLOOR_MOD
+                        || b.op() == Expr.BinaryOp.BIT_AND || b.op() == Expr.BinaryOp.BIT_OR)) {
+                    emitAsInt(mv, pool, b);
+                    mv.visitInsn(I2D);
+                } else {
+                    emitAsDouble(mv, pool, b.lhs());
+                    emitAsDouble(mv, pool, b.rhs());
+                    switch (b.op()) {
+                        case ADD -> mv.visitInsn(DADD);
+                        case SUB -> mv.visitInsn(DSUB);
+                        case MUL -> mv.visitInsn(DMUL);
+                        case MIN -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "min", "(DD)D", false);
+                        case MAX -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "max", "(DD)D", false);
+                        default -> mv.visitInsn(DADD);
+                    }
                 }
             }
-            case Expr.Query q -> emitOpDescCall(mv, pool, q.desc(), q.args());
+            case Expr.Query q -> {
+                emitOpDescCall(mv, pool, q.desc(), q.args());
+                convertStackType(mv, q.type(), ValueType.DOUBLE);
+            }
             default -> { emitAsInt(mv, pool, expr); mv.visitInsn(I2D); }
         }
     }
@@ -424,24 +465,92 @@ public final class PredicateBytecodeCompiler {
         if (expr == null) { mv.visitInsn(FCONST_0); return; }
         switch (expr) {
             case Expr.Const con -> mv.visitLdcInsn(con.asFloat());
-            case Expr.Unary u when u.op() == Expr.UnaryOp.NEG -> { emitAsFloat(mv, pool, u.operand()); mv.visitInsn(FNEG); }
-            case Expr.Unary u when u.op() == Expr.UnaryOp.TO_FLOAT -> {
-                if (u.operand().type() == ValueType.INT) { emitAsInt(mv, pool, u.operand()); mv.visitInsn(I2F); }
-                else if (u.operand().type() == ValueType.DOUBLE) { emitAsDouble(mv, pool, u.operand()); mv.visitInsn(D2F); }
-                else emitAsFloat(mv, pool, u.operand());
-            }
-            case Expr.Binary b -> {
-                emitAsFloat(mv, pool, b.lhs());
-                emitAsFloat(mv, pool, b.rhs());
-                switch (b.op()) {
-                    case ADD -> mv.visitInsn(FADD);
-                    case SUB -> mv.visitInsn(FSUB);
-                    case MUL -> mv.visitInsn(FMUL);
-                    default -> mv.visitInsn(FADD);
+            case Expr.Load ld -> {
+                if (ld.loc() instanceof StateLoc.Score sc) {
+                    emitReadScoreSlot(mv, pool, sc.slot());
+                    mv.visitInsn(I2F);
+                } else {
+                    emitAsDouble(mv, pool, ld);
+                    mv.visitInsn(D2F);
                 }
             }
-            case Expr.Query q -> emitOpDescCall(mv, pool, q.desc(), q.args());
+            case Expr.HasState hs -> { emitHasState(mv, pool, hs.loc()); mv.visitInsn(I2F); }
+            case Expr.Unary u -> {
+                switch (u.op()) {
+                    case NEG -> { emitAsFloat(mv, pool, u.operand()); mv.visitInsn(FNEG); }
+                    case TO_FLOAT -> {
+                        if (u.operand().type() == ValueType.INT || u.operand().type() == ValueType.BOOL) { emitAsInt(mv, pool, u.operand()); mv.visitInsn(I2F); }
+                        else if (u.operand().type() == ValueType.DOUBLE) { emitAsDouble(mv, pool, u.operand()); mv.visitInsn(D2F); }
+                        else emitAsFloat(mv, pool, u.operand());
+                    }
+                    case FLOOR, SCALE, TO_DOUBLE -> { emitAsDouble(mv, pool, u); mv.visitInsn(D2F); }
+                    case TO_INT -> { emitAsInt(mv, pool, u); mv.visitInsn(I2F); }
+                    default -> { emitAsBool(mv, pool, u); mv.visitInsn(I2F); }
+                }
+            }
+            case Expr.Binary b -> {
+                if (b.op().isComparison() || b.op().isLogical()) {
+                    emitAsBool(mv, pool, b);
+                    mv.visitInsn(I2F);
+                } else if (b.type() == ValueType.DOUBLE) {
+                    emitAsDouble(mv, pool, b);
+                    mv.visitInsn(D2F);
+                } else if (b.type() == ValueType.INT
+                        && (b.op() == Expr.BinaryOp.FLOOR_DIV || b.op() == Expr.BinaryOp.FLOOR_MOD
+                        || b.op() == Expr.BinaryOp.BIT_AND || b.op() == Expr.BinaryOp.BIT_OR
+                        || b.op() == Expr.BinaryOp.MIN || b.op() == Expr.BinaryOp.MAX)) {
+                    emitAsInt(mv, pool, b);
+                    mv.visitInsn(I2F);
+                } else {
+                    emitAsFloat(mv, pool, b.lhs());
+                    emitAsFloat(mv, pool, b.rhs());
+                    switch (b.op()) {
+                        case ADD -> mv.visitInsn(FADD);
+                        case SUB -> mv.visitInsn(FSUB);
+                        case MUL -> mv.visitInsn(FMUL);
+                        default -> mv.visitInsn(FADD);
+                    }
+                }
+            }
+            case Expr.Query q -> {
+                emitOpDescCall(mv, pool, q.desc(), q.args());
+                convertStackType(mv, q.type(), ValueType.FLOAT);
+            }
             default -> { emitAsDouble(mv, pool, expr); mv.visitInsn(D2F); }
+        }
+    }
+
+    private static void convertStackType(MethodVisitor mv, ValueType from, ValueType to) {
+        if (from == to) return;
+        switch (to) {
+            case INT -> {
+                switch (from) {
+                    case INT, BOOL -> {}
+                    case FLOAT -> mv.visitInsn(F2I);
+                    case DOUBLE -> mv.visitInsn(D2I);
+                    case VOID -> mv.visitInsn(ICONST_0);
+                    default -> { mv.visitInsn(POP); mv.visitInsn(ICONST_0); }
+                }
+            }
+            case DOUBLE -> {
+                switch (from) {
+                    case DOUBLE -> {}
+                    case FLOAT -> mv.visitInsn(F2D);
+                    case INT, BOOL -> mv.visitInsn(I2D);
+                    case VOID -> mv.visitInsn(DCONST_0);
+                    default -> { mv.visitInsn(POP); mv.visitInsn(DCONST_0); }
+                }
+            }
+            case FLOAT -> {
+                switch (from) {
+                    case FLOAT -> {}
+                    case DOUBLE -> mv.visitInsn(D2F);
+                    case INT, BOOL -> mv.visitInsn(I2F);
+                    case VOID -> mv.visitInsn(FCONST_0);
+                    default -> { mv.visitInsn(POP); mv.visitInsn(FCONST_0); }
+                }
+            }
+            default -> {}
         }
     }
 

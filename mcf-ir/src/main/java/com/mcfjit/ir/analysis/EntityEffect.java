@@ -14,6 +14,9 @@ public final class EntityEffect {
     public static final EntityEffect NONE = new EntityEffect(
             0L, 0L, Set.of(), Set.of(), false, false, 0L, 0L, false, false, false);
 
+    public static final EntityEffect READ_ALL = new EntityEffect(
+            -1L, 0L, Set.of(), Set.of(), true, false, -1L, 0L, false, false, true);
+
     public static final EntityEffect ALL = new EntityEffect(
             -1L, -1L, Set.of(), Set.of(), true, true, -1L, -1L, true, true, true);
 
@@ -79,6 +82,14 @@ public final class EntityEffect {
 
     public static EntityEffect writeFields(long typeMask, long fieldMask, boolean nonSelf) {
         return new EntityEffect(0L, typeMask, Set.of(), Set.of(), false, false, 0L, fieldMask, false, false, nonSelf);
+    }
+
+    public static EntityEffect writeFieldsAndAllTags(long typeMask, long fieldMask, boolean nonSelf) {
+        return new EntityEffect(0L, typeMask, Set.of(), Set.of(), false, true, 0L, fieldMask, false, false, nonSelf);
+    }
+
+    public static EntityEffect readSelector(long typeMask, Set<String> tags, boolean readAllTags, long fieldMask, boolean nonSelf) {
+        return new EntityEffect(typeMask, 0L, tags, Set.of(), readAllTags, false, fieldMask, 0L, false, false, nonSelf);
     }
 
     public static EntityEffect writeTag(long typeMask, String tag, boolean nonSelf) {

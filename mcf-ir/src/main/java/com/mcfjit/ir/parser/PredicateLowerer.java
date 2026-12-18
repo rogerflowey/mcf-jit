@@ -35,6 +35,9 @@ public final class PredicateLowerer {
     /** Maximum AST nodes expanded per root predicate to bound bytecode size on diamond reference DAGs. */
     public static final int MAX_EXPANDED_NODES = 512;
 
+    /** Maximum recursive condition nesting depth to guarantee stack safety on deeply nested trees. */
+    public static final int MAX_NESTING_DEPTH = 64;
+
     // ---- Packed bitmasks for PRED_ENTITY_FLAGS ----
     public static final int FLAG_ON_GROUND   = 1 << 0;
     public static final int FLAG_ON_FIRE     = 1 << 1;
@@ -176,7 +179,7 @@ public final class PredicateLowerer {
         }
         st.visiting.add(predId);
         try {
-            Expr expr = lowerNode(tree, predId, st, 0);
+            Expr expr = lowerNode(tree, predId, st, 0, 0);
             return st.finish(expr);
         } catch (RuntimeException ex) {
             return new LowerResult(refFallbackExpr(predId), 0, 1, false, true, true, false);
@@ -195,14 +198,16 @@ public final class PredicateLowerer {
         Objects.requireNonNull(rawJsonOrSnbt, "rawJsonOrSnbt");
         State st = new State(jsonResolver, objectiveKinds == null ? Map.of() : objectiveKinds,
                 mode == null ? ContextMode.COMMAND : mode);
+        st.rootRawText = rawJsonOrSnbt;
         Object tree;
         try {
             tree = parseJsonOrSnbt(rawJsonOrSnbt);
         } catch (RuntimeException ex) {
             return st.finish(st.fallbackInlineRaw(rawJsonOrSnbt));
         }
+        st.rootParsedTree = tree;
         try {
-            Expr expr = lowerNode(tree, null, st, 0);
+            Expr expr = lowerNode(tree, null, st, 0, 0);
             return st.finish(expr);
         } catch (RuntimeException ex) {
             return new LowerResult(inlineFallbackExpr(rawJsonOrSnbt), 0, 1, false, true, true, false);
@@ -226,6 +231,8 @@ public final class PredicateLowerer {
         final Map<String, ObjectiveKind> objKinds;
         final ContextMode mode;
         final Set<ResourceId> visiting = new HashSet<>();
+        String rootRawText = null;
+        Object rootParsedTree = null;
         int expandedNodes = 0;
         int nativeLeaves = 0;
         int fallbackLeaves = 0;
@@ -255,6 +262,10 @@ public final class PredicateLowerer {
             if (namedRoot != null) {
                 return fallbackRef(namedRoot);
             }
+            // Preserve the exact original raw inline SNBT/JSON text when falling back on the root node!
+            if (rootRawText != null && node == rootParsedTree) {
+                return fallbackInlineRaw(rootRawText);
+            }
             return fallbackInlineRaw(toJsonString(node));
         }
 
@@ -281,18 +292,13 @@ public final class PredicateLowerer {
     // ---- Core Recursive Condition Lowering ----
 
     @SuppressWarnings("unchecked")
-    private static Expr lowerNode(Object node, ResourceId namedRoot, State st, int refDepth) {
-        if (++st.expandedNodes > MAX_EXPANDED_NODES) {
+    private static Expr lowerNode(Object node, ResourceId namedRoot, State st, int refDepth, int nestDepth) {
+        if (nestDepth >= MAX_NESTING_DEPTH || ++st.expandedNodes > MAX_EXPANDED_NODES) {
             return st.fallbackInlineNode(node, namedRoot);
         }
         // JSON array shorthand `[term1, term2, ...]` == `minecraft:all_of`
         if (node instanceof List<?> list) {
-            Expr acc = Expr.TRUE;
-            for (Object item : list) {
-                acc = Expr.and(acc, lowerNode(item, null, st, refDepth));
-                if (acc.equals(Expr.FALSE)) break;
-            }
-            return acc;
+            return lowerTermList(list, true, node, namedRoot, st, refDepth, nestDepth);
         }
         if (!(node instanceof Map<?, ?> rawMap)) {
             return st.fallbackInlineNode(node, namedRoot);
@@ -304,10 +310,10 @@ public final class PredicateLowerer {
         }
         String cond = normalizeId(condRaw);
         return switch (cond) {
-            case "minecraft:all_of" -> lowerAllOf(map, namedRoot, st, refDepth);
-            case "minecraft:any_of", "minecraft:alternative" -> lowerAnyOf(map, namedRoot, st, refDepth);
-            case "minecraft:inverted" -> lowerInverted(map, namedRoot, st, refDepth);
-            case "minecraft:reference" -> lowerReference(map, namedRoot, st, refDepth);
+            case "minecraft:all_of" -> lowerAllOf(map, namedRoot, st, refDepth, nestDepth);
+            case "minecraft:any_of", "minecraft:alternative" -> lowerAnyOf(map, namedRoot, st, refDepth, nestDepth);
+            case "minecraft:inverted" -> lowerInverted(map, namedRoot, st, refDepth, nestDepth);
+            case "minecraft:reference" -> lowerReference(map, namedRoot, st, refDepth, nestDepth);
             case "minecraft:time_check" -> lowerTimeCheck(map, namedRoot, st);
             case "minecraft:weather_check" -> lowerWeatherCheck(map, namedRoot, st);
             case "minecraft:entity_scores" -> lowerEntityScores(map, namedRoot, st);
@@ -319,39 +325,94 @@ public final class PredicateLowerer {
         };
     }
 
-    private static Expr lowerAllOf(Map<String, Object> map, ResourceId namedRoot, State st, int refDepth) {
+    private static Expr lowerAllOf(Map<String, Object> map, ResourceId namedRoot, State st, int refDepth, int nestDepth) {
         if (!(map.get("terms") instanceof List<?> terms)) {
             return st.fallbackInlineNode(map, namedRoot);
         }
-        Expr acc = Expr.TRUE;
-        for (Object t : terms) {
-            acc = Expr.and(acc, lowerNode(t, null, st, refDepth));
-            if (acc.equals(Expr.FALSE)) break;
-        }
-        return acc;
+        return lowerTermList(terms, true, map, namedRoot, st, refDepth, nestDepth);
     }
 
-    private static Expr lowerAnyOf(Map<String, Object> map, ResourceId namedRoot, State st, int refDepth) {
+    private static Expr lowerAnyOf(Map<String, Object> map, ResourceId namedRoot, State st, int refDepth, int nestDepth) {
         if (!(map.get("terms") instanceof List<?> terms)) {
             return st.fallbackInlineNode(map, namedRoot);
         }
-        Expr acc = Expr.FALSE;
-        for (Object t : terms) {
-            acc = Expr.or(acc, lowerNode(t, null, st, refDepth));
-            if (acc.equals(Expr.TRUE)) break;
-        }
-        return acc;
+        return lowerTermList(terms, false, map, namedRoot, st, refDepth, nestDepth);
     }
 
-    private static Expr lowerInverted(Map<String, Object> map, ResourceId namedRoot, State st, int refDepth) {
+    /**
+     * Lowers an {@code all_of} ({@code isAnd == true}) or {@code any_of} ({@code isAnd == false}) term list
+     * with immediate subtree fallback when {@link #MAX_EXPANDED_NODES} is exceeded and balanced binary tree
+     * construction ({@code O(log N)} depth, strictly preserving left-to-right short-circuit evaluation order!).
+     */
+    private static Expr lowerTermList(
+            List<?> terms,
+            boolean isAnd,
+            Object wholeNode,
+            ResourceId namedRoot,
+            State st,
+            int refDepth,
+            int nestDepth
+    ) {
+        if (terms.isEmpty()) {
+            return isAnd ? Expr.TRUE : Expr.FALSE;
+        }
+        // If even the flat term list alone exceeds remaining expansion budget, fall back for the ENTIRE subtree immediately!
+        if (st.expandedNodes + terms.size() > MAX_EXPANDED_NODES) {
+            return st.fallbackInlineNode(wholeNode, namedRoot);
+        }
+        Expr shortCircuitConst = isAnd ? Expr.FALSE : Expr.TRUE;
+        Expr identityConst = isAnd ? Expr.TRUE : Expr.FALSE;
+        List<Expr> lowered = new ArrayList<>(terms.size());
+        for (int i = 0; i < terms.size(); i++) {
+            if (st.expandedNodes >= MAX_EXPANDED_NODES) {
+                // Budget exhausted mid-list: fall back for the entire remaining suffix as a single node!
+                List<?> remaining = terms.subList(i, terms.size());
+                Object remNode;
+                if (remaining.size() == 1) {
+                    remNode = remaining.get(0);
+                } else {
+                    Map<String, Object> wrapper = new LinkedHashMap<>();
+                    wrapper.put("condition", isAnd ? "minecraft:all_of" : "minecraft:any_of");
+                    wrapper.put("terms", remaining);
+                    remNode = wrapper;
+                }
+                lowered.add(st.fallbackInlineNode(remNode, null));
+                break;
+            }
+            Expr e = lowerNode(terms.get(i), null, st, refDepth, nestDepth + 1);
+            if (e.equals(identityConst)) {
+                continue;
+            }
+            lowered.add(e);
+            if (e.equals(shortCircuitConst)) {
+                // Subsequent terms can never execute due to short-circuiting!
+                break;
+            }
+        }
+        if (lowered.isEmpty()) {
+            return identityConst;
+        }
+        return reduceBalanced(lowered, 0, lowered.size(), isAnd);
+    }
+
+    private static Expr reduceBalanced(List<Expr> items, int lo, int hi, boolean isAnd) {
+        int len = hi - lo;
+        if (len == 1) return items.get(lo);
+        int mid = lo + (len >>> 1);
+        Expr left = reduceBalanced(items, lo, mid, isAnd);
+        Expr right = reduceBalanced(items, mid, hi, isAnd);
+        return isAnd ? Expr.and(left, right) : Expr.or(left, right);
+    }
+
+    private static Expr lowerInverted(Map<String, Object> map, ResourceId namedRoot, State st, int refDepth, int nestDepth) {
         Object term = map.get("term");
         if (term == null) {
             return st.fallbackInlineNode(map, namedRoot);
         }
-        return Expr.not(lowerNode(term, null, st, refDepth));
+        return Expr.not(lowerNode(term, null, st, refDepth, nestDepth + 1));
     }
 
-    private static Expr lowerReference(Map<String, Object> map, ResourceId namedRoot, State st, int refDepth) {
+    private static Expr lowerReference(Map<String, Object> map, ResourceId namedRoot, State st, int refDepth, int nestDepth) {
         if (!(map.get("name") instanceof String nameRaw) || nameRaw.isEmpty()) {
             return st.fallbackInlineNode(map, namedRoot);
         }
@@ -362,6 +423,7 @@ public final class PredicateLowerer {
             return st.fallbackInlineNode(map, namedRoot);
         }
         if (st.resolver == null || refDepth >= MAX_REF_DEPTH
+                || nestDepth >= MAX_NESTING_DEPTH
                 || st.expandedNodes >= MAX_EXPANDED_NODES
                 || st.visiting.contains(targetId)) {
             // Cycle, depth limit, budget limit, or unresolved ref -> clean runtime ref fallback!
@@ -379,7 +441,7 @@ public final class PredicateLowerer {
         }
         st.visiting.add(targetId);
         try {
-            return lowerNode(parsed, targetId, st, refDepth + 1);
+            return lowerNode(parsed, targetId, st, refDepth + 1, nestDepth + 1);
         } finally {
             st.visiting.remove(targetId);
         }
@@ -610,6 +672,9 @@ public final class PredicateLowerer {
                     List<String> biomes = parseIdOrTagList(val);
                     if (biomes == null) {
                         residualLoc.put(key, val);
+                    } else if (biomes.isEmpty()) {
+                        acc = Expr.and(acc, Expr.FALSE);
+                        st.nativeLeaves++;
                     } else {
                         acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_BIOME_MATCHES,
                                 List.of(lx, ly, lz, Expr.Const.ofObj(biomes))));
@@ -690,6 +755,7 @@ public final class PredicateLowerer {
         List<String> blockIds = new ArrayList<>();
         List<String> blockTags = new ArrayList<>();
         Map<String, String> exactStateProps = new LinkedHashMap<>();
+        boolean explicitEmptyBlocks = false;
 
         for (var e : m.entrySet()) {
             String k = e.getKey();
@@ -698,6 +764,9 @@ public final class PredicateLowerer {
                 case "blocks" -> {
                     List<String> specs = parseIdOrTagList(v);
                     if (specs == null) return null;
+                    if (specs.isEmpty()) {
+                        explicitEmptyBlocks = true;
+                    }
                     for (String s : specs) {
                         if (s.startsWith("#")) blockTags.add(s.substring(1));
                         else blockIds.add(s);
@@ -725,6 +794,11 @@ public final class PredicateLowerer {
                     return null;
                 }
             }
+        }
+        // Explicitly empty `HolderSet<Block>` (`"blocks": []`) NEVER matches any block in Vanilla!
+        // Omitted `"blocks"` (e.g. `{"state":{"facing":"north"}}`) remains a wildcard match.
+        if (explicitEmptyBlocks && blockIds.isEmpty() && blockTags.isEmpty()) {
+            return Expr.FALSE;
         }
         // Single block ID or single #tag -> reuse OpRegistry.BLOCK_MATCHES directly!
         if (blockIds.size() == 1 && blockTags.isEmpty()) {
@@ -804,6 +878,9 @@ public final class PredicateLowerer {
                     List<String> specs = parseIdOrTagList(val);
                     if (specs == null) {
                         residualPred.put(key, val);
+                    } else if (specs.isEmpty()) {
+                        acc = Expr.and(acc, Expr.FALSE);
+                        st.nativeLeaves++;
                     } else {
                         List<String> types = new ArrayList<>();
                         List<String> tags = new ArrayList<>();
@@ -1539,30 +1616,101 @@ public final class PredicateLowerer {
             if ("true".equals(tok)) return Boolean.TRUE;
             if ("false".equals(tok)) return Boolean.FALSE;
             if ("null".equals(tok)) return null;
-            try {
-                char last = tok.charAt(tok.length() - 1);
-                if (tok.length() >= 2 && (last == 'b' || last == 'B')) {
-                    return Byte.parseByte(tok.substring(0, tok.length() - 1));
-                }
-                if (tok.length() >= 2 && (last == 's' || last == 'S')) {
-                    return Short.parseShort(tok.substring(0, tok.length() - 1));
-                }
-                if (tok.length() >= 2 && (last == 'l' || last == 'L')) {
-                    return Long.parseLong(tok.substring(0, tok.length() - 1));
-                }
-                if (tok.length() >= 2 && (last == 'f' || last == 'F')) {
-                    return Float.parseFloat(tok.substring(0, tok.length() - 1));
-                }
-                if (tok.length() >= 2 && (last == 'd' || last == 'D')) {
-                    return Double.parseDouble(tok.substring(0, tok.length() - 1));
-                }
-                if (tok.indexOf('.') >= 0 || tok.indexOf('e') >= 0 || tok.indexOf('E') >= 0) {
-                    return Double.parseDouble(tok);
-                }
-                return Long.parseLong(tok);
-            } catch (NumberFormatException ignored) {
-                return tok;
+            // Modern MC 1.21.5+ SNBT builtin operations (e.g. `bool(1)`, `uuid(...)`) cannot be losslessly
+            // represented as JSON strings -> fail fast so lowerInline preserves exact raw SNBT!
+            if (tok.indexOf('(') >= 0 || tok.indexOf(')') >= 0) {
+                throw new IllegalArgumentException("Unsupported SNBT operation token: " + tok);
             }
+            Number num = tryParseSnbtNumber(tok);
+            if (num != null) {
+                return num;
+            }
+            // Reject numeric-looking tokens (e.g., 0x... / 0b... / unsigned suffixes / malformed numbers)
+            // rather than silently corrupting them into JSON strings!
+            if (looksLikeSnbtNumber(tok)) {
+                throw new IllegalArgumentException("Unlossless SNBT numeric literal: " + tok);
+            }
+            return tok;
+        }
+
+        private static boolean looksLikeSnbtNumber(String tok) {
+            int i = 0;
+            if (i < tok.length() && (tok.charAt(i) == '+' || tok.charAt(i) == '-')) i++;
+            if (i >= tok.length()) return false;
+            char c = tok.charAt(i);
+            return (c >= '0' && c <= '9') || c == '.';
+        }
+
+        private static Number tryParseSnbtNumber(String tok) {
+            if (tok.isEmpty()) return null;
+            boolean neg = false;
+            int i = 0;
+            char c0 = tok.charAt(0);
+            if (c0 == '-') { neg = true; i = 1; }
+            else if (c0 == '+') { i = 1; }
+            if (i >= tok.length()) return null;
+
+            String body = tok.substring(i);
+            // Modern MC 1.21.5+ hex (`0x...`) and binary (`0b...`) integer literals (with optional `_` & `b/s/i/l` suffix)
+            if (body.length() >= 3 && body.charAt(0) == '0'
+                    && (body.charAt(1) == 'x' || body.charAt(1) == 'X' || body.charAt(1) == 'b' || body.charAt(1) == 'B')) {
+                int radix = (body.charAt(1) == 'x' || body.charAt(1) == 'X') ? 16 : 2;
+                String rest = body.substring(2);
+                char suffix = 0;
+                char last = rest.charAt(rest.length() - 1);
+                if (radix == 2 && (last == 'b' || last == 'B' || last == 's' || last == 'S' || last == 'i' || last == 'I' || last == 'l' || last == 'L')) {
+                    suffix = Character.toLowerCase(last);
+                    rest = rest.substring(0, rest.length() - 1);
+                } else if (radix == 16 && (last == 's' || last == 'S' || last == 'i' || last == 'I' || last == 'l' || last == 'L')) {
+                    suffix = Character.toLowerCase(last);
+                    rest = rest.substring(0, rest.length() - 1);
+                }
+                // Reject signedness prefixes (`u`/`s` like `0xFFub`) -> fallback preserves raw SNBT!
+                if (rest.isEmpty() || rest.startsWith("_") || rest.endsWith("_")) return null;
+                String clean = rest.replace("_", "");
+                if (clean.isEmpty()) return null;
+                try {
+                    long parsed = Long.parseLong(neg ? "-" + clean : clean, radix);
+                    return coerceIntSuffix(parsed, suffix);
+                } catch (NumberFormatException ignored) {
+                    return null;
+                }
+            }
+
+            // Decimal integer or floating-point literal (with optional `_` separators and `b/s/i/l/f/d` suffix)
+            char last = body.charAt(body.length() - 1);
+            char suffix = 0;
+            String numPart = body;
+            if (body.length() >= 2 && (last == 'b' || last == 'B' || last == 's' || last == 'S'
+                    || last == 'i' || last == 'I' || last == 'l' || last == 'L'
+                    || last == 'f' || last == 'F' || last == 'd' || last == 'D')) {
+                suffix = Character.toLowerCase(last);
+                numPart = body.substring(0, body.length() - 1);
+            }
+            if (numPart.isEmpty() || numPart.startsWith("_") || numPart.endsWith("_")) return null;
+            String clean = numPart.replace("_", "");
+            if (clean.isEmpty()) return null;
+            String signed = neg ? "-" + clean : clean;
+            try {
+                if (suffix == 'f') return Float.parseFloat(signed);
+                if (suffix == 'd') return Double.parseDouble(signed);
+                if (suffix == 0 && (clean.indexOf('.') >= 0 || clean.indexOf('e') >= 0 || clean.indexOf('E') >= 0)) {
+                    return Double.parseDouble(signed);
+                }
+                long parsed = Long.parseLong(signed);
+                return coerceIntSuffix(parsed, suffix);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+
+        private static Number coerceIntSuffix(long val, char suffix) {
+            return switch (suffix) {
+                case 'b' -> (val >= Byte.MIN_VALUE && val <= Byte.MAX_VALUE) ? (byte) val : null;
+                case 's' -> (val >= Short.MIN_VALUE && val <= Short.MAX_VALUE) ? (short) val : null;
+                case 'i' -> (val >= Integer.MIN_VALUE && val <= Integer.MAX_VALUE) ? (int) val : null;
+                default -> val;
+            };
         }
 
         void expect(char expected) {

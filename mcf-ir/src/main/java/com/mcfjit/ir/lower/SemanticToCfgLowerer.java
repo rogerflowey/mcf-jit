@@ -120,7 +120,7 @@ public final class SemanticToCfgLowerer {
         ctx.setCurrent(entryId);
         // Must-def-before-use SlotLoad elimination: skip hasNamedScore + getNamedScore at entry for
         // any promoted slot whose first access in the straight-line prefix is an unconditional WriteState!
-        long mustDefMask = computeMustDefBeforeUseMask(fn.body(), promotedMap);
+        long mustDefMask = computeMustDefBeforeUseMask(fn.body(), promotedMap, effects);
         for (PromotedSlot p : promoted) {
             if ((mustDefMask & (1L << p.promotedIdx())) == 0L) {
                 ctx.emit(new LoweredInst.SlotLoad(p.promotedIdx(), p.slot(), 0));
@@ -162,7 +162,7 @@ public final class SemanticToCfgLowerer {
         );
     }
 
-    private record ActiveStore(StoreMode mode, StateLoc sink, NumericType numType, double scale, int promotedIdx, int sourceLine) {}
+    private record ActiveStore(StoreMode mode, StateLoc sink, NumericType numType, double scale, int promotedIdx, int boundCtxSaveSlot, int sourceLine) {}
     private record LoopTarget(int loopId, int headerBlockId, int exitBlockId, boolean propagateReturn) {}
 
     /**
@@ -170,7 +170,7 @@ public final class SemanticToCfgLowerer {
      * by a top-level {@link IrOp.WriteState} before any possible read, branch, call, or barrier.
      * Sound even under {@code strictQuota} bailouts because {@code dirtyMask} starts at {@code 0L}.
      */
-    private static long computeMustDefBeforeUseMask(Region body, Map<ScoreSlot, Integer> promotedMap) {
+    private static long computeMustDefBeforeUseMask(Region body, Map<ScoreSlot, Integer> promotedMap, EffectAnalyzer effects) {
         if (promotedMap.isEmpty()) return 0L;
         long seenRead = 0L;
         long mustDef = 0L;
@@ -198,9 +198,13 @@ public final class SemanticToCfgLowerer {
                             seenRead |= collectExprScoreReadsMask(a, promotedMap);
                         }
                     }
-                } else if (intr.desc().category() == OpDesc.OpCategory.VISUAL_AUDIO
-                        || intr.desc().category() == OpDesc.OpCategory.FENCE) {
-                    // Pure visual/audio or entity sync fences never read scoreboards
+                } else if (intr.desc().category() == OpDesc.OpCategory.FENCE) {
+                    // Entity sync fences never read scoreboards
+                } else if (intr.desc().category() == OpDesc.OpCategory.VISUAL_AUDIO) {
+                    // Dynamic text components (e.g. tellraw with {"score":...}) DO read scoreboards!
+                    if (effects.analyzeOp(intr).scores().readsAnyScore()) {
+                        break;
+                    }
                 } else {
                     break;
                 }
@@ -355,7 +359,7 @@ public final class SemanticToCfgLowerer {
 
         void emitStoreCommits(int line) {
             for (ActiveStore s : activeStores) {
-                emit(new LoweredInst.StoreCommit(s.mode(), s.sink(), s.numType(), s.scale(), s.promotedIdx(), line));
+                emit(new LoweredInst.StoreCommit(s.mode(), s.sink(), s.numType(), s.scale(), s.promotedIdx(), s.boundCtxSaveSlot(), line));
             }
         }
 
@@ -366,11 +370,11 @@ public final class SemanticToCfgLowerer {
             }
         }
 
-        int activeNonPropLoopId() {
+        LoopTarget activeNonPropLoop() {
             for (LoopTarget lt : loopStack) {
-                if (!lt.propagateReturn()) return lt.loopId();
+                if (!lt.propagateReturn()) return lt;
             }
-            return -1;
+            return null;
         }
 
         void lowerRegion(Region region, boolean insideReturnRun) {
@@ -494,11 +498,14 @@ public final class SemanticToCfgLowerer {
                 case IrOp.Return r -> {
                     recordExprLocals(r.value());
                     emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
+                    LoopTarget nonProp = activeNonPropLoop();
+                    int nonPropId = nonProp != null ? nonProp.loopId() : -1;
+                    int nonPropExit = nonProp != null ? nonProp.exitBlockId() : exitBlockId;
                     if (r.isRunWrapper()) {
                         emit(new LoweredInst.SetLastResult(false, 0, line));
                         lowerRegion(r.runBody(), true);
                         if (!isTerminated()) {
-                            emit(new LoweredInst.ReturnInst(null, false, true, activeNonPropLoopId(), exitBlockId, line));
+                            emit(new LoweredInst.ReturnInst(null, false, true, nonPropId, nonPropExit, exitBlockId, line));
                         }
                     } else {
                         if (!activeStores.isEmpty()) {
@@ -509,7 +516,7 @@ public final class SemanticToCfgLowerer {
                             }
                             emitStoreCommits(line);
                         }
-                        emit(new LoweredInst.ReturnInst(r.value(), r.isFail(), false, activeNonPropLoopId(), exitBlockId, line));
+                        emit(new LoweredInst.ReturnInst(r.value(), r.isFail(), false, nonPropId, nonPropExit, exitBlockId, line));
                     }
                 }
                 case IrOp.ForEachEntity f -> {
@@ -557,7 +564,15 @@ public final class SemanticToCfgLowerer {
                 }
                 case IrOp.CaptureResult cr -> {
                     int pIdx = (cr.sink() instanceof StateLoc.Score sc) ? promotedIdx(sc.slot()) : -1;
-                    activeStores.push(new ActiveStore(cr.mode(), cr.sink(), cr.numericType(), cr.scale(), pIdx, line));
+                    int boundSlot = -1;
+                    if (pIdx < 0) {
+                        int sinkCtxMask = cr.sink().writeEffect().ctxReadMask();
+                        if ((sinkCtxMask & (StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK)) != 0) {
+                            boundSlot = nextCtxSaveSlot++;
+                            emit(new LoweredInst.CtxSave(boundSlot, StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK, line));
+                        }
+                    }
+                    activeStores.push(new ActiveStore(cr.mode(), cr.sink(), cr.numericType(), cr.scale(), pIdx, boundSlot, line));
                     lowerRegion(cr.body(), insideReturnRun);
                     activeStores.pop();
                 }

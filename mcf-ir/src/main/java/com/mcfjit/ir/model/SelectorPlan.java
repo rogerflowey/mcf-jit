@@ -23,8 +23,21 @@ public record SelectorPlan(
         SelectorSort sort,
         Map<String, ScoreRange> scoreFilters,
         String namedTarget,
-        String rawSelector
+        String rawSelector,
+        int extraFilterFlags
 ) {
+    /** Selector filter bitflags for predicates beyond type/tag/distance/limit/sort/scores/name. */
+    public static final int FILTER_POS_VOLUME   = 1 << 0; // x, y, z, dx, dy, dz
+    public static final int FILTER_ROTATION     = 1 << 1; // x_rotation, y_rotation
+    public static final int FILTER_GAMEMODE     = 1 << 2; // gamemode
+    public static final int FILTER_TEAM         = 1 << 3; // team
+    public static final int FILTER_LEVEL        = 1 << 4; // level
+    public static final int FILTER_NBT          = 1 << 5; // nbt
+    public static final int FILTER_PREDICATE    = 1 << 6; // predicate
+    public static final int FILTER_ADVANCEMENTS = 1 << 7; // advancements
+    public static final int FILTER_ANY_TAG      = 1 << 8; // tag= or tag=!
+    public static final int FILTER_OPAQUE       = 1 << 9; // any unrecognized/duplicate filter
+
     public enum SelectorBase {
         SELF,
         ALL_ENTITIES,
@@ -47,6 +60,24 @@ public record SelectorPlan(
         MANY
     }
 
+    public SelectorPlan(
+            SelectorBase base,
+            String entityType,
+            boolean entityTypeNegated,
+            Set<String> requiredTags,
+            Set<String> excludedTags,
+            Double minDistance,
+            Double maxDistance,
+            Integer limit,
+            SelectorSort sort,
+            Map<String, ScoreRange> scoreFilters,
+            String namedTarget,
+            String rawSelector
+    ) {
+        this(base, entityType, entityTypeNegated, requiredTags, excludedTags,
+                minDistance, maxDistance, limit, sort, scoreFilters, namedTarget, rawSelector, 0);
+    }
+
     public SelectorPlan {
         Objects.requireNonNull(base, "base");
         requiredTags = Set.copyOf(requiredTags == null ? Set.of() : requiredTags);
@@ -57,7 +88,7 @@ public record SelectorPlan(
     }
 
     public static final SelectorPlan SELF = new SelectorPlan(
-            SelectorBase.SELF, null, false, Set.of(), Set.of(), null, null, 1, SelectorSort.ARBITRARY, Map.of(), null, "@s");
+            SelectorBase.SELF, null, false, Set.of(), Set.of(), null, null, 1, SelectorSort.ARBITRARY, Map.of(), null, "@s", 0);
 
     public boolean isSelfOnly() {
         return base == SelectorBase.SELF
@@ -65,16 +96,39 @@ public record SelectorPlan(
                 && requiredTags.isEmpty()
                 && excludedTags.isEmpty()
                 && minDistance == null && maxDistance == null
-                && scoreFilters.isEmpty();
+                && scoreFilters.isEmpty()
+                && namedTarget == null
+                && extraFilterFlags == 0;
     }
 
     public boolean isSingleEntity() {
         return base == SelectorBase.SELF
-                || base == SelectorBase.NEAREST_PLAYER
-                || base == SelectorBase.NEAREST_ENTITY
-                || base == SelectorBase.RANDOM_PLAYER
                 || base == SelectorBase.NAMED_ENTITY
                 || (limit != null && limit == 1);
+    }
+
+    public boolean isRandom() {
+        return base == SelectorBase.RANDOM_PLAYER || sort == SelectorSort.RANDOM;
+    }
+
+    public boolean hasExtraFilters() {
+        return extraFilterFlags != 0;
+    }
+
+    public boolean hasNbtFilter() {
+        return (extraFilterFlags & FILTER_NBT) != 0;
+    }
+
+    public boolean hasPredicateFilter() {
+        return (extraFilterFlags & FILTER_PREDICATE) != 0;
+    }
+
+    public boolean hasOpaqueFilter() {
+        return (extraFilterFlags & (FILTER_OPAQUE | FILTER_ADVANCEMENTS)) != 0;
+    }
+
+    public boolean readsAllTags() {
+        return (extraFilterFlags & (FILTER_NBT | FILTER_PREDICATE | FILTER_ANY_TAG | FILTER_OPAQUE)) != 0;
     }
 
     public Cardinality cardinality() {
@@ -91,7 +145,8 @@ public record SelectorPlan(
                 && requiredTags.isEmpty()
                 && excludedTags.isEmpty()
                 && minDistance == null && maxDistance == null
-                && namedTarget == null;
+                && namedTarget == null
+                && extraFilterFlags == 0;
     }
 
     /**
@@ -101,17 +156,18 @@ public record SelectorPlan(
         Map<String, ScoreRange> next = new LinkedHashMap<>(scoreFilters);
         next.remove(objective);
         return new SelectorPlan(base, entityType, entityTypeNegated, requiredTags, excludedTags,
-                minDistance, maxDistance, limit, sort, next, namedTarget, rawSelector);
+                minDistance, maxDistance, limit, sort, next, namedTarget, rawSelector, extraFilterFlags);
     }
 
     public boolean usesPosition() {
         return minDistance != null || maxDistance != null
                 || sort == SelectorSort.NEAREST || sort == SelectorSort.FURTHEST
-                || base == SelectorBase.NEAREST_PLAYER || base == SelectorBase.NEAREST_ENTITY;
+                || base == SelectorBase.NEAREST_PLAYER || base == SelectorBase.NEAREST_ENTITY
+                || (extraFilterFlags & (FILTER_POS_VOLUME | FILTER_PREDICATE | FILTER_OPAQUE)) != 0;
     }
 
     public boolean readsTags() {
-        return !requiredTags.isEmpty() || !excludedTags.isEmpty();
+        return !requiredTags.isEmpty() || !excludedTags.isEmpty() || readsAllTags();
     }
 
     public boolean readsScores() {
@@ -120,10 +176,13 @@ public record SelectorPlan(
 
     /**
      * Canonical 64-bit bloom/type bitmask for fast entity-type alias queries.
-     * {@code -1L} represents any/wildcard entity type.
+     * {@code -1L} represents any/wildcard entity type (including unresolved {@code #entity_type_tag}s).
      */
     public long entityTypeMask() {
         if (entityType != null && !entityTypeNegated) {
+            if (entityType.startsWith("#")) {
+                return -1L;
+            }
             return typeBit(entityType);
         }
         if (base == SelectorBase.ALL_PLAYERS || base == SelectorBase.NEAREST_PLAYER || base == SelectorBase.RANDOM_PLAYER) {
@@ -134,11 +193,18 @@ public record SelectorPlan(
 
     public static long typeBit(String entityType) {
         String normalized = normalizeEntityType(entityType);
+        if (normalized == null || normalized.startsWith("#")) {
+            return -1L;
+        }
         return 1L << (Math.floorMod(normalized.hashCode(), 63));
     }
 
     public static String normalizeEntityType(String raw) {
         if (raw == null) return null;
+        if (raw.startsWith("#")) {
+            String rest = raw.substring(1);
+            return "#" + (rest.indexOf(':') >= 0 ? rest : "minecraft:" + rest);
+        }
         return raw.indexOf(':') >= 0 ? raw : "minecraft:" + raw;
     }
 
@@ -148,7 +214,7 @@ public record SelectorPlan(
         if (s.equals("@s")) return SELF;
         if (!s.startsWith("@")) {
             return new SelectorPlan(SelectorBase.NAMED_ENTITY, null, false, Set.of(), Set.of(),
-                    null, null, 1, SelectorSort.ARBITRARY, Map.of(), s, s);
+                    null, null, 1, SelectorSort.ARBITRARY, Map.of(), s, s, 0);
         }
         if (s.length() < 2) {
             throw new IllegalArgumentException("Invalid selector: " + s);
@@ -174,7 +240,7 @@ public record SelectorPlan(
         };
         if (s.length() == 2) {
             return new SelectorPlan(base, null, false, Set.of(), Set.of(),
-                    null, null, defaultLimit, defaultSort, Map.of(), null, s);
+                    null, null, defaultLimit, defaultSort, Map.of(), null, s, 0);
         }
         if (s.charAt(2) != '[' || s.charAt(s.length() - 1) != ']') {
             throw new IllegalArgumentException("Malformed selector arguments: " + s);
@@ -190,6 +256,7 @@ public record SelectorPlan(
         SelectorSort sort = defaultSort;
         Map<String, ScoreRange> scores = new LinkedHashMap<>();
         String named = null;
+        int extraFlags = 0;
 
         if (!argsBody.isEmpty()) {
             for (String entry : splitTopLevelCommas(argsBody)) {
@@ -208,8 +275,13 @@ public record SelectorPlan(
                         }
                     }
                     case "tag" -> {
-                        if (v.startsWith("!")) excTags.add(v.substring(1));
-                        else if (!v.isEmpty()) reqTags.add(v);
+                        if (v.isEmpty() || v.equals("!")) {
+                            extraFlags |= FILTER_ANY_TAG;
+                        } else if (v.startsWith("!")) {
+                            excTags.add(v.substring(1));
+                        } else {
+                            reqTags.add(v);
+                        }
                     }
                     case "distance" -> {
                         int dots = v.indexOf("..");
@@ -245,14 +317,20 @@ public record SelectorPlan(
                         }
                     }
                     case "name" -> named = v;
-                    default -> {
-                        // Ignore additional selector predicates in v1 plan while preserving rawSelector
-                    }
+                    case "x", "y", "z", "dx", "dy", "dz" -> extraFlags |= FILTER_POS_VOLUME;
+                    case "x_rotation", "y_rotation" -> extraFlags |= FILTER_ROTATION;
+                    case "gamemode" -> extraFlags |= FILTER_GAMEMODE;
+                    case "team" -> extraFlags |= FILTER_TEAM;
+                    case "level" -> extraFlags |= FILTER_LEVEL;
+                    case "nbt" -> extraFlags |= FILTER_NBT;
+                    case "predicate" -> extraFlags |= FILTER_PREDICATE;
+                    case "advancements" -> extraFlags |= FILTER_ADVANCEMENTS;
+                    default -> extraFlags |= FILTER_OPAQUE;
                 }
             }
         }
         return new SelectorPlan(base, entityType, entityTypeNegated, reqTags, excTags,
-                minDist, maxDist, limit, sort, scores, named, s);
+                minDist, maxDist, limit, sort, scores, named, s, extraFlags);
     }
 
     private static java.util.List<String> splitTopLevelCommas(String s) {

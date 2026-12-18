@@ -440,6 +440,30 @@ public final class MockWorld {
                 if (val == null || !sf.getValue().matches(val)) return false;
             }
         }
+        if ((plan.extraFilterFlags() & SelectorPlan.FILTER_GAMEMODE) != 0) {
+            String raw = plan.rawSelector();
+            int lb = raw.indexOf('[');
+            int rb = raw.lastIndexOf(']');
+            if (lb >= 0 && rb > lb) {
+                for (String part : raw.substring(lb + 1, rb).split(",")) {
+                    String trimmed = part.trim();
+                    if (trimmed.startsWith("gamemode=")) {
+                        String val = trimmed.substring("gamemode=".length()).trim();
+                        boolean neg = val.startsWith("!");
+                        String gm = neg ? val.substring(1) : val;
+                        int expected = switch (gm.toLowerCase(java.util.Locale.ROOT)) {
+                            case "survival" -> 0;
+                            case "creative" -> 1;
+                            case "adventure" -> 2;
+                            case "spectator" -> 3;
+                            default -> -1;
+                        };
+                        boolean eq = expected >= 0 && e.gameMode() == expected;
+                        if (neg ? eq : !eq) return false;
+                    }
+                }
+            }
+        }
         return true;
     }
 
@@ -979,6 +1003,19 @@ public final class MockWorld {
             case 2 -> (int) ((dayTime / 24000L) % 2147483647L);
             default -> 0;
         };
+    }
+
+    /**
+     * Exact Vanilla {@code DimensionType.getTeleportationScale(fromDim, toDim)}:
+     * Overworld (1.0) &rarr; Nether (8.0) returns {@code 0.125}; Nether &rarr; Overworld returns {@code 8.0}.
+     */
+    public static double dimensionCoordScale(String fromDim, String toDim) {
+        if (fromDim == null || toDim == null || fromDim.equals(toDim)) {
+            return 1.0;
+        }
+        double fromScale = "minecraft:the_nether".equals(fromDim) ? 8.0 : 1.0;
+        double toScale = "minecraft:the_nether".equals(toDim) ? 8.0 : 1.0;
+        return fromScale / toScale;
     }
 
     public Integer nextRandom(int min, int max, boolean hasMin, boolean hasMax, String seqId) {

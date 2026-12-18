@@ -22,6 +22,7 @@ import org.objectweb.asm.Type;
 import java.lang.invoke.MutableCallSite;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -171,7 +172,7 @@ public final class McfBytecodeCompiler {
             }
         }
 
-        // Single-op function (e.g., giant Switch, guarded Switch, or giant ForEachEntity/If)
+        // Single-op function (e.g., giant Switch, guarded Switch, or giant Loop)
         try {
             CompiledArtifact single = compileLowered(full, resolver);
             int entrySize = single.methodBytecodeSizes().getOrDefault(single.entryMethodName(), 0);
@@ -179,36 +180,51 @@ public final class McfBytecodeCompiler {
                 return single;
             }
         } catch (MethodTooLargeException ignored) {
-            // Fall through to switch/wrapper splitting
+            // Fall through to switch/loop splitting
         }
 
-        // Unwrap `Switch` or `If(guard, Switch)` or `If(outerGuard, If(HasState, Switch))`!
         if (fn.body().ops().size() == 1) {
             IrOp root = fn.body().ops().get(0);
-            if (root instanceof IrOp.Switch sw && sw.cases().size() >= 2) {
-                return compileSplitSwitch(fn, null, sw, pack, lowerer, effects, liveness, snapshots, resolver, full);
+            SwitchWrapper swWrap = extractSwitchWrapper(root);
+            if (swWrap != null) {
+                return compileSplitSwitch(fn, swWrap, pack, lowerer, effects, liveness, snapshots, resolver, full);
             }
-            if (root instanceof IrOp.If g && g.elseBody().isEmpty() && g.thenBody().ops().size() == 1) {
-                IrOp inner = g.thenBody().ops().get(0);
-                if (inner instanceof IrOp.Switch sw && sw.cases().size() >= 2) {
-                    return compileSplitSwitch(fn, g.cond(), sw, pack, lowerer, effects, liveness, snapshots, resolver, full);
-                }
-                if (inner instanceof IrOp.If g2 && g2.elseBody().isEmpty() && g2.thenBody().ops().size() == 1
-                        && g2.thenBody().ops().get(0) instanceof IrOp.Switch sw && sw.cases().size() >= 2) {
-                    Expr combinedGuard = Expr.and(g.cond(), g2.cond());
-                    return compileSplitSwitch(fn, combinedGuard, sw, pack, lowerer, effects, liveness, snapshots, resolver, full);
+            if (root instanceof IrOp.Loop loop) {
+                CompiledArtifact splitLoop = tryCompileSplitLoop(fn, loop, pack, lowerer, effects, liveness, snapshots, resolver, full);
+                if (splitLoop != null) {
+                    return splitLoop;
                 }
             }
         }
         return compileLowered(full, resolver);
     }
 
+    private record SwitchWrapper(Expr guard, boolean guardCountsQuota, IrOp.Switch sw, int guardLine) {}
+
+    private static SwitchWrapper extractSwitchWrapper(IrOp root) {
+        if (root instanceof IrOp.Switch sw && sw.cases().size() >= 2) {
+            return new SwitchWrapper(null, false, sw, sw.sourceLine());
+        }
+        if (root instanceof IrOp.If g && g.elseBody().isEmpty() && g.thenBody().ops().size() == 1) {
+            IrOp inner = g.thenBody().ops().get(0);
+            if (inner instanceof IrOp.Switch sw && sw.cases().size() >= 2) {
+                return new SwitchWrapper(g.cond(), g.countsQuota(), sw, g.sourceLine());
+            }
+            if (inner instanceof IrOp.If g2 && g2.elseBody().isEmpty() && g2.thenBody().ops().size() == 1
+                    && !g2.countsQuota()
+                    && g2.thenBody().ops().get(0) instanceof IrOp.Switch sw && sw.cases().size() >= 2) {
+                Expr combinedGuard = Expr.and(g.cond(), g2.cond());
+                return new SwitchWrapper(combinedGuard, g.countsQuota(), sw, g.sourceLine());
+            }
+        }
+        return null;
+    }
+
     // ---- Generic Oversized Switch Range-Partitioned Binary Dispatch ----
 
     private CompiledArtifact compileSplitSwitch(
             IrFunction fn,
-            Expr optionalGuard,
-            IrOp.Switch sw,
+            SwitchWrapper swWrap,
             IrPack pack,
             SemanticToCfgLowerer lowerer,
             EffectAnalyzer effects,
@@ -217,23 +233,111 @@ public final class McfBytecodeCompiler {
             CallSiteResolver resolver,
             LoweredFunction fullLowered
     ) {
+        boolean isMacro = fn.kind() == FunctionKind.STRUCTURED_MACRO;
+        String entryName = isMacro ? "runMacro" : "run";
+        String methodDesc = isMacro ? abi.macroMethodDesc() : abi.plainMethodDesc();
+        String className = makeClassName(fn.id());
+
+        ConstPool.Builder sharedPool = ConstPool.builder();
+        ClassWriter cw = new SafeClassWriter();
+        cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+        cw.visitSource(fn.sourceFile(), null);
+
+        emitSplitSwitchIntoClass(cw, ACC_PUBLIC | ACC_STATIC, className, entryName, "chunk$sw$",
+                methodDesc, isMacro, fn, List.of(), swWrap, pack, lowerer, effects, liveness, snapshots, resolver, sharedPool);
+
+        cw.visitEnd();
+        byte[] bytes = cw.toByteArray();
+        Map<String, Integer> sizes = HiddenClassLoader.measureMethodBytecodeSizes(bytes);
+        return new CompiledArtifact(fn.id(), className, entryName, isMacro, bytes, sharedPool.build(), fullLowered, sizes.size(), sizes);
+    }
+
+    private CompiledArtifact compileSplitSwitch(
+            IrFunction fn,
+            List<IrOp> prologueOps,
+            SwitchWrapper swWrap,
+            IrPack pack,
+            SemanticToCfgLowerer lowerer,
+            EffectAnalyzer effects,
+            ContextLivenessAnalysis liveness,
+            SelectorAliasAnalysis.SnapshotAnalysis snapshots,
+            CallSiteResolver resolver,
+            LoweredFunction fullLowered
+    ) {
+        boolean isMacro = fn.kind() == FunctionKind.STRUCTURED_MACRO;
+        String entryName = isMacro ? "runMacro" : "run";
+        String methodDesc = isMacro ? abi.macroMethodDesc() : abi.plainMethodDesc();
+        String className = makeClassName(fn.id());
+
+        ConstPool.Builder sharedPool = ConstPool.builder();
+        ClassWriter cw = new SafeClassWriter();
+        cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+        cw.visitSource(fn.sourceFile(), null);
+
+        emitSplitSwitchIntoClass(cw, ACC_PUBLIC | ACC_STATIC, className, entryName, "chunk$sw$",
+                methodDesc, isMacro, fn, prologueOps, swWrap, pack, lowerer, effects, liveness, snapshots, resolver, sharedPool);
+
+        cw.visitEnd();
+        byte[] bytes = cw.toByteArray();
+        Map<String, Integer> sizes = HiddenClassLoader.measureMethodBytecodeSizes(bytes);
+        return new CompiledArtifact(fn.id(), className, entryName, isMacro, bytes, sharedPool.build(), fullLowered, sizes.size(), sizes);
+    }
+
+    /**
+     * Emits an oversized {@link IrOp.Switch} (optionally preceded by pure replayable prologue ops and an outer guard)
+     * as a binary-search bucket dispatcher inside {@code cw}:
+     * <ul>
+     *   <li>Evaluates the scrutinee ONCE into a local and passes it to at most ONE bucket helper method</li>
+     *   <li>Charges switch quota ONCE in the dispatcher (never duplicated per bucket)</li>
+     *   <li>Preserves {@code sw.defaultBody()} for BOTH out-of-range keys AND in-range gap keys</li>
+     *   <li>Exclusively dispatches to one bucket so mutating the scrutinee in case A can NEVER fall through to case B</li>
+     * </ul>
+     */
+    private void emitSplitSwitchIntoClass(
+            ClassWriter cw,
+            int access,
+            String className,
+            String methodName,
+            String helperPrefix,
+            String methodDesc,
+            boolean isMacro,
+            IrFunction fn,
+            List<IrOp> prologueOps,
+            SwitchWrapper swWrap,
+            IrPack pack,
+            SemanticToCfgLowerer lowerer,
+            EffectAnalyzer effects,
+            ContextLivenessAnalysis liveness,
+            SelectorAliasAnalysis.SnapshotAnalysis snapshots,
+            CallSiteResolver resolver,
+            ConstPool.Builder sharedPool
+    ) {
+        IrOp.Switch sw = swWrap.sw();
+        List<IrOp.SwitchCase> sortedCases = new ArrayList<>(sw.cases());
+        sortedCases.sort(Comparator.comparingInt(IrOp.SwitchCase::key));
+
+        int maxLoc = findMaxLocalIdOp(sw);
+        for (IrOp p : prologueOps) maxLoc = Math.max(maxLoc, findMaxLocalIdOp(p));
+        int scrutParamLocalId = maxLoc + 1;
+        int matchedFlagLocalId = maxLoc + 2;
+
         List<List<IrOp.SwitchCase>> buckets = new ArrayList<>();
-        int initSize = Math.max(1, Math.min(48, sw.cases().size() / 2));
-        for (int i = 0; i < sw.cases().size(); i += initSize) {
-            buckets.add(sw.cases().subList(i, Math.min(sw.cases().size(), i + initSize)));
+        int initSize = Math.max(1, Math.min(48, sortedCases.size() / 2));
+        for (int i = 0; i < sortedCases.size(); i += initSize) {
+            buckets.add(sortedCases.subList(i, Math.min(sortedCases.size(), i + initSize)));
         }
 
+        String bucketDesc = methodDesc.substring(0, methodDesc.length() - 2) + "I)Z";
         List<LoweredFunction> loweredBuckets = new ArrayList<>();
         List<int[]> bucketRanges = new ArrayList<>();
         for (int b = 0; b < buckets.size(); b++) {
             List<IrOp.SwitchCase> slice = buckets.get(b);
-            IrOp.Switch subSw = new IrOp.Switch(sw.scrutinee(), slice, Region.EMPTY, sw.sourceLine());
-            LoweredFunction lf = lowerer.lower(fn.withBody(Region.of(subSw)), pack, effects, liveness, snapshots);
+            LoweredFunction lf = lowerSwitchBucket(fn, prologueOps, sw.sourceLine(), slice,
+                    scrutParamLocalId, matchedFlagLocalId, pack, lowerer, effects, liveness, snapshots);
             if (slice.size() > 1) {
                 boolean oversized;
                 try {
-                    CompiledArtifact probe = compileLowered(lf, resolver);
-                    int sz = probe.methodBytecodeSizes().getOrDefault(probe.entryMethodName(), 0);
+                    int sz = probeHelperBytecodeSize(bucketDesc, isMacro, lf, resolver, scrutParamLocalId, matchedFlagLocalId);
                     oversized = sz > splitBudgetBytes;
                 } catch (MethodTooLargeException tooLarge) {
                     oversized = true;
@@ -250,6 +354,224 @@ public final class McfBytecodeCompiler {
             bucketRanges.add(new int[]{slice.get(0).key(), slice.get(slice.size() - 1).key()});
         }
 
+        List<String> bucketNames = new ArrayList<>(loweredBuckets.size());
+        for (int i = 0; i < loweredBuckets.size(); i++) {
+            String name = helperPrefix + i;
+            emitLoweredMethod(cw, ACC_PRIVATE | ACC_STATIC, name, bucketDesc, isMacro, loweredBuckets.get(i),
+                    sharedPool, resolver, scrutParamLocalId, matchedFlagLocalId, false);
+            bucketNames.add(name);
+        }
+
+        String defaultMethodName = null;
+        if (!sw.defaultBody().isEmpty()) {
+            defaultMethodName = helperPrefix + "default";
+            List<IrOp> defOps = new ArrayList<>(prologueOps.size() + sw.defaultBody().ops().size());
+            defOps.addAll(prologueOps);
+            defOps.addAll(sw.defaultBody().ops());
+            LoweredFunction defLf = lowerer.lower(fn.withBody(new Region(defOps)), pack, effects, liveness, snapshots);
+            emitLoweredMethod(cw, ACC_PRIVATE | ACC_STATIC, defaultMethodName, methodDesc, isMacro, defLf,
+                    sharedPool, resolver, -1, -1, false);
+        }
+
+        // Emit dispatcher method: replay prologue (if any), check guard, charge quota ONCE, evaluate scrutinee ONCE, binary-search!
+        Map<Integer, ValueType> dispLocals = new LinkedHashMap<>();
+        boolean prologueModifiesCtx = false;
+        for (IrOp p : prologueOps) {
+            if (p instanceof IrOp.WriteState ws) {
+                if (ws.target() instanceof StateLoc.Local l) dispLocals.put(l.id(), l.type());
+                else if (ws.target() instanceof StateLoc.Ctx) prologueModifiesCtx = true;
+            }
+        }
+        LoweredFunction dummyLf = new LoweredFunction(fn.id(), fn.kind(), fn.params(), fn.sourceFile(),
+                List.of(), dispLocals, prologueModifiesCtx ? 1 : 0, 0, 0, StateLoc.CTX_ALL_MASK, 0, List.of(), List.of(), false);
+        MethodVisitor mv = cw.visitMethod(access, methodName, methodDesc, null, null);
+        mv.visitCode();
+        LocalLayout layout = new LocalLayout(isMacro, dummyLf, -1);
+        int paramNamesCid = sharedPool.add(fn.params().stream().map(MacroParamSchema::name).toList());
+        Label exitLbl = new Label();
+        Label defaultLbl = defaultMethodName != null ? new Label() : exitLbl;
+        MethodEmitCtx emitCtx = new MethodEmitCtx(mv, dummyLf, layout, sharedPool, resolver, new Label[]{exitLbl}, isMacro, paramNamesCid, -1, false);
+
+        // Zero-init any prologue locals used in dispatcher guard/scrutinee
+        for (var e : layout.irLocals.entrySet()) {
+            LocalSlotInfo info = e.getValue();
+            switch (info.type()) {
+                case INT, BOOL -> { mv.visitInsn(ICONST_0); mv.visitVarInsn(ISTORE, info.jvmSlot()); }
+                case DOUBLE -> { mv.visitInsn(DCONST_0); mv.visitVarInsn(DSTORE, info.jvmSlot()); }
+                case FLOAT -> { mv.visitInsn(FCONST_0); mv.visitVarInsn(FSTORE, info.jvmSlot()); }
+                default -> { mv.visitInsn(ACONST_NULL); mv.visitVarInsn(ASTORE, info.jvmSlot()); }
+            }
+        }
+        if (prologueModifiesCtx) {
+            emitCtxSave(emitCtx, 0, StateLoc.CTX_ALL_MASK);
+        }
+        for (IrOp p : prologueOps) {
+            if (p instanceof IrOp.WriteState ws) {
+                emitWriteState(emitCtx, new LoweredInst.WriteStateInst(ws.target(), ws.value(), -1, false, ws.sourceLine()));
+            }
+        }
+
+        if (swWrap.guard() != null) {
+            if (swWrap.guardCountsQuota()) {
+                emitQuotaCheck(emitCtx, new LoweredInst.QuotaCheck(1, 0, true, false, swWrap.guardLine()));
+            }
+            Label passLbl = new Label();
+            emitBranchOnExpr(emitCtx, swWrap.guard(), passLbl, exitLbl);
+            mv.visitLabel(passLbl);
+        }
+
+        // Charge the switch's quota ONCE!
+        emitQuotaCheck(emitCtx, new LoweredInst.QuotaCheck(1, 0, true, false, sw.sourceLine()));
+
+        int valLocal = layout.scratchInt0;
+        emitExprAsInt(emitCtx, sw.scrutinee());
+        mv.visitVarInsn(ISTORE, valLocal);
+
+        // Restore entry Ctx before invoking bucket/default helpers so their own prologue replay computes identical Ctx ONCE!
+        if (prologueModifiesCtx) {
+            emitCtxRestore(emitCtx, 0, StateLoc.CTX_ALL_MASK);
+        }
+
+        emitBinaryBucketDispatch(mv, className, bucketDesc, isMacro, valLocal, bucketNames, bucketRanges,
+                0, bucketNames.size() - 1, defaultLbl, exitLbl);
+
+        if (defaultMethodName != null) {
+            mv.visitLabel(defaultLbl);
+            pushMethodParams(mv, isMacro);
+            mv.visitMethodInsn(INVOKESTATIC, className, defaultMethodName, methodDesc, false);
+        }
+
+        mv.visitLabel(exitLbl);
+        mv.visitInsn(RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+    }
+
+    private LoweredFunction lowerSwitchBucket(
+            IrFunction fn,
+            List<IrOp> prologueOps,
+            int sourceLine,
+            List<IrOp.SwitchCase> slice,
+            int scrutParamLocalId,
+            int matchedFlagLocalId,
+            IrPack pack,
+            SemanticToCfgLowerer lowerer,
+            EffectAnalyzer effects,
+            ContextLivenessAnalysis liveness,
+            SelectorAliasAnalysis.SnapshotAnalysis snapshots
+    ) {
+        StateLoc.Local scrutLoc = new StateLoc.Local(scrutParamLocalId, ValueType.INT);
+        StateLoc.Local matchedLoc = new StateLoc.Local(matchedFlagLocalId, ValueType.BOOL);
+        IrOp setMatched = new IrOp.WriteState(matchedLoc, Expr.TRUE, false, sourceLine);
+        IrOp setUnmatched = new IrOp.WriteState(matchedLoc, Expr.FALSE, false, sourceLine);
+        IrOp.Switch subSw = new IrOp.Switch(new Expr.Load(scrutLoc, ValueType.INT), slice, Region.of(setUnmatched), sourceLine);
+        List<IrOp> bodyOps = new ArrayList<>(prologueOps.size() + 2);
+        bodyOps.addAll(prologueOps);
+        bodyOps.add(setMatched);
+        bodyOps.add(subSw);
+        LoweredFunction lf = lowerer.lower(fn.withBody(new Region(bodyOps)), pack, effects, liveness, snapshots);
+        return stripEntrySwitchQuota(lf);
+    }
+
+    private static LoweredFunction stripEntrySwitchQuota(LoweredFunction lf) {
+        List<BasicBlock> blocks = lf.blocks();
+        if (blocks.isEmpty()) return lf;
+        BasicBlock entry = blocks.get(0);
+        List<LoweredInst> insts = entry.instructions();
+        int swIdx = -1;
+        for (int i = insts.size() - 1; i >= 0; i--) {
+            if (insts.get(i) instanceof LoweredInst.SwitchInst) {
+                swIdx = i;
+                break;
+            }
+        }
+        if (swIdx <= 0 || !(insts.get(swIdx - 1) instanceof LoweredInst.QuotaCheck)) {
+            return lf;
+        }
+        List<LoweredInst> trimmed = new ArrayList<>(insts.size() - 1);
+        for (int i = 0; i < insts.size(); i++) {
+            if (i != swIdx - 1) trimmed.add(insts.get(i));
+        }
+        List<BasicBlock> newBlocks = new ArrayList<>(blocks);
+        newBlocks.set(0, new BasicBlock(entry.id(), trimmed));
+        return new LoweredFunction(lf.id(), lf.kind(), lf.params(), lf.sourceFile(),
+                lf.promotedSlots(), lf.localTypes(), lf.ctxSaveSlotCount(), lf.forkLoopCount(),
+                lf.loopCount(), lf.liveInCtxMask(), lf.exitBlockId(), newBlocks,
+                lf.rawTemplateLines(), lf.containsOpaqueBarrier());
+    }
+
+    private int probeHelperBytecodeSize(
+            String desc, boolean isMacro, LoweredFunction lf, CallSiteResolver resolver,
+            int extraIntParamIrLocal, int returnIntIrLocal
+    ) {
+        ConstPool.Builder pool = ConstPool.builder();
+        ClassWriter cw = new SafeClassWriter();
+        cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, "com/mcfjit/jit/gen/Probe$Tmp", null, "java/lang/Object", null);
+        emitLoweredMethod(cw, ACC_PRIVATE | ACC_STATIC, "probe", desc, isMacro, lf, pool, resolver,
+                extraIntParamIrLocal, returnIntIrLocal, false);
+        cw.visitEnd();
+        return HiddenClassLoader.measureMethodBytecodeSizes(cw.toByteArray()).getOrDefault("probe", 0);
+    }
+
+    private static void emitBinaryBucketDispatch(
+            MethodVisitor mv, String className, String bucketDesc, boolean isMacro, int valLocal,
+            List<String> bucketNames, List<int[]> bucketRanges, int lo, int hi, Label defaultLbl, Label exitLbl
+    ) {
+        if (lo > hi) {
+            mv.visitJumpInsn(GOTO, defaultLbl);
+            return;
+        }
+        if (lo == hi) {
+            int[] range = bucketRanges.get(lo);
+            mv.visitVarInsn(ILOAD, valLocal);
+            pushInt(mv, range[0]);
+            mv.visitJumpInsn(IF_ICMPLT, defaultLbl);
+            mv.visitVarInsn(ILOAD, valLocal);
+            pushInt(mv, range[1]);
+            mv.visitJumpInsn(IF_ICMPGT, defaultLbl);
+            pushMethodParams(mv, isMacro);
+            mv.visitVarInsn(ILOAD, valLocal);
+            mv.visitMethodInsn(INVOKESTATIC, className, bucketNames.get(lo), bucketDesc, false);
+            mv.visitJumpInsn(IFNE, exitLbl);
+            mv.visitJumpInsn(GOTO, defaultLbl);
+            return;
+        }
+        int mid = (lo + hi) >>> 1;
+        int splitKey = bucketRanges.get(mid)[1];
+        Label rightLbl = new Label();
+        mv.visitVarInsn(ILOAD, valLocal);
+        pushInt(mv, splitKey);
+        mv.visitJumpInsn(IF_ICMPGT, rightLbl);
+        emitBinaryBucketDispatch(mv, className, bucketDesc, isMacro, valLocal, bucketNames, bucketRanges, lo, mid, defaultLbl, exitLbl);
+        mv.visitLabel(rightLbl);
+        emitBinaryBucketDispatch(mv, className, bucketDesc, isMacro, valLocal, bucketNames, bucketRanges, mid + 1, hi, defaultLbl, exitLbl);
+    }
+
+    // ---- Oversized Loop Body Splitting (Codex P1 #14) ----
+
+    private record LoopStep(
+            boolean isCtrlStep,
+            List<IrOp> ops,
+            boolean modifiesCtx
+    ) {}
+
+    private CompiledArtifact tryCompileSplitLoop(
+            IrFunction fn,
+            IrOp.Loop loop,
+            IrPack pack,
+            SemanticToCfgLowerer lowerer,
+            EffectAnalyzer effects,
+            ContextLivenessAnalysis liveness,
+            SelectorAliasAnalysis.SnapshotAnalysis snapshots,
+            CallSiteResolver resolver,
+            LoweredFunction fullLowered
+    ) {
+        List<IrOp> bodyOps = loop.body().ops();
+        if (bodyOps.size() < 2) return null;
+        // Require no live IR locals crossing step boundaries inside the loop body
+        List<LoopStep> steps = partitionLoopBody(bodyOps);
+        if (steps == null || steps.size() < 2) return null;
+
         boolean isMacro = fn.kind() == FunctionKind.STRUCTURED_MACRO;
         String entryName = isMacro ? "runMacro" : "run";
         String methodDesc = isMacro ? abi.macroMethodDesc() : abi.plainMethodDesc();
@@ -260,39 +582,8 @@ public final class McfBytecodeCompiler {
         cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
         cw.visitSource(fn.sourceFile(), null);
 
-        List<String> bucketNames = new ArrayList<>(loweredBuckets.size());
-        for (int i = 0; i < loweredBuckets.size(); i++) {
-            String name = "chunk$sw$" + i;
-            emitLoweredMethod(cw, name, methodDesc, isMacro, loweredBuckets.get(i), sharedPool, resolver);
-            bucketNames.add(name);
-        }
-
-        // Emit entry method: check optional guard, evaluate scrutinee once, binary-search buckets!
-        LoweredFunction dummyLf = new LoweredFunction(fn.id(), fn.kind(), fn.params(), fn.sourceFile(),
-                List.of(), Map.of(), 0, 0, 0, StateLoc.CTX_ALL_MASK, 0, List.of(), List.of(), false);
-        MethodVisitor mv = cw.visitMethod(ACC_PUBLIC | ACC_STATIC, entryName, methodDesc, null, null);
-        mv.visitCode();
-        LocalLayout layout = new LocalLayout(isMacro, dummyLf);
-        int paramNamesCid = sharedPool.add(fn.params().stream().map(MacroParamSchema::name).toList());
-        MethodEmitCtx emitCtx = new MethodEmitCtx(mv, dummyLf, layout, sharedPool, resolver, new Label[0], isMacro, paramNamesCid);
-
-        Label exitLbl = new Label();
-        if (optionalGuard != null) {
-            Label passLbl = new Label();
-            emitBranchOnExpr(emitCtx, optionalGuard, passLbl, exitLbl);
-            mv.visitLabel(passLbl);
-        }
-
-        int valLocal = layout.scratchInt0;
-        emitExprAsInt(emitCtx, sw.scrutinee());
-        mv.visitVarInsn(ISTORE, valLocal);
-
-        emitBinaryBucketDispatch(mv, className, methodDesc, isMacro, valLocal, bucketNames, bucketRanges, 0, bucketNames.size() - 1, exitLbl);
-
-        mv.visitLabel(exitLbl);
-        mv.visitInsn(RETURN);
-        mv.visitMaxs(0, 0);
-        mv.visitEnd();
+        emitSplitLoopIntoClass(cw, ACC_PUBLIC | ACC_STATIC, className, entryName, "loop$",
+                methodDesc, isMacro, fn, loop, steps, pack, lowerer, effects, liveness, snapshots, resolver, sharedPool);
 
         cw.visitEnd();
         byte[] bytes = cw.toByteArray();
@@ -300,72 +591,307 @@ public final class McfBytecodeCompiler {
         return new CompiledArtifact(fn.id(), className, entryName, isMacro, bytes, sharedPool.build(), fullLowered, sizes.size(), sizes);
     }
 
-    private static void emitBinaryBucketDispatch(
-            MethodVisitor mv, String className, String methodDesc, boolean isMacro, int valLocal,
-            List<String> bucketNames, List<int[]> bucketRanges, int lo, int hi, Label exitLbl
+    private static List<LoopStep> partitionLoopBody(List<IrOp> bodyOps) {
+        int n = bodyOps.size();
+        // Check backward liveness of IR locals across bodyOps: if any IR local is live across a loop-body
+        // statement boundary (or across the loop backedge), don't split across that boundary!
+        Set<Integer> anyFree = new HashSet<>();
+        for (IrOp op : bodyOps) collectOpFreeUsedLocals(op, anyFree);
+        Set<Integer> anyWritten = new HashSet<>();
+        collectAllWrittenLocals(new Region(bodyOps), anyWritten);
+        if (!anyFree.isEmpty() && !anyWritten.isEmpty()) {
+            // Check if any local written in one op is read by another op
+            for (int i = 0; i < n; i++) {
+                Set<Integer> w = new HashSet<>();
+                collectAllWrittenLocals(Region.of(bodyOps.get(i)), w);
+                if (w.isEmpty()) continue;
+                for (int j = 0; j < n; j++) {
+                    if (j == i) continue;
+                    Set<Integer> u = new HashSet<>();
+                    collectOpFreeUsedLocals(bodyOps.get(j), u);
+                    for (int lid : w) {
+                        if (u.contains(lid)) return null;
+                    }
+                }
+            }
+        }
+
+        List<LoopStep> steps = new ArrayList<>();
+        List<IrOp> curRun = new ArrayList<>();
+        int curRunCtxMask = 0;
+        for (IrOp op : bodyOps) {
+            boolean hasCtrl = opContainsLoopControl(op);
+            int modCtx = opMayModifyOutgoingCtxMask(op);
+            if (hasCtrl) {
+                if (!curRun.isEmpty()) {
+                    steps.add(new LoopStep(false, List.copyOf(curRun), curRunCtxMask != 0));
+                    curRun.clear();
+                    curRunCtxMask = 0;
+                }
+                steps.add(new LoopStep(true, List.of(op), modCtx != 0 || opWritesAnyCtx(op)));
+            } else {
+                curRun.add(op);
+                curRunCtxMask |= modCtx;
+            }
+        }
+        if (!curRun.isEmpty()) {
+            steps.add(new LoopStep(false, List.copyOf(curRun), curRunCtxMask != 0));
+        }
+        return steps;
+    }
+
+    private static boolean opContainsLoopControl(IrOp op) {
+        if (op instanceof IrOp.LoopControl) return true;
+        if (op instanceof IrOp.Loop) return false; // inner Loop owns its own LoopControls
+        for (Region child : op.childRegions()) {
+            for (IrOp c : child.ops()) {
+                if (opContainsLoopControl(c)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean opWritesAnyCtx(IrOp op) {
+        if (op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Ctx) return true;
+        for (Region child : op.childRegions()) {
+            for (IrOp c : child.ops()) if (opWritesAnyCtx(c)) return true;
+        }
+        return false;
+    }
+
+    private void emitSplitLoopIntoClass(
+            ClassWriter cw,
+            int access,
+            String className,
+            String methodName,
+            String helperPrefix,
+            String methodDesc,
+            boolean isMacro,
+            IrFunction fn,
+            IrOp.Loop loop,
+            List<LoopStep> steps,
+            IrPack pack,
+            SemanticToCfgLowerer lowerer,
+            EffectAnalyzer effects,
+            ContextLivenessAnalysis liveness,
+            SelectorAliasAnalysis.SnapshotAnalysis snapshots,
+            CallSiteResolver resolver,
+            ConstPool.Builder sharedPool
     ) {
-        if (lo > hi) {
-            mv.visitJumpInsn(GOTO, exitLbl);
-            return;
+        String intRetDesc = methodDesc.substring(0, methodDesc.length() - 1) + "I";
+        record EmittedStep(boolean isCtrl, List<String> chunkNames, boolean reloadCtx) {}
+        List<EmittedStep> emitted = new ArrayList<>(steps.size());
+        int seq = 0;
+
+        for (LoopStep step : steps) {
+            if (!step.isCtrlStep()) {
+                List<String> chunkNames = emitStraightLineChunksIntoClass(
+                        cw, className, helperPrefix + "seg$" + (seq++) + "$",
+                        methodDesc, isMacro, fn, step.ops(), step.modifiesCtx(),
+                        pack, lowerer, effects, liveness, snapshots, resolver, sharedPool);
+                emitted.add(new EmittedStep(false, chunkNames, step.modifiesCtx()));
+            } else {
+                IrOp ctrlOp = step.ops().get(0);
+                int ctrlLocalId = findMaxLocalIdOp(ctrlOp) + 1;
+                StateLoc.Local ctrlLoc = new StateLoc.Local(ctrlLocalId, ValueType.INT);
+                IrOp rewritten = rewriteLoopControlsToCode(ctrlOp, ctrlLoc);
+                IrOp.Loop wrapperLoop = new IrOp.Loop(
+                        Region.of(rewritten, new IrOp.LoopControl(IrOp.ControlKind.BREAK, false, ctrlOp.sourceLine())),
+                        1, true, ctrlOp.sourceLine());
+                Region ctrlRegion = Region.of(
+                        new IrOp.WriteState(ctrlLoc, Expr.ZERO_INT, false, ctrlOp.sourceLine()),
+                        wrapperLoop);
+                LoweredFunction ctrlLf = stripSyntheticLoopQuota(
+                        lowerer.lower(fn.withBody(ctrlRegion), pack, effects, liveness, snapshots));
+                String ctrlName = helperPrefix + "ctrl$" + (seq++);
+                emitLoweredMethod(cw, ACC_PRIVATE | ACC_STATIC, ctrlName, intRetDesc, isMacro, ctrlLf,
+                        sharedPool, resolver, -1, ctrlLocalId, step.modifiesCtx());
+                emitted.add(new EmittedStep(true, List.of(ctrlName), step.modifiesCtx()));
+            }
         }
-        if (lo == hi) {
-            int[] range = bucketRanges.get(lo);
-            mv.visitVarInsn(ILOAD, valLocal);
-            pushInt(mv, range[0]);
-            mv.visitJumpInsn(IF_ICMPLT, exitLbl);
-            mv.visitVarInsn(ILOAD, valLocal);
-            pushInt(mv, range[1]);
-            mv.visitJumpInsn(IF_ICMPGT, exitLbl);
-            pushMethodParams(mv, isMacro);
-            mv.visitMethodInsn(INVOKESTATIC, className, bucketNames.get(lo), methodDesc, false);
-            mv.visitJumpInsn(GOTO, exitLbl);
-            return;
+
+        // Emit loop driver method!
+        LoweredFunction dummyLf = new LoweredFunction(fn.id(), fn.kind(), fn.params(), fn.sourceFile(),
+                List.of(), Map.of(), 0, 0, 1, StateLoc.CTX_ALL_MASK, 0, List.of(), List.of(), false);
+        MethodVisitor mv = cw.visitMethod(access, methodName, methodDesc, null, null);
+        mv.visitCode();
+        LocalLayout layout = new LocalLayout(isMacro, dummyLf, -1);
+        int iterFlagSlot = layout.loopIterFlag(0);
+        int ctrlTmpSlot = layout.scratchInt0;
+        String st = abi.execStateInternalName();
+
+        Label headerLbl = new Label();
+        Label afterLoopLbl = new Label();
+        Label exitLbl = new Label();
+        MethodEmitCtx emitCtx = new MethodEmitCtx(mv, dummyLf, layout, sharedPool, resolver, new Label[]{exitLbl}, isMacro, 0, -1, false);
+
+        mv.visitInsn(ICONST_0);
+        mv.visitVarInsn(ISTORE, iterFlagSlot);
+
+        mv.visitLabel(headerLbl);
+        emitQuotaCheck(emitCtx, new LoweredInst.QuotaCheck(loop.quotaWeight(), 0, false, false, loop.sourceLine()));
+
+        for (EmittedStep es : emitted) {
+            if (!es.isCtrl()) {
+                for (String cname : es.chunkNames()) {
+                    pushMethodParams(mv, isMacro);
+                    mv.visitMethodInsn(INVOKESTATIC, className, cname, methodDesc, false);
+                    if (es.reloadCtx()) emitReloadCtxFromMaterialized(mv);
+                    emitCheckLoopReturnAndQuota(mv, st, loop.propagateReturn(), iterFlagSlot, afterLoopLbl, exitLbl);
+                }
+            } else {
+                pushMethodParams(mv, isMacro);
+                mv.visitMethodInsn(INVOKESTATIC, className, es.chunkNames().get(0), intRetDesc, false);
+                mv.visitVarInsn(ISTORE, ctrlTmpSlot);
+                if (es.reloadCtx()) emitReloadCtxFromMaterialized(mv);
+                emitCheckLoopReturnAndQuota(mv, st, loop.propagateReturn(), iterFlagSlot, afterLoopLbl, exitLbl);
+                Label notContinue = new Label();
+                mv.visitVarInsn(ILOAD, ctrlTmpSlot);
+                mv.visitInsn(ICONST_1);
+                mv.visitJumpInsn(IF_ICMPNE, notContinue);
+                mv.visitInsn(ICONST_1);
+                mv.visitVarInsn(ISTORE, iterFlagSlot);
+                mv.visitJumpInsn(GOTO, headerLbl);
+                mv.visitLabel(notContinue);
+                mv.visitVarInsn(ILOAD, ctrlTmpSlot);
+                mv.visitInsn(ICONST_2);
+                mv.visitJumpInsn(IF_ICMPEQ, afterLoopLbl);
+            }
         }
-        int mid = (lo + hi) >>> 1;
-        int splitKey = bucketRanges.get(mid)[1];
-        Label rightLbl = new Label();
-        mv.visitVarInsn(ILOAD, valLocal);
-        pushInt(mv, splitKey);
-        mv.visitJumpInsn(IF_ICMPGT, rightLbl);
-        emitBinaryBucketDispatch(mv, className, methodDesc, isMacro, valLocal, bucketNames, bucketRanges, lo, mid, exitLbl);
-        mv.visitLabel(rightLbl);
-        emitBinaryBucketDispatch(mv, className, methodDesc, isMacro, valLocal, bucketNames, bucketRanges, mid + 1, hi, exitLbl);
+        mv.visitJumpInsn(GOTO, afterLoopLbl);
+
+        mv.visitLabel(afterLoopLbl);
+        mv.visitLabel(exitLbl);
+        mv.visitInsn(RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+    }
+
+    private List<String> emitStraightLineChunksIntoClass(
+            ClassWriter cw,
+            String className,
+            String chunkPrefix,
+            String methodDesc,
+            boolean isMacro,
+            IrFunction fn,
+            List<IrOp> ops,
+            boolean materializeOnExit,
+            IrPack pack,
+            SemanticToCfgLowerer lowerer,
+            EffectAnalyzer effects,
+            ContextLivenessAnalysis liveness,
+            SelectorAliasAnalysis.SnapshotAnalysis snapshots,
+            CallSiteResolver resolver,
+            ConstPool.Builder sharedPool
+    ) {
+        int chunkOpsCount = Math.max(1, Math.min(80, Math.max(1, splitBudgetBytes / 60)));
+        List<int[]> spans = new ArrayList<>();
+        for (int i = 0; i < ops.size(); i += chunkOpsCount) {
+            spans.add(new int[]{i, Math.min(ops.size(), i + chunkOpsCount)});
+        }
+        List<String> names = new ArrayList<>();
+        int idx = 0;
+        for (int s = 0; s < spans.size(); s++) {
+            int lo = spans.get(s)[0], hi = spans.get(s)[1];
+            List<IrOp> slice = ops.subList(lo, hi);
+            LoweredFunction lf = lowerer.lower(fn.withBody(new Region(slice)), pack, effects, liveness, snapshots);
+            if (hi - lo > 1) {
+                boolean oversized;
+                try {
+                    int sz = probeHelperBytecodeSize(methodDesc, isMacro, lf, resolver, -1, -1);
+                    oversized = sz > splitBudgetBytes;
+                } catch (MethodTooLargeException tooLarge) {
+                    oversized = true;
+                }
+                if (oversized) {
+                    int mid = (lo + hi) >>> 1;
+                    spans.set(s, new int[]{lo, mid});
+                    spans.add(s + 1, new int[]{mid, hi});
+                    s--;
+                    continue;
+                }
+            }
+            String name = chunkPrefix + (idx++);
+            emitLoweredMethod(cw, ACC_PRIVATE | ACC_STATIC, name, methodDesc, isMacro, lf,
+                    sharedPool, resolver, -1, -1, materializeOnExit);
+            names.add(name);
+        }
+        // Collapse > 80 chunks via dispatcher tree if huge (keeps loopDriver tiny!)
+        int maxFanout = 80;
+        int lvl = 0;
+        while (names.size() > maxFanout && !materializeOnExit) {
+            List<String> nextLevel = new ArrayList<>();
+            for (int start = 0; start < names.size(); start += maxFanout) {
+                int end = Math.min(names.size(), start + maxFanout);
+                String groupName = chunkPrefix + "g" + lvl + "$" + (start / maxFanout);
+                emitDispatcherMethod(cw, ACC_PRIVATE | ACC_STATIC, className, groupName, methodDesc, isMacro,
+                        names.subList(start, end));
+                nextLevel.add(groupName);
+            }
+            names = nextLevel;
+            lvl++;
+        }
+        return names;
+    }
+
+    private static IrOp rewriteLoopControlsToCode(IrOp op, StateLoc.Local ctrlLoc) {
+        if (op instanceof IrOp.Loop) return op;
+        if (op instanceof IrOp.LoopControl lc) {
+            int code = lc.kind() == IrOp.ControlKind.CONTINUE ? 1 : 2;
+            // Preserve LoopControl's quota charge via countsQuota on the WriteState? No, WriteState(Local) ignores countsQuota;
+            // keep countsQuota on the BREAK LoopControl!
+            return new IrOp.If(Expr.TRUE, Region.of(
+                    new IrOp.WriteState(ctrlLoc, Expr.Const.ofInt(code), false, lc.sourceLine()),
+                    new IrOp.LoopControl(IrOp.ControlKind.BREAK, lc.countsQuota(), lc.sourceLine())
+            ), Region.EMPTY, false, lc.sourceLine());
+        }
+        return op.mapRegions(r -> {
+            List<IrOp> out = new ArrayList<>(r.ops().size());
+            for (IrOp child : r.ops()) out.add(rewriteLoopControlsToCode(child, ctrlLoc));
+            return new Region(out);
+        });
+    }
+
+    private void emitReloadCtxFromMaterialized(MethodVisitor mv) {
+        String st = abi.execStateInternalName();
+        mv.visitVarInsn(ALOAD, L_STATE); mv.visitFieldInsn(GETFIELD, st, "matX", "D"); mv.visitVarInsn(DSTORE, L_X);
+        mv.visitVarInsn(ALOAD, L_STATE); mv.visitFieldInsn(GETFIELD, st, "matY", "D"); mv.visitVarInsn(DSTORE, L_Y);
+        mv.visitVarInsn(ALOAD, L_STATE); mv.visitFieldInsn(GETFIELD, st, "matZ", "D"); mv.visitVarInsn(DSTORE, L_Z);
+        mv.visitVarInsn(ALOAD, L_STATE); mv.visitFieldInsn(GETFIELD, st, "matYaw", "F"); mv.visitVarInsn(FSTORE, L_YAW);
+        mv.visitVarInsn(ALOAD, L_STATE); mv.visitFieldInsn(GETFIELD, st, "matPitch", "F"); mv.visitVarInsn(FSTORE, L_PITCH);
+        mv.visitVarInsn(ALOAD, L_STATE); mv.visitFieldInsn(GETFIELD, st, "matExecutor", "Ljava/lang/Object;");
+        if (!abi.entityInternalName().equals("java/lang/Object")) {
+            mv.visitTypeInsn(CHECKCAST, abi.entityInternalName());
+        }
+        mv.visitVarInsn(ASTORE, L_EXECUTOR);
+        mv.visitVarInsn(ALOAD, L_STATE); mv.visitFieldInsn(GETFIELD, st, "matAnchor", "I"); mv.visitVarInsn(ISTORE, L_FLAGS);
+        mv.visitVarInsn(ALOAD, L_STATE); mv.visitFieldInsn(GETFIELD, st, "matDimension", "Ljava/lang/String;"); mv.visitVarInsn(ASTORE, L_DIM);
+    }
+
+    private static void emitCheckLoopReturnAndQuota(
+            MethodVisitor mv, String st, boolean propagateReturn, int iterFlagSlot, Label afterLoopLbl, Label exitLbl
+    ) {
+        Label notReturned = new Label();
+        mv.visitVarInsn(ALOAD, L_STATE);
+        mv.visitFieldInsn(GETFIELD, st, "hasReturned", "Z");
+        mv.visitJumpInsn(IFEQ, notReturned);
+        if (propagateReturn) {
+            mv.visitJumpInsn(GOTO, exitLbl);
+        } else {
+            mv.visitVarInsn(ILOAD, iterFlagSlot);
+            mv.visitJumpInsn(IFEQ, exitLbl);
+            mv.visitVarInsn(ALOAD, L_STATE);
+            mv.visitInsn(ICONST_0);
+            mv.visitFieldInsn(PUTFIELD, st, "hasReturned", "Z");
+            mv.visitJumpInsn(GOTO, afterLoopLbl);
+        }
+        mv.visitLabel(notReturned);
+        mv.visitVarInsn(ALOAD, L_STATE);
+        mv.visitFieldInsn(GETFIELD, st, "remainingQuota", "I");
+        mv.visitJumpInsn(IFLE, exitLbl);
     }
 
     // ---- Live-Local-Safe Straight-Line Method Splitting ----
-
-    private static List<IrOp> expandLargeSwitches(List<IrOp> ops, int maxPerBucket) {
-        List<IrOp> out = new ArrayList<>(ops.size());
-        for (IrOp op : ops) {
-            if (op instanceof IrOp.Switch sw && sw.cases().size() > maxPerBucket) {
-                addRangeGuardedBuckets(null, sw, maxPerBucket, out);
-            } else if (op instanceof IrOp.If g && g.elseBody().isEmpty() && g.thenBody().ops().size() == 1) {
-                IrOp inner = g.thenBody().ops().get(0);
-                if (inner instanceof IrOp.Switch sw && sw.cases().size() > maxPerBucket) {
-                    addRangeGuardedBuckets(g.cond(), sw, maxPerBucket, out);
-                } else if (inner instanceof IrOp.If g2 && g2.elseBody().isEmpty() && g2.thenBody().ops().size() == 1
-                        && g2.thenBody().ops().get(0) instanceof IrOp.Switch sw && sw.cases().size() > maxPerBucket) {
-                    addRangeGuardedBuckets(Expr.and(g.cond(), g2.cond()), sw, maxPerBucket, out);
-                } else {
-                    out.add(op);
-                }
-            } else {
-                out.add(op);
-            }
-        }
-        return out;
-    }
-
-    private static void addRangeGuardedBuckets(Expr outerGuard, IrOp.Switch sw, int maxPerBucket, List<IrOp> out) {
-        List<IrOp.SwitchCase> cases = sw.cases();
-        for (int i = 0; i < cases.size(); i += maxPerBucket) {
-            List<IrOp.SwitchCase> sub = cases.subList(i, Math.min(cases.size(), i + maxPerBucket));
-            Expr rangeCheck = new Expr.InRange(sw.scrutinee(), ScoreRange.between(sub.get(0).key(), sub.get(sub.size() - 1).key()));
-            Expr cond = outerGuard != null ? Expr.and(outerGuard, rangeCheck) : rangeCheck;
-            IrOp subSw = new IrOp.Switch(sw.scrutinee(), sub, Region.EMPTY, sw.sourceLine());
-            out.add(new IrOp.If(cond, Region.of(subSw), Region.EMPTY, false, sw.sourceLine()));
-        }
-    }
 
     /**
      * Symbolic replay state + live-in analysis enabling live-local-safe, Ctx-replayable top-level
@@ -387,18 +913,9 @@ public final class McfBytecodeCompiler {
     @SuppressWarnings("unchecked")
     private static SplitPlan buildReplayableSplitPlan(List<IrOp> allOps, ContextLivenessAnalysis liveness) {
         int n = allOps.size();
-        // Fast O(N) path for functions with NO top-level Local/Ctx writes or local-producing Intrinsics
+        // Fast O(N) path ONLY when there are NO Local reads/writes and NO Ctx writes anywhere (including nested regions!)
         // (e.g., 6,108-op neural-network scoreboard functions): every boundary is cleanly splittable with ZERO maps!
-        boolean hasTopLevelLocalOrCtx = false;
-        for (int i = 0; i < n; i++) {
-            IrOp op = allOps.get(i);
-            if ((op instanceof IrOp.WriteState ws && (ws.target() instanceof StateLoc.Local || ws.target() instanceof StateLoc.Ctx))
-                    || (op instanceof IrOp.Intrinsic intr && intr.dstLocal() >= 0)) {
-                hasTopLevelLocalOrCtx = true;
-                break;
-            }
-        }
-        if (!hasTopLevelLocalOrCtx) {
+        if (!hasAnyLocalOrCtx(allOps)) {
             List<int[]> trivialUnits = new ArrayList<>(n);
             for (int i = 0; i < n; i++) trivialUnits.add(new int[]{i, i + 1});
             return new SplitPlan(trivialUnits, null, Map.of(), 0);
@@ -484,8 +1001,9 @@ public final class McfBytecodeCompiler {
                     Set<Integer> writtenLocals = new HashSet<>();
                     int[] writtenFineCtx = new int[1];
                     collectAllWrittenState(op, writtenLocals, writtenFineCtx);
-                    boolean lexicallyScoped = (op instanceof IrOp.If) || (op instanceof IrOp.Switch) || (op instanceof IrOp.CaptureResult);
-                    int invalidateCtx = lexicallyScoped ? (writtenFineCtx[0] & ~liveCtxAt[i + 1]) : writtenFineCtx[0];
+                    // Invalidate ANY Ctx slot that may actually differ on fallthrough exit (provably restored
+                    // lexical execute-positioned saves remain valid; un-restored conditional writes ALWAYS invalidate!).
+                    int invalidateCtx = opMayModifyOutgoingCtxMask(op);
                     if (!writtenLocals.isEmpty() || invalidateCtx != 0) {
                         sym.entrySet().removeIf(e -> {
                             if (e.getKey() instanceof StateLoc.Local l) return writtenLocals.contains(l.id());
@@ -691,6 +1209,108 @@ public final class McfBytecodeCompiler {
         }
     }
 
+    private static boolean hasAnyLocalOrCtx(List<IrOp> ops) {
+        Set<Integer> scratch = new HashSet<>(4);
+        for (IrOp op : ops) {
+            if (opHasLocalOrCtx(op, scratch)) return true;
+        }
+        return false;
+    }
+
+    private static boolean opHasLocalOrCtx(IrOp op, Set<Integer> scratch) {
+        if (op instanceof IrOp.WriteState ws) {
+            if (ws.target() instanceof StateLoc.Local || ws.target() instanceof StateLoc.Ctx) return true;
+        } else if (op instanceof IrOp.Intrinsic intr && intr.dstLocal() >= 0) {
+            return true;
+        }
+        scratch.clear();
+        collectOpFreeUsedLocals(op, scratch);
+        if (!scratch.isEmpty()) return true;
+        for (Region child : op.childRegions()) {
+            for (IrOp c : child.ops()) {
+                if (opHasLocalOrCtx(c, scratch)) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Computes a sound 8-bit fine-grained {@code CtxSlot} mask of context slots whose values may differ
+     * on fallthrough exit of {@code op} compared to entry. Lexically saved/restored scopes (like parsed
+     * {@code execute positioned ~1 ~ ~}) and always-terminating branches return {@code 0}, whereas
+     * un-restored conditional writes (e.g. {@code If(cond) { Ctx.X = 20 }}) ALWAYS report the written bit!
+     */
+    private static int opMayModifyOutgoingCtxMask(IrOp op) {
+        return switch (op) {
+            case IrOp.WriteState ws -> (ws.target() instanceof StateLoc.Ctx c)
+                    ? ContextLivenessAnalysis.slotBit(c.slot()) : 0;
+            case IrOp.ForEachEntity ignored -> 0; // ForEachEntity always saves & restores modified 5D Ctx on exit
+            case IrOp.Return ignored -> 0;
+            case IrOp.LoopControl ignored -> 0;
+            case IrOp.If g -> regionMayModifyOutgoingCtxMask(g.thenBody()) | regionMayModifyOutgoingCtxMask(g.elseBody());
+            case IrOp.Switch sw -> {
+                int mask = regionMayModifyOutgoingCtxMask(sw.defaultBody());
+                for (IrOp.SwitchCase sc : sw.cases()) {
+                    mask |= regionMayModifyOutgoingCtxMask(sc.body());
+                }
+                yield mask;
+            }
+            case IrOp.CaptureResult cr -> regionMayModifyOutgoingCtxMask(cr.body());
+            case IrOp.Loop l -> {
+                int[] fineCtx = new int[1];
+                collectAllWrittenState(l, new HashSet<>(), fineCtx);
+                yield fineCtx[0];
+            }
+            case IrOp.Call ignored -> 0;
+            case IrOp.Intrinsic ignored -> 0;
+        };
+    }
+
+    private static int regionMayModifyOutgoingCtxMask(Region r) {
+        if (r.isEmpty() || Mem2RegAndDsePass.regionAlwaysTerminates(r)) return 0;
+        int modifiedMask = 0;
+        Map<StateLoc.CtxSlot, Integer> savedEntryLocal = null;
+        for (IrOp op : r.ops()) {
+            if (Mem2RegAndDsePass.alwaysTerminates(op)) return 0;
+            if (op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Local l) {
+                if (savedEntryLocal != null) {
+                    int lid = l.id();
+                    savedEntryLocal.values().removeIf(v -> v == lid);
+                }
+                if (ws.value() instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Ctx c) {
+                    StateLoc.CtxSlot slot = c.slot() == StateLoc.CtxSlot.FLAGS ? StateLoc.CtxSlot.ANCHOR : c.slot();
+                    if ((modifiedMask & ContextLivenessAnalysis.slotBit(slot)) == 0) {
+                        if (savedEntryLocal == null) savedEntryLocal = new HashMap<>(4);
+                        savedEntryLocal.putIfAbsent(slot, l.id());
+                    }
+                }
+                continue;
+            }
+            if (op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Ctx c) {
+                StateLoc.CtxSlot slot = c.slot() == StateLoc.CtxSlot.FLAGS ? StateLoc.CtxSlot.ANCHOR : c.slot();
+                int bit = ContextLivenessAnalysis.slotBit(slot);
+                if (savedEntryLocal != null
+                        && ws.value() instanceof Expr.Load ld
+                        && ld.loc() instanceof StateLoc.Local l
+                        && Integer.valueOf(l.id()).equals(savedEntryLocal.get(slot))) {
+                    modifiedMask &= ~bit;
+                } else {
+                    modifiedMask |= bit;
+                }
+                continue;
+            }
+            if (savedEntryLocal != null && !savedEntryLocal.isEmpty()) {
+                Set<Integer> writtenLocals = new HashSet<>();
+                collectAllWrittenState(op, writtenLocals, new int[1]);
+                if (!writtenLocals.isEmpty()) {
+                    savedEntryLocal.values().removeIf(writtenLocals::contains);
+                }
+            }
+            modifiedMask |= opMayModifyOutgoingCtxMask(op);
+        }
+        return modifiedMask;
+    }
+
     private static void collectAllWrittenLocals(Region r, Set<Integer> out) {
         for (IrOp op : r.ops()) {
             if (op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Local l) out.add(l.id());
@@ -790,6 +1410,50 @@ public final class McfBytecodeCompiler {
         return ops;
     }
 
+    private static LoweredFunction stripSyntheticLoopQuota(LoweredFunction lf) {
+        List<BasicBlock> blocks = lf.blocks();
+        if (blocks.size() < 2) return lf;
+        BasicBlock hdr = blocks.get(1);
+        List<LoweredInst> insts = hdr.instructions();
+        if (insts.isEmpty() || !(insts.get(0) instanceof LoweredInst.QuotaCheck qc) || qc.strictOnly()) {
+            return lf;
+        }
+        List<BasicBlock> newBlocks = new ArrayList<>(blocks);
+        newBlocks.set(1, new BasicBlock(hdr.id(), insts.subList(1, insts.size())));
+        return new LoweredFunction(lf.id(), lf.kind(), lf.params(), lf.sourceFile(),
+                lf.promotedSlots(), lf.localTypes(), lf.ctxSaveSlotCount(), lf.forkLoopCount(),
+                lf.loopCount(), lf.liveInCtxMask(), lf.exitBlockId(), newBlocks,
+                lf.rawTemplateLines(), lf.containsOpaqueBarrier());
+    }
+
+    private record TrailingSwitch(List<IrOp> prologue, SwitchWrapper swWrap) {}
+
+    private static TrailingSwitch extractTrailingSwitchUnit(List<IrOp> ops) {
+        if (ops.isEmpty()) return null;
+        SwitchWrapper swWrap = extractSwitchWrapper(ops.get(ops.size() - 1));
+        if (swWrap == null) return null;
+        List<IrOp> prologue = ops.subList(0, ops.size() - 1);
+        for (IrOp p : prologue) {
+            if (!(p instanceof IrOp.WriteState ws)
+                    || !(ws.target() instanceof StateLoc.Local || ws.target() instanceof StateLoc.Ctx)) {
+                return null;
+            }
+            if (replayExprCost(ws.value(), 0) >= 100) {
+                return null;
+            }
+        }
+        return new TrailingSwitch(prologue, swWrap);
+    }
+
+    private static boolean canSpecialSplitUnit(List<IrOp> chunkOps) {
+        if (extractTrailingSwitchUnit(chunkOps) != null) return true;
+        if (chunkOps.size() == 1 && chunkOps.get(0) instanceof IrOp.Loop loop) {
+            List<LoopStep> steps = partitionLoopBody(loop.body().ops());
+            return steps != null && steps.size() >= 2;
+        }
+        return false;
+    }
+
     private CompiledArtifact compileSplitFunction(
             IrFunction fn,
             IrPack pack,
@@ -801,11 +1465,19 @@ public final class McfBytecodeCompiler {
             LoweredFunction fullLowered,
             int estimatedTotalSize
     ) {
-        List<IrOp> allOps = truncateAtTopLevelTerminator(expandLargeSwitches(fn.body().ops(), 40));
+        List<IrOp> allOps = truncateAtTopLevelTerminator(fn.body().ops());
         SplitPlan plan = buildReplayableSplitPlan(allOps, liveness);
         List<int[]> units = plan.unitRanges();
 
         if (units.size() <= 1) {
+            TrailingSwitch ts = extractTrailingSwitchUnit(allOps);
+            if (ts != null) {
+                return compileSplitSwitch(fn, ts.prologue(), ts.swWrap(), pack, lowerer, effects, liveness, snapshots, resolver, fullLowered);
+            }
+            if (allOps.size() == 1 && allOps.get(0) instanceof IrOp.Loop loop) {
+                CompiledArtifact splitLoop = tryCompileSplitLoop(fn, loop, pack, lowerer, effects, liveness, snapshots, resolver, fullLowered);
+                if (splitLoop != null) return splitLoop;
+            }
             LoweredFunction lf = fullLowered != null ? fullLowered : lowerer.lower(fn, pack, effects, liveness, snapshots);
             return compileLowered(lf, resolver);
         }
@@ -826,11 +1498,15 @@ public final class McfBytecodeCompiler {
         // Single-pass emit + targeted bisect ONLY for any chunk that actually exceeds splitBudgetBytes
         // (reusing already-lowered chunks that did NOT need splitting!)
         List<LoweredFunction> loweredChunks = new ArrayList<>(chunkUnitSpans.size());
-        for (int c = 0; c < chunkUnitSpans.size(); c++) loweredChunks.add(null);
+        List<Boolean> specialSplit = new ArrayList<>(chunkUnitSpans.size());
+        for (int c = 0; c < chunkUnitSpans.size(); c++) {
+            loweredChunks.add(null);
+            specialSplit.add(false);
+        }
 
         for (int attempt = 0; attempt < 16; attempt++) {
             for (int c = 0; c < chunkUnitSpans.size(); c++) {
-                if (loweredChunks.get(c) == null) {
+                if (!specialSplit.get(c) && loweredChunks.get(c) == null) {
                     int uStart = chunkUnitSpans.get(c)[0];
                     int uEnd = chunkUnitSpans.get(c)[1];
                     int opStart = units.get(uStart)[0];
@@ -846,10 +1522,40 @@ public final class McfBytecodeCompiler {
             cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
             cw.visitSource(fn.sourceFile(), null);
 
-            List<String> currentLevelNames = new ArrayList<>(loweredChunks.size());
+            List<String> currentLevelNames = new ArrayList<>(chunkUnitSpans.size());
             int oversizedIdx = -1;
-            for (int i = 0; i < loweredChunks.size(); i++) {
+            for (int i = 0; i < chunkUnitSpans.size(); i++) {
                 String chunkName = "chunk$" + i;
+                if (specialSplit.get(i)) {
+                    int uStart = chunkUnitSpans.get(i)[0];
+                    int uEnd = chunkUnitSpans.get(i)[1];
+                    int opStart = units.get(uStart)[0];
+                    int opEnd = units.get(uEnd - 1)[1];
+                    List<IrOp> chunkOps = materializeChunkWithPrologue(allOps, opStart, opEnd, plan, liveness);
+                    TrailingSwitch ts = extractTrailingSwitchUnit(chunkOps);
+                    if (ts != null) {
+                        emitSplitSwitchIntoClass(cw, ACC_PRIVATE | ACC_STATIC, className, chunkName, chunkName + "$sw$",
+                                methodDesc, isMacro, fn, ts.prologue(), ts.swWrap(), pack, lowerer, effects, liveness, snapshots, resolver, sharedPool);
+                    } else if (chunkOps.size() == 1 && chunkOps.get(0) instanceof IrOp.Loop loop) {
+                        List<LoopStep> steps = partitionLoopBody(loop.body().ops());
+                        if (steps != null && steps.size() >= 2) {
+                            emitSplitLoopIntoClass(cw, ACC_PRIVATE | ACC_STATIC, className, chunkName, chunkName + "$loop$",
+                                    methodDesc, isMacro, fn, loop, steps, pack, lowerer, effects, liveness, snapshots, resolver, sharedPool);
+                        } else {
+                            LoweredFunction lf = loweredChunks.get(i) != null
+                                    ? loweredChunks.get(i)
+                                    : lowerer.lower(fn.withBody(new Region(chunkOps)), pack, effects, liveness, snapshots);
+                            emitLoweredMethod(cw, chunkName, methodDesc, isMacro, lf, sharedPool, resolver);
+                        }
+                    } else {
+                        LoweredFunction lf = loweredChunks.get(i) != null
+                                ? loweredChunks.get(i)
+                                : lowerer.lower(fn.withBody(new Region(chunkOps)), pack, effects, liveness, snapshots);
+                        emitLoweredMethod(cw, chunkName, methodDesc, isMacro, lf, sharedPool, resolver);
+                    }
+                    currentLevelNames.add(chunkName);
+                    continue;
+                }
                 try {
                     emitLoweredMethod(cw, chunkName, methodDesc, isMacro, loweredChunks.get(i), sharedPool, resolver);
                 } catch (MethodTooLargeException tooLarge) {
@@ -868,7 +1574,17 @@ public final class McfBytecodeCompiler {
                     chunkUnitSpans.add(oversizedIdx + 1, new int[]{uMid, uEnd});
                     loweredChunks.set(oversizedIdx, null);
                     loweredChunks.add(oversizedIdx + 1, null);
+                    specialSplit.set(oversizedIdx, false);
+                    specialSplit.add(oversizedIdx + 1, false);
                     continue;
+                } else if (!specialSplit.get(oversizedIdx)) {
+                    int opStart = units.get(uStart)[0];
+                    int opEnd = units.get(uEnd - 1)[1];
+                    List<IrOp> chunkOps = materializeChunkWithPrologue(allOps, opStart, opEnd, plan, liveness);
+                    if (canSpecialSplitUnit(chunkOps)) {
+                        specialSplit.set(oversizedIdx, true);
+                        continue;
+                    }
                 }
             }
 
@@ -903,7 +1619,17 @@ public final class McfBytecodeCompiler {
                         chunkUnitSpans.add(c + 1, new int[]{uMid, uEnd});
                         loweredChunks.set(c, null);
                         loweredChunks.add(c + 1, null);
+                        specialSplit.set(c, false);
+                        specialSplit.add(c + 1, false);
                         splitAny = true;
+                    } else if (!specialSplit.get(c)) {
+                        int opStart = units.get(uStart)[0];
+                        int opEnd = units.get(uEnd - 1)[1];
+                        List<IrOp> chunkOps = materializeChunkWithPrologue(allOps, opStart, opEnd, plan, liveness);
+                        if (canSpecialSplitUnit(chunkOps)) {
+                            specialSplit.set(c, true);
+                            splitAny = true;
+                        }
                     }
                 }
                 if (splitAny) continue;
@@ -913,6 +1639,7 @@ public final class McfBytecodeCompiler {
             Map<String, Integer> sizes = HiddenClassLoader.measureMethodBytecodeSizes(bytes);
             boolean splitAny = false;
             for (int c = chunkUnitSpans.size() - 1; c >= 0; c--) {
+                if (specialSplit.get(c)) continue;
                 int sz = sizes.getOrDefault("chunk$" + c, 0);
                 int uStart = chunkUnitSpans.get(c)[0], uEnd = chunkUnitSpans.get(c)[1];
                 if (sz > splitBudgetBytes && uEnd - uStart > 1) {
@@ -920,13 +1647,23 @@ public final class McfBytecodeCompiler {
                     int step = Math.max(1, (uEnd - uStart) / pieces);
                     chunkUnitSpans.remove(c);
                     loweredChunks.remove(c);
+                    specialSplit.remove(c);
                     int ins = c;
                     for (int u = uStart; u < uEnd; u += step) {
                         chunkUnitSpans.add(ins, new int[]{u, Math.min(uEnd, u + step)});
                         loweredChunks.add(ins, null);
+                        specialSplit.add(ins, false);
                         ins++;
                     }
                     splitAny = true;
+                } else if (sz > splitBudgetBytes) {
+                    int opStart = units.get(uStart)[0];
+                    int opEnd = units.get(uEnd - 1)[1];
+                    List<IrOp> chunkOps = materializeChunkWithPrologue(allOps, opStart, opEnd, plan, liveness);
+                    if (canSpecialSplitUnit(chunkOps)) {
+                        specialSplit.set(c, true);
+                        splitAny = true;
+                    }
                 }
             }
             if (!splitAny) {
@@ -968,10 +1705,18 @@ public final class McfBytecodeCompiler {
             LoweredFunction lf, ConstPool.Builder pool, CallSiteResolver resolver
     ) {
         int access = methodName.startsWith("chunk$") ? (ACC_PRIVATE | ACC_STATIC) : (ACC_PUBLIC | ACC_STATIC);
+        emitLoweredMethod(cw, access, methodName, methodDesc, isMacro, lf, pool, resolver, -1, -1, false);
+    }
+
+    private void emitLoweredMethod(
+            ClassWriter cw, int access, String methodName, String methodDesc, boolean isMacro,
+            LoweredFunction lf, ConstPool.Builder pool, CallSiteResolver resolver,
+            int extraIntParamIrLocal, int returnIntIrLocal, boolean materializeCtxOnExit
+    ) {
         MethodVisitor mv = cw.visitMethod(access, methodName, methodDesc, null, null);
         mv.visitCode();
 
-        LocalLayout layout = new LocalLayout(isMacro, lf);
+        LocalLayout layout = new LocalLayout(isMacro, lf, extraIntParamIrLocal);
         List<String> paramNames = lf.params().stream().map(MacroParamSchema::name).toList();
         int paramNamesConstId = pool.add(paramNames);
 
@@ -985,6 +1730,7 @@ public final class McfBytecodeCompiler {
             mv.visitVarInsn(ISTORE, layout.promotedSlot(i));
         }
         for (var e : layout.irLocals.entrySet()) {
+            if (e.getKey() == extraIntParamIrLocal) continue; // Already passed in as JVM parameter!
             LocalSlotInfo info = e.getValue();
             switch (info.type()) {
                 case INT, BOOL -> { mv.visitInsn(ICONST_0); mv.visitVarInsn(ISTORE, info.jvmSlot()); }
@@ -997,7 +1743,8 @@ public final class McfBytecodeCompiler {
         Label[] blockLabels = new Label[lf.blocks().size()];
         for (int i = 0; i < blockLabels.length; i++) blockLabels[i] = new Label();
 
-        MethodEmitCtx ctx = new MethodEmitCtx(mv, lf, layout, pool, resolver, blockLabels, isMacro, paramNamesConstId);
+        MethodEmitCtx ctx = new MethodEmitCtx(mv, lf, layout, pool, resolver, blockLabels, isMacro,
+                paramNamesConstId, returnIntIrLocal, materializeCtxOnExit);
         int lastEmittedLine = -1;
 
         List<BasicBlock> blocks = lf.blocks();
@@ -1051,7 +1798,19 @@ public final class McfBytecodeCompiler {
             case LoweredInst.CallInst ci -> emitCall(c, ci);
             case LoweredInst.BranchIfCalleeReturned br -> emitBranchIfCalleeReturned(c, br);
             case LoweredInst.ReturnInst ri -> emitReturnInst(c, ri);
-            case LoweredInst.ExitInst ignored -> mv.visitInsn(RETURN);
+            case LoweredInst.ExitInst ignored -> {
+                if (c.materializeCtxOnExit) {
+                    emitCtxMaterialize(c);
+                }
+                if (c.returnIntIrLocal >= 0) {
+                    LocalSlotInfo retInfo = c.layout.irLocals.get(c.returnIntIrLocal);
+                    if (retInfo != null) mv.visitVarInsn(ILOAD, retInfo.jvmSlot());
+                    else mv.visitInsn(ICONST_0);
+                    mv.visitInsn(IRETURN);
+                } else {
+                    mv.visitInsn(RETURN);
+                }
+            }
         }
     }
 
@@ -1613,8 +2372,16 @@ public final class McfBytecodeCompiler {
             return;
         }
         mv.visitVarInsn(ALOAD, L_LEVEL);
-        mv.visitVarInsn(ALOAD, L_EXECUTOR);
-        mv.visitVarInsn(DLOAD, L_X); mv.visitVarInsn(DLOAD, L_Y); mv.visitVarInsn(DLOAD, L_Z);
+        if (sc.boundCtxSaveSlot() >= 0) {
+            int base = c.layout.ctxSaveBase(sc.boundCtxSaveSlot());
+            mv.visitVarInsn(ALOAD, base);
+            mv.visitVarInsn(DLOAD, base + 1);
+            mv.visitVarInsn(DLOAD, base + 3);
+            mv.visitVarInsn(DLOAD, base + 5);
+        } else {
+            mv.visitVarInsn(ALOAD, L_EXECUTOR);
+            mv.visitVarInsn(DLOAD, L_X); mv.visitVarInsn(DLOAD, L_Y); mv.visitVarInsn(DLOAD, L_Z);
+        }
         emitConstDynamic(mv, c.pool.add(sc.sink()), "Ljava/lang/Object;");
         emitConstDynamic(mv, c.pool.add(sc.numericType()), "Ljava/lang/Object;");
         mv.visitLdcInsn(sc.scale());
@@ -1797,8 +2564,14 @@ public final class McfBytecodeCompiler {
             }
             case Expr.Query q -> {
                 emitGenericOpDescCall(c, q.desc(), q.args());
-                mv.visitJumpInsn(q.type() == ValueType.INT ? IFGT : IFNE, onTrue);
-                mv.visitJumpInsn(GOTO, onFalse);
+                switch (q.type()) {
+                    case INT -> { mv.visitJumpInsn(IFGT, onTrue); mv.visitJumpInsn(GOTO, onFalse); }
+                    case BOOL -> { mv.visitJumpInsn(IFNE, onTrue); mv.visitJumpInsn(GOTO, onFalse); }
+                    case FLOAT -> { mv.visitInsn(FCONST_0); mv.visitInsn(FCMPL); mv.visitJumpInsn(IFNE, onTrue); mv.visitJumpInsn(GOTO, onFalse); }
+                    case DOUBLE -> { mv.visitInsn(DCONST_0); mv.visitInsn(DCMPL); mv.visitJumpInsn(IFNE, onTrue); mv.visitJumpInsn(GOTO, onFalse); }
+                    case VOID -> mv.visitJumpInsn(GOTO, onFalse);
+                    default -> { mv.visitJumpInsn(IFNONNULL, onTrue); mv.visitJumpInsn(GOTO, onFalse); }
+                }
             }
             default -> {
                 emitExprAsBool(c, expr);
@@ -2004,7 +2777,7 @@ public final class McfBytecodeCompiler {
             mv.visitVarInsn(ILOAD, iterFlagSlot);
             mv.visitJumpInsn(IFEQ, doOuterReturn);
             mv.visitVarInsn(ALOAD, L_STATE); mv.visitInsn(ICONST_0); mv.visitFieldInsn(PUTFIELD, st, "hasReturned", "Z");
-            mv.visitJumpInsn(GOTO, c.blockLabels[ri.exitBlockId()]);
+            mv.visitJumpInsn(GOTO, c.blockLabels[ri.nonPropLoopExitBlockId()]);
             mv.visitLabel(doOuterReturn);
         }
 
@@ -2037,6 +2810,81 @@ public final class McfBytecodeCompiler {
         }
     }
 
+    private static void convertStackType(MethodVisitor mv, ValueType from, ValueType to) {
+        if (from == to) return;
+        if (from == ValueType.VOID) {
+            switch (to) {
+                case INT, BOOL -> mv.visitInsn(ICONST_0);
+                case DOUBLE -> mv.visitInsn(DCONST_0);
+                case FLOAT -> mv.visitInsn(FCONST_0);
+                default -> mv.visitInsn(ACONST_NULL);
+            }
+            return;
+        }
+        switch (to) {
+            case INT -> {
+                switch (from) {
+                    case INT, BOOL -> {}
+                    case FLOAT -> mv.visitInsn(F2I);
+                    case DOUBLE -> mv.visitInsn(D2I);
+                    default -> { mv.visitInsn(POP); mv.visitInsn(ICONST_0); }
+                }
+            }
+            case FLOAT -> {
+                switch (from) {
+                    case FLOAT -> {}
+                    case INT, BOOL -> mv.visitInsn(I2F);
+                    case DOUBLE -> mv.visitInsn(D2F);
+                    default -> { mv.visitInsn(POP); mv.visitInsn(FCONST_0); }
+                }
+            }
+            case DOUBLE -> {
+                switch (from) {
+                    case DOUBLE -> {}
+                    case INT, BOOL -> mv.visitInsn(I2D);
+                    case FLOAT -> mv.visitInsn(F2D);
+                    default -> { mv.visitInsn(POP); mv.visitInsn(DCONST_0); }
+                }
+            }
+            case BOOL -> {
+                switch (from) {
+                    case BOOL -> {}
+                    case INT -> {
+                        Label t = new Label(), done = new Label();
+                        mv.visitJumpInsn(IFNE, t);
+                        mv.visitInsn(ICONST_0); mv.visitJumpInsn(GOTO, done);
+                        mv.visitLabel(t); mv.visitInsn(ICONST_1);
+                        mv.visitLabel(done);
+                    }
+                    case FLOAT -> {
+                        Label t = new Label(), done = new Label();
+                        mv.visitInsn(FCONST_0); mv.visitInsn(FCMPL);
+                        mv.visitJumpInsn(IFNE, t);
+                        mv.visitInsn(ICONST_0); mv.visitJumpInsn(GOTO, done);
+                        mv.visitLabel(t); mv.visitInsn(ICONST_1);
+                        mv.visitLabel(done);
+                    }
+                    case DOUBLE -> {
+                        Label t = new Label(), done = new Label();
+                        mv.visitInsn(DCONST_0); mv.visitInsn(DCMPL);
+                        mv.visitJumpInsn(IFNE, t);
+                        mv.visitInsn(ICONST_0); mv.visitJumpInsn(GOTO, done);
+                        mv.visitLabel(t); mv.visitInsn(ICONST_1);
+                        mv.visitLabel(done);
+                    }
+                    default -> {
+                        Label t = new Label(), done = new Label();
+                        mv.visitJumpInsn(IFNONNULL, t);
+                        mv.visitInsn(ICONST_0); mv.visitJumpInsn(GOTO, done);
+                        mv.visitLabel(t); mv.visitInsn(ICONST_1);
+                        mv.visitLabel(done);
+                    }
+                }
+            }
+            default -> {}
+        }
+    }
+
     private void emitExprAsInt(MethodEmitCtx c, Expr expr) {
         MethodVisitor mv = c.mv;
         if (expr == null) { mv.visitInsn(ICONST_0); return; }
@@ -2051,7 +2899,17 @@ public final class McfBytecodeCompiler {
             case Expr.HasState hs -> emitHasStateOntoStack(c, hs.loc());
             case Expr.Unary u -> {
                 switch (u.op()) {
-                    case NEG -> { emitExprAsInt(c, u.operand()); mv.visitInsn(INEG); }
+                    case NEG -> {
+                        if (u.type() == ValueType.DOUBLE || u.operand().type() == ValueType.DOUBLE) {
+                            emitExprAsDouble(c, u.operand()); mv.visitInsn(DNEG); mv.visitInsn(D2I);
+                        } else if (u.type() == ValueType.FLOAT || u.operand().type() == ValueType.FLOAT) {
+                            emitExprAsFloat(c, u.operand()); mv.visitInsn(FNEG); mv.visitInsn(F2I);
+                        } else {
+                            emitExprAsInt(c, u.operand()); mv.visitInsn(INEG);
+                        }
+                    }
+                    case FLOOR, SCALE, TO_DOUBLE -> { emitExprAsDouble(c, u); mv.visitInsn(D2I); }
+                    case TO_FLOAT -> { emitExprAsFloat(c, u); mv.visitInsn(F2I); }
                     case TO_INT -> {
                         if (u.operand().type() == ValueType.DOUBLE) { emitExprAsDouble(c, u.operand()); mv.visitInsn(D2I); }
                         else if (u.operand().type() == ValueType.FLOAT) { emitExprAsFloat(c, u.operand()); mv.visitInsn(F2I); }
@@ -2063,6 +2921,12 @@ public final class McfBytecodeCompiler {
             case Expr.Binary b -> {
                 if (b.op().isComparison() || b.op().isLogical()) {
                     emitExprAsBool(c, b);
+                } else if (b.type() == ValueType.DOUBLE || b.lhs().type() == ValueType.DOUBLE || b.rhs().type() == ValueType.DOUBLE) {
+                    emitExprAsDouble(c, b);
+                    mv.visitInsn(D2I);
+                } else if (b.type() == ValueType.FLOAT || b.lhs().type() == ValueType.FLOAT || b.rhs().type() == ValueType.FLOAT) {
+                    emitExprAsFloat(c, b);
+                    mv.visitInsn(F2I);
                 } else {
                     emitExprAsInt(c, b.lhs());
                     emitExprAsInt(c, b.rhs());
@@ -2080,7 +2944,11 @@ public final class McfBytecodeCompiler {
                     }
                 }
             }
-            case Expr.Query q -> emitGenericOpDescCall(c, q.desc(), q.args());
+            case Expr.LocalDir ld -> { emitLocalDirComponent(c, ld); mv.visitInsn(D2I); }
+            case Expr.Query q -> {
+                emitGenericOpDescCall(c, q.desc(), q.args());
+                convertStackType(mv, q.type(), ValueType.INT);
+            }
             default -> emitExprAsBool(c, expr);
         }
     }
@@ -2096,6 +2964,7 @@ public final class McfBytecodeCompiler {
                 mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "macroArgAsDouble", "([Ljava/lang/Object;I)D", false);
             }
             case Expr.Load ld -> emitLoadAsDouble(c, ld.loc());
+            case Expr.HasState hs -> { emitHasStateOntoStack(c, hs.loc()); mv.visitInsn(I2D); }
             case Expr.Unary u -> {
                 switch (u.op()) {
                     case NEG -> { emitExprAsDouble(c, u.operand()); mv.visitInsn(DNEG); }
@@ -2109,27 +2978,44 @@ public final class McfBytecodeCompiler {
                         mv.visitInsn(DMUL);
                     }
                     case TO_DOUBLE -> {
-                        if (u.operand().type() == ValueType.INT) { emitExprAsInt(c, u.operand()); mv.visitInsn(I2D); }
-                        else if (u.operand().type() == ValueType.FLOAT) { emitExprAsFloat(c, u.operand()); mv.visitInsn(F2D); }
-                        else emitExprAsDouble(c, u.operand());
+                        if (u.operand().type() == ValueType.INT || u.operand().type() == ValueType.BOOL) {
+                            emitExprAsInt(c, u.operand()); mv.visitInsn(I2D);
+                        } else if (u.operand().type() == ValueType.FLOAT) {
+                            emitExprAsFloat(c, u.operand()); mv.visitInsn(F2D);
+                        } else {
+                            emitExprAsDouble(c, u.operand());
+                        }
                     }
-                    default -> { emitExprAsDouble(c, u.operand()); }
+                    case TO_INT -> { emitExprAsInt(c, u); mv.visitInsn(I2D); }
+                    case TO_FLOAT -> { emitExprAsFloat(c, u); mv.visitInsn(F2D); }
+                    case NOT, IS_NULL, NOT_NULL -> { emitExprAsBool(c, u); mv.visitInsn(I2D); }
+                    default -> emitExprAsDouble(c, u.operand());
                 }
             }
             case Expr.Binary b -> {
-                emitExprAsDouble(c, b.lhs());
-                emitExprAsDouble(c, b.rhs());
-                switch (b.op()) {
-                    case ADD -> mv.visitInsn(DADD);
-                    case SUB -> mv.visitInsn(DSUB);
-                    case MUL -> mv.visitInsn(DMUL);
-                    case MIN -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "min", "(DD)D", false);
-                    case MAX -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "max", "(DD)D", false);
-                    default -> mv.visitInsn(DADD);
+                if (b.op().isComparison() || b.op().isLogical()) {
+                    emitExprAsBool(c, b); mv.visitInsn(I2D);
+                } else if (b.op() == Expr.BinaryOp.FLOOR_DIV || b.op() == Expr.BinaryOp.FLOOR_MOD
+                        || b.op() == Expr.BinaryOp.BIT_AND || b.op() == Expr.BinaryOp.BIT_OR) {
+                    emitExprAsInt(c, b); mv.visitInsn(I2D);
+                } else {
+                    emitExprAsDouble(c, b.lhs());
+                    emitExprAsDouble(c, b.rhs());
+                    switch (b.op()) {
+                        case ADD -> mv.visitInsn(DADD);
+                        case SUB -> mv.visitInsn(DSUB);
+                        case MUL -> mv.visitInsn(DMUL);
+                        case MIN -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "min", "(DD)D", false);
+                        case MAX -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "max", "(DD)D", false);
+                        default -> mv.visitInsn(DADD);
+                    }
                 }
             }
             case Expr.LocalDir ld -> emitLocalDirComponent(c, ld);
-            case Expr.Query q -> emitGenericOpDescCall(c, q.desc(), q.args());
+            case Expr.Query q -> {
+                emitGenericOpDescCall(c, q.desc(), q.args());
+                convertStackType(mv, q.type(), ValueType.DOUBLE);
+            }
             default -> { emitExprAsInt(c, expr); mv.visitInsn(I2D); }
         }
     }
@@ -2191,26 +3077,47 @@ public final class McfBytecodeCompiler {
                 mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "macroArgAsFloat", "([Ljava/lang/Object;I)F", false);
             }
             case Expr.Load ld -> emitLoadAsFloat(c, ld.loc());
-            case Expr.Unary u when u.op() == Expr.UnaryOp.NEG -> { emitExprAsFloat(c, u.operand()); mv.visitInsn(FNEG); }
-            case Expr.Unary u when u.op() == Expr.UnaryOp.TO_FLOAT -> {
-                if (u.operand().type() == ValueType.DOUBLE) { emitExprAsDouble(c, u.operand()); mv.visitInsn(D2F); }
-                else if (u.operand().type() == ValueType.INT) { emitExprAsInt(c, u.operand()); mv.visitInsn(I2F); }
-                else emitExprAsFloat(c, u.operand());
-            }
-            case Expr.Binary b -> {
-                emitExprAsFloat(c, b.lhs());
-                emitExprAsFloat(c, b.rhs());
-                switch (b.op()) {
-                    case ADD -> mv.visitInsn(FADD);
-                    case SUB -> mv.visitInsn(FSUB);
-                    case MUL -> mv.visitInsn(FMUL);
-                    default -> mv.visitInsn(FADD);
+            case Expr.HasState hs -> { emitHasStateOntoStack(c, hs.loc()); mv.visitInsn(I2F); }
+            case Expr.Unary u -> {
+                switch (u.op()) {
+                    case NEG -> { emitExprAsFloat(c, u.operand()); mv.visitInsn(FNEG); }
+                    case TO_FLOAT -> {
+                        if (u.operand().type() == ValueType.DOUBLE) { emitExprAsDouble(c, u.operand()); mv.visitInsn(D2F); }
+                        else if (u.operand().type() == ValueType.INT || u.operand().type() == ValueType.BOOL) {
+                            emitExprAsInt(c, u.operand()); mv.visitInsn(I2F);
+                        } else {
+                            emitExprAsFloat(c, u.operand());
+                        }
+                    }
+                    case TO_INT -> { emitExprAsInt(c, u); mv.visitInsn(I2F); }
+                    case FLOOR, SCALE, TO_DOUBLE -> { emitExprAsDouble(c, u); mv.visitInsn(D2F); }
+                    case NOT, IS_NULL, NOT_NULL -> { emitExprAsBool(c, u); mv.visitInsn(I2F); }
+                    default -> emitExprAsFloat(c, u.operand());
                 }
             }
+            case Expr.Binary b -> {
+                if (b.op().isComparison() || b.op().isLogical()) {
+                    emitExprAsBool(c, b); mv.visitInsn(I2F);
+                } else if (b.op() == Expr.BinaryOp.FLOOR_DIV || b.op() == Expr.BinaryOp.FLOOR_MOD
+                        || b.op() == Expr.BinaryOp.BIT_AND || b.op() == Expr.BinaryOp.BIT_OR) {
+                    emitExprAsInt(c, b); mv.visitInsn(I2F);
+                } else {
+                    emitExprAsFloat(c, b.lhs());
+                    emitExprAsFloat(c, b.rhs());
+                    switch (b.op()) {
+                        case ADD -> mv.visitInsn(FADD);
+                        case SUB -> mv.visitInsn(FSUB);
+                        case MUL -> mv.visitInsn(FMUL);
+                        case MIN -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "min", "(FF)F", false);
+                        case MAX -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "max", "(FF)F", false);
+                        default -> mv.visitInsn(FADD);
+                    }
+                }
+            }
+            case Expr.LocalDir ld -> { emitLocalDirComponent(c, ld); mv.visitInsn(D2F); }
             case Expr.Query q -> {
                 emitGenericOpDescCall(c, q.desc(), q.args());
-                if (q.type() == ValueType.DOUBLE) mv.visitInsn(D2F);
-                else if (q.type() == ValueType.INT) mv.visitInsn(I2F);
+                convertStackType(mv, q.type(), ValueType.FLOAT);
             }
             default -> { emitExprAsDouble(c, expr); mv.visitInsn(D2F); }
         }
@@ -2220,8 +3127,16 @@ public final class McfBytecodeCompiler {
         MethodVisitor mv = c.mv;
         if (expr instanceof Expr.Const con) { mv.visitInsn(con.asBool() ? ICONST_1 : ICONST_0); return; }
         if (expr instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Local l) {
-            mv.visitVarInsn(ILOAD, c.layout.irLocals.get(l.id()).jvmSlot());
-            return;
+            LocalSlotInfo info = c.layout.irLocals.get(l.id());
+            if (info != null) {
+                switch (info.type()) {
+                    case BOOL -> { mv.visitVarInsn(ILOAD, info.jvmSlot()); return; }
+                    case INT -> { mv.visitVarInsn(ILOAD, info.jvmSlot()); convertStackType(mv, ValueType.INT, ValueType.BOOL); return; }
+                    case FLOAT -> { mv.visitVarInsn(FLOAD, info.jvmSlot()); convertStackType(mv, ValueType.FLOAT, ValueType.BOOL); return; }
+                    case DOUBLE -> { mv.visitVarInsn(DLOAD, info.jvmSlot()); convertStackType(mv, ValueType.DOUBLE, ValueType.BOOL); return; }
+                    default -> { mv.visitVarInsn(ALOAD, info.jvmSlot()); convertStackType(mv, ValueType.OBJECT, ValueType.BOOL); return; }
+                }
+            }
         }
         Label t = new Label(), f = new Label(), done = new Label();
         emitBranchOnExpr(c, expr, t, f);
@@ -2242,6 +3157,10 @@ public final class McfBytecodeCompiler {
             mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "macroArgAsString", "([Ljava/lang/Object;I)Ljava/lang/String;", false);
             return;
         }
+        if (expr instanceof Expr.Query q && q.type() == ValueType.STRING) {
+            emitGenericOpDescCall(c, q.desc(), q.args());
+            return;
+        }
         if (expr instanceof Expr.Load ld) {
             if (ld.loc().equals(StateLoc.CTX_DIM)) { mv.visitVarInsn(ALOAD, L_DIM); return; }
             if (ld.loc() instanceof StateLoc.Local l) {
@@ -2256,6 +3175,10 @@ public final class McfBytecodeCompiler {
 
     private void emitExprAsEntity(MethodEmitCtx c, Expr expr) {
         MethodVisitor mv = c.mv;
+        if (expr instanceof Expr.Query q && q.type() == ValueType.ENTITY) {
+            emitGenericOpDescCall(c, q.desc(), q.args());
+            return;
+        }
         if (expr instanceof Expr.Load ld) {
             if (ld.loc().equals(StateLoc.CTX_EXECUTOR)) { mv.visitVarInsn(ALOAD, L_EXECUTOR); return; }
             if (ld.loc() instanceof StateLoc.Local l) {
@@ -2271,6 +3194,18 @@ public final class McfBytecodeCompiler {
 
     private void emitExprAsObject(MethodEmitCtx c, Expr expr) {
         MethodVisitor mv = c.mv;
+        if (expr instanceof Expr.Query q) {
+            emitGenericOpDescCall(c, q.desc(), q.args());
+            switch (q.type()) {
+                case INT -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", false);
+                case BOOL -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;", false);
+                case DOUBLE -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Double", "valueOf", "(D)Ljava/lang/Double;", false);
+                case FLOAT -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;", false);
+                case VOID -> mv.visitInsn(ACONST_NULL);
+                default -> {}
+            }
+            return;
+        }
         if (expr instanceof Expr.Load ld) {
             if (ld.loc().equals(StateLoc.CTX_EXECUTOR)) { mv.visitVarInsn(ALOAD, L_EXECUTOR); return; }
             if (ld.loc().equals(StateLoc.CTX_DIM)) { mv.visitVarInsn(ALOAD, L_DIM); return; }
@@ -2309,11 +3244,33 @@ public final class McfBytecodeCompiler {
     private void emitLoadAsInt(MethodEmitCtx c, StateLoc loc) {
         MethodVisitor mv = c.mv;
         switch (loc) {
-            case StateLoc.Local l -> mv.visitVarInsn(ILOAD, c.layout.irLocals.get(l.id()).jvmSlot());
+            case StateLoc.Local l -> {
+                LocalSlotInfo info = c.layout.irLocals.get(l.id());
+                if (info == null) { mv.visitInsn(ICONST_0); return; }
+                switch (info.type()) {
+                    case INT, BOOL -> mv.visitVarInsn(ILOAD, info.jvmSlot());
+                    case FLOAT -> { mv.visitVarInsn(FLOAD, info.jvmSlot()); mv.visitInsn(F2I); }
+                    case DOUBLE -> { mv.visitVarInsn(DLOAD, info.jvmSlot()); mv.visitInsn(D2I); }
+                    default -> mv.visitInsn(ICONST_0);
+                }
+            }
             case StateLoc.Ctx ctx -> {
-                if (ctx.slot() == StateLoc.CtxSlot.ANCHOR || ctx.slot() == StateLoc.CtxSlot.FLAGS) {
-                    mv.visitVarInsn(ILOAD, L_FLAGS); mv.visitInsn(ICONST_1); mv.visitInsn(IAND);
-                } else mv.visitInsn(ICONST_0);
+                switch (ctx.slot()) {
+                    case ANCHOR, FLAGS -> { mv.visitVarInsn(ILOAD, L_FLAGS); mv.visitInsn(ICONST_1); mv.visitInsn(IAND); }
+                    case X -> { mv.visitVarInsn(DLOAD, L_X); mv.visitInsn(D2I); }
+                    case Y -> { mv.visitVarInsn(DLOAD, L_Y); mv.visitInsn(D2I); }
+                    case Z -> { mv.visitVarInsn(DLOAD, L_Z); mv.visitInsn(D2I); }
+                    case YAW -> { mv.visitVarInsn(FLOAD, L_YAW); mv.visitInsn(F2I); }
+                    case PITCH -> { mv.visitVarInsn(FLOAD, L_PITCH); mv.visitInsn(F2I); }
+                    default -> mv.visitInsn(ICONST_0);
+                }
+            }
+            case StateLoc.EntityField ef -> {
+                switch (ef.field()) {
+                    case POS_X, POS_Y, POS_Z -> { emitLoadAsDouble(c, ef); mv.visitInsn(D2I); }
+                    case ROT_YAW, ROT_PITCH -> { emitLoadAsFloat(c, ef); mv.visitInsn(F2I); }
+                    default -> mv.visitInsn(ICONST_0);
+                }
             }
             case StateLoc.Score sc -> {
                 int pIdx = c.lf.promotedIndexOf(sc.slot());
@@ -2329,19 +3286,31 @@ public final class McfBytecodeCompiler {
         switch (loc) {
             case StateLoc.Local l -> {
                 LocalSlotInfo info = c.layout.irLocals.get(l.id());
-                if (info.type() == ValueType.DOUBLE) mv.visitVarInsn(DLOAD, info.jvmSlot());
-                else if (info.type() == ValueType.FLOAT) { mv.visitVarInsn(FLOAD, info.jvmSlot()); mv.visitInsn(F2D); }
-                else { mv.visitVarInsn(ILOAD, info.jvmSlot()); mv.visitInsn(I2D); }
+                if (info == null) { mv.visitInsn(DCONST_0); return; }
+                switch (info.type()) {
+                    case DOUBLE -> mv.visitVarInsn(DLOAD, info.jvmSlot());
+                    case FLOAT -> { mv.visitVarInsn(FLOAD, info.jvmSlot()); mv.visitInsn(F2D); }
+                    case INT, BOOL -> { mv.visitVarInsn(ILOAD, info.jvmSlot()); mv.visitInsn(I2D); }
+                    default -> mv.visitInsn(DCONST_0);
+                }
             }
             case StateLoc.Ctx ctx -> {
                 switch (ctx.slot()) {
                     case X -> mv.visitVarInsn(DLOAD, L_X);
                     case Y -> mv.visitVarInsn(DLOAD, L_Y);
                     case Z -> mv.visitVarInsn(DLOAD, L_Z);
+                    case YAW -> { mv.visitVarInsn(FLOAD, L_YAW); mv.visitInsn(F2D); }
+                    case PITCH -> { mv.visitVarInsn(FLOAD, L_PITCH); mv.visitInsn(F2D); }
+                    case ANCHOR, FLAGS -> { mv.visitVarInsn(ILOAD, L_FLAGS); mv.visitInsn(ICONST_1); mv.visitInsn(IAND); mv.visitInsn(I2D); }
                     default -> mv.visitInsn(DCONST_0);
                 }
             }
             case StateLoc.EntityField ef -> {
+                if (ef.field() == EntityFieldId.ROT_YAW || ef.field() == EntityFieldId.ROT_PITCH) {
+                    emitLoadAsFloat(c, ef);
+                    mv.visitInsn(F2D);
+                    return;
+                }
                 emitPushDirectEntityRef(c, ef.entity());
                 String getter = switch (ef.field()) {
                     case POS_X -> "getEntityX";
@@ -2365,22 +3334,40 @@ public final class McfBytecodeCompiler {
         switch (loc) {
             case StateLoc.Local l -> {
                 LocalSlotInfo info = c.layout.irLocals.get(l.id());
-                if (info.type() == ValueType.FLOAT) mv.visitVarInsn(FLOAD, info.jvmSlot());
-                else if (info.type() == ValueType.DOUBLE) { mv.visitVarInsn(DLOAD, info.jvmSlot()); mv.visitInsn(D2F); }
-                else { mv.visitVarInsn(ILOAD, info.jvmSlot()); mv.visitInsn(I2F); }
+                if (info == null) { mv.visitInsn(FCONST_0); return; }
+                switch (info.type()) {
+                    case FLOAT -> mv.visitVarInsn(FLOAD, info.jvmSlot());
+                    case DOUBLE -> { mv.visitVarInsn(DLOAD, info.jvmSlot()); mv.visitInsn(D2F); }
+                    case INT, BOOL -> { mv.visitVarInsn(ILOAD, info.jvmSlot()); mv.visitInsn(I2F); }
+                    default -> mv.visitInsn(FCONST_0);
+                }
             }
             case StateLoc.Ctx ctx -> {
                 switch (ctx.slot()) {
                     case YAW -> mv.visitVarInsn(FLOAD, L_YAW);
                     case PITCH -> mv.visitVarInsn(FLOAD, L_PITCH);
+                    case X -> { mv.visitVarInsn(DLOAD, L_X); mv.visitInsn(D2F); }
+                    case Y -> { mv.visitVarInsn(DLOAD, L_Y); mv.visitInsn(D2F); }
+                    case Z -> { mv.visitVarInsn(DLOAD, L_Z); mv.visitInsn(D2F); }
+                    case ANCHOR, FLAGS -> { mv.visitVarInsn(ILOAD, L_FLAGS); mv.visitInsn(ICONST_1); mv.visitInsn(IAND); mv.visitInsn(I2F); }
                     default -> mv.visitInsn(FCONST_0);
                 }
             }
             case StateLoc.EntityField ef -> {
-                emitPushDirectEntityRef(c, ef.entity());
-                String getter = ef.field() == EntityFieldId.ROT_YAW ? "getEntityYaw" : "getEntityPitch";
-                mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), getter, "(" + abi.entityDesc() + ")F", false);
+                if (ef.field() == EntityFieldId.POS_X || ef.field() == EntityFieldId.POS_Y || ef.field() == EntityFieldId.POS_Z) {
+                    emitLoadAsDouble(c, ef);
+                    mv.visitInsn(D2F);
+                    return;
+                }
+                if (ef.field() == EntityFieldId.ROT_YAW || ef.field() == EntityFieldId.ROT_PITCH) {
+                    emitPushDirectEntityRef(c, ef.entity());
+                    String getter = ef.field() == EntityFieldId.ROT_YAW ? "getEntityYaw" : "getEntityPitch";
+                    mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), getter, "(" + abi.entityDesc() + ")F", false);
+                } else {
+                    mv.visitInsn(FCONST_0);
+                }
             }
+            case StateLoc.Score sc -> { emitLoadAsInt(c, sc); mv.visitInsn(I2F); }
             default -> mv.visitInsn(FCONST_0);
         }
     }
@@ -2593,12 +3580,17 @@ public final class McfBytecodeCompiler {
         final Label[] blockLabels;
         final boolean isMacro;
         final int paramNamesConstId;
+        final int returnIntIrLocal;
+        final boolean materializeCtxOnExit;
 
         MethodEmitCtx(MethodVisitor mv, LoweredFunction lf, LocalLayout layout, ConstPool.Builder pool,
-                      CallSiteResolver resolver, Label[] blockLabels, boolean isMacro, int paramNamesConstId) {
+                      CallSiteResolver resolver, Label[] blockLabels, boolean isMacro, int paramNamesConstId,
+                      int returnIntIrLocal, boolean materializeCtxOnExit) {
             this.mv = mv; this.lf = lf; this.layout = layout; this.pool = pool;
             this.resolver = resolver; this.blockLabels = blockLabels;
             this.isMacro = isMacro; this.paramNamesConstId = paramNamesConstId;
+            this.returnIntIrLocal = returnIntIrLocal;
+            this.materializeCtxOnExit = materializeCtxOnExit;
         }
     }
 
@@ -2616,14 +3608,19 @@ public final class McfBytecodeCompiler {
         final int scratchInt1;
         final int scratchRef0;
 
-        LocalLayout(boolean isMacro, LoweredFunction lf) {
+        LocalLayout(boolean isMacro, LoweredFunction lf, int extraIntParamIrLocal) {
             int next = isMacro ? (L_MACRO + 1) : (L_DIM + 1);
+            if (extraIntParamIrLocal >= 0) {
+                irLocals.put(extraIntParamIrLocal, new LocalSlotInfo(next, ValueType.INT));
+                next++;
+            }
             this.lastSuccess = next++;
             this.lastResult = next++;
             this.dirtyMask = next; next += 2;
             this.presentMask = next; next += 2;
             this.promotedBase = next; next += lf.promotedSlots().size();
             for (var e : lf.localTypes().entrySet()) {
+                if (e.getKey() == extraIntParamIrLocal) continue;
                 ValueType vt = e.getValue();
                 irLocals.put(e.getKey(), new LocalSlotInfo(next, vt));
                 next += vt.isWideJvmSlot() ? 2 : 1;

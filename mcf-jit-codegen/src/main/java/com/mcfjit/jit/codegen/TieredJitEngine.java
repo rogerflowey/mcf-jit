@@ -65,6 +65,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
         final AtomicInteger invocations = new AtomicInteger(0);
         final AtomicReference<Tier> tier = new AtomicReference<>(Tier.TIER_0_INTERPRETED);
         volatile long failedGeneration = -1L;
+        volatile long compilingGeneration = -1L;
         volatile McfBytecodeCompiler.CompiledArtifact artifact;
         volatile HiddenClassLoader.LoadedClass loadedClass;
 
@@ -135,6 +136,8 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
     private volatile ExecutorService compilerExecutor;
     private volatile boolean closed = false;
     private volatile Runnable asyncCompileTestHook;
+    private volatile Runnable syncCompileTestHook;
+    private volatile Runnable beforeAsyncSubmitTestHook;
 
     private final AtomicInteger reloadCount = new AtomicInteger(0);
     private final AtomicInteger tier2HotSwapCount = new AtomicInteger(0);
@@ -208,10 +211,24 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
     public RuntimeAbiSpec abi() { return abi; }
     public SelectorAliasAnalysis.SnapshotAnalysis snapshotAnalysis() { return activeGeneration.snapshotAnalysis(); }
 
-    /** Package-private test hook invoked on the background compiler thread immediately before compilation. */
+    /** Package-private test hook invoked on the background compiler thread immediately before installation. */
     void setAsyncCompileTestHook(Runnable hook) {
         this.asyncCompileTestHook = hook;
     }
+
+    /** Package-private test hook invoked on synchronous compilation immediately before installation. */
+    void setSyncCompileTestHook(Runnable hook) {
+        this.syncCompileTestHook = hook;
+    }
+
+    /** Package-private test hook invoked immediately before submitAsyncCompile acquires installLock. */
+    void setBeforeAsyncSubmitTestHook(Runnable hook) {
+        this.beforeAsyncSubmitTestHook = hook;
+    }
+
+    public int plainSlotCount() { return plainSlots.size(); }
+    public int macroSlotCount() { return macroSlots.size(); }
+    public int tagCallSiteCount() { return tagCallSites.size(); }
 
     /**
      * Waits until all in-flight and queued background async compilations finish (or {@code timeoutMillis} elapses).
@@ -376,23 +393,33 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
      * {@link MutableCallSite} guarded by the active {@link SwitchPoint}.
      */
     public HiddenClassLoader.LoadedClass compileNow(ResourceId fnId) {
-        PackGeneration gen = this.activeGeneration;
-        IrFunction fn = gen.optimizedPack().function(fnId);
-        if (fn == null) {
-            throw new IllegalArgumentException("Unknown function: " + fnId);
+        for (int attempt = 0; attempt < 8; attempt++) {
+            PackGeneration gen = this.activeGeneration;
+            IrFunction fn = gen.optimizedPack().function(fnId);
+            if (fn == null) {
+                throw new IllegalArgumentException("Unknown function: " + fnId);
+            }
+            if (fn.kind() == FunctionKind.DYNAMIC_MACRO) {
+                throw new IllegalArgumentException("Cannot AOT-compile DYNAMIC_MACRO directly: " + fnId);
+            }
+            boolean isMacro = fn.kind() == FunctionKind.STRUCTURED_MACRO;
+            FunctionSlot slot = getOrCreateSlot(fnId, isMacro);
+            synchronized (installLock) {
+                if (this.activeGeneration.generationId() != gen.generationId()) {
+                    continue;
+                }
+                Tier cur = slot.tier.get();
+                HiddenClassLoader.LoadedClass existing = slot.loadedClass;
+                if (existing != null && (cur == Tier.TIER_1_COMPILED || cur == Tier.TIER_2_SPECIALIZED)) {
+                    return existing;
+                }
+            }
+            HiddenClassLoader.LoadedClass installed = compileAndInstall(slot, fn, gen, Tier.TIER_1_COMPILED, false);
+            if (installed != null) {
+                return installed;
+            }
         }
-        if (fn.kind() == FunctionKind.DYNAMIC_MACRO) {
-            throw new IllegalArgumentException("Cannot AOT-compile DYNAMIC_MACRO directly: " + fnId);
-        }
-        boolean isMacro = fn.kind() == FunctionKind.STRUCTURED_MACRO;
-        FunctionSlot slot = getOrCreateSlot(fnId, isMacro);
-        Tier cur = slot.tier.get();
-        HiddenClassLoader.LoadedClass existing = slot.loadedClass;
-        if (existing != null && (cur == Tier.TIER_1_COMPILED || cur == Tier.TIER_2_SPECIALIZED)
-                && this.activeGeneration == gen) {
-            return existing;
-        }
-        return compileAndInstall(slot, fn, gen, Tier.TIER_1_COMPILED, false);
+        throw new IllegalStateException("Concurrent reload prevented compilation of " + fnId);
     }
 
     /**
@@ -415,7 +442,9 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
         PackGeneration tempGen = new PackGeneration(
                 gen.generationId(), gen.rawPack(), optTemp, tempEffects, tempLiveness, tempSnapshots, gen.switchPoint());
         HiddenClassLoader.LoadedClass loaded = compileAndInstall(slot, optFn, tempGen, Tier.TIER_2_SPECIALIZED, false);
-        tier2HotSwapCount.incrementAndGet();
+        if (loaded != null) {
+            tier2HotSwapCount.incrementAndGet();
+        }
         return loaded;
     }
 
@@ -431,8 +460,8 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
         if (verifyBytecodeOnCompile) {
             HiddenClassLoader.verifyBytecode(artifact.bytecode());
         }
-        if (isAsync && (closed || activeGeneration.generationId() != gen.generationId())) {
-            asyncCompilesDiscarded.incrementAndGet();
+        if (activeGeneration.generationId() != gen.generationId() || (isAsync && closed)) {
+            if (isAsync) asyncCompilesDiscarded.incrementAndGet();
             return null;
         }
         MethodType mt = artifact.isMacro() ? abi.macroMethodType() : abi.plainMethodType();
@@ -442,18 +471,26 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
         if (isAsync) {
             Runnable hook = this.asyncCompileTestHook;
             if (hook != null) hook.run();
+        } else {
+            Runnable hook = this.syncCompileTestHook;
+            if (hook != null) hook.run();
         }
 
+        Map<ResourceId, FunctionSlot> map = slot.isMacro ? macroSlots : plainSlots;
         synchronized (installLock) {
-            if (activeGeneration.generationId() != gen.generationId() || (isAsync && closed)) {
+            if (activeGeneration.generationId() != gen.generationId()
+                    || (isAsync && closed)
+                    || map.get(slot.id) != slot) {
                 if (isAsync) asyncCompilesDiscarded.incrementAndGet();
-                return loaded;
+                return null;
             }
-            if (isAsync) {
-                Tier cur = slot.tier.get();
-                if (cur == Tier.TIER_1_COMPILED || cur == Tier.TIER_2_SPECIALIZED) {
-                    return slot.loadedClass;
-                }
+            Tier cur = slot.tier.get();
+            // Enforce strict tier precedence: TIER_1_COMPILED can NEVER overwrite TIER_2_SPECIALIZED
+            // (and never clobber an already-installed TIER_1_COMPILED for the same generation).
+            if (targetTier == Tier.TIER_1_COMPILED
+                    && (cur == Tier.TIER_2_SPECIALIZED
+                        || (cur == Tier.TIER_1_COMPILED && slot.loadedClass != null))) {
+                return slot.loadedClass;
             }
             MethodHandle fallback = artifact.isMacro() ? boundMacroTrampoline(fn.id()) : boundPlainTrampoline(fn.id());
             MethodHandle guarded = gen.switchPoint().guardWithTest(loaded.entryHandle(), fallback);
@@ -468,13 +505,30 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
     }
 
     private void submitAsyncCompile(FunctionSlot slot, IrFunction fn, PackGeneration submittedGen) {
+        Runnable hook = this.beforeAsyncSubmitTestHook;
+        if (hook != null) hook.run();
         if (closed) return;
-        if (!slot.tier.compareAndSet(Tier.TIER_0_INTERPRETED, Tier.TIER_1_COMPILING)) {
-            return;
+        Map<ResourceId, FunctionSlot> map = slot.isMacro ? macroSlots : plainSlots;
+        synchronized (installLock) {
+            if (closed || activeGeneration.generationId() != submittedGen.generationId()) {
+                return;
+            }
+            if (map.get(slot.id) != slot || slot.failedGeneration == submittedGen.generationId()) {
+                return;
+            }
+            if (!slot.tier.compareAndSet(Tier.TIER_0_INTERPRETED, Tier.TIER_1_COMPILING)) {
+                return;
+            }
+            slot.compilingGeneration = submittedGen.generationId();
         }
         ExecutorService exec = getOrCreateCompilerExecutor();
         if (exec == null || closed) {
-            slot.tier.compareAndSet(Tier.TIER_1_COMPILING, Tier.TIER_0_INTERPRETED);
+            synchronized (installLock) {
+                if (activeGeneration.generationId() == submittedGen.generationId()
+                        && slot.compilingGeneration == submittedGen.generationId()) {
+                    slot.tier.compareAndSet(Tier.TIER_1_COMPILING, Tier.TIER_0_INTERPRETED);
+                }
+            }
             return;
         }
         pendingAsyncCompiles.incrementAndGet();
@@ -488,7 +542,8 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
                     compileAndInstall(slot, fn, submittedGen, Tier.TIER_1_COMPILED, true);
                 } catch (Throwable t) {
                     synchronized (installLock) {
-                        if (!closed && activeGeneration.generationId() == submittedGen.generationId()) {
+                        if (!closed && activeGeneration.generationId() == submittedGen.generationId()
+                                && slot.compilingGeneration == submittedGen.generationId()) {
                             slot.failedGeneration = submittedGen.generationId();
                             slot.tier.compareAndSet(Tier.TIER_1_COMPILING, Tier.TIER_0_INTERPRETED);
                         }
@@ -498,7 +553,12 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
                 }
             });
         } catch (RejectedExecutionException rejected) {
-            slot.tier.compareAndSet(Tier.TIER_1_COMPILING, Tier.TIER_0_INTERPRETED);
+            synchronized (installLock) {
+                if (activeGeneration.generationId() == submittedGen.generationId()
+                        && slot.compilingGeneration == submittedGen.generationId()) {
+                    slot.tier.compareAndSet(Tier.TIER_1_COMPILING, Tier.TIER_0_INTERPRETED);
+                }
+            }
             finishPendingAsync();
         }
     }
@@ -511,7 +571,8 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
      *   <li>Replaces the active {@link SwitchPoint} and bumps {@code generationId} so any in-flight
      *       background compilation from the prior generation is discarded cleanly upon completion</li>
      *   <li>Releases all strong references to retired hidden classes (allowing clean JVM GC unloading)</li>
-     *   <li>Re-targets all existing {@link MutableCallSite}s to the reloaded pack under the new {@link SwitchPoint}</li>
+     *   <li>Re-targets all existing {@link MutableCallSite}s to the reloaded pack under the new {@link SwitchPoint}
+     *       and retires obsolete map entries for functions/tags removed in the new pack</li>
      * </ol>
      */
     public void reload(IrPack newPack) {
@@ -523,30 +584,59 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             this.activeGeneration = newGen;
             reloadCount.incrementAndGet();
 
+            IrPack newOpt = newGen.optimizedPack();
             List<MutableCallSite> toSync = new ArrayList<>();
-            for (FunctionSlot slot : plainSlots.values()) {
+
+            var plainIt = plainSlots.entrySet().iterator();
+            while (plainIt.hasNext()) {
+                var e = plainIt.next();
+                FunctionSlot slot = e.getValue();
                 slot.artifact = null;
                 slot.loadedClass = null;
                 slot.failedGeneration = -1L;
+                slot.compilingGeneration = -1L;
                 slot.tier.set(Tier.TIER_0_INTERPRETED);
                 slot.invocations.set(0);
                 MethodHandle tramp = boundPlainTrampoline(slot.id);
-                slot.callSite.setTarget(newSp.guardWithTest(tramp, tramp));
+                IrFunction nextFn = newOpt.function(e.getKey());
+                if (nextFn == null || nextFn.kind() == FunctionKind.STRUCTURED_MACRO) {
+                    slot.callSite.setTarget(tramp);
+                    plainIt.remove();
+                } else {
+                    slot.callSite.setTarget(newSp.guardWithTest(tramp, tramp));
+                }
                 toSync.add(slot.callSite);
             }
-            for (FunctionSlot slot : macroSlots.values()) {
+            var macroIt = macroSlots.entrySet().iterator();
+            while (macroIt.hasNext()) {
+                var e = macroIt.next();
+                FunctionSlot slot = e.getValue();
                 slot.artifact = null;
                 slot.loadedClass = null;
                 slot.failedGeneration = -1L;
+                slot.compilingGeneration = -1L;
                 slot.tier.set(Tier.TIER_0_INTERPRETED);
                 slot.invocations.set(0);
                 MethodHandle tramp = boundMacroTrampoline(slot.id);
-                slot.callSite.setTarget(newSp.guardWithTest(tramp, tramp));
+                IrFunction nextFn = newOpt.function(e.getKey());
+                if (nextFn == null || nextFn.kind() != FunctionKind.STRUCTURED_MACRO) {
+                    slot.callSite.setTarget(tramp);
+                    macroIt.remove();
+                } else {
+                    slot.callSite.setTarget(newSp.guardWithTest(tramp, tramp));
+                }
                 toSync.add(slot.callSite);
             }
-            for (var e : tagCallSites.entrySet()) {
+            var tagIt = tagCallSites.entrySet().iterator();
+            while (tagIt.hasNext()) {
+                var e = tagIt.next();
                 MethodHandle disp = boundTagHandle(e.getKey());
-                e.getValue().setTarget(newSp.guardWithTest(disp, disp));
+                if (!newOpt.functionTags().containsKey(e.getKey())) {
+                    e.getValue().setTarget(disp);
+                    tagIt.remove();
+                } else {
+                    e.getValue().setTarget(newSp.guardWithTest(disp, disp));
+                }
                 toSync.add(e.getValue());
             }
 
@@ -654,33 +744,53 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             int ctxFlags,
             String dim
     ) throws Throwable {
+        for (int attempt = 0; attempt < 8; attempt++) {
+            PackGeneration gen = this.activeGeneration;
+            IrFunction fn = gen.optimizedPack().function(fnId);
+            if (fn == null) return;
+            FunctionSlot slot = getOrCreateSlot(fnId, false);
+
+            HiddenClassLoader.LoadedClass fastLoaded = null;
+            synchronized (installLock) {
+                if (this.activeGeneration.generationId() != gen.generationId()) {
+                    continue;
+                }
+                Tier curTier = slot.tier.get();
+                if (curTier == Tier.TIER_1_COMPILED || curTier == Tier.TIER_2_SPECIALIZED) {
+                    fastLoaded = slot.loadedClass;
+                }
+            }
+            if (fastLoaded != null) {
+                fastLoaded.entryHandle().invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim);
+                return;
+            }
+
+            int count = slot.invocations.incrementAndGet();
+            if (fn.kind() == FunctionKind.PLAIN && count >= tier1Threshold
+                    && slot.tier.get() == Tier.TIER_0_INTERPRETED
+                    && slot.failedGeneration != gen.generationId()) {
+                if (fn.totalOpCount() > asyncCompileOpThreshold && !closed) {
+                    submitAsyncCompile(slot, fn, gen);
+                } else {
+                    HiddenClassLoader.LoadedClass loaded = compileAndInstall(slot, fn, gen, Tier.TIER_1_COMPILED, false);
+                    if (loaded == null) {
+                        // Generation changed during sync compile: re-resolve against activeGeneration!
+                        continue;
+                    }
+                    loaded.entryHandle().invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim);
+                    return;
+                }
+            }
+            if (this.activeGeneration.generationId() != gen.generationId()) {
+                continue;
+            }
+            runTier0Interpreted(gen.rawPack(), fnId, state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim, Map.of());
+            return;
+        }
         PackGeneration gen = this.activeGeneration;
-        FunctionSlot slot = getOrCreateSlot(fnId, false);
-        IrFunction fn = gen.optimizedPack().function(fnId);
-        if (fn == null) return;
-
-        Tier curTier = slot.tier.get();
-        if (curTier == Tier.TIER_1_COMPILED || curTier == Tier.TIER_2_SPECIALIZED) {
-            HiddenClassLoader.LoadedClass loaded = slot.loadedClass;
-            if (loaded != null && this.activeGeneration == gen) {
-                loaded.entryHandle().invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim);
-                return;
-            }
+        if (gen.optimizedPack().function(fnId) != null) {
+            runTier0Interpreted(gen.rawPack(), fnId, state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim, Map.of());
         }
-
-        int count = slot.invocations.incrementAndGet();
-        if (fn.kind() == FunctionKind.PLAIN && count >= tier1Threshold
-                && curTier == Tier.TIER_0_INTERPRETED
-                && slot.failedGeneration != gen.generationId()) {
-            if (fn.totalOpCount() > asyncCompileOpThreshold && !closed) {
-                submitAsyncCompile(slot, fn, gen);
-            } else {
-                HiddenClassLoader.LoadedClass loaded = compileNow(fnId);
-                loaded.entryHandle().invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim);
-                return;
-            }
-        }
-        runTier0Interpreted(gen.rawPack(), fnId, state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim, Map.of());
     }
 
     private void macroTrampoline(
@@ -694,37 +804,61 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             String dim,
             Object[] macroArgs
     ) throws Throwable {
+        for (int attempt = 0; attempt < 8; attempt++) {
+            PackGeneration gen = this.activeGeneration;
+            IrFunction fn = gen.optimizedPack().function(fnId);
+            if (fn == null) return;
+            FunctionSlot slot = getOrCreateSlot(fnId, true);
+
+            HiddenClassLoader.LoadedClass fastLoaded = null;
+            synchronized (installLock) {
+                if (this.activeGeneration.generationId() != gen.generationId()) {
+                    continue;
+                }
+                Tier curTier = slot.tier.get();
+                if (curTier == Tier.TIER_1_COMPILED || curTier == Tier.TIER_2_SPECIALIZED) {
+                    fastLoaded = slot.loadedClass;
+                }
+            }
+            if (fastLoaded != null) {
+                fastLoaded.entryHandle().invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+                return;
+            }
+
+            int count = slot.invocations.incrementAndGet();
+            if (fn.kind() == FunctionKind.STRUCTURED_MACRO && count >= tier1Threshold
+                    && slot.tier.get() == Tier.TIER_0_INTERPRETED
+                    && slot.failedGeneration != gen.generationId()) {
+                if (fn.totalOpCount() > asyncCompileOpThreshold && !closed) {
+                    submitAsyncCompile(slot, fn, gen);
+                } else {
+                    HiddenClassLoader.LoadedClass loaded = compileAndInstall(slot, fn, gen, Tier.TIER_1_COMPILED, false);
+                    if (loaded == null) {
+                        continue;
+                    }
+                    loaded.entryHandle().invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+                    return;
+                }
+            }
+            if (this.activeGeneration.generationId() != gen.generationId()) {
+                continue;
+            }
+            Map<String, Object> named = new LinkedHashMap<>();
+            for (int i = 0; i < fn.params().size() && macroArgs != null && i < macroArgs.length; i++) {
+                named.put(fn.params().get(i).name(), macroArgs[i]);
+            }
+            runTier0Interpreted(gen.rawPack(), fnId, state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim, named);
+            return;
+        }
         PackGeneration gen = this.activeGeneration;
-        FunctionSlot slot = getOrCreateSlot(fnId, true);
         IrFunction fn = gen.optimizedPack().function(fnId);
-        if (fn == null) return;
-
-        Tier curTier = slot.tier.get();
-        if (curTier == Tier.TIER_1_COMPILED || curTier == Tier.TIER_2_SPECIALIZED) {
-            HiddenClassLoader.LoadedClass loaded = slot.loadedClass;
-            if (loaded != null && this.activeGeneration == gen) {
-                loaded.entryHandle().invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
-                return;
+        if (fn != null) {
+            Map<String, Object> named = new LinkedHashMap<>();
+            for (int i = 0; i < fn.params().size() && macroArgs != null && i < macroArgs.length; i++) {
+                named.put(fn.params().get(i).name(), macroArgs[i]);
             }
+            runTier0Interpreted(gen.rawPack(), fnId, state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim, named);
         }
-
-        int count = slot.invocations.incrementAndGet();
-        if (fn.kind() == FunctionKind.STRUCTURED_MACRO && count >= tier1Threshold
-                && curTier == Tier.TIER_0_INTERPRETED
-                && slot.failedGeneration != gen.generationId()) {
-            if (fn.totalOpCount() > asyncCompileOpThreshold && !closed) {
-                submitAsyncCompile(slot, fn, gen);
-            } else {
-                HiddenClassLoader.LoadedClass loaded = compileNow(fnId);
-                loaded.entryHandle().invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
-                return;
-            }
-        }
-        Map<String, Object> named = new LinkedHashMap<>();
-        for (int i = 0; i < fn.params().size() && macroArgs != null && i < macroArgs.length; i++) {
-            named.put(fn.params().get(i).name(), macroArgs[i]);
-        }
-        runTier0Interpreted(gen.rawPack(), fnId, state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim, named);
     }
 
     private void runTier0Interpreted(
@@ -750,6 +884,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
                 new VanillaReferenceInterpreter.ExecConfig(Math.max(0, state.remainingQuota), Math.max(0, state.remainingForks))
         );
         state.remainingQuota -= res.commandsExecuted();
+        state.remainingForks -= res.forksConsumed();
         state.hasReturned = res.hasReturned();
         state.returnSuccess = res.returnSuccess();
         state.returnValue = res.returnValue();
@@ -765,13 +900,29 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             int ctxFlags,
             String dim
     ) throws Throwable {
-        List<ResourceId> targets = activeGeneration.optimizedPack().tagTargets(tagId);
+        PackGeneration gen = this.activeGeneration;
+        List<ResourceId> targets = gen.optimizedPack().tagTargets(tagId);
+        boolean anyReturned = false;
+        boolean lastRetSuccess = false;
+        int lastRetValue = 0;
         for (int i = 0; i < targets.size(); i++) {
             if (state.remainingQuota <= 0) break;
+            ResourceId targetId = targets.get(i);
+            if (gen.optimizedPack().function(targetId) == null) continue;
             state.hasReturned = false;
-            MethodHandle targetMh = getOrCreateSlot(targets.get(i), false).callSite.dynamicInvoker();
+            MethodHandle targetMh = getOrCreateSlot(targetId, false).callSite.dynamicInvoker();
             targetMh.invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim);
+            if (state.hasReturned) {
+                anyReturned = true;
+                lastRetSuccess = state.returnSuccess;
+                lastRetValue = state.returnValue;
+            }
             state.hasReturned = false;
+        }
+        if (anyReturned) {
+            state.hasReturned = true;
+            state.returnSuccess = lastRetSuccess;
+            state.returnValue = lastRetValue;
         }
     }
 }

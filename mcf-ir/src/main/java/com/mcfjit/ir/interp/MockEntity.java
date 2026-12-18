@@ -75,6 +75,7 @@ public final class MockEntity {
 
     // === VANILLA COMMAND COVERAGE ===
     private double eyeHeight = 1.62;
+    private String dimension = "minecraft:overworld";
     private final Map<String, int[]> activeEffects = new LinkedHashMap<>();
     private final Map<String, Double> attributeBases = new LinkedHashMap<>();
     private final Map<String, Map<String, double[]>> attributeModifiers = new LinkedHashMap<>();
@@ -203,6 +204,10 @@ public final class MockEntity {
     public void removePassenger(int passengerId) { passengerIds.remove(Integer.valueOf(passengerId)); }
     public double eyeHeight() { return eyeHeight; }
     public void setEyeHeight(double h) { this.eyeHeight = h; }
+    public String dimension() { return dimension; }
+    public void setDimension(String dimension) {
+        this.dimension = dimension == null ? "minecraft:overworld" : com.mcfjit.ir.model.ResourceId.parse(dimension).toString();
+    }
     public int xpPoints() { return xpPoints; }
     public int xpLevels() { return xpLevels; }
     public void setXpPoints(int p) { this.xpPoints = Math.max(0, p); }
@@ -629,6 +634,7 @@ public final class MockEntity {
         copy.controllerId = controllerId;
         copy.itemSlots.putAll(itemSlots);
         copy.eyeHeight = eyeHeight;
+        copy.dimension = dimension;
         for (var e : activeEffects.entrySet()) {
             copy.activeEffects.put(e.getKey(), Arrays.copyOf(e.getValue(), e.getValue().length));
         }
@@ -710,6 +716,7 @@ public final class MockEntity {
                 && controllerId == o.controllerId
                 && Objects.equals(itemSlots, o.itemSlots)
                 && Double.compare(eyeHeight, o.eyeHeight) == 0
+                && Objects.equals(dimension, o.dimension)
                 && Objects.equals(attributeBases, o.attributeBases)
                 && xpPoints == o.xpPoints
                 && xpLevels == o.xpLevels

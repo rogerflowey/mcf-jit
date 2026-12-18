@@ -15,6 +15,30 @@ public sealed interface ScoreHolder permits
 
     record Named(String name) implements ScoreHolder {
         public Named { Objects.requireNonNull(name, "name"); }
+
+        /**
+         * Returns {@code true} if this named score holder could be a real online player username
+         * or entity UUID (and therefore MAY alias {@code @s} on the same objective).
+         * Fake players prefixed with {@code #}, {@code $}, {@code .}, {@code %}, etc. can never alias an entity.
+         */
+        public boolean mayAliasEntity() {
+            return ScoreHolder.mayAliasEntity(name);
+        }
+    }
+
+    static boolean mayAliasEntity(String holderName) {
+        if (holderName == null || holderName.isEmpty()) return false;
+        char c0 = holderName.charAt(0);
+        if (c0 == '#' || c0 == '$' || c0 == '.' || c0 == '%' || c0 == '!' || c0 == '@') {
+            return false;
+        }
+        for (int i = 0; i < holderName.length(); i++) {
+            char c = holderName.charAt(i);
+            boolean valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '_' || c == '-';
+            if (!valid) return false;
+        }
+        return true;
     }
 
     record SelfEntity() implements ScoreHolder {}

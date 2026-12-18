@@ -300,6 +300,43 @@ public sealed interface Expr permits
         };
     }
 
+    /**
+     * Returns {@code true} if evaluating {@code expr} may have observable side effects
+     * (such as advancing the world RNG, invoking fallback predicates, or running commands/functions).
+     */
+    static boolean mayHaveSideEffects(Expr expr) {
+        if (expr == null) return false;
+        return switch (expr) {
+            case Const ignored -> false;
+            case MacroArg ignored -> false;
+            case Load ignored -> false;
+            case HasState ignored -> false;
+            case NbtTemplate ignored -> false;
+            case Unary u -> mayHaveSideEffects(u.operand());
+            case Binary b -> mayHaveSideEffects(b.lhs()) || mayHaveSideEffects(b.rhs());
+            case InRange ir -> mayHaveSideEffects(ir.value());
+            case LocalDir ld -> mayHaveSideEffects(ld.yaw()) || mayHaveSideEffects(ld.pitch())
+                    || mayHaveSideEffects(ld.lx()) || mayHaveSideEffects(ld.ly()) || mayHaveSideEffects(ld.lz());
+            case Vec3 v -> mayHaveSideEffects(v.x()) || mayHaveSideEffects(v.y()) || mayHaveSideEffects(v.z());
+            case Query q -> {
+                OpDesc d = q.desc();
+                if (d.isImpureRng()
+                        || d.category() == OpDesc.OpCategory.ACTION
+                        || d.category() == OpDesc.OpCategory.OPAQUE
+                        || d.category() == OpDesc.OpCategory.MACRO_TEMPLATE
+                        || d.name().equals("query.predicate_eval")
+                        || d.name().equals("query.predicate_eval_inline")
+                        || d.name().equals("query.call_function")) {
+                    yield true;
+                }
+                for (Expr a : q.args()) {
+                    if (mayHaveSideEffects(a)) yield true;
+                }
+                yield false;
+            }
+        };
+    }
+
     static Expr not(Expr e) {
         if (e.equals(TRUE)) return FALSE;
         if (e.equals(FALSE)) return TRUE;
@@ -310,14 +347,16 @@ public sealed interface Expr permits
     static Expr and(Expr a, Expr b) {
         if (a.equals(TRUE)) return b;
         if (b.equals(TRUE)) return a;
-        if (a.equals(FALSE) || b.equals(FALSE)) return FALSE;
+        if (a.equals(FALSE)) return FALSE;
+        if (b.equals(FALSE) && !mayHaveSideEffects(a)) return FALSE;
         return new Binary(BinaryOp.AND, a, b, ValueType.BOOL);
     }
 
     static Expr or(Expr a, Expr b) {
         if (a.equals(FALSE)) return b;
         if (b.equals(FALSE)) return a;
-        if (a.equals(TRUE) || b.equals(TRUE)) return TRUE;
+        if (a.equals(TRUE)) return TRUE;
+        if (b.equals(TRUE) && !mayHaveSideEffects(a)) return TRUE;
         return new Binary(BinaryOp.OR, a, b, ValueType.BOOL);
     }
 

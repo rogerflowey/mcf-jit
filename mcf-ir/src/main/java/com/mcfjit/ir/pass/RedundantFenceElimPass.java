@@ -180,6 +180,7 @@ public final class RedundantFenceElimPass implements IrPass {
                 EffectSummary eff = effects.analyzeOp(next);
                 if (eff.opaqueWorldBarrier() || eff.mayReturn()) return false;
                 if ((eff.entities().readFieldMask() & accumDirty) != 0L) return false;
+                if (eff.entities().readAllTags() && (accumDirty & EntityFieldId.TAGS.bitMask()) != 0L) return false;
                 // Visual/audio reads Ctx.POS/ROT; if our pending writes mutated POS/ROT, flush before particle/playsound!
                 if (intr.desc().category() == OpDesc.OpCategory.VISUAL_AUDIO
                         && (accumDirty & (EntityFieldId.ALL_POS_MASK | EntityFieldId.ALL_ROT_MASK)) != 0L) {

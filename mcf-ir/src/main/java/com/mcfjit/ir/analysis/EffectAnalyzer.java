@@ -2,7 +2,11 @@ package com.mcfjit.ir.analysis;
 
 import com.mcfjit.ir.model.*;
 
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -50,54 +54,93 @@ public final class EffectAnalyzer {
 
     private static Map<ResourceId, EffectSummary> computeFixedPoint(IrPack pack) {
         Map<ResourceId, EffectSummary> map = new LinkedHashMap<>();
-        for (ResourceId id : pack.functions().keySet()) {
-            map.put(id, EffectSummary.PURE);
+        Map<ResourceId, Set<ResourceId>> callersOf = new HashMap<>();
+        Deque<ResourceId> worklist = new ArrayDeque<>();
+        Set<ResourceId> inQueue = new HashSet<>();
+
+        List<ResourceId> ordered = new ArrayList<>(pack.functions().keySet());
+        for (ResourceId id : ordered) {
+            IrFunction fn = pack.functions().get(id);
+            if (fn.kind() == FunctionKind.DYNAMIC_MACRO) {
+                map.put(id, EffectSummary.OPAQUE_BARRIER);
+            } else {
+                map.put(id, EffectSummary.PURE);
+                collectCallEdges(fn.id(), fn.body(), pack, callersOf);
+            }
         }
-        boolean hasCalls = pack.functions().size() > 1 || anyFunctionHasCall(pack);
-        boolean changed = true;
-        int iter = 0;
-        while (changed && iter++ < 64) {
-            changed = false;
-            for (var e : pack.functions().entrySet()) {
-                IrFunction fn = e.getValue();
-                EffectSummary next;
-                if (fn.kind() == FunctionKind.DYNAMIC_MACRO) {
-                    next = EffectSummary.OPAQUE_BARRIER;
-                } else {
-                    EffectSummary raw = analyzeRegionStatic(fn.body(), map, pack);
-                    // Functions receive 5D context by value and do NOT leak ctxWriteMask or mayReturn to callers!
-                    next = new EffectSummary(
-                            raw.ctxReadMask(), 0,
-                            raw.scores(), raw.storage(), raw.entities(),
-                            raw.readsBlocks(), raw.writesBlocks(),
-                            raw.opaqueWorldBarrier(), false
-                    );
+        // Enqueue in reverse insertion order so linear call chains (f0 -> f1 -> ... -> fN) converge in 1 sweep!
+        for (int i = ordered.size() - 1; i >= 0; i--) {
+            ResourceId id = ordered.get(i);
+            if (pack.functions().get(id).kind() != FunctionKind.DYNAMIC_MACRO && inQueue.add(id)) {
+                worklist.addLast(id);
+            }
+        }
+
+        int maxSteps = Math.max(200_000, pack.functions().size() * 128);
+        int steps = 0;
+        while (!worklist.isEmpty()) {
+            if (steps++ >= maxSteps) {
+                // Defensive soundness fallback: conservatively mark remaining unconverged nodes & their callers OPAQUE_BARRIER
+                Deque<ResourceId> taint = new ArrayDeque<>(worklist);
+                Set<ResourceId> tainted = new HashSet<>(worklist);
+                while (!taint.isEmpty()) {
+                    ResourceId tid = taint.removeFirst();
+                    map.put(tid, EffectSummary.OPAQUE_BARRIER);
+                    for (ResourceId caller : callersOf.getOrDefault(tid, Set.of())) {
+                        if (tainted.add(caller)) taint.addLast(caller);
+                    }
                 }
-                if (!next.equals(map.get(e.getKey()))) {
-                    map.put(e.getKey(), next);
-                    changed = true;
+                break;
+            }
+            ResourceId id = worklist.removeFirst();
+            inQueue.remove(id);
+            IrFunction fn = pack.functions().get(id);
+            EffectSummary raw = analyzeRegionStatic(fn.body(), map, pack);
+            // Functions receive 5D context by value and do NOT leak ctxWriteMask or mayReturn to callers!
+            EffectSummary next = new EffectSummary(
+                    raw.ctxReadMask(), 0,
+                    raw.scores(), raw.storage(), raw.entities(),
+                    raw.readsBlocks(), raw.writesBlocks(),
+                    raw.opaqueWorldBarrier(), false,
+                    raw.readsWorldGlobals(), raw.writesWorldGlobals(), raw.usesRng()
+            );
+            if (!next.equals(map.get(id))) {
+                map.put(id, next);
+                for (ResourceId caller : callersOf.getOrDefault(id, Set.of())) {
+                    if (inQueue.add(caller)) {
+                        worklist.addLast(caller);
+                    }
                 }
             }
-            if (!hasCalls) break;
         }
         return map;
     }
 
-    private static boolean anyFunctionHasCall(IrPack pack) {
-        for (IrFunction fn : pack.functions().values()) {
-            if (regionHasCall(fn.body())) return true;
-        }
-        return false;
-    }
-
-    private static boolean regionHasCall(Region r) {
+    private static void collectCallEdges(ResourceId caller, Region r, IrPack pack, Map<ResourceId, Set<ResourceId>> callersOf) {
         for (IrOp op : r.ops()) {
-            if (op instanceof IrOp.Call) return true;
+            if (op instanceof IrOp.Call call) {
+                switch (call.target()) {
+                    case Callee.Direct d -> addCallerEdge(d.target(), caller, callersOf);
+                    case Callee.ParamMacro pm -> addCallerEdge(pm.target(), caller, callersOf);
+                    case Callee.Tag ct -> {
+                        for (ResourceId tid : pack.tagTargets(ct.tagId())) addCallerEdge(tid, caller, callersOf);
+                    }
+                    case Callee.TagMacro tm -> {
+                        for (ResourceId tid : pack.tagTargets(tm.tagId())) addCallerEdge(tid, caller, callersOf);
+                    }
+                    case Callee.DynamicMacro ignored -> {}
+                }
+            }
             for (Region child : op.childRegions()) {
-                if (regionHasCall(child)) return true;
+                collectCallEdges(caller, child, pack, callersOf);
             }
         }
-        return false;
+    }
+
+    private static void addCallerEdge(ResourceId callee, ResourceId caller, Map<ResourceId, Set<ResourceId>> callersOf) {
+        if (!callee.equals(caller)) {
+            callersOf.computeIfAbsent(callee, k -> new HashSet<>()).add(caller);
+        }
     }
 
     /**
@@ -107,6 +150,7 @@ public final class EffectAnalyzer {
     private static final class MutableEffectAcc {
         int ctxWriteMask;
         boolean readsBlocks, writesBlocks, opaqueWorldBarrier, mayReturn;
+        boolean readsWorldGlobals, writesWorldGlobals, usesRng;
 
         boolean scoreAll;
         boolean dummyReadAll, dummyWriteAll, criterionReadAll, criterionWriteAll;
@@ -129,6 +173,9 @@ public final class EffectAnalyzer {
             writesBlocks |= e.writesBlocks();
             opaqueWorldBarrier |= e.opaqueWorldBarrier();
             mayReturn |= e.mayReturn();
+            readsWorldGlobals |= e.readsWorldGlobals();
+            writesWorldGlobals |= e.writesWorldGlobals();
+            usesRng |= e.usesRng();
 
             ScoreEffect se = e.scores();
             if (!scoreAll && se != ScoreEffect.NONE) {
@@ -249,11 +296,13 @@ public final class EffectAnalyzer {
             }
 
             if (ctxReadMask == 0 && ctxWriteMask == 0 && se == ScoreEffect.NONE && st == StorageEffect.NONE
-                    && ee == EntityEffect.NONE && !readsBlocks && !writesBlocks && !opaqueWorldBarrier && !mayReturn) {
+                    && ee == EntityEffect.NONE && !readsBlocks && !writesBlocks && !opaqueWorldBarrier && !mayReturn
+                    && !readsWorldGlobals && !writesWorldGlobals && !usesRng) {
                 return EffectSummary.PURE;
             }
             return new EffectSummary(ctxReadMask, ctxWriteMask, se, st, ee,
-                    readsBlocks, writesBlocks, opaqueWorldBarrier, mayReturn);
+                    readsBlocks, writesBlocks, opaqueWorldBarrier, mayReturn,
+                    readsWorldGlobals, writesWorldGlobals, usesRng);
         }
     }
 
@@ -317,23 +366,34 @@ public final class EffectAnalyzer {
                         inner.ctxReadMask(), inner.ctxWriteMask(),
                         inner.scores(), inner.storage(), inner.entities(),
                         inner.readsBlocks(), inner.writesBlocks(),
-                        inner.opaqueWorldBarrier(), true);
+                        inner.opaqueWorldBarrier(), true,
+                        inner.readsWorldGlobals(), inner.writesWorldGlobals(), inner.usesRng());
             }
             case IrOp.ForEachEntity f -> {
-                EffectSummary selEff = f.relation() != null
-                        ? new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
-                                EntityEffect.readFields(-1L, 0L, true), false, false, false, false)
-                        : selectorReadEffect(f.selector());
+                EffectSummary selEff;
+                if (f.relation() != null) {
+                    long relFields = (f.relation() == EntityRelation.PASSENGERS
+                            || f.relation() == EntityRelation.VEHICLE
+                            || f.relation() == EntityRelation.CONTROLLER)
+                            ? EntityFieldId.PASSENGERS.bitMask()
+                            : -1L;
+                    selEff = new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                            EntityEffect.readFields(-1L, relFields, true), false, false, false, false);
+                } else {
+                    selEff = selectorReadEffect(f.selector());
+                }
                 EffectSummary body = analyzeRegionStatic(f.body(), fnMap, pack);
                 // ForEachEntity restores modified 5D Ctx on exit, so it does NOT leak ctxWriteMask outward!
                 yield new EffectSummary(
                         selEff.ctxReadMask() | body.ctxReadMask(),
                         0,
                         selEff.scores().merge(body.scores()),
-                        body.storage(),
+                        selEff.storage().merge(body.storage()),
                         selEff.entities().merge(body.entities()),
-                        body.readsBlocks(), body.writesBlocks(),
-                        body.opaqueWorldBarrier(), body.mayReturn());
+                        selEff.readsBlocks() || body.readsBlocks(), body.writesBlocks(),
+                        selEff.opaqueWorldBarrier() || body.opaqueWorldBarrier(), body.mayReturn(),
+                        selEff.readsWorldGlobals() || body.readsWorldGlobals(), body.writesWorldGlobals(),
+                        selEff.usesRng() || body.usesRng());
             }
             case IrOp.CaptureResult cr -> analyzeRegionStatic(cr.body(), fnMap, pack).merge(cr.sink().writeEffect());
             case IrOp.WriteState ws -> analyzeExprStatic(ws.value(), pack).merge(ws.target().writeEffect());
@@ -352,6 +412,9 @@ public final class EffectAnalyzer {
         EffectSummary acc = switch (call.target()) {
             case Callee.Direct d -> fnMap.getOrDefault(d.target(), EffectSummary.OPAQUE_BARRIER);
             case Callee.Tag ct -> {
+                if (pack.isTagUnresolved(ct.tagId())) {
+                    yield EffectSummary.OPAQUE_BARRIER;
+                }
                 List<ResourceId> targets = pack.tagTargets(ct.tagId());
                 EffectSummary tagAcc = EffectSummary.PURE;
                 for (ResourceId tid : targets) {
@@ -360,6 +423,9 @@ public final class EffectAnalyzer {
                 yield tagAcc;
             }
             case Callee.TagMacro tm -> {
+                if (pack.isTagUnresolved(tm.tagId())) {
+                    yield EffectSummary.OPAQUE_BARRIER;
+                }
                 List<ResourceId> targets = pack.tagTargets(tm.tagId());
                 EffectSummary tmAcc = targets.isEmpty() ? EffectSummary.OPAQUE_BARRIER : EffectSummary.PURE;
                 for (ResourceId tid : targets) {
@@ -426,7 +492,9 @@ public final class EffectAnalyzer {
 
     public static EffectSummary analyzePredicate(PredExpr pred) {
         return switch (pred) {
-            case PredExpr.RandomChance ignored -> EffectSummary.PURE;
+            case PredExpr.RandomChance ignored -> new EffectSummary(
+                    0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    false, false, false, false, false, false, true);
             case PredExpr.Inverted inv -> analyzePredicate(inv.term());
             case PredExpr.AllOf a -> {
                 EffectSummary acc = EffectSummary.PURE;
@@ -465,16 +533,40 @@ public final class EffectAnalyzer {
         Set<String> tags = new LinkedHashSet<>(sel.requiredTags());
         tags.addAll(sel.excludedTags());
 
+        int flags = sel.extraFilterFlags();
         long fields = sel.usesPosition() ? EntityFieldId.ALL_POS_MASK : 0L;
+        if ((flags & SelectorPlan.FILTER_ROTATION) != 0) fields |= EntityFieldId.ALL_ROT_MASK;
+        if ((flags & SelectorPlan.FILTER_GAMEMODE) != 0) fields |= EntityFieldId.GAMEMODE.bitMask();
+        if ((flags & SelectorPlan.FILTER_TEAM) != 0) fields |= EntityFieldId.TEAM.bitMask();
+        if ((flags & SelectorPlan.FILTER_LEVEL) != 0) fields |= EntityFieldId.XP.bitMask();
+        if (sel.namedTarget() != null && sel.base() != SelectorPlan.SelectorBase.NAMED_ENTITY) {
+            fields |= EntityFieldId.CUSTOM_MERGE.bitMask();
+        }
+        if ((flags & (SelectorPlan.FILTER_NBT | SelectorPlan.FILTER_PREDICATE | SelectorPlan.FILTER_ADVANCEMENTS | SelectorPlan.FILTER_OPAQUE)) != 0) {
+            fields = -1L;
+        }
+
         ScoreEffect se = ScoreEffect.NONE;
         for (String obj : sel.scoreFilters().keySet()) {
             se = se.merge(ScoreEffect.readObjectiveWildcard(obj));
         }
+        StorageEffect ste = StorageEffect.NONE;
+        boolean readsBlocks = false;
+        boolean readsWorldGlobals = false;
+        boolean usesRng = sel.isRandom();
+        if ((flags & (SelectorPlan.FILTER_PREDICATE | SelectorPlan.FILTER_OPAQUE)) != 0) {
+            se = ScoreEffect.READ_ALL;
+            ste = StorageEffect.READ_ALL;
+            readsBlocks = true;
+            readsWorldGlobals = true;
+            usesRng = true;
+        }
+
         boolean nonSelf = !sel.isSelfOnly();
         return new EffectSummary(
-                ctxRead, 0, se, StorageEffect.NONE,
-                EntityEffect.readSelector(sel.entityTypeMask(), tags, fields, nonSelf),
-                false, false, false, false);
+                ctxRead, 0, se, ste,
+                EntityEffect.readSelector(sel.entityTypeMask(), tags, sel.readsAllTags(), fields, nonSelf),
+                readsBlocks, false, false, false, readsWorldGlobals, false, usesRng);
     }
 
     public static EffectSummary analyzeNbtExpr(NbtValueExpr expr) {

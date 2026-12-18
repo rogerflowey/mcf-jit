@@ -54,9 +54,10 @@ class EffectBarrierAndCriterionSafetyTest {
             assertEquals("custom_opaque_probe", rec.rawText());
             assertEquals(15, w.getScore("#x", "tmp"), "Promoted #x MUST be flushed before OpaqueCmd!");
             assertEquals(3, w.getScore("#p", "jumps"));
-            assertEquals(10.5, rec.x());
+            // Vanilla `execute positioned 10.5 70.0 -4.25 ... in minecraft:the_nether` scales X/Z by Overworld->Nether (1/8)
+            assertEquals(10.5 / 8.0, rec.x());
             assertEquals(70.0, rec.y());
-            assertEquals(-4.25, rec.z());
+            assertEquals(-4.25 / 8.0, rec.z());
             assertEquals(90.0f, rec.yaw());
             assertEquals(15.0f, rec.pitch());
             assertEquals(AnchorKind.EYES, rec.anchor());

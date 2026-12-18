@@ -218,10 +218,16 @@ public sealed interface StateLoc permits
                     false, false, false, false);
             case Storage st -> new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.write(st.ns(), st.path()),
                     EntityEffect.NONE, false, false, false, false);
-            case EntityField ef -> new EffectSummary(
-                    EffectAnalyzer.entityRefCtxRead(ef.entity()), 0, ScoreEffect.NONE, StorageEffect.NONE,
-                    EntityEffect.writeFields(EffectAnalyzer.entityRefTypeMask(ef.entity()), ef.field().bitMask(), EffectAnalyzer.isNonSelf(ef.entity())),
-                    false, false, false, false);
+            case EntityField ef -> {
+                long tMask = EffectAnalyzer.entityRefTypeMask(ef.entity());
+                boolean nonSelf = EffectAnalyzer.isNonSelf(ef.entity());
+                EntityEffect ee = (ef.field() == EntityFieldId.TAGS)
+                        ? EntityEffect.writeFieldsAndAllTags(tMask, ef.field().bitMask(), nonSelf)
+                        : EntityEffect.writeFields(tMask, ef.field().bitMask(), nonSelf);
+                yield new EffectSummary(
+                        EffectAnalyzer.entityRefCtxRead(ef.entity()), 0, ScoreEffect.NONE, StorageEffect.NONE,
+                        ee, false, false, false, false);
+            }
             case EntityTag et -> new EffectSummary(
                     EffectAnalyzer.entityRefCtxRead(et.entity()), 0, ScoreEffect.NONE, StorageEffect.NONE,
                     EntityEffect.writeTag(EffectAnalyzer.entityRefTypeMask(et.entity()), et.tag(), EffectAnalyzer.isNonSelf(et.entity())),

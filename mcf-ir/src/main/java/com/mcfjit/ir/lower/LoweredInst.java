@@ -77,8 +77,13 @@ public sealed interface LoweredInst permits
             NumericType numericType,
             double scale,
             int promotedIdx,
+            int boundCtxSaveSlot,
             int sourceLine
-    ) implements LoweredInst {}
+    ) implements LoweredInst {
+        public StoreCommit(StoreMode mode, StateLoc sink, NumericType numericType, double scale, int promotedIdx, int sourceLine) {
+            this(mode, sink, numericType, scale, promotedIdx, -1, sourceLine);
+        }
+    }
 
     record SetLastResult(boolean success, int result, int sourceLine) implements LoweredInst {}
 
@@ -148,9 +153,14 @@ public sealed interface LoweredInst permits
             boolean isFail,
             boolean fromLastResult,
             int nonPropLoopId,
+            int nonPropLoopExitBlockId,
             int exitBlockId,
             int sourceLine
-    ) implements LoweredInst {}
+    ) implements LoweredInst {
+        public ReturnInst(Expr value, boolean isFail, boolean fromLastResult, int nonPropLoopId, int exitBlockId, int sourceLine) {
+            this(value, isFail, fromLastResult, nonPropLoopId, exitBlockId, exitBlockId, sourceLine);
+        }
+    }
 
     record ExitInst(int sourceLine) implements LoweredInst {}
 }

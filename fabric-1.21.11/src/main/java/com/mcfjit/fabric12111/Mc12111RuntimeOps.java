@@ -3696,4 +3696,42 @@ public final class Mc12111RuntimeOps {
     ) {
         VanillaCommandRuntimeOps.invokeTagMacro(state, level, descObj, callerArgs, callerParamNamesObj);
     }
+
+    // === CODEX P0 ABI HELPERS ===
+
+    public static double entityEyeHeight(Entity executor, int anchorBit) {
+        return (anchorBit == 1 && executor != null) ? (double) executor.getEyeHeight() : 0.0;
+    }
+
+    public static String entityDimensionId(ServerLevel level, Entity entity) {
+        if (entity != null && entity.level() != null) {
+            return entity.level().dimension().identifier().toString();
+        }
+        return level != null ? level.dimension().identifier().toString() : "minecraft:overworld";
+    }
+
+    public static double dimensionCoordScale(ServerLevel level, String fromDim, String toDim) {
+        if (fromDim == null || toDim == null || fromDim.equals(toDim) || level == null) {
+            return 1.0;
+        }
+        MinecraftServer server = level.getServer();
+        ServerLevel fromLevel = resolveDimForScale(server, level, fromDim);
+        ServerLevel toLevel = resolveDimForScale(server, level, toDim);
+        if (fromLevel == null || toLevel == null || fromLevel == toLevel) {
+            return 1.0;
+        }
+        return net.minecraft.world.level.dimension.DimensionType.getTeleportationScale(
+                fromLevel.dimensionType(), toLevel.dimensionType());
+    }
+
+    private static ServerLevel resolveDimForScale(MinecraftServer server, ServerLevel fallback, String dimStr) {
+        if (fallback != null && fallback.dimension().identifier().toString().equals(dimStr)) {
+            return fallback;
+        }
+        if (server == null) return fallback;
+        Identifier id = Identifier.tryParse(dimStr);
+        if (id == null) return fallback;
+        ServerLevel resolved = server.getLevel(ResourceKey.create(Registries.DIMENSION, id));
+        return resolved != null ? resolved : fallback;
+    }
 }
