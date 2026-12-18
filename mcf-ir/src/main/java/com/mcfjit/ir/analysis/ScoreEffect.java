@@ -31,13 +31,21 @@ public final class ScoreEffect {
         public boolean aliases(DummyKey other) {
             if (!this.objective.equals(other.objective)) return false;
             if (this.holderTag.equals(ANY_HOLDER) || other.holderTag.equals(ANY_HOLDER)) return true;
-            return this.holderTag.equals(other.holderTag);
+            if (this.holderTag.equals(other.holderTag)) return true;
+            if (this.holderTag.equals(SELF_MARKER) && other.holderTag.startsWith("N:")) {
+                return ScoreHolder.mayAliasEntity(other.holderTag.substring(2));
+            }
+            if (other.holderTag.equals(SELF_MARKER) && this.holderTag.startsWith("N:")) {
+                return ScoreHolder.mayAliasEntity(this.holderTag.substring(2));
+            }
+            return false;
         }
 
         /**
          * Returns true if two keys can alias across DIFFERENT entities {@code e1 != e2}
          * in a {@code ForkScope} loop fusion check.
-         * {@code @s} on {@code e1} and {@code @s} on {@code e2} are disjoint!
+         * {@code @s} on {@code e1} and {@code @s} on {@code e2} are disjoint,
+         * but a player-nameable holder {@code Alice} may equal {@code e1} or {@code e2}.
          */
         public boolean aliasesCrossEntity(DummyKey other) {
             if (!this.objective.equals(other.objective)) return false;
@@ -45,12 +53,22 @@ public final class ScoreEffect {
                 return false;
             }
             if (this.holderTag.equals(ANY_HOLDER) || other.holderTag.equals(ANY_HOLDER)) return true;
-            return this.holderTag.equals(other.holderTag);
+            if (this.holderTag.equals(other.holderTag)) return true;
+            if (this.holderTag.equals(SELF_MARKER) && other.holderTag.startsWith("N:")) {
+                return ScoreHolder.mayAliasEntity(other.holderTag.substring(2));
+            }
+            if (other.holderTag.equals(SELF_MARKER) && this.holderTag.startsWith("N:")) {
+                return ScoreHolder.mayAliasEntity(this.holderTag.substring(2));
+            }
+            return false;
         }
     }
 
     public static final ScoreEffect NONE = new ScoreEffect(
             Set.of(), Set.of(), false, false, Set.of(), Set.of(), false, false);
+
+    public static final ScoreEffect READ_ALL = new ScoreEffect(
+            Set.of(), Set.of(), true, false, Set.of(), Set.of(), true, false);
 
     public static final ScoreEffect ALL = new ScoreEffect(
             Set.of(), Set.of(), true, true, Set.of(), Set.of(), true, true);

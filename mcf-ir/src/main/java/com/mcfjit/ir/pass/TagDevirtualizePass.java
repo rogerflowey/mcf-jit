@@ -39,6 +39,10 @@ public final class TagDevirtualizePass implements IrPass {
         List<IrOp> ops = new ArrayList<>(region.ops().size());
         for (IrOp op : region.ops()) {
             if (op instanceof IrOp.Call call && call.target() instanceof Callee.Tag ct) {
+                if (pack.isTagUnresolved(ct.tagId())) {
+                    ops.add(call);
+                    continue;
+                }
                 List<ResourceId> targets = pack.tagTargets(ct.tagId());
                 if (targets.size() == 1) {
                     ops.add(new IrOp.Call(new Callee.Direct(targets.get(0)), List.of(), call.callSiteId(), call.sourceLine()));

@@ -266,13 +266,14 @@ public final class McFunctionParser {
      */
     public static final class PackSourceBuilder {
         private final Map<ResourceId, FunctionSource> sources = new LinkedHashMap<>();
-        private final Map<ResourceId, List<ResourceId>> tags = new LinkedHashMap<>();
+        private final Map<ResourceId, List<RawTagEntry>> rawTags = new LinkedHashMap<>();
         private final Map<ResourceId, PredExpr> predicates = new LinkedHashMap<>();
         // === PREDICATE IR V2 ===
         private final Map<ResourceId, String> predicateJsons = new LinkedHashMap<>();
         private final Map<String, ObjectiveKind> objectiveKinds = new LinkedHashMap<>();
 
         private record FunctionSource(String content, String sourceFile) {}
+        private record RawTagEntry(ResourceId id, boolean isTagRef) {}
 
         public PackSourceBuilder function(String id, String content) {
             return function(ResourceId.parse(id), content, null);
@@ -288,9 +289,12 @@ public final class McFunctionParser {
         }
 
         public PackSourceBuilder functionTag(String tagId, String... targets) {
-            List<ResourceId> list = new ArrayList<>();
-            for (String t : targets) list.add(ResourceId.parse(t));
-            tags.put(ResourceId.parse(tagId), list);
+            List<RawTagEntry> list = new ArrayList<>();
+            for (String t : targets) {
+                String trimmed = t.trim();
+                list.add(new RawTagEntry(ResourceId.parse(trimmed), trimmed.startsWith("#")));
+            }
+            rawTags.put(ResourceId.parse(tagId), list);
             return this;
         }
 
@@ -300,15 +304,20 @@ public final class McFunctionParser {
             if (parsed instanceof Map<?, ?> map) {
                 Object values = map.get("values");
                 if (values instanceof List<?> list) {
-                    List<ResourceId> targets = new ArrayList<>();
+                    List<RawTagEntry> targets = new ArrayList<>();
                     for (Object item : list) {
+                        String rawEntry = null;
                         if (item instanceof String s) {
-                            targets.add(ResourceId.parse(s));
+                            rawEntry = s;
                         } else if (item instanceof Map<?, ?> obj && obj.get("id") instanceof String s) {
-                            targets.add(ResourceId.parse(s));
+                            rawEntry = s;
+                        }
+                        if (rawEntry != null && !rawEntry.isBlank()) {
+                            String trimmed = rawEntry.trim();
+                            targets.add(new RawTagEntry(ResourceId.parse(trimmed), trimmed.startsWith("#")));
                         }
                     }
-                    tags.put(tagId, targets);
+                    rawTags.put(tagId, targets);
                 }
             }
             return this;
@@ -390,13 +399,49 @@ public final class McFunctionParser {
                 IrFunction fn = e.getValue();
                 packBuilder.addFunction(fn.withBody(relinkMacroCalls(fn.body(), parsedFns)));
             }
-            for (var e : tags.entrySet()) {
-                packBuilder.addFunctionTag(e.getKey(), e.getValue());
+            // Pass 4: transitively resolve nested function tags (`#t:inner`) with cycle detection!
+            for (ResourceId tagId : rawTags.keySet()) {
+                Set<ResourceId> resolved = new LinkedHashSet<>();
+                Set<ResourceId> visiting = new LinkedHashSet<>();
+                boolean[] hasUnresolvedRef = new boolean[1];
+                resolveTagTransitive(tagId, rawTags, visiting, resolved, hasUnresolvedRef);
+                packBuilder.addFunctionTag(tagId, new ArrayList<>(resolved));
+                if (hasUnresolvedRef[0]) {
+                    packBuilder.markTagUnresolved(tagId);
+                }
             }
             for (var e : predicates.entrySet()) {
                 packBuilder.addPredicate(e.getKey(), e.getValue());
             }
             return packBuilder.build();
+        }
+
+        private static void resolveTagTransitive(
+                ResourceId tagId,
+                Map<ResourceId, List<RawTagEntry>> rawTags,
+                Set<ResourceId> visiting,
+                Set<ResourceId> out,
+                boolean[] hasUnresolvedRef
+        ) {
+            if (!visiting.add(tagId)) return; // cycle guard
+            List<RawTagEntry> entries = rawTags.get(tagId);
+            if (entries == null) {
+                hasUnresolvedRef[0] = true;
+                visiting.remove(tagId);
+                return;
+            }
+            for (RawTagEntry entry : entries) {
+                if (entry.isTagRef()) {
+                    if (rawTags.containsKey(entry.id())) {
+                        resolveTagTransitive(entry.id(), rawTags, visiting, out, hasUnresolvedRef);
+                    } else {
+                        hasUnresolvedRef[0] = true;
+                    }
+                } else {
+                    out.add(entry.id());
+                }
+            }
+            visiting.remove(tagId);
         }
     }
 
@@ -697,27 +742,33 @@ public final class McFunctionParser {
                     if (containsMacroVar(selRaw)) return List.of(makeFallback(raw, line, isMacroLine));
                     SelectorPlan sel = SelectorPlan.parse(selRaw);
                     if (sel.isSelfOnly()) {
+                        Expr selfDim = new Expr.Query(OpRegistry.ENTITY_DIMENSION_ID,
+                                List.of(new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY)));
                         frames.add(body -> wrapCtxWrites(
-                                List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z, StateLoc.CTX_YAW, StateLoc.CTX_PITCH),
+                                List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z, StateLoc.CTX_YAW, StateLoc.CTX_PITCH, StateLoc.CTX_DIM),
                                 List.of(
                                         new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_X), ValueType.DOUBLE),
                                         new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Y), ValueType.DOUBLE),
                                         new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Z), ValueType.DOUBLE),
                                         new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.ROT_YAW), ValueType.FLOAT),
-                                        new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.ROT_PITCH), ValueType.FLOAT)
+                                        new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.ROT_PITCH), ValueType.FLOAT),
+                                        selfDim
                                 ), body, line));
                     } else if (sel.isSingleEntity()) {
                         int eLocal = localSeq.getAndIncrement();
                         EntityRef eRef = new EntityRef.EntityLocal(eLocal, false);
+                        Expr entDim = new Expr.Query(OpRegistry.ENTITY_DIMENSION_ID,
+                                List.of(new Expr.Load(new StateLoc.Local(eLocal, ValueType.ENTITY), ValueType.ENTITY)));
                         frames.add(body -> {
                             Region guardedBody = wrapCtxWrites(
-                                    List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z, StateLoc.CTX_YAW, StateLoc.CTX_PITCH),
+                                    List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z, StateLoc.CTX_YAW, StateLoc.CTX_PITCH, StateLoc.CTX_DIM),
                                     List.of(
                                             new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_X), ValueType.DOUBLE),
                                             new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Y), ValueType.DOUBLE),
                                             new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Z), ValueType.DOUBLE),
                                             new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_YAW), ValueType.FLOAT),
-                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_PITCH), ValueType.FLOAT)
+                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_PITCH), ValueType.FLOAT),
+                                            entDim
                                     ), body, line);
                             IrOp resolve = new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY,
                                     List.of(Expr.Const.ofObj(new EntityRef.SingleSelector(sel))), eLocal, line);
@@ -729,15 +780,18 @@ public final class McFunctionParser {
                     } else {
                         int elemLocal = localSeq.getAndIncrement();
                         EntityRef eRef = new EntityRef.EntityLocal(elemLocal, false);
+                        Expr entDim = new Expr.Query(OpRegistry.ENTITY_DIMENSION_ID,
+                                List.of(new Expr.Load(new StateLoc.Local(elemLocal, ValueType.ENTITY), ValueType.ENTITY)));
                         frames.add(body -> {
                             Region iterBody = wrapCtxWrites(
-                                    List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z, StateLoc.CTX_YAW, StateLoc.CTX_PITCH),
+                                    List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z, StateLoc.CTX_YAW, StateLoc.CTX_PITCH, StateLoc.CTX_DIM),
                                     List.of(
                                             new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_X), ValueType.DOUBLE),
                                             new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Y), ValueType.DOUBLE),
                                             new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Z), ValueType.DOUBLE),
                                             new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_YAW), ValueType.FLOAT),
-                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_PITCH), ValueType.FLOAT)
+                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_PITCH), ValueType.FLOAT),
+                                            entDim
                                     ), body, line);
                             return Region.of(new IrOp.ForEachEntity(sel, null, elemLocal, iterBody, line));
                         });
@@ -1003,9 +1057,26 @@ public final class McFunctionParser {
                     String dimRaw = t.get(++i);
                     if (containsMacroVar(dimRaw)) return List.of(makeFallback(raw, line, isMacroLine));
                     ResourceId dim = ResourceId.parse(dimRaw);
-                    frames.add(body -> wrapCtxWrites(
-                            List.of(StateLoc.CTX_DIM),
-                            List.of(Expr.Const.ofString(dim.toString())), body, line));
+                    String targetDimStr = dim.toString();
+                    int scaleLocal = localSeq.getAndIncrement();
+                    frames.add(body -> {
+                        Expr scaleExpr = new Expr.Query(OpRegistry.DIM_COORD_SCALE,
+                                List.of(new Expr.Load(StateLoc.CTX_DIM, ValueType.STRING), Expr.Const.ofString(targetDimStr)));
+                        IrOp computeScale = new IrOp.WriteState(
+                                new StateLoc.Local(scaleLocal, ValueType.DOUBLE), scaleExpr, false, line);
+                        Expr scaleLoad = new Expr.Load(new StateLoc.Local(scaleLocal, ValueType.DOUBLE), ValueType.DOUBLE);
+                        Region wrapped = wrapCtxWrites(
+                                List.of(StateLoc.CTX_DIM, StateLoc.CTX_X, StateLoc.CTX_Z),
+                                List.of(
+                                        Expr.Const.ofString(targetDimStr),
+                                        Expr.mul(new Expr.Load(StateLoc.CTX_X, ValueType.DOUBLE), scaleLoad, ValueType.DOUBLE),
+                                        Expr.mul(new Expr.Load(StateLoc.CTX_Z, ValueType.DOUBLE), scaleLoad, ValueType.DOUBLE)
+                                ), body, line);
+                        List<IrOp> all = new ArrayList<>(1 + wrapped.ops().size());
+                        all.add(computeScale);
+                        all.addAll(wrapped.ops());
+                        return new Region(all);
+                    });
                     i++;
                 }
                 case "summon" -> {
@@ -1388,9 +1459,13 @@ public final class McFunctionParser {
             Expr lz = coordCompVal(coord.z());
             Expr yaw = new Expr.Load(StateLoc.CTX_YAW, ValueType.FLOAT);
             Expr pitch = new Expr.Load(StateLoc.CTX_PITCH, ValueType.FLOAT);
+            // Local coordinates (^ ^ ^) originate at the active anchor (feet or eyes), matching Vanilla LocalCoordinates.
+            Expr anchorOffset = new Expr.Query(OpRegistry.ANCHOR_EYE_OFFSET,
+                    List.of(new Expr.Load(StateLoc.CTX_ANCHOR, ValueType.INT)));
+            Expr baseY = Expr.add(new Expr.Load(StateLoc.CTX_Y, ValueType.DOUBLE), anchorOffset, ValueType.DOUBLE);
             return new Expr[]{
                     Expr.add(new Expr.Load(StateLoc.CTX_X, ValueType.DOUBLE), new Expr.LocalDir(0, yaw, pitch, lx, ly, lz), ValueType.DOUBLE),
-                    Expr.add(new Expr.Load(StateLoc.CTX_Y, ValueType.DOUBLE), new Expr.LocalDir(1, yaw, pitch, lx, ly, lz), ValueType.DOUBLE),
+                    Expr.add(baseY, new Expr.LocalDir(1, yaw, pitch, lx, ly, lz), ValueType.DOUBLE),
                     Expr.add(new Expr.Load(StateLoc.CTX_Z, ValueType.DOUBLE), new Expr.LocalDir(2, yaw, pitch, lx, ly, lz), ValueType.DOUBLE)
             };
         }
@@ -2204,7 +2279,9 @@ public final class McFunctionParser {
         String verb = sp < 0 ? trimmed : trimmed.substring(0, sp);
         VisualAudioKind va = VisualAudioKind.fromVerb(verb);
         if (isMacroLine && containsMacroVar(trimmed)) {
-            EffectSummary eff = va != null ? EffectSummary.AUDIO_VISUAL_ONLY : EffectSummary.OPAQUE_BARRIER;
+            EffectSummary eff = va != null
+                    ? OpRegistry.computeVisualAudioEffect(va, trimmed, true)
+                    : EffectSummary.OPAQUE_BARRIER;
             return new IrOp.Intrinsic(OpRegistry.MACRO_TEMPLATE_LINE,
                     List.of(Expr.Const.ofString(trimmed), Expr.Const.ofObj(extractMacroVars(trimmed)), Expr.Const.ofObj(eff)),
                     -1, line);

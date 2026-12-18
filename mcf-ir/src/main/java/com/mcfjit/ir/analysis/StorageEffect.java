@@ -25,6 +25,7 @@ public final class StorageEffect {
     }
 
     public static final StorageEffect NONE = new StorageEffect(Set.of(), Set.of(), false, false);
+    public static final StorageEffect READ_ALL = new StorageEffect(Set.of(), Set.of(), true, false);
     public static final StorageEffect ALL = new StorageEffect(Set.of(), Set.of(), true, true);
 
     private final Set<StorageKey> reads;

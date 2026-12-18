@@ -169,7 +169,7 @@ public final class OpRegistry {
             })
             .build());
 
-    /** {@code /kill [<target>]} */
+    /** {@code /kill [<target>]} — mutates death-related criterion scores and may fire player/entity death callbacks. */
     public static final OpDesc ENTITY_KILL = register(OpDesc.builder("entity.kill", "killEntities")
             .category(OpCategory.ACTION)
             .returnType(ValueType.VOID)
@@ -179,11 +179,7 @@ public final class OpRegistry {
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
                 int ctx = ref != null ? EffectAnalyzer.entityRefCtxRead(ref) : StateLoc.CTX_EXECUTOR_MASK;
-                ScoreEffect se = ref instanceof EntityRef.SingleSelector ss
-                        ? EffectAnalyzer.selectorReadEffect(ss.selector()).scores()
-                        : ScoreEffect.NONE;
-                return new EffectSummary(ctx, 0, se, StorageEffect.NONE, EntityEffect.KILL,
-                        false, false, false, false);
+                return EffectSummary.callbackCapable(ctx);
             })
             .build());
 
@@ -465,8 +461,143 @@ public final class OpRegistry {
                 .argKinds(ArgKind.INT, ArgKind.CONST_OBJ)
                 .needsState(true).needsLevel(true)
                 .materializeCtx(true).countsQuota(true).producesResult(true)
-                .effect(EffectSummary.AUDIO_VISUAL_ONLY)
+                .effectFn((args, pack) -> {
+                    Integer kindOrd = constArg(args, 0, Integer.class);
+                    String rawText = constArg(args, 1, String.class);
+                    VisualAudioKind kind = (kindOrd != null && kindOrd >= 0 && kindOrd < VisualAudioKind.values().length)
+                            ? VisualAudioKind.values()[kindOrd] : null;
+                    return computeVisualAudioEffect(kind, rawText, false);
+                })
                 .build());
+    }
+
+    /**
+     * Computes exact read-only observer effects for visual/audio and text-component commands
+     * ({@code tellraw}, {@code title}, {@code say}, {@code particle}, {@code playsound}, etc.).
+     * Static plain-text payloads remain {@link EffectSummary#AUDIO_VISUAL_ONLY}, while dynamic
+     * {@code score}/{@code nbt}/{@code selector} text components and filtered target selectors
+     * report exact read dependencies so DSE and fence elimination never delete observed state.
+     */
+    public static EffectSummary computeVisualAudioEffect(VisualAudioKind kind, String rawText, boolean isMacroTemplate) {
+        if (rawText == null || kind == null) {
+            return new EffectSummary(
+                    StateLoc.CTX_ALL_MASK, 0,
+                    ScoreEffect.READ_ALL, StorageEffect.READ_ALL, EntityEffect.READ_ALL,
+                    true, false, false, false, false, false, false);
+        }
+        boolean readsScores = false;
+        boolean readsStorage = false;
+        boolean readsEntities = false;
+        boolean readsBlocks = false;
+
+        if (containsFilteredSelector(rawText)) {
+            readsScores = true;
+            readsEntities = true;
+        }
+
+        if (kind == VisualAudioKind.TELLRAW || kind == VisualAudioKind.TITLE) {
+            if (isMacroTemplate || rawText.contains("\\u") || rawText.contains("$(")) {
+                readsScores = true;
+                readsStorage = true;
+                readsEntities = true;
+                readsBlocks = true;
+            } else {
+                if (containsComponentKey(rawText, "score") || containsComponentKey(rawText, "selector")) {
+                    readsScores = true;
+                    readsEntities = true;
+                }
+                if (containsComponentKey(rawText, "nbt")) {
+                    readsEntities = true;
+                    readsStorage = true;
+                    readsBlocks = true;
+                    if (containsComponentKey(rawText, "interpret")) {
+                        readsScores = true;
+                    }
+                }
+            }
+        } else if (kind == VisualAudioKind.SAY || kind == VisualAudioKind.ME
+                || kind == VisualAudioKind.MSG || kind == VisualAudioKind.TEAMMSG) {
+            if (isMacroTemplate || rawText.contains("$(")) {
+                readsScores = true;
+                readsEntities = true;
+            } else if (containsMessageSelector(rawText, kind == VisualAudioKind.MSG)) {
+                readsEntities = true;
+            }
+        }
+
+        if (!readsScores && !readsStorage && !readsEntities && !readsBlocks) {
+            return EffectSummary.AUDIO_VISUAL_ONLY;
+        }
+        return new EffectSummary(
+                StateLoc.CTX_POS_MASK | StateLoc.CTX_ROT_MASK | StateLoc.CTX_DIM_MASK | StateLoc.CTX_EXECUTOR_MASK,
+                0,
+                readsScores ? ScoreEffect.READ_ALL : ScoreEffect.NONE,
+                readsStorage ? StorageEffect.READ_ALL : StorageEffect.NONE,
+                readsEntities ? EntityEffect.READ_ALL : EntityEffect.NONE,
+                readsBlocks, false, false, false, false, false, false);
+    }
+
+    private static boolean containsFilteredSelector(String text) {
+        int len = text.length();
+        for (int i = 0; i + 2 < len; i++) {
+            if (text.charAt(i) == '@') {
+                char b = text.charAt(i + 1);
+                if ((b == 'a' || b == 'e' || b == 'p' || b == 'r' || b == 's' || b == 'n')
+                        && text.charAt(i + 2) == '[') {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsMessageSelector(String text, boolean skipFirstTargetToken) {
+        int start = 0;
+        if (skipFirstTargetToken) {
+            // Skip `<verb> <target>` so `msg @a hello` doesn't falsely treat `@a` target as message selector
+            int sp1 = text.indexOf(' ');
+            if (sp1 < 0) return false;
+            int p = sp1 + 1;
+            while (p < text.length() && Character.isWhitespace(text.charAt(p))) p++;
+            int sp2 = text.indexOf(' ', p);
+            if (sp2 < 0) return false;
+            start = sp2 + 1;
+        }
+        int len = text.length();
+        for (int i = start; i + 1 < len; i++) {
+            if (text.charAt(i) == '@') {
+                char b = text.charAt(i + 1);
+                if (b == 'a' || b == 'e' || b == 'p' || b == 'r' || b == 's' || b == 'n') {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsComponentKey(String text, String key) {
+        int keyLen = key.length();
+        int len = text.length();
+        int idx = 0;
+        while ((idx = text.indexOf(key, idx)) >= 0) {
+            int end = idx + keyLen;
+            boolean leftOk = idx == 0 || !isIdentChar(text.charAt(idx - 1));
+            if (leftOk) {
+                int p = end;
+                if (p < len && (text.charAt(p) == '"' || text.charAt(p) == '\'')) p++;
+                while (p < len && Character.isWhitespace(text.charAt(p))) p++;
+                if (p < len && text.charAt(p) == ':') {
+                    return true;
+                }
+            }
+            idx = end;
+        }
+        return false;
+    }
+
+    private static boolean isIdentChar(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9') || c == '_';
     }
 
     public static OpDesc visualAudioFor(VisualAudioKind kind) {
@@ -733,14 +864,17 @@ public final class OpRegistry {
             })
             .build());
 
-    /** {@code scoreboard players display (name|numberformat) ...} — non-mutating display metadata. */
+    /** {@code scoreboard players display (name|numberformat) ...} — non-mutating display metadata (may read text components). */
     public static final OpDesc SCORE_DISPLAY = register(OpDesc.builder("score.display", "scoreDisplay")
             .category(OpCategory.ACTION)
             .returnType(ValueType.VOID)
             .argKinds(ArgKind.CONST_OBJ)
             .needsState(true).needsLevel(true)
             .materializeCtx(true).countsQuota(true).producesResult(true)
-            .effect(EffectSummary.AUDIO_VISUAL_ONLY)
+            .effectFn((args, pack) -> {
+                String rawText = constArg(args, 0, String.class);
+                return computeVisualAudioEffect(VisualAudioKind.TELLRAW, rawText, false);
+            })
             .build());
 
     /** {@code trigger <objective> [add|set <value>]} */
@@ -788,12 +922,16 @@ public final class OpRegistry {
             .countsQuota(true).producesResult(true)
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
+                CompiledPath path = constArg(args, 1, CompiledPath.class);
                 NbtValueExpr val = constArg(args, 4, NbtValueExpr.class);
                 int ctx = ref != null ? EffectAnalyzer.entityRefCtxRead(ref) : StateLoc.CTX_EXECUTOR_MASK;
                 ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
-                EntityEffect ee = EntityEffect.writeFields(
-                        ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L,
-                        -1L, ref == null || EffectAnalyzer.isNonSelf(ref));
+                long tMask = ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L;
+                boolean nonSelf = ref == null || EffectAnalyzer.isNonSelf(ref);
+                boolean touchesTags = path == null || path.isEmpty() || "Tags".equals(path.topKey());
+                EntityEffect ee = touchesTags
+                        ? EntityEffect.writeFieldsAndAllTags(tMask, -1L, nonSelf)
+                        : EntityEffect.writeFields(tMask, -1L, nonSelf);
                 EffectSummary acc = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
                 if (val != null) acc = acc.merge(EffectAnalyzer.analyzeNbtExpr(val));
                 return acc;
@@ -809,11 +947,15 @@ public final class OpRegistry {
             .countsQuota(true).producesResult(true)
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
+                CompiledPath path = constArg(args, 1, CompiledPath.class);
                 int ctx = ref != null ? EffectAnalyzer.entityRefCtxRead(ref) : StateLoc.CTX_EXECUTOR_MASK;
                 ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
-                EntityEffect ee = EntityEffect.writeFields(
-                        ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L,
-                        -1L, ref == null || EffectAnalyzer.isNonSelf(ref));
+                long tMask = ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L;
+                boolean nonSelf = ref == null || EffectAnalyzer.isNonSelf(ref);
+                boolean touchesTags = path == null || path.isEmpty() || "Tags".equals(path.topKey());
+                EntityEffect ee = touchesTags
+                        ? EntityEffect.writeFieldsAndAllTags(tMask, -1L, nonSelf)
+                        : EntityEffect.writeFields(tMask, -1L, nonSelf);
                 return new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
             })
             .build());
@@ -1046,7 +1188,7 @@ public final class OpRegistry {
                     ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE, true, true, false, false))
             .build());
 
-    /** {@code random (value|roll) <range> [<sequence>]} — pure RNG, ZERO state barrier! */
+    /** {@code random (value|roll) <range> [<sequence>]} — RNG side effect, ZERO score/storage/entity barrier! */
     public static final OpDesc WORLD_RANDOM = register(OpDesc.builder("world.random", "worldRandom")
             .category(OpCategory.ACTION)
             .returnType(ValueType.VOID)
@@ -1057,7 +1199,7 @@ public final class OpRegistry {
                 Boolean isRoll = constArg(args, 5, Boolean.class);
                 int ctx = StateLoc.CTX_DIM_MASK | (Boolean.TRUE.equals(isRoll) ? StateLoc.CTX_EXECUTOR_MASK : 0);
                 return new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
-                        false, false, false, false);
+                        false, false, false, false, false, false, true);
             })
             .build());
 
@@ -1212,8 +1354,8 @@ public final class OpRegistry {
                 }
                 ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(target)
                         .merge(veh != null ? EffectAnalyzer.entityRefScoreEffect(veh) : ScoreEffect.NONE);
-                EntityEffect ee = EntityEffect.writeFields(-1L, EntityFieldId.PASSENGERS.bitMask(),
-                        Boolean.TRUE.equals(isMount) || target == null || EffectAnalyzer.isNonSelf(target));
+                // Both mount and dismount mutate BOTH the rider and the vehicle's passenger list (non-self entity)!
+                EntityEffect ee = EntityEffect.writeFields(-1L, EntityFieldId.PASSENGERS.bitMask(), true);
                 return new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
             })
             .build());
@@ -1267,7 +1409,7 @@ public final class OpRegistry {
             })
             .build());
 
-    /** {@code time query (daytime|gametime|day)} — pure world clock read! */
+    /** {@code time query (daytime|gametime|day)} — world-global clock read! */
     public static final OpDesc WORLD_TIME_QUERY = register(OpDesc.builder("world.time_query", "worldTimeQuery")
             .category(OpCategory.ACTION)
             .returnType(ValueType.VOID)
@@ -1275,7 +1417,7 @@ public final class OpRegistry {
             .needsState(true).needsLevel(true)
             .countsQuota(true).producesResult(true)
             .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
-                    false, false, false, false))
+                    false, false, false, false, true, false, false))
             .build());
 
     // === PREDICATE IR V2 ===
@@ -1298,8 +1440,9 @@ public final class OpRegistry {
             .build());
 
     /**
-     * Pure world day-time query ({@code minecraft:time_check}): returns {@code (int)(period > 0 ? dayTime % period : dayTime)}.
-     * Marked {@link OpCategory#PURE_FUNC} so {@code LicmPass} automatically hoists it out of loops!
+     * World day-time query ({@code minecraft:time_check}): returns {@code (int)(period > 0 ? dayTime % period : dayTime)}.
+     * Marked {@link OpCategory#PURE_FUNC} with {@code readsWorldGlobals = true} so {@code LicmPass} hoists it out of
+     * normal loops while strictly refusing to hoist across callbacks or world-global mutations!
      * {@code args = [period (CONST_OBJ Long)]}.
      */
     public static final OpDesc PRED_DAY_TIME = register(OpDesc.builder("pred.day_time", "predDayTime")
@@ -1308,35 +1451,35 @@ public final class OpRegistry {
             .argKinds(ArgKind.CONST_OBJ)
             .needsLevel(true).countsQuota(false).queryCost(2)
             .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
-                    false, false, false, false))
+                    false, false, false, false, true, false, false))
             .build());
 
     /**
-     * Pure world raining query ({@code minecraft:weather_check}): automatically hoistable by {@code LicmPass}!
+     * World raining query ({@code minecraft:weather_check}): hoistable by {@code LicmPass} when world globals are invariant!
      */
     public static final OpDesc PRED_WEATHER_RAINING = register(OpDesc.builder("pred.weather_raining", "predIsRaining")
             .category(OpCategory.PURE_FUNC)
             .returnType(ValueType.BOOL)
             .needsLevel(true).countsQuota(false).queryCost(1)
             .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
-                    false, false, false, false))
+                    false, false, false, false, true, false, false))
             .build());
 
     /**
-     * Pure world thundering query ({@code minecraft:weather_check}): automatically hoistable by {@code LicmPass}!
+     * World thundering query ({@code minecraft:weather_check}): hoistable by {@code LicmPass} when world globals are invariant!
      */
     public static final OpDesc PRED_WEATHER_THUNDERING = register(OpDesc.builder("pred.weather_thundering", "predIsThundering")
             .category(OpCategory.PURE_FUNC)
             .returnType(ValueType.BOOL)
             .needsLevel(true).countsQuota(false).queryCost(1)
             .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
-                    false, false, false, false))
+                    false, false, false, false, true, false, false))
             .build());
 
     /**
      * Impure RNG query ({@code minecraft:random_chance}): evaluates {@code level.getRandom().nextFloat() < chance}.
-     * Marked {@link OpCategory#IMPURE_RNG} so {@code LicmPass}, CSE, {@code ConditionCostReorderPass}, and DSE
-     * NEVER hoist, deduplicate, reorder, or drop it!
+     * Marked {@link OpCategory#IMPURE_RNG} AND {@code usesRng = true} so {@code LicmPass}, CSE,
+     * {@code SwitchFormationPass}, {@code ConditionCostReorderPass}, and DSE NEVER hoist, deduplicate, reorder, or drop it!
      * {@code args = [chance (FLOAT)]}.
      */
     public static final OpDesc PRED_RANDOM_CHANCE = register(OpDesc.builder("pred.random_chance", "predRandomChance")
@@ -1344,7 +1487,8 @@ public final class OpRegistry {
             .returnType(ValueType.BOOL)
             .argKinds(ArgKind.FLOAT)
             .needsLevel(true).countsQuota(false).queryCost(3)
-            .effect(EffectSummary.PURE)
+            .effect(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    false, false, false, false, false, false, true))
             .build());
 
     /** Pure scaled scoreboard value rounding helper ({@code Math.round(val * scale)} for {@code ScoreboardValue}). */
@@ -1486,4 +1630,47 @@ public final class OpRegistry {
             default -> false;
         };
     }
+
+    // ---- 10. Execution Dimension & Local-Coordinate Anchor Queries (Codex P0 #17 & #18) ----
+
+    /**
+     * Dimension coordinate scale factor for {@code execute in <targetDim>}
+     * ({@code DimensionType.getTeleportationScale(fromDimType, toDimType)}).
+     * {@code args = [fromDim (STRING), toDim (STRING)] -> DOUBLE}.
+     */
+    public static final OpDesc DIM_COORD_SCALE = register(OpDesc.builder("query.dim_coord_scale", "dimensionCoordScale")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.DOUBLE)
+            .argKinds(ArgKind.STRING, ArgKind.STRING)
+            .needsLevel(true).countsQuota(false).queryCost(2)
+            .effect(EffectSummary.PURE)
+            .build());
+
+    /**
+     * Returns the target entity's current dimension ID string (e.g. {@code "minecraft:overworld"})
+     * for {@code execute at <target>}.
+     * {@code args = [Entity (ENTITY)] -> STRING}.
+     */
+    public static final OpDesc ENTITY_DIMENSION_ID = register(OpDesc.builder("query.entity_dim", "entityDimensionId")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.STRING)
+            .argKinds(ArgKind.ENTITY)
+            .needsLevel(true).countsQuota(false).queryCost(1)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L, EntityFieldId.ALL_POS_MASK, false), false, false, false, false))
+            .build());
+
+    /**
+     * Returns the Y anchor offset for local coordinates ({@code ^lx ^ly ^lz}):
+     * {@code anchorBit == EYES && executor != null ? executor.getEyeHeight() : 0.0}.
+     * {@code args = [anchorBit (INT)] -> DOUBLE} with {@code needsExecutor = true}.
+     */
+    public static final OpDesc ANCHOR_EYE_OFFSET = register(OpDesc.builder("query.anchor_eye_offset", "entityEyeHeight")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.DOUBLE)
+            .argKinds(ArgKind.INT)
+            .needsExecutor(true).countsQuota(false).queryCost(1)
+            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.NONE, false, false, false, false))
+            .build());
 }

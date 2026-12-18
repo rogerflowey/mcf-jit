@@ -51,6 +51,14 @@ public enum EntityFieldId {
         return 1L << this.ordinal();
     }
 
+    /**
+     * Returns {@code true} if writes to this field may perform partial compound merges
+     * rather than a complete overwrite (and therefore must NEVER be eliminated by overwrite DSE).
+     */
+    public boolean isPartialMerge() {
+        return this == CUSTOM_MERGE || this == CUSTOM_DATA || this == DISPLAY_TRANSFORMATION;
+    }
+
     public static final long ALL_POS_MASK =
             POS_XYZ.bitMask() | POS_X.bitMask() | POS_Y.bitMask() | POS_Z.bitMask();
 

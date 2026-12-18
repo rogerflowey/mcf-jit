@@ -1833,11 +1833,26 @@ public final class MockRuntimeOps {
                     new VanillaReferenceInterpreter.ExecConfig(Math.max(0, state.remainingQuota), Math.max(0, state.remainingForks))
             );
             state.remainingQuota -= res.commandsExecuted();
+            state.remainingForks -= res.forksConsumed();
             if (res.hasReturned()) {
                 state.hasReturned = true;
                 state.returnSuccess = res.returnSuccess();
                 state.returnValue = res.returnValue();
             }
         }
+    }
+
+    // === CODEX P0 ABI HELPERS ===
+
+    public static double entityEyeHeight(MockEntity executor, int anchorBit) {
+        return (anchorBit == AnchorKind.EYES.flagBit() && executor != null) ? executor.eyeHeight() : 0.0;
+    }
+
+    public static String entityDimensionId(MockWorld level, MockEntity entity) {
+        return entity != null ? entity.dimension() : "minecraft:overworld";
+    }
+
+    public static double dimensionCoordScale(MockWorld level, String fromDim, String toDim) {
+        return MockWorld.dimensionCoordScale(fromDim, toDim);
     }
 }

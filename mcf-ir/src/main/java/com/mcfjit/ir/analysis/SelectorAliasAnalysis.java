@@ -101,15 +101,45 @@ public final class SelectorAliasAnalysis {
         if (ent.killsEntities()) return true;
         if (ent.spawnsEntities() && (ent.writeTypeMask() & selector.entityTypeMask()) != 0L) return true;
 
+        int flags = selector.extraFilterFlags();
+        // Predicate, advancements, or unrecognized opaque filters may depend on any mutable state.
+        if ((flags & (SelectorPlan.FILTER_PREDICATE | SelectorPlan.FILTER_ADVANCEMENTS | SelectorPlan.FILTER_OPAQUE)) != 0) {
+            if (!bodyEffects.isSideEffectFree()) return true;
+        }
+
+        // NBT filter reads arbitrary entity NBT fields and tags!
+        if ((flags & SelectorPlan.FILTER_NBT) != 0) {
+            if (ent.writeFieldMask() != 0L || ent.writeAllTags() || !ent.writtenTags().isEmpty()) {
+                return true;
+            }
+        }
+
         if (selector.readsTags()) {
             if (ent.writeAllTags()) return true;
+            if ((flags & SelectorPlan.FILTER_ANY_TAG) != 0 && !ent.writtenTags().isEmpty()) return true;
             if (!Collections.disjoint(ent.writtenTags(), selector.requiredTags())
                     || !Collections.disjoint(ent.writtenTags(), selector.excludedTags())) {
                 return true;
             }
         }
 
-        if (selector.usesPosition() && (ent.writeFieldMask() & EntityFieldId.ALL_POS_MASK) != 0) {
+        if (selector.usesPosition() && (ent.writeFieldMask() & EntityFieldId.ALL_POS_MASK) != 0L) {
+            return true;
+        }
+        if ((flags & SelectorPlan.FILTER_ROTATION) != 0 && (ent.writeFieldMask() & EntityFieldId.ALL_ROT_MASK) != 0L) {
+            return true;
+        }
+        if ((flags & SelectorPlan.FILTER_GAMEMODE) != 0 && (ent.writeFieldMask() & EntityFieldId.GAMEMODE.bitMask()) != 0L) {
+            return true;
+        }
+        if ((flags & SelectorPlan.FILTER_TEAM) != 0 && (ent.writeFieldMask() & EntityFieldId.TEAM.bitMask()) != 0L) {
+            return true;
+        }
+        if ((flags & SelectorPlan.FILTER_LEVEL) != 0 && (ent.writeFieldMask() & EntityFieldId.XP.bitMask()) != 0L) {
+            return true;
+        }
+        if (selector.namedTarget() != null && selector.base() != SelectorPlan.SelectorBase.NAMED_ENTITY
+                && (ent.writeFieldMask() & EntityFieldId.CUSTOM_MERGE.bitMask()) != 0L) {
             return true;
         }
 
@@ -124,12 +154,23 @@ public final class SelectorAliasAnalysis {
         return false;
     }
 
+    private static boolean mutatesRelationMembership(EntityRelation relation, EffectSummary bodyEffects) {
+        if (bodyEffects.opaqueWorldBarrier()) return true;
+        EntityEffect ent = bodyEffects.entities();
+        if (ent.spawnsEntities() || ent.killsEntities()) return true;
+        if (relation == EntityRelation.PASSENGERS
+                || relation == EntityRelation.VEHICLE
+                || relation == EntityRelation.CONTROLLER) {
+            return (ent.writeFieldMask() & EntityFieldId.PASSENGERS.bitMask()) != 0L;
+        }
+        // Other relations (attacker, leasher, origin, owner, target) can be mutated by arbitrary entity field writes.
+        return ent.writeFieldMask() != 0L;
+    }
+
     public static boolean requiresSnapshot(SelectorPlan selector, EntityRelation relation, EffectSummary bodyEffects) {
         if (relation != null) {
             if (!relation.isMultiTarget()) return false;
-            return bodyEffects.opaqueWorldBarrier()
-                    || bodyEffects.entities().spawnsEntities()
-                    || bodyEffects.entities().killsEntities();
+            return mutatesRelationMembership(relation, bodyEffects);
         }
         return requiresSnapshot(selector, bodyEffects);
     }
@@ -147,11 +188,27 @@ public final class SelectorAliasAnalysis {
         if (!Objects.equals(first.relation(), second.relation())) return false;
         if (!first.selector().equals(second.selector())) return false;
 
+        // Random selectors (@r / sort=random) or potentially non-deterministic predicate/opaque selectors
+        // may yield different entities on the two separate commands -> NEVER fuse!
+        if (first.relation() == null
+                && (first.selector().isRandom()
+                        || first.selector().hasPredicateFilter()
+                        || first.selector().hasOpaqueFilter())) {
+            return false;
+        }
+
         if (firstEffects.opaqueWorldBarrier() || secondEffects.opaqueWorldBarrier()) return false;
         if (firstEffects.mayReturn() || secondEffects.mayReturn()) return false;
 
-        if (requiresSnapshot(first.selector(), first.relation(), firstEffects)) return false;
-        if (requiresSnapshot(second.selector(), second.relation(), secondEffects)) return false;
+        if (first.relation() != null) {
+            if (mutatesRelationMembership(first.relation(), firstEffects)
+                    || mutatesRelationMembership(first.relation(), secondEffects)) {
+                return false;
+            }
+        } else {
+            if (requiresSnapshot(first.selector(), null, firstEffects)) return false;
+            if (requiresSnapshot(second.selector(), null, secondEffects)) return false;
+        }
 
         if (firstEffects.scores().conflictsCrossEntity(secondEffects.scores())) return false;
         if (firstEffects.storage().conflictsWith(secondEffects.storage())) return false;

@@ -23,7 +23,11 @@ public final class VanillaReferenceInterpreter {
         public static final ExecConfig VANILLA_DEFAULT = new ExecConfig(65536, 65536);
     }
 
-    public record ExecResult(boolean hasReturned, boolean returnSuccess, int returnValue, int commandsExecuted) {}
+    public record ExecResult(boolean hasReturned, boolean returnSuccess, int returnValue, int commandsExecuted, int forksConsumed) {
+        public ExecResult(boolean hasReturned, boolean returnSuccess, int returnValue, int commandsExecuted) {
+            this(hasReturned, returnSuccess, returnValue, commandsExecuted, 0);
+        }
+    }
 
     @FunctionalInterface
     private interface ResultCallback {
@@ -110,7 +114,8 @@ public final class VanillaReferenceInterpreter {
         ExecFrame frame = new ExecFrame(config.maxCommandChainLength(), config.maxCommandForkCount());
         MutableCtx rootCtx = new MutableCtx(executor, x, y, z, yaw, pitch, dimension, anchor, null, new HashMap<>());
         invokeFunction(fnId, world, rootCtx, macroArgs == null ? Map.of() : macroArgs, frame);
-        return new ExecResult(frame.hasReturned, frame.returnSuccess, frame.returnValue, frame.commandsExecuted);
+        int forksConsumed = Math.max(0, config.maxCommandForkCount() - frame.remainingForks);
+        return new ExecResult(frame.hasReturned, frame.returnSuccess, frame.returnValue, frame.commandsExecuted, forksConsumed);
     }
 
     private static void clearFrameReturn(ExecFrame frame) {
@@ -1308,6 +1313,19 @@ public final class VanillaReferenceInterpreter {
             case "pred.random_chance" -> {
                 float chance = (float) toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
                 yield world.nextRandomFloat() < chance;
+            }
+            case "query.dim_coord_scale" -> {
+                String fromDim = String.valueOf(evalExpr(args.get(0), world, ctx, macroArgs));
+                String toDim = String.valueOf(evalExpr(args.get(1), world, ctx, macroArgs));
+                yield MockWorld.dimensionCoordScale(fromDim, toDim);
+            }
+            case "query.entity_dim" -> {
+                MockEntity ent = (MockEntity) evalExpr(args.get(0), world, ctx, macroArgs);
+                yield ent != null ? ent.dimension() : ctx.dimension;
+            }
+            case "query.anchor_eye_offset" -> {
+                int anchorBit = toInt(evalExpr(args.get(0), world, ctx, macroArgs));
+                yield (anchorBit == AnchorKind.EYES.flagBit() && ctx.executor != null) ? ctx.executor.eyeHeight() : 0.0;
             }
             case "pred.round_scaled" -> {
                 int v = toInt(evalExpr(args.get(0), world, ctx, macroArgs));

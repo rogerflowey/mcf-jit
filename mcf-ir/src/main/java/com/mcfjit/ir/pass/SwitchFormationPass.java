@@ -126,6 +126,7 @@ public final class SwitchFormationPass implements IrPass {
                 EffectSummary outerEff = effects.analyzeExpr(g.cond());
                 if (inner0 != null
                         && outerEff.isSideEffectFree()
+                        && !OpRegistry.containsImpureRng(g.cond())
                         && isArmSafe(inner0.body(), inner0.scrutineeEff().merge(outerEff), inner0.guardEff(), effects)) {
                     List<IrOp.SwitchCase> cases = new ArrayList<>();
                     Set<Integer> seenKeys = new HashSet<>();
@@ -219,7 +220,11 @@ public final class SwitchFormationPass implements IrPass {
 
         EffectSummary sEff = effects.analyzeExpr(scrutinee);
         EffectSummary gEff = guard != null ? effects.analyzeExpr(guard) : EffectSummary.PURE;
-        if (!sEff.isSideEffectFree() || !gEff.isSideEffectFree()) return null;
+        if (!sEff.isSideEffectFree() || !gEff.isSideEffectFree()
+                || OpRegistry.containsImpureRng(scrutinee)
+                || (guard != null && OpRegistry.containsImpureRng(guard))) {
+            return null;
+        }
 
         return new ArmMatch(guard, scrutinee, key, g.thenBody(), sEff, gEff, g.sourceLine());
     }

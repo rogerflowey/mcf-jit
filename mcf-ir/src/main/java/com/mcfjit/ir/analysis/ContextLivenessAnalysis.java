@@ -2,9 +2,16 @@ package com.mcfjit.ir.analysis;
 
 import com.mcfjit.ir.model.*;
 
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Fine-grained backward 5D execution-context liveness analysis ({@code EXECUTOR, X, Y, Z, YAW, PITCH, DIM, ANCHOR})
@@ -99,24 +106,83 @@ public final class ContextLivenessAnalysis {
 
     private static Map<ResourceId, Integer> computeLiveIn(IrPack pack) {
         Map<ResourceId, Integer> live = new LinkedHashMap<>();
-        for (ResourceId id : pack.functions().keySet()) {
-            live.put(id, 0);
+        Map<ResourceId, Set<ResourceId>> callersOf = new HashMap<>();
+        Deque<ResourceId> worklist = new ArrayDeque<>();
+        Set<ResourceId> inQueue = new HashSet<>();
+
+        List<ResourceId> ordered = new ArrayList<>(pack.functions().keySet());
+        for (ResourceId id : ordered) {
+            IrFunction fn = pack.functions().get(id);
+            if (fn.kind() == FunctionKind.DYNAMIC_MACRO) {
+                live.put(id, BIT_ALL);
+            } else {
+                live.put(id, 0);
+                collectCallEdges(fn.id(), fn.body(), pack, callersOf);
+            }
         }
-        boolean changed = true;
-        int iter = 0;
-        while (changed && iter++ < 64) {
-            changed = false;
-            for (IrFunction fn : pack.functions().values()) {
-                int mask = fn.kind() == FunctionKind.DYNAMIC_MACRO
-                        ? BIT_ALL
-                        : computeRegionLiveIn(fn.body(), 0, 0, 0, live, pack);
-                if (mask != live.get(fn.id())) {
-                    live.put(fn.id(), mask);
-                    changed = true;
+        for (int i = ordered.size() - 1; i >= 0; i--) {
+            ResourceId id = ordered.get(i);
+            if (pack.functions().get(id).kind() != FunctionKind.DYNAMIC_MACRO && inQueue.add(id)) {
+                worklist.addLast(id);
+            }
+        }
+
+        int maxSteps = Math.max(200_000, pack.functions().size() * 64);
+        int steps = 0;
+        while (!worklist.isEmpty()) {
+            if (steps++ >= maxSteps) {
+                Deque<ResourceId> taint = new ArrayDeque<>(worklist);
+                Set<ResourceId> tainted = new HashSet<>(worklist);
+                while (!taint.isEmpty()) {
+                    ResourceId tid = taint.removeFirst();
+                    live.put(tid, BIT_ALL);
+                    for (ResourceId caller : callersOf.getOrDefault(tid, Set.of())) {
+                        if (tainted.add(caller)) taint.addLast(caller);
+                    }
+                }
+                break;
+            }
+            ResourceId id = worklist.removeFirst();
+            inQueue.remove(id);
+            IrFunction fn = pack.functions().get(id);
+            int mask = computeRegionLiveIn(fn.body(), 0, 0, 0, live, pack);
+            if (mask != live.get(id)) {
+                live.put(id, mask);
+                for (ResourceId caller : callersOf.getOrDefault(id, Set.of())) {
+                    if (inQueue.add(caller)) {
+                        worklist.addLast(caller);
+                    }
                 }
             }
         }
         return live;
+    }
+
+    private static void collectCallEdges(ResourceId caller, Region r, IrPack pack, Map<ResourceId, Set<ResourceId>> callersOf) {
+        for (IrOp op : r.ops()) {
+            if (op instanceof IrOp.Call call) {
+                switch (call.target()) {
+                    case Callee.Direct d -> addCallerEdge(d.target(), caller, callersOf);
+                    case Callee.ParamMacro pm -> addCallerEdge(pm.target(), caller, callersOf);
+                    case Callee.Tag ct -> {
+                        for (ResourceId tid : pack.tagTargets(ct.tagId())) addCallerEdge(tid, caller, callersOf);
+                    }
+                    case Callee.TagMacro tm -> {
+                        for (ResourceId tid : pack.tagTargets(tm.tagId())) addCallerEdge(tid, caller, callersOf);
+                    }
+                    case Callee.DynamicMacro ignored -> {}
+                }
+            }
+            for (Region child : op.childRegions()) {
+                collectCallEdges(caller, child, pack, callersOf);
+            }
+        }
+    }
+
+    private static void addCallerEdge(ResourceId callee, ResourceId caller, Map<ResourceId, Set<ResourceId>> callersOf) {
+        if (!callee.equals(caller)) {
+            callersOf.computeIfAbsent(callee, k -> new HashSet<>()).add(caller);
+        }
     }
 
     private static int computeRegionLiveIn(
@@ -175,15 +241,19 @@ public final class ContextLivenessAnalysis {
                 yield acc;
             }
             case IrOp.Loop l -> {
-                // Exact fixed point around loop backedge:
+                // Exact fixed point around loop backedge (at most 8 live bits -> <= 9 iterations):
                 // CONTINUE jumps to loop header (`cur`), BREAK and fallthrough jump to loop exit (`liveAfter`)!
                 int cur = liveAfter;
-                for (int k = 0; k < 6; k++) {
+                boolean converged = false;
+                for (int k = 0; k < 10; k++) {
                     int next = computeRegionLiveIn(l.body(), liveAfter, cur, liveAfter, fnLive, pack);
-                    if (next == cur) break;
+                    if (next == cur) {
+                        converged = true;
+                        break;
+                    }
                     cur = next;
                 }
-                yield cur;
+                yield converged ? cur : BIT_ALL;
             }
             case IrOp.LoopControl lc -> lc.kind() == IrOp.ControlKind.CONTINUE ? loopHeaderLive : loopExitLive;
             case IrOp.Return r -> r.isRunWrapper()
@@ -199,13 +269,15 @@ public final class ContextLivenessAnalysis {
                 yield liveAfter | selNeed | bodyNeed;
             }
             case IrOp.CaptureResult cr -> {
+                // Store destination is bound at CaptureResult ENTRY (matching Vanilla CommandSourceStack callbacks!).
                 int sinkNeed = coarseToFineMask(cr.sink().writeEffect().ctxReadMask());
-                yield computeRegionLiveIn(cr.body(), liveAfter | sinkNeed, loopHeaderLive, loopExitLive, fnLive, pack);
+                yield sinkNeed | computeRegionLiveIn(cr.body(), liveAfter, loopHeaderLive, loopExitLive, fnLive, pack);
             }
             case IrOp.Call call -> {
                 int callNeed = switch (call.target()) {
                     case Callee.Direct d -> fnLive.getOrDefault(d.target(), BIT_ALL);
                     case Callee.Tag t -> {
+                        if (pack.isTagUnresolved(t.tagId())) yield BIT_ALL;
                         int acc = 0;
                         for (ResourceId tid : pack.tagTargets(t.tagId())) {
                             acc |= fnLive.getOrDefault(tid, BIT_ALL);

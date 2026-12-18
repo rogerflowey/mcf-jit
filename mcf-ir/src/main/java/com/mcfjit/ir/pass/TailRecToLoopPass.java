@@ -18,6 +18,13 @@ import java.util.Map;
  */
 public final class TailRecToLoopPass implements IrPass {
 
+    /**
+     * Maximum op count in a tail-recursive function body eligible for loop conversion.
+     * Mega-functions exceeding this threshold remain split across chunks + {@code INVOKEDYNAMIC} self-calls
+     * to avoid bloating a single loop body beyond JVM method-size budgets.
+     */
+    public static final int MAX_LOOP_BODY_OPS = 400;
+
     @Override
     public String name() {
         return "TailRecToLoop";
@@ -26,20 +33,24 @@ public final class TailRecToLoopPass implements IrPass {
     @Override
     public IrPack run(IrPack pack) {
         Map<ResourceId, IrFunction> out = new LinkedHashMap<>();
+        boolean anyChanged = false;
         for (var e : pack.functions().entrySet()) {
             IrFunction fn = e.getValue();
             if (fn.kind() != FunctionKind.PLAIN) {
                 out.put(e.getKey(), fn);
                 continue;
             }
-            out.put(e.getKey(), tryConvert(fn));
+            IrFunction converted = tryConvert(fn);
+            if (converted != fn) anyChanged = true;
+            out.put(e.getKey(), converted);
         }
-        return pack.withFunctions(out);
+        return anyChanged ? pack.withFunctions(out) : pack;
     }
 
     private static IrFunction tryConvert(IrFunction fn) {
         List<IrOp> ops = fn.body().ops();
         if (ops.isEmpty()) return fn;
+        if (countOps(fn.body()) > MAX_LOOP_BODY_OPS) return fn;
 
         // Case 1: last op is a tail self-call (optionally guarded by Ifs and Ctx mutations)
         int tailIdx = ops.size() - 1;
@@ -59,20 +70,78 @@ public final class TailRecToLoopPass implements IrPass {
 
         if (tr == null) return fn;
 
-        List<IrOp> loopBody = new ArrayList<>(ops.size() + 2);
+        int tailLine = ops.get(tailIdx).sourceLine();
+        // When converting `return run function <self>` with no unconditional trailing Return,
+        // Vanilla's `return run` turns a non-returning base case into `return fail` — ONLY if at least
+        // one recursive `return run` tail call was actually taken! Track this via a local boolean flag.
+        StateLoc.Local didReturnRunFlag = null;
+        List<IrOp> tailOps = tr.rewrittenTailOps();
+        if (tr.propagateReturn() && trailingReturn == null) {
+            int flagId = findMaxLocalId(fn.body()) + 1;
+            didReturnRunFlag = new StateLoc.Local(flagId, ValueType.BOOL);
+            tailOps = markFlagBeforeContinue(tailOps, didReturnRunFlag);
+        }
+
+        List<IrOp> loopBody = new ArrayList<>(ops.size() + 4);
         for (int i = 0; i < tailIdx; i++) {
             loopBody.add(ops.get(i));
         }
-        loopBody.addAll(tr.rewrittenTailOps());
+        loopBody.addAll(tailOps);
         if (trailingReturn != null) {
             loopBody.add(trailingReturn);
         } else {
-            loopBody.add(new IrOp.LoopControl(IrOp.ControlKind.BREAK, false, ops.get(tailIdx).sourceLine()));
+            if (didReturnRunFlag != null) {
+                loopBody.add(new IrOp.If(
+                        new Expr.Load(didReturnRunFlag, ValueType.BOOL),
+                        Region.of(new IrOp.Return(null, true, false, tailLine)),
+                        Region.EMPTY, false, tailLine));
+            }
+            loopBody.add(new IrOp.LoopControl(IrOp.ControlKind.BREAK, false, tailLine));
         }
 
         int quotaWeight = Math.max(1, tailIdx + tr.tailQuotaCost());
-        IrOp.Loop loop = new IrOp.Loop(new Region(loopBody), quotaWeight, tr.propagateReturn(), ops.get(tailIdx).sourceLine());
+        IrOp.Loop loop = new IrOp.Loop(new Region(loopBody), quotaWeight, tr.propagateReturn(), tailLine);
+        if (didReturnRunFlag != null) {
+            return fn.withBody(Region.of(
+                    new IrOp.WriteState(didReturnRunFlag, Expr.FALSE, false, tailLine),
+                    loop));
+        }
         return fn.withBody(Region.of(loop));
+    }
+
+    private static List<IrOp> markFlagBeforeContinue(List<IrOp> ops, StateLoc.Local flag) {
+        List<IrOp> out = new ArrayList<>(ops.size() + 1);
+        for (IrOp op : ops) {
+            if (op instanceof IrOp.LoopControl lc && lc.kind() == IrOp.ControlKind.CONTINUE) {
+                out.add(new IrOp.WriteState(flag, Expr.TRUE, false, lc.sourceLine()));
+                out.add(lc);
+            } else {
+                out.add(op.mapRegions(r -> new Region(markFlagBeforeContinue(r.ops(), flag))));
+            }
+        }
+        return out;
+    }
+
+    private static int countOps(Region region) {
+        int count = 0;
+        for (IrOp op : region.ops()) {
+            count++;
+            for (Region child : op.childRegions()) {
+                count += countOps(child);
+            }
+        }
+        return count;
+    }
+
+    private static int findMaxLocalId(Region region) {
+        int max = 0;
+        for (IrOp op : region.ops()) {
+            if (op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Local l) max = Math.max(max, l.id());
+            if (op instanceof IrOp.Intrinsic intr && intr.dstLocal() >= 0) max = Math.max(max, intr.dstLocal());
+            if (op instanceof IrOp.ForEachEntity f) max = Math.max(max, f.elemLocal());
+            for (Region child : op.childRegions()) max = Math.max(max, findMaxLocalId(child));
+        }
+        return max;
     }
 
     private record TailResult(List<IrOp> rewrittenTailOps, boolean propagateReturn, int tailQuotaCost) {}
