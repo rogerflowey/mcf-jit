@@ -541,6 +541,106 @@ class OrthogonalIrV2EmergentTests {
         assertEquals(1527, w2.getScore("#cnt", "nn"));
     }
 
+    @Test
+    void huge2197LinePositionedAlignFunctionSplitsInLinearMemoryAndMatchesVanilla() {
+        // Regression test for buildReplayableSplitPlan O(N^2) sym-map heap explosion on 2,197-line 13x13x13 scans
+        // (e.g., anim-doors:search): dead save/restore locals must be pruned so compile stays fast & O(N) heap!
+        StringBuilder sb = new StringBuilder();
+        for (int dx = -6; dx <= 6; dx++) {
+            for (int dy = -6; dy <= 6; dy++) {
+                for (int dz = -6; dz <= 6; dz++) {
+                    sb.append("execute positioned ~").append(dx).append(" ~").append(dy).append(" ~").append(dz)
+                            .append(" if block ~ ~ ~ minecraft:oak_door align xyz positioned ~0.5 ~0.99 ~0.5 ")
+                            .append("run function demo:hit_door\n");
+                }
+            }
+        }
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("door")
+                .function("demo:hit_door", "scoreboard players add #found door 1\n")
+                .function("demo:search_2197", sb.toString())
+                .build();
+
+        ResourceId fnId = ResourceId.parse("demo:search_2197");
+        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+                IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
+        jit.compileNow(fnId);
+        McfBytecodeCompiler.CompiledArtifact art = jit.compiledArtifact(fnId);
+        HiddenClassLoader.verifyBytecode(art.bytecode());
+        assertTrue(art.methodCount() > 10, "Expected 2,197-line 3D scan to split cleanly into many small chunks");
+        for (var entry : art.methodBytecodeSizes().entrySet()) {
+            assertTrue(entry.getValue() <= 5500, "Chunk " + entry.getKey() + " exceeded 5500B: " + entry.getValue());
+        }
+
+        MockWorld w1 = new MockWorld();
+        MockEntity p1 = w1.spawnEntity("minecraft:player", "P", 10.2, 10.4, 10.7);
+        w1.setBlock(8, 10, 8, "minecraft:oak_door");
+        w1.setBlock(12, 10, 8, "minecraft:oak_door");
+        w1.setBlock(16, 16, 16, "minecraft:oak_door");
+        MockWorld w2 = w1.deepCopy();
+
+        new VanillaReferenceInterpreter(pack).execute(fnId, w1, p1, 10.2, 10.4, 10.7, 0f, 0f,
+                VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
+        jit.execute(fnId, new JitExecState(), w2, w2.allEntities().get(0), 10.2, 10.4, 10.7, 0f, 0f);
+
+        w1.assertEquivalentTo(w2);
+        assertEquals(3, w2.getScore("#found", "door"));
+    }
+
+    @Test
+    void predicateIrV2AndVanillaCommandCoverageComposeBitExactly() {
+        // Stage 3 combined integration test: Predicate IR v2 (inlined named predicate + time_check + entity_properties)
+        // composed directly with Vanilla Command Coverage (facing entity, if biome, store block, time query, effect).
+        String predJson = """
+                {
+                  "condition": "minecraft:all_of",
+                  "terms": [
+                    { "condition": "minecraft:time_check", "period": 24000, "value": { "min": 1000, "max": 12000 } },
+                    { "condition": "minecraft:entity_properties", "entity": "this", "predicate": {
+                        "type": "minecraft:player",
+                        "flags": { "is_on_ground": true }
+                    }}
+                  ]
+                }
+                """;
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("combo")
+                .predicateJson(ResourceId.parse("demo:day_grounded_player"), predJson)
+                .function("demo:combo", """
+                        execute if predicate demo:day_grounded_player if biome ~ ~ ~ minecraft:desert facing entity @e[type=minecraft:zombie,limit=1] eyes run scoreboard players add #matched combo 1
+                        execute if predicate demo:day_grounded_player store result block 0 64 0 Count byte 1 run time query daytime
+                        execute if predicate demo:day_grounded_player run effect give @s minecraft:speed 30 1 true
+                        """)
+                .build();
+
+        ResourceId fnId = ResourceId.parse("demo:combo");
+        // Verify ZERO opaque ops (both predicate AND vanilla commands compiled natively!)
+        long opaqueCount = countOpsRec(pack.function(fnId).body(),
+                op -> op instanceof IrOp.Intrinsic intr && intr.desc().category() == OpDesc.OpCategory.OPAQUE);
+        assertEquals(0L, opaqueCount, "Combined Predicate IR v2 + Vanilla Command Coverage must produce 0 opaque ops");
+
+        MockWorld w1 = new MockWorld();
+        w1.setDayTime(6000L);
+        w1.setBiome(0, 64, 0, "minecraft:desert");
+        MockEntity p1 = w1.spawnEntity("minecraft:player", "P", 0.5, 64.0, 0.5);
+        p1.setOnGround(true);
+        w1.spawnEntity("minecraft:zombie", "Z", 5.5, 64.0, 0.5);
+        MockWorld w2 = w1.deepCopy();
+
+        new VanillaReferenceInterpreter(pack).execute(fnId, w1, p1, 0.5, 64.0, 0.5, 0f, 0f,
+                VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
+
+        TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+                IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
+        jit.compileNow(fnId);
+        HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
+        jit.execute(fnId, new JitExecState(), w2, w2.allEntities().get(0), 0.5, 64.0, 0.5, 0f, 0f);
+
+        w1.assertEquivalentTo(w2);
+        assertEquals(1, w2.getScore("#matched", "combo"));
+        assertTrue(w2.allEntities().get(0).hasEffect("minecraft:speed"));
+    }
+
     private static long countOpsRec(Region r, java.util.function.Predicate<IrOp> pred) {
         long n = 0;
         for (IrOp op : r.ops()) {

@@ -374,7 +374,7 @@ public final class McfBytecodeCompiler {
      */
     private record SplitPlan(
             List<int[]> unitRanges,
-            Map<StateLoc, Expr>[] symAt,
+            Map<Integer, Map<StateLoc, Expr>> symAtBoundary,
             Map<Integer, ValueType> localDefTypes,
             int maxLocalId
     ) {}
@@ -404,29 +404,39 @@ public final class McfBytecodeCompiler {
             return new SplitPlan(trivialUnits, null, Map.of(), 0);
         }
 
-        // Pass 1: Backward exact live-in at every top-level boundary 0..n
+        // Pass 1: Backward exact live-in at every top-level boundary 0..n (structural sharing for O(N) heap!)
         Set<Integer>[] liveLocalsAt = new Set[n + 1];
         int[] liveCtxAt = new int[n + 1];
         liveLocalsAt[n] = Set.of();
         liveCtxAt[n] = 0;
+        Set<Integer> scratchUsed = new HashSet<>(8);
         for (int i = n - 1; i >= 0; i--) {
             IrOp op = allOps.get(i);
-            Set<Integer> liveL = new HashSet<>(liveLocalsAt[i + 1]);
-            // Kill ONLY top-level unconditional definitions of op
+            Set<Integer> prev = liveLocalsAt[i + 1];
+            int killed = -1;
             if (op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Local l) {
-                liveL.remove(l.id());
+                killed = l.id();
             } else if (op instanceof IrOp.Intrinsic intr && intr.dstLocal() >= 0) {
-                liveL.remove(intr.dstLocal());
+                killed = intr.dstLocal();
             }
-            // Add free locals used inside op (excluding locals defined strictly inside nested scopes)
-            collectOpFreeUsedLocals(op, liveL);
-            liveLocalsAt[i] = liveL;
+            scratchUsed.clear();
+            collectOpFreeUsedLocals(op, scratchUsed);
+            if (scratchUsed.isEmpty() && (killed < 0 || !prev.contains(killed))) {
+                liveLocalsAt[i] = prev;
+            } else {
+                Set<Integer> liveL = new HashSet<>(prev.size() + scratchUsed.size() + 2);
+                liveL.addAll(prev);
+                if (killed >= 0) liveL.remove(killed);
+                liveL.addAll(scratchUsed);
+                liveLocalsAt[i] = liveL.isEmpty() ? Set.of() : liveL;
+            }
             liveCtxAt[i] = liveness.transferOpFine(op, liveCtxAt[i + 1]);
         }
 
-        // Pass 2: Forward symbolic state in terms of entry 5D Ctx + Const + MacroArg
-        Map<StateLoc, Expr>[] symAt = new Map[n + 1];
-        Map<StateLoc, Expr> sym = new HashMap<>();
+        // Pass 2 (fused with split-boundary discovery): Forward symbolic state with dead-local pruning!
+        // Pruning locals not in liveLocalsAt[i+1] bounds sym.size() to O(live locals + 8 Ctx slots) instead of
+        // growing O(N) across thousands of execute-positioned save/restore locals (preventing O(N^2) heap OOM!).
+        Map<StateLoc, Expr> sym = new HashMap<>(16);
         for (StateLoc.CtxSlot s : TRACKED_CTX_SLOTS) {
             StateLoc.Ctx c = new StateLoc.Ctx(s);
             sym.put(c, new Expr.Load(c, s.valueType()));
@@ -434,8 +444,12 @@ public final class McfBytecodeCompiler {
         Map<Integer, ValueType> localDefTypes = new HashMap<>();
         int maxLocalId = 0;
 
+        List<int[]> unitRanges = new ArrayList<>();
+        Map<Integer, Map<StateLoc, Expr>> symAtBoundary = new HashMap<>();
+        Map<StateLoc, Expr> lastSavedSym = Map.of();
+        int start = 0;
+
         for (int i = 0; i < n; i++) {
-            symAt[i] = new HashMap<>(sym);
             IrOp op = allOps.get(i);
             maxLocalId = Math.max(maxLocalId, findMaxLocalIdOp(op));
             switch (op) {
@@ -462,7 +476,9 @@ public final class McfBytecodeCompiler {
                     // ForEachEntity restores all 5D Ctx on exit; only invalidate locals written inside body
                     Set<Integer> writtenLocals = new HashSet<>();
                     collectAllWrittenLocals(f.body(), writtenLocals);
-                    sym.entrySet().removeIf(e -> e.getKey() instanceof StateLoc.Local l && writtenLocals.contains(l.id()));
+                    if (!writtenLocals.isEmpty()) {
+                        sym.entrySet().removeIf(e -> e.getKey() instanceof StateLoc.Local l && writtenLocals.contains(l.id()));
+                    }
                 }
                 default -> {
                     Set<Integer> writtenLocals = new HashSet<>();
@@ -470,47 +486,58 @@ public final class McfBytecodeCompiler {
                     collectAllWrittenState(op, writtenLocals, writtenFineCtx);
                     boolean lexicallyScoped = (op instanceof IrOp.If) || (op instanceof IrOp.Switch) || (op instanceof IrOp.CaptureResult);
                     int invalidateCtx = lexicallyScoped ? (writtenFineCtx[0] & ~liveCtxAt[i + 1]) : writtenFineCtx[0];
-                    sym.entrySet().removeIf(e -> {
-                        if (e.getKey() instanceof StateLoc.Local l) return writtenLocals.contains(l.id());
-                        if (e.getKey() instanceof StateLoc.Ctx c) {
-                            return (ContextLivenessAnalysis.slotBit(c.slot()) & invalidateCtx) != 0;
-                        }
-                        return false;
-                    });
+                    if (!writtenLocals.isEmpty() || invalidateCtx != 0) {
+                        sym.entrySet().removeIf(e -> {
+                            if (e.getKey() instanceof StateLoc.Local l) return writtenLocals.contains(l.id());
+                            if (e.getKey() instanceof StateLoc.Ctx c) {
+                                return (ContextLivenessAnalysis.slotBit(c.slot()) & invalidateCtx) != 0;
+                            }
+                            return false;
+                        });
+                    }
                 }
             }
-        }
-        symAt[n] = new HashMap<>(sym);
 
-        // Pass 3: Identify valid split boundaries where every live-in Local and live-in Ctx is replayable!
-        List<int[]> unitRanges = new ArrayList<>();
-        int start = 0;
-        for (int i = 1; i < n; i++) {
-            boolean canSplit = true;
-            for (int lid : liveLocalsAt[i]) {
-                ValueType vt = localDefTypes.get(lid);
-                if (vt == null || !symAt[i].containsKey(new StateLoc.Local(lid, vt))) {
-                    canSplit = false;
-                    break;
-                }
+            // Immediately prune dead locals not live at boundary (i + 1) so sym never grows unboundedly!
+            int boundary = i + 1;
+            Set<Integer> nextLive = liveLocalsAt[boundary];
+            if (nextLive.isEmpty()) {
+                sym.keySet().removeIf(k -> k instanceof StateLoc.Local);
+            } else {
+                sym.keySet().removeIf(k -> k instanceof StateLoc.Local l && !nextLive.contains(l.id()));
             }
-            if (canSplit) {
-                int liveC = liveCtxAt[i];
-                for (StateLoc.CtxSlot s : TRACKED_CTX_SLOTS) {
-                    if ((liveC & ContextLivenessAnalysis.slotBit(s)) != 0
-                            && !symAt[i].containsKey(new StateLoc.Ctx(s))) {
+
+            if (boundary < n) {
+                boolean canSplit = true;
+                for (int lid : nextLive) {
+                    ValueType vt = localDefTypes.get(lid);
+                    if (vt == null || !sym.containsKey(new StateLoc.Local(lid, vt))) {
                         canSplit = false;
                         break;
                     }
                 }
-            }
-            if (canSplit) {
-                unitRanges.add(new int[]{start, i});
-                start = i;
+                if (canSplit) {
+                    int liveC = liveCtxAt[boundary];
+                    for (StateLoc.CtxSlot s : TRACKED_CTX_SLOTS) {
+                        if ((liveC & ContextLivenessAnalysis.slotBit(s)) != 0
+                                && !sym.containsKey(new StateLoc.Ctx(s))) {
+                            canSplit = false;
+                            break;
+                        }
+                    }
+                }
+                if (canSplit) {
+                    unitRanges.add(new int[]{start, boundary});
+                    start = boundary;
+                    if (!sym.equals(lastSavedSym)) {
+                        lastSavedSym = Map.copyOf(sym);
+                    }
+                    symAtBoundary.put(boundary, lastSavedSym);
+                }
             }
         }
         unitRanges.add(new int[]{start, n});
-        return new SplitPlan(unitRanges, symAt, localDefTypes, maxLocalId);
+        return new SplitPlan(unitRanges, symAtBoundary, localDefTypes, maxLocalId);
     }
 
     private static List<IrOp> materializeChunkWithPrologue(
@@ -521,10 +548,13 @@ public final class McfBytecodeCompiler {
             ContextLivenessAnalysis liveness
     ) {
         List<IrOp> slice = allOps.subList(startIdx, endIdx);
-        if (startIdx == 0 || plan.symAt() == null) {
+        if (startIdx == 0 || plan.symAtBoundary() == null) {
             return slice;
         }
-        Map<StateLoc, Expr> sym = plan.symAt()[startIdx];
+        Map<StateLoc, Expr> sym = plan.symAtBoundary().get(startIdx);
+        if (sym == null) {
+            return slice;
+        }
 
         // Compute ONLY the free locals & fine Ctx slots actually read by THIS chunk!
         Set<Integer> chunkFreeLocals = new LinkedHashSet<>();
