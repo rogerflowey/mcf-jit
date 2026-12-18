@@ -1,0 +1,118 @@
+package com.mcfjit.ir.model;
+
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+/**
+ * Immutable datapack IR bundle containing all lifted functions, {@code #function_tag}s,
+ * datapack predicates, and scoreboard objective metadata ({@code dummy} vs {@code criterion}).
+ */
+public final class IrPack {
+
+    private final Map<ResourceId, IrFunction> functions;
+    private final Map<ResourceId, List<ResourceId>> functionTags;
+    private final Map<ResourceId, PredExpr> predicates;
+    private final Map<String, ObjectiveKind> objectiveKinds;
+
+    public IrPack(
+            Map<ResourceId, IrFunction> functions,
+            Map<ResourceId, List<ResourceId>> functionTags,
+            Map<ResourceId, PredExpr> predicates,
+            Map<String, ObjectiveKind> objectiveKinds
+    ) {
+        this.functions = Collections.unmodifiableMap(new LinkedHashMap<>(Objects.requireNonNull(functions)));
+        Map<ResourceId, List<ResourceId>> tagCopy = new LinkedHashMap<>();
+        if (functionTags != null) {
+            for (var e : functionTags.entrySet()) {
+                tagCopy.put(e.getKey(), List.copyOf(e.getValue()));
+            }
+        }
+        this.functionTags = Collections.unmodifiableMap(tagCopy);
+        this.predicates = Collections.unmodifiableMap(new LinkedHashMap<>(predicates == null ? Map.of() : predicates));
+        this.objectiveKinds = Collections.unmodifiableMap(new LinkedHashMap<>(objectiveKinds == null ? Map.of() : objectiveKinds));
+    }
+
+    public Map<ResourceId, IrFunction> functions() { return functions; }
+    public Map<ResourceId, List<ResourceId>> functionTags() { return functionTags; }
+    public Map<ResourceId, PredExpr> predicates() { return predicates; }
+    public Map<String, ObjectiveKind> objectiveKinds() { return objectiveKinds; }
+
+    public IrFunction function(ResourceId id) {
+        return functions.get(id);
+    }
+
+    public List<ResourceId> tagTargets(ResourceId tagId) {
+        return functionTags.getOrDefault(tagId, List.of());
+    }
+
+    public PredExpr predicate(ResourceId id) {
+        return predicates.get(id);
+    }
+
+    public boolean isDummyObjective(String objective) {
+        return objectiveKinds.getOrDefault(objective, ObjectiveKind.DUMMY) == ObjectiveKind.DUMMY;
+    }
+
+    public IrPack withFunctions(Map<ResourceId, IrFunction> newFunctions) {
+        return new IrPack(newFunctions, this.functionTags, this.predicates, this.objectiveKinds);
+    }
+
+    public Builder toBuilder() {
+        Builder b = new Builder();
+        b.functions.putAll(this.functions);
+        for (var e : this.functionTags.entrySet()) {
+            b.functionTags.put(e.getKey(), new java.util.ArrayList<>(e.getValue()));
+        }
+        b.predicates.putAll(this.predicates);
+        b.objectiveKinds.putAll(this.objectiveKinds);
+        return b;
+    }
+
+    public static Builder builder() {
+        return new Builder();
+    }
+
+    public static final class Builder {
+        private final Map<ResourceId, IrFunction> functions = new LinkedHashMap<>();
+        private final Map<ResourceId, List<ResourceId>> functionTags = new LinkedHashMap<>();
+        private final Map<ResourceId, PredExpr> predicates = new LinkedHashMap<>();
+        private final Map<String, ObjectiveKind> objectiveKinds = new LinkedHashMap<>();
+
+        public Builder addFunction(IrFunction fn) {
+            functions.put(fn.id(), fn);
+            return this;
+        }
+
+        public Builder addFunctionTag(ResourceId tagId, List<ResourceId> targets) {
+            functionTags.put(tagId, List.copyOf(targets));
+            return this;
+        }
+
+        public Builder addPredicate(ResourceId predId, PredExpr expr) {
+            predicates.put(predId, expr);
+            return this;
+        }
+
+        public Builder objectiveKind(String objective, ObjectiveKind kind) {
+            objectiveKinds.put(objective, kind);
+            return this;
+        }
+
+        public Builder criterionObjective(String objective) {
+            objectiveKinds.put(objective, ObjectiveKind.CRITERION);
+            return this;
+        }
+
+        public Builder dummyObjective(String objective) {
+            objectiveKinds.put(objective, ObjectiveKind.DUMMY);
+            return this;
+        }
+
+        public IrPack build() {
+            return new IrPack(functions, functionTags, predicates, objectiveKinds);
+        }
+    }
+}

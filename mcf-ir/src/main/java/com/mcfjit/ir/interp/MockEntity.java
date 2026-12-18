@@ -1,0 +1,436 @@
+package com.mcfjit.ir.interp;
+
+import com.mcfjit.ir.model.EntityFieldId;
+import com.mcfjit.ir.model.NbtValue;
+import com.mcfjit.ir.model.SelectorPlan;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+
+/**
+ * Pure MC-version-independent simulated entity for differential oracle testing
+ * and {@code MockRuntimeOps} JIT execution.
+ */
+public final class MockEntity {
+
+    private final int id;
+    private final String type;
+    private final String name;
+
+    private double x, y, z;
+    private float yaw, pitch;
+    private double mx, my, mz;
+    private float health = 20.0f;
+    private float absorption = 0.0f;
+
+    private boolean noGravity;
+    private boolean invulnerable;
+    private boolean silent;
+    private boolean glowing;
+    private int onFire;
+    private boolean customNameVisible;
+    private boolean onGround = true;
+    private boolean sneaking;
+
+    private double[] displayTransformation = new double[]{0, 0, 0, 1, 1, 1};
+    private int displayInterpolation;
+    private int displayBrightness = -1;
+    private float displayViewRange = 1.0f;
+
+    private final LinkedHashSet<String> tags = new LinkedHashSet<>();
+    private NbtValue.NbtCompound customData = new NbtValue.NbtCompound();
+    private boolean alive = true;
+
+    // Entity relation links (stored by entity id for cycle-safe deepCopy & equality)
+    private int vehicleId = -1;
+    private final List<Integer> passengerIds = new ArrayList<>();
+    private int ownerId = -1;
+    private int attackerId = -1;
+    private int targetId = -1;
+    private int originId = -1;
+    private int leasherId = -1;
+    private int controllerId = -1;
+
+    // Equipment / inventory slots for `execute if items entity ...`
+    private final Map<String, String> itemSlots = new LinkedHashMap<>();
+
+    /** Performance counter tracking entity dirty-sync notifications (ignored by semantic equality). */
+    private int dirtySyncCount = 0;
+
+    public MockEntity(int id, String type, String name, double x, double y, double z) {
+        this.id = id;
+        this.type = SelectorPlan.normalizeEntityType(Objects.requireNonNull(type));
+        this.name = Objects.requireNonNull(name);
+        this.x = x;
+        this.y = y;
+        this.z = z;
+    }
+
+    public int id() { return id; }
+    public String type() { return type; }
+    public String name() { return name; }
+
+    public double x() { return x; }
+    public double y() { return y; }
+    public double z() { return z; }
+    public float yaw() { return yaw; }
+    public float pitch() { return pitch; }
+    public double mx() { return mx; }
+    public double my() { return my; }
+    public double mz() { return mz; }
+    public float health() { return health; }
+    public float absorption() { return absorption; }
+    public boolean noGravity() { return noGravity; }
+    public boolean invulnerable() { return invulnerable; }
+    public boolean silent() { return silent; }
+    public boolean glowing() { return glowing; }
+    public int onFire() { return onFire; }
+    public boolean customNameVisible() { return customNameVisible; }
+    public boolean onGround() { return onGround; }
+    public boolean sneaking() { return sneaking; }
+    public double[] displayTransformation() { return Arrays.copyOf(displayTransformation, displayTransformation.length); }
+    public int displayInterpolation() { return displayInterpolation; }
+    public int displayBrightness() { return displayBrightness; }
+    public float displayViewRange() { return displayViewRange; }
+    public Set<String> tags() { return Collections.unmodifiableSet(tags); }
+    public NbtValue.NbtCompound customData() { return customData; }
+    public boolean alive() { return alive; }
+    public int dirtySyncCount() { return dirtySyncCount; }
+
+    public void setPos(double x, double y, double z) { this.x = x; this.y = y; this.z = z; }
+    public void setRot(float yaw, float pitch) { this.yaw = yaw; this.pitch = pitch; }
+    public void setMotion(double mx, double my, double mz) { this.mx = mx; this.my = my; this.mz = mz; }
+    public void setHealth(float h) { this.health = h; }
+    public void setAbsorption(float a) { this.absorption = a; }
+    public void setNoGravity(boolean v) { this.noGravity = v; }
+    public void setInvulnerable(boolean v) { this.invulnerable = v; }
+    public void setSilent(boolean v) { this.silent = v; }
+    public void setGlowing(boolean v) { this.glowing = v; }
+    public void setOnFire(int ticks) { this.onFire = ticks; }
+    public void setCustomNameVisible(boolean v) { this.customNameVisible = v; }
+    public void setOnGround(boolean v) { this.onGround = v; }
+    public void setSneaking(boolean v) { this.sneaking = v; }
+    public void setDisplayTransformation(double[] t) { this.displayTransformation = Arrays.copyOf(t, t.length); }
+    public void setDisplayInterpolation(int v) { this.displayInterpolation = v; }
+    public void setDisplayBrightness(int v) { this.displayBrightness = v; }
+    public void setDisplayViewRange(float v) { this.displayViewRange = v; }
+    public void setCustomData(NbtValue.NbtCompound c) { this.customData = c; }
+    public void setAlive(boolean alive) { this.alive = alive; }
+
+    public int vehicleId() { return vehicleId; }
+    public List<Integer> passengerIds() { return Collections.unmodifiableList(passengerIds); }
+    public int ownerId() { return ownerId; }
+    public int attackerId() { return attackerId; }
+    public int targetId() { return targetId; }
+    public int originId() { return originId; }
+    public int leasherId() { return leasherId; }
+    public int controllerId() { return controllerId; }
+
+    public void setVehicle(MockEntity vehicle) { this.vehicleId = vehicle == null ? -1 : vehicle.id(); }
+    public void addPassenger(MockEntity passenger) { if (passenger != null && !passengerIds.contains(passenger.id())) passengerIds.add(passenger.id()); }
+    public void setOwner(MockEntity owner) { this.ownerId = owner == null ? -1 : owner.id(); }
+    public void setAttacker(MockEntity attacker) { this.attackerId = attacker == null ? -1 : attacker.id(); }
+    public void setTarget(MockEntity target) { this.targetId = target == null ? -1 : target.id(); }
+    public void setOrigin(MockEntity origin) { this.originId = origin == null ? -1 : origin.id(); }
+    public void setLeasher(MockEntity leasher) { this.leasherId = leasher == null ? -1 : leasher.id(); }
+    public void setController(MockEntity controller) { this.controllerId = controller == null ? -1 : controller.id(); }
+
+    public void setItemSlot(String slot, String itemId) {
+        if (itemId == null) itemSlots.remove(slot);
+        else itemSlots.put(slot, com.mcfjit.ir.model.ResourceId.parse(itemId).toString());
+    }
+
+    public Map<String, String> itemSlots() { return Collections.unmodifiableMap(itemSlots); }
+
+    public int countMatchingItems(String slotSpec, String itemPred) {
+        return countMatchingItemsInMap(this.itemSlots, slotSpec, itemPred);
+    }
+
+    public static int countMatchingItemsInMap(Map<String, String> slots, String slotSpec, String itemPred) {
+        if (slots == null || slots.isEmpty()) return 0;
+        boolean anyItem = itemPred.equals("*");
+        String normPred = anyItem ? "*" : (itemPred.startsWith("#") ? itemPred : com.mcfjit.ir.model.ResourceId.parse(stripItemComponents(itemPred)).toString());
+        int count = 0;
+        for (var e : slots.entrySet()) {
+            if (!matchesSlotSpec(e.getKey(), slotSpec)) continue;
+            if (anyItem || e.getValue().equals(normPred)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static String stripItemComponents(String pred) {
+        int br = pred.indexOf('[');
+        return br > 0 ? pred.substring(0, br) : pred;
+    }
+
+    private static boolean matchesSlotSpec(String actualSlot, String spec) {
+        if (spec.equals("*") || spec.equals(actualSlot)) return true;
+        if (spec.endsWith(".*")) {
+            String prefix = spec.substring(0, spec.length() - 1);
+            return actualSlot.startsWith(prefix);
+        }
+        return false;
+    }
+
+    public void markDirtySync() {
+        this.dirtySyncCount++;
+    }
+
+    public void resetDirtySyncCount() {
+        this.dirtySyncCount = 0;
+    }
+
+    boolean addTagInternal(String tag) {
+        return tags.add(tag);
+    }
+
+    boolean removeTagInternal(String tag) {
+        return tags.remove(tag);
+    }
+
+    public boolean hasTag(String tag) {
+        return tags.contains(tag);
+    }
+
+    public double distanceSquared(double ox, double oy, double oz) {
+        double dx = this.x - ox;
+        double dy = this.y - oy;
+        double dz = this.z - oz;
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    /**
+     * Reads a canonical entity field as a numeric value for {@code data get entity}.
+     */
+    public double readFieldNumeric(EntityFieldId field) {
+        return switch (field) {
+            case POS_X -> x;
+            case POS_Y -> y;
+            case POS_Z -> z;
+            case ROT_YAW -> yaw;
+            case ROT_PITCH -> pitch;
+            case MOTION_X -> mx;
+            case MOTION_Y -> my;
+            case MOTION_Z -> mz;
+            case HEALTH -> health;
+            case ABSORPTION -> absorption;
+            case NO_GRAVITY -> noGravity ? 1 : 0;
+            case INVULNERABLE -> invulnerable ? 1 : 0;
+            case SILENT -> silent ? 1 : 0;
+            case GLOWING -> glowing ? 1 : 0;
+            case ON_FIRE -> onFire;
+            case CUSTOM_NAME_VISIBLE -> customNameVisible ? 1 : 0;
+            case DISPLAY_INTERPOLATION -> displayInterpolation;
+            case DISPLAY_BRIGHTNESS -> displayBrightness;
+            case DISPLAY_VIEW_RANGE -> displayViewRange;
+            case DISPLAY_TRANSFORMATION -> displayTransformation.length;
+            case TAGS -> tags.size();
+            case CUSTOM_DATA -> customData.entries().size();
+            default -> 0.0;
+        };
+    }
+
+    /**
+     * Applies a single canonical entity field mutation WITHOUT marking dirty sync
+     * (callers performing a single write call {@link #markDirtySync()}; batched writes call it once!).
+     */
+    public void writeFieldUnchecked(EntityFieldId field, Object value) {
+        switch (field) {
+            case POS_XYZ -> {
+                double[] v = toDoubleVec(value, 3);
+                this.x = v[0]; this.y = v[1]; this.z = v[2];
+            }
+            case POS_X -> this.x = toDouble(value);
+            case POS_Y -> this.y = toDouble(value);
+            case POS_Z -> this.z = toDouble(value);
+            case ROT_YP -> {
+                double[] v = toDoubleVec(value, 2);
+                this.yaw = (float) v[0]; this.pitch = (float) v[1];
+            }
+            case ROT_YAW -> this.yaw = (float) toDouble(value);
+            case ROT_PITCH -> this.pitch = (float) toDouble(value);
+            case MOTION_XYZ -> {
+                double[] v = toDoubleVec(value, 3);
+                this.mx = v[0]; this.my = v[1]; this.mz = v[2];
+            }
+            case MOTION_X -> this.mx = toDouble(value);
+            case MOTION_Y -> this.my = toDouble(value);
+            case MOTION_Z -> this.mz = toDouble(value);
+            case HEALTH -> this.health = (float) toDouble(value);
+            case ABSORPTION -> this.absorption = (float) toDouble(value);
+            case NO_GRAVITY -> this.noGravity = toBool(value);
+            case INVULNERABLE -> this.invulnerable = toBool(value);
+            case SILENT -> this.silent = toBool(value);
+            case GLOWING -> this.glowing = toBool(value);
+            case ON_FIRE -> this.onFire = toInt(value);
+            case CUSTOM_NAME_VISIBLE -> this.customNameVisible = toBool(value);
+            case DISPLAY_INTERPOLATION -> this.displayInterpolation = toInt(value);
+            case DISPLAY_BRIGHTNESS -> this.displayBrightness = toInt(value);
+            case DISPLAY_VIEW_RANGE -> this.displayViewRange = (float) toDouble(value);
+            case DISPLAY_TRANSFORMATION -> {
+                if (value instanceof double[] arr) {
+                    this.displayTransformation = Arrays.copyOf(arr, arr.length);
+                } else if (value instanceof NbtValue.NbtList l) {
+                    double[] arr = new double[l.size()];
+                    for (int i = 0; i < l.size(); i++) arr[i] = l.get(i).asDouble();
+                    this.displayTransformation = arr;
+                } else if (value instanceof NbtValue.NbtCompound cmp) {
+                    double[] arr = Arrays.copyOf(this.displayTransformation, 6);
+                    if (cmp.get("translation") instanceof NbtValue.NbtList tl && tl.size() >= 3) {
+                        arr[0] = tl.get(0).asDouble();
+                        arr[1] = tl.get(1).asDouble();
+                        arr[2] = tl.get(2).asDouble();
+                    }
+                    if (cmp.get("scale") instanceof NbtValue.NbtList sl && sl.size() >= 3) {
+                        arr[3] = sl.get(0).asDouble();
+                        arr[4] = sl.get(1).asDouble();
+                        arr[5] = sl.get(2).asDouble();
+                    }
+                    this.displayTransformation = arr;
+                } else {
+                    double[] v = toDoubleVec(value, 3);
+                    double[] arr = Arrays.copyOf(this.displayTransformation, 6);
+                    arr[0] = v[0]; arr[1] = v[1]; arr[2] = v[2];
+                    this.displayTransformation = arr;
+                }
+            }
+            case CUSTOM_DATA -> {
+                if (value instanceof NbtValue.NbtCompound c) {
+                    this.customData = c.deepCopy();
+                } else if (value instanceof NbtValue nv) {
+                    this.customData.put("value", nv.deepCopy());
+                }
+            }
+            case CUSTOM_MERGE -> {
+                if (value instanceof NbtValue.NbtCompound c) {
+                    this.customData.mergeFrom(c);
+                }
+            }
+            default -> {}
+        }
+    }
+
+    private static double toDouble(Object v) {
+        if (v instanceof Number n) return n.doubleValue();
+        if (v instanceof NbtValue nv) return nv.asDouble();
+        if (v instanceof Boolean b) return b ? 1.0 : 0.0;
+        return Double.parseDouble(String.valueOf(v));
+    }
+
+    private static int toInt(Object v) {
+        if (v instanceof Number n) return n.intValue();
+        if (v instanceof NbtValue nv) return nv.asInt();
+        if (v instanceof Boolean b) return b ? 1 : 0;
+        return Integer.parseInt(String.valueOf(v));
+    }
+
+    private static boolean toBool(Object v) {
+        if (v instanceof Boolean b) return b;
+        if (v instanceof Number n) return n.intValue() != 0;
+        if (v instanceof NbtValue nv) return nv.asBoolean();
+        return Boolean.parseBoolean(String.valueOf(v));
+    }
+
+    private static double[] toDoubleVec(Object v, int len) {
+        if (v instanceof double[] arr) return arr;
+        if (v instanceof NbtValue.NbtList l) {
+            double[] out = new double[len];
+            for (int i = 0; i < Math.min(len, l.size()); i++) out[i] = l.get(i).asDouble();
+            return out;
+        }
+        return new double[len];
+    }
+
+    public MockEntity deepCopy() {
+        MockEntity copy = new MockEntity(id, type, name, x, y, z);
+        copy.yaw = yaw;
+        copy.pitch = pitch;
+        copy.mx = mx;
+        copy.my = my;
+        copy.mz = mz;
+        copy.health = health;
+        copy.absorption = absorption;
+        copy.noGravity = noGravity;
+        copy.invulnerable = invulnerable;
+        copy.silent = silent;
+        copy.glowing = glowing;
+        copy.onFire = onFire;
+        copy.customNameVisible = customNameVisible;
+        copy.onGround = onGround;
+        copy.sneaking = sneaking;
+        copy.displayTransformation = Arrays.copyOf(displayTransformation, displayTransformation.length);
+        copy.displayInterpolation = displayInterpolation;
+        copy.displayBrightness = displayBrightness;
+        copy.displayViewRange = displayViewRange;
+        copy.tags.addAll(tags);
+        copy.customData = customData.deepCopy();
+        copy.alive = alive;
+        copy.vehicleId = vehicleId;
+        copy.passengerIds.addAll(passengerIds);
+        copy.ownerId = ownerId;
+        copy.attackerId = attackerId;
+        copy.targetId = targetId;
+        copy.originId = originId;
+        copy.leasherId = leasherId;
+        copy.controllerId = controllerId;
+        copy.itemSlots.putAll(itemSlots);
+        return copy;
+    }
+
+    public boolean semanticallyEquals(MockEntity o) {
+        if (this == o) return true;
+        if (o == null) return false;
+        return id == o.id
+                && Objects.equals(type, o.type)
+                && Objects.equals(name, o.name)
+                && Double.compare(x, o.x) == 0
+                && Double.compare(y, o.y) == 0
+                && Double.compare(z, o.z) == 0
+                && Float.compare(yaw, o.yaw) == 0
+                && Float.compare(pitch, o.pitch) == 0
+                && Double.compare(mx, o.mx) == 0
+                && Double.compare(my, o.my) == 0
+                && Double.compare(mz, o.mz) == 0
+                && Float.compare(health, o.health) == 0
+                && Float.compare(absorption, o.absorption) == 0
+                && noGravity == o.noGravity
+                && invulnerable == o.invulnerable
+                && silent == o.silent
+                && glowing == o.glowing
+                && onFire == o.onFire
+                && customNameVisible == o.customNameVisible
+                && onGround == o.onGround
+                && sneaking == o.sneaking
+                && Arrays.equals(displayTransformation, o.displayTransformation)
+                && displayInterpolation == o.displayInterpolation
+                && displayBrightness == o.displayBrightness
+                && Float.compare(displayViewRange, o.displayViewRange) == 0
+                && Objects.equals(tags, o.tags)
+                && Objects.equals(customData, o.customData)
+                && alive == o.alive
+                && vehicleId == o.vehicleId
+                && Objects.equals(passengerIds, o.passengerIds)
+                && ownerId == o.ownerId
+                && attackerId == o.attackerId
+                && targetId == o.targetId
+                && originId == o.originId
+                && leasherId == o.leasherId
+                && controllerId == o.controllerId
+                && Objects.equals(itemSlots, o.itemSlots);
+    }
+
+    @Override
+    public String toString() {
+        return "MockEntity{id=" + id + ", type=" + type + ", name=" + name
+                + ", pos=(" + x + "," + y + "," + z + "), rot=(" + yaw + "," + pitch + "), tags=" + tags + "}";
+    }
+}
