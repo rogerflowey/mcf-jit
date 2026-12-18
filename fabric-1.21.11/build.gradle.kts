@@ -16,10 +16,13 @@ dependencies {
     implementation(project(":mcf-jit-codegen")) {
         exclude(group = "org.ow2.asm")
     }
+    implementation(project(path = ":datapack-turbo-1.21.11", configuration = "namedElements"))
 
-    // Jar-in-Jar bundle of version-independent IR v2 + JIT codegen (Fabric Loader supplies OW2 ASM)
+    // Jar-in-Jar bundle of version-independent IR v2, JIT codegen, and standalone datapack-turbo
+    // (Fabric Loader supplies OW2 ASM)
     include(project(":mcf-ir"))
     include(project(":mcf-jit-codegen"))
+    include(project(":datapack-turbo-1.21.11"))
 }
 
 tasks.processResources {

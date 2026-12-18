@@ -4,6 +4,11 @@ import com.mcfjit.fabric12111.mixin.AccessorCommands;
 import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.api.EntityIndexAccess;
+import com.mcfjit.turbo.api.EntityIndexRegistry;
+import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
+import com.mcfjit.turbo.nbt.FilteringValueOutput;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.ParseResults;
 import com.mojang.brigadier.StringReader;
@@ -898,9 +903,9 @@ public final class Mc12111RuntimeOps {
                 }
 
                 Collection<Entity> bucket = null;
-                if (level instanceof IndexedServerLevel isl) {
-                    TypeTagEntityIndex idx = isl.mcfjit$getEntityIndex();
-                    if (idx.isActive()) {
+                if (TurboConfig.isEntityIndexEnabled()) {
+                    EntityIndexAccess idx = EntityIndexRegistry.get(level);
+                    if (idx != null && idx.isActive()) {
                         bucket = idx.smallestCandidateBucket(positiveType, plan.requiredTags());
                     }
                 }

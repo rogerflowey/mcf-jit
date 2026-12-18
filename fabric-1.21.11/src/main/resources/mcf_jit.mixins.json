@@ -8,13 +8,6 @@
     "MixinCommandFunction",
     "MixinServerFunctionManager",
     "MixinFunctionCommand",
-    "MixinServerLevel",
-    "MixinServerLevelEntityCallbacks",
-    "MixinEntity",
-    "MixinEntityFilterGuard",
-    "MixinLivingEntityFilterGuard",
-    "MixinServerPlayerFilterGuard",
-    "MixinAbstractVillagerFilterGuard",
     "MixinServerScoreboard"
   ],
   "injectors": {
