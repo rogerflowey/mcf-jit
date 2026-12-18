@@ -2,6 +2,7 @@ package com.mcfjit.jit.codegen;
 
 import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
+import com.mcfjit.ir.analysis.SelectorAliasAnalysis;
 import com.mcfjit.ir.interp.MockEntity;
 import com.mcfjit.ir.interp.MockWorld;
 import com.mcfjit.ir.interp.VanillaReferenceInterpreter;
@@ -104,6 +105,7 @@ public final class TieredJitEngine implements CallSiteResolver {
     private volatile IrPack optimizedPack;
     private volatile EffectAnalyzer effectAnalyzer;
     private volatile ContextLivenessAnalysis livenessAnalysis;
+    private volatile SelectorAliasAnalysis.SnapshotAnalysis snapshotAnalysis;
     private volatile SwitchPoint reloadSwitchPoint = new SwitchPoint();
     private final AtomicInteger reloadCount = new AtomicInteger(0);
     private final AtomicInteger tier2HotSwapCount = new AtomicInteger(0);
@@ -128,7 +130,7 @@ public final class TieredJitEngine implements CallSiteResolver {
     ) {
         this.abi = Objects.requireNonNull(abi, "abi");
         this.pipeline = Objects.requireNonNull(pipeline, "pipeline");
-        this.lowerer = new SemanticToCfgLowerer(enableSlotPromotion);
+        this.lowerer = new SemanticToCfgLowerer(enableSlotPromotion, pipeline.options().snapshotElimination());
         this.compiler = new McfBytecodeCompiler(abi, splitBudgetBytes);
         this.tier1Threshold = Math.max(1, tier1Threshold);
         this.verifyBytecodeOnCompile = verifyBytecodeOnCompile;
@@ -140,6 +142,7 @@ public final class TieredJitEngine implements CallSiteResolver {
         this.optimizedPack = pipeline.run(pack);
         this.effectAnalyzer = new EffectAnalyzer(optimizedPack);
         this.livenessAnalysis = new ContextLivenessAnalysis(optimizedPack, effectAnalyzer);
+        this.snapshotAnalysis = SelectorAliasAnalysis.analyzeSnapshots(optimizedPack, effectAnalyzer);
     }
 
     public IrPack rawPack() { return rawPack; }
@@ -148,6 +151,7 @@ public final class TieredJitEngine implements CallSiteResolver {
     public int reloadCount() { return reloadCount.get(); }
     public int tier2HotSwapCount() { return tier2HotSwapCount.get(); }
     public RuntimeAbiSpec abi() { return abi; }
+    public SelectorAliasAnalysis.SnapshotAnalysis snapshotAnalysis() { return snapshotAnalysis; }
 
     public Tier tierOf(ResourceId id) {
         IrFunction fn = optimizedPack.function(id);
@@ -264,7 +268,7 @@ public final class TieredJitEngine implements CallSiteResolver {
 
     private HiddenClassLoader.LoadedClass compileAndInstall(FunctionSlot slot, IrFunction fn, Tier targetTier) {
         McfBytecodeCompiler.CompiledArtifact artifact = compiler.compileFunction(
-                fn, optimizedPack, lowerer, effectAnalyzer, livenessAnalysis, this);
+                fn, optimizedPack, lowerer, effectAnalyzer, livenessAnalysis, snapshotAnalysis, this);
         if (verifyBytecodeOnCompile) {
             HiddenClassLoader.verifyBytecode(artifact.bytecode());
         }
@@ -350,7 +354,7 @@ public final class TieredJitEngine implements CallSiteResolver {
             double x, double y, double z,
             float yaw, float pitch
     ) {
-        execute(fnId, state, world, executor, x, y, z, yaw, pitch, CtxDelta.AnchorKind.FEET.flagBit(), "minecraft:overworld");
+        execute(fnId, state, world, executor, x, y, z, yaw, pitch, AnchorKind.FEET.flagBit(), "minecraft:overworld");
     }
 
     public void execute(
@@ -382,7 +386,7 @@ public final class TieredJitEngine implements CallSiteResolver {
             Object[] macroArgs
     ) {
         executeMacro(fnId, state, world, executor, x, y, z, yaw, pitch,
-                CtxDelta.AnchorKind.FEET.flagBit(), "minecraft:overworld", macroArgs);
+                AnchorKind.FEET.flagBit(), "minecraft:overworld", macroArgs);
     }
 
     public void executeMacro(
@@ -483,7 +487,7 @@ public final class TieredJitEngine implements CallSiteResolver {
             throw new IllegalStateException("Tier-0 interpreter requires MockWorld, got: " + levelObj);
         }
         MockEntity exec = (MockEntity) execObj;
-        CtxDelta.AnchorKind anchor = (ctxFlags & 1) == 1 ? CtxDelta.AnchorKind.EYES : CtxDelta.AnchorKind.FEET;
+        AnchorKind anchor = AnchorKind.fromFlagBit(ctxFlags);
         VanillaReferenceInterpreter interp = new VanillaReferenceInterpreter(rawPack);
         VanillaReferenceInterpreter.ExecResult res = interp.execute(
                 fnId, world, exec, x, y, z, yaw, pitch, dim, anchor, macroArgs,

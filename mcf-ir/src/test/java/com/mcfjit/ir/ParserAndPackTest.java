@@ -34,19 +34,18 @@ class ParserAndPackTest {
         assertEquals(FunctionKind.PLAIN, fn.kind());
         assertEquals(6, fn.body().ops().size());
 
-        // Line 4: if ... store -> GuardScope wraps StoreScope
-        assertInstanceOf(IrOp.GuardScope.class, fn.body().ops().get(2));
-        IrOp.GuardScope g = (IrOp.GuardScope) fn.body().ops().get(2);
-        assertInstanceOf(IrOp.StoreScope.class, g.thenBody().ops().get(0));
+        // Line 4: if ... store -> If wraps CaptureResult
+        IrOp.If g = assertInstanceOf(IrOp.If.class, fn.body().ops().get(2));
+        assertInstanceOf(IrOp.CaptureResult.class, g.thenBody().ops().get(0));
 
-        // Line 6: store ... if -> StoreScope wraps GuardScope
-        assertInstanceOf(IrOp.StoreScope.class, fn.body().ops().get(3));
-        IrOp.StoreScope s = (IrOp.StoreScope) fn.body().ops().get(3);
-        assertInstanceOf(IrOp.GuardScope.class, s.body().ops().get(0));
+        // Line 6: store ... if -> CaptureResult wraps If
+        IrOp.CaptureResult s = assertInstanceOf(IrOp.CaptureResult.class, fn.body().ops().get(3));
+        assertInstanceOf(IrOp.If.class, s.body().ops().get(0));
 
-        // Unrecognized command lifts to OpaqueCmd
-        assertInstanceOf(IrOp.OpaqueCmd.class, fn.body().ops().get(5));
-        assertEquals("say hello world", ((IrOp.OpaqueCmd) fn.body().ops().get(5)).rawText());
+        // Unrecognized command lifts to declarative Intrinsic(OPAQUE_ACTION)
+        IrOp.Intrinsic opaque = assertInstanceOf(IrOp.Intrinsic.class, fn.body().ops().get(5));
+        assertEquals(OpRegistry.OPAQUE_ACTION, opaque.desc());
+        assertEquals("say hello world", ((Expr.Const) opaque.args().get(0)).value());
     }
 
     @Test

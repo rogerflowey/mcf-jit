@@ -5,15 +5,14 @@ import com.mcfjit.ir.model.ScoreSlot;
 import java.util.Objects;
 
 /**
- * Metadata for a {@code dummy} scoreboard slot promoted to a JVM local {@code int} register.
+ * Descriptor of a {@code dummy} named scoreboard slot promoted to a JVM local {@code int}
+ * register with bit {@code (1L << promotedIdx)} in {@code presentMask} and {@code dirtyMask}.
  */
 public record PromotedSlot(
         int promotedIdx,
         ScoreSlot slot,
         String holderName,
-        String objective,
-        int holderConstId,
-        int objectiveConstId
+        String objective
 ) {
     public PromotedSlot {
         Objects.requireNonNull(slot, "slot");

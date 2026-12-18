@@ -58,6 +58,16 @@ class ScoreSwitchTest {
         return new SwitchCounts(tables.get(), lookups.get());
     }
 
+    private static boolean containsSwitch(com.mcfjit.ir.model.Region region) {
+        for (IrOp op : region.ops()) {
+            if (op instanceof IrOp.Switch) return true;
+            for (com.mcfjit.ir.model.Region child : op.childRegions()) {
+                if (containsSwitch(child)) return true;
+            }
+        }
+        return false;
+    }
+
     @Test
     void dense256WayDispatchEmitsTableSwitchIsBitExactAndFast() throws Throwable {
         StringBuilder sb = new StringBuilder();
@@ -216,10 +226,10 @@ class ScoreSwitchTest {
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
 
-        // MUST NOT convert mutating arms into ScoreSwitch!
+        // MUST NOT convert mutating arms into Switch!
         IrFunction opt = jit.currentPack().function(fnId);
-        boolean hasSwitch = opt.body().ops().stream().anyMatch(op -> op instanceof IrOp.ScoreSwitch);
-        assertFalse(hasSwitch, "ScoreSwitchPass MUST REJECT arms that mutate the switched slot without returning!");
+        boolean hasSwitch = containsSwitch(opt.body());
+        assertFalse(hasSwitch, "SwitchFormationPass MUST REJECT arms that mutate the switched slot without returning!");
 
         MockWorld w1 = new MockWorld();
         w1.spawnEntity("minecraft:player", "P", 0, 64, 0);
@@ -253,11 +263,11 @@ class ScoreSwitchTest {
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
 
-        // Outer guard factored once wrapping a single ScoreSwitch -> TABLESWITCH!
+        // Outer guard factored once wrapping a single Switch -> TABLESWITCH!
         IrFunction opt = jit.currentPack().function(fnId);
         assertEquals(1, opt.body().ops().size());
-        IrOp.GuardScope outer = assertInstanceOf(IrOp.GuardScope.class, opt.body().ops().get(0));
-        assertInstanceOf(IrOp.ScoreSwitch.class, outer.thenBody().ops().get(0));
+        IrOp.If outer = assertInstanceOf(IrOp.If.class, opt.body().ops().get(0));
+        assertTrue(containsSwitch(outer.thenBody()), "Expected Switch inside factored outer If guard");
         assertEquals(1, countSwitchOpcodes(jit.compiledArtifact(fnId).bytecode()).tableSwitches());
 
         VanillaReferenceInterpreter interp = new VanillaReferenceInterpreter(pack);

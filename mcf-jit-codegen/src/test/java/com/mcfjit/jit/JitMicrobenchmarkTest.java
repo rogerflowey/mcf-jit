@@ -3,7 +3,7 @@ package com.mcfjit.jit;
 import com.mcfjit.ir.interp.MockEntity;
 import com.mcfjit.ir.interp.MockWorld;
 import com.mcfjit.ir.interp.VanillaReferenceInterpreter;
-import com.mcfjit.ir.model.CtxDelta;
+import com.mcfjit.ir.model.AnchorKind;
 import com.mcfjit.ir.model.IrPack;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.parser.McFunctionParser;
@@ -131,7 +131,7 @@ class JitMicrobenchmarkTest {
         for (int i = 0; i < 10_000; i++) {
             double x = i * 0.1, y = 64.0, z = i * 0.2;
             int v = i & 15;
-            interp.execute(fnId, w1, e1, 0, 64, 0, 0, 0, "minecraft:overworld", CtxDelta.AnchorKind.FEET,
+            interp.execute(fnId, w1, e1, 0, 64, 0, 0, 0, "minecraft:overworld", AnchorKind.FEET,
                     Map.of("x", x, "y", y, "z", z, "val", v), VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
             args[0] = x; args[1] = y; args[2] = z; args[3] = v;
             st.reset(65536, 65536, false);
@@ -144,7 +144,7 @@ class JitMicrobenchmarkTest {
         for (int i = 0; i < iters; i++) {
             double x = (i & 255) * 0.25, y = 64.0, z = ((i >> 8) & 255) * 0.25;
             int v = i & 31;
-            interp.execute(fnId, w1, e1, 0, 64, 0, 0, 0, "minecraft:overworld", CtxDelta.AnchorKind.FEET,
+            interp.execute(fnId, w1, e1, 0, 64, 0, 0, 0, "minecraft:overworld", AnchorKind.FEET,
                     Map.of("x", x, "y", y, "z", z, "val", v), VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
         }
         long interpNs = System.nanoTime() - t0;

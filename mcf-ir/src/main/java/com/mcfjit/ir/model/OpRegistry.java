@@ -1,0 +1,424 @@
+package com.mcfjit.ir.model;
+
+import com.mcfjit.ir.analysis.EffectAnalyzer;
+import com.mcfjit.ir.analysis.EffectSummary;
+import com.mcfjit.ir.analysis.EntityEffect;
+import com.mcfjit.ir.analysis.ScoreEffect;
+import com.mcfjit.ir.analysis.StorageEffect;
+import com.mcfjit.ir.model.OpDesc.ArgKind;
+import com.mcfjit.ir.model.OpDesc.OpCategory;
+
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Central declarative table of {@link OpDesc} intrinsics and queries for Orthogonal IR v2.
+ * <p>
+ * Supports dynamic registration via {@link #register(OpDesc)} so new Minecraft commands or
+ * custom domain intrinsics work automatically with {@code EffectAnalyzer}, {@code LicmPass},
+ * {@code Mem2RegAndDsePass}, {@code RedundantFenceElimPass}, {@code SemanticToCfgLowerer},
+ * and {@code McfBytecodeCompiler} without modifying compiler internals.
+ */
+public final class OpRegistry {
+
+    private static final Map<String, OpDesc> REGISTRY = new ConcurrentHashMap<>();
+
+    private OpRegistry() {}
+
+    public static OpDesc register(OpDesc desc) {
+        Objects.requireNonNull(desc, "desc");
+        REGISTRY.put(desc.name(), desc);
+        return desc;
+    }
+
+    public static OpDesc lookup(String name) {
+        return REGISTRY.get(name);
+    }
+
+    public static Map<String, OpDesc> all() {
+        return Collections.unmodifiableMap(REGISTRY);
+    }
+
+    // ---- Helper extractors for declarative EffectFns ----
+
+    @SuppressWarnings("unchecked")
+    private static <T> T constArg(List<Expr> args, int idx, Class<T> type) {
+        if (idx >= args.size()) return null;
+        if (args.get(idx) instanceof Expr.Const c && type.isInstance(c.value())) {
+            return type.cast(c.value());
+        }
+        return null;
+    }
+
+    // ---- 1. Explicit Synchronization Fence (Replaces EntityFieldBatchWrite!) ----
+
+    /**
+     * Explicit entity dirty-sync fence: {@code args = [EntityRef (CONST_OBJ)]} or {@code [Entity (ENTITY)]}.
+     * {@code RedundantFenceElimPass} removes any {@code ENTITY_SYNC(e)} post-dominated by another
+     * {@code ENTITY_SYNC(e)} with no intervening read/observer/barrier — achieving 100% batch coalescing
+     * without a dedicated batch IR node!
+     */
+    public static final OpDesc ENTITY_SYNC = register(OpDesc.builder("entity.sync", "syncEntity")
+            .category(OpCategory.FENCE)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.CONST_OBJ)
+            .needsLevel(true).needsExecutor(true).needsPos(true).needsMacroContext(true)
+            .countsQuota(false).producesResult(false)
+            .effectFn((args, pack) -> {
+                EntityRef ref = constArg(args, 0, EntityRef.class);
+                int ctx = ref != null ? EffectAnalyzer.entityRefCtxRead(ref) : StateLoc.CTX_EXECUTOR_MASK;
+                return new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                        false, false, false, false);
+            })
+            .build());
+
+    /**
+     * Fast-path entity sync operating directly on an already-resolved {@code Entity} local (zero selector lookup!).
+     * {@code args = [Entity]}.
+     */
+    public static final OpDesc ENTITY_LOCAL_SYNC = register(OpDesc.builder("entity.local_sync", "syncEntityLocal")
+            .category(OpCategory.FENCE)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.ENTITY)
+            .countsQuota(false).producesResult(false)
+            .effect(EffectSummary.PURE)
+            .build());
+
+    // ---- 2. Entity Resolution & Actions ----
+
+    /** Resolves an {@link EntityRef} ({@code SingleSelector} or {@code MacroEntity}) into an {@code Entity} local. */
+    public static final OpDesc RESOLVE_ENTITY = register(OpDesc.builder("entity.resolve", "resolveEntity")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.ENTITY)
+            .argKinds(ArgKind.CONST_OBJ)
+            .needsLevel(true).needsExecutor(true).needsPos(true).needsMacroContext(true)
+            .countsQuota(false).producesResult(false).queryCost(20)
+            .effectFn((args, pack) -> {
+                EntityRef ref = constArg(args, 0, EntityRef.class);
+                if (ref == null) return EffectSummary.PURE;
+                int ctx = EffectAnalyzer.entityRefCtxRead(ref);
+                EntityEffect ee = EffectAnalyzer.entityRefReadEffect(ref);
+                ScoreEffect se = ref instanceof EntityRef.SingleSelector ss
+                        ? EffectAnalyzer.selectorReadEffect(ss.selector()).scores()
+                        : ScoreEffect.NONE;
+                return new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+            })
+            .build());
+
+    /** {@code tp / teleport <target> <x> <y> <z> [<yaw> <pitch>]} */
+    public static final OpDesc ENTITY_TELEPORT = register(OpDesc.builder("entity.teleport", "teleportEntity")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.CONST_OBJ, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.FLOAT, ArgKind.FLOAT, ArgKind.BOOL)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                EntityRef ref = constArg(args, 0, EntityRef.class);
+                Boolean hasRot = constArg(args, 6, Boolean.class);
+                int ctx = ref != null ? EffectAnalyzer.entityRefCtxRead(ref) : StateLoc.CTX_EXECUTOR_MASK;
+                long fMask = EntityFieldId.ALL_POS_MASK | (Boolean.TRUE.equals(hasRot) ? EntityFieldId.ALL_ROT_MASK : 0L);
+                EntityEffect ee = EntityEffect.writeFields(
+                        ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L,
+                        fMask,
+                        ref == null || EffectAnalyzer.isNonSelf(ref));
+                return new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, ee, false, false, false, false);
+            })
+            .build());
+
+    /** {@code data get entity <target> <field> [scale]} -> int */
+    public static final OpDesc ENTITY_FIELD_READ = register(OpDesc.builder("entity.field_read", "readEntityField")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.CONST_OBJ, ArgKind.CONST_OBJ, ArgKind.DOUBLE)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                EntityRef ref = constArg(args, 0, EntityRef.class);
+                EntityFieldId field = constArg(args, 1, EntityFieldId.class);
+                int ctx = ref != null ? EffectAnalyzer.entityRefCtxRead(ref) : StateLoc.CTX_EXECUTOR_MASK;
+                long fMask = field != null ? field.bitMask() : -1L;
+                EntityEffect ee = EntityEffect.readFields(
+                        ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L,
+                        fMask,
+                        ref == null || EffectAnalyzer.isNonSelf(ref));
+                return new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, ee, false, false, false, false);
+            })
+            .build());
+
+    // ---- 3. Scoreboard Intrinsics (Complex / Non-Assignment Operations) ----
+
+    /** {@code scoreboard players get <slot>} (captures exact presence &amp; value into lastSuccess/lastResult). */
+    public static final OpDesc SCORE_GET = register(OpDesc.builder("score.get", "scoreGet")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.CONST_OBJ)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true).needsMacroContext(true)
+            .countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                ScoreSlot slot = constArg(args, 0, ScoreSlot.class);
+                return slot != null ? new StateLoc.Score(slot).readEffect() : EffectSummary.OPAQUE_BARRIER;
+            })
+            .build());
+
+    /** {@code scoreboard players reset <slot>} */
+    public static final OpDesc SCORE_RESET = register(OpDesc.builder("score.reset", "scoreReset")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.CONST_OBJ)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true).needsMacroContext(true)
+            .countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                ScoreSlot slot = constArg(args, 0, ScoreSlot.class);
+                return slot != null ? new StateLoc.Score(slot).writeEffect() : EffectSummary.OPAQUE_BARRIER;
+            })
+            .build());
+
+    /** {@code scoreboard players enable <slot>} */
+    public static final OpDesc SCORE_ENABLE = register(OpDesc.builder("score.enable", "scoreEnable")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.CONST_OBJ)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true).needsMacroContext(true)
+            .countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                ScoreSlot slot = constArg(args, 0, ScoreSlot.class);
+                return slot != null ? new StateLoc.Score(slot).writeEffect() : EffectSummary.OPAQUE_BARRIER;
+            })
+            .build());
+
+    /** {@code scoreboard players operation <dst> /= <rhs>} (guarded floorDiv; no-op + fail on rhs == 0). */
+    public static final OpDesc SCORE_DIV = register(OpDesc.builder("score.div", "scoreDiv")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.CONST_OBJ, ArgKind.INT)
+            .needsState(true).needsLevel(true).needsExecutor(true)
+            .countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                ScoreSlot slot = constArg(args, 0, ScoreSlot.class);
+                if (slot == null) return EffectSummary.OPAQUE_BARRIER;
+                StateLoc loc = new StateLoc.Score(slot);
+                return loc.readEffect().merge(loc.writeEffect());
+            })
+            .build());
+
+    /** {@code scoreboard players operation <dst> %= <rhs>} (guarded floorMod; no-op + fail on rhs == 0). */
+    public static final OpDesc SCORE_MOD = register(OpDesc.builder("score.mod", "scoreMod")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.CONST_OBJ, ArgKind.INT)
+            .needsState(true).needsLevel(true).needsExecutor(true)
+            .countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                ScoreSlot slot = constArg(args, 0, ScoreSlot.class);
+                if (slot == null) return EffectSummary.OPAQUE_BARRIER;
+                StateLoc loc = new StateLoc.Score(slot);
+                return loc.readEffect().merge(loc.writeEffect());
+            })
+            .build());
+
+    /** {@code scoreboard players operation <a> >< <b>} */
+    public static final OpDesc SCORE_SWAP = register(OpDesc.builder("score.swap", "scoreSwap")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.CONST_OBJ, ArgKind.CONST_OBJ)
+            .needsState(true).needsLevel(true).needsExecutor(true)
+            .countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                ScoreSlot a = constArg(args, 0, ScoreSlot.class);
+                ScoreSlot b = constArg(args, 1, ScoreSlot.class);
+                if (a == null || b == null) return EffectSummary.OPAQUE_BARRIER;
+                StateLoc la = new StateLoc.Score(a);
+                StateLoc lb = new StateLoc.Score(b);
+                return la.readEffect().merge(la.writeEffect()).merge(lb.readEffect()).merge(lb.writeEffect());
+            })
+            .build());
+
+    /** Fallback for multi-target {@code @e[...]} or {@code $(macro)} score holders. */
+    public static final OpDesc SCORE_OP_COMPLEX = register(OpDesc.builder("score.op_complex", "scoreOpComplex")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.CONST_OBJ, ArgKind.INT, ArgKind.CONST_OBJ)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true).needsMacroContext(true)
+            .countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                ScoreSlot dst = constArg(args, 0, ScoreSlot.class);
+                Integer opOrd = constArg(args, 1, Integer.class);
+                Expr rhsExpr = constArg(args, 2, Expr.class);
+                if (dst == null || opOrd == null) return EffectSummary.OPAQUE_BARRIER;
+                ScoreArithKind kind = ScoreArithKind.values()[opOrd];
+                StateLoc dstLoc = new StateLoc.Score(dst);
+                EffectSummary eff = (kind == ScoreArithKind.GET)
+                        ? dstLoc.readEffect()
+                        : ((kind == ScoreArithKind.SET || kind == ScoreArithKind.ASSIGN || kind == ScoreArithKind.RESET)
+                                ? dstLoc.writeEffect()
+                                : dstLoc.readEffect().merge(dstLoc.writeEffect()));
+                if (rhsExpr != null) {
+                    eff = eff.merge(EffectAnalyzer.analyzeExprStatic(rhsExpr, pack));
+                    if (kind == ScoreArithKind.SWAP && rhsExpr instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sr) {
+                        eff = eff.merge(sr.writeEffect());
+                    }
+                }
+                return eff;
+            })
+            .build());
+
+    // ---- 4. Command Storage Intrinsics ----
+
+    /** {@code data get/set/merge/append/prepend/remove storage <ns> <path> ...} */
+    public static final OpDesc STORAGE_ACCESS = register(OpDesc.builder("storage.access", "storageAccess")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.CONST_OBJ, ArgKind.CONST_OBJ, ArgKind.INT, ArgKind.CONST_OBJ, ArgKind.DOUBLE)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true).needsMacroContext(true)
+            .countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                ResourceId ns = constArg(args, 0, ResourceId.class);
+                CompiledPath path = constArg(args, 1, CompiledPath.class);
+                Integer opOrd = constArg(args, 2, Integer.class);
+                NbtValueExpr val = constArg(args, 3, NbtValueExpr.class);
+                if (ns == null || path == null || opOrd == null) return EffectSummary.OPAQUE_BARRIER;
+                StorageOpKind kind = StorageOpKind.values()[opOrd];
+                StorageEffect ste = (kind == StorageOpKind.GET) ? StorageEffect.read(ns, path) : StorageEffect.write(ns, path);
+                EffectSummary acc = new EffectSummary(0, 0, ScoreEffect.NONE, ste, EntityEffect.NONE, false, false, false, false);
+                if (val != null) acc = acc.merge(EffectAnalyzer.analyzeNbtExpr(val));
+                return acc;
+            })
+            .build());
+
+    // ---- 5. Declarative Pure / Read-Only Queries (Used in Expr.Query & ConditionCostReorderPass!) ----
+
+    /** {@code execute if block <x> <y> <z> <matcher>} -> boolean */
+    public static final OpDesc BLOCK_MATCHES = register(OpDesc.builder("query.block_matches", "checkBlock")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.CONST_OBJ)
+            .needsLevel(true).countsQuota(false).queryCost(15)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    true, false, false, false))
+            .build());
+
+    /** {@code execute if entity <selector>} -> int (exact match count!) */
+    public static final OpDesc ENTITY_COUNT = register(OpDesc.builder("query.entity_count", "countEntities")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.CONST_OBJ)
+            .needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).queryCost(50)
+            .effectFn((args, pack) -> {
+                SelectorPlan sel = constArg(args, 0, SelectorPlan.class);
+                return sel != null ? EffectAnalyzer.selectorReadEffect(sel) : EffectSummary.OPAQUE_BARRIER;
+            })
+            .build());
+
+    /** {@code execute if predicate <id>} -> boolean */
+    public static final OpDesc PREDICATE_EVAL = register(OpDesc.builder("query.predicate_eval", "evalPredicateById")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.CONST_OBJ)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).queryCost(3)
+            .effectFn((args, pack) -> {
+                ResourceId predId = constArg(args, 0, ResourceId.class);
+                if (predId == null || pack == null) return EffectSummary.OPAQUE_BARRIER;
+                PredExpr expr = pack.predicate(predId);
+                return expr != null ? EffectAnalyzer.analyzePredicate(expr) : EffectSummary.OPAQUE_BARRIER;
+            })
+            .build());
+
+    /** {@code execute if items entity <ref> <slotSpec> <itemPred>} -> int (match count!) */
+    public static final OpDesc ITEMS_MATCH_ENTITY = register(OpDesc.builder("query.items_match_entity", "checkEntityItems")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.CONST_OBJ, ArgKind.STRING, ArgKind.STRING)
+            .needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).queryCost(25)
+            .effectFn((args, pack) -> {
+                EntityRef ref = constArg(args, 0, EntityRef.class);
+                int ctx = ref != null ? EffectAnalyzer.entityRefCtxRead(ref) : StateLoc.CTX_EXECUTOR_MASK;
+                EntityEffect ee = EntityEffect.readFields(
+                        ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L,
+                        -1L,
+                        ref == null || EffectAnalyzer.isNonSelf(ref));
+                return new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, ee, false, false, false, false);
+            })
+            .build());
+
+    /** {@code execute if items block <x> <y> <z> <slotSpec> <itemPred>} -> int (match count!) */
+    public static final OpDesc ITEMS_MATCH_BLOCK = register(OpDesc.builder("query.items_match_block", "checkBlockItems")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.STRING, ArgKind.STRING)
+            .needsLevel(true).countsQuota(false).queryCost(25)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    true, false, false, false))
+            .build());
+
+    /** {@code execute if loaded <x> <y> <z>} -> boolean */
+    public static final OpDesc CHUNK_LOADED = register(OpDesc.builder("query.chunk_loaded", "isChunkLoaded")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE)
+            .needsLevel(true).countsQuota(false).queryCost(10)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    true, false, false, false))
+            .build());
+
+    // ---- 6. Non-Mutating Visual/Audio, Hybrid Macro Template, and Opaque World Action ----
+
+    public static final OpDesc PARTICLE = registerVisualAudio("visual.particle");
+    public static final OpDesc PLAYSOUND = registerVisualAudio("visual.playsound");
+    public static final OpDesc TELLRAW = registerVisualAudio("visual.tellraw");
+    public static final OpDesc TITLE = registerVisualAudio("visual.title");
+
+    private static OpDesc registerVisualAudio(String name) {
+        return register(OpDesc.builder(name, "invokeVisualAudio")
+                .category(OpCategory.VISUAL_AUDIO)
+                .returnType(ValueType.VOID)
+                .argKinds(ArgKind.INT, ArgKind.CONST_OBJ)
+                .needsState(true).needsLevel(true)
+                .materializeCtx(true).countsQuota(true).producesResult(true)
+                .effect(EffectSummary.AUDIO_VISUAL_ONLY)
+                .build());
+    }
+
+    public static OpDesc visualAudioFor(VisualAudioKind kind) {
+        return switch (kind) {
+            case PARTICLE -> PARTICLE;
+            case PLAYSOUND -> PLAYSOUND;
+            case TELLRAW -> TELLRAW;
+            case TITLE -> TITLE;
+        };
+    }
+
+    /**
+     * Per-line hybrid macro fallback inside {@link FunctionKind#STRUCTURED_MACRO}:
+     * {@code args = [rawTemplate (CONST_OBJ), lineParamNames (CONST_OBJ), EffectSummary (CONST_OBJ)]}.
+     */
+    public static final OpDesc MACRO_TEMPLATE_LINE = register(OpDesc.builder("macro.template_line", "invokeMacroTemplateLine")
+            .category(OpCategory.MACRO_TEMPLATE)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.CONST_OBJ, ArgKind.CONST_OBJ)
+            .needsState(true).needsLevel(true).needsMacroContext(true)
+            .materializeCtx(true).countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                EffectSummary eff = constArg(args, 2, EffectSummary.class);
+                return eff != null ? eff : EffectSummary.OPAQUE_BARRIER;
+            })
+            .build());
+
+    /**
+     * Unrecognized opaque command fallback:
+     * {@code args = [rawText (CONST_OBJ), EffectSummary (CONST_OBJ)]}.
+     */
+    public static final OpDesc OPAQUE_ACTION = register(OpDesc.builder("world.opaque", "invokeOpaque")
+            .category(OpCategory.OPAQUE)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.CONST_OBJ)
+            .needsState(true).needsLevel(true)
+            .materializeCtx(true).countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                EffectSummary eff = constArg(args, 1, EffectSummary.class);
+                return eff != null ? eff : EffectSummary.OPAQUE_BARRIER;
+            })
+            .build());
+}

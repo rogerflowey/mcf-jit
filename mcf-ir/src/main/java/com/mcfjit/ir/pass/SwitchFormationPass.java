@@ -1,0 +1,235 @@
+package com.mcfjit.ir.pass;
+
+import com.mcfjit.ir.analysis.EffectAnalyzer;
+import com.mcfjit.ir.analysis.EffectSummary;
+import com.mcfjit.ir.model.*;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+
+/**
+ * Generic multi-way jump formation pass (replaces IR v1's scoreboard-only {@code ScoreSwitchPass}).
+ * <p>
+ * Collapses maximal consecutive runs (&ge; {@value #MIN_SWITCH_ARMS} arms) of mutually exclusive
+ * {@code If} checks comparing ANY pure integer {@link Expr} {@code scrutinee} against distinct
+ * integer constants (optionally preceded by a shared pure guard such as {@code HasState(Score)})
+ * into a single generic {@link IrOp.Switch} &rarr; OW2 ASM {@code TABLESWITCH} / {@code LOOKUPSWITCH}!
+ * <p>
+ * Also factors identical pure outer {@link IrOp.If} guards wrapping consecutive switch arms.
+ */
+public final class SwitchFormationPass implements IrPass {
+
+    public static final int MIN_SWITCH_ARMS = 3;
+
+    @Override
+    public String name() {
+        return "SwitchFormation";
+    }
+
+    @Override
+    public IrPack run(IrPack pack) {
+        EffectAnalyzer effects = new EffectAnalyzer(pack);
+        Map<ResourceId, IrFunction> out = new LinkedHashMap<>();
+        for (var e : pack.functions().entrySet()) {
+            IrFunction fn = e.getValue();
+            if (fn.kind() == FunctionKind.DYNAMIC_MACRO) {
+                out.put(e.getKey(), fn);
+                continue;
+            }
+            out.put(e.getKey(), fn.withBody(transformRegion(fn.body(), effects)));
+        }
+        return pack.withFunctions(out);
+    }
+
+    private static Region transformRegion(Region region, EffectAnalyzer effects) {
+        List<IrOp> recursed = new ArrayList<>(region.ops().size());
+        for (IrOp op : region.ops()) {
+            recursed.add(op.mapRegions(r -> transformRegion(r, effects)));
+        }
+
+        List<IrOp> factored = factorOuterGuards(recursed, effects);
+
+        List<IrOp> out = new ArrayList<>(factored.size());
+        int n = factored.size();
+        int i = 0;
+        while (i < n) {
+            ArmMatch first = extractDirectArm(factored.get(i), effects);
+            if (first == null || !isArmSafe(first.body(), first.scrutineeEff(), first.guardEff(), effects)) {
+                out.add(factored.get(i));
+                i++;
+                continue;
+            }
+
+            List<IrOp.SwitchCase> cases = new ArrayList<>();
+            Set<Integer> seenKeys = new HashSet<>();
+            cases.add(new IrOp.SwitchCase(first.key(), first.body()));
+            seenKeys.add(first.key());
+
+            int j = i + 1;
+            while (j < n) {
+                ArmMatch next = extractDirectArm(factored.get(j), effects);
+                if (next == null
+                        || !next.scrutinee().equals(first.scrutinee())
+                        || !Objects.equals(next.commonGuard(), first.commonGuard())
+                        || seenKeys.contains(next.key())
+                        || !isArmSafe(next.body(), first.scrutineeEff(), first.guardEff(), effects)) {
+                    break;
+                }
+                seenKeys.add(next.key());
+                cases.add(new IrOp.SwitchCase(next.key(), next.body()));
+                j++;
+            }
+
+            if (cases.size() >= MIN_SWITCH_ARMS) {
+                cases.sort(Comparator.comparingInt(IrOp.SwitchCase::key));
+                IrOp sw = new IrOp.Switch(first.scrutinee(), cases, Region.EMPTY, first.sourceLine());
+                if (first.commonGuard() != null) {
+                    out.add(new IrOp.If(first.commonGuard(), Region.of(sw), Region.EMPTY, false, first.sourceLine()));
+                } else {
+                    out.add(sw);
+                }
+                i = j;
+            } else {
+                out.add(factored.get(i));
+                i++;
+            }
+        }
+        return new Region(out);
+    }
+
+    private static List<IrOp> factorOuterGuards(List<IrOp> ops, EffectAnalyzer effects) {
+        List<IrOp> out = new ArrayList<>(ops.size());
+        int n = ops.size();
+        int i = 0;
+        while (i < n) {
+            if (ops.get(i) instanceof IrOp.If g
+                    && g.elseBody().isEmpty()
+                    && g.thenBody().ops().size() == 1) {
+                ArmMatch inner0 = extractDirectArm(g.thenBody().ops().get(0), effects);
+                EffectSummary outerEff = effects.analyzeExpr(g.cond());
+                if (inner0 != null
+                        && outerEff.isSideEffectFree()
+                        && isArmSafe(inner0.body(), inner0.scrutineeEff().merge(outerEff), inner0.guardEff(), effects)) {
+                    List<IrOp.SwitchCase> cases = new ArrayList<>();
+                    Set<Integer> seenKeys = new HashSet<>();
+                    cases.add(new IrOp.SwitchCase(inner0.key(), inner0.body()));
+                    seenKeys.add(inner0.key());
+
+                    int j = i + 1;
+                    while (j < n) {
+                        if (!(ops.get(j) instanceof IrOp.If gn)
+                                || !gn.elseBody().isEmpty()
+                                || !gn.cond().equals(g.cond())
+                                || gn.thenBody().ops().size() != 1) {
+                            break;
+                        }
+                        ArmMatch next = extractDirectArm(gn.thenBody().ops().get(0), effects);
+                        if (next == null
+                                || !next.scrutinee().equals(inner0.scrutinee())
+                                || !Objects.equals(next.commonGuard(), inner0.commonGuard())
+                                || seenKeys.contains(next.key())
+                                || !isArmSafe(next.body(), inner0.scrutineeEff().merge(outerEff), inner0.guardEff(), effects)) {
+                            break;
+                        }
+                        seenKeys.add(next.key());
+                        cases.add(new IrOp.SwitchCase(next.key(), next.body()));
+                        j++;
+                    }
+                    if (cases.size() >= MIN_SWITCH_ARMS) {
+                        cases.sort(Comparator.comparingInt(IrOp.SwitchCase::key));
+                        IrOp sw = new IrOp.Switch(inner0.scrutinee(), cases, Region.EMPTY, inner0.sourceLine());
+                        Region inner = inner0.commonGuard() != null
+                                ? Region.of(new IrOp.If(inner0.commonGuard(), Region.of(sw), Region.EMPTY, false, inner0.sourceLine()))
+                                : Region.of(sw);
+                        out.add(new IrOp.If(g.cond(), inner, Region.EMPTY, g.countsQuota(), g.sourceLine()));
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            out.add(ops.get(i));
+            i++;
+        }
+        return out;
+    }
+
+    private record ArmMatch(
+            Expr commonGuard,
+            Expr scrutinee,
+            int key,
+            Region body,
+            EffectSummary scrutineeEff,
+            EffectSummary guardEff,
+            int sourceLine
+    ) {}
+
+    private static ArmMatch extractDirectArm(IrOp op, EffectAnalyzer effects) {
+        if (!(op instanceof IrOp.If g)) return null;
+        if (!g.elseBody().isEmpty() || g.thenBody().isEmpty()) return null;
+
+        Expr guard = null;
+        Expr eqTest = g.cond();
+        if (eqTest instanceof Expr.Binary and && and.op() == Expr.BinaryOp.AND) {
+            guard = and.lhs();
+            eqTest = and.rhs();
+        }
+
+        Expr scrutinee = null;
+        Integer key = null;
+        if (eqTest instanceof Expr.Binary eq && eq.op() == Expr.BinaryOp.EQ) {
+            if (eq.rhs() instanceof Expr.Const c && c.type() == ValueType.INT && eq.lhs().type() == ValueType.INT) {
+                scrutinee = eq.lhs();
+                key = c.asInt();
+            } else if (eq.lhs() instanceof Expr.Const c && c.type() == ValueType.INT && eq.rhs().type() == ValueType.INT) {
+                scrutinee = eq.rhs();
+                key = c.asInt();
+            }
+        } else if (eqTest instanceof Expr.InRange ir
+                && ir.range().min() != null && ir.range().min().equals(ir.range().max())
+                && ir.value().type() == ValueType.INT) {
+            scrutinee = ir.value();
+            key = ir.range().min();
+        }
+
+        if (scrutinee == null || key == null) return null;
+
+        // Disallow multi-entity or macro score holders as static switch scrutinee
+        if (scrutinee instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sc) {
+            if (!(sc.slot().holder() instanceof ScoreHolder.Named || sc.slot().holder() instanceof ScoreHolder.SelfEntity)) {
+                return null;
+            }
+        }
+
+        EffectSummary sEff = effects.analyzeExpr(scrutinee);
+        EffectSummary gEff = guard != null ? effects.analyzeExpr(guard) : EffectSummary.PURE;
+        if (!sEff.isSideEffectFree() || !gEff.isSideEffectFree()) return null;
+
+        return new ArmMatch(guard, scrutinee, key, g.thenBody(), sEff, gEff, g.sourceLine());
+    }
+
+    private static boolean isArmSafe(Region body, EffectSummary scrutineeEff, EffectSummary guardEff, EffectAnalyzer effects) {
+        if (alwaysReturns(body)) return true;
+        EffectSummary eff = effects.analyzeRegion(body);
+        if (eff.opaqueWorldBarrier()) return false;
+        if (eff.conflictsWith(scrutineeEff)) return false;
+        return !eff.conflictsWith(guardEff);
+    }
+
+    private static boolean alwaysReturns(Region region) {
+        for (IrOp op : region.ops()) {
+            if (op instanceof IrOp.Return) return true;
+            if (op instanceof IrOp.CaptureResult cr && alwaysReturns(cr.body())) return true;
+            if (op instanceof IrOp.If g && !g.elseBody().isEmpty()
+                    && alwaysReturns(g.thenBody()) && alwaysReturns(g.elseBody())) {
+                return true;
+            }
+        }
+        return false;
+    }
+}

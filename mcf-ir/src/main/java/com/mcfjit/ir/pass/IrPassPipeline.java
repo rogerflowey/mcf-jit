@@ -6,45 +6,67 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Configurable Layer-1 optimization pipeline with per-pass toggle flags for A/B benchmarking
- * and differential verification.
+ * Configurable Orthogonal IR v2 optimization pipeline with per-pass toggle flags
+ * and summary counters for A/B benchmarking and real-pack verification.
  */
 public final class IrPassPipeline {
 
     public record Options(
             boolean tagDevirtualize,
-            boolean contextCanonicalize,
-            boolean snapshotElimination,
+            boolean selectorCanonicalize,
+            boolean mem2RegAndDse,
             boolean conditionCostReorder,
-            boolean scoreSwitch,
-            boolean tailRecursionToLoop,
-            boolean forkScopeFusion,
-            boolean entityFieldBatch,
-            boolean scoreSsaAndPromotion
+            boolean switchFormation,
+            boolean tailRecToLoop,
+            boolean forEachFusion,
+            boolean redundantFenceElim,
+            boolean licm,
+            boolean snapshotElimination
     ) {
         public static Options allEnabled() {
-            return new Options(true, true, true, true, true, true, true, true, true);
+            return new Options(true, true, true, true, true, true, true, true, true, true);
         }
 
         public static Options none() {
-            return new Options(false, false, false, false, false, false, false, false, false);
+            return new Options(false, false, false, false, false, false, false, false, false, false);
         }
     }
 
+    public record RunResult(IrPack pack, int licmHoistedExprs, int eliminatedSyncFences) {}
+
     private final Options options;
     private final List<IrPass> passes;
+    private final RedundantFenceElimPass fenceElimPass;
+    private final LicmPass licmPass;
 
     public IrPassPipeline(Options options) {
         this.options = options;
         List<IrPass> list = new ArrayList<>();
+        RedundantFenceElimPass fence = null;
+        LicmPass licm = null;
+
         if (options.tagDevirtualize()) list.add(new TagDevirtualizePass());
-        if (options.contextCanonicalize()) list.add(new ContextCanonicalizePass(options.snapshotElimination()));
+        if (options.selectorCanonicalize()) list.add(new SelectorCanonicalizePass());
+        if (options.mem2RegAndDse()) list.add(new Mem2RegAndDsePass());
         if (options.conditionCostReorder()) list.add(new ConditionCostReorderPass());
-        if (options.scoreSwitch()) list.add(new ScoreSwitchPass());
-        if (options.tailRecursionToLoop()) list.add(new TailRecursionToLoopPass());
-        if (options.forkScopeFusion()) list.add(new ForkScopeFusionPass());
-        if (options.entityFieldBatch()) list.add(new EntityFieldBatchPass());
-        if (options.scoreSsaAndPromotion()) list.add(new ScoreSsaAndPromotionPass());
+        if (options.switchFormation()) list.add(new SwitchFormationPass());
+        if (options.tailRecToLoop()) list.add(new TailRecToLoopPass());
+        if (options.forEachFusion()) list.add(new ForEachFusionPass());
+        if (options.redundantFenceElim()) {
+            fence = new RedundantFenceElimPass();
+            list.add(fence);
+        }
+        // Post-fusion / post-fence-elim Mem2Reg+DSE cleans up duplicate Ctx writes & overwritten EntityFields
+        if (options.mem2RegAndDse() && (options.forEachFusion() || options.redundantFenceElim() || options.tailRecToLoop())) {
+            list.add(new Mem2RegAndDsePass());
+        }
+        if (options.licm()) {
+            licm = new LicmPass();
+            list.add(licm);
+        }
+
+        this.fenceElimPass = fence;
+        this.licmPass = licm;
         this.passes = List.copyOf(list);
     }
 
@@ -56,13 +78,8 @@ public final class IrPassPipeline {
         return new IrPassPipeline(Options.none());
     }
 
-    public Options options() {
-        return options;
-    }
-
-    public List<IrPass> passes() {
-        return passes;
-    }
+    public Options options() { return options; }
+    public List<IrPass> passes() { return passes; }
 
     public IrPack run(IrPack pack) {
         IrPack current = pack;
@@ -70,5 +87,12 @@ public final class IrPassPipeline {
             current = pass.run(current);
         }
         return current;
+    }
+
+    public RunResult runWithStats(IrPack pack) {
+        IrPack opt = run(pack);
+        int hoisted = licmPass != null ? licmPass.lastHoistedExprCount() : 0;
+        int elimSync = fenceElimPass != null ? fenceElimPass.lastEliminatedSyncCount() : 0;
+        return new RunResult(opt, hoisted, elimSync);
     }
 }

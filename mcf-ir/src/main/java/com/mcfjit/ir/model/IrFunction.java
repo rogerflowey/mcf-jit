@@ -48,30 +48,20 @@ public record IrFunction(
 
     /**
      * Returns {@code true} if this function is a per-line hybrid {@link FunctionKind#STRUCTURED_MACRO}
-     * containing at least one {@link IrOp.MacroOpaqueLine}.
+     * containing at least one {@link OpRegistry#MACRO_TEMPLATE_LINE} intrinsic.
      */
     public boolean isHybridMacro() {
-        return kind == FunctionKind.STRUCTURED_MACRO && regionHasMacroOpaque(body);
+        return kind == FunctionKind.STRUCTURED_MACRO && regionHasMacroTemplate(body);
     }
 
-    private static boolean regionHasMacroOpaque(Region r) {
+    private static boolean regionHasMacroTemplate(Region r) {
         for (IrOp op : r.ops()) {
-            boolean found = switch (op) {
-                case IrOp.MacroOpaqueLine ignored -> true;
-                case IrOp.CtxScope c -> regionHasMacroOpaque(c.body());
-                case IrOp.ForkScope f -> regionHasMacroOpaque(f.body());
-                case IrOp.GuardScope g -> regionHasMacroOpaque(g.thenBody()) || regionHasMacroOpaque(g.elseBody());
-                case IrOp.StoreScope s -> regionHasMacroOpaque(s.body());
-                case IrOp.TailLoop t -> regionHasMacroOpaque(t.body());
-                case IrOp.ScoreSwitch sw -> {
-                    boolean f = regionHasMacroOpaque(sw.defaultBody());
-                    for (IrOp.SwitchCase sc : sw.cases()) f |= regionHasMacroOpaque(sc.body());
-                    yield f;
-                }
-                case IrOp.ReturnOp ro -> ro.isRunWrapper() && regionHasMacroOpaque(ro.runBody());
-                default -> false;
-            };
-            if (found) return true;
+            if (op instanceof IrOp.Intrinsic intr && intr.desc().equals(OpRegistry.MACRO_TEMPLATE_LINE)) {
+                return true;
+            }
+            for (Region child : op.childRegions()) {
+                if (regionHasMacroTemplate(child)) return true;
+            }
         }
         return false;
     }

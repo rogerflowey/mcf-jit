@@ -1,117 +1,55 @@
 package com.mcfjit.ir.model;
 
-import com.mcfjit.ir.analysis.EffectSummary;
-
-import java.util.Collections;
-import java.util.LinkedHashMap;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
+import java.util.function.UnaryOperator;
 
 /**
- * Layer 1 {@code SemanticIR} instruction set — 100% MC-version-independent.
+ * Orthogonal Minimal Core IR v2 instruction set — **10 fixed structural ops** that NEVER grow
+ * when adding new Minecraft commands (100% MC-version-independent).
+ * <ul>
+ *   <li><b>Generic Control Flow (5)</b>: {@link If}, {@link Switch}, {@link Loop}, {@link LoopControl}, {@link Return}
+ *       (with {@link Region} as the immutable statement sequence container)</li>
+ *   <li><b>Irreducible MC Domain Scopes (2)</b>: {@link ForEachEntity}, {@link CaptureResult}</li>
+ *   <li><b>Unified State, Calls &amp; Declarative Intrinsics (3)</b>: {@link WriteState}, {@link Call}, {@link Intrinsic}</li>
+ * </ul>
  */
 public sealed interface IrOp permits
-        IrOp.CtxScope,
-        IrOp.ForkScope,
-        IrOp.GuardScope,
-        IrOp.StoreScope,
-        IrOp.TailLoop,
-        IrOp.ScoreSwitch,
-        IrOp.ScoreOp,
-        IrOp.StorageOp,
-        IrOp.EntityFieldRead,
-        IrOp.EntityFieldWrite,
-        IrOp.EntityFieldBatchWrite,
-        IrOp.BlockQuery,
-        IrOp.PredicateEval,
-        IrOp.TeleportOp,
-        IrOp.TagOp,
-        IrOp.CallDirect,
-        IrOp.CallTag,
-        IrOp.CallParamMacro,
-        IrOp.CallDynamicMacro,
-        IrOp.ReturnOp,
-        IrOp.VisualAudioCmd,
-        IrOp.MacroOpaqueLine,
-        IrOp.OpaqueCmd {
+        IrOp.If,
+        IrOp.Switch,
+        IrOp.Loop,
+        IrOp.LoopControl,
+        IrOp.Return,
+        IrOp.ForEachEntity,
+        IrOp.CaptureResult,
+        IrOp.WriteState,
+        IrOp.Call,
+        IrOp.Intrinsic {
 
     int sourceLine();
 
-    record CtxScope(CtxDelta delta, Region body, int sourceLine) implements IrOp {
-        public CtxScope(CtxDelta delta, Region body) { this(delta, body, 0); }
-        public CtxScope {
-            Objects.requireNonNull(delta, "delta");
-            Objects.requireNonNull(body, "body");
-        }
-    }
+    // ---- 1-5: Generic Control Flow ----
 
-    record ForkScope(
-            SelectorPlan selector,
-            boolean atEntity,
-            boolean snapshotRequired,
-            EntityRelation onRelation,
-            Region body,
+    /**
+     * Generic conditional branch.
+     * When {@code thenBody} and {@code elseBody} are both empty, represents a terminal
+     * {@code execute if/unless <cond>} whose match count is observable by an enclosing {@link CaptureResult}.
+     */
+    record If(
+            Expr cond,
+            Region thenBody,
+            Region elseBody,
+            boolean countsQuota,
             int sourceLine
     ) implements IrOp {
-        public ForkScope(SelectorPlan selector, boolean atEntity, boolean snapshotRequired, Region body, int sourceLine) {
-            this(selector, atEntity, snapshotRequired, null, body, sourceLine);
+        public If(Expr cond, Region thenBody, Region elseBody, int sourceLine) {
+            this(cond, thenBody, elseBody, true, sourceLine);
         }
-        public ForkScope(SelectorPlan selector, boolean atEntity, boolean snapshotRequired, Region body) {
-            this(selector, atEntity, snapshotRequired, null, body, 0);
-        }
-        public ForkScope {
-            Objects.requireNonNull(selector, "selector");
-            Objects.requireNonNull(body, "body");
-        }
-    }
-
-    record GuardScope(CondExpr cond, boolean negated, Region thenBody, Region elseBody, int sourceLine) implements IrOp {
-        public GuardScope(CondExpr cond, boolean negated, Region thenBody, Region elseBody) {
-            this(cond, negated, thenBody, elseBody, 0);
-        }
-        public GuardScope {
+        public If {
             Objects.requireNonNull(cond, "cond");
             Objects.requireNonNull(thenBody, "thenBody");
             elseBody = elseBody == null ? Region.EMPTY : elseBody;
-        }
-    }
-
-    /**
-     * Exact MC 1.20.3+ lexical {@code execute store} scope:
-     * {@code if ... store ...} nests {@code StoreScope} INSIDE {@code GuardScope};
-     * {@code store ... if ...} nests {@code GuardScope} INSIDE {@code StoreScope}.
-     */
-    record StoreScope(StoreMode mode, StoreTarget target, Region body, int sourceLine) implements IrOp {
-        public StoreScope(StoreMode mode, StoreTarget target, Region body) {
-            this(mode, target, body, 0);
-        }
-        public StoreScope {
-            Objects.requireNonNull(mode, "mode");
-            Objects.requireNonNull(target, "target");
-            Objects.requireNonNull(body, "body");
-        }
-    }
-
-    /**
-     * Structured tail-recursion loop produced by {@code TailRecursionToLoopPass}.
-     * Executes {@code body}, then evaluates {@code continueCond}; if true, applies {@code stepDelta}
-     * (with hoisted local step vector when rotation is invariant!) and loops.
-     * {@code propagateReturn} is {@code true} iff the tail call was {@code return run function self}
-     * (MC 1.20.3+: plain {@code function self} only returns from the outer function on iteration 0).
-     */
-    record TailLoop(CondExpr continueCond, CtxDelta stepDelta, int blockQuotaWeight, Region body, boolean propagateReturn, int sourceLine) implements IrOp {
-        public TailLoop(CondExpr continueCond, CtxDelta stepDelta, int blockQuotaWeight, Region body, int sourceLine) {
-            this(continueCond, stepDelta, blockQuotaWeight, body, false, sourceLine);
-        }
-        public TailLoop(CondExpr continueCond, CtxDelta stepDelta, int blockQuotaWeight, Region body) {
-            this(continueCond, stepDelta, blockQuotaWeight, body, false, 0);
-        }
-        public TailLoop {
-            Objects.requireNonNull(continueCond, "continueCond");
-            Objects.requireNonNull(stepDelta, "stepDelta");
-            Objects.requireNonNull(body, "body");
-            if (blockQuotaWeight < 1) blockQuotaWeight = 1;
         }
     }
 
@@ -120,197 +58,241 @@ public sealed interface IrOp permits
     }
 
     /**
-     * {@code O(1)} / {@code O(log N)} integer score dispatch produced by {@code ScoreSwitchPass},
-     * lowering to JVM {@code TABLESWITCH} (dense) or {@code LOOKUPSWITCH} (sparse).
+     * Generic {@code O(1)} / {@code O(log N)} integer multi-way jump over ANY integer {@link Expr}
+     * {@code scrutinee} (scoreboards, locals, macro args, arithmetic), lowering to JVM
+     * {@code TABLESWITCH} (dense) or {@code LOOKUPSWITCH} (sparse).
      * Cases are sorted by ascending {@link SwitchCase#key()}.
      */
-    record ScoreSwitch(
-            ScoreSlot slot,
+    record Switch(
+            Expr scrutinee,
             List<SwitchCase> cases,
             Region defaultBody,
             int sourceLine
     ) implements IrOp {
-        public ScoreSwitch {
-            Objects.requireNonNull(slot, "slot");
+        public Switch {
+            Objects.requireNonNull(scrutinee, "scrutinee");
             cases = List.copyOf(Objects.requireNonNull(cases, "cases"));
             defaultBody = defaultBody == null ? Region.EMPTY : defaultBody;
         }
     }
 
-    record ScoreOp(ScoreSlot dst, ScoreArithKind op, ScoreOperand rhs, int sourceLine) implements IrOp {
-        public ScoreOp {
-            Objects.requireNonNull(dst, "dst");
-            Objects.requireNonNull(op, "op");
-            rhs = rhs == null ? ScoreOperand.NONE : rhs;
-        }
-    }
-
-    record StorageOp(ResourceId ns, CompiledPath path, StorageOpKind op, NbtValueExpr value, double scale, int sourceLine) implements IrOp {
-        public StorageOp(ResourceId ns, CompiledPath path, StorageOpKind op, NbtValueExpr value, int sourceLine) {
-            this(ns, path, op, value, 1.0, sourceLine);
-        }
-        public StorageOp {
-            Objects.requireNonNull(ns, "ns");
-            Objects.requireNonNull(path, "path");
-            Objects.requireNonNull(op, "op");
-            value = value == null ? NbtValueExpr.NONE : value;
-        }
-    }
-
-    record EntityFieldRead(EntityRef target, EntityFieldId field, int dstLocal, double scale, int sourceLine) implements IrOp {
-        public EntityFieldRead(EntityRef target, EntityFieldId field, int dstLocal, int sourceLine) {
-            this(target, field, dstLocal, 1.0, sourceLine);
-        }
-        public EntityFieldRead {
-            Objects.requireNonNull(target, "target");
-            Objects.requireNonNull(field, "field");
-        }
-    }
-
-    record EntityFieldWrite(EntityRef target, EntityFieldId field, ValueExpr value, int sourceLine) implements IrOp {
-        public EntityFieldWrite {
-            Objects.requireNonNull(target, "target");
-            Objects.requireNonNull(field, "field");
-            Objects.requireNonNull(value, "value");
-        }
-    }
-
-    record EntityFieldBatchWrite(EntityRef target, List<FieldWriteEntry> writes, int sourceLine) implements IrOp {
-        public EntityFieldBatchWrite {
-            Objects.requireNonNull(target, "target");
-            writes = List.copyOf(Objects.requireNonNull(writes, "writes"));
-        }
-    }
-
-    record BlockQuery(CoordExpr pos, BlockMatcher matcher, int dstLocal, int sourceLine) implements IrOp {
-        public BlockQuery {
-            Objects.requireNonNull(pos, "pos");
-            Objects.requireNonNull(matcher, "matcher");
-        }
-    }
-
-    record PredicateEval(PredExpr pred, int dstLocal, int sourceLine) implements IrOp {
-        public PredicateEval {
-            Objects.requireNonNull(pred, "pred");
-        }
-    }
-
-    record TeleportOp(EntityRef target, CoordExpr pos, RotExpr rot, int sourceLine) implements IrOp {
-        public TeleportOp {
-            Objects.requireNonNull(target, "target");
-            Objects.requireNonNull(pos, "pos");
-        }
-    }
-
-    record TagOp(EntityRef target, String tag, boolean add, int sourceLine) implements IrOp {
-        public TagOp {
-            Objects.requireNonNull(target, "target");
-            Objects.requireNonNull(tag, "tag");
-        }
-    }
-
-    record CallDirect(ResourceId target, int callSiteId, int sourceLine) implements IrOp {
-        public CallDirect { Objects.requireNonNull(target, "target"); }
-    }
-
-    record CallTag(ResourceId tagId, int callSiteId, int sourceLine) implements IrOp {
-        public CallTag { Objects.requireNonNull(tagId, "tagId"); }
-    }
-
-    record CallParamMacro(
-            ResourceId target,
-            Map<String, ValueExpr> boundArgs,
-            ResourceId argStorageNs,
-            CompiledPath argStoragePath,
-            EntityRef argEntityTarget,
-            CompiledPath argEntityPath,
-            int callSiteId,
+    /**
+     * Generic structured loop (handles self-tail-recursion, raycast loops, score loops, etc.).
+     * Contains ZERO raycast-specific step/trig fields: rotation-invariant local step vectors are
+     * automatically hoisted outside {@link Loop} by generic {@code LicmPass}!
+     */
+    record Loop(
+            Region body,
+            int quotaWeight,
+            boolean propagateReturn,
             int sourceLine
     ) implements IrOp {
-        public CallParamMacro(
-                ResourceId target,
-                Map<String, ValueExpr> boundArgs,
-                ResourceId argStorageNs,
-                CompiledPath argStoragePath,
-                int callSiteId,
-                int sourceLine
-        ) {
-            this(target, boundArgs, argStorageNs, argStoragePath, null, null, callSiteId, sourceLine);
+        public Loop(Region body, int sourceLine) {
+            this(body, 1, true, sourceLine);
         }
-        public CallParamMacro {
-            Objects.requireNonNull(target, "target");
-            boundArgs = boundArgs == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(boundArgs));
+        public Loop {
+            Objects.requireNonNull(body, "body");
+            if (quotaWeight < 1) quotaWeight = 1;
         }
     }
 
-    record CallDynamicMacro(
-            ResourceId target,
-            ResourceId argStorageNs,
-            CompiledPath argStoragePath,
-            EntityRef argEntityTarget,
-            CompiledPath argEntityPath,
-            Map<String, ValueExpr> inlineArgs,
-            int callSiteId,
+    enum ControlKind {
+        CONTINUE,
+        BREAK
+    }
+
+    /** Structured loop transfer ({@code CONTINUE} or {@code BREAK}). */
+    record LoopControl(ControlKind kind, boolean countsQuota, int sourceLine) implements IrOp {
+        public LoopControl(ControlKind kind, int sourceLine) {
+            this(kind, false, sourceLine);
+        }
+        public LoopControl {
+            Objects.requireNonNull(kind, "kind");
+        }
+    }
+
+    /** Function return: {@code return <value>}, {@code return fail}, or {@code return run <body...>}. */
+    record Return(
+            Expr value,
+            boolean isFail,
+            boolean isRunWrapper,
+            Region runBody,
             int sourceLine
     ) implements IrOp {
-        public CallDynamicMacro(ResourceId target, ResourceId argStorageNs, CompiledPath argStoragePath, Map<String, ValueExpr> inlineArgs, int callSiteId, int sourceLine) {
-            this(target, argStorageNs, argStoragePath, null, null, inlineArgs, callSiteId, sourceLine);
-        }
-        public CallDynamicMacro(ResourceId target, ResourceId argStorageNs, CompiledPath argStoragePath, int callSiteId, int sourceLine) {
-            this(target, argStorageNs, argStoragePath, null, null, Map.of(), callSiteId, sourceLine);
-        }
-        public CallDynamicMacro {
-            Objects.requireNonNull(target, "target");
-            inlineArgs = inlineArgs == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(inlineArgs));
-        }
-    }
-
-    record ReturnOp(ValueExpr value, boolean isFail, boolean isRunWrapper, Region runBody, int sourceLine) implements IrOp {
-        public ReturnOp(ValueExpr value, boolean isFail, boolean isRunWrapper, int sourceLine) {
+        public Return(Expr value, boolean isFail, boolean isRunWrapper, int sourceLine) {
             this(value, isFail, isRunWrapper, Region.EMPTY, sourceLine);
         }
-        public ReturnOp {
+        public Return {
             runBody = runBody == null ? Region.EMPTY : runBody;
         }
     }
 
-    /**
-     * Non-mutating client visual/audio command ({@code particle}, {@code playsound}, {@code tellraw}, {@code title})
-     * with {@link EffectSummary#AUDIO_VISUAL_ONLY} ({@code opaqueWorldBarrier = false}).
-     */
-    record VisualAudioCmd(VisualAudioKind kind, int actionConstId, String rawText, int sourceLine) implements IrOp {
-        public VisualAudioCmd {
-            Objects.requireNonNull(kind, "kind");
-            Objects.requireNonNull(rawText, "rawText");
-        }
-    }
+    // ---- 6-7: Irreducible Minecraft Domain Scopes ----
 
     /**
-     * Per-line hybrid macro fallback inside a {@link FunctionKind#STRUCTURED_MACRO}:
-     * allows recognized {@code $} lines and non-macro lines to compile to native parameterized JVM bytecode
-     * while ONLY unrecognized/polymorphic {@code $} lines use runtime template substitution + LRU cache.
+     * Clean 1-to-N Minecraft entity fork scope ({@code execute as}, {@code execute at @e[...]}, {@code execute on}).
+     * <p>
+     * Binds each matched entity to {@code StateLoc.Local(elemLocal, ValueType.ENTITY)} inside {@code body}.
+     * Contains ZERO analysis-mutated flags ({@code atEntity} is ordinary {@link WriteState} of {@code Ctx.*}
+     * pruned by generic DSE; {@code snapshotRequired} is computed purely as an external metadata map by
+     * {@code SelectorAliasAnalysis}!).
      */
-    record MacroOpaqueLine(
-            int templateConstId,
-            String rawTemplate,
-            List<String> paramNames,
-            int sourceLine,
-            EffectSummary conservativeEffects
+    record ForEachEntity(
+            SelectorPlan selector,
+            EntityRelation relation,
+            int elemLocal,
+            Region body,
+            int sourceLine
     ) implements IrOp {
-        public MacroOpaqueLine(String rawTemplate, List<String> paramNames, int sourceLine, EffectSummary conservativeEffects) {
-            this(-1, rawTemplate, paramNames, sourceLine, conservativeEffects);
-        }
-        public MacroOpaqueLine {
-            Objects.requireNonNull(rawTemplate, "rawTemplate");
-            paramNames = List.copyOf(paramNames == null ? List.of() : paramNames);
-            conservativeEffects = conservativeEffects == null ? EffectSummary.OPAQUE_BARRIER : conservativeEffects;
+        public ForEachEntity {
+            Objects.requireNonNull(selector, "selector");
+            Objects.requireNonNull(body, "body");
         }
     }
 
-    record OpaqueCmd(int actionConstId, String rawText, int sourceLine, EffectSummary conservativeEffects) implements IrOp {
-        public OpaqueCmd {
-            Objects.requireNonNull(rawText, "rawText");
-            conservativeEffects = conservativeEffects == null ? EffectSummary.OPAQUE_BARRIER : conservativeEffects;
+    /**
+     * Exact MC 1.20.3+ lexical {@code execute store} callback boundary:
+     * {@code if ... store ...} nests {@link CaptureResult} INSIDE {@link If};
+     * {@code store ... if ...} nests {@link If} INSIDE {@link CaptureResult}.
+     */
+    record CaptureResult(
+            StoreMode mode,
+            StateLoc sink,
+            NumericType numericType,
+            double scale,
+            Region body,
+            int sourceLine
+    ) implements IrOp {
+        public CaptureResult(StoreMode mode, StateLoc sink, Region body, int sourceLine) {
+            this(mode, sink, NumericType.INT, 1.0, body, sourceLine);
         }
+        public CaptureResult {
+            Objects.requireNonNull(mode, "mode");
+            Objects.requireNonNull(sink, "sink");
+            numericType = numericType == null ? NumericType.INT : numericType;
+            Objects.requireNonNull(body, "body");
+        }
+    }
+
+    // ---- 8-10: Unified State, Calls & Declarative Intrinsics ----
+
+    /**
+     * Unified state write targeting ANY {@link StateLoc} (Local, 5D Ctx, Score, Storage, EntityField, EntityTag).
+     * Reading state into a local is simply {@code WriteState(Local(dst, type), Expr.Load(src), false, line)}.
+     */
+    record WriteState(
+            StateLoc target,
+            Expr value,
+            boolean countsQuota,
+            int sourceLine
+    ) implements IrOp {
+        public WriteState {
+            Objects.requireNonNull(target, "target");
+            Objects.requireNonNull(value, "value");
+        }
+    }
+
+    /** Unified function call ({@link Callee.Direct}, {@link Callee.Tag}, {@link Callee.ParamMacro}, {@link Callee.DynamicMacro}). */
+    record Call(
+            Callee target,
+            List<Expr> args,
+            int callSiteId,
+            int sourceLine
+    ) implements IrOp {
+        public Call {
+            Objects.requireNonNull(target, "target");
+            args = List.copyOf(args == null ? List.of() : args);
+        }
+    }
+
+    /**
+     * Declarative table-driven intrinsic backed by {@link OpRegistry}.
+     * {@code dstLocal >= 0} binds a non-void return value to {@code StateLoc.Local(dstLocal, desc.returnType())}.
+     */
+    record Intrinsic(
+            OpDesc desc,
+            List<Expr> args,
+            int dstLocal,
+            int sourceLine
+    ) implements IrOp {
+        public Intrinsic(OpDesc desc, List<Expr> args, int sourceLine) {
+            this(desc, args, -1, sourceLine);
+        }
+        public Intrinsic {
+            Objects.requireNonNull(desc, "desc");
+            args = List.copyOf(args == null ? List.of() : args);
+        }
+    }
+
+    // ---- Universal Structural Helpers (Eliminates Per-Pass Traversal Boilerplate!) ----
+
+    /** Convenience factory for reading a {@link StateLoc} into a {@link StateLoc.Local}. */
+    static WriteState readState(StateLoc src, int dstLocal, ValueType type, int sourceLine) {
+        return new WriteState(new StateLoc.Local(dstLocal, type), new Expr.Load(src, type), false, sourceLine);
+    }
+
+    /** Returns all immediately nested child {@link Region}s of this instruction. */
+    default List<Region> childRegions() {
+        return switch (this) {
+            case If g -> g.elseBody().isEmpty() ? List.of(g.thenBody()) : List.of(g.thenBody(), g.elseBody());
+            case Switch sw -> {
+                List<Region> out = new ArrayList<>(sw.cases().size() + 1);
+                for (SwitchCase sc : sw.cases()) out.add(sc.body());
+                if (!sw.defaultBody().isEmpty()) out.add(sw.defaultBody());
+                yield out;
+            }
+            case Loop l -> List.of(l.body());
+            case ForEachEntity f -> List.of(f.body());
+            case CaptureResult c -> List.of(c.body());
+            case Return r -> r.isRunWrapper() ? List.of(r.runBody()) : List.of();
+            case LoopControl ignored -> List.of();
+            case WriteState ignored -> List.of();
+            case Call ignored -> List.of();
+            case Intrinsic ignored -> List.of();
+        };
+    }
+
+    /** Rebuilds this instruction after applying {@code fn} to every immediately nested {@link Region}. */
+    default IrOp mapRegions(UnaryOperator<Region> fn) {
+        return switch (this) {
+            case If g -> {
+                Region nt = fn.apply(g.thenBody());
+                Region ne = g.elseBody().isEmpty() ? g.elseBody() : fn.apply(g.elseBody());
+                yield (nt == g.thenBody() && ne == g.elseBody()) ? g : new If(g.cond(), nt, ne, g.countsQuota(), g.sourceLine());
+            }
+            case Switch sw -> {
+                boolean changed = false;
+                List<SwitchCase> ncases = new ArrayList<>(sw.cases().size());
+                for (SwitchCase sc : sw.cases()) {
+                    Region nb = fn.apply(sc.body());
+                    if (nb != sc.body()) changed = true;
+                    ncases.add(nb == sc.body() ? sc : new SwitchCase(sc.key(), nb));
+                }
+                Region nd = sw.defaultBody().isEmpty() ? sw.defaultBody() : fn.apply(sw.defaultBody());
+                if (nd != sw.defaultBody()) changed = true;
+                yield changed ? new Switch(sw.scrutinee(), ncases, nd, sw.sourceLine()) : sw;
+            }
+            case Loop l -> {
+                Region nb = fn.apply(l.body());
+                yield nb == l.body() ? l : new Loop(nb, l.quotaWeight(), l.propagateReturn(), l.sourceLine());
+            }
+            case ForEachEntity f -> {
+                Region nb = fn.apply(f.body());
+                yield nb == f.body() ? f : new ForEachEntity(f.selector(), f.relation(), f.elemLocal(), nb, f.sourceLine());
+            }
+            case CaptureResult c -> {
+                Region nb = fn.apply(c.body());
+                yield nb == c.body() ? c : new CaptureResult(c.mode(), c.sink(), c.numericType(), c.scale(), nb, c.sourceLine());
+            }
+            case Return r -> {
+                if (!r.isRunWrapper()) yield r;
+                Region nb = fn.apply(r.runBody());
+                yield nb == r.runBody() ? r : new Return(r.value(), r.isFail(), true, nb, r.sourceLine());
+            }
+            case LoopControl ignored -> this;
+            case WriteState ignored -> this;
+            case Call ignored -> this;
+            case Intrinsic ignored -> this;
+        };
     }
 }

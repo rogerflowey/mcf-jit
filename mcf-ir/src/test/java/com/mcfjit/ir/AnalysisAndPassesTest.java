@@ -38,7 +38,7 @@ class AnalysisAndPassesTest {
     }
 
     @Test
-    void tagDevirtualizeAndContextCanonicalizeWorkTogether() {
+    void tagDevirtualizeAndGenericDsePruneDeadCtxAndSnapshotAnalysisWorks() {
         IrPack pack = new McFunctionParser.PackSourceBuilder()
                 .function("demo:target", "scoreboard players add #c obj 1")
                 .function("demo:caller", """
@@ -50,27 +50,35 @@ class AnalysisAndPassesTest {
                 .build();
 
         IrPack opt = IrPassPipeline.allEnabled().run(pack);
+        EffectAnalyzer effects = new EffectAnalyzer(opt);
+        SelectorAliasAnalysis.SnapshotAnalysis snapshots = SelectorAliasAnalysis.analyzeSnapshots(opt, effects);
         IrFunction caller = opt.function(ResourceId.parse("demo:caller"));
 
-        // #demo:single devirtualized to CallDirect AND dead `rotated 45 0 positioned ~0 ~0 ~0` pruned!
-        assertInstanceOf(IrOp.CallDirect.class, caller.body().ops().get(0));
-        assertEquals(ResourceId.parse("demo:target"), ((IrOp.CallDirect) caller.body().ops().get(0)).target());
+        // #demo:single devirtualized to Call(Direct) AND dead `rotated 45 0 positioned ~0 ~0 ~0` eliminated by generic Mem2Reg+DSE!
+        IrOp.Call firstCall = assertInstanceOf(IrOp.Call.class, caller.body().ops().get(0));
+        Callee.Direct direct = assertInstanceOf(Callee.Direct.class, firstCall.target());
+        assertEquals(ResourceId.parse("demo:target"), direct.target());
 
-        // Line 2: body reads POS (`~ ~-1 ~`), so `as @e[...] + at @s` merges into ForkScope(atEntity=true, snapshotRequired=false)!
-        assertInstanceOf(IrOp.ForkScope.class, caller.body().ops().get(1));
-        IrOp.ForkScope liveAtFork = (IrOp.ForkScope) caller.body().ops().get(1);
-        assertTrue(liveAtFork.atEntity(), "Live `at @s` must merge into ForkScope(atEntity=true)");
-        assertFalse(liveAtFork.snapshotRequired(), "NoGravity write does not mutate tag=bone selector");
+        // Line 2: body reads POS (`~ ~-1 ~`), so WriteState(Ctx.X/Y/Z) stays live while dead YAW/PITCH are pruned!
+        IrOp.ForEachEntity liveAtFork = assertInstanceOf(IrOp.ForEachEntity.class, caller.body().ops().get(1));
+        boolean writesPos = liveAtFork.body().ops().stream()
+                .anyMatch(op -> op instanceof IrOp.WriteState ws && ws.target().equals(StateLoc.CTX_X));
+        boolean writesYaw = liveAtFork.body().ops().stream()
+                .anyMatch(op -> op instanceof IrOp.WriteState ws && ws.target().equals(StateLoc.CTX_YAW));
+        assertTrue(writesPos, "Live POS writes from `at @s` must remain when body reads `~ ~-1 ~`");
+        assertFalse(writesYaw, "Fine-grained 5D DSE must prune dead YAW/PITCH even when POS is live!");
+        assertFalse(snapshots.requiresSnapshot(liveAtFork), "External SnapshotAnalysis: NoGravity write does not mutate tag=bone");
 
-        // Line 3: body does NOT read POS/ROT/DIM, so 5D ContextLivenessAnalysis proves `at @s` is dead and prunes it!
-        assertInstanceOf(IrOp.ForkScope.class, caller.body().ops().get(2));
-        IrOp.ForkScope deadAtFork = (IrOp.ForkScope) caller.body().ops().get(2);
-        assertFalse(deadAtFork.atEntity(), "Dead `at @s` should be pruned when body does not read POS/ROT/DIM");
-        assertFalse(deadAtFork.snapshotRequired());
+        // Line 3: body does NOT read POS/ROT/DIM, so generic DSE prunes ALL 5 `at @s` Ctx writes!
+        IrOp.ForEachEntity deadAtFork = assertInstanceOf(IrOp.ForEachEntity.class, caller.body().ops().get(2));
+        boolean deadWritesPos = deadAtFork.body().ops().stream()
+                .anyMatch(op -> op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Ctx c && c.slot() != StateLoc.CtxSlot.EXECUTOR);
+        assertFalse(deadWritesPos, "Dead `at @s` Ctx writes must be eliminated by generic DSE");
+        assertFalse(snapshots.requiresSnapshot(deadAtFork));
     }
 
     @Test
-    void conditionCostReorderOptimizesPureGuardsWithoutCrossingStore() {
+    void conditionCostReorderOptimizesPureGuardsWithoutCrossingCaptureResult() {
         IrPack pack = new McFunctionParser.PackSourceBuilder()
                 .function("demo:conds", """
                         execute if entity @e[tag=foo] if block ~ ~ ~ minecraft:stone if score #x obj matches 1 run scoreboard players set #ok obj 1
@@ -81,22 +89,22 @@ class AnalysisAndPassesTest {
         IrPack opt = new ConditionCostReorderPass().run(pack);
         IrFunction fn = opt.function(ResourceId.parse("demo:conds"));
 
-        // First line reordered: ScoreMatches (1) -> BlockMatches (15) -> EntityExists (50)
-        IrOp.GuardScope g1 = (IrOp.GuardScope) fn.body().ops().get(0);
-        assertInstanceOf(CondExpr.ScoreMatches.class, g1.cond());
-        IrOp.GuardScope g2 = (IrOp.GuardScope) g1.thenBody().ops().get(0);
-        assertInstanceOf(CondExpr.BlockMatches.class, g2.cond());
-        IrOp.GuardScope g3 = (IrOp.GuardScope) g2.thenBody().ops().get(0);
-        assertInstanceOf(CondExpr.EntityExists.class, g3.cond());
+        // First line reordered: score (cost 1) -> BLOCK_MATCHES (cost 15) -> ENTITY_COUNT (cost 50)
+        IrOp.If g1 = (IrOp.If) fn.body().ops().get(0);
+        assertEquals(1, ConditionCostReorderPass.exprCost(g1.cond()));
+        IrOp.If g2 = (IrOp.If) g1.thenBody().ops().get(0);
+        assertTrue(g2.cond() instanceof Expr.Query q && q.desc().equals(OpRegistry.BLOCK_MATCHES));
+        IrOp.If g3 = (IrOp.If) g2.thenBody().ops().get(0);
+        assertTrue(g3.cond() instanceof Expr.Query q && q.desc().equals(OpRegistry.ENTITY_COUNT));
 
-        // Second line: StoreScope sits between the two ifs — outer EntityExists MUST NOT cross StoreScope!
-        IrOp.GuardScope s1 = (IrOp.GuardScope) fn.body().ops().get(1);
-        assertInstanceOf(CondExpr.EntityExists.class, s1.cond());
-        assertInstanceOf(IrOp.StoreScope.class, s1.thenBody().ops().get(0));
+        // Second line: CaptureResult sits between the two ifs — outer ENTITY_COUNT MUST NOT cross CaptureResult!
+        IrOp.If s1 = (IrOp.If) fn.body().ops().get(1);
+        assertTrue(s1.cond() instanceof Expr.Query q && q.desc().equals(OpRegistry.ENTITY_COUNT));
+        assertInstanceOf(IrOp.CaptureResult.class, s1.thenBody().ops().get(0));
     }
 
     @Test
-    void tailRecursionToLoopConvertsRaycastAndHoistsLocalStep() {
+    void tailRecToLoopAndGenericLicmHoistLocalDirOutOfRaycastLoop() {
         IrPack pack = new McFunctionParser.PackSourceBuilder()
                 .function("demo:ray", """
                         scoreboard players add #steps ray 1
@@ -105,23 +113,28 @@ class AnalysisAndPassesTest {
                         """)
                 .build();
 
-        IrPack opt = IrPassPipeline.allEnabled().run(pack);
+        IrPassPipeline.RunResult res = IrPassPipeline.allEnabled().runWithStats(pack);
+        IrPack opt = res.pack();
         IrFunction fn = opt.function(ResourceId.parse("demo:ray"));
-        assertEquals(1, fn.body().ops().size());
-        assertInstanceOf(IrOp.TailLoop.class, fn.body().ops().get(0));
-        IrOp.TailLoop loop = (IrOp.TailLoop) fn.body().ops().get(0);
-        assertTrue(loop.stepDelta().isPureLocalStep());
+
+        // Generic LicmPass hoists 3 LocalDir(0/1/2) pure expressions BEFORE the generic Loop!
+        assertTrue(res.licmHoistedExprs() >= 3, "Expected generic LICM to hoist 3 LocalDir step components, got: " + res.licmHoistedExprs());
+        long hoistedLocalDirs = fn.body().ops().stream()
+                .filter(op -> op instanceof IrOp.WriteState ws
+                        && ws.target() instanceof StateLoc.Local
+                        && ws.value() instanceof Expr.LocalDir)
+                .count();
+        assertEquals(3, hoistedLocalDirs, "Expected dx/dy/dz LocalDir expressions hoisted into Local slots before Loop");
+        IrOp.Loop loop = assertInstanceOf(IrOp.Loop.class, fn.body().ops().get(fn.body().ops().size() - 1));
+        // Inside the Loop body, zero LocalDir expressions remain!
+        assertFalse(loop.body().ops().toString().contains("LocalDir"), "Loop body must contain ZERO LocalDir after LICM!");
 
         LoweredFunction lowered = new SemanticToCfgLowerer(true).lower(fn, opt);
-        boolean foundHoisted = lowered.blocks().stream()
-                .flatMap(b -> b.instructions().stream())
-                .anyMatch(i -> i instanceof LoweredInst.TailLoopBegin t && t.hoistLocalStep());
-        assertTrue(foundHoisted, "Expected TailLoopBegin with hoistLocalStep=true");
         assertEquals(1, lowered.promotedSlots().size(), "Expected #steps ray promoted to JVM local");
     }
 
     @Test
-    void forkScopeFusionFusesSafeAndRejectsUnsafeTagMutation() {
+    void forEachFusionAndRedundantFenceElimFusesSafeAndRejectsUnsafeTagMutation() {
         IrPack pack = new McFunctionParser.PackSourceBuilder()
                 .function("demo:safe_fuse", """
                         execute as @e[type=item_display,tag=bone] at @s run data modify entity @s NoGravity set value 1b
@@ -135,22 +148,31 @@ class AnalysisAndPassesTest {
                         """)
                 .build();
 
-        IrPack opt = IrPassPipeline.allEnabled().run(pack);
+        IrPassPipeline.RunResult res = IrPassPipeline.allEnabled().runWithStats(pack);
+        IrPack opt = res.pack();
+        EffectAnalyzer effects = new EffectAnalyzer(opt);
+        SelectorAliasAnalysis.SnapshotAnalysis snapshots = SelectorAliasAnalysis.analyzeSnapshots(opt, effects);
 
-        // Safe case: 4 ForkScopes fused into 1 ForkScope containing 1 EntityFieldBatchWrite of 4 writes!
+        // Safe case: 4 ForEachEntity loops fused into 1, with 4 EntityField WriteStates + ONLY 1 ENTITY_SYNC fence!
         IrFunction safe = opt.function(ResourceId.parse("demo:safe_fuse"));
-        assertEquals(1, safe.body().ops().size(), "Expected 4 compatible ForkScopes to fuse into 1");
-        IrOp.ForkScope fused = (IrOp.ForkScope) safe.body().ops().get(0);
-        assertFalse(fused.snapshotRequired());
-        assertEquals(1, fused.body().ops().size(), "Expected 4 field writes to batch into 1 EntityFieldBatchWrite");
-        IrOp.EntityFieldBatchWrite batch = (IrOp.EntityFieldBatchWrite) fused.body().ops().get(0);
-        assertEquals(4, batch.writes().size());
+        assertEquals(1, safe.body().ops().size(), "Expected 4 compatible ForEachEntity loops to fuse into 1");
+        IrOp.ForEachEntity fused = assertInstanceOf(IrOp.ForEachEntity.class, safe.body().ops().get(0));
+        assertFalse(snapshots.requiresSnapshot(fused));
+        long fieldWrites = fused.body().ops().stream()
+                .filter(op -> op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.EntityField)
+                .count();
+        long syncFences = fused.body().ops().stream()
+                .filter(op -> op instanceof IrOp.Intrinsic intr && intr.desc().isFence())
+                .count();
+        assertEquals(4, fieldWrites);
+        assertEquals(1, syncFences, "RedundantFenceElimPass must coalesce 4 ENTITY_SYNCs down to 1!");
+        assertTrue(res.eliminatedSyncFences() >= 3);
 
-        // Negative test: unsafe tag mutation MUST REJECT fusion and mark snapshotRequired=true!
+        // Negative test: unsafe tag mutation MUST REJECT fusion and SnapshotAnalysis marks requiresSnapshot=true!
         IrFunction unsafe = opt.function(ResourceId.parse("demo:unsafe_tag_fuse"));
-        assertEquals(2, unsafe.body().ops().size(), "ForkScopeFusionPass MUST REJECT fusion when body mutates selector tag!");
-        IrOp.ForkScope firstUnsafe = (IrOp.ForkScope) unsafe.body().ops().get(0);
-        assertTrue(firstUnsafe.snapshotRequired(), "Tag-mutating ForkScope MUST require snapshot!");
+        assertEquals(2, unsafe.body().ops().size(), "ForEachFusionPass MUST REJECT fusion when body mutates selector tag!");
+        IrOp.ForEachEntity firstUnsafe = assertInstanceOf(IrOp.ForEachEntity.class, unsafe.body().ops().get(0));
+        assertTrue(snapshots.requiresSnapshot(firstUnsafe), "Tag-mutating ForEachEntity MUST require snapshot!");
     }
 
     @Test
@@ -170,17 +192,16 @@ class AnalysisAndPassesTest {
         IrPack opt = IrPassPipeline.allEnabled().run(pack);
         IrFunction fn = opt.function(ResourceId.parse("demo:barrier"));
 
-        // #a tmp 10 + 5 folded into SET 15!
-        IrOp.ScoreOp first = (IrOp.ScoreOp) fn.body().ops().get(0);
-        assertEquals(ScoreArithKind.SET, first.op());
-        assertEquals(new ScoreOperand.ConstInt(15), first.rhs());
+        // #a tmp 10 + 5 folded into WriteState(#a tmp, Const(15))!
+        IrOp.WriteState first = assertInstanceOf(IrOp.WriteState.class, fn.body().ops().get(0));
+        assertEquals(Expr.Const.ofInt(15), first.value());
 
         LoweredFunction lowered = new SemanticToCfgLowerer(true).lower(fn, opt);
-        // Only #a tmp promoted — health_crit MUST NOT be promoted!
         List<String> promotedObjs = lowered.promotedSlots().stream().map(p -> p.objective()).toList();
         assertEquals(List.of("tmp"), promotedObjs);
         assertTrue(lowered.hasInstOfType(LoweredInst.SlotFlush.class));
         assertTrue(lowered.hasInstOfType(LoweredInst.CtxMaterialize.class));
-        assertTrue(lowered.hasInstOfType(LoweredInst.OpaqueInvoke.class));
+        assertTrue(lowered.blocks().stream().flatMap(b -> b.instructions().stream())
+                .anyMatch(i -> i instanceof LoweredInst.IntrinsicInst ii && ii.desc().equals(OpRegistry.OPAQUE_ACTION)));
     }
 }

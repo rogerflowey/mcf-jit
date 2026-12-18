@@ -4,7 +4,7 @@ import com.mcfjit.ir.interp.MockWorld;
 import com.mcfjit.ir.interp.VanillaReferenceInterpreter;
 import com.mcfjit.ir.lower.LoweredFunction;
 import com.mcfjit.ir.lower.LoweredInst;
-import com.mcfjit.ir.model.CtxDelta;
+import com.mcfjit.ir.model.AnchorKind;
 import com.mcfjit.ir.model.IrPack;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.parser.McFunctionParser;
@@ -59,7 +59,7 @@ class EffectBarrierAndCriterionSafetyTest {
             assertEquals(-4.25, rec.z());
             assertEquals(90.0f, rec.yaw());
             assertEquals(15.0f, rec.pitch());
-            assertEquals(CtxDelta.AnchorKind.EYES, rec.anchor());
+            assertEquals(AnchorKind.EYES, rec.anchor());
             assertEquals("minecraft:the_nether", rec.dimension());
             // Mutate scores inside the opaque world action
             w.setScore("#x", "tmp", 100);

@@ -1,0 +1,151 @@
+package com.mcfjit.ir.pass;
+
+import com.mcfjit.ir.analysis.EffectAnalyzer;
+import com.mcfjit.ir.analysis.EffectSummary;
+import com.mcfjit.ir.analysis.SelectorAliasAnalysis;
+import com.mcfjit.ir.model.*;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Strictly effect-verified adjacent {@link IrOp.ForEachEntity} loop fusion pass.
+ * <p>
+ * Fuses consecutive identical-selector entity loops into a single pass ONLY when
+ * {@link SelectorAliasAnalysis#canFuseForEach} proves zero selector-membership mutations,
+ * zero cross-entity data hazards, and zero context clobbers. Alpha-renames {@code second.elemLocal}
+ * to {@code first.elemLocal} in the merged body.
+ */
+public final class ForEachFusionPass implements IrPass {
+
+    @Override
+    public String name() {
+        return "ForEachFusion";
+    }
+
+    @Override
+    public IrPack run(IrPack pack) {
+        EffectAnalyzer effects = new EffectAnalyzer(pack);
+        Map<ResourceId, IrFunction> out = new LinkedHashMap<>();
+        for (var e : pack.functions().entrySet()) {
+            IrFunction fn = e.getValue();
+            if (fn.kind() == FunctionKind.DYNAMIC_MACRO) {
+                out.put(e.getKey(), fn);
+                continue;
+            }
+            out.put(e.getKey(), fn.withBody(fuseRegion(fn.body(), effects)));
+        }
+        return pack.withFunctions(out);
+    }
+
+    private static Region fuseRegion(Region region, EffectAnalyzer effects) {
+        List<IrOp> recursed = new ArrayList<>(region.ops().size());
+        for (IrOp op : region.ops()) {
+            recursed.add(op.mapRegions(r -> fuseRegion(r, effects)));
+        }
+
+        List<IrOp> out = new ArrayList<>(recursed.size());
+        for (IrOp op : recursed) {
+            if (!out.isEmpty()
+                    && out.get(out.size() - 1) instanceof IrOp.ForEachEntity prev
+                    && op instanceof IrOp.ForEachEntity next) {
+                EffectSummary prevEff = effects.analyzeRegion(prev.body());
+                EffectSummary nextEff = effects.analyzeRegion(next.body());
+                if (SelectorAliasAnalysis.canFuseForEach(prev, prevEff, next, nextEff)) {
+                    Region renamedNext = renameLocal(next.body(), next.elemLocal(), prev.elemLocal());
+                    List<IrOp> mergedOps = new ArrayList<>(prev.body().ops().size() + renamedNext.ops().size());
+                    mergedOps.addAll(prev.body().ops());
+                    mergedOps.addAll(renamedNext.ops());
+                    IrOp.ForEachEntity fused = new IrOp.ForEachEntity(
+                            prev.selector(), prev.relation(), prev.elemLocal(),
+                            new Region(mergedOps), prev.sourceLine());
+                    out.set(out.size() - 1, fused);
+                    continue;
+                }
+            }
+            out.add(op);
+        }
+        return new Region(out);
+    }
+
+    private static Region renameLocal(Region region, int fromId, int toId) {
+        if (fromId == toId) return region;
+        List<IrOp> out = new ArrayList<>(region.ops().size());
+        for (IrOp op : region.ops()) {
+            out.add(renameOp(op, fromId, toId));
+        }
+        return new Region(out);
+    }
+
+    private static IrOp renameOp(IrOp op, int fromId, int toId) {
+        return switch (op) {
+            case IrOp.If g -> new IrOp.If(
+                    renameExpr(g.cond(), fromId, toId),
+                    renameLocal(g.thenBody(), fromId, toId),
+                    renameLocal(g.elseBody(), fromId, toId),
+                    g.countsQuota(), g.sourceLine());
+            case IrOp.Switch sw -> new IrOp.Switch(
+                    renameExpr(sw.scrutinee(), fromId, toId),
+                    sw.cases().stream().map(c -> new IrOp.SwitchCase(c.key(), renameLocal(c.body(), fromId, toId))).toList(),
+                    renameLocal(sw.defaultBody(), fromId, toId),
+                    sw.sourceLine());
+            case IrOp.Loop l -> new IrOp.Loop(renameLocal(l.body(), fromId, toId), l.quotaWeight(), l.propagateReturn(), l.sourceLine());
+            case IrOp.LoopControl lc -> lc;
+            case IrOp.Return r -> new IrOp.Return(
+                    r.value() != null ? renameExpr(r.value(), fromId, toId) : null,
+                    r.isFail(), r.isRunWrapper(),
+                    r.isRunWrapper() ? renameLocal(r.runBody(), fromId, toId) : Region.EMPTY,
+                    r.sourceLine());
+            case IrOp.ForEachEntity f -> new IrOp.ForEachEntity(
+                    f.selector(), f.relation(), f.elemLocal(),
+                    f.elemLocal() == fromId ? f.body() : renameLocal(f.body(), fromId, toId),
+                    f.sourceLine());
+            case IrOp.CaptureResult cr -> new IrOp.CaptureResult(
+                    cr.mode(), renameLoc(cr.sink(), fromId, toId), cr.numericType(), cr.scale(),
+                    renameLocal(cr.body(), fromId, toId), cr.sourceLine());
+            case IrOp.WriteState ws -> new IrOp.WriteState(
+                    renameLoc(ws.target(), fromId, toId),
+                    renameExpr(ws.value(), fromId, toId),
+                    ws.countsQuota(), ws.sourceLine());
+            case IrOp.Call c -> new IrOp.Call(
+                    c.target(),
+                    c.args().stream().map(a -> renameExpr(a, fromId, toId)).toList(),
+                    c.callSiteId(), c.sourceLine());
+            case IrOp.Intrinsic intr -> new IrOp.Intrinsic(
+                    intr.desc(),
+                    intr.args().stream().map(a -> renameExpr(a, fromId, toId)).toList(),
+                    intr.dstLocal() == fromId ? toId : intr.dstLocal(),
+                    intr.sourceLine());
+        };
+    }
+
+    private static StateLoc renameLoc(StateLoc loc, int fromId, int toId) {
+        return switch (loc) {
+            case StateLoc.Local l -> l.id() == fromId ? new StateLoc.Local(toId, l.type()) : l;
+            case StateLoc.EntityField ef -> new StateLoc.EntityField(renameEntityRef(ef.entity(), fromId, toId), ef.field());
+            case StateLoc.EntityTag et -> new StateLoc.EntityTag(renameEntityRef(et.entity(), fromId, toId), et.tag());
+            case StateLoc.EntityPath ep -> new StateLoc.EntityPath(renameEntityRef(ep.entity(), fromId, toId), ep.path());
+            default -> loc;
+        };
+    }
+
+    private static EntityRef renameEntityRef(EntityRef ref, int fromId, int toId) {
+        if (ref instanceof EntityRef.EntityLocal el && el.localIndex() == fromId) {
+            return new EntityRef.EntityLocal(toId, el.isSelfEntity());
+        }
+        return ref;
+    }
+
+    private static Expr renameExpr(Expr expr, int fromId, int toId) {
+        if (expr == null) return null;
+        return switch (expr) {
+            case Expr.Load ld -> new Expr.Load(renameLoc(ld.loc(), fromId, toId), ld.type());
+            case Expr.HasState hs -> new Expr.HasState(renameLoc(hs.loc(), fromId, toId));
+            case Expr.Const c -> (c.value() instanceof EntityRef ref)
+                    ? Expr.Const.ofObj(renameEntityRef(ref, fromId, toId)) : c;
+            default -> expr.mapChildren(child -> renameExpr(child, fromId, toId));
+        };
+    }
+}

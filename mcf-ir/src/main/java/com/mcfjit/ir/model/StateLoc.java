@@ -1,0 +1,230 @@
+package com.mcfjit.ir.model;
+
+import com.mcfjit.ir.analysis.EffectAnalyzer;
+import com.mcfjit.ir.analysis.EffectSummary;
+import com.mcfjit.ir.analysis.EntityEffect;
+import com.mcfjit.ir.analysis.ScoreEffect;
+import com.mcfjit.ir.analysis.StorageEffect;
+
+import java.util.Objects;
+
+/**
+ * Unified addressable state location across JVM locals, the 5D Minecraft execution context,
+ * scoreboards, command storage, entity fields/tags/NBT paths, and world blocks.
+ * <p>
+ * Every state read ({@link Expr.Load}, {@link Expr.HasState}), state write ({@link IrOp.WriteState}),
+ * and store sink ({@link IrOp.CaptureResult}) targets a {@link StateLoc}, allowing effect analysis,
+ * Mem2Reg, DSE, and LICM to operate uniformly across all domains.
+ */
+public sealed interface StateLoc permits
+        StateLoc.Local,
+        StateLoc.Ctx,
+        StateLoc.Score,
+        StateLoc.Storage,
+        StateLoc.EntityField,
+        StateLoc.EntityTag,
+        StateLoc.EntityPath,
+        StateLoc.Block {
+
+    // 5D Execution Context bitmasks
+    int CTX_EXECUTOR_MASK = 1 << 0;
+    int CTX_POS_MASK      = 1 << 1;
+    int CTX_ROT_MASK      = 1 << 2;
+    int CTX_DIM_MASK      = 1 << 3;
+    int CTX_ANCHOR_MASK   = 1 << 4;
+    int CTX_ALL_MASK      = 0x1F;
+
+    int ALIGN_X = 1 << 0;
+    int ALIGN_Y = 1 << 1;
+    int ALIGN_Z = 1 << 2;
+
+    enum CtxSlot {
+        EXECUTOR(CTX_EXECUTOR_MASK, ValueType.ENTITY),
+        X(CTX_POS_MASK, ValueType.DOUBLE),
+        Y(CTX_POS_MASK, ValueType.DOUBLE),
+        Z(CTX_POS_MASK, ValueType.DOUBLE),
+        YAW(CTX_ROT_MASK, ValueType.FLOAT),
+        PITCH(CTX_ROT_MASK, ValueType.FLOAT),
+        DIM(CTX_DIM_MASK, ValueType.STRING),
+        ANCHOR(CTX_ANCHOR_MASK, ValueType.INT),
+        FLAGS(CTX_ANCHOR_MASK, ValueType.INT);
+
+        private final int ctxMask;
+        private final ValueType valueType;
+
+        CtxSlot(int ctxMask, ValueType valueType) {
+            this.ctxMask = ctxMask;
+            this.valueType = valueType;
+        }
+
+        public int ctxMask() { return ctxMask; }
+        public ValueType valueType() { return valueType; }
+    }
+
+    Ctx CTX_EXECUTOR = new Ctx(CtxSlot.EXECUTOR);
+    Ctx CTX_X        = new Ctx(CtxSlot.X);
+    Ctx CTX_Y        = new Ctx(CtxSlot.Y);
+    Ctx CTX_Z        = new Ctx(CtxSlot.Z);
+    Ctx CTX_YAW      = new Ctx(CtxSlot.YAW);
+    Ctx CTX_PITCH    = new Ctx(CtxSlot.PITCH);
+    Ctx CTX_DIM      = new Ctx(CtxSlot.DIM);
+    Ctx CTX_ANCHOR   = new Ctx(CtxSlot.ANCHOR);
+    Ctx CTX_FLAGS    = new Ctx(CtxSlot.FLAGS);
+
+    record Local(int id, ValueType type) implements StateLoc {
+        public Local {
+            Objects.requireNonNull(type, "type");
+        }
+    }
+
+    record Ctx(CtxSlot slot) implements StateLoc {
+        public Ctx { Objects.requireNonNull(slot, "slot"); }
+    }
+
+    record Score(ScoreSlot slot) implements StateLoc {
+        public Score { Objects.requireNonNull(slot, "slot"); }
+    }
+
+    record Storage(ResourceId ns, CompiledPath path) implements StateLoc {
+        public Storage {
+            Objects.requireNonNull(ns, "ns");
+            Objects.requireNonNull(path, "path");
+        }
+    }
+
+    record EntityField(EntityRef entity, EntityFieldId field) implements StateLoc {
+        public EntityField {
+            Objects.requireNonNull(entity, "entity");
+            Objects.requireNonNull(field, "field");
+        }
+    }
+
+    record EntityTag(EntityRef entity, String tag) implements StateLoc {
+        public EntityTag {
+            Objects.requireNonNull(entity, "entity");
+            Objects.requireNonNull(tag, "tag");
+        }
+    }
+
+    record EntityPath(EntityRef entity, CompiledPath path) implements StateLoc {
+        public EntityPath {
+            Objects.requireNonNull(entity, "entity");
+            Objects.requireNonNull(path, "path");
+        }
+    }
+
+    record Block(CoordExpr pos) implements StateLoc {
+        public Block { Objects.requireNonNull(pos, "pos"); }
+    }
+
+    /**
+     * Returns the canonical {@link ValueType} stored at this location.
+     */
+    default ValueType valueType() {
+        return switch (this) {
+            case Local l -> l.type();
+            case Ctx c -> c.slot().valueType();
+            case Score ignored -> ValueType.INT;
+            case Storage ignored -> ValueType.NBT;
+            case EntityField ef -> switch (ef.field()) {
+                case POS_X, POS_Y, POS_Z, MOTION_X, MOTION_Y, MOTION_Z, HEALTH, ABSORPTION, DISPLAY_VIEW_RANGE -> ValueType.DOUBLE;
+                case ROT_YAW, ROT_PITCH -> ValueType.FLOAT;
+                case DISPLAY_INTERPOLATION, DISPLAY_BRIGHTNESS, ON_FIRE -> ValueType.INT;
+                case NO_GRAVITY, INVULNERABLE, SILENT, GLOWING, CUSTOM_NAME_VISIBLE -> ValueType.BOOL;
+                case POS_XYZ, MOTION_XYZ -> ValueType.VEC3;
+                case ROT_YP -> ValueType.VEC2;
+                default -> ValueType.OBJECT;
+            };
+            case EntityTag ignored -> ValueType.BOOL;
+            case EntityPath ignored -> ValueType.NBT;
+            case Block ignored -> ValueType.OBJECT;
+        };
+    }
+
+    /**
+     * Computes the exact 6-domain {@link EffectSummary} of reading this state location.
+     */
+    default EffectSummary readEffect() {
+        return switch (this) {
+            case Local ignored -> EffectSummary.PURE;
+            case Ctx c -> new EffectSummary(c.slot().ctxMask(), 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    false, false, false, false);
+            case Score s -> new EffectSummary(
+                    EffectAnalyzer.scoreHolderCtxRead(s.slot().holder()), 0,
+                    ScoreEffect.readSlot(s.slot()), StorageEffect.NONE,
+                    EffectAnalyzer.scoreHolderEntityEffect(s.slot().holder()),
+                    false, false, false, false);
+            case Storage st -> new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.read(st.ns(), st.path()),
+                    EntityEffect.NONE, false, false, false, false);
+            case EntityField ef -> new EffectSummary(
+                    EffectAnalyzer.entityRefCtxRead(ef.entity()), 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(EffectAnalyzer.entityRefTypeMask(ef.entity()), ef.field().bitMask(), EffectAnalyzer.isNonSelf(ef.entity())),
+                    false, false, false, false);
+            case EntityTag et -> new EffectSummary(
+                    EffectAnalyzer.entityRefCtxRead(et.entity()), 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readSelector(EffectAnalyzer.entityRefTypeMask(et.entity()), java.util.Set.of(et.tag()), 0L, EffectAnalyzer.isNonSelf(et.entity())),
+                    false, false, false, false);
+            case EntityPath ep -> new EffectSummary(
+                    EffectAnalyzer.entityRefCtxRead(ep.entity()), 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(EffectAnalyzer.entityRefTypeMask(ep.entity()), -1L, EffectAnalyzer.isNonSelf(ep.entity())),
+                    false, false, false, false);
+            case Block b -> {
+                int ctx = CTX_DIM_MASK;
+                if (b.pos().readsPosition()) ctx |= CTX_POS_MASK;
+                if (b.pos().readsRotation()) ctx |= CTX_ROT_MASK | CTX_ANCHOR_MASK;
+                yield new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                        true, false, false, false);
+            }
+        };
+    }
+
+    /**
+     * Computes the exact 6-domain {@link EffectSummary} of writing this state location.
+     */
+    default EffectSummary writeEffect() {
+        return switch (this) {
+            case Local ignored -> EffectSummary.PURE;
+            case Ctx c -> new EffectSummary(0, c.slot().ctxMask(), ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    false, false, false, false);
+            case Score s -> new EffectSummary(
+                    EffectAnalyzer.scoreHolderCtxRead(s.slot().holder()), 0,
+                    ScoreEffect.writeSlot(s.slot()), StorageEffect.NONE,
+                    EffectAnalyzer.scoreHolderEntityEffect(s.slot().holder()),
+                    false, false, false, false);
+            case Storage st -> new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.write(st.ns(), st.path()),
+                    EntityEffect.NONE, false, false, false, false);
+            case EntityField ef -> new EffectSummary(
+                    EffectAnalyzer.entityRefCtxRead(ef.entity()), 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.writeFields(EffectAnalyzer.entityRefTypeMask(ef.entity()), ef.field().bitMask(), EffectAnalyzer.isNonSelf(ef.entity())),
+                    false, false, false, false);
+            case EntityTag et -> new EffectSummary(
+                    EffectAnalyzer.entityRefCtxRead(et.entity()), 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.writeTag(EffectAnalyzer.entityRefTypeMask(et.entity()), et.tag(), EffectAnalyzer.isNonSelf(et.entity())),
+                    false, false, false, false);
+            case EntityPath ep -> new EffectSummary(
+                    EffectAnalyzer.entityRefCtxRead(ep.entity()), 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.writeFields(EffectAnalyzer.entityRefTypeMask(ep.entity()), -1L, EffectAnalyzer.isNonSelf(ep.entity())),
+                    false, false, false, false);
+            case Block b -> {
+                int ctx = CTX_DIM_MASK;
+                if (b.pos().readsPosition()) ctx |= CTX_POS_MASK;
+                if (b.pos().readsRotation()) ctx |= CTX_ROT_MASK | CTX_ANCHOR_MASK;
+                yield new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                        false, true, false, false);
+            }
+        };
+    }
+
+    static int parseAlignMask(String axes) {
+        int m = 0;
+        for (int i = 0; i < axes.length(); i++) {
+            switch (axes.charAt(i)) {
+                case 'x' -> m |= ALIGN_X;
+                case 'y' -> m |= ALIGN_Y;
+                case 'z' -> m |= ALIGN_Z;
+                default -> throw new IllegalArgumentException("Invalid align axis: " + axes.charAt(i));
+            }
+        }
+        return m;
+    }
+}

@@ -19,7 +19,13 @@ public sealed interface EntityRef permits
         public SingleSelector { Objects.requireNonNull(selector, "selector"); }
     }
 
-    record EntityLocal(int localIndex) implements EntityRef {}
+    /**
+     * Entity stored in {@code StateLoc.Local(localIndex, ValueType.ENTITY)}.
+     * {@code isSelfEntity} distinguishes a loop-bound {@code @s} entity from a resolved non-self entity.
+     */
+    record EntityLocal(int localIndex, boolean isSelfEntity) implements EntityRef {
+        public EntityLocal(int localIndex) { this(localIndex, false); }
+    }
 
     /**
      * Structured macro entity target (e.g. Animated Java {@code $data merge entity $(bone7) {transformation:...}}).

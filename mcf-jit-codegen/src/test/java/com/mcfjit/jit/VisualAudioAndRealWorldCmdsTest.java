@@ -57,8 +57,16 @@ class VisualAudioAndRealWorldCmdsTest {
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(rayId).bytecode());
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(animId).bytecode());
 
-        // 1. Raycast with `particle` + `playsound`: MUST still form TailLoop, hoist step, and promote scores!
-        assertInstanceOf(IrOp.TailLoop.class, jit.currentPack().function(rayId).body().ops().get(0));
+        // 1. Raycast with `particle` + `playsound`: MUST still form generic Loop, LICM-hoist step, and promote scores!
+        boolean hasLoop = jit.currentPack().function(rayId).body().ops().stream()
+                .anyMatch(op -> op instanceof IrOp.Loop);
+        assertTrue(hasLoop, "Expected TailRecToLoopPass to form generic IrOp.Loop");
+        long hoistedLocalDirs = jit.currentPack().function(rayId).body().ops().stream()
+                .filter(op -> op instanceof IrOp.WriteState ws
+                        && ws.target() instanceof StateLoc.Local
+                        && ws.value() instanceof Expr.LocalDir)
+                .count();
+        assertEquals(3, hoistedLocalDirs, "Expected generic LicmPass to hoist dx/dy/dz LocalDir before Loop");
         assertFalse(jit.compiledArtifact(rayId).lowered().containsOpaqueBarrier(),
                 "particle/playsound must NOT be treated as opaque world barriers!");
 
@@ -79,11 +87,21 @@ class VisualAudioAndRealWorldCmdsTest {
         assertTrue(rw2.scoreMapAccessCount() <= 8,
                 "Expected <= 8 scoreboard map accesses despite 39 particle calls inside TailLoop, got: " + rw2.scoreMapAccessCount());
 
-        // 2. Animation with `particle` between two field writes: MUST fuse ForkScopes AND batch both writes!
-        IrOp.ForkScope animFork = assertInstanceOf(IrOp.ForkScope.class, jit.currentPack().function(animId).body().ops().get(0));
-        assertFalse(animFork.snapshotRequired());
-        assertInstanceOf(IrOp.EntityFieldBatchWrite.class, animFork.body().ops().get(0));
-        assertInstanceOf(IrOp.VisualAudioCmd.class, animFork.body().ops().get(1));
+        // 2. Animation with `particle` between two field writes: MUST fuse ForEachEntity AND eliminate redundant ENTITY_SYNC!
+        IrOp.ForEachEntity animFork = jit.currentPack().function(animId).body().ops().stream()
+                .filter(op -> op instanceof IrOp.ForEachEntity)
+                .map(op -> (IrOp.ForEachEntity) op)
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("Expected fused ForEachEntity"));
+        assertFalse(jit.snapshotAnalysis().requiresSnapshot(animFork));
+        long syncsInAnim = animFork.body().ops().stream()
+                .filter(op -> op instanceof IrOp.Intrinsic ins && ins.desc() == OpRegistry.ENTITY_SYNC)
+                .count();
+        long visualInAnim = animFork.body().ops().stream()
+                .filter(op -> op instanceof IrOp.Intrinsic ins && ins.desc() == OpRegistry.PARTICLE)
+                .count();
+        assertEquals(1, syncsInAnim, "RedundantFenceElimPass should coalesce 2 ENTITY_SYNCs across particle into 1");
+        assertEquals(1, visualInAnim, "Expected 1 VISUAL_AUDIO intrinsic in fused loop");
 
         MockWorld aw1 = new MockWorld();
         aw1.spawnEntity("minecraft:player", "P", 0, 64, 0);
@@ -156,10 +174,15 @@ class VisualAudioAndRealWorldCmdsTest {
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
 
-        // Verify `data merge entity @n[type=shulker] {...}` fused known fields + CUSTOM_MERGE into 1 EntityFieldBatchWrite!
-        boolean hasBatch = jit.currentPack().function(fnId).body().ops().stream()
-                .anyMatch(op -> op instanceof IrOp.EntityFieldBatchWrite bw && bw.writes().size() == 3);
-        assertTrue(hasBatch, "Expected mixed data merge entity to batch Glowing+Invulnerable+CUSTOM_MERGE into 1 EntityFieldBatchWrite");
+        // Verify `data merge entity @n[type=shulker] {...}` resolves entity once, emits 3 field writes + 1 ENTITY_LOCAL_SYNC!
+        int entityLocalWrites = countOpsRecursive(jit.currentPack().function(fnId).body(),
+                op -> op instanceof IrOp.WriteState ws
+                        && ws.target() instanceof StateLoc.EntityField ef
+                        && ef.entity() instanceof EntityRef.EntityLocal);
+        int entityLocalSyncs = countOpsRecursive(jit.currentPack().function(fnId).body(),
+                op -> op instanceof IrOp.Intrinsic ins && ins.desc() == OpRegistry.ENTITY_LOCAL_SYNC);
+        assertEquals(3, entityLocalWrites, "Expected Glowing+Invulnerable+CUSTOM_MERGE writes on resolved @n[type=shulker]");
+        assertEquals(1, entityLocalSyncs, "Expected single ENTITY_LOCAL_SYNC fence after all 3 writes");
 
         w2.resetPerfCounters();
         jit.execute(fnId, new JitExecState(), w2, w2.allEntities().get(0), 0, 64, 0, 0, 0);
@@ -184,5 +207,14 @@ class VisualAudioAndRealWorldCmdsTest {
         assertTrue(w2.isTriggerEnabled("Alice", "hub_trigger"));
         assertEquals(1, w2.getScore("#env_ok", "rw"));
         assertFalse(w2.hasScore("#unloaded_hit", "rw"));
+    }
+
+    private static int countOpsRecursive(Region region, java.util.function.Predicate<IrOp> pred) {
+        int n = 0;
+        for (IrOp op : region.ops()) {
+            if (pred.test(op)) n++;
+            for (Region child : op.childRegions()) n += countOpsRecursive(child, pred);
+        }
+        return n;
     }
 }

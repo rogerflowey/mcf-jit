@@ -1,0 +1,919 @@
+package com.mcfjit.ir.pass;
+
+import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
+import com.mcfjit.ir.analysis.EffectAnalyzer;
+import com.mcfjit.ir.analysis.EffectSummary;
+import com.mcfjit.ir.model.*;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Unified Mem2Reg, Algebraic/Constant Folding, Load/Store Forwarding, and Dead Store Elimination
+ * across ALL addressable {@link StateLoc} domains:
+ * <ul>
+ *   <li>{@link StateLoc.Ctx}: folds algebraic identities ({@code x + 0.0 -> x} eliminates {@code positioned ~0 ~0 ~0}!),
+ *       composes consecutive relative offsets ({@code (x + c1) + c2 -> x + (c1+c2)}), eliminates redundant
+ *       save/restore pairs, and prunes dead 5D context writes via fine-grained {@link ContextLivenessAnalysis}!</li>
+ *   <li>{@link StateLoc.Local}: propagates copies/constants and eliminates dead temporaries.</li>
+ *   <li>{@link StateLoc.Score} ({@code DUMMY} only): folds arithmetic constants, eliminates overwritten
+ *       dead stores (outside {@link IrOp.CaptureResult}), and identifies barrier-free promotable slots for
+ *       JVM local {@code int} register promotion (strictly excluding {@code CRITERION} objectives!).</li>
+ *   <li>{@link StateLoc.EntityField}: eliminates overwritten field writes prior to {@code ENTITY_SYNC}.</li>
+ * </ul>
+ */
+public final class Mem2RegAndDsePass implements IrPass {
+
+    @Override
+    public String name() {
+        return "Mem2RegAndDse";
+    }
+
+    @Override
+    public IrPack run(IrPack pack) {
+        IrPack current = pack;
+        // Two clean iterations: pass 1 folds algebra + kills dead writes; pass 2 kills newly redundant restores & dead save locals!
+        for (int iter = 0; iter < 2; iter++) {
+            EffectAnalyzer effects = new EffectAnalyzer(current);
+            ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(current, effects);
+            Map<ResourceId, IrFunction> out = new LinkedHashMap<>();
+            boolean anyChanged = false;
+            for (var e : current.functions().entrySet()) {
+                IrFunction fn = e.getValue();
+                if (fn.kind() == FunctionKind.DYNAMIC_MACRO) {
+                    out.put(e.getKey(), fn);
+                    continue;
+                }
+                Region fwd = forwardOptimizeRegion(fn.body(), current, effects, false);
+                Set<Integer> liveOutLocals = new HashSet<>();
+                Region dse = backwardDseRegion(fwd, 0, liveOutLocals, 0, 0, Set.of(), Set.of(), current, effects, liveness, false);
+                if (!dse.equals(fn.body())) anyChanged = true;
+                out.put(e.getKey(), fn.withBody(dse));
+            }
+            current = current.withFunctions(out);
+            if (!anyChanged) break;
+        }
+        return current;
+    }
+
+    // ---- Promotable Dummy Score Slot Discovery (Strictly Excludes Criterion Objectives!) ----
+
+    public static List<ScoreSlot> analyzePromotableSlots(IrFunction fn, IrPack pack) {
+        Set<ScoreSlot> slots = new LinkedHashSet<>();
+        collectPromotableRegion(fn.body(), pack, slots);
+        return new ArrayList<>(slots);
+    }
+
+    private static void collectPromotableRegion(Region region, IrPack pack, Set<ScoreSlot> out) {
+        for (IrOp op : region.ops()) {
+            switch (op) {
+                case IrOp.If g -> {
+                    collectPromotableExpr(g.cond(), pack, out);
+                    collectPromotableRegion(g.thenBody(), pack, out);
+                    collectPromotableRegion(g.elseBody(), pack, out);
+                }
+                case IrOp.Switch sw -> {
+                    collectPromotableExpr(sw.scrutinee(), pack, out);
+                    for (IrOp.SwitchCase sc : sw.cases()) collectPromotableRegion(sc.body(), pack, out);
+                    collectPromotableRegion(sw.defaultBody(), pack, out);
+                }
+                case IrOp.Loop l -> collectPromotableRegion(l.body(), pack, out);
+                case IrOp.LoopControl ignored -> {}
+                case IrOp.Return r -> {
+                    if (r.value() != null) collectPromotableExpr(r.value(), pack, out);
+                    if (r.isRunWrapper()) collectPromotableRegion(r.runBody(), pack, out);
+                }
+                case IrOp.ForEachEntity f -> collectPromotableRegion(f.body(), pack, out);
+                case IrOp.CaptureResult cr -> {
+                    if (cr.sink() instanceof StateLoc.Score sc) considerSlot(sc.slot(), pack, out);
+                    collectPromotableRegion(cr.body(), pack, out);
+                }
+                case IrOp.WriteState ws -> {
+                    if (ws.target() instanceof StateLoc.Score sc) considerSlot(sc.slot(), pack, out);
+                    collectPromotableExpr(ws.value(), pack, out);
+                }
+                case IrOp.Call call -> {
+                    for (Expr a : call.args()) collectPromotableExpr(a, pack, out);
+                }
+                case IrOp.Intrinsic intr -> {
+                    for (Expr a : intr.args()) {
+                        if (a instanceof Expr.Const c && c.value() instanceof ScoreSlot ss) {
+                            considerSlot(ss, pack, out);
+                        } else {
+                            collectPromotableExpr(a, pack, out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void collectPromotableExpr(Expr expr, IrPack pack, Set<ScoreSlot> out) {
+        if (expr == null) return;
+        switch (expr) {
+            case Expr.Load ld -> {
+                if (ld.loc() instanceof StateLoc.Score sc) considerSlot(sc.slot(), pack, out);
+            }
+            case Expr.HasState hs -> {
+                if (hs.loc() instanceof StateLoc.Score sc) considerSlot(sc.slot(), pack, out);
+            }
+            case Expr.Unary u -> collectPromotableExpr(u.operand(), pack, out);
+            case Expr.Binary b -> {
+                collectPromotableExpr(b.lhs(), pack, out);
+                collectPromotableExpr(b.rhs(), pack, out);
+            }
+            case Expr.InRange ir -> collectPromotableExpr(ir.value(), pack, out);
+            case Expr.LocalDir ld -> {
+                collectPromotableExpr(ld.yaw(), pack, out);
+                collectPromotableExpr(ld.pitch(), pack, out);
+                collectPromotableExpr(ld.lx(), pack, out);
+                collectPromotableExpr(ld.ly(), pack, out);
+                collectPromotableExpr(ld.lz(), pack, out);
+            }
+            case Expr.Vec3 v -> {
+                collectPromotableExpr(v.x(), pack, out);
+                collectPromotableExpr(v.y(), pack, out);
+                collectPromotableExpr(v.z(), pack, out);
+            }
+            case Expr.Query q -> {
+                for (Expr a : q.args()) collectPromotableExpr(a, pack, out);
+            }
+            default -> {}
+        }
+    }
+
+    private static void considerSlot(ScoreSlot slot, IrPack pack, Set<ScoreSlot> out) {
+        if (slot.isPromotableNamedDummy() && pack.isDummyObjective(slot.objective())) {
+            out.add(slot);
+        }
+    }
+
+    // ---- Phase A: Forward Value Numbering & Algebraic/Constant Folding ----
+
+    private static Region forwardOptimizeRegion(Region region, IrPack pack, EffectAnalyzer effects, boolean insideCapture) {
+        // Maps StateLoc -> known equivalent simple expression (Const, Local load, affine Local+Const, or EntityField(SELF))
+        Map<StateLoc, Expr> known = new HashMap<>();
+        // Maps StateLoc.Ctx -> StateLoc.Local that currently holds a snapshot of the exact current value of that Ctx slot!
+        Map<StateLoc, Integer> savedAliasLocal = new HashMap<>();
+        List<IrOp> out = new ArrayList<>(region.ops().size());
+
+        for (IrOp op : region.ops()) {
+            switch (op) {
+                case IrOp.WriteState ws -> {
+                    Expr val = foldExpr(substituteKnown(ws.value(), known, pack));
+                    StateLoc dst = ws.target();
+
+                    // Eliminate redundant self-write on Ctx or Local (`Ctx.X = Load(Ctx.X)` or `Ctx.X = Load(savedAlias)`)!
+                    if (dst instanceof StateLoc.Ctx || dst instanceof StateLoc.Local) {
+                        if (val instanceof Expr.Load ld && ld.loc().equals(dst)) {
+                            continue;
+                        }
+                        if (dst instanceof StateLoc.Ctx && val instanceof Expr.Load ld
+                                && ld.loc() instanceof StateLoc.Local l
+                                && Integer.valueOf(l.id()).equals(savedAliasLocal.get(dst))) {
+                            continue;
+                        }
+                        Expr prevKnown = known.get(dst);
+                        if (prevKnown != null && prevKnown.equals(val)) {
+                            continue;
+                        }
+                    }
+
+                    // Update value maps
+                    if (dst instanceof StateLoc.Local l) {
+                        // Track `saveLocal = Load(Ctx.X)` so a matching unmodified restore is eliminated!
+                        if (ws.value() instanceof Expr.Load origLd && origLd.loc() instanceof StateLoc.Ctx c
+                                && !known.containsKey(c) && !savedAliasLocal.containsKey(c)) {
+                            savedAliasLocal.put(c, l.id());
+                        }
+                        invalidateDependentsOf(known, dst);
+                        if (isForwardable(val)) {
+                            known.put(dst, val);
+                        }
+                        out.add(new IrOp.WriteState(dst, val, ws.countsQuota(), ws.sourceLine()));
+                    } else if (dst instanceof StateLoc.Ctx) {
+                        savedAliasLocal.remove(dst);
+                        invalidateDependentsOf(known, dst);
+                        // Writing CTX_EXECUTOR invalidates cached EntityField(SELF, ...) expressions
+                        if (dst.equals(StateLoc.CTX_EXECUTOR)) {
+                            known.entrySet().removeIf(e -> usesSelfEntity(e.getValue()));
+                        }
+                        if (isForwardable(val)) {
+                            known.put(dst, val);
+                        }
+                        out.add(new IrOp.WriteState(dst, val, ws.countsQuota(), ws.sourceLine()));
+                    } else if (dst instanceof StateLoc.Score sc) {
+                        boolean dummyNamed = sc.slot().isPromotableNamedDummy() && pack.isDummyObjective(sc.slot().objective());
+                        invalidateDependentsOf(known, dst);
+                        if (dummyNamed && val instanceof Expr.Const) {
+                            known.put(dst, val);
+                        }
+                        out.add(new IrOp.WriteState(dst, val, ws.countsQuota(), ws.sourceLine()));
+                    } else {
+                        // EntityField / EntityTag / Storage / Block
+                        EffectSummary eff = effects.analyzeOp(ws);
+                        invalidateConflicting(known, savedAliasLocal, eff, pack);
+                        out.add(new IrOp.WriteState(dst, val, ws.countsQuota(), ws.sourceLine()));
+                    }
+                }
+                case IrOp.Intrinsic intr -> {
+                    List<Expr> foldedArgs = intr.args().stream()
+                            .map(a -> foldExpr(substituteKnown(a, known, pack)))
+                            .toList();
+
+                    // Constant-fold SCORE_DIV / SCORE_MOD on promotable dummy slots when both operands are known constants!
+                    if ((intr.desc().equals(OpRegistry.SCORE_DIV) || intr.desc().equals(OpRegistry.SCORE_MOD))
+                            && foldedArgs.size() == 2
+                            && foldedArgs.get(0) instanceof Expr.Const cSlot
+                            && cSlot.value() instanceof ScoreSlot slot
+                            && slot.isPromotableNamedDummy() && pack.isDummyObjective(slot.objective())
+                            && foldedArgs.get(1) instanceof Expr.Const cRhs && cRhs.asInt() != 0) {
+                        StateLoc.Score loc = new StateLoc.Score(slot);
+                        Expr lhsKnown = known.get(loc);
+                        if (lhsKnown instanceof Expr.Const cLhs) {
+                            int res = intr.desc().equals(OpRegistry.SCORE_DIV)
+                                    ? Math.floorDiv(cLhs.asInt(), cRhs.asInt())
+                                    : Math.floorMod(cLhs.asInt(), cRhs.asInt());
+                            Expr foldedVal = Expr.Const.ofInt(res);
+                            known.put(loc, foldedVal);
+                            out.add(new IrOp.WriteState(loc, foldedVal, true, intr.sourceLine()));
+                            continue;
+                        }
+                    }
+
+                    IrOp.Intrinsic rebuilt = new IrOp.Intrinsic(intr.desc(), foldedArgs, intr.dstLocal(), intr.sourceLine());
+                    if (intr.dstLocal() >= 0) {
+                        known.remove(new StateLoc.Local(intr.dstLocal(), intr.desc().returnType()));
+                    }
+                    EffectSummary eff = effects.analyzeOp(rebuilt);
+                    invalidateConflicting(known, savedAliasLocal, eff, pack);
+                    out.add(rebuilt);
+                }
+                case IrOp.Call call -> {
+                    List<Expr> foldedArgs = call.args().stream()
+                            .map(a -> foldExpr(substituteKnown(a, known, pack)))
+                            .toList();
+                    IrOp.Call rebuilt = new IrOp.Call(call.target(), foldedArgs, call.callSiteId(), call.sourceLine());
+                    // Functions pass 5D Ctx by value -> Calls do NOT invalidate StateLoc.Ctx or StateLoc.Local!
+                    known.entrySet().removeIf(e -> !(e.getKey() instanceof StateLoc.Ctx || e.getKey() instanceof StateLoc.Local)
+                            || usesNonCtxLocal(e.getValue()));
+                    out.add(rebuilt);
+                }
+                case IrOp.If g -> {
+                    Expr cond = foldExpr(substituteKnown(g.cond(), known, pack));
+                    Region thenR = forwardOptimizeRegion(g.thenBody(), pack, effects, insideCapture);
+                    Region elseR = forwardOptimizeRegion(g.elseBody(), pack, effects, insideCapture);
+                    // Branch joins invalidate modified state
+                    EffectSummary eff = effects.analyzeRegion(thenR).merge(effects.analyzeRegion(elseR));
+                    invalidateConflicting(known, savedAliasLocal, eff, pack);
+                    known.entrySet().removeIf(e -> e.getKey() instanceof StateLoc.Local);
+                    out.add(new IrOp.If(cond, thenR, elseR, g.countsQuota(), g.sourceLine()));
+                }
+                case IrOp.Switch sw -> {
+                    Expr scrut = foldExpr(substituteKnown(sw.scrutinee(), known, pack));
+                    List<IrOp.SwitchCase> cases = sw.cases().stream()
+                            .map(c -> new IrOp.SwitchCase(c.key(), forwardOptimizeRegion(c.body(), pack, effects, insideCapture)))
+                            .toList();
+                    Region defR = forwardOptimizeRegion(sw.defaultBody(), pack, effects, insideCapture);
+                    known.clear();
+                    savedAliasLocal.clear();
+                    out.add(new IrOp.Switch(scrut, cases, defR, sw.sourceLine()));
+                }
+                case IrOp.Loop l -> {
+                    known.clear();
+                    savedAliasLocal.clear();
+                    out.add(new IrOp.Loop(forwardOptimizeRegion(l.body(), pack, effects, false),
+                            l.quotaWeight(), l.propagateReturn(), l.sourceLine()));
+                }
+                case IrOp.ForEachEntity f -> {
+                    Region body = forwardOptimizeRegion(f.body(), pack, effects, insideCapture);
+                    // ForEachEntity restores 5D Ctx on exit, so Ctx/Local stay valid if not conflicting,
+                    // while world/score/entity state is conservatively invalidated.
+                    known.entrySet().removeIf(e -> !(e.getKey() instanceof StateLoc.Ctx || e.getKey() instanceof StateLoc.Local)
+                            || usesNonCtxLocal(e.getValue()));
+                    out.add(new IrOp.ForEachEntity(f.selector(), f.relation(), f.elemLocal(), body, f.sourceLine()));
+                }
+                case IrOp.CaptureResult cr -> {
+                    Region body = forwardOptimizeRegion(cr.body(), pack, effects, true);
+                    known.clear();
+                    savedAliasLocal.clear();
+                    out.add(new IrOp.CaptureResult(cr.mode(), cr.sink(), cr.numericType(), cr.scale(), body, cr.sourceLine()));
+                }
+                case IrOp.Return r -> {
+                    Expr val = r.value() != null ? foldExpr(substituteKnown(r.value(), known, pack)) : null;
+                    Region runR = r.isRunWrapper() ? forwardOptimizeRegion(r.runBody(), pack, effects, true) : Region.EMPTY;
+                    known.clear();
+                    savedAliasLocal.clear();
+                    out.add(new IrOp.Return(val, r.isFail(), r.isRunWrapper(), runR, r.sourceLine()));
+                }
+                case IrOp.LoopControl lc -> {
+                    known.clear();
+                    savedAliasLocal.clear();
+                    out.add(lc);
+                }
+            }
+        }
+        return new Region(out);
+    }
+
+    private static boolean isForwardable(Expr e) {
+        if (e instanceof Expr.Const) return true;
+        if (e instanceof Expr.Load ld) {
+            return ld.loc() instanceof StateLoc.Local
+                    || ld.loc() instanceof StateLoc.Ctx
+                    || (ld.loc() instanceof StateLoc.EntityField ef && ef.entity() instanceof EntityRef.Self);
+        }
+        // Simple affine expression `Load(Ctx/Local) + Const` enables automatic `positioned ~1 ~ ~` + `positioned ~2 ~ ~` composition!
+        if (e instanceof Expr.Binary b && (b.op() == Expr.BinaryOp.ADD || b.op() == Expr.BinaryOp.SUB)) {
+            return b.lhs() instanceof Expr.Load ld
+                    && (ld.loc() instanceof StateLoc.Local || ld.loc() instanceof StateLoc.Ctx)
+                    && b.rhs() instanceof Expr.Const;
+        }
+        return false;
+    }
+
+    private static boolean usesSelfEntity(Expr e) {
+        if (e instanceof Expr.Load ld && ld.loc() instanceof StateLoc.EntityField ef && ef.entity() instanceof EntityRef.Self) {
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean usesNonCtxLocal(Expr e) {
+        return switch (e) {
+            case Expr.Const ignored -> false;
+            case Expr.Load ld -> !(ld.loc() instanceof StateLoc.Ctx || ld.loc() instanceof StateLoc.Local);
+            case Expr.Binary b -> usesNonCtxLocal(b.lhs()) || usesNonCtxLocal(b.rhs());
+            case Expr.Unary u -> usesNonCtxLocal(u.operand());
+            default -> true;
+        };
+    }
+
+    private static void invalidateDependentsOf(Map<StateLoc, Expr> known, StateLoc mutated) {
+        known.remove(mutated);
+        known.entrySet().removeIf(e -> exprMentionsLoc(e.getValue(), mutated));
+    }
+
+    private static boolean exprMentionsLoc(Expr e, StateLoc loc) {
+        return switch (e) {
+            case Expr.Load ld -> ld.loc().equals(loc);
+            case Expr.HasState hs -> hs.loc().equals(loc);
+            case Expr.Unary u -> exprMentionsLoc(u.operand(), loc);
+            case Expr.Binary b -> exprMentionsLoc(b.lhs(), loc) || exprMentionsLoc(b.rhs(), loc);
+            case Expr.InRange ir -> exprMentionsLoc(ir.value(), loc);
+            case Expr.LocalDir ld -> exprMentionsLoc(ld.yaw(), loc) || exprMentionsLoc(ld.pitch(), loc)
+                    || exprMentionsLoc(ld.lx(), loc) || exprMentionsLoc(ld.ly(), loc) || exprMentionsLoc(ld.lz(), loc);
+            case Expr.Vec3 v -> exprMentionsLoc(v.x(), loc) || exprMentionsLoc(v.y(), loc) || exprMentionsLoc(v.z(), loc);
+            case Expr.Query q -> q.args().stream().anyMatch(a -> exprMentionsLoc(a, loc));
+            default -> false;
+        };
+    }
+
+    private static void invalidateConflicting(
+            Map<StateLoc, Expr> known,
+            Map<StateLoc, Integer> savedAliasLocal,
+            EffectSummary eff,
+            IrPack pack
+    ) {
+        if (eff.opaqueWorldBarrier()) {
+            // Opaque barrier does NOT mutate JVM locals or 5D Ctx (passed by value via mat* copy!),
+            // but invalidates all world/score/entity cached values!
+            known.entrySet().removeIf(e -> !(e.getKey() instanceof StateLoc.Ctx || e.getKey() instanceof StateLoc.Local)
+                    || usesNonCtxLocal(e.getValue()));
+            return;
+        }
+        int fineCtxWrite = ContextLivenessAnalysis.coarseToFineMask(eff.ctxWriteMask());
+        if (fineCtxWrite != 0) {
+            savedAliasLocal.entrySet().removeIf(e -> e.getKey() instanceof StateLoc.Ctx c
+                    && (ContextLivenessAnalysis.slotBit(c.slot()) & fineCtxWrite) != 0);
+        }
+        known.entrySet().removeIf(e -> {
+            EffectSummary keyEff = e.getKey().readEffect();
+            EffectSummary valEff = EffectAnalyzer.analyzeExprStatic(e.getValue(), pack);
+            return eff.conflictsWith(keyEff) || eff.conflictsWith(valEff);
+        });
+    }
+
+    private static Expr substituteKnown(Expr expr, Map<StateLoc, Expr> known, IrPack pack) {
+        if (expr == null) return null;
+        if (expr instanceof Expr.Load ld) {
+            Expr rep = known.get(ld.loc());
+            if (rep != null) {
+                // Never replace a cheap JVM register read (Ctx/Local) with a heap/entity memory load!
+                // (Keeping EntityField in `known` still enables redundant `at @s` write elimination.)
+                if (usesNonCtxLocal(rep)) {
+                    return ld;
+                }
+                // Only substitute Score loads if dummy and known constant
+                if (ld.loc() instanceof StateLoc.Score sc) {
+                    if (sc.slot().isPromotableNamedDummy() && pack.isDummyObjective(sc.slot().objective())
+                            && rep instanceof Expr.Const) {
+                        return rep;
+                    }
+                    return ld;
+                }
+                return rep;
+            }
+            return ld;
+        }
+        return expr.mapChildren(child -> substituteKnown(child, known, pack));
+    }
+
+    public static Expr foldExpr(Expr expr) {
+        if (expr == null) return null;
+        Expr mapped = expr.mapChildren(Mem2RegAndDsePass::foldExpr);
+        return switch (mapped) {
+            case Expr.Unary u -> {
+                if (u.op() == Expr.UnaryOp.NOT && u.operand() instanceof Expr.Unary inner && inner.op() == Expr.UnaryOp.NOT) {
+                    yield inner.operand();
+                }
+                if (u.operand() instanceof Expr.Const c) {
+                    yield switch (u.op()) {
+                        case NOT -> Expr.Const.ofBool(!c.asBool());
+                        case NEG -> u.type() == ValueType.DOUBLE ? Expr.Const.ofDouble(-c.asDouble())
+                                : (u.type() == ValueType.FLOAT ? Expr.Const.ofFloat(-c.asFloat()) : Expr.Const.ofInt(-c.asInt()));
+                        case FLOOR -> Expr.Const.ofDouble(Math.floor(c.asDouble()));
+                        case TO_INT -> Expr.Const.ofInt(c.asInt());
+                        case TO_DOUBLE -> Expr.Const.ofDouble(c.asDouble());
+                        case TO_FLOAT -> Expr.Const.ofFloat(c.asFloat());
+                        case SCALE -> Expr.Const.ofDouble(c.asDouble() * u.factor());
+                        default -> u;
+                    };
+                }
+                yield u;
+            }
+            case Expr.Binary b -> foldBinary(b);
+            case Expr.InRange ir -> {
+                if (ir.value() instanceof Expr.Const c) {
+                    yield Expr.Const.ofBool(ir.range().matches(c.asInt()));
+                }
+                yield ir;
+            }
+            case Expr.LocalDir ld -> {
+                if (ld.lx() instanceof Expr.Const cx && ld.ly() instanceof Expr.Const cy && ld.lz() instanceof Expr.Const cz
+                        && cx.asDouble() == 0.0 && cy.asDouble() == 0.0 && cz.asDouble() == 0.0) {
+                    yield Expr.ZERO_DBL;
+                }
+                yield ld;
+            }
+            default -> mapped;
+        };
+    }
+
+    private static Expr foldBinary(Expr.Binary b) {
+        Expr l = b.lhs(), r = b.rhs();
+        // Boolean identities
+        if (b.op() == Expr.BinaryOp.AND) {
+            if (l.equals(Expr.TRUE)) return r;
+            if (r.equals(Expr.TRUE)) return l;
+            if (l.equals(Expr.FALSE) || r.equals(Expr.FALSE)) return Expr.FALSE;
+        }
+        if (b.op() == Expr.BinaryOp.OR) {
+            if (l.equals(Expr.FALSE)) return r;
+            if (r.equals(Expr.FALSE)) return l;
+            if (l.equals(Expr.TRUE) || r.equals(Expr.TRUE)) return Expr.TRUE;
+        }
+
+        // Algebraic identities (e.g. `x + 0.0 -> x` eliminates `positioned ~0 ~0 ~0`!)
+        if (b.op() == Expr.BinaryOp.ADD || b.op() == Expr.BinaryOp.SUB) {
+            if (r instanceof Expr.Const cr && isZeroConst(cr)) return l;
+            if (b.op() == Expr.BinaryOp.ADD && l instanceof Expr.Const cl && isZeroConst(cl)) return r;
+            // Reassociate `(x + c1) + c2 -> x + (c1 + c2)` (composes nested `positioned ~1 ~ ~` + `positioned ~2 ~ ~`!)
+            if (b.op() == Expr.BinaryOp.ADD && r instanceof Expr.Const c2
+                    && l instanceof Expr.Binary inner && inner.op() == Expr.BinaryOp.ADD
+                    && inner.rhs() instanceof Expr.Const c1 && b.type() == inner.type()) {
+                Expr sum = foldBinary(new Expr.Binary(Expr.BinaryOp.ADD, c1, c2, b.type()));
+                return foldBinary(new Expr.Binary(Expr.BinaryOp.ADD, inner.lhs(), sum, b.type()));
+            }
+        }
+        if (b.op() == Expr.BinaryOp.MUL) {
+            if (r instanceof Expr.Const cr && isOneConst(cr)) return l;
+            if (l instanceof Expr.Const cl && isOneConst(cl)) return r;
+            if (r instanceof Expr.Const cr && isZeroConst(cr)) return zeroFor(b.type());
+            if (l instanceof Expr.Const cl && isZeroConst(cl)) return zeroFor(b.type());
+        }
+
+        // Full constant folding
+        if (l instanceof Expr.Const cl && r instanceof Expr.Const cr) {
+            if (b.op() == Expr.BinaryOp.EQ) {
+                if (cl.type() == ValueType.STRING || cr.type() == ValueType.STRING) {
+                    return Expr.Const.ofBool(String.valueOf(cl.value()).equals(String.valueOf(cr.value())));
+                }
+                return Expr.Const.ofBool(cl.asInt() == cr.asInt());
+            }
+            if (b.op() == Expr.BinaryOp.NE) {
+                return Expr.Const.ofBool(cl.asInt() != cr.asInt());
+            }
+            if (b.type() == ValueType.DOUBLE) {
+                double x = cl.asDouble(), y = cr.asDouble();
+                return switch (b.op()) {
+                    case ADD -> Expr.Const.ofDouble(x + y);
+                    case SUB -> Expr.Const.ofDouble(x - y);
+                    case MUL -> Expr.Const.ofDouble(x * y);
+                    case MIN -> Expr.Const.ofDouble(Math.min(x, y));
+                    case MAX -> Expr.Const.ofDouble(Math.max(x, y));
+                    default -> b;
+                };
+            }
+            if (b.type() == ValueType.FLOAT) {
+                float x = cl.asFloat(), y = cr.asFloat();
+                return switch (b.op()) {
+                    case ADD -> Expr.Const.ofFloat(x + y);
+                    case SUB -> Expr.Const.ofFloat(x - y);
+                    case MUL -> Expr.Const.ofFloat(x * y);
+                    default -> b;
+                };
+            }
+            int x = cl.asInt(), y = cr.asInt();
+            return switch (b.op()) {
+                case ADD -> Expr.Const.ofInt(x + y);
+                case SUB -> Expr.Const.ofInt(x - y);
+                case MUL -> Expr.Const.ofInt(x * y);
+                case FLOOR_DIV -> y != 0 ? Expr.Const.ofInt(Math.floorDiv(x, y)) : b;
+                case FLOOR_MOD -> y != 0 ? Expr.Const.ofInt(Math.floorMod(x, y)) : b;
+                case MIN -> Expr.Const.ofInt(Math.min(x, y));
+                case MAX -> Expr.Const.ofInt(Math.max(x, y));
+                case BIT_AND -> Expr.Const.ofInt(x & y);
+                case BIT_OR -> Expr.Const.ofInt(x | y);
+                case LT -> Expr.Const.ofBool(x < y);
+                case LE -> Expr.Const.ofBool(x <= y);
+                case GT -> Expr.Const.ofBool(x > y);
+                case GE -> Expr.Const.ofBool(x >= y);
+                default -> b;
+            };
+        }
+        return b;
+    }
+
+    private static boolean isZeroConst(Expr.Const c) {
+        return switch (c.type()) {
+            case INT -> c.asInt() == 0;
+            case DOUBLE -> c.asDouble() == 0.0;
+            case FLOAT -> c.asFloat() == 0.0f;
+            default -> false;
+        };
+    }
+
+    private static boolean isOneConst(Expr.Const c) {
+        return switch (c.type()) {
+            case INT -> c.asInt() == 1;
+            case DOUBLE -> c.asDouble() == 1.0;
+            case FLOAT -> c.asFloat() == 1.0f;
+            default -> false;
+        };
+    }
+
+    private static Expr zeroFor(ValueType t) {
+        return switch (t) {
+            case DOUBLE -> Expr.ZERO_DBL;
+            case FLOAT -> Expr.ZERO_FLT;
+            default -> Expr.ZERO_INT;
+        };
+    }
+
+    // ---- Phase B: Backward Liveness & Unified Dead Store Elimination (Ctx + Local + Dummy Score + EntityField) ----
+
+    private static Region backwardDseRegion(
+            Region region,
+            int liveOutCtx,
+            Set<Integer> liveLocalsInOut,
+            int loopHeaderLiveCtx,
+            int loopExitLiveCtx,
+            Set<Integer> loopHeaderLiveLocals,
+            Set<Integer> loopExitLiveLocals,
+            IrPack pack,
+            EffectAnalyzer effects,
+            ContextLivenessAnalysis liveness,
+            boolean insideCapture
+    ) {
+        int liveCtx = liveOutCtx;
+        Set<ScoreSlot> overwrittenDummyScores = new HashSet<>();
+        Map<StateLoc.EntityField, Integer> overwrittenEntityFieldIdx = new HashMap<>();
+
+        List<IrOp> ops = region.ops();
+        IrOp[] kept = new IrOp[ops.size()];
+
+        for (int i = ops.size() - 1; i >= 0; i--) {
+            IrOp op = ops.get(i);
+            switch (op) {
+                case IrOp.WriteState ws -> {
+                    StateLoc dst = ws.target();
+                    EffectSummary valEff = effects.analyzeExpr(ws.value());
+                    boolean pureVal = valEff.isSideEffectFree();
+
+                    // 1. Dead Ctx write!
+                    if (dst instanceof StateLoc.Ctx c) {
+                        int bit = ContextLivenessAnalysis.slotBit(c.slot());
+                        if ((liveCtx & bit) == 0 && pureVal) {
+                            kept[i] = null; // DEAD CTX WRITE -> ELIMINATED!
+                            continue;
+                        }
+                        liveCtx = (liveCtx & ~bit) | liveness.fineExprCtxRead(ws.value());
+                        collectExprUsedLocals(ws.value(), liveLocalsInOut);
+                        removeReadScores(ws.value(), overwrittenDummyScores);
+                        overwrittenEntityFieldIdx.clear();
+                        kept[i] = ws;
+                        continue;
+                    }
+
+                    // 2. Dead Local write!
+                    if (dst instanceof StateLoc.Local l) {
+                        if (!liveLocalsInOut.contains(l.id()) && pureVal) {
+                            kept[i] = null; // DEAD LOCAL -> ELIMINATED!
+                            continue;
+                        }
+                        liveLocalsInOut.remove(l.id());
+                        liveCtx |= liveness.fineExprCtxRead(ws.value());
+                        collectExprUsedLocals(ws.value(), liveLocalsInOut);
+                        removeReadScores(ws.value(), overwrittenDummyScores);
+                        kept[i] = ws;
+                        continue;
+                    }
+
+                    // 3. Overwritten dead dummy Score write (outside CaptureResult)!
+                    if (dst instanceof StateLoc.Score sc) {
+                        boolean dummyNamed = sc.slot().isPromotableNamedDummy() && pack.isDummyObjective(sc.slot().objective());
+                        if (!insideCapture && dummyNamed && pureVal && overwrittenDummyScores.contains(sc.slot())) {
+                            kept[i] = null; // DEAD SCORE STORE -> ELIMINATED!
+                            continue;
+                        }
+                        if (!insideCapture && dummyNamed) {
+                            overwrittenDummyScores.add(sc.slot());
+                        }
+                        removeReadScores(ws.value(), overwrittenDummyScores);
+                        liveCtx |= liveness.transferOpFine(ws, 0);
+                        collectExprUsedLocals(ws.value(), liveLocalsInOut);
+                        kept[i] = ws;
+                        continue;
+                    }
+
+                    // 4. Overwritten dead EntityField write before sync (outside CaptureResult)!
+                    if (dst instanceof StateLoc.EntityField ef) {
+                        Integer laterIdx = overwrittenEntityFieldIdx.get(ef);
+                        if (!insideCapture && pureVal && laterIdx != null) {
+                            // Preserve strict quota weight if the deleted write carried countsQuota=true!
+                            if (ws.countsQuota() && kept[laterIdx] instanceof IrOp.WriteState laterWs && !laterWs.countsQuota()) {
+                                kept[laterIdx] = new IrOp.WriteState(laterWs.target(), laterWs.value(), true, laterWs.sourceLine());
+                            }
+                            kept[i] = null;
+                            continue;
+                        }
+                        if (!insideCapture) {
+                            overwrittenEntityFieldIdx.put(ef, i);
+                        }
+                        removeReadScores(ws.value(), overwrittenDummyScores);
+                        liveCtx |= liveness.transferOpFine(ws, 0);
+                        collectLocUsedLocals(dst, liveLocalsInOut);
+                        collectExprUsedLocals(ws.value(), liveLocalsInOut);
+                        kept[i] = ws;
+                        continue;
+                    }
+
+                    // Other state writes (Storage, EntityTag, EntityPath, Block)
+                    overwrittenEntityFieldIdx.clear();
+                    removeReadScores(ws.value(), overwrittenDummyScores);
+                    liveCtx |= liveness.transferOpFine(ws, 0);
+                    collectLocUsedLocals(dst, liveLocalsInOut);
+                    collectExprUsedLocals(ws.value(), liveLocalsInOut);
+                    kept[i] = ws;
+                }
+                case IrOp.If g -> {
+                    Set<Integer> thenLocals = new HashSet<>(liveLocalsInOut);
+                    Set<Integer> elseLocals = new HashSet<>(liveLocalsInOut);
+                    Region thenR = backwardDseRegion(g.thenBody(), liveCtx, thenLocals,
+                            loopHeaderLiveCtx, loopExitLiveCtx, loopHeaderLiveLocals, loopExitLiveLocals,
+                            pack, effects, liveness, insideCapture);
+                    Region elseR = backwardDseRegion(g.elseBody(), liveCtx, elseLocals,
+                            loopHeaderLiveCtx, loopExitLiveCtx, loopHeaderLiveLocals, loopExitLiveLocals,
+                            pack, effects, liveness, insideCapture);
+                    liveLocalsInOut.clear();
+                    liveLocalsInOut.addAll(thenLocals);
+                    liveLocalsInOut.addAll(elseLocals);
+                    collectExprUsedLocals(g.cond(), liveLocalsInOut);
+                    liveCtx = liveness.transferOpFine(new IrOp.If(g.cond(), thenR, elseR, g.countsQuota(), g.sourceLine()),
+                            liveCtx, loopHeaderLiveCtx, loopExitLiveCtx);
+                    overwrittenDummyScores.clear();
+                    overwrittenEntityFieldIdx.clear();
+                    kept[i] = new IrOp.If(g.cond(), thenR, elseR, g.countsQuota(), g.sourceLine());
+                }
+                case IrOp.Switch sw -> {
+                    Set<Integer> mergedLocals = new HashSet<>();
+                    List<IrOp.SwitchCase> cases = new ArrayList<>(sw.cases().size());
+                    for (IrOp.SwitchCase sc : sw.cases()) {
+                        Set<Integer> branchLocals = new HashSet<>(liveLocalsInOut);
+                        cases.add(new IrOp.SwitchCase(sc.key(),
+                                backwardDseRegion(sc.body(), liveCtx, branchLocals,
+                                        loopHeaderLiveCtx, loopExitLiveCtx, loopHeaderLiveLocals, loopExitLiveLocals,
+                                        pack, effects, liveness, insideCapture)));
+                        mergedLocals.addAll(branchLocals);
+                    }
+                    Set<Integer> defLocals = new HashSet<>(liveLocalsInOut);
+                    Region defR = backwardDseRegion(sw.defaultBody(), liveCtx, defLocals,
+                            loopHeaderLiveCtx, loopExitLiveCtx, loopHeaderLiveLocals, loopExitLiveLocals,
+                            pack, effects, liveness, insideCapture);
+                    mergedLocals.addAll(defLocals);
+                    liveLocalsInOut.clear();
+                    liveLocalsInOut.addAll(mergedLocals);
+                    collectExprUsedLocals(sw.scrutinee(), liveLocalsInOut);
+                    IrOp.Switch rebuilt = new IrOp.Switch(sw.scrutinee(), cases, defR, sw.sourceLine());
+                    liveCtx = liveness.transferOpFine(rebuilt, liveCtx, loopHeaderLiveCtx, loopExitLiveCtx);
+                    overwrittenDummyScores.clear();
+                    overwrittenEntityFieldIdx.clear();
+                    kept[i] = rebuilt;
+                }
+                case IrOp.Loop l -> {
+                    // Exact backedge liveness: CONTINUE uses loopHeaderCtx/loopHeaderLocals, BREAK uses liveCtx/loopExitLocals!
+                    int loopHeaderCtx = liveness.transferOpFine(l, liveCtx, loopHeaderLiveCtx, loopExitLiveCtx);
+                    Set<Integer> loopExitLocals = new HashSet<>(liveLocalsInOut);
+                    Set<Integer> loopHeaderLocals = new HashSet<>(liveLocalsInOut);
+                    collectRegionUsedLocals(l.body(), loopHeaderLocals);
+                    Set<Integer> bodyLocals = new HashSet<>(loopExitLocals);
+                    Region body = backwardDseRegion(l.body(), liveCtx, bodyLocals,
+                            loopHeaderCtx, liveCtx, loopHeaderLocals, loopExitLocals,
+                            pack, effects, liveness, false);
+                    liveLocalsInOut.addAll(bodyLocals);
+                    liveLocalsInOut.addAll(loopHeaderLocals);
+                    liveCtx = liveness.transferOpFine(new IrOp.Loop(body, l.quotaWeight(), l.propagateReturn(), l.sourceLine()),
+                            liveCtx, loopHeaderLiveCtx, loopExitLiveCtx);
+                    overwrittenDummyScores.clear();
+                    overwrittenEntityFieldIdx.clear();
+                    kept[i] = new IrOp.Loop(body, l.quotaWeight(), l.propagateReturn(), l.sourceLine());
+                }
+                case IrOp.ForEachEntity f -> {
+                    // ForEachEntity restores modified 5D Ctx on exit -> body liveOutCtx == 0!
+                    Set<Integer> bodyLocals = new HashSet<>(liveLocalsInOut);
+                    Region body = backwardDseRegion(f.body(), 0, bodyLocals,
+                            loopHeaderLiveCtx, loopExitLiveCtx, loopHeaderLiveLocals, loopExitLiveLocals,
+                            pack, effects, liveness, insideCapture);
+                    bodyLocals.remove(f.elemLocal());
+                    liveLocalsInOut.addAll(bodyLocals);
+                    IrOp.ForEachEntity rebuilt = new IrOp.ForEachEntity(f.selector(), f.relation(), f.elemLocal(), body, f.sourceLine());
+                    liveCtx = liveness.transferOpFine(rebuilt, liveCtx, loopHeaderLiveCtx, loopExitLiveCtx);
+                    overwrittenDummyScores.clear();
+                    overwrittenEntityFieldIdx.clear();
+                    kept[i] = rebuilt;
+                }
+                case IrOp.CaptureResult cr -> {
+                    int sinkCtx = ContextLivenessAnalysis.coarseToFineMask(cr.sink().writeEffect().ctxReadMask());
+                    Region body = backwardDseRegion(cr.body(), liveCtx | sinkCtx, liveLocalsInOut,
+                            loopHeaderLiveCtx, loopExitLiveCtx, loopHeaderLiveLocals, loopExitLiveLocals,
+                            pack, effects, liveness, true);
+                    collectLocUsedLocals(cr.sink(), liveLocalsInOut);
+                    liveCtx = liveness.transferOpFine(
+                            new IrOp.CaptureResult(cr.mode(), cr.sink(), cr.numericType(), cr.scale(), body, cr.sourceLine()),
+                            liveCtx, loopHeaderLiveCtx, loopExitLiveCtx);
+                    overwrittenDummyScores.clear();
+                    overwrittenEntityFieldIdx.clear();
+                    kept[i] = new IrOp.CaptureResult(cr.mode(), cr.sink(), cr.numericType(), cr.scale(), body, cr.sourceLine());
+                }
+                case IrOp.Return r -> {
+                    liveLocalsInOut.clear();
+                    Region runR = r.isRunWrapper()
+                            ? backwardDseRegion(r.runBody(), 0, liveLocalsInOut,
+                                    loopHeaderLiveCtx, loopExitLiveCtx, loopHeaderLiveLocals, loopExitLiveLocals,
+                                    pack, effects, liveness, true)
+                            : Region.EMPTY;
+                    if (r.value() != null) collectExprUsedLocals(r.value(), liveLocalsInOut);
+                    IrOp.Return rebuilt = new IrOp.Return(r.value(), r.isFail(), r.isRunWrapper(), runR, r.sourceLine());
+                    liveCtx = liveness.transferOpFine(rebuilt, 0, loopHeaderLiveCtx, loopExitLiveCtx);
+                    overwrittenDummyScores.clear();
+                    overwrittenEntityFieldIdx.clear();
+                    kept[i] = rebuilt;
+                }
+                case IrOp.LoopControl lc -> {
+                    liveCtx = lc.kind() == IrOp.ControlKind.CONTINUE ? loopHeaderLiveCtx : loopExitLiveCtx;
+                    liveLocalsInOut.clear();
+                    liveLocalsInOut.addAll(lc.kind() == IrOp.ControlKind.CONTINUE ? loopHeaderLiveLocals : loopExitLiveLocals);
+                    overwrittenDummyScores.clear();
+                    overwrittenEntityFieldIdx.clear();
+                    kept[i] = lc;
+                }
+                case IrOp.Call call -> {
+                    for (Expr a : call.args()) collectExprUsedLocals(a, liveLocalsInOut);
+                    liveCtx = liveness.transferOpFine(call, liveCtx);
+                    overwrittenDummyScores.clear();
+                    overwrittenEntityFieldIdx.clear();
+                    kept[i] = call;
+                }
+                case IrOp.Intrinsic intr -> {
+                    if (intr.dstLocal() >= 0 && intr.desc().isPure() && !liveLocalsInOut.contains(intr.dstLocal())) {
+                        kept[i] = null; // Dead pure intrinsic!
+                        continue;
+                    }
+                    if (intr.dstLocal() >= 0) liveLocalsInOut.remove(intr.dstLocal());
+                    for (Expr a : intr.args()) collectExprUsedLocals(a, liveLocalsInOut);
+                    liveCtx = liveness.transferOpFine(intr, liveCtx);
+                    // Non-mutating VISUAL_AUDIO does NOT invalidate score/entity DSE tracking!
+                    if (intr.desc().category() != OpDesc.OpCategory.VISUAL_AUDIO) {
+                        overwrittenDummyScores.clear();
+                        overwrittenEntityFieldIdx.clear();
+                    }
+                    kept[i] = intr;
+                }
+            }
+        }
+
+        List<IrOp> result = new ArrayList<>(ops.size());
+        for (IrOp op : kept) {
+            if (op != null) result.add(op);
+        }
+        return new Region(result);
+    }
+
+    private static void removeReadScores(Expr expr, Set<ScoreSlot> overwritten) {
+        if (expr == null || overwritten.isEmpty()) return;
+        switch (expr) {
+            case Expr.Load ld -> {
+                if (ld.loc() instanceof StateLoc.Score sc) overwritten.remove(sc.slot());
+            }
+            case Expr.HasState hs -> {
+                if (hs.loc() instanceof StateLoc.Score sc) overwritten.remove(sc.slot());
+            }
+            case Expr.Unary u -> removeReadScores(u.operand(), overwritten);
+            case Expr.Binary b -> { removeReadScores(b.lhs(), overwritten); removeReadScores(b.rhs(), overwritten); }
+            case Expr.InRange ir -> removeReadScores(ir.value(), overwritten);
+            case Expr.LocalDir ld -> {
+                removeReadScores(ld.yaw(), overwritten); removeReadScores(ld.pitch(), overwritten);
+                removeReadScores(ld.lx(), overwritten); removeReadScores(ld.ly(), overwritten); removeReadScores(ld.lz(), overwritten);
+            }
+            case Expr.Vec3 v -> {
+                removeReadScores(v.x(), overwritten); removeReadScores(v.y(), overwritten); removeReadScores(v.z(), overwritten);
+            }
+            case Expr.Query q -> { for (Expr a : q.args()) removeReadScores(a, overwritten); }
+            default -> {}
+        }
+    }
+
+    private static void collectRegionUsedLocals(Region r, Set<Integer> out) {
+        for (IrOp op : r.ops()) {
+            switch (op) {
+                case IrOp.If g -> { collectExprUsedLocals(g.cond(), out); collectRegionUsedLocals(g.thenBody(), out); collectRegionUsedLocals(g.elseBody(), out); }
+                case IrOp.Switch sw -> {
+                    collectExprUsedLocals(sw.scrutinee(), out);
+                    for (IrOp.SwitchCase sc : sw.cases()) collectRegionUsedLocals(sc.body(), out);
+                    collectRegionUsedLocals(sw.defaultBody(), out);
+                }
+                case IrOp.Loop l -> collectRegionUsedLocals(l.body(), out);
+                case IrOp.Return rOp -> {
+                    if (rOp.value() != null) collectExprUsedLocals(rOp.value(), out);
+                    if (rOp.isRunWrapper()) collectRegionUsedLocals(rOp.runBody(), out);
+                }
+                case IrOp.ForEachEntity f -> collectRegionUsedLocals(f.body(), out);
+                case IrOp.CaptureResult cr -> { collectLocUsedLocals(cr.sink(), out); collectRegionUsedLocals(cr.body(), out); }
+                case IrOp.WriteState ws -> { collectLocUsedLocals(ws.target(), out); collectExprUsedLocals(ws.value(), out); }
+                case IrOp.Call c -> { for (Expr a : c.args()) collectExprUsedLocals(a, out); }
+                case IrOp.Intrinsic intr -> { for (Expr a : intr.args()) collectExprUsedLocals(a, out); }
+                case IrOp.LoopControl ignored -> {}
+            }
+        }
+    }
+
+    private static void collectLocUsedLocals(StateLoc loc, Set<Integer> out) {
+        switch (loc) {
+            case StateLoc.Local l -> {}
+            case StateLoc.EntityField ef -> {
+                if (ef.entity() instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
+            }
+            case StateLoc.EntityTag et -> {
+                if (et.entity() instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
+            }
+            case StateLoc.EntityPath ep -> {
+                if (ep.entity() instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
+            }
+            default -> {}
+        }
+    }
+
+    private static void collectExprUsedLocals(Expr expr, Set<Integer> out) {
+        if (expr == null) return;
+        switch (expr) {
+            case Expr.Load ld -> {
+                if (ld.loc() instanceof StateLoc.Local l) out.add(l.id());
+                else collectLocUsedLocals(ld.loc(), out);
+            }
+            case Expr.HasState hs -> {
+                if (hs.loc() instanceof StateLoc.Local l) out.add(l.id());
+                else collectLocUsedLocals(hs.loc(), out);
+            }
+            case Expr.Const c -> {
+                if (c.value() instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
+            }
+            case Expr.Unary u -> collectExprUsedLocals(u.operand(), out);
+            case Expr.Binary b -> { collectExprUsedLocals(b.lhs(), out); collectExprUsedLocals(b.rhs(), out); }
+            case Expr.InRange ir -> collectExprUsedLocals(ir.value(), out);
+            case Expr.LocalDir ld -> {
+                collectExprUsedLocals(ld.yaw(), out); collectExprUsedLocals(ld.pitch(), out);
+                collectExprUsedLocals(ld.lx(), out); collectExprUsedLocals(ld.ly(), out); collectExprUsedLocals(ld.lz(), out);
+            }
+            case Expr.Vec3 v -> { collectExprUsedLocals(v.x(), out); collectExprUsedLocals(v.y(), out); collectExprUsedLocals(v.z(), out); }
+            case Expr.Query q -> { for (Expr a : q.args()) collectExprUsedLocals(a, out); }
+            default -> {}
+        }
+    }
+}

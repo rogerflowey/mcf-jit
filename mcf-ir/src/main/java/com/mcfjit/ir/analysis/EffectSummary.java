@@ -1,11 +1,11 @@
 package com.mcfjit.ir.analysis;
 
-import com.mcfjit.ir.model.CtxDelta;
+import com.mcfjit.ir.model.StateLoc;
 
 import java.util.Objects;
 
 /**
- * 6-domain orthogonal effect lattice for SemanticIR analyses and optimization legality:
+ * 6-domain orthogonal effect lattice for Orthogonal IR v2 analyses and optimization legality:
  * <ol>
  *   <li>5D Execution context ({@code ctxReadMask}, {@code ctxWriteMask})</li>
  *   <li>Scoreboards ({@link ScoreEffect}: {@code dummy} vs {@code criterion})</li>
@@ -33,10 +33,10 @@ public record EffectSummary(
     /**
      * Non-mutating visual/audio client feedback ({@code particle}, {@code playsound}, {@code tellraw}, {@code title}):
      * {@code opaqueWorldBarrier = false} and zero score/storage/entity/block writes, so it does NOT break
-     * {@code SlotPromotion}, {@code TailLoop}, {@code ForkScopeFusion}, or {@code EntityFieldBatchWrite}.
+     * {@code Mem2Reg}, {@code Loop}, {@code ForEachFusion}, or {@code RedundantFenceElim}.
      */
     public static final EffectSummary AUDIO_VISUAL_ONLY = new EffectSummary(
-            CtxDelta.CTX_POS | CtxDelta.CTX_ROT | CtxDelta.CTX_DIM | CtxDelta.CTX_EXECUTOR,
+            StateLoc.CTX_POS_MASK | StateLoc.CTX_ROT_MASK | StateLoc.CTX_DIM_MASK | StateLoc.CTX_EXECUTOR_MASK,
             0,
             ScoreEffect.NONE,
             StorageEffect.NONE,
@@ -44,7 +44,7 @@ public record EffectSummary(
             false, false, false, false);
 
     public static final EffectSummary OPAQUE_BARRIER = new EffectSummary(
-            CtxDelta.CTX_ALL, 0, ScoreEffect.ALL, StorageEffect.ALL, EntityEffect.ALL,
+            StateLoc.CTX_ALL_MASK, 0, ScoreEffect.ALL, StorageEffect.ALL, EntityEffect.ALL,
             true, true, true, false);
 
     public EffectSummary {

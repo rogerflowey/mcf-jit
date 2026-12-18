@@ -22,9 +22,9 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 /**
- * Standalone {@code .mcfunction} text lifter and datapack loader (directory or {@code .zip}).
- * Supports MC 1.21+ ({@code function/}, {@code tags/function/}, {@code predicate/}) and
- * legacy plural folder names ({@code functions/}, {@code tags/functions/}, {@code predicates/}).
+ * Standalone {@code .mcfunction} text lifter and datapack loader (directory or {@code .zip})
+ * targeting Orthogonal Minimal Core IR v2 (10 fixed structural {@link IrOp}s + unified
+ * {@link StateLoc} + unified {@link Expr} + declarative {@link OpRegistry}).
  */
 public final class McFunctionParser {
 
@@ -74,7 +74,7 @@ public final class McFunctionParser {
                     hasUnparseableTopControlFlow = true;
                 }
                 for (IrOp op : parsed) {
-                    if (!(op instanceof IrOp.MacroOpaqueLine || op instanceof IrOp.OpaqueCmd)) {
+                    if (!isOpaqueOrMacroTemplate(op)) {
                         hasStructuredOps = true;
                     }
                 }
@@ -87,9 +87,6 @@ public final class McFunctionParser {
             }
         }
 
-        // Only mark DYNAMIC_MACRO when the function has pure top-level unparseable dynamic control flow
-        // (e.g. `$$(cmd)` or `$execute $(subcmd)`) with no structured ops; otherwise keep STRUCTURED_MACRO
-        // (pure or per-line hybrid via IrOp.MacroOpaqueLine)!
         FunctionKind kind = !hasMacroLines
                 ? FunctionKind.PLAIN
                 : ((hasUnparseableTopControlFlow && !hasStructuredOps) ? FunctionKind.DYNAMIC_MACRO : FunctionKind.STRUCTURED_MACRO);
@@ -108,6 +105,12 @@ public final class McFunctionParser {
                 sourceFile != null ? sourceFile : ("data/" + id.namespace() + "/function/" + id.path() + ".mcfunction"),
                 hasMacroLines ? rawTemplateLines : List.of()
         );
+    }
+
+    private static boolean isOpaqueOrMacroTemplate(IrOp op) {
+        return op instanceof IrOp.Intrinsic intr
+                && (intr.desc().category() == OpDesc.OpCategory.MACRO_TEMPLATE
+                || intr.desc().category() == OpDesc.OpCategory.OPAQUE);
     }
 
     /**
@@ -247,7 +250,7 @@ public final class McFunctionParser {
         }
 
         public IrPack build(McFunctionParser parser) {
-            // Pass 1: discover any scoreboard objectives add <name> <criteria> across all files
+            // Pass 1: discover scoreboard objectives add <name> <criteria>
             Map<String, ObjectiveKind> resolvedKinds = new LinkedHashMap<>(objectiveKinds);
             for (FunctionSource src : sources.values()) {
                 for (LogicalLine line : preprocessLines(src.content())) {
@@ -260,7 +263,7 @@ public final class McFunctionParser {
                 }
             }
 
-            // Pass 2: parse all functions with full objective metadata
+            // Pass 2: parse all functions
             IrPack.Builder packBuilder = IrPack.builder();
             for (var e : resolvedKinds.entrySet()) {
                 packBuilder.objectiveKind(e.getKey(), e.getValue());
@@ -271,11 +274,10 @@ public final class McFunctionParser {
                 parsedFns.put(e.getKey(), fn);
             }
 
-            // Pass 3: classify CallParamMacro -> CallDynamicMacro if callee is DYNAMIC_MACRO
+            // Pass 3: classify ParamMacro -> DynamicMacro if callee is DYNAMIC_MACRO
             for (var e : parsedFns.entrySet()) {
                 IrFunction fn = e.getValue();
-                Region linkedBody = relinkMacroCalls(fn.body(), parsedFns);
-                packBuilder.addFunction(fn.withBody(linkedBody));
+                packBuilder.addFunction(fn.withBody(relinkMacroCalls(fn.body(), parsedFns)));
             }
             for (var e : tags.entrySet()) {
                 packBuilder.addFunctionTag(e.getKey(), e.getValue());
@@ -290,34 +292,19 @@ public final class McFunctionParser {
     private static Region relinkMacroCalls(Region region, Map<ResourceId, IrFunction> fns) {
         List<IrOp> out = new ArrayList<>(region.ops().size());
         for (IrOp op : region.ops()) {
-            out.add(relinkOp(op, fns));
+            if (op instanceof IrOp.Call call && call.target() instanceof Callee.ParamMacro pm) {
+                IrFunction callee = fns.get(pm.target());
+                if (callee != null && callee.kind() == FunctionKind.DYNAMIC_MACRO) {
+                    Callee.DynamicMacro dm = new Callee.DynamicMacro(
+                            pm.target(), pm.boundArgNames(), pm.argStorageNs(), pm.argStoragePath(),
+                            pm.argEntityTarget(), pm.argEntityPath());
+                    out.add(new IrOp.Call(dm, call.args(), call.callSiteId(), call.sourceLine()));
+                    continue;
+                }
+            }
+            out.add(op.mapRegions(r -> relinkMacroCalls(r, fns)));
         }
         return new Region(out);
-    }
-
-    private static IrOp relinkOp(IrOp op, Map<ResourceId, IrFunction> fns) {
-        return switch (op) {
-            case IrOp.CtxScope c -> new IrOp.CtxScope(c.delta(), relinkMacroCalls(c.body(), fns), c.sourceLine());
-            case IrOp.ForkScope f -> new IrOp.ForkScope(f.selector(), f.atEntity(), f.snapshotRequired(), f.onRelation(), relinkMacroCalls(f.body(), fns), f.sourceLine());
-            case IrOp.GuardScope g -> new IrOp.GuardScope(g.cond(), g.negated(), relinkMacroCalls(g.thenBody(), fns), relinkMacroCalls(g.elseBody(), fns), g.sourceLine());
-            case IrOp.StoreScope s -> new IrOp.StoreScope(s.mode(), s.target(), relinkMacroCalls(s.body(), fns), s.sourceLine());
-            case IrOp.TailLoop t -> new IrOp.TailLoop(t.continueCond(), t.stepDelta(), t.blockQuotaWeight(), relinkMacroCalls(t.body(), fns), t.propagateReturn(), t.sourceLine());
-            case IrOp.ScoreSwitch sw -> new IrOp.ScoreSwitch(sw.slot(),
-                    sw.cases().stream().map(c -> new IrOp.SwitchCase(c.key(), relinkMacroCalls(c.body(), fns))).toList(),
-                    relinkMacroCalls(sw.defaultBody(), fns), sw.sourceLine());
-            case IrOp.ReturnOp r -> r.isRunWrapper()
-                    ? new IrOp.ReturnOp(r.value(), r.isFail(), true, relinkMacroCalls(r.runBody(), fns), r.sourceLine())
-                    : r;
-            case IrOp.CallParamMacro m -> {
-                IrFunction callee = fns.get(m.target());
-                if (callee != null && callee.kind() == FunctionKind.DYNAMIC_MACRO) {
-                    yield new IrOp.CallDynamicMacro(m.target(), m.argStorageNs(), m.argStoragePath(),
-                            m.argEntityTarget(), m.argEntityPath(), m.boundArgs(), m.callSiteId(), m.sourceLine());
-                }
-                yield m;
-            }
-            default -> op;
-        };
     }
 
     // ---- Command Lifting ----
@@ -338,30 +325,28 @@ public final class McFunctionParser {
         if (tokens.isEmpty()) return List.of();
         String head = tokens.get(0);
 
-        // If command head itself contains $(...), lift as per-line MacroOpaqueLine
         if (containsMacroVar(head)) {
-            return List.of(makeFallback(trimmed, lineNum, isMacroLine, pool));
+            return List.of(makeFallback(trimmed, lineNum, isMacroLine));
         }
 
-        // Non-mutating client visual/audio commands (particle, playsound, tellraw, title)
         VisualAudioKind vaKind = VisualAudioKind.fromVerb(head);
         if (vaKind != null) {
-            return List.of(makeFallback(trimmed, lineNum, isMacroLine, pool));
+            return List.of(makeFallback(trimmed, lineNum, isMacroLine));
         }
 
         try {
             return switch (head) {
-                case "scoreboard" -> parseScoreboard(tokens, trimmed, lineNum, isMacroLine, objKinds, pool, paramTypes);
+                case "scoreboard" -> parseScoreboard(tokens, trimmed, lineNum, isMacroLine, objKinds, paramTypes);
                 case "execute" -> parseExecute(tokens, trimmed, lineNum, isMacroLine, objKinds, pool, paramTypes);
-                case "data" -> parseData(tokens, trimmed, lineNum, isMacroLine, objKinds, pool, paramTypes);
-                case "tp", "teleport" -> parseTeleport(tokens, trimmed, lineNum, isMacroLine, pool, paramTypes);
-                case "tag" -> parseTag(tokens, trimmed, lineNum, isMacroLine, pool);
-                case "function" -> parseFunctionCall(tokens, trimmed, lineNum, isMacroLine, pool, paramTypes);
+                case "data" -> parseData(tokens, trimmed, lineNum, isMacroLine, paramTypes);
+                case "tp", "teleport" -> parseTeleport(tokens, trimmed, lineNum, isMacroLine, paramTypes);
+                case "tag" -> parseTag(tokens, trimmed, lineNum, isMacroLine);
+                case "function" -> parseFunctionCall(tokens, trimmed, lineNum, isMacroLine, paramTypes);
                 case "return" -> parseReturn(tokens, trimmed, lineNum, isMacroLine, objKinds, pool, paramTypes);
-                default -> List.of(makeFallback(trimmed, lineNum, isMacroLine, pool));
+                default -> List.of(makeFallback(trimmed, lineNum, isMacroLine));
             };
         } catch (IllegalArgumentException | IndexOutOfBoundsException ex) {
-            return List.of(makeFallback(trimmed, lineNum, isMacroLine, pool));
+            return List.of(makeFallback(trimmed, lineNum, isMacroLine));
         }
     }
 
@@ -371,22 +356,21 @@ public final class McFunctionParser {
             int line,
             boolean isMacroLine,
             Map<String, ObjectiveKind> objKinds,
-            ConstPool.Builder pool,
             Map<String, MacroParamSchema.MacroParamType> paramTypes
     ) {
         if (t.size() >= 5 && t.get(1).equals("objectives") && t.get(2).equals("add")) {
             String obj = t.get(3);
             String criteria = t.get(4);
             objKinds.putIfAbsent(obj, criteria.equals("dummy") ? ObjectiveKind.DUMMY : ObjectiveKind.CRITERION);
-            return List.of(makeFallback(raw, line, isMacroLine, pool));
+            return List.of(makeFallback(raw, line, isMacroLine));
         }
         if (t.size() < 4 || !t.get(1).equals("players")) {
-            return List.of(makeFallback(raw, line, isMacroLine, pool));
+            return List.of(makeFallback(raw, line, isMacroLine));
         }
         String action = t.get(2);
         String holderRaw = t.get(3);
         if (containsMacroVar(holderRaw) && !(holderRaw.startsWith("$(") && holderRaw.endsWith(")"))) {
-            return List.of(makeFallback(raw, line, isMacroLine, pool));
+            return List.of(makeFallback(raw, line, isMacroLine));
         }
         ScoreHolder holder = ScoreHolder.parse(holderRaw);
         if (holder instanceof ScoreHolder.MacroHolder mh) {
@@ -396,33 +380,50 @@ public final class McFunctionParser {
         if (action.equals("reset")) {
             if (t.size() >= 5) {
                 String obj = t.get(4);
-                if (containsMacroVar(obj)) return List.of(makeFallback(raw, line, isMacroLine, pool));
+                if (containsMacroVar(obj)) return List.of(makeFallback(raw, line, isMacroLine));
                 ScoreSlot slot = makeSlot(holder, obj, objKinds);
-                return List.of(new IrOp.ScoreOp(slot, ScoreArithKind.RESET, ScoreOperand.NONE, line));
+                if (isComplexHolder(holder)) {
+                    return List.of(complexScoreOp(slot, ScoreArithKind.RESET, Expr.ZERO_INT, line));
+                }
+                return List.of(new IrOp.Intrinsic(OpRegistry.SCORE_RESET, List.of(Expr.Const.ofObj(slot)), -1, line));
             }
-            return List.of(makeFallback(raw, line, isMacroLine, pool));
+            return List.of(makeFallback(raw, line, isMacroLine));
         }
 
-        if (t.size() < 5) return List.of(makeFallback(raw, line, isMacroLine, pool));
+        if (t.size() < 5) return List.of(makeFallback(raw, line, isMacroLine));
         String obj = t.get(4);
-        if (containsMacroVar(obj)) return List.of(makeFallback(raw, line, isMacroLine, pool));
+        if (containsMacroVar(obj)) return List.of(makeFallback(raw, line, isMacroLine));
         ScoreSlot dst = makeSlot(holder, obj, objKinds);
+        StateLoc.Score dstLoc = new StateLoc.Score(dst);
+        boolean complexDst = isComplexHolder(holder);
 
         return switch (action) {
-            case "get" -> List.of(new IrOp.ScoreOp(dst, ScoreArithKind.GET, ScoreOperand.NONE, line));
-            case "enable" -> List.of(new IrOp.ScoreOp(dst, ScoreArithKind.ENABLE, ScoreOperand.NONE, line));
+            case "get" -> List.of(complexDst
+                    ? complexScoreOp(dst, ScoreArithKind.GET, Expr.ZERO_INT, line)
+                    : new IrOp.Intrinsic(OpRegistry.SCORE_GET, List.of(Expr.Const.ofObj(dst)), -1, line));
+            case "enable" -> List.of(complexDst
+                    ? complexScoreOp(dst, ScoreArithKind.ENABLE, Expr.ZERO_INT, line)
+                    : new IrOp.Intrinsic(OpRegistry.SCORE_ENABLE, List.of(Expr.Const.ofObj(dst)), -1, line));
             case "set", "add", "remove" -> {
-                if (t.size() < 6) yield List.of(makeFallback(raw, line, isMacroLine, pool));
+                if (t.size() < 6) yield List.of(makeFallback(raw, line, isMacroLine));
                 ScoreArithKind kind = switch (action) {
                     case "set" -> ScoreArithKind.SET;
                     case "add" -> ScoreArithKind.ADD;
                     default -> ScoreArithKind.SUB;
                 };
-                ScoreOperand rhs = parseScoreIntOperand(t.get(5), paramTypes);
-                yield List.of(new IrOp.ScoreOp(dst, kind, rhs, line));
+                Expr rhs = parseScoreIntExpr(t.get(5), paramTypes);
+                if (complexDst) {
+                    yield List.of(complexScoreOp(dst, kind, rhs, line));
+                }
+                Expr val = switch (kind) {
+                    case SET -> rhs;
+                    case ADD -> Expr.add(new Expr.Load(dstLoc, ValueType.INT), rhs, ValueType.INT);
+                    default -> Expr.sub(new Expr.Load(dstLoc, ValueType.INT), rhs, ValueType.INT);
+                };
+                yield List.of(new IrOp.WriteState(dstLoc, val, true, line));
             }
             case "operation" -> {
-                if (t.size() < 8) yield List.of(makeFallback(raw, line, isMacroLine, pool));
+                if (t.size() < 8) yield List.of(makeFallback(raw, line, isMacroLine));
                 String opSym = t.get(5);
                 ScoreArithKind kind = switch (opSym) {
                     case "=" -> ScoreArithKind.ASSIGN;
@@ -438,21 +439,52 @@ public final class McFunctionParser {
                 };
                 String srcHolderRaw = t.get(6);
                 String srcObj = t.get(7);
-                if (containsMacroVar(srcObj)) yield List.of(makeFallback(raw, line, isMacroLine, pool));
-                ScoreSlot src = makeSlot(ScoreHolder.parse(srcHolderRaw), srcObj, objKinds);
-                yield List.of(new IrOp.ScoreOp(dst, kind, new ScoreOperand.SlotRef(src), line));
+                if (containsMacroVar(srcObj)) yield List.of(makeFallback(raw, line, isMacroLine));
+                ScoreHolder srcHolder = ScoreHolder.parse(srcHolderRaw);
+                if (srcHolder instanceof ScoreHolder.MacroHolder mh) {
+                    paramTypes.put(mh.paramName(), MacroParamSchema.MacroParamType.STRING);
+                }
+                ScoreSlot src = makeSlot(srcHolder, srcObj, objKinds);
+                StateLoc.Score srcLoc = new StateLoc.Score(src);
+                Expr srcLoad = new Expr.Load(srcLoc, ValueType.INT);
+                if (complexDst || isComplexHolder(srcHolder)) {
+                    yield List.of(complexScoreOp(dst, kind, srcLoad, line));
+                }
+                yield switch (kind) {
+                    case ASSIGN -> List.of(new IrOp.WriteState(dstLoc, srcLoad, true, line));
+                    case ADD -> List.of(new IrOp.WriteState(dstLoc, Expr.add(new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line));
+                    case SUB -> List.of(new IrOp.WriteState(dstLoc, Expr.sub(new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line));
+                    case MUL -> List.of(new IrOp.WriteState(dstLoc, Expr.mul(new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line));
+                    case MIN -> List.of(new IrOp.WriteState(dstLoc, new Expr.Binary(Expr.BinaryOp.MIN, new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line));
+                    case MAX -> List.of(new IrOp.WriteState(dstLoc, new Expr.Binary(Expr.BinaryOp.MAX, new Expr.Load(dstLoc, ValueType.INT), srcLoad, ValueType.INT), true, line));
+                    case DIV -> List.of(new IrOp.Intrinsic(OpRegistry.SCORE_DIV, List.of(Expr.Const.ofObj(dst), srcLoad), -1, line));
+                    case MOD -> List.of(new IrOp.Intrinsic(OpRegistry.SCORE_MOD, List.of(Expr.Const.ofObj(dst), srcLoad), -1, line));
+                    case SWAP -> List.of(new IrOp.Intrinsic(OpRegistry.SCORE_SWAP, List.of(Expr.Const.ofObj(dst), Expr.Const.ofObj(src)), -1, line));
+                    default -> List.of(makeFallback(raw, line, isMacroLine));
+                };
             }
-            default -> List.of(makeFallback(raw, line, isMacroLine, pool));
+            default -> List.of(makeFallback(raw, line, isMacroLine));
         };
     }
 
-    private ScoreOperand parseScoreIntOperand(String token, Map<String, MacroParamSchema.MacroParamType> paramTypes) {
+    private static boolean isComplexHolder(ScoreHolder h) {
+        return h instanceof ScoreHolder.Selected || h instanceof ScoreHolder.MacroHolder;
+    }
+
+    private static IrOp.Intrinsic complexScoreOp(ScoreSlot dst, ScoreArithKind kind, Expr rhsExpr, int line) {
+        return new IrOp.Intrinsic(
+                OpRegistry.SCORE_OP_COMPLEX,
+                List.of(Expr.Const.ofObj(dst), Expr.Const.ofInt(kind.ordinal()), Expr.Const.ofObj(rhsExpr)),
+                -1, line);
+    }
+
+    private Expr parseScoreIntExpr(String token, Map<String, MacroParamSchema.MacroParamType> paramTypes) {
         if (token.startsWith("$(") && token.endsWith(")")) {
             String p = token.substring(2, token.length() - 1);
             paramTypes.put(p, MacroParamSchema.MacroParamType.INT);
-            return new ScoreOperand.MacroParam(p);
+            return new Expr.MacroArg(p, ValueType.INT);
         }
-        return new ScoreOperand.ConstInt(Integer.parseInt(token));
+        return Expr.Const.ofInt(Integer.parseInt(token));
     }
 
     private List<IrOp> parseExecute(
@@ -471,7 +503,7 @@ public final class McFunctionParser {
         while (i < t.size()) {
             String kw = t.get(i);
             if (containsMacroVar(kw)) {
-                return List.of(makeFallback(raw, line, isMacroLine, pool));
+                return List.of(makeFallback(raw, line, isMacroLine));
             }
             switch (kw) {
                 case "run" -> {
@@ -481,101 +513,241 @@ public final class McFunctionParser {
                 }
                 case "as" -> {
                     String selRaw = t.get(++i);
-                    if (containsMacroVar(selRaw)) return List.of(makeFallback(raw, line, isMacroLine, pool));
+                    if (containsMacroVar(selRaw)) return List.of(makeFallback(raw, line, isMacroLine));
                     SelectorPlan sel = SelectorPlan.parse(selRaw);
-                    frames.add(body -> new IrOp.ForkScope(sel, false, true, null, body, line));
+                    int elemLocal = localSeq.getAndIncrement();
+                    frames.add(body -> {
+                        List<IrOp> inner = new ArrayList<>(body.ops().size() + 1);
+                        inner.add(new IrOp.WriteState(
+                                StateLoc.CTX_EXECUTOR,
+                                new Expr.Load(new StateLoc.Local(elemLocal, ValueType.ENTITY), ValueType.ENTITY),
+                                false, line));
+                        inner.addAll(body.ops());
+                        return Region.of(new IrOp.ForEachEntity(sel, null, elemLocal, new Region(inner), line));
+                    });
                     i++;
                 }
                 case "at" -> {
                     String selRaw = t.get(++i);
-                    if (containsMacroVar(selRaw)) return List.of(makeFallback(raw, line, isMacroLine, pool));
+                    if (containsMacroVar(selRaw)) return List.of(makeFallback(raw, line, isMacroLine));
                     SelectorPlan sel = SelectorPlan.parse(selRaw);
                     if (sel.isSelfOnly()) {
-                        frames.add(body -> new IrOp.CtxScope(CtxDelta.atEntity(EntityRef.SELF), body, line));
+                        frames.add(body -> wrapCtxWrites(
+                                List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z, StateLoc.CTX_YAW, StateLoc.CTX_PITCH),
+                                List.of(
+                                        new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_X), ValueType.DOUBLE),
+                                        new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Y), ValueType.DOUBLE),
+                                        new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Z), ValueType.DOUBLE),
+                                        new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.ROT_YAW), ValueType.FLOAT),
+                                        new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.ROT_PITCH), ValueType.FLOAT)
+                                ), body, line));
                     } else if (sel.isSingleEntity()) {
-                        frames.add(body -> new IrOp.CtxScope(CtxDelta.atEntity(new EntityRef.SingleSelector(sel)), body, line));
+                        int eLocal = localSeq.getAndIncrement();
+                        EntityRef eRef = new EntityRef.EntityLocal(eLocal, false);
+                        frames.add(body -> {
+                            Region guardedBody = wrapCtxWrites(
+                                    List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z, StateLoc.CTX_YAW, StateLoc.CTX_PITCH),
+                                    List.of(
+                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_X), ValueType.DOUBLE),
+                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Y), ValueType.DOUBLE),
+                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Z), ValueType.DOUBLE),
+                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_YAW), ValueType.FLOAT),
+                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_PITCH), ValueType.FLOAT)
+                                    ), body, line);
+                            IrOp resolve = new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY,
+                                    List.of(Expr.Const.ofObj(new EntityRef.SingleSelector(sel))), eLocal, line);
+                            Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL,
+                                    new Expr.Load(new StateLoc.Local(eLocal, ValueType.ENTITY), ValueType.ENTITY), ValueType.BOOL);
+                            IrOp guard = new IrOp.If(notNull, guardedBody, Region.EMPTY, false, line);
+                            return Region.of(resolve, guard);
+                        });
                     } else {
-                        frames.add(body -> new IrOp.ForkScope(sel, true, true, null, body, line));
+                        int elemLocal = localSeq.getAndIncrement();
+                        EntityRef eRef = new EntityRef.EntityLocal(elemLocal, false);
+                        frames.add(body -> {
+                            Region iterBody = wrapCtxWrites(
+                                    List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z, StateLoc.CTX_YAW, StateLoc.CTX_PITCH),
+                                    List.of(
+                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_X), ValueType.DOUBLE),
+                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Y), ValueType.DOUBLE),
+                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Z), ValueType.DOUBLE),
+                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_YAW), ValueType.FLOAT),
+                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_PITCH), ValueType.FLOAT)
+                                    ), body, line);
+                            return Region.of(new IrOp.ForEachEntity(sel, null, elemLocal, iterBody, line));
+                        });
                     }
                     i++;
                 }
                 case "on" -> {
                     String relRaw = t.get(++i);
-                    if (containsMacroVar(relRaw)) return List.of(makeFallback(raw, line, isMacroLine, pool));
+                    if (containsMacroVar(relRaw)) return List.of(makeFallback(raw, line, isMacroLine));
                     EntityRelation rel = EntityRelation.parse(relRaw);
-                    frames.add(body -> new IrOp.ForkScope(SelectorPlan.SELF, false, rel.isMultiTarget(), rel, body, line));
+                    int elemLocal = localSeq.getAndIncrement();
+                    frames.add(body -> {
+                        List<IrOp> inner = new ArrayList<>(body.ops().size() + 1);
+                        inner.add(new IrOp.WriteState(
+                                StateLoc.CTX_EXECUTOR,
+                                new Expr.Load(new StateLoc.Local(elemLocal, ValueType.ENTITY), ValueType.ENTITY),
+                                false, line));
+                        inner.addAll(body.ops());
+                        return Region.of(new IrOp.ForEachEntity(SelectorPlan.SELF, rel, elemLocal, new Region(inner), line));
+                    });
                     i++;
                 }
                 case "positioned" -> {
                     if (i + 1 < t.size() && t.get(i + 1).equals("as")) {
                         String selRaw = t.get(i + 2);
-                        if (containsMacroVar(selRaw)) return List.of(makeFallback(raw, line, isMacroLine, pool));
+                        if (containsMacroVar(selRaw)) return List.of(makeFallback(raw, line, isMacroLine));
                         SelectorPlan sel = SelectorPlan.parse(selRaw);
-                        frames.add(body -> new IrOp.CtxScope(CtxDelta.positionedAs(EntityRef.fromSelector(sel)), body, line));
+                        if (sel.isSelfOnly()) {
+                            frames.add(body -> wrapCtxWrites(
+                                    List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z),
+                                    List.of(
+                                            new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_X), ValueType.DOUBLE),
+                                            new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Y), ValueType.DOUBLE),
+                                            new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Z), ValueType.DOUBLE)
+                                    ), body, line));
+                        } else {
+                            int eLocal = localSeq.getAndIncrement();
+                            EntityRef eRef = new EntityRef.EntityLocal(eLocal, false);
+                            frames.add(body -> {
+                                Region guarded = wrapCtxWrites(
+                                        List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z),
+                                        List.of(
+                                                new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_X), ValueType.DOUBLE),
+                                                new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Y), ValueType.DOUBLE),
+                                                new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Z), ValueType.DOUBLE)
+                                        ), body, line);
+                                IrOp resolve = new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY,
+                                        List.of(Expr.Const.ofObj(new EntityRef.SingleSelector(sel))), eLocal, line);
+                                Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL,
+                                        new Expr.Load(new StateLoc.Local(eLocal, ValueType.ENTITY), ValueType.ENTITY), ValueType.BOOL);
+                                return Region.of(resolve, new IrOp.If(notNull, guarded, Region.EMPTY, false, line));
+                            });
+                        }
                         i += 3;
                     } else {
                         CoordExpr coord = parseCoord(t.get(i + 1), t.get(i + 2), t.get(i + 3), paramTypes);
-                        frames.add(body -> new IrOp.CtxScope(CtxDelta.positioned(coord), body, line));
+                        Expr[] xyz = coordToExprs(coord);
+                        frames.add(body -> wrapCtxWrites(
+                                List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z),
+                                List.of(xyz[0], xyz[1], xyz[2]), body, line));
                         i += 4;
                     }
                 }
                 case "rotated" -> {
                     if (i + 1 < t.size() && t.get(i + 1).equals("as")) {
                         String selRaw = t.get(i + 2);
-                        if (containsMacroVar(selRaw)) return List.of(makeFallback(raw, line, isMacroLine, pool));
+                        if (containsMacroVar(selRaw)) return List.of(makeFallback(raw, line, isMacroLine));
                         SelectorPlan sel = SelectorPlan.parse(selRaw);
-                        frames.add(body -> new IrOp.CtxScope(CtxDelta.rotatedAs(EntityRef.fromSelector(sel)), body, line));
+                        if (sel.isSelfOnly()) {
+                            frames.add(body -> wrapCtxWrites(
+                                    List.of(StateLoc.CTX_YAW, StateLoc.CTX_PITCH),
+                                    List.of(
+                                            new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.ROT_YAW), ValueType.FLOAT),
+                                            new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.ROT_PITCH), ValueType.FLOAT)
+                                    ), body, line));
+                        } else {
+                            int eLocal = localSeq.getAndIncrement();
+                            EntityRef eRef = new EntityRef.EntityLocal(eLocal, false);
+                            frames.add(body -> {
+                                Region guarded = wrapCtxWrites(
+                                        List.of(StateLoc.CTX_YAW, StateLoc.CTX_PITCH),
+                                        List.of(
+                                                new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_YAW), ValueType.FLOAT),
+                                                new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_PITCH), ValueType.FLOAT)
+                                        ), body, line);
+                                IrOp resolve = new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY,
+                                        List.of(Expr.Const.ofObj(new EntityRef.SingleSelector(sel))), eLocal, line);
+                                Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL,
+                                        new Expr.Load(new StateLoc.Local(eLocal, ValueType.ENTITY), ValueType.ENTITY), ValueType.BOOL);
+                                return Region.of(resolve, new IrOp.If(notNull, guarded, Region.EMPTY, false, line));
+                            });
+                        }
                         i += 3;
                     } else {
                         RotExpr rot = parseRot(t.get(i + 1), t.get(i + 2), paramTypes);
-                        frames.add(body -> new IrOp.CtxScope(CtxDelta.rotated(rot), body, line));
+                        Expr[] yp = rotToExprs(rot);
+                        frames.add(body -> wrapCtxWrites(
+                                List.of(StateLoc.CTX_YAW, StateLoc.CTX_PITCH),
+                                List.of(yp[0], yp[1]), body, line));
                         i += 3;
                     }
                 }
                 case "anchored" -> {
                     String a = t.get(++i);
-                    CtxDelta.AnchorKind kind = a.equals("eyes") ? CtxDelta.AnchorKind.EYES : CtxDelta.AnchorKind.FEET;
-                    frames.add(body -> new IrOp.CtxScope(CtxDelta.anchored(kind), body, line));
+                    AnchorKind kind = a.equals("eyes") ? AnchorKind.EYES : AnchorKind.FEET;
+                    frames.add(body -> wrapCtxWrites(
+                            List.of(StateLoc.CTX_ANCHOR),
+                            List.of(Expr.Const.ofInt(kind.flagBit())), body, line));
                     i++;
                 }
                 case "align" -> {
-                    int mask = CtxDelta.parseAlignMask(t.get(++i));
-                    frames.add(body -> new IrOp.CtxScope(CtxDelta.aligned(mask), body, line));
+                    int mask = StateLoc.parseAlignMask(t.get(++i));
+                    List<StateLoc> slots = new ArrayList<>(3);
+                    List<Expr> vals = new ArrayList<>(3);
+                    if ((mask & StateLoc.ALIGN_X) != 0) {
+                        slots.add(StateLoc.CTX_X);
+                        vals.add(new Expr.Unary(Expr.UnaryOp.FLOOR, new Expr.Load(StateLoc.CTX_X, ValueType.DOUBLE), ValueType.DOUBLE));
+                    }
+                    if ((mask & StateLoc.ALIGN_Y) != 0) {
+                        slots.add(StateLoc.CTX_Y);
+                        vals.add(new Expr.Unary(Expr.UnaryOp.FLOOR, new Expr.Load(StateLoc.CTX_Y, ValueType.DOUBLE), ValueType.DOUBLE));
+                    }
+                    if ((mask & StateLoc.ALIGN_Z) != 0) {
+                        slots.add(StateLoc.CTX_Z);
+                        vals.add(new Expr.Unary(Expr.UnaryOp.FLOOR, new Expr.Load(StateLoc.CTX_Z, ValueType.DOUBLE), ValueType.DOUBLE));
+                    }
+                    frames.add(body -> wrapCtxWrites(slots, vals, body, line));
                     i++;
                 }
                 case "in" -> {
                     ResourceId dim = ResourceId.parse(t.get(++i));
-                    frames.add(body -> new IrOp.CtxScope(CtxDelta.inDimension(dim), body, line));
+                    frames.add(body -> wrapCtxWrites(
+                            List.of(StateLoc.CTX_DIM),
+                            List.of(Expr.Const.ofString(dim.toString())), body, line));
                     i++;
                 }
                 case "if", "unless" -> {
                     boolean negated = kw.equals("unless");
                     String condKind = t.get(++i);
-                    CondExpr cond;
+                    Expr cond;
                     switch (condKind) {
                         case "score" -> {
                             ScoreSlot lhs = makeSlot(ScoreHolder.parse(t.get(++i)), t.get(++i), objKinds);
                             String op = t.get(++i);
                             if (op.equals("matches")) {
                                 ScoreRange range = ScoreRange.parse(t.get(++i));
-                                cond = new CondExpr.ScoreMatches(lhs, range);
+                                cond = Expr.scoreMatches(lhs, range);
                             } else {
                                 CompareOp cmp = CompareOp.parse(op);
                                 ScoreSlot rhs = makeSlot(ScoreHolder.parse(t.get(++i)), t.get(++i), objKinds);
-                                cond = new CondExpr.ScoreCompare(lhs, cmp, rhs);
+                                StateLoc.Score lLoc = new StateLoc.Score(lhs);
+                                StateLoc.Score rLoc = new StateLoc.Score(rhs);
+                                cond = Expr.and(
+                                        new Expr.HasState(lLoc),
+                                        Expr.and(
+                                                new Expr.HasState(rLoc),
+                                                new Expr.Binary(Expr.BinaryOp.fromCompareOp(cmp),
+                                                        new Expr.Load(lLoc, ValueType.INT),
+                                                        new Expr.Load(rLoc, ValueType.INT),
+                                                        ValueType.BOOL)));
                             }
                             i++;
                         }
                         case "entity" -> {
                             String selRaw = t.get(++i);
-                            if (containsMacroVar(selRaw)) return List.of(makeFallback(raw, line, isMacroLine, pool));
-                            cond = new CondExpr.EntityExists(SelectorPlan.parse(selRaw));
+                            if (containsMacroVar(selRaw)) return List.of(makeFallback(raw, line, isMacroLine));
+                            cond = new Expr.Query(OpRegistry.ENTITY_COUNT, List.of(Expr.Const.ofObj(SelectorPlan.parse(selRaw))));
                             i++;
                         }
                         case "block" -> {
                             CoordExpr pos = parseCoord(t.get(i + 1), t.get(i + 2), t.get(i + 3), paramTypes);
                             BlockMatcher matcher = BlockMatcher.parse(t.get(i + 4));
-                            cond = new CondExpr.BlockMatches(pos, matcher);
+                            Expr[] xyz = coordToExprs(pos);
+                            cond = new Expr.Query(OpRegistry.BLOCK_MATCHES,
+                                    List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(matcher)));
                             i += 5;
                         }
                         case "data" -> {
@@ -583,118 +755,202 @@ public final class McFunctionParser {
                             if (dataKind.equals("storage")) {
                                 ResourceId ns = ResourceId.parse(t.get(++i));
                                 CompiledPath path = CompiledPath.parse(t.get(++i));
-                                cond = new CondExpr.StorageExists(ns, path);
+                                cond = new Expr.HasState(new StateLoc.Storage(ns, path));
                             } else if (dataKind.equals("entity")) {
                                 SelectorPlan sel = SelectorPlan.parse(t.get(++i));
                                 CompiledPath path = CompiledPath.parse(t.get(++i));
-                                cond = new CondExpr.EntityDataExists(EntityRef.fromSelector(sel), path);
+                                cond = new Expr.HasState(new StateLoc.EntityPath(EntityRef.fromSelector(sel), path));
                             } else {
-                                return List.of(makeFallback(raw, line, isMacroLine, pool));
+                                return List.of(makeFallback(raw, line, isMacroLine));
                             }
                             i++;
                         }
                         case "predicate" -> {
                             ResourceId predId = ResourceId.parse(t.get(++i));
-                            cond = new CondExpr.PredicateRef(predId);
+                            cond = new Expr.Query(OpRegistry.PREDICATE_EVAL, List.of(Expr.Const.ofObj(predId)));
                             i++;
                         }
                         case "items" -> {
                             String targetKind = t.get(++i);
                             if (targetKind.equals("entity")) {
                                 String selRaw = t.get(++i);
-                                if (containsMacroVar(selRaw)) return List.of(makeFallback(raw, line, isMacroLine, pool));
+                                if (containsMacroVar(selRaw)) return List.of(makeFallback(raw, line, isMacroLine));
                                 String slotSpec = t.get(++i);
                                 String itemPred = t.get(++i);
                                 if (containsMacroVar(slotSpec) || containsMacroVar(itemPred)) {
-                                    return List.of(makeFallback(raw, line, isMacroLine, pool));
+                                    return List.of(makeFallback(raw, line, isMacroLine));
                                 }
-                                cond = new CondExpr.ItemsMatch(false, EntityRef.fromSelector(SelectorPlan.parse(selRaw)), null, slotSpec, itemPred);
+                                cond = new Expr.Query(OpRegistry.ITEMS_MATCH_ENTITY,
+                                        List.of(Expr.Const.ofObj(EntityRef.fromSelector(SelectorPlan.parse(selRaw))),
+                                                Expr.Const.ofString(slotSpec), Expr.Const.ofString(itemPred)));
                                 i++;
                             } else if (targetKind.equals("block")) {
                                 CoordExpr pos = parseCoord(t.get(i + 1), t.get(i + 2), t.get(i + 3), paramTypes);
                                 String slotSpec = t.get(i + 4);
                                 String itemPred = t.get(i + 5);
                                 if (containsMacroVar(slotSpec) || containsMacroVar(itemPred)) {
-                                    return List.of(makeFallback(raw, line, isMacroLine, pool));
+                                    return List.of(makeFallback(raw, line, isMacroLine));
                                 }
-                                cond = new CondExpr.ItemsMatch(true, null, pos, slotSpec, itemPred);
+                                Expr[] xyz = coordToExprs(pos);
+                                cond = new Expr.Query(OpRegistry.ITEMS_MATCH_BLOCK,
+                                        List.of(xyz[0], xyz[1], xyz[2],
+                                                Expr.Const.ofString(slotSpec), Expr.Const.ofString(itemPred)));
                                 i += 6;
                             } else {
-                                return List.of(makeFallback(raw, line, isMacroLine, pool));
+                                return List.of(makeFallback(raw, line, isMacroLine));
                             }
                         }
                         case "loaded" -> {
                             CoordExpr pos = parseCoord(t.get(i + 1), t.get(i + 2), t.get(i + 3), paramTypes);
-                            cond = new CondExpr.Loaded(pos);
+                            Expr[] xyz = coordToExprs(pos);
+                            cond = new Expr.Query(OpRegistry.CHUNK_LOADED, List.of(xyz[0], xyz[1], xyz[2]));
                             i += 4;
                         }
                         case "dimension" -> {
                             String dimRaw = t.get(++i);
-                            if (containsMacroVar(dimRaw)) return List.of(makeFallback(raw, line, isMacroLine, pool));
-                            cond = new CondExpr.InDimension(ResourceId.parse(dimRaw));
+                            if (containsMacroVar(dimRaw)) return List.of(makeFallback(raw, line, isMacroLine));
+                            ResourceId dim = ResourceId.parse(dimRaw);
+                            cond = Expr.eq(new Expr.Load(StateLoc.CTX_DIM, ValueType.STRING), Expr.Const.ofString(dim.toString()));
                             i++;
                         }
                         default -> {
-                            return List.of(makeFallback(raw, line, isMacroLine, pool));
+                            return List.of(makeFallback(raw, line, isMacroLine));
                         }
                     }
-                    final CondExpr finalCond = cond;
-                    frames.add(body -> new IrOp.GuardScope(finalCond, negated, body, Region.EMPTY, line));
+                    final Expr finalCond = negated ? Expr.not(cond) : cond;
+                    frames.add(body -> Region.of(new IrOp.If(finalCond, body, Region.EMPTY, true, line)));
                 }
                 case "store" -> {
                     StoreMode mode = t.get(++i).equals("success") ? StoreMode.SUCCESS : StoreMode.RESULT;
                     String targetKind = t.get(++i);
-                    StoreTarget target;
+                    StateLoc sink;
+                    NumericType numType = NumericType.INT;
+                    double scale = 1.0;
                     switch (targetKind) {
                         case "score" -> {
                             ScoreSlot slot = makeSlot(ScoreHolder.parse(t.get(++i)), t.get(++i), objKinds);
-                            target = new StoreTarget.ScoreTarget(slot);
+                            sink = new StateLoc.Score(slot);
                             i++;
                         }
                         case "storage" -> {
                             ResourceId ns = ResourceId.parse(t.get(++i));
                             CompiledPath path = CompiledPath.parse(t.get(++i));
-                            StoreTarget.NumericType numType = StoreTarget.NumericType.parse(t.get(++i));
-                            double scale = Double.parseDouble(t.get(++i));
-                            target = new StoreTarget.StorageTarget(ns, path, numType, scale);
+                            numType = NumericType.parse(t.get(++i));
+                            scale = Double.parseDouble(t.get(++i));
+                            sink = new StateLoc.Storage(ns, path);
                             i++;
                         }
                         case "entity" -> {
                             SelectorPlan sel = SelectorPlan.parse(t.get(++i));
                             String pathRaw = t.get(++i);
-                            StoreTarget.NumericType numType = StoreTarget.NumericType.parse(t.get(++i));
-                            double scale = Double.parseDouble(t.get(++i));
+                            numType = NumericType.parse(t.get(++i));
+                            scale = Double.parseDouble(t.get(++i));
                             EntityFieldId fieldId = EntityFieldId.fromNbtPath(pathRaw);
                             EntityRef ref = EntityRef.fromSelector(sel);
-                            target = fieldId != null
-                                    ? new StoreTarget.EntityFieldTarget(ref, fieldId, numType, scale)
-                                    : new StoreTarget.EntityPathTarget(ref, CompiledPath.parse(pathRaw), numType, scale);
+                            sink = fieldId != null
+                                    ? new StateLoc.EntityField(ref, fieldId)
+                                    : new StateLoc.EntityPath(ref, CompiledPath.parse(pathRaw));
                             i++;
                         }
                         default -> {
-                            return List.of(makeFallback(raw, line, isMacroLine, pool));
+                            return List.of(makeFallback(raw, line, isMacroLine));
                         }
                     }
-                    final StoreTarget finalTarget = target;
-                    frames.add(body -> new IrOp.StoreScope(mode, finalTarget, body, line));
+                    final StateLoc fSink = sink;
+                    final NumericType fNum = numType;
+                    final double fScale = scale;
+                    frames.add(body -> Region.of(new IrOp.CaptureResult(mode, fSink, fNum, fScale, body, line)));
                 }
                 default -> {
-                    return List.of(makeFallback(raw, line, isMacroLine, pool));
+                    return List.of(makeFallback(raw, line, isMacroLine));
                 }
             }
         }
 
-        // Fold frames right-to-left to preserve EXACT lexical nesting (e.g. if ... store vs store ... if)!
         Region current = leafOps == null ? Region.EMPTY : new Region(leafOps);
         for (int f = frames.size() - 1; f >= 0; f--) {
-            current = Region.of(frames.get(f).wrap(current));
+            current = frames.get(f).wrap(current);
         }
         return current.ops();
     }
 
+    /**
+     * Wraps {@code body} with explicit {@link IrOp#readState} saves, {@link IrOp.WriteState} updates,
+     * and trailing restores targeting 5D {@link StateLoc.Ctx} slots — ZERO {@code CtxScope} op needed!
+     */
+    private Region wrapCtxWrites(List<StateLoc> ctxSlots, List<Expr> newValues, Region body, int line) {
+        int n = ctxSlots.size();
+        int[] saveLocals = new int[n];
+        List<IrOp> ops = new ArrayList<>(n * 3 + body.ops().size());
+        for (int k = 0; k < n; k++) {
+            StateLoc slot = ctxSlots.get(k);
+            int lid = localSeq.getAndIncrement();
+            saveLocals[k] = lid;
+            ops.add(IrOp.readState(slot, lid, slot.valueType(), line));
+        }
+        for (int k = 0; k < n; k++) {
+            ops.add(new IrOp.WriteState(ctxSlots.get(k), newValues.get(k), false, line));
+        }
+        ops.addAll(body.ops());
+        for (int k = n - 1; k >= 0; k--) {
+            StateLoc slot = ctxSlots.get(k);
+            ops.add(new IrOp.WriteState(slot,
+                    new Expr.Load(new StateLoc.Local(saveLocals[k], slot.valueType()), slot.valueType()),
+                    false, line));
+        }
+        return new Region(ops);
+    }
+
     @FunctionalInterface
     private interface ExecuteFrame {
-        IrOp wrap(Region body);
+        Region wrap(Region body);
+    }
+
+    private Expr[] coordToExprs(CoordExpr coord) {
+        if (coord.isPureLocal()) {
+            Expr lx = coordCompVal(coord.x());
+            Expr ly = coordCompVal(coord.y());
+            Expr lz = coordCompVal(coord.z());
+            Expr yaw = new Expr.Load(StateLoc.CTX_YAW, ValueType.FLOAT);
+            Expr pitch = new Expr.Load(StateLoc.CTX_PITCH, ValueType.FLOAT);
+            return new Expr[]{
+                    Expr.add(new Expr.Load(StateLoc.CTX_X, ValueType.DOUBLE), new Expr.LocalDir(0, yaw, pitch, lx, ly, lz), ValueType.DOUBLE),
+                    Expr.add(new Expr.Load(StateLoc.CTX_Y, ValueType.DOUBLE), new Expr.LocalDir(1, yaw, pitch, lx, ly, lz), ValueType.DOUBLE),
+                    Expr.add(new Expr.Load(StateLoc.CTX_Z, ValueType.DOUBLE), new Expr.LocalDir(2, yaw, pitch, lx, ly, lz), ValueType.DOUBLE)
+            };
+        }
+        return new Expr[]{
+                coordAxisExpr(coord.x(), StateLoc.CTX_X),
+                coordAxisExpr(coord.y(), StateLoc.CTX_Y),
+                coordAxisExpr(coord.z(), StateLoc.CTX_Z)
+        };
+    }
+
+    private Expr coordAxisExpr(CoordExpr.CoordComponent c, StateLoc ctxSlot) {
+        Expr val = coordCompVal(c);
+        if (c.kind() == CoordExpr.CoordKind.RELATIVE) {
+            return Expr.add(new Expr.Load(ctxSlot, ValueType.DOUBLE), val, ValueType.DOUBLE);
+        }
+        return val;
+    }
+
+    private Expr coordCompVal(CoordExpr.CoordComponent c) {
+        return c.isMacro() ? new Expr.MacroArg(c.macroParam(), ValueType.DOUBLE) : Expr.Const.ofDouble(c.value());
+    }
+
+    private Expr[] rotToExprs(RotExpr rot) {
+        return new Expr[]{
+                rotAxisExpr(rot.yaw(), StateLoc.CTX_YAW),
+                rotAxisExpr(rot.pitch(), StateLoc.CTX_PITCH)
+        };
+    }
+
+    private Expr rotAxisExpr(RotExpr.RotComponent c, StateLoc ctxSlot) {
+        Expr val = c.isMacro() ? new Expr.MacroArg(c.macroParam(), ValueType.FLOAT) : Expr.Const.ofFloat(c.value());
+        if (c.relative()) {
+            return Expr.add(new Expr.Load(ctxSlot, ValueType.FLOAT), val, ValueType.FLOAT);
+        }
+        return val;
     }
 
     private List<IrOp> parseData(
@@ -702,35 +958,33 @@ public final class McFunctionParser {
             String raw,
             int line,
             boolean isMacroLine,
-            Map<String, ObjectiveKind> objKinds,
-            ConstPool.Builder pool,
             Map<String, MacroParamSchema.MacroParamType> paramTypes
     ) {
-        if (t.size() < 4) return List.of(makeFallback(raw, line, isMacroLine, pool));
+        if (t.size() < 4) return List.of(makeFallback(raw, line, isMacroLine));
         String action = t.get(1);
         String targetType = t.get(2);
 
         if (targetType.equals("storage")) {
-            if (containsMacroVar(t.get(3))) return List.of(makeFallback(raw, line, isMacroLine, pool));
+            if (containsMacroVar(t.get(3))) return List.of(makeFallback(raw, line, isMacroLine));
             ResourceId ns = ResourceId.parse(t.get(3));
             return switch (action) {
                 case "get" -> {
-                    if (t.size() >= 5 && containsMacroVar(t.get(4))) yield List.of(makeFallback(raw, line, isMacroLine, pool));
+                    if (t.size() >= 5 && containsMacroVar(t.get(4))) yield List.of(makeFallback(raw, line, isMacroLine));
                     CompiledPath path = t.size() >= 5 ? CompiledPath.parse(t.get(4)) : CompiledPath.ROOT;
                     double scale = t.size() >= 6 ? Double.parseDouble(t.get(5)) : 1.0;
-                    yield List.of(new IrOp.StorageOp(ns, path, StorageOpKind.GET, NbtValueExpr.NONE, scale, line));
+                    yield List.of(storageOp(ns, path, StorageOpKind.GET, NbtValueExpr.NONE, scale, line));
                 }
                 case "remove" -> {
-                    if (containsMacroVar(t.get(4))) yield List.of(makeFallback(raw, line, isMacroLine, pool));
+                    if (containsMacroVar(t.get(4))) yield List.of(makeFallback(raw, line, isMacroLine));
                     CompiledPath path = CompiledPath.parse(t.get(4));
-                    yield List.of(new IrOp.StorageOp(ns, path, StorageOpKind.REMOVE, NbtValueExpr.NONE, 1.0, line));
+                    yield List.of(storageOp(ns, path, StorageOpKind.REMOVE, NbtValueExpr.NONE, 1.0, line));
                 }
                 case "merge" -> {
                     NbtValueExpr val = parseNbtValueExpr(joinTokens(t, 4), paramTypes);
-                    yield List.of(new IrOp.StorageOp(ns, CompiledPath.ROOT, StorageOpKind.MERGE, val, 1.0, line));
+                    yield List.of(storageOp(ns, CompiledPath.ROOT, StorageOpKind.MERGE, val, 1.0, line));
                 }
                 case "modify" -> {
-                    if (t.size() < 7 || containsMacroVar(t.get(4))) yield List.of(makeFallback(raw, line, isMacroLine, pool));
+                    if (t.size() < 7 || containsMacroVar(t.get(4))) yield List.of(makeFallback(raw, line, isMacroLine));
                     CompiledPath path = CompiledPath.parse(t.get(4));
                     StorageOpKind kind = switch (t.get(5)) {
                         case "set" -> StorageOpKind.SET;
@@ -747,27 +1001,27 @@ public final class McFunctionParser {
                         String fromType = t.get(7);
                         if (fromType.equals("storage")) {
                             if (containsMacroVar(t.get(8)) || (t.size() >= 10 && containsMacroVar(t.get(9)))) {
-                                yield List.of(makeFallback(raw, line, isMacroLine, pool));
+                                yield List.of(makeFallback(raw, line, isMacroLine));
                             }
                             ResourceId srcNs = ResourceId.parse(t.get(8));
                             CompiledPath srcPath = t.size() >= 10 ? CompiledPath.parse(t.get(9)) : CompiledPath.ROOT;
                             val = new NbtValueExpr.FromStorage(srcNs, srcPath);
                         } else if (fromType.equals("entity")) {
                             if (containsMacroVar(t.get(8)) || (t.size() >= 10 && containsMacroVar(t.get(9)))) {
-                                yield List.of(makeFallback(raw, line, isMacroLine, pool));
+                                yield List.of(makeFallback(raw, line, isMacroLine));
                             }
                             SelectorPlan sel = SelectorPlan.parse(t.get(8));
                             CompiledPath srcPath = t.size() >= 10 ? CompiledPath.parse(t.get(9)) : CompiledPath.ROOT;
                             val = new NbtValueExpr.FromEntity(EntityRef.fromSelector(sel), srcPath);
                         } else {
-                            yield List.of(makeFallback(raw, line, isMacroLine, pool));
+                            yield List.of(makeFallback(raw, line, isMacroLine));
                         }
                     } else {
-                        yield List.of(makeFallback(raw, line, isMacroLine, pool));
+                        yield List.of(makeFallback(raw, line, isMacroLine));
                     }
-                    yield List.of(new IrOp.StorageOp(ns, path, kind, val, 1.0, line));
+                    yield List.of(storageOp(ns, path, kind, val, 1.0, line));
                 }
-                default -> List.of(makeFallback(raw, line, isMacroLine, pool));
+                default -> List.of(makeFallback(raw, line, isMacroLine));
             };
         }
 
@@ -779,74 +1033,85 @@ public final class McFunctionParser {
                 paramTypes.putIfAbsent(pname, MacroParamSchema.MacroParamType.STRING);
                 ref = new EntityRef.MacroEntity(pname);
             } else if (containsMacroVar(targetTok)) {
-                return List.of(makeFallback(raw, line, isMacroLine, pool));
+                return List.of(makeFallback(raw, line, isMacroLine));
             } else {
-                SelectorPlan sel = SelectorPlan.parse(targetTok);
-                ref = EntityRef.fromSelector(sel);
+                ref = EntityRef.fromSelector(SelectorPlan.parse(targetTok));
             }
             return switch (action) {
                 case "get" -> {
-                    if (t.size() < 5 || containsMacroVar(t.get(4))) yield List.of(makeFallback(raw, line, isMacroLine, pool));
+                    if (t.size() < 5 || containsMacroVar(t.get(4))) yield List.of(makeFallback(raw, line, isMacroLine));
                     EntityFieldId field = EntityFieldId.fromNbtPath(t.get(4));
-                    if (field == null) yield List.of(makeFallback(raw, line, isMacroLine, pool));
+                    if (field == null) yield List.of(makeFallback(raw, line, isMacroLine));
                     double scale = t.size() >= 6 ? Double.parseDouble(t.get(5)) : 1.0;
-                    yield List.of(new IrOp.EntityFieldRead(ref, field, localSeq.getAndIncrement(), scale, line));
+                    yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_FIELD_READ,
+                            List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(field), Expr.Const.ofDouble(scale)),
+                            localSeq.getAndIncrement(), line));
                 }
                 case "modify" -> {
                     if (t.size() < 8 || !t.get(5).equals("set") || containsMacroVar(t.get(4))) {
-                        yield List.of(makeFallback(raw, line, isMacroLine, pool));
+                        yield List.of(makeFallback(raw, line, isMacroLine));
                     }
                     EntityFieldId field = EntityFieldId.fromNbtPath(t.get(4));
-                    if (field == null) yield List.of(makeFallback(raw, line, isMacroLine, pool));
+                    if (field == null) yield List.of(makeFallback(raw, line, isMacroLine));
+                    Expr valExpr;
                     if (t.get(6).equals("value")) {
-                        ValueExpr val = parseEntityFieldValueExpr(field, joinTokens(t, 7), paramTypes);
-                        yield List.of(new IrOp.EntityFieldWrite(ref, field, val, line));
-                    }
-                    if (t.get(6).equals("from") && t.size() >= 9 && t.get(7).equals("storage")) {
+                        valExpr = parseEntityFieldExpr(field, joinTokens(t, 7), paramTypes);
+                    } else if (t.get(6).equals("from") && t.size() >= 9 && t.get(7).equals("storage")) {
                         ResourceId srcNs = ResourceId.parse(t.get(8));
                         CompiledPath srcPath = t.size() >= 10 ? CompiledPath.parse(t.get(9)) : CompiledPath.ROOT;
-                        yield List.of(new IrOp.EntityFieldWrite(ref, field, new ValueExpr.StorageRead(srcNs, srcPath, 1.0), line));
+                        valExpr = new Expr.Load(new StateLoc.Storage(srcNs, srcPath), ValueType.NBT);
+                    } else {
+                        yield List.of(makeFallback(raw, line, isMacroLine));
                     }
-                    yield List.of(makeFallback(raw, line, isMacroLine, pool));
+                    // Emit decoupled WriteState(EntityField) + explicit ENTITY_SYNC fence!
+                    yield List.of(
+                            new IrOp.WriteState(new StateLoc.EntityField(ref, field), valExpr, true, line),
+                            new IrOp.Intrinsic(OpRegistry.ENTITY_SYNC, List.of(Expr.Const.ofObj(ref)), -1, line)
+                    );
                 }
                 case "merge" -> {
                     String snbt = joinTokens(t, 4);
                     NbtValueExpr parsed = parseNbtValueExpr(snbt, paramTypes);
                     List<IrOp> writes = liftEntityMergeCompound(ref, parsed, line);
-                    if (writes == null || writes.isEmpty()) yield List.of(makeFallback(raw, line, isMacroLine, pool));
+                    if (writes == null || writes.isEmpty()) yield List.of(makeFallback(raw, line, isMacroLine));
                     yield writes;
                 }
-                default -> List.of(makeFallback(raw, line, isMacroLine, pool));
+                default -> List.of(makeFallback(raw, line, isMacroLine));
             };
         }
-        return List.of(makeFallback(raw, line, isMacroLine, pool));
+        return List.of(makeFallback(raw, line, isMacroLine));
+    }
+
+    private static IrOp.Intrinsic storageOp(ResourceId ns, CompiledPath path, StorageOpKind kind, NbtValueExpr val, double scale, int line) {
+        return new IrOp.Intrinsic(OpRegistry.STORAGE_ACCESS,
+                List.of(Expr.Const.ofObj(ns), Expr.Const.ofObj(path), Expr.Const.ofInt(kind.ordinal()),
+                        Expr.Const.ofObj(val), Expr.Const.ofDouble(scale)),
+                -1, line);
     }
 
     private List<IrOp> liftEntityMergeCompound(EntityRef ref, NbtValueExpr expr, int line) {
-        List<IrOp> writes = new ArrayList<>();
+        List<Map.Entry<EntityFieldId, Expr>> pairs = new ArrayList<>();
         if (expr instanceof NbtValueExpr.Literal lit && lit.value() instanceof NbtValue.NbtCompound cmp) {
             NbtValue.NbtCompound residual = new NbtValue.NbtCompound();
             for (var e : cmp.entries().entrySet()) {
                 EntityFieldId field = EntityFieldId.fromNbtPath(e.getKey());
                 if (field != null) {
-                    writes.add(new IrOp.EntityFieldWrite(ref, field, nbtToValueExpr(field, e.getValue()), line));
+                    pairs.add(Map.entry(field, nbtToExpr(field, e.getValue())));
                 } else {
                     residual.put(e.getKey(), e.getValue());
                 }
             }
             if (!residual.entries().isEmpty()) {
-                writes.add(new IrOp.EntityFieldWrite(ref, EntityFieldId.CUSTOM_MERGE, new ValueExpr.NbtConst(residual), line));
+                pairs.add(Map.entry(EntityFieldId.CUSTOM_MERGE, Expr.Const.ofNbt(residual)));
             }
-            return writes;
-        }
-        if (expr instanceof NbtValueExpr.MacroTemplateCompound cmp) {
+        } else if (expr instanceof NbtValueExpr.MacroTemplateCompound cmp) {
             NbtValue.NbtCompound residualLit = new NbtValue.NbtCompound();
             for (var e : cmp.entries().entrySet()) {
                 EntityFieldId field = EntityFieldId.fromNbtPath(e.getKey());
                 if (field != null) {
-                    ValueExpr v = nbtExprToValueExpr(field, e.getValue());
+                    Expr v = nbtExprToExpr(field, e.getValue());
                     if (v == null) return null;
-                    writes.add(new IrOp.EntityFieldWrite(ref, field, v, line));
+                    pairs.add(Map.entry(field, v));
                 } else if (e.getValue() instanceof NbtValueExpr.Literal lit) {
                     residualLit.put(e.getKey(), lit.value());
                 } else {
@@ -854,22 +1119,49 @@ public final class McFunctionParser {
                 }
             }
             if (!residualLit.entries().isEmpty()) {
-                writes.add(new IrOp.EntityFieldWrite(ref, EntityFieldId.CUSTOM_MERGE, new ValueExpr.NbtConst(residualLit), line));
+                pairs.add(Map.entry(EntityFieldId.CUSTOM_MERGE, Expr.Const.ofNbt(residualLit)));
             }
-            return writes;
+        } else {
+            return null;
         }
-        return null;
+        if (pairs.isEmpty()) return null;
+
+        // If target is non-self (e.g. @n[type=shulker] or $(bone0)), resolve entity ONCE into a local!
+        if (!(ref instanceof EntityRef.Self)) {
+            int eLocal = localSeq.getAndIncrement();
+            EntityRef localRef = new EntityRef.EntityLocal(eLocal, false);
+            List<IrOp> inner = new ArrayList<>(pairs.size() * 2);
+            for (int idx = 0; idx < pairs.size(); idx++) {
+                var p = pairs.get(idx);
+                inner.add(new IrOp.WriteState(new StateLoc.EntityField(localRef, p.getKey()), p.getValue(), idx == 0, line));
+                inner.add(new IrOp.Intrinsic(OpRegistry.ENTITY_LOCAL_SYNC,
+                        List.of(new Expr.Load(new StateLoc.Local(eLocal, ValueType.ENTITY), ValueType.ENTITY)), -1, line));
+            }
+            IrOp resolve = new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY, List.of(Expr.Const.ofObj(ref)), eLocal, line);
+            Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL,
+                    new Expr.Load(new StateLoc.Local(eLocal, ValueType.ENTITY), ValueType.ENTITY), ValueType.BOOL);
+            return List.of(resolve, new IrOp.If(notNull, new Region(inner), Region.EMPTY, false, line));
+        }
+
+        // Self target: emit each WriteState + explicit ENTITY_SYNC (RedundantFenceElimPass coalesces to 1 sync!)
+        List<IrOp> ops = new ArrayList<>(pairs.size() * 2);
+        for (int idx = 0; idx < pairs.size(); idx++) {
+            var p = pairs.get(idx);
+            ops.add(new IrOp.WriteState(new StateLoc.EntityField(EntityRef.SELF, p.getKey()), p.getValue(), idx == 0, line));
+            ops.add(new IrOp.Intrinsic(OpRegistry.ENTITY_SYNC, List.of(Expr.Const.ofObj(EntityRef.SELF)), -1, line));
+        }
+        return ops;
     }
 
-    private ValueExpr parseEntityFieldValueExpr(EntityFieldId field, String rawVal, Map<String, MacroParamSchema.MacroParamType> paramTypes) {
+    private Expr parseEntityFieldExpr(EntityFieldId field, String rawVal, Map<String, MacroParamSchema.MacroParamType> paramTypes) {
         String s = rawVal.trim();
         if (s.startsWith("$(") && s.endsWith(")")) {
             String p = s.substring(2, s.length() - 1);
             paramTypes.put(p, fieldParamType(field));
-            return new ValueExpr.MacroParamRef(p);
+            return new Expr.MacroArg(p, fieldValueType(field));
         }
         NbtValueExpr nbtExpr = parseNbtValueExpr(s, paramTypes);
-        ValueExpr v = nbtExprToValueExpr(field, nbtExpr);
+        Expr v = nbtExprToExpr(field, nbtExpr);
         if (v == null) {
             throw new IllegalArgumentException("Unsupported entity field value expression: " + rawVal);
         }
@@ -885,39 +1177,43 @@ public final class McFunctionParser {
         };
     }
 
-    private static ValueExpr nbtToValueExpr(EntityFieldId field, NbtValue v) {
+    private static ValueType fieldValueType(EntityFieldId field) {
+        return new StateLoc.EntityField(EntityRef.SELF, field).valueType();
+    }
+
+    private static Expr nbtToExpr(EntityFieldId field, NbtValue v) {
         return switch (field) {
-            case NO_GRAVITY, INVULNERABLE, SILENT, GLOWING, CUSTOM_NAME_VISIBLE -> new ValueExpr.BoolConst(v.asBoolean());
-            case DISPLAY_INTERPOLATION, DISPLAY_BRIGHTNESS, ON_FIRE -> new ValueExpr.IntConst(v.asInt());
+            case NO_GRAVITY, INVULNERABLE, SILENT, GLOWING, CUSTOM_NAME_VISIBLE -> Expr.Const.ofBool(v.asBoolean());
+            case DISPLAY_INTERPOLATION, DISPLAY_BRIGHTNESS, ON_FIRE -> Expr.Const.ofInt(v.asInt());
             case POS_X, POS_Y, POS_Z, MOTION_X, MOTION_Y, MOTION_Z, HEALTH, ABSORPTION, DISPLAY_VIEW_RANGE, ROT_YAW, ROT_PITCH ->
-                    new ValueExpr.DoubleConst(v.asDouble());
+                    Expr.Const.ofDouble(v.asDouble());
             case POS_XYZ, MOTION_XYZ -> {
                 if (v instanceof NbtValue.NbtList l && l.size() == 3) {
-                    yield new ValueExpr.Vec3Const(l.get(0).asDouble(), l.get(1).asDouble(), l.get(2).asDouble());
+                    yield Expr.Const.ofVec3(l.get(0).asDouble(), l.get(1).asDouble(), l.get(2).asDouble());
                 }
-                yield new ValueExpr.NbtConst(v);
+                yield Expr.Const.ofNbt(v);
             }
             case ROT_YP -> {
                 if (v instanceof NbtValue.NbtList l && l.size() == 2) {
-                    yield new ValueExpr.Vec2Const((float) l.get(0).asDouble(), (float) l.get(1).asDouble());
+                    yield Expr.Const.ofVec2((float) l.get(0).asDouble(), (float) l.get(1).asDouble());
                 }
-                yield new ValueExpr.NbtConst(v);
+                yield Expr.Const.ofNbt(v);
             }
-            default -> new ValueExpr.NbtConst(v);
+            default -> Expr.Const.ofNbt(v);
         };
     }
 
-    private static ValueExpr nbtExprToValueExpr(EntityFieldId field, NbtValueExpr expr) {
+    private static Expr nbtExprToExpr(EntityFieldId field, NbtValueExpr expr) {
         return switch (expr) {
-            case NbtValueExpr.Literal lit -> nbtToValueExpr(field, lit.value());
-            case NbtValueExpr.MacroParam mp -> new ValueExpr.MacroParamRef(mp.paramName());
+            case NbtValueExpr.Literal lit -> nbtToExpr(field, lit.value());
+            case NbtValueExpr.MacroParam mp -> new Expr.MacroArg(mp.paramName(), fieldValueType(field));
             case NbtValueExpr.MacroTemplateList ml -> {
                 if (ml.elements().size() == 3) {
-                    ValueExpr vx = nbtExprToValueExpr(EntityFieldId.POS_X, ml.elements().get(0));
-                    ValueExpr vy = nbtExprToValueExpr(EntityFieldId.POS_Y, ml.elements().get(1));
-                    ValueExpr vz = nbtExprToValueExpr(EntityFieldId.POS_Z, ml.elements().get(2));
+                    Expr vx = nbtExprToExpr(EntityFieldId.POS_X, ml.elements().get(0));
+                    Expr vy = nbtExprToExpr(EntityFieldId.POS_Y, ml.elements().get(1));
+                    Expr vz = nbtExprToExpr(EntityFieldId.POS_Z, ml.elements().get(2));
                     if (vx != null && vy != null && vz != null) {
-                        yield new ValueExpr.MacroVec3(vx, vy, vz);
+                        yield new Expr.Vec3(vx, vy, vz);
                     }
                 }
                 yield null;
@@ -931,38 +1227,42 @@ public final class McFunctionParser {
             String raw,
             int line,
             boolean isMacroLine,
-            ConstPool.Builder pool,
             Map<String, MacroParamSchema.MacroParamType> paramTypes
     ) {
+        EntityRef ref;
+        CoordExpr pos;
+        RotExpr rot = null;
         if (t.size() == 4) {
-            CoordExpr pos = parseCoord(t.get(1), t.get(2), t.get(3), paramTypes);
-            return List.of(new IrOp.TeleportOp(EntityRef.SELF, pos, null, line));
+            ref = EntityRef.SELF;
+            pos = parseCoord(t.get(1), t.get(2), t.get(3), paramTypes);
+        } else if (t.size() == 5) {
+            if (containsMacroVar(t.get(1))) return List.of(makeFallback(raw, line, isMacroLine));
+            ref = EntityRef.fromSelector(SelectorPlan.parse(t.get(1)));
+            pos = parseCoord(t.get(2), t.get(3), t.get(4), paramTypes);
+        } else if (t.size() == 7) {
+            if (containsMacroVar(t.get(1))) return List.of(makeFallback(raw, line, isMacroLine));
+            ref = EntityRef.fromSelector(SelectorPlan.parse(t.get(1)));
+            pos = parseCoord(t.get(2), t.get(3), t.get(4), paramTypes);
+            rot = parseRot(t.get(5), t.get(6), paramTypes);
+        } else {
+            return List.of(makeFallback(raw, line, isMacroLine));
         }
-        if (t.size() == 5) {
-            if (containsMacroVar(t.get(1))) return List.of(makeFallback(raw, line, isMacroLine, pool));
-            SelectorPlan sel = SelectorPlan.parse(t.get(1));
-            CoordExpr pos = parseCoord(t.get(2), t.get(3), t.get(4), paramTypes);
-            return List.of(new IrOp.TeleportOp(EntityRef.fromSelector(sel), pos, null, line));
-        }
-        if (t.size() == 7) {
-            if (containsMacroVar(t.get(1))) return List.of(makeFallback(raw, line, isMacroLine, pool));
-            SelectorPlan sel = SelectorPlan.parse(t.get(1));
-            CoordExpr pos = parseCoord(t.get(2), t.get(3), t.get(4), paramTypes);
-            RotExpr rot = parseRot(t.get(5), t.get(6), paramTypes);
-            return List.of(new IrOp.TeleportOp(EntityRef.fromSelector(sel), pos, rot, line));
-        }
-        return List.of(makeFallback(raw, line, isMacroLine, pool));
+        Expr[] xyz = coordToExprs(pos);
+        Expr[] yp = rot != null ? rotToExprs(rot) : new Expr[]{Expr.ZERO_FLT, Expr.ZERO_FLT};
+        return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_TELEPORT,
+                List.of(Expr.Const.ofObj(ref), xyz[0], xyz[1], xyz[2], yp[0], yp[1], Expr.Const.ofBool(rot != null)),
+                -1, line));
     }
 
-    private List<IrOp> parseTag(List<String> t, String raw, int line, boolean isMacroLine, ConstPool.Builder pool) {
-        if (t.size() < 4) return List.of(makeFallback(raw, line, isMacroLine, pool));
+    private List<IrOp> parseTag(List<String> t, String raw, int line, boolean isMacroLine) {
+        if (t.size() < 4) return List.of(makeFallback(raw, line, isMacroLine));
         String selRaw = t.get(1);
         String action = t.get(2);
         String tag = t.get(3);
-        if (containsMacroVar(selRaw) || containsMacroVar(tag)) return List.of(makeFallback(raw, line, isMacroLine, pool));
-        if (!action.equals("add") && !action.equals("remove")) return List.of(makeFallback(raw, line, isMacroLine, pool));
-        SelectorPlan sel = SelectorPlan.parse(selRaw);
-        return List.of(new IrOp.TagOp(EntityRef.fromSelector(sel), tag, action.equals("add"), line));
+        if (containsMacroVar(selRaw) || containsMacroVar(tag)) return List.of(makeFallback(raw, line, isMacroLine));
+        if (!action.equals("add") && !action.equals("remove")) return List.of(makeFallback(raw, line, isMacroLine));
+        EntityRef ref = EntityRef.fromSelector(SelectorPlan.parse(selRaw));
+        return List.of(new IrOp.WriteState(new StateLoc.EntityTag(ref, tag), Expr.Const.ofBool(action.equals("add")), true, line));
     }
 
     private List<IrOp> parseFunctionCall(
@@ -970,76 +1270,78 @@ public final class McFunctionParser {
             String raw,
             int line,
             boolean isMacroLine,
-            ConstPool.Builder pool,
             Map<String, MacroParamSchema.MacroParamType> paramTypes
     ) {
-        if (t.size() < 2) return List.of(makeFallback(raw, line, isMacroLine, pool));
+        if (t.size() < 2) return List.of(makeFallback(raw, line, isMacroLine));
         String targetRaw = t.get(1);
-        if (containsMacroVar(targetRaw)) return List.of(makeFallback(raw, line, isMacroLine, pool));
+        if (containsMacroVar(targetRaw)) return List.of(makeFallback(raw, line, isMacroLine));
         int csId = callSiteSeq.getAndIncrement();
         if (targetRaw.startsWith("#")) {
-            if (t.size() > 2) return List.of(makeFallback(raw, line, isMacroLine, pool));
-            return List.of(new IrOp.CallTag(ResourceId.parse(targetRaw), csId, line));
+            if (t.size() > 2) return List.of(makeFallback(raw, line, isMacroLine));
+            return List.of(new IrOp.Call(new Callee.Tag(ResourceId.parse(targetRaw)), List.of(), csId, line));
         }
         ResourceId target = ResourceId.parse(targetRaw);
         if (t.size() == 2) {
-            return List.of(new IrOp.CallDirect(target, csId, line));
+            return List.of(new IrOp.Call(new Callee.Direct(target), List.of(), csId, line));
         }
         if (t.get(2).equals("with") && t.size() >= 5) {
             String srcKind = t.get(3);
             if (srcKind.equals("storage")) {
                 if (containsMacroVar(t.get(4)) || (t.size() >= 6 && containsMacroVar(t.get(5)))) {
-                    return List.of(makeFallback(raw, line, isMacroLine, pool));
+                    return List.of(makeFallback(raw, line, isMacroLine));
                 }
                 ResourceId ns = ResourceId.parse(t.get(4));
                 CompiledPath path = t.size() >= 6 ? CompiledPath.parse(t.get(5)) : CompiledPath.ROOT;
-                return List.of(new IrOp.CallParamMacro(target, Map.of(), ns, path, null, null, csId, line));
+                return List.of(new IrOp.Call(new Callee.ParamMacro(target, List.of(), ns, path, null, null), List.of(), csId, line));
             }
             if (srcKind.equals("entity")) {
                 if (containsMacroVar(t.get(4)) || (t.size() >= 6 && containsMacroVar(t.get(5)))) {
-                    return List.of(makeFallback(raw, line, isMacroLine, pool));
+                    return List.of(makeFallback(raw, line, isMacroLine));
                 }
                 SelectorPlan sel = SelectorPlan.parse(t.get(4));
                 CompiledPath path = t.size() >= 6 ? CompiledPath.parse(t.get(5)) : CompiledPath.ROOT;
-                return List.of(new IrOp.CallParamMacro(target, Map.of(), null, null, EntityRef.fromSelector(sel), path, csId, line));
+                return List.of(new IrOp.Call(new Callee.ParamMacro(target, List.of(), null, null, EntityRef.fromSelector(sel), path), List.of(), csId, line));
             }
-            return List.of(makeFallback(raw, line, isMacroLine, pool));
+            return List.of(makeFallback(raw, line, isMacroLine));
         }
         // Inline compound arguments: function ns:fn {x:1.0, y:2.0, val:42}
         String snbt = joinTokens(t, 2);
         NbtValueExpr argExpr = parseNbtValueExpr(snbt, paramTypes);
-        Map<String, ValueExpr> bound = new LinkedHashMap<>();
+        List<String> argNames = new ArrayList<>();
+        List<Expr> argValues = new ArrayList<>();
         if (argExpr instanceof NbtValueExpr.Literal lit && lit.value() instanceof NbtValue.NbtCompound cmp) {
             for (var e : cmp.entries().entrySet()) {
-                bound.put(e.getKey(), literalNbtToArgValue(e.getValue()));
+                argNames.add(e.getKey());
+                argValues.add(literalNbtToArgExpr(e.getValue()));
             }
-            return List.of(new IrOp.CallParamMacro(target, bound, null, null, null, null, csId, line));
+            return List.of(new IrOp.Call(new Callee.ParamMacro(target, argNames, null, null, null, null), argValues, csId, line));
         }
         if (argExpr instanceof NbtValueExpr.MacroTemplateCompound cmp) {
             for (var e : cmp.entries().entrySet()) {
+                argNames.add(e.getKey());
                 if (e.getValue() instanceof NbtValueExpr.Literal l) {
-                    bound.put(e.getKey(), literalNbtToArgValue(l.value()));
+                    argValues.add(literalNbtToArgExpr(l.value()));
                 } else if (e.getValue() instanceof NbtValueExpr.MacroParam mp) {
-                    bound.put(e.getKey(), new ValueExpr.MacroParamRef(mp.paramName()));
+                    argValues.add(new Expr.MacroArg(mp.paramName(), ValueType.OBJECT));
                 } else {
-                    return List.of(makeFallback(raw, line, isMacroLine, pool));
+                    return List.of(makeFallback(raw, line, isMacroLine));
                 }
             }
-            return List.of(new IrOp.CallParamMacro(target, bound, null, null, null, null, csId, line));
+            return List.of(new IrOp.Call(new Callee.ParamMacro(target, argNames, null, null, null, null), argValues, csId, line));
         }
-        return List.of(makeFallback(raw, line, isMacroLine, pool));
+        return List.of(makeFallback(raw, line, isMacroLine));
     }
 
-    private static ValueExpr literalNbtToArgValue(NbtValue v) {
+    private static Expr literalNbtToArgExpr(NbtValue v) {
         return switch (v) {
-            case NbtValue.NbtInt i -> new ValueExpr.IntConst(i.value());
-            case NbtValue.NbtByte b -> new ValueExpr.IntConst(b.value());
-            case NbtValue.NbtShort s -> new ValueExpr.IntConst(s.value());
-            case NbtValue.NbtLong l -> new ValueExpr.IntConst((int) l.value());
-            case NbtValue.NbtDouble d -> new ValueExpr.DoubleConst(d.value());
-            case NbtValue.NbtFloat f -> new ValueExpr.DoubleConst(f.value());
-            case NbtValue.NbtString s -> new ValueExpr.StringConst(s.value());
-            default -> new ValueExpr.NbtConst(v);
+            case NbtValue.NbtInt i -> Expr.Const.ofInt(i.value());
+            case NbtValue.NbtByte b -> Expr.Const.ofInt(b.value());
+            case NbtValue.NbtShort s -> Expr.Const.ofInt(s.value());
+            case NbtValue.NbtLong l -> Expr.Const.ofInt((int) l.value());
+            case NbtValue.NbtDouble d -> Expr.Const.ofDouble(d.value());
+            case NbtValue.NbtFloat f -> Expr.Const.ofDouble(f.value());
+            case NbtValue.NbtString s -> Expr.Const.ofString(s.value());
+            default -> Expr.Const.ofNbt(v);
         };
     }
 
@@ -1052,23 +1354,23 @@ public final class McFunctionParser {
             ConstPool.Builder pool,
             Map<String, MacroParamSchema.MacroParamType> paramTypes
     ) {
-        if (t.size() < 2) return List.of(makeFallback(raw, line, isMacroLine, pool));
+        if (t.size() < 2) return List.of(makeFallback(raw, line, isMacroLine));
         String arg = t.get(1);
         if (arg.equals("fail")) {
-            return List.of(new IrOp.ReturnOp(null, true, false, Region.EMPTY, line));
+            return List.of(new IrOp.Return(null, true, false, Region.EMPTY, line));
         }
         if (arg.equals("run")) {
             String sub = joinTokens(t, 2);
             List<IrOp> inner = parseCommandMulti(sub, line, isMacroLine, objKinds, pool, paramTypes);
-            return List.of(new IrOp.ReturnOp(null, false, true, new Region(inner), line));
+            return List.of(new IrOp.Return(null, false, true, new Region(inner), line));
         }
         if (arg.startsWith("$(") && arg.endsWith(")")) {
             String p = arg.substring(2, arg.length() - 1);
             paramTypes.put(p, MacroParamSchema.MacroParamType.INT);
-            return List.of(new IrOp.ReturnOp(new ValueExpr.MacroParamRef(p), false, false, Region.EMPTY, line));
+            return List.of(new IrOp.Return(new Expr.MacroArg(p, ValueType.INT), false, false, Region.EMPTY, line));
         }
         int v = Integer.parseInt(arg);
-        return List.of(new IrOp.ReturnOp(new ValueExpr.IntConst(v), false, false, Region.EMPTY, line));
+        return List.of(new IrOp.Return(Expr.Const.ofInt(v), false, false, Region.EMPTY, line));
     }
 
     // ---- Helper parsers ----
@@ -1136,20 +1438,25 @@ public final class McFunctionParser {
         return new ScoreSlot(holder, obj, isDummy);
     }
 
-    private static IrOp makeFallback(String rawText, int line, boolean isMacroLine, ConstPool.Builder pool) {
+    private static IrOp makeFallback(String rawText, int line, boolean isMacroLine) {
         String trimmed = rawText.trim();
         int sp = trimmed.indexOf(' ');
         String verb = sp < 0 ? trimmed : trimmed.substring(0, sp);
         VisualAudioKind va = VisualAudioKind.fromVerb(verb);
-        int constId = pool.add(trimmed);
         if (isMacroLine && containsMacroVar(trimmed)) {
             EffectSummary eff = va != null ? EffectSummary.AUDIO_VISUAL_ONLY : EffectSummary.OPAQUE_BARRIER;
-            return new IrOp.MacroOpaqueLine(constId, trimmed, extractMacroVars(trimmed), line, eff);
+            return new IrOp.Intrinsic(OpRegistry.MACRO_TEMPLATE_LINE,
+                    List.of(Expr.Const.ofString(trimmed), Expr.Const.ofObj(extractMacroVars(trimmed)), Expr.Const.ofObj(eff)),
+                    -1, line);
         }
         if (va != null) {
-            return new IrOp.VisualAudioCmd(va, constId, trimmed, line);
+            return new IrOp.Intrinsic(OpRegistry.visualAudioFor(va),
+                    List.of(Expr.Const.ofInt(va.ordinal()), Expr.Const.ofString(trimmed)),
+                    -1, line);
         }
-        return new IrOp.OpaqueCmd(constId, trimmed, line, EffectSummary.OPAQUE_BARRIER);
+        return new IrOp.Intrinsic(OpRegistry.OPAQUE_ACTION,
+                List.of(Expr.Const.ofString(trimmed), Expr.Const.ofObj(EffectSummary.OPAQUE_BARRIER)),
+                -1, line);
     }
 
     private static boolean isTopLevelDynamicControlFlow(String body) {
@@ -1263,10 +1570,6 @@ public final class McFunctionParser {
         return result;
     }
 
-    /**
-     * Splits a command line on whitespace while keeping quoted strings, {@code {...}},
-     * and {@code [...]} intact as single tokens.
-     */
     static List<String> tokenize(String line) {
         List<String> tokens = new ArrayList<>();
         StringBuilder cur = new StringBuilder();

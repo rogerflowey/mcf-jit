@@ -20,7 +20,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Verifies Milestone 2 per-line hybrid macro compilation ({@link IrOp.MacroOpaqueLine}),
+ * Verifies per-line hybrid macro compilation ({@link OpRegistry#MACRO_TEMPLATE_LINE}),
  * static inline-compound monomorphization ({@code function ns:fn {k:v}}),
  * {@code function ns:fn with entity}, and the sharded LRU macro template cache.
  */
@@ -58,14 +58,18 @@ class HybridMacroAndInlineCallTest {
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
 
-        // Verify lowered CFG emitted MacroOpaqueInvoke (one non-barrier for $particle, one barrier for $bossbar)
+        // Verify lowered CFG emitted MACRO_TEMPLATE_LINE intrinsics (one non-barrier for $particle, one barrier for $bossbar)
         long nonBarrierMacroLines = jit.compiledArtifact(fnId).lowered().blocks().stream()
                 .flatMap(b -> b.instructions().stream())
-                .filter(i -> i instanceof LoweredInst.MacroOpaqueInvoke m && !m.isBarrier())
+                .filter(i -> i instanceof LoweredInst.IntrinsicInst ins
+                        && ins.desc() == OpRegistry.MACRO_TEMPLATE_LINE
+                        && !ins.desc().computeEffect(ins.args(), pack).opaqueWorldBarrier())
                 .count();
         long barrierMacroLines = jit.compiledArtifact(fnId).lowered().blocks().stream()
                 .flatMap(b -> b.instructions().stream())
-                .filter(i -> i instanceof LoweredInst.MacroOpaqueInvoke m && m.isBarrier())
+                .filter(i -> i instanceof LoweredInst.IntrinsicInst ins
+                        && ins.desc() == OpRegistry.MACRO_TEMPLATE_LINE
+                        && ins.desc().computeEffect(ins.args(), pack).opaqueWorldBarrier())
                 .count();
         assertEquals(1, nonBarrierMacroLines, "Expected $particle macro line to be non-barrier AUDIO_VISUAL_ONLY");
         assertEquals(1, barrierMacroLines, "Expected $bossbar macro line to be barrier");
@@ -79,7 +83,7 @@ class HybridMacroAndInlineCallTest {
             Map<String, Object> named = Map.of("x", p * 2.0, "y", 64.0 + p, "z", -p * 1.5, "val", 10 + p, "r", 0.25 * p, "tag", "b" + p);
             VanillaReferenceInterpreter.ExecResult ir = interp.execute(
                     fnId, interpWorld, interpExec, 0, 64, 0, 0, 0,
-                    "minecraft:overworld", CtxDelta.AnchorKind.FEET, named,
+                    "minecraft:overworld", AnchorKind.FEET, named,
                     VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
             Object[] bound = jit.bindMacroArgs(fnId, named);
@@ -133,10 +137,10 @@ class HybridMacroAndInlineCallTest {
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(callerId).bytecode());
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(workerId).bytecode());
 
-        // Verify the two inline constant compound calls were pre-packed into ConstPool (staticArgsConstId >= 0)!
+        // Verify the two inline constant compound calls were pre-packed into ConstPool!
         long prepackedCalls = jit.compiledArtifact(callerId).lowered().blocks().stream()
                 .flatMap(b -> b.instructions().stream())
-                .filter(i -> i instanceof LoweredInst.ParamMacroInvoke pm && pm.staticArgsConstId() >= 0)
+                .filter(i -> i instanceof LoweredInst.CallInst ci && ci.prepackedStaticMacroArgs() != null)
                 .count();
         assertEquals(2, prepackedCalls, "Expected both inline constant compound calls to be pre-packed in ConstPool");
 
@@ -173,7 +177,7 @@ class HybridMacroAndInlineCallTest {
 
         Map<String, Object> args = Map.of("bone0", "uuid-bone-0", "bone1", "uuid-bone-1");
         new VanillaReferenceInterpreter(pack).execute(fnId, w1, p, 0, 64, 0, 0, 0,
-                "minecraft:overworld", CtxDelta.AnchorKind.FEET, args,
+                "minecraft:overworld", AnchorKind.FEET, args,
                 VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 
         TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
@@ -181,10 +185,11 @@ class HybridMacroAndInlineCallTest {
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
 
-        // Each bone's merge batched into 1 EntityFieldBatchWrite!
-        assertEquals(2, jit.currentPack().function(fnId).body().ops().size());
-        assertInstanceOf(IrOp.EntityFieldBatchWrite.class, jit.currentPack().function(fnId).body().ops().get(0));
-        assertInstanceOf(IrOp.EntityFieldBatchWrite.class, jit.currentPack().function(fnId).body().ops().get(1));
+        // Each bone's merge resolves entity once, emits WriteState(EntityField), and only 1 ENTITY_LOCAL_SYNC inside its non-null guard!
+        int syncCount = countOpsRecursive(jit.currentPack().function(fnId).body(),
+                op -> op instanceof IrOp.Intrinsic ins
+                        && (ins.desc() == OpRegistry.ENTITY_SYNC || ins.desc() == OpRegistry.ENTITY_LOCAL_SYNC));
+        assertEquals(2, syncCount, "Expected exactly 1 sync fence per bone (2 total)");
 
         w2.resetPerfCounters();
         jit.executeMacro(fnId, new JitExecState(), w2, w2.allEntities().get(0), 0, 64, 0, 0, 0, jit.bindMacroArgs(fnId, args));
@@ -193,5 +198,14 @@ class HybridMacroAndInlineCallTest {
         assertEquals(1, w2.entityById(b0.id()).dirtySyncCount());
         assertEquals(1, w2.entityById(b1.id()).dirtySyncCount());
         assertEquals(2, w2.entityById(b0.id()).displayInterpolation());
+    }
+
+    private static int countOpsRecursive(Region region, java.util.function.Predicate<IrOp> pred) {
+        int n = 0;
+        for (IrOp op : region.ops()) {
+            if (pred.test(op)) n++;
+            for (Region child : op.childRegions()) n += countOpsRecursive(child, pred);
+        }
+        return n;
     }
 }

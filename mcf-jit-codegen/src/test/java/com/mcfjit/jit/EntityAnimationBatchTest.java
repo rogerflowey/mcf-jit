@@ -65,15 +65,23 @@ class EntityAnimationBatchTest {
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
 
-        // Confirm IR fused 4 ForkScopes -> 1 ForkScope(snapshotRequired=false) + 1 EntityFieldBatchWrite(4),
-        // AND dead `at @s` (unused by field writes) was pruned by 5D ContextLivenessAnalysis!
+        // Confirm IR fused 4 ForEachEntity -> 1 ForEachEntity (snapshot=false via SnapshotAnalysis) + 4 writes + 1 ENTITY_SYNC,
+        // AND dead `at @s` Ctx writes were pruned by generic Mem2RegAndDsePass!
         IrFunction optFn = jit.currentPack().function(fnId);
         assertEquals(1, optFn.body().ops().size());
-        IrOp.ForkScope fork = assertInstanceOf(IrOp.ForkScope.class, optFn.body().ops().get(0));
-        assertFalse(fork.atEntity(), "5D liveness should prune dead `at @s` when writes don't read POS/ROT/DIM");
-        assertFalse(fork.snapshotRequired());
-        IrOp.EntityFieldBatchWrite batch = assertInstanceOf(IrOp.EntityFieldBatchWrite.class, fork.body().ops().get(0));
-        assertEquals(4, batch.writes().size());
+        IrOp.ForEachEntity fork = assertInstanceOf(IrOp.ForEachEntity.class, optFn.body().ops().get(0));
+        assertFalse(jit.snapshotAnalysis().requiresSnapshot(fork));
+        boolean hasDeadPos = fork.body().ops().stream()
+                .anyMatch(op -> op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Ctx c && c.slot() != StateLoc.CtxSlot.EXECUTOR);
+        assertFalse(hasDeadPos, "5D liveness + generic DSE must prune dead `at @s` when writes don't read POS/ROT/DIM");
+        long fieldWrites = fork.body().ops().stream()
+                .filter(op -> op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.EntityField)
+                .count();
+        long syncs = fork.body().ops().stream()
+                .filter(op -> op instanceof IrOp.Intrinsic intr && intr.desc().isFence())
+                .count();
+        assertEquals(4, fieldWrites);
+        assertEquals(1, syncs, "RedundantFenceElimPass must reduce 4 ENTITY_SYNCs to 1!");
 
         jitWorld.resetPerfCounters();
         JitExecState state = new JitExecState();
@@ -112,9 +120,11 @@ class EntityAnimationBatchTest {
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
 
-        IrOp.ForkScope fork = assertInstanceOf(IrOp.ForkScope.class, jit.currentPack().function(fnId).body().ops().get(0));
-        assertTrue(fork.atEntity(), "Live `at @s` (read by `if block ~ ~ ~`) MUST merge into ForkScope(atEntity=true)!");
-        assertFalse(fork.snapshotRequired());
+        IrOp.ForEachEntity fork = assertInstanceOf(IrOp.ForEachEntity.class, jit.currentPack().function(fnId).body().ops().get(0));
+        boolean hasLivePos = fork.body().ops().stream()
+                .anyMatch(op -> op instanceof IrOp.WriteState ws && ws.target().equals(StateLoc.CTX_X));
+        assertTrue(hasLivePos, "Live `at @s` POS writes (read by `if block ~ ~ ~`) MUST survive DSE!");
+        assertFalse(jit.snapshotAnalysis().requiresSnapshot(fork));
 
         jit.execute(fnId, new JitExecState(), jitWorld, jitWorld.allEntities().get(0), 0, 64, 0, 0, 0);
         interpWorld.assertEquivalentTo(jitWorld);
@@ -145,11 +155,11 @@ class EntityAnimationBatchTest {
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
 
-        // Negative verification: ForkScopeFusionPass MUST REJECT fusion AND require snapshot on loop 1!
+        // Negative verification: ForEachFusionPass MUST REJECT fusion AND SnapshotAnalysis requires snapshot on loop 1!
         IrFunction optFn = jit.currentPack().function(fnId);
-        assertEquals(2, optFn.body().ops().size(), "Unsafe fusion across tag-mutating ForkScope MUST be rejected!");
-        IrOp.ForkScope first = assertInstanceOf(IrOp.ForkScope.class, optFn.body().ops().get(0));
-        assertTrue(first.snapshotRequired(), "Loop mutating tag=bone MUST snapshot entity list!");
+        assertEquals(2, optFn.body().ops().size(), "Unsafe fusion across tag-mutating ForEachEntity MUST be rejected!");
+        IrOp.ForEachEntity first = assertInstanceOf(IrOp.ForEachEntity.class, optFn.body().ops().get(0));
+        assertTrue(jit.snapshotAnalysis().requiresSnapshot(first), "Loop mutating tag=bone MUST snapshot entity list!");
 
         jitWorld.resetPerfCounters();
         JitExecState state = new JitExecState();

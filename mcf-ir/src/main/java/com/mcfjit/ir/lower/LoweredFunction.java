@@ -1,11 +1,11 @@
 package com.mcfjit.ir.lower;
 
-import com.mcfjit.ir.model.ConstPool;
-import com.mcfjit.ir.model.FunctionKind;
-import com.mcfjit.ir.model.MacroParamSchema;
-import com.mcfjit.ir.model.ResourceId;
+import com.mcfjit.ir.model.*;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -15,13 +15,12 @@ public record LoweredFunction(
         ResourceId id,
         FunctionKind kind,
         List<MacroParamSchema> params,
-        ConstPool constPool,
         String sourceFile,
         List<PromotedSlot> promotedSlots,
-        int tempLocalCount,
+        Map<Integer, ValueType> localTypes,
         int ctxSaveSlotCount,
         int forkLoopCount,
-        int tailLoopCount,
+        int loopCount,
         int liveInCtxMask,
         int exitBlockId,
         List<BasicBlock> blocks,
@@ -32,14 +31,14 @@ public record LoweredFunction(
         Objects.requireNonNull(id, "id");
         Objects.requireNonNull(kind, "kind");
         params = List.copyOf(params == null ? List.of() : params);
-        Objects.requireNonNull(constPool, "constPool");
         Objects.requireNonNull(sourceFile, "sourceFile");
         promotedSlots = List.copyOf(promotedSlots == null ? List.of() : promotedSlots);
+        localTypes = Collections.unmodifiableMap(new LinkedHashMap<>(localTypes == null ? Map.of() : localTypes));
         blocks = List.copyOf(Objects.requireNonNull(blocks, "blocks"));
         rawTemplateLines = List.copyOf(rawTemplateLines == null ? List.of() : rawTemplateLines);
     }
 
-    public int promotedIndexOf(com.mcfjit.ir.model.ScoreSlot slot) {
+    public int promotedIndexOf(ScoreSlot slot) {
         for (PromotedSlot p : promotedSlots) {
             if (p.slot().equals(slot)) return p.promotedIdx();
         }

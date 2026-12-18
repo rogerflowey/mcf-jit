@@ -63,7 +63,7 @@ class StructuredMacroTest {
 
             VanillaReferenceInterpreter.ExecResult ir = interp.execute(
                     fnId, interpWorld, interpExec, 0, 0, 0, 0, 0,
-                    "minecraft:overworld", CtxDelta.AnchorKind.FEET,
+                    "minecraft:overworld", AnchorKind.FEET,
                     Map.of("x", x, "y", y, "z", z, "val", val),
                     VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
 

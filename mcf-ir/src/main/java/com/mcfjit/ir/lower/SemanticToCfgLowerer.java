@@ -3,8 +3,9 @@ package com.mcfjit.ir.lower;
 import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
 import com.mcfjit.ir.analysis.EffectSummary;
+import com.mcfjit.ir.analysis.SelectorAliasAnalysis;
 import com.mcfjit.ir.model.*;
-import com.mcfjit.ir.pass.ScoreSsaAndPromotionPass;
+import com.mcfjit.ir.pass.Mem2RegAndDsePass;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -14,54 +15,54 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Lowers an optimized Layer-1 {@link IrFunction} into a Layer-2 {@link LoweredFunction} CFG:
+ * Lowers an optimized Orthogonal IR v2 {@link IrFunction} into a Layer-2 {@link LoweredFunction} CFG:
  * <ul>
- *   <li>Promotes {@code dummy} named {@link ScoreSlot}s to JVM local {@code int} registers
+ *   <li>Promotes barrier-free {@code dummy} named {@link ScoreSlot}s to JVM local {@code int} registers
  *       (strictly excluding {@code criterion} objectives)</li>
- *   <li>Emits {@link LoweredInst.SlotLoad} at entry and after barriers; emits
- *       {@link LoweredInst.SlotFlush} before opaque barriers, inter-function calls,
- *       selector score queries, and on function exit / quota bailout</li>
- *   <li>Emits lazy {@link LoweredInst.CtxMaterialize} strictly before {@link IrOp.OpaqueCmd}
- *       and {@link IrOp.CallDynamicMacro}</li>
- *   <li>Lowers lexical {@link IrOp.StoreScope} stacks with exact MC 1.20.3+ semantics</li>
- *   <li>Hoists invariant local step vectors for {@link IrOp.TailLoop} when body does not write {@code ROT}</li>
+ *   <li>Reads {@code snapshotRequired} strictly from {@link SelectorAliasAnalysis.SnapshotAnalysis} metadata</li>
+ *   <li>Drives barrier flushing, reloading, and lazy {@link LoweredInst.CtxMaterialize} directly from
+ *       declarative {@link OpDesc} + {@link EffectSummary} — ZERO per-command switch cases!</li>
+ *   <li>Lowers generic {@link IrOp.Loop} + {@link IrOp.LoopControl}, generic {@link IrOp.Switch},
+ *       {@link IrOp.ForEachEntity}, and exact MC 1.20.3+ lexical {@link IrOp.CaptureResult} stacks</li>
  * </ul>
  */
 public final class SemanticToCfgLowerer {
 
     /**
-     * Descriptor stored in {@link ConstPool} for macro invocation sites.
+     * Descriptor stored in {@code ConstPool} for macro invocation sites.
      */
     public record MacroCallDesc(
             ResourceId target,
-            Map<String, ValueExpr> boundArgs,
+            List<String> boundArgNames,
+            List<Expr> boundArgExprs,
             ResourceId argStorageNs,
             CompiledPath argStoragePath,
             EntityRef argEntityTarget,
             CompiledPath argEntityPath,
             List<String> targetParamNames
-    ) {
-        public MacroCallDesc(ResourceId target, Map<String, ValueExpr> boundArgs,
-                             ResourceId argStorageNs, CompiledPath argStoragePath,
-                             List<String> targetParamNames) {
-            this(target, boundArgs, argStorageNs, argStoragePath, null, null, targetParamNames);
-        }
-    }
+    ) {}
 
     private final boolean enableSlotPromotion;
+    private final boolean enableSnapshotElimination;
 
     public SemanticToCfgLowerer() {
-        this(true);
+        this(true, true);
     }
 
     public SemanticToCfgLowerer(boolean enableSlotPromotion) {
+        this(enableSlotPromotion, true);
+    }
+
+    public SemanticToCfgLowerer(boolean enableSlotPromotion, boolean enableSnapshotElimination) {
         this.enableSlotPromotion = enableSlotPromotion;
+        this.enableSnapshotElimination = enableSnapshotElimination;
     }
 
     public LoweredFunction lower(IrFunction fn, IrPack pack) {
         EffectAnalyzer effects = new EffectAnalyzer(pack);
         ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(pack, effects);
-        return lower(fn, pack, effects, liveness);
+        SelectorAliasAnalysis.SnapshotAnalysis snapshots = SelectorAliasAnalysis.analyzeFunctionSnapshots(fn, effects);
+        return lower(fn, pack, effects, liveness, snapshots);
     }
 
     public LoweredFunction lower(
@@ -70,44 +71,46 @@ public final class SemanticToCfgLowerer {
             EffectAnalyzer effects,
             ContextLivenessAnalysis liveness
     ) {
-        ConstPool.Builder pool = fn.constPool().toBuilder();
+        SelectorAliasAnalysis.SnapshotAnalysis snapshots = SelectorAliasAnalysis.analyzeFunctionSnapshots(fn, effects);
+        return lower(fn, pack, effects, liveness, snapshots);
+    }
 
-        // Determine promotable dummy slots (strictly excluding criterion objectives!)
+    public LoweredFunction lower(
+            IrFunction fn,
+            IrPack pack,
+            EffectAnalyzer effects,
+            ContextLivenessAnalysis liveness,
+            SelectorAliasAnalysis.SnapshotAnalysis snapshots
+    ) {
         List<PromotedSlot> promoted = new ArrayList<>();
         Map<ScoreSlot, Integer> promotedMap = new LinkedHashMap<>();
         if (enableSlotPromotion && fn.kind() != FunctionKind.DYNAMIC_MACRO) {
-            List<ScoreSlot> candidates = ScoreSsaAndPromotionPass.analyzePromotableSlots(fn, pack);
+            List<ScoreSlot> candidates = Mem2RegAndDsePass.analyzePromotableSlots(fn, pack);
             for (ScoreSlot slot : candidates) {
-                if (promoted.size() >= 64) break; // 64-bit dirtyMask covers up to 64 promoted slots per function
+                if (promoted.size() >= 64) break;
                 int idx = promoted.size();
                 String holderName = ((ScoreHolder.Named) slot.holder()).name();
-                int hCid = pool.add(holderName);
-                int oCid = pool.add(slot.objective());
-                promoted.add(new PromotedSlot(idx, slot, holderName, slot.objective(), hCid, oCid));
+                promoted.add(new PromotedSlot(idx, slot, holderName, slot.objective()));
                 promotedMap.put(slot, idx);
             }
         }
 
-        Builder ctx = new Builder(fn, pack, pool, promoted, promotedMap, effects);
+        Builder ctx = new Builder(fn, pack, promoted, promotedMap, effects, liveness, snapshots, enableSnapshotElimination);
         int entryId = ctx.newBlock();
         int exitId = ctx.newBlock();
         ctx.exitBlockId = exitId;
 
-        // Entry block: load promoted slots once
         ctx.setCurrent(entryId);
         for (PromotedSlot p : promoted) {
             ctx.emit(new LoweredInst.SlotLoad(p.promotedIdx(), p.slot(), 0));
         }
 
-        // Lower body
         ctx.lowerRegion(fn.body(), false);
 
-        // Fallthrough jumps to exit block
         if (!ctx.isTerminated()) {
             ctx.emit(new LoweredInst.Jump(exitId));
         }
 
-        // Exit block: flush all promoted slots cleanly (handles normal exit, /return, AND quota bailout!)
         ctx.setCurrent(exitId);
         for (PromotedSlot p : promoted) {
             ctx.emit(new LoweredInst.SlotFlush(p.promotedIdx(), p.slot(), 0));
@@ -123,13 +126,12 @@ public final class SemanticToCfgLowerer {
                 fn.id(),
                 fn.kind(),
                 fn.params(),
-                pool.build(),
                 fn.sourceFile(),
                 promoted,
-                ctx.maxTempLocal + 1,
+                ctx.localTypes,
                 ctx.nextCtxSaveSlot,
                 ctx.nextForkLoopId,
-                ctx.nextTailLoopId,
+                ctx.nextLoopId,
                 liveness.liveInMask(fn.id()),
                 exitId,
                 builtBlocks,
@@ -138,41 +140,77 @@ public final class SemanticToCfgLowerer {
         );
     }
 
-    private record ActiveStore(StoreMode mode, StoreTarget target, int promotedIdx, int targetConstId, int sourceLine) {}
+    private record ActiveStore(StoreMode mode, StateLoc sink, NumericType numType, double scale, int promotedIdx, int sourceLine) {}
+    private record LoopTarget(int loopId, int headerBlockId, int exitBlockId, boolean propagateReturn) {}
 
     private static final class Builder {
         final IrFunction fn;
         final IrPack pack;
-        final ConstPool.Builder pool;
         final List<PromotedSlot> promoted;
         final Map<ScoreSlot, Integer> promotedMap;
         final EffectAnalyzer effects;
+        final ContextLivenessAnalysis liveness;
+        final SelectorAliasAnalysis.SnapshotAnalysis snapshots;
+        final boolean enableSnapshotElimination;
 
         final List<List<LoweredInst>> blocks = new ArrayList<>();
         final Deque<ActiveStore> activeStores = new ArrayDeque<>();
+        final Deque<LoopTarget> loopStack = new ArrayDeque<>();
+        final Map<Integer, ValueType> localTypes = new LinkedHashMap<>();
+
         int currentBlock = -1;
         int exitBlockId = -1;
-        int maxTempLocal = 0;
         int nextCtxSaveSlot = 0;
         int nextForkLoopId = 0;
-        int nextTailLoopId = 0;
-        int activeNonPropTailLoopId = -1;
+        int nextLoopId = 0;
         boolean containsOpaqueBarrier = false;
 
         Builder(
                 IrFunction fn,
                 IrPack pack,
-                ConstPool.Builder pool,
                 List<PromotedSlot> promoted,
                 Map<ScoreSlot, Integer> promotedMap,
-                EffectAnalyzer effects
+                EffectAnalyzer effects,
+                ContextLivenessAnalysis liveness,
+                SelectorAliasAnalysis.SnapshotAnalysis snapshots,
+                boolean enableSnapshotElimination
         ) {
             this.fn = fn;
             this.pack = pack;
-            this.pool = pool;
             this.promoted = promoted;
             this.promotedMap = promotedMap;
             this.effects = effects;
+            this.liveness = liveness;
+            this.snapshots = snapshots;
+            this.enableSnapshotElimination = enableSnapshotElimination;
+        }
+
+        void recordLocal(int id, ValueType type) {
+            if (id >= 0 && type != ValueType.VOID) {
+                localTypes.putIfAbsent(id, type);
+            }
+        }
+
+        void recordExprLocals(Expr expr) {
+            if (expr == null) return;
+            switch (expr) {
+                case Expr.Load ld -> {
+                    if (ld.loc() instanceof StateLoc.Local l) recordLocal(l.id(), l.type());
+                }
+                case Expr.HasState hs -> {
+                    if (hs.loc() instanceof StateLoc.Local l) recordLocal(l.id(), l.type());
+                }
+                case Expr.Unary u -> recordExprLocals(u.operand());
+                case Expr.Binary b -> { recordExprLocals(b.lhs()); recordExprLocals(b.rhs()); }
+                case Expr.InRange ir -> recordExprLocals(ir.value());
+                case Expr.LocalDir ld -> {
+                    recordExprLocals(ld.yaw()); recordExprLocals(ld.pitch());
+                    recordExprLocals(ld.lx()); recordExprLocals(ld.ly()); recordExprLocals(ld.lz());
+                }
+                case Expr.Vec3 v -> { recordExprLocals(v.x()); recordExprLocals(v.y()); recordExprLocals(v.z()); }
+                case Expr.Query q -> { for (Expr a : q.args()) recordExprLocals(a); }
+                default -> {}
+            }
         }
 
         int newBlock() {
@@ -181,13 +219,8 @@ public final class SemanticToCfgLowerer {
             return id;
         }
 
-        void setCurrent(int blockId) {
-            this.currentBlock = blockId;
-        }
-
-        void emit(LoweredInst inst) {
-            blocks.get(currentBlock).add(inst);
-        }
+        void setCurrent(int blockId) { this.currentBlock = blockId; }
+        void emit(LoweredInst inst) { blocks.get(currentBlock).add(inst); }
 
         boolean isTerminated() {
             List<LoweredInst> list = blocks.get(currentBlock);
@@ -195,36 +228,27 @@ public final class SemanticToCfgLowerer {
             LoweredInst last = list.get(list.size() - 1);
             return last instanceof LoweredInst.Jump
                     || last instanceof LoweredInst.CondBranch
-                    || last instanceof LoweredInst.ScoreSwitchInst
+                    || last instanceof LoweredInst.SwitchInst
                     || last instanceof LoweredInst.ForkLoopBegin
                     || last instanceof LoweredInst.ForkLoopNext
-                    || last instanceof LoweredInst.TailLoopBegin
-                    || last instanceof LoweredInst.TailLoopStep
                     || last instanceof LoweredInst.BranchIfCalleeReturned
                     || last instanceof LoweredInst.ReturnInst
                     || last instanceof LoweredInst.ExitInst;
         }
 
-        int promotedIdx(ScoreSlot slot) {
-            return promotedMap.getOrDefault(slot, -1);
-        }
+        int promotedIdx(ScoreSlot slot) { return promotedMap.getOrDefault(slot, -1); }
 
         void emitFlushAll(int line) {
-            for (PromotedSlot p : promoted) {
-                emit(new LoweredInst.SlotFlush(p.promotedIdx(), p.slot(), line));
-            }
+            for (PromotedSlot p : promoted) emit(new LoweredInst.SlotFlush(p.promotedIdx(), p.slot(), line));
         }
 
         void emitLoadAll(int line) {
-            for (PromotedSlot p : promoted) {
-                emit(new LoweredInst.SlotLoad(p.promotedIdx(), p.slot(), line));
-            }
+            for (PromotedSlot p : promoted) emit(new LoweredInst.SlotLoad(p.promotedIdx(), p.slot(), line));
         }
 
         void emitStoreCommits(int line) {
-            // Active stores fire from innermost to outermost (matches MC callback chaining!)
             for (ActiveStore s : activeStores) {
-                emit(new LoweredInst.StoreCommit(s.mode(), s.target(), s.promotedIdx(), s.targetConstId(), line));
+                emit(new LoweredInst.StoreCommit(s.mode(), s.sink(), s.numType(), s.scale(), s.promotedIdx(), line));
             }
         }
 
@@ -233,6 +257,13 @@ public final class SemanticToCfgLowerer {
                 emit(new LoweredInst.SetLastResult(false, 0, line));
                 emitStoreCommits(line);
             }
+        }
+
+        int activeNonPropLoopId() {
+            for (LoopTarget lt : loopStack) {
+                if (!lt.propagateReturn()) return lt.loopId();
+            }
+            return -1;
         }
 
         void lowerRegion(Region region, boolean insideReturnRun) {
@@ -247,93 +278,35 @@ public final class SemanticToCfgLowerer {
             int line = op.sourceLine();
 
             switch (op) {
-                case IrOp.CtxScope c -> {
-                    int mask = c.delta().writtenCtxMask();
-                    if (mask == 0) {
-                        lowerRegion(c.body(), insideReturnRun);
-                        return;
-                    }
-                    int saveSlot = nextCtxSaveSlot++;
-                    int deltaCid = pool.add(c.delta());
-                    emit(new LoweredInst.CtxSave(saveSlot, mask, line));
-                    emit(new LoweredInst.CtxApplyDelta(c.delta(), deltaCid, line));
-                    lowerRegion(c.body(), insideReturnRun);
-                    if (!isTerminated()) {
-                        emit(new LoweredInst.CtxRestore(saveSlot, mask, line));
-                    }
-                }
-                case IrOp.ForkScope f -> {
-                    // If selector filters by scores, flush promoted scores so selector sees up-to-date values
-                    if (f.onRelation() == null && f.selector().readsScores() && !promoted.isEmpty()) {
+                case IrOp.If g -> {
+                    recordExprLocals(g.cond());
+                    if (exprNeedsScoreFlush(g.cond()) && !promoted.isEmpty()) {
                         emitFlushAll(line);
                     }
-                    int loopId = nextForkLoopId++;
-                    int saveSlot = nextCtxSaveSlot++;
-                    int saveMask = CtxDelta.CTX_EXECUTOR | (f.atEntity() ? (CtxDelta.CTX_POS | CtxDelta.CTX_ROT | CtxDelta.CTX_DIM) : 0);
-                    int selCid = pool.add(f.selector());
-                    int relCid = f.onRelation() != null ? pool.add(f.onRelation()) : -1;
-
-                    emit(new LoweredInst.CtxSave(saveSlot, saveMask, line));
-                    int bodyBlock = newBlock();
-                    int emptyBlock = newBlock();
-                    int exitBlock = newBlock();
-
-                    emit(new LoweredInst.ForkLoopBegin(loopId, f.selector(), selCid, f.atEntity(), f.snapshotRequired(),
-                            f.onRelation(), relCid, bodyBlock, emptyBlock, exitBlock, line));
-
-                    // Empty branch: 0 entities matched -> fire outer StoreScope failure if any
-                    setCurrent(emptyBlock);
-                    emitFailureCommits(line);
-                    emit(new LoweredInst.Jump(exitBlock, line));
-
-                    // Body branch
-                    setCurrent(bodyBlock);
-                    lowerRegion(f.body(), insideReturnRun);
-                    if (!isTerminated()) {
-                        emit(new LoweredInst.ForkLoopNext(loopId, f.atEntity(), bodyBlock, exitBlock, line));
+                    if (g.countsQuota()) {
+                        emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
                     }
-
-                    // Exit branch
-                    setCurrent(exitBlock);
-                    emit(new LoweredInst.CtxRestore(saveSlot, saveMask, line));
-                }
-                case IrOp.GuardScope g -> {
-                    // Flush promoted scores if condition uses selector with scores or opaque predicate
-                    if (condNeedsScoreFlush(g.cond()) && !promoted.isEmpty()) {
-                        emitFlushAll(line);
-                    }
-                    emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
                     boolean terminalGuard = g.thenBody().isEmpty() && g.elseBody().isEmpty();
-                    int condCid = pool.add(g.cond());
                     int thenBlock = newBlock();
                     int elseBlock = newBlock();
                     int mergeBlock = newBlock();
 
-                    emit(new LoweredInst.CondBranch(g.cond(), condCid, g.negated(), thenBlock, elseBlock, terminalGuard && needResult, line));
+                    emit(new LoweredInst.CondBranch(g.cond(), thenBlock, elseBlock, terminalGuard && needResult, line));
 
-                    // Then branch
                     setCurrent(thenBlock);
                     if (terminalGuard) {
-                        if (needResult) {
-                            emitStoreCommits(line);
-                        }
+                        if (needResult) emitStoreCommits(line);
                         emit(new LoweredInst.Jump(mergeBlock, line));
                     } else {
                         lowerRegion(g.thenBody(), insideReturnRun);
-                        if (!isTerminated()) {
-                            emit(new LoweredInst.Jump(mergeBlock, line));
-                        }
+                        if (!isTerminated()) emit(new LoweredInst.Jump(mergeBlock, line));
                     }
 
-                    // Else branch
                     setCurrent(elseBlock);
                     if (!g.elseBody().isEmpty()) {
                         lowerRegion(g.elseBody(), insideReturnRun);
-                        if (!isTerminated()) {
-                            emit(new LoweredInst.Jump(mergeBlock, line));
-                        }
+                        if (!isTerminated()) emit(new LoweredInst.Jump(mergeBlock, line));
                     } else {
-                        // Condition failed -> notify any OUTER StoreScope (or return run) with (false, 0)!
                         if (needResult) {
                             emit(new LoweredInst.SetLastResult(false, 0, line));
                             emitStoreCommits(line);
@@ -343,304 +316,251 @@ public final class SemanticToCfgLowerer {
 
                     setCurrent(mergeBlock);
                 }
-                case IrOp.StoreScope s -> {
-                    int pIdx = (s.target() instanceof StoreTarget.ScoreTarget st) ? promotedIdx(st.slot()) : -1;
-                    int tCid = pool.add(s.target());
-                    activeStores.push(new ActiveStore(s.mode(), s.target(), pIdx, tCid, line));
-                    lowerRegion(s.body(), insideReturnRun);
-                    activeStores.pop();
-                }
-                case IrOp.TailLoop t -> {
-                    int loopId = nextTailLoopId++;
-                    EffectSummary bodyEff = effects.analyzeRegion(t.body());
-                    // Hoist local step vector `^lx ^ly ^lz` if stepDelta is pure local AND body does NOT write ROT!
-                    boolean hoistLocal = t.stepDelta().isPureLocalStep() && (bodyEff.ctxWriteMask() & CtxDelta.CTX_ROT) == 0;
-                    int deltaCid = pool.add(t.stepDelta());
-
-                    int bodyBlock = newBlock();
-                    int condBlock = newBlock();
-                    int stepBlock = newBlock();
-                    int exitBlock = newBlock();
-
-                    emit(new LoweredInst.TailLoopBegin(loopId, t.stepDelta(), deltaCid, hoistLocal, t.blockQuotaWeight(), bodyBlock, exitBlock, line));
-
-                    setCurrent(bodyBlock);
-                    // Fast-mode batched quota check once per loop iteration (skipped when strictQuota=true, which checks per-command)
-                    emit(new LoweredInst.QuotaCheck(t.blockQuotaWeight(), exitBlockId, false, false, line));
-                    int prevNonProp = activeNonPropTailLoopId;
-                    if (!t.propagateReturn()) activeNonPropTailLoopId = loopId;
-                    lowerRegion(t.body(), false);
-                    activeNonPropTailLoopId = prevNonProp;
-                    if (!isTerminated()) {
-                        emit(new LoweredInst.Jump(condBlock, line));
-                    }
-
-                    setCurrent(condBlock);
-                    if (condNeedsScoreFlush(t.continueCond()) && !promoted.isEmpty()) {
+                case IrOp.Switch sw -> {
+                    recordExprLocals(sw.scrutinee());
+                    if (exprNeedsScoreFlush(sw.scrutinee()) && !promoted.isEmpty()) {
                         emitFlushAll(line);
                     }
-                    // Strict mode counts the tail guard check (if present)
-                    if (!(t.continueCond() instanceof CondExpr.AlwaysTrue)) {
-                        emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
-                    }
-                    int condCid = pool.add(t.continueCond());
-                    emit(new LoweredInst.CondBranch(t.continueCond(), condCid, false, stepBlock, exitBlock, false, line));
-
-                    setCurrent(stepBlock);
-                    // Strict mode counts the recursive CallDirect(self) command itself!
                     emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
-                    emit(new LoweredInst.TailLoopStep(loopId, t.stepDelta(), deltaCid, hoistLocal, t.blockQuotaWeight(), bodyBlock, exitBlock, line));
-
-                    setCurrent(exitBlock);
-                }
-                case IrOp.ScoreSwitch sw -> {
-                    emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
-                    int pIdx = promotedIdx(sw.slot());
-                    int hCid = (sw.slot().holder() instanceof ScoreHolder.Named n) ? pool.add(n.name()) : -1;
-                    int oCid = pool.add(sw.slot().objective());
-
-                    int caseCount = sw.cases().size();
-                    int[] keys = new int[caseCount];
-                    int[] targetBlocks = new int[caseCount];
-                    for (int k = 0; k < caseCount; k++) {
+                    int n = sw.cases().size();
+                    int[] keys = new int[n];
+                    int[] targetBlocks = new int[n];
+                    for (int k = 0; k < n; k++) {
                         keys[k] = sw.cases().get(k).key();
                         targetBlocks[k] = newBlock();
                     }
                     int defaultBlock = newBlock();
                     int mergeBlock = newBlock();
 
-                    emit(new LoweredInst.ScoreSwitchInst(sw.slot(), pIdx, hCid, oCid, keys, targetBlocks, defaultBlock, line));
+                    emit(new LoweredInst.SwitchInst(sw.scrutinee(), keys, targetBlocks, defaultBlock, line));
 
-                    for (int k = 0; k < caseCount; k++) {
+                    for (int k = 0; k < n; k++) {
                         setCurrent(targetBlocks[k]);
                         lowerRegion(sw.cases().get(k).body(), insideReturnRun);
-                        if (!isTerminated()) {
-                            emit(new LoweredInst.Jump(mergeBlock, line));
-                        }
+                        if (!isTerminated()) emit(new LoweredInst.Jump(mergeBlock, line));
                     }
 
                     setCurrent(defaultBlock);
                     if (!sw.defaultBody().isEmpty()) {
                         lowerRegion(sw.defaultBody(), insideReturnRun);
-                        if (!isTerminated()) {
-                            emit(new LoweredInst.Jump(mergeBlock, line));
-                        }
+                        if (!isTerminated()) emit(new LoweredInst.Jump(mergeBlock, line));
                     } else {
                         emit(new LoweredInst.Jump(mergeBlock, line));
                     }
 
                     setCurrent(mergeBlock);
                 }
-                case IrOp.ScoreOp s -> {
-                    emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
-                    boolean touchesSelector = (s.dst().holder() instanceof ScoreHolder.Selected)
-                            || (s.rhs() instanceof ScoreOperand.SlotRef sr && sr.slot().holder() instanceof ScoreHolder.Selected);
-                    if (touchesSelector && !promoted.isEmpty()) {
-                        emitFlushAll(line);
+                case IrOp.Loop l -> {
+                    int loopId = nextLoopId++;
+                    int headerBlock = newBlock();
+                    int exitBlock = newBlock();
+
+                    emit(new LoweredInst.LoopMarkIter(loopId, true, line));
+                    emit(new LoweredInst.Jump(headerBlock, line));
+
+                    setCurrent(headerBlock);
+                    // Fast-mode batched quota check once per loop iteration (skipped when strictQuota=true)
+                    emit(new LoweredInst.QuotaCheck(l.quotaWeight(), exitBlockId, false, false, line));
+
+                    loopStack.push(new LoopTarget(loopId, headerBlock, exitBlock, l.propagateReturn()));
+                    lowerRegion(l.body(), false);
+                    loopStack.pop();
+
+                    if (!isTerminated()) {
+                        emit(new LoweredInst.Jump(exitBlock, line));
                     }
-                    int dstProm = promotedIdx(s.dst());
-                    int rhsProm = (s.rhs() instanceof ScoreOperand.SlotRef sr) ? promotedIdx(sr.slot()) : -1;
-                    int dstObjCid = pool.add(s.dst().objective());
-                    int dstHoldCid = (s.dst().holder() instanceof ScoreHolder.Named n) ? pool.add(n.name()) : -1;
-                    int rhsObjCid = -1;
-                    int rhsHoldCid = -1;
-                    if (s.rhs() instanceof ScoreOperand.SlotRef sr) {
-                        rhsObjCid = pool.add(sr.slot().objective());
-                        if (sr.slot().holder() instanceof ScoreHolder.Named n) {
-                            rhsHoldCid = pool.add(n.name());
-                        }
-                    }
-                    int opDescCid = pool.add(s);
-                    emit(new LoweredInst.ScoreArith(
-                            s.dst(), dstProm, s.op(), s.rhs(), rhsProm,
-                            dstObjCid, dstHoldCid, rhsObjCid, rhsHoldCid, opDescCid,
-                            needResult, line));
-                    if (touchesSelector && !promoted.isEmpty()) {
-                        emitLoadAll(line);
-                    }
-                    if (needResult) {
-                        emitStoreCommits(line);
-                    }
+                    setCurrent(exitBlock);
                 }
-                case IrOp.StorageOp st -> {
-                    emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
-                    int nsCid = pool.add(st.ns());
-                    int pathCid = pool.add(st.path());
-                    int valCid = pool.add(st.value());
-                    emit(new LoweredInst.StorageAccess(st.ns(), nsCid, st.path(), pathCid, st.op(), st.value(), valCid, st.scale(), needResult, line));
-                    if (needResult) emitStoreCommits(line);
-                }
-                case IrOp.EntityFieldRead r -> {
-                    emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
-                    maxTempLocal = Math.max(maxTempLocal, r.dstLocal());
-                    int tCid = pool.add(r.target());
-                    int fCid = pool.add(r.field());
-                    emit(new LoweredInst.EntityRead(r.target(), tCid, r.field(), fCid, r.dstLocal(), r.scale(), needResult, line));
-                    if (needResult) emitStoreCommits(line);
-                }
-                case IrOp.EntityFieldWrite w -> {
-                    emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
-                    if (valueReadsNonPromotedScores(w.value())) emitFlushAll(line);
-                    int tCid = pool.add(w.target());
-                    int fCid = pool.add(w.field());
-                    int vCid = pool.add(w.value());
-                    emit(new LoweredInst.EntityWrite(w.target(), tCid, w.field(), fCid, w.value(), vCid, line));
-                    if (needResult) {
-                        emit(new LoweredInst.SetLastResult(true, 1, line));
-                        emitStoreCommits(line);
+                case IrOp.LoopControl lc -> {
+                    LoopTarget target = loopStack.peek();
+                    if (target == null) return;
+                    if (lc.countsQuota()) {
+                        emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
+                    }
+                    if (lc.kind() == IrOp.ControlKind.CONTINUE) {
+                        emit(new LoweredInst.LoopMarkIter(target.loopId(), false, line));
+                        emit(new LoweredInst.Jump(target.headerBlockId(), line));
+                    } else {
+                        emit(new LoweredInst.Jump(target.exitBlockId(), line));
                     }
                 }
-                case IrOp.EntityFieldBatchWrite bw -> {
-                    // Preserve exact vanilla quota count when strictQuota=true (each fused write was a command)
-                    emit(new LoweredInst.QuotaCheck(bw.writes().size(), exitBlockId, true, false, line));
-                    int tCid = pool.add(bw.target());
-                    int wCid = pool.add(bw.writes());
-                    emit(new LoweredInst.EntityBatchWrite(bw.target(), tCid, bw.writes(), wCid, line));
-                    if (needResult) {
-                        emit(new LoweredInst.SetLastResult(true, 1, line));
-                        emitStoreCommits(line);
-                    }
-                }
-                case IrOp.BlockQuery bq -> {
-                    emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
-                    maxTempLocal = Math.max(maxTempLocal, bq.dstLocal());
-                    int pCid = pool.add(bq.pos());
-                    int mCid = pool.add(bq.matcher());
-                    emit(new LoweredInst.BlockCheck(bq.pos(), bq.matcher(), pCid, mCid, bq.dstLocal(), line));
-                }
-                case IrOp.PredicateEval pe -> {
-                    emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
-                    maxTempLocal = Math.max(maxTempLocal, pe.dstLocal());
-                    int pCid = pool.add(pe.pred());
-                    emit(new LoweredInst.PredCheck(pe.pred(), pCid, pe.dstLocal(), line));
-                }
-                case IrOp.TeleportOp tp -> {
-                    emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
-                    int tCid = pool.add(tp.target());
-                    int pCid = pool.add(tp.pos());
-                    int rCid = tp.rot() != null ? pool.add(tp.rot()) : -1;
-                    emit(new LoweredInst.TeleportInst(tp.target(), tCid, tp.pos(), tp.rot(), pCid, rCid, needResult, line));
-                    if (needResult) emitStoreCommits(line);
-                }
-                case IrOp.TagOp tag -> {
-                    emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
-                    int tCid = pool.add(tag.target());
-                    int tagCid = pool.add(tag.tag());
-                    emit(new LoweredInst.TagInst(tag.target(), tCid, tag.tag(), tagCid, tag.add(), needResult, line));
-                    if (needResult) emitStoreCommits(line);
-                }
-                case IrOp.CallDirect c -> {
-                    emit(new LoweredInst.QuotaCheck(1, exitBlockId, false, true, line));
-                    emitFlushAll(line);
-                    int tCid = pool.add(c.target());
-                    emit(new LoweredInst.DirectCall(c.target(), c.callSiteId(), tCid, needResult, exitBlockId, line));
-                    emitLoadAll(line);
-                    if (needResult) emitCalleeReturnCommit(line);
-                }
-                case IrOp.CallTag ct -> {
-                    emit(new LoweredInst.QuotaCheck(1, exitBlockId, false, true, line));
-                    emitFlushAll(line);
-                    int tCid = pool.add(ct.tagId());
-                    emit(new LoweredInst.TagCall(ct.tagId(), ct.callSiteId(), tCid, needResult, exitBlockId, line));
-                    emitLoadAll(line);
-                    if (needResult) emitCalleeReturnCommit(line);
-                }
-                case IrOp.CallParamMacro cm -> {
-                    emit(new LoweredInst.QuotaCheck(1, exitBlockId, false, true, line));
-                    emitFlushAll(line);
-                    IrFunction callee = pack.function(cm.target());
-                    List<String> paramNames = callee != null
-                            ? callee.params().stream().map(MacroParamSchema::name).toList()
-                            : List.copyOf(cm.boundArgs().keySet());
-                    int descCid = pool.add(new MacroCallDesc(cm.target(), cm.boundArgs(),
-                            cm.argStorageNs(), cm.argStoragePath(), cm.argEntityTarget(), cm.argEntityPath(), paramNames));
-                    // Static inline-compound monomorphization: if ALL bound args are compile-time constants
-                    // and there is no storage/entity source, pre-pack Object[] directly in ConstPool (zero runtime parsing/alloc)!
-                    int staticArgsCid = -1;
-                    if (cm.argStorageNs() == null && cm.argEntityTarget() == null && !paramNames.isEmpty()) {
-                        Object[] prepacked = tryPrepackConstantMacroArgs(cm.boundArgs(), paramNames);
-                        if (prepacked != null) {
-                            staticArgsCid = pool.addUnique(prepacked);
-                        }
-                    }
-                    emit(new LoweredInst.ParamMacroInvoke(cm.target(), cm.boundArgs(),
-                            cm.argStorageNs(), cm.argStoragePath(), cm.argEntityTarget(), cm.argEntityPath(),
-                            descCid, staticArgsCid, cm.callSiteId(), needResult, exitBlockId, line));
-                    emitLoadAll(line);
-                    if (needResult) emitCalleeReturnCommit(line);
-                }
-                case IrOp.CallDynamicMacro dm -> {
-                    containsOpaqueBarrier = true;
-                    emit(new LoweredInst.QuotaCheck(1, exitBlockId, false, true, line));
-                    emitFlushAll(line);
-                    emit(new LoweredInst.CtxMaterialize(line));
-                    int descCid = pool.add(new MacroCallDesc(dm.target(), dm.inlineArgs(),
-                            dm.argStorageNs(), dm.argStoragePath(), dm.argEntityTarget(), dm.argEntityPath(), List.of()));
-                    emit(new LoweredInst.DynamicMacroInvoke(dm.target(), dm.argStorageNs(), dm.argStoragePath(),
-                            dm.argEntityTarget(), dm.argEntityPath(), dm.inlineArgs(), descCid, dm.callSiteId(), needResult, exitBlockId, line));
-                    emitLoadAll(line);
-                    if (needResult) emitCalleeReturnCommit(line);
-                }
-                case IrOp.VisualAudioCmd va -> {
-                    // Non-mutating particle/playsound/tellraw/title:
-                    // ONLY materialize scalarized 5D context — strictly ZERO SlotFlush / SlotLoad!
-                    emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
-                    emit(new LoweredInst.CtxMaterialize(line));
-                    int aCid = pool.add(va.rawText());
-                    emit(new LoweredInst.VisualAudioInvoke(va.kind(), aCid, va.rawText(), needResult, line));
-                    if (needResult) emitStoreCommits(line);
-                }
-                case IrOp.MacroOpaqueLine mol -> {
-                    boolean barrier = mol.conservativeEffects().opaqueWorldBarrier();
-                    emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
-                    if (barrier) {
-                        containsOpaqueBarrier = true;
-                        emitFlushAll(line);
-                    }
-                    emit(new LoweredInst.CtxMaterialize(line));
-                    int tCid = pool.add(mol.rawTemplate());
-                    int pCid = pool.add(mol.paramNames());
-                    emit(new LoweredInst.MacroOpaqueInvoke(tCid, mol.rawTemplate(), pCid, barrier, needResult, line));
-                    if (barrier) {
-                        emitLoadAll(line);
-                    }
-                    if (needResult) emitStoreCommits(line);
-                }
-                case IrOp.OpaqueCmd o -> {
-                    containsOpaqueBarrier = true;
-                    emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
-                    // Strictly flush all promoted scoreboard slots AND materialize scalarized 5D context before OpaqueCmd!
-                    emitFlushAll(line);
-                    emit(new LoweredInst.CtxMaterialize(line));
-                    int aCid = pool.add(o.rawText());
-                    emit(new LoweredInst.OpaqueInvoke(aCid, o.rawText(), needResult, line));
-                    // Reload promoted scoreboard slots in case OpaqueCmd mutated scoreboards!
-                    emitLoadAll(line);
-                    if (needResult) emitStoreCommits(line);
-                }
-                case IrOp.ReturnOp r -> {
+                case IrOp.Return r -> {
+                    recordExprLocals(r.value());
                     emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
                     if (r.isRunWrapper()) {
-                        // Execute wrapped command(s), capture result/success, then return that from enclosing function!
                         emit(new LoweredInst.SetLastResult(false, 0, line));
                         lowerRegion(r.runBody(), true);
                         if (!isTerminated()) {
-                            emit(new LoweredInst.ReturnInst(null, -1, false, true, activeNonPropTailLoopId, exitBlockId, line));
+                            emit(new LoweredInst.ReturnInst(null, false, true, activeNonPropLoopId(), exitBlockId, line));
                         }
                     } else {
-                        int vCid = r.value() != null ? pool.add(r.value()) : -1;
                         if (!activeStores.isEmpty()) {
                             if (r.isFail()) {
                                 emit(new LoweredInst.SetLastResult(false, 0, line));
-                            } else if (r.value() instanceof ValueExpr.IntConst ic) {
-                                emit(new LoweredInst.SetLastResult(true, ic.value(), line));
+                            } else if (r.value() instanceof Expr.Const c) {
+                                emit(new LoweredInst.SetLastResult(true, c.asInt(), line));
                             }
                             emitStoreCommits(line);
                         }
-                        emit(new LoweredInst.ReturnInst(r.value(), vCid, r.isFail(), false, activeNonPropTailLoopId, exitBlockId, line));
+                        emit(new LoweredInst.ReturnInst(r.value(), r.isFail(), false, activeNonPropLoopId(), exitBlockId, line));
                     }
                 }
+                case IrOp.ForEachEntity f -> {
+                    recordLocal(f.elemLocal(), ValueType.ENTITY);
+                    if (f.relation() == null && f.selector().readsScores() && !promoted.isEmpty()) {
+                        emitFlushAll(line);
+                    }
+                    int loopId = nextForkLoopId++;
+                    int saveSlot = nextCtxSaveSlot++;
+                    EffectSummary bodyEff = effects.analyzeRegion(f.body());
+                    int saveMask = bodyEff.ctxWriteMask();
+                    int bodyLiveIn = liveness.liveInRegion(f.body());
+                    // Restore per-iteration ONLY Ctx slots that the body BOTH reads before writing AND writes
+                    // (e.g. `as @e[...] positioned ~1 ~ ~` restores X; `as @e[...] at @s` needs ZERO per-iter restore!)
+                    int restorePerIterMask = saveMask & bodyLiveIn;
+                    boolean snap = !enableSnapshotElimination || snapshots.requiresSnapshot(f);
+
+                    if (saveMask != 0) {
+                        emit(new LoweredInst.CtxSave(saveSlot, saveMask, line));
+                    }
+                    int bodyBlock = newBlock();
+                    int emptyBlock = newBlock();
+                    int exitBlock = newBlock();
+
+                    emit(new LoweredInst.ForkLoopBegin(loopId, f.selector(), f.relation(), f.elemLocal(),
+                            snap, bodyBlock, emptyBlock, exitBlock, line));
+
+                    setCurrent(emptyBlock);
+                    emitFailureCommits(line);
+                    emit(new LoweredInst.Jump(exitBlock, line));
+
+                    setCurrent(bodyBlock);
+                    lowerRegion(f.body(), insideReturnRun);
+                    if (!isTerminated()) {
+                        if (restorePerIterMask != 0) {
+                            emit(new LoweredInst.CtxRestore(saveSlot, restorePerIterMask, line));
+                        }
+                        emit(new LoweredInst.ForkLoopNext(loopId, f.elemLocal(), bodyBlock, exitBlock, line));
+                    }
+
+                    setCurrent(exitBlock);
+                    if (saveMask != 0) {
+                        emit(new LoweredInst.CtxRestore(saveSlot, saveMask, line));
+                    }
+                }
+                case IrOp.CaptureResult cr -> {
+                    int pIdx = (cr.sink() instanceof StateLoc.Score sc) ? promotedIdx(sc.slot()) : -1;
+                    activeStores.push(new ActiveStore(cr.mode(), cr.sink(), cr.numericType(), cr.scale(), pIdx, line));
+                    lowerRegion(cr.body(), insideReturnRun);
+                    activeStores.pop();
+                }
+                case IrOp.WriteState ws -> {
+                    recordExprLocals(ws.value());
+                    if (ws.target() instanceof StateLoc.Local l) {
+                        recordLocal(l.id(), l.type());
+                        emit(new LoweredInst.WriteStateInst(ws.target(), ws.value(), -1, false, line));
+                        return;
+                    }
+                    if (ws.target() instanceof StateLoc.Ctx) {
+                        emit(new LoweredInst.WriteStateInst(ws.target(), ws.value(), -1, false, line));
+                        return;
+                    }
+                    if (ws.countsQuota()) {
+                        emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
+                    }
+                    if (exprNeedsScoreFlush(ws.value()) && !promoted.isEmpty()) {
+                        emitFlushAll(line);
+                    }
+                    int dstProm = (ws.target() instanceof StateLoc.Score sc) ? promotedIdx(sc.slot()) : -1;
+                    emit(new LoweredInst.WriteStateInst(ws.target(), ws.value(), dstProm, needResult, line));
+                    if (needResult) {
+                        if (ws.target() instanceof StateLoc.EntityField) {
+                            emit(new LoweredInst.SetLastResult(true, 1, line));
+                        }
+                        emitStoreCommits(line);
+                    }
+                }
+                case IrOp.Call call -> {
+                    for (Expr a : call.args()) recordExprLocals(a);
+                    emit(new LoweredInst.QuotaCheck(1, exitBlockId, false, true, line));
+                    emitFlushAll(line);
+
+                    MacroCallDesc desc = null;
+                    Object[] prepacked = null;
+                    if (call.target() instanceof Callee.ParamMacro pm) {
+                        IrFunction callee = pack.function(pm.target());
+                        List<String> targetParams = callee != null
+                                ? callee.params().stream().map(MacroParamSchema::name).toList()
+                                : pm.boundArgNames();
+                        desc = new MacroCallDesc(pm.target(), pm.boundArgNames(), call.args(),
+                                pm.argStorageNs(), pm.argStoragePath(), pm.argEntityTarget(), pm.argEntityPath(), targetParams);
+                        if (pm.argStorageNs() == null && pm.argEntityTarget() == null && !targetParams.isEmpty()) {
+                            prepacked = tryPrepackConstantMacroArgs(pm.boundArgNames(), call.args(), targetParams);
+                        }
+                    } else if (call.target() instanceof Callee.DynamicMacro dm) {
+                        containsOpaqueBarrier = true;
+                        emit(new LoweredInst.CtxMaterialize(line));
+                        desc = new MacroCallDesc(dm.target(), dm.inlineArgNames(), call.args(),
+                                dm.argStorageNs(), dm.argStoragePath(), dm.argEntityTarget(), dm.argEntityPath(), List.of());
+                    }
+
+                    emit(new LoweredInst.CallInst(call.target(), call.args(), call.callSiteId(),
+                            desc, prepacked, needResult, exitBlockId, line));
+                    emitLoadAll(line);
+                    if (needResult) emitCalleeReturnCommit(line);
+                }
+                case IrOp.Intrinsic intr -> {
+                    for (Expr a : intr.args()) recordExprLocals(a);
+                    if (intr.dstLocal() >= 0) recordLocal(intr.dstLocal(), intr.desc().returnType());
+
+                    OpDesc desc = intr.desc();
+                    if (desc.countsQuota()) {
+                        emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
+                    }
+
+                    EffectSummary eff = effects.analyzeOp(intr);
+                    boolean isPromotedScoreIntr = isDirectPromotedScoreIntrinsic(intr);
+                    boolean needsFlush = false;
+                    boolean needsReload = false;
+
+                    if (eff.opaqueWorldBarrier()) {
+                        containsOpaqueBarrier = true;
+                        needsFlush = !promoted.isEmpty();
+                        needsReload = !promoted.isEmpty();
+                    } else if (!isPromotedScoreIntr && !promoted.isEmpty()) {
+                        if (eff.scores().readsAnyScore() || eff.scores().writesAnyScore()) {
+                            needsFlush = true;
+                            needsReload = eff.scores().writesAnyScore();
+                        }
+                    }
+
+                    if (needsFlush) emitFlushAll(line);
+                    if (desc.materializeCtx()) emit(new LoweredInst.CtxMaterialize(line));
+
+                    boolean cap = needResult && desc.producesResult();
+                    emit(new LoweredInst.IntrinsicInst(desc, intr.args(), intr.dstLocal(), cap, line));
+
+                    if (needsReload) emitLoadAll(line);
+                    if (cap) emitStoreCommits(line);
+                }
             }
+        }
+
+        private boolean isDirectPromotedScoreIntrinsic(IrOp.Intrinsic intr) {
+            String n = intr.desc().name();
+            if (!n.equals("score.get") && !n.equals("score.reset") && !n.equals("score.enable")
+                    && !n.equals("score.div") && !n.equals("score.mod") && !n.equals("score.swap")) {
+                return false;
+            }
+            if (intr.args().isEmpty() || !(intr.args().get(0) instanceof Expr.Const c) || !(c.value() instanceof ScoreSlot s)) {
+                return false;
+            }
+            if (s.holder() instanceof ScoreHolder.Selected || s.holder() instanceof ScoreHolder.MacroHolder) return false;
+            if (n.equals("score.swap") && intr.args().size() >= 2
+                    && intr.args().get(1) instanceof Expr.Const c2 && c2.value() instanceof ScoreSlot s2) {
+                if (s2.holder() instanceof ScoreHolder.Selected || s2.holder() instanceof ScoreHolder.MacroHolder) return false;
+            }
+            return true;
         }
 
         private void emitCalleeReturnCommit(int line) {
@@ -659,22 +579,18 @@ public final class SemanticToCfgLowerer {
             setCurrent(mergeBlock);
         }
 
-        private static Object[] tryPrepackConstantMacroArgs(Map<String, ValueExpr> boundArgs, List<String> targetParams) {
+        private static Object[] tryPrepackConstantMacroArgs(List<String> boundNames, List<Expr> boundExprs, List<String> targetParams) {
+            Map<String, Expr> byName = new LinkedHashMap<>();
+            for (int i = 0; i < boundNames.size() && i < boundExprs.size(); i++) {
+                byName.put(boundNames.get(i), boundExprs.get(i));
+            }
             Object[] out = new Object[targetParams.size()];
             for (int i = 0; i < targetParams.size(); i++) {
-                ValueExpr v = boundArgs.get(targetParams.get(i));
+                Expr v = byName.get(targetParams.get(i));
                 if (v == null) {
                     out[i] = null;
-                } else if (v instanceof ValueExpr.IntConst ic) {
-                    out[i] = ic.value();
-                } else if (v instanceof ValueExpr.DoubleConst dc) {
-                    out[i] = dc.value();
-                } else if (v instanceof ValueExpr.BoolConst bc) {
-                    out[i] = bc.value();
-                } else if (v instanceof ValueExpr.StringConst sc) {
-                    out[i] = sc.value();
-                } else if (v instanceof ValueExpr.NbtConst nc) {
-                    out[i] = nc.value();
+                } else if (v instanceof Expr.Const c) {
+                    out[i] = c.value();
                 } else {
                     return null;
                 }
@@ -682,19 +598,24 @@ public final class SemanticToCfgLowerer {
             return out;
         }
 
-        private static boolean condNeedsScoreFlush(CondExpr c) {
-            return switch (c) {
-                case CondExpr.EntityExists ee -> ee.selector().readsScores();
-                case CondExpr.PredicateRef ignored -> true;
-                case CondExpr.Not n -> condNeedsScoreFlush(n.inner());
-                case CondExpr.And a -> a.terms().stream().anyMatch(Builder::condNeedsScoreFlush);
-                case CondExpr.Or o -> o.terms().stream().anyMatch(Builder::condNeedsScoreFlush);
+        private static boolean exprNeedsScoreFlush(Expr expr) {
+            if (expr == null) return false;
+            return switch (expr) {
+                case Expr.Query q -> {
+                    if (q.desc().equals(OpRegistry.PREDICATE_EVAL)) yield true;
+                    if (q.desc().equals(OpRegistry.ENTITY_COUNT)
+                            && !q.args().isEmpty()
+                            && q.args().get(0) instanceof Expr.Const c
+                            && c.value() instanceof SelectorPlan sp && sp.readsScores()) {
+                        yield true;
+                    }
+                    yield q.args().stream().anyMatch(Builder::exprNeedsScoreFlush);
+                }
+                case Expr.Unary u -> exprNeedsScoreFlush(u.operand());
+                case Expr.Binary b -> exprNeedsScoreFlush(b.lhs()) || exprNeedsScoreFlush(b.rhs());
+                case Expr.InRange ir -> exprNeedsScoreFlush(ir.value());
                 default -> false;
             };
-        }
-
-        private static boolean valueReadsNonPromotedScores(ValueExpr v) {
-            return v instanceof ValueExpr.ScoreVal sv && !sv.slot().isPromotableNamedDummy();
         }
     }
 }

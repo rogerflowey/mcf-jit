@@ -1,6 +1,6 @@
 package com.mcfjit.jit.abi;
 
-import com.mcfjit.ir.model.CtxDelta;
+import com.mcfjit.ir.model.AnchorKind;
 
 /**
  * Reusable execution state passed as argument 0 to every JIT-compiled function.
@@ -53,7 +53,7 @@ public final class JitExecState {
         this.matPitch = 0;
         this.matExecutor = null;
         this.matLevel = null;
-        this.matAnchor = CtxDelta.AnchorKind.FEET.flagBit();
+        this.matAnchor = AnchorKind.FEET.flagBit();
         this.matDimension = "minecraft:overworld";
     }
 }

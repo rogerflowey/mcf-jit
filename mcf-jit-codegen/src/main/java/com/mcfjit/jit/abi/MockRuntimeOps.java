@@ -17,8 +17,10 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Reference test runtime bridge operating on {@link MockWorld} / {@link MockEntity}.
  * <p>
- * Implements the exact static-method bridge ABI that {@code :adapter-1.21.11} and
- * {@code :adapter-26.x} will later implement against real Minecraft server types.
+ * Implements the clean static-method bridge ABI targeted by Orthogonal IR v2's
+ * {@link RuntimeAbiSpec} and declarative {@link OpRegistry} table.
+ * Version-specific Minecraft adapters (e.g. {@code :fabric-1.21.11}) implement this exact
+ * static method contract against real Minecraft server types.
  */
 public final class MockRuntimeOps {
 
@@ -51,6 +53,11 @@ public final class MockRuntimeOps {
 
     private MockRuntimeOps() {}
 
+    /** Pure test probe helper for verifying dynamic {@link OpRegistry} extensibility without touching compiler internals. */
+    public static int customTestPureOp(int a, int b) {
+        return a * 31 + b;
+    }
+
     // ---- Scoreboards ----
 
     public static int getNamedScore(MockWorld level, String holder, String objective) {
@@ -79,9 +86,7 @@ public final class MockRuntimeOps {
     }
 
     public static void setEntityScore(MockWorld level, MockEntity entity, String objective, int value) {
-        if (entity != null) {
-            level.setScore(entity.name(), objective, value);
-        }
+        if (entity != null) level.setScore(entity.name(), objective, value);
     }
 
     public static int resetEntityScore(MockWorld level, MockEntity entity, String objective) {
@@ -105,102 +110,80 @@ public final class MockRuntimeOps {
         return 0;
     }
 
-    /**
-     * Fallback for complex scoreboard operations (e.g. {@code @e[...]} selector or {@code $(holder)} macro holder).
-     */
+    @SuppressWarnings("unchecked")
     public static void scoreOpComplex(
             JitExecState state,
             MockWorld level,
             MockEntity exec,
             double x, double y, double z,
-            Object scoreOpObj,
+            Object dstSlotObj,
+            int opOrdinal,
+            Object rhsExprObj,
             Object[] macroArgs,
             Object paramNamesObj
     ) {
-        IrOp.ScoreOp s = (IrOp.ScoreOp) scoreOpObj;
-        @SuppressWarnings("unchecked")
+        ScoreSlot dst = (ScoreSlot) dstSlotObj;
+        ScoreArithKind kind = ScoreArithKind.values()[opOrdinal];
+        Expr rhs = (Expr) rhsExprObj;
         List<String> paramNames = (List<String>) paramNamesObj;
-        List<String> dstHolders = resolveScoreHolders(s.dst().holder(), level, exec, x, y, z, macroArgs, paramNames);
+
+        List<String> dstHolders = resolveScoreHolders(dst.holder(), level, exec, x, y, z, macroArgs, paramNames);
         if (dstHolders.isEmpty()) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return;
         }
-        String obj = s.dst().objective();
+        String obj = dst.objective();
         boolean anySuccess = false;
         int lastVal = 0;
         for (String h : dstHolders) {
-            switch (s.op()) {
+            switch (kind) {
                 case GET -> {
                     Integer v = level.getScoreRaw(h, obj);
                     if (v != null) { anySuccess = true; lastVal = v; }
                 }
-                case ENABLE -> {
-                    level.enableTrigger(h, obj);
-                    anySuccess = true;
-                    lastVal = 1;
-                }
-                case RESET -> {
-                    level.resetScore(h, obj);
-                    anySuccess = true;
-                    lastVal = 1;
-                }
+                case ENABLE -> { level.enableTrigger(h, obj); anySuccess = true; lastVal = 1; }
+                case RESET -> { level.resetScore(h, obj); anySuccess = true; lastVal = 1; }
                 case SET, ASSIGN -> {
-                    int v = evalScoreOperand(s.rhs(), level, exec, x, y, z, macroArgs, paramNames);
-                    level.setScore(h, obj, v);
-                    anySuccess = true;
-                    lastVal = v;
+                    int v = asInt(evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames));
+                    level.setScore(h, obj, v); anySuccess = true; lastVal = v;
                 }
                 case ADD -> {
-                    int v = level.getScore(h, obj) + evalScoreOperand(s.rhs(), level, exec, x, y, z, macroArgs, paramNames);
-                    level.setScore(h, obj, v);
-                    anySuccess = true;
-                    lastVal = v;
+                    int v = level.getScore(h, obj) + asInt(evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames));
+                    level.setScore(h, obj, v); anySuccess = true; lastVal = v;
                 }
                 case SUB -> {
-                    int v = level.getScore(h, obj) - evalScoreOperand(s.rhs(), level, exec, x, y, z, macroArgs, paramNames);
-                    level.setScore(h, obj, v);
-                    anySuccess = true;
-                    lastVal = v;
+                    int v = level.getScore(h, obj) - asInt(evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames));
+                    level.setScore(h, obj, v); anySuccess = true; lastVal = v;
                 }
                 case MUL -> {
-                    int v = level.getScore(h, obj) * evalScoreOperand(s.rhs(), level, exec, x, y, z, macroArgs, paramNames);
-                    level.setScore(h, obj, v);
-                    anySuccess = true;
-                    lastVal = v;
+                    int v = level.getScore(h, obj) * asInt(evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames));
+                    level.setScore(h, obj, v); anySuccess = true; lastVal = v;
                 }
                 case DIV -> {
-                    int r = evalScoreOperand(s.rhs(), level, exec, x, y, z, macroArgs, paramNames);
+                    int r = asInt(evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames));
                     if (r != 0) {
                         int v = Math.floorDiv(level.getScore(h, obj), r);
-                        level.setScore(h, obj, v);
-                        anySuccess = true;
-                        lastVal = v;
+                        level.setScore(h, obj, v); anySuccess = true; lastVal = v;
                     }
                 }
                 case MOD -> {
-                    int r = evalScoreOperand(s.rhs(), level, exec, x, y, z, macroArgs, paramNames);
+                    int r = asInt(evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames));
                     if (r != 0) {
                         int v = Math.floorMod(level.getScore(h, obj), r);
-                        level.setScore(h, obj, v);
-                        anySuccess = true;
-                        lastVal = v;
+                        level.setScore(h, obj, v); anySuccess = true; lastVal = v;
                     }
                 }
                 case MIN -> {
-                    int v = Math.min(level.getScore(h, obj), evalScoreOperand(s.rhs(), level, exec, x, y, z, macroArgs, paramNames));
-                    level.setScore(h, obj, v);
-                    anySuccess = true;
-                    lastVal = v;
+                    int v = Math.min(level.getScore(h, obj), asInt(evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames)));
+                    level.setScore(h, obj, v); anySuccess = true; lastVal = v;
                 }
                 case MAX -> {
-                    int v = Math.max(level.getScore(h, obj), evalScoreOperand(s.rhs(), level, exec, x, y, z, macroArgs, paramNames));
-                    level.setScore(h, obj, v);
-                    anySuccess = true;
-                    lastVal = v;
+                    int v = Math.max(level.getScore(h, obj), asInt(evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames)));
+                    level.setScore(h, obj, v); anySuccess = true; lastVal = v;
                 }
                 case SWAP -> {
-                    if (s.rhs() instanceof ScoreOperand.SlotRef sr) {
+                    if (rhs instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sr) {
                         List<String> shs = resolveScoreHolders(sr.slot().holder(), level, exec, x, y, z, macroArgs, paramNames);
                         if (!shs.isEmpty()) {
                             String sh = shs.get(0);
@@ -208,8 +191,7 @@ public final class MockRuntimeOps {
                             int b = level.getScore(sh, sr.slot().objective());
                             level.setScore(h, obj, b);
                             level.setScore(sh, sr.slot().objective(), a);
-                            anySuccess = true;
-                            lastVal = b;
+                            anySuccess = true; lastVal = b;
                         }
                     }
                 }
@@ -238,6 +220,18 @@ public final class MockRuntimeOps {
             boolean snapshot
     ) {
         return level.resolveEntityRelation(exec, (EntityRelation) relationObj, snapshot);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static MockEntity resolveEntity(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object entityRefObj,
+            Object[] macroArgs,
+            Object paramNamesObj
+    ) {
+        return resolveEntityRef((EntityRef) entityRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
     }
 
     public static int checkEntityItems(
@@ -284,16 +278,6 @@ public final class MockRuntimeOps {
         return level.selectEntities((SelectorPlan) selectorPlanObj, exec, x, y, z, false).size();
     }
 
-    public static MockEntity selectSingleEntity(
-            MockWorld level,
-            MockEntity exec,
-            double x, double y, double z,
-            Object selectorPlanObj
-    ) {
-        List<MockEntity> list = level.selectEntities((SelectorPlan) selectorPlanObj, exec, x, y, z, false);
-        return list.isEmpty() ? null : list.get(0);
-    }
-
     public static double getEntityX(MockEntity e) { return e == null ? 0.0 : e.x(); }
     public static double getEntityY(MockEntity e) { return e == null ? 0.0 : e.y(); }
     public static double getEntityZ(MockEntity e) { return e == null ? 0.0 : e.z(); }
@@ -321,46 +305,64 @@ public final class MockRuntimeOps {
         return res;
     }
 
-    public static void writeEntityField(
+    /** Ultra-fast decoupled field write on an already-resolved entity local (ZERO selector lookup, NO dirty sync!). */
+    public static void writeEntityLocalConstFieldNoSync(MockEntity target, Object fieldIdObj, Object constVal) {
+        if (target != null) {
+            target.writeFieldUnchecked((EntityFieldId) fieldIdObj, constVal);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void writeEntityLocalFieldNoSync(
+            MockWorld level,
+            MockEntity target,
+            MockEntity exec,
+            double x, double y, double z,
+            Object fieldIdObj,
+            Object exprObj,
+            Object[] macroArgs,
+            Object paramNamesObj
+    ) {
+        if (target == null) return;
+        Object val = evalExpr((Expr) exprObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        target.writeFieldUnchecked((EntityFieldId) fieldIdObj, val);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void writeEntityFieldNoSync(
             MockWorld level,
             MockEntity exec,
             double x, double y, double z,
             Object targetRefObj,
             Object fieldIdObj,
-            Object valueExprObj,
+            Object exprObj,
             Object[] macroArgs,
             Object paramNamesObj
     ) {
-        @SuppressWarnings("unchecked")
         List<String> paramNames = (List<String>) paramNamesObj;
         MockEntity target = resolveEntityRef((EntityRef) targetRefObj, level, exec, x, y, z, macroArgs, paramNames);
         if (target == null) return;
-        Object val = evalValueExpr((ValueExpr) valueExprObj, level, exec, x, y, z, macroArgs, paramNames);
+        Object val = evalExpr((Expr) exprObj, level, exec, x, y, z, macroArgs, paramNames);
         target.writeFieldUnchecked((EntityFieldId) fieldIdObj, val);
-        target.markDirtySync();
     }
 
+    /** Explicit sync fence ({@link OpRegistry#ENTITY_SYNC}): broadcasts accumulated field mutations once! */
     @SuppressWarnings("unchecked")
-    public static void batchWriteEntityFields(
+    public static void syncEntity(
             MockWorld level,
             MockEntity exec,
             double x, double y, double z,
             Object targetRefObj,
-            Object writesListObj,
             Object[] macroArgs,
             Object paramNamesObj
     ) {
-        List<FieldWriteEntry> writes = (List<FieldWriteEntry>) writesListObj;
-        List<String> paramNames = (List<String>) paramNamesObj;
-        MockEntity target = resolveEntityRef((EntityRef) targetRefObj, level, exec, x, y, z, macroArgs, paramNames);
-        if (target == null) return;
-        for (int i = 0; i < writes.size(); i++) {
-            FieldWriteEntry entry = writes.get(i);
-            Object val = evalValueExpr(entry.value(), level, exec, x, y, z, macroArgs, paramNames);
-            target.writeFieldUnchecked(entry.field(), val);
-        }
-        // Single dirty-sync broadcast for the entire fused batch!
-        target.markDirtySync();
+        MockEntity target = resolveEntityRef((EntityRef) targetRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        if (target != null) target.markDirtySync();
+    }
+
+    /** Fast-path explicit sync fence ({@link OpRegistry#ENTITY_LOCAL_SYNC}) on an entity local! */
+    public static void syncEntityLocal(MockEntity target) {
+        if (target != null) target.markDirtySync();
     }
 
     public static void teleportEntity(
@@ -380,9 +382,7 @@ public final class MockRuntimeOps {
             return;
         }
         target.setPos(tx, ty, tz);
-        if (hasRot) {
-            target.setRot(tyaw, tpitch);
-        }
+        if (hasRot) target.setRot(tyaw, tpitch);
         target.markDirtySync();
         state.lastSuccess = true;
         state.lastResult = 1;
@@ -418,15 +418,6 @@ public final class MockRuntimeOps {
 
     public static boolean checkBlock(MockWorld level, double x, double y, double z, Object blockMatcherObj) {
         return level.matchesBlock(x, y, z, (BlockMatcher) blockMatcherObj);
-    }
-
-    public static boolean evalPredicate(
-            MockWorld level,
-            MockEntity exec,
-            double x, double y, double z,
-            Object predExprObj
-    ) {
-        return evalPredInternal((PredExpr) predExprObj, level, exec);
     }
 
     public static boolean evalPredicateById(
@@ -483,7 +474,7 @@ public final class MockRuntimeOps {
         return e != null && MockWorld.readPath(e.customData(), (CompiledPath) pathObj) != null;
     }
 
-    // ---- Command Storage & StoreTarget ----
+    // ---- Command Storage & CaptureResult Sink ----
 
     public static boolean storageExists(MockWorld level, Object nsObj, Object pathObj) {
         return level.storagePathExists((ResourceId) nsObj, (CompiledPath) pathObj);
@@ -535,37 +526,39 @@ public final class MockRuntimeOps {
         state.lastResult = ok ? 1 : 0;
     }
 
-    public static void commitStoreTarget(
+    public static void commitStoreSink(
             MockWorld level,
             MockEntity exec,
             double x, double y, double z,
-            Object targetObj,
+            Object sinkLocObj,
+            Object numTypeObj,
+            double scale,
             int val
     ) {
-        StoreTarget target = (StoreTarget) targetObj;
-        switch (target) {
-            case StoreTarget.ScoreTarget st -> {
+        StateLoc sink = (StateLoc) sinkLocObj;
+        NumericType numType = (NumericType) numTypeObj;
+        switch (sink) {
+            case StateLoc.Score st -> {
                 for (String h : resolveScoreHolders(st.slot().holder(), level, exec, x, y, z, null, List.of())) {
                     level.setScore(h, st.slot().objective(), val);
                 }
             }
-            case StoreTarget.StorageTarget st -> {
-                level.setStoragePath(st.ns(), st.path(), st.numericType().boxScaled(val, st.scale()));
-            }
-            case StoreTarget.EntityFieldTarget ef -> {
-                MockEntity e = resolveEntityRef(ef.target(), level, exec, x, y, z);
+            case StateLoc.Storage st -> level.setStoragePath(st.ns(), st.path(), numType.boxScaled(val, scale));
+            case StateLoc.EntityField ef -> {
+                MockEntity e = resolveEntityRef(ef.entity(), level, exec, x, y, z);
                 if (e != null) {
-                    e.writeFieldUnchecked(ef.field(), ef.numericType().boxScaled(val, ef.scale()));
+                    e.writeFieldUnchecked(ef.field(), numType.boxScaled(val, scale));
                     e.markDirtySync();
                 }
             }
-            case StoreTarget.EntityPathTarget ep -> {
-                MockEntity e = resolveEntityRef(ep.target(), level, exec, x, y, z);
+            case StateLoc.EntityPath ep -> {
+                MockEntity e = resolveEntityRef(ep.entity(), level, exec, x, y, z);
                 if (e != null) {
-                    e.customData().put(ep.path().rawPath(), ep.numericType().boxScaled(val, ep.scale()));
+                    e.customData().put(ep.path().rawPath(), numType.boxScaled(val, scale));
                     e.markDirtySync();
                 }
             }
+            default -> {}
         }
     }
 
@@ -588,9 +581,7 @@ public final class MockRuntimeOps {
         NbtValue.NbtCompound storageCmp = null;
         if (desc.argStorageNs() != null) {
             NbtValue raw = level.getStoragePath(desc.argStorageNs(), desc.argStoragePath() == null ? CompiledPath.ROOT : desc.argStoragePath());
-            if (raw instanceof NbtValue.NbtCompound cmp) {
-                storageCmp = cmp;
-            }
+            if (raw instanceof NbtValue.NbtCompound cmp) storageCmp = cmp;
         }
         NbtValue.NbtCompound entityCmp = null;
         if (desc.argEntityTarget() != null) {
@@ -599,17 +590,20 @@ public final class MockRuntimeOps {
                 NbtValue raw = (desc.argEntityPath() == null || desc.argEntityPath().isEmpty())
                         ? ent.customData()
                         : MockWorld.readPath(ent.customData(), desc.argEntityPath());
-                if (raw instanceof NbtValue.NbtCompound cmp) {
-                    entityCmp = cmp;
-                }
+                if (raw instanceof NbtValue.NbtCompound cmp) entityCmp = cmp;
             }
+        }
+
+        Map<String, Expr> boundMap = new LinkedHashMap<>();
+        for (int i = 0; i < desc.boundArgNames().size() && i < desc.boundArgExprs().size(); i++) {
+            boundMap.put(desc.boundArgNames().get(i), desc.boundArgExprs().get(i));
         }
 
         for (int i = 0; i < targetParams.size(); i++) {
             String name = targetParams.get(i);
-            ValueExpr bound = desc.boundArgs().get(name);
+            Expr bound = boundMap.get(name);
             if (bound != null) {
-                out[i] = evalValueExpr(bound, level, exec, x, y, z, callerArgs, callerParams);
+                out[i] = evalExpr(bound, level, exec, x, y, z, callerArgs, callerParams);
             } else if (storageCmp != null) {
                 NbtValue nv = storageCmp.get(name);
                 out[i] = nv == null ? null : nbtToJava(nv);
@@ -651,19 +645,7 @@ public final class MockRuntimeOps {
     // ---- Visual/Audio, Per-Line Hybrid Macro, Opaque Barrier & Dynamic Macro Dispatch ----
 
     public static void invokeVisualAudio(JitExecState state, MockWorld level, int kindOrdinal, Object rawTextObj) {
-        MockEntity exec = (MockEntity) state.matExecutor;
-        CtxDelta.AnchorKind anchor = state.matAnchor == 1 ? CtxDelta.AnchorKind.EYES : CtxDelta.AnchorKind.FEET;
-        MockWorld.OpaqueRecord rec = new MockWorld.OpaqueRecord(
-                (String) rawTextObj,
-                exec != null ? exec.name() : null,
-                state.matX, state.matY, state.matZ,
-                state.matYaw, state.matPitch,
-                state.matDimension,
-                anchor
-        );
-        int[] res = level.recordOpaque(rec);
-        state.lastSuccess = res[0] != 0;
-        state.lastResult = res[1];
+        invokeOpaque(state, level, rawTextObj);
     }
 
     @SuppressWarnings("unchecked")
@@ -688,7 +670,6 @@ public final class MockRuntimeOps {
             }
         }
 
-        // Fast sharded LRU cache lookup for the parsed single-line command
         int shardIdx = Math.floorMod(expanded.hashCode(), CACHE_SHARDS);
         Map<String, IrFunction> shard = MACRO_LINE_CACHE[shardIdx];
         IrFunction parsed = shard.get(expanded);
@@ -703,25 +684,23 @@ public final class MockRuntimeOps {
             shard.put(expanded, parsed);
         }
 
-        // Fast path: single OpaqueCmd or VisualAudioCmd -> record directly without interpreter overhead!
-        if (parsed.body().ops().size() == 1) {
-            IrOp single = parsed.body().ops().get(0);
-            if (single instanceof IrOp.VisualAudioCmd va) {
-                invokeVisualAudio(state, level, va.kind().ordinal(), va.rawText());
+        // Fast path: single visual/audio or opaque intrinsic -> record directly!
+        if (parsed.body().ops().size() == 1 && parsed.body().ops().get(0) instanceof IrOp.Intrinsic single) {
+            if (single.desc().category() == OpDesc.OpCategory.VISUAL_AUDIO) {
+                invokeVisualAudio(state, level, ((Expr.Const) single.args().get(0)).asInt(), ((Expr.Const) single.args().get(1)).value());
                 return;
             }
-            if (single instanceof IrOp.OpaqueCmd oc) {
-                invokeOpaque(state, level, oc.rawText());
+            if (single.desc().category() == OpDesc.OpCategory.OPAQUE) {
+                invokeOpaque(state, level, ((Expr.Const) single.args().get(0)).value());
                 return;
             }
         }
 
-        // General single-line command (e.g., dynamically constructed scoreboard/function/tag/execute)
         IrPack hostPack = (state.runtimeHost instanceof TieredJitEngine eng)
                 ? eng.currentPack().toBuilder().addFunction(parsed).build()
                 : IrPack.builder().addFunction(parsed).build();
         MockEntity exec = (MockEntity) state.matExecutor;
-        CtxDelta.AnchorKind anchor = state.matAnchor == 1 ? CtxDelta.AnchorKind.EYES : CtxDelta.AnchorKind.FEET;
+        AnchorKind anchor = AnchorKind.fromFlagBit(state.matAnchor);
         VanillaReferenceInterpreter interp = new VanillaReferenceInterpreter(hostPack);
         VanillaReferenceInterpreter.ExecResult res = interp.execute(
                 parsed.id(), level, exec,
@@ -741,7 +720,7 @@ public final class MockRuntimeOps {
 
     public static void invokeOpaque(JitExecState state, MockWorld level, Object rawTextObj) {
         MockEntity exec = (MockEntity) state.matExecutor;
-        CtxDelta.AnchorKind anchor = state.matAnchor == 1 ? CtxDelta.AnchorKind.EYES : CtxDelta.AnchorKind.FEET;
+        AnchorKind anchor = AnchorKind.fromFlagBit(state.matAnchor);
         MockWorld.OpaqueRecord rec = new MockWorld.OpaqueRecord(
                 (String) rawTextObj,
                 exec != null ? exec.name() : null,
@@ -786,11 +765,12 @@ public final class MockRuntimeOps {
                 }
             }
         }
-        for (var e : desc.boundArgs().entrySet()) {
-            argMap.put(e.getKey(), evalValueExpr(e.getValue(), level, exec, state.matX, state.matY, state.matZ, callerArgs, callerParams));
+        for (int i = 0; i < desc.boundArgNames().size() && i < desc.boundArgExprs().size(); i++) {
+            argMap.put(desc.boundArgNames().get(i),
+                    evalExpr(desc.boundArgExprs().get(i), level, exec, state.matX, state.matY, state.matZ, callerArgs, callerParams));
         }
 
-        CtxDelta.AnchorKind anchor = state.matAnchor == 1 ? CtxDelta.AnchorKind.EYES : CtxDelta.AnchorKind.FEET;
+        AnchorKind anchor = AnchorKind.fromFlagBit(state.matAnchor);
         VanillaReferenceInterpreter interp = new VanillaReferenceInterpreter(engine.currentPack());
         VanillaReferenceInterpreter.ExecResult res = interp.execute(
                 desc.target(), level, exec,
@@ -812,12 +792,8 @@ public final class MockRuntimeOps {
     }
 
     private static MockEntity resolveEntityRef(
-            EntityRef ref,
-            MockWorld level,
-            MockEntity exec,
-            double x, double y, double z,
-            Object[] macroArgs,
-            List<String> paramNames
+            EntityRef ref, MockWorld level, MockEntity exec,
+            double x, double y, double z, Object[] macroArgs, List<String> paramNames
     ) {
         return switch (ref) {
             case EntityRef.Self ignored -> exec;
@@ -842,12 +818,8 @@ public final class MockRuntimeOps {
     }
 
     private static List<String> resolveScoreHolders(
-            ScoreHolder holder,
-            MockWorld level,
-            MockEntity exec,
-            double x, double y, double z,
-            Object[] macroArgs,
-            List<String> paramNames
+            ScoreHolder holder, MockWorld level, MockEntity exec,
+            double x, double y, double z, Object[] macroArgs, List<String> paramNames
     ) {
         return switch (holder) {
             case ScoreHolder.Named n -> List.of(n.name());
@@ -862,70 +834,40 @@ public final class MockRuntimeOps {
         };
     }
 
-    private static int evalScoreOperand(
-            ScoreOperand op,
-            MockWorld level,
-            MockEntity exec,
-            double x, double y, double z,
-            Object[] macroArgs,
-            List<String> paramNames
-    ) {
-        return switch (op) {
-            case ScoreOperand.ConstInt ci -> ci.value();
-            case ScoreOperand.MacroParam mp -> macroArgAsInt(macroArgs, paramNames.indexOf(mp.paramName()));
-            case ScoreOperand.SlotRef sr -> {
-                List<String> hs = resolveScoreHolders(sr.slot().holder(), level, exec, x, y, z, macroArgs, paramNames);
-                yield hs.isEmpty() ? 0 : level.getScore(hs.get(0), sr.slot().objective());
-            }
-            case ScoreOperand.None ignored -> 0;
-        };
-    }
-
-    private static Object evalValueExpr(
-            ValueExpr expr,
-            MockWorld level,
-            MockEntity exec,
-            double x, double y, double z,
-            Object[] macroArgs,
-            List<String> paramNames
+    private static Object evalExpr(
+            Expr expr, MockWorld level, MockEntity exec,
+            double x, double y, double z, Object[] macroArgs, List<String> paramNames
     ) {
         return switch (expr) {
-            case ValueExpr.IntConst ic -> ic.value();
-            case ValueExpr.DoubleConst dc -> dc.value();
-            case ValueExpr.BoolConst bc -> bc.value();
-            case ValueExpr.StringConst sc -> sc.value();
-            case ValueExpr.NbtConst nc -> nc.value().deepCopy();
-            case ValueExpr.Vec3Const vc -> new double[]{vc.x(), vc.y(), vc.z()};
-            case ValueExpr.Vec2Const vc -> new double[]{vc.yaw(), vc.pitch()};
-            case ValueExpr.ScoreVal sv -> {
-                List<String> hs = resolveScoreHolders(sv.slot().holder(), level, exec, x, y, z, macroArgs, paramNames);
-                int v = hs.isEmpty() ? 0 : level.getScore(hs.get(0), sv.slot().objective());
-                yield v * sv.scale();
-            }
-            case ValueExpr.MacroParamRef mp -> {
-                int idx = paramNames.indexOf(mp.paramName());
+            case Expr.Const c -> (c.value() instanceof NbtValue nv) ? nv.deepCopy() : c.value();
+            case Expr.MacroArg ma -> {
+                int idx = paramNames.indexOf(ma.paramName());
                 yield (macroArgs != null && idx >= 0 && idx < macroArgs.length) ? macroArgs[idx] : null;
             }
-            case ValueExpr.MacroVec3 mv -> new double[]{
-                    asDouble(evalValueExpr(mv.x(), level, exec, x, y, z, macroArgs, paramNames)),
-                    asDouble(evalValueExpr(mv.y(), level, exec, x, y, z, macroArgs, paramNames)),
-                    asDouble(evalValueExpr(mv.z(), level, exec, x, y, z, macroArgs, paramNames))
+            case Expr.Load ld -> switch (ld.loc()) {
+                case StateLoc.Score sc -> {
+                    List<String> hs = resolveScoreHolders(sc.slot().holder(), level, exec, x, y, z, macroArgs, paramNames);
+                    yield hs.isEmpty() ? 0 : level.getScore(hs.get(0), sc.slot().objective());
+                }
+                case StateLoc.Storage st -> {
+                    NbtValue nv = level.getStoragePath(st.ns(), st.path());
+                    yield nv == null ? null : nv.deepCopy();
+                }
+                default -> 0;
             };
-            case ValueExpr.StorageRead sr -> {
-                NbtValue nv = level.getStoragePath(sr.ns(), sr.path());
-                yield nv == null ? 0.0 : nv.asDouble() * sr.scale();
-            }
-            case ValueExpr.LocalRef ignored -> 0;
+            case Expr.Vec3 v -> new double[]{
+                    asDouble(evalExpr(v.x(), level, exec, x, y, z, macroArgs, paramNames)),
+                    asDouble(evalExpr(v.y(), level, exec, x, y, z, macroArgs, paramNames)),
+                    asDouble(evalExpr(v.z(), level, exec, x, y, z, macroArgs, paramNames))
+            };
+            case Expr.NbtTemplate nt -> evalNbtExpr(nt.template(), level, exec, x, y, z, macroArgs, paramNames);
+            default -> 0;
         };
     }
 
     private static NbtValue evalNbtExpr(
-            NbtValueExpr expr,
-            MockWorld level,
-            MockEntity exec,
-            double x, double y, double z,
-            Object[] macroArgs,
-            List<String> paramNames
+            NbtValueExpr expr, MockWorld level, MockEntity exec,
+            double x, double y, double z, Object[] macroArgs, List<String> paramNames
     ) {
         return switch (expr) {
             case NbtValueExpr.Literal l -> l.value().deepCopy();
@@ -988,7 +930,16 @@ public final class MockRuntimeOps {
         return new NbtValue.NbtString(String.valueOf(v));
     }
 
+    private static int asInt(Object v) {
+        if (v == null) return 0;
+        if (v instanceof Number n) return n.intValue();
+        if (v instanceof Boolean b) return b ? 1 : 0;
+        if (v instanceof NbtValue nv) return nv.asInt();
+        return Integer.parseInt(String.valueOf(v));
+    }
+
     private static double asDouble(Object v) {
+        if (v == null) return 0.0;
         if (v instanceof Number n) return n.doubleValue();
         if (v instanceof NbtValue nv) return nv.asDouble();
         return Double.parseDouble(String.valueOf(v));

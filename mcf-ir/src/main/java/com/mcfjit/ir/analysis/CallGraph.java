@@ -9,8 +9,8 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Interprocedural call graph over an {@link IrPack} capturing direct calls,
- * {@code #function_tag} expansions, and macro calls.
+ * Interprocedural call graph over an {@link IrPack} built uniformly from {@link IrOp.Call}
+ * and {@link IrOp#childRegions()}.
  */
 public final class CallGraph {
 
@@ -45,27 +45,16 @@ public final class CallGraph {
 
     private static void collectCalls(Region region, IrPack pack, Set<ResourceId> out) {
         for (IrOp op : region.ops()) {
-            switch (op) {
-                case IrOp.CallDirect c -> out.add(c.target());
-                case IrOp.CallTag ct -> out.addAll(pack.tagTargets(ct.tagId()));
-                case IrOp.CallParamMacro cm -> out.add(cm.target());
-                case IrOp.CallDynamicMacro dm -> out.add(dm.target());
-                case IrOp.CtxScope c -> collectCalls(c.body(), pack, out);
-                case IrOp.ForkScope f -> collectCalls(f.body(), pack, out);
-                case IrOp.GuardScope g -> {
-                    collectCalls(g.thenBody(), pack, out);
-                    collectCalls(g.elseBody(), pack, out);
+            if (op instanceof IrOp.Call call) {
+                switch (call.target()) {
+                    case Callee.Direct d -> out.add(d.target());
+                    case Callee.Tag t -> out.addAll(pack.tagTargets(t.tagId()));
+                    case Callee.ParamMacro pm -> out.add(pm.target());
+                    case Callee.DynamicMacro dm -> out.add(dm.target());
                 }
-                case IrOp.StoreScope s -> collectCalls(s.body(), pack, out);
-                case IrOp.TailLoop t -> collectCalls(t.body(), pack, out);
-                case IrOp.ScoreSwitch sw -> {
-                    for (IrOp.SwitchCase sc : sw.cases()) collectCalls(sc.body(), pack, out);
-                    collectCalls(sw.defaultBody(), pack, out);
-                }
-                case IrOp.ReturnOp r -> {
-                    if (r.isRunWrapper()) collectCalls(r.runBody(), pack, out);
-                }
-                default -> {}
+            }
+            for (Region child : op.childRegions()) {
+                collectCalls(child, pack, out);
             }
         }
     }
