@@ -1,0 +1,38 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.mcfjit.indices.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": [
+    "AccessorCompositeLootItemCondition",
+    "AccessorContextAwarePredicate",
+    "AccessorIntRange",
+    "AccessorPlayerAdvancements",
+    "InvokerRecipeCraftedInstance",
+    "MixinAdvancementDonePredicate",
+    "MixinConditionReference",
+    "MixinConsumeItemTrigger",
+    "MixinContextAwarePredicate",
+    "MixinEntity",
+    "MixinEntityHurtPlayerTrigger",
+    "MixinEntitySelector",
+    "MixinEntitySelectorOptions",
+    "MixinEntitySelectorParser",
+    "MixinInventoryChangeTrigger",
+    "MixinItemUsedOnLocationTrigger",
+    "MixinKilledTrigger",
+    "MixinLocationPredicate",
+    "MixinPlayerAdvancements",
+    "MixinPlayerHurtEntityTrigger",
+    "MixinPlayerInteractTrigger",
+    "MixinPlayerTrigger",
+    "MixinPositionPredicate",
+    "MixinRecipeCraftedTrigger",
+    "MixinServerLevel",
+    "MixinServerLevelEntityCallbacks",
+    "MixinSimpleCriterionTrigger"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
