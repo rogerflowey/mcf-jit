@@ -1,5 +1,6 @@
 package com.mcfjit.jit.codegen;
 
+import com.mcfjit.ir.analysis.AnalysisManager;
 import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
 import com.mcfjit.ir.analysis.SelectorAliasAnalysis;
@@ -8,6 +9,7 @@ import com.mcfjit.ir.lower.LoweredFunction;
 import com.mcfjit.ir.lower.LoweredInst;
 import com.mcfjit.ir.lower.PromotedSlot;
 import com.mcfjit.ir.lower.SemanticToCfgLowerer;
+import com.mcfjit.ir.lower.opt.CfgSsaOptimizer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.pass.Mem2RegAndDsePass;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
@@ -387,12 +389,13 @@ public final class McfBytecodeCompiler {
         }
 
         String bucketDesc = methodDesc.substring(0, methodDesc.length() - 2) + "I)Z";
+        AnalysisManager syntheticAm = new AnalysisManager();
         List<LoweredFunction> loweredBuckets = new ArrayList<>();
         List<int[]> bucketRanges = new ArrayList<>();
         for (int b = 0; b < buckets.size(); b++) {
             List<IrOp.SwitchCase> slice = buckets.get(b);
             LoweredFunction lf = lowerSwitchBucket(fn, prologueOps, sw.sourceLine(), slice,
-                    scrutParamLocalId, matchedFlagLocalId, pack, lowerer, effects, liveness, snapshots);
+                    scrutParamLocalId, matchedFlagLocalId, pack, lowerer, effects, liveness, snapshots, syntheticAm);
             if (slice.size() > 1) {
                 boolean oversized;
                 try {
@@ -505,6 +508,21 @@ public final class McfBytecodeCompiler {
         mv.visitEnd();
     }
 
+    private static LoweredFunction lowerWithoutLayer2Opt(
+            SemanticToCfgLowerer lowerer,
+            IrFunction subFn,
+            IrPack pack,
+            EffectAnalyzer effects,
+            ContextLivenessAnalysis liveness,
+            SelectorAliasAnalysis.SnapshotAnalysis snapshots,
+            AnalysisManager am
+    ) {
+        if (pack != null) {
+            return lowerer.lowerOptimized(subFn, pack, am, CfgSsaOptimizer.Options.none());
+        }
+        return new SemanticToCfgLowerer(true, true, false).lower(subFn, null, effects, liveness, snapshots);
+    }
+
     private LoweredFunction lowerSwitchBucket(
             IrFunction fn,
             List<IrOp> prologueOps,
@@ -516,7 +534,8 @@ public final class McfBytecodeCompiler {
             SemanticToCfgLowerer lowerer,
             EffectAnalyzer effects,
             ContextLivenessAnalysis liveness,
-            SelectorAliasAnalysis.SnapshotAnalysis snapshots
+            SelectorAliasAnalysis.SnapshotAnalysis snapshots,
+            AnalysisManager syntheticAm
     ) {
         StateLoc.Local scrutLoc = new StateLoc.Local(scrutParamLocalId, ValueType.INT);
         StateLoc.Local matchedLoc = new StateLoc.Local(matchedFlagLocalId, ValueType.BOOL);
@@ -527,7 +546,9 @@ public final class McfBytecodeCompiler {
         bodyOps.addAll(prologueOps);
         bodyOps.add(setMatched);
         bodyOps.add(subSw);
-        LoweredFunction lf = lowerer.lower(fn.withBody(new Region(bodyOps)), pack, effects, liveness, snapshots);
+        // Disable Layer-2 DSE so synthetic matchedLoc writes (read only by ExitInst via returnIntIrLocal) are never deleted!
+        LoweredFunction lf = lowerWithoutLayer2Opt(
+                lowerer, fn.withBody(new Region(bodyOps)), pack, effects, liveness, snapshots, syntheticAm);
         return stripEntrySwitchQuota(lf);
     }
 
@@ -731,6 +752,7 @@ public final class McfBytecodeCompiler {
         String intRetDesc = methodDesc.substring(0, methodDesc.length() - 1) + "I";
         record EmittedStep(boolean isCtrl, List<String> chunkNames, boolean reloadCtx) {}
         List<EmittedStep> emitted = new ArrayList<>(steps.size());
+        AnalysisManager syntheticAm = new AnalysisManager();
         int seq = 0;
 
         for (LoopStep step : steps) {
@@ -751,8 +773,9 @@ public final class McfBytecodeCompiler {
                 Region ctrlRegion = Region.of(
                         new IrOp.WriteState(ctrlLoc, Expr.ZERO_INT, false, ctrlOp.sourceLine()),
                         wrapperLoop);
+                // Disable Layer-2 DSE/LICM so synthetic ctrlLoc writes and trailing Ctx writes (materialized on ExitInst) are never deleted!
                 LoweredFunction ctrlLf = stripSyntheticLoopQuota(
-                        lowerer.lower(fn.withBody(ctrlRegion), pack, effects, liveness, snapshots));
+                        lowerWithoutLayer2Opt(lowerer, fn.withBody(ctrlRegion), pack, effects, liveness, snapshots, syntheticAm));
                 String ctrlName = helperPrefix + "ctrl$" + (seq++);
                 emitLoweredMethod(cw, ACC_PRIVATE | ACC_STATIC, ctrlName, intRetDesc, isMacro, ctrlLf,
                         sharedPool, resolver, -1, ctrlLocalId, step.modifiesCtx(), Map.of());
@@ -840,11 +863,15 @@ public final class McfBytecodeCompiler {
             spans.add(new int[]{i, Math.min(ops.size(), i + chunkOpsCount)});
         }
         List<String> names = new ArrayList<>();
+        AnalysisManager syntheticAm = materializeOnExit ? new AnalysisManager() : null;
         int idx = 0;
         for (int s = 0; s < spans.size(); s++) {
             int lo = spans.get(s)[0], hi = spans.get(s)[1];
             List<IrOp> slice = ops.subList(lo, hi);
-            LoweredFunction lf = lowerer.lower(fn.withBody(new Region(slice)), pack, effects, liveness, snapshots);
+            // When materializeOnExit=true, disable Layer-2 DSE so trailing StateLoc.Ctx writes (materialized at ExitInst) are preserved!
+            LoweredFunction lf = materializeOnExit
+                    ? lowerWithoutLayer2Opt(lowerer, fn.withBody(new Region(slice)), pack, effects, liveness, snapshots, syntheticAm)
+                    : lowerer.lower(fn.withBody(new Region(slice)), pack, effects, liveness, snapshots);
             if (hi - lo > 1) {
                 boolean oversized;
                 try {
@@ -1552,20 +1579,29 @@ public final class McfBytecodeCompiler {
             for (int i = 0; i < chunkUnitSpans.size(); i++) {
                 String chunkName = "chunk$" + i;
                 if (specialSplit.get(i)) {
-                    int uStart = chunkUnitSpans.get(i)[0];
-                    int uEnd = chunkUnitSpans.get(i)[1];
-                    int opStart = units.get(uStart)[0];
-                    int opEnd = units.get(uEnd - 1)[1];
-                    List<IrOp> chunkOps = materializeChunkWithPrologue(allOps, opStart, opEnd, plan, liveness);
-                    TrailingSwitch ts = extractTrailingSwitchUnit(chunkOps);
-                    if (ts != null) {
-                        emitSplitSwitchIntoClass(cw, ACC_PRIVATE | ACC_STATIC, className, chunkName, chunkName + "$sw$",
-                                methodDesc, isMacro, fn, ts.prologue(), ts.swWrap(), pack, lowerer, effects, liveness, snapshots, resolver, sharedPool);
-                    } else if (chunkOps.size() == 1 && chunkOps.get(0) instanceof IrOp.Loop loop) {
-                        List<LoopStep> steps = partitionLoopBody(loop.body().ops());
-                        if (steps != null && steps.size() >= 2) {
-                            emitSplitLoopIntoClass(cw, ACC_PRIVATE | ACC_STATIC, className, chunkName, chunkName + "$loop$",
-                                    methodDesc, isMacro, fn, loop, steps, pack, lowerer, effects, liveness, snapshots, resolver, sharedPool);
+                    try {
+                        int uStart = chunkUnitSpans.get(i)[0];
+                        int uEnd = chunkUnitSpans.get(i)[1];
+                        int opStart = units.get(uStart)[0];
+                        int opEnd = units.get(uEnd - 1)[1];
+                        List<IrOp> chunkOps = materializeChunkWithPrologue(allOps, opStart, opEnd, plan, liveness);
+                        TrailingSwitch ts = extractTrailingSwitchUnit(chunkOps);
+                        if (ts != null) {
+                            emitSplitSwitchIntoClass(cw, ACC_PRIVATE | ACC_STATIC, className, chunkName, chunkName + "$sw$",
+                                    methodDesc, isMacro, fn, ts.prologue(), ts.swWrap(), pack, lowerer, effects, liveness, snapshots, resolver, sharedPool);
+                        } else if (chunkOps.size() == 1 && chunkOps.get(0) instanceof IrOp.Loop loop) {
+                            List<LoopStep> steps = partitionLoopBody(loop.body().ops());
+                            if (steps != null && steps.size() >= 2) {
+                                emitSplitLoopIntoClass(cw, ACC_PRIVATE | ACC_STATIC, className, chunkName, chunkName + "$loop$",
+                                        methodDesc, isMacro, fn, loop, steps, pack, lowerer, effects, liveness, snapshots, resolver, sharedPool);
+                            } else {
+                                LoweredFunction lf = loweredChunks.get(i) != null
+                                        ? loweredChunks.get(i)
+                                        : lowerer.lower(fn.withBody(new Region(chunkOps)), pack, effects, liveness, snapshots);
+                                emitLoweredMethod(cw, ACC_PRIVATE | ACC_STATIC, chunkName, methodDesc, isMacro, lf,
+                                        sharedPool, resolver, -1, -1, false,
+                                        computeNonPropLoopsFromLowered(lf, collectNonPropLoopIds(new Region(chunkOps))));
+                            }
                         } else {
                             LoweredFunction lf = loweredChunks.get(i) != null
                                     ? loweredChunks.get(i)
@@ -1574,13 +1610,11 @@ public final class McfBytecodeCompiler {
                                     sharedPool, resolver, -1, -1, false,
                                     computeNonPropLoopsFromLowered(lf, collectNonPropLoopIds(new Region(chunkOps))));
                         }
-                    } else {
-                        LoweredFunction lf = loweredChunks.get(i) != null
-                                ? loweredChunks.get(i)
-                                : lowerer.lower(fn.withBody(new Region(chunkOps)), pack, effects, liveness, snapshots);
-                        emitLoweredMethod(cw, ACC_PRIVATE | ACC_STATIC, chunkName, methodDesc, isMacro, lf,
-                                sharedPool, resolver, -1, -1, false,
-                                computeNonPropLoopsFromLowered(lf, collectNonPropLoopIds(new Region(chunkOps))));
+                    } catch (MethodTooLargeException tooLarge) {
+                        LoweredFunction lf = fullLowered != null ? fullLowered : lowerer.lower(fn, pack, effects, liveness, snapshots);
+                        return CfgMethodOutliner.compileOutlinedFunction(
+                                this, lf, resolver, className, entryName, isMacro, splitBudgetBytes,
+                                computeNonPropLoopsFromLowered(lf, nonPropLoopIds));
                     }
                     currentLevelNames.add(chunkName);
                     continue;
@@ -1809,7 +1843,9 @@ public final class McfBytecodeCompiler {
                 paramNamesConstId, returnIntIrLocal, materializeCtxOnExit, nonPropLoopByBlock);
 
         // ADR-3: Zero-cost JVM Exception Table SlotFlush for promoted scoreboard slots!
-        boolean needsExceptionSlotFlush = !lf.promotedSlots().isEmpty() && functionHasExternalCallOrAction(lf);
+        // Only emit when a potentially throwing external call/action can execute AFTER (or in a loop with)
+        // dirtying a promoted slot — avoiding unnecessary try/catch wrappers on leaf functions so C2 fully inlines them.
+        boolean needsExceptionSlotFlush = needsExceptionSlotFlush(lf, nonPropLoopByBlock);
         List<Label[]> tryRanges = needsExceptionSlotFlush ? new ArrayList<>() : null;
         Label currentTryStart = null;
         boolean emittedInCurrentTry = false;
@@ -1952,45 +1988,185 @@ public final class McfBytecodeCompiler {
         }
     }
 
-    private static boolean functionHasExternalCallOrAction(LoweredFunction lf) {
+    /**
+     * Exact forward dataflow analysis over the 64-bit promoted-slot {@code dirtyMask}:
+     * returns {@code true} iff there exists a reachable CFG path where a potentially throwing
+     * external call/action/query can execute while at least one promoted slot is dirty.
+     */
+    private static boolean needsExceptionSlotFlush(LoweredFunction lf, Map<Integer, int[]> nonPropLoopByBlock) {
+        if (lf.promotedSlots().isEmpty()) return false;
+        int n = lf.blocks().size();
+        if (n == 0) return false;
         int exitId = lf.exitBlockId();
-        for (BasicBlock b : lf.blocks()) {
-            if (b.id() == exitId) continue;
-            if (blockHasExternalCallOrAction(b)) return true;
+
+        long[] dirtyIn = new long[n];
+        boolean[] visited = new boolean[n];
+        boolean[] inQueue = new boolean[n];
+        Deque<Integer> worklist = new ArrayDeque<>();
+        visited[0] = true;
+        inQueue[0] = true;
+        worklist.add(0);
+
+        List<Integer> succBuf = new ArrayList<>(4);
+        while (!worklist.isEmpty()) {
+            int b = worklist.poll();
+            inQueue[b] = false;
+            if (b == exitId) continue;
+
+            long dirty = dirtyIn[b];
+            succBuf.clear();
+            for (LoweredInst inst : lf.blocks().get(b).instructions()) {
+                if (inst instanceof LoweredInst.SlotLoad sl) {
+                    // emitSlotLoad clears sl.promotedIdx() in dirtyMask before calling HAS/GET_NAMED_SCORE
+                    dirty &= ~(1L << sl.promotedIdx());
+                    if (dirty != 0L) return true;
+                } else if (inst instanceof LoweredInst.SlotFlush sf) {
+                    if ((dirty & ~(1L << sf.promotedIdx())) != 0L) return true;
+                    dirty &= ~(1L << sf.promotedIdx());
+                } else if (inst instanceof LoweredInst.WriteStateInst ws) {
+                    if (dirty != 0L && exprContainsCallOrQuery(ws.value(), lf)) return true;
+                    if (ws.targetPromotedIdx() >= 0) {
+                        dirty |= (1L << ws.targetPromotedIdx());
+                    } else if (!(ws.target() instanceof StateLoc.Local || ws.target() instanceof StateLoc.Ctx)) {
+                        if (dirty != 0L) return true;
+                    }
+                } else if (inst instanceof LoweredInst.StoreCommit sc) {
+                    if (sc.promotedIdx() >= 0) {
+                        dirty |= (1L << sc.promotedIdx());
+                    } else if (dirty != 0L) {
+                        return true;
+                    }
+                } else if (inst instanceof LoweredInst.IntrinsicInst ii) {
+                    String name = ii.desc().name();
+                    if (name.equals("score.get")) {
+                        ScoreSlot slot = (ScoreSlot) ((Expr.Const) ii.args().get(0)).value();
+                        if (lf.promotedIndexOf(slot) < 0 && dirty != 0L) return true;
+                    } else if (name.equals("score.reset")) {
+                        ScoreSlot slot = (ScoreSlot) ((Expr.Const) ii.args().get(0)).value();
+                        int p = lf.promotedIndexOf(slot);
+                        if (p >= 0) dirty &= ~(1L << p);
+                        if (dirty != 0L) return true;
+                    } else if (name.equals("score.div") || name.equals("score.mod")) {
+                        ScoreSlot slot = (ScoreSlot) ((Expr.Const) ii.args().get(0)).value();
+                        int p = lf.promotedIndexOf(slot);
+                        if (dirty != 0L && (p < 0 || exprContainsCallOrQuery(ii.args().get(1), lf))) return true;
+                        if (p >= 0) dirty |= (1L << p);
+                    } else if (name.equals("score.swap")) {
+                        ScoreSlot slotA = (ScoreSlot) ((Expr.Const) ii.args().get(0)).value();
+                        ScoreSlot slotB = (ScoreSlot) ((Expr.Const) ii.args().get(1)).value();
+                        int pA = lf.promotedIndexOf(slotA);
+                        int pB = lf.promotedIndexOf(slotB);
+                        if (dirty != 0L && (pA < 0 || pB < 0)) return true;
+                        if (pA >= 0) dirty |= (1L << pA);
+                        if (pB >= 0) dirty |= (1L << pB);
+                    } else {
+                        if (dirty != 0L) return true;
+                    }
+                    if (mayTriggerOpaqueReturn(ii.desc()) && nonPropLoopByBlock != null) {
+                        int[] np = nonPropLoopByBlock.get(b);
+                        if (np != null && np[1] >= 0 && np[1] < n) succBuf.add(np[1]);
+                    }
+                } else if (inst instanceof LoweredInst.CallInst) {
+                    if (dirty != 0L) return true;
+                } else if (inst instanceof LoweredInst.ForkLoopBegin flb) {
+                    if (dirty != 0L) return true;
+                    succBuf.add(flb.bodyBlockId());
+                    succBuf.add(flb.emptyBlockId());
+                    succBuf.add(flb.exitBlockId());
+                } else if (inst instanceof LoweredInst.ForkLoopNext fln) {
+                    if (dirty != 0L) return true;
+                    succBuf.add(fln.bodyBlockId());
+                    succBuf.add(fln.exitBlockId());
+                } else if (inst instanceof LoweredInst.CondBranch cb) {
+                    if (dirty != 0L && exprContainsCallOrQuery(cb.cond(), lf)) return true;
+                    succBuf.add(cb.trueBlockId());
+                    succBuf.add(cb.falseBlockId());
+                } else if (inst instanceof LoweredInst.SwitchInst sw) {
+                    if (dirty != 0L && exprContainsCallOrQuery(sw.scrutinee(), lf)) return true;
+                    succBuf.add(sw.defaultBlockId());
+                    for (int t : sw.targetBlockIds()) succBuf.add(t);
+                } else if (inst instanceof LoweredInst.Jump j) {
+                    succBuf.add(j.targetBlockId());
+                } else if (inst instanceof LoweredInst.BranchIfCalleeReturned br) {
+                    succBuf.add(br.returnedBlockId());
+                    succBuf.add(br.noReturnBlockId());
+                } else if (inst instanceof LoweredInst.ReturnInst ri) {
+                    if (dirty != 0L && ri.value() != null && exprContainsCallOrQuery(ri.value(), lf)) return true;
+                    succBuf.add(ri.exitBlockId());
+                    if (ri.nonPropLoopId() >= 0) succBuf.add(ri.nonPropLoopExitBlockId());
+                } else if (inst instanceof LoweredInst.QuotaCheck qc) {
+                    succBuf.add(qc.bailoutBlockId());
+                }
+            }
+
+            for (int s : succBuf) {
+                if (s < 0 || s >= n || s == exitId) continue;
+                long merged = dirtyIn[s] | dirty;
+                if (!visited[s] || merged != dirtyIn[s]) {
+                    visited[s] = true;
+                    dirtyIn[s] = merged;
+                    if (!inQueue[s]) {
+                        inQueue[s] = true;
+                        worklist.add(s);
+                    }
+                }
+            }
         }
         return false;
     }
 
     static boolean blockHasExternalCallOrAction(BasicBlock b) {
         for (LoweredInst inst : b.instructions()) {
-            if (inst instanceof LoweredInst.CallInst
-                    || inst instanceof LoweredInst.IntrinsicInst
-                    || inst instanceof LoweredInst.ForkLoopBegin
-                    || inst instanceof LoweredInst.ForkLoopNext) {
-                return true;
-            }
-            if (inst instanceof LoweredInst.StoreCommit sc && sc.promotedIdx() < 0) return true;
-            if (inst instanceof LoweredInst.WriteStateInst ws) {
-                if (!(ws.target() instanceof StateLoc.Local || ws.target() instanceof StateLoc.Ctx
-                        || (ws.target() instanceof StateLoc.Score && ws.targetPromotedIdx() >= 0))) {
-                    return true;
-                }
-                if (exprContainsCallOrQuery(ws.value())) return true;
-            }
-            if (inst instanceof LoweredInst.CondBranch cb && exprContainsCallOrQuery(cb.cond())) return true;
-            if (inst instanceof LoweredInst.SwitchInst sw && exprContainsCallOrQuery(sw.scrutinee())) return true;
+            if (instHasExternalCallOrAction(inst)) return true;
         }
         return false;
     }
 
-    private static boolean exprContainsCallOrQuery(Expr e) {
+    static boolean instHasExternalCallOrAction(LoweredInst inst) {
+        if (inst instanceof LoweredInst.CallInst
+                || inst instanceof LoweredInst.IntrinsicInst
+                || inst instanceof LoweredInst.ForkLoopBegin
+                || inst instanceof LoweredInst.ForkLoopNext) {
+            return true;
+        }
+        if (inst instanceof LoweredInst.StoreCommit sc && sc.promotedIdx() < 0) return true;
+        if (inst instanceof LoweredInst.WriteStateInst ws) {
+            if (!(ws.target() instanceof StateLoc.Local || ws.target() instanceof StateLoc.Ctx
+                    || (ws.target() instanceof StateLoc.Score && ws.targetPromotedIdx() >= 0))) {
+                return true;
+            }
+            if (exprContainsCallOrQuery(ws.value(), null)) return true;
+        }
+        if (inst instanceof LoweredInst.CondBranch cb && exprContainsCallOrQuery(cb.cond(), null)) return true;
+        if (inst instanceof LoweredInst.SwitchInst sw && exprContainsCallOrQuery(sw.scrutinee(), null)) return true;
+        return false;
+    }
+
+    private static boolean exprContainsCallOrQuery(Expr e, LoweredFunction lf) {
         if (e == null) return false;
         if (e instanceof Expr.Query || e instanceof Expr.MacroArg) return true;
-        if (e instanceof Expr.Load ld && !(ld.loc() instanceof StateLoc.Local || ld.loc() instanceof StateLoc.Ctx)) return true;
-        if (e instanceof Expr.HasState hs && !(hs.loc() instanceof StateLoc.Local)) return true;
-        if (e instanceof Expr.Unary u) return exprContainsCallOrQuery(u.operand());
-        if (e instanceof Expr.Binary b) return exprContainsCallOrQuery(b.lhs()) || exprContainsCallOrQuery(b.rhs());
-        if (e instanceof Expr.InRange ir) return exprContainsCallOrQuery(ir.value());
+        if (e instanceof Expr.Load ld) {
+            if (ld.loc() instanceof StateLoc.Local || ld.loc() instanceof StateLoc.Ctx) return false;
+            if (lf != null && ld.loc() instanceof StateLoc.Score sc && lf.promotedIndexOf(sc.slot()) >= 0) return false;
+            return true;
+        }
+        if (e instanceof Expr.HasState hs) {
+            if (hs.loc() instanceof StateLoc.Local) return false;
+            if (lf != null && hs.loc() instanceof StateLoc.Score sc && lf.promotedIndexOf(sc.slot()) >= 0) return false;
+            return true;
+        }
+        if (e instanceof Expr.Unary u) return exprContainsCallOrQuery(u.operand(), lf);
+        if (e instanceof Expr.Binary b) return exprContainsCallOrQuery(b.lhs(), lf) || exprContainsCallOrQuery(b.rhs(), lf);
+        if (e instanceof Expr.InRange ir) return exprContainsCallOrQuery(ir.value(), lf);
+        if (e instanceof Expr.LocalDir ld) {
+            return exprContainsCallOrQuery(ld.yaw(), lf) || exprContainsCallOrQuery(ld.pitch(), lf)
+                    || exprContainsCallOrQuery(ld.lx(), lf) || exprContainsCallOrQuery(ld.ly(), lf)
+                    || exprContainsCallOrQuery(ld.lz(), lf);
+        }
+        if (e instanceof Expr.Vec3 v) {
+            return exprContainsCallOrQuery(v.x(), lf) || exprContainsCallOrQuery(v.y(), lf)
+                    || exprContainsCallOrQuery(v.z(), lf);
+        }
         return false;
     }
 
@@ -3030,8 +3206,10 @@ public final class McfBytecodeCompiler {
         if (nonPropLoops.isEmpty()) return Map.of();
 
         int n = lf.blocks().size();
-        int[] headerOfLoop = new int[lf.loopCount()];
-        Arrays.fill(headerOfLoop, -1);
+        int[] entryTargetOfLoop = new int[lf.loopCount()];
+        int[] backedgeTargetOfLoop = new int[lf.loopCount()];
+        Arrays.fill(entryTargetOfLoop, -1);
+        Arrays.fill(backedgeTargetOfLoop, -1);
         List<List<Integer>> backedgesOfLoop = new ArrayList<>(lf.loopCount());
         for (int i = 0; i < lf.loopCount(); i++) backedgesOfLoop.add(new ArrayList<>());
 
@@ -3049,9 +3227,10 @@ public final class McfBytecodeCompiler {
                 if (inst instanceof LoweredInst.LoopMarkIter lm && i + 1 < insts.size()
                         && insts.get(i + 1) instanceof LoweredInst.Jump j) {
                     if (lm.isFirstIter()) {
-                        headerOfLoop[lm.loopId()] = j.targetBlockId();
+                        entryTargetOfLoop[lm.loopId()] = j.targetBlockId();
                     } else {
                         backedgesOfLoop.get(lm.loopId()).add(b);
+                        backedgeTargetOfLoop[lm.loopId()] = j.targetBlockId();
                     }
                 }
                 addSuccs(inst, b, succs, preds);
@@ -3064,10 +3243,15 @@ public final class McfBytecodeCompiler {
         sortedIds.sort(Integer::compareTo);
         for (int loopId : sortedIds) {
             if (loopId < 0 || loopId >= lf.loopCount()) continue;
-            int hdr = headerOfLoop[loopId];
-            if (hdr < 0) continue;
+            // Always prefer backedge target as the true loop header so CfgLicmPass preheaders inserted
+            // on the LoopMarkIter(isFirstIter=true) entry edge never masquerade as the loop header!
+            int hdr = backedgeTargetOfLoop[loopId];
+            if (hdr < 0) {
+                hdr = resolveLoopHeaderFromEntry(lf, entryTargetOfLoop[loopId]);
+            }
+            if (hdr < 0 || hdr >= n) continue;
 
-            // Compute natural loop blocks (backedge reverse BFS to hdr)
+            // Compute natural loop blocks (backedge reverse BFS to real hdr)
             Set<Integer> loopBody = new HashSet<>();
             loopBody.add(hdr);
             Deque<Integer> q = new ArrayDeque<>();
@@ -3083,20 +3267,26 @@ public final class McfBytecodeCompiler {
 
             Integer exitBlk = loopExitFromReturns.get(loopId);
             if (exitBlk == null) {
-                // Find the loop's structural exit block (a block outside loopBody != lf.exitBlockId() targeted from loopBody)
+                // Collect ALL structural exit targets leaving loopBody (excluding function exitBlockId)
+                LinkedHashSet<Integer> exitTargets = new LinkedHashSet<>();
                 for (int b : loopBody) {
                     for (int s : succs.get(b)) {
                         if (!loopBody.contains(s) && s != lf.exitBlockId()) {
-                            exitBlk = s;
-                            break;
+                            exitTargets.add(s);
                         }
                     }
-                    if (exitBlk != null) break;
+                }
+                if (exitTargets.size() == 1) {
+                    exitBlk = exitTargets.iterator().next();
+                } else if (exitTargets.size() > 1) {
+                    exitBlk = findCommonLoopExit(exitTargets, loopBody, lf.exitBlockId(), succs);
                 }
             }
-            // SemanticToCfgLowerer allocates exitBlock immediately after headerBlock (hdr + 1),
-            // even when a loop has no explicit break/fallthrough edge (e.g. exits only via opaque/macro return)!
-            if (exitBlk == null && hdr + 1 < n && !loopBody.contains(hdr + 1) && (hdr + 1) != lf.exitBlockId()) {
+            // Only for unreferenced orphan exit blocks (loops whose ONLY exit is an implicit opaque/macro
+            // return with zero explicit CFG predecessors): verify preds is empty so compacted live blocks
+            // at hdr + 1 are never mistaken for the loop exit!
+            if (exitBlk == null && hdr + 1 < n && !loopBody.contains(hdr + 1)
+                    && (hdr + 1) != lf.exitBlockId() && preds.get(hdr + 1).isEmpty()) {
                 exitBlk = hdr + 1;
             }
             if (exitBlk == null) exitBlk = lf.exitBlockId();
@@ -3120,6 +3310,94 @@ public final class McfBytecodeCompiler {
             }
         }
         return blockToNonProp;
+    }
+
+    /**
+     * Resolves the real loop header from a {@code LoopMarkIter(isFirstIter=true); Jump(target)} edge,
+     * stepping past any pure straight-line {@code CfgLicmPass} preheader block(s) into the header's
+     * leading {@link LoweredInst.QuotaCheck}.
+     */
+    private static int resolveLoopHeaderFromEntry(LoweredFunction lf, int startBlockId) {
+        int n = lf.blocks().size();
+        int cur = startBlockId;
+        Set<Integer> seen = new HashSet<>();
+        while (cur >= 0 && cur < n && seen.add(cur)) {
+            List<LoweredInst> insts = lf.blocks().get(cur).instructions();
+            if (insts.isEmpty() || insts.get(0) instanceof LoweredInst.QuotaCheck) {
+                return cur;
+            }
+            LoweredInst last = insts.get(insts.size() - 1);
+            if (!(last instanceof LoweredInst.Jump j)) {
+                return cur;
+            }
+            int next = j.targetBlockId();
+            if (next < 0 || next >= n) return cur;
+            boolean purePreheader = true;
+            for (int i = 0; i < insts.size() - 1; i++) {
+                LoweredInst li = insts.get(i);
+                if (!(li instanceof LoweredInst.WriteStateInst || li instanceof LoweredInst.IntrinsicInst)) {
+                    purePreheader = false;
+                    break;
+                }
+            }
+            if (!purePreheader) return cur;
+            List<LoweredInst> nextInsts = lf.blocks().get(next).instructions();
+            if (!nextInsts.isEmpty() && nextInsts.get(0) instanceof LoweredInst.QuotaCheck) {
+                return next;
+            }
+            cur = next;
+        }
+        return startBlockId;
+    }
+
+    /**
+     * When a natural loop has multiple exit targets (e.g. a break branch {@code stmt; Jump(exit)}
+     * plus a direct edge to {@code exit}), returns the earliest common post-exit convergence block.
+     */
+    private static int findCommonLoopExit(
+            Set<Integer> exitTargets, Set<Integer> loopBody, int fnExitId, List<List<Integer>> succs
+    ) {
+        List<Map<Integer, Integer>> distMaps = new ArrayList<>(exitTargets.size());
+        Set<Integer> common = null;
+        for (int t : exitTargets) {
+            Map<Integer, Integer> dist = new HashMap<>();
+            Deque<Integer> bfs = new ArrayDeque<>();
+            dist.put(t, 0);
+            bfs.add(t);
+            while (!bfs.isEmpty()) {
+                int u = bfs.poll();
+                int d = dist.get(u);
+                for (int s : succs.get(u)) {
+                    if (s == fnExitId || loopBody.contains(s)) continue;
+                    if (!dist.containsKey(s)) {
+                        dist.put(s, d + 1);
+                        bfs.add(s);
+                    }
+                }
+            }
+            distMaps.add(dist);
+            if (common == null) {
+                common = new LinkedHashSet<>(dist.keySet());
+            } else {
+                common.retainAll(dist.keySet());
+            }
+        }
+        if (common != null && !common.isEmpty()) {
+            int best = -1;
+            int bestScore = Integer.MAX_VALUE;
+            for (int candidate : common) {
+                int sumDist = 0;
+                for (Map<Integer, Integer> dm : distMaps) {
+                    sumDist += dm.get(candidate);
+                }
+                if (sumDist < bestScore) {
+                    bestScore = sumDist;
+                    best = candidate;
+                }
+            }
+            if (best >= 0) return best;
+        }
+        return exitTargets.iterator().next();
     }
 
     private static void addSuccs(LoweredInst inst, int b, List<List<Integer>> succs, List<List<Integer>> preds) {

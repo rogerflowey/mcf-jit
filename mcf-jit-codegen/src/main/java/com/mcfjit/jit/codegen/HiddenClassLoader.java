@@ -1,11 +1,7 @@
 package com.mcfjit.jit.codegen;
 
 import com.mcfjit.ir.model.ConstPool;
-import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import org.objectweb.asm.ClassReader;
-import org.objectweb.asm.ClassVisitor;
-import org.objectweb.asm.MethodVisitor;
-import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.util.CheckClassAdapter;
 
 import java.io.PrintWriter;
@@ -13,6 +9,7 @@ import java.io.StringWriter;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -97,47 +94,25 @@ public final class HiddenClassLoader {
     /**
      * Measures exact bytecode length (in bytes) of every method in the generated classfile
      * (useful to verify HotSpot C2 {@code HugeMethodLimit = 8000} splitting budget {@code < 6000}).
+     * <p>
+     * Parses constant-pool UTF-8 offsets and method {@code Code} attribute lengths directly from
+     * {@code bytecode} in a single linear pass with zero ASM tree/writer allocations.
      */
     public static Map<String, Integer> measureMethodBytecodeSizes(byte[] bytecode) {
         Map<String, Integer> sizes = new LinkedHashMap<>();
-        ClassReader cr = new ClassReader(bytecode);
-        org.objectweb.asm.tree.ClassNode cn = new org.objectweb.asm.tree.ClassNode();
-        cr.accept(cn, 0);
-        // Re-measure via a lightweight writer per method or direct Code attribute byte count:
-        // Read exact Code attribute length from the classfile bytes cleanly via ClassVisitor + Label offsets!
-        ClassReader cr2 = new ClassReader(bytecode);
-        cr2.accept(new ClassVisitor(Opcodes.ASM9) {
-            @Override
-            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
-                org.objectweb.asm.ClassWriter mini = new org.objectweb.asm.ClassWriter(0);
-                mini.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "MeasureTmp", null, "java/lang/Object", null);
-                MethodVisitor mv = mini.visitMethod(access, name, descriptor, signature, exceptions);
-                return new MethodVisitor(Opcodes.ASM9, mv) {
-                    @Override
-                    public void visitEnd() {
-                        super.visitEnd();
-                        mini.visitEnd();
-                        sizes.put(name, extractSingleMethodCodeLength(mini.toByteArray()));
-                    }
-                };
-            }
-        }, 0);
-        return sizes;
-    }
-
-    private static int extractSingleMethodCodeLength(byte[] classBytes) {
-        // Parse constant pool + single method Code attribute length directly from JVM classfile spec
         int idx = 8; // magic (4) + minor (2) + major (2)
-        int cpCount = u2(classBytes, idx);
+        int cpCount = u2(bytecode, idx);
         idx += 2;
-        String[] utf8 = new String[cpCount];
+        int[] utf8Off = new int[cpCount];
+        int[] utf8Len = new int[cpCount];
         for (int i = 1; i < cpCount; i++) {
-            int tag = classBytes[idx++] & 0xFF;
+            int tag = bytecode[idx++] & 0xFF;
             switch (tag) {
-                case 1 -> { // Utf8
-                    int len = u2(classBytes, idx);
+                case 1 -> { // CONSTANT_Utf8
+                    int len = u2(bytecode, idx);
                     idx += 2;
-                    utf8[i] = new String(classBytes, idx, len, java.nio.charset.StandardCharsets.UTF_8);
+                    utf8Off[i] = idx;
+                    utf8Len[i] = len;
                     idx += len;
                 }
                 case 3, 4, 9, 10, 11, 12, 17, 18 -> idx += 4;
@@ -147,31 +122,48 @@ public final class HiddenClassLoader {
                 default -> throw new IllegalStateException("Unknown CP tag: " + tag);
             }
         }
-        idx += 6; // access, this, super
-        int ifaces = u2(classBytes, idx); idx += 2 + 2 * ifaces;
-        int fields = u2(classBytes, idx); idx += 2;
+        idx += 6; // access_flags (2) + this_class (2) + super_class (2)
+        int ifaces = u2(bytecode, idx);
+        idx += 2 + 2 * ifaces;
+        int fields = u2(bytecode, idx);
+        idx += 2;
         for (int f = 0; f < fields; f++) {
-            idx += 6;
-            int attrs = u2(classBytes, idx); idx += 2;
+            idx += 6; // access_flags + name_index + descriptor_index
+            int attrs = u2(bytecode, idx);
+            idx += 2;
             for (int a = 0; a < attrs; a++) {
-                int alen = u4(classBytes, idx + 2);
+                int alen = u4(bytecode, idx + 2);
                 idx += 6 + alen;
             }
         }
-        int methods = u2(classBytes, idx); idx += 2;
+        int methods = u2(bytecode, idx);
+        idx += 2;
         for (int m = 0; m < methods; m++) {
-            idx += 6;
-            int attrs = u2(classBytes, idx); idx += 2;
+            int nameIdx = u2(bytecode, idx + 2);
+            idx += 6; // access_flags (2) + name_index (2) + descriptor_index (2)
+            String methodName = new String(bytecode, utf8Off[nameIdx], utf8Len[nameIdx], StandardCharsets.UTF_8);
+            int attrs = u2(bytecode, idx);
+            idx += 2;
+            int codeLen = 0;
             for (int a = 0; a < attrs; a++) {
-                int nameIdx = u2(classBytes, idx);
-                int alen = u4(classBytes, idx + 2);
-                if ("Code".equals(utf8[nameIdx])) {
-                    return u4(classBytes, idx + 6 + 4); // skip max_stack(2)+max_locals(2) -> code_length(4)
+                int attrNameIdx = u2(bytecode, idx);
+                int alen = u4(bytecode, idx + 2);
+                if (isCodeAttrName(bytecode, utf8Off[attrNameIdx], utf8Len[attrNameIdx])) {
+                    codeLen = u4(bytecode, idx + 6 + 4); // skip max_stack(2)+max_locals(2) -> code_length(4)
                 }
                 idx += 6 + alen;
             }
+            sizes.put(methodName, codeLen);
         }
-        return 0;
+        return sizes;
+    }
+
+    private static boolean isCodeAttrName(byte[] b, int off, int len) {
+        return len == 4
+                && b[off] == 'C'
+                && b[off + 1] == 'o'
+                && b[off + 2] == 'd'
+                && b[off + 3] == 'e';
     }
 
     private static int u2(byte[] b, int o) {
