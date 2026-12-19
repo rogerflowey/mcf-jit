@@ -214,7 +214,13 @@ public final class ScoreRuntimeOps {
             List<String> paramNames
     ) {
         return switch (holder) {
-            case com.mcfjit.ir.model.ScoreHolder.Named n -> List.of(holderForName(n.name()));
+            case com.mcfjit.ir.model.ScoreHolder.Named n -> {
+                if ("*".equals(n.name())) {
+                    ServerScoreboard sb = level != null ? level.getScoreboard() : null;
+                    yield sb == null ? List.of() : new ArrayList<>(sb.getTrackedPlayers());
+                }
+                yield List.of(holderForName(n.name()));
+            }
             case com.mcfjit.ir.model.ScoreHolder.SelfEntity ignored -> exec == null ? List.of() : List.of(exec);
             case com.mcfjit.ir.model.ScoreHolder.Selected sel -> {
                 List<Entity> ents = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, sel.selector(), true);
@@ -226,7 +232,12 @@ public final class ScoreRuntimeOps {
             case com.mcfjit.ir.model.ScoreHolder.MacroHolder mh -> {
                 int idx = paramNames.indexOf(mh.paramName());
                 Object val = (macroArgs != null && idx >= 0 && idx < macroArgs.length) ? macroArgs[idx] : "";
-                yield List.of(holderForName(NbtRuntimeOps.stringifyMacroArg(val)));
+                String name = NbtRuntimeOps.stringifyMacroArg(val);
+                if ("*".equals(name)) {
+                    ServerScoreboard sb = level != null ? level.getScoreboard() : null;
+                    yield sb == null ? List.of() : new ArrayList<>(sb.getTrackedPlayers());
+                }
+                yield List.of(holderForName(name));
             }
         };
     }
@@ -492,49 +503,49 @@ public final class ScoreRuntimeOps {
         }
 
         boolean anySuccess = false;
-        int lastVal = 0;
+        int total = 0;
         for (int i = 0; i < dstHolders.size(); i++) {
             ScoreHolder h = dstHolders.get(i);
             switch (kind) {
                 case GET -> {
                     ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(h, obj);
-                    if (info != null) { anySuccess = true; lastVal = info.value(); }
+                    if (info != null) { anySuccess = true; total = info.value(); }
                 }
                 case ENABLE -> {
                     if (obj.getCriteria() == ObjectiveCriteria.TRIGGER) {
                         ScoreAccess acc = sb.getOrCreatePlayerScore(h, obj);
-                        if (acc.locked()) { acc.unlock(); anySuccess = true; lastVal++; }
+                        if (acc.locked()) { acc.unlock(); anySuccess = true; total++; }
                     }
                 }
                 case RESET -> {
                     sb.resetSinglePlayerScore(h, obj);
                     anySuccess = true;
-                    lastVal++;
+                    total++;
                 }
                 case SET, ASSIGN -> {
                     if (obj.getCriteria().isReadOnly()) break;
                     int v = NbtRuntimeOps.toInt(NbtRuntimeOps.evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames));
                     sb.getOrCreatePlayerScore(h, obj).set(v);
                     anySuccess = true;
-                    lastVal = v;
+                    total += v;
                 }
                 case ADD -> {
                     if (obj.getCriteria().isReadOnly()) break;
                     ScoreAccess acc = sb.getOrCreatePlayerScore(h, obj);
                     int v = acc.get() + NbtRuntimeOps.toInt(NbtRuntimeOps.evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames));
-                    acc.set(v); anySuccess = true; lastVal = v;
+                    acc.set(v); anySuccess = true; total += v;
                 }
                 case SUB -> {
                     if (obj.getCriteria().isReadOnly()) break;
                     ScoreAccess acc = sb.getOrCreatePlayerScore(h, obj);
                     int v = acc.get() - NbtRuntimeOps.toInt(NbtRuntimeOps.evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames));
-                    acc.set(v); anySuccess = true; lastVal = v;
+                    acc.set(v); anySuccess = true; total += v;
                 }
                 case MUL -> {
                     if (obj.getCriteria().isReadOnly()) break;
                     ScoreAccess acc = sb.getOrCreatePlayerScore(h, obj);
                     int v = acc.get() * NbtRuntimeOps.toInt(NbtRuntimeOps.evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames));
-                    acc.set(v); anySuccess = true; lastVal = v;
+                    acc.set(v); anySuccess = true; total += v;
                 }
                 case DIV -> {
                     if (obj.getCriteria().isReadOnly()) break;
@@ -542,7 +553,7 @@ public final class ScoreRuntimeOps {
                     if (r != 0) {
                         ScoreAccess acc = sb.getOrCreatePlayerScore(h, obj);
                         int v = Mth.floorDiv(acc.get(), r);
-                        acc.set(v); anySuccess = true; lastVal = v;
+                        acc.set(v); anySuccess = true; total += v;
                     }
                 }
                 case MOD -> {
@@ -551,26 +562,26 @@ public final class ScoreRuntimeOps {
                     if (r != 0) {
                         ScoreAccess acc = sb.getOrCreatePlayerScore(h, obj);
                         int v = Mth.positiveModulo(acc.get(), r);
-                        acc.set(v); anySuccess = true; lastVal = v;
+                        acc.set(v); anySuccess = true; total += v;
                     }
                 }
                 case MIN -> {
                     if (obj.getCriteria().isReadOnly()) break;
                     ScoreAccess acc = sb.getOrCreatePlayerScore(h, obj);
                     int v = Math.min(acc.get(), NbtRuntimeOps.toInt(NbtRuntimeOps.evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames)));
-                    acc.set(v); anySuccess = true; lastVal = v;
+                    acc.set(v); anySuccess = true; total += v;
                 }
                 case MAX -> {
                     if (obj.getCriteria().isReadOnly()) break;
                     ScoreAccess acc = sb.getOrCreatePlayerScore(h, obj);
                     int v = Math.max(acc.get(), NbtRuntimeOps.toInt(NbtRuntimeOps.evalExpr(rhs, level, exec, x, y, z, macroArgs, paramNames)));
-                    acc.set(v); anySuccess = true; lastVal = v;
+                    acc.set(v); anySuccess = true; total += v;
                 }
                 case SWAP -> {}
             }
         }
         state.lastSuccess = anySuccess;
-        state.lastResult = anySuccess ? lastVal : 0;
+        state.lastResult = anySuccess ? total : 0;
     }
 
     @SuppressWarnings("unchecked")

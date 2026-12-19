@@ -654,7 +654,15 @@ public final class PredicateRuntimeBridge {
             cond = opt.get().value();
         }
         if (state != null && state.lootContext instanceof LootContext passthrough) {
-            return cond.test(passthrough);
+            LootContext.VisitedEntry<?> entry = LootContext.createVisitedEntry(cond);
+            if (passthrough.pushVisitedElement(entry)) {
+                try {
+                    return cond.test(passthrough);
+                } finally {
+                    passthrough.popVisitedElement(entry);
+                }
+            }
+            return false;
         }
         return evalLootCondition(level, exec, x, y, z, cond);
     }

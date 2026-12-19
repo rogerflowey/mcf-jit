@@ -119,11 +119,13 @@ public final class CommandDispatchRuntimeOps {
 
     static final class ReusableStepCallback implements CommandResultCallback {
         boolean active;
+        boolean called;
         boolean ok;
         int value;
 
         void resetForUse() {
             this.active = true;
+            this.called = false;
             this.ok = false;
             this.value = 0;
         }
@@ -134,6 +136,7 @@ public final class CommandDispatchRuntimeOps {
 
         @Override
         public void onResult(boolean success, int result) {
+            this.called = true;
             this.ok = success;
             this.value = result;
         }
@@ -1969,7 +1972,7 @@ public final class CommandDispatchRuntimeOps {
      * {@link CallFunction}, draining strictly to the entry watermark (used by ADR-3 heap-queue
      * trampoline and Tier-0 sub-function fallbacks).
      */
-    private static void executeFunctionOnSharedContext(
+    static void executeFunctionOnSharedContext(
             JitExecState state,
             ServerLevel execLevel,
             Entity exec,
@@ -1984,8 +1987,10 @@ public final class CommandDispatchRuntimeOps {
         }
         ReusableStepCallback fnCb = acquireStepCallback(state);
         try {
+            // Match Vanilla FunctionCommand.queueFunctionsNoReturn: inner commands clear callbacks so
+            // fnCb is ONLY invoked by explicit /return (including `/return fail` -> ok=false, value=0).
             CommandSourceStack css = deriveSourceFromBase(
-                    state, execLevel, exec, x, y, z, yaw, pitch, ctxFlags, dim, fnCb);
+                    state, execLevel, exec, x, y, z, yaw, pitch, ctxFlags, dim, CommandResultCallback.EMPTY);
             EntryAction<CommandSourceStack> entryAction = new CallFunction<>(inst, fnCb, false).bind(css);
 
             ExecutionContext<CommandSourceStack> shared = resolveOrCreateSharedContext(state, execLevel);
@@ -1997,7 +2002,7 @@ public final class CommandDispatchRuntimeOps {
                 runWithTemporaryContext(state, maxForks, tmpCtx ->
                         drainEntryOnContext(tmpCtx, state, entryAction, fnCb, true));
             }
-            if (fnCb.ok || fnCb.value != 0) {
+            if (fnCb.called) {
                 state.hasReturned = true;
                 state.returnSuccess = fnCb.ok;
                 state.returnValue = fnCb.value;
@@ -2017,16 +2022,68 @@ public final class CommandDispatchRuntimeOps {
         if (state.executionContext instanceof ExecutionContext<?> existing) {
             return (ExecutionContext<CommandSourceStack>) existing;
         }
-        if (ServerJitManager.resolveFromState(state, execLevel) != null) {
+        ExecutionContext<CommandSourceStack> mounted = ServerJitManager.currentVanillaExecutionContext();
+        if (mounted != null) {
+            state.executionContext = mounted;
+            return mounted;
+        }
+        ServerJitManager mgr = ServerJitManager.resolveFromState(state, execLevel);
+        if (mgr != null && mgr.isActiveState(state)) {
             int maxSeq = Math.max(1, state.remainingQuota);
             int maxForks = state.forkLimit > 0 ? state.forkLimit
                     : (execLevel != null ? Math.max(1, execLevel.getGameRules().get(GameRules.MAX_COMMAND_FORKS)) : 65536);
             ExecutionContext<CommandSourceStack> lazy = new ExecutionContext<>(maxSeq, maxForks, Profiler.get());
             state.executionContext = lazy;
-            setCurrentVanillaExecutionContext(lazy);
+            // CRITICAL (P0-3): NEVER mount an idle owned ExecutionContext on CURRENT_EXECUTION_CONTEXT here!
+            // drainEntryOnContext mounts and restores CURRENT_EXECUTION_CONTEXT strictly around active drain loops.
             return lazy;
         }
         return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    static void drainAndCloseOwnedContext(
+            ExecutionContext<?> ec,
+            JitExecState state,
+            @Nullable ExecutionContext<CommandSourceStack> restoreCtx
+    ) {
+        ThreadLocal<ExecutionContext<CommandSourceStack>> tl = getCurrentExecutionContextThreadLocal();
+        ExecutionContext<CommandSourceStack> cssEc = (ExecutionContext<CommandSourceStack>) ec;
+        try {
+            ecPushNewCommands(ec);
+            Deque<CommandQueueEntry<CommandSourceStack>> queue = ecGetCommandQueue(cssEc);
+            boolean hasResidual = (queue == null) || !queue.isEmpty();
+            if (hasResidual && !ecIsQueueOverflow(ec)) {
+                int quota = Math.max(0, state.remainingQuota);
+                if (quota > 0) {
+                    ecSetCommandQuota(ec, quota);
+                    if (tl != null) tl.set(cssEc);
+                    try {
+                        ec.runCommandQueue();
+                    } finally {
+                        int afterQuota = ecGetCommandQuota(ec);
+                        if (afterQuota >= 0) {
+                            state.remainingQuota = Math.min(state.remainingQuota, afterQuota);
+                        } else {
+                            state.remainingQuota = 0;
+                        }
+                    }
+                }
+            }
+        } catch (VirtualMachineError vme) {
+            throw vme;
+        } catch (Throwable ignored) {
+        } finally {
+            try {
+                ec.close();
+            } catch (VirtualMachineError vme) {
+                throw vme;
+            } catch (Throwable ignored) {
+            }
+            if (tl != null) {
+                tl.set(restoreCtx);
+            }
+        }
     }
 
     private static void runWithTemporaryContext(
@@ -2046,11 +2103,11 @@ public final class CommandDispatchRuntimeOps {
     }
 
     /**
-     * Queues {@code entryAction} onto {@code ctx} at {@code subFrameDepth = currentFrameDepth + 1}
+     * Queues {@code entryAction} onto {@code ctx} at {@code subFrameDepth = Math.max(1, currentFrameDepth + 1)}
      * and drains {@code ctx.commandQueue} strictly back down to its pre-call watermark, synchronizing
      * {@code state.remainingQuota} and capturing explicit {@code /return} via {@link ReusableReturnControl}.
      */
-    private static void drainEntryOnContext(
+    static void drainEntryOnContext(
             ExecutionContext<CommandSourceStack> ctx,
             JitExecState state,
             EntryAction<CommandSourceStack> entryAction,
@@ -2068,11 +2125,12 @@ public final class CommandDispatchRuntimeOps {
         Deque<CommandQueueEntry<CommandSourceStack>> queue = ecGetCommandQueue(ctx);
         int watermark = queue != null ? queue.size() : 0;
         int savedFrameDepth = ecGetCurrentFrameDepth(ctx);
-        int subFrameDepth = savedFrameDepth + 1;
+        int subFrameDepth = Math.max(1, savedFrameDepth + 1);
 
         ReusableReturnControl retCtrl = acquireReturnControl(state, ctx, subFrameDepth);
         try {
             ecSetCommandQuota(ctx, state.remainingQuota);
+            ecSetCurrentFrameDepth(ctx, subFrameDepth);
             Frame subFrame = new Frame(subFrameDepth, retCtrl, retCtrl);
             ctx.queueNext(new CommandQueueEntry<>(subFrame, entryAction));
 
@@ -2081,6 +2139,7 @@ public final class CommandDispatchRuntimeOps {
                 while (queue.size() > watermark) {
                     if (ecGetCommandQuota(ctx) <= 0 || ecIsQueueOverflow(ctx)) {
                         ctx.discardAtDepthOrHigher(subFrameDepth);
+                        ecClearNewTopCommands(ctx);
                         break;
                     }
                     CommandQueueEntry<CommandSourceStack> next = queue.pollFirst();
@@ -2088,6 +2147,8 @@ public final class CommandDispatchRuntimeOps {
                     ecSetCurrentFrameDepth(ctx, next.frame().depth());
                     next.execute(ctx);
                     if (ecIsQueueOverflow(ctx)) {
+                        ctx.discardAtDepthOrHigher(subFrameDepth);
+                        ecClearNewTopCommands(ctx);
                         break;
                     }
                     ecPushNewCommands(ctx);
@@ -2102,6 +2163,7 @@ public final class CommandDispatchRuntimeOps {
                 state.returnSuccess = retCtrl.retSuccess;
                 state.returnValue = retCtrl.retValue;
                 if (isFunctionCall) {
+                    stepCb.called = true;
                     stepCb.ok = retCtrl.retSuccess;
                     stepCb.value = retCtrl.retValue;
                 }
@@ -2283,6 +2345,23 @@ public final class CommandDispatchRuntimeOps {
         }
     }
 
+    private static void ecClearNewTopCommands(ExecutionContext<?> ctx) {
+        if (ctx instanceof AccessorExecutionContext acc) {
+            List<?> list = acc.mcfjit$getNewTopCommands();
+            if (list != null) list.clear();
+            return;
+        }
+        if (EC_NEW_TOP_COMMANDS_FIELD != null) {
+            try {
+                if (EC_NEW_TOP_COMMANDS_FIELD.get(ctx) instanceof List<?> list) {
+                    list.clear();
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError vme) throw vme;
+            }
+        }
+    }
+
     private static Field declaredField(Class<?> cls, String name) {
         try {
             Field f = cls.getDeclaredField(name);
@@ -2304,6 +2383,7 @@ public final class CommandDispatchRuntimeOps {
     }
 
     private static final Field EC_COMMAND_QUEUE_FIELD = declaredField(ExecutionContext.class, "commandQueue");
+    private static final Field EC_NEW_TOP_COMMANDS_FIELD = declaredField(ExecutionContext.class, "newTopCommands");
     private static final Field EC_COMMAND_QUOTA_FIELD = declaredField(ExecutionContext.class, "commandQuota");
     private static final Field EC_CURRENT_FRAME_DEPTH_FIELD = declaredField(ExecutionContext.class, "currentFrameDepth");
     private static final Field EC_QUEUE_OVERFLOW_FIELD = declaredField(ExecutionContext.class, "queueOverflow");

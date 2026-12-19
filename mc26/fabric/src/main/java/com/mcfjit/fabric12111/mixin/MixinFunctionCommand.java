@@ -43,6 +43,10 @@ public abstract class MixinFunctionCommand {
 
         ServerJitManager mgr = ServerJitManager.getOrCreate(css.getServer());
         CommandFunction<CommandSourceStack> mcFn = (CommandFunction<CommandSourceStack>) function;
+        if (mcFn instanceof MacroFunction<?>
+                && (arguments == null || !ServerJitManager.hasAllRequiredMacroParams(mcFn, arguments))) {
+            return;
+        }
         boolean isMacroCall = (arguments != null) && (mcFn instanceof MacroFunction<?>);
         if (!mgr.canInterceptFunctionCommand(mcFn, isMacroCall)) {
             return;
@@ -89,6 +93,10 @@ public abstract class MixinFunctionCommand {
     //
     //    ServerJitManager mgr = ServerJitManager.getOrCreate(css.getServer());
     //    CommandFunction<CommandSourceStack> mcFn = (CommandFunction<CommandSourceStack>) function;
+    //    if (mcFn instanceof MacroFunction<?>
+    //            && (arguments == null || !ServerJitManager.hasAllRequiredMacroParams(mcFn, arguments))) {
+    //        return;
+    //    }
     //    boolean isMacroCall = (arguments != null) && (mcFn instanceof MacroFunction<?>);
     //    if (!mgr.canInterceptFunctionCommand(mcFn, isMacroCall)) {
     //        return;
