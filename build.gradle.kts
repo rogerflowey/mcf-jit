@@ -1,5 +1,6 @@
 plugins {
     java
+    id("fabric-loom") version "1.13.6" apply false
 }
 
 allprojects {
@@ -12,6 +13,10 @@ allprojects {
 }
 
 subprojects {
+    if (project.path == ":datapack-turbo" || project.path == ":fabric") {
+        return@subprojects
+    }
+
     apply(plugin = "java-library")
 
     java {
