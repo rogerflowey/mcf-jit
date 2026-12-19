@@ -151,15 +151,24 @@ public final class Mem2RegAndDsePass implements IrPass {
     public static List<ScoreSlot> analyzePromotableSlots(IrFunction fn, IrPack pack) {
         Map<ScoreSlot, Integer> weights = new LinkedHashMap<>();
         Set<String> entityAliasedObjectives = new HashSet<>();
-        boolean[] anyAllObjectivesAliased = new boolean[1];
-        collectPromotableRegion(fn.body(), pack, weights, entityAliasedObjectives, anyAllObjectivesAliased, 1);
+        Set<String> allHolderAliasedObjectives = new HashSet<>();
+        boolean[] anyAllObjectivesEntityAliased = new boolean[1];
+        boolean[] anyAllObjectivesAllHolderAliased = new boolean[1];
+        collectPromotableRegion(fn.body(), pack, weights,
+                entityAliasedObjectives, allHolderAliasedObjectives,
+                anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, 1);
         List<Map.Entry<ScoreSlot, Integer>> ranked = new ArrayList<>();
         for (var e : weights.entrySet()) {
             ScoreSlot slot = e.getKey();
+            // Do NOT promote ANY slot (even fake players like `#x`) on an objective touched by
+            // `MacroHolder` or wildcard `Named("*")` — they can alias EVERY holder at runtime!
+            if (anyAllObjectivesAllHolderAliased[0] || allHolderAliasedObjectives.contains(slot.objective())) {
+                continue;
+            }
             // Do NOT promote a player-nameable Named slot (e.g. `Alice`) into a JVM register if this function
-            // also accesses `@s`/selector/macro/wildcard on the same objective — they MAY alias at runtime!
+            // also accesses `@s`/selector on the same objective — they MAY alias at runtime!
             if (slot.holder() instanceof ScoreHolder.Named n && n.mayAliasEntity()) {
-                if (anyAllObjectivesAliased[0] || entityAliasedObjectives.contains(slot.objective())) {
+                if (anyAllObjectivesEntityAliased[0] || entityAliasedObjectives.contains(slot.objective())) {
                     continue;
                 }
             }
@@ -181,53 +190,87 @@ public final class Mem2RegAndDsePass implements IrPass {
             IrPack pack,
             Map<ScoreSlot, Integer> out,
             Set<String> entityAliasedObjectives,
-            boolean[] anyAllObjectivesAliased,
+            Set<String> allHolderAliasedObjectives,
+            boolean[] anyAllObjectivesEntityAliased,
+            boolean[] anyAllObjectivesAllHolderAliased,
             int weight
     ) {
         List<IrOp> ops = region.ops();
         for (int idx = 0; idx < ops.size(); idx++) {
             IrOp op = ops.get(idx);
             if (op instanceof IrOp.If g) {
-                collectPromotableExpr(g.cond(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
-                collectPromotableRegion(g.thenBody(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
-                collectPromotableRegion(g.elseBody(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
+                collectPromotableExpr(g.cond(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                        anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+                collectPromotableRegion(g.thenBody(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                        anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+                collectPromotableRegion(g.elseBody(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                        anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
             } else if (op instanceof IrOp.Switch sw) {
-                collectPromotableExpr(sw.scrutinee(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
+                collectPromotableExpr(sw.scrutinee(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                        anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
                 for (IrOp.SwitchCase sc : sw.cases()) {
-                    collectPromotableRegion(sc.body(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
+                    collectPromotableRegion(sc.body(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                            anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
                 }
-                collectPromotableRegion(sw.defaultBody(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
+                collectPromotableRegion(sw.defaultBody(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                        anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
             } else if (op instanceof IrOp.Loop l) {
-                collectPromotableRegion(l.body(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, Math.min(64, weight * 8));
+                collectPromotableRegion(l.body(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                        anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, Math.min(64, weight * 8));
             } else if (op instanceof IrOp.Return r) {
-                if (r.value() != null) collectPromotableExpr(r.value(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
-                if (r.isRunWrapper()) collectPromotableRegion(r.runBody(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
+                if (r.value() != null) {
+                    collectPromotableExpr(r.value(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                            anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+                }
+                if (r.isRunWrapper()) {
+                    collectPromotableRegion(r.runBody(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                            anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+                }
             } else if (op instanceof IrOp.ForEachEntity f) {
-                collectPromotableRegion(f.body(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, Math.min(64, weight * 8));
+                collectPromotableRegion(f.body(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                        anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, Math.min(64, weight * 8));
             } else if (op instanceof IrOp.CaptureResult cr) {
-                if (cr.sink() instanceof StateLoc.Score sc) considerSlot(sc.slot(), pack, out, entityAliasedObjectives, weight);
-                collectPromotableRegion(cr.body(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
+                if (cr.sink() instanceof StateLoc.Score sc) {
+                    considerSlot(sc.slot(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives, weight);
+                }
+                collectPromotableRegion(cr.body(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                        anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
             } else if (op instanceof IrOp.WriteState ws) {
-                if (ws.target() instanceof StateLoc.Score sc) considerSlot(sc.slot(), pack, out, entityAliasedObjectives, weight);
-                collectPromotableExpr(ws.value(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
+                if (ws.target() instanceof StateLoc.Score sc) {
+                    considerSlot(sc.slot(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives, weight);
+                }
+                collectPromotableExpr(ws.value(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                        anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
             } else if (op instanceof IrOp.Call call) {
-                for (Expr a : call.args()) collectPromotableExpr(a, pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
+                for (Expr a : call.args()) {
+                    collectPromotableExpr(a, pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                            anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+                }
             } else if (op instanceof IrOp.Intrinsic intr) {
                 if (intr.desc().equals(OpRegistry.SCORE_RESET_ALL)) {
+                    ScoreHolder h = (!intr.args().isEmpty() && intr.args().get(0) instanceof Expr.Const ch
+                            && ch.value() instanceof ScoreHolder sh) ? sh : null;
                     String optObj = (intr.args().size() >= 2 && intr.args().get(1) instanceof Expr.Const cs && cs.value() instanceof String s) ? s : null;
+                    boolean allHolders = h == null || h instanceof ScoreHolder.MacroHolder
+                            || (h instanceof ScoreHolder.Named n && n.isWildcard())
+                            || (h instanceof ScoreHolder.Named && (optObj == null || optObj.isEmpty()));
                     if (optObj != null && !optObj.isEmpty()) {
                         entityAliasedObjectives.add(optObj);
+                        if (allHolders) allHolderAliasedObjectives.add(optObj);
                     } else {
-                        anyAllObjectivesAliased[0] = true;
+                        anyAllObjectivesEntityAliased[0] = true;
+                        if (allHolders) anyAllObjectivesAllHolderAliased[0] = true;
                     }
                 }
                 for (Expr a : intr.args()) {
                     if (a instanceof Expr.Const c && c.value() instanceof ScoreSlot ss) {
-                        considerSlot(ss, pack, out, entityAliasedObjectives, weight);
+                        considerSlot(ss, pack, out, entityAliasedObjectives, allHolderAliasedObjectives, weight);
                     } else if (a instanceof Expr.Const c && c.value() instanceof Expr embeddedExpr) {
-                        collectPromotableExpr(embeddedExpr, pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
+                        collectPromotableExpr(embeddedExpr, pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                                anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
                     } else {
-                        collectPromotableExpr(a, pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
+                        collectPromotableExpr(a, pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                                anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
                     }
                 }
             }
@@ -239,33 +282,63 @@ public final class Mem2RegAndDsePass implements IrPass {
             IrPack pack,
             Map<ScoreSlot, Integer> out,
             Set<String> entityAliasedObjectives,
-            boolean[] anyAllObjectivesAliased,
+            Set<String> allHolderAliasedObjectives,
+            boolean[] anyAllObjectivesEntityAliased,
+            boolean[] anyAllObjectivesAllHolderAliased,
             int weight
     ) {
         if (expr == null) return;
         if (expr instanceof Expr.Load ld) {
-            if (ld.loc() instanceof StateLoc.Score sc) considerSlot(sc.slot(), pack, out, entityAliasedObjectives, weight);
+            if (ld.loc() instanceof StateLoc.Score sc) {
+                considerSlot(sc.slot(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives, weight);
+            }
         } else if (expr instanceof Expr.HasState hs) {
-            if (hs.loc() instanceof StateLoc.Score sc) considerSlot(sc.slot(), pack, out, entityAliasedObjectives, weight);
+            if (hs.loc() instanceof StateLoc.Score sc) {
+                considerSlot(sc.slot(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives, weight);
+            }
         } else if (expr instanceof Expr.Unary u) {
-            collectPromotableExpr(u.operand(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
+            collectPromotableExpr(u.operand(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                    anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
         } else if (expr instanceof Expr.Binary b) {
-            collectPromotableExpr(b.lhs(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
-            collectPromotableExpr(b.rhs(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
+            collectPromotableExpr(b.lhs(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                    anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+            collectPromotableExpr(b.rhs(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                    anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
         } else if (expr instanceof Expr.InRange ir) {
-            collectPromotableExpr(ir.value(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
+            collectPromotableExpr(ir.value(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                    anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
         } else if (expr instanceof Expr.LocalDir ld) {
-            collectPromotableExpr(ld.yaw(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
-            collectPromotableExpr(ld.pitch(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
-            collectPromotableExpr(ld.lx(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
-            collectPromotableExpr(ld.ly(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
-            collectPromotableExpr(ld.lz(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
+            collectPromotableExpr(ld.yaw(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                    anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+            collectPromotableExpr(ld.pitch(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                    anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+            collectPromotableExpr(ld.lx(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                    anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+            collectPromotableExpr(ld.ly(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                    anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+            collectPromotableExpr(ld.lz(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                    anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
         } else if (expr instanceof Expr.Vec3 v) {
-            collectPromotableExpr(v.x(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
-            collectPromotableExpr(v.y(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
-            collectPromotableExpr(v.z(), pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
+            collectPromotableExpr(v.x(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                    anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+            collectPromotableExpr(v.y(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                    anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+            collectPromotableExpr(v.z(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                    anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+        } else if (expr instanceof Expr.NbtTemplate nt) {
+            IrTraversal.forEachNbtExpr(nt.template(), n -> {
+                if (n instanceof NbtValueExpr.StringSlice ss) {
+                    collectPromotableExpr(ss.start(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                            anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+                    collectPromotableExpr(ss.end(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                            anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+                }
+            });
         } else if (expr instanceof Expr.Query q) {
-            for (Expr a : q.args()) collectPromotableExpr(a, pack, out, entityAliasedObjectives, anyAllObjectivesAliased, weight);
+            for (Expr a : q.args()) {
+                collectPromotableExpr(a, pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                        anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
+            }
         }
     }
 
@@ -274,9 +347,14 @@ public final class Mem2RegAndDsePass implements IrPass {
             IrPack pack,
             Map<ScoreSlot, Integer> out,
             Set<String> entityAliasedObjectives,
+            Set<String> allHolderAliasedObjectives,
             int weight
     ) {
-        if (slot.isPromotableNamedDummy() && pack.isDummyObjective(slot.objective())) {
+        if (slot.holder() instanceof ScoreHolder.MacroHolder
+                || (slot.holder() instanceof ScoreHolder.Named n && n.isWildcard())) {
+            allHolderAliasedObjectives.add(slot.objective());
+            entityAliasedObjectives.add(slot.objective());
+        } else if (slot.isPromotableNamedDummy() && pack.isDummyObjective(slot.objective())) {
             out.merge(slot, weight, Integer::sum);
         } else if (!(slot.holder() instanceof ScoreHolder.Named)) {
             entityAliasedObjectives.add(slot.objective());
@@ -493,7 +571,7 @@ public final class Mem2RegAndDsePass implements IrPass {
 
     private static void invalidateAliasedScores(Map<StateLoc, Expr> known, ScoreSlot writtenSlot) {
         known.remove(new StateLoc.Score(writtenSlot));
-        if (!(writtenSlot.holder() instanceof ScoreHolder.Named)) {
+        if (!writtenSlot.isPromotableNamedDummy()) {
             ScoreEffect.DummyKey writtenKey = ScoreEffect.DummyKey.fromSlot(writtenSlot);
             known.entrySet().removeIf(e -> e.getKey() instanceof StateLoc.Score ks
                     && ScoreEffect.DummyKey.fromSlot(ks.slot()).aliases(writtenKey));

@@ -1252,7 +1252,7 @@ public final class OpRegistry {
             .argKinds(ArgKind.INT)
             .needsExecutor(true).countsQuota(false).queryCost(2)
             .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
-                    EntityEffect.readFields(-1L, 0L, false), false, false, false, false))
+                    EntityEffect.readFields(-1L, EntityFieldId.GAMEMODE.bitMask(), false), false, false, false, false))
             .build());
 
     /** Player client input bitmask check for MC 1.21.2+ {@code entity_properties.type_specific.player.input}. */

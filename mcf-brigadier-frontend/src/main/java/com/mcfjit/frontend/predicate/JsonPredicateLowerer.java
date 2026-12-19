@@ -7,6 +7,7 @@ import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 import com.mcfjit.frontend.FrontendOps;
 import com.mcfjit.ir.model.Expr;
+import com.mcfjit.ir.model.IrPack;
 import com.mcfjit.ir.model.ObjectiveKind;
 import com.mcfjit.ir.model.OpRegistry;
 import com.mcfjit.ir.model.ResourceId;
@@ -268,7 +269,11 @@ public final class JsonPredicateLowerer {
 
         @Override
         public boolean isDummyObjective(String objective) {
-            return opts.objectiveKinds().getOrDefault(objective, ObjectiveKind.DUMMY) == ObjectiveKind.DUMMY;
+            ObjectiveKind kind = opts.objectiveKinds().get(objective);
+            if (kind != null) {
+                return kind == ObjectiveKind.DUMMY;
+            }
+            return !opts.objectiveKinds().containsKey(IrPack.AUTHORITATIVE_SNAPSHOT_KEY);
         }
 
         @Override public void markNativeLeaf() { nativeLeaves++; }

@@ -36,6 +36,8 @@ import java.util.Set;
  */
 public final class CfgDsePass {
 
+    private static final EntityEffect ALL_ENTITY_DIRTY = EntityEffect.writeFields(-1L, -1L, true);
+
     private CfgDsePass() {}
 
     public record DseResult(LoweredFunction function, int eliminatedInsts) {}
@@ -130,6 +132,7 @@ public final class CfgDsePass {
                 }
             }
         }
+        if (changed) return fn; // Unconverged liveness fixed point -> fail closed!
 
         // 2. Fixed-point backward MUST-OVERWRITE analysis for dummy Score slots across CFG
         @SuppressWarnings("unchecked")
@@ -185,6 +188,7 @@ public final class CfgDsePass {
                 }
             }
         }
+        if (changed) return fn; // Unconverged must-overwrite fixed point -> fail closed!
 
         // 3. Sweep each reachable block backwards eliminating dead instructions!
         List<List<LoweredInst>> rebuiltBlocks = new ArrayList<>(n);
@@ -216,6 +220,10 @@ public final class CfgDsePass {
                             continue;
                         }
                         liveLoc.remove(l.id());
+                        removeTrackedEntityLocal(overwrittenEntityMasks, l.id());
+                        if (eff.blocksFence(ALL_ENTITY_DIRTY)) {
+                            overwrittenEntityMasks.clear();
+                        }
                     } else if (ws.target() instanceof StateLoc.Ctx c) {
                         int bit = ContextLivenessAnalysis.slotBit(c.slot());
                         if ((liveCtx & bit) == 0 && pureVal) {
@@ -224,6 +232,9 @@ public final class CfgDsePass {
                             continue;
                         }
                         liveCtx &= ~bit;
+                        if (c.equals(StateLoc.CTX_EXECUTOR) || eff.blocksFence(ALL_ENTITY_DIRTY)) {
+                            overwrittenEntityMasks.clear();
+                        }
                     } else if (ws.target() instanceof StateLoc.Score sc) {
                         boolean dummyNamed = sc.slot().isPromotableNamedDummy()
                                 && (pack == null || pack.isDummyObjective(sc.slot().objective()));
@@ -232,21 +243,28 @@ public final class CfgDsePass {
                             elimCounter[0]++;
                             continue;
                         }
+                        if (eff.blocksFence(ALL_ENTITY_DIRTY)) {
+                            overwrittenEntityMasks.clear();
+                        }
                     } else if (ws.target() instanceof StateLoc.EntityField ef) {
+                        boolean trackable = isTrackableEntityRef(ef.entity());
                         boolean fullOverwrite = !ef.field().isPartialMerge();
                         long fieldBits = ef.field().bitMask();
-                        Long laterMask = overwrittenEntityMasks.get(ef.entity());
-                        if (!ws.captureResult() && fullOverwrite && pureVal
+                        Long laterMask = trackable ? overwrittenEntityMasks.get(ef.entity()) : null;
+                        if (trackable && !ws.captureResult() && fullOverwrite && pureVal
                                 && laterMask != null && (laterMask & fieldBits) == fieldBits) {
                             drop[j] = true;
                             elimCounter[0]++;
                             continue;
                         }
-                        if (valEff.blocksFence(EntityEffect.writeFields(-1L, -1L, true))) {
-                            overwrittenEntityMasks.clear();
-                        }
-                        if (!ws.captureResult() && fullOverwrite) {
+                        // Backward transfer order: apply write GEN first, THEN apply value/target read KILL!
+                        if (trackable && !ws.captureResult() && fullOverwrite) {
                             overwrittenEntityMasks.merge(ef.entity(), fieldBits, (a, c2) -> a | c2);
+                        }
+                        if (!trackable || !fullOverwrite
+                                || valEff.blocksFence(ALL_ENTITY_DIRTY)
+                                || eff.blocksFence(ALL_ENTITY_DIRTY)) {
+                            overwrittenEntityMasks.clear();
                         }
                     } else {
                         overwrittenEntityMasks.clear();
@@ -258,8 +276,11 @@ public final class CfgDsePass {
                         elimCounter[0]++;
                         continue;
                     }
-                    if (ii.dstLocal() >= 0) liveLoc.remove(ii.dstLocal());
-                    if (ii.desc().isFence() || eff.blocksFence(EntityEffect.writeFields(-1L, -1L, true))) {
+                    if (ii.dstLocal() >= 0) {
+                        liveLoc.remove(ii.dstLocal());
+                        removeTrackedEntityLocal(overwrittenEntityMasks, ii.dstLocal());
+                    }
+                    if (ii.desc().isFence() || eff.blocksFence(ALL_ENTITY_DIRTY)) {
                         overwrittenEntityMasks.clear();
                     }
                 } else if (inst instanceof LoweredInst.CtxRestore cr) {
@@ -270,6 +291,9 @@ public final class CfgDsePass {
                         continue;
                     }
                     liveCtx &= ~fine;
+                    if ((cr.mask() & StateLoc.CTX_EXECUTOR_MASK) != 0) {
+                        overwrittenEntityMasks.clear();
+                    }
                 } else if (inst instanceof LoweredInst.ForkLoopBegin flb) {
                     liveLoc.remove(flb.elemLocal());
                     overwrittenEntityMasks.clear();
@@ -277,7 +301,10 @@ public final class CfgDsePass {
                     liveLoc.remove(fln.elemLocal());
                     overwrittenEntityMasks.clear();
                 } else if (inst instanceof LoweredInst.CallInst || inst instanceof LoweredInst.ReturnInst
-                        || inst instanceof LoweredInst.ExitInst || inst instanceof LoweredInst.StoreCommit) {
+                        || inst instanceof LoweredInst.ExitInst || inst instanceof LoweredInst.StoreCommit
+                        || inst instanceof LoweredInst.QuotaCheck || inst instanceof LoweredInst.BranchIfCalleeReturned) {
+                    overwrittenEntityMasks.clear();
+                } else if (eff.blocksFence(ALL_ENTITY_DIRTY)) {
                     overwrittenEntityMasks.clear();
                 }
 
@@ -346,7 +373,7 @@ public final class CfgDsePass {
                 }
                 EffectSummary valEff = EffectAnalyzer.analyzeExprStatic(ws.value(), pack);
                 removeConflictingScores(valEff, mustOverwritten);
-                if (ws.target() instanceof StateLoc.Score sc && !(sc.slot().holder() instanceof ScoreHolder.Named)) {
+                if (!(ws.target() instanceof StateLoc.Score sc && sc.slot().isPromotableNamedDummy())) {
                     removeConflictingScores(ws.target().writeEffect(), mustOverwritten);
                 }
             }
@@ -355,11 +382,7 @@ public final class CfgDsePass {
             case LoweredInst.StoreCommit ignored -> mustOverwritten.clear();
             case LoweredInst.ReturnInst ignored -> mustOverwritten.clear();
             case LoweredInst.ExitInst ignored -> mustOverwritten.clear();
-            case LoweredInst.QuotaCheck qc -> {
-                if (!qc.strictOnly()) {
-                    mustOverwritten.clear();
-                }
-            }
+            case LoweredInst.QuotaCheck ignored -> mustOverwritten.clear();
             case LoweredInst.IntrinsicInst ii -> {
                 if (eff.opaqueWorldBarrier() || eff.scores().readsAnyScore() || eff.scores().writesAnyScore()) {
                     removeConflictingScores(eff, mustOverwritten);
@@ -377,6 +400,17 @@ public final class CfgDsePass {
             case LoweredInst.ForkLoopNext ignored -> {}
             case LoweredInst.LoopMarkIter ignored -> {}
             case LoweredInst.BranchIfCalleeReturned ignored -> {}
+        }
+    }
+
+    private static boolean isTrackableEntityRef(EntityRef ref) {
+        return ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal;
+    }
+
+    private static void removeTrackedEntityLocal(Map<EntityRef, Long> overwrittenEntityMasks, int localId) {
+        if (!overwrittenEntityMasks.isEmpty()) {
+            overwrittenEntityMasks.keySet().removeIf(
+                    ref -> ref instanceof EntityRef.EntityLocal el && el.localIndex() == localId);
         }
     }
 

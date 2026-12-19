@@ -412,8 +412,9 @@ final class BuiltInConditionHandlers {
                     if (want == null) {
                         residualLoc.add(key, val.deepCopy());
                     } else {
+                        Expr loaded = new Expr.Query(OpRegistry.CHUNK_LOADED, List.of(lx, ly, lz));
                         Expr q = new Expr.Query(OpRegistry.PRED_CAN_SEE_SKY, List.of(lx, ly, lz));
-                        acc = Expr.and(acc, want ? q : Expr.not(q));
+                        acc = Expr.and(acc, Expr.and(loaded, want ? q : Expr.not(q)));
                         ctx.markNativeLeaf();
                     }
                 }
@@ -825,7 +826,7 @@ final class BuiltInConditionHandlers {
         if (exactNum != null) {
             double d = exactNum.doubleValue();
             if (!Double.isFinite(d)) return null;
-            return Expr.eq(valueExpr, Expr.Const.ofInt((int) Math.round(d)));
+            return Expr.eq(valueExpr, Expr.Const.ofInt(Math.round((float) d)));
         }
         if (!rangeEl.isJsonObject()) return null;
         JsonObject m = rangeEl.getAsJsonObject();
@@ -864,7 +865,7 @@ final class BuiltInConditionHandlers {
         Number n = asNumberOrNull(el);
         if (n != null) {
             double d = n.doubleValue();
-            return Double.isFinite(d) ? Expr.Const.ofInt((int) Math.round(d)) : null;
+            return Double.isFinite(d) ? Expr.Const.ofInt(Math.round((float) d)) : null;
         }
         if (!el.isJsonObject()) return null;
         JsonObject m = el.getAsJsonObject();
@@ -875,7 +876,7 @@ final class BuiltInConditionHandlers {
             case "minecraft:constant" -> {
                 if (!LoweringContext.hasOnlyAllowedKeys(m, Set.of("type", "value"))) yield null;
                 Double d = asDoubleOrNull(m.get("value"));
-                yield d == null ? null : Expr.Const.ofInt((int) Math.round(d));
+                yield d == null ? null : Expr.Const.ofInt(Math.round(d.floatValue()));
             }
             case "minecraft:score" -> lowerScoreboardValueInt(m, ctx);
             default -> null;
@@ -984,7 +985,7 @@ final class BuiltInConditionHandlers {
         Number n = asNumberOrNull(el);
         if (n != null) {
             double d = n.doubleValue();
-            return Double.isFinite(d) ? (int) Math.round(d) : null;
+            return Double.isFinite(d) ? Math.round((float) d) : null;
         }
         if (el != null && el.isJsonObject()) {
             JsonObject m = el.getAsJsonObject();
@@ -992,7 +993,7 @@ final class BuiltInConditionHandlers {
             if (type != null && "minecraft:constant".equals(LoweringContext.normalizeId(type))
                     && LoweringContext.hasOnlyAllowedKeys(m, Set.of("type", "value"))) {
                 Double d = asDoubleOrNull(m.get("value"));
-                return d == null ? null : (int) Math.round(d);
+                return d == null ? null : Math.round(d.floatValue());
             }
         }
         return null;
@@ -1002,7 +1003,7 @@ final class BuiltInConditionHandlers {
         Number n = asNumberOrNull(el);
         if (n != null) {
             double d = n.doubleValue();
-            return Double.isFinite(d) ? ScoreRange.exact((int) Math.round(d)) : null;
+            return Double.isFinite(d) ? ScoreRange.exact(Math.round((float) d)) : null;
         }
         if (el == null || !el.isJsonObject()) return null;
         JsonObject m = el.getAsJsonObject();

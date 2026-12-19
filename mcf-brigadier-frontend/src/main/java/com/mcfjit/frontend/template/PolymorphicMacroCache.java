@@ -35,10 +35,12 @@ public final class PolymorphicMacroCache<S> {
     private final int maxEntries;
 
     // Strictly bounded LRU cache guarded by monitor lock (maxEntries <= 8 -> tiny, zero unbounded growth).
-    private final LinkedHashMap<List<String>, CacheEntry<S>> cache;
+    // Keyed by (permissionKey, structuralValues) to prevent cross-permission cache poisoning!
+    private final LinkedHashMap<CacheKey, CacheEntry<S>> cache;
     private long hits = 0L;
     private long misses = 0L;
 
+    private record CacheKey(Object permissionKey, List<String> structuralValues) {}
     private record CacheEntry<S>(TemplateContextChain<S> chain) {}
 
     public PolymorphicMacroCache(
@@ -72,7 +74,7 @@ public final class PolymorphicMacroCache<S> {
         this.maxEntries = maxEntries;
         this.cache = new LinkedHashMap<>(Math.min(maxEntries, 16), 0.75f, true) {
             @Override
-            protected boolean removeEldestEntry(Map.Entry<List<String>, CacheEntry<S>> eldest) {
+            protected boolean removeEldestEntry(Map.Entry<CacheKey, CacheEntry<S>> eldest) {
                 return size() > PolymorphicMacroCache.this.maxEntries;
             }
         };
@@ -125,10 +127,23 @@ public final class PolymorphicMacroCache<S> {
             S compileSource,
             McArgUnpacker unpacker
     ) {
+        return lookupOrSpecialize(macroArgs, compileSource, unpacker, defaultPermissionKey(compileSource));
+    }
+
+    /**
+     * Looks up or specializes the {@link TemplateContextChain} keyed by {@code (permissionKey, structuralValues)}
+     * to prevent cross-permission cache poisoning across command sources with different privileges.
+     */
+    public Optional<TemplateContextChain<S>> lookupOrSpecialize(
+            Map<String, Object> macroArgs,
+            S compileSource,
+            McArgUnpacker unpacker,
+            Object permissionKey
+    ) {
         Objects.requireNonNull(unpacker, "unpacker");
         if (macroArgs == null) return Optional.empty();
 
-        List<String> key = new ArrayList<>(structuralVariables.size());
+        List<String> values = new ArrayList<>(structuralVariables.size());
         Map<String, String> subst = new LinkedHashMap<>(structuralVariables.size());
         for (String varName : structuralVariables) {
             Object raw = macroArgs.get(varName);
@@ -137,13 +152,14 @@ public final class PolymorphicMacroCache<S> {
             if (!isSafeStructuralValue(val)) {
                 return Optional.empty();
             }
-            key.add(val);
+            values.add(val);
             subst.put(varName, val);
         }
-        List<String> immutableKey = List.copyOf(key);
+        Object effPermKey = permissionKey != null ? permissionKey : defaultPermissionKey(compileSource);
+        CacheKey cacheKey = new CacheKey(effPermKey, List.copyOf(values));
 
         synchronized (this) {
-            CacheEntry<S> existing = cache.get(immutableKey);
+            CacheEntry<S> existing = cache.get(cacheKey);
             if (existing != null) {
                 hits++;
                 return Optional.ofNullable(existing.chain());
@@ -157,7 +173,7 @@ public final class PolymorphicMacroCache<S> {
         CacheEntry<S> entry = new CacheEntry<>(parsed.orElse(null));
 
         synchronized (this) {
-            cache.putIfAbsent(immutableKey, entry);
+            cache.putIfAbsent(cacheKey, entry);
         }
         return parsed;
     }
@@ -167,12 +183,32 @@ public final class PolymorphicMacroCache<S> {
      * Returns {@code null} on any fallback condition so the caller delegates to Vanilla {@code StringTemplate}.
      */
     public ContextChain<S> instantiate(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
-        Optional<TemplateContextChain<S>> specialized = lookupOrSpecialize(macroArgs, source, unpacker);
+        return instantiate(source, macroArgs, unpacker, defaultPermissionKey(source));
+    }
+
+    /**
+     * Permission-scoped convenience helper combining {@link #lookupOrSpecialize(Map, Object, McArgUnpacker, Object)}
+     * + {@link TemplateContextChain#instantiate}.
+     */
+    public ContextChain<S> instantiate(
+            S source,
+            Map<String, Object> macroArgs,
+            McArgUnpacker unpacker,
+            Object permissionKey
+    ) {
+        Optional<TemplateContextChain<S>> specialized = lookupOrSpecialize(macroArgs, source, unpacker, permissionKey);
         return specialized.map(chain -> chain.instantiate(source, macroArgs, unpacker)).orElse(null);
+    }
+
+    private static Object defaultPermissionKey(Object source) {
+        return source != null ? source.getClass() : Integer.valueOf(2);
     }
 
     private static boolean isSafeStructuralValue(String val) {
         if (val == null || val.isEmpty() || val.length() > MAX_STRUCTURAL_VALUE_LEN) {
+            return false;
+        }
+        if (val.contains("$(")) {
             return false;
         }
         for (int i = 0; i < val.length(); i++) {

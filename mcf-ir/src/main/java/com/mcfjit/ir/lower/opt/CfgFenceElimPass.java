@@ -11,8 +11,10 @@ import com.mcfjit.ir.model.*;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -74,36 +76,66 @@ public final class CfgFenceElimPass {
             }
             List<LoweredInst> insts = bb.instructions();
             boolean[] drop = new boolean[insts.size()];
-            long pendingFieldMask = 0L;
-            Object pendingTarget = null;
-            boolean blockHasMultiPreds = cfg.normalPredecessors(b).length > 0;
+            boolean blockHasPreds = cfg.normalPredecessors(b).length > 0;
+            Map<Object, Long> dirtyMasks = new HashMap<>();
+            long wildcardDirtyMask = blockHasPreds ? -1L : 0L;
 
             for (int i = 0; i < insts.size(); i++) {
                 LoweredInst inst = insts.get(i);
-                if (inst instanceof LoweredInst.WriteStateInst ws && ws.target() instanceof StateLoc.EntityField ef) {
-                    Object key = entityKeyOfRef(ef.entity());
-                    if (!Objects.equals(key, pendingTarget)) {
-                        pendingTarget = key;
-                        pendingFieldMask = 0L;
+                if (inst instanceof LoweredInst.WriteStateInst ws) {
+                    if (ws.target() instanceof StateLoc.EntityField ef) {
+                        Object key = entityKeyOfRef(ef.entity());
+                        long bits = ef.field().bitMask();
+                        if (key != null) {
+                            dirtyMasks.put(key, dirtyMasks.getOrDefault(key, wildcardDirtyMask) | bits);
+                        } else {
+                            wildcardDirtyMask |= bits;
+                            dirtyMasks.replaceAll((k, v) -> v | bits);
+                        }
+                        continue;
+                    } else if (ws.target() instanceof StateLoc.EntityPath ep) {
+                        Object key = entityKeyOfRef(ep.entity());
+                        if (key != null) {
+                            dirtyMasks.put(key, -1L);
+                        } else {
+                            wildcardDirtyMask = -1L;
+                            dirtyMasks.replaceAll((k, v) -> -1L);
+                        }
+                        continue;
+                    } else if (ws.target() instanceof StateLoc.EntityTag et) {
+                        Object key = entityKeyOfRef(et.entity());
+                        long bits = EntityFieldId.TAGS.bitMask();
+                        if (key != null) {
+                            dirtyMasks.put(key, dirtyMasks.getOrDefault(key, wildcardDirtyMask) | bits);
+                        } else {
+                            wildcardDirtyMask |= bits;
+                            dirtyMasks.replaceAll((k, v) -> v | bits);
+                        }
+                        continue;
+                    } else if (ws.target().equals(StateLoc.CTX_EXECUTOR)) {
+                        dirtyMasks.put(EntityRef.SELF, -1L);
+                        continue;
+                    } else if (ws.target() instanceof StateLoc.Local l) {
+                        dirtyMasks.put(Integer.valueOf(l.id()), -1L);
+                        continue;
                     }
-                    pendingFieldMask |= ef.field().bitMask();
+                } else if (inst instanceof LoweredInst.CtxRestore cr && (cr.mask() & StateLoc.CTX_EXECUTOR_MASK) != 0) {
+                    dirtyMasks.put(EntityRef.SELF, -1L);
                     continue;
+                } else if (inst instanceof LoweredInst.IntrinsicInst ii && ii.dstLocal() >= 0) {
+                    dirtyMasks.put(Integer.valueOf(ii.dstLocal()), -1L);
                 }
                 Object syncTarget = extractSyncTarget(inst);
                 if (syncTarget != null) {
-                    long dirtyMask = Objects.equals(syncTarget, pendingTarget)
-                            ? pendingFieldMask
-                            : (blockHasMultiPreds ? -1L : 0L);
-                    if (dirtyMask == 0L && !Objects.equals(syncTarget, pendingTarget)) {
-                        dirtyMask = -1L; // Conservative when preceding write wasn't directly observed in this block
-                    }
+                    long dirtyMask = dirtyMasks.containsKey(syncTarget)
+                            ? dirtyMasks.get(syncTarget)
+                            : -1L; // Conservative when preceding write wasn't directly observed in this block
                     EntityEffect dirty = EntityEffect.writeFields(-1L, dirtyMask, !EntityRef.SELF.equals(syncTarget));
                     if (isRedundantFence(b, i, syncTarget, dirty, fn, cfg, postDom, instEffs)) {
                         drop[i] = true;
                         eliminated++;
                     } else {
-                        pendingTarget = null;
-                        pendingFieldMask = 0L;
+                        dirtyMasks.put(syncTarget, 0L);
                     }
                 }
             }
@@ -205,13 +237,23 @@ public final class CfgFenceElimPass {
         }
 
         // Pre-accumulate all dirty field writes on syncTarget across the intermediate region (order-independent soundness!)
+        // Also reject if any intermediate block is NOT post-dominated by targetPostDom (e.g. non-exiting infinite loop)
+        // or contains a QuotaCheck bailout!
         for (int m : regionBlocks) {
+            if (!postDom.dominates(targetPostDom, m)) {
+                return false;
+            }
             for (LoweredInst inst : fn.blocks().get(m).instructions()) {
+                if (inst instanceof LoweredInst.QuotaCheck) {
+                    return false;
+                }
                 if (inst instanceof LoweredInst.WriteStateInst ws
-                        && ws.target() instanceof StateLoc.EntityField ef
-                        && Objects.equals(entityKeyOfRef(ef.entity()), syncTarget)) {
-                    dirtyRef[0] = dirtyRef[0].merge(EntityEffect.writeFields(
-                            -1L, ef.field().bitMask(), !EntityRef.SELF.equals(syncTarget)));
+                        && ws.target() instanceof StateLoc.EntityField ef) {
+                    Object key = entityKeyOfRef(ef.entity());
+                    if (key == null || Objects.equals(key, syncTarget)) {
+                        dirtyRef[0] = dirtyRef[0].merge(EntityEffect.writeFields(
+                                -1L, ef.field().bitMask(), !EntityRef.SELF.equals(syncTarget)));
+                    }
                 }
             }
         }
@@ -219,10 +261,12 @@ public final class CfgFenceElimPass {
         for (int k = 0; k < targetSyncIdx; k++) {
             LoweredInst inst = pdInsts.get(k);
             if (inst instanceof LoweredInst.WriteStateInst ws
-                    && ws.target() instanceof StateLoc.EntityField ef
-                    && Objects.equals(entityKeyOfRef(ef.entity()), syncTarget)) {
-                dirtyRef[0] = dirtyRef[0].merge(EntityEffect.writeFields(
-                        -1L, ef.field().bitMask(), !EntityRef.SELF.equals(syncTarget)));
+                    && ws.target() instanceof StateLoc.EntityField ef) {
+                Object key = entityKeyOfRef(ef.entity());
+                if (key == null || Objects.equals(key, syncTarget)) {
+                    dirtyRef[0] = dirtyRef[0].merge(EntityEffect.writeFields(
+                            -1L, ef.field().bitMask(), !EntityRef.SELF.equals(syncTarget)));
+                }
             }
         }
 
@@ -256,9 +300,10 @@ public final class CfgFenceElimPass {
         return switch (inst) {
             case LoweredInst.WriteStateInst ws -> {
                 if (ws.target() instanceof StateLoc.EntityField ef) {
-                    EffectSummary valEff = EffectAnalyzer.analyzeExprStatic(ws.value(), null);
-                    if (valEff.blocksFence(dirtyRef[0])) yield true;
-                    if (Objects.equals(entityKeyOfRef(ef.entity()), syncTarget)) {
+                    // Check BOTH value AND target resolution effects (`eff` merges ws.value() and ws.target().writeEffect())!
+                    if (eff.blocksFence(dirtyRef[0])) yield true;
+                    Object key = entityKeyOfRef(ef.entity());
+                    if (key == null || Objects.equals(key, syncTarget)) {
                         dirtyRef[0] = dirtyRef[0].merge(EntityEffect.writeFields(
                                 -1L, ef.field().bitMask(), !EntityRef.SELF.equals(syncTarget)));
                     }
@@ -286,13 +331,13 @@ public final class CfgFenceElimPass {
             case LoweredInst.ForkLoopBegin ignored -> true;
             case LoweredInst.ForkLoopNext ignored -> true;
             case LoweredInst.BranchIfCalleeReturned ignored -> true;
-            case LoweredInst.CondBranch cb -> EffectAnalyzer.analyzeExprStatic(cb.cond(), null).blocksFence(dirtyRef[0]);
-            case LoweredInst.SwitchInst sw -> EffectAnalyzer.analyzeExprStatic(sw.scrutinee(), null).blocksFence(dirtyRef[0]);
+            case LoweredInst.QuotaCheck ignored -> true;
+            case LoweredInst.CondBranch ignored -> eff.blocksFence(dirtyRef[0]);
+            case LoweredInst.SwitchInst ignored -> eff.blocksFence(dirtyRef[0]);
             case LoweredInst.SlotLoad ignored -> false;
             case LoweredInst.SlotFlush ignored -> false;
             case LoweredInst.CtxSave ignored -> false;
             case LoweredInst.CtxMaterialize ignored -> false;
-            case LoweredInst.QuotaCheck ignored -> false;
             case LoweredInst.SetLastResult ignored -> false;
             case LoweredInst.Jump ignored -> false;
             case LoweredInst.LoopMarkIter ignored -> false;
@@ -318,7 +363,7 @@ public final class CfgFenceElimPass {
         return switch (ref) {
             case EntityRef.Self ignored -> EntityRef.SELF;
             case EntityRef.EntityLocal el -> Integer.valueOf(el.localIndex());
-            case EntityRef.MacroEntity me -> "MACRO:" + me.paramName();
+            case EntityRef.MacroEntity ignored -> null;
             case EntityRef.SingleSelector ignored -> null;
         };
     }

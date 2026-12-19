@@ -155,7 +155,7 @@ final class ArgSpanScanner {
                 yield new DynamicScanResult<>(end, new ArgBinder.SubTemplateArgBinder<>(
                         argName, pos, end, argType, template.slice(pos, end), true));
             }
-            case VEC3_OR_BLOCKPOS -> scanVec3(argName, argType, template, pos);
+            case VEC3_OR_BLOCKPOS -> scanVec3(argName, argType, template, pos, unpacker);
             case VEC2_OR_ROT -> scanVec2OrRot(argName, argType, template, pos, unpacker);
             case ENTITY_SELECTOR -> {
                 int end = scanBalancedToken(raw, pos);
@@ -184,10 +184,13 @@ final class ArgSpanScanner {
             String argName,
             ArgumentType<?> argType,
             StringTemplateParser.ParsedTemplate template,
-            int pos
+            int pos,
+            McArgUnpacker unpacker
     ) {
         String raw = template.rawTemplate();
         int len = raw.length();
+        boolean centerCorrect = unpacker != null && unpacker.requiresCenterCorrect(argType);
+        boolean intCoords = unpacker != null && unpacker.isIntCoordsArgumentType(argType);
 
         // Try 3 whitespace-separated coordinate tokens first (e.g. `$(x) $(y) $(z)`, `~$(dx) ~ ~$(dz)`, `^ ^ ^$(d)`).
         int end0 = scanSingleWord(raw, pos);
@@ -199,9 +202,9 @@ final class ArgSpanScanner {
                 int end2 = scanSingleWord(raw, start2);
                 if (end2 > start2 && (end2 == len || raw.charAt(end2) == ' ')) {
                     if (template.hasVarInRange(pos, end2)) {
-                        ParsedCoordToken c0 = parseCoordToken(template, pos, end0, true);
-                        ParsedCoordToken c1 = parseCoordToken(template, start1, end1, true);
-                        ParsedCoordToken c2 = parseCoordToken(template, start2, end2, true);
+                        ParsedCoordToken c0 = parseCoordToken(template, pos, end0, true, centerCorrect && !intCoords, intCoords);
+                        ParsedCoordToken c1 = parseCoordToken(template, start1, end1, true, false, intCoords);
+                        ParsedCoordToken c2 = parseCoordToken(template, start2, end2, true, centerCorrect && !intCoords, intCoords);
                         if (c0 != null && c1 != null && c2 != null) {
                             boolean anyLocal = c0.local || c1.local || c2.local;
                             boolean allLocal = c0.local && c1.local && c2.local;
@@ -211,7 +214,7 @@ final class ArgSpanScanner {
                                 if (c0.axis != null && c1.axis != null && c2.axis != null) {
                                     return new DynamicScanResult<>(end2, new ArgBinder.Vec3CoordsBinder<>(
                                             argName, pos, end2, slice.rawTemplate(),
-                                            c0.axis, c1.axis, c2.axis, allLocal, argType, slice));
+                                            c0.axis, c1.axis, c2.axis, allLocal, centerCorrect, intCoords, argType, slice));
                                 }
                                 return new DynamicScanResult<>(end2, new ArgBinder.SubTemplateArgBinder<>(
                                         argName, pos, end2, argType, slice, true));
@@ -243,6 +246,8 @@ final class ArgSpanScanner {
         String raw = template.rawTemplate();
         int len = raw.length();
         boolean isRot = unpacker != null && unpacker.isRotationArgumentType(argType);
+        boolean centerCorrect = !isRot && unpacker != null && unpacker.requiresCenterCorrect(argType);
+        boolean intCoords = !isRot && unpacker != null && unpacker.isIntCoordsArgumentType(argType);
 
         // Try 2 whitespace-separated coordinate/rotation tokens first (e.g. `$(yaw) $(pitch)`, `~$(dy) ~`).
         int end0 = scanSingleWord(raw, pos);
@@ -251,14 +256,14 @@ final class ArgSpanScanner {
             int end1 = scanSingleWord(raw, start1);
             if (end1 > start1 && (end1 == len || raw.charAt(end1) == ' ')) {
                 if (template.hasVarInRange(pos, end1)) {
-                    ParsedCoordToken c0 = parseCoordToken(template, pos, end0, false);
-                    ParsedCoordToken c1 = parseCoordToken(template, start1, end1, false);
+                    ParsedCoordToken c0 = parseCoordToken(template, pos, end0, false, centerCorrect && !intCoords, intCoords);
+                    ParsedCoordToken c1 = parseCoordToken(template, start1, end1, false, centerCorrect && !intCoords, intCoords);
                     if (c0 != null && c1 != null) {
                         StringTemplateParser.ParsedTemplate slice = template.slice(pos, end1);
                         if (c0.axis != null && c1.axis != null) {
                             return new DynamicScanResult<>(end1, new ArgBinder.Vec2OrRotBinder<>(
                                     argName, pos, end1, slice.rawTemplate(),
-                                    c0.axis, c1.axis, isRot, argType, slice));
+                                    c0.axis, c1.axis, isRot, centerCorrect, intCoords, argType, slice));
                         }
                         return new DynamicScanResult<>(end1, new ArgBinder.SubTemplateArgBinder<>(
                                 argName, pos, end1, argType, slice, true));
@@ -307,7 +312,9 @@ final class ArgSpanScanner {
             StringTemplateParser.ParsedTemplate template,
             int start,
             int end,
-            boolean allowLocal
+            boolean allowLocal,
+            boolean centerAxis,
+            boolean intCoords
     ) {
         String raw = template.rawTemplate();
         if (start >= end) return null;
@@ -329,10 +336,23 @@ final class ArgSpanScanner {
         }
         if (!template.hasVarInRange(bodyStart, end)) {
             String numStr = raw.substring(bodyStart, end);
+            if (intCoords && !loc) {
+                if (!ArgBinder.isCleanSignedInteger(numStr)) return null;
+                try {
+                    long lv = Long.parseLong(numStr);
+                    if (lv < Integer.MIN_VALUE || lv > Integer.MAX_VALUE) return null;
+                    return new ParsedCoordToken(ArgBinder.AxisSpec.staticAxis((double) lv, rel, loc), loc);
+                } catch (NumberFormatException ignored) {
+                    return null;
+                }
+            }
             if (!ArgBinder.isCleanBrigadierNumber(numStr)) return null;
             try {
                 double d = Double.parseDouble(numStr);
                 if (!Double.isFinite(d)) return null;
+                if (centerAxis && !rel && !loc && numStr.indexOf('.') < 0) {
+                    d += 0.5;
+                }
                 return new ParsedCoordToken(ArgBinder.AxisSpec.staticAxis(d, rel, loc), loc);
             } catch (NumberFormatException ignored) {
                 return null;

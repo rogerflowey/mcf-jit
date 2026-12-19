@@ -17,6 +17,14 @@ public sealed interface ScoreHolder permits
         public Named { Objects.requireNonNull(name, "name"); }
 
         /**
+         * Returns {@code true} if this holder is the scoreboard wildcard {@code "*"},
+         * which aliases ALL tracked score holders (both entities and fake players) on the objective.
+         */
+        public boolean isWildcard() {
+            return "*".equals(name);
+        }
+
+        /**
          * Returns {@code true} if this named score holder could be a real online player username
          * or entity UUID (and therefore MAY alias {@code @s} on the same objective).
          * Fake players prefixed with {@code #}, {@code $}, {@code .}, {@code %}, etc. can never alias an entity.
@@ -28,6 +36,7 @@ public sealed interface ScoreHolder permits
 
     static boolean mayAliasEntity(String holderName) {
         if (holderName == null || holderName.isEmpty()) return false;
+        if ("*".equals(holderName)) return true;
         char c0 = holderName.charAt(0);
         if (c0 == '#' || c0 == '$' || c0 == '.' || c0 == '%' || c0 == '!' || c0 == '@') {
             return false;

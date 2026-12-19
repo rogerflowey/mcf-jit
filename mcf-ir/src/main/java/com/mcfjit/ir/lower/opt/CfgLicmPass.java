@@ -173,10 +173,13 @@ public final class CfgLicmPass {
                 boolean blockChanged = false;
 
                 for (LoweredInst inst : blockInsts) {
-                    // Case 1: Hoist pure PURE_FUNC IntrinsicInst with single def in loop and all invariant args
+                    // Case 1: Hoist pure PURE_FUNC IntrinsicInst with all invariant args into a FRESH preheader local,
+                    // keeping `WriteStateInst(Local(dstLocal), Load(fresh))` in block `b` so pre-loop or conditional
+                    // definitions of `dstLocal` are NEVER clobbered!
                     if (inst instanceof LoweredInst.IntrinsicInst ii
                             && ii.desc().isPure()
                             && ii.dstLocal() >= 0
+                            && ii.desc().returnType() != ValueType.VOID
                             && !ii.captureResult()
                             && localDefCountInLoop.getOrDefault(ii.dstLocal(), 0) == 1) {
                         EffectSummary ie = CfgInstEffects.analyzeInst(ii, fn, pack, ea);
@@ -186,8 +189,16 @@ public final class CfgLicmPass {
                                 && (iFineCtx & finalWrittenFineCtx) == 0
                                 && allArgsInvariant(ii.args(), header, fn, pack, finalLoopEff,
                                         writtenLocals, finalWrittenFineCtx, writtenPromoted, localDefBlocks, dom)) {
-                            preheaderInsts.add(ii);
-                            writtenLocals.remove(ii.dstLocal());
+                            int freshId = nextLocalId[0]++;
+                            ValueType retType = ii.desc().returnType();
+                            localTypes.put(freshId, retType);
+                            StateLoc.Local freshLoc = new StateLoc.Local(freshId, retType);
+                            preheaderInsts.add(new LoweredInst.IntrinsicInst(
+                                    ii.desc(), ii.args(), freshId, false, ii.sourceLine()));
+                            newInsts.add(new LoweredInst.WriteStateInst(
+                                    new StateLoc.Local(ii.dstLocal(), retType),
+                                    new Expr.Load(freshLoc, retType),
+                                    -1, false, ii.sourceLine()));
                             blockChanged = true;
                             continue;
                         }

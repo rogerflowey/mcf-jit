@@ -215,6 +215,22 @@ public interface McArgUnpacker {
     }
 
     /**
+     * Returns {@code true} if a coordinate {@link ArgumentType} applies Vanilla block-centering
+     * ({@code +0.5} on dotless absolute X/Z coordinates, e.g. {@code Vec3Argument(true)} / {@code Vec2Argument(true)}).
+     */
+    default boolean requiresCenterCorrect(ArgumentType<?> type) {
+        return false;
+    }
+
+    /**
+     * Returns {@code true} if a coordinate {@link ArgumentType} requires integer coordinates and
+     * rejects non-integer floats/doubles (e.g. {@code BlockPosArgument} / {@code ColumnPosArgument}).
+     */
+    default boolean isIntCoordsArgumentType(ArgumentType<?> type) {
+        return false;
+    }
+
+    /**
      * Returns {@code true} if a {@link ArgSpanKind#COMPOUND_OR_NBT} argument type requires
      * a {@code CompoundTag} specifically (e.g. {@code CompoundTagArgument}) rather than any {@code Tag}.
      */

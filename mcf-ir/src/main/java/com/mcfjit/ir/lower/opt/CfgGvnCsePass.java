@@ -43,7 +43,13 @@ public final class CfgGvnCsePass {
             ValueType type
     ) {}
 
-    private record PendingMaterialize(int blockId, int instIdx, StateLoc.Local local, Expr expr, int sourceLine) {}
+    private record MatSiteKey(int defBlock, int defInstIdx, Object gvnKey) {}
+
+    private record PendingMaterialize(int blockId, int instIdx, StateLoc.Local local, Expr expr, int sourceLine) {
+        PendingMaterialize withExpr(Expr nextExpr) {
+            return new PendingMaterialize(blockId, instIdx, local, nextExpr, sourceLine);
+        }
+    }
 
     public static GvnResult run(
             LoweredFunction fn,
@@ -92,8 +98,9 @@ public final class CfgGvnCsePass {
         int origMaxLocalId = CfgInstEffects.maxLocalId(fn);
         int[] nextLocalId = new int[]{origMaxLocalId + 1};
 
-        // Maps first-occurrence (block, inst, exprKey) -> materialized StateLoc.Local
-        Map<Object, StateLoc.Local> materializedLocals = new HashMap<>();
+        // Maps first-occurrence (defBlock, defInstIdx, exprKey) -> materialized StateLoc.Local
+        // Keyed by defining site so sibling branches NEVER reuse an un-dominating fresh local!
+        Map<MatSiteKey, StateLoc.Local> materializedLocals = new HashMap<>();
         // Materializations to insert BEFORE (blockId, instIdx) after dominator walk
         Map<Long, List<PendingMaterialize>> insertions = new LinkedHashMap<>();
         int[] eliminated = new int[1];
@@ -179,7 +186,7 @@ public final class CfgGvnCsePass {
             int[] nextLocalId,
             Map<Object, ExprOccurrence> activeTable,
             List<Object> addedKeys,
-            Map<Object, StateLoc.Local> materializedLocals,
+            Map<MatSiteKey, StateLoc.Local> materializedLocals,
             Map<Long, List<PendingMaterialize>> insertions,
             int[] eliminated
     ) {
@@ -196,12 +203,16 @@ public final class CfgGvnCsePass {
                 boundLocalId = l.id();
             }
             final int finalBoundLocalId = boundLocalId;
+            // Never CSE ENTITY_COUNT out of a non-counting CondBranch (preserves O(1) hasAnyEntity vs O(N) countEntities!)
+            final boolean disallowEntityCountCse =
+                    (inst instanceof LoweredInst.CondBranch cb && !cb.writeCountToLastResult());
 
             LoweredInst rewritten = CfgInstEffects.mapInstExprs(inst, rootExpr ->
-                    rewriteExprGvn(rootExpr, true, finalBoundLocalId, blockId, instIdx, inst.sourceLine(),
+                    rewriteExprGvn(rootExpr, true, finalBoundLocalId, false, disallowEntityCountCse,
+                            blockId, instIdx, inst.sourceLine(),
                             fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
                             reads, activeTable, addedKeys, materializedLocals, insertions, eliminated));
-            // Also apply any same-instruction materializations (e.g. `Add(E, E)` inside one instruction)
+            // Also apply any same-instruction materializations (in strict inner-before-outer topological order)
             List<PendingMaterialize> sameInstMats = insertions.get(siteKey(blockId, j));
             if (sameInstMats != null) {
                 for (PendingMaterialize pm : sameInstMats) {
@@ -220,6 +231,8 @@ public final class CfgGvnCsePass {
             Expr expr,
             boolean isRootOfWriteState,
             int boundLocalId,
+            boolean inConditionalRhs,
+            boolean disallowEntityCountCse,
             int blockId,
             int instIdx,
             int sourceLine,
@@ -235,46 +248,97 @@ public final class CfgGvnCsePass {
             Map<LocalSsaForm.SsaVar, LocalSsaForm.SsaValue> reads,
             Map<Object, ExprOccurrence> activeTable,
             List<Object> addedKeys,
-            Map<Object, StateLoc.Local> materializedLocals,
+            Map<MatSiteKey, StateLoc.Local> materializedLocals,
             Map<Long, List<PendingMaterialize>> insertions,
             int[] eliminated
     ) {
         if (expr == null) return null;
 
+        boolean canCseThis = isWorthCse(expr, fn)
+                && !containsUnsafeDivMod(expr)
+                && !(disallowEntityCountCse && containsEntityCount(expr));
+
         // First try to match this entire expression against an already-seen dominating expression!
-        if (isWorthCse(expr, fn)) {
+        if (canCseThis) {
             EffectSummary eff = EffectAnalyzer.analyzeExprStatic(expr, pack);
             if (eff.isSideEffectFree() && !OpRegistry.containsImpureRng(expr)) {
-                Object key = buildGvnKey(expr, fn, reads, origMaxLocalId);
+                Object key = buildGvnKey(expr, fn, pack, reads, origMaxLocalId);
                 if (key != null) {
-                    boolean readsNonSsa = readsNonSsaState(expr, fn);
+                    boolean readsNonSsa = readsNonSsaState(expr, fn, pack);
                     ExprOccurrence prev = activeTable.get(key);
                     if (prev != null && (!readsNonSsa || !hasConflictingPath(
                             prev.defBlock(), prev.defInstIdx(), blockId, instIdx, eff, cfg, instEffs, blockEffs))) {
                         StateLoc.Local reuseLocal = materializeOrGetLocal(
-                                key, prev, mutableBlocks, localTypes, nextLocalId, materializedLocals, insertions, sourceLine);
-                        eliminated[0]++;
-                        return new Expr.Load(reuseLocal, reuseLocal.type());
+                                key, prev, blockId, instIdx,
+                                mutableBlocks, localTypes, nextLocalId, materializedLocals, insertions, sourceLine);
+                        if (reuseLocal != null) {
+                            eliminated[0]++;
+                            return new Expr.Load(reuseLocal, reuseLocal.type());
+                        }
                     }
-                    // Not yet seen in dominating scope: record it (after recursing on children so subexprs can also CSE)
-                    Expr mapped = expr.mapChildren(child -> rewriteExprGvn(
-                            child, false, -1, blockId, instIdx, sourceLine,
+                    // Not yet seen in dominating scope: recurse on children (marking short-circuit AND/OR RHS conditional!)
+                    Expr mapped = mapChildrenGvn(expr, inConditionalRhs, disallowEntityCountCse,
+                            blockId, instIdx, sourceLine,
                             fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
-                            reads, activeTable, addedKeys, materializedLocals, insertions, eliminated));
-                    Object mappedKey = mapped == expr ? key : buildGvnKey(mapped, fn, reads, origMaxLocalId);
-                    if (mappedKey != null && !activeTable.containsKey(mappedKey)) {
-                        int existingId = isRootOfWriteState ? boundLocalId : -1;
-                        activeTable.put(mappedKey, new ExprOccurrence(
-                                blockId, instIdx, mapped, eff, readsNonSsa, existingId, mapped.type()));
-                        addedKeys.add(mappedKey);
+                            reads, activeTable, addedKeys, materializedLocals, insertions, eliminated);
+                    // NEVER record subexpressions from conditionally-evaluated short-circuit AND/OR RHS into activeTable!
+                    if (!inConditionalRhs) {
+                        Object mappedKey = mapped == expr ? key : buildGvnKey(mapped, fn, pack, reads, origMaxLocalId);
+                        if (mappedKey != null && !activeTable.containsKey(mappedKey)) {
+                            int existingId = isRootOfWriteState ? boundLocalId : -1;
+                            activeTable.put(mappedKey, new ExprOccurrence(
+                                    blockId, instIdx, mapped, eff, readsNonSsa, existingId, mapped.type()));
+                            addedKeys.add(mappedKey);
+                        }
                     }
                     return mapped;
                 }
             }
         }
 
+        return mapChildrenGvn(expr, inConditionalRhs, disallowEntityCountCse,
+                blockId, instIdx, sourceLine,
+                fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
+                reads, activeTable, addedKeys, materializedLocals, insertions, eliminated);
+    }
+
+    private static Expr mapChildrenGvn(
+            Expr expr,
+            boolean inConditionalRhs,
+            boolean disallowEntityCountCse,
+            int blockId,
+            int instIdx,
+            int sourceLine,
+            LoweredFunction fn,
+            IrPack pack,
+            CfgGraph cfg,
+            EffectSummary[][] instEffs,
+            EffectSummary[] blockEffs,
+            List<List<LoweredInst>> mutableBlocks,
+            Map<Integer, ValueType> localTypes,
+            int origMaxLocalId,
+            int[] nextLocalId,
+            Map<LocalSsaForm.SsaVar, LocalSsaForm.SsaValue> reads,
+            Map<Object, ExprOccurrence> activeTable,
+            List<Object> addedKeys,
+            Map<MatSiteKey, StateLoc.Local> materializedLocals,
+            Map<Long, List<PendingMaterialize>> insertions,
+            int[] eliminated
+    ) {
+        if (expr instanceof Expr.Binary b && (b.op() == Expr.BinaryOp.AND || b.op() == Expr.BinaryOp.OR)) {
+            Expr nl = rewriteExprGvn(b.lhs(), false, -1, inConditionalRhs, disallowEntityCountCse,
+                    blockId, instIdx, sourceLine,
+                    fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
+                    reads, activeTable, addedKeys, materializedLocals, insertions, eliminated);
+            Expr nr = rewriteExprGvn(b.rhs(), false, -1, true, disallowEntityCountCse,
+                    blockId, instIdx, sourceLine,
+                    fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
+                    reads, activeTable, addedKeys, materializedLocals, insertions, eliminated);
+            return (nl == b.lhs() && nr == b.rhs()) ? b : new Expr.Binary(b.op(), nl, nr, b.type());
+        }
         return expr.mapChildren(child -> rewriteExprGvn(
-                child, false, -1, blockId, instIdx, sourceLine,
+                child, false, -1, inConditionalRhs, disallowEntityCountCse,
+                blockId, instIdx, sourceLine,
                 fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
                 reads, activeTable, addedKeys, materializedLocals, insertions, eliminated));
     }
@@ -282,39 +346,150 @@ public final class CfgGvnCsePass {
     private static StateLoc.Local materializeOrGetLocal(
             Object key,
             ExprOccurrence first,
+            int curBlockId,
+            int curInstIdx,
             List<List<LoweredInst>> mutableBlocks,
             Map<Integer, ValueType> localTypes,
             int[] nextLocalId,
-            Map<Object, StateLoc.Local> materializedLocals,
+            Map<MatSiteKey, StateLoc.Local> materializedLocals,
             Map<Long, List<PendingMaterialize>> insertions,
             int fallbackLine
     ) {
-        StateLoc.Local existing = materializedLocals.get(key);
+        MatSiteKey matKey = new MatSiteKey(first.defBlock(), first.defInstIdx(), key);
+        StateLoc.Local existing = materializedLocals.get(matKey);
         if (existing != null) return existing;
 
         if (first.existingLocalId() >= 0) {
             StateLoc.Local reuse = new StateLoc.Local(first.existingLocalId(), first.type());
-            materializedLocals.put(key, reuse);
+            materializedLocals.put(matKey, reuse);
             return reuse;
         }
 
-        // Allocate a fresh single-assignment local, insert `fresh = first.expr` right before first's instruction,
-        // and replace `first.expr` inside first's instruction with `Load(fresh)`!
+        // Apply any earlier materializations at first's site so nested CSE (inner-first OR outer-first)
+        // stays in strict def-before-use topological order with ZERO double evaluation!
+        long defSiteKey = siteKey(first.defBlock(), first.defInstIdx());
+        List<PendingMaterialize> pends = insertions.get(defSiteKey);
+        Expr effectiveExpr = first.expr();
+        if (pends != null) {
+            for (PendingMaterialize pm : pends) {
+                Expr loadPm = new Expr.Load(pm.local(), pm.local().type());
+                effectiveExpr = replaceFirstExactExpr(effectiveExpr, pm.expr(), loadPm);
+            }
+        }
+
+        int firstPendHit = -1;
+        if (pends != null) {
+            for (int i = 0; i < pends.size(); i++) {
+                if (containsExactExpr(pends.get(i).expr(), effectiveExpr)) {
+                    firstPendHit = i;
+                    break;
+                }
+            }
+        }
+        LoweredInst origFirstInst = mutableBlocks.get(first.defBlock()).get(first.defInstIdx());
+        boolean inDefInst = instContainsExactExpr(origFirstInst, effectiveExpr);
+        boolean sameInst = (first.defBlock() == curBlockId && first.defInstIdx() == curInstIdx);
+        if (firstPendHit < 0 && !inDefInst && !sameInst) {
+            // Defensive fail-closed: never emit a duplicate materialization if original site can't be rewritten!
+            return null;
+        }
+
         int fid = nextLocalId[0]++;
         StateLoc.Local fresh = new StateLoc.Local(fid, first.type());
         localTypes.put(fid, first.type());
-        materializedLocals.put(key, fresh);
+        materializedLocals.put(matKey, fresh);
 
-        LoweredInst origFirstInst = mutableBlocks.get(first.defBlock()).get(first.defInstIdx());
         int line = origFirstInst.sourceLine() > 0 ? origFirstInst.sourceLine() : fallbackLine;
-        insertions.computeIfAbsent(siteKey(first.defBlock(), first.defInstIdx()), k -> new ArrayList<>())
-                .add(new PendingMaterialize(first.defBlock(), first.defInstIdx(), fresh, first.expr(), line));
-
         Expr loadFresh = new Expr.Load(fresh, fresh.type());
-        LoweredInst updatedFirst = CfgInstEffects.mapInstExprs(origFirstInst,
-                e -> replaceFirstExactExpr(e, first.expr(), loadFresh));
-        mutableBlocks.get(first.defBlock()).set(first.defInstIdx(), updatedFirst);
+        PendingMaterialize newPm = new PendingMaterialize(first.defBlock(), first.defInstIdx(), fresh, effectiveExpr, line);
+
+        if (pends == null) {
+            pends = new ArrayList<>();
+            insertions.put(defSiteKey, pends);
+        }
+        if (firstPendHit >= 0) {
+            for (int i = firstPendHit; i < pends.size(); i++) {
+                PendingMaterialize pm = pends.get(i);
+                Expr updated = replaceFirstExactExpr(pm.expr(), effectiveExpr, loadFresh);
+                if (updated != pm.expr()) {
+                    pends.set(i, pm.withExpr(updated));
+                }
+            }
+            pends.add(firstPendHit, newPm);
+        } else {
+            pends.add(newPm);
+        }
+
+        if (inDefInst) {
+            final Expr target = effectiveExpr;
+            LoweredInst updatedFirst = CfgInstEffects.mapInstExprs(origFirstInst,
+                    e -> replaceFirstExactExpr(e, target, loadFresh));
+            mutableBlocks.get(first.defBlock()).set(first.defInstIdx(), updatedFirst);
+        }
         return fresh;
+    }
+
+    private static boolean instContainsExactExpr(LoweredInst inst, Expr target) {
+        boolean[] found = new boolean[1];
+        CfgInstEffects.mapInstExprs(inst, e -> {
+            if (!found[0] && containsExactExpr(e, target)) {
+                found[0] = true;
+            }
+            return e;
+        });
+        return found[0];
+    }
+
+    private static boolean containsExactExpr(Expr root, Expr target) {
+        if (root == null) return false;
+        if (root.equals(target)) return true;
+        boolean[] found = new boolean[1];
+        root.mapChildren(c -> {
+            if (!found[0] && containsExactExpr(c, target)) found[0] = true;
+            return c;
+        });
+        return found[0];
+    }
+
+    private static boolean containsUnsafeDivMod(Expr expr) {
+        if (expr == null) return false;
+        return switch (expr) {
+            case Expr.Binary b -> {
+                if ((b.op() == Expr.BinaryOp.FLOOR_DIV || b.op() == Expr.BinaryOp.FLOOR_MOD)
+                        && !(b.rhs() instanceof Expr.Const c && c.asInt() != 0)) {
+                    yield true;
+                }
+                yield containsUnsafeDivMod(b.lhs()) || containsUnsafeDivMod(b.rhs());
+            }
+            case Expr.Unary u -> containsUnsafeDivMod(u.operand());
+            case Expr.InRange ir -> containsUnsafeDivMod(ir.value());
+            case Expr.LocalDir ld -> containsUnsafeDivMod(ld.yaw()) || containsUnsafeDivMod(ld.pitch())
+                    || containsUnsafeDivMod(ld.lx()) || containsUnsafeDivMod(ld.ly()) || containsUnsafeDivMod(ld.lz());
+            case Expr.Vec3 v -> containsUnsafeDivMod(v.x()) || containsUnsafeDivMod(v.y()) || containsUnsafeDivMod(v.z());
+            case Expr.Query q -> {
+                for (Expr a : q.args()) if (containsUnsafeDivMod(a)) yield true;
+                yield false;
+            }
+            default -> false;
+        };
+    }
+
+    private static boolean containsEntityCount(Expr expr) {
+        if (expr == null) return false;
+        return switch (expr) {
+            case Expr.Query q -> {
+                if (q.desc().equals(OpRegistry.ENTITY_COUNT)) yield true;
+                for (Expr a : q.args()) if (containsEntityCount(a)) yield true;
+                yield false;
+            }
+            case Expr.Unary u -> containsEntityCount(u.operand());
+            case Expr.Binary b -> containsEntityCount(b.lhs()) || containsEntityCount(b.rhs());
+            case Expr.InRange ir -> containsEntityCount(ir.value());
+            case Expr.LocalDir ld -> containsEntityCount(ld.yaw()) || containsEntityCount(ld.pitch())
+                    || containsEntityCount(ld.lx()) || containsEntityCount(ld.ly()) || containsEntityCount(ld.lz());
+            case Expr.Vec3 v -> containsEntityCount(v.x()) || containsEntityCount(v.y()) || containsEntityCount(v.z());
+            default -> false;
+        };
     }
 
     private static Expr replaceFirstExactExpr(Expr root, Expr target, Expr replacement) {
@@ -388,7 +563,7 @@ public final class CfgGvnCsePass {
         };
     }
 
-    private static boolean readsNonSsaState(Expr expr, LoweredFunction fn) {
+    private static boolean readsNonSsaState(Expr expr, LoweredFunction fn, IrPack pack) {
         if (expr == null) return false;
         return switch (expr) {
             case Expr.Const ignored -> false;
@@ -396,21 +571,25 @@ public final class CfgGvnCsePass {
             case Expr.Load ld -> LocalSsaForm.varForStateLoc(ld.loc(), fn) == null;
             case Expr.HasState hs -> LocalSsaForm.varForStateLoc(hs.loc(), fn) == null;
             case Expr.NbtTemplate ignored -> true;
-            case Expr.Unary u -> readsNonSsaState(u.operand(), fn);
-            case Expr.Binary b -> readsNonSsaState(b.lhs(), fn) || readsNonSsaState(b.rhs(), fn);
-            case Expr.InRange ir -> readsNonSsaState(ir.value(), fn);
-            case Expr.LocalDir ld -> readsNonSsaState(ld.yaw(), fn) || readsNonSsaState(ld.pitch(), fn)
-                    || readsNonSsaState(ld.lx(), fn) || readsNonSsaState(ld.ly(), fn) || readsNonSsaState(ld.lz(), fn);
-            case Expr.Vec3 v -> readsNonSsaState(v.x(), fn) || readsNonSsaState(v.y(), fn) || readsNonSsaState(v.z(), fn);
+            case Expr.Unary u -> readsNonSsaState(u.operand(), fn, pack);
+            case Expr.Binary b -> readsNonSsaState(b.lhs(), fn, pack) || readsNonSsaState(b.rhs(), fn, pack);
+            case Expr.InRange ir -> readsNonSsaState(ir.value(), fn, pack);
+            case Expr.LocalDir ld -> readsNonSsaState(ld.yaw(), fn, pack) || readsNonSsaState(ld.pitch(), fn, pack)
+                    || readsNonSsaState(ld.lx(), fn, pack) || readsNonSsaState(ld.ly(), fn, pack)
+                    || readsNonSsaState(ld.lz(), fn, pack);
+            case Expr.Vec3 v -> readsNonSsaState(v.x(), fn, pack) || readsNonSsaState(v.y(), fn, pack)
+                    || readsNonSsaState(v.z(), fn, pack);
             case Expr.Query q -> {
-                EffectSummary qe = q.desc().computeEffect(q.args(), null);
-                boolean nonSsaEff = qe.readsBlocks() || qe.readsWorldGlobals() || qe.readsBossbar()
+                EffectSummary qe = q.desc().computeEffect(q.args(), pack);
+                boolean nonSsaEff = qe.opaqueWorldBarrier()
+                        || qe.readsBlocks() || qe.readsWorldGlobals() || qe.readsBossbar()
                         || qe.scores().readsAnyScore()
                         || qe.storage().readAll() || !qe.storage().reads().isEmpty()
+                        || qe.entities().readTypeMask() != 0L
                         || qe.entities().readFieldMask() != 0L || qe.entities().readAllTags()
                         || !qe.entities().readTags().isEmpty();
                 if (nonSsaEff) yield true;
-                for (Expr a : q.args()) if (readsNonSsaState(a, fn)) yield true;
+                for (Expr a : q.args()) if (readsNonSsaState(a, fn, pack)) yield true;
                 yield false;
             }
         };
@@ -420,6 +599,7 @@ public final class CfgGvnCsePass {
     private static Object buildGvnKey(
             Expr expr,
             LoweredFunction fn,
+            IrPack pack,
             Map<LocalSsaForm.SsaVar, LocalSsaForm.SsaValue> reads,
             int origMaxLocalId
     ) {
@@ -450,12 +630,12 @@ public final class CfgGvnCsePass {
                 yield keyWithEntitySsa("HAS", hs.loc(), ValueType.BOOL, reads);
             }
             case Expr.Unary u -> {
-                Object ok = buildGvnKey(u.operand(), fn, reads, origMaxLocalId);
+                Object ok = buildGvnKey(u.operand(), fn, pack, reads, origMaxLocalId);
                 yield ok == null ? null : List.of("UN", u.op(), ok, u.factor(), u.type());
             }
             case Expr.Binary b -> {
-                Object lk = buildGvnKey(b.lhs(), fn, reads, origMaxLocalId);
-                Object rk = buildGvnKey(b.rhs(), fn, reads, origMaxLocalId);
+                Object lk = buildGvnKey(b.lhs(), fn, pack, reads, origMaxLocalId);
+                Object rk = buildGvnKey(b.rhs(), fn, pack, reads, origMaxLocalId);
                 if (lk == null || rk == null) yield null;
                 if (b.op().isCommutative() && Integer.compare(lk.hashCode(), rk.hashCode()) > 0) {
                     Object tmp = lk; lk = rk; rk = tmp;
@@ -463,22 +643,22 @@ public final class CfgGvnCsePass {
                 yield List.of("BIN", b.op(), lk, rk, b.type());
             }
             case Expr.InRange ir -> {
-                Object vk = buildGvnKey(ir.value(), fn, reads, origMaxLocalId);
+                Object vk = buildGvnKey(ir.value(), fn, pack, reads, origMaxLocalId);
                 yield vk == null ? null : List.of("RNG", vk, ir.range());
             }
             case Expr.LocalDir ld -> {
-                Object ky = buildGvnKey(ld.yaw(), fn, reads, origMaxLocalId);
-                Object kp = buildGvnKey(ld.pitch(), fn, reads, origMaxLocalId);
-                Object kx = buildGvnKey(ld.lx(), fn, reads, origMaxLocalId);
-                Object kly = buildGvnKey(ld.ly(), fn, reads, origMaxLocalId);
-                Object kz = buildGvnKey(ld.lz(), fn, reads, origMaxLocalId);
+                Object ky = buildGvnKey(ld.yaw(), fn, pack, reads, origMaxLocalId);
+                Object kp = buildGvnKey(ld.pitch(), fn, pack, reads, origMaxLocalId);
+                Object kx = buildGvnKey(ld.lx(), fn, pack, reads, origMaxLocalId);
+                Object kly = buildGvnKey(ld.ly(), fn, pack, reads, origMaxLocalId);
+                Object kz = buildGvnKey(ld.lz(), fn, pack, reads, origMaxLocalId);
                 if (ky == null || kp == null || kx == null || kly == null || kz == null) yield null;
                 yield List.of("LDIR", ld.axis(), ky, kp, kx, kly, kz);
             }
             case Expr.Vec3 v -> {
-                Object kx = buildGvnKey(v.x(), fn, reads, origMaxLocalId);
-                Object ky = buildGvnKey(v.y(), fn, reads, origMaxLocalId);
-                Object kz = buildGvnKey(v.z(), fn, reads, origMaxLocalId);
+                Object kx = buildGvnKey(v.x(), fn, pack, reads, origMaxLocalId);
+                Object ky = buildGvnKey(v.y(), fn, pack, reads, origMaxLocalId);
+                Object kz = buildGvnKey(v.z(), fn, pack, reads, origMaxLocalId);
                 if (kx == null || ky == null || kz == null) yield null;
                 yield List.of("VEC3", kx, ky, kz);
             }
@@ -489,7 +669,7 @@ public final class CfgGvnCsePass {
                 parts.add(q.desc().name());
                 // Include Ctx SSA versions read by this query!
                 int fineCtx = com.mcfjit.ir.analysis.ContextLivenessAnalysis.coarseToFineMask(
-                        q.desc().computeEffect(q.args(), null).ctxReadMask());
+                        q.desc().computeEffect(q.args(), pack).ctxReadMask());
                 if (fineCtx != 0) {
                     for (StateLoc.CtxSlot slot : LocalSsaForm.canonicalCtxSlots()) {
                         if ((fineCtx & com.mcfjit.ir.analysis.ContextLivenessAnalysis.slotBit(slot)) != 0) {
@@ -500,7 +680,7 @@ public final class CfgGvnCsePass {
                     }
                 }
                 for (Expr a : q.args()) {
-                    Object ak = buildGvnKey(a, fn, reads, origMaxLocalId);
+                    Object ak = buildGvnKey(a, fn, pack, reads, origMaxLocalId);
                     if (ak == null) yield null;
                     parts.add(ak);
                 }
