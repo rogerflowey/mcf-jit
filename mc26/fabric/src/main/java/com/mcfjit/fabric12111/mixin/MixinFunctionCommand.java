@@ -1,6 +1,7 @@
 package com.mcfjit.fabric12111.mixin;
 
 import com.mcfjit.fabric12111.ServerJitManager;
+import com.mcfjit.runtime.ExecOutcome;
 import net.minecraft.commands.CommandResultCallback;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.ExecutionCommandSource;
@@ -8,6 +9,7 @@ import net.minecraft.commands.execution.ExecutionControl;
 import net.minecraft.commands.execution.tasks.CallFunction;
 import net.minecraft.commands.functions.CommandFunction;
 import net.minecraft.commands.functions.InstantiatedFunction;
+import net.minecraft.commands.functions.MacroFunction;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.commands.FunctionCommand;
@@ -37,28 +39,20 @@ public abstract class MixinFunctionCommand {
     ) {
         if (!(source instanceof CommandSourceStack css)) return;
         if (control.tracer() != null) return;
+        if (css.getServer() == null) return;
 
-        ServerJitManager mgr = ServerJitManager.active();
-        if (mgr == null || !mgr.isEnabled()) return;
-
+        ServerJitManager mgr = ServerJitManager.getOrCreate(css.getServer());
         CommandFunction<CommandSourceStack> mcFn = (CommandFunction<CommandSourceStack>) function;
-        ServerJitManager.FunctionSlot slot = mgr.prepareEntrySlot(mcFn, arguments != null);
-        if (slot == null) return;
-
-        Object[] preparedArgs = null;
-        if (slot.isMacro) {
-            preparedArgs = ServerJitManager.bindCompoundToMacroArgsStrict(slot.irFunction, arguments);
-            if (preparedArgs == null) {
-                return;
-            }
+        boolean isMacroCall = (arguments != null) && (mcFn instanceof MacroFunction<?>);
+        if (!mgr.canInterceptFunctionCommand(mcFn, isMacroCall)) {
+            return;
         }
 
-        final Object[] finalPreparedArgs = preparedArgs;
         ExecutionControl<CommandSourceStack> cssControl = (ExecutionControl<CommandSourceStack>) control;
         cssControl.queueNext((execCtx, frame) -> {
-            ServerJitManager.ExecOutcome outcome = mgr.executePreparedSlot(
-                    slot, css, arguments, finalPreparedArgs, returnValueConsumer, isReturn ? frame : null, execCtx);
-            if (outcome == ServerJitManager.ExecOutcome.PRE_EXEC_FALLBACK) {
+            ExecOutcome outcome = mgr.tryExecuteEntry(
+                    mcFn, css, isMacroCall ? arguments : null, returnValueConsumer, isReturn ? frame : null, execCtx);
+            if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
                 if (!ServerJitManager.hasAllRequiredMacroParams(mcFn, arguments)) {
                     if (returnValueConsumer != null) returnValueConsumer.onFailure();
                     return;
@@ -66,6 +60,8 @@ public abstract class MixinFunctionCommand {
                 try {
                     InstantiatedFunction<CommandSourceStack> inst = mcFn.instantiate(arguments);
                     new CallFunction<>(inst, returnValueConsumer, isReturn).execute(css, execCtx, frame);
+                } catch (VirtualMachineError vme) {
+                    throw vme;
                 } catch (Throwable ignored) {
                     if (returnValueConsumer != null) returnValueConsumer.onFailure();
                 }
@@ -89,29 +85,21 @@ public abstract class MixinFunctionCommand {
     //) {
     //    if (!(source instanceof CommandSourceStack css)) return;
     //    if (control.tracer() != null) return;
+    //    if (css.getServer() == null) return;
     //
-    //    ServerJitManager mgr = ServerJitManager.active();
-    //    if (mgr == null || !mgr.isEnabled()) return;
-    //
+    //    ServerJitManager mgr = ServerJitManager.getOrCreate(css.getServer());
     //    CommandFunction<CommandSourceStack> mcFn = (CommandFunction<CommandSourceStack>) function;
-    //    ServerJitManager.FunctionSlot slot = mgr.prepareEntrySlot(mcFn, arguments != null);
-    //    if (slot == null) return;
-    //
-    //    Object[] preparedArgs = null;
-    //    if (slot.isMacro) {
-    //        preparedArgs = ServerJitManager.bindCompoundToMacroArgsStrict(slot.irFunction, arguments);
-    //        if (preparedArgs == null) {
-    //            return;
-    //        }
+    //    boolean isMacroCall = (arguments != null) && (mcFn instanceof MacroFunction<?>);
+    //    if (!mgr.canInterceptFunctionCommand(mcFn, isMacroCall)) {
+    //        return;
     //    }
     //
-    //    final Object[] finalPreparedArgs = preparedArgs;
     //    final CommandDispatcher<CommandSourceStack> cssDispatcher = (CommandDispatcher<CommandSourceStack>) dispatcher;
     //    ExecutionControl<CommandSourceStack> cssControl = (ExecutionControl<CommandSourceStack>) control;
     //    cssControl.queueNext((execCtx, frame) -> {
-    //        ServerJitManager.ExecOutcome outcome = mgr.executePreparedSlot(
-    //                slot, css, arguments, finalPreparedArgs, returnValueConsumer, isReturn ? frame : null, execCtx);
-    //        if (outcome == ServerJitManager.ExecOutcome.PRE_EXEC_FALLBACK) {
+    //        ExecOutcome outcome = mgr.tryExecuteEntry(
+    //                mcFn, css, isMacroCall ? arguments : null, returnValueConsumer, isReturn ? frame : null, execCtx);
+    //        if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
     //            if (!ServerJitManager.hasAllRequiredMacroParams(mcFn, arguments)) {
     //                if (returnValueConsumer != null) returnValueConsumer.onFailure();
     //                return;
@@ -119,6 +107,8 @@ public abstract class MixinFunctionCommand {
     //            try {
     //                InstantiatedFunction<CommandSourceStack> inst = mcFn.instantiate(arguments, cssDispatcher);
     //                new CallFunction<>(inst, returnValueConsumer, isReturn).execute(css, execCtx, frame);
+    //            } catch (VirtualMachineError vme) {
+    //                throw vme;
     //            } catch (Throwable ignored) {
     //                if (returnValueConsumer != null) returnValueConsumer.onFailure();
     //            }
