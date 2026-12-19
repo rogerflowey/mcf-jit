@@ -1,6 +1,7 @@
 package com.mcfjit.turbo.advancement;
 
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.api.PredicateFastPathSpi;
 import net.minecraft.advancements.predicates.LocationPredicate;
 import net.minecraft.advancements.predicates.entity.EntityEquipmentPredicate;
@@ -68,7 +69,7 @@ public final class TriggerCompat {
      * {@code TriggerEvalCache -> PredicateFastPathSpi (fail-open) -> Vanilla}.
      */
     public static boolean testConditionHolder(Holder<LootItemCondition> holder, LootContext ctx) {
-        if (!TurboConfig.isAdvancementIndexEnabled()) {
+        if (!TurboConfig.isAdvancementIndexEnabled(TurboServerAccess.serverOf(ctx))) {
             return holder.value().test(ctx);
         }
         TriggerEvalCache cache = TriggerEvalCache.current();

@@ -2,6 +2,7 @@ package com.mcfjit.turbo;
 
 import com.mcfjit.turbo.advancement.AdvancementIndexRegistry;
 import com.mcfjit.turbo.common.IndexCoverageSnapshot;
+import com.mcfjit.turbo.common.TurboConfigState;
 import com.mcfjit.turbo.mixin.AccessorPlayerAdvancements;
 import com.mojang.authlib.GameProfile;
 import io.netty.channel.ChannelFutureListener;
@@ -73,7 +74,9 @@ public final class AdvancementBenchmarkRunner {
 
     public static String run(MinecraftServer server, int iterations) {
         int iters = Math.max(100, Math.min(iterations, 50_000));
-        boolean prevAdvEnabled = TurboConfig.isAdvancementIndexEnabled();
+        TurboConfigState cfg = TurboServerAccess.of(server).config();
+        boolean prevEnabled = cfg.isEnabled();
+        boolean prevAdvEnabled = cfg.isRawAdvancementIndexEnabled();
 
         ServerLevel overworld = server.overworld();
         List<ItemStack> parityItems = buildParityItems(server);
@@ -94,11 +97,12 @@ public final class AdvancementBenchmarkRunner {
                 // Capture coverage snapshot right after loading a fresh player's advancements!
                 coverageSummary = formatCoverageSummary();
 
-                TurboConfig.setAdvancementIndexEnabled(false);
+                cfg.setAdvancementIndexEnabled(false);
                 runParityScenario(server, vanillaPlayer, parityItems, parityRecipes);
                 vanillaGrants = snapshotGrantedCriteria(vanillaPlayer.getAdvancements());
 
-                TurboConfig.setAdvancementIndexEnabled(true);
+                cfg.setEnabled(true);
+                cfg.setAdvancementIndexEnabled(true);
                 runParityScenario(server, indexedPlayer, parityItems, parityRecipes);
                 indexedGrants = snapshotGrantedCriteria(indexedPlayer.getAdvancements());
             } finally {
@@ -148,9 +152,10 @@ public final class AdvancementBenchmarkRunner {
                 for (int i = 0; i < Math.min(timingItems.size(), 27); i++) {
                     timingPlayer.getInventory().setItem(i, timingItems.get(i).copy());
                 }
-                TurboConfig.setAdvancementIndexEnabled(true);
+                cfg.setEnabled(true);
+                cfg.setAdvancementIndexEnabled(true);
                 runWarmup(timingPlayer, timingItems, parityRecipes, Math.min(200, iters));
-                TurboConfig.setAdvancementIndexEnabled(false);
+                cfg.setAdvancementIndexEnabled(false);
                 runWarmup(timingPlayer, timingItems, parityRecipes, Math.min(200, iters));
 
                 int activeInv = countTriggerListeners(CriteriaTriggers.INVENTORY_CHANGED, timingPlayer);
@@ -164,7 +169,7 @@ public final class AdvancementBenchmarkRunner {
                 ));
 
                 // 1. INVENTORY_CHANGED
-                BenchResult invRes = benchTrigger(iters, () -> {
+                BenchResult invRes = benchTrigger(cfg, iters, () -> {
                     for (int i = 0; i < iters; i++) {
                         ItemStack st = timingItems.get(i % timingItems.size());
                         CriteriaTriggers.INVENTORY_CHANGED.trigger(timingPlayer, timingPlayer.getInventory(), st);
@@ -172,14 +177,14 @@ public final class AdvancementBenchmarkRunner {
                 });
 
                 // 2. LOCATION
-                BenchResult locRes = benchTrigger(iters, () -> {
+                BenchResult locRes = benchTrigger(cfg, iters, () -> {
                     for (int i = 0; i < iters; i++) {
                         CriteriaTriggers.LOCATION.trigger(timingPlayer);
                     }
                 });
 
                 // 3. RECIPE_CRAFTED
-                BenchResult recRes = benchTrigger(iters, () -> {
+                BenchResult recRes = benchTrigger(cfg, iters, () -> {
                     List<ItemStack> emptyIng = List.of();
                     for (int i = 0; i < iters; i++) {
                         ResourceKey<Recipe<?>> rk = parityRecipes.get(i % parityRecipes.size());
@@ -188,7 +193,7 @@ public final class AdvancementBenchmarkRunner {
                 });
 
                 // 4. TICK
-                BenchResult tickRes = benchTrigger(iters, () -> {
+                BenchResult tickRes = benchTrigger(cfg, iters, () -> {
                     for (int i = 0; i < iters; i++) {
                         CriteriaTriggers.TICK.trigger(timingPlayer);
                     }
@@ -211,7 +216,8 @@ public final class AdvancementBenchmarkRunner {
                 //? }
             }
         } finally {
-            TurboConfig.setAdvancementIndexEnabled(prevAdvEnabled);
+            cfg.setEnabled(prevEnabled);
+            cfg.setAdvancementIndexEnabled(prevAdvEnabled);
         }
         return report.toString();
     }
@@ -235,14 +241,15 @@ public final class AdvancementBenchmarkRunner {
         }
     }
 
-    private static BenchResult benchTrigger(int iterations, Runnable workload) {
+    private static BenchResult benchTrigger(TurboConfigState cfg, int iterations, Runnable workload) {
         double[] van = new double[TRIALS];
         double[] idx = new double[TRIALS];
 
         // Extra JIT warmup for both paths
-        TurboConfig.setAdvancementIndexEnabled(false);
+        cfg.setAdvancementIndexEnabled(false);
         workload.run();
-        TurboConfig.setAdvancementIndexEnabled(true);
+        cfg.setEnabled(true);
+        cfg.setAdvancementIndexEnabled(true);
         workload.run();
 
         // Interleave trials to cancel out GC / CPU frequency drift
@@ -251,14 +258,15 @@ public final class AdvancementBenchmarkRunner {
         long cacheHits = 0;
 
         for (int t = 0; t < TRIALS; t++) {
-            TurboConfig.setAdvancementIndexEnabled(false);
+            cfg.setAdvancementIndexEnabled(false);
             long t0 = System.nanoTime();
             workload.run();
             long t1 = System.nanoTime();
             van[t] = (t1 - t0) / 1_000_000.0 * (1000.0 / iterations);
 
             TurboStats.reset();
-            TurboConfig.setAdvancementIndexEnabled(true);
+            cfg.setEnabled(true);
+            cfg.setAdvancementIndexEnabled(true);
             long t2 = System.nanoTime();
             workload.run();
             long t3 = System.nanoTime();

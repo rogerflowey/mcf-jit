@@ -38,6 +38,7 @@ import com.mcfjit.ir.model.*;
 import com.mojang.brigadier.arguments.ArgumentType;
 import com.mojang.serialization.DynamicOps;
 import com.mojang.serialization.JsonOps;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.AngleArgument;
 import net.minecraft.commands.arguments.ComponentArgument;
 import net.minecraft.commands.arguments.CompoundTagArgument;
@@ -102,6 +103,10 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.permissions.LevelBasedPermissionSet;
+import net.minecraft.server.permissions.PermissionSet;
+import net.minecraft.server.permissions.PermissionSetSupplier;
+import net.minecraft.server.permissions.PermissionSetUnion;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
@@ -472,13 +477,7 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
             if (es == null) return null;
             SelectorPlan plan = unpackEntitySelector(es);
             if (plan == null) return null;
-            if (plan.base() == SelectorPlan.SelectorBase.SELF
-                    && !plan.hasExtraFilters()
-                    && plan.requiredTags().isEmpty()
-                    && plan.excludedTags().isEmpty()
-                    && plan.scoreFilters().isEmpty()
-                    && plan.minDistance() == null
-                    && plan.maxDistance() == null) {
+            if (plan.isSelfOnly()) {
                 return new ScoreHolder.SelfEntity();
             }
             return new ScoreHolder.Selected(plan);
@@ -919,6 +918,44 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
     @Override
     public String stringifyVanillaTag(Object nbtTag) {
         return NbtRuntimeOps.stringifyMacroArg(nbtTag);
+    }
+
+    @Override
+    public Object permissionCacheKey(Object source) {
+        PermissionSet perms;
+        if (source instanceof CommandSourceStack css) {
+            perms = css.permissions();
+        } else if (source instanceof PermissionSetSupplier supplier) {
+            perms = supplier.permissions();
+        } else if (source instanceof PermissionSet ps) {
+            perms = ps;
+        } else {
+            return null;
+        }
+        if (perms == null) {
+            return null;
+        }
+        return normalizePermissionKey(perms);
+    }
+
+    private static Object normalizePermissionKey(PermissionSet perms) {
+        if (perms == PermissionSet.NO_PERMISSIONS || perms == PermissionSet.ALL_PERMISSIONS) {
+            return perms;
+        }
+        if (perms instanceof LevelBasedPermissionSet lbs
+                && perms.getClass() == LevelBasedPermissionSet.ALL.getClass()) {
+            return lbs.level();
+        }
+        if (perms instanceof PermissionSetUnion union) {
+            Set<Object> members = new HashSet<>();
+            for (PermissionSet part : union.getPermissions()) {
+                if (part != null) {
+                    members.add(normalizePermissionKey(part));
+                }
+            }
+            return Set.copyOf(members);
+        }
+        return perms;
     }
 
     // ---- Lightweight ProbeScore & Cached Reflection Handles for Non-Mixin Unit Tests ----

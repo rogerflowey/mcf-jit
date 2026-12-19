@@ -2,6 +2,7 @@ package com.mcfjit.turbo.api;
 
 import com.mcfjit.turbo.DatapackTurboMod;
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.common.PredicateFastPathGate;
 import net.minecraft.world.level.storage.loot.LootContext;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
@@ -128,7 +129,7 @@ public final class PredicateFastPathSpi {
                 adapters,
                 condition,
                 context,
-                TurboConfig.isAdvancementIndexEnabled(),
+                TurboConfig.isPredicateFastPathEnabled(TurboServerAccess.serverOf(context)),
                 FAILURE_LISTENER
         );
     }

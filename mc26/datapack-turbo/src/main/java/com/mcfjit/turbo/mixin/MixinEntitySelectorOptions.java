@@ -1,6 +1,7 @@
 package com.mcfjit.turbo.mixin;
 
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.entity.IndexedEntitySelectorParser;
 import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
 import com.mojang.brigadier.StringReader;
@@ -114,17 +115,13 @@ public abstract class MixinEntitySelectorOptions {
             dpturbo$wrappingOption = true;
             try {
                 register(id, parser -> {
-                    if (!TurboConfig.isNbtFilterEnabled()) {
-                        handler.handle(parser);
-                        return;
-                    }
                     boolean invert = parser.shouldInvertValue();
                     CompoundTag expected = TagParser.parseCompoundAsArgument(parser.getReader());
                     int size = expected.size();
                     String singleKey = (size == 1) ? expected.keySet().iterator().next() : null;
                     Set<String> wantedKeys = (size > 1) ? Set.copyOf(expected.keySet()) : null;
                     parser.addPredicate(entity -> {
-                        if (entity != null && TurboConfig.isNbtFilterEnabled()) {
+                        if (entity != null && TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
                             boolean matched;
                             if (size == 0) {
                                 matched = EntityNbtFilterBridge.matchesEmptyNbtPredicate(entity);

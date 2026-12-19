@@ -21,6 +21,7 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.TagKey;
@@ -75,8 +76,28 @@ public final class PredicateRuntimeBridge {
     private static final BoundedLruCache<String, Predicate<Entity>> ENTITY_NBT_CACHE = new BoundedLruCache<>(1024);
     private static final BoundedLruCache<List<String>, Optional<List<Holder<MobEffect>>>> EFFECT_LIST_CACHE = new BoundedLruCache<>(512);
     private static final BoundedLruCache<String, Optional<LootItemCondition>> INLINE_COND_CACHE = new BoundedLruCache<>(1024);
-    private static final BoundedLruCache<ResourceId, Optional<Holder.Reference<LootItemCondition>>> NAMED_PRED_CACHE = new BoundedLruCache<>(2048);
-    private static final BoundedLruCache<ResourceId, CompiledNamedPredicate> SELECTOR_PRED_CACHE = new BoundedLruCache<>(1024);
+
+    /**
+     * Server-scoped named &amp; selector predicate caches owned by {@link ServerJitManager} (B-P1-03).
+     * Never shared across coexisting {@link MinecraftServer} instances in the same JVM!
+     */
+    static final class ServerPredicateCaches {
+        final BoundedLruCache<ResourceId, Optional<Holder.Reference<LootItemCondition>>> namedPredCache =
+                new BoundedLruCache<>(2048);
+        final BoundedLruCache<ResourceId, CompiledNamedPredicate> selectorPredCache =
+                new BoundedLruCache<>(1024);
+        final AtomicLong epoch = new AtomicLong(1L);
+
+        void clear() {
+            epoch.incrementAndGet();
+            namedPredCache.clear();
+            selectorPredCache.clear();
+        }
+    }
+
+    private static final Set<ServerPredicateCaches> ALL_SERVER_CACHES =
+            Collections.newSetFromMap(new WeakHashMap<>());
+    private static final ServerPredicateCaches DETACHED_CACHES = new ServerPredicateCaches();
 
     private static final AtomicLong RELOAD_EPOCH = new AtomicLong(1L);
     static final Object NOT_FOUND = new Object();
@@ -85,6 +106,24 @@ public final class PredicateRuntimeBridge {
     private static final AtomicLong SELECTOR_VANILLA_FALLBACKS = new AtomicLong(0);
 
     private PredicateRuntimeBridge() {}
+
+    static ServerPredicateCaches createServerCaches() {
+        ServerPredicateCaches caches = new ServerPredicateCaches();
+        synchronized (ALL_SERVER_CACHES) {
+            ALL_SERVER_CACHES.add(caches);
+        }
+        return caches;
+    }
+
+    private static ServerPredicateCaches cachesFor(@Nullable ServerLevel level) {
+        if (level != null) {
+            MinecraftServer server = level.getServer();
+            if (server != null) {
+                return ServerJitManager.getOrCreate(server).predicateCaches();
+            }
+        }
+        return DETACHED_CACHES;
+    }
 
     public static long reloadEpoch() { return RELOAD_EPOCH.get(); }
 
@@ -96,15 +135,32 @@ public final class PredicateRuntimeBridge {
         ENTITY_NBT_CACHE.clear();
         EFFECT_LIST_CACHE.clear();
         INLINE_COND_CACHE.clear();
-        NAMED_PRED_CACHE.clear();
-        SELECTOR_PRED_CACHE.clear();
+        DETACHED_CACHES.clear();
+        synchronized (ALL_SERVER_CACHES) {
+            for (ServerPredicateCaches caches : ALL_SERVER_CACHES) {
+                if (caches != null) {
+                    caches.clear();
+                }
+            }
+        }
         TL_PRED_STATE.remove();
         TL_POS.remove();
     }
 
     public static long selectorCompiledHits() { return SELECTOR_COMPILED_HITS.get(); }
     public static long selectorVanillaFallbacks() { return SELECTOR_VANILLA_FALLBACKS.get(); }
-    public static int compiledSelectorPredicateCount() { return SELECTOR_PRED_CACHE.size(); }
+
+    public static int compiledSelectorPredicateCount() {
+        int total = DETACHED_CACHES.selectorPredCache.size();
+        synchronized (ALL_SERVER_CACHES) {
+            for (ServerPredicateCaches caches : ALL_SERVER_CACHES) {
+                if (caches != null) {
+                    total += caches.selectorPredCache.size();
+                }
+            }
+        }
+        return total;
+    }
 
     // =========================================================================
     // 1. COMPILED @e[predicate=<id>] / @e[predicate=!<id>] SELECTOR FILTER
@@ -114,7 +170,8 @@ public final class PredicateRuntimeBridge {
         private final ResourceId predId;
         private final boolean negated;
 
-        /** Epoch-validated inline cache holding {@link CompiledNamedPredicate} (excluded from equals/hashCode). */
+        /** Server+epoch-validated inline cache holding {@link CompiledNamedPredicate} (excluded from equals/hashCode). */
+        transient volatile Object cachedOwner;
         transient volatile Object cachedEntry;
         transient volatile long cachedEpoch;
 
@@ -174,13 +231,17 @@ public final class PredicateRuntimeBridge {
         if (entity == null || !(entity.level() instanceof ServerLevel entityLevel)) {
             return false;
         }
-        long epoch = RELOAD_EPOCH.get();
+        ServerPredicateCaches caches = cachesFor(entityLevel);
+        long epoch = caches.epoch.get();
         CompiledNamedPredicate entry;
-        if (filter.cachedEpoch == epoch && filter.cachedEntry instanceof CompiledNamedPredicate cached) {
+        if (filter.cachedOwner == caches
+                && filter.cachedEpoch == epoch
+                && filter.cachedEntry instanceof CompiledNamedPredicate cached) {
             entry = cached;
         } else {
-            entry = SELECTOR_PRED_CACHE.computeIfAbsent(filter.predId(),
+            entry = caches.selectorPredCache.computeIfAbsent(filter.predId(),
                     id -> compileNamedPredicateForSelector(entityLevel, id));
+            filter.cachedOwner = caches;
             filter.cachedEntry = entry;
             filter.cachedEpoch = epoch;
         }
@@ -218,13 +279,19 @@ public final class PredicateRuntimeBridge {
     }
 
     private static CompiledNamedPredicate compileNamedPredicateForSelector(ServerLevel level, ResourceId predId) {
+        if (level == null || level.getServer() == null) {
+            return new CompiledNamedPredicate(NamedPredState.MISSING, null, null);
+        }
         Identifier mcId = Identifier.tryBuild(predId.namespace(), predId.path());
         if (mcId == null) {
             return new CompiledNamedPredicate(NamedPredState.MISSING, null, null);
         }
         ResourceKey<LootItemCondition> key = ResourceKey.create(Registries.PREDICATE, mcId);
-        Optional<Holder.Reference<LootItemCondition>> holderOpt = level.getServer()
-                .reloadableRegistries().lookup()
+        var reloadable = level.getServer().reloadableRegistries();
+        if (reloadable == null) {
+            return new CompiledNamedPredicate(NamedPredState.MISSING, null, null);
+        }
+        Optional<Holder.Reference<LootItemCondition>> holderOpt = reloadable.lookup()
                 .lookup(Registries.PREDICATE)
                 .flatMap(reg -> reg.get(key));
         if (holderOpt.isEmpty()) {
@@ -621,38 +688,21 @@ public final class PredicateRuntimeBridge {
             double x, double y, double z,
             Object predIdObj
     ) {
-        LootItemCondition cond;
+        if (level == null) return false;
+        ResourceId predId;
         if (predIdObj instanceof PredicateCacheSlot slot) {
-            long epoch = RELOAD_EPOCH.get();
-            Object cached = (slot.runtimeCacheEpoch == epoch) ? slot.runtimeCache : null;
-            if (cached == NOT_FOUND) return false;
-            if (cached instanceof LootItemCondition c) {
-                cond = c;
-            } else {
-                ResourceId predId = slot.resourceId();
-                if (predId == null) {
-                    slot.runtimeCache = NOT_FOUND;
-                    slot.runtimeCacheEpoch = epoch;
-                    return false;
-                }
-                Optional<Holder.Reference<LootItemCondition>> opt =
-                        NAMED_PRED_CACHE.computeIfAbsent(predId, id -> lookupNamedPredicate(level, id));
-                if (opt.isEmpty()) {
-                    slot.runtimeCache = NOT_FOUND;
-                    slot.runtimeCacheEpoch = epoch;
-                    return false;
-                }
-                cond = opt.get().value();
-                slot.runtimeCache = cond;
-                slot.runtimeCacheEpoch = epoch;
-            }
+            predId = slot.resourceId();
+        } else if (predIdObj instanceof ResourceId rid) {
+            predId = rid;
         } else {
-            ResourceId predId = (ResourceId) predIdObj;
-            Optional<Holder.Reference<LootItemCondition>> opt =
-                    NAMED_PRED_CACHE.computeIfAbsent(predId, id -> lookupNamedPredicate(level, id));
-            if (opt.isEmpty()) return false;
-            cond = opt.get().value();
+            return false;
         }
+        if (predId == null) return false;
+        ServerPredicateCaches caches = cachesFor(level);
+        Optional<Holder.Reference<LootItemCondition>> opt =
+                caches.namedPredCache.computeIfAbsent(predId, id -> lookupNamedPredicate(level, id));
+        if (opt.isEmpty()) return false;
+        LootItemCondition cond = opt.get().value();
         if (state != null && state.lootContext instanceof LootContext passthrough) {
             LootContext.VisitedEntry<?> entry = LootContext.createVisitedEntry(cond);
             if (passthrough.pushVisitedElement(entry)) {
@@ -668,10 +718,13 @@ public final class PredicateRuntimeBridge {
     }
 
     private static Optional<Holder.Reference<LootItemCondition>> lookupNamedPredicate(ServerLevel level, ResourceId id) {
+        if (level == null || level.getServer() == null) return Optional.empty();
         Identifier mcId = Identifier.tryBuild(id.namespace(), id.path());
         if (mcId == null) return Optional.empty();
+        var reloadable = level.getServer().reloadableRegistries();
+        if (reloadable == null) return Optional.empty();
         ResourceKey<LootItemCondition> key = ResourceKey.create(Registries.PREDICATE, mcId);
-        return level.getServer().reloadableRegistries().lookup()
+        return reloadable.lookup()
                 .lookup(Registries.PREDICATE)
                 .flatMap(reg -> reg.get(key));
     }

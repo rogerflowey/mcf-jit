@@ -1,6 +1,7 @@
 package com.mcfjit.turbo.mixin;
 
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.advancement.TriggerEvalCache;
 import net.minecraft.world.level.storage.loot.LootContext;
 import net.minecraft.world.level.storage.loot.predicates.ConditionReference;
@@ -18,7 +19,7 @@ public abstract class MixinConditionReference {
 
     @Inject(method = "test(Lnet/minecraft/world/level/storage/loot/LootContext;)Z", at = @At("HEAD"), cancellable = true)
     private void dpturbo$cachedConditionRef(LootContext context, CallbackInfoReturnable<Boolean> cir) {
-        if (!TurboConfig.isAdvancementIndexEnabled()) {
+        if (!TurboConfig.isAdvancementIndexEnabled(TurboServerAccess.serverOf(context))) {
             return;
         }
         TriggerEvalCache cache = TriggerEvalCache.current();

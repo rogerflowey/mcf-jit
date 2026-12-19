@@ -1,6 +1,7 @@
 package com.mcfjit.turbo.mixin;
 
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.advancement.PredicateDeterminism;
 import com.mcfjit.turbo.advancement.TriggerEvalCache;
 import com.mcfjit.turbo.api.PredicateFastPathSpi;
@@ -33,7 +34,7 @@ public abstract class MixinContextAwarePredicate {
 
     @Inject(method = "matches(Lnet/minecraft/world/level/storage/loot/LootContext;)Z", at = @At("HEAD"), cancellable = true)
     private void dpturbo$fastMatches(LootContext context, CallbackInfoReturnable<Boolean> cir) {
-        if (!TurboConfig.isAdvancementIndexEnabled()) {
+        if (!TurboConfig.isAdvancementIndexEnabled(TurboServerAccess.serverOf(context))) {
             return;
         }
         boolean hasSpi = PredicateFastPathSpi.hasEvaluators();
