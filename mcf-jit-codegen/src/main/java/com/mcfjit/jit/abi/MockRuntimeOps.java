@@ -123,6 +123,32 @@ public final class MockRuntimeOps {
         return 0;
     }
 
+    public static boolean hasSelectedScore(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object selectorPlanObj,
+            String objective
+    ) {
+        if (level == null || !(selectorPlanObj instanceof SelectorPlan plan)) return false;
+        List<MockEntity> entities = level.selectEntities(plan, exec, x, y, z, true);
+        if (entities.size() != 1) return false;
+        return hasEntityScore(level, entities.get(0), objective);
+    }
+
+    public static int getSelectedScore(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object selectorPlanObj,
+            String objective
+    ) {
+        if (level == null || !(selectorPlanObj instanceof SelectorPlan plan)) return 0;
+        List<MockEntity> entities = level.selectEntities(plan, exec, x, y, z, true);
+        if (entities.size() != 1) return 0;
+        return getEntityScore(level, entities.get(0), objective);
+    }
+
     @SuppressWarnings("unchecked")
     public static void scoreOpComplex(
             JitExecState state,
@@ -597,10 +623,39 @@ public final class MockRuntimeOps {
         return e != null && MockWorld.readPath(e.customData(), (CompiledPath) pathObj) != null;
     }
 
+    public static int entityDataCount(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object entityRefObj,
+            Object compiledPathObj
+    ) {
+        if (level == null || !(entityRefObj instanceof EntityRef ref) || !(compiledPathObj instanceof CompiledPath path)) {
+            return 0;
+        }
+        MockEntity target;
+        if (ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal) {
+            target = exec;
+        } else if (ref instanceof EntityRef.SingleSelector ss) {
+            List<MockEntity> list = level.selectEntities(ss.selector(), exec, x, y, z, false);
+            target = list.size() == 1 ? list.get(0) : null;
+        } else {
+            target = resolveEntityRef(ref, level, exec, x, y, z);
+        }
+        return target == null ? 0 : target.countEntityPath(path);
+    }
+
     // ---- Command Storage & CaptureResult Sink ----
 
     public static boolean storageExists(MockWorld level, Object nsObj, Object pathObj) {
         return level.storagePathExists((ResourceId) nsObj, (CompiledPath) pathObj);
+    }
+
+    public static int storageDataCount(MockWorld level, Object storageIdObj, Object compiledPathObj) {
+        if (level == null || !(storageIdObj instanceof ResourceId ns) || !(compiledPathObj instanceof CompiledPath path)) {
+            return 0;
+        }
+        return level.countStoragePath(ns, path);
     }
 
     @SuppressWarnings("unchecked")

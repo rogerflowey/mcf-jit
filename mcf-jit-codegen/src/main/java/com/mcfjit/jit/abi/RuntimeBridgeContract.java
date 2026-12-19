@@ -92,6 +92,10 @@ public final class RuntimeBridgeContract {
             abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/String;)I");
     public static final MethodSpec ENABLE_ENTITY_TRIGGER = register(BridgeDomain.SCORE, "enableEntityTrigger",
             abi -> "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/String;)I");
+    public static final MethodSpec HAS_SELECTED_SCORE = register(BridgeDomain.SCORE, "hasSelectedScore",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;Ljava/lang/String;)Z");
+    public static final MethodSpec GET_SELECTED_SCORE = register(BridgeDomain.SCORE, "getSelectedScore",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;Ljava/lang/String;)I");
     public static final MethodSpec IS_OBJECTIVE_WRITABLE = register(BridgeDomain.SCORE, "isObjectiveWritable",
             abi -> "(" + abi.levelDesc() + "Ljava/lang/String;)Z");
 
@@ -250,6 +254,7 @@ public final class RuntimeBridgeContract {
         m.put("entity.teleport_facing", BridgeDomain.ENTITY);
         m.put("entity.rotate_facing", BridgeDomain.ENTITY);
         m.put("item.entity_op", BridgeDomain.ENTITY);
+        m.put("entity.data_count", BridgeDomain.ENTITY);
         m.put("query.entity_dim", BridgeDomain.ENTITY);
         m.put("query.anchor_eye_offset", BridgeDomain.ENTITY);
 
@@ -269,6 +274,7 @@ public final class RuntimeBridgeContract {
 
         // NBT
         m.put("storage.access", BridgeDomain.NBT);
+        m.put("storage.data_count", BridgeDomain.NBT);
         m.put("entity.data_get_path", BridgeDomain.NBT);
         m.put("entity.data_modify_path", BridgeDomain.NBT);
         m.put("entity.data_remove_path", BridgeDomain.NBT);

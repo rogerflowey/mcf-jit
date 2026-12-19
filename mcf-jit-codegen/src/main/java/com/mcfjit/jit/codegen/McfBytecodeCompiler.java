@@ -2024,7 +2024,7 @@ public final class McfBytecodeCompiler {
                     if ((dirty & ~(1L << sf.promotedIdx())) != 0L) return true;
                     dirty &= ~(1L << sf.promotedIdx());
                 } else if (inst instanceof LoweredInst.WriteStateInst ws) {
-                    if (dirty != 0L && exprContainsCallOrQuery(ws.value(), lf)) return true;
+                    if (dirty != 0L && exprMayThrowOrCall(ws.value(), lf)) return true;
                     if (ws.targetPromotedIdx() >= 0) {
                         dirty |= (1L << ws.targetPromotedIdx());
                     } else if (!(ws.target() instanceof StateLoc.Local || ws.target() instanceof StateLoc.Ctx)) {
@@ -2049,7 +2049,7 @@ public final class McfBytecodeCompiler {
                     } else if (name.equals("score.div") || name.equals("score.mod")) {
                         ScoreSlot slot = (ScoreSlot) ((Expr.Const) ii.args().get(0)).value();
                         int p = lf.promotedIndexOf(slot);
-                        if (dirty != 0L && (p < 0 || exprContainsCallOrQuery(ii.args().get(1), lf))) return true;
+                        if (dirty != 0L && (p < 0 || exprMayThrowOrCall(ii.args().get(1), lf))) return true;
                         if (p >= 0) dirty |= (1L << p);
                     } else if (name.equals("score.swap")) {
                         ScoreSlot slotA = (ScoreSlot) ((Expr.Const) ii.args().get(0)).value();
@@ -2078,11 +2078,11 @@ public final class McfBytecodeCompiler {
                     succBuf.add(fln.bodyBlockId());
                     succBuf.add(fln.exitBlockId());
                 } else if (inst instanceof LoweredInst.CondBranch cb) {
-                    if (dirty != 0L && exprContainsCallOrQuery(cb.cond(), lf)) return true;
+                    if (dirty != 0L && exprMayThrowOrCall(cb.cond(), lf)) return true;
                     succBuf.add(cb.trueBlockId());
                     succBuf.add(cb.falseBlockId());
                 } else if (inst instanceof LoweredInst.SwitchInst sw) {
-                    if (dirty != 0L && exprContainsCallOrQuery(sw.scrutinee(), lf)) return true;
+                    if (dirty != 0L && exprMayThrowOrCall(sw.scrutinee(), lf)) return true;
                     succBuf.add(sw.defaultBlockId());
                     for (int t : sw.targetBlockIds()) succBuf.add(t);
                 } else if (inst instanceof LoweredInst.Jump j) {
@@ -2091,7 +2091,10 @@ public final class McfBytecodeCompiler {
                     succBuf.add(br.returnedBlockId());
                     succBuf.add(br.noReturnBlockId());
                 } else if (inst instanceof LoweredInst.ReturnInst ri) {
-                    if (dirty != 0L && ri.value() != null && exprContainsCallOrQuery(ri.value(), lf)) return true;
+                    if (dirty != 0L && !ri.fromLastResult() && !ri.isFail() && ri.value() != null
+                            && exprMayThrowOrCall(ri.value(), lf)) {
+                        return true;
+                    }
                     succBuf.add(ri.exitBlockId());
                     if (ri.nonPropLoopId() >= 0) succBuf.add(ri.nonPropLoopExitBlockId());
                 } else if (inst instanceof LoweredInst.QuotaCheck qc) {
@@ -2135,14 +2138,18 @@ public final class McfBytecodeCompiler {
                     || (ws.target() instanceof StateLoc.Score && ws.targetPromotedIdx() >= 0))) {
                 return true;
             }
-            if (exprContainsCallOrQuery(ws.value(), null)) return true;
+            if (exprMayThrowOrCall(ws.value(), null)) return true;
         }
-        if (inst instanceof LoweredInst.CondBranch cb && exprContainsCallOrQuery(cb.cond(), null)) return true;
-        if (inst instanceof LoweredInst.SwitchInst sw && exprContainsCallOrQuery(sw.scrutinee(), null)) return true;
+        if (inst instanceof LoweredInst.CondBranch cb && exprMayThrowOrCall(cb.cond(), null)) return true;
+        if (inst instanceof LoweredInst.SwitchInst sw && exprMayThrowOrCall(sw.scrutinee(), null)) return true;
+        if (inst instanceof LoweredInst.ReturnInst ri && !ri.fromLastResult() && !ri.isFail()
+                && exprMayThrowOrCall(ri.value(), null)) {
+            return true;
+        }
         return false;
     }
 
-    private static boolean exprContainsCallOrQuery(Expr e, LoweredFunction lf) {
+    private static boolean exprMayThrowOrCall(Expr e, LoweredFunction lf) {
         if (e == null) return false;
         if (e instanceof Expr.Query || e instanceof Expr.MacroArg) return true;
         if (e instanceof Expr.Load ld) {
@@ -2155,17 +2162,23 @@ public final class McfBytecodeCompiler {
             if (lf != null && hs.loc() instanceof StateLoc.Score sc && lf.promotedIndexOf(sc.slot()) >= 0) return false;
             return true;
         }
-        if (e instanceof Expr.Unary u) return exprContainsCallOrQuery(u.operand(), lf);
-        if (e instanceof Expr.Binary b) return exprContainsCallOrQuery(b.lhs(), lf) || exprContainsCallOrQuery(b.rhs(), lf);
-        if (e instanceof Expr.InRange ir) return exprContainsCallOrQuery(ir.value(), lf);
+        if (e instanceof Expr.Unary u) return exprMayThrowOrCall(u.operand(), lf);
+        if (e instanceof Expr.Binary b) {
+            if ((b.op() == Expr.BinaryOp.FLOOR_DIV || b.op() == Expr.BinaryOp.FLOOR_MOD)
+                    && !(b.rhs() instanceof Expr.Const rc && rc.value() instanceof Number n && n.intValue() != 0)) {
+                return true;
+            }
+            return exprMayThrowOrCall(b.lhs(), lf) || exprMayThrowOrCall(b.rhs(), lf);
+        }
+        if (e instanceof Expr.InRange ir) return exprMayThrowOrCall(ir.value(), lf);
         if (e instanceof Expr.LocalDir ld) {
-            return exprContainsCallOrQuery(ld.yaw(), lf) || exprContainsCallOrQuery(ld.pitch(), lf)
-                    || exprContainsCallOrQuery(ld.lx(), lf) || exprContainsCallOrQuery(ld.ly(), lf)
-                    || exprContainsCallOrQuery(ld.lz(), lf);
+            return exprMayThrowOrCall(ld.yaw(), lf) || exprMayThrowOrCall(ld.pitch(), lf)
+                    || exprMayThrowOrCall(ld.lx(), lf) || exprMayThrowOrCall(ld.ly(), lf)
+                    || exprMayThrowOrCall(ld.lz(), lf);
         }
         if (e instanceof Expr.Vec3 v) {
-            return exprContainsCallOrQuery(v.x(), lf) || exprContainsCallOrQuery(v.y(), lf)
-                    || exprContainsCallOrQuery(v.z(), lf);
+            return exprMayThrowOrCall(v.x(), lf) || exprMayThrowOrCall(v.y(), lf)
+                    || exprMayThrowOrCall(v.z(), lf);
         }
         return false;
     }
@@ -3102,17 +3115,20 @@ public final class McfBytecodeCompiler {
             mv.visitLabel(doOuterReturn);
         }
 
-        mv.visitVarInsn(ALOAD, L_STATE); mv.visitInsn(ICONST_1); mv.visitFieldInsn(PUTFIELD, st, "hasReturned", "Z");
-
         if (ri.fromLastResult()) {
+            mv.visitVarInsn(ALOAD, L_STATE); mv.visitInsn(ICONST_1); mv.visitFieldInsn(PUTFIELD, st, "hasReturned", "Z");
             mv.visitVarInsn(ALOAD, L_STATE); mv.visitVarInsn(ILOAD, c.layout.lastSuccess); mv.visitFieldInsn(PUTFIELD, st, "returnSuccess", "Z");
             mv.visitVarInsn(ALOAD, L_STATE); mv.visitVarInsn(ILOAD, c.layout.lastResult); mv.visitFieldInsn(PUTFIELD, st, "returnValue", "I");
         } else if (ri.isFail()) {
+            mv.visitVarInsn(ALOAD, L_STATE); mv.visitInsn(ICONST_1); mv.visitFieldInsn(PUTFIELD, st, "hasReturned", "Z");
             mv.visitVarInsn(ALOAD, L_STATE); mv.visitInsn(ICONST_0); mv.visitFieldInsn(PUTFIELD, st, "returnSuccess", "Z");
             mv.visitVarInsn(ALOAD, L_STATE); mv.visitInsn(ICONST_0); mv.visitFieldInsn(PUTFIELD, st, "returnValue", "I");
         } else {
+            ExprBytecodeEmitter.emitExprAsInt(c, ri.value());
+            mv.visitVarInsn(ISTORE, c.layout.scratchInt0);
+            mv.visitVarInsn(ALOAD, L_STATE); mv.visitInsn(ICONST_1); mv.visitFieldInsn(PUTFIELD, st, "hasReturned", "Z");
             mv.visitVarInsn(ALOAD, L_STATE); mv.visitInsn(ICONST_1); mv.visitFieldInsn(PUTFIELD, st, "returnSuccess", "Z");
-            mv.visitVarInsn(ALOAD, L_STATE); ExprBytecodeEmitter.emitExprAsInt(c, ri.value()); mv.visitFieldInsn(PUTFIELD, st, "returnValue", "I");
+            mv.visitVarInsn(ALOAD, L_STATE); mv.visitVarInsn(ILOAD, c.layout.scratchInt0); mv.visitFieldInsn(PUTFIELD, st, "returnValue", "I");
         }
         mv.visitJumpInsn(GOTO, c.blockLabels[ri.exitBlockId()]);
     }
