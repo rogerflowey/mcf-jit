@@ -805,4 +805,244 @@ public class TieredCallSiteRuntimeTest {
             assertEquals(2, fallbackCalls.get());
         }
     }
+
+    // ---- 11. A-P1-10: Stale-generation CompiledSlotState is NEVER dispatched ----
+
+    @Test
+    void staleGenerationCompiledSlotStateIsNeverDispatchedAfterGenerationAdvance() throws Throwable {
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("s")
+                .function("demo:stale_plain", "scoreboard players add #stale_plain s 1\n")
+                .function("demo:stale_macro", "$scoreboard players add #stale_macro s $(v)\n")
+                .build();
+        AtomicInteger fallbackCalls = new AtomicInteger(0);
+        Tier0FallbackInvoker<MockWorld, MockEntity> recordingFallback =
+                (fnId, isMacro, st, w, e, x, y, z, yaw, p, fl, dim, ma) -> {
+                    fallbackCalls.incrementAndGet();
+                    w.setScore("#fallback", "s", w.getScore("#fallback", "s") + 1);
+                };
+
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+                .tier1Threshold(1)
+                .verifyBytecodeOnCompile(true)
+                .build();
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(pack), recordingFallback)) {
+            ResourceId plainId = ResourceId.parse("demo:stale_plain");
+            ResourceId macroId = ResourceId.parse("demo:stale_macro");
+
+            // Compile both slots in generation 1 and capture their Gen-1 CompiledSlotStates
+            rt.compileNow(plainId, false);
+            rt.compileNow(macroId, true);
+            long gen1 = rt.reloadGeneration();
+            TieredCallSiteRuntime.FunctionSlot plainSlot = rt.slotForTest(plainId, false);
+            TieredCallSiteRuntime.FunctionSlot macroSlot = rt.slotForTest(macroId, true);
+            Object stalePlainState = rt.snapshotCompiledStateForTest(plainSlot);
+            Object staleMacroState = rt.snapshotCompiledStateForTest(macroSlot);
+            assertNotNull(stalePlainState);
+            assertNotNull(staleMacroState);
+
+            // Advance activeGeneration (simulating objective-kind deopt) so newGen has a valid SwitchPoint
+            rt.invalidateAssumption("objective-kind-deopt");
+            assertTrue(rt.reloadGeneration() > gen1);
+            assertFalse(rt.currentSwitchPoint().hasBeenInvalidated());
+
+            // Simulate the mid-transition race where activeGeneration has advanced to Gen-2
+            // while slot.compiledState still carries Gen-1's CompiledSlotState.
+            rt.restoreCompiledStateForTest(plainSlot, stalePlainState, TieredCallSiteRuntime.Tier.TIER_1_COMPILED);
+            rt.restoreCompiledStateForTest(macroSlot, staleMacroState, TieredCallSiteRuntime.Tier.TIER_1_COMPILED);
+
+            MockWorld w = new MockWorld();
+
+            // 1. tryExecute / tryExecuteMacro MUST reject the stale Gen-1 CompiledSlotState and NEVER dispatch it
+            assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
+                    rt.tryExecute(plainId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+            assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
+                    rt.tryExecuteMacro(macroId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0,
+                            "minecraft:overworld", new Object[]{7}));
+            assertEquals(0, w.getScore("#stale_plain", "s"), "Stale Gen-1 plain artifact MUST NEVER execute!");
+            assertEquals(0, w.getScore("#stale_macro", "s"), "Stale Gen-1 macro artifact MUST NEVER execute!");
+
+            // 2. executeOrFallback MUST dispatch via Tier0FallbackInvoker instead of stale Gen-1 handle
+            assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
+                    rt.executeOrFallback(plainId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+            assertEquals(0, w.getScore("#stale_plain", "s"));
+            assertEquals(1, fallbackCalls.get());
+
+            // 3. Trampolines (plainTrampoline & macroTrampoline) MUST also reject stale Gen-1 CompiledSlotState
+            rt.dynamicInvoker(plainId, false).invoke(
+                    new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld");
+            rt.dynamicInvoker(macroId, true).invoke(
+                    new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld", new Object[]{7});
+            assertEquals(0, w.getScore("#stale_plain", "s"), "plainTrampoline MUST NEVER execute stale Gen-1 handle!");
+            assertEquals(0, w.getScore("#stale_macro", "s"), "macroTrampoline MUST NEVER execute stale Gen-1 handle!");
+            assertEquals(3, fallbackCalls.get());
+
+            // 4. Accessors MUST NOT expose stale Gen-1 metadata or hidden class
+            assertNull(rt.compiledMacroParams(macroId), "compiledMacroParams MUST reject stale generationId!");
+            assertNull(rt.loadedClass(plainId, false), "loadedClass MUST reject stale generationId!");
+            assertNull(rt.loadedClass(macroId, true), "loadedClass MUST reject stale generationId!");
+        }
+    }
+
+    // ---- 12. A-P1-11: Warm macro MutableCallSite enforces provider.validateMacroArgs ----
+
+    @Test
+    void warmMacroCallSiteEnforcesCustomProviderValidateMacroArgs() throws Throwable {
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("m")
+                .function("demo:pos_add", "$scoreboard players add #sum m $(delta)\n")
+                .build();
+        LazyFunctionProvider delegate = LazyFunctionProvider.fromStaticPack(pack);
+        LazyFunctionProvider positiveOnlyProvider = new LazyFunctionProvider() {
+            @Override public int estimateOpCount(ResourceId fnId) { return delegate.estimateOpCount(fnId); }
+            @Override public List<ResourceId> resolveTagTargets(ResourceId tagId) { return delegate.resolveTagTargets(tagId); }
+            @Override public Optional<IrPack> loadClosurePack(ResourceId rootId, boolean expectMacro, Map<String, ObjectiveKind> objKinds) {
+                return delegate.loadClosurePack(rootId, expectMacro, objKinds);
+            }
+            @Override public Map<String, ObjectiveKind> snapshotObjectiveKinds() { return delegate.snapshotObjectiveKinds(); }
+
+            @Override
+            public boolean validateMacroArgs(List<MacroParamSchema> params, Object[] macroArgs) {
+                if (!LazyFunctionProvider.super.validateMacroArgs(params, macroArgs)) {
+                    return false;
+                }
+                for (int i = 0; i < params.size(); i++) {
+                    if (macroArgs[i] instanceof Number n && n.intValue() < 0) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        };
+
+        AtomicInteger fallbackCalls = new AtomicInteger(0);
+        Tier0FallbackInvoker<MockWorld, MockEntity> markerFallback =
+                (fnId, isMacro, st, w, e, x, y, z, yaw, p, fl, dim, ma) -> {
+                    fallbackCalls.incrementAndGet();
+                    w.setScore("#fallback", "m", w.getScore("#fallback", "m") + 1);
+                };
+
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+                .tier1Threshold(1)
+                .verifyBytecodeOnCompile(true)
+                .build();
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, positiveOnlyProvider, markerFallback)) {
+            ResourceId macroId = ResourceId.parse("demo:pos_add");
+
+            // Compile & warm the macro MutableCallSite
+            rt.compileNow(macroId, true);
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(macroId, true));
+            MethodHandle warmInvoker = rt.dynamicInvoker(macroId, true);
+
+            MockWorld w = new MockWorld();
+
+            // Negative integer (-1): warm callsite guard MUST reject via provider.validateMacroArgs -> Tier0FallbackInvoker!
+            warmInvoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0,
+                    "minecraft:overworld", new Object[]{-1});
+            assertEquals(1, fallbackCalls.get(), "Warm macro callsite MUST fall back on rejected negative int (-1)!");
+            assertEquals(1, w.getScore("#fallback", "m"));
+            assertEquals(0, w.getScore("#sum", "m"), "JIT body MUST NOT run when validateMacroArgs rejects (-1)!");
+            assertEquals(0, rt.executionFailures());
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(macroId, true));
+
+            // Null args array: MUST also fall back cleanly without NPE
+            warmInvoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0,
+                    "minecraft:overworld", (Object[]) null);
+            assertEquals(2, fallbackCalls.get());
+            assertEquals(0, w.getScore("#sum", "m"));
+
+            // Valid positive integer (42): warm callsite MUST execute natively in JIT (no fallback)!
+            warmInvoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0,
+                    "minecraft:overworld", new Object[]{42});
+            assertEquals(2, fallbackCalls.get(), "Valid arg (42) MUST execute in JIT without hitting fallback!");
+            assertEquals(42, w.getScore("#sum", "m"));
+            assertEquals(0, rt.executionFailures());
+
+            // Also verify installCompiledSlotForTest wires the same provider-aware guard on macro callsites
+            ResourceId installedMacroId = ResourceId.parse("demo:installed_pos_macro");
+            HiddenClassLoader.LoadedClass loaded = rt.loadedClass(macroId, true);
+            List<MacroParamSchema> schema = rt.compiledMacroParams(macroId);
+            rt.installCompiledSlotForTest(installedMacroId, true, loaded, schema);
+            MethodHandle installedInvoker = rt.dynamicInvoker(installedMacroId, true);
+
+            installedInvoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0,
+                    "minecraft:overworld", new Object[]{-5});
+            assertEquals(3, fallbackCalls.get(), "installCompiledSlotForTest macro callsite MUST enforce validateMacroArgs!");
+            assertEquals(42, w.getScore("#sum", "m"));
+
+            installedInvoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0,
+                    "minecraft:overworld", new Object[]{8});
+            assertEquals(3, fallbackCalls.get());
+            assertEquals(50, w.getScore("#sum", "m"));
+        }
+    }
+
+    // ---- 13. B-P1-01 helper: compiledMacroParams authoritative schema accessor ----
+
+    @Test
+    void compiledMacroParamsReturnsExactSchemaOnlyWhenCompiledInActiveGeneration() {
+        IrPack packV1 = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("m")
+                .function("demo:plain_fn", "scoreboard players set #x m 1\n")
+                .function("demo:two_params", """
+                        $scoreboard players add #sum m $(a)
+                        $scoreboard players add #sum m $(b)
+                        """)
+                .build();
+        IrPack packV2 = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("m")
+                .function("demo:two_params", "$scoreboard players set #sum m $(only_one)\n")
+                .build();
+
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+                .tier1Threshold(1)
+                .verifyBytecodeOnCompile(true)
+                .build();
+        TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(packV1),
+                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, d, ma) -> {});
+        try {
+            ResourceId plainId = ResourceId.parse("demo:plain_fn");
+            ResourceId macroId = ResourceId.parse("demo:two_params");
+
+            // Uncompiled or null -> null
+            assertNull(rt.compiledMacroParams(null));
+            assertNull(rt.compiledMacroParams(macroId));
+            assertNull(rt.compiledMacroParams(plainId));
+
+            // Compiled plain function is NOT a macro -> null
+            rt.compileNow(plainId, false);
+            assertNull(rt.compiledMacroParams(plainId));
+
+            // Compiled macro returns exact authoritative schema
+            rt.compileNow(macroId, true);
+            List<MacroParamSchema> paramsV1 = rt.compiledMacroParams(macroId);
+            assertNotNull(paramsV1);
+            assertEquals(List.of("a", "b"), paramsV1.stream().map(MacroParamSchema::name).toList());
+
+            // After /reload -> null until recompiled in new generation
+            rt.reload(LazyFunctionProvider.fromStaticPack(packV2));
+            assertNull(rt.compiledMacroParams(macroId), "compiledMacroParams MUST return null after reload!");
+
+            // Recompile in Gen-2 -> returns updated V2 schema
+            rt.compileNow(macroId, true);
+            List<MacroParamSchema> paramsV2 = rt.compiledMacroParams(macroId);
+            assertNotNull(paramsV2);
+            assertEquals(List.of("only_one"), paramsV2.stream().map(MacroParamSchema::name).toList());
+
+            // After assumption invalidation -> null
+            rt.invalidateAssumption("deopt");
+            assertNull(rt.compiledMacroParams(macroId), "compiledMacroParams MUST return null after deopt!");
+
+            // After close() -> null
+            rt.compileNow(macroId, true);
+            assertNotNull(rt.compiledMacroParams(macroId));
+            rt.close();
+            assertNull(rt.compiledMacroParams(macroId), "compiledMacroParams MUST return null after close!");
+        } finally {
+            rt.close();
+        }
+    }
 }
