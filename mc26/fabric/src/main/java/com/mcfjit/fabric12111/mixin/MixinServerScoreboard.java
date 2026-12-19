@@ -1,11 +1,14 @@
 package com.mcfjit.fabric12111.mixin;
 
 import com.mcfjit.fabric12111.CachedServerScoreboard;
+import com.mcfjit.fabric12111.ServerJitManager;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerScoreboard;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.Score;
 import net.minecraft.world.scores.ScoreHolder;
 import net.minecraft.world.scores.ScoreboardSaveData;
+import net.minecraft.world.scores.criteria.ObjectiveCriteria;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -17,12 +20,21 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.Set;
 
 /**
- * Non-intrusive generation counter on {@link ServerScoreboard} enabling O(1) direct {@link Score}
- * handle caching in {@code Mc12111RuntimeOps} with exact invalidation on score/objective removal,
- * reload, or display tracking changes. Zero {@code @Overwrite}.
+ * Non-intrusive generation counter and ADR-3 #6 runtime assumption deoptimization hook on
+ * {@link ServerScoreboard}:
+ * <ul>
+ *   <li>Bumps {@code mcfjit$generation} on score/objective/tracking/load changes for O(1) score handle caching</li>
+ *   <li>Invalidates JIT {@code ObjectiveKind} assumptions via
+ *       {@link ServerJitManager#invalidateScoreboardAssumptions(String)} on objective removal or
+ *       non-dummy objective creation (ADR-3 #6)</li>
+ * </ul>
  */
 @Mixin(ServerScoreboard.class)
 public abstract class MixinServerScoreboard implements CachedServerScoreboard {
+
+    @Shadow
+    @Final
+    private MinecraftServer server;
 
     @Shadow
     @Final
@@ -67,9 +79,26 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
         this.mcfjit$generation++;
     }
 
+    @Inject(method = "onObjectiveAdded", at = @At("HEAD"))
+    private void mcfjit$onObjectiveAdded(Objective objective, CallbackInfo ci) {
+        this.mcfjit$generation++;
+        if (objective != null && objective.getCriteria() != ObjectiveCriteria.DUMMY && this.server != null) {
+            ServerJitManager mgr = ServerJitManager.getIfPresent(this.server);
+            if (mgr != null) {
+                mgr.invalidateScoreboardAssumptions("scoreboard_objective_changed");
+            }
+        }
+    }
+
     @Inject(method = "onObjectiveRemoved", at = @At("HEAD"))
     private void mcfjit$onObjectiveRemoved(Objective objective, CallbackInfo ci) {
         this.mcfjit$generation++;
+        if (this.server != null) {
+            ServerJitManager mgr = ServerJitManager.getIfPresent(this.server);
+            if (mgr != null) {
+                mgr.invalidateScoreboardAssumptions("scoreboard_objective_changed");
+            }
+        }
     }
 
     @Inject(method = "startTrackingObjective", at = @At("HEAD"))

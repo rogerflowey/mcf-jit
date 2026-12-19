@@ -32,9 +32,8 @@ public abstract class MixinServerFunctionManager {
             CommandSourceStack source,
             CallbackInfo ci
     ) {
-        ServerJitManager mgr = ServerJitManager.getOrCreate(source.getServer());
-        ServerJitManager.ExecOutcome outcome = mgr.tryExecuteEntry(function, source, null, source.callback());
-        if (outcome != ServerJitManager.ExecOutcome.PRE_EXEC_FALLBACK) {
+        if (source == null) return;
+        if (ServerJitManager.tryExecuteServerFunctionManagerEntry(source.getServer(), function, source)) {
             ci.cancel();
         }
     }
@@ -45,9 +44,7 @@ public abstract class MixinServerFunctionManager {
     //        CommandSourceStack source,
     //        CallbackInfo ci
     //) {
-    //    ServerJitManager mgr = ServerJitManager.getOrCreate(this.server);
-    //    ServerJitManager.ExecOutcome outcome = mgr.tryExecuteEntry(function, source, null, source.callback());
-    //    if (outcome != ServerJitManager.ExecOutcome.PRE_EXEC_FALLBACK) {
+    //    if (ServerJitManager.tryExecuteServerFunctionManagerEntry(this.server, function, source)) {
     //        ci.cancel();
     //    }
     //}

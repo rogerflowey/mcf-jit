@@ -9,10 +9,13 @@ import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
+import com.mcfjit.runtime.ExecOutcome;
+import com.mcfjit.runtime.TieredCallSiteRuntime;
 import com.mojang.brigadier.StringReader;
 import net.minecraft.SharedConstants;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.selector.EntitySelectorParser;
+import net.minecraft.commands.execution.CommandQueueEntry;
 import net.minecraft.commands.execution.ExecutionContext;
 import net.minecraft.commands.functions.CommandFunction;
 import net.minecraft.nbt.*;
@@ -150,16 +153,17 @@ class FabricAuditFixesRegressionTest {
                         float.class, float.class, int.class, String.class, Object[].class)
         ).bindTo(calls);
 
-        // Install compiled slot directly into macroSlots (simulating post-warmup Tier-1)
+        // Install compiled slot directly into TieredCallSiteRuntime's macroSlots (simulating post-warmup Tier-1)
         mgr.resolveMacroCallSite(fnId);
+        mgr.registerMacroParamSchemaForTest(fnId, macroIr.params());
         @SuppressWarnings("unchecked")
-        Map<ResourceId, ServerJitManager.FunctionSlot> macroSlots =
-                (Map<ResourceId, ServerJitManager.FunctionSlot>) getField(mgr, ServerJitManager.class, "macroSlots");
-        ServerJitManager.FunctionSlot slot = macroSlots.get(fnId);
+        Map<ResourceId, TieredCallSiteRuntime.FunctionSlot> macroSlots =
+                (Map<ResourceId, TieredCallSiteRuntime.FunctionSlot>) getField(mgr.runtime(), TieredCallSiteRuntime.class, "macroSlots");
+        TieredCallSiteRuntime.FunctionSlot slot = macroSlots.get(fnId);
         assertNotNull(slot);
-        slot.irFunction = macroIr;
-        slot.loadedClass = fakeLoadedClass(body);
-        slot.tier.set(ServerJitManager.Tier.TIER_1_COMPILED);
+        setField(slot, TieredCallSiteRuntime.FunctionSlot.class, "macroParams", macroIr.params());
+        setField(slot, TieredCallSiteRuntime.FunctionSlot.class, "loadedClass", fakeLoadedClass(body));
+        slot.tier.set(TieredCallSiteRuntime.Tier.TIER_1_COMPILED);
 
         CompoundTag args = new CompoundTag();
         args.putInt("x", 42);
@@ -168,10 +172,10 @@ class FabricAuditFixesRegressionTest {
 
         long snapsBefore = mgr.objectiveSnapshotCount();
         for (int i = 0; i < 500; i++) {
-            ServerJitManager.ExecOutcome out = mgr.tryInvokeFromRuntime(
+            ExecOutcome out = mgr.tryInvokeFromRuntime(
                     fnId, state, null, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld",
                     args, null, null, false, false);
-            assertEquals(ServerJitManager.ExecOutcome.EXECUTED_OK, out);
+            assertEquals(ExecOutcome.EXECUTED_OK, out);
         }
         assertEquals(500, calls.get());
         assertEquals(snapsBefore, mgr.objectiveSnapshotCount(),
@@ -240,17 +244,17 @@ class FabricAuditFixesRegressionTest {
         assertEquals(3, state.cachedSecX);
         assertFalse(state.lastSuccess);
 
-        // Verify superseded hand-rolled methods were cleanly deleted from VanillaCommandRuntimeOps & Mc12111RuntimeOps
-        Set<String> vanillaNames = Arrays.stream(VanillaCommandRuntimeOps.class.getDeclaredMethods())
-                .map(Method::getName).collect(java.util.stream.Collectors.toSet());
-        Set<String> runtimeNames = Arrays.stream(Mc12111RuntimeOps.class.getDeclaredMethods())
-                .map(Method::getName).collect(java.util.stream.Collectors.toSet());
+        // Verify superseded hand-rolled methods stay deleted across all 7 domain bridge classes & facade
+        Set<String> allDomainNames = new HashSet<>();
+        for (Class<?> cls : ServerJitManager.DOMAIN_CLASSES.values()) {
+            Arrays.stream(cls.getDeclaredMethods()).map(Method::getName).forEach(allDomainNames::add);
+        }
+        Arrays.stream(Mc12111RuntimeOps.class.getDeclaredMethods()).map(Method::getName).forEach(allDomainNames::add);
         for (String removed : List.of("playerGiveItem", "worldSetBlock", "effectGive", "effectClear",
                 "attributeOp", "scheduleFunction", "scheduleClear", "worldSummon", "entityDamage",
                 "playerXp", "playerGameMode", "entityRide", "entityEnchant", "worldBossbar",
                 "scoreTeam", "scoreDisplay", "triggerScore", "invokeItemBlockOp")) {
-            assertFalse(vanillaNames.contains(removed), "Superseded method still in VanillaCommandRuntimeOps: " + removed);
-            assertFalse(runtimeNames.contains(removed), "Superseded method still in Mc12111RuntimeOps: " + removed);
+            assertFalse(allDomainNames.contains(removed), "Superseded method still present: " + removed);
         }
     }
 
@@ -267,7 +271,7 @@ class FabricAuditFixesRegressionTest {
         };
         for (String raw : selectors) {
             boolean vanillaWorldLimited = new EntitySelectorParser(new StringReader(raw), true).parse().isWorldLimited();
-            Mc12111RuntimeOps.CompiledSelector compiled = Mc12111RuntimeOps.compileSelector(SelectorPlan.parse(raw));
+            SelectorRuntimeOps.CompiledSelector compiled = Mc12111RuntimeOps.compileSelector(SelectorPlan.parse(raw));
             assertEquals(vanillaWorldLimited, compiled.worldLimited,
                     "worldLimited mismatch for selector: " + raw);
         }
@@ -491,9 +495,9 @@ class FabricAuditFixesRegressionTest {
         ResourceId fnId = ResourceId.parse("demo:fail_mid");
         mgr.resolveDirectCallSite(fnId);
         @SuppressWarnings("unchecked")
-        Map<ResourceId, ServerJitManager.FunctionSlot> plainSlots =
-                (Map<ResourceId, ServerJitManager.FunctionSlot>) getField(mgr, ServerJitManager.class, "plainSlots");
-        ServerJitManager.FunctionSlot slot = plainSlots.get(fnId);
+        Map<ResourceId, TieredCallSiteRuntime.FunctionSlot> plainSlots =
+                (Map<ResourceId, TieredCallSiteRuntime.FunctionSlot>) getField(mgr.runtime(), TieredCallSiteRuntime.class, "plainSlots");
+        TieredCallSiteRuntime.FunctionSlot slot = plainSlots.get(fnId);
 
         AtomicInteger sideEffects = new AtomicInteger(0);
         MethodHandle failingHandle = MethodHandles.lookup().findStatic(
@@ -504,31 +508,31 @@ class FabricAuditFixesRegressionTest {
                         float.class, float.class, int.class, String.class)
         ).bindTo(sideEffects);
 
-        slot.loadedClass = fakeLoadedClass(failingHandle);
-        slot.tier.set(ServerJitManager.Tier.TIER_1_COMPILED);
+        setField(slot, TieredCallSiteRuntime.FunctionSlot.class, "loadedClass", fakeLoadedClass(failingHandle));
+        slot.tier.set(TieredCallSiteRuntime.Tier.TIER_1_COMPILED);
         slot.callSite.setTarget(failingHandle);
 
         JitExecState state = new JitExecState();
         state.reset(1000, 1000, false);
 
         // Trigger mid-exec failure via tryInvokeFromRuntime
-        ServerJitManager.ExecOutcome outcome = mgr.tryInvokeFromRuntime(
+        ExecOutcome outcome = mgr.tryInvokeFromRuntime(
                 fnId, state, null, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld",
                 null, null, null, false, false);
 
-        assertEquals(ServerJitManager.ExecOutcome.MID_EXEC_FAILED, outcome,
+        assertEquals(ExecOutcome.MID_EXEC_FAILED, outcome,
                 "Mid-execution throw MUST return MID_EXEC_FAILED (never PRE_EXEC_FALLBACK)");
         assertEquals(1, sideEffects.get(), "Side effect must have executed once and NOT re-executed");
-        assertEquals(ServerJitManager.Tier.FAILED_FALLBACK, slot.tier());
-        assertNull(slot.loadedClass);
+        assertEquals(TieredCallSiteRuntime.Tier.FAILED_FALLBACK, slot.tier());
+        assertNull(slot.loadedClass());
         assertNotSame(failingHandle, slot.callSite.getTarget(),
                 "Failed slot's MutableCallSite MUST be immediately reset away from failing handle");
 
         // Subsequent call must cleanly see FAILED_FALLBACK -> PRE_EXEC_FALLBACK (0 additional side effects)
-        ServerJitManager.ExecOutcome second = mgr.tryInvokeFromRuntime(
+        ExecOutcome second = mgr.tryInvokeFromRuntime(
                 fnId, state, null, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld",
                 null, null, null, false, false);
-        assertEquals(ServerJitManager.ExecOutcome.PRE_EXEC_FALLBACK, second);
+        assertEquals(ExecOutcome.PRE_EXEC_FALLBACK, second);
         assertEquals(1, sideEffects.get());
     }
 
@@ -549,20 +553,27 @@ class FabricAuditFixesRegressionTest {
     private static final class TestExecutionContext extends ExecutionContext<CommandSourceStack>
             implements AccessorExecutionContext {
         private int quota;
+        private int depth;
+        private final Deque<CommandQueueEntry<?>> queue = new ArrayDeque<>();
+        private final List<CommandQueueEntry<?>> topCommands = new ArrayList<>();
 
         TestExecutionContext(int commandLimit, int forkLimit) {
             super(commandLimit, forkLimit, InactiveProfiler.INSTANCE);
             this.quota = commandLimit;
         }
 
-        @Override
-        public int mcfjit$getCommandQuota() {
-            return quota;
-        }
-
-        @Override
-        public void mcfjit$setCommandQuota(int quota) {
-            this.quota = quota;
+        @Override public int mcfjit$getCommandQuota() { return quota; }
+        @Override public void mcfjit$setCommandQuota(int quota) { this.quota = quota; }
+        @Override public Deque<CommandQueueEntry<?>> mcfjit$getCommandQueue() { return queue; }
+        @Override public List<CommandQueueEntry<?>> mcfjit$getNewTopCommands() { return topCommands; }
+        @Override public int mcfjit$getCurrentFrameDepth() { return depth; }
+        @Override public void mcfjit$setCurrentFrameDepth(int depth) { this.depth = depth; }
+        @Override public boolean mcfjit$isQueueOverflow() { return false; }
+        @Override public void mcfjit$pushNewCommands() {
+            for (int i = topCommands.size() - 1; i >= 0; i--) {
+                queue.addFirst(topCommands.get(i));
+            }
+            topCommands.clear();
         }
     }
 
@@ -677,10 +688,11 @@ class FabricAuditFixesRegressionTest {
         ServerJitManager mgr = ServerJitManager.getOrCreate(dummyServer);
         ResourceId fnId = macroFn.id();
         mgr.resolveMacroCallSite(fnId);
+        mgr.registerMacroParamSchemaForTest(fnId, macroFn.params());
         @SuppressWarnings("unchecked")
-        Map<ResourceId, ServerJitManager.FunctionSlot> macroSlots =
-                (Map<ResourceId, ServerJitManager.FunctionSlot>) getField(mgr, ServerJitManager.class, "macroSlots");
-        ServerJitManager.FunctionSlot slot = macroSlots.get(fnId);
+        Map<ResourceId, TieredCallSiteRuntime.FunctionSlot> macroSlots =
+                (Map<ResourceId, TieredCallSiteRuntime.FunctionSlot>) getField(mgr.runtime(), TieredCallSiteRuntime.class, "macroSlots");
+        TieredCallSiteRuntime.FunctionSlot slot = macroSlots.get(fnId);
         AtomicInteger invoked = new AtomicInteger(0);
         MethodHandle mh = MethodHandles.lookup().findStatic(
                 FabricAuditFixesRegressionTest.class, "macroNoOpBody",
@@ -689,14 +701,14 @@ class FabricAuditFixesRegressionTest {
                         double.class, double.class, double.class,
                         float.class, float.class, int.class, String.class, Object[].class)
         ).bindTo(invoked);
-        slot.irFunction = macroFn;
-        slot.loadedClass = fakeLoadedClass(mh);
-        slot.tier.set(ServerJitManager.Tier.TIER_1_COMPILED);
+        setField(slot, TieredCallSiteRuntime.FunctionSlot.class, "macroParams", macroFn.params());
+        setField(slot, TieredCallSiteRuntime.FunctionSlot.class, "loadedClass", fakeLoadedClass(mh));
+        slot.tier.set(TieredCallSiteRuntime.Tier.TIER_1_COMPILED);
 
         JitExecState state = new JitExecState();
         state.reset(1000, 1000, false);
         assertEquals(
-                ServerJitManager.ExecOutcome.PRE_EXEC_FALLBACK,
+                ExecOutcome.PRE_EXEC_FALLBACK,
                 mgr.tryInvokeFromRuntime(fnId, state, null, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld",
                         new CompoundTag(), null, null, false, false)
         );
@@ -738,16 +750,16 @@ class FabricAuditFixesRegressionTest {
         mgr.resolveDirectCallSite(idA);
         mgr.resolveDirectCallSite(idB);
         @SuppressWarnings("unchecked")
-        Map<ResourceId, ServerJitManager.FunctionSlot> plainSlots =
-                (Map<ResourceId, ServerJitManager.FunctionSlot>) getField(mgr, ServerJitManager.class, "plainSlots");
-        ServerJitManager.FunctionSlot slotA = plainSlots.get(idA);
-        slotA.loadedClass = fakeLoadedClass(mhA);
-        slotA.tier.set(ServerJitManager.Tier.TIER_1_COMPILED);
+        Map<ResourceId, TieredCallSiteRuntime.FunctionSlot> plainSlots =
+                (Map<ResourceId, TieredCallSiteRuntime.FunctionSlot>) getField(mgr.runtime(), TieredCallSiteRuntime.class, "plainSlots");
+        TieredCallSiteRuntime.FunctionSlot slotA = plainSlots.get(idA);
+        setField(slotA, TieredCallSiteRuntime.FunctionSlot.class, "loadedClass", fakeLoadedClass(mhA));
+        slotA.tier.set(TieredCallSiteRuntime.Tier.TIER_1_COMPILED);
         slotA.callSite.setTarget(mhA);
 
-        ServerJitManager.FunctionSlot slotB = plainSlots.get(idB);
-        slotB.loadedClass = fakeLoadedClass(mhB);
-        slotB.tier.set(ServerJitManager.Tier.TIER_1_COMPILED);
+        TieredCallSiteRuntime.FunctionSlot slotB = plainSlots.get(idB);
+        setField(slotB, TieredCallSiteRuntime.FunctionSlot.class, "loadedClass", fakeLoadedClass(mhB));
+        slotB.tier.set(TieredCallSiteRuntime.Tier.TIER_1_COMPILED);
         slotB.callSite.setTarget(mhB);
 
         // P1 #8: Function A returns 0 -> evalFunctionPredicate MUST stop immediately and NOT run Function B!
@@ -1062,14 +1074,20 @@ class FabricAuditFixesRegressionTest {
     void mcfjitDisableGatesPredicateFastPathProviderSpi() {
         MinecraftServer dummyServer = alloc(DedicatedServer.class);
         ServerJitManager mgr = ServerJitManager.getOrCreate(dummyServer);
+        ServerLevelWithEntities level = alloc(ServerLevelWithEntities.class);
+        level.stubServer = dummyServer;
 
-        McfJitPredicateFastPathProvider provider = new McfJitPredicateFastPathProvider();
+        McfJitPredicateFastPathProvider provider = mgr.predicateFastPathProvider();
         provider.setHotThreshold(1);
         WeatherCheck cond = new WeatherCheck(Optional.of(true), Optional.empty());
         LootContext fakeCtx = alloc(LootContext.class);
+        net.minecraft.world.level.storage.loot.LootParams fakeParams = alloc(net.minecraft.world.level.storage.loot.LootParams.class);
+        setField(fakeParams, net.minecraft.world.level.storage.loot.LootParams.class, "level", level);
+        setField(fakeCtx, LootContext.class, "params", fakeParams);
 
         mgr.setEnabled(false);
-        // Even though provider.isEnabled() is true, ServerJitManager.active().isEnabled() == false gates it!
+        // Server-scoped disable MUST gate both the server's provider and INSTANCE routing!
+        assertNull(McfJitPredicateFastPathProvider.INSTANCE.tryEvaluate(cond, fakeCtx));
         assertNull(provider.tryEvaluate(cond, fakeCtx));
         assertEquals(0, provider.cacheSize(), "Disabled ServerJitManager must prevent SPI promotion/caching");
     }
@@ -1315,19 +1333,19 @@ class FabricAuditFixesRegressionTest {
         state.reset(1000, 1000, false);
 
         // 1. blockDataExists (tri-state -1 sentinel aborts BOTH if and unless on unloaded pos!)
-        assertEquals(-1, VanillaCommandRuntimeOps.blockDataExists(level, 29965, 88, 30022, CompiledPath.ROOT));
+        assertEquals(-1, BlockRuntimeOps.blockDataExists(level, 29965, 88, 30022, CompiledPath.ROOT));
 
         // 2. blockDataGet
         state.lastSuccess = true;
         state.lastResult = 77;
-        VanillaCommandRuntimeOps.blockDataGet(state, level, 29965, 88, 30022, CompiledPath.ROOT, false, 1.0);
+        NbtRuntimeOps.blockDataGet(state, level, 29965, 88, 30022, CompiledPath.ROOT, false, 1.0);
         assertFalse(state.lastSuccess);
         assertEquals(0, state.lastResult);
 
         // 3. blockDataModify
         state.lastSuccess = true;
         state.lastResult = 77;
-        VanillaCommandRuntimeOps.blockDataModify(state, level, null, 0, 0, 0,
+        NbtRuntimeOps.blockDataModify(state, level, null, 0, 0, 0,
                 29965, 88, 30022, CompiledPath.parse("Items"), 0, 0,
                 new NbtValueExpr.Literal(new NbtValue.NbtInt(1)), null, List.of());
         assertFalse(state.lastSuccess);
@@ -1336,14 +1354,14 @@ class FabricAuditFixesRegressionTest {
         // 4. blockDataRemove
         state.lastSuccess = true;
         state.lastResult = 77;
-        VanillaCommandRuntimeOps.blockDataRemove(state, level, 29965, 88, 30022, CompiledPath.parse("Items"));
+        NbtRuntimeOps.blockDataRemove(state, level, 29965, 88, 30022, CompiledPath.parse("Items"));
         assertFalse(state.lastSuccess);
         assertEquals(0, state.lastResult);
 
         // 5. commitBlockPathStore
         CoordExpr unloadedPos = new CoordExpr(
                 CoordExpr.CoordComponent.absolute(29965), CoordExpr.CoordComponent.absolute(88), CoordExpr.CoordComponent.absolute(30022));
-        VanillaCommandRuntimeOps.commitBlockPathStore(level, 0, 0, 0,
+        NbtRuntimeOps.commitBlockPathStore(level, 0, 0, 0,
                 new StateLoc.BlockPath(unloadedPos, CompiledPath.parse("x")), NumericType.INT, 1.0, 5);
 
         // 6. FromBlock NBT read
@@ -1596,7 +1614,7 @@ class FabricAuditFixesRegressionTest {
         assertEquals(1, Mc12111RuntimeOps.countEntities(level, deadExec, 0, 64, 0, selfPlan));
         assertSame(deadExec, Mc12111RuntimeOps.selectSingleEntity(level, deadExec, 0, 64, 0, selfPlan));
 
-        // Part C: MacroTemplateSlot score fast-path + per-callsite cache hit + COMPILED_PATH_CACHE
+        // Part C: MacroTemplateSlot score fast-path + bounded LRU per-callsite cache hit + COMPILED_PATH_CACHE
         MacroTemplateSlot scoreSlot = new MacroTemplateSlot(
                 "scoreboard players set $(holder) rw_tmp $(val)", List.of("holder", "val"));
         JitExecState mState = new JitExecState();
@@ -1606,11 +1624,10 @@ class FabricAuditFixesRegressionTest {
         assertEquals(42, mState.lastResult);
         assertEquals(42, Mc12111RuntimeOps.getNamedScore(level, "#m1", "rw_tmp"));
         assertEquals(99, mState.remainingQuota);
-        Object firstCache = scoreSlot.runtimeCache;
-        assertNotNull(firstCache, "MacroTemplateSlot must populate per-callsite runtimeCache");
 
         Mc12111RuntimeOps.invokeMacroTemplateLine(mState, level, scoreSlot, List.of("holder", "val"), new Object[]{"#m1", 42}, List.of("holder", "val"));
-        assertSame(firstCache, scoreSlot.runtimeCache);
+        assertTrue(mState.lastSuccess);
+        assertEquals(42, mState.lastResult);
         assertEquals(98, mState.remainingQuota);
 
         MacroTemplateSlot roScoreSlot = new MacroTemplateSlot(

@@ -1,18 +1,26 @@
 package com.mcfjit.fabric12111;
 
+import com.mcfjit.runtime.BoundedLruCache;
 import net.minecraft.resources.Identifier;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Set;
 
 /**
- * Lightweight, zero-parsing capture of raw {@code .mcfunction} source lines during
+ * Bounded fallback capture of raw {@code .mcfunction} source lines during
  * {@link net.minecraft.commands.functions.CommandFunction#fromLines}.
+ * <p>
+ * Standard Vanilla {@code PlainTextFunction}s and {@code MacroFunction}s are lifted directly from
+ * their pre-parsed Brigadier entries via {@link Mc26FunctionLifter}; this bounded capture serves
+ * solely as a safe fallback for custom non-Vanilla {@code CommandFunction} implementations (ADR-1 &amp; ADR-7).
  */
 public final class FunctionSourceCapture {
 
-    private static final ConcurrentHashMap<Identifier, List<String>> CAPTURED = new ConcurrentHashMap<>();
+    private static final int MAX_CAPTURED_FUNCTIONS = 16384;
+    private static final BoundedLruCache<Identifier, List<String>> CAPTURED =
+            new BoundedLruCache<>(MAX_CAPTURED_FUNCTIONS);
 
     private FunctionSourceCapture() {}
 
@@ -22,15 +30,20 @@ public final class FunctionSourceCapture {
         }
     }
 
-    public static Map<Identifier, List<String>> snapshotAndPrune(java.util.Set<Identifier> activeIds) {
-        Map<Identifier, List<String>> result = new ConcurrentHashMap<>(activeIds.size());
+    public static Map<Identifier, List<String>> snapshotAndPrune(Set<Identifier> activeIds) {
+        if (activeIds == null || activeIds.isEmpty()) {
+            CAPTURED.clear();
+            return Map.of();
+        }
+        Map<Identifier, List<String>> result = new HashMap<>(Math.min(activeIds.size(), CAPTURED.size() + 16));
         for (Identifier id : activeIds) {
             List<String> lines = CAPTURED.get(id);
             if (lines != null) {
                 result.put(id, lines);
             }
         }
-        CAPTURED.keySet().retainAll(activeIds);
+        // Clear transient capture buffer after snapshotting into the ServerGeneration (ADR-7)
+        CAPTURED.clear();
         return result;
     }
 
