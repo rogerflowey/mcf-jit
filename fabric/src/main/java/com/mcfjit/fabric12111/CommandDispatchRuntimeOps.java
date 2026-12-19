@@ -62,6 +62,7 @@ import net.minecraft.world.phys.Vec2;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
+import java.lang.reflect.Field;
 import java.util.*;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -2027,16 +2028,10 @@ public final class CommandDispatchRuntimeOps {
             }
         }
 
-        ThreadLocal<ExecutionContext<CommandSourceStack>> tl = null;
-        ExecutionContext<CommandSourceStack> prevMounted = null;
-        try {
-            tl = AccessorCommands.mcfjit$getCurrentExecutionContext();
-            prevMounted = tl.get();
-            if (prevMounted != shared) {
-                tl.set(shared);
-            }
-        } catch (AssertionError ignored) {
-            // Non-Mixin JUnit test environment
+        ThreadLocal<ExecutionContext<CommandSourceStack>> tl = getCurrentExecutionContextThreadLocal();
+        ExecutionContext<CommandSourceStack> prevMounted = tl != null ? tl.get() : null;
+        if (tl != null && prevMounted != shared) {
+            tl.set(shared);
         }
 
         try {
@@ -2059,7 +2054,7 @@ public final class CommandDispatchRuntimeOps {
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private static void drainWithWatermark(
+    static void drainWithWatermark(
             ExecutionContext<CommandSourceStack> ctx,
             AccessorExecutionContext acc,
             @Nullable JitExecState state,
@@ -2091,11 +2086,19 @@ public final class CommandDispatchRuntimeOps {
             acc.mcfjit$pushNewCommands();
 
             while (queue.size() > watermark) {
+                if (acc.mcfjit$getCommandQuota() <= 0 || acc.mcfjit$isQueueOverflow()) {
+                    // Discard only entries belonging to this step above the outer watermark (never loop on quota <= 0!)
+                    while (queue.size() > watermark) {
+                        queue.pollFirst();
+                    }
+                    newTop.clear();
+                    break;
+                }
                 CommandQueueEntry<CommandSourceStack> entry = queue.pollFirst();
                 if (entry == null) break;
                 acc.mcfjit$setCurrentFrameDepth(entry.frame().depth());
                 entry.execute(ctx);
-                if (acc.mcfjit$isQueueOverflow()) {
+                if (acc.mcfjit$getCommandQuota() <= 0 || acc.mcfjit$isQueueOverflow()) {
                     // Discard only entries belonging to this step above the outer watermark
                     while (queue.size() > watermark) {
                         queue.pollFirst();
@@ -2113,6 +2116,109 @@ public final class CommandDispatchRuntimeOps {
             if (state != null) {
                 state.remainingQuota = Math.min(state.remainingQuota, Math.max(0, acc.mcfjit$getCommandQuota()));
             }
+        }
+    }
+
+    /**
+     * Drains any residual queued entries on a lazily-owned {@link ExecutionContext} before closing it,
+     * mounting it strictly on {@code Commands.CURRENT_EXECUTION_CONTEXT} for the duration of the drain
+     * and restoring the previous value in {@code finally}.
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static void drainResidualOwnedContext(
+            ExecutionContext<CommandSourceStack> owned,
+            @Nullable JitExecState state
+    ) {
+        if (owned == null) return;
+        boolean hasWork;
+        if (owned instanceof AccessorExecutionContext acc) {
+            Deque<?> queue = acc.mcfjit$getCommandQueue();
+            List<?> newTop = acc.mcfjit$getNewTopCommands();
+            hasWork = (queue != null && !queue.isEmpty()) || (newTop != null && !newTop.isEmpty());
+        } else {
+            hasWork = true;
+        }
+        if (!hasWork) {
+            if (state != null && owned instanceof AccessorExecutionContext acc) {
+                state.remainingQuota = Math.min(state.remainingQuota, Math.max(0, acc.mcfjit$getCommandQuota()));
+            }
+            return;
+        }
+
+        ThreadLocal<ExecutionContext<CommandSourceStack>> tl = getCurrentExecutionContextThreadLocal();
+        ExecutionContext<CommandSourceStack> prevMounted = tl != null ? tl.get() : null;
+        if (tl != null && prevMounted != owned) {
+            tl.set(owned);
+        }
+
+        try {
+            if (owned instanceof AccessorExecutionContext acc) {
+                if (state != null) {
+                    acc.mcfjit$setCommandQuota(Math.max(0, state.remainingQuota));
+                }
+                acc.mcfjit$pushNewCommands();
+                Deque<CommandQueueEntry<CommandSourceStack>> queue = (Deque) acc.mcfjit$getCommandQueue();
+                List<CommandQueueEntry<CommandSourceStack>> newTop = (List) acc.mcfjit$getNewTopCommands();
+                while (!queue.isEmpty()) {
+                    if (acc.mcfjit$getCommandQuota() <= 0 || acc.mcfjit$isQueueOverflow()) {
+                        queue.clear();
+                        newTop.clear();
+                        break;
+                    }
+                    CommandQueueEntry<CommandSourceStack> entry = queue.pollFirst();
+                    if (entry == null) break;
+                    acc.mcfjit$setCurrentFrameDepth(entry.frame().depth());
+                    entry.execute(owned);
+                    if (acc.mcfjit$getCommandQuota() <= 0 || acc.mcfjit$isQueueOverflow()) {
+                        queue.clear();
+                        newTop.clear();
+                        break;
+                    }
+                    acc.mcfjit$pushNewCommands();
+                }
+            } else {
+                owned.runCommandQueue();
+            }
+        } finally {
+            if (state != null && owned instanceof AccessorExecutionContext acc) {
+                state.remainingQuota = Math.min(state.remainingQuota, Math.max(0, acc.mcfjit$getCommandQuota()));
+            }
+            if (tl != null && prevMounted != owned) {
+                tl.set(prevMounted);
+            }
+        }
+    }
+
+    private static volatile Field COMMANDS_CURRENT_EXEC_CTX_FIELD;
+    private static volatile boolean COMMANDS_CURRENT_EXEC_CTX_INIT;
+
+    @SuppressWarnings("unchecked")
+    @Nullable
+    static ThreadLocal<ExecutionContext<CommandSourceStack>> getCurrentExecutionContextThreadLocal() {
+        try {
+            return AccessorCommands.mcfjit$getCurrentExecutionContext();
+        } catch (AssertionError ignored) {
+            // Non-Mixin JUnit test fallback ONLY
+            if (!COMMANDS_CURRENT_EXEC_CTX_INIT) {
+                try {
+                    Field f = Commands.class.getDeclaredField("CURRENT_EXECUTION_CONTEXT");
+                    f.setAccessible(true);
+                    COMMANDS_CURRENT_EXEC_CTX_FIELD = f;
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError vme) throw vme;
+                    COMMANDS_CURRENT_EXEC_CTX_FIELD = null;
+                }
+                COMMANDS_CURRENT_EXEC_CTX_INIT = true;
+            }
+            Field f = COMMANDS_CURRENT_EXEC_CTX_FIELD;
+            if (f != null) {
+                try {
+                    return (ThreadLocal<ExecutionContext<CommandSourceStack>>) f.get(null);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError vme) throw vme;
+                }
+            }
+            return null;
         }
     }
 
@@ -2135,13 +2241,8 @@ public final class CommandDispatchRuntimeOps {
             return;
         }
 
-        ThreadLocal<ExecutionContext<CommandSourceStack>> tl = null;
-        ExecutionContext<CommandSourceStack> saved = null;
-        try {
-            tl = AccessorCommands.mcfjit$getCurrentExecutionContext();
-            saved = tl.get();
-        } catch (AssertionError ignored) {
-        }
+        ThreadLocal<ExecutionContext<CommandSourceStack>> tl = getCurrentExecutionContextThreadLocal();
+        ExecutionContext<CommandSourceStack> saved = tl != null ? tl.get() : null;
         try (ExecutionContext<CommandSourceStack> fresh = createExecutionContext(level, state)) {
             if (tl != null) tl.set(fresh);
             try {

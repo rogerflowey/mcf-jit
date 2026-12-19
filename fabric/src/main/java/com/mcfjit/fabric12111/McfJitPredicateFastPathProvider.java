@@ -78,7 +78,12 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
         return mgr.predicateFastPath().tryEvaluate(condition, context);
     };
 
-    private static final ThreadLocal<JitExecState> TL_STATE = ThreadLocal.withInitial(JitExecState::new);
+    private static final class ThreadSlot {
+        final JitExecState state = new JitExecState();
+        int depth;
+    }
+
+    private static final ThreadLocal<ThreadSlot> TL_STATE = ThreadLocal.withInitial(ThreadSlot::new);
 
     private enum SlotState {
         COLD,
@@ -150,6 +155,15 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     public long fastPathHits() { return fastPathHits.get(); }
     public long reloadClearCount() { return reloadClearCount.get(); }
     public int cacheSize() { return cache.size(); }
+
+    /** Package-private test hook for installing a prebuilt compiled predicate handle. */
+    void installCompiledForTest(LootItemCondition condition, HiddenClassLoader.LoadedClass loaded) {
+        ConditionSlot slot = cache.computeIfAbsent(new IdentityKey(condition), k -> new ConditionSlot());
+        slot.needsOriginForNative = false;
+        slot.usesThisEntity = false;
+        slot.loadedClass = loaded;
+        slot.state = SlotState.COMPILED;
+    }
 
     /** Clears all cached compiled hidden classes and unsupported markers (called on {@code /reload}, deopt, and stop). */
     public void clearCaches() {
@@ -225,7 +239,11 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
             return null;
         }
         String dim = McIds.dimensionId(level);
-        JitExecState execState = TL_STATE.get();
+        ThreadSlot tlSlot = TL_STATE.get();
+        JitExecState execState = tlSlot.state;
+        Object prevLootContext = execState.lootContext;
+        Object prevRuntimeHost = execState.runtimeHost;
+        tlSlot.depth++;
         execState.lootContext = context;
         execState.runtimeHost = owner;
         try {
@@ -241,7 +259,14 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
             unsupportedCount.incrementAndGet();
             return null;
         } finally {
-            execState.scrub();
+            tlSlot.depth--;
+            if (tlSlot.depth <= 0) {
+                tlSlot.depth = 0;
+                execState.scrub();
+            } else {
+                execState.lootContext = prevLootContext;
+                execState.runtimeHost = prevRuntimeHost;
+            }
         }
     }
 

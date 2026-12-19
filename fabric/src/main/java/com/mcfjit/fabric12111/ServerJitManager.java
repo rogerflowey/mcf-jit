@@ -1,7 +1,6 @@
 package com.mcfjit.fabric12111;
 
 import com.google.gson.JsonElement;
-import com.mcfjit.fabric12111.mixin.AccessorCommands;
 import com.mcfjit.fabric12111.mixin.AccessorExecutionContext;
 import com.mcfjit.frontend.FrontendOps;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
@@ -110,6 +109,13 @@ public final class ServerJitManager implements AutoCloseable {
     private static final Object[] EMPTY_ARGS = new Object[0];
 
     /**
+     * Reverse lookup from {@link TieredCallSiteRuntime} back to its owning {@link ServerJitManager}
+     * (removed strictly on {@link #close()} so zero strong refs leak across server restarts).
+     */
+    private static final ConcurrentHashMap<TieredCallSiteRuntime<?, ?>, ServerJitManager> BY_RUNTIME =
+            new ConcurrentHashMap<>();
+
+    /**
      * Weak-key fallback map used ONLY in non-Mixin JUnit test JVMs where synthetic
      * {@link MinecraftServer} instances do not implement {@link JitServerAccess}.
      */
@@ -162,8 +168,6 @@ public final class ServerJitManager implements AutoCloseable {
     private static final class ActiveFrame {
         final JitExecState state;
         ExecutionContext<CommandSourceStack> ownedSharedCtx;
-        ExecutionContext<CommandSourceStack> prevMountedCtx;
-        boolean mountedOnTl;
 
         ActiveFrame(JitExecState state) {
             this.state = state;
@@ -212,9 +216,22 @@ public final class ServerJitManager implements AutoCloseable {
     }
 
     @Nullable
+    static ServerJitManager forRuntime(@Nullable TieredCallSiteRuntime<?, ?> rt) {
+        if (rt == null) return null;
+        ServerJitManager mgr = BY_RUNTIME.get(rt);
+        return (mgr != null && !mgr.isClosed()) ? mgr : null;
+    }
+
+    @Nullable
     static ServerJitManager resolve(@Nullable JitExecState state, @Nullable ServerLevel level) {
-        if (state != null && state.runtimeHost instanceof ServerJitManager mgr) {
-            return mgr;
+        if (state != null) {
+            if (state.runtimeHost instanceof ServerJitManager mgr && !mgr.isClosed()) {
+                return mgr;
+            }
+            if (state.runtimeHost instanceof TieredCallSiteRuntime<?, ?> rt) {
+                ServerJitManager mgr = forRuntime(rt);
+                if (mgr != null) return mgr;
+            }
         }
         if (level != null && level.getServer() != null) {
             return get(level.getServer());
@@ -339,6 +356,7 @@ public final class ServerJitManager implements AutoCloseable {
                 this::tier0FallbackInvoke,
                 listener
         );
+        BY_RUNTIME.put(this.runtime, this);
     }
 
     // ---- Accessors & Telemetry ----
@@ -449,6 +467,7 @@ public final class ServerJitManager implements AutoCloseable {
 
     @Override
     public void close() {
+        BY_RUNTIME.remove(this.runtime, this);
         runtime.close();
         activeGeneration = new ServerGeneration(null, null, null, Map.of(), null, JsonOps.INSTANCE);
         plainCmdWarmup.clear();
@@ -461,7 +480,6 @@ public final class ServerJitManager implements AutoCloseable {
             while (!stack.isEmpty()) {
                 ActiveFrame f = stack.pop();
                 if (f.ownedSharedCtx != null) {
-                    restoreMountedContext(f);
                     f.ownedSharedCtx.close();
                 }
             }
@@ -510,7 +528,7 @@ public final class ServerJitManager implements AutoCloseable {
 
         ExecutionContext<?> effectiveCtx = currentVanillaExecutionContext();
         ExecOutcome outcome = executeViaRuntime(
-                fnId, isMacro, source, macroArgsTag, boundArgs, callback, null, effectiveCtx, false);
+                fnId, isMacro, source, macroArgsTag, boundArgs, callback, null, effectiveCtx, true);
         if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
             tier0VanillaInvocations.incrementAndGet();
         } else {
@@ -731,7 +749,10 @@ public final class ServerJitManager implements AutoCloseable {
             boolean storeSuccessMode,
             boolean propagateReturnToState
     ) {
-        if (!isEnabled() || isClosed()) return ExecOutcome.PRE_EXEC_FALLBACK;
+        if (!isEnabled() || isClosed() || fnId == null || state == null) return ExecOutcome.PRE_EXEC_FALLBACK;
+        if (state.callDepth >= state.safeStackDepth) {
+            return ExecOutcome.PRE_EXEC_FALLBACK;
+        }
         boolean hasArgs = macroArgsTag != null;
 
         // Hot fast-path: check already-compiled or settled slots BEFORE any library lookup or objective snapshot!
@@ -809,11 +830,21 @@ public final class ServerJitManager implements AutoCloseable {
                     return ExecOutcome.PRE_EXEC_FALLBACK;
                 }
             }
-            outcome = runtime.tryExecuteMacro(
-                    fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, boundArgs);
+            state.callDepth++;
+            try {
+                outcome = runtime.tryExecuteMacro(
+                        fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, boundArgs);
+            } finally {
+                state.callDepth--;
+            }
         } else {
-            outcome = runtime.tryExecute(
-                    fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim);
+            state.callDepth++;
+            try {
+                outcome = runtime.tryExecute(
+                        fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim);
+            } finally {
+                state.callDepth--;
+            }
         }
 
         if (outcome == ExecOutcome.EXECUTED_OK) {
@@ -1380,11 +1411,9 @@ public final class ServerJitManager implements AutoCloseable {
     // =========================================================================
 
     public static ExecutionContext<CommandSourceStack> currentVanillaExecutionContext() {
-        try {
-            return AccessorCommands.mcfjit$getCurrentExecutionContext().get();
-        } catch (AssertionError ignored) {
-            return null;
-        }
+        ThreadLocal<ExecutionContext<CommandSourceStack>> tl =
+                CommandDispatchRuntimeOps.getCurrentExecutionContextThreadLocal();
+        return tl != null ? tl.get() : null;
     }
 
     boolean isActiveState(JitExecState state) {
@@ -1402,11 +1431,22 @@ public final class ServerJitManager implements AutoCloseable {
     }
 
     /**
-     * Lazily creates and mounts ONE shared {@link ExecutionContext} for the active top-level JIT
-     * execution tree so Vanilla/template commands share a single context (zero per-command allocation!)
-     * and {@link #releaseState} cleanly restores and closes it on top-level exit.
+     * Lazily creates ONE shared {@link ExecutionContext} for the active top-level JIT execution
+     * tree so Vanilla/template commands share a single context (zero per-command allocation!).
+     * <p>
+     * Intentionally does NOT leave the context mounted on {@code Commands.CURRENT_EXECUTION_CONTEXT}
+     * between steps: {@link CommandDispatchRuntimeOps#runOnSharedExecutionContext} mounts and
+     * restores it strictly around active drain loops so advancement rewards triggered during JIT
+     * bytecode are never queued onto an idle context, and {@link #releaseState} drains any residual
+     * entries before calling {@link ExecutionContext#close()}.
      */
     ExecutionContext<CommandSourceStack> acquireOwnedSharedContext(JitExecState state, ServerLevel level) {
+        return attachOwnedSharedContext(state, CommandDispatchRuntimeOps.createExecutionContext(level, state));
+    }
+
+    ExecutionContext<CommandSourceStack> attachOwnedSharedContext(
+            JitExecState state, ExecutionContext<CommandSourceStack> ctx
+    ) {
         ActiveFrame targetFrame = null;
         ArrayDeque<ActiveFrame> stack = activeStack.get();
         for (ActiveFrame f : stack) {
@@ -1415,29 +1455,11 @@ public final class ServerJitManager implements AutoCloseable {
                 break;
             }
         }
-        ExecutionContext<CommandSourceStack> ctx = CommandDispatchRuntimeOps.createExecutionContext(level, state);
         state.executionContext = ctx;
         if (targetFrame != null) {
             targetFrame.ownedSharedCtx = ctx;
-            try {
-                ThreadLocal<ExecutionContext<CommandSourceStack>> tl = AccessorCommands.mcfjit$getCurrentExecutionContext();
-                targetFrame.prevMountedCtx = tl.get();
-                tl.set(ctx);
-                targetFrame.mountedOnTl = true;
-            } catch (AssertionError ignored) {
-            }
         }
         return ctx;
-    }
-
-    private static void restoreMountedContext(ActiveFrame frame) {
-        if (!frame.mountedOnTl) return;
-        frame.mountedOnTl = false;
-        try {
-            AccessorCommands.mcfjit$getCurrentExecutionContext().set(frame.prevMountedCtx);
-        } catch (AssertionError ignored) {
-        }
-        frame.prevMountedCtx = null;
     }
 
     JitExecState borrowState(
@@ -1479,7 +1501,7 @@ public final class ServerJitManager implements AutoCloseable {
 
         state.reset(quota, forks, false);
         state.forkLimit = forkLimit;
-        state.callDepth = parent != null ? parent.callDepth : 0;
+        state.callDepth = parent != null ? (parent.callDepth + 1) : 0;
         state.baseSource = baseSource != null ? baseSource : (parent != null ? parent.baseSource : null);
         state.executionContext = enclosingCtx != null ? enclosingCtx : (parent != null ? parent.executionContext : null);
         state.runtimeHost = this;
@@ -1496,16 +1518,13 @@ public final class ServerJitManager implements AutoCloseable {
         ArrayDeque<ActiveFrame> stack = activeStack.get();
         ActiveFrame frame = stack.isEmpty() ? null : stack.pop();
 
-        // Close lazily-owned shared ExecutionContext on top-level exit & restore CURRENT_EXECUTION_CONTEXT
+        // Drain any residual queued entries on lazily-owned shared ExecutionContext before closing it
         if (frame != null && frame.ownedSharedCtx != null) {
             ExecutionContext<CommandSourceStack> owned = frame.ownedSharedCtx;
             frame.ownedSharedCtx = null;
             try {
-                if (owned instanceof AccessorExecutionContext acc) {
-                    state.remainingQuota = Math.min(state.remainingQuota, Math.max(0, acc.mcfjit$getCommandQuota()));
-                }
+                CommandDispatchRuntimeOps.drainResidualOwnedContext(owned, state);
             } finally {
-                restoreMountedContext(frame);
                 owned.close();
             }
         }

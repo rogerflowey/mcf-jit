@@ -8,9 +8,10 @@ import com.mcfjit.turbo.common.TurboServerContext;
  * <p>
  * Authoritative feature flags live on the active {@link TurboServerContext} bound to the running
  * {@link net.minecraft.server.MinecraftServer} so singleplayer world switches never leak toggles.
- * Legacy public volatile fields ({@link #entityIndexEnabled}, {@link #advancementIndexEnabled},
- * {@link #nbtFilterEnabled}) are retained for source and ABI compatibility with external callers
- * and synchronized automatically against the active {@link TurboConfigState}.
+ * Hot-path getters perform a direct single-volatile {@link #activeState()} read without polling
+ * legacy compatibility fields; deprecated public fields ({@link #entityIndexEnabled},
+ * {@link #advancementIndexEnabled}, {@link #nbtFilterEnabled}) are retained for source/ABI
+ * compatibility and synchronized strictly on mutation, server bind, and server unbind.
  * Toggleable live via {@code /dpturbo enable|disable}, {@code /dpturbo entity on|off},
  * {@code /dpturbo advancement on|off}, and {@code /dpturbo nbt on|off}.
  */
@@ -34,11 +35,6 @@ public final class TurboConfig {
     @Deprecated
     public static volatile boolean nbtFilterEnabled = true;
 
-    private static volatile TurboConfigState lastSyncedState = TurboServerContext.active().config();
-    private static volatile boolean lastSyncedEntity = true;
-    private static volatile boolean lastSyncedAdvancement = true;
-    private static volatile boolean lastSyncedNbt = true;
-
     private TurboConfig() {
     }
 
@@ -48,62 +44,20 @@ public final class TurboConfig {
 
     /**
      * Refreshes the legacy compatibility fields from the currently active {@link TurboConfigState}.
+     * Called on server bind, server unbind, and command mutations.
      */
     public static void syncFieldsFromActive() {
         refreshCompatFields(activeState());
     }
 
     private static void refreshCompatFields(TurboConfigState cfg) {
-        boolean ent = cfg.isEntityIndexEnabled();
-        boolean adv = cfg.isAdvancementIndexEnabled();
-        boolean nbt = cfg.isNbtFilterEnabled();
-        entityIndexEnabled = ent;
-        advancementIndexEnabled = adv;
-        nbtFilterEnabled = nbt;
-        lastSyncedEntity = ent;
-        lastSyncedAdvancement = adv;
-        lastSyncedNbt = nbt;
-        lastSyncedState = cfg;
-    }
-
-    private static TurboConfigState reconcileCompatFields() {
-        TurboConfigState cfg = activeState();
-        if (cfg != lastSyncedState) {
-            refreshCompatFields(cfg);
-            return cfg;
-        }
-        boolean curEnt = entityIndexEnabled;
-        if (curEnt != lastSyncedEntity) {
-            if (curEnt && !cfg.isEnabled()) {
-                cfg.setEnabled(true);
-            }
-            cfg.setEntityIndexEnabled(curEnt);
-            lastSyncedEntity = cfg.isEntityIndexEnabled();
-            entityIndexEnabled = lastSyncedEntity;
-        }
-        boolean curAdv = advancementIndexEnabled;
-        if (curAdv != lastSyncedAdvancement) {
-            if (curAdv && !cfg.isEnabled()) {
-                cfg.setEnabled(true);
-            }
-            cfg.setAdvancementIndexEnabled(curAdv);
-            lastSyncedAdvancement = cfg.isAdvancementIndexEnabled();
-            advancementIndexEnabled = lastSyncedAdvancement;
-        }
-        boolean curNbt = nbtFilterEnabled;
-        if (curNbt != lastSyncedNbt) {
-            if (curNbt && !cfg.isEnabled()) {
-                cfg.setEnabled(true);
-            }
-            cfg.setNbtFilterEnabled(curNbt);
-            lastSyncedNbt = cfg.isNbtFilterEnabled();
-            nbtFilterEnabled = lastSyncedNbt;
-        }
-        return cfg;
+        entityIndexEnabled = cfg.isEntityIndexEnabled();
+        advancementIndexEnabled = cfg.isAdvancementIndexEnabled();
+        nbtFilterEnabled = cfg.isNbtFilterEnabled();
     }
 
     public static boolean isEnabled() {
-        return reconcileCompatFields().isEnabled();
+        return activeState().isEnabled();
     }
 
     public static void setEnabled(boolean enabled) {
@@ -113,13 +67,7 @@ public final class TurboConfig {
     }
 
     public static boolean isEntityIndexEnabled() {
-        TurboConfigState cfg = reconcileCompatFields();
-        boolean val = cfg.isEntityIndexEnabled();
-        if (val != lastSyncedEntity) {
-            entityIndexEnabled = val;
-            lastSyncedEntity = val;
-        }
-        return val;
+        return activeState().isEntityIndexEnabled();
     }
 
     public static void setEntityIndexEnabled(boolean enabled) {
@@ -132,13 +80,7 @@ public final class TurboConfig {
     }
 
     public static boolean isAdvancementIndexEnabled() {
-        TurboConfigState cfg = reconcileCompatFields();
-        boolean val = cfg.isAdvancementIndexEnabled();
-        if (val != lastSyncedAdvancement) {
-            advancementIndexEnabled = val;
-            lastSyncedAdvancement = val;
-        }
-        return val;
+        return activeState().isAdvancementIndexEnabled();
     }
 
     public static void setAdvancementIndexEnabled(boolean enabled) {
@@ -151,13 +93,7 @@ public final class TurboConfig {
     }
 
     public static boolean isNbtFilterEnabled() {
-        TurboConfigState cfg = reconcileCompatFields();
-        boolean val = cfg.isNbtFilterEnabled();
-        if (val != lastSyncedNbt) {
-            nbtFilterEnabled = val;
-            lastSyncedNbt = val;
-        }
-        return val;
+        return activeState().isNbtFilterEnabled();
     }
 
     public static void setNbtFilterEnabled(boolean enabled) {
@@ -170,7 +106,7 @@ public final class TurboConfig {
     }
 
     public static boolean isAllEnabled() {
-        return reconcileCompatFields().isAllEnabled();
+        return activeState().isAllEnabled();
     }
 
     public static void setAllEnabled(boolean enabled) {

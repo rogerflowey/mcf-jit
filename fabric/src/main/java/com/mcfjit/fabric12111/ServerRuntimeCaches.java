@@ -10,6 +10,7 @@ import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.runtime.BoundedLruCache;
+import com.mcfjit.runtime.TieredCallSiteRuntime;
 import com.mojang.math.Transformation;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.NbtPathArgument;
@@ -140,8 +141,14 @@ final class ServerRuntimeCaches {
     }
 
     static ServerRuntimeCaches forState(@Nullable JitExecState state, @Nullable ServerLevel level) {
-        if (state != null && state.runtimeHost instanceof ServerJitManager mgr) {
-            return mgr.caches();
+        if (state != null) {
+            if (state.runtimeHost instanceof ServerJitManager mgr && !mgr.isClosed()) {
+                return mgr.caches();
+            }
+            if (state.runtimeHost instanceof TieredCallSiteRuntime<?, ?> rt) {
+                ServerJitManager mgr = ServerJitManager.forRuntime(rt);
+                if (mgr != null) return mgr.caches();
+            }
         }
         return forLevel(level);
     }
