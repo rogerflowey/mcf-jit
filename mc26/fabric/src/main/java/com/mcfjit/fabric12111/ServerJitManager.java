@@ -282,6 +282,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     private final MinecraftServer server;
     private final TieredCallSiteRuntime<ServerLevel, Entity> runtime;
     private final McfJitPredicateFastPathProvider predicateFastPathProvider;
+    private final PredicateRuntimeBridge.ServerPredicateCaches predicateCaches =
+            PredicateRuntimeBridge.createServerCaches();
     private final AtomicLong generationSeq = new AtomicLong(1);
     private volatile ServerGeneration activeGeneration;
 
@@ -393,6 +395,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     @Nullable public ServerFunctionLibrary library() { return activeGeneration.library(); }
     public TieredCallSiteRuntime<ServerLevel, Entity> runtime() { return runtime; }
     public McfJitPredicateFastPathProvider predicateFastPathProvider() { return predicateFastPathProvider; }
+    PredicateRuntimeBridge.ServerPredicateCaches predicateCaches() { return predicateCaches; }
 
     public boolean isEnabled() { return runtime.isEnabled(); }
     public boolean isClosed() { return runtime.isClosed(); }
@@ -458,6 +461,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         this.activeGeneration = newGen;
         this.runtime.reload(new Mc26LazyFunctionProvider(this, newGen));
         this.predicateFastPathProvider.clearCaches();
+        this.predicateCaches.clear();
         Mc12111RuntimeOps.clearCaches();
     }
 
@@ -480,6 +484,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         this.runtime.close();
         this.compiledSlotKeys.clear();
         this.predicateFastPathProvider.clearCaches();
+        this.predicateCaches.clear();
         this.activeStack.get().clear();
         ServerGeneration gen = this.activeGeneration;
         if (gen != null) {
@@ -609,15 +614,20 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             return ExecOutcome.PRE_EXEC_FALLBACK;
         }
 
+        boolean slotCompiled = (tier == TieredCallSiteRuntime.Tier.TIER_1_COMPILED
+                || tier == TieredCallSiteRuntime.Tier.TIER_2_SPECIALIZED);
         Object[] boundArgs = null;
         if (isMacroCall) {
-            List<MacroParamSchema> schema = activeGeneration.macroParamSchemas().get(fnId);
+            List<MacroParamSchema> schema = resolveMacroParamSchema(fnId, slotCompiled);
             if (schema != null) {
                 boundArgs = bindCompoundToMacroArgsStrict(schema, macroArgsTag);
                 if (boundArgs == null) {
                     tier0VanillaInvocations.incrementAndGet();
                     return ExecOutcome.PRE_EXEC_FALLBACK;
                 }
+            } else if (slotCompiled) {
+                tier0VanillaInvocations.incrementAndGet();
+                return ExecOutcome.PRE_EXEC_FALLBACK;
             }
         }
 
@@ -757,15 +767,19 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             return ExecOutcome.PRE_EXEC_FALLBACK;
         }
 
+        boolean slotCompiled = (fastTier == TieredCallSiteRuntime.Tier.TIER_1_COMPILED
+                || fastTier == TieredCallSiteRuntime.Tier.TIER_2_SPECIALIZED);
         Object[] boundArgs = null;
         if (targetIsMacro) {
             if (!hasArgs) return ExecOutcome.PRE_EXEC_FALLBACK;
-            List<MacroParamSchema> schema = activeGeneration.macroParamSchemas().get(fnId);
+            List<MacroParamSchema> schema = resolveMacroParamSchema(fnId, slotCompiled);
             if (schema != null) {
                 boundArgs = bindCompoundToMacroArgsStrict(schema, macroArgsTag);
                 if (boundArgs == null) {
                     return ExecOutcome.PRE_EXEC_FALLBACK;
                 }
+            } else if (slotCompiled) {
+                return ExecOutcome.PRE_EXEC_FALLBACK;
             }
         }
         if (state.remainingQuota <= 0) {
@@ -1295,8 +1309,23 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         return resolveTagTargetIds(this.activeGeneration, tagId);
     }
 
+    @Nullable
+    private List<MacroParamSchema> resolveMacroParamSchema(ResourceId fnId, boolean slotCompiled) {
+        List<MacroParamSchema> compiled = runtime.compiledMacroParams(fnId);
+        if (compiled != null) {
+            return compiled;
+        }
+        if (slotCompiled) {
+            return null;
+        }
+        return activeGeneration.macroParamSchemas().get(fnId);
+    }
+
     List<String> macroParamNamesFor(ResourceId fnId) {
-        List<MacroParamSchema> schema = activeGeneration.macroParamSchemas().get(fnId);
+        List<MacroParamSchema> schema = runtime.compiledMacroParams(fnId);
+        if (schema == null) {
+            schema = activeGeneration.macroParamSchemas().get(fnId);
+        }
         if (schema != null && !schema.isEmpty()) {
             List<String> names = new ArrayList<>(schema.size());
             for (int i = 0; i < schema.size(); i++) {
@@ -1317,6 +1346,10 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
 
     void registerMacroParamSchemaForTest(ResourceId fnId, List<MacroParamSchema> schema) {
         activeGeneration.macroParamSchemas().put(fnId, schema);
+    }
+
+    void clearMacroParamCacheForTest() {
+        activeGeneration.macroParamSchemas().clear();
     }
 
     private static List<ResourceId> resolveTagTargetIds(ServerGeneration gen, ResourceId tagId) {

@@ -72,9 +72,25 @@ public final class NbtRuntimeOps {
     // ---- BridgeDomain.NBT Public Static ABI Methods ----
 
     public static boolean storageExists(ServerLevel level, Object nsObj, Object pathObj) {
-        Identifier id = BlockRuntimeOps.toIdentifier((ResourceId) nsObj);
+        if (level == null || level.getServer() == null
+                || !(nsObj instanceof ResourceId ns)
+                || !(pathObj instanceof CompiledPath path)) {
+            return false;
+        }
+        Identifier id = BlockRuntimeOps.toIdentifier(ns);
         CompoundTag root = level.getServer().getCommandStorage().get(id);
-        return readMcTagPath(root, (CompiledPath) pathObj) != null;
+        return readMcTagPath(root, path) != null;
+    }
+
+    public static int storageDataCount(ServerLevel level, Object storageIdObj, Object compiledPathObj) {
+        if (level == null || level.getServer() == null
+                || !(storageIdObj instanceof ResourceId ns)
+                || !(compiledPathObj instanceof CompiledPath path)) {
+            return 0;
+        }
+        Identifier id = BlockRuntimeOps.toIdentifier(ns);
+        CompoundTag root = level.getServer().getCommandStorage().get(id);
+        return countMcTagPath(root, path);
     }
 
     @SuppressWarnings("unchecked")
@@ -285,7 +301,8 @@ public final class NbtRuntimeOps {
         StorageOpKind op = STORAGE_OP_VALUES[opOrd];
         UUID savedUuid = e.getUUID();
 
-        String dstKey = TurboConfig.isNbtFilterEnabled() ? extractTopLevelKey(path) : null;
+        String dstKey = TurboConfig.isNbtFilterEnabled(level != null ? level.getServer() : null)
+                ? extractTopLevelKey(path) : null;
         if (dstKey != null) {
             CompoundTag partialDst = EntityNbtFilterBridge.saveForTopKey(e, dstKey);
             boolean changed = modifyMcTagPath(partialDst, path, op, val, insertIdx);
@@ -339,7 +356,8 @@ public final class NbtRuntimeOps {
         }
         CompiledPath path = (CompiledPath) pathObj;
         UUID savedUuid = e.getUUID();
-        String dstKey = TurboConfig.isNbtFilterEnabled() ? extractTopLevelKey(path) : null;
+        String dstKey = TurboConfig.isNbtFilterEnabled(level != null ? level.getServer() : null)
+                ? extractTopLevelKey(path) : null;
         if (dstKey != null) {
             CompoundTag partialDst = EntityNbtFilterBridge.saveForTopKey(e, dstKey);
             boolean changed = removeMcTagPath(partialDst, path);
@@ -683,6 +701,20 @@ public final class NbtRuntimeOps {
 
     // ---- MC NBT Path Traversal ----
 
+    static int countMcTagPath(CompoundTag root, CompiledPath path) {
+        if (root == null) return 0;
+        if (path == null || path.isEmpty()) return 1;
+        if (hasComplexSegment(path)) {
+            try {
+                NbtPathArgument.NbtPath p = getCachedNbtPath(path.rawPath());
+                return p.get(root).size();
+            } catch (Exception e) {
+                return 0;
+            }
+        }
+        return readMcTagPath(root, path) != null ? 1 : 0;
+    }
+
     static Tag readMcTagPath(CompoundTag root, CompiledPath path) {
         if (root == null) return null;
         if (path == null || path.isEmpty()) return root;
@@ -713,6 +745,16 @@ public final class NbtRuntimeOps {
                     int pos = idx.index() < 0 ? a.length + idx.index() : idx.index();
                     if (pos < 0 || pos >= a.length) return null;
                     cur = IntTag.valueOf(a[pos]);
+                } else if (cur instanceof ByteArrayTag arr) {
+                    byte[] a = arr.getAsByteArray();
+                    int pos = idx.index() < 0 ? a.length + idx.index() : idx.index();
+                    if (pos < 0 || pos >= a.length) return null;
+                    cur = ByteTag.valueOf(a[pos]);
+                } else if (cur instanceof LongArrayTag arr) {
+                    long[] a = arr.getAsLongArray();
+                    int pos = idx.index() < 0 ? a.length + idx.index() : idx.index();
+                    if (pos < 0 || pos >= a.length) return null;
+                    cur = LongTag.valueOf(a[pos]);
                 } else {
                     return null;
                 }

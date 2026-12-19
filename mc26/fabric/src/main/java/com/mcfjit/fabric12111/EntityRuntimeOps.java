@@ -424,6 +424,32 @@ public final class EntityRuntimeOps {
         return NbtRuntimeOps.readMcTagPath(partial, path) != null;
     }
 
+    public static int entityDataCount(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object entityRefObj,
+            Object compiledPathObj
+    ) {
+        if (level == null || !(entityRefObj instanceof EntityRef ref) || !(compiledPathObj instanceof CompiledPath path)) {
+            return 0;
+        }
+        Entity e;
+        if (ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal) {
+            e = exec;
+        } else if (ref instanceof EntityRef.SingleSelector ss) {
+            List<Entity> list = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, ss.selector(), false);
+            e = list.size() == 1 ? list.get(0) : null;
+        } else {
+            e = SelectorRuntimeOps.resolveEntityRef(ref, level, exec, x, y, z, null, List.of());
+        }
+        if (e == null) return 0;
+        Boolean fast = NbtRuntimeOps.tryFastEntityDataExists(e, path);
+        if (fast != null) return fast ? 1 : 0;
+        CompoundTag partial = NbtRuntimeOps.saveEntityForDataExists(e, path);
+        return NbtRuntimeOps.countMcTagPath(partial, path);
+    }
+
     static boolean teleportEntityInternal(
             Entity target, ServerLevel level, double tx, double ty, double tz, float yaw, float pitch
     ) {

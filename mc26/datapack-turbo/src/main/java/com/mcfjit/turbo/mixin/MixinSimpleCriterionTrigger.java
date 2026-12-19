@@ -7,6 +7,7 @@ import com.llamalad7.mixinextras.sugar.Share;
 import com.llamalad7.mixinextras.sugar.ref.LocalBooleanRef;
 import com.llamalad7.mixinextras.sugar.ref.LocalRef;
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.advancement.IndexedCriterionTrigger;
 import com.mcfjit.turbo.advancement.TriggerEvalCache;
 import com.mcfjit.turbo.advancement.TriggerIndex;
@@ -105,7 +106,7 @@ public abstract class MixinSimpleCriterionTrigger<T extends SimpleCriterionTrigg
             Predicate<T> testTrigger,
             Operation<Void> original
     ) {
-        if (!TurboConfig.isAdvancementIndexEnabled()) {
+        if (!TurboConfig.isAdvancementIndexEnabled(TurboServerAccess.serverOf(player))) {
             original.call(player, testTrigger);
             return;
         }
@@ -138,7 +139,7 @@ public abstract class MixinSimpleCriterionTrigger<T extends SimpleCriterionTrigg
             @Share("dpturboCacheOpened") LocalBooleanRef openedRef
     ) {
         LootContext ctx = original.call(player, entity);
-        if (TurboConfig.isAdvancementIndexEnabled()) {
+        if (TurboConfig.isAdvancementIndexEnabled(TurboServerAccess.serverOf(player))) {
             prevRef.set(TriggerEvalCache.open(player.level(), ctx));
             openedRef.set(true);
         }
@@ -159,10 +160,10 @@ public abstract class MixinSimpleCriterionTrigger<T extends SimpleCriterionTrigg
             Operation<Boolean> original,
             @Local Optional<Holder<LootItemCondition>> playerOpt
     ) {
-        if (TurboConfig.isAdvancementIndexEnabled()
-                && playerOpt != null
+        if (playerOpt != null
                 && playerOpt.isPresent()
-                && ctxObj instanceof LootContext ctx) {
+                && ctxObj instanceof LootContext ctx
+                && TurboConfig.isAdvancementIndexEnabled(TurboServerAccess.serverOf(ctx))) {
             return TriggerCompat.testConditionHolder(playerOpt.get(), ctx);
         }
         return original.call(instance, ctxObj);

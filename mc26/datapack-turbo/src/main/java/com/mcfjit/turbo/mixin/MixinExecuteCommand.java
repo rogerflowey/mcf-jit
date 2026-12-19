@@ -4,6 +4,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
 import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
 import net.minecraft.commands.arguments.NbtPathArgument;
@@ -35,7 +36,8 @@ public abstract class MixinExecuteCommand {
             Operation<CompoundTag> original,
             @Local(argsOnly = true) NbtPathArgument.NbtPath path
     ) {
-        if (TurboConfig.isNbtFilterEnabled() && instance instanceof AccessorEntityDataAccessor entityAcc) {
+        if (instance instanceof AccessorEntityDataAccessor entityAcc
+                && TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entityAcc.dpturbo$getEntity()))) {
             Set<String> keys = EntityNbtFilterBridge.extractTopLevelKeysForMatch(path);
             if (keys != null) {
                 return EntityNbtFilterBridge.saveForMatchKeys(entityAcc.dpturbo$getEntity(), keys);

@@ -1,6 +1,7 @@
 package com.mcfjit.turbo.nbt;
 
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
 import com.mojang.brigadier.StringReader;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
@@ -151,7 +152,7 @@ public final class EntityNbtFilterBridge {
      * or falls back cleanly to {@link #saveUnfiltered(Entity)}.
      */
     public static CompoundTag saveForTopKey(Entity entity, @Nullable String topKey) {
-        if (topKey != null && TurboConfig.isNbtFilterEnabled()) {
+        if (topKey != null && TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
             TurboStats.recordNbtFilteredRead();
             return saveFilteredSingle(entity, topKey);
         }
@@ -172,7 +173,7 @@ public final class EntityNbtFilterBridge {
      * (used by {@code MixinExecuteCommand} to avoid re-inspecting {@code NbtPath}).
      */
     public static CompoundTag saveForMatchKeys(Entity entity, Set<String> keys) {
-        if (!TurboConfig.isNbtFilterEnabled()) {
+        if (!TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
             return saveUnfiltered(entity);
         }
         TurboStats.recordNbtFilteredRead();
@@ -191,7 +192,7 @@ public final class EntityNbtFilterBridge {
      * for {@code execute if/unless data entity} existence/matching checks.
      */
     public static CompoundTag saveForMatchPath(Entity entity, @Nullable NbtPathArgument.NbtPath path) {
-        if (!TurboConfig.isNbtFilterEnabled()) {
+        if (!TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
             return saveUnfiltered(entity);
         }
         Set<String> keys = extractTopLevelKeysForMatch(path);
@@ -203,10 +204,11 @@ public final class EntityNbtFilterBridge {
 
     /**
      * Saves a filtered subset of top-level keys for entity read operations (e.g. macro parameter binding)
-     * when {@link TurboConfig#isNbtFilterEnabled()} is enabled, or falls back to {@link #saveUnfiltered(Entity)}.
+     * when {@link TurboConfig#isNbtFilterEnabled(net.minecraft.server.MinecraftServer)} is enabled,
+     * or falls back to {@link #saveUnfiltered(Entity)}.
      */
     public static CompoundTag saveFilteredForRead(Entity entity, Set<String> wantedKeys) {
-        if (!TurboConfig.isNbtFilterEnabled()) {
+        if (!TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
             return saveUnfiltered(entity);
         }
         TurboStats.recordNbtFilteredRead();
@@ -232,7 +234,7 @@ public final class EntityNbtFilterBridge {
      * {@link NbtPredicate#matches(Entity)} while only serializing top-level keys present in {@code expected}.
      */
     public static boolean matchesNbtPredicate(Entity entity, CompoundTag expected) {
-        if (!TurboConfig.isNbtFilterEnabled()) {
+        if (!TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
             return NbtUtils.compareNbt(expected, saveUnfiltered(entity), true);
         }
         int size = expected.size();
@@ -249,7 +251,7 @@ public final class EntityNbtFilterBridge {
      * Hot single-key predicate matching overload avoiding repeated key-set iteration.
      */
     public static boolean matchesNbtPredicateSingle(Entity entity, CompoundTag expected, String singleKey) {
-        if (!TurboConfig.isNbtFilterEnabled()) {
+        if (!TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
             return NbtUtils.compareNbt(expected, saveUnfiltered(entity), true);
         }
         TurboStats.recordNbtFilteredPredicate();
@@ -261,7 +263,7 @@ public final class EntityNbtFilterBridge {
      * Hot multi-key predicate matching overload using a pre-captured immutable wanted key set.
      */
     public static boolean matchesNbtPredicateMulti(Entity entity, CompoundTag expected, Set<String> wantedKeys) {
-        if (!TurboConfig.isNbtFilterEnabled()) {
+        if (!TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
             return NbtUtils.compareNbt(expected, saveUnfiltered(entity), true);
         }
         TurboStats.recordNbtFilteredPredicate();

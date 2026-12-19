@@ -754,7 +754,7 @@ public final class SelectorRuntimeOps {
             List<Entity> out
     ) {
         boolean handledByIndex = false;
-        if (TurboConfig.isEntityIndexEnabled()) {
+        if (TurboConfig.isEntityIndexEnabled(searchLevel != null ? searchLevel.getServer() : null)) {
             EntityIndexAccess idx = EntityIndexRegistry.get(searchLevel);
             if (idx != null && idx.isActive()) {
                 if (positiveType != null) {
@@ -840,7 +840,7 @@ public final class SelectorRuntimeOps {
         if (remainingCap <= 0) return 0;
         int found = 0;
         boolean handledByIndex = false;
-        if (TurboConfig.isEntityIndexEnabled()) {
+        if (TurboConfig.isEntityIndexEnabled(searchLevel != null ? searchLevel.getServer() : null)) {
             EntityIndexAccess idx = EntityIndexRegistry.get(searchLevel);
             if (idx != null && idx.isActive()) {
                 if (positiveType != null) {

@@ -4,6 +4,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
 import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
 import net.minecraft.commands.arguments.NbtPathArgument;
@@ -35,7 +36,8 @@ public abstract class MixinDataCommands {
             Operation<CompoundTag> original,
             @Local(argsOnly = true) NbtPathArgument.NbtPath path
     ) {
-        if (TurboConfig.isNbtFilterEnabled() && instance instanceof AccessorEntityDataAccessor entityAcc) {
+        if (instance instanceof AccessorEntityDataAccessor entityAcc
+                && TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entityAcc.dpturbo$getEntity()))) {
             String topKey = EntityNbtFilterBridge.extractTopLevelKey(path);
             if (topKey != null) {
                 return EntityNbtFilterBridge.saveForTopKey(entityAcc.dpturbo$getEntity(), topKey);
@@ -61,7 +63,8 @@ public abstract class MixinDataCommands {
             Operation<CompoundTag> original,
             @Local NbtPathArgument.NbtPath path
     ) {
-        if (TurboConfig.isNbtFilterEnabled() && instance instanceof AccessorEntityDataAccessor entityAcc) {
+        if (instance instanceof AccessorEntityDataAccessor entityAcc
+                && TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entityAcc.dpturbo$getEntity()))) {
             String topKey = EntityNbtFilterBridge.extractTopLevelKey(path);
             if (topKey != null) {
                 return EntityNbtFilterBridge.saveForTopKey(entityAcc.dpturbo$getEntity(), topKey);

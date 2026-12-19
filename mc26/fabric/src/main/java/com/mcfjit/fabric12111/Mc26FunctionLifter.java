@@ -85,10 +85,7 @@ public final class Mc26FunctionLifter {
             return liftPlainTextFunction(fnId, ptf, unpacker, opts);
         }
         if (mcFn instanceof MacroFunction<CommandSourceStack> mf) {
-            IrFunction lifted = liftMacroFunction(fnId, mf, server, unpacker, opts, polyMacroRegistrar);
-            if (lifted != null) {
-                return lifted;
-            }
+            return liftMacroFunction(fnId, mf, server, unpacker, opts, polyMacroRegistrar);
         }
         // Safe fallback for custom/non-Vanilla CommandFunction implementations (or headless tests)
         if (capturedFallbackLines != null) {
@@ -117,19 +114,27 @@ public final class Mc26FunctionLifter {
             BrigadierToIrLifter.LiftOptions opts
     ) {
         List<UnboundEntryAction<CommandSourceStack>> rawEntries = ptf.entries();
+        if (rawEntries == null) {
+            return null;
+        }
         List<BrigadierToIrLifter.FunctionEntry<CommandSourceStack>> entries = new ArrayList<>(rawEntries.size());
         IdentityHashMap<EntitySelector, String> capturedSelectors = null;
         int line = 1;
         for (UnboundEntryAction<CommandSourceStack> action : rawEntries) {
             ContextChain<CommandSourceStack> chain = extractContextChain(action);
-            if (chain != null) {
-                capturedSelectors = captureSelectorsFromChain(chain, capturedSelectors);
-                String rawInput = extractCommandInput(action);
-                if (rawInput == null) {
-                    rawInput = chain.getTopContext().getInput();
-                }
-                entries.add(new BrigadierToIrLifter.FunctionEntry.PlainCommand<>(chain, action, rawInput, line));
+            if (chain == null) {
+                // Fail closed: custom/non-BuildContexts UnboundEntryAction must NEVER be dropped!
+                return null;
             }
+            capturedSelectors = captureSelectorsFromChain(chain, capturedSelectors);
+            String rawInput = extractCommandInput(action);
+            if (rawInput == null && chain.getTopContext() != null) {
+                rawInput = chain.getTopContext().getInput();
+            }
+            if (rawInput == null) {
+                return null;
+            }
+            entries.add(new BrigadierToIrLifter.FunctionEntry.PlainCommand<>(chain, action, rawInput, line));
             line++;
         }
         if (capturedSelectors != null) {
@@ -260,38 +265,47 @@ public final class Mc26FunctionLifter {
             UnboundEntryAction<?> plainAction = extractPlainEntryAction(rawEntry);
             if (plainAction != null) {
                 ContextChain<Object> chain = (ContextChain<Object>) (ContextChain<?>) extractContextChain(plainAction);
-                if (chain != null) {
-                    capturedSelectors = captureSelectorsFromChain(chain, capturedSelectors);
-                    String rawInput = extractCommandInput(plainAction);
-                    if (rawInput == null) rawInput = chain.getTopContext().getInput();
-                    entries.add(new BrigadierToIrLifter.FunctionEntry.PlainCommand<>(chain, plainAction, rawInput, line));
+                if (chain == null) {
+                    // Fail closed: custom/non-BuildContexts UnboundEntryAction must NEVER be dropped!
+                    return null;
                 }
+                capturedSelectors = captureSelectorsFromChain(chain, capturedSelectors);
+                String rawInput = extractCommandInput(plainAction);
+                if (rawInput == null && chain.getTopContext() != null) {
+                    rawInput = chain.getTopContext().getInput();
+                }
+                if (rawInput == null) {
+                    return null;
+                }
+                entries.add(new BrigadierToIrLifter.FunctionEntry.PlainCommand<>(chain, plainAction, rawInput, line));
                 line++;
                 continue;
             }
             StringTemplate st = extractMacroEntryTemplate(rawEntry);
-            if (st != null) {
-                String rawTemplate = reconstructRawTemplate(st);
-                Optional<TemplateContextChain<Object>> parsed = Optional.empty();
-                if (dispatcher != null) {
-                    parsed = ((TemplateCommandParser) TEMPLATE_PARSER).parse(
-                            (CommandDispatcher<Object>) dispatcher, rawTemplate, compileSource, unpacker);
-                }
-                if (parsed.isPresent()) {
-                    TemplateContextChain<Object> tc = parsed.get();
-                    capturedSelectors = captureSelectorsFromTemplateChain(tc, capturedSelectors);
-                    entries.add(new BrigadierToIrLifter.FunctionEntry.TemplateCommand<>(tc, rawTemplate, line));
-                } else {
-                    // Structural / keyword macro: register bounded PolymorphicMacroCache if structural var exists
-                    if (dispatcher != null && polyMacroRegistrar != null) {
-                        Optional<PolymorphicMacroCache<Object>> poly = PolymorphicMacroCache.createAuto(
-                                (CommandDispatcher<Object>) dispatcher, rawTemplate, compileSource, unpacker);
-                        poly.ifPresent(cache -> polyMacroRegistrar.accept(rawTemplate, cache));
-                    }
-                    entries.add(new BrigadierToIrLifter.FunctionEntry.DynamicMacroLine<>(rawTemplate, st.variables(), line));
-                }
-                line++;
+            if (st == null) {
+                // Fail closed: unrecognized/mod-supplied MacroFunction.Entry must NEVER be dropped!
+                return null;
             }
+            String rawTemplate = reconstructRawTemplate(st);
+            Optional<TemplateContextChain<Object>> parsed = Optional.empty();
+            if (dispatcher != null) {
+                parsed = ((TemplateCommandParser) TEMPLATE_PARSER).parse(
+                        (CommandDispatcher<Object>) dispatcher, rawTemplate, compileSource, unpacker);
+            }
+            if (parsed.isPresent()) {
+                TemplateContextChain<Object> tc = parsed.get();
+                capturedSelectors = captureSelectorsFromTemplateChain(tc, capturedSelectors);
+                entries.add(new BrigadierToIrLifter.FunctionEntry.TemplateCommand<>(tc, rawTemplate, line));
+            } else {
+                // Structural / keyword macro: register bounded PolymorphicMacroCache if structural var exists
+                if (dispatcher != null && polyMacroRegistrar != null) {
+                    Optional<PolymorphicMacroCache<Object>> poly = PolymorphicMacroCache.createAuto(
+                            (CommandDispatcher<Object>) dispatcher, rawTemplate, compileSource, unpacker);
+                    poly.ifPresent(cache -> polyMacroRegistrar.accept(rawTemplate, cache));
+                }
+                entries.add(new BrigadierToIrLifter.FunctionEntry.DynamicMacroLine<>(rawTemplate, st.variables(), line));
+            }
+            line++;
         }
         IrFunction lifted;
         if (capturedSelectors != null) {

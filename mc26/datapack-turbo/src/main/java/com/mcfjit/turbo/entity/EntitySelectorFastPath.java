@@ -1,6 +1,7 @@
 package com.mcfjit.turbo.entity;
 
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.TagKey;
@@ -86,7 +87,7 @@ public final class EntitySelectorFastPath {
             @Nullable Set<String> positiveTags,
             int limit
     ) {
-        if (!TurboConfig.isEntityIndexEnabled()) {
+        if (!TurboConfig.isEntityIndexEnabled(TurboServerAccess.serverOf(level))) {
             return false;
         }
         if (!(level instanceof IndexedServerLevel indexedLevel)) {

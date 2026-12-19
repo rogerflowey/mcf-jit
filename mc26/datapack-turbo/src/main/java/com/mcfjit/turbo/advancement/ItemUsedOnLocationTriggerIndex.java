@@ -1,6 +1,7 @@
 package com.mcfjit.turbo.advancement;
 
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
 import com.mcfjit.turbo.common.AbstractTriggerIndex;
 import com.mcfjit.turbo.common.HolderSetBucket;
@@ -49,7 +50,7 @@ public final class ItemUsedOnLocationTriggerIndex
     }
 
     public boolean dispatch(ServerPlayer player, BlockPos pos, ItemInstance stack) {
-        if (!TurboConfig.isAdvancementIndexEnabled()) {
+        if (!TurboConfig.isAdvancementIndexEnabled(TurboServerAccess.serverOf(player))) {
             return false;
         }
         PlayerAdvancements pa = player.getAdvancements();
