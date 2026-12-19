@@ -1,5 +1,6 @@
 package com.mcfjit.ir.pass;
 
+import com.mcfjit.ir.analysis.AnalysisManager;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
 import com.mcfjit.ir.model.*;
 
@@ -25,6 +26,11 @@ public final class ConditionCostReorderPass implements IrPass {
 
     @Override
     public IrPack run(IrPack pack) {
+        return run(pack, null);
+    }
+
+    @Override
+    public IrPack run(IrPack pack, AnalysisManager analyses) {
         EffectAnalyzer effects = null;
         Map<ResourceId, IrFunction> out = new LinkedHashMap<>();
         boolean anyCandidate = false;
@@ -34,7 +40,9 @@ public final class ConditionCostReorderPass implements IrPass {
                 out.put(e.getKey(), fn);
                 continue;
             }
-            if (effects == null) effects = new EffectAnalyzer(pack);
+            if (effects == null) {
+                effects = analyses != null ? analyses.effects(pack) : new EffectAnalyzer(pack);
+            }
             anyCandidate = true;
             out.put(e.getKey(), fn.withBody(transformRegion(fn.body(), effects)));
         }
@@ -102,46 +110,49 @@ public final class ConditionCostReorderPass implements IrPass {
     }
 
     public static int exprCost(Expr expr) {
-        if (expr instanceof Expr.Const) return 0;
-        if (expr instanceof Expr.MacroArg) return 1;
-        if (expr instanceof Expr.Load ld) {
-            StateLoc loc = ld.loc();
-            if (loc instanceof StateLoc.Local) return 0;
-            if (loc instanceof StateLoc.Ctx || loc instanceof StateLoc.Score) return 1;
-            if (loc instanceof StateLoc.EntityField
-                    || loc instanceof StateLoc.EntityTag || loc instanceof StateLoc.Bossbar) return 5;
-            if (loc instanceof StateLoc.Storage) return 25;
-            if (loc instanceof StateLoc.Block) return 15;
-            if (loc instanceof StateLoc.BlockPath) return 90;
-            if (loc instanceof StateLoc.EntityPath ep) return entityPathCost(ep);
-            throw new IllegalStateException("Unhandled StateLoc: " + loc);
-        }
-        if (expr instanceof Expr.HasState hs) {
-            StateLoc loc = hs.loc();
-            if (loc instanceof StateLoc.Score) return 1;
-            if (loc instanceof StateLoc.Storage) return 25;
-            if (loc instanceof StateLoc.BlockPath) return 90;
-            if (loc instanceof StateLoc.EntityPath ep) return entityPathCost(ep);
-            return 1;
-        }
-        if (expr instanceof Expr.Unary u) return exprCost(u.operand());
-        if (expr instanceof Expr.Binary b) {
-            return Math.max(exprCost(b.lhs()), exprCost(b.rhs()));
-        }
-        if (expr instanceof Expr.InRange ir) return exprCost(ir.value());
-        if (expr instanceof Expr.LocalDir) return 4;
-        if (expr instanceof Expr.Vec3 v) return exprCost(v.x()) + exprCost(v.y()) + exprCost(v.z());
-        if (expr instanceof Expr.NbtTemplate) return 10;
-        if (expr instanceof Expr.Query q) {
-            if (q.desc().equals(OpRegistry.ENTITY_COUNT)
-                    && !q.args().isEmpty()
-                    && q.args().get(0) instanceof Expr.Const c
-                    && c.value() instanceof SelectorPlan sp) {
-                return selectorQueryCost(sp);
+        return switch (expr) {
+            case Expr.Const ignored -> 0;
+            case Expr.MacroArg ignored -> 1;
+            case Expr.Load ld -> switch (ld.loc()) {
+                case StateLoc.Local ignored -> 0;
+                case StateLoc.Ctx ignored -> 1;
+                case StateLoc.Score ignored -> 1;
+                case StateLoc.EntityField ignored -> 5;
+                case StateLoc.EntityTag ignored -> 5;
+                case StateLoc.Bossbar ignored -> 5;
+                case StateLoc.Block ignored -> 15;
+                case StateLoc.Storage ignored -> 25;
+                case StateLoc.BlockPath ignored -> 90;
+                case StateLoc.EntityPath ep -> entityPathCost(ep);
+            };
+            case Expr.HasState hs -> switch (hs.loc()) {
+                case StateLoc.Local ignored -> 0;
+                case StateLoc.Ctx ignored -> 1;
+                case StateLoc.Score ignored -> 1;
+                case StateLoc.EntityField ignored -> 1;
+                case StateLoc.EntityTag ignored -> 1;
+                case StateLoc.Block ignored -> 1;
+                case StateLoc.Bossbar ignored -> 1;
+                case StateLoc.Storage ignored -> 25;
+                case StateLoc.BlockPath ignored -> 90;
+                case StateLoc.EntityPath ep -> entityPathCost(ep);
+            };
+            case Expr.Unary u -> exprCost(u.operand());
+            case Expr.Binary b -> Math.max(exprCost(b.lhs()), exprCost(b.rhs()));
+            case Expr.InRange ir -> exprCost(ir.value());
+            case Expr.LocalDir ignored -> 4;
+            case Expr.Vec3 v -> exprCost(v.x()) + exprCost(v.y()) + exprCost(v.z());
+            case Expr.NbtTemplate ignored -> 10;
+            case Expr.Query q -> {
+                if (q.desc().equals(OpRegistry.ENTITY_COUNT)
+                        && !q.args().isEmpty()
+                        && q.args().get(0) instanceof Expr.Const c
+                        && c.value() instanceof SelectorPlan sp) {
+                    yield selectorQueryCost(sp);
+                }
+                yield q.desc().queryCost();
             }
-            return q.desc().queryCost();
-        }
-        throw new IllegalStateException("Unhandled Expr: " + expr);
+        };
     }
 
     private static int entityPathCost(StateLoc.EntityPath ep) {

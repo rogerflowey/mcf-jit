@@ -104,7 +104,7 @@ public final class SelectorAliasAnalysis {
         int flags = selector.extraFilterFlags();
         // Predicate, advancements, or unrecognized opaque filters may depend on any mutable state.
         if ((flags & (SelectorPlan.FILTER_PREDICATE | SelectorPlan.FILTER_ADVANCEMENTS | SelectorPlan.FILTER_OPAQUE)) != 0) {
-            if (!bodyEffects.isSideEffectFree()) return true;
+            if (bodyEffects.mutatesState()) return true;
         }
 
         // NBT filter reads arbitrary entity NBT fields and tags!
@@ -139,7 +139,7 @@ public final class SelectorAliasAnalysis {
             return true;
         }
         if (selector.namedTarget() != null && selector.base() != SelectorPlan.SelectorBase.NAMED_ENTITY
-                && (ent.writeFieldMask() & EntityFieldId.CUSTOM_MERGE.bitMask()) != 0L) {
+                && (ent.writeFieldMask() & EntityFieldId.CUSTOM_MERGE.singleBit()) != 0L) {
             return true;
         }
 
@@ -197,8 +197,7 @@ public final class SelectorAliasAnalysis {
             return false;
         }
 
-        if (firstEffects.opaqueWorldBarrier() || secondEffects.opaqueWorldBarrier()) return false;
-        if (firstEffects.mayReturn() || secondEffects.mayReturn()) return false;
+        if (firstEffects.conflictsCrossEntity(secondEffects)) return false;
 
         if (first.relation() != null) {
             if (mutatesRelationMembership(first.relation(), firstEffects)
@@ -210,19 +209,7 @@ public final class SelectorAliasAnalysis {
             if (requiresSnapshot(second.selector(), null, secondEffects)) return false;
         }
 
-        if (firstEffects.scores().conflictsCrossEntity(secondEffects.scores())) return false;
-        if (firstEffects.storage().conflictsWith(secondEffects.storage())) return false;
-
-        if ((firstEffects.writesBlocks() && (secondEffects.readsBlocks() || secondEffects.writesBlocks()))
-                || (secondEffects.writesBlocks() && firstEffects.readsBlocks())) {
-            return false;
-        }
-
         EntityEffect e1 = firstEffects.entities();
-        EntityEffect e2 = secondEffects.entities();
-        if (e1.touchesNonSelfEntities() || e2.touchesNonSelfEntities()) {
-            return false;
-        }
 
         // If first mutates any Ctx slot (other than EXECUTOR which second rebinds if it's `as`)
         // that second reads live-in, check that first doesn't clobber second's expected outer Ctx.

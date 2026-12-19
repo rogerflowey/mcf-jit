@@ -73,18 +73,19 @@ public sealed interface NbtValue permits
      * Vanilla {@code data get} integer result when scaling/reading an NBT tag.
      */
     default int dataGetResult(double scale) {
-        if (this instanceof NbtByte b) return (int) Math.floor(b.value() * scale);
-        if (this instanceof NbtShort s) return (int) Math.floor(s.value() * scale);
-        if (this instanceof NbtInt i) return (int) Math.floor(i.value() * scale);
-        if (this instanceof NbtLong l) return (int) Math.floor(l.value() * scale);
-        if (this instanceof NbtFloat f) return (int) Math.floor(f.value() * scale);
-        if (this instanceof NbtDouble d) return (int) Math.floor(d.value() * scale);
-        if (this instanceof NbtString s) return s.value().length();
-        if (this instanceof NbtList l) return l.elements().size();
-        if (this instanceof NbtCompound c) return c.entries().size();
-        if (this instanceof NbtIntArray a) return a.values().length;
-        if (this instanceof NbtDoubleArray a) return a.values().length;
-        throw new IllegalStateException("Unhandled NbtValue: " + this);
+        return switch (this) {
+            case NbtByte b -> (int) Math.floor(b.value() * scale);
+            case NbtShort s -> (int) Math.floor(s.value() * scale);
+            case NbtInt i -> (int) Math.floor(i.value() * scale);
+            case NbtLong l -> (int) Math.floor(l.value() * scale);
+            case NbtFloat f -> (int) Math.floor(f.value() * scale);
+            case NbtDouble d -> (int) Math.floor(d.value() * scale);
+            case NbtString s -> s.value().length();
+            case NbtList l -> l.elements().size();
+            case NbtCompound c -> c.entries().size();
+            case NbtIntArray a -> a.values().length;
+            case NbtDoubleArray a -> a.values().length;
+        };
     }
 
     record NbtByte(byte value) implements NbtValue {

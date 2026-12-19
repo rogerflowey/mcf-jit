@@ -1,19 +1,28 @@
 package com.mcfjit.ir.analysis;
 
+import com.mcfjit.ir.model.EntityFieldId;
+import com.mcfjit.ir.model.ScoreSlot;
 import com.mcfjit.ir.model.StateLoc;
 
+import java.util.Collections;
 import java.util.Objects;
+import java.util.Set;
 
 /**
- * 6-domain orthogonal effect lattice for Orthogonal IR v2 analyses and optimization legality:
+ * Closed, compositional orthogonal effect lattice for Orthogonal IR v2 analyses and optimization legality:
  * <ol>
  *   <li>5D Execution context ({@code ctxReadMask}, {@code ctxWriteMask})</li>
  *   <li>Scoreboards ({@link ScoreEffect}: {@code dummy} vs {@code criterion})</li>
  *   <li>Command storage ({@link StorageEffect}: keyed by {@code (ns, topKey)})</li>
  *   <li>Entities ({@link EntityEffect}: {@code typeMask x tagSet x fieldMask x lifecycle})</li>
- *   <li>World blocks ({@code readsBlocks}, {@code writesBlocks})</li>
- *   <li>Opaque world barrier &amp; control-flow return ({@code opaqueWorldBarrier}, {@code mayReturn})</li>
+ *   <li>World blocks ({@code readsBlocks}, {@code writesBlocks}), world globals, RNG, and bossbars</li>
+ *   <li>Observable client I/O ({@code observableIo}: chat/title/sound/particle ordering), opaque world barrier, &amp; control-flow return</li>
  * </ol>
+ * <p>
+ * Passes MUST query legality via the centralized relational methods on this record
+ * ({@link #conflictsWith(EffectSummary)}, {@link #conflictsCrossEntity(EffectSummary)},
+ * {@link #blocksFence(EntityEffect)}, {@link #requiresScoreFlush(Set)}, {@link #requiresScoreReload(Set)})
+ * instead of manually deconstructing individual fields.
  */
 public record EffectSummary(
         int ctxReadMask,
@@ -27,8 +36,12 @@ public record EffectSummary(
         boolean mayReturn,
         boolean readsWorldGlobals,
         boolean writesWorldGlobals,
-        boolean usesRng
+        boolean usesRng,
+        boolean readsBossbar,
+        boolean writesBossbar,
+        boolean observableIo
 ) {
+    /** Backward-compatible 9-argument telescoping constructor. */
     public EffectSummary(
             int ctxReadMask,
             int ctxWriteMask,
@@ -42,17 +55,38 @@ public record EffectSummary(
     ) {
         this(ctxReadMask, ctxWriteMask, scores, storage, entities,
                 readsBlocks, writesBlocks, opaqueWorldBarrier, mayReturn,
+                false, false, false, false, false, false);
+    }
+
+    /** Backward-compatible 12-argument telescoping constructor. */
+    public EffectSummary(
+            int ctxReadMask,
+            int ctxWriteMask,
+            ScoreEffect scores,
+            StorageEffect storage,
+            EntityEffect entities,
+            boolean readsBlocks,
+            boolean writesBlocks,
+            boolean opaqueWorldBarrier,
+            boolean mayReturn,
+            boolean readsWorldGlobals,
+            boolean writesWorldGlobals,
+            boolean usesRng
+    ) {
+        this(ctxReadMask, ctxWriteMask, scores, storage, entities,
+                readsBlocks, writesBlocks, opaqueWorldBarrier, mayReturn,
+                readsWorldGlobals, writesWorldGlobals, usesRng,
                 false, false, false);
     }
 
     public static final EffectSummary PURE = new EffectSummary(
             0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
-            false, false, false, false, false, false, false);
+            false, false, false, false, false, false, false, false, false, false);
 
     /**
      * Non-mutating visual/audio client feedback ({@code particle}, {@code playsound}, static {@code tellraw}/{@code title}):
-     * {@code opaqueWorldBarrier = false} and zero score/storage/entity/block reads or writes, so it does NOT break
-     * {@code Mem2Reg}, {@code Loop}, {@code ForEachFusion}, or {@code RedundantFenceElim}.
+     * {@code opaqueWorldBarrier = false} and zero score/storage/entity/block/bossbar reads or writes,
+     * while {@code observableIo = true} preserves observable chat/title/sound/particle ordering and prevents DSE/hoisting.
      */
     public static final EffectSummary AUDIO_VISUAL_ONLY = new EffectSummary(
             StateLoc.CTX_POS_MASK | StateLoc.CTX_ROT_MASK | StateLoc.CTX_DIM_MASK | StateLoc.CTX_EXECUTOR_MASK,
@@ -60,11 +94,19 @@ public record EffectSummary(
             ScoreEffect.NONE,
             StorageEffect.NONE,
             EntityEffect.NONE,
-            false, false, false, false, false, false, false);
+            false, false, false, false, false, false, false, false, false, true);
+
+    public static final EffectSummary READ_BOSSBAR = new EffectSummary(
+            0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+            false, false, false, false, false, false, false, true, false, false);
+
+    public static final EffectSummary WRITE_BOSSBAR = new EffectSummary(
+            0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+            false, false, false, false, false, false, false, false, true, false);
 
     public static final EffectSummary OPAQUE_BARRIER = new EffectSummary(
             StateLoc.CTX_ALL_MASK, 0, ScoreEffect.ALL, StorageEffect.ALL, EntityEffect.ALL,
-            true, true, true, false, true, true, true);
+            true, true, true, false, true, true, true, true, true, true);
 
     // === VANILLA COMMAND COVERAGE ===
     /**
@@ -72,12 +114,12 @@ public record EffectSummary(
      * (e.g. player {@code CriteriaTriggers.INVENTORY_CHANGED}/{@code EFFECTS_CHANGED}/{@code START_RIDING_TRIGGER}
      * advancement {@code rewards.function}, or MC 1.21+ enchantment {@code post_attack} {@code run_function}).
      * <p>
-     * Flushes &amp; reloads promoted scores, blocks unsound cross-op score/storage/entity/block/world-global/RNG
+     * Flushes &amp; reloads promoted scores, blocks unsound cross-op score/storage/entity/block/world-global/bossbar/RNG/IO
      * reordering or loop fusion/snapshot elimination, while preserving exact caller 5D {@code Ctx} liveness and {@code LocalDir} LICM.
      */
     public static EffectSummary callbackCapable(int ctxReadMask) {
         return new EffectSummary(ctxReadMask, 0, ScoreEffect.ALL, StorageEffect.ALL, EntityEffect.ALL,
-                true, true, false, false, true, true, true);
+                true, true, false, false, true, true, true, true, true, true);
     }
 
     public EffectSummary {
@@ -101,7 +143,10 @@ public record EffectSummary(
                 this.mayReturn || other.mayReturn,
                 this.readsWorldGlobals || other.readsWorldGlobals,
                 this.writesWorldGlobals || other.writesWorldGlobals,
-                this.usesRng || other.usesRng
+                this.usesRng || other.usesRng,
+                this.readsBossbar || other.readsBossbar,
+                this.writesBossbar || other.writesBossbar,
+                this.observableIo || other.observableIo
         );
     }
 
@@ -113,6 +158,7 @@ public record EffectSummary(
         if (this.opaqueWorldBarrier || other.opaqueWorldBarrier) return true;
         if (this.mayReturn || other.mayReturn) return true;
         if (this.usesRng && other.usesRng) return true;
+        if (this.observableIo && other.observableIo) return true;
         // Context read/write conflict
         if ((this.ctxWriteMask & (other.ctxReadMask | other.ctxWriteMask)) != 0
                 || (other.ctxWriteMask & this.ctxReadMask) != 0) {
@@ -128,17 +174,153 @@ public record EffectSummary(
                 || (other.writesWorldGlobals && this.readsWorldGlobals)) {
             return true;
         }
+        // Bossbar conflict
+        if ((this.writesBossbar && (other.readsBossbar || other.writesBossbar))
+                || (other.writesBossbar && this.readsBossbar)) {
+            return true;
+        }
         return this.scores.conflictsWith(other.scores)
                 || this.storage.conflictsWith(other.storage)
                 || this.entities.conflictsWith(other.entities);
     }
 
+    /**
+     * Centralized cross-entity conflict query for {@code ForEachEntity} loop fusion:
+     * returns {@code true} if interleaving {@code this(e1)} and {@code other(e2)} across distinct
+     * entities {@code e1 != e2} could change observable behavior.
+     */
+    public boolean conflictsCrossEntity(EffectSummary other) {
+        if (this == PURE && other == PURE) return false;
+        if (this.opaqueWorldBarrier || other.opaqueWorldBarrier) return true;
+        if (this.mayReturn || other.mayReturn) return true;
+        if (this.usesRng && other.usesRng) return true;
+        if (this.observableIo && other.observableIo) return true;
+        if ((this.writesBlocks && (other.readsBlocks || other.writesBlocks))
+                || (other.writesBlocks && this.readsBlocks)) {
+            return true;
+        }
+        if ((this.writesWorldGlobals && (other.readsWorldGlobals || other.writesWorldGlobals))
+                || (other.writesWorldGlobals && this.readsWorldGlobals)) {
+            return true;
+        }
+        if ((this.writesBossbar && (other.readsBossbar || other.writesBossbar))
+                || (other.writesBossbar && this.readsBossbar)) {
+            return true;
+        }
+        if (this.scores.conflictsCrossEntity(other.scores)) return true;
+        if (this.storage.conflictsWith(other.storage)) return true;
+        if (this.entities.touchesNonSelfEntities() || other.entities.touchesNonSelfEntities()) return true;
+        if (this.entities.spawnsEntities() || this.entities.killsEntities()
+                || other.entities.spawnsEntities() || other.entities.killsEntities()) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Centralized synchronization-fence legality query: returns {@code true} if an operation with
+     * {@code this} effect may observe or be affected by unflushed entity mutations described by {@code dirty},
+     * meaning a pending {@code ENTITY_SYNC} fence MUST NOT be eliminated across this operation.
+     */
+    public boolean blocksFence(EntityEffect dirty) {
+        if (dirty == null || dirty == EntityEffect.NONE) return false;
+        if (this.opaqueWorldBarrier || this.mayReturn) return true;
+        if (this.entities.spawnsEntities() || this.entities.killsEntities()) return true;
+
+        long dirtyFields = dirty.writeFieldMask();
+        long dirtyTypes = dirty.writeTypeMask();
+        if (dirtyTypes != 0L && (this.entities.readTypeMask() & dirtyTypes) != 0L) {
+            if ((this.entities.readFieldMask() & dirtyFields) != 0L) {
+                return true;
+            }
+            boolean dirtyWritesTags = dirty.writeAllTags() || !dirty.writtenTags().isEmpty()
+                    || (dirtyFields & EntityFieldId.TAGS.bitMask()) != 0L;
+            if (dirtyWritesTags) {
+                if (this.entities.readAllTags()) return true;
+                if (dirty.writeAllTags() || (dirtyFields & EntityFieldId.TAGS.bitMask()) != 0L) {
+                    if (!this.entities.readTags().isEmpty()) return true;
+                } else if (!Collections.disjoint(this.entities.readTags(), dirty.writtenTags())) {
+                    return true;
+                }
+            }
+        }
+
+        // Observable client I/O (particle/playsound/tellraw/title) depends on entity position/rotation rendering/context
+        if (this.observableIo && (dirtyFields & (EntityFieldId.ALL_POS_MASK | EntityFieldId.ALL_ROT_MASK)) != 0L) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Centralized register-promotion barrier query: returns {@code true} if an operation with {@code this}
+     * effect may read or write any scoreboard slot aliasing {@code promotedSlots}, requiring a
+     * {@code SlotFlush} before execution.
+     */
+    public boolean requiresScoreFlush(Set<ScoreSlot> promotedSlots) {
+        if (promotedSlots == null || promotedSlots.isEmpty()) return false;
+        if (this.opaqueWorldBarrier) return true;
+        if (this.scores == ScoreEffect.NONE) return false;
+        if (this.scores.dummyReadAll() || this.scores.dummyWriteAll()) return true;
+        for (ScoreSlot slot : promotedSlots) {
+            if (slot.isDummy()) {
+                ScoreEffect.DummyKey key = ScoreEffect.DummyKey.fromSlot(slot);
+                for (ScoreEffect.DummyKey r : this.scores.dummyReads()) {
+                    if (r.aliases(key)) return true;
+                }
+                for (ScoreEffect.DummyKey w : this.scores.dummyWrites()) {
+                    if (w.aliases(key)) return true;
+                }
+            } else {
+                if (this.scores.criterionReadAll() || this.scores.criterionWriteAll()
+                        || this.scores.criterionReads().contains(slot.objective())
+                        || this.scores.criterionWrites().contains(slot.objective())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Centralized register-promotion reload query: returns {@code true} if an operation with {@code this}
+     * effect may mutate any scoreboard slot aliasing {@code promotedSlots}, requiring a
+     * {@code SlotLoad} after execution.
+     */
+    public boolean requiresScoreReload(Set<ScoreSlot> promotedSlots) {
+        if (promotedSlots == null || promotedSlots.isEmpty()) return false;
+        if (this.opaqueWorldBarrier) return true;
+        if (this.scores == ScoreEffect.NONE) return false;
+        if (this.scores.dummyWriteAll()) return true;
+        for (ScoreSlot slot : promotedSlots) {
+            if (slot.isDummy()) {
+                ScoreEffect.DummyKey key = ScoreEffect.DummyKey.fromSlot(slot);
+                for (ScoreEffect.DummyKey w : this.scores.dummyWrites()) {
+                    if (w.aliases(key)) return true;
+                }
+            } else {
+                if (this.scores.criterionWriteAll()
+                        || this.scores.criterionWrites().contains(slot.objective())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns {@code true} if this operation mutates any state (excluding pure observable client I/O).
+     */
+    public boolean mutatesState() {
+        return opaqueWorldBarrier || mayReturn || writesBlocks || writesWorldGlobals || writesBossbar || usesRng
+                || ctxWriteMask != 0
+                || scores.writesAnyScore()
+                || storage.writeAll() || !storage.writes().isEmpty()
+                || entities.writeFieldMask() != 0L || entities.writeAllTags()
+                || !entities.writtenTags().isEmpty() || entities.spawnsEntities() || entities.killsEntities();
+    }
+
     public boolean isSideEffectFree() {
-        return !opaqueWorldBarrier && !mayReturn && !writesBlocks && !writesWorldGlobals && !usesRng
-                && ctxWriteMask == 0
-                && !scores.writesAnyScore()
-                && !storage.writeAll() && storage.writes().isEmpty()
-                && entities.writeFieldMask() == 0L && !entities.writeAllTags()
-                && entities.writtenTags().isEmpty() && !entities.spawnsEntities() && !entities.killsEntities();
+        return !mutatesState() && !observableIo;
     }
 }

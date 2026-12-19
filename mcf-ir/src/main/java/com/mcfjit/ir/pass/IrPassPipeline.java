@@ -1,13 +1,16 @@
 package com.mcfjit.ir.pass;
 
+import com.mcfjit.ir.analysis.AnalysisManager;
 import com.mcfjit.ir.model.IrPack;
+import com.mcfjit.ir.verify.IrVerifier;
 
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Configurable Orthogonal IR v2 optimization pipeline with per-pass toggle flags
- * and summary counters for A/B benchmarking and real-pack verification.
+ * Stateless, thread-safe Orthogonal IR v2 optimization pipeline with per-pass toggle flags,
+ * shared {@link AnalysisManager} caching, optional {@link IrVerifier} checks, and clean
+ * per-run {@link RunResult} statistics (ZERO mutable instance counters!).
  */
 public final class IrPassPipeline {
 
@@ -27,6 +30,15 @@ public final class IrPassPipeline {
             return new Options(true, true, true, true, true, true, true, true, true, true);
         }
 
+        /**
+         * ADR-5 Layer-1 structural-only preset: runs the 4 high-level structural passes
+         * ({@code TagDevirtualize}, {@code SwitchFormation}, {@code TailRecToLoop}, {@code ForEachFusion})
+         * plus lightweight {@code SelectorCanonicalize}, delegating dataflow/LICM/fence-elim/DSE to Layer-2 CFG/SSA!
+         */
+        public static Options structuralOnly() {
+            return new Options(true, true, false, false, true, true, true, false, false, true);
+        }
+
         public static Options none() {
             return new Options(false, false, false, false, false, false, false, false, false, false);
         }
@@ -36,15 +48,11 @@ public final class IrPassPipeline {
 
     private final Options options;
     private final List<IrPass> passes;
-    private final RedundantFenceElimPass fenceElimPass;
-    private final LicmPass licmPass;
     private final IrPass postCleanupMem2RegPass;
 
     public IrPassPipeline(Options options) {
         this.options = options;
         List<IrPass> list = new ArrayList<>();
-        RedundantFenceElimPass fence = null;
-        LicmPass licm = null;
         IrPass postMem2Reg = null;
 
         if (options.tagDevirtualize()) list.add(new TagDevirtualizePass());
@@ -54,29 +62,25 @@ public final class IrPassPipeline {
         if (options.switchFormation()) list.add(new SwitchFormationPass());
         if (options.tailRecToLoop()) list.add(new TailRecToLoopPass());
         if (options.forEachFusion()) list.add(new ForEachFusionPass());
-        if (options.redundantFenceElim()) {
-            fence = new RedundantFenceElimPass();
-            list.add(fence);
-        }
+        if (options.redundantFenceElim()) list.add(new RedundantFenceElimPass());
         // Post-fusion / post-fence-elim Mem2Reg+DSE cleans up duplicate Ctx writes & overwritten EntityFields
         // (skipped automatically in run() when TailRec/ForEachFusion/RedundantFenceElim made zero edits!)
         if (options.mem2RegAndDse() && (options.forEachFusion() || options.redundantFenceElim() || options.tailRecToLoop())) {
             postMem2Reg = new Mem2RegAndDsePass();
             list.add(postMem2Reg);
         }
-        if (options.licm()) {
-            licm = new LicmPass();
-            list.add(licm);
-        }
+        if (options.licm()) list.add(new LicmPass());
 
-        this.fenceElimPass = fence;
-        this.licmPass = licm;
         this.postCleanupMem2RegPass = postMem2Reg;
         this.passes = List.copyOf(list);
     }
 
     public static IrPassPipeline allEnabled() {
         return new IrPassPipeline(Options.allEnabled());
+    }
+
+    public static IrPassPipeline structuralOnly() {
+        return new IrPassPipeline(Options.structuralOnly());
     }
 
     public static IrPassPipeline none() {
@@ -87,27 +91,60 @@ public final class IrPassPipeline {
     public List<IrPass> passes() { return passes; }
 
     public IrPack run(IrPack pack) {
+        return runWithStats(pack, new AnalysisManager(), false).pack();
+    }
+
+    public IrPack run(IrPack pack, AnalysisManager analyses) {
+        return runWithStats(pack, analyses, false).pack();
+    }
+
+    /** Runs the pipeline and asserts {@link IrVerifier#assertValid(IrPack)} after every single pass! */
+    public RunResult runVerified(IrPack pack) {
+        return runWithStats(pack, new AnalysisManager(), true);
+    }
+
+    public RunResult runWithStats(IrPack pack) {
+        return runWithStats(pack, new AnalysisManager(), false);
+    }
+
+    public RunResult runWithStats(IrPack pack, AnalysisManager analyses) {
+        return runWithStats(pack, analyses, false);
+    }
+
+    public RunResult runWithStats(IrPack pack, AnalysisManager analyses, boolean verifyAfterEachPass) {
+        AnalysisManager am = analyses != null ? analyses : new AnalysisManager();
         IrPack current = pack;
+        if (verifyAfterEachPass) IrVerifier.assertValid(current);
+
         boolean stage2Changed = false;
+        int hoisted = 0;
+        int elimSync = 0;
+
         for (IrPass pass : passes) {
             if (pass == postCleanupMem2RegPass) {
                 if (!stage2Changed) continue;
-                current = pass.run(current);
+                current = pass.run(current, am);
+                if (verifyAfterEachPass) IrVerifier.assertValid(current);
                 continue;
             }
-            IrPack next = pass.run(current);
+            IrPack next;
+            if (pass instanceof RedundantFenceElimPass fencePass) {
+                RedundantFenceElimPass.FenceElimResult fr = fencePass.runWithStats(current, am);
+                next = fr.pack();
+                elimSync += fr.eliminatedSyncs();
+            } else if (pass instanceof LicmPass licmPass) {
+                LicmPass.LicmResult lr = licmPass.runWithStats(current, am);
+                next = lr.pack();
+                hoisted += lr.hoistedExprs();
+            } else {
+                next = pass.run(current, am);
+            }
             if (pass instanceof TailRecToLoopPass || pass instanceof ForEachFusionPass || pass instanceof RedundantFenceElimPass) {
                 if (next != current) stage2Changed = true;
             }
             current = next;
+            if (verifyAfterEachPass) IrVerifier.assertValid(current);
         }
-        return current;
-    }
-
-    public RunResult runWithStats(IrPack pack) {
-        IrPack opt = run(pack);
-        int hoisted = licmPass != null ? licmPass.lastHoistedExprCount() : 0;
-        int elimSync = fenceElimPass != null ? fenceElimPass.lastEliminatedSyncCount() : 0;
-        return new RunResult(opt, hoisted, elimSync);
+        return new RunResult(current, hoisted, elimSync);
     }
 }
