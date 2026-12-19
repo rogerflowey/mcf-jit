@@ -32,40 +32,16 @@ public final class FrontendOps {
     /**
      * Plain Vanilla or modded command delegated directly to its pre-parsed {@code ContextChain} /
      * {@code UnboundEntryAction} with operand-derived {@link EffectSummary} (ADR-2):
-     * {@code args = [VanillaCommandPayload (CONST_OBJ), invalidatesBlockCache (BOOL), EffectSummary (IR metadata at idx 2)]}.
+     * aliases {@link OpRegistry#VANILLA_ACTION_CMD}.
      */
-    public static final OpDesc VANILLA_ACTION = OpRegistry.register(
-            OpDesc.builder("frontend.vanilla_action", "invokeVanillaAction")
-                    .category(OpCategory.ACTION)
-                    .returnType(ValueType.VOID)
-                    .argKinds(ArgKind.CONST_OBJ, ArgKind.BOOL)
-                    .needsState(true).needsLevel(true)
-                    .materializeCtx(true).countsQuota(true).producesResult(true)
-                    .effectFn((args, pack) -> {
-                        EffectSummary eff = constArg(args, 2, EffectSummary.class);
-                        return eff != null ? eff : EffectSummary.OPAQUE_BARRIER;
-                    })
-                    .build()
-    );
+    public static final OpDesc VANILLA_ACTION = OpRegistry.VANILLA_ACTION_CMD;
 
     /**
      * Parametric macro command delegated to its {@code TemplateContextChain} (with single-call
      * Vanilla {@code StringTemplate} fallback on injection guard trip) + operand-derived {@link EffectSummary} (ADR-1 &amp; ADR-2):
-     * {@code args = [VanillaCommandPayload (CONST_OBJ), invalidatesBlockCache (BOOL), EffectSummary (IR metadata at idx 2)]}.
+     * aliases {@link OpRegistry#TEMPLATE_ACTION_CMD}.
      */
-    public static final OpDesc TEMPLATE_ACTION = OpRegistry.register(
-            OpDesc.builder("frontend.template_action", "invokeTemplateAction")
-                    .category(OpCategory.MACRO_TEMPLATE)
-                    .returnType(ValueType.VOID)
-                    .argKinds(ArgKind.CONST_OBJ, ArgKind.BOOL)
-                    .needsState(true).needsLevel(true).needsMacroContext(true)
-                    .materializeCtx(true).countsQuota(true).producesResult(true)
-                    .effectFn((args, pack) -> {
-                        EffectSummary eff = constArg(args, 2, EffectSummary.class);
-                        return eff != null ? eff : EffectSummary.OPAQUE_BARRIER;
-                    })
-                    .build()
-    );
+    public static final OpDesc TEMPLATE_ACTION = OpRegistry.TEMPLATE_ACTION_CMD;
 
     /**
      * Compile-time pre-decoded residual Vanilla {@code LootItemCondition} object stored directly
@@ -76,7 +52,7 @@ public final class FrontendOps {
      * residual predicates as side-effecting (e.g. RNG/mod callbacks) and never drops or reorders them.
      */
     public static final OpDesc PRED_RESIDUAL_COND = OpRegistry.register(
-            OpDesc.builder("pred.residual_condition", "evalResidualCondition")
+            OpDesc.builder("pred.residual_condition", "evalDecodedPredicate")
                     .category(OpCategory.OPAQUE)
                     .returnType(ValueType.BOOL)
                     .argKinds(ArgKind.CONST_OBJ)

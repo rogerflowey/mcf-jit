@@ -684,7 +684,7 @@ public final class OpRegistry {
      * {@link EffectSummary} metadata (ADR-1 / ADR-2):
      * {@code args = [templateHandle (CONST_OBJ), invalidatesBlockCache (BOOL), EffectSummary (IR metadata at idx 2)]}.
      * <p>
-     * Runtime signature: {@code invokeTemplateAction(JitExecState, Level, Object[] macroArgs, Object templateHandle, boolean invalidatesBlockCache)}.
+     * Runtime signature: {@code invokeTemplateAction(JitExecState, Level, Object templateHandle, boolean invalidatesBlockCache, Object[] macroArgs, Object fnParamNames)}.
      */
     public static final OpDesc TEMPLATE_ACTION_CMD = register(OpDesc.builder("vanilla.template_action_cmd", "invokeTemplateAction")
             .category(OpCategory.ACTION)

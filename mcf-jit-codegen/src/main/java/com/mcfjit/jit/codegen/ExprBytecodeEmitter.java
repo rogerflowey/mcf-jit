@@ -262,6 +262,14 @@ public final class ExprBytecodeEmitter {
             }
         }
 
+        // Compile-time pre-decoded residual predicate leaf (ADR-8: FrontendOps.PRED_RESIDUAL_COND)
+        if ("pred.residual_condition".equals(desc.name())
+                && args.size() == 1
+                && args.get(0) instanceof Expr.Const con && con.value() != null) {
+            emitEvalDecodedPredicateCall(c, con.value());
+            return;
+        }
+
         // Named predicate inline-cache specialization
         if (desc == OpRegistry.PREDICATE_EVAL
                 && args.size() == 1

@@ -51,9 +51,10 @@ public final class RuntimeBridgeContract {
         }
     }
 
-    /** Compiler-inlined score intrinsics lowered directly by {@code McfBytecodeCompiler} to core {@link BridgeDomain#SCORE} helpers. */
+    /** Compiler-inlined/specialized intrinsics verified via explicit {@link #CORE_METHODS} specs. */
     public static final Set<String> COMPILER_INLINED_OPS = Set.of(
-            "score.get", "score.reset", "score.enable", "score.div", "score.mod", "score.swap"
+            "score.get", "score.reset", "score.enable", "score.div", "score.mod", "score.swap",
+            "pred.residual_condition"
     );
 
     private static final List<MethodSpec> CORE_METHODS_MUTABLE = new ArrayList<>();
@@ -190,11 +191,11 @@ public final class RuntimeBridgeContract {
 
     /**
      * ADR-2 pre-parsed parameterized {@code TemplateContextChain} execution hook:
-     * {@code (JitExecState state, Level level, Object templateObj, Object[] macroArgs, Object fnParamNames, boolean invalidatesBlockCache) -> void}.
+     * {@code (JitExecState state, Level level, Object templateObj, boolean invalidatesBlockCache, Object[] macroArgs, Object fnParamNames) -> void}.
      */
     public static final MethodSpec INVOKE_TEMPLATE_ACTION = register(BridgeDomain.COMMAND, "invokeTemplateAction",
             abi -> "(" + abi.execStateDesc() + abi.levelDesc()
-                    + "Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;Z)V");
+                    + "Ljava/lang/Object;Z[Ljava/lang/Object;Ljava/lang/Object;)V");
 
     // ---- 6. PREDICATE Domain ----
 
@@ -289,10 +290,13 @@ public final class RuntimeBridgeContract {
         m.put("macro.template_line", BridgeDomain.COMMAND);
         m.put("world.opaque", BridgeDomain.COMMAND);
         m.put("vanilla.annotated_cmd", BridgeDomain.COMMAND);
+        m.put("vanilla.action_cmd", BridgeDomain.COMMAND);
+        m.put("vanilla.template_action_cmd", BridgeDomain.COMMAND);
 
         // PREDICATE
         m.put("query.predicate_eval", BridgeDomain.PREDICATE);
         m.put("query.predicate_eval_inline", BridgeDomain.PREDICATE);
+        m.put("pred.residual_condition", BridgeDomain.PREDICATE);
         m.put("pred.day_time", BridgeDomain.PREDICATE);
         m.put("pred.weather_raining", BridgeDomain.PREDICATE);
         m.put("pred.weather_thundering", BridgeDomain.PREDICATE);

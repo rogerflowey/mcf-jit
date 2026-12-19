@@ -1905,8 +1905,7 @@ public final class McfBytecodeCompiler {
             emitInst(ctx, inst);
             emittedAny = true;
 
-            if (inst instanceof LoweredInst.IntrinsicInst ii
-                    && (ii.desc() == OpRegistry.OPAQUE_ACTION || ii.desc() == OpRegistry.MACRO_TEMPLATE_LINE)) {
+            if (inst instanceof LoweredInst.IntrinsicInst ii && mayTriggerOpaqueReturn(ii.desc())) {
                 pendingOpaqueReturn = true;
             }
         }
@@ -1916,6 +1915,13 @@ public final class McfBytecodeCompiler {
             emittedAny = true;
         }
         return emittedAny;
+    }
+
+    static boolean mayTriggerOpaqueReturn(OpDesc desc) {
+        return desc == OpRegistry.OPAQUE_ACTION
+                || desc == OpRegistry.MACRO_TEMPLATE_LINE
+                || desc == OpRegistry.VANILLA_ACTION_CMD
+                || desc == OpRegistry.TEMPLATE_ACTION_CMD;
     }
 
     private void emitDeferredOpaqueReturnCheck(MethodEmitCtx c, int blockId) {

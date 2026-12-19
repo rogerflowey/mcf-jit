@@ -1733,9 +1733,9 @@ public final class MockRuntimeOps {
             JitExecState state,
             MockWorld level,
             Object templateObj,
+            boolean invalidatesBlockCache,
             Object[] macroArgs,
-            Object fnParamNamesObj,
-            boolean invalidatesBlockCache
+            Object fnParamNamesObj
     ) {
         invokeMacroTemplateLine(state, level, templateObj, List.of(), macroArgs, fnParamNamesObj);
         if (invalidatesBlockCache) {

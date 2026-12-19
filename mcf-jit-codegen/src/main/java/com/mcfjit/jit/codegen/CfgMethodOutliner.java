@@ -1010,7 +1010,7 @@ final class CfgMethodOutliner {
                 }
                 if (inst instanceof LoweredInst.QuotaCheck
                         || (inst instanceof LoweredInst.IntrinsicInst ii
-                        && (ii.desc() == OpRegistry.OPAQUE_ACTION || ii.desc() == OpRegistry.MACRO_TEMPLATE_LINE))) {
+                        && McfBytecodeCompiler.mayTriggerOpaqueReturn(ii.desc()))) {
                     seenEarlyExit = true;
                 }
             }
@@ -1380,7 +1380,7 @@ final class CfgMethodOutliner {
             int start = i;
             LoweredInst inst = insts.get(i++);
             if (inst instanceof LoweredInst.IntrinsicInst ii
-                    && (ii.desc() == OpRegistry.OPAQUE_ACTION || ii.desc() == OpRegistry.MACRO_TEMPLATE_LINE)) {
+                    && McfBytecodeCompiler.mayTriggerOpaqueReturn(ii.desc())) {
                 while (i < n && (insts.get(i) instanceof LoweredInst.SlotLoad
                         || insts.get(i) instanceof LoweredInst.StoreCommit)) {
                     i++;
@@ -1421,7 +1421,7 @@ final class CfgMethodOutliner {
                     set.add(ri.exitBlockId());
                     if (ri.nonPropLoopId() >= 0) set.add(ri.nonPropLoopExitBlockId());
                 } else if (inst instanceof LoweredInst.IntrinsicInst ii
-                        && (ii.desc() == OpRegistry.OPAQUE_ACTION || ii.desc() == OpRegistry.MACRO_TEMPLATE_LINE)) {
+                        && McfBytecodeCompiler.mayTriggerOpaqueReturn(ii.desc())) {
                     set.add(lf.exitBlockId());
                     int[] np = nonPropMap.get(b);
                     if (np != null) set.add(np[1]);
