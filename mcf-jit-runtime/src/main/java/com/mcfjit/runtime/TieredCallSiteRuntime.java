@@ -229,7 +229,8 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         this.pipeline = config.pipeline();
         this.lowerer = new SemanticToCfgLowerer(
                 config.enableSlotPromotion(),
-                pipeline.options().snapshotElimination());
+                pipeline.options().snapshotElimination(),
+                config.enableLayer2Opt());
         this.compiler = new McfBytecodeCompiler(abi, config.splitBudgetBytes());
         this.listener = listener != null ? listener : CompilationListener.NOOP;
         this.asyncCompileOpThreshold = config.asyncCompileOpThreshold();

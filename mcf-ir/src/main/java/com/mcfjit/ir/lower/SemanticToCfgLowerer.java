@@ -94,7 +94,7 @@ public final class SemanticToCfgLowerer {
         EffectAnalyzer effects = am.effects(pack);
         ContextLivenessAnalysis liveness = am.contextLiveness(pack);
         SelectorAliasAnalysis.SnapshotAnalysis snapshots = SelectorAliasAnalysis.analyzeFunctionSnapshots(fn, effects);
-        LoweredFunction raw = lower(fn, pack, effects, liveness, snapshots);
+        LoweredFunction raw = lowerRaw(fn, pack, effects, liveness, snapshots);
         return enableLayer2Opt
                 ? CfgSsaOptimizer.optimize(raw, pack, am, CfgSsaOptimizer.Options.allEnabled()).function()
                 : raw;
@@ -118,7 +118,7 @@ public final class SemanticToCfgLowerer {
         EffectAnalyzer effects = am.effects(pack);
         ContextLivenessAnalysis liveness = am.contextLiveness(pack);
         SelectorAliasAnalysis.SnapshotAnalysis snapshots = SelectorAliasAnalysis.analyzeFunctionSnapshots(fn, effects);
-        LoweredFunction raw = lower(fn, pack, effects, liveness, snapshots);
+        LoweredFunction raw = lowerRaw(fn, pack, effects, liveness, snapshots);
         return CfgSsaOptimizer.optimize(raw, pack, am, optOptions).function();
     }
 
@@ -129,13 +129,23 @@ public final class SemanticToCfgLowerer {
             ContextLivenessAnalysis liveness
     ) {
         SelectorAliasAnalysis.SnapshotAnalysis snapshots = SelectorAliasAnalysis.analyzeFunctionSnapshots(fn, effects);
-        LoweredFunction raw = lower(fn, pack, effects, liveness, snapshots);
+        return lower(fn, pack, effects, liveness, snapshots);
+    }
+
+    public LoweredFunction lower(
+            IrFunction fn,
+            IrPack pack,
+            EffectAnalyzer effects,
+            ContextLivenessAnalysis liveness,
+            SelectorAliasAnalysis.SnapshotAnalysis snapshots
+    ) {
+        LoweredFunction raw = lowerRaw(fn, pack, effects, liveness, snapshots);
         return enableLayer2Opt
                 ? CfgSsaOptimizer.optimize(raw, pack, new AnalysisManager(), CfgSsaOptimizer.Options.allEnabled()).function()
                 : raw;
     }
 
-    public LoweredFunction lower(
+    private LoweredFunction lowerRaw(
             IrFunction fn,
             IrPack pack,
             EffectAnalyzer effects,

@@ -19,11 +19,27 @@ public record RuntimeConfig(
         int asyncCompileOpThreshold,
         boolean verifyBytecodeOnCompile,
         int maxPendingAsyncQueue,
-        int statePoolMaxSize
+        int statePoolMaxSize,
+        boolean enableLayer2Opt
 ) {
     public static final int DEFAULT_TIER1_THRESHOLD = 4;
     public static final int DEFAULT_MAX_PENDING_ASYNC_QUEUE = 1024;
     public static final int DEFAULT_STATE_POOL_MAX_SIZE = 16;
+
+    public RuntimeConfig(
+            RuntimeAbiSpec abi,
+            IrPassPipeline pipeline,
+            boolean enableSlotPromotion,
+            int splitBudgetBytes,
+            int tier1Threshold,
+            int asyncCompileOpThreshold,
+            boolean verifyBytecodeOnCompile,
+            int maxPendingAsyncQueue,
+            int statePoolMaxSize
+    ) {
+        this(abi, pipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
+                asyncCompileOpThreshold, verifyBytecodeOnCompile, maxPendingAsyncQueue, statePoolMaxSize, true);
+    }
 
     public RuntimeConfig {
         Objects.requireNonNull(abi, "abi");
@@ -53,6 +69,7 @@ public record RuntimeConfig(
         private boolean verifyBytecodeOnCompile = false;
         private int maxPendingAsyncQueue = DEFAULT_MAX_PENDING_ASYNC_QUEUE;
         private int statePoolMaxSize = DEFAULT_STATE_POOL_MAX_SIZE;
+        private boolean enableLayer2Opt = true;
 
         private Builder(RuntimeAbiSpec abi) {
             this.abi = Objects.requireNonNull(abi, "abi");
@@ -66,11 +83,13 @@ public record RuntimeConfig(
         public Builder verifyBytecodeOnCompile(boolean v) { this.verifyBytecodeOnCompile = v; return this; }
         public Builder maxPendingAsyncQueue(int v) { this.maxPendingAsyncQueue = v; return this; }
         public Builder statePoolMaxSize(int v) { this.statePoolMaxSize = v; return this; }
+        public Builder enableLayer2Opt(boolean v) { this.enableLayer2Opt = v; return this; }
 
         public RuntimeConfig build() {
             return new RuntimeConfig(
                     abi, pipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
-                    asyncCompileOpThreshold, verifyBytecodeOnCompile, maxPendingAsyncQueue, statePoolMaxSize);
+                    asyncCompileOpThreshold, verifyBytecodeOnCompile, maxPendingAsyncQueue, statePoolMaxSize,
+                    enableLayer2Opt);
         }
     }
 }
