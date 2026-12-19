@@ -1,8 +1,8 @@
 package com.mcfjit.turbo.advancement;
 
+import com.mcfjit.turbo.common.IndexCoverageSnapshot;
 import net.minecraft.advancements.CriterionTrigger;
 import net.minecraft.advancements.criterion.SimpleCriterionTrigger;
-import net.minecraft.resources.Identifier;
 import net.minecraft.server.PlayerAdvancements;
 
 /**
@@ -19,10 +19,19 @@ public interface TriggerIndex<T extends SimpleCriterionTrigger.SimpleInstance> {
 
     void removeAllListeners(PlayerAdvancements playerAdvancements);
 
-    default void onAdvancementCompleted(PlayerAdvancements playerAdvancements, Identifier advancementId) {
+    default void clear() {
     }
 
-    default void onAdvancementRevoked(PlayerAdvancements playerAdvancements, Identifier advancementId) {
+    default void onAdvancementCompleted(
+            PlayerAdvancements playerAdvancements,
+            net.minecraft.resources.Identifier advancementId
+    ) {
+    }
+
+    default void onAdvancementRevoked(
+            PlayerAdvancements playerAdvancements,
+            net.minecraft.resources.Identifier advancementId
+    ) {
     }
 
     IndexCoverageSnapshot coverageSnapshot();

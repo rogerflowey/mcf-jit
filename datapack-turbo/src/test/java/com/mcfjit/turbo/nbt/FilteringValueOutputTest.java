@@ -5,11 +5,14 @@ import com.mcfjit.turbo.TurboStats;
 import com.mojang.datafixers.util.Pair;
 import com.mojang.serialization.*;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.SharedConstants;
 import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.nbt.*;
+import net.minecraft.server.Bootstrap;
 import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.level.storage.TagValueOutput;
 import net.minecraft.world.level.storage.ValueOutput;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -22,13 +25,15 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * Comprehensive unit tests for {@link FilteringValueOutput}, {@link NoOpValueOutput},
- * and {@link EntityNbtFilterBridge}.
+ * and {@link EntityNbtFilterBridge} on MC &gt;=1.21.6.
  */
 class FilteringValueOutputTest {
 
-    // -------------------------------------------------------------------------
-    // Helpers: Counting Codec wrapper & simulated entity writer
-    // -------------------------------------------------------------------------
+    @BeforeAll
+    static void initBootstrap() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+    }
 
     private static <A> Codec<A> countingCodec(Codec<A> delegate, AtomicInteger encodeCalls) {
         return new Codec<>() {
@@ -80,10 +85,6 @@ class FilteringValueOutputTest {
         final AtomicInteger passengerCodec = new AtomicInteger();
     }
 
-    /**
-     * Exercises EVERY ValueOutput method (primitives, store, storeNullable, child, childrenList, list, discard)
-     * mirroring MC 1.21.11 Entity + LivingEntity + Mob + AbstractVillager + Villager + Player saveWithoutId.
-     */
     private static void writeSimulatedEntity(ValueOutput out, CodecCounters c) {
         out.store("Pos", countingCodec(Codec.DOUBLE.listOf(), c.pos), List.of(10.5, 64.0, -3.25));
         out.putBoolean("OnGround", true);
@@ -106,19 +107,16 @@ class FilteringValueOutputTest {
         out.storeNullable("CustomName", countingCodec(Codec.STRING, c.customName), "Master Librarian");
         out.storeNullable("AbsentNullable", countingCodec(Codec.STRING, c.customName), null);
 
-        // TypedOutputList (like Player Inventory / EnderItems)
         ValueOutput.TypedOutputList<String> inv = out.list("Inventory", countingCodec(Codec.STRING, c.inventoryItem));
         inv.add("minecraft:bread");
         inv.add("minecraft:wheat");
         inv.add("minecraft:emerald");
 
-        // Nested child compound
         ValueOutput brain = out.child("Brain");
         ValueOutput memories = brain.child("memories");
         memories.store("home", countingCodec(Codec.STRING, c.nestedChildCodec), "overworld:0,64,0");
         memories.putInt("ttl", 100);
 
-        // childrenList with addChild + discardLast (like Entity.saveWithoutId Passengers)
         ValueOutput.ValueOutputList passengers = out.childrenList("Passengers");
         ValueOutput p1 = passengers.addChild();
         p1.putString("id", "minecraft:parrot");
@@ -127,7 +125,6 @@ class FilteringValueOutputTest {
         p2.putString("id", "minecraft:discarded_passenger");
         passengers.discardLast();
 
-        // Empty childrenList followed by discard (like Entity with non-savable passenger)
         ValueOutput.ValueOutputList emptyList = out.childrenList("EmptyPassengers");
         emptyList.addChild();
         emptyList.discardLast();
@@ -136,10 +133,6 @@ class FilteringValueOutputTest {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // 1. FilteringValueOutput core behavior & zero unwanted Codec invocations
-    // -------------------------------------------------------------------------
-
     @Test
     void singleKeyFilterSkipsAllUnwantedCodecsAndMatchesUnfilteredBitForBit() {
         CodecCounters fullCounters = new CodecCounters();
@@ -147,14 +140,12 @@ class FilteringValueOutputTest {
         writeSimulatedEntity(fullOut, fullCounters);
         CompoundTag fullTag = fullOut.buildResult();
 
-        // Filter for ONLY "VillagerData"
         CodecCounters filteredCounters = new CodecCounters();
         TagValueOutput delegate = TagValueOutput.createWithoutContext(ProblemReporter.DISCARDING);
         FilteringValueOutput filtered = FilteringValueOutput.forSingleKey(delegate, "VillagerData");
         writeSimulatedEntity(filtered, filteredCounters);
         CompoundTag filteredTag = filtered.buildResult();
 
-        // Verify unwanted Codec.encodeStart was NEVER invoked (0 invocations!)
         assertEquals(0, filteredCounters.pos.get(), "Pos codec must not run");
         assertEquals(0, filteredCounters.offers.get(), "Offers codec must not run");
         assertEquals(0, filteredCounters.gossips.get(), "Gossips codec must not run");
@@ -163,10 +154,8 @@ class FilteringValueOutputTest {
         assertEquals(0, filteredCounters.nestedChildCodec.get(), "Nested child codec must not run");
         assertEquals(0, filteredCounters.passengerCodec.get(), "Passenger codec must not run");
 
-        // Wanted codec invoked exactly once
         assertEquals(1, filteredCounters.villagerData.get());
 
-        // Exact bit-for-bit equality on wanted key, and NO extra keys
         assertEquals(Set.of("VillagerData"), filteredTag.keySet());
         assertEquals(fullTag.get("VillagerData"), filteredTag.get("VillagerData"));
         assertFalse(filtered.isEmpty());
@@ -185,19 +174,16 @@ class FilteringValueOutputTest {
         writeSimulatedEntity(filtered, filteredCounters);
         CompoundTag filteredTag = filtered.buildResult();
 
-        // Unwanted codecs must have 0 invocations
         assertEquals(0, filteredCounters.pos.get());
         assertEquals(0, filteredCounters.villagerData.get());
         assertEquals(0, filteredCounters.offers.get());
         assertEquals(0, filteredCounters.gossips.get());
 
-        // Wanted codecs ran exact number of times
         assertEquals(3, filteredCounters.inventoryItem.get());
         assertEquals(1, filteredCounters.customName.get());
         assertEquals(1, filteredCounters.nestedChildCodec.get());
         assertEquals(1, filteredCounters.passengerCodec.get());
 
-        // AbsentNullable was null so it must NOT be present in either full or filtered
         Set<String> expectedPresent = Set.of("Xp", "Inventory", "Brain", "Passengers", "UUID", "OnGround", "CustomName");
         assertEquals(expectedPresent, filteredTag.keySet());
         for (String key : expectedPresent) {
@@ -298,10 +284,6 @@ class FilteringValueOutputTest {
         assertEquals(77, filtered.buildResult().getIntOr("Xp", -1));
     }
 
-    // -------------------------------------------------------------------------
-    // 2. Keyless MapCodec handling (RecordCodecBuilder, Unbounded, Dispatch-like)
-    // -------------------------------------------------------------------------
-
     @Test
     void mapCodecRecordPreservesWantedKeyAndStripsUnwantedKeys() {
         TripleRecord rec = new TripleRecord("hello", 99, true);
@@ -332,8 +314,6 @@ class FilteringValueOutputTest {
 
     @Test
     void mapCodecWithDynamicOrMisleadingKeysNeverSilentlyDropsWantedKey() {
-        // Simulates DFU KeyDispatchCodec / MapCodec.Dependent / assumeMapUnsafe whose keys()
-        // returns ["type", "value"] even though encoding emits a dynamic flattened top-level key!
         MapCodec<Map<String, Integer>> deceptiveDynamicMapCodec = new MapCodec<>() {
             @Override
             public <T> Stream<T> keys(DynamicOps<T> ops) {
@@ -363,7 +343,6 @@ class FilteringValueOutputTest {
         assertEquals(Set.of("secret_wanted"), res.keySet());
         assertEquals(42, res.getIntOr("secret_wanted", -1));
 
-        // Also test MapCodec.assumeMapUnsafe(Codec.unboundedMap(...)) whose keys() is empty
         MapCodec<Map<String, Integer>> unbounded = MapCodec.assumeMapUnsafe(Codec.unboundedMap(Codec.STRING, Codec.INT));
         TagValueOutput d2 = TagValueOutput.createWithoutContext(ProblemReporter.DISCARDING);
         FilteringValueOutput f2 = FilteringValueOutput.forKeys(d2, Set.of("k2", "k3"));
@@ -374,13 +353,8 @@ class FilteringValueOutputTest {
         assertEquals(3, f2.buildResult().getIntOr("k3", -1));
     }
 
-    // -------------------------------------------------------------------------
-    // 3. Top-level root key extraction from NBT paths (String, CompiledPath, NbtPath)
-    // -------------------------------------------------------------------------
-
     @Test
     void extractTopLevelKeyHandlesDiverseNbtPaths() throws Exception {
-        // Simple & nested unquoted paths
         assertPathKey("Xp", "Xp");
         assertPathKey("VillagerData.level", "VillagerData");
         assertPathKey("VillagerData{level:2}.profession", "VillagerData");
@@ -389,7 +363,6 @@ class FilteringValueOutputTest {
         assertPathKey("Pos[1]", "Pos");
         assertPathKey("Offers.Recipes[].uses", "Offers");
 
-        // Double-quoted & single-quoted root keys
         assertPathKey("\"minecraft:custom\"", "minecraft:custom");
         assertPathKey("\"quoted.key\".sub", "quoted.key");
         assertPathKey("\"quoted.key\"[0]", "quoted.key");
@@ -398,7 +371,6 @@ class FilteringValueOutputTest {
         assertPathKey("\"escaped\\\"quote\".nested[0]", "escaped\"quote");
         assertPathKey("\"spaced key\".value", "spaced key");
 
-        // Root compound filters & non-mappable / empty / malformed paths -> null (clean unfiltered fallback)
         assertNull(EntityNbtFilterBridge.extractTopLevelKey("{Filter:1}"));
         assertNull(EntityNbtFilterBridge.extractTopLevelKey("{Filter:1}.Xp"));
         assertNull(EntityNbtFilterBridge.extractTopLevelKey(NbtPathArgument.NbtPath.of("{Filter:1}")));
@@ -449,16 +421,10 @@ class FilteringValueOutputTest {
         assertTrue(FilteringValueOutput.shouldSkipKey(empty, "Brain"));
     }
 
-    // -------------------------------------------------------------------------
-    // 4. NbtUtils.compareNbt parity on nested filtered tags (positive & negated)
-    // -------------------------------------------------------------------------
-
     @Test
     void nbtUtilsCompareNbtParityBetweenFilteredAndFullEntityTags() throws Exception {
-        // Produce full entity tag via unfiltered TagValueOutput
         TagValueOutput fullOut = TagValueOutput.createWithoutContext(ProblemReporter.DISCARDING);
         writeSimulatedEntity(fullOut, new CodecCounters());
-        // Simulate Player synthetic SelectedItem added by NbtPredicate.getEntityTagToCompare
         CompoundTag fullTag = fullOut.buildResult();
         CompoundTag selectedItem = TagParser.parseCompoundFully(
                 "{id:\"minecraft:diamond_sword\",count:1,components:{\"minecraft:damage\":5}}");
@@ -499,7 +465,6 @@ class FilteringValueOutputTest {
             CompoundTag expected = TagParser.parseCompoundFully(snbt);
             boolean vanillaMatch = NbtUtils.compareNbt(expected, fullTag, true);
 
-            // Simulate EntityNbtFilterBridge: filter to ONLY expected.keySet()
             boolean filteredMatch;
             if (expected.isEmpty()) {
                 filteredMatch = true;
@@ -517,9 +482,7 @@ class FilteringValueOutputTest {
                 filteredMatch = NbtUtils.compareNbt(expected, partial, true);
             }
 
-            // Positive parity
             assertEquals(vanillaMatch, filteredMatch, "Positive NbtPredicate parity failed for: " + snbt);
-            // Negated (!{...}) parity
             assertEquals(!vanillaMatch, !filteredMatch, "Negated NbtPredicate parity failed for: " + snbt);
         }
     }
@@ -597,21 +560,82 @@ class FilteringValueOutputTest {
             assertEquals(0, TurboStats.nbtFilteredPredicates());
             assertEquals(0, TurboStats.nbtUnfilteredFallbacks());
         } finally {
-            TurboConfig.nbtFilterEnabled = prev;
-            TurboConfig.entityIndexEnabled = true;
-            TurboConfig.advancementIndexEnabled = true;
+            TurboConfig.setNbtFilterEnabled(prev);
+            TurboConfig.setEntityIndexEnabled(true);
+            TurboConfig.setAdvancementIndexEnabled(true);
         }
     }
 
     @Test
-    void p1_02_extractTopLevelKeysForMatchBailsOutOnSnbtEscapesAndAllowsSimpleQuotedKeys() {
-        assertNull(EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"\\u0048ealth\":20.0f}"),
-                "Unicode escape in quoted key must bail out to unfiltered fallback");
-        assertNull(EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"\\x48ealth\":20.0f}"),
-                "Hex escape in quoted key must bail out to unfiltered fallback");
-        assertNull(EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"foo\\nbar\":1}"),
-                "Newline escape in quoted key must bail out to unfiltered fallback");
+    void nbtPathDirectNodeInspectionHandlesSnbtEscapesAndRootFiltersViaVanillaParser() throws Exception {
+        // Direct NbtPath.nodes[0] + Vanilla TagParser decodes SNBT escapes cleanly (zero hand-rolled scanner!)
+        assertEquals(Set.of("Health"),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"\\u0048ealth\":20.0f}"));
+        assertEquals(Set.of("Health"),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"\\x48ealth\":20.0f}"));
+        assertEquals(Set.of("foo\nbar"),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"foo\\nbar\":1}"));
         assertEquals(Set.of("foo\"bar", "Health"),
                 EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"foo\\\"bar\":1, Health:20.0f}"));
+        assertEquals(Set.of("Filter", "Xp"),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch(NbtPathArgument.NbtPath.of("{Filter:1}.Xp")));
+        assertEquals(Set.of(),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch(NbtPathArgument.NbtPath.of("{}")));
+        assertNull(EntityNbtFilterBridge.extractTopLevelKeysForMatch(NbtPathArgument.NbtPath.of("{Filter:1}[0]")));
+        assertEquals(Set.of("VillagerData"),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch(NbtPathArgument.NbtPath.of("VillagerData{level:2}.profession")));
+
+        // Verify MixinNbtPath, MixinLivingEntityFilterGuard, and MixinServerPlayerFilterGuard invariants
+        assertTrue(NbtPathAccess.class.isAssignableFrom(com.mcfjit.turbo.mixin.MixinNbtPath.class));
+        assertNotNull(com.mcfjit.turbo.mixin.MixinLivingEntityFilterGuard.class.getDeclaredField("activeEffects"));
+        var emptyBookMethod = com.mcfjit.turbo.mixin.MixinServerPlayerFilterGuard.class
+                .getDeclaredMethod("dpturbo$getEmptyRecipeBook");
+        emptyBookMethod.setAccessible(true);
+        var packed = (net.minecraft.stats.ServerRecipeBook.Packed) emptyBookMethod.invoke(null);
+        assertNotNull(packed, "ServerPlayerFilterGuard must use non-null immutable empty Packed");
+        assertTrue(packed.known().isEmpty());
+        assertTrue(packed.highlight().isEmpty());
+        assertThrows(UnsupportedOperationException.class, () -> packed.known().add(null));
+    }
+
+    @Test
+    void valueOutputReflectionGuardEnsuresNoUnhandledDefaultMethods() throws Exception {
+        // Guard against future MC or Fabric API versions adding default methods to ValueOutput
+        // without explicit FilteringValueOutput/NoOpValueOutput overrides!
+        java.lang.reflect.Method[] interfaceMethods = ValueOutput.class.getMethods();
+        assertTrue(interfaceMethods.length >= 17, "Expected ValueOutput to expose >= 17 methods");
+        for (java.lang.reflect.Method m : interfaceMethods) {
+            if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) {
+                continue;
+            }
+            java.lang.reflect.Method fvoMethod = FilteringValueOutput.class.getMethod(m.getName(), m.getParameterTypes());
+            assertEquals(
+                    FilteringValueOutput.class,
+                    fvoMethod.getDeclaringClass(),
+                    "FilteringValueOutput must explicitly override ValueOutput method: " + m
+            );
+            java.lang.reflect.Method noopMethod = NoOpValueOutput.class.getMethod(m.getName(), m.getParameterTypes());
+            assertEquals(
+                    NoOpValueOutput.class,
+                    noopMethod.getDeclaringClass(),
+                    "NoOpValueOutput must explicitly override ValueOutput method: " + m
+            );
+        }
+
+        // Also exercise FabricWriteView default array methods directly
+        TagValueOutput delegate = TagValueOutput.createWithoutContext(ProblemReporter.DISCARDING);
+        FilteringValueOutput fvo = FilteringValueOutput.forKeys(delegate, Set.of("wantedLongs", "wantedBytes"));
+        fvo.putLongArray("wantedLongs", new long[]{1L, 2L});
+        fvo.putLongArray("droppedLongs", new long[]{9L});
+        fvo.putByteArray("wantedBytes", new byte[]{3, 4});
+        fvo.putByteArray("droppedBytes", new byte[]{9});
+        CompoundTag out = fvo.buildResult();
+        assertEquals(Set.of("wantedLongs", "wantedBytes"), out.keySet());
+        assertArrayEquals(new long[]{1L, 2L}, out.getLongArray("wantedLongs").orElseThrow());
+        assertArrayEquals(new byte[]{3, 4}, out.getByteArray("wantedBytes").orElseThrow());
+
+        NoOpValueOutput.INSTANCE.putLongArray("ignored", new long[]{1L});
+        NoOpValueOutput.INSTANCE.putByteArray("ignored", new byte[]{1});
+        assertTrue(NoOpValueOutput.INSTANCE.isEmpty());
     }
 }

@@ -5,20 +5,21 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 //? if >=1.21.6 {
 import com.mcfjit.turbo.nbt.FilteringValueOutput;
+import net.minecraft.stats.RecipeBookSettings;
 import net.minecraft.world.level.storage.ValueOutput;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import java.util.List;
 //? } else if >=1.21.2 {
 //import com.mcfjit.turbo.nbt.FilteringCompoundTag;
 //import net.minecraft.nbt.CompoundTag;
-//import org.spongepowered.asm.mixin.Unique;
 //import org.spongepowered.asm.mixin.injection.Inject;
 //import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 //? } else {
 //import com.mcfjit.turbo.nbt.FilteringCompoundTag;
 //import net.minecraft.nbt.CompoundTag;
 //import net.minecraft.world.entity.Entity;
-//import org.spongepowered.asm.mixin.Unique;
 //? }
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.stats.ServerRecipeBook;
@@ -28,17 +29,29 @@ import org.spongepowered.asm.mixin.injection.At;
 /**
  * Skips eager pre-computations in {@code ServerPlayer.addAdditionalSaveData(...)}
  * ({@code ServerRecipeBook.pack/toNbt}, {@code RootVehicle}, and {@code ender_pearls})
- * when the filtered output does not want the corresponding key.
+ * when the filtered output does not want the corresponding key (ADR-6).
+ * <p>
+ * Returns a non-null immutable empty {@link ServerRecipeBook.Packed} on MC &gt;=1.21.6
+ * (never {@code null}) and a fresh non-shared empty {@link net.minecraft.nbt.CompoundTag}
+ * on MC &lt;1.21.6 to preserve contracts for downstream wrappers.
  */
 @Mixin(ServerPlayer.class)
 public abstract class MixinServerPlayerFilterGuard {
 
-    //? if <1.21.6 {
-    //@Unique
-    //private static final CompoundTag DPTURBO$EMPTY_COMPOUND = new CompoundTag();
-    //? }
-
     //? if >=1.21.6 {
+    @Unique
+    private static ServerRecipeBook.Packed dpturbo$emptyRecipeBook;
+
+    @Unique
+    private static ServerRecipeBook.Packed dpturbo$getEmptyRecipeBook() {
+        ServerRecipeBook.Packed packed = dpturbo$emptyRecipeBook;
+        if (packed == null) {
+            packed = new ServerRecipeBook.Packed(new RecipeBookSettings(), List.of(), List.of());
+            dpturbo$emptyRecipeBook = packed;
+        }
+        return packed;
+    }
+
     @WrapOperation(
             method = "addAdditionalSaveData(Lnet/minecraft/world/level/storage/ValueOutput;)V",
             at = @At(
@@ -52,7 +65,7 @@ public abstract class MixinServerPlayerFilterGuard {
             @Local(argsOnly = true) ValueOutput output
     ) {
         if (FilteringValueOutput.shouldSkipKey(output, "recipeBook")) {
-            return null;
+            return dpturbo$getEmptyRecipeBook();
         }
         return original.call(instance);
     }
@@ -92,7 +105,7 @@ public abstract class MixinServerPlayerFilterGuard {
     //        @Local(argsOnly = true) CompoundTag output
     //) {
     //    if (FilteringCompoundTag.shouldSkipKey(output, "recipeBook")) {
-    //        return DPTURBO$EMPTY_COMPOUND;
+    //        return new CompoundTag();
     //    }
     //    return original.call(instance);
     //}
@@ -132,7 +145,7 @@ public abstract class MixinServerPlayerFilterGuard {
     //        @Local(argsOnly = true) CompoundTag output
     //) {
     //    if (FilteringCompoundTag.shouldSkipKey(output, "recipeBook")) {
-    //        return DPTURBO$EMPTY_COMPOUND;
+    //        return new CompoundTag();
     //    }
     //    return original.call(instance);
     //}

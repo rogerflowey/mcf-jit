@@ -14,8 +14,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Comprehensive unit tests for MC {@code < 1.21.6} {@link FilteringCompoundTag}
- * and {@link EntityNbtFilterBridge} top-level key filtering &amp; Vanilla parity.
+ * Comprehensive unit tests for MC {@code < 1.21.6} {@link FilteringCompoundTag},
+ * {@link EntityNbtFilterBridge} top-level key filtering &amp; {@code NbtPath} node-inspection parity.
  */
 class FilteringCompoundTagTest {
 
@@ -32,10 +32,6 @@ class FilteringCompoundTagTest {
         final AtomicInteger rootVehicle = new AtomicInteger();
     }
 
-    /**
-     * Simulates Entity + LivingEntity + Player + ServerPlayer + Villager saveWithoutId(CompoundTag),
-     * exercising every single CompoundTag put* overload, merge, and eager-save guard!
-     */
     private static void writeSimulatedEntity(CompoundTag nbt, GuardCounters c) {
         ListTag pos = new ListTag();
         pos.add(DoubleTag.valueOf(10.5));
@@ -128,7 +124,6 @@ class FilteringCompoundTagTest {
             nbt.put("Passengers", pax);
         }
 
-        // Also simulate a merge call writing both wanted and unwanted keys
         CompoundTag mergedPatch = new CompoundTag();
         mergedPatch.putInt("MergedWanted", 77);
         mergedPatch.putString("MergedUnwanted", "drop_me");
@@ -145,7 +140,6 @@ class FilteringCompoundTagTest {
         assertEquals(1, fullC.inventory.get());
         assertEquals(1, fullC.passengers.get());
 
-        // Test every single top-level key written to full
         for (String key : full.getAllKeys()) {
             GuardCounters filtC = new GuardCounters();
             FilteringCompoundTag filtered = FilteringCompoundTag.forSingleKey(key);
@@ -184,7 +178,6 @@ class FilteringCompoundTagTest {
         assertEquals(0, c.recipeBook.get());
         assertEquals(0, c.passengers.get());
 
-        // Empty filter drops everything
         FilteringCompoundTag empty = FilteringCompoundTag.forKeys(Set.of());
         GuardCounters emptyC = new GuardCounters();
         writeSimulatedEntity(empty, emptyC);
@@ -192,7 +185,6 @@ class FilteringCompoundTagTest {
         assertEquals(0, emptyC.brain.get());
         assertEquals(0, emptyC.inventory.get());
 
-        // Size-1 set behaves identically to forSingleKey
         FilteringCompoundTag singleSet = FilteringCompoundTag.forKeys(Set.of("VillagerData"));
         writeSimulatedEntity(singleSet, new GuardCounters());
         assertEquals(Set.of("VillagerData"), singleSet.getAllKeys());
@@ -204,7 +196,6 @@ class FilteringCompoundTagTest {
         CompoundTag full = new CompoundTag();
         writeSimulatedEntity(full, new GuardCounters());
 
-        // 1. NbtUtils.compareNbt parity (positive & negative cases)
         CompoundTag expectedMatch = TagParser.parseTag("{VillagerData:{level:2},Xp:250}");
         CompoundTag expectedMiss = TagParser.parseTag("{VillagerData:{level:3},Xp:250}");
 
@@ -225,7 +216,6 @@ class FilteringCompoundTagTest {
         );
         assertFalse(NbtUtils.compareNbt(expectedMiss, plainFiltered, true));
 
-        // 2. NbtPath.get parity across nested paths
         for (String pathStr : List.of("Xp", "VillagerData.level", "Pos[1]", "Inventory[0].id", "Brain.memories.home")) {
             NbtPathArgument.NbtPath path = NbtPathArgument.NbtPath.of(pathStr);
             String topKey = EntityNbtFilterBridge.extractTopLevelKey(path);
@@ -239,10 +229,62 @@ class FilteringCompoundTagTest {
             assertEquals(path.countMatching(full), path.countMatching(plainPartial), "countMatching mismatch for " + pathStr);
         }
 
-        // 3. Root-filter path MUST return null topKey (preserving CompoundTag.size() semantics!)
         assertNull(EntityNbtFilterBridge.extractTopLevelKey("{Health:20.0f}"));
         assertNull(EntityNbtFilterBridge.extractTopLevelKey("{Health:20.0f}.Xp"));
         assertNull(EntityNbtFilterBridge.extractTopLevelKey(""));
+    }
+
+    @Test
+    void nbtPathKeyExtractionAndMatchKeysParity() throws Exception {
+        // Single-key extraction parity (raw String & NbtPath)
+        assertPathKey("Xp", "Xp");
+        assertPathKey("VillagerData.level", "VillagerData");
+        assertPathKey("VillagerData{level:2}.profession", "VillagerData");
+        assertPathKey("Inventory[0].components.\"minecraft:custom_data\"", "Inventory");
+        assertPathKey("\"minecraft:custom\"", "minecraft:custom");
+        assertPathKey("\"quoted.key\".sub", "quoted.key");
+        assertPathKey("'single.quoted'.sub", "single.quoted");
+        assertPathKey("\"escaped\\\"quote\".nested[0]", "escaped\"quote");
+
+        assertNull(EntityNbtFilterBridge.extractTopLevelKey((String) null));
+        assertNull(EntityNbtFilterBridge.extractTopLevelKey((NbtPathArgument.NbtPath) null));
+        assertNull(EntityNbtFilterBridge.extractTopLevelKey("[0]"));
+        assertNull(EntityNbtFilterBridge.extractTopLevelKey(".Xp"));
+        assertNull(EntityNbtFilterBridge.extractTopLevelKey("\"\""));
+        assertNull(EntityNbtFilterBridge.extractTopLevelKey("\"unterminated"));
+
+        // Match-key extraction parity via NbtPath.nodes[0]/nodes[1] + Vanilla TagParser
+        assertEquals(Set.of("active_effects"),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch("{active_effects:[{id:\"minecraft:strength\"}]}"));
+        assertEquals(Set.of("OnGround", "Health"),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch("{OnGround:1b,Health:20.0f}"));
+        assertEquals(Set.of("foo\"bar", "Health"),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"foo\\\"bar\":1, Health:20.0f}"));
+        assertEquals(Set.of("Filter", "Xp"),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch(NbtPathArgument.NbtPath.of("{Filter:1}.Xp")));
+        assertEquals(Set.of(),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch(NbtPathArgument.NbtPath.of("{}")));
+        assertNull(EntityNbtFilterBridge.extractTopLevelKeysForMatch(NbtPathArgument.NbtPath.of("{Filter:1}[0]")));
+        assertEquals(Set.of("VillagerData"),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch(NbtPathArgument.NbtPath.of("VillagerData{level:2}.profession")));
+
+        // Verify ADR-6 mixin invariants on pre-1.21.6
+        assertTrue(NbtPathAccess.class.isAssignableFrom(com.mcfjit.turbo.mixin.MixinNbtPath.class));
+        assertNotNull(com.mcfjit.turbo.mixin.MixinLivingEntityFilterGuard.class.getDeclaredField("activeEffects"));
+        assertThrows(NoSuchFieldException.class,
+                () -> com.mcfjit.turbo.mixin.MixinServerPlayerFilterGuard.class.getDeclaredField("DPTURBO$EMPTY_COMPOUND"),
+                "Pre-1.21.6 MixinServerPlayerFilterGuard must not share a static mutable CompoundTag");
+        assertThrows(NoSuchFieldException.class,
+                () -> com.mcfjit.turbo.mixin.MixinPlayerFilterGuard.class.getDeclaredField("DPTURBO$EMPTY_LIST"),
+                "Pre-1.21.6 MixinPlayerFilterGuard must not share a static mutable ListTag");
+    }
+
+    private static void assertPathKey(String rawPath, String expectedKey) throws Exception {
+        assertEquals(expectedKey, EntityNbtFilterBridge.extractTopLevelKey(rawPath),
+                "Raw string extraction failed for: " + rawPath);
+        NbtPathArgument.NbtPath mcPath = NbtPathArgument.NbtPath.of(rawPath);
+        assertEquals(expectedKey, EntityNbtFilterBridge.extractTopLevelKey(mcPath),
+                "NbtPath extraction failed for: " + rawPath);
     }
 
     @Test

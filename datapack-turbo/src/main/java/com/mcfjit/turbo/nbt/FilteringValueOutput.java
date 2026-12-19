@@ -7,11 +7,14 @@ import net.minecraft.world.level.storage.TagValueOutput;
 import net.minecraft.world.level.storage.ValueOutput;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
 /**
- * General, zero-special-case top-level filtering {@link ValueOutput} decorator over {@link TagValueOutput}.
+ * General, zero-special-case top-level filtering {@link ValueOutput} decorator over {@link TagValueOutput}
+ * (ADR-6).
  * <p>
  * During {@code Entity.saveWithoutId(ValueOutput)} (and any {@code addAdditionalSaveData(ValueOutput)}
  * override across Vanilla or modded entities), every top-level key NOT in the wanted key set is
@@ -19,8 +22,8 @@ import java.util.Set;
  * Wanted nested structures ({@link #child}, {@link #childrenList}, {@link #list}) return the underlying
  * {@link TagValueOutput}'s native handles directly with zero additional wrapping overhead.
  * <p>
- * Supports a dedicated single-key fast-path ({@link #forSingleKey}) to avoid {@link Set} lookups
- * for 1-key queries such as {@code data get entity @s Xp} or {@code @e[nbt={VillagerData:{level:2}}]}.
+ * Prunes keyless {@link MapCodec} writes via explicit {@link TagValueOutput#discard(String)} rather than
+ * assuming mutable {@code keySet()}.
  */
 public final class FilteringValueOutput implements ValueOutput {
 
@@ -88,12 +91,7 @@ public final class FilteringValueOutput implements ValueOutput {
 
     /**
      * Fast-path guard for eager pre-computation sites in {@code Entity.saveWithoutId} /
-     * {@code addAdditionalSaveData} (e.g., {@code Brain.serializeStart}, {@code AttributeMap.pack},
-     * {@code ServerRecipeBook.pack}, passenger recursion, {@code AbstractVillager.getOffers}).
-     * <p>
-     * Returns {@code true} iff {@code output} is either {@link NoOpValueOutput#INSTANCE} or a
-     * {@link FilteringValueOutput} that does not want {@code key}. For normal Vanilla
-     * {@link TagValueOutput} instances, returns {@code false} in ~1 ns.
+     * {@code addAdditionalSaveData}.
      */
     public static boolean shouldSkipKey(ValueOutput output, String key) {
         return output == NoOpValueOutput.INSTANCE
@@ -116,21 +114,30 @@ public final class FilteringValueOutput implements ValueOutput {
 
     /**
      * Conservatively handles keyless {@link MapCodec} writes so NO wanted top-level key can ever
-     * be silently dropped.
-     * <p>
-     * Note on DFU {@link MapCodec#keys}: in MC 1.21.11, zero Vanilla {@code Entity} classes call
-     * {@code store(MapCodec, T)} (only {@code TrialSpawner} does), and DFU codecs such as
-     * {@code KeyDispatchCodec}, {@code MapCodec.Dependent}, {@code UnboundedMapCodec}, and
-     * {@code MapCodec.assumeMapUnsafe} may emit top-level keys not enumerated by {@code keys(ops)}
-     * (even when {@code keys(ops)} returns a non-empty stream like {@code ["type", "value"]}).
-     * Therefore, when at least one key is wanted, we delegate to {@link TagValueOutput#store(MapCodec, Object)}
-     * and prune any non-wanted top-level keys from the live output {@link CompoundTag}.
+     * be silently dropped, then prunes any unwanted top-level keys via explicit
+     * {@link TagValueOutput#discard(String)} (never assuming {@code buildResult().keySet()} is mutable).
      */
     @Override
     public <T> void store(MapCodec<T> codec, T value) {
         if (emptyFilter) return;
         delegate.store(codec, value);
-        delegate.buildResult().keySet().removeIf(k -> !isWanted(k));
+        Set<String> keys = delegate.buildResult().keySet();
+        if (!keys.isEmpty()) {
+            List<String> unwanted = null;
+            for (String k : keys) {
+                if (!isWanted(k)) {
+                    if (unwanted == null) {
+                        unwanted = new ArrayList<>(keys.size());
+                    }
+                    unwanted.add(k);
+                }
+            }
+            if (unwanted != null) {
+                for (int i = 0, n = unwanted.size(); i < n; i++) {
+                    delegate.discard(unwanted.get(i));
+                }
+            }
+        }
     }
 
     @Override
@@ -193,6 +200,20 @@ public final class FilteringValueOutput implements ValueOutput {
     public void putIntArray(String key, int[] value) {
         if (isWanted(key)) {
             delegate.putIntArray(key, value);
+        }
+    }
+
+    @Override
+    public void putLongArray(String key, long[] value) {
+        if (isWanted(key)) {
+            delegate.putLongArray(key, value);
+        }
+    }
+
+    @Override
+    public void putByteArray(String key, byte[] value) {
+        if (isWanted(key)) {
+            delegate.putByteArray(key, value);
         }
     }
 

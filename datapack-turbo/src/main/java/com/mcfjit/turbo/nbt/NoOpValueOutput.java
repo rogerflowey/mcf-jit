@@ -59,6 +59,12 @@ public final class NoOpValueOutput implements ValueOutput {
     public void putIntArray(String key, int[] value) {}
 
     @Override
+    public void putLongArray(String key, long[] value) {}
+
+    @Override
+    public void putByteArray(String key, byte[] value) {}
+
+    @Override
     public ValueOutput child(String key) {
         return INSTANCE;
     }

@@ -1,6 +1,8 @@
 package com.mcfjit.turbo.entity;
 
+import com.mcfjit.turbo.TurboConfig;
 import com.mcfjit.turbo.api.PredicateFastPathSpi;
+import com.mcfjit.turbo.common.TurboServerContext;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.entity.Entity;
@@ -13,13 +15,15 @@ import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Unit tests for {@link ServerLevelEntityIndex} and {@link PredicateFastPathSpi}.
+ * Unit tests for {@link ServerLevelEntityIndex}, {@link ObservingTagSet},
+ * {@link TurboServerContext} config isolation, and {@link PredicateFastPathSpi}.
  */
 class EntityIndexTest {
 
@@ -179,11 +183,23 @@ class EntityIndexTest {
         assertNull(idx.smallestCandidateBucket(null, Set.of()));
 
         // Type-group counting & zero-alloc rawTypeBucket (for type=#tag selectors!)
-        assertEquals(12, idx.countTypeGroupEntities(new EntityType<?>[]{EntityType.MARKER, EntityType.PIG}));
-        assertEquals(0, idx.countTypeGroupEntities(new EntityType<?>[]{EntityType.ARROW, EntityType.SPECTRAL_ARROW}));
+        assertEquals(12, idx.countTypeGroupEntities(new EntityType<?>[]{
+                EntityType.MARKER,
+                EntityType.PIG
+        }));
+        assertEquals(0, idx.countTypeGroupEntities(new EntityType<?>[]{
+                EntityType.ARROW,
+                EntityType.SPECTRAL_ARROW
+        }));
         assertNotNull(idx.rawTypeBucket(EntityType.PIG));
         assertEquals(1, idx.rawTypeBucket(EntityType.PIG).size());
         assertNull(idx.rawTypeBucket(EntityType.ZOMBIE));
+
+        // type=#tag lookup via smallestCandidateBucket(null, positiveTypeTags, requiredTags)
+        var arrowTag = net.minecraft.tags.EntityTypeTags.ARROWS;
+        Collection<Entity> emptyTypeTagBucket = idx.smallestCandidateBucket(null, List.of(arrowTag), Set.of("common"));
+        assertNotNull(emptyTypeTagBucket);
+        assertTrue(emptyTypeTagBucket.isEmpty(), "Empty type=#tag group must short-circuit in O(1)");
     }
 
     @Test
@@ -217,5 +233,178 @@ class EntityIndexTest {
             PredicateFastPathSpi.unregister(eval);
         }
         assertFalse(PredicateFastPathSpi.hasEvaluators());
+    }
+
+    @Test
+    void testObservingTagSetDirectMutationsSyncWithIndex() throws Exception {
+        ServerLevelEntityIndex idx = new ServerLevelEntityIndex();
+        Entity e = stubEntity(EntityType.MARKER);
+        ObservingTagSet obs = new ObservingTagSet(e, Set.of("t1", "t2", "t3", "t4", "t5"));
+        ENTITY_TAGS_FIELD.set(e, obs);
+
+        idx.onEntityAdded(e);
+        assertEquals(5, idx.indexedTagCount());
+        assertSame(idx, obs.attachedIndex());
+
+        // Direct add & addAll
+        assertTrue(e.getTags().add("t6"));
+        assertEquals(List.of(e), new ArrayList<>(idx.entitiesByTag("t6")));
+        assertTrue(e.getTags().addAll(List.of("t7", "t8")));
+        assertEquals(List.of(e), new ArrayList<>(idx.entitiesByTag("t7")));
+        assertEquals(List.of(e), new ArrayList<>(idx.entitiesByTag("t8")));
+
+        // Direct remove
+        assertTrue(e.getTags().remove("t1"));
+        assertTrue(idx.entitiesByTag("t1").isEmpty());
+
+        // Direct removeAll
+        assertTrue(e.getTags().removeAll(List.of("t2", "t3", "nonexistent")));
+        assertTrue(idx.entitiesByTag("t2").isEmpty());
+        assertTrue(idx.entitiesByTag("t3").isEmpty());
+
+        // Direct removeIf
+        assertTrue(e.getTags().removeIf(t -> t.equals("t4")));
+        assertTrue(idx.entitiesByTag("t4").isEmpty());
+
+        // Direct iterator().remove()
+        Iterator<String> it = e.getTags().iterator();
+        String removedByIter = null;
+        while (it.hasNext()) {
+            String cur = it.next();
+            if ("t5".equals(cur)) {
+                it.remove();
+                removedByIter = cur;
+            }
+        }
+        assertEquals("t5", removedByIter);
+        assertTrue(idx.entitiesByTag("t5").isEmpty());
+
+        // Direct retainAll
+        assertTrue(e.getTags().retainAll(Set.of("t6", "t7")));
+        assertTrue(idx.entitiesByTag("t8").isEmpty());
+        assertEquals(List.of(e), new ArrayList<>(idx.entitiesByTag("t6")));
+        assertEquals(List.of(e), new ArrayList<>(idx.entitiesByTag("t7")));
+
+        // Direct clear()
+        e.getTags().clear();
+        assertTrue(idx.entitiesByTag("t6").isEmpty());
+        assertTrue(idx.entitiesByTag("t7").isEmpty());
+        assertEquals(0, idx.indexedTagCount());
+        assertEquals(1, idx.trackedCount(), "Entity remains tracked by type after tags cleared");
+
+        // Detach on entity removal
+        idx.onEntityRemoved(e);
+        assertNull(obs.attachedIndex());
+    }
+
+    @Test
+    void testObservingTagSetBulkLoadDiffAndExceptionSafety() throws Exception {
+        ServerLevelEntityIndex idx = new ServerLevelEntityIndex();
+        Entity e = stubEntity(EntityType.MARKER);
+        ObservingTagSet obs = new ObservingTagSet(e, Set.of("keep", "drop"));
+        ENTITY_TAGS_FIELD.set(e, obs);
+        idx.onEntityAdded(e);
+
+        // Reentrant bulk load with net change + simulated exception mid-load
+        obs.beginBulkLoad();
+        try {
+            obs.beginBulkLoad();
+            try {
+                obs.clear();
+                obs.add("keep");
+                obs.add("added_before_throw");
+                throw new RuntimeException("simulated readAdditionalSaveData error");
+            } finally {
+                obs.endBulkLoad();
+            }
+        } catch (RuntimeException expected) {
+            // expected
+        } finally {
+            obs.endBulkLoad();
+        }
+
+        assertTrue(idx.entitiesByTag("drop").isEmpty(), "Removed tag must be evicted even when load throws");
+        assertEquals(List.of(e), new ArrayList<>(idx.entitiesByTag("keep")));
+        assertEquals(List.of(e), new ArrayList<>(idx.entitiesByTag("added_before_throw")));
+
+        // Bulk load with identical tag set must leave index consistent
+        obs.beginBulkLoad();
+        try {
+            obs.clear();
+            obs.add("keep");
+            obs.add("added_before_throw");
+        } finally {
+            obs.endBulkLoad();
+        }
+        assertEquals(List.of(e), new ArrayList<>(idx.entitiesByTag("keep")));
+        assertEquals(List.of(e), new ArrayList<>(idx.entitiesByTag("added_before_throw")));
+    }
+
+    @Test
+    void testPredicateFastPathSpiFailOpenAndConfigGating() {
+        TurboServerContext.resetActiveForTests();
+        PredicateFastPathSpi.CompiledEvaluator brokenRuntime = (c, ctx) -> {
+            throw new IllegalStateException("spi failure");
+        };
+        PredicateFastPathSpi.CompiledEvaluator brokenLinkage = (c, ctx) -> {
+            throw new NoSuchMethodError("spi linkage");
+        };
+        PredicateFastPathSpi.CompiledEvaluator healthy = (c, ctx) -> Boolean.FALSE;
+        PredicateFastPathSpi.CompiledEvaluator fatal = (c, ctx) -> {
+            throw new StackOverflowError("vm error");
+        };
+
+        PredicateFastPathSpi.register(brokenRuntime);
+        PredicateFastPathSpi.register(brokenLinkage);
+        PredicateFastPathSpi.register(healthy);
+        try {
+            assertEquals(Boolean.FALSE, PredicateFastPathSpi.tryEvaluate(null, null));
+            assertEquals(Boolean.FALSE, PredicateFastPathSpi.tryEvaluateAdvancement(null, null));
+
+            TurboConfig.setAdvancementIndexEnabled(false);
+            assertNull(PredicateFastPathSpi.tryEvaluateAdvancement(null, null),
+                    "Advancement SPI must respect TurboConfig.isAdvancementIndexEnabled()");
+        } finally {
+            TurboConfig.setAdvancementIndexEnabled(true);
+            PredicateFastPathSpi.unregister(brokenRuntime);
+            PredicateFastPathSpi.unregister(brokenLinkage);
+            PredicateFastPathSpi.unregister(healthy);
+        }
+
+        PredicateFastPathSpi.register(fatal);
+        try {
+            assertThrows(StackOverflowError.class, () -> PredicateFastPathSpi.tryEvaluate(null, null));
+        } finally {
+            PredicateFastPathSpi.unregister(fatal);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void testServerContextIsolationAndLegacyCompatFieldSync() {
+        TurboServerContext ctxA = new TurboServerContext();
+        TurboServerContext ctxB = new TurboServerContext();
+        try {
+            TurboServerContext.bindActive(ctxA);
+            TurboConfig.setNbtFilterEnabled(false);
+            assertFalse(TurboConfig.isNbtFilterEnabled());
+            assertFalse(TurboConfig.nbtFilterEnabled);
+
+            // World switch to ctxB MUST NOT leak ctxA's disabled flag!
+            TurboServerContext.bindActive(ctxB);
+            assertTrue(TurboConfig.isNbtFilterEnabled(), "New server context must start with default enabled flags");
+            assertTrue(TurboConfig.nbtFilterEnabled);
+
+            // Legacy direct field mutation on active server still takes effect cleanly
+            TurboConfig.nbtFilterEnabled = false;
+            assertFalse(TurboConfig.isNbtFilterEnabled());
+            TurboConfig.nbtFilterEnabled = true;
+            assertTrue(TurboConfig.isNbtFilterEnabled());
+        } finally {
+            ctxA.close();
+            ctxB.close();
+            TurboServerContext.resetActiveForTests();
+            TurboConfig.syncFieldsFromActive();
+        }
     }
 }

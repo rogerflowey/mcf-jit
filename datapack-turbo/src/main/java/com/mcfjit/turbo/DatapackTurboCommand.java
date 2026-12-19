@@ -1,9 +1,11 @@
 package com.mcfjit.turbo;
 
 import com.mcfjit.turbo.advancement.AdvancementIndexRegistry;
-import com.mcfjit.turbo.advancement.IndexCoverageSnapshot;
 import com.mcfjit.turbo.api.EntityIndexAccess;
 import com.mcfjit.turbo.api.EntityIndexRegistry;
+import com.mcfjit.turbo.common.IndexCoverageSnapshot;
+import com.mcfjit.turbo.common.TurboConfigState;
+import com.mcfjit.turbo.common.TurboStatsCollector;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import net.minecraft.commands.CommandSourceStack;
@@ -67,12 +69,13 @@ public final class DatapackTurboCommand {
 
     private static int status(CommandSourceStack src) {
         MinecraftServer server = src.getServer();
+        TurboConfigState cfg = TurboServerAccess.of(server).config();
         StringBuilder sb = new StringBuilder();
         sb.append(String.format(
                 "[dpturbo status] entityIndex=%s | advancementIndex=%s | nbtFilter=%s\n",
-                TurboConfig.entityIndexEnabled,
-                TurboConfig.advancementIndexEnabled,
-                TurboConfig.nbtFilterEnabled
+                cfg.isEntityIndexEnabled(),
+                cfg.isAdvancementIndexEnabled(),
+                cfg.isNbtFilterEnabled()
         ));
 
         int activeWorlds = 0;
@@ -132,7 +135,8 @@ public final class DatapackTurboCommand {
     }
 
     private static int setAll(CommandSourceStack src, boolean enabled) {
-        TurboConfig.setAllEnabled(enabled);
+        TurboServerAccess.of(src.getServer()).config().setAllEnabled(enabled);
+        TurboConfig.syncFieldsFromActive();
         src.sendSuccess(() -> Component.literal(
                 "[dpturbo] All optimizations " + (enabled ? "ENABLED" : "DISABLED")
         ), true);
@@ -140,7 +144,10 @@ public final class DatapackTurboCommand {
     }
 
     private static int setEntity(CommandSourceStack src, boolean enabled) {
-        TurboConfig.entityIndexEnabled = enabled;
+        TurboConfigState cfg = TurboServerAccess.of(src.getServer()).config();
+        if (enabled && !cfg.isEnabled()) cfg.setEnabled(true);
+        cfg.setEntityIndexEnabled(enabled);
+        TurboConfig.syncFieldsFromActive();
         src.sendSuccess(() -> Component.literal(
                 "[dpturbo] Entity index " + (enabled ? "ENABLED" : "DISABLED")
         ), true);
@@ -148,7 +155,10 @@ public final class DatapackTurboCommand {
     }
 
     private static int setAdvancement(CommandSourceStack src, boolean enabled) {
-        TurboConfig.advancementIndexEnabled = enabled;
+        TurboConfigState cfg = TurboServerAccess.of(src.getServer()).config();
+        if (enabled && !cfg.isEnabled()) cfg.setEnabled(true);
+        cfg.setAdvancementIndexEnabled(enabled);
+        TurboConfig.syncFieldsFromActive();
         src.sendSuccess(() -> Component.literal(
                 "[dpturbo] Advancement index " + (enabled ? "ENABLED" : "DISABLED")
         ), true);
@@ -156,7 +166,10 @@ public final class DatapackTurboCommand {
     }
 
     private static int setNbt(CommandSourceStack src, boolean enabled) {
-        TurboConfig.nbtFilterEnabled = enabled;
+        TurboConfigState cfg = TurboServerAccess.of(src.getServer()).config();
+        if (enabled && !cfg.isEnabled()) cfg.setEnabled(true);
+        cfg.setNbtFilterEnabled(enabled);
+        TurboConfig.syncFieldsFromActive();
         src.sendSuccess(() -> Component.literal(
                 "[dpturbo] Entity NBT filter " + (enabled ? "ENABLED" : "DISABLED")
         ), true);
@@ -164,8 +177,9 @@ public final class DatapackTurboCommand {
     }
 
     private static int stats(CommandSourceStack src) {
-        long advTotal = TurboStats.advTotalListeners();
-        long advCand = TurboStats.advCandidateListeners();
+        TurboStatsCollector s = TurboServerAccess.of(src.getServer()).stats();
+        long advTotal = s.advTotalListeners();
+        long advCand = s.advCandidateListeners();
         double skipPct = advTotal > 0 ? 100.0 * (advTotal - advCand) / advTotal : 0.0;
 
         StringBuilder sb = new StringBuilder();
@@ -174,24 +188,24 @@ public final class DatapackTurboCommand {
                         "  entity: lookups=%d hits=%d emptyShortCircuits=%d spatialFallbacks=%d candidatesScanned=%d\n" +
                         "  nbt: filteredReads=%d filteredPredicates=%d unfilteredFallbacks=%d\n" +
                         "  advancement: calls=%d totalListeners=%d evaluated=%d skip=%.2f%% parkedSkips=%d gateSkips=%d cacheHits=%d",
-                TurboStats.entityLookups(),
-                TurboStats.entityIndexHits(),
-                TurboStats.entityEmptyShortCircuits(),
-                TurboStats.entitySpatialFallbacks(),
-                TurboStats.entityCandidatesScanned(),
-                TurboStats.nbtFilteredReads(),
-                TurboStats.nbtFilteredPredicates(),
-                TurboStats.nbtUnfilteredFallbacks(),
-                TurboStats.advTriggerCalls(),
+                s.entityLookups(),
+                s.entityIndexHits(),
+                s.entityEmptyShortCircuits(),
+                s.entitySpatialFallbacks(),
+                s.entityCandidatesScanned(),
+                s.nbtFilteredReads(),
+                s.nbtFilteredPredicates(),
+                s.nbtUnfilteredFallbacks(),
+                s.advTriggerCalls(),
                 advTotal,
                 advCand,
                 skipPct,
-                TurboStats.advParkedSkips(),
-                TurboStats.advGateSkips(),
-                TurboStats.advEvalCacheHits()
+                s.advParkedSkips(),
+                s.advGateSkips(),
+                s.advEvalCacheHits()
         ));
 
-        for (Map.Entry<String, long[]> e : TurboStats.perTriggerSnapshot().entrySet()) {
+        for (Map.Entry<String, long[]> e : s.perTriggerSnapshot().entrySet()) {
             long[] v = e.getValue();
             double tSkip = v[1] > 0 ? 100.0 * (v[1] - v[2]) / v[1] : 0.0;
             sb.append(String.format(
@@ -206,7 +220,7 @@ public final class DatapackTurboCommand {
     }
 
     private static int resetStats(CommandSourceStack src) {
-        TurboStats.reset();
+        TurboServerAccess.of(src.getServer()).stats().reset();
         src.sendSuccess(() -> Component.literal("[dpturbo] Stats reset."), false);
         return 1;
     }
