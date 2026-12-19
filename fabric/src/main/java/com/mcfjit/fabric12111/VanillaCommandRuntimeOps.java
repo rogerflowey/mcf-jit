@@ -3,6 +3,8 @@ package com.mcfjit.fabric12111;
 import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
 import com.mojang.brigadier.StringReader;
 import net.minecraft.commands.arguments.EntityAnchorArgument;
 import net.minecraft.commands.arguments.item.ItemInput;
@@ -56,6 +58,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * Vanilla MC 1.21.11 execution semantics, cached parsers, and zero-barrier direct Java fast-paths.
  */
 final class VanillaCommandRuntimeOps {
+
+    private static final StorageOpKind[] STORAGE_OP_VALUES = StorageOpKind.values();
 
     private static final Heightmap.Types[] HEIGHTMAP_BY_ORD = {
             Heightmap.Types.WORLD_SURFACE,
@@ -117,6 +121,10 @@ final class VanillaCommandRuntimeOps {
         return Mth.wrapDegrees((float) (-(Mth.atan2(dy, horiz) * 57.2957763671875)));
     }
 
+    static boolean isPosLoaded(ServerLevel level, BlockPos pos) {
+        return level.isInWorldBounds(pos) && level.hasChunkAt(pos);
+    }
+
     static boolean hasChunk(ServerLevel level, double x, double z) {
         return level.hasChunk(SectionPos.blockToSectionCoord(Mth.floor(x)),
                 SectionPos.blockToSectionCoord(Mth.floor(z)));
@@ -174,7 +182,9 @@ final class VanillaCommandRuntimeOps {
         BlockPos srcMax = new BlockPos(maxX, maxY, maxZ);
         BlockPos dstMin = new BlockPos(ox, oy, oz);
         BlockPos dstMax = new BlockPos(ox + spanX - 1, oy + spanY - 1, oz + spanZ - 1);
-        if (!level.hasChunksAt(srcMin, srcMax) || !level.hasChunksAt(dstMin, dstMax)) {
+        if (!level.isInWorldBounds(srcMin) || !level.isInWorldBounds(srcMax)
+                || !level.isInWorldBounds(dstMin) || !level.isInWorldBounds(dstMax)
+                || !level.hasChunksAt(srcMin, srcMax) || !level.hasChunksAt(dstMin, dstMax)) {
             return 0;
         }
 
@@ -206,7 +216,9 @@ final class VanillaCommandRuntimeOps {
     }
 
     static boolean blockDataExists(ServerLevel level, double x, double y, double z, Object pathObj) {
-        BlockEntity be = level.getBlockEntity(BlockPos.containing(x, y, z));
+        BlockPos pos = BlockPos.containing(x, y, z);
+        if (!isPosLoaded(level, pos)) return false;
+        BlockEntity be = level.getBlockEntity(pos);
         if (be == null) return false;
         CompoundTag tag = be.saveWithFullMetadata(level.registryAccess());
         CompiledPath path = (CompiledPath) pathObj;
@@ -431,13 +443,50 @@ final class VanillaCommandRuntimeOps {
             state.lastResult = 0;
             return;
         }
+        CompiledPath path = (CompiledPath) pathObj;
+        StorageOpKind op = STORAGE_OP_VALUES[opOrd];
         UUID savedUuid = e.getUUID();
+
+        // Filtered destination no-op check: serialize ONLY the single target top-level key first.
+        // If applying the modification produces an equal tag (no-op, e.g. unchanged Items copy),
+        // return immediately WITHOUT paying for full Entity.saveWithoutId() or Entity.load()!
+        String dstKey = TurboConfig.isNbtFilterEnabled() ? Mc12111RuntimeOps.extractTopLevelKey(path) : null;
+        if (dstKey != null) {
+            CompoundTag partialDst = EntityNbtFilterBridge.saveForTopKey(e, dstKey);
+            boolean changed = Mc12111RuntimeOps.modifyMcTagPath(partialDst, path, op, val, insertIdx);
+            if (!changed) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            // Value actually changed -> perform safe full entity round-trip applying the updated top-level key.
+            //? if >=1.21.6 {
+            TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, e.registryAccess());
+            e.saveWithoutId(out);
+            CompoundTag full = out.buildResult();
+            Tag updatedTop = partialDst.get(dstKey);
+            if (updatedTop != null) full.put(dstKey, updatedTop);
+            else full.remove(dstKey);
+            ValueInput in = TagValueInput.create(ProblemReporter.DISCARDING, e.registryAccess(), full);
+            e.load(in);
+            //? } else {
+            //CompoundTag full = e.saveWithoutId(new CompoundTag());
+            //Tag updatedTop = partialDst.get(dstKey);
+            //if (updatedTop != null) full.put(dstKey, updatedTop);
+            //else full.remove(dstKey);
+            //e.load(full);
+            //? }
+            e.setUUID(savedUuid);
+            state.lastSuccess = true;
+            state.lastResult = 1;
+            return;
+        }
+
         //? if >=1.21.6 {
         TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, e.registryAccess());
         e.saveWithoutId(out);
         CompoundTag full = out.buildResult();
-        boolean ok = Mc12111RuntimeOps.modifyMcTagPath(full, (CompiledPath) pathObj,
-                StorageOpKind.values()[opOrd], val, insertIdx);
+        boolean ok = Mc12111RuntimeOps.modifyMcTagPath(full, path, op, val, insertIdx);
         if (ok) {
             ValueInput in = TagValueInput.create(ProblemReporter.DISCARDING, e.registryAccess(), full);
             e.load(in);
@@ -445,8 +494,7 @@ final class VanillaCommandRuntimeOps {
         }
         //? } else {
         //CompoundTag full = e.saveWithoutId(new CompoundTag());
-        //boolean ok = Mc12111RuntimeOps.modifyMcTagPath(full, (CompiledPath) pathObj,
-        //        StorageOpKind.values()[opOrd], val, insertIdx);
+        //boolean ok = Mc12111RuntimeOps.modifyMcTagPath(full, path, op, val, insertIdx);
         //if (ok) {
         //    e.load(full);
         //    e.setUUID(savedUuid);
@@ -467,12 +515,43 @@ final class VanillaCommandRuntimeOps {
             state.lastResult = 0;
             return;
         }
+        CompiledPath path = (CompiledPath) pathObj;
         UUID savedUuid = e.getUUID();
+        String dstKey = TurboConfig.isNbtFilterEnabled() ? Mc12111RuntimeOps.extractTopLevelKey(path) : null;
+        if (dstKey != null) {
+            CompoundTag partialDst = EntityNbtFilterBridge.saveForTopKey(e, dstKey);
+            boolean changed = Mc12111RuntimeOps.removeMcTagPath(partialDst, path);
+            if (!changed) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            //? if >=1.21.6 {
+            TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, e.registryAccess());
+            e.saveWithoutId(out);
+            CompoundTag full = out.buildResult();
+            Tag updatedTop = partialDst.get(dstKey);
+            if (updatedTop != null) full.put(dstKey, updatedTop);
+            else full.remove(dstKey);
+            ValueInput in = TagValueInput.create(ProblemReporter.DISCARDING, e.registryAccess(), full);
+            e.load(in);
+            //? } else {
+            //CompoundTag full = e.saveWithoutId(new CompoundTag());
+            //Tag updatedTop = partialDst.get(dstKey);
+            //if (updatedTop != null) full.put(dstKey, updatedTop);
+            //else full.remove(dstKey);
+            //e.load(full);
+            //? }
+            e.setUUID(savedUuid);
+            state.lastSuccess = true;
+            state.lastResult = 1;
+            return;
+        }
         //? if >=1.21.6 {
         TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, e.registryAccess());
         e.saveWithoutId(out);
         CompoundTag full = out.buildResult();
-        boolean ok = Mc12111RuntimeOps.removeMcTagPath(full, (CompiledPath) pathObj);
+        boolean ok = Mc12111RuntimeOps.removeMcTagPath(full, path);
         if (ok) {
             ValueInput in = TagValueInput.create(ProblemReporter.DISCARDING, e.registryAccess(), full);
             e.load(in);
@@ -480,7 +559,7 @@ final class VanillaCommandRuntimeOps {
         }
         //? } else {
         //CompoundTag full = e.saveWithoutId(new CompoundTag());
-        //boolean ok = Mc12111RuntimeOps.removeMcTagPath(full, (CompiledPath) pathObj);
+        //boolean ok = Mc12111RuntimeOps.removeMcTagPath(full, path);
         //if (ok) {
         //    e.load(full);
         //    e.setUUID(savedUuid);
@@ -494,7 +573,13 @@ final class VanillaCommandRuntimeOps {
             JitExecState state, ServerLevel level, double bx, double by, double bz,
             Object pathObj, boolean hasScale, double scale
     ) {
-        BlockEntity be = level.getBlockEntity(BlockPos.containing(bx, by, bz));
+        BlockPos pos = BlockPos.containing(bx, by, bz);
+        if (!isPosLoaded(level, pos)) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        BlockEntity be = level.getBlockEntity(pos);
         if (be == null) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -529,6 +614,11 @@ final class VanillaCommandRuntimeOps {
             Object valExprObj, Object[] macroArgs, Object paramNamesObj
     ) {
         BlockPos pos = BlockPos.containing(bx, by, bz);
+        if (!isPosLoaded(level, pos)) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
         BlockEntity be = level.getBlockEntity(pos);
         if (be == null) {
             state.lastSuccess = false;
@@ -543,7 +633,7 @@ final class VanillaCommandRuntimeOps {
         }
         CompoundTag full = be.saveWithFullMetadata(level.registryAccess());
         boolean ok = Mc12111RuntimeOps.modifyMcTagPath(full, (CompiledPath) pathObj,
-                StorageOpKind.values()[opOrd], val, insertIdx);
+                STORAGE_OP_VALUES[opOrd], val, insertIdx);
         if (ok) {
             saveBlockEntityNbt(level, pos, be, full);
         }
@@ -555,6 +645,11 @@ final class VanillaCommandRuntimeOps {
             JitExecState state, ServerLevel level, double bx, double by, double bz, Object pathObj
     ) {
         BlockPos pos = BlockPos.containing(bx, by, bz);
+        if (!isPosLoaded(level, pos)) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
         BlockEntity be = level.getBlockEntity(pos);
         if (be == null) {
             state.lastSuccess = false;
@@ -571,6 +666,7 @@ final class VanillaCommandRuntimeOps {
     }
 
     static void saveBlockEntityNbt(ServerLevel level, BlockPos pos, BlockEntity be, CompoundTag full) {
+        if (!isPosLoaded(level, pos)) return;
         BlockState bs = level.getBlockState(pos);
         //? if >=1.21.6 {
         ValueInput in = TagValueInput.create(ProblemReporter.DISCARDING, level.registryAccess(), full);
@@ -678,6 +774,7 @@ final class VanillaCommandRuntimeOps {
         double by = bp.pos().y().kind() == CoordExpr.CoordKind.RELATIVE ? y + bp.pos().y().value() : bp.pos().y().value();
         double bz = bp.pos().z().kind() == CoordExpr.CoordKind.RELATIVE ? z + bp.pos().z().value() : bp.pos().z().value();
         BlockPos pos = BlockPos.containing(bx, by, bz);
+        if (!isPosLoaded(level, pos)) return;
         BlockEntity be = level.getBlockEntity(pos);
         if (be == null) return;
         CompoundTag full = be.saveWithFullMetadata(level.registryAccess());
@@ -732,7 +829,13 @@ final class VanillaCommandRuntimeOps {
             double bx = bp.x().kind() == CoordExpr.CoordKind.RELATIVE ? state.matX + bp.x().value() : bp.x().value();
             double by = bp.y().kind() == CoordExpr.CoordKind.RELATIVE ? state.matY + bp.y().value() : bp.y().value();
             double bz = bp.z().kind() == CoordExpr.CoordKind.RELATIVE ? state.matZ + bp.z().value() : bp.z().value();
-            BlockEntity be = execLevel.getBlockEntity(BlockPos.containing(bx, by, bz));
+            BlockPos pos = BlockPos.containing(bx, by, bz);
+            if (!isPosLoaded(execLevel, pos)) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            BlockEntity be = execLevel.getBlockEntity(pos);
             if (be != null) {
                 CompoundTag btag = be.saveWithFullMetadata(execLevel.registryAccess());
                 CompiledPath p = desc.argBlockPath() == null ? CompiledPath.ROOT : desc.argBlockPath();

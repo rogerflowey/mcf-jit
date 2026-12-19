@@ -6,6 +6,7 @@
   "mixins": [
     "AccessorCommands",
     "AccessorExecutionContext",
+    "AccessorMacroFunction",
     "InvokerDisplay",
     "MixinCommandFunction",
     "MixinServerFunctionManager",

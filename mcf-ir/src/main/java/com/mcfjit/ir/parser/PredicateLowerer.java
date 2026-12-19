@@ -56,6 +56,15 @@ public final class PredicateLowerer {
     public static final int GAMEMODE_SPECTATOR = 1 << 3;
     public static final int GAMEMODE_ALL       = 0xF;
 
+    // ---- Packed bitmasks for PRED_PLAYER_INPUT (MC 1.21.2+ InputPredicate) ----
+    public static final int INPUT_FORWARD  = 1 << 0;
+    public static final int INPUT_BACKWARD = 1 << 1;
+    public static final int INPUT_LEFT     = 1 << 2;
+    public static final int INPUT_RIGHT    = 1 << 3;
+    public static final int INPUT_JUMP     = 1 << 4;
+    public static final int INPUT_SNEAK    = 1 << 5;
+    public static final int INPUT_SPRINT   = 1 << 6;
+
     /** Execution context in which the lowered predicate will run. */
     public enum ContextMode {
         /**
@@ -1000,11 +1009,16 @@ public final class PredicateLowerer {
                     if (tsTypeObj instanceof String tsType && "minecraft:player".equals(normalizeId(tsType))) {
                         Map<String, Object> residualTs = null;
                         int gmMask = GAMEMODE_ALL;
+                        boolean hasGm = false;
                         boolean gmValid = true;
+                        int inputReqMask = 0;
+                        int inputExpMask = 0;
+                        boolean hasInput = false;
                         for (var tse : tsMap.entrySet()) {
                             String tk = tse.getKey();
                             if ("type".equals(tk)) continue;
                             if ("gamemode".equals(tk)) {
+                                hasGm = true;
                                 Integer parsedGm = parseGameModeMask(tse.getValue());
                                 if (parsedGm != null) {
                                     gmMask = parsedGm;
@@ -1013,12 +1027,43 @@ public final class PredicateLowerer {
                                     if (residualTs == null) residualTs = new LinkedHashMap<>();
                                     residualTs.put(tk, tse.getValue());
                                 }
+                            } else if ("input".equals(tk)) {
+                                if (!(tse.getValue() instanceof Map<?, ?> inRaw)) {
+                                    if (residualTs == null) residualTs = new LinkedHashMap<>();
+                                    residualTs.put(tk, tse.getValue());
+                                } else {
+                                    Map<String, Object> residualInput = null;
+                                    for (var ie : ((Map<String, Object>) inRaw).entrySet()) {
+                                        int bit = inputBitForName(ie.getKey());
+                                        Boolean want = asBoolOrNull(ie.getValue());
+                                        if (bit != 0 && want != null) {
+                                            inputReqMask |= bit;
+                                            if (want) inputExpMask |= bit;
+                                            hasInput = true;
+                                        } else {
+                                            if (residualInput == null) residualInput = new LinkedHashMap<>();
+                                            residualInput.put(ie.getKey(), ie.getValue());
+                                        }
+                                    }
+                                    if (inRaw.isEmpty()) {
+                                        hasInput = true;
+                                    }
+                                    if (residualInput != null) {
+                                        if (residualTs == null) residualTs = new LinkedHashMap<>();
+                                        residualTs.put(tk, residualInput);
+                                    }
+                                }
                             } else {
                                 if (residualTs == null) residualTs = new LinkedHashMap<>();
                                 residualTs.put(tk, tse.getValue());
                             }
                         }
-                        if (gmValid) {
+                        if (hasInput) {
+                            acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_PLAYER_INPUT,
+                                    List.of(Expr.Const.ofInt(inputReqMask), Expr.Const.ofInt(inputExpMask))));
+                            st.nativeLeaves++;
+                        }
+                        if ((hasGm && gmValid) || (!hasInput && gmValid)) {
                             acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_PLAYER_GAMEMODE,
                                     List.of(Expr.Const.ofInt(gmMask))));
                             st.nativeLeaves++;
@@ -1402,6 +1447,19 @@ public final class PredicateLowerer {
             case "creative" -> GAMEMODE_CREATIVE;
             case "adventure" -> GAMEMODE_ADVENTURE;
             case "spectator" -> GAMEMODE_SPECTATOR;
+            default -> 0;
+        };
+    }
+
+    public static int inputBitForName(String name) {
+        return switch (name) {
+            case "forward" -> INPUT_FORWARD;
+            case "backward" -> INPUT_BACKWARD;
+            case "left" -> INPUT_LEFT;
+            case "right" -> INPUT_RIGHT;
+            case "jump" -> INPUT_JUMP;
+            case "sneak" -> INPUT_SNEAK;
+            case "sprint" -> INPUT_SPRINT;
             default -> 0;
         };
     }

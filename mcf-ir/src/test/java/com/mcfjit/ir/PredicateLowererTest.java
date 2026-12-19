@@ -283,6 +283,52 @@ class PredicateLowererTest {
         assertEquals(10, IrOp.class.getPermittedSubclasses().length);
     }
 
+    @Test
+    void lowersPlayerInputPredicateNativelyWithoutFallback() {
+        // Exact Apiary CTM chudp:predicate/shifting.json pattern
+        String shiftingJson = """
+                {
+                  "condition": "minecraft:entity_properties",
+                  "entity": "this",
+                  "predicate": {
+                    "type_specific": {
+                      "type": "minecraft:player",
+                      "input": {
+                        "sneak": true
+                      }
+                    }
+                  }
+                }
+                """;
+        PredicateLowerer.LowerResult lr = PredicateLowerer.lowerInline(shiftingJson);
+        assertTrue(lr.fullyNative(), "player.input must compile 100% natively (0 fallbacks)!");
+        assertEquals(0, lr.fallbackLeafCount());
+        assertTrue(containsQuery(lr.expr(), OpRegistry.PRED_PLAYER_INPUT), "Expected PRED_PLAYER_INPUT query");
+
+        // Multi-key input + gamemode combination
+        String comboJson = """
+                {
+                  "condition": "minecraft:entity_properties",
+                  "entity": "this",
+                  "predicate": {
+                    "type_specific": {
+                      "type": "minecraft:player",
+                      "gamemode": ["survival", "adventure"],
+                      "input": {
+                        "sneak": false,
+                        "sprint": true,
+                        "jump": true
+                      }
+                    }
+                  }
+                }
+                """;
+        PredicateLowerer.LowerResult comboLr = PredicateLowerer.lowerInline(comboJson);
+        assertTrue(comboLr.fullyNative());
+        assertTrue(containsQuery(comboLr.expr(), OpRegistry.PRED_PLAYER_INPUT));
+        assertTrue(containsQuery(comboLr.expr(), OpRegistry.PRED_PLAYER_GAMEMODE));
+    }
+
     private static boolean containsQuery(Expr expr, OpDesc desc) {
         if (expr == null) return false;
         if (expr instanceof Expr.Query q) {

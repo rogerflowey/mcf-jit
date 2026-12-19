@@ -13,7 +13,9 @@ import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.CallSiteResolver;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
 import com.mcfjit.jit.codegen.PredicateBytecodeCompiler;
+import net.minecraft.SharedConstants;
 import net.minecraft.nbt.*;
+import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import org.junit.jupiter.api.Test;
@@ -77,11 +79,14 @@ class Mc1201RuntimeBridgeTest {
         required.put("hasNamedScore", "(" + L + "Ljava/lang/String;Ljava/lang/String;)Z");
         required.put("getNamedScore", "(" + L + "Ljava/lang/String;Ljava/lang/String;)I");
         required.put("setNamedScore", "(" + L + "Ljava/lang/String;Ljava/lang/String;I)V");
+        required.put("setNamedScoreChecked", "(" + L + "Ljava/lang/String;Ljava/lang/String;I)Z");
         required.put("resetNamedScore", "(" + L + "Ljava/lang/String;Ljava/lang/String;)I");
         required.put("enableNamedTrigger", "(" + L + "Ljava/lang/String;Ljava/lang/String;)I");
         required.put("hasEntityScore", "(" + L + E + "Ljava/lang/String;)Z");
         required.put("getEntityScore", "(" + L + E + "Ljava/lang/String;)I");
         required.put("setEntityScore", "(" + L + E + "Ljava/lang/String;I)V");
+        required.put("setEntityScoreChecked", "(" + L + E + "Ljava/lang/String;I)Z");
+        required.put("evalPredicateInline", "(" + S + L + E + "DDDLjava/lang/Object;)Z");
         required.put("resetEntityScore", "(" + L + E + "Ljava/lang/String;)I");
         required.put("enableEntityTrigger", "(" + L + E + "Ljava/lang/String;)I");
         required.put("writeEntityLocalConstFieldNoSync", "(" + E + "Ljava/lang/Object;Ljava/lang/Object;)V");
@@ -93,6 +98,8 @@ class Mc1201RuntimeBridgeTest {
         required.put("resolveEntityRelation", "(" + L + E + "Ljava/lang/Object;Z)Ljava/util/List;");
         required.put("selectEntities", "(" + L + E + "DDDLjava/lang/Object;Z)Ljava/util/List;");
         required.put("selectSingleEntity", "(" + L + E + "DDDLjava/lang/Object;)" + E);
+        required.put("hasAnyEntity", "(" + L + E + "DDDLjava/lang/Object;)Z");
+        required.put("invokeAnnotatedCommand", "(" + S + L + "Ljava/lang/Object;Z)V");
         required.put("extractMacroArgs", "(" + L + E + "DDDLjava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)[Ljava/lang/Object;");
         required.put("invokeDynamicMacro", "(" + S + L + "Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V");
         required.put("invokeTagMacro", "(" + S + L + "Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V");
@@ -253,6 +260,169 @@ class Mc1201RuntimeBridgeTest {
         assertEquals(ResourceId.parse("demo:check"), neg.predId());
 
         assertNull(PredicateRuntimeBridge.tryParseSelectorPredicate("{condition:\"minecraft:weather_check\"}"));
+    }
+
+    @Test
+    void p0ToP4SelectorFastPathAndNbtMatchKeyExtractionWorkCleanly() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+
+        // P0: root compound filter key extraction for execute if/unless data entity
+        assertEquals(Set.of("ActiveEffects"), Mc1201RuntimeOps.extractTopLevelKeysForMatch(
+                CompiledPath.parse("{ActiveEffects:[{Id:5b}]}")));
+        assertEquals(Set.of("OnGround", "Health"), Mc1201RuntimeOps.extractTopLevelKeysForMatch(
+                CompiledPath.parse("{OnGround:1b,Health:20.0f}")));
+        assertEquals(Set.of("Filter", "Xp"), Mc1201RuntimeOps.extractTopLevelKeysForMatch(
+                CompiledPath.parse("{Filter:1}.Xp")));
+        assertEquals(Set.of(), Mc1201RuntimeOps.extractTopLevelKeysForMatch(CompiledPath.parse("{}")));
+
+        // P1: SelectorPlan inline epoch cache + expanded fastPath clauses
+        String[] fastSelectors = {
+                "@a[gamemode=survival]",
+                "@a[gamemode=!spectator,gamemode=!creative]",
+                "@e[team=red]",
+                "@e[team=]",
+                "@e[team=!]",
+                "@e[team=!blue,team=!green]",
+                "@a[x_rotation=-45..45,y_rotation=170..-170]",
+                "@e[name=!\"Boss Mob\"]",
+                "@e[x=10,y=64,z=-5,dx=3,dy=2,dz=-4]",
+                "@e[type=#minecraft:skeletons,tag=!checked]"
+        };
+        for (String raw : fastSelectors) {
+            var plan = SelectorPlan.parse(raw);
+            var cs1 = Mc1201RuntimeOps.compileSelector(plan);
+            assertTrue(cs1.fastPath, "Expected fastPath=true for selector: " + raw);
+            assertSame(cs1, plan.runtimeCache, "Expected inline SelectorPlan cache populated for: " + raw);
+            assertSame(cs1, Mc1201RuntimeOps.compileSelector(plan), "Expected inline epoch cache hit for: " + raw);
+        }
+
+        // Verify clearCaches() invalidates SelectorPlan inline epoch cache cleanly
+        var plan = SelectorPlan.parse("@e[tag=foo]");
+        var before = Mc1201RuntimeOps.compileSelector(plan);
+        long oldEpoch = plan.runtimeCacheEpoch;
+        Mc1201RuntimeOps.clearCaches();
+        var after = Mc1201RuntimeOps.compileSelector(plan);
+        assertNotSame(before, after, "clearCaches() must invalidate inline SelectorPlan cache via epoch bump");
+        assertTrue(plan.runtimeCacheEpoch > oldEpoch);
+    }
+
+    private static class UnloadedGuardServerLevel1201 extends ServerLevel {
+        final java.util.concurrent.atomic.AtomicInteger blockEntityCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger blockStateCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger getChunkCalls = new java.util.concurrent.atomic.AtomicInteger();
+        net.minecraft.server.ServerScoreboard stubScoreboard;
+
+        UnloadedGuardServerLevel1201() {
+            super(null, null, null, null, null, null, null, false, 0L, List.of(), false, null);
+        }
+
+        @Override public boolean hasChunk(int cx, int cz) { return false; }
+        @Override public boolean isInWorldBounds(net.minecraft.core.BlockPos pos) { return true; }
+        @Override public boolean isOutsideBuildHeight(int y) { return false; }
+        @Override public boolean isLoaded(net.minecraft.core.BlockPos pos) { return false; }
+        @Override public net.minecraft.server.level.ServerChunkCache getChunkSource() { return null; }
+        @Override public net.minecraft.server.ServerScoreboard getScoreboard() { return stubScoreboard; }
+
+        @Override
+        public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(net.minecraft.core.BlockPos pos) {
+            blockEntityCalls.incrementAndGet();
+            throw new AssertionError("getBlockEntity must NEVER be called on unloaded pos " + pos);
+        }
+
+        @Override
+        public net.minecraft.world.level.block.state.BlockState getBlockState(net.minecraft.core.BlockPos pos) {
+            blockStateCalls.incrementAndGet();
+            throw new AssertionError("getBlockState must NEVER be called on unloaded pos " + pos);
+        }
+
+        @Override
+        public net.minecraft.world.level.chunk.LevelChunk getChunk(int cx, int cz) {
+            getChunkCalls.incrementAndGet();
+            throw new AssertionError("getChunk must NEVER be called on unloaded chunk");
+        }
+    }
+
+    @Test
+    void universalFixes_unloadedChunkGuard_readOnlyScoreboard_predicateEpochCache() throws Exception {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        java.lang.reflect.Field uf = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+        uf.setAccessible(true);
+        sun.misc.Unsafe unsafe = (sun.misc.Unsafe) uf.get(null);
+
+        UnloadedGuardServerLevel1201 level = (UnloadedGuardServerLevel1201) unsafe.allocateInstance(UnloadedGuardServerLevel1201.class);
+        for (String fn : new String[]{"blockEntityCalls", "blockStateCalls", "getChunkCalls"}) {
+            java.lang.reflect.Field fld = UnloadedGuardServerLevel1201.class.getDeclaredField(fn);
+            fld.setAccessible(true);
+            fld.set(level, new java.util.concurrent.atomic.AtomicInteger());
+        }
+
+        // Fix #1: Unloaded chunk guard across all block / blockEntity paths
+        JitExecState state = new JitExecState();
+        state.reset(1000, 1000, false);
+        assertFalse(Mc1201RuntimeOps.blockDataExists(level, 29965, 88, 30022, CompiledPath.ROOT));
+        state.lastSuccess = true; state.lastResult = 55;
+        Mc1201RuntimeOps.blockDataGet(state, level, 29965, 88, 30022, CompiledPath.ROOT, false, 1.0);
+        assertFalse(state.lastSuccess);
+        assertEquals(0, state.lastResult);
+        state.lastSuccess = true; state.lastResult = 55;
+        Mc1201RuntimeOps.blockDataModify(state, level, null, 0, 0, 0, 29965, 88, 30022,
+                CompiledPath.parse("x"), 0, 0, new NbtValueExpr.Literal(new NbtValue.NbtInt(1)), null, List.of());
+        assertFalse(state.lastSuccess);
+        assertEquals(0, state.lastResult);
+        state.lastSuccess = true; state.lastResult = 55;
+        Mc1201RuntimeOps.blockDataRemove(state, level, 29965, 88, 30022, CompiledPath.parse("x"));
+        assertFalse(state.lastSuccess);
+        assertEquals(0, state.lastResult);
+        assertFalse(Mc1201RuntimeOps.checkBlock(state, level, 29965, 88, 30022, BlockMatcher.parse("minecraft:stone")));
+        assertFalse(PredicateRuntimeBridge.predCanSeeSky(level, 29965, 88, 30022));
+        assertEquals(0, level.blockEntityCalls.get());
+        assertEquals(0, level.blockStateCalls.get());
+        assertEquals(0, level.getChunkCalls.get());
+
+        // Fix #2: Read-only scoreboard guard + reset allowed
+        net.minecraft.server.MinecraftServer dummyServer =
+                (net.minecraft.server.MinecraftServer) unsafe.allocateInstance(net.minecraft.server.dedicated.DedicatedServer.class);
+        net.minecraft.server.ServerScoreboard sb = new net.minecraft.server.ServerScoreboard(dummyServer);
+        var roObj = sb.addObjective("ro_health", net.minecraft.world.scores.criteria.ObjectiveCriteria.HEALTH,
+                net.minecraft.network.chat.Component.literal("Health"),
+                net.minecraft.world.scores.criteria.ObjectiveCriteria.RenderType.HEARTS);
+        sb.addObjective("rw_dummy", net.minecraft.world.scores.criteria.ObjectiveCriteria.DUMMY,
+                net.minecraft.network.chat.Component.literal("Dummy"),
+                net.minecraft.world.scores.criteria.ObjectiveCriteria.RenderType.INTEGER);
+        level.stubScoreboard = sb;
+
+        assertTrue(roObj.getCriteria().isReadOnly());
+        assertFalse(Mc1201RuntimeOps.setNamedScoreChecked(level, "#p", "ro_health", 10));
+        assertFalse(Mc1201RuntimeOps.hasNamedScore(level, "#p", "ro_health"));
+        assertTrue(Mc1201RuntimeOps.setNamedScoreChecked(level, "#p", "rw_dummy", 42));
+        assertEquals(42, Mc1201RuntimeOps.getNamedScore(level, "#p", "rw_dummy"));
+        sb.getOrCreatePlayerScore("#p", roObj).setScore(7);
+        assertEquals(1, Mc1201RuntimeOps.resetNamedScore(level, "#p", "ro_health"));
+        assertFalse(Mc1201RuntimeOps.hasNamedScore(level, "#p", "ro_health"));
+
+        // Fix #4: PredicateCacheSlot & SelectorPredicateFilter epoch inline cache + reload invalidation + NOT_FOUND
+        PredicateRuntimeBridge.clearCaches();
+        long epoch1 = PredicateRuntimeBridge.reloadEpoch();
+        PredicateCacheSlot badSlot = new PredicateCacheSlot("{\"condition\":\"nonexistent:missing_pred\"}");
+        assertFalse(PredicateRuntimeBridge.evalPredicateInline(state, level, null, 0, 64, 0, (Object) badSlot));
+        assertEquals(epoch1, badSlot.runtimeCacheEpoch);
+        assertSame(PredicateRuntimeBridge.NOT_FOUND, badSlot.runtimeCache);
+
+        PredicateRuntimeBridge.clearCaches();
+        long epoch2 = PredicateRuntimeBridge.reloadEpoch();
+        assertTrue(epoch2 > epoch1);
+        assertFalse(PredicateRuntimeBridge.evalPredicateInline(state, level, null, 0, 64, 0, (Object) badSlot));
+        assertEquals(epoch2, badSlot.runtimeCacheEpoch);
+
+        var sf1 = PredicateRuntimeBridge.tryParseSelectorPredicate("demo:test");
+        var sf2 = PredicateRuntimeBridge.tryParseSelectorPredicate("demo:test");
+        assertNotNull(sf1);
+        assertEquals(sf1, sf2);
+        sf1.cachedEpoch = epoch2;
+        sf1.cachedEntry = new Object();
+        assertEquals(sf1, sf2);
     }
 
     // ---- Helpers ----

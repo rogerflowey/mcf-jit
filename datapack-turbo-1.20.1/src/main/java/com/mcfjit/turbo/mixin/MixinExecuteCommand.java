@@ -29,9 +29,9 @@ public abstract class MixinExecuteCommand {
             @Local(argsOnly = true) NbtPathArgument.NbtPath path
     ) {
         if (TurboConfig.isNbtFilterEnabled() && instance instanceof AccessorEntityDataAccessor entityAcc) {
-            String topKey = EntityNbtFilterBridge.extractTopLevelKey(path);
-            if (topKey != null) {
-                return EntityNbtFilterBridge.saveForTopKey(entityAcc.dpturbo$getEntity(), topKey);
+            java.util.Set<String> keys = EntityNbtFilterBridge.extractTopLevelKeysForMatch(path);
+            if (keys != null) {
+                return EntityNbtFilterBridge.saveForMatchPath(entityAcc.dpturbo$getEntity(), path);
             }
             TurboStats.recordNbtUnfilteredFallback();
         }

@@ -383,7 +383,7 @@ public final class OpRegistry {
             .category(OpCategory.QUERY)
             .returnType(ValueType.INT)
             .argKinds(ArgKind.CONST_OBJ)
-            .needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).queryCost(50)
+            .needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).queryCost(60)
             .effectFn((args, pack) -> {
                 SelectorPlan sel = constArg(args, 0, SelectorPlan.class);
                 return sel != null ? EffectAnalyzer.selectorReadEffect(sel) : EffectSummary.OPAQUE_BARRIER;
@@ -395,7 +395,7 @@ public final class OpRegistry {
             .category(OpCategory.QUERY)
             .returnType(ValueType.BOOL)
             .argKinds(ArgKind.CONST_OBJ)
-            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).queryCost(3)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).queryCost(35)
             .effectFn((args, pack) -> {
                 ResourceId predId = constArg(args, 0, ResourceId.class);
                 if (predId == null || pack == null) return EffectSummary.OPAQUE_BARRIER;
@@ -762,7 +762,7 @@ public final class OpRegistry {
             .category(OpCategory.QUERY)
             .returnType(ValueType.BOOL)
             .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.CONST_OBJ)
-            .needsLevel(true).countsQuota(false).queryCost(20)
+            .needsLevel(true).countsQuota(false).queryCost(90)
             .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     true, false, false, false))
             .build());
@@ -1056,7 +1056,7 @@ public final class OpRegistry {
             .returnType(ValueType.BOOL)
             .argKinds(ArgKind.STRING)
             .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
-            .countsQuota(false).queryCost(25)
+            .countsQuota(false).queryCost(35)
             .effect(EffectSummary.OPAQUE_BARRIER)
             .build());
 
@@ -1219,6 +1219,16 @@ public final class OpRegistry {
             .needsExecutor(true).countsQuota(false).queryCost(2)
             .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
                     EntityEffect.readFields(-1L, 0L, false), false, false, false, false))
+            .build());
+
+    /** Player client input bitmask check for MC 1.21.2+ {@code entity_properties.type_specific.player.input}. */
+    public static final OpDesc PRED_PLAYER_INPUT = register(OpDesc.builder("pred.player_input", "predPlayerInput")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.INT, ArgKind.INT)
+            .needsExecutor(true).countsQuota(false).queryCost(2)
+            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L, -1L, false), false, false, false, false))
             .build());
 
     /** LivingEntity status-effect presence check for {@code entity_properties.effects}. */

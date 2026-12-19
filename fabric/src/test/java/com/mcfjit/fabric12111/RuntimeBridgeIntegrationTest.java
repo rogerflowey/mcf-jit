@@ -39,11 +39,73 @@ class RuntimeBridgeIntegrationTest {
         assertEquals("quoted.key", Mc12111RuntimeOps.extractTopLevelKey(CompiledPath.parse("\"quoted.key\".sub")));
         assertEquals("single.quoted", Mc12111RuntimeOps.extractTopLevelKey(CompiledPath.parse("'single.quoted'.sub")));
 
-        // Root compound filters & empty/null paths must never be filtered
+        // Root compound filters & empty/null paths must never be filtered by single-key extractTopLevelKey (data get size parity)
         assertNull(Mc12111RuntimeOps.extractTopLevelKey(CompiledPath.parse("{Filter:1}")));
         assertNull(Mc12111RuntimeOps.extractTopLevelKey(CompiledPath.parse("{Filter:1}.Xp")));
         assertNull(Mc12111RuntimeOps.extractTopLevelKey(CompiledPath.ROOT));
         assertNull(Mc12111RuntimeOps.extractTopLevelKey((CompiledPath) null));
+
+        // Existence/matching key extraction MUST extract root compound filter keys (eliminating saveUnfiltered on dev:loop/tick!)
+        assertEquals(Set.of("active_effects"), Mc12111RuntimeOps.extractTopLevelKeysForMatch(
+                CompiledPath.parse("{active_effects:[{id:\"minecraft:strength\"}]}")));
+        assertEquals(Set.of("OnGround", "Health"), Mc12111RuntimeOps.extractTopLevelKeysForMatch(
+                CompiledPath.parse("{OnGround:1b,Health:20.0f}")));
+        assertEquals(Set.of("Filter", "Xp"), Mc12111RuntimeOps.extractTopLevelKeysForMatch(
+                CompiledPath.parse("{Filter:1}.Xp")));
+        assertEquals(Set.of(), Mc12111RuntimeOps.extractTopLevelKeysForMatch(CompiledPath.parse("{}")));
+
+        // Same parity on Datapack Turbo EntityNbtFilterBridge.extractTopLevelKeysForMatch
+        assertEquals(Set.of("active_effects"), EntityNbtFilterBridge.extractTopLevelKeysForMatch(
+                "{active_effects:[{id:\"minecraft:strength\"}]}"));
+        assertEquals(Set.of("OnGround", "Health"), EntityNbtFilterBridge.extractTopLevelKeysForMatch(
+                "{OnGround:1b,Health:20.0f}"));
+        assertEquals(Set.of("Filter", "Xp"), EntityNbtFilterBridge.extractTopLevelKeysForMatch("{Filter:1}.Xp"));
+        assertEquals(Set.of(), EntityNbtFilterBridge.extractTopLevelKeysForMatch("{}"));
+    }
+
+    @Test
+    void selectorPlanInlineCacheAndExpandedFastPathClausesWorkCleanly() {
+        // Verify fastPath support for gamemode, team, rotation, quoted/negated name, x/y/z/dx/dy/dz, type=#tag
+        String[] fastSelectors = {
+                "@a[gamemode=survival]",
+                "@a[gamemode=!spectator,gamemode=!creative]",
+                "@e[team=red]",
+                "@e[team=]",
+                "@e[team=!]",
+                "@e[team=!blue,team=!green]",
+                "@a[x_rotation=-45..45,y_rotation=170..-170]",
+                "@e[name=!\"Boss Mob\"]",
+                "@e[x=10,y=64,z=-5,dx=3,dy=2,dz=-4]",
+                "@e[type=#minecraft:undead,tag=!checked]"
+        };
+        for (String raw : fastSelectors) {
+            var plan = com.mcfjit.ir.model.SelectorPlan.parse(raw);
+            var cs1 = Mc12111RuntimeOps.compileSelector(plan);
+            assertTrue(cs1.fastPath, "Expected fastPath=true for selector: " + raw);
+            assertSame(cs1, plan.runtimeCache, "Expected inline SelectorPlan cache populated for: " + raw);
+            assertSame(cs1, Mc12111RuntimeOps.compileSelector(plan), "Expected inline epoch cache hit for: " + raw);
+        }
+
+        // Verify clearCaches() invalidates SelectorPlan inline epoch cache cleanly
+        var plan = com.mcfjit.ir.model.SelectorPlan.parse("@e[tag=foo]");
+        var before = Mc12111RuntimeOps.compileSelector(plan);
+        long oldEpoch = plan.runtimeCacheEpoch;
+        Mc12111RuntimeOps.clearCaches();
+        var after = Mc12111RuntimeOps.compileSelector(plan);
+        assertNotSame(before, after, "clearCaches() must invalidate inline SelectorPlan cache via epoch bump");
+        assertTrue(plan.runtimeCacheEpoch > oldEpoch);
+
+        // Verify JitExecState.reset() clears cachedCss references (zero memory leak!)
+        var st = new com.mcfjit.jit.abi.JitExecState();
+        st.cachedCss = new Object();
+        st.cachedCssLevel = new Object();
+        st.cachedCssExec = new Object();
+        st.cachedCssDim = "minecraft:the_nether";
+        st.reset(65536, 65536, false);
+        assertNull(st.cachedCss);
+        assertNull(st.cachedCssLevel);
+        assertNull(st.cachedCssExec);
+        assertNull(st.cachedCssDim);
     }
 
     @Test
@@ -110,11 +172,14 @@ class RuntimeBridgeIntegrationTest {
         required.put("hasNamedScore", "(" + L + "Ljava/lang/String;Ljava/lang/String;)Z");
         required.put("getNamedScore", "(" + L + "Ljava/lang/String;Ljava/lang/String;)I");
         required.put("setNamedScore", "(" + L + "Ljava/lang/String;Ljava/lang/String;I)V");
+        required.put("setNamedScoreChecked", "(" + L + "Ljava/lang/String;Ljava/lang/String;I)Z");
         required.put("resetNamedScore", "(" + L + "Ljava/lang/String;Ljava/lang/String;)I");
         required.put("enableNamedTrigger", "(" + L + "Ljava/lang/String;Ljava/lang/String;)I");
         required.put("hasEntityScore", "(" + L + E + "Ljava/lang/String;)Z");
         required.put("getEntityScore", "(" + L + E + "Ljava/lang/String;)I");
         required.put("setEntityScore", "(" + L + E + "Ljava/lang/String;I)V");
+        required.put("setEntityScoreChecked", "(" + L + E + "Ljava/lang/String;I)Z");
+        required.put("evalPredicateInline", "(" + S + L + E + "DDDLjava/lang/Object;)Z");
         required.put("resetEntityScore", "(" + L + E + "Ljava/lang/String;)I");
         required.put("enableEntityTrigger", "(" + L + E + "Ljava/lang/String;)I");
         required.put("writeEntityLocalConstFieldNoSync", "(" + E + "Ljava/lang/Object;Ljava/lang/Object;)V");
@@ -126,6 +191,8 @@ class RuntimeBridgeIntegrationTest {
         required.put("resolveEntityRelation", "(" + L + E + "Ljava/lang/Object;Z)Ljava/util/List;");
         required.put("selectEntities", "(" + L + E + "DDDLjava/lang/Object;Z)Ljava/util/List;");
         required.put("selectSingleEntity", "(" + L + E + "DDDLjava/lang/Object;)" + E);
+        required.put("hasAnyEntity", "(" + L + E + "DDDLjava/lang/Object;)Z");
+        required.put("invokeAnnotatedCommand", "(" + S + L + "Ljava/lang/Object;Z)V");
         required.put("extractMacroArgs", "(" + L + E + "DDDLjava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)[Ljava/lang/Object;");
         required.put("invokeDynamicMacro", "(" + S + L + "Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V");
         required.put("invokeTagMacro", "(" + S + L + "Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V");

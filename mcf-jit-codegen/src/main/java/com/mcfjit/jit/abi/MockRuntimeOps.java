@@ -72,6 +72,11 @@ public final class MockRuntimeOps {
         level.setScore(holder, objective, value);
     }
 
+    public static boolean setNamedScoreChecked(MockWorld level, String holder, String objective, int value) {
+        level.setScore(holder, objective, value);
+        return true;
+    }
+
     public static int resetNamedScore(MockWorld level, String holder, String objective) {
         level.resetScore(holder, objective);
         return 1;
@@ -87,6 +92,12 @@ public final class MockRuntimeOps {
 
     public static void setEntityScore(MockWorld level, MockEntity entity, String objective, int value) {
         if (entity != null) level.setScore(entity.name(), objective, value);
+    }
+
+    public static boolean setEntityScoreChecked(MockWorld level, MockEntity entity, String objective, int value) {
+        if (entity == null) return false;
+        level.setScore(entity.name(), objective, value);
+        return true;
     }
 
     public static int resetEntityScore(MockWorld level, MockEntity entity, String objective) {
@@ -276,6 +287,15 @@ public final class MockRuntimeOps {
             Object selectorPlanObj
     ) {
         return level.selectEntities((SelectorPlan) selectorPlanObj, exec, x, y, z, false).size();
+    }
+
+    public static boolean hasAnyEntity(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object selectorPlanObj
+    ) {
+        return !level.selectEntities((SelectorPlan) selectorPlanObj, exec, x, y, z, false).isEmpty();
     }
 
     public static double getEntityX(MockEntity e) { return e == null ? 0.0 : e.x(); }
@@ -527,8 +547,9 @@ public final class MockRuntimeOps {
             double x, double y, double z,
             Object predIdObj
     ) {
-        if (state.runtimeHost instanceof TieredJitEngine engine) {
-            PredExpr expr = engine.currentPack().predicate((ResourceId) predIdObj);
+        ResourceId rid = (predIdObj instanceof PredicateCacheSlot slot) ? slot.resourceId() : (ResourceId) predIdObj;
+        if (rid != null && state.runtimeHost instanceof TieredJitEngine engine) {
+            PredExpr expr = engine.currentPack().predicate(rid);
             if (expr != null) return evalPredInternal(expr, level, exec);
         }
         return false;
@@ -760,6 +781,11 @@ public final class MockRuntimeOps {
         invokeOpaque(state, level, rawTextObj);
     }
 
+    public static void invokeAnnotatedCommand(JitExecState state, MockWorld level, Object rawCmdOrSlot, boolean invalidatesBlockCache) {
+        String rawCmd = (rawCmdOrSlot instanceof CommandCacheSlot slot) ? slot.rawCommand() : (String) rawCmdOrSlot;
+        invokeAnnotatedCommand(state, level, rawCmd, invalidatesBlockCache);
+    }
+
     public static void invokeAnnotatedCommand(JitExecState state, MockWorld level, String rawCmd, boolean invalidatesBlockCache) {
         MockEntity exec = (MockEntity) state.matExecutor;
         AnchorKind anchor = AnchorKind.fromFlagBit(state.matAnchor);
@@ -844,10 +870,11 @@ public final class MockRuntimeOps {
     }
 
     public static void invokeOpaque(JitExecState state, MockWorld level, Object rawTextObj) {
+        String rawText = (rawTextObj instanceof CommandCacheSlot slot) ? slot.rawCommand() : (String) rawTextObj;
         MockEntity exec = (MockEntity) state.matExecutor;
         AnchorKind anchor = AnchorKind.fromFlagBit(state.matAnchor);
         MockWorld.OpaqueRecord rec = new MockWorld.OpaqueRecord(
-                (String) rawTextObj,
+                rawText,
                 exec != null ? exec.name() : null,
                 state.matX, state.matY, state.matZ,
                 state.matYaw, state.matPitch,
@@ -1093,6 +1120,19 @@ public final class MockRuntimeOps {
         return level.evalInlinePredicateFallback(json, exec);
     }
 
+    public static boolean evalPredicateInline(
+            JitExecState state,
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object predRefOrStr
+    ) {
+        String json = (predRefOrStr instanceof PredicateCacheSlot slot)
+                ? slot.predicateKey()
+                : (predRefOrStr instanceof String s ? s : null);
+        return json != null && level.evalInlinePredicateFallback(json, exec);
+    }
+
     public static int predDayTime(MockWorld level, Object periodObj) {
         long period = ((Number) periodObj).longValue();
         long dt = level.dayTime();
@@ -1158,6 +1198,10 @@ public final class MockRuntimeOps {
 
     public static boolean predPlayerGamemode(MockEntity exec, int mask) {
         return MockWorld.matchesPlayerGamemode(exec, mask);
+    }
+
+    public static boolean predPlayerInput(MockEntity exec, int reqMask, int expMask) {
+        return MockWorld.matchesPlayerInput(exec, reqMask, expMask);
     }
 
     @SuppressWarnings("unchecked")

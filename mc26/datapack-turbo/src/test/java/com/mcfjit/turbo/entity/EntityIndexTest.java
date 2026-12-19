@@ -180,6 +180,19 @@ class EntityIndexTest {
         // No constraints -> null (fallback to full scan)
         assertNull(idx.smallestCandidateBucket(null, null));
         assertNull(idx.smallestCandidateBucket(null, Set.of()));
+
+        // Type-group counting & zero-alloc rawTypeBucket (for type=#tag selectors!)
+        assertEquals(12, idx.countTypeGroupEntities(new EntityType<?>[]{
+                /*? if >=26.3 {*/ EntityTypes.MARKER /*?} else {*/ /*EntityType.MARKER*/ /*?}*/,
+                /*? if >=26.3 {*/ EntityTypes.PIG /*?} else {*/ /*EntityType.PIG*/ /*?}*/
+        }));
+        assertEquals(0, idx.countTypeGroupEntities(new EntityType<?>[]{
+                /*? if >=26.3 {*/ EntityTypes.ARROW /*?} else {*/ /*EntityType.ARROW*/ /*?}*/,
+                /*? if >=26.3 {*/ EntityTypes.SPECTRAL_ARROW /*?} else {*/ /*EntityType.SPECTRAL_ARROW*/ /*?}*/
+        }));
+        assertNotNull(idx.rawTypeBucket(/*? if >=26.3 {*/ EntityTypes.PIG /*?} else {*/ /*EntityType.PIG*/ /*?}*/));
+        assertEquals(1, idx.rawTypeBucket(/*? if >=26.3 {*/ EntityTypes.PIG /*?} else {*/ /*EntityType.PIG*/ /*?}*/).size());
+        assertNull(idx.rawTypeBucket(/*? if >=26.3 {*/ EntityTypes.ZOMBIE /*?} else {*/ /*EntityType.ZOMBIE*/ /*?}*/));
     }
 
     @Test

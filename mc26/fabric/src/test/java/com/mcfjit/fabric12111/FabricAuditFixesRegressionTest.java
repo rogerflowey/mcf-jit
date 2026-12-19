@@ -1181,4 +1181,349 @@ class FabricAuditFixesRegressionTest {
         assertFalse(state.lastSuccess, "FunctionInstantiationException must set lastSuccess=false");
         assertEquals(0, state.lastResult, "FunctionInstantiationException must set lastResult=0");
     }
+
+    // =========================================================================
+    // 18. Universal Blind-Test Fixes #1-#4 (Unloaded Chunks, Read-Only Scores,
+    //     Macro Param Pre-Check, Predicate Epoch Inline Cache)
+    // =========================================================================
+
+    private static class UnloadedGuardServerLevel extends ServerLevel {
+        final AtomicInteger blockEntityCalls = new AtomicInteger();
+        final AtomicInteger blockStateCalls = new AtomicInteger();
+        final AtomicInteger getChunkCalls = new AtomicInteger();
+        ServerScoreboard stubScoreboard;
+        net.minecraft.server.level.ServerChunkCache stubChunkCache;
+        MinecraftServer stubServer;
+
+        UnloadedGuardServerLevel() {
+            //? if >=26.4 {
+            super(null, null, null, null, null, null, List.of(), false);
+            //? } else {
+            //super(null, null, null, null, null, null, false, 0L, List.of(), false);
+            //? }
+        }
+
+        @Override
+        public boolean hasChunk(int chunkX, int chunkZ) {
+            return false;
+        }
+
+        @Override
+        public boolean isInWorldBounds(net.minecraft.core.BlockPos pos) {
+            return true;
+        }
+
+        @Override
+        public boolean isOutsideBuildHeight(int y) {
+            return false;
+        }
+
+        @Override
+        public boolean isLoaded(net.minecraft.core.BlockPos pos) {
+            return false;
+        }
+
+        @Override
+        public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(net.minecraft.core.BlockPos pos) {
+            blockEntityCalls.incrementAndGet();
+            throw new AssertionError("getBlockEntity must NEVER be called on unloaded position " + pos);
+        }
+
+        @Override
+        public net.minecraft.world.level.block.state.BlockState getBlockState(net.minecraft.core.BlockPos pos) {
+            blockStateCalls.incrementAndGet();
+            throw new AssertionError("getBlockState must NEVER be called on unloaded position " + pos);
+        }
+
+        @Override
+        public net.minecraft.world.level.chunk.LevelChunk getChunk(int chunkX, int chunkZ) {
+            getChunkCalls.incrementAndGet();
+            throw new AssertionError("getChunk must NEVER be called on unloaded chunk " + chunkX + "," + chunkZ);
+        }
+
+        @Override
+        public net.minecraft.server.level.ServerChunkCache getChunkSource() {
+            return stubChunkCache;
+        }
+
+        @Override
+        public ServerScoreboard getScoreboard() {
+            return stubScoreboard;
+        }
+
+        @Override
+        public MinecraftServer getServer() {
+            return stubServer;
+        }
+
+        @Override
+        public boolean isRaining() {
+            return false;
+        }
+
+        @Override
+        public net.minecraft.core.RegistryAccess registryAccess() {
+            return net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(
+                    net.minecraft.core.registries.BuiltInRegistries.REGISTRY);
+        }
+    }
+
+    private static class NullChunkCache extends net.minecraft.server.level.ServerChunkCache {
+        final AtomicInteger getChunkNowCalls = new AtomicInteger();
+
+        NullChunkCache() {
+            //? if >=26.3 {
+            super(null, null, null, null, null, null, 0, 0, false, null);
+            //? } else {
+            //super(null, null, null, null, null, null, 0, 0, false, null, null);
+            //? }
+        }
+
+        @Override
+        public net.minecraft.world.level.chunk.LevelChunk getChunkNow(int chunkX, int chunkZ) {
+            getChunkNowCalls.incrementAndGet();
+            return null;
+        }
+
+        @Override
+        public boolean hasChunk(int chunkX, int chunkZ) {
+            return false;
+        }
+    }
+
+    @Test
+    void fix1_unloadedChunkGuardBlocksAllBlockAndBlockEntityOpsWithoutLoadingChunk() {
+        UnloadedGuardServerLevel level = alloc(UnloadedGuardServerLevel.class);
+        setField(level, UnloadedGuardServerLevel.class, "blockEntityCalls", new AtomicInteger());
+        setField(level, UnloadedGuardServerLevel.class, "blockStateCalls", new AtomicInteger());
+        setField(level, UnloadedGuardServerLevel.class, "getChunkCalls", new AtomicInteger());
+        NullChunkCache chunkCache = alloc(NullChunkCache.class);
+        setField(chunkCache, NullChunkCache.class, "getChunkNowCalls", new AtomicInteger());
+        level.stubChunkCache = chunkCache;
+
+        JitExecState state = new JitExecState();
+        state.reset(1000, 1000, false);
+
+        // 1. blockDataExists
+        assertFalse(VanillaCommandRuntimeOps.blockDataExists(level, 29965, 88, 30022, CompiledPath.ROOT));
+
+        // 2. blockDataGet
+        state.lastSuccess = true;
+        state.lastResult = 77;
+        VanillaCommandRuntimeOps.blockDataGet(state, level, 29965, 88, 30022, CompiledPath.ROOT, false, 1.0);
+        assertFalse(state.lastSuccess);
+        assertEquals(0, state.lastResult);
+
+        // 3. blockDataModify
+        state.lastSuccess = true;
+        state.lastResult = 77;
+        VanillaCommandRuntimeOps.blockDataModify(state, level, null, 0, 0, 0,
+                29965, 88, 30022, CompiledPath.parse("Items"), 0, 0,
+                new NbtValueExpr.Literal(new NbtValue.NbtInt(1)), null, List.of());
+        assertFalse(state.lastSuccess);
+        assertEquals(0, state.lastResult);
+
+        // 4. blockDataRemove
+        state.lastSuccess = true;
+        state.lastResult = 77;
+        VanillaCommandRuntimeOps.blockDataRemove(state, level, 29965, 88, 30022, CompiledPath.parse("Items"));
+        assertFalse(state.lastSuccess);
+        assertEquals(0, state.lastResult);
+
+        // 5. commitBlockPathStore
+        CoordExpr unloadedPos = new CoordExpr(
+                CoordExpr.CoordComponent.absolute(29965), CoordExpr.CoordComponent.absolute(88), CoordExpr.CoordComponent.absolute(30022));
+        VanillaCommandRuntimeOps.commitBlockPathStore(level, 0, 0, 0,
+                new StateLoc.BlockPath(unloadedPos, CompiledPath.parse("x")), NumericType.INT, 1.0, 5);
+
+        // 6. FromBlock NBT read
+        assertNull(Mc12111RuntimeOps.evalMcNbtExpr(
+                new NbtValueExpr.FromBlock(unloadedPos, CompiledPath.ROOT),
+                level, null, 0, 0, 0, null, List.of()));
+
+        // 7. checkBlock -> getBlockStateCached uses getChunkNow (returns null) and never calls getChunk/getBlockState
+        assertFalse(Mc12111RuntimeOps.checkBlock(state, level, 29965, 88, 30022, BlockMatcher.parse("minecraft:stone")));
+        assertTrue(chunkCache.getChunkNowCalls.get() >= 1);
+
+        // 8. predCanSeeSky
+        assertFalse(PredicateRuntimeBridge.predCanSeeSky(level, 29965, 88, 30022));
+
+        assertEquals(0, level.blockEntityCalls.get(), "getBlockEntity must never be called for unloaded pos");
+        assertEquals(0, level.blockStateCalls.get(), "getBlockState must never be called for unloaded pos");
+        assertEquals(0, level.getChunkCalls.get(), "getChunk must never be called for unloaded pos");
+    }
+
+    @Test
+    void fix2_readOnlyScoreboardObjectivesRejectWritesCleanlyWithoutThrowingButAllowReset() {
+        MinecraftServer dummyServer = alloc(DedicatedServer.class);
+        ServerScoreboard sb = new ServerScoreboard(dummyServer) {
+            @Override public void onPlayerRemoved(net.minecraft.world.scores.ScoreHolder holder) {}
+            @Override public void onPlayerScoreRemoved(net.minecraft.world.scores.ScoreHolder holder, Objective obj) {}
+        };
+        Objective roObj = sb.addObjective("ro_health", ObjectiveCriteria.HEALTH,
+                net.minecraft.network.chat.Component.literal("Health"),
+                ObjectiveCriteria.RenderType.HEARTS, false, null);
+        Objective rwObj = sb.addObjective("rw_dummy", ObjectiveCriteria.DUMMY,
+                net.minecraft.network.chat.Component.literal("Dummy"),
+                ObjectiveCriteria.RenderType.INTEGER, false, null);
+        assertTrue(roObj.getCriteria().isReadOnly());
+        assertFalse(rwObj.getCriteria().isReadOnly());
+
+        UnloadedGuardServerLevel level = alloc(UnloadedGuardServerLevel.class);
+        level.stubScoreboard = sb;
+        level.stubServer = dummyServer;
+
+        Entity marker = stubEntity(/*? if >=26.3 {*/ EntityTypes.MARKER /*?} else {*/ /*EntityType.MARKER*/ /*?}*/);
+        setField(marker, Entity.class, "stringUUID", "00000000-0000-0000-0000-000000000042");
+
+        // Direct setEntityScore / setNamedScore must NOT throw and must NOT mutate read-only objective
+        assertFalse(Mc12111RuntimeOps.setEntityScoreChecked(level, marker, "ro_health", 10));
+        assertDoesNotThrow(() -> Mc12111RuntimeOps.setEntityScore(level, marker, "ro_health", 10));
+        assertFalse(Mc12111RuntimeOps.hasEntityScore(level, marker, "ro_health"));
+
+        assertFalse(Mc12111RuntimeOps.setNamedScoreChecked(level, "#player", "ro_health", 10));
+        assertDoesNotThrow(() -> Mc12111RuntimeOps.setNamedScore(level, "#player", "ro_health", 10));
+        assertFalse(Mc12111RuntimeOps.hasNamedScore(level, "#player", "ro_health"));
+
+        // scoreOpComplex SET / ADD on read-only objective must fail cleanly with lastSuccess=false, lastResult=0
+        JitExecState state = new JitExecState();
+        state.reset(1000, 1000, false);
+        state.lastSuccess = true;
+        state.lastResult = 99;
+        ScoreSlot roSelfSlot = new ScoreSlot(new com.mcfjit.ir.model.ScoreHolder.SelfEntity(), "ro_health", false);
+        Mc12111RuntimeOps.scoreOpComplex(state, level, marker, 0, 0, 0, roSelfSlot,
+                ScoreArithKind.SET.ordinal(), Expr.Const.ofInt(5), null, List.of());
+        assertFalse(state.lastSuccess);
+        assertEquals(0, state.lastResult);
+
+        state.lastSuccess = true;
+        state.lastResult = 99;
+        Mc12111RuntimeOps.scoreOpComplex(state, level, marker, 0, 0, 0, roSelfSlot,
+                ScoreArithKind.ADD.ordinal(), Expr.Const.ofInt(3), null, List.of());
+        assertFalse(state.lastSuccess);
+        assertEquals(0, state.lastResult);
+
+        // commitStoreSink on read-only objective must not throw
+        assertDoesNotThrow(() -> Mc12111RuntimeOps.commitStoreSink(
+                level, marker, 0, 0, 0, new StateLoc.Score(roSelfSlot), NumericType.INT, 1.0, 7));
+
+        // Reset on read-only objective MUST still work (exact Vanilla ScoreboardCommand.resetScore parity!)
+        sb.getOrCreatePlayerScore(marker, roObj, true).set(7);
+        assertTrue(Mc12111RuntimeOps.hasEntityScore(level, marker, "ro_health"));
+        assertEquals(1, Mc12111RuntimeOps.resetEntityScore(level, marker, "ro_health"));
+        assertFalse(Mc12111RuntimeOps.hasEntityScore(level, marker, "ro_health"));
+
+        // Writable dummy objective still writes normally
+        assertTrue(Mc12111RuntimeOps.setEntityScoreChecked(level, marker, "rw_dummy", 42));
+        assertEquals(42, Mc12111RuntimeOps.getEntityScore(level, marker, "rw_dummy"));
+        assertTrue(Mc12111RuntimeOps.setNamedScoreChecked(level, "#player", "rw_dummy", 99));
+        assertEquals(99, Mc12111RuntimeOps.getNamedScore(level, "#player", "rw_dummy"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void fix3_macroPreCheckRejectsMissingParamsWithoutInvokingInstantiate() {
+        ServerJitManager mgr = ServerJitManager.getOrCreate(null);
+        Identifier fnId = Identifier.fromNamespaceAndPath("demo", "strict_macro");
+
+        net.minecraft.commands.functions.MacroFunction<CommandSourceStack> macroFn =
+                alloc(net.minecraft.commands.functions.MacroFunction.class);
+        setField(macroFn, net.minecraft.commands.functions.MacroFunction.class, "id", fnId);
+        setField(macroFn, net.minecraft.commands.functions.MacroFunction.class, "parameters", List.of("id", "target"));
+
+        CompoundTag empty = new CompoundTag();
+        CompoundTag onlyId = new CompoundTag();
+        onlyId.putString("id", "abc");
+        CompoundTag complete = new CompoundTag();
+        complete.putString("id", "abc");
+        complete.putInt("target", 1);
+
+        assertFalse(ServerJitManager.hasAllRequiredMacroParams(macroFn, null));
+        assertFalse(ServerJitManager.hasAllRequiredMacroParams(macroFn, empty));
+        assertFalse(ServerJitManager.hasAllRequiredMacroParams(macroFn, onlyId));
+        assertTrue(ServerJitManager.hasAllRequiredMacroParams(macroFn, complete));
+
+        ServerFunctionLibrary fakeLib = alloc(ServerFunctionLibrary.class);
+        setField(fakeLib, ServerFunctionLibrary.class, "functions", Map.of(fnId, macroFn));
+        setField(fakeLib, ServerFunctionLibrary.class, "tags", Map.of());
+        mgr.onReload(fakeLib);
+
+        // Passing null level proves runVanillaSubFunction short-circuits BEFORE materializeSource and instantiate!
+        JitExecState state = new JitExecState();
+        state.reset(1000, 1000, false);
+        state.lastSuccess = true;
+        state.lastResult = 77;
+        mgr.runVanillaSubFunction(ResourceId.parse("demo:strict_macro"),
+                state, null, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld", onlyId);
+        assertFalse(state.lastSuccess, "Missing macro param must set lastSuccess=false");
+        assertEquals(0, state.lastResult, "Missing macro param must set lastResult=0");
+    }
+
+    private static class RegistryStubServer extends DedicatedServer {
+        RegistryStubServer() {
+            //? if >=26.3 {
+            super(null, null, null, null, null, null, null, null, null, null);
+            //? } else {
+            //super(null, null, null, null, null, null, null, null);
+            //? }
+        }
+
+        @Override
+        public net.minecraft.server.ReloadableServerRegistries.Holder reloadableRegistries() {
+            return new net.minecraft.server.ReloadableServerRegistries.Holder(net.minecraft.core.RegistryAccess.EMPTY);
+        }
+    }
+
+    @Test
+    void fix4_predicateEpochInlineCacheHitsInvalidatesOnReloadAndCachesNotFound() {
+        PredicateRuntimeBridge.clearCaches();
+        long epoch1 = PredicateRuntimeBridge.reloadEpoch();
+
+        UnloadedGuardServerLevel level = alloc(UnloadedGuardServerLevel.class);
+        level.stubServer = alloc(RegistryStubServer.class);
+        JitExecState state = new JitExecState();
+
+        // 1. Missing/unparseable inline leaf -> caches NOT_FOUND sentinel on PredicateCacheSlot
+        PredicateCacheSlot badSlot = new PredicateCacheSlot("{\"condition\":\"nonexistent:missing_pred\"}");
+        assertEquals(0L, badSlot.runtimeCacheEpoch);
+        assertFalse(PredicateRuntimeBridge.evalPredicateInline(state, level, null, 0, 64, 0, (Object) badSlot));
+        assertEquals(epoch1, badSlot.runtimeCacheEpoch);
+        assertSame(PredicateRuntimeBridge.NOT_FOUND, badSlot.runtimeCache);
+
+        // Second call hits inline NOT_FOUND sentinel directly
+        assertFalse(PredicateRuntimeBridge.evalPredicateInline(state, level, null, 0, 64, 0, (Object) badSlot));
+        assertEquals(epoch1, badSlot.runtimeCacheEpoch);
+
+        // 2. Valid inline condition (WeatherCheck raining=true) -> caches LootItemCondition in slot
+        String rainJson = McfJitPredicateFastPathProvider.encodeConditionToJson(
+                new WeatherCheck(Optional.of(true), Optional.empty()), com.mojang.serialization.JsonOps.INSTANCE);
+        assertNotNull(rainJson);
+        PredicateCacheSlot rainSlot = new PredicateCacheSlot(rainJson);
+        assertFalse(PredicateRuntimeBridge.evalPredicateInline(state, level, null, 0, 64, 0, (Object) rainSlot));
+        assertEquals(epoch1, rainSlot.runtimeCacheEpoch);
+        assertInstanceOf(net.minecraft.world.level.storage.loot.predicates.LootItemCondition.class, rainSlot.runtimeCache);
+        Object firstCond = rainSlot.runtimeCache;
+
+        // Second call reuses exact same inline cached LootItemCondition instance
+        assertFalse(PredicateRuntimeBridge.evalPredicateInline(state, level, null, 0, 64, 0, (Object) rainSlot));
+        assertSame(firstCond, rainSlot.runtimeCache);
+
+        // 3. clearCaches() bumps reloadEpoch and invalidates inline slots
+        PredicateRuntimeBridge.clearCaches();
+        long epoch2 = PredicateRuntimeBridge.reloadEpoch();
+        assertTrue(epoch2 > epoch1, "clearCaches() must advance reloadEpoch");
+        assertNotEquals(epoch2, rainSlot.runtimeCacheEpoch);
+        assertFalse(PredicateRuntimeBridge.evalPredicateInline(state, level, null, 0, 64, 0, (Object) rainSlot));
+        assertEquals(epoch2, rainSlot.runtimeCacheEpoch);
+
+        // 4. SelectorPredicateFilter preserves value equality while caching epoch-stamped entry
+        PredicateRuntimeBridge.SelectorPredicateFilter f1 = PredicateRuntimeBridge.tryParseSelectorPredicate("demo:test");
+        PredicateRuntimeBridge.SelectorPredicateFilter f2 = PredicateRuntimeBridge.tryParseSelectorPredicate("demo:test");
+        assertNotNull(f1);
+        assertEquals(f1, f2);
+        assertEquals(f1.hashCode(), f2.hashCode());
+        f1.cachedEpoch = epoch2;
+        f1.cachedEntry = new Object();
+        assertEquals(f1, f2, "Inline cache fields must not affect SelectorPredicateFilter equality");
+    }
 }

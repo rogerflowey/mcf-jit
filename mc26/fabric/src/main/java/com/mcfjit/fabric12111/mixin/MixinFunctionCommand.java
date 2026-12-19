@@ -59,6 +59,9 @@ public abstract class MixinFunctionCommand {
             ServerJitManager.ExecOutcome outcome = mgr.executePreparedSlot(
                     slot, css, arguments, finalPreparedArgs, returnValueConsumer, isReturn ? frame : null, execCtx);
             if (outcome == ServerJitManager.ExecOutcome.PRE_EXEC_FALLBACK) {
+                if (!ServerJitManager.hasAllRequiredMacroParams(mcFn, arguments)) {
+                    return;
+                }
                 try {
                     InstantiatedFunction<CommandSourceStack> inst = mcFn.instantiate(arguments);
                     new CallFunction<>(inst, returnValueConsumer, isReturn).execute(css, execCtx, frame);
@@ -107,6 +110,9 @@ public abstract class MixinFunctionCommand {
     //        ServerJitManager.ExecOutcome outcome = mgr.executePreparedSlot(
     //                slot, css, arguments, finalPreparedArgs, returnValueConsumer, isReturn ? frame : null, execCtx);
     //        if (outcome == ServerJitManager.ExecOutcome.PRE_EXEC_FALLBACK) {
+    //            if (!ServerJitManager.hasAllRequiredMacroParams(mcFn, arguments)) {
+    //                return;
+    //            }
     //            try {
     //                InstantiatedFunction<CommandSourceStack> inst = mcFn.instantiate(arguments, cssDispatcher);
     //                new CallFunction<>(inst, returnValueConsumer, isReturn).execute(css, execCtx, frame);

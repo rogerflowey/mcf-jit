@@ -3,6 +3,7 @@ package com.mcfjit.fabric12111;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import com.mcfjit.ir.model.ObjectiveKind;
+import com.mcfjit.ir.model.PredicateCacheSlot;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.jit.abi.JitExecState;
@@ -71,12 +72,18 @@ public final class PredicateRuntimeBridge {
     private static final ConcurrentHashMap<String, Optional<LootItemCondition>> INLINE_COND_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<ResourceId, CompiledNamedPredicate> SELECTOR_PRED_CACHE = new ConcurrentHashMap<>();
 
+    private static final AtomicLong RELOAD_EPOCH = new AtomicLong(1L);
+    static final Object NOT_FOUND = new Object();
+
     private static final AtomicLong SELECTOR_COMPILED_HITS = new AtomicLong(0);
     private static final AtomicLong SELECTOR_VANILLA_FALLBACKS = new AtomicLong(0);
 
     private PredicateRuntimeBridge() {}
 
+    public static long reloadEpoch() { return RELOAD_EPOCH.get(); }
+
     public static void clearCaches() {
+        RELOAD_EPOCH.incrementAndGet();
         BIOME_SET_CACHE.clear();
         BLOCK_SET_CACHE.clear();
         ENTITY_TYPE_SET_CACHE.clear();
@@ -95,7 +102,38 @@ public final class PredicateRuntimeBridge {
     // 1. COMPILED @e[predicate=<id>] / @e[predicate=!<id>] SELECTOR FILTER
     // =========================================================================
 
-    public record SelectorPredicateFilter(ResourceId predId, boolean negated) {}
+    public static final class SelectorPredicateFilter {
+        private final ResourceId predId;
+        private final boolean negated;
+
+        /** Epoch-validated inline cache holding {@link CompiledNamedPredicate} (excluded from equals/hashCode). */
+        transient volatile Object cachedEntry;
+        transient volatile long cachedEpoch;
+
+        public SelectorPredicateFilter(ResourceId predId, boolean negated) {
+            this.predId = Objects.requireNonNull(predId, "predId");
+            this.negated = negated;
+        }
+
+        public ResourceId predId() { return predId; }
+        public boolean negated() { return negated; }
+
+        @Override
+        public boolean equals(Object o) {
+            return this == o || (o instanceof SelectorPredicateFilter that
+                    && negated == that.negated && predId.equals(that.predId));
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * predId.hashCode() + Boolean.hashCode(negated);
+        }
+
+        @Override
+        public String toString() {
+            return "SelectorPredicateFilter[predId=" + predId + ", negated=" + negated + "]";
+        }
+    }
 
     private enum NamedPredState {
         MISSING,
@@ -139,10 +177,18 @@ public final class PredicateRuntimeBridge {
         if (entity == null || !(entity.level() instanceof ServerLevel entityLevel)) {
             return false;
         }
-        CompiledNamedPredicate entry = SELECTOR_PRED_CACHE.get(filter.predId());
-        if (entry == null) {
-            entry = SELECTOR_PRED_CACHE.computeIfAbsent(filter.predId(),
-                    id -> compileNamedPredicateForSelector(entityLevel, id));
+        long epoch = RELOAD_EPOCH.get();
+        CompiledNamedPredicate entry;
+        if (filter.cachedEpoch == epoch && filter.cachedEntry instanceof CompiledNamedPredicate cached) {
+            entry = cached;
+        } else {
+            entry = SELECTOR_PRED_CACHE.get(filter.predId());
+            if (entry == null) {
+                entry = SELECTOR_PRED_CACHE.computeIfAbsent(filter.predId(),
+                        id -> compileNamedPredicateForSelector(entityLevel, id));
+            }
+            filter.cachedEntry = entry;
+            filter.cachedEpoch = epoch;
         }
         if (entry.state() == NamedPredState.MISSING) {
             // Exact Vanilla EntitySelectorOptions parity: missing predicate returns false even if negated!
@@ -393,7 +439,11 @@ public final class PredicateRuntimeBridge {
     public static boolean predCanSeeSky(ServerLevel level, double x, double y, double z) {
         BlockPos.MutableBlockPos bp = TL_POS.get();
         bp.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
-        return level.canSeeSky(bp);
+        TriggerEvalCache cache = TriggerEvalCache.current();
+        boolean loaded = (cache != null && cache.matchesLevel(level))
+                ? cache.isLoaded(level, bp)
+                : level.isLoaded(bp);
+        return loaded && level.canSeeSky(bp);
     }
 
     public static boolean predIsSmokey(ServerLevel level, double x, double y, double z, boolean expected) {
@@ -507,6 +557,38 @@ public final class PredicateRuntimeBridge {
         return (mask & bit) != 0;
     }
 
+    /** Exact MC 1.21.2+ {@code InputPredicate.matches(sp.getLastClientInput())} parity with zero LootContext allocation. */
+    public static boolean predPlayerInput(Entity exec, int reqMask, int expMask) {
+        if (!(exec instanceof ServerPlayer sp)) return false;
+        if (reqMask == 0) return true;
+        //? if >=1.21.2 {
+        net.minecraft.world.entity.player.Input in = sp.getLastClientInput();
+        if ((reqMask & PredicateLowerer.INPUT_FORWARD) != 0
+                && in.forward() != ((expMask & PredicateLowerer.INPUT_FORWARD) != 0)) return false;
+        if ((reqMask & PredicateLowerer.INPUT_BACKWARD) != 0
+                && in.backward() != ((expMask & PredicateLowerer.INPUT_BACKWARD) != 0)) return false;
+        if ((reqMask & PredicateLowerer.INPUT_LEFT) != 0
+                && in.left() != ((expMask & PredicateLowerer.INPUT_LEFT) != 0)) return false;
+        if ((reqMask & PredicateLowerer.INPUT_RIGHT) != 0
+                && in.right() != ((expMask & PredicateLowerer.INPUT_RIGHT) != 0)) return false;
+        if ((reqMask & PredicateLowerer.INPUT_JUMP) != 0
+                && in.jump() != ((expMask & PredicateLowerer.INPUT_JUMP) != 0)) return false;
+        if ((reqMask & PredicateLowerer.INPUT_SNEAK) != 0
+                && in.shift() != ((expMask & PredicateLowerer.INPUT_SNEAK) != 0)) return false;
+        if ((reqMask & PredicateLowerer.INPUT_SPRINT) != 0
+                && in.sprint() != ((expMask & PredicateLowerer.INPUT_SPRINT) != 0)) return false;
+        return true;
+        //? } else {
+        //int unsupported = reqMask & ~(PredicateLowerer.INPUT_SNEAK | PredicateLowerer.INPUT_SPRINT);
+        //if (unsupported != 0) return false;
+        //if ((reqMask & PredicateLowerer.INPUT_SNEAK) != 0
+        //        && sp.isShiftKeyDown() != ((expMask & PredicateLowerer.INPUT_SNEAK) != 0)) return false;
+        //if ((reqMask & PredicateLowerer.INPUT_SPRINT) != 0
+        //        && sp.isSprinting() != ((expMask & PredicateLowerer.INPUT_SPRINT) != 0)) return false;
+        //return true;
+        //? }
+    }
+
     @SuppressWarnings("unchecked")
     public static boolean predEntityEffects(Entity exec, Object effectIdsObj) {
         if (!(exec instanceof LivingEntity le)) return false;
@@ -548,6 +630,46 @@ public final class PredicateRuntimeBridge {
             ServerLevel level,
             Entity exec,
             double x, double y, double z,
+            Object predRefOrStr
+    ) {
+        if (predRefOrStr instanceof PredicateCacheSlot slot) {
+            long epoch = RELOAD_EPOCH.get();
+            Object cached = (slot.runtimeCacheEpoch == epoch) ? slot.runtimeCache : null;
+            if (cached == NOT_FOUND) return false;
+            LootItemCondition cond;
+            if (cached instanceof LootItemCondition c) {
+                cond = c;
+            } else {
+                String leafJson = slot.predicateKey();
+                if (leafJson.isEmpty()) {
+                    slot.runtimeCache = NOT_FOUND;
+                    slot.runtimeCacheEpoch = epoch;
+                    return false;
+                }
+                Optional<LootItemCondition> opt = INLINE_COND_CACHE.get(leafJson);
+                if (opt == null) {
+                    opt = INLINE_COND_CACHE.computeIfAbsent(leafJson, raw -> parseInlineCondition(level, raw));
+                }
+                if (opt.isEmpty()) {
+                    slot.runtimeCache = NOT_FOUND;
+                    slot.runtimeCacheEpoch = epoch;
+                    return false;
+                }
+                cond = opt.get();
+                slot.runtimeCache = cond;
+                slot.runtimeCacheEpoch = epoch;
+            }
+            return evalLootCondition(level, exec, x, y, z, cond);
+        }
+        return (predRefOrStr instanceof String leafJson)
+                && evalPredicateInline(state, level, exec, x, y, z, leafJson);
+    }
+
+    public static boolean evalPredicateInline(
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
             String leafJson
     ) {
         if (leafJson == null || leafJson.isEmpty()) return false;
@@ -556,12 +678,17 @@ public final class PredicateRuntimeBridge {
             opt = INLINE_COND_CACHE.computeIfAbsent(leafJson, raw -> parseInlineCondition(level, raw));
         }
         if (opt.isEmpty()) return false;
+        return evalLootCondition(level, exec, x, y, z, opt.get());
+    }
+
+    private static boolean evalLootCondition(
+            ServerLevel level, Entity exec, double x, double y, double z, LootItemCondition cond
+    ) {
         LootParams params = new LootParams.Builder(level)
                 .withParameter(LootContextParams.ORIGIN, new Vec3(x, y, z))
                 .withOptionalParameter(LootContextParams.THIS_ENTITY, exec)
                 .create(LootContextParamSets.COMMAND);
         LootContext ctx = new LootContext.Builder(params).create(Optional.empty());
-        LootItemCondition cond = opt.get();
         ctx.pushVisitedElement(LootContext.createVisitedEntry(cond));
         return cond.test(ctx);
     }

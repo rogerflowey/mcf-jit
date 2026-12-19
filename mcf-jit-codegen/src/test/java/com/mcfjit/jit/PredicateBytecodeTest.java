@@ -268,4 +268,71 @@ class PredicateBytecodeTest {
         assertEquals(w1.rngCallCount(), w2.rngCallCount(), "JIT RNG draw count must match Vanilla bit-for-bit!");
         assertTrue(w2.rngCallCount() >= 41, "RNG must NEVER be hoisted out of 40-entity loop (got " + w2.rngCallCount() + ")");
     }
+
+    @Test
+    void compiledPlayerInputPredicateMatchesSneakSprintJumpAndRejectsNonPlayers() throws Throwable {
+        PredicateBytecodeCompiler compiler = new PredicateBytecodeCompiler(RuntimeAbiSpec.forMock());
+        MockWorld world = new MockWorld();
+        MockEntity player = world.spawnEntity("minecraft:player", "Hero", 0, 64, 0);
+        MockEntity zombie = world.spawnEntity("minecraft:zombie", "Zed", 0, 64, 0);
+
+        Expr sneakExpr = PredicateLowerer.lowerInline("""
+                {"condition":"minecraft:entity_properties","entity":"this","predicate":{
+                  "type_specific":{"type":"minecraft:player","input":{"sneak":true}}
+                }}
+                """).expr();
+
+        // Not sneaking -> false
+        player.setClientInputMask(0);
+        assertFalse(evalStandalone(compiler, "sneak_off", sneakExpr, world, player, 0, 64, 0, "minecraft:overworld"));
+
+        // Sneaking -> true
+        player.setClientInputMask(PredicateLowerer.INPUT_SNEAK);
+        assertTrue(evalStandalone(compiler, "sneak_on", sneakExpr, world, player, 0, 64, 0, "minecraft:overworld"));
+
+        // Non-player entity -> always false even if mask bits set
+        zombie.setClientInputMask(PredicateLowerer.INPUT_SNEAK);
+        assertFalse(evalStandalone(compiler, "sneak_zombie", sneakExpr, world, zombie, 0, 64, 0, "minecraft:overworld"));
+        assertFalse(evalStandalone(compiler, "sneak_null", sneakExpr, world, null, 0, 64, 0, "minecraft:overworld"));
+
+        // Multi-key input: sneak=false, sprint=true, jump=true
+        Expr multiExpr = PredicateLowerer.lowerInline("""
+                {"condition":"minecraft:entity_properties","entity":"this","predicate":{
+                  "type_specific":{"type":"minecraft:player","input":{"sneak":false,"sprint":true,"jump":true}}
+                }}
+                """).expr();
+        player.setClientInputMask(PredicateLowerer.INPUT_SPRINT | PredicateLowerer.INPUT_JUMP);
+        assertTrue(evalStandalone(compiler, "multi_ok", multiExpr, world, player, 0, 64, 0, "minecraft:overworld"));
+        player.setClientInputMask(PredicateLowerer.INPUT_SPRINT | PredicateLowerer.INPUT_JUMP | PredicateLowerer.INPUT_SNEAK);
+        assertFalse(evalStandalone(compiler, "multi_sneak_fails", multiExpr, world, player, 0, 64, 0, "minecraft:overworld"));
+    }
+
+    @Test
+    void predicateCacheSlotEmittedIntoConstPoolForInlineAndNamedPredicates() {
+        PredicateBytecodeCompiler predCompiler = new PredicateBytecodeCompiler(RuntimeAbiSpec.forMock());
+        Expr inlineExpr = new Expr.Query(OpRegistry.PREDICATE_EVAL_INLINE,
+                java.util.List.of(Expr.Const.ofString("{\"condition\":\"mod:custom_leaf\"}")));
+        var loadedInline = predCompiler.compileAndLoad("inline_slot_test", inlineExpr);
+        assertNotNull(loadedInline);
+
+        Expr refExpr = new Expr.Query(OpRegistry.PREDICATE_EVAL,
+                java.util.List.of(Expr.Const.ofObj(ResourceId.parse("demo:my_pred"))));
+        var loadedRef = predCompiler.compileAndLoad("ref_slot_test", refExpr);
+        assertNotNull(loadedRef);
+
+        // Verify PredicateCacheSlot value semantics (equals/hashCode ignore volatile cache fields)
+        PredicateCacheSlot s1 = new PredicateCacheSlot("{\"condition\":\"mod:custom_leaf\"}");
+        PredicateCacheSlot s2 = new PredicateCacheSlot("{\"condition\":\"mod:custom_leaf\"}");
+        s1.runtimeCache = new Object();
+        s1.runtimeCacheEpoch = 42L;
+        assertEquals(s1, s2);
+        assertEquals(s1.hashCode(), s2.hashCode());
+        assertEquals("{\"condition\":\"mod:custom_leaf\"}", s1.predicateKey());
+        assertNull(s1.resourceId());
+
+        PredicateCacheSlot r1 = new PredicateCacheSlot(ResourceId.parse("demo:my_pred"));
+        PredicateCacheSlot r2 = new PredicateCacheSlot(ResourceId.parse("demo:my_pred"));
+        assertEquals(r1, r2);
+        assertEquals(ResourceId.parse("demo:my_pred"), r1.resourceId());
+    }
 }

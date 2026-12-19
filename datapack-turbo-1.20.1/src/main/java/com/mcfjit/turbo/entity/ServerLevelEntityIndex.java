@@ -1,15 +1,20 @@
 package com.mcfjit.turbo.entity;
 
 import com.mcfjit.turbo.api.EntityIndexAccess;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -173,6 +178,92 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             }
         }
         return best;
+    }
+
+    @Override
+    @Nullable
+    public Collection<Entity> smallestCandidateBucket(
+            @Nullable EntityType<?> positiveType,
+            @Nullable List<TagKey<EntityType<?>>> positiveTypeTags,
+            @Nullable Set<String> requiredTags
+    ) {
+        if (!active) return null;
+        if (positiveType != null || positiveTypeTags == null || positiveTypeTags.isEmpty()) {
+            return smallestCandidateBucket(positiveType, requiredTags);
+        }
+        Collection<Entity> tagBest = smallestTagBucket(requiredTags);
+        if (tagBest != null && tagBest.isEmpty()) {
+            return Collections.emptyList();
+        }
+        int tagBestSize = tagBest != null ? tagBest.size() : Integer.MAX_VALUE;
+
+        TagKey<EntityType<?>> primaryTag = positiveTypeTags.get(0);
+        int groupTotal = 0;
+        LinkedHashSet<Entity> singleNonEmpty = null;
+        int nonEmptyCount = 0;
+        for (Holder<EntityType<?>> holder : BuiltInRegistries.ENTITY_TYPE.getTagOrEmpty(primaryTag)) {
+            LinkedHashSet<Entity> bucket = byType.get(holder.value());
+            if (bucket != null && !bucket.isEmpty()) {
+                groupTotal += bucket.size();
+                nonEmptyCount++;
+                singleNonEmpty = bucket;
+            }
+        }
+        if (groupTotal == 0) {
+            return Collections.emptyList();
+        }
+        if (tagBest != null && tagBestSize <= groupTotal) {
+            return tagBest;
+        }
+        if (nonEmptyCount == 1) {
+            return singleNonEmpty;
+        }
+        ArrayList<Entity> merged = new ArrayList<>(groupTotal);
+        for (Holder<EntityType<?>> holder : BuiltInRegistries.ENTITY_TYPE.getTagOrEmpty(primaryTag)) {
+            LinkedHashSet<Entity> bucket = byType.get(holder.value());
+            if (bucket != null && !bucket.isEmpty()) {
+                merged.addAll(bucket);
+            }
+        }
+        return merged;
+    }
+
+    @Override
+    @Nullable
+    public Collection<Entity> smallestTagBucket(@Nullable Set<String> requiredTags) {
+        if (!active || requiredTags == null || requiredTags.isEmpty()) return null;
+        Collection<Entity> best = null;
+        int bestSize = Integer.MAX_VALUE;
+        for (String tag : requiredTags) {
+            LinkedHashSet<Entity> s = byTag.get(tag);
+            if (s == null || s.isEmpty()) {
+                return Collections.emptyList();
+            }
+            if (s.size() < bestSize) {
+                best = s;
+                bestSize = s.size();
+            }
+        }
+        return best;
+    }
+
+    @Override
+    @Nullable
+    public Collection<Entity> rawTypeBucket(@Nullable EntityType<?> type) {
+        if (!active || type == null) return null;
+        LinkedHashSet<Entity> s = byType.get(type);
+        return (s == null || s.isEmpty()) ? null : s;
+    }
+
+    @Override
+    public int countTypeGroupEntities(EntityType<?>[] types) {
+        if (!active || types == null || types.length == 0) return 0;
+        int total = 0;
+        for (int i = 0; i < types.length; i++) {
+            LinkedHashSet<Entity> s = byType.get(types[i]);
+            if (s != null) total += s.size();
+        }
+        return total;
     }
 
     @Override

@@ -104,6 +104,55 @@ class AnalysisAndPassesTest {
     }
 
     @Test
+    void conditionCostReorderNeverHoistsEntityDataAheadOfEntitySelectorGuard() {
+        // Exact Apiary CTM dev:loop/tick pattern: cheap indexed `if entity` guard MUST stay ahead of
+        // expensive `unless data entity @s {active_effects:[...]}` NBT read!
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .function("dev:loop/tick", """
+                        execute as @a at @s if entity @e[tag=strength_60s,distance=..2] unless data entity @s {active_effects:[{id:"minecraft:strength"}]} run playsound minecraft:block.brewing_stand.brew block @a ~ ~ ~ 0.5
+                        execute as @a unless data entity @s {active_effects:[{id:"minecraft:strength"}]} if entity @e[tag=strength_60s,distance=..2] run playsound minecraft:block.brewing_stand.brew block @a ~ ~ ~ 0.5
+                        """)
+                .build();
+
+        IrPack opt = new ConditionCostReorderPass().run(pack);
+        IrFunction fn = opt.function(ResourceId.parse("dev:loop/tick"));
+
+        // Both lines MUST place ENTITY_COUNT outermost and EntityPath innermost!
+        for (int lineIdx = 0; lineIdx < 2; lineIdx++) {
+            IrOp.ForEachEntity loop = assertInstanceOf(IrOp.ForEachEntity.class, fn.body().ops().get(lineIdx));
+            IrOp.If outer = findFirstIf(loop.body());
+            assertNotNull(outer, "Expected outer If on line " + lineIdx);
+            assertTrue(outer.cond() instanceof Expr.Query q && q.desc().equals(OpRegistry.ENTITY_COUNT),
+                    "Line " + lineIdx + " MUST keep ENTITY_COUNT outermost, got: " + outer.cond());
+            IrOp.If inner = assertInstanceOf(IrOp.If.class, outer.thenBody().ops().get(0));
+            assertTrue(ConditionCostReorderPass.exprCost(inner.cond()) > ConditionCostReorderPass.exprCost(outer.cond()),
+                    "EntityPath cost (" + ConditionCostReorderPass.exprCost(inner.cond())
+                            + ") must strictly exceed ENTITY_COUNT cost ("
+                            + ConditionCostReorderPass.exprCost(outer.cond()) + ")");
+        }
+
+        // Verify SelectorPlan inline cache fields do not affect equals/hashCode/toString
+        SelectorPlan p1 = SelectorPlan.parse("@e[tag=strength_60s,distance=..2]");
+        SelectorPlan p2 = SelectorPlan.parse("@e[tag=strength_60s,distance=..2]");
+        p1.runtimeCache = new Object();
+        p1.runtimeCacheEpoch = 42L;
+        assertEquals(p1, p2);
+        assertEquals(p1.hashCode(), p2.hashCode());
+        assertEquals(p1.toString(), p2.toString());
+    }
+
+    private static IrOp.If findFirstIf(Region r) {
+        for (IrOp op : r.ops()) {
+            if (op instanceof IrOp.If g) return g;
+            for (Region child : op.childRegions()) {
+                IrOp.If found = findFirstIf(child);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    @Test
     void tailRecToLoopAndGenericLicmHoistLocalDirOutOfRaycastLoop() {
         IrPack pack = new McFunctionParser.PackSourceBuilder()
                 .function("demo:ray", """

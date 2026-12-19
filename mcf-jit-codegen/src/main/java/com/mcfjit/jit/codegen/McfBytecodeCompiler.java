@@ -1992,10 +1992,10 @@ public final class McfBytecodeCompiler {
             } else {
                 emitExprAsInt(c, ws.value());
                 mv.visitVarInsn(ISTORE, c.layout.scratchInt0);
-                emitWriteNonPromotedScore(c, sc.slot(), c.layout.scratchInt0);
                 if (ws.captureResult()) {
-                    mv.visitInsn(ICONST_1); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
-                    mv.visitVarInsn(ILOAD, c.layout.scratchInt0); mv.visitVarInsn(ISTORE, c.layout.lastResult);
+                    emitWriteNonPromotedScoreWithResult(c, sc.slot(), c.layout.scratchInt0);
+                } else {
+                    emitWriteNonPromotedScore(c, sc.slot(), c.layout.scratchInt0);
                 }
             }
         } else if (target instanceof StateLoc.EntityField ef) {
@@ -2092,6 +2092,52 @@ public final class McfBytecodeCompiler {
             return;
         }
 
+        // Static callsite inline-cache slots for leaf/opaque/visual commands (zero trim(), zero map lookup!)
+        if (ii.desc() == OpRegistry.ANNOTATED_OPAQUE_CMD
+                && ii.args().size() >= 2
+                && ii.args().get(0) instanceof Expr.Const c0 && c0.value() instanceof String rawCmd) {
+            c.mv.visitVarInsn(ALOAD, L_STATE);
+            c.mv.visitVarInsn(ALOAD, L_LEVEL);
+            emitConstDynamic(c.mv, c.pool.add(new CommandCacheSlot(rawCmd)), "Ljava/lang/Object;");
+            emitExprAsBool(c, ii.args().get(1));
+            c.mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "invokeAnnotatedCommand",
+                    "(" + abi.execStateDesc() + abi.levelDesc() + "Ljava/lang/Object;Z)V", false);
+            if (ii.captureResult()) {
+                emitCopyStateLastResultToLocals(c);
+            }
+            return;
+        }
+        if (ii.desc() == OpRegistry.OPAQUE_ACTION
+                && !ii.args().isEmpty()
+                && ii.args().get(0) instanceof Expr.Const c0 && c0.value() instanceof String rawCmd) {
+            c.mv.visitVarInsn(ALOAD, L_STATE);
+            c.mv.visitVarInsn(ALOAD, L_LEVEL);
+            emitConstDynamic(c.mv, c.pool.add(new CommandCacheSlot(rawCmd)), "Ljava/lang/Object;");
+            c.mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "invokeOpaque",
+                    "(" + abi.execStateDesc() + abi.levelDesc() + "Ljava/lang/Object;)V", false);
+            c.mv.visitVarInsn(ALOAD, L_STATE);
+            c.mv.visitFieldInsn(GETFIELD, abi.execStateInternalName(), "hasReturned", "Z");
+            c.mv.visitJumpInsn(IFNE, c.blockLabels[c.lf.exitBlockId()]);
+            if (ii.captureResult()) {
+                emitCopyStateLastResultToLocals(c);
+            }
+            return;
+        }
+        if (ii.desc().category() == OpDesc.OpCategory.VISUAL_AUDIO
+                && ii.args().size() >= 2
+                && ii.args().get(1) instanceof Expr.Const c1 && c1.value() instanceof String rawCmd) {
+            c.mv.visitVarInsn(ALOAD, L_STATE);
+            c.mv.visitVarInsn(ALOAD, L_LEVEL);
+            emitExprAsInt(c, ii.args().get(0));
+            emitConstDynamic(c.mv, c.pool.add(new CommandCacheSlot(rawCmd)), "Ljava/lang/Object;");
+            c.mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "invokeVisualAudio",
+                    "(" + abi.execStateDesc() + abi.levelDesc() + "ILjava/lang/Object;)V", false);
+            if (ii.captureResult()) {
+                emitCopyStateLastResultToLocals(c);
+            }
+            return;
+        }
+
         // 100% Generic Table-Driven OpDesc Invocation (works for EVERY built-in AND custom OpDesc!)
         emitGenericOpDescCall(c, ii.desc(), ii.args());
 
@@ -2130,6 +2176,24 @@ public final class McfBytecodeCompiler {
         if (desc.needsPos()) {
             mv.visitVarInsn(DLOAD, L_X); mv.visitVarInsn(DLOAD, L_Y); mv.visitVarInsn(DLOAD, L_Z);
             sig.append("DDD");
+        }
+
+        // Static callsite inline-cache slots for inline & named predicate checks (zero map lookup per tick!)
+        if (desc == OpRegistry.PREDICATE_EVAL_INLINE
+                && args.size() == 1
+                && args.get(0) instanceof Expr.Const con && con.value() instanceof String leafJson) {
+            emitConstDynamic(mv, c.pool.add(new PredicateCacheSlot(leafJson)), "Ljava/lang/Object;");
+            sig.append("Ljava/lang/Object;)").append(jvmReturnDesc(desc.returnType()));
+            mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), desc.abiMethodName(), sig.toString(), false);
+            return;
+        }
+        if (desc == OpRegistry.PREDICATE_EVAL
+                && args.size() == 1
+                && args.get(0) instanceof Expr.Const con && con.value() instanceof ResourceId predId) {
+            emitConstDynamic(mv, c.pool.add(new PredicateCacheSlot(predId)), "Ljava/lang/Object;");
+            sig.append("Ljava/lang/Object;)").append(jvmReturnDesc(desc.returnType()));
+            mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), desc.abiMethodName(), sig.toString(), false);
+            return;
         }
 
         List<OpDesc.ArgKind> kinds = desc.argKinds();
@@ -2264,10 +2328,10 @@ public final class McfBytecodeCompiler {
                         emitMarkPromotedWritten(c, pIdx);
                     } else {
                         mv.visitVarInsn(ISTORE, c.layout.scratchInt0);
-                        emitWriteNonPromotedScore(c, slot, c.layout.scratchInt0);
                         if (ii.captureResult()) {
-                            mv.visitInsn(ICONST_1); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
-                            mv.visitVarInsn(ILOAD, c.layout.scratchInt0); mv.visitVarInsn(ISTORE, c.layout.lastResult);
+                            emitWriteNonPromotedScoreWithResult(c, slot, c.layout.scratchInt0);
+                        } else {
+                            emitWriteNonPromotedScore(c, slot, c.layout.scratchInt0);
                         }
                     }
                     break;
@@ -2287,12 +2351,14 @@ public final class McfBytecodeCompiler {
                     mv.visitVarInsn(ILOAD, c.layout.scratchInt0);
                     mv.visitVarInsn(ISTORE, c.layout.promotedSlot(pIdx));
                     emitMarkPromotedWritten(c, pIdx);
+                    if (ii.captureResult()) {
+                        mv.visitInsn(ICONST_1); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
+                        mv.visitVarInsn(ILOAD, c.layout.scratchInt0); mv.visitVarInsn(ISTORE, c.layout.lastResult);
+                    }
+                } else if (ii.captureResult()) {
+                    emitWriteNonPromotedScoreWithResult(c, slot, c.layout.scratchInt0);
                 } else {
                     emitWriteNonPromotedScore(c, slot, c.layout.scratchInt0);
-                }
-                if (ii.captureResult()) {
-                    mv.visitInsn(ICONST_1); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
-                    mv.visitVarInsn(ILOAD, c.layout.scratchInt0); mv.visitVarInsn(ISTORE, c.layout.lastResult);
                 }
                 mv.visitJumpInsn(GOTO, done);
                 mv.visitLabel(zero);
@@ -2530,6 +2596,21 @@ public final class McfBytecodeCompiler {
             mv.visitJumpInsn(IFNE, onTrue);
             mv.visitJumpInsn(GOTO, onFalse);
         } else if (expr instanceof Expr.Query q) {
+            if (q.desc().equals(OpRegistry.ENTITY_COUNT) && !q.args().isEmpty()) {
+                mv.visitVarInsn(ALOAD, L_LEVEL);
+                mv.visitVarInsn(ALOAD, L_EXECUTOR);
+                mv.visitVarInsn(DLOAD, L_X);
+                mv.visitVarInsn(DLOAD, L_Y);
+                mv.visitVarInsn(DLOAD, L_Z);
+                Expr arg0 = q.args().get(0);
+                Object payload = (arg0 instanceof Expr.Const con) ? con.value() : arg0;
+                emitConstDynamic(mv, c.pool.add(payload), "Ljava/lang/Object;");
+                mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "hasAnyEntity",
+                        "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;)Z", false);
+                mv.visitJumpInsn(IFNE, onTrue);
+                mv.visitJumpInsn(GOTO, onFalse);
+                return;
+            }
             emitGenericOpDescCall(c, q.desc(), q.args());
             switch (q.type()) {
                 case INT -> { mv.visitJumpInsn(IFGT, onTrue); mv.visitJumpInsn(GOTO, onFalse); }
@@ -3403,6 +3484,33 @@ public final class McfBytecodeCompiler {
             c.mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "setNamedScore",
                     "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;I)V", false);
         }
+    }
+
+    private void emitWriteNonPromotedScoreWithResult(MethodEmitCtx c, ScoreSlot slot, int valueLocal) {
+        MethodVisitor mv = c.mv;
+        mv.visitVarInsn(ALOAD, L_LEVEL);
+        if (slot.holder() instanceof ScoreHolder.SelfEntity) {
+            mv.visitVarInsn(ALOAD, L_EXECUTOR);
+            emitConstDynamic(mv, c.pool.add(slot.objective()), "Ljava/lang/String;");
+            mv.visitVarInsn(ILOAD, valueLocal);
+            mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "setEntityScoreChecked",
+                    "(" + abi.levelDesc() + abi.entityDesc() + "Ljava/lang/String;I)Z", false);
+        } else {
+            emitConstDynamic(mv, c.pool.add(((ScoreHolder.Named) slot.holder()).name()), "Ljava/lang/String;");
+            emitConstDynamic(mv, c.pool.add(slot.objective()), "Ljava/lang/String;");
+            mv.visitVarInsn(ILOAD, valueLocal);
+            mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "setNamedScoreChecked",
+                    "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;I)Z", false);
+        }
+        Label okLbl = new Label(), doneLbl = new Label();
+        mv.visitJumpInsn(IFNE, okLbl);
+        mv.visitInsn(ICONST_0); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
+        mv.visitInsn(ICONST_0); mv.visitVarInsn(ISTORE, c.layout.lastResult);
+        mv.visitJumpInsn(GOTO, doneLbl);
+        mv.visitLabel(okLbl);
+        mv.visitInsn(ICONST_1); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
+        mv.visitVarInsn(ILOAD, valueLocal); mv.visitVarInsn(ISTORE, c.layout.lastResult);
+        mv.visitLabel(doneLbl);
     }
 
     private static void emitStoreLocal(MethodVisitor mv, LocalSlotInfo info) {

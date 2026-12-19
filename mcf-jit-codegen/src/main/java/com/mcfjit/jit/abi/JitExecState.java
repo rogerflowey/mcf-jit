@@ -40,6 +40,18 @@ public final class JitExecState {
     public int cachedSecZ = Integer.MIN_VALUE;
     public Object cachedChunkSection;
 
+    // Reusable immutable CommandSourceStack (with CommandResultCallback.EMPTY) for direct leaf command dispatch
+    public Object cachedCss;
+    public Object cachedCssLevel;
+    public Object cachedCssExec;
+    public double cachedCssX;
+    public double cachedCssY;
+    public double cachedCssZ;
+    public float cachedCssYaw;
+    public float cachedCssPitch;
+    public int cachedCssAnchor;
+    public String cachedCssDim;
+
     public JitExecState() {
         reset(65536, 65536, false);
     }
@@ -50,6 +62,13 @@ public final class JitExecState {
         this.cachedSecX = Integer.MIN_VALUE;
         this.cachedSecY = Integer.MIN_VALUE;
         this.cachedSecZ = Integer.MIN_VALUE;
+    }
+
+    public void invalidateCssCache() {
+        this.cachedCss = null;
+        this.cachedCssLevel = null;
+        this.cachedCssExec = null;
+        this.cachedCssDim = null;
     }
 
     public void reset(int maxQuota, int maxForks, boolean strictQuota) {
@@ -71,5 +90,6 @@ public final class JitExecState {
         this.matAnchor = AnchorKind.FEET.flagBit();
         this.matDimension = "minecraft:overworld";
         invalidateBlockCache();
+        invalidateCssCache();
     }
 }

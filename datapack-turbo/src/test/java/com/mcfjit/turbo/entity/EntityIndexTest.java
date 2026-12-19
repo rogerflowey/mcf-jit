@@ -177,6 +177,13 @@ class EntityIndexTest {
         // No constraints -> null (fallback to full scan)
         assertNull(idx.smallestCandidateBucket(null, null));
         assertNull(idx.smallestCandidateBucket(null, Set.of()));
+
+        // Type-group counting & zero-alloc rawTypeBucket (for type=#tag selectors!)
+        assertEquals(12, idx.countTypeGroupEntities(new EntityType<?>[]{EntityType.MARKER, EntityType.PIG}));
+        assertEquals(0, idx.countTypeGroupEntities(new EntityType<?>[]{EntityType.ARROW, EntityType.SPECTRAL_ARROW}));
+        assertNotNull(idx.rawTypeBucket(EntityType.PIG));
+        assertEquals(1, idx.rawTypeBucket(EntityType.PIG).size());
+        assertNull(idx.rawTypeBucket(EntityType.ZOMBIE));
     }
 
     @Test

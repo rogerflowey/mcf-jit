@@ -241,6 +241,10 @@ public final class MockWorld {
         int bit = com.mcfjit.ir.parser.PredicateLowerer.gameModeBit(e.gameModeName());
         return bit != 0 && (mask & bit) != 0;
     }
+    public static boolean matchesPlayerInput(MockEntity e, int reqMask, int expMask) {
+        if (e == null || !"minecraft:player".equals(e.type())) return false;
+        return (e.clientInputMask() & reqMask) == (expMask & reqMask);
+    }
     public static boolean matchesEntityEffects(MockEntity e, List<String> effectIds) {
         if (e == null) return false;
         for (String id : effectIds) {

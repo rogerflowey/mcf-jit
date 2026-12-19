@@ -9,23 +9,10 @@ import java.util.Set;
 
 /**
  * Structured representation of a Minecraft entity selector (e.g. {@code @e[type=item_display,tag=bone]}).
- * Enables compile-time alias analysis, indexed bucket lookup, and snapshot elimination.
+ * Enables compile-time alias analysis, indexed bucket lookup, snapshot elimination,
+ * and lock-free epoch-validated runtime selector caching.
  */
-public record SelectorPlan(
-        SelectorBase base,
-        String entityType,
-        boolean entityTypeNegated,
-        Set<String> requiredTags,
-        Set<String> excludedTags,
-        Double minDistance,
-        Double maxDistance,
-        Integer limit,
-        SelectorSort sort,
-        Map<String, ScoreRange> scoreFilters,
-        String namedTarget,
-        String rawSelector,
-        int extraFilterFlags
-) {
+public final class SelectorPlan {
     /** Selector filter bitflags for predicates beyond type/tag/distance/limit/sort/scores/name. */
     public static final int FILTER_POS_VOLUME   = 1 << 0; // x, y, z, dx, dy, dz
     public static final int FILTER_ROTATION     = 1 << 1; // x_rotation, y_rotation
@@ -60,6 +47,54 @@ public record SelectorPlan(
         MANY
     }
 
+    private final SelectorBase base;
+    private final String entityType;
+    private final boolean entityTypeNegated;
+    private final Set<String> requiredTags;
+    private final Set<String> excludedTags;
+    private final Double minDistance;
+    private final Double maxDistance;
+    private final Integer limit;
+    private final SelectorSort sort;
+    private final Map<String, ScoreRange> scoreFilters;
+    private final String namedTarget;
+    private final String rawSelector;
+    private final int extraFilterFlags;
+
+    /** Inline epoch-validated runtime compiled selector cache (excluded from equals/hashCode/toString). */
+    public transient volatile Object runtimeCache;
+    public transient volatile long runtimeCacheEpoch;
+
+    public SelectorPlan(
+            SelectorBase base,
+            String entityType,
+            boolean entityTypeNegated,
+            Set<String> requiredTags,
+            Set<String> excludedTags,
+            Double minDistance,
+            Double maxDistance,
+            Integer limit,
+            SelectorSort sort,
+            Map<String, ScoreRange> scoreFilters,
+            String namedTarget,
+            String rawSelector,
+            int extraFilterFlags
+    ) {
+        this.base = Objects.requireNonNull(base, "base");
+        this.entityType = entityType;
+        this.entityTypeNegated = entityTypeNegated;
+        this.requiredTags = Set.copyOf(requiredTags == null ? Set.of() : requiredTags);
+        this.excludedTags = Set.copyOf(excludedTags == null ? Set.of() : excludedTags);
+        this.minDistance = minDistance;
+        this.maxDistance = maxDistance;
+        this.limit = limit;
+        this.sort = sort == null ? SelectorSort.ARBITRARY : sort;
+        this.scoreFilters = Map.copyOf(scoreFilters == null ? Map.of() : scoreFilters);
+        this.namedTarget = namedTarget;
+        this.rawSelector = Objects.requireNonNull(rawSelector, "rawSelector");
+        this.extraFilterFlags = extraFilterFlags;
+    }
+
     public SelectorPlan(
             SelectorBase base,
             String entityType,
@@ -78,13 +113,60 @@ public record SelectorPlan(
                 minDistance, maxDistance, limit, sort, scoreFilters, namedTarget, rawSelector, 0);
     }
 
-    public SelectorPlan {
-        Objects.requireNonNull(base, "base");
-        requiredTags = Set.copyOf(requiredTags == null ? Set.of() : requiredTags);
-        excludedTags = Set.copyOf(excludedTags == null ? Set.of() : excludedTags);
-        sort = sort == null ? SelectorSort.ARBITRARY : sort;
-        scoreFilters = Map.copyOf(scoreFilters == null ? Map.of() : scoreFilters);
-        Objects.requireNonNull(rawSelector, "rawSelector");
+    public SelectorBase base() { return base; }
+    public String entityType() { return entityType; }
+    public boolean entityTypeNegated() { return entityTypeNegated; }
+    public Set<String> requiredTags() { return requiredTags; }
+    public Set<String> excludedTags() { return excludedTags; }
+    public Double minDistance() { return minDistance; }
+    public Double maxDistance() { return maxDistance; }
+    public Integer limit() { return limit; }
+    public SelectorSort sort() { return sort; }
+    public Map<String, ScoreRange> scoreFilters() { return scoreFilters; }
+    public String namedTarget() { return namedTarget; }
+    public String rawSelector() { return rawSelector; }
+    public int extraFilterFlags() { return extraFilterFlags; }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof SelectorPlan that)) return false;
+        return entityTypeNegated == that.entityTypeNegated
+                && extraFilterFlags == that.extraFilterFlags
+                && base == that.base
+                && Objects.equals(entityType, that.entityType)
+                && requiredTags.equals(that.requiredTags)
+                && excludedTags.equals(that.excludedTags)
+                && Objects.equals(minDistance, that.minDistance)
+                && Objects.equals(maxDistance, that.maxDistance)
+                && Objects.equals(limit, that.limit)
+                && sort == that.sort
+                && scoreFilters.equals(that.scoreFilters)
+                && Objects.equals(namedTarget, that.namedTarget)
+                && rawSelector.equals(that.rawSelector);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(base, entityType, entityTypeNegated, requiredTags, excludedTags,
+                minDistance, maxDistance, limit, sort, scoreFilters, namedTarget, rawSelector, extraFilterFlags);
+    }
+
+    @Override
+    public String toString() {
+        return "SelectorPlan[base=" + base
+                + ", entityType=" + entityType
+                + ", entityTypeNegated=" + entityTypeNegated
+                + ", requiredTags=" + requiredTags
+                + ", excludedTags=" + excludedTags
+                + ", minDistance=" + minDistance
+                + ", maxDistance=" + maxDistance
+                + ", limit=" + limit
+                + ", sort=" + sort
+                + ", scoreFilters=" + scoreFilters
+                + ", namedTarget=" + namedTarget
+                + ", rawSelector=" + rawSelector
+                + ", extraFilterFlags=" + extraFilterFlags + "]";
     }
 
     public static final SelectorPlan SELF = new SelectorPlan(

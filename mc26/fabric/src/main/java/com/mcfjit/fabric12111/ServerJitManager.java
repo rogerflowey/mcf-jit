@@ -2,6 +2,7 @@ package com.mcfjit.fabric12111;
 
 import com.mcfjit.fabric12111.mixin.AccessorCommands;
 import com.mcfjit.fabric12111.mixin.AccessorExecutionContext;
+import com.mcfjit.fabric12111.mixin.AccessorMacroFunction;
 import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
 import com.mcfjit.ir.analysis.SelectorAliasAnalysis;
@@ -21,6 +22,7 @@ import net.minecraft.commands.arguments.EntityAnchorArgument;
 import net.minecraft.commands.execution.ExecutionContext;
 import net.minecraft.commands.functions.CommandFunction;
 import net.minecraft.commands.functions.InstantiatedFunction;
+import net.minecraft.commands.functions.MacroFunction;
 import net.minecraft.nbt.ByteTag;
 import net.minecraft.nbt.CollectionTag;
 import net.minecraft.nbt.CompoundTag;
@@ -1382,6 +1384,22 @@ public final class ServerJitManager implements CallSiteResolver {
         if (rawIr == null) {
             rawIr = getOrParseRawIr(gen, fnId, snapshotObjectiveKinds());
         }
+        // Fast-path pre-check: if a required MacroFunction parameter is absent/null, fail cleanly
+        // without allocating CompoundTag, materializing CommandSourceStack, or throwing FunctionInstantiationException!
+        if (!argsValid && rawIr != null && !rawIr.params().isEmpty()) {
+            ServerFunctionLibrary lib = gen.library();
+            if (lib != null) {
+                Optional<CommandFunction<CommandSourceStack>> opt = lib.getFunction(toIdentifier(fnId));
+                if (opt.isPresent() && opt.get() instanceof MacroFunction<?> mf) {
+                    List<String> reqParams = getMacroParameters(mf);
+                    if (reqParams != null && !hasAllMacroArrayParams(reqParams, rawIr.params(), macroArgs)) {
+                        state.lastSuccess = false;
+                        state.lastResult = 0;
+                        return;
+                    }
+                }
+            }
+        }
         CompoundTag tag = new CompoundTag();
         if (rawIr != null && macroArgs != null) {
             List<MacroParamSchema> params = rawIr.params();
@@ -1469,7 +1487,17 @@ public final class ServerJitManager implements CallSiteResolver {
         ServerFunctionLibrary lib = this.activeGeneration.library();
         if (lib == null) return;
         Optional<CommandFunction<CommandSourceStack>> opt = lib.getFunction(toIdentifier(fnId));
-        if (opt.isEmpty()) return;
+        if (opt.isEmpty()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        CommandFunction<CommandSourceStack> fn = opt.get();
+        if (!hasAllRequiredMacroParams(fn, macroArgs)) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
 
         CommandSourceStack css = Mc12111RuntimeOps.materializeSource(
                 level, exec, x, y, z, yaw, pitch, ctxFlags, dim,
@@ -1480,9 +1508,9 @@ public final class ServerJitManager implements CallSiteResolver {
                 });
         try {
             //? if >=26.4 {
-            InstantiatedFunction<CommandSourceStack> inst = opt.get().instantiate(macroArgs);
+            InstantiatedFunction<CommandSourceStack> inst = fn.instantiate(macroArgs);
             //? } else {
-            //InstantiatedFunction<CommandSourceStack> inst = opt.get().instantiate(macroArgs, server.getCommands().getDispatcher());
+            //InstantiatedFunction<CommandSourceStack> inst = fn.instantiate(macroArgs, server.getCommands().getDispatcher());
             //? }
             Mc12111RuntimeOps.runSynchronouslyInFreshContext(level, state,
                     ctx -> ExecutionContext.queueInitialFunctionCall(ctx, inst, css, css.callback()));
@@ -1499,6 +1527,78 @@ public final class ServerJitManager implements CallSiteResolver {
     }
 
     // ---- Helpers ----
+
+    private static volatile java.lang.reflect.Field MACRO_PARAMS_FALLBACK_FIELD;
+    private static volatile boolean MACRO_PARAMS_FALLBACK_INIT;
+
+    @SuppressWarnings("unchecked")
+    static List<String> getMacroParameters(MacroFunction<?> mf) {
+        if (mf instanceof AccessorMacroFunction acc) {
+            return acc.mcfjit$getParameters();
+        }
+        // Fallback only for non-mixin-transformed JUnit test JVMs
+        if (!MACRO_PARAMS_FALLBACK_INIT) {
+            try {
+                java.lang.reflect.Field f = MacroFunction.class.getDeclaredField("parameters");
+                f.setAccessible(true);
+                MACRO_PARAMS_FALLBACK_FIELD = f;
+            } catch (Throwable ignored) {
+                MACRO_PARAMS_FALLBACK_FIELD = null;
+            }
+            MACRO_PARAMS_FALLBACK_INIT = true;
+        }
+        java.lang.reflect.Field f = MACRO_PARAMS_FALLBACK_FIELD;
+        if (f == null) return null;
+        try {
+            return (List<String>) f.get(mf);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * O(numParams) zero-exception pre-check mirroring Vanilla {@code MacroFunction.instantiate}:
+     * returns {@code false} if {@code fn} is a {@link MacroFunction} and {@code macroArgs} is
+     * {@code null} or missing any required parameter key, avoiding {@code FunctionInstantiationException}.
+     */
+    public static boolean hasAllRequiredMacroParams(CommandFunction<?> fn, CompoundTag macroArgs) {
+        if (!(fn instanceof MacroFunction<?> mf)) {
+            return true;
+        }
+        if (macroArgs == null) {
+            return false;
+        }
+        List<String> params = getMacroParameters(mf);
+        if (params == null) {
+            return true;
+        }
+        for (int i = 0, n = params.size(); i < n; i++) {
+            if (macroArgs.get(params.get(i)) == null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean hasAllMacroArrayParams(
+            List<String> reqParams, List<MacroParamSchema> irParams, Object[] macroArgs
+    ) {
+        if (macroArgs == null) return false;
+        int n = reqParams.size();
+        int m = Math.min(irParams.size(), macroArgs.length);
+        for (int i = 0; i < n; i++) {
+            String req = reqParams.get(i);
+            boolean found = false;
+            for (int j = 0; j < m; j++) {
+                if (macroArgs[j] != null && req.equals(irParams.get(j).name())) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        }
+        return true;
+    }
 
     /**
      * Strictly validates and binds {@code compound} to a compiled macro's parameter array.

@@ -20,6 +20,9 @@ class DatapackTurboCoreTest {
         assertEquals(0, idx.distinctTypeCount());
         assertNull(idx.smallestCandidateBucket(null, "foo"));
         assertNull(idx.smallestCandidateBucket(null, Set.of("foo", "bar")));
+        assertNull(idx.smallestTagBucket(Set.of("foo")));
+        assertNull(idx.rawTypeBucket(null));
+        assertEquals(0, idx.countTypeGroupEntities(new net.minecraft.world.entity.EntityType<?>[0]));
         assertFalse(idx.hasEnderDragons());
     }
 

@@ -59,6 +59,9 @@ public abstract class MixinFunctionCommand {
             ServerJitManager.ExecOutcome outcome = mgr.executePreparedSlot(
                     slot, css, arguments, finalPreparedArgs, returnValueConsumer, isReturn ? frame : null, execCtx);
             if (outcome == ServerJitManager.ExecOutcome.PRE_EXEC_FALLBACK) {
+                if (!ServerJitManager.hasAllRequiredMacroParams(mcFn, arguments)) {
+                    return;
+                }
                 // Safe pre-exec fallback (e.g., /reload retired slot between queueing and execution):
                 // delegate to Vanilla CallFunction inside this exact frame instead of silently dropping!
                 try {

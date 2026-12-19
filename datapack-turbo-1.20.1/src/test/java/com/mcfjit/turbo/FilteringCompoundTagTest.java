@@ -82,6 +82,14 @@ class FilteringCompoundTagTest {
         assertNull(EntityNbtFilterBridge.extractTopLevelKey("[0]"));
         assertNull(EntityNbtFilterBridge.extractTopLevelKey(""));
         assertNull(EntityNbtFilterBridge.extractTopLevelKey((String) null));
+
+        // Root compound filter key extraction for execute if/unless data entity
+        assertEquals(Set.of("ActiveEffects"), EntityNbtFilterBridge.extractTopLevelKeysForMatch(
+                "{ActiveEffects:[{Id:5b}]}"));
+        assertEquals(Set.of("OnGround", "Health"), EntityNbtFilterBridge.extractTopLevelKeysForMatch(
+                "{OnGround:1b,Health:20.0f}"));
+        assertEquals(Set.of("Filter", "Xp"), EntityNbtFilterBridge.extractTopLevelKeysForMatch("{Filter:1}.Xp"));
+        assertEquals(Set.of(), EntityNbtFilterBridge.extractTopLevelKeysForMatch("{}"));
     }
 
     @Test

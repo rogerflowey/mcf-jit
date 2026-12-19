@@ -1074,6 +1074,11 @@ public final class VanillaReferenceInterpreter {
                 int mask = toInt(evalExpr(args.get(0), world, ctx, macroArgs));
                 yield MockWorld.matchesPlayerGamemode(ctx.executor, mask);
             }
+            case "pred.player_input" -> {
+                int req = toInt(evalExpr(args.get(0), world, ctx, macroArgs));
+                int exp = toInt(evalExpr(args.get(1), world, ctx, macroArgs));
+                yield MockWorld.matchesPlayerInput(ctx.executor, req, exp);
+            }
             case "pred.entity_effects" -> {
                 List<String> ids = (List<String>) ((Expr.Const) args.get(0)).value();
                 yield MockWorld.matchesEntityEffects(ctx.executor, ids);

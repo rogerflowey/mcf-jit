@@ -279,6 +279,22 @@ public final class PredicateBytecodeCompiler {
             mv.visitVarInsn(DLOAD, L_Z);
             sig.append("DDD");
         }
+        if (desc == OpRegistry.PREDICATE_EVAL_INLINE
+                && args.size() == 1
+                && args.get(0) instanceof Expr.Const con && con.value() instanceof String leafJson) {
+            emitConstDynamic(mv, pool.add(new PredicateCacheSlot(leafJson)), "Ljava/lang/Object;");
+            sig.append("Ljava/lang/Object;)").append(jvmReturnDesc(desc.returnType()));
+            mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), desc.abiMethodName(), sig.toString(), false);
+            return;
+        }
+        if (desc == OpRegistry.PREDICATE_EVAL
+                && args.size() == 1
+                && args.get(0) instanceof Expr.Const con && con.value() instanceof ResourceId predId) {
+            emitConstDynamic(mv, pool.add(new PredicateCacheSlot(predId)), "Ljava/lang/Object;");
+            sig.append("Ljava/lang/Object;)").append(jvmReturnDesc(desc.returnType()));
+            mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), desc.abiMethodName(), sig.toString(), false);
+            return;
+        }
         List<OpDesc.ArgKind> kinds = desc.argKinds();
         for (int i = 0; i < kinds.size(); i++) {
             Expr arg = args.get(i);

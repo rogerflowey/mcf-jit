@@ -12,7 +12,7 @@ import java.util.Map;
 /**
  * Reorders adjacent pure {@link IrOp.If} guards and pure {@code AND} chains by ascending
  * runtime cost derived automatically from {@link Expr} and {@link OpDesc#queryCost()}:
- * ({@code score/dim < predicate < storage < loaded < block < items < entity data < entity selector}).
+ * ({@code score/dim < block < indexed selector/storage < predicate < unindexed selector < block NBT < entity NBT}).
  * Strictly never crosses {@link IrOp.CaptureResult}, {@link IrOp.ForEachEntity}, context writes,
  * or terminal guards whose match-count result is observable.
  */
@@ -108,24 +108,25 @@ public final class ConditionCostReorderPass implements IrPass {
             StateLoc loc = ld.loc();
             if (loc instanceof StateLoc.Local) return 0;
             if (loc instanceof StateLoc.Ctx || loc instanceof StateLoc.Score) return 1;
-            if (loc instanceof StateLoc.Storage || loc instanceof StateLoc.EntityField
+            if (loc instanceof StateLoc.EntityField
                     || loc instanceof StateLoc.EntityTag || loc instanceof StateLoc.Bossbar) return 5;
-            if (loc instanceof StateLoc.EntityPath) return 30;
+            if (loc instanceof StateLoc.Storage) return 25;
             if (loc instanceof StateLoc.Block) return 15;
-            if (loc instanceof StateLoc.BlockPath) return 20;
+            if (loc instanceof StateLoc.BlockPath) return 90;
+            if (loc instanceof StateLoc.EntityPath ep) return entityPathCost(ep);
             throw new IllegalStateException("Unhandled StateLoc: " + loc);
         }
         if (expr instanceof Expr.HasState hs) {
             StateLoc loc = hs.loc();
             if (loc instanceof StateLoc.Score) return 1;
-            if (loc instanceof StateLoc.Storage) return 5;
-            if (loc instanceof StateLoc.EntityPath) return 30;
+            if (loc instanceof StateLoc.Storage) return 25;
+            if (loc instanceof StateLoc.BlockPath) return 90;
+            if (loc instanceof StateLoc.EntityPath ep) return entityPathCost(ep);
             return 1;
         }
         if (expr instanceof Expr.Unary u) return exprCost(u.operand());
         if (expr instanceof Expr.Binary b) {
-            return Math.max(exprCost(b.lhs()), exprCost(b.rhs()))
-                    + (b.op() == Expr.BinaryOp.AND || b.op() == Expr.BinaryOp.OR ? 0 : 0);
+            return Math.max(exprCost(b.lhs()), exprCost(b.rhs()));
         }
         if (expr instanceof Expr.InRange ir) return exprCost(ir.value());
         if (expr instanceof Expr.LocalDir) return 4;
@@ -135,11 +136,37 @@ public final class ConditionCostReorderPass implements IrPass {
             if (q.desc().equals(OpRegistry.ENTITY_COUNT)
                     && !q.args().isEmpty()
                     && q.args().get(0) instanceof Expr.Const c
-                    && c.value() instanceof SelectorPlan sp && sp.isSelfOnly()) {
-                return 5;
+                    && c.value() instanceof SelectorPlan sp) {
+                return selectorQueryCost(sp);
             }
             return q.desc().queryCost();
         }
         throw new IllegalStateException("Unhandled Expr: " + expr);
+    }
+
+    private static int entityPathCost(StateLoc.EntityPath ep) {
+        CompiledPath p = ep.path();
+        if (p == null || p.isEmpty()
+                || p.segments().get(0) instanceof CompiledPath.PathSegment.FilteredCompound) {
+            return 150;
+        }
+        return 100;
+    }
+
+    private static int selectorQueryCost(SelectorPlan sp) {
+        if (sp.isSelfOnly()) {
+            return 5;
+        }
+        if (sp.base() == SelectorPlan.SelectorBase.SELF
+                || sp.base() == SelectorPlan.SelectorBase.ALL_PLAYERS
+                || sp.base() == SelectorPlan.SelectorBase.NEAREST_PLAYER
+                || sp.base() == SelectorPlan.SelectorBase.RANDOM_PLAYER
+                || sp.base() == SelectorPlan.SelectorBase.NAMED_ENTITY) {
+            return 20;
+        }
+        if (!sp.requiredTags().isEmpty() || (sp.entityType() != null && !sp.entityTypeNegated())) {
+            return 25;
+        }
+        return 60;
     }
 }

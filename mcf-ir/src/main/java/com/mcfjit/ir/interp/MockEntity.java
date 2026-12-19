@@ -82,6 +82,7 @@ public final class MockEntity {
     private int xpPoints = 0;
     private int xpLevels = 0;
     private int gameMode = 0;
+    private int clientInputMask = 0;
     private String team = null;
     private final Map<String, Integer> enchantments = new LinkedHashMap<>();
 
@@ -134,6 +135,8 @@ public final class MockEntity {
             default -> "survival";
         };
     }
+    public int clientInputMask() { return clientInputMask; }
+    public MockEntity setClientInputMask(int mask) { this.clientInputMask = mask; return this; }
     public boolean hasEffect(String effectId) { return activeEffects.containsKey(com.mcfjit.ir.model.ResourceId.parse(effectId).toString()); }
     public int air() { return air; }
     public float fallDistance() { return fallDistance; }
@@ -647,6 +650,7 @@ public final class MockEntity {
         copy.xpPoints = xpPoints;
         copy.xpLevels = xpLevels;
         copy.gameMode = gameMode;
+        copy.clientInputMask = clientInputMask;
         copy.team = team;
         copy.enchantments.putAll(enchantments);
         return copy;
@@ -721,6 +725,7 @@ public final class MockEntity {
                 && xpPoints == o.xpPoints
                 && xpLevels == o.xpLevels
                 && gameMode == o.gameMode
+                && clientInputMask == o.clientInputMask
                 && Objects.equals(team, o.team)
                 && Objects.equals(enchantments, o.enchantments);
     }
