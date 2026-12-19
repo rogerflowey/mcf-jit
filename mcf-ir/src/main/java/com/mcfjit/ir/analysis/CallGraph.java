@@ -46,12 +46,17 @@ public final class CallGraph {
     private static void collectCalls(Region region, IrPack pack, Set<ResourceId> out) {
         for (IrOp op : region.ops()) {
             if (op instanceof IrOp.Call call) {
-                switch (call.target()) {
-                    case Callee.Direct d -> out.add(d.target());
-                    case Callee.Tag t -> out.addAll(pack.tagTargets(t.tagId()));
-                    case Callee.TagMacro tm -> out.addAll(pack.tagTargets(tm.tagId()));
-                    case Callee.ParamMacro pm -> out.add(pm.target());
-                    case Callee.DynamicMacro dm -> out.add(dm.target());
+                Callee target = call.target();
+                if (target instanceof Callee.Direct d) {
+                    out.add(d.target());
+                } else if (target instanceof Callee.Tag t) {
+                    out.addAll(pack.tagTargets(t.tagId()));
+                } else if (target instanceof Callee.TagMacro tm) {
+                    out.addAll(pack.tagTargets(tm.tagId()));
+                } else if (target instanceof Callee.ParamMacro pm) {
+                    out.add(pm.target());
+                } else if (target instanceof Callee.DynamicMacro dm) {
+                    out.add(dm.target());
                 }
             } else if (op instanceof IrOp.Intrinsic intr
                     && intr.desc() == OpRegistry.CALL_FUNCTION_PRED

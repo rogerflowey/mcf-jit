@@ -91,55 +91,63 @@ public final class ForEachFusionPass implements IrPass {
     }
 
     private static IrOp renameOp(IrOp op, int fromId, int toId) {
-        return switch (op) {
-            case IrOp.If g -> new IrOp.If(
+        if (op instanceof IrOp.If g) {
+            return new IrOp.If(
                     renameExpr(g.cond(), fromId, toId),
                     renameLocal(g.thenBody(), fromId, toId),
                     renameLocal(g.elseBody(), fromId, toId),
                     g.countsQuota(), g.sourceLine());
-            case IrOp.Switch sw -> new IrOp.Switch(
+        } else if (op instanceof IrOp.Switch sw) {
+            return new IrOp.Switch(
                     renameExpr(sw.scrutinee(), fromId, toId),
                     sw.cases().stream().map(c -> new IrOp.SwitchCase(c.key(), renameLocal(c.body(), fromId, toId))).toList(),
                     renameLocal(sw.defaultBody(), fromId, toId),
                     sw.sourceLine());
-            case IrOp.Loop l -> new IrOp.Loop(renameLocal(l.body(), fromId, toId), l.quotaWeight(), l.propagateReturn(), l.sourceLine());
-            case IrOp.LoopControl lc -> lc;
-            case IrOp.Return r -> new IrOp.Return(
+        } else if (op instanceof IrOp.Loop l) {
+            return new IrOp.Loop(renameLocal(l.body(), fromId, toId), l.quotaWeight(), l.propagateReturn(), l.sourceLine());
+        } else if (op instanceof IrOp.LoopControl lc) {
+            return lc;
+        } else if (op instanceof IrOp.Return r) {
+            return new IrOp.Return(
                     r.value() != null ? renameExpr(r.value(), fromId, toId) : null,
                     r.isFail(), r.isRunWrapper(),
                     r.isRunWrapper() ? renameLocal(r.runBody(), fromId, toId) : Region.EMPTY,
                     r.sourceLine());
-            case IrOp.ForEachEntity f -> new IrOp.ForEachEntity(
+        } else if (op instanceof IrOp.ForEachEntity f) {
+            return new IrOp.ForEachEntity(
                     f.selector(), f.relation(), f.elemLocal(),
                     f.elemLocal() == fromId ? f.body() : renameLocal(f.body(), fromId, toId),
                     f.sourceLine());
-            case IrOp.CaptureResult cr -> new IrOp.CaptureResult(
+        } else if (op instanceof IrOp.CaptureResult cr) {
+            return new IrOp.CaptureResult(
                     cr.mode(), renameLoc(cr.sink(), fromId, toId), cr.numericType(), cr.scale(),
                     renameLocal(cr.body(), fromId, toId), cr.sourceLine());
-            case IrOp.WriteState ws -> new IrOp.WriteState(
+        } else if (op instanceof IrOp.WriteState ws) {
+            return new IrOp.WriteState(
                     renameLoc(ws.target(), fromId, toId),
                     renameExpr(ws.value(), fromId, toId),
                     ws.countsQuota(), ws.sourceLine());
-            case IrOp.Call c -> new IrOp.Call(
+        } else if (op instanceof IrOp.Call c) {
+            return new IrOp.Call(
                     c.target(),
                     c.args().stream().map(a -> renameExpr(a, fromId, toId)).toList(),
                     c.callSiteId(), c.sourceLine());
-            case IrOp.Intrinsic intr -> new IrOp.Intrinsic(
+        } else if (op instanceof IrOp.Intrinsic intr) {
+            return new IrOp.Intrinsic(
                     intr.desc(),
                     intr.args().stream().map(a -> renameExpr(a, fromId, toId)).toList(),
                     intr.dstLocal() == fromId ? toId : intr.dstLocal(),
                     intr.sourceLine());
-        };
+        }
+        throw new IllegalStateException("Unhandled IrOp: " + op);
     }
 
     private static StateLoc renameLoc(StateLoc loc, int fromId, int toId) {
-        return switch (loc) {
-            case StateLoc.Local l -> l.id() == fromId ? new StateLoc.Local(toId, l.type()) : l;
-            case StateLoc.EntityField ef -> new StateLoc.EntityField(renameEntityRef(ef.entity(), fromId, toId), ef.field());
-            case StateLoc.EntityTag et -> new StateLoc.EntityTag(renameEntityRef(et.entity(), fromId, toId), et.tag());
-            case StateLoc.EntityPath ep -> new StateLoc.EntityPath(renameEntityRef(ep.entity(), fromId, toId), ep.path());
-            default -> loc;
-        };
+        if (loc instanceof StateLoc.Local l) return l.id() == fromId ? new StateLoc.Local(toId, l.type()) : l;
+        if (loc instanceof StateLoc.EntityField ef) return new StateLoc.EntityField(renameEntityRef(ef.entity(), fromId, toId), ef.field());
+        if (loc instanceof StateLoc.EntityTag et) return new StateLoc.EntityTag(renameEntityRef(et.entity(), fromId, toId), et.tag());
+        if (loc instanceof StateLoc.EntityPath ep) return new StateLoc.EntityPath(renameEntityRef(ep.entity(), fromId, toId), ep.path());
+        return loc;
     }
 
     private static EntityRef renameEntityRef(EntityRef ref, int fromId, int toId) {
@@ -151,12 +159,12 @@ public final class ForEachFusionPass implements IrPass {
 
     private static Expr renameExpr(Expr expr, int fromId, int toId) {
         if (expr == null) return null;
-        return switch (expr) {
-            case Expr.Load ld -> new Expr.Load(renameLoc(ld.loc(), fromId, toId), ld.type());
-            case Expr.HasState hs -> new Expr.HasState(renameLoc(hs.loc(), fromId, toId));
-            case Expr.Const c -> (c.value() instanceof EntityRef ref)
+        if (expr instanceof Expr.Load ld) return new Expr.Load(renameLoc(ld.loc(), fromId, toId), ld.type());
+        if (expr instanceof Expr.HasState hs) return new Expr.HasState(renameLoc(hs.loc(), fromId, toId));
+        if (expr instanceof Expr.Const c) {
+            return (c.value() instanceof EntityRef ref)
                     ? Expr.Const.ofObj(renameEntityRef(ref, fromId, toId)) : c;
-            default -> expr.mapChildren(child -> renameExpr(child, fromId, toId));
-        };
+        }
+        return expr.mapChildren(child -> renameExpr(child, fromId, toId));
     }
 }

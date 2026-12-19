@@ -2476,6 +2476,13 @@ public final class Mc12111RuntimeOps {
         executeCachedCommand(state, level, (String) rawTextObj, false);
     }
 
+    public static void invokeAnnotatedCommand(JitExecState state, ServerLevel level, String rawCmd, boolean invalidatesBlockCache) {
+        executeCachedCommand(state, level, rawCmd, false);
+        if (invalidatesBlockCache) {
+            state.invalidateBlockCache();
+        }
+    }
+
     public static void invokeOpaque(JitExecState state, ServerLevel level, Object rawTextObj) {
         String rawText = (String) rawTextObj;
         if (tryFastDataGetEntityDispatch(state, level, rawText)) {

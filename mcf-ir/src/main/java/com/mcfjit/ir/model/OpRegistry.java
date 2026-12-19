@@ -646,6 +646,26 @@ public final class OpRegistry {
             })
             .build());
 
+    /**
+     * Precisely effect-annotated Vanilla command executed via cached Brigadier dispatcher:
+     * {@code args = [rawCmd (STRING), invalidatesBlockCache (BOOL), EffectSummary (IR-only metadata at idx 2)]}.
+     * <p>
+     * Separates compile-time effect analysis (barrier removal, LICM, Fence-Elim, typed spawn
+     * disambiguation) from hand-rolled Vanilla command execution across Minecraft versions.
+     * Runtime signature: {@code invokeAnnotatedCommand(JitExecState, Level, String rawCmd, boolean invalidatesBlockCache)}.
+     */
+    public static final OpDesc ANNOTATED_OPAQUE_CMD = register(OpDesc.builder("vanilla.annotated_cmd", "invokeAnnotatedCommand")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.STRING, ArgKind.BOOL)
+            .needsState(true).needsLevel(true)
+            .materializeCtx(true).countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                EffectSummary eff = constArg(args, 2, EffectSummary.class);
+                return eff != null ? eff : EffectSummary.OPAQUE_BARRIER;
+            })
+            .build());
+
     // === VANILLA COMMAND COVERAGE ===
 
     private static final long PLAYER_TYPE_MASK = SelectorPlan.typeBit("minecraft:player");
@@ -1613,22 +1633,24 @@ public final class OpRegistry {
     /** Returns {@code true} iff {@code expr} contains any {@link OpCategory#IMPURE_RNG} query. */
     public static boolean containsImpureRng(Expr expr) {
         if (expr == null) return false;
-        return switch (expr) {
-            case Expr.Query q -> {
-                if (q.desc().isImpureRng()) yield true;
-                for (Expr a : q.args()) {
-                    if (containsImpureRng(a)) yield true;
-                }
-                yield false;
+        if (expr instanceof Expr.Query q) {
+            if (q.desc().isImpureRng()) return true;
+            for (Expr a : q.args()) {
+                if (containsImpureRng(a)) return true;
             }
-            case Expr.Unary u -> containsImpureRng(u.operand());
-            case Expr.Binary b -> containsImpureRng(b.lhs()) || containsImpureRng(b.rhs());
-            case Expr.InRange ir -> containsImpureRng(ir.value());
-            case Expr.LocalDir ld -> containsImpureRng(ld.yaw()) || containsImpureRng(ld.pitch())
+            return false;
+        }
+        if (expr instanceof Expr.Unary u) return containsImpureRng(u.operand());
+        if (expr instanceof Expr.Binary b) return containsImpureRng(b.lhs()) || containsImpureRng(b.rhs());
+        if (expr instanceof Expr.InRange ir) return containsImpureRng(ir.value());
+        if (expr instanceof Expr.LocalDir ld) {
+            return containsImpureRng(ld.yaw()) || containsImpureRng(ld.pitch())
                     || containsImpureRng(ld.lx()) || containsImpureRng(ld.ly()) || containsImpureRng(ld.lz());
-            case Expr.Vec3 v -> containsImpureRng(v.x()) || containsImpureRng(v.y()) || containsImpureRng(v.z());
-            default -> false;
-        };
+        }
+        if (expr instanceof Expr.Vec3 v) {
+            return containsImpureRng(v.x()) || containsImpureRng(v.y()) || containsImpureRng(v.z());
+        }
+        return false;
     }
 
     // ---- 10. Execution Dimension & Local-Coordinate Anchor Queries (Codex P0 #17 & #18) ----

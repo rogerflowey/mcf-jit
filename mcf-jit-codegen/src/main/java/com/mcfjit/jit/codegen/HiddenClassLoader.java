@@ -89,7 +89,7 @@ public final class HiddenClassLoader {
             @Override
             public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
                 org.objectweb.asm.ClassWriter mini = new org.objectweb.asm.ClassWriter(0);
-                mini.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "MeasureTmp", null, "java/lang/Object", null);
+                mini.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "MeasureTmp", null, "java/lang/Object", null);
                 MethodVisitor mv = mini.visitMethod(access, name, descriptor, signature, exceptions);
                 return new MethodVisitor(Opcodes.ASM9, mv) {
                     @Override

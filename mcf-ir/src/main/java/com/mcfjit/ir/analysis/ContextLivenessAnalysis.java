@@ -161,16 +161,15 @@ public final class ContextLivenessAnalysis {
     private static void collectCallEdges(ResourceId caller, Region r, IrPack pack, Map<ResourceId, Set<ResourceId>> callersOf) {
         for (IrOp op : r.ops()) {
             if (op instanceof IrOp.Call call) {
-                switch (call.target()) {
-                    case Callee.Direct d -> addCallerEdge(d.target(), caller, callersOf);
-                    case Callee.ParamMacro pm -> addCallerEdge(pm.target(), caller, callersOf);
-                    case Callee.Tag ct -> {
-                        for (ResourceId tid : pack.tagTargets(ct.tagId())) addCallerEdge(tid, caller, callersOf);
-                    }
-                    case Callee.TagMacro tm -> {
-                        for (ResourceId tid : pack.tagTargets(tm.tagId())) addCallerEdge(tid, caller, callersOf);
-                    }
-                    case Callee.DynamicMacro ignored -> {}
+                Callee target = call.target();
+                if (target instanceof Callee.Direct d) {
+                    addCallerEdge(d.target(), caller, callersOf);
+                } else if (target instanceof Callee.ParamMacro pm) {
+                    addCallerEdge(pm.target(), caller, callersOf);
+                } else if (target instanceof Callee.Tag ct) {
+                    for (ResourceId tid : pack.tagTargets(ct.tagId())) addCallerEdge(tid, caller, callersOf);
+                } else if (target instanceof Callee.TagMacro tm) {
+                    for (ResourceId tid : pack.tagTargets(tm.tagId())) addCallerEdge(tid, caller, callersOf);
                 }
             }
             for (Region child : op.childRegions()) {
@@ -216,116 +215,121 @@ public final class ContextLivenessAnalysis {
             Map<ResourceId, Integer> fnLive,
             IrPack pack
     ) {
-        return switch (op) {
-            case IrOp.WriteState ws -> {
-                int after = liveAfter;
-                if (ws.target() instanceof StateLoc.Ctx c) {
-                    after &= ~slotBit(c.slot());
-                } else {
-                    after |= coarseToFineMask(ws.target().writeEffect().ctxReadMask());
+        if (op instanceof IrOp.WriteState ws) {
+            int after = liveAfter;
+            if (ws.target() instanceof StateLoc.Ctx c) {
+                after &= ~slotBit(c.slot());
+            } else {
+                after |= coarseToFineMask(ws.target().writeEffect().ctxReadMask());
+            }
+            return after | exprFineCtxRead(ws.value(), pack);
+        } else if (op instanceof IrOp.If g) {
+            int condNeed = exprFineCtxRead(g.cond(), pack);
+            int thenNeed = computeRegionLiveIn(g.thenBody(), liveAfter, loopHeaderLive, loopExitLive, fnLive, pack);
+            int elseNeed = computeRegionLiveIn(g.elseBody(), liveAfter, loopHeaderLive, loopExitLive, fnLive, pack);
+            return condNeed | thenNeed | elseNeed;
+        } else if (op instanceof IrOp.Switch sw) {
+            int acc = exprFineCtxRead(sw.scrutinee(), pack);
+            for (IrOp.SwitchCase sc : sw.cases()) {
+                acc |= computeRegionLiveIn(sc.body(), liveAfter, loopHeaderLive, loopExitLive, fnLive, pack);
+            }
+            acc |= computeRegionLiveIn(sw.defaultBody(), liveAfter, loopHeaderLive, loopExitLive, fnLive, pack);
+            return acc;
+        } else if (op instanceof IrOp.Loop l) {
+            // Exact fixed point around loop backedge (at most 8 live bits -> <= 9 iterations):
+            // CONTINUE jumps to loop header (`cur`), BREAK and fallthrough jump to loop exit (`liveAfter`)!
+            int cur = liveAfter;
+            boolean converged = false;
+            for (int k = 0; k < 10; k++) {
+                int next = computeRegionLiveIn(l.body(), liveAfter, cur, liveAfter, fnLive, pack);
+                if (next == cur) {
+                    converged = true;
+                    break;
                 }
-                yield after | exprFineCtxRead(ws.value(), pack);
+                cur = next;
             }
-            case IrOp.If g -> {
-                int condNeed = exprFineCtxRead(g.cond(), pack);
-                int thenNeed = computeRegionLiveIn(g.thenBody(), liveAfter, loopHeaderLive, loopExitLive, fnLive, pack);
-                int elseNeed = computeRegionLiveIn(g.elseBody(), liveAfter, loopHeaderLive, loopExitLive, fnLive, pack);
-                yield condNeed | thenNeed | elseNeed;
-            }
-            case IrOp.Switch sw -> {
-                int acc = exprFineCtxRead(sw.scrutinee(), pack);
-                for (IrOp.SwitchCase sc : sw.cases()) {
-                    acc |= computeRegionLiveIn(sc.body(), liveAfter, loopHeaderLive, loopExitLive, fnLive, pack);
-                }
-                acc |= computeRegionLiveIn(sw.defaultBody(), liveAfter, loopHeaderLive, loopExitLive, fnLive, pack);
-                yield acc;
-            }
-            case IrOp.Loop l -> {
-                // Exact fixed point around loop backedge (at most 8 live bits -> <= 9 iterations):
-                // CONTINUE jumps to loop header (`cur`), BREAK and fallthrough jump to loop exit (`liveAfter`)!
-                int cur = liveAfter;
-                boolean converged = false;
-                for (int k = 0; k < 10; k++) {
-                    int next = computeRegionLiveIn(l.body(), liveAfter, cur, liveAfter, fnLive, pack);
-                    if (next == cur) {
-                        converged = true;
-                        break;
-                    }
-                    cur = next;
-                }
-                yield converged ? cur : BIT_ALL;
-            }
-            case IrOp.LoopControl lc -> lc.kind() == IrOp.ControlKind.CONTINUE ? loopHeaderLive : loopExitLive;
-            case IrOp.Return r -> r.isRunWrapper()
+            return converged ? cur : BIT_ALL;
+        } else if (op instanceof IrOp.LoopControl lc) {
+            return lc.kind() == IrOp.ControlKind.CONTINUE ? loopHeaderLive : loopExitLive;
+        } else if (op instanceof IrOp.Return r) {
+            return r.isRunWrapper()
                     ? computeRegionLiveIn(r.runBody(), 0, loopHeaderLive, loopExitLive, fnLive, pack)
                     : exprFineCtxRead(r.value(), pack);
-            case IrOp.ForEachEntity f -> {
-                // ForEachEntity restores modified 5D Ctx on exit, so liveAfter passes through untouched,
-                // while bodyLiveIn is computed with liveOut=0!
-                int selNeed = f.relation() != null
-                        ? BIT_EXECUTOR
-                        : coarseToFineMask(EffectAnalyzer.selectorReadEffect(f.selector()).ctxReadMask());
-                int bodyNeed = computeRegionLiveIn(f.body(), 0, loopHeaderLive, loopExitLive, fnLive, pack);
-                yield liveAfter | selNeed | bodyNeed;
-            }
-            case IrOp.CaptureResult cr -> {
-                // Store destination is bound at CaptureResult ENTRY (matching Vanilla CommandSourceStack callbacks!).
-                int sinkNeed = coarseToFineMask(cr.sink().writeEffect().ctxReadMask());
-                yield sinkNeed | computeRegionLiveIn(cr.body(), liveAfter, loopHeaderLive, loopExitLive, fnLive, pack);
-            }
-            case IrOp.Call call -> {
-                int callNeed = switch (call.target()) {
-                    case Callee.Direct d -> fnLive.getOrDefault(d.target(), BIT_ALL);
-                    case Callee.Tag t -> {
-                        if (pack.isTagUnresolved(t.tagId())) yield BIT_ALL;
-                        int acc = 0;
-                        for (ResourceId tid : pack.tagTargets(t.tagId())) {
-                            acc |= fnLive.getOrDefault(tid, BIT_ALL);
-                        }
-                        yield acc;
+        } else if (op instanceof IrOp.ForEachEntity f) {
+            // ForEachEntity restores modified 5D Ctx on exit, so liveAfter passes through untouched,
+            // while bodyLiveIn is computed with liveOut=0!
+            int selNeed = f.relation() != null
+                    ? BIT_EXECUTOR
+                    : coarseToFineMask(EffectAnalyzer.selectorReadEffect(f.selector()).ctxReadMask());
+            int bodyNeed = computeRegionLiveIn(f.body(), 0, loopHeaderLive, loopExitLive, fnLive, pack);
+            return liveAfter | selNeed | bodyNeed;
+        } else if (op instanceof IrOp.CaptureResult cr) {
+            // Store destination is bound at CaptureResult ENTRY (matching Vanilla CommandSourceStack callbacks!).
+            int sinkNeed = coarseToFineMask(cr.sink().writeEffect().ctxReadMask());
+            return sinkNeed | computeRegionLiveIn(cr.body(), liveAfter, loopHeaderLive, loopExitLive, fnLive, pack);
+        } else if (op instanceof IrOp.Call call) {
+            int callNeed;
+            Callee target = call.target();
+            if (target instanceof Callee.Direct d) {
+                callNeed = fnLive.getOrDefault(d.target(), BIT_ALL);
+            } else if (target instanceof Callee.Tag t) {
+                if (pack.isTagUnresolved(t.tagId())) {
+                    callNeed = BIT_ALL;
+                } else {
+                    int acc = 0;
+                    for (ResourceId tid : pack.tagTargets(t.tagId())) {
+                        acc |= fnLive.getOrDefault(tid, BIT_ALL);
                     }
-                    case Callee.TagMacro ignored -> BIT_ALL;
-                    case Callee.ParamMacro pm -> {
-                        int m = fnLive.getOrDefault(pm.target(), BIT_ALL);
-                        if (pm.argEntityTarget() != null) {
-                            m |= coarseToFineMask(EffectAnalyzer.entityRefCtxRead(pm.argEntityTarget()));
-                        }
-                        yield m;
-                    }
-                    case Callee.DynamicMacro ignored -> BIT_ALL;
-                };
-                for (Expr a : call.args()) callNeed |= exprFineCtxRead(a, pack);
-                yield liveAfter | callNeed;
+                    callNeed = acc;
+                }
+            } else if (target instanceof Callee.TagMacro || target instanceof Callee.DynamicMacro) {
+                callNeed = BIT_ALL;
+            } else if (target instanceof Callee.ParamMacro pm) {
+                int m = fnLive.getOrDefault(pm.target(), BIT_ALL);
+                if (pm.argEntityTarget() != null) {
+                    m |= coarseToFineMask(EffectAnalyzer.entityRefCtxRead(pm.argEntityTarget()));
+                }
+                callNeed = m;
+            } else {
+                callNeed = BIT_ALL;
             }
-            case IrOp.Intrinsic intr -> {
-                int need = coarseToFineMask(intr.desc().computeEffect(intr.args(), pack).ctxReadMask());
-                for (Expr a : intr.args()) need |= exprFineCtxRead(a, pack);
-                yield liveAfter | need;
-            }
-        };
+            for (Expr a : call.args()) callNeed |= exprFineCtxRead(a, pack);
+            return liveAfter | callNeed;
+        } else if (op instanceof IrOp.Intrinsic intr) {
+            int need = coarseToFineMask(intr.desc().computeEffect(intr.args(), pack).ctxReadMask());
+            for (Expr a : intr.args()) need |= exprFineCtxRead(a, pack);
+            return liveAfter | need;
+        }
+        throw new IllegalStateException("Unhandled IrOp: " + op);
     }
 
     private static int exprFineCtxRead(Expr expr, IrPack pack) {
         if (expr == null) return 0;
-        return switch (expr) {
-            case Expr.Const ignored -> 0;
-            case Expr.MacroArg ignored -> 0;
-            case Expr.Load ld -> ld.loc() instanceof StateLoc.Ctx c
+        if (expr instanceof Expr.Const || expr instanceof Expr.MacroArg) return 0;
+        if (expr instanceof Expr.Load ld) {
+            return ld.loc() instanceof StateLoc.Ctx c
                     ? slotBit(c.slot())
                     : coarseToFineMask(ld.loc().readEffect().ctxReadMask());
-            case Expr.HasState hs -> coarseToFineMask(hs.loc().readEffect().ctxReadMask());
-            case Expr.Unary u -> exprFineCtxRead(u.operand(), pack);
-            case Expr.Binary b -> exprFineCtxRead(b.lhs(), pack) | exprFineCtxRead(b.rhs(), pack);
-            case Expr.InRange ir -> exprFineCtxRead(ir.value(), pack);
-            case Expr.LocalDir ld -> exprFineCtxRead(ld.yaw(), pack) | exprFineCtxRead(ld.pitch(), pack)
+        }
+        if (expr instanceof Expr.HasState hs) return coarseToFineMask(hs.loc().readEffect().ctxReadMask());
+        if (expr instanceof Expr.Unary u) return exprFineCtxRead(u.operand(), pack);
+        if (expr instanceof Expr.Binary b) return exprFineCtxRead(b.lhs(), pack) | exprFineCtxRead(b.rhs(), pack);
+        if (expr instanceof Expr.InRange ir) return exprFineCtxRead(ir.value(), pack);
+        if (expr instanceof Expr.LocalDir ld) {
+            return exprFineCtxRead(ld.yaw(), pack) | exprFineCtxRead(ld.pitch(), pack)
                     | exprFineCtxRead(ld.lx(), pack) | exprFineCtxRead(ld.ly(), pack) | exprFineCtxRead(ld.lz(), pack);
-            case Expr.Vec3 v -> exprFineCtxRead(v.x(), pack) | exprFineCtxRead(v.y(), pack) | exprFineCtxRead(v.z(), pack);
-            case Expr.NbtTemplate nt -> coarseToFineMask(EffectAnalyzer.analyzeNbtExpr(nt.template()).ctxReadMask());
-            case Expr.Query q -> {
-                int m = coarseToFineMask(q.desc().computeEffect(q.args(), pack).ctxReadMask());
-                for (Expr a : q.args()) m |= exprFineCtxRead(a, pack);
-                yield m;
-            }
-        };
+        }
+        if (expr instanceof Expr.Vec3 v) {
+            return exprFineCtxRead(v.x(), pack) | exprFineCtxRead(v.y(), pack) | exprFineCtxRead(v.z(), pack);
+        }
+        if (expr instanceof Expr.NbtTemplate nt) {
+            return coarseToFineMask(EffectAnalyzer.analyzeNbtExpr(nt.template()).ctxReadMask());
+        }
+        if (expr instanceof Expr.Query q) {
+            int m = coarseToFineMask(q.desc().computeEffect(q.args(), pack).ctxReadMask());
+            for (Expr a : q.args()) m |= exprFineCtxRead(a, pack);
+            return m;
+        }
+        throw new IllegalStateException("Unhandled Expr: " + expr);
     }
 }
