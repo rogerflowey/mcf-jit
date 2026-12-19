@@ -55,8 +55,8 @@ public final class ExprBytecodeEmitter {
             c.mv().visitLabel(done);
             return;
         }
-        if (cond instanceof Expr.Query q && q.type() == ValueType.INT) {
-            emitGenericOpDescCall(c, q.desc(), q.args());
+        if (cond != null && cond.type() == ValueType.INT) {
+            emitExprAsInt(c, cond);
             return;
         }
         Label t = new Label(), f = new Label(), done = new Label();
@@ -203,6 +203,15 @@ public final class ExprBytecodeEmitter {
                 case VOID -> mv.visitJumpInsn(GOTO, onFalse);
                 default -> { mv.visitJumpInsn(IFNONNULL, onTrue); mv.visitJumpInsn(GOTO, onFalse); }
             }
+        } else if (expr instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Local l && ld.type() == ValueType.INT) {
+            EmitTargetContext.LocalSlot info = c.irLocal(l.id());
+            if (info != null && info.type() == ValueType.INT) {
+                mv.visitVarInsn(ILOAD, info.jvmSlot());
+                mv.visitJumpInsn(IFGT, onTrue);
+                mv.visitJumpInsn(GOTO, onFalse);
+                return;
+            }
+            mv.visitJumpInsn(GOTO, onFalse);
         } else {
             emitExprAsBool(c, expr);
             mv.visitJumpInsn(IFNE, onTrue);
@@ -638,13 +647,37 @@ public final class ExprBytecodeEmitter {
         }
     }
 
+    private static boolean isDirectBranchExpr(Expr expr) {
+        if (expr instanceof Expr.Unary u) {
+            return u.op() == Expr.UnaryOp.NOT
+                    || u.op() == Expr.UnaryOp.NOT_NULL
+                    || u.op() == Expr.UnaryOp.IS_NULL;
+        }
+        if (expr instanceof Expr.Binary b) {
+            return b.op().isLogical() || b.op().isComparison();
+        }
+        return expr instanceof Expr.InRange
+                || expr instanceof Expr.HasState
+                || expr instanceof Expr.Query;
+    }
+
     public static void emitExprAsBool(EmitTargetContext c, Expr expr) {
         MethodVisitor mv = c.mv();
         if (expr == null) { mv.visitInsn(ICONST_0); return; }
         if (expr instanceof Expr.Const con) { mv.visitInsn(con.asBool() ? ICONST_1 : ICONST_0); return; }
-        if (expr instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Local l) {
-            EmitTargetContext.LocalSlot info = c.irLocal(l.id());
-            if (info != null) {
+        if (isDirectBranchExpr(expr)) {
+            Label t = new Label(), f = new Label(), done = new Label();
+            emitBranchOnExpr(c, expr, t, f);
+            mv.visitLabel(t); mv.visitInsn(ICONST_1); mv.visitJumpInsn(GOTO, done);
+            mv.visitLabel(f); mv.visitInsn(ICONST_0);
+            mv.visitLabel(done);
+            return;
+        }
+        if (expr instanceof Expr.Load ld) {
+            StateLoc loc = ld.loc();
+            if (loc instanceof StateLoc.Local l) {
+                EmitTargetContext.LocalSlot info = c.irLocal(l.id());
+                if (info == null) { mv.visitInsn(ICONST_0); return; }
                 switch (info.type()) {
                     case BOOL -> { mv.visitVarInsn(ILOAD, info.jvmSlot()); return; }
                     case INT -> { mv.visitVarInsn(ILOAD, info.jvmSlot()); convertStackType(mv, ValueType.INT, ValueType.BOOL); return; }
@@ -653,11 +686,113 @@ public final class ExprBytecodeEmitter {
                     default -> { mv.visitVarInsn(ALOAD, info.jvmSlot()); convertStackType(mv, ValueType.OBJECT, ValueType.BOOL); return; }
                 }
             }
+            if (loc instanceof StateLoc.Ctx ctx) {
+                switch (ctx.slot()) {
+                    case EXECUTOR -> {
+                        mv.visitVarInsn(ALOAD, c.executorSlot());
+                        convertStackType(mv, ValueType.OBJECT, ValueType.BOOL);
+                    }
+                    case DIM -> {
+                        if (c.dimSlot() >= 0) mv.visitVarInsn(ALOAD, c.dimSlot());
+                        else mv.visitLdcInsn("minecraft:overworld");
+                        convertStackType(mv, ValueType.OBJECT, ValueType.BOOL);
+                    }
+                    case X, Y, Z -> { emitLoadAsDouble(c, ctx); convertStackType(mv, ValueType.DOUBLE, ValueType.BOOL); }
+                    case YAW, PITCH -> { emitLoadAsFloat(c, ctx); convertStackType(mv, ValueType.FLOAT, ValueType.BOOL); }
+                    case ANCHOR, FLAGS -> { emitLoadAsInt(c, ctx); convertStackType(mv, ValueType.INT, ValueType.BOOL); }
+                }
+                return;
+            }
+            if (loc instanceof StateLoc.EntityField ef) {
+                switch (ef.field()) {
+                    case POS_X, POS_Y, POS_Z -> { emitLoadAsDouble(c, ef); convertStackType(mv, ValueType.DOUBLE, ValueType.BOOL); }
+                    case ROT_YAW, ROT_PITCH -> { emitLoadAsFloat(c, ef); convertStackType(mv, ValueType.FLOAT, ValueType.BOOL); }
+                    default -> { emitLoadAsInt(c, ef); convertStackType(mv, ValueType.INT, ValueType.BOOL); }
+                }
+                return;
+            }
+            emitLoadAsInt(c, loc);
+            convertStackType(mv, ValueType.INT, ValueType.BOOL);
+            return;
         }
-        Label t = new Label(), f = new Label(), done = new Label();
-        emitBranchOnExpr(c, expr, t, f);
-        mv.visitLabel(t); mv.visitInsn(ICONST_1); mv.visitJumpInsn(GOTO, done);
-        mv.visitLabel(f); mv.visitInsn(ICONST_0);
+        if (expr instanceof Expr.MacroArg ma) {
+            switch (ma.type()) {
+                case INT -> { emitExprAsInt(c, ma); convertStackType(mv, ValueType.INT, ValueType.BOOL); }
+                case DOUBLE -> { emitExprAsDouble(c, ma); convertStackType(mv, ValueType.DOUBLE, ValueType.BOOL); }
+                case FLOAT -> { emitExprAsFloat(c, ma); convertStackType(mv, ValueType.FLOAT, ValueType.BOOL); }
+                case BOOL -> emitMacroArgAsBool(c, ma);
+                default -> { emitExprToType(c, ma, ma.type()); convertStackType(mv, ma.type(), ValueType.BOOL); }
+            }
+            return;
+        }
+        if (expr instanceof Expr.Unary u) {
+            ValueType vt = (u.type() == ValueType.BOOL) ? ValueType.INT : u.type();
+            emitExprToType(c, u, vt);
+            convertStackType(mv, vt, ValueType.BOOL);
+            return;
+        }
+        if (expr instanceof Expr.Binary b) {
+            ValueType vt;
+            if (isIntOnlyBinaryOp(b.op())) {
+                vt = ValueType.INT;
+            } else if (b.type() == ValueType.DOUBLE || b.lhs().type() == ValueType.DOUBLE || b.rhs().type() == ValueType.DOUBLE) {
+                vt = ValueType.DOUBLE;
+            } else if (b.type() == ValueType.FLOAT || b.lhs().type() == ValueType.FLOAT || b.rhs().type() == ValueType.FLOAT) {
+                vt = ValueType.FLOAT;
+            } else {
+                vt = ValueType.INT;
+            }
+            emitExprToType(c, b, vt);
+            convertStackType(mv, vt, ValueType.BOOL);
+            return;
+        }
+        if (expr instanceof Expr.LocalDir ld) {
+            emitExprAsDouble(c, ld);
+            convertStackType(mv, ValueType.DOUBLE, ValueType.BOOL);
+            return;
+        }
+        ValueType vt = (expr.type() == ValueType.BOOL) ? ValueType.OBJECT : expr.type();
+        emitExprToType(c, expr, vt);
+        convertStackType(mv, vt, ValueType.BOOL);
+    }
+
+    private static void emitMacroArgAsBool(EmitTargetContext c, Expr.MacroArg ma) {
+        MethodVisitor mv = c.mv();
+        int pIdx = c.paramIndex(ma.paramName());
+        if (c.macroArgsSlot() < 0 || pIdx < 0) {
+            mv.visitInsn(ICONST_0);
+            return;
+        }
+        Label isNull = new Label(), notBool = new Label(), notNum = new Label(), done = new Label();
+        mv.visitVarInsn(ALOAD, c.macroArgsSlot());
+        pushInt(mv, pIdx);
+        mv.visitInsn(AALOAD);
+        mv.visitInsn(DUP);
+        mv.visitJumpInsn(IFNULL, isNull);
+        mv.visitInsn(DUP);
+        mv.visitTypeInsn(INSTANCEOF, "java/lang/Boolean");
+        mv.visitJumpInsn(IFEQ, notBool);
+        mv.visitTypeInsn(CHECKCAST, "java/lang/Boolean");
+        mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Boolean", "booleanValue", "()Z", false);
+        mv.visitJumpInsn(GOTO, done);
+
+        mv.visitLabel(notBool);
+        mv.visitInsn(DUP);
+        mv.visitTypeInsn(INSTANCEOF, "java/lang/Number");
+        mv.visitJumpInsn(IFEQ, notNum);
+        mv.visitTypeInsn(CHECKCAST, "java/lang/Number");
+        mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Number", "intValue", "()I", false);
+        convertStackType(mv, ValueType.INT, ValueType.BOOL);
+        mv.visitJumpInsn(GOTO, done);
+
+        mv.visitLabel(notNum);
+        mv.visitMethodInsn(INVOKESTATIC, "java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;", false);
+        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Boolean", "parseBoolean", "(Ljava/lang/String;)Z", false);
+        mv.visitJumpInsn(GOTO, done);
+
+        mv.visitLabel(isNull);
+        mv.visitInsn(POP);
+        mv.visitInsn(ICONST_0);
         mv.visitLabel(done);
     }
 

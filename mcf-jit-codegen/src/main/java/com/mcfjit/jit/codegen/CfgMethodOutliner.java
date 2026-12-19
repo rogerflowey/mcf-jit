@@ -76,7 +76,7 @@ final class CfgMethodOutliner {
         int initialMaxBlockEst = Math.max(220, splitBudgetBytes / 3);
         ChunkedCfg chunked = chunkOversizedBlocks(originalLf, nonPropLoopByBlock, initialMaxBlockEst);
 
-        for (int attempt = 0; attempt < 20; attempt++) {
+        for (int attempt = 0; attempt < 32; attempt++) {
             LoweredFunction lf = chunked.lf;
             Map<Integer, int[]> nonPropMap = chunked.nonPropByBlock;
             int blockCount = lf.blocks().size();
@@ -93,57 +93,53 @@ final class CfgMethodOutliner {
 
             // Step 3: Exact backward CFG liveness analysis
             StateUniverse universe = new StateUniverse(lf);
-            LivenessResult liveness = analyzeLiveness(lf, universe, succs);
+            LivenessResult liveness = analyzeLiveness(lf, universe, succs, nonPropMap);
 
             // Step 4: Initial greedy region partitioning (or refine existing regions on retry)
             int targetRegionEst = Math.max(250, (int) (splitBudgetBytes * 0.50));
             List<List<Integer>> regions = partitionRpoBlocks(rpoNonExit, lf, targetRegionEst);
 
-            // Inner refinement loop: bisect oversized regions or split oversized single-block regions
-            boolean needRechunkSingleBlock = false;
-            int blockToSplitInHalf = -1;
+            // Inner refinement loop: bisect ALL oversized regions in parallel per pass (O(log maxRegion) passes)
+            List<Integer> blocksToSplit = new ArrayList<>();
 
-            for (int refine = 0; refine < 16; refine++) {
+            for (int refine = 0; refine < 64; refine++) {
                 try {
                     EmitResult res = tryEmitOutlinedClass(
                             compiler, lf, nonPropMap, resolver, className, entryName, entryDesc,
                             isMacro, succs, universe, liveness, regions, splitBudgetBytes);
 
-                    // Check if any region or dispatcher exceeded splitBudgetBytes
-                    int worstRegionIdx = -1;
-                    int worstSize = 0;
-                    for (int r = 0; r < regions.size(); r++) {
+                    boolean bisectedAny = false;
+                    blocksToSplit.clear();
+                    for (int r = regions.size() - 1; r >= 0; r--) {
                         int sz = res.sizes.getOrDefault("region$" + r, 0);
-                        if (sz > splitBudgetBytes && sz > worstSize) {
-                            worstSize = sz;
-                            worstRegionIdx = r;
+                        if (sz <= splitBudgetBytes) continue;
+                        List<Integer> bigReg = regions.get(r);
+                        if (bigReg.size() > 1) {
+                            int mid = bigReg.size() >>> 1;
+                            regions.set(r, new ArrayList<>(bigReg.subList(0, mid)));
+                            regions.add(r + 1, new ArrayList<>(bigReg.subList(mid, bigReg.size())));
+                            bisectedAny = true;
+                        } else {
+                            int soleBlock = bigReg.get(0);
+                            if (canSplitBlock(lf.blocks().get(soleBlock))) {
+                                blocksToSplit.add(soleBlock);
+                            }
+                            // Indivisible 1-instruction block cannot split further: ignore and keep splitting other regions!
                         }
-                    }
-                    if (worstRegionIdx < 0) {
-                        return new McfBytecodeCompiler.CompiledArtifact(
-                                originalLf.id(), className, entryName, isMacro,
-                                res.bytes, res.pool, originalLf, res.sizes.size(), res.sizes);
                     }
 
-                    List<Integer> bigReg = regions.get(worstRegionIdx);
-                    if (bigReg.size() > 1) {
-                        int mid = bigReg.size() >>> 1;
-                        regions.set(worstRegionIdx, new ArrayList<>(bigReg.subList(0, mid)));
-                        regions.add(worstRegionIdx + 1, new ArrayList<>(bigReg.subList(mid, bigReg.size())));
-                    } else {
-                        int soleBlock = bigReg.get(0);
-                        if (canSplitBlock(lf.blocks().get(soleBlock))) {
-                            blockToSplitInHalf = soleBlock;
-                            needRechunkSingleBlock = true;
-                            break;
-                        }
-                        // Cannot split a 1-instruction block further -> return valid bytecode!
-                        return new McfBytecodeCompiler.CompiledArtifact(
-                                originalLf.id(), className, entryName, isMacro,
-                                res.bytes, res.pool, originalLf, res.sizes.size(), res.sizes);
+                    if (bisectedAny) {
+                        continue;
                     }
+                    if (!blocksToSplit.isEmpty()) {
+                        break;
+                    }
+                    return new McfBytecodeCompiler.CompiledArtifact(
+                            originalLf.id(), className, entryName, isMacro,
+                            res.bytes, res.pool, originalLf, res.sizes.size(), res.sizes);
                 } catch (MethodTooLargeException tooLarge) {
                     boolean bisectedAny = false;
+                    blocksToSplit.clear();
                     for (int r = regions.size() - 1; r >= 0; r--) {
                         List<Integer> reg = regions.get(r);
                         if (reg.size() > 1) {
@@ -152,18 +148,17 @@ final class CfgMethodOutliner {
                             regions.add(r + 1, new ArrayList<>(reg.subList(mid, reg.size())));
                             bisectedAny = true;
                         } else if (canSplitBlock(lf.blocks().get(reg.get(0)))) {
-                            blockToSplitInHalf = reg.get(0);
-                            needRechunkSingleBlock = true;
-                            break;
+                            blocksToSplit.add(reg.get(0));
                         }
                     }
-                    if (needRechunkSingleBlock) break;
-                    if (!bisectedAny) throw tooLarge;
+                    if (bisectedAny) continue;
+                    if (!blocksToSplit.isEmpty()) break;
+                    throw tooLarge;
                 }
             }
 
-            if (needRechunkSingleBlock && blockToSplitInHalf >= 0) {
-                chunked = splitSingleBlockInHalf(chunked, blockToSplitInHalf);
+            if (!blocksToSplit.isEmpty()) {
+                chunked = splitBlocksInHalf(chunked, blocksToSplit);
             } else {
                 break;
             }
@@ -281,6 +276,19 @@ final class CfgMethodOutliner {
             BitSet li = new BitSet(u.numVars);
             for (int e : entries) {
                 li.or(liveness.liveIn[e]);
+            }
+            // Whenever emitRegionMethod installs a promoted-slot exception handler, unpack dirtyMask
+            // AND every promoted slot this region may def BEFORE tryStart so catchLbl never overwrites
+            // prior live dirty spill slots with zero-initialized locals on an early exception!
+            if (hasPromoted && regionMayDefs.get(r).get(u.dirtyMaskVar)
+                    && regionHasExternalCallOrAction(lf, regions.get(r))) {
+                li.set(u.dirtyMaskVar);
+                for (int p = 0; p < lf.promotedSlots().size(); p++) {
+                    int pv = u.promotedVar(p);
+                    if (regionMayDefs.get(r).get(pv)) {
+                        li.set(pv);
+                    }
+                }
             }
             li.and(spillSet);
             regionLiveIns.set(r, li);
@@ -981,7 +989,9 @@ final class CfgMethodOutliner {
 
     private record LivenessResult(BitSet[] liveIn, BitSet[] mayDef) {}
 
-    private static LivenessResult analyzeLiveness(LoweredFunction lf, StateUniverse u, int[][] succs) {
+    private static LivenessResult analyzeLiveness(
+            LoweredFunction lf, StateUniverse u, int[][] succs, Map<Integer, int[]> nonPropMap
+    ) {
         int n = lf.blocks().size();
         BitSet[] use = new BitSet[n];
         BitSet[] mustDef = new BitSet[n];
@@ -995,10 +1005,20 @@ final class CfgMethodOutliner {
             liveIn[b] = new BitSet(u.numVars);
 
             boolean seenEarlyExit = false;
+            boolean hasPromoted = !lf.promotedSlots().isEmpty();
             for (LoweredInst inst : lf.blocks().get(b).instructions()) {
                 BitSet r = new BitSet(u.numVars);
                 BitSet w = new BitSet(u.numVars);
-                collectInstReadWrite(inst, u, r, w);
+                collectInstReadWrite(inst, b, nonPropMap, u, r, w);
+                // Any potentially throwing external call/action unwinds directly to flush$promoted,
+                // which reads dirtyMask and every promoted slot — expose them as live-in across prior regions!
+                boolean mayThrow = hasPromoted && McfBytecodeCompiler.instHasExternalCallOrAction(inst);
+                if (mayThrow) {
+                    r.set(u.dirtyMaskVar);
+                    for (int p = 0; p < lf.promotedSlots().size(); p++) {
+                        r.set(u.promotedVar(p));
+                    }
+                }
 
                 // Upward-exposed uses: any read not killed by an earlier guaranteed def in this block
                 r.andNot(mustDef[b]);
@@ -1008,7 +1028,8 @@ final class CfgMethodOutliner {
                 if (!seenEarlyExit) {
                     mustDef[b].or(w);
                 }
-                if (inst instanceof LoweredInst.QuotaCheck
+                if (mayThrow
+                        || inst instanceof LoweredInst.QuotaCheck
                         || (inst instanceof LoweredInst.IntrinsicInst ii
                         && McfBytecodeCompiler.mayTriggerOpaqueReturn(ii.desc()))) {
                     seenEarlyExit = true;
@@ -1036,7 +1057,9 @@ final class CfgMethodOutliner {
         return new LivenessResult(liveIn, mayDef);
     }
 
-    private static void collectInstReadWrite(LoweredInst inst, StateUniverse u, BitSet r, BitSet w) {
+    private static void collectInstReadWrite(
+            LoweredInst inst, int blockId, Map<Integer, int[]> nonPropMap, StateUniverse u, BitSet r, BitSet w
+    ) {
         if (inst instanceof LoweredInst.SlotLoad sl) {
             r.set(u.dirtyMaskVar); r.set(u.presentMaskVar);
             w.set(u.dirtyMaskVar); w.set(u.presentMaskVar); w.set(u.promotedVar(sl.promotedIdx()));
@@ -1091,6 +1114,15 @@ final class CfgMethodOutliner {
             OpDesc desc = ii.desc();
             if (desc.needsExecutor()) r.set(u.ctxExec);
             if (desc.needsPos()) { r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ); }
+            if (desc == OpRegistry.PREDICATE_EVAL_INLINE || "pred.residual_condition".equals(desc.name())) {
+                r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ); r.set(u.ctxDim);
+            }
+            if (McfBytecodeCompiler.mayTriggerOpaqueReturn(desc)) {
+                int[] np = nonPropMap != null ? nonPropMap.get(blockId) : null;
+                if (np != null && np[0] >= 0) {
+                    r.set(u.loopFlagVar(np[0]));
+                }
+            }
             for (Expr a : ii.args()) collectExprReads(a, u, r);
             String name = desc.name();
             if (name.equals("score.get") || name.equals("score.reset") || name.equals("score.enable")
@@ -1162,6 +1194,7 @@ final class CfgMethodOutliner {
             markAllCtx(u, r);
             for (Expr a : ci.args()) collectExprReads(a, u, r);
         } else if (inst instanceof LoweredInst.BranchIfCalleeReturned) {
+            r.set(u.lastSuccess); r.set(u.lastResult);
             w.set(u.lastSuccess); w.set(u.lastResult);
         } else if (inst instanceof LoweredInst.ReturnInst ri) {
             if (ri.fromLastResult()) { r.set(u.lastSuccess); r.set(u.lastResult); }
@@ -1232,7 +1265,9 @@ final class CfgMethodOutliner {
             OpDesc d = q.desc();
             if (d.needsExecutor()) r.set(u.ctxExec);
             if (d.needsPos()) { r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ); }
-            if (d == OpRegistry.PREDICATE_EVAL_INLINE) r.set(u.ctxDim);
+            if (d == OpRegistry.PREDICATE_EVAL_INLINE || "pred.residual_condition".equals(d.name())) {
+                r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ); r.set(u.ctxDim);
+            }
             for (Expr a : q.args()) collectExprReads(a, u, r);
         }
     }
@@ -1337,28 +1372,34 @@ final class CfgMethodOutliner {
         return atomicInstGroups(blk.instructions()).size() >= 2;
     }
 
-    private static ChunkedCfg splitSingleBlockInHalf(ChunkedCfg chunked, int blockId) {
+    private static ChunkedCfg splitBlocksInHalf(ChunkedCfg chunked, List<Integer> blockIds) {
         LoweredFunction lf = chunked.lf;
         List<BasicBlock> blocks = new ArrayList<>(lf.blocks());
         Map<Integer, int[]> nonProp = new HashMap<>(chunked.nonPropByBlock);
-        BasicBlock blk = blocks.get(blockId);
-        List<int[]> groups = atomicInstGroups(blk.instructions());
-        if (groups.size() < 2) return chunked;
+        boolean changed = false;
 
-        int midGroup = groups.size() >>> 1;
-        int splitIdx = groups.get(midGroup)[0];
-        int contId = blocks.size();
+        for (int blockId : blockIds) {
+            BasicBlock blk = blocks.get(blockId);
+            List<int[]> groups = atomicInstGroups(blk.instructions());
+            if (groups.size() < 2) continue;
 
-        List<LoweredInst> firstHalf = new ArrayList<>(blk.instructions().subList(0, splitIdx));
-        int line = firstHalf.isEmpty() ? 0 : firstHalf.get(firstHalf.size() - 1).sourceLine();
-        firstHalf.add(new LoweredInst.Jump(contId, line));
-        List<LoweredInst> secondHalf = new ArrayList<>(blk.instructions().subList(splitIdx, blk.instructions().size()));
+            int midGroup = groups.size() >>> 1;
+            int splitIdx = groups.get(midGroup)[0];
+            int contId = blocks.size();
 
-        blocks.set(blockId, new BasicBlock(blockId, firstHalf));
-        blocks.add(new BasicBlock(contId, secondHalf));
-        if (nonProp.containsKey(blockId)) {
-            nonProp.put(contId, nonProp.get(blockId));
+            List<LoweredInst> firstHalf = new ArrayList<>(blk.instructions().subList(0, splitIdx));
+            int line = firstHalf.isEmpty() ? 0 : firstHalf.get(firstHalf.size() - 1).sourceLine();
+            firstHalf.add(new LoweredInst.Jump(contId, line));
+            List<LoweredInst> secondHalf = new ArrayList<>(blk.instructions().subList(splitIdx, blk.instructions().size()));
+
+            blocks.set(blockId, new BasicBlock(blockId, firstHalf));
+            blocks.add(new BasicBlock(contId, secondHalf));
+            if (nonProp.containsKey(blockId)) {
+                nonProp.put(contId, nonProp.get(blockId));
+            }
+            changed = true;
         }
+        if (!changed) return chunked;
 
         LoweredFunction rebuilt = new LoweredFunction(
                 lf.id(), lf.kind(), lf.params(), lf.sourceFile(),
@@ -1601,29 +1642,27 @@ final class CfgMethodOutliner {
 
         String regionDesc = predicateDesc.substring(0, predicateDesc.length() - 2) + "I)I";
 
-        for (int refine = 0; refine < 16; refine++) {
+        for (int refine = 0; refine < 64; refine++) {
             try {
                 EmitResult res = emitOutlinedPredicateClass(
                         abi, debugName, className, predicateDesc, regionDesc,
                         blocks, entryBlockId, regions, residualLeafDecoder, splitBudgetBytes);
 
-                int worstIdx = -1;
-                int worstSize = 0;
-                for (int r = 0; r < regions.size(); r++) {
+                boolean bisectedAny = false;
+                for (int r = regions.size() - 1; r >= 0; r--) {
                     int sz = res.sizes.getOrDefault("pred$r" + r, 0);
-                    if (sz > splitBudgetBytes && sz > worstSize) {
-                        worstSize = sz;
-                        worstIdx = r;
+                    List<Integer> reg = regions.get(r);
+                    if (sz > splitBudgetBytes && reg.size() > 1) {
+                        int mid = reg.size() >>> 1;
+                        regions.set(r, new ArrayList<>(reg.subList(0, mid)));
+                        regions.add(r + 1, new ArrayList<>(reg.subList(mid, reg.size())));
+                        bisectedAny = true;
                     }
                 }
-                if (worstIdx < 0 || regions.get(worstIdx).size() <= 1) {
+                if (!bisectedAny) {
                     return new PredicateBytecodeCompiler.CompiledPredicateArtifact(
                             debugName, className, "test", res.bytes, res.pool, res.sizes);
                 }
-                List<Integer> big = regions.get(worstIdx);
-                int mid = big.size() >>> 1;
-                regions.set(worstIdx, new ArrayList<>(big.subList(0, mid)));
-                regions.add(worstIdx + 1, new ArrayList<>(big.subList(mid, big.size())));
             } catch (MethodTooLargeException tooLarge) {
                 boolean bisected = false;
                 for (int r = regions.size() - 1; r >= 0; r--) {

@@ -614,4 +614,195 @@ public class TieredCallSiteRuntimeTest {
             assertEquals(7, w.getScore("#tag", "m"));
         }
     }
+
+    // ---- 8. P0-7: Per-slot checkMacroArgs length guard & atomic CompiledSlotState ----
+
+    @Test
+    void macroCallSiteGuardRejectsShortArrayWithoutMidExecFailureAndAcceptsExtraTrailingNull() throws Throwable {
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("m")
+                .function("demo:add_two", """
+                        $scoreboard players add #sum m $(a)
+                        $scoreboard players add #sum m $(b)
+                        """)
+                .build();
+        AtomicReference<IrPack> packRef = new AtomicReference<>(pack);
+        AtomicInteger fallbackCalls = new AtomicInteger(0);
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+                .tier1Threshold(1)
+                .verifyBytecodeOnCompile(true)
+                .build();
+
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(pack), mockFallback(packRef, fallbackCalls))) {
+            ResourceId macroId = ResourceId.parse("demo:add_two");
+            rt.compileNow(macroId, true);
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(macroId, true));
+            MethodHandle invoker = rt.dynamicInvoker(macroId, true);
+
+            MockWorld w = new MockWorld();
+
+            // 1. Short empty array (0 < expectedCount=2): MUST guard-fallback cleanly (NOT AIOOBE / invalidate!)
+            invoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld", new Object[0]);
+            assertEquals(1, fallbackCalls.get(), "Empty macroArgs must hit fallback via checkMacroArgs guard");
+            assertEquals(0, rt.executionFailures());
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(macroId, true));
+
+            // 2. Short 1-element array (1 < expectedCount=2): MUST guard-fallback cleanly
+            invoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld", new Object[]{10});
+            assertEquals(2, fallbackCalls.get(), "Short macroArgs must hit fallback via checkMacroArgs guard");
+            assertEquals(0, rt.executionFailures());
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(macroId, true));
+
+            // 3. Valid 2 required args + extra trailing null (length=3 >= expectedCount=2): MUST run natively!
+            w.setScore("#sum", "m", 0);
+            invoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld",
+                    new Object[]{10, 20, null});
+            assertEquals(2, fallbackCalls.get(), "Valid first 2 args with trailing null must execute natively in JIT");
+            assertEquals(30, w.getScore("#sum", "m"));
+            assertEquals(0, rt.executionFailures());
+        }
+    }
+
+    // ---- 9. P0-8: compileNow during in-flight async compile & snapshotObjectiveKinds failure never wedges ----
+
+    @Test
+    void compileNowDeduplicatesInFlightAsyncCompileAndSnapshotExceptionNeverWedgesSlot() throws Exception {
+        // 9a. compileNow during paused in-flight async compile succeeds cleanly without spinning/throwing!
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("mega")
+                .function("demo:mega_sync_race", buildMegaSource(210, 42))
+                .build();
+        AtomicReference<IrPack> packRef = new AtomicReference<>(pack);
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+                .tier1Threshold(1)
+                .asyncCompileOpThreshold(100)
+                .verifyBytecodeOnCompile(true)
+                .build();
+
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(pack), mockFallback(packRef, new AtomicInteger()))) {
+            ResourceId fnId = ResourceId.parse("demo:mega_sync_race");
+            CountDownLatch asyncPaused = new CountDownLatch(1);
+            CountDownLatch releaseAsync = new CountDownLatch(1);
+            rt.setAsyncCompileTestHook(() -> {
+                asyncPaused.countDown();
+                try {
+                    assertTrue(releaseAsync.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+
+            // Trigger async compile and pause worker thread while slot is TIER_1_COMPILING
+            MockWorld w = new MockWorld();
+            assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
+                    rt.executeOrFallback(fnId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+            assertTrue(asyncPaused.await(5, TimeUnit.SECONDS));
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILING, rt.tierOf(fnId));
+
+            // Synchronous compileNow while async compile is in-flight MUST succeed & deduplicate cleanly!
+            HiddenClassLoader.LoadedClass loaded = rt.compileNow(fnId);
+            assertNotNull(loaded);
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(fnId));
+
+            // Release async worker -> must finish cleanly without downgrading or double-counting!
+            releaseAsync.countDown();
+            assertTrue(rt.awaitPendingCompilations(10_000));
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(fnId));
+            assertSame(loaded.hiddenClass(), rt.loadedClass(fnId).hiddenClass());
+        }
+
+        // 9b. snapshotObjectiveKinds() throwing on compileNow MUST NEVER wedge slot in TIER_1_COMPILING!
+        IrPack simplePack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("s")
+                .function("demo:snap_fail", "scoreboard players set #x s 7\n")
+                .build();
+        AtomicBoolean failSnapshot = new AtomicBoolean(true);
+        LazyFunctionProvider flakyProvider = new LazyFunctionProvider() {
+            final LazyFunctionProvider del = LazyFunctionProvider.fromStaticPack(simplePack);
+            @Override public int estimateOpCount(ResourceId fnId) { return del.estimateOpCount(fnId); }
+            @Override public List<ResourceId> resolveTagTargets(ResourceId tagId) { return del.resolveTagTargets(tagId); }
+            @Override public Optional<IrPack> loadClosurePack(ResourceId rootId, boolean expectMacro, Map<String, ObjectiveKind> objKinds) {
+                return del.loadClosurePack(rootId, expectMacro, objKinds);
+            }
+            @Override public Map<String, ObjectiveKind> snapshotObjectiveKinds() {
+                if (failSnapshot.get()) throw new IllegalStateException("snapshot-transient-boom");
+                return del.snapshotObjectiveKinds();
+            }
+        };
+        RuntimeConfig cfg2 = RuntimeConfig.builder(RuntimeAbiSpec.forMock()).tier1Threshold(1).build();
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg2, flakyProvider, (id, m, s, l, e, x, y, z, yaw, p, fl, d, ma) -> {})) {
+            ResourceId fnId = ResourceId.parse("demo:snap_fail");
+            IllegalStateException ex = assertThrows(IllegalStateException.class, () -> rt.compileNow(fnId));
+            assertEquals("snapshot-transient-boom", ex.getMessage());
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_0_FALLBACK, rt.tierOf(fnId),
+                    "Exception in snapshotObjectiveKinds() MUST leave slot at TIER_0_FALLBACK, NEVER wedged at TIER_1_COMPILING!");
+
+            failSnapshot.set(false);
+            assertNotNull(rt.compileNow(fnId));
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(fnId));
+        }
+    }
+
+    // ---- 10. P0-9 & P1-4: state.runtimeHost preservation & zero zombie slots for deleted functions ----
+
+    @Test
+    void tryExecutePreservesCallerSetRuntimeHostAndTrampolineNeverRecreatesDeletedSlots() throws Throwable {
+        IrPack packV1 = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("s")
+                .function("demo:keep", "scoreboard players set #k s 1\n")
+                .function("demo:gone_plain", "scoreboard players set #gp s 2\n")
+                .function("demo:gone_macro", "$scoreboard players set #gm s $(v)\n")
+                .build();
+        IrPack packV2 = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("s")
+                .function("demo:keep", "scoreboard players set #k s 9\n")
+                .build();
+        AtomicReference<IrPack> packRef = new AtomicReference<>(packV1);
+        AtomicInteger fallbackCalls = new AtomicInteger(0);
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock()).tier1Threshold(1).build();
+
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(packV1), mockFallback(packRef, fallbackCalls))) {
+            ResourceId keepId = ResourceId.parse("demo:keep");
+            ResourceId gonePlainId = ResourceId.parse("demo:gone_plain");
+            ResourceId goneMacroId = ResourceId.parse("demo:gone_macro");
+
+            // P0-9: Preserve caller-set state.runtimeHost (e.g. ServerJitManager), populate only when null!
+            Object externalHost = new Object();
+            JitExecState stWithHost = new JitExecState();
+            stWithHost.runtimeHost = externalHost;
+            MockWorld w = new MockWorld();
+            assertEquals(ExecOutcome.EXECUTED_OK,
+                    rt.tryExecute(keepId, stWithHost, w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+            assertSame(externalHost, stWithHost.runtimeHost,
+                    "tryExecuteInternal MUST NOT overwrite caller-set state.runtimeHost!");
+
+            JitExecState stNullHost = new JitExecState();
+            assertNull(stNullHost.runtimeHost);
+            assertEquals(ExecOutcome.EXECUTED_OK,
+                    rt.tryExecute(keepId, stNullHost, w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+            assertSame(rt, stNullHost.runtimeHost,
+                    "tryExecuteInternal should populate state.runtimeHost when initially null");
+
+            // P1-4: Retained dynamicInvokers for pre-reload deleted functions MUST NOT recreate zombie slots!
+            MethodHandle retainedPlain = rt.dynamicInvoker(gonePlainId, false);
+            MethodHandle retainedMacro = rt.dynamicInvoker(goneMacroId, true);
+            assertEquals(2, rt.plainSlotCount());
+            assertEquals(1, rt.macroSlotCount());
+
+            packRef.set(packV2);
+            rt.reload(LazyFunctionProvider.fromStaticPack(packV2));
+            assertEquals(1, rt.plainSlotCount(), "gone_plain must be pruned on reload");
+            assertEquals(0, rt.macroSlotCount(), "gone_macro must be pruned on reload");
+
+            retainedPlain.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld");
+            retainedMacro.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld", new Object[]{5});
+            assertEquals(1, rt.plainSlotCount(), "plainTrampoline MUST NOT recreate zombie slot for deleted function!");
+            assertEquals(0, rt.macroSlotCount(), "macroTrampoline MUST NOT recreate zombie slot for deleted macro!");
+            assertEquals(2, fallbackCalls.get());
+        }
+    }
 }

@@ -3,7 +3,6 @@ package com.mcfjit.runtime;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 
@@ -19,9 +18,9 @@ public final class BoundedLruCache<K, V> {
     private final int maxCapacity;
     private final ReentrantLock lock = new ReentrantLock();
     private final LinkedHashMap<K, V> map;
-    private final AtomicLong hits = new AtomicLong(0);
-    private final AtomicLong misses = new AtomicLong(0);
-    private final AtomicLong evictions = new AtomicLong(0);
+    private long hits;
+    private long misses;
+    private long evictions;
 
     public BoundedLruCache(int maxCapacity) {
         if (maxCapacity <= 0) {
@@ -33,7 +32,7 @@ public final class BoundedLruCache<K, V> {
             @Override
             protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
                 if (size() > maxCapacity) {
-                    evictions.incrementAndGet();
+                    evictions++;
                     return true;
                 }
                 return false;
@@ -50,8 +49,8 @@ public final class BoundedLruCache<K, V> {
         lock.lock();
         try {
             V v = map.get(key);
-            if (v != null) hits.incrementAndGet();
-            else misses.incrementAndGet();
+            if (v != null) hits++;
+            else misses++;
             return v;
         } finally {
             lock.unlock();
@@ -80,13 +79,13 @@ public final class BoundedLruCache<K, V> {
         try {
             V existing = map.get(key);
             if (existing != null) {
-                hits.incrementAndGet();
+                hits++;
                 return existing;
             }
+            misses++;
         } finally {
             lock.unlock();
         }
-        misses.incrementAndGet();
         V computed = mappingFunction.apply(key);
         if (computed == null) {
             return null;
@@ -132,13 +131,29 @@ public final class BoundedLruCache<K, V> {
         }
     }
 
-    public long hits() { return hits.get(); }
-    public long misses() { return misses.get(); }
-    public long evictions() { return evictions.get(); }
+    public long hits() {
+        lock.lock();
+        try { return hits; } finally { lock.unlock(); }
+    }
+
+    public long misses() {
+        lock.lock();
+        try { return misses; } finally { lock.unlock(); }
+    }
+
+    public long evictions() {
+        lock.lock();
+        try { return evictions; } finally { lock.unlock(); }
+    }
 
     public void resetStats() {
-        hits.set(0);
-        misses.set(0);
-        evictions.set(0);
+        lock.lock();
+        try {
+            hits = 0L;
+            misses = 0L;
+            evictions = 0L;
+        } finally {
+            lock.unlock();
+        }
     }
 }
