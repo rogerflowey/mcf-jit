@@ -43,39 +43,17 @@ dependencies {
     minecraft("com.mojang:minecraft:$mcVersion")
     implementation("net.fabricmc:fabric-loader:0.20.1")
     implementation("net.fabricmc.fabric-api:fabric-api:$fabricApiVersion")
+    implementation(project(":datapack-turbo-common"))
+    include(project(":datapack-turbo-common"))
 }
 
 tasks.processResources {
     inputs.property("version", project.version)
     inputs.property("minecraft_dependency", minecraftDependency)
-    inputs.property("is_26_3_plus", is263Plus)
     filesMatching("fabric.mod.json") {
         expand(
             "version" to project.version,
             "minecraft_dependency" to minecraftDependency
         )
-    }
-    filesMatching("datapack_turbo.mixins.json") {
-        if (is263Plus) {
-            filter { line ->
-                if (line.contains("\"AccessorContextAwarePredicate\"")
-                    || line.contains("\"AccessorIntRange\"")
-                    || line.contains("\"MixinConditionReference\"")
-                    || line.contains("\"MixinContextAwarePredicate\"")) {
-                    null
-                } else {
-                    line
-                }
-            }
-        } else {
-            filter { line ->
-                if (line.contains("\"AccessorEntityPredicate\"")
-                    || line.contains("\"AccessorIntRangeLine\"")) {
-                    null
-                } else {
-                    line
-                }
-            }
-        }
     }
 }

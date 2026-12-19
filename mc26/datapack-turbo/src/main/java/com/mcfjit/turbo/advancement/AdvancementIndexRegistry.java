@@ -1,9 +1,13 @@
 package com.mcfjit.turbo.advancement;
 
+import com.mcfjit.turbo.common.IndexCoverageSnapshot;
 import net.minecraft.advancements.triggers.CriteriaTriggers;
 import net.minecraft.advancements.triggers.SimpleCriterionTrigger;
 import net.minecraft.resources.Identifier;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.PlayerAdvancements;
+import net.minecraft.server.level.ServerPlayer;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -11,7 +15,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Central registry of all active {@link TriggerIndex} instances attached to Vanilla triggers.
- * Handles advancement completion/revocation notifications and live coverage reporting.
+ * Handles advancement completion/revocation notifications, server shutdown cleanup, and live
+ * coverage reporting.
  */
 public final class AdvancementIndexRegistry {
 
@@ -53,6 +58,26 @@ public final class AdvancementIndexRegistry {
         if (playerAdvancements == null) return;
         for (TriggerIndex<?> index : ALL_INDICES) {
             index.removeAllListeners(playerAdvancements);
+        }
+        if (playerAdvancements instanceof IndexedPlayerAdvancements indexed) {
+            indexed.dpturbo$clearAllTriggerBuckets();
+        }
+    }
+
+    /**
+     * Cleans up all per-player advancement index buckets when a {@link MinecraftServer} stops
+     * (ADR-7), guaranteeing zero stale buckets across singleplayer world switches.
+     */
+    public static void onServerStopped(@Nullable MinecraftServer server) {
+        if (server != null && server.getPlayerList() != null) {
+            for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+                if (player != null) {
+                    clearPlayerListeners(player.getAdvancements());
+                }
+            }
+        }
+        for (TriggerIndex<?> index : ALL_INDICES) {
+            index.clear();
         }
     }
 

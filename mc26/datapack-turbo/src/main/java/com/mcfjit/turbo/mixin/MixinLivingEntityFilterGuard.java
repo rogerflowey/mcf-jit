@@ -4,12 +4,17 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.mcfjit.turbo.nbt.FilteringValueOutput;
+import net.minecraft.core.Holder;
+import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.Brain;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.AttributeMap;
 import net.minecraft.world.level.storage.ValueOutput;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 
 import java.util.List;
@@ -17,11 +22,18 @@ import java.util.Map;
 
 /**
  * Skips eager pre-computations in {@code LivingEntity.addAdditionalSaveData(ValueOutput)}
- * ({@code Brain.pack}, {@code AttributeMap.pack}, and {@code active_effects}
- * serialization) when the filtered output does not want the corresponding key.
+ * ({@code Brain.pack}, {@code AttributeMap.pack}, and {@code active_effects} serialization)
+ * when the filtered output does not want the corresponding key (ADR-6).
+ * <p>
+ * Strictly guards {@code Map.isEmpty()} by field identity ({@code instance == this.activeEffects})
+ * so unrelated {@code Map.isEmpty()} calls (Vanilla or modded) can never be swallowed.
  */
 @Mixin(LivingEntity.class)
 public abstract class MixinLivingEntityFilterGuard {
+
+    @Shadow
+    @Final
+    private Map<Holder<MobEffect>, MobEffectInstance> activeEffects;
 
     @WrapOperation(
             method = "addAdditionalSaveData(Lnet/minecraft/world/level/storage/ValueOutput;)V",
@@ -71,7 +83,7 @@ public abstract class MixinLivingEntityFilterGuard {
             Operation<Boolean> original,
             @Local(argsOnly = true) ValueOutput output
     ) {
-        if (FilteringValueOutput.shouldSkipKey(output, "active_effects")) {
+        if (instance == this.activeEffects && FilteringValueOutput.shouldSkipKey(output, "active_effects")) {
             return true;
         }
         return original.call(instance);

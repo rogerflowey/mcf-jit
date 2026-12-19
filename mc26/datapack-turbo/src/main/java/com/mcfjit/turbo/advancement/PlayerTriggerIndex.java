@@ -2,6 +2,8 @@ package com.mcfjit.turbo.advancement;
 
 import com.mcfjit.turbo.TurboConfig;
 import com.mcfjit.turbo.TurboStats;
+import com.mcfjit.turbo.common.AbstractTriggerIndex;
+import com.mcfjit.turbo.common.HolderSetBucket;
 import com.mcfjit.turbo.mixin.AccessorPlayerAdvancements;
 import net.minecraft.advancements.AdvancementHolder;
 import net.minecraft.advancements.AdvancementProgress;
@@ -27,53 +29,34 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
-import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.function.BiPredicate;
 
 /**
  * Multi-tier inverted index for {@link PlayerTrigger} ({@code LOCATION}, {@code TICK},
- * {@code SLEPT_IN_BED}, {@code RAID_WIN}, {@code RAID_OMEN}, {@code AVOID_VIBRATION}).
- * <p>
- * Three strictly conservative, 100% bit-exact acceleration tiers:
- * <ol>
- *     <li><b>Tier 1 — Required-Advancement Parking</b>: Listeners whose {@code PlayerPredicate}
- *         requires one or more advancements to be {@code done == true} are parked under an
- *         incomplete prerequisite {@link Identifier} and woken in O(1) when
- *         {@code PlayerAdvancements.award} completes that advancement (eliminates 2,450/2,804
- *         BACAP {@code location} criteria at zero per-second cost!).</li>
- *     <li><b>Tier 2 — Shared Deterministic Gate Grouping</b>: Active listeners sharing
- *         {@link ConditionReference} chains or deterministic {@code ValueCheckCondition} gates
- *         (e.g. {@code vanilla-refresh}'s 86 biome tick criteria &amp; 43 wand tick criteria)
- *         evaluate their shared gate ONCE per trigger and skip the entire group in O(1) when false.</li>
- *     <li><b>Tier 3 — Spatial / Environmental Bucketing</b>: Buckets active listeners by
- *         required {@code dimension}, {@code biome} ({@link HolderSet}), {@code structure}
- *         (O(1) skip when the chunk has zero structure references), plus O(1) fast-reject envelopes
- *         for {@code position}, {@code gamemode}, {@code vehicle}, {@code passenger}, and {@code flags}.</li>
- * </ol>
+ * {@code SLEPT_IN_BED}, {@code RAID_WIN}, {@code RAID_OMEN}, {@code AVOID_VIBRATION}),
+ * backed by {@link McTriggerIndex} and {@link HolderSetBucket} (ADR-6 &amp; ADR-7).
  */
-public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.TriggerInstance> {
+public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.TriggerInstance> {
 
-    private final String name;
     private final BiPredicate<PlayerAdvancements, Identifier> isAdvancementDone;
-    private final Map<PlayerAdvancements, PlayerBucket> perPlayer = new IdentityHashMap<>();
 
     public PlayerTriggerIndex(String name) {
         this(name, PlayerTriggerIndex::defaultIsAdvancementDone);
     }
 
     public PlayerTriggerIndex(String name, BiPredicate<PlayerAdvancements, Identifier> isAdvancementDone) {
-        this.name = name;
+        super(name);
         this.isAdvancementDone = isAdvancementDone;
     }
 
     @Override
-    public String triggerName() {
-        return name;
+    protected PlayerBucketBase<TriggerEntry<PlayerTrigger.TriggerInstance>> createBucket(
+            PlayerAdvancements player
+    ) {
+        return new PlayerBucket();
     }
 
     @Override
@@ -81,44 +64,26 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
             PlayerAdvancements pa,
             TriggerEntry<PlayerTrigger.TriggerInstance> listener
     ) {
-        PlayerBucket bucket = perPlayer.computeIfAbsent(pa, k -> new PlayerBucket());
-        bucket.add(pa, listener, isAdvancementDone);
-    }
-
-    @Override
-    public void removeListener(
-            PlayerAdvancements pa,
-            TriggerEntry<PlayerTrigger.TriggerInstance> listener
-    ) {
-        PlayerBucket bucket = perPlayer.get(pa);
-        if (bucket != null) {
-            bucket.remove(listener);
-            if (bucket.totalCount == 0) {
-                perPlayer.remove(pa);
-            }
-        }
-    }
-
-    @Override
-    public void removeAllListeners(PlayerAdvancements pa) {
-        perPlayer.remove(pa);
+        if (pa == null || listener == null) return;
+        PlayerBucket bucket = getOrCreateBucket(pa);
+        bucket.addWithOwner(pa, listener, isAdvancementDone);
     }
 
     @Override
     public void onAdvancementCompleted(PlayerAdvancements pa, Identifier advancementId) {
-        PlayerBucket bucket = perPlayer.get(pa);
+        PlayerBucket bucket = getBucket(pa);
         if (bucket != null) {
             bucket.onAdvancementCompleted(pa, advancementId, isAdvancementDone);
         }
     }
 
     public boolean dispatch(ServerPlayer player) {
-        if (!TurboConfig.advancementIndexEnabled) {
+        if (!TurboConfig.isAdvancementIndexEnabled()) {
             return false;
         }
         PlayerAdvancements pa = player.getAdvancements();
-        PlayerBucket bucket = perPlayer.get(pa);
-        if (bucket == null || bucket.totalCount == 0) {
+        PlayerBucket bucket = getBucket(pa);
+        if (bucket == null || bucket.isEmpty()) {
             return true;
         }
 
@@ -126,9 +91,9 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
             TurboStats.recordParkedSkips(bucket.parkedCount);
         }
 
-        // Fast short-circuit: all listeners are parked on incomplete advancements!
+        // Fast short-circuit: all listeners are parked on incomplete advancements
         if (bucket.parkedCount == bucket.totalCount) {
-            TurboStats.recordTriggerDispatch(name, bucket.totalCount, 0);
+            TurboStats.recordTriggerDispatch(triggerName(), bucket.totalCount, 0);
             return true;
         }
 
@@ -153,7 +118,7 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
                 matched = appendMatched(matched, acc.matched);
             }
 
-            // 2. Evaluate Tier-2 GateGroups (skip entire subgroup in O(1) when shared gate fails!)
+            // 2. Evaluate Tier-2 GateGroups (skip entire subgroup in O(1) when shared gate fails)
             if (!bucket.gateGroups.isEmpty()) {
                 for (GateGroup group : bucket.gateGroups.values()) {
                     if (group.spatial.size == 0) continue;
@@ -171,13 +136,8 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
             TriggerEvalCache.close(prevCache);
         }
 
-        TurboStats.recordTriggerDispatch(name, bucket.totalCount, evaluatedCount);
-
-        if (matched != null) {
-            for (int i = 0, n = matched.size(); i < n; i++) {
-                matched.get(i).run(pa);
-            }
-        }
+        TurboStats.recordTriggerDispatch(triggerName(), bucket.totalCount, evaluatedCount);
+        AbstractTriggerIndex.runMatches(matched, l -> l.run(pa));
         return true;
     }
 
@@ -191,31 +151,9 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
         return dest;
     }
 
-    @Override
-    public IndexCoverageSnapshot coverageSnapshot() {
-        int total = 0;
-        int parked = 0;
-        int gated = 0;
-        int spatialIndexed = 0;
-        int wildcard = 0;
-        int pending = 0;
-        for (PlayerBucket b : perPlayer.values()) {
-            total += b.totalCount;
-            parked += b.parkedCount;
-            for (GateGroup g : b.gateGroups.values()) {
-                gated += g.spatial.size;
-                pending += g.spatial.pendingTagCount();
-            }
-            spatialIndexed += b.ungrouped.indexedCount();
-            wildcard += b.ungrouped.wildcardCount();
-            pending += b.ungrouped.pendingTagCount();
-        }
-        return new IndexCoverageSnapshot(name, perPlayer.size(), total, spatialIndexed, parked, gated, wildcard, pending);
-    }
-
     private static boolean defaultIsAdvancementDone(PlayerAdvancements pa, Identifier advId) {
         if (!(pa instanceof AccessorPlayerAdvancements acc)) {
-            return true; // Conservative fallback
+            return true;
         }
         PlayerList playerList = acc.dpturbo$getPlayerList();
         if (playerList == null || playerList.getServer() == null) {
@@ -223,7 +161,7 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
         }
         AdvancementHolder holder = playerList.getServer().getAdvancements().get(advId);
         if (holder == null) {
-            return false; // Matches Vanilla PlayerPredicate: missing advancement never matches
+            return false;
         }
         AdvancementProgress progress = acc.dpturbo$getProgress().get(holder);
         return progress != null && progress.isDone();
@@ -251,10 +189,7 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
         GateGroup activeGateGroup;
         @Nullable
         DimBucket activeDimBucket;
-        @Nullable
-        List<Biome> boundBiomes;
-        boolean inBiomeMap;
-        boolean inPendingBiome;
+        boolean inBiomeBucket;
         boolean inStructureBucket;
         boolean inOtherBucket;
 
@@ -267,9 +202,10 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
         }
     }
 
-    private static final class PlayerBucket {
-        final Map<TriggerEntry<PlayerTrigger.TriggerInstance>, ListenerEntry> entries =
-                new HashMap<>();
+    private static final class PlayerBucket
+            extends PlayerBucketBase<TriggerEntry<PlayerTrigger.TriggerInstance>> {
+
+        final Map<TriggerEntry<PlayerTrigger.TriggerInstance>, ListenerEntry> entries = new HashMap<>();
         final Map<Identifier, LinkedHashSet<ListenerEntry>> waitingForAdvancement = new HashMap<>();
         final Map<Object, GateGroup> gateGroups = new HashMap<>();
         final SpatialBucket ungrouped = new SpatialBucket();
@@ -277,28 +213,36 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
         int totalCount;
         int parkedCount;
 
-        void add(
-                PlayerAdvancements pa,
+        @Override
+        public boolean add(TriggerEntry<PlayerTrigger.TriggerInstance> listener) {
+            // Standard addListener overrides this path via addWithOwner(...)
+            return addWithOwner(null, listener, (p, id) -> true);
+        }
+
+        boolean addWithOwner(
+                @Nullable PlayerAdvancements pa,
                 TriggerEntry<PlayerTrigger.TriggerInstance> listener,
                 BiPredicate<PlayerAdvancements, Identifier> isDone
         ) {
-            if (entries.containsKey(listener)) return;
+            if (entries.containsKey(listener)) return false;
             PredicateConstraintExtractor.PlayerPredicateProfile profile =
                     PredicateConstraintExtractor.analyzePlayerPredicate(listener.trigger().player().orElse(null));
             ListenerEntry entry = new ListenerEntry(listener, profile);
             entries.put(listener, entry);
             totalCount++;
 
-            // Tier 1: check required completed advancements
-            Identifier missing = findIncompleteAdvancement(pa, profile.requiredDoneAdvancements(), isDone);
-            if (missing != null) {
-                entry.parkedOnAdv = missing;
-                waitingForAdvancement.computeIfAbsent(missing, k -> new LinkedHashSet<>()).add(entry);
-                parkedCount++;
-                return;
+            if (pa != null) {
+                Identifier missing = findIncompleteAdvancement(pa, profile.requiredDoneAdvancements(), isDone);
+                if (missing != null) {
+                    entry.parkedOnAdv = missing;
+                    waitingForAdvancement.computeIfAbsent(missing, k -> new LinkedHashSet<>()).add(entry);
+                    parkedCount++;
+                    return true;
+                }
             }
 
             activateEntry(entry);
+            return true;
         }
 
         void onAdvancementCompleted(
@@ -336,9 +280,10 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
             }
         }
 
-        void remove(TriggerEntry<PlayerTrigger.TriggerInstance> listener) {
+        @Override
+        public boolean remove(TriggerEntry<PlayerTrigger.TriggerInstance> listener) {
             ListenerEntry entry = entries.remove(listener);
-            if (entry == null) return;
+            if (entry == null) return false;
             totalCount--;
             if (entry.parkedOnAdv != null) {
                 LinkedHashSet<ListenerEntry> set = waitingForAdvancement.get(entry.parkedOnAdv);
@@ -350,7 +295,7 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
                 }
                 entry.parkedOnAdv = null;
                 parkedCount--;
-                return;
+                return true;
             }
             if (entry.activeGateGroup != null) {
                 GateGroup group = entry.activeGateGroup;
@@ -362,6 +307,42 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
             } else {
                 ungrouped.remove(entry);
             }
+            return true;
+        }
+
+        @Override public int totalCount() { return totalCount; }
+        @Override public int parkedCount() { return parkedCount; }
+
+        @Override
+        public int gatedCount() {
+            int gated = 0;
+            for (GateGroup g : gateGroups.values()) {
+                gated += g.spatial.size;
+            }
+            return gated;
+        }
+
+        @Override public int indexedCount() { return ungrouped.indexedCount(); }
+        @Override public int wildcardCount() { return ungrouped.wildcardCount(); }
+
+        @Override
+        public int pendingTagCount() {
+            int pending = ungrouped.pendingTagCount();
+            for (GateGroup g : gateGroups.values()) {
+                pending += g.spatial.pendingTagCount();
+            }
+            return pending;
+        }
+
+        @Override
+        public void clear() {
+            entries.clear();
+            waitingForAdvancement.clear();
+            gateGroups.clear();
+            ungrouped.clear();
+            totalCount = 0;
+            parkedCount = 0;
+            super.clear();
         }
 
         @Nullable
@@ -396,7 +377,7 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
         @SuppressWarnings("unchecked")
         boolean evaluateGate(LootContext ctx, TriggerEvalCache cache) {
             if (nonDeterministic) {
-                return true; // Conservatively fall through so every listener evaluates independently
+                return true;
             }
             if (isRefChain) {
                 for (int i = 0, n = gateConditions.size(); i < n; i++) {
@@ -408,7 +389,6 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
                     //Boolean res = cache.tryEvalConditionReference(ref, ctx);
                     //? }
                     if (res == null) {
-                        // Target condition is non-deterministic or missing — disable group skipping permanently
                         nonDeterministic = true;
                         return true;
                     }
@@ -426,14 +406,14 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
 
     private static final class SpatialBucket {
         final Map<ResourceKey<Level>, DimBucket> byDimension = new HashMap<>();
-        final DimBucket wildcardDimension = new DimBucket(false);
+        final DimBucket wildcardDimension = new DimBucket();
         int size;
 
         void add(ListenerEntry entry) {
             size++;
             ResourceKey<Level> dim = entry.profile.requiredDimension();
             DimBucket db = (dim != null)
-                    ? byDimension.computeIfAbsent(dim, k -> new DimBucket(true))
+                    ? byDimension.computeIfAbsent(dim, k -> new DimBucket())
                     : wildcardDimension;
             entry.activeDimBucket = db;
             db.add(entry);
@@ -472,9 +452,9 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
         int indexedCount() {
             int c = 0;
             for (DimBucket db : byDimension.values()) {
-                c += db.size; // All dimension-scoped listeners are dimension-indexed
+                c += db.size;
             }
-            c += wildcardDimension.biomeIndexedCount + wildcardDimension.structureListeners.size();
+            c += wildcardDimension.byBiome.indexedCount() + wildcardDimension.structureListeners.size();
             c += wildcardDimension.fastRejectCount;
             return c;
         }
@@ -484,46 +464,48 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
         }
 
         int pendingTagCount() {
-            int c = wildcardDimension.pendingBiomeTags.size();
+            int c = wildcardDimension.byBiome.pendingCount();
             for (DimBucket db : byDimension.values()) {
-                c += db.pendingBiomeTags.size();
+                c += db.byBiome.pendingCount();
             }
             return c;
+        }
+
+        void clear() {
+            byDimension.clear();
+            wildcardDimension.clear();
+            size = 0;
         }
     }
 
     private static final class DimBucket {
-        final boolean dimensionScoped;
-        final Map<Biome, LinkedHashSet<ListenerEntry>> byBiome = new IdentityHashMap<>();
-        final LinkedHashSet<ListenerEntry> pendingBiomeTags = new LinkedHashSet<>();
+        final HolderSetBucket<Biome, ListenerEntry> byBiome = HolderSetBucket.identityKeyed();
         final LinkedHashSet<ListenerEntry> structureListeners = new LinkedHashSet<>();
         final LinkedHashSet<ListenerEntry> otherListeners = new LinkedHashSet<>();
 
         int size;
-        int biomeIndexedCount;
         int fastRejectCount;
-
-        DimBucket(boolean dimensionScoped) {
-            this.dimensionScoped = dimensionScoped;
-        }
 
         void add(ListenerEntry entry) {
             size++;
             HolderSet<Biome> biomes = entry.profile.requiredBiomes();
             if (biomes != null) {
-                if (isFullyBound(biomes)) {
-                    bindBiomes(entry, biomes);
-                } else {
-                    entry.inPendingBiome = true;
-                    pendingBiomeTags.add(entry);
+                var res = byBiome.add(entry, holderSetValues(biomes));
+                if (res != HolderSetBucket.AddResult.FALLBACK_WILDCARD) {
+                    entry.inBiomeBucket = true;
+                    return;
                 }
-                return;
             }
             if (entry.profile.requiresStructure()) {
                 entry.inStructureBucket = true;
                 structureListeners.add(entry);
                 return;
             }
+            addToOther(entry);
+        }
+
+        private void addToOther(ListenerEntry entry) {
+            entry.inBiomeBucket = false;
             entry.inOtherBucket = true;
             otherListeners.add(entry);
             if (entry.profile.fastReject() != null) {
@@ -531,65 +513,11 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
             }
         }
 
-        private static boolean isFullyBound(HolderSet<Biome> biomes) {
-            if (!PredicateConstraintExtractor.isHolderSetBound(biomes)) return false;
-            for (Holder<Biome> b : biomes) {
-                if (!b.isBound()) return false;
-            }
-            return true;
-        }
-
-        private void bindBiomes(ListenerEntry entry, HolderSet<Biome> biomes) {
-            entry.inBiomeMap = true;
-            List<Biome> bound = new ArrayList<>(4);
-            for (Holder<Biome> b : biomes) {
-                Biome val = b.value();
-                bound.add(val);
-                byBiome.computeIfAbsent(val, k -> new LinkedHashSet<>()).add(entry);
-            }
-            entry.boundBiomes = bound;
-            biomeIndexedCount++;
-        }
-
-        void tryResolvePendingBiomes() {
-            if (pendingBiomeTags.isEmpty()) return;
-            Iterator<ListenerEntry> it = pendingBiomeTags.iterator();
-            while (it.hasNext()) {
-                ListenerEntry entry = it.next();
-                HolderSet<Biome> hs = entry.profile.requiredBiomes();
-                if (hs == null) {
-                    it.remove();
-                    entry.inPendingBiome = false;
-                    continue;
-                }
-                if (isFullyBound(hs)) {
-                    it.remove();
-                    entry.inPendingBiome = false;
-                    bindBiomes(entry, hs);
-                }
-            }
-        }
-
         void remove(ListenerEntry entry) {
             size--;
-            if (entry.inBiomeMap) {
-                biomeIndexedCount--;
-                if (entry.boundBiomes != null) {
-                    for (Biome b : entry.boundBiomes) {
-                        LinkedHashSet<ListenerEntry> set = byBiome.get(b);
-                        if (set != null) {
-                            set.remove(entry);
-                            if (set.isEmpty()) {
-                                byBiome.remove(b);
-                            }
-                        }
-                    }
-                    entry.boundBiomes = null;
-                }
-                entry.inBiomeMap = false;
-            } else if (entry.inPendingBiome) {
-                pendingBiomeTags.remove(entry);
-                entry.inPendingBiome = false;
+            if (entry.inBiomeBucket) {
+                byBiome.remove(entry);
+                entry.inBiomeBucket = false;
             } else if (entry.inStructureBucket) {
                 structureListeners.remove(entry);
                 entry.inStructureBucket = false;
@@ -602,6 +530,14 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
             }
         }
 
+        void clear() {
+            byBiome.clear();
+            structureListeners.clear();
+            otherListeners.clear();
+            size = 0;
+            fastRejectCount = 0;
+        }
+
         void evaluate(
                 ServerPlayer player,
                 ServerLevel level,
@@ -610,13 +546,13 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
                 TriggerEvalCache cache,
                 EvalAccumulator acc
         ) {
-            tryResolvePendingBiomes();
+            byBiome.tryResolvePending(this::addToOther);
 
-            if (!byBiome.isEmpty()) {
+            if (byBiome.hasIndexedKeys()) {
                 if (cache.isLoaded(level, pos)) {
                     Holder<Biome> currentBiome = cache.getBiome(level, pos);
                     if (currentBiome.isBound()) {
-                        LinkedHashSet<ListenerEntry> biomeMatches = byBiome.get(currentBiome.value());
+                        LinkedHashSet<ListenerEntry> biomeMatches = byBiome.rawBucket(currentBiome.value());
                         if (biomeMatches != null) {
                             evalEntries(biomeMatches, player, ctx, acc);
                         }
@@ -624,8 +560,8 @@ public final class PlayerTriggerIndex implements TriggerIndex<PlayerTrigger.Trig
                 }
             }
 
-            if (!pendingBiomeTags.isEmpty()) {
-                evalEntries(pendingBiomeTags, player, ctx, acc);
+            if (byBiome.pendingCount() > 0) {
+                evalEntries(byBiome.rawPending(), player, ctx, acc);
             }
 
             if (!structureListeners.isEmpty()) {

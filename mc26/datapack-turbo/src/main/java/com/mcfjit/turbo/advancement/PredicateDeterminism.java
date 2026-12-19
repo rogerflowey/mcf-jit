@@ -3,6 +3,7 @@ package com.mcfjit.turbo.advancement;
 import com.mcfjit.turbo.mixin.AccessorCompositeLootItemCondition;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderGetter;
+import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.storage.loot.predicates.AllOfCondition;
 import net.minecraft.world.level.storage.loot.predicates.AnyOfCondition;
@@ -18,6 +19,9 @@ import net.minecraft.world.level.storage.loot.predicates.LootItemKilledByPlayerC
 import net.minecraft.world.level.storage.loot.predicates.MatchTool;
 import net.minecraft.world.level.storage.loot.predicates.TimeCheck;
 import net.minecraft.world.level.storage.loot.predicates.WeatherCheck;
+import net.minecraft.world.level.storage.loot.providers.score.ContextScoreboardNameProvider;
+import net.minecraft.world.level.storage.loot.providers.score.FixedScoreboardNameProvider;
+import net.minecraft.world.level.storage.loot.providers.score.ScoreboardNameProvider;
 import org.jetbrains.annotations.Nullable;
 //? if >=26.3 {
 import com.mcfjit.turbo.mixin.AccessorIntRangeLine;
@@ -33,6 +37,7 @@ import net.minecraft.world.level.storage.loot.providers.number.ints.StorageValue
 //import com.mcfjit.turbo.mixin.AccessorContextAwarePredicate;
 //import com.mcfjit.turbo.mixin.AccessorIntRange;
 //import net.minecraft.advancements.criterion.ContextAwarePredicate;
+//import net.minecraft.world.item.enchantment.LevelBasedValue;
 //import net.minecraft.world.level.storage.loot.IntRange;
 //import net.minecraft.world.level.storage.loot.predicates.ConditionReference;
 //import net.minecraft.world.level.storage.loot.predicates.LootItemBlockStatePropertyCondition;
@@ -52,10 +57,23 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * Strictly conservative static determinism classifier and conjunct flattener for MC 26.x
- * {@link LootItemCondition} trees.
+ * Strictly conservative static determinism classifier, conjunct flattener, and canonical
+ * cache-key builder for MC 26.x {@link LootItemCondition} trees (ADR-6).
+ * <p>
+ * Guarantees:
+ * <ul>
+ *     <li>Cyclic predicate references are classified as non-deterministic so Vanilla's exact
+ *         cycle detection and warning logs are preserved.</li>
+ *     <li>{@code StorageValue} keys canonicalize {@code NbtPath} by {@code path.asString()} rather
+ *         than broken {@code NbtPath} reference equality.</li>
+ *     <li>{@code ScoreboardValue.target()} (and {@code fallback} on 26.3+) and
+ *         {@code EnchantmentLevelProvider.amount()} (on 26.1.x) are statically validated against
+ *         known pure Vanilla providers.</li>
+ * </ul>
  */
 public final class PredicateDeterminism {
+
+    private static final int MAX_PROVIDER_DEPTH = 16;
 
     private static volatile @Nullable Field compositeTermsField;
     //? if >=26.3 {
@@ -68,6 +86,11 @@ public final class PredicateDeterminism {
     //? }
 
     private PredicateDeterminism() {
+    }
+
+    private static boolean isDeterministicScoreTarget(@Nullable ScoreboardNameProvider target) {
+        return target instanceof ContextScoreboardNameProvider
+                || target instanceof FixedScoreboardNameProvider;
     }
 
     //? if >=26.3 {
@@ -194,7 +217,8 @@ public final class PredicateDeterminism {
             ResourceKey<LootItemCondition> key = ref.key();
             Set<ResourceKey<LootItemCondition>> seen = (visiting != null) ? visiting : new HashSet<>(4);
             if (!seen.add(key)) {
-                return true;
+                // Cyclic reference: classify as non-deterministic to preserve Vanilla cycle warnings!
+                return false;
             }
             try {
                 return isDeterministicCond(ref.value(), resolver, seen);
@@ -266,11 +290,50 @@ public final class PredicateDeterminism {
     }
 
     public static boolean isDeterministicIntProvider(@Nullable Holder<ContextIntProvider> holder) {
-        if (holder == null || !holder.isBound()) return false;
+        return isDeterministicIntProvider(holder, 0);
+    }
+
+    private static boolean isDeterministicIntProvider(@Nullable Holder<ContextIntProvider> holder, int depth) {
+        if (holder == null || !holder.isBound() || depth > MAX_PROVIDER_DEPTH) return false;
         ContextIntProvider p = holder.value();
-        return p instanceof ConstantValue
-                || p instanceof ScoreboardValue
-                || p instanceof StorageValue;
+        if (p instanceof ConstantValue) {
+            return true;
+        }
+        if (p instanceof ScoreboardValue sv) {
+            return isDeterministicScoreTarget(sv.target())
+                    && isDeterministicIntProvider(sv.fallback(), depth + 1);
+        }
+        if (p instanceof StorageValue sv) {
+            return sv.access() != null
+                    && sv.access().storage() != null
+                    && sv.access().path() != null
+                    && isDeterministicIntProvider(sv.fallback(), depth + 1);
+        }
+        return false;
+    }
+
+    @Nullable
+    private static Object canonicalizeIntProvider(@Nullable Holder<ContextIntProvider> holder, int depth) {
+        if (holder == null || !holder.isBound() || depth > MAX_PROVIDER_DEPTH) return null;
+        ContextIntProvider p = holder.value();
+        if (p instanceof ConstantValue cv) {
+            return cv;
+        }
+        if (p instanceof StorageValue sv) {
+            if (sv.access() == null || sv.access().storage() == null || sv.access().path() == null) {
+                return null;
+            }
+            Object fb = canonicalizeIntProvider(sv.fallback(), depth + 1);
+            if (fb == null) return null;
+            return new CanonicalStorageKey(sv.access().storage(), sv.access().path().asString(), fb);
+        }
+        if (p instanceof ScoreboardValue sv) {
+            if (!isDeterministicScoreTarget(sv.target())) return null;
+            Object fb = canonicalizeIntProvider(sv.fallback(), depth + 1);
+            if (fb == null) return null;
+            return new CanonicalScoreboardKey(sv.target(), sv.score(), fb);
+        }
+        return null;
     }
 
     @Nullable
@@ -278,24 +341,36 @@ public final class PredicateDeterminism {
         if (!isDeterministicIntProvider(vc.value()) || !isDeterministicRange(vc.range())) {
             return null;
         }
-        ContextIntProvider val = vc.value().value();
+        Object val = canonicalizeIntProvider(vc.value(), 0);
+        if (val == null) return null;
         IntRangePredicate r = vc.range();
         if (r instanceof IntRangePredicate.Point pt) {
-            ContextIntProvider p = pt.value().value();
-            return new CanonicalValueCheckKey(val, p, p);
+            Object p = canonicalizeIntProvider(pt.value(), 0);
+            return p != null ? new CanonicalValueCheckKey(val, p, p) : null;
         }
         if (r instanceof IntRangePredicate.Line line) {
-            ContextIntProvider min = getLineMin(line).map(Holder::value).orElse(null);
-            ContextIntProvider max = getLineMax(line).map(Holder::value).orElse(null);
+            Optional<Holder<ContextIntProvider>> minOpt = getLineMin(line);
+            Optional<Holder<ContextIntProvider>> maxOpt = getLineMax(line);
+            Object min = minOpt.isPresent() ? canonicalizeIntProvider(minOpt.get(), 0) : null;
+            Object max = maxOpt.isPresent() ? canonicalizeIntProvider(maxOpt.get(), 0) : null;
+            if ((minOpt.isPresent() && min == null) || (maxOpt.isPresent() && max == null)) {
+                return null;
+            }
             return new CanonicalValueCheckKey(val, min, max);
         }
         return null;
     }
 
+    public record CanonicalStorageKey(Identifier storage, String path, Object fallback) {
+    }
+
+    public record CanonicalScoreboardKey(ScoreboardNameProvider target, String score, Object fallback) {
+    }
+
     public record CanonicalValueCheckKey(
-            ContextIntProvider provider,
-            @Nullable ContextIntProvider min,
-            @Nullable ContextIntProvider max
+            Object provider,
+            @Nullable Object min,
+            @Nullable Object max
     ) {
     }
     //? } else {
@@ -456,7 +531,8 @@ public final class PredicateDeterminism {
     //        ResourceKey<LootItemCondition> key = ref.name();
     //        Set<ResourceKey<LootItemCondition>> seen = (visiting != null) ? visiting : new HashSet<>(4);
     //        if (!seen.add(key)) {
-    //            return true;
+    //            // Cyclic reference: classify as non-deterministic to preserve Vanilla cycle warnings!
+    //            return false;
     //        }
     //        try {
     //            Optional<Holder.Reference<LootItemCondition>> resolved = resolver.get(key);
@@ -479,11 +555,53 @@ public final class PredicateDeterminism {
     //            && (max == null || isDeterministicNumber(max));
     //}
     //
+    //private static boolean isDeterministicLevelBasedValue(@Nullable LevelBasedValue value, int depth) {
+    //    if (value == null || depth > MAX_PROVIDER_DEPTH) return false;
+    //    if (value instanceof LevelBasedValue.Constant
+    //            || value instanceof LevelBasedValue.Linear
+    //            || value instanceof LevelBasedValue.LevelsSquared) {
+    //        return true;
+    //    }
+    //    if (value instanceof LevelBasedValue.Clamped clamped) {
+    //        return isDeterministicLevelBasedValue(clamped.value(), depth + 1);
+    //    }
+    //    if (value instanceof LevelBasedValue.Lookup lookup) {
+    //        return isDeterministicLevelBasedValue(lookup.fallback(), depth + 1);
+    //    }
+    //    if (value instanceof LevelBasedValue.Fraction frac) {
+    //        return isDeterministicLevelBasedValue(frac.numerator(), depth + 1)
+    //                && isDeterministicLevelBasedValue(frac.denominator(), depth + 1);
+    //    }
+    //    if (value instanceof LevelBasedValue.Exponent exp) {
+    //        return isDeterministicLevelBasedValue(exp.base(), depth + 1)
+    //                && isDeterministicLevelBasedValue(exp.power(), depth + 1);
+    //    }
+    //    return false;
+    //}
+    //
     //public static boolean isDeterministicNumber(@Nullable NumberProvider provider) {
-    //    return provider instanceof ConstantValue
-    //            || provider instanceof ScoreboardValue
-    //            || provider instanceof StorageValue
-    //            || provider instanceof EnchantmentLevelProvider;
+    //    if (provider instanceof ConstantValue) {
+    //        return true;
+    //    }
+    //    if (provider instanceof ScoreboardValue sv) {
+    //        return isDeterministicScoreTarget(sv.target());
+    //    }
+    //    if (provider instanceof StorageValue sv) {
+    //        return sv.storage() != null && sv.path() != null;
+    //    }
+    //    if (provider instanceof EnchantmentLevelProvider elp) {
+    //        return isDeterministicLevelBasedValue(elp.amount(), 0);
+    //    }
+    //    return false;
+    //}
+    //
+    //@Nullable
+    //private static Object canonicalizeNumber(@Nullable NumberProvider provider) {
+    //    if (provider == null) return null;
+    //    if (provider instanceof StorageValue sv) {
+    //        return new CanonicalStorageKey(sv.storage(), sv.path().asString());
+    //    }
+    //    return provider;
     //}
     //
     //@Nullable
@@ -491,15 +609,20 @@ public final class PredicateDeterminism {
     //    if (!isDeterministicNumber(vc.value()) || !isDeterministicRange(vc.range())) {
     //        return null;
     //    }
-    //    NumberProvider min = getRangeMin(vc.range());
-    //    NumberProvider max = getRangeMax(vc.range());
-    //    return new CanonicalValueCheckKey(vc.value(), min, max);
+    //    Object val = canonicalizeNumber(vc.value());
+    //    if (val == null) return null;
+    //    Object min = canonicalizeNumber(getRangeMin(vc.range()));
+    //    Object max = canonicalizeNumber(getRangeMax(vc.range()));
+    //    return new CanonicalValueCheckKey(val, min, max);
+    //}
+    //
+    //public record CanonicalStorageKey(Identifier storage, String path) {
     //}
     //
     //public record CanonicalValueCheckKey(
-    //        NumberProvider provider,
-    //        @Nullable NumberProvider min,
-    //        @Nullable NumberProvider max
+    //        Object provider,
+    //        @Nullable Object min,
+    //        @Nullable Object max
     //) {
     //}
     //? }
