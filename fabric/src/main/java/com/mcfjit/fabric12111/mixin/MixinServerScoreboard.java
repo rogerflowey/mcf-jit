@@ -1,0 +1,121 @@
+package com.mcfjit.fabric12111.mixin;
+
+import com.mcfjit.fabric12111.CachedServerScoreboard;
+import net.minecraft.server.ServerScoreboard;
+import net.minecraft.world.scores.Objective;
+import net.minecraft.world.scores.Score;
+import net.minecraft.world.scores.ScoreHolder;
+import net.minecraft.world.scores.ScoreboardSaveData;
+//? if <1.21.9 {
+//import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+//? }
+//? if <1.21.5 {
+//import net.minecraft.core.HolderLookup;
+//import net.minecraft.nbt.CompoundTag;
+//? }
+import org.spongepowered.asm.mixin.Final;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+import java.util.Set;
+
+/**
+ * Non-intrusive generation counter on {@link ServerScoreboard} enabling O(1) direct {@link Score}
+ * handle caching in {@code Mc12111RuntimeOps} with exact invalidation on score/objective removal,
+ * reload, or display tracking changes. Zero {@code @Overwrite}.
+ */
+@Mixin(ServerScoreboard.class)
+public abstract class MixinServerScoreboard implements CachedServerScoreboard {
+
+    @Shadow
+    @Final
+    private Set<Objective> trackedObjectives;
+
+    @Shadow
+    protected abstract void setDirty();
+
+    @Shadow
+    protected abstract void onScoreChanged(ScoreHolder holder, Objective objective, Score score);
+
+    @Unique
+    private volatile long mcfjit$generation = 1L;
+
+    @Override
+    public long mcfjit$getGeneration() {
+        return this.mcfjit$generation;
+    }
+
+    @Override
+    public boolean mcfjit$isTracked(Objective objective) {
+        return this.trackedObjectives.contains(objective);
+    }
+
+    @Override
+    public void mcfjit$markDirty() {
+        this.setDirty();
+    }
+
+    @Override
+    public void mcfjit$notifyScoreChanged(ScoreHolder holder, Objective objective, Score score) {
+        this.onScoreChanged(holder, objective, score);
+    }
+
+    @Inject(method = "onPlayerRemoved", at = @At("HEAD"))
+    private void mcfjit$onPlayerRemoved(ScoreHolder holder, CallbackInfo ci) {
+        this.mcfjit$generation++;
+    }
+
+    @Inject(method = "onPlayerScoreRemoved", at = @At("HEAD"))
+    private void mcfjit$onPlayerScoreRemoved(ScoreHolder holder, Objective objective, CallbackInfo ci) {
+        this.mcfjit$generation++;
+    }
+
+    @Inject(method = "onObjectiveRemoved", at = @At("HEAD"))
+    private void mcfjit$onObjectiveRemoved(Objective objective, CallbackInfo ci) {
+        this.mcfjit$generation++;
+    }
+
+    @Inject(method = "startTrackingObjective", at = @At("HEAD"))
+    private void mcfjit$onStartTracking(Objective objective, CallbackInfo ci) {
+        this.mcfjit$generation++;
+    }
+
+    @Inject(method = "stopTrackingObjective", at = @At("HEAD"))
+    private void mcfjit$onStopTracking(Objective objective, CallbackInfo ci) {
+        this.mcfjit$generation++;
+    }
+
+    //? if >=1.21.9 {
+    @Inject(method = "load", at = @At("HEAD"))
+    private void mcfjit$onLoad(ScoreboardSaveData.Packed packed, CallbackInfo ci) {
+        this.mcfjit$generation++;
+    }
+    //? } else if >=1.21.5 {
+    //@Inject(
+    //        method = "createData(Lnet/minecraft/world/scores/ScoreboardSaveData$Packed;)Lnet/minecraft/world/scores/ScoreboardSaveData;",
+    //        at = @At("RETURN")
+    //)
+    //private void mcfjit$onCreateData(
+    //        ScoreboardSaveData.Packed packed,
+    //        CallbackInfoReturnable<ScoreboardSaveData> cir
+    //) {
+    //    this.mcfjit$generation++;
+    //}
+    //? } else {
+    //@Inject(
+    //        method = "createData(Lnet/minecraft/nbt/CompoundTag;Lnet/minecraft/core/HolderLookup$Provider;)Lnet/minecraft/world/scores/ScoreboardSaveData;",
+    //        at = @At("RETURN")
+    //)
+    //private void mcfjit$onCreateData(
+    //        CompoundTag tag,
+    //        HolderLookup.Provider registries,
+    //        CallbackInfoReturnable<ScoreboardSaveData> cir
+    //) {
+    //    this.mcfjit$generation++;
+    //}
+    //? }
+}

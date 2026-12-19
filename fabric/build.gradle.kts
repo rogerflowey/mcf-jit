@@ -1,0 +1,57 @@
+plugins {
+    id("fabric-loom")
+    id("dev.kikugie.stonecutter")
+}
+
+val mcVersion = stonecutter.current.version
+group = "com.mcfjit.fabric"
+
+val fabricApiVersion = when (mcVersion) {
+    "1.21.1" -> "0.116.19+1.21.1"
+    "1.21.4" -> "0.119.4+1.21.4"
+    "1.21.8" -> "0.136.1+1.21.8"
+    "1.21.11" -> "0.141.7+1.21.11"
+    else -> error("Unsupported MC version for fabric: $mcVersion")
+}
+
+val minecraftDependency = when (mcVersion) {
+    "1.21.1" -> ">=1.21 <=1.21.1"
+    "1.21.4" -> "1.21.4"
+    "1.21.8" -> "1.21.8"
+    "1.21.11" -> "1.21.11"
+    else -> mcVersion
+}
+
+base {
+    archivesName.set("mcf-jit-fabric-$mcVersion")
+}
+
+dependencies {
+    minecraft("com.mojang:minecraft:$mcVersion")
+    mappings(loom.officialMojangMappings())
+    modImplementation("net.fabricmc:fabric-loader:0.20.1")
+    modImplementation("net.fabricmc.fabric-api:fabric-api:$fabricApiVersion")
+
+    implementation(project(":mcf-ir"))
+    implementation(project(":mcf-jit-codegen")) {
+        exclude(group = "org.ow2.asm")
+    }
+    implementation(project(path = ":datapack-turbo:$mcVersion", configuration = "namedElements"))
+
+    // Jar-in-Jar bundle of version-independent IR v2, JIT codegen, and matching standalone datapack-turbo
+    // (Fabric Loader supplies OW2 ASM)
+    include(project(":mcf-ir"))
+    include(project(":mcf-jit-codegen"))
+    include(project(":datapack-turbo:$mcVersion"))
+}
+
+tasks.processResources {
+    inputs.property("version", project.version)
+    inputs.property("minecraft_dependency", minecraftDependency)
+    filesMatching("fabric.mod.json") {
+        expand(
+            "version" to project.version,
+            "minecraft_dependency" to minecraftDependency
+        )
+    }
+}
