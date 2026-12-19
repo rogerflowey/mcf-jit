@@ -8,6 +8,7 @@ import com.mcfjit.ir.model.ObjectiveKind;
 import com.mcfjit.ir.model.OpDesc;
 import com.mcfjit.ir.model.OpRegistry;
 import com.mcfjit.ir.model.ResourceId;
+import com.mcfjit.ir.model.StateLoc;
 import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
@@ -66,7 +67,13 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     /** Global SPI dispatcher registered with {@link PredicateFastPathSpi}; delegates per-server when available. */
     public static final McfJitPredicateFastPathProvider INSTANCE = new McfJitPredicateFastPathProvider();
 
-    private static final ThreadLocal<JitExecState> TL_STATE = ThreadLocal.withInitial(JitExecState::new);
+    private static final class PredicateThreadState {
+        final JitExecState execState = new JitExecState();
+        int depth;
+    }
+
+    private static final ThreadLocal<PredicateThreadState> TL_STATE =
+            ThreadLocal.withInitial(PredicateThreadState::new);
 
     private enum SlotState {
         COLD,
@@ -192,7 +199,7 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
             return null;
         }
         if (st == SlotState.COMPILED) {
-            return invokeCompiled(slot, context);
+            return invokeCompiled(slot, context, mgr);
         }
 
         int count = slot.hits.incrementAndGet();
@@ -202,14 +209,16 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
         if (count == hotThreshold) {
             promoteCondition(condition, context, slot, mgr);
             if (slot.state == SlotState.COMPILED) {
-                return invokeCompiled(slot, context);
+                return invokeCompiled(slot, context, mgr);
             }
         }
         return null;
     }
 
     @Nullable
-    private Boolean invokeCompiled(ConditionSlot slot, LootContext context) {
+    private Boolean invokeCompiled(
+            ConditionSlot slot, LootContext context, @Nullable ServerJitManager mgr
+    ) {
         HiddenClassLoader.LoadedClass loaded = slot.loadedClass;
         if (loaded == null) return null;
 
@@ -238,8 +247,13 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
             return null;
         }
         String dim = level.dimension().identifier().toString();
-        JitExecState execState = TL_STATE.get();
+        PredicateThreadState tls = TL_STATE.get();
+        JitExecState execState = tls.execState;
+        Object prevLootContext = execState.lootContext;
+        Object prevRuntimeHost = execState.runtimeHost;
+        tls.depth++;
         execState.lootContext = context;
+        execState.runtimeHost = (mgr != null) ? mgr : this.ownerManager;
         try {
             MethodHandle mh = loaded.entryHandle();
             boolean result = (boolean) mh.invoke(execState, level, thisEntity, ox, oy, oz, dim);
@@ -253,8 +267,15 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
             unsupportedCount.incrementAndGet();
             return null;
         } finally {
-            execState.lootContext = null;
-            execState.invalidateBlockCache();
+            tls.depth--;
+            if (tls.depth <= 0) {
+                tls.depth = 0;
+                execState.scrub();
+            } else {
+                execState.lootContext = prevLootContext;
+                execState.runtimeHost = prevRuntimeHost;
+                execState.invalidateBlockCache();
+            }
         }
     }
 
@@ -336,6 +357,9 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
             case Expr.Binary b -> hasOnlyNativeOrDecodedResidualLeaves(b.lhs())
                     && hasOnlyNativeOrDecodedResidualLeaves(b.rhs());
             case Expr.InRange ir -> hasOnlyNativeOrDecodedResidualLeaves(ir.value());
+            case Expr.Vec3 v -> hasOnlyNativeOrDecodedResidualLeaves(v.x())
+                    && hasOnlyNativeOrDecodedResidualLeaves(v.y())
+                    && hasOnlyNativeOrDecodedResidualLeaves(v.z());
             case Expr.Query q -> {
                 OpDesc desc = q.desc();
                 if (desc == OpRegistry.PREDICATE_EVAL_INLINE
@@ -366,12 +390,21 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     static boolean nativeExprRequiresOrigin(Expr expr) {
         if (expr == null) return false;
         return switch (expr) {
+            case Expr.Load ld -> ld.loc() instanceof StateLoc.Ctx ctx
+                    && (ctx.slot() == StateLoc.CtxSlot.X
+                    || ctx.slot() == StateLoc.CtxSlot.Y
+                    || ctx.slot() == StateLoc.CtxSlot.Z);
+            case Expr.Vec3 v -> nativeExprRequiresOrigin(v.x())
+                    || nativeExprRequiresOrigin(v.y())
+                    || nativeExprRequiresOrigin(v.z());
             case Expr.Unary u -> nativeExprRequiresOrigin(u.operand());
             case Expr.Binary b -> nativeExprRequiresOrigin(b.lhs()) || nativeExprRequiresOrigin(b.rhs());
             case Expr.InRange ir -> nativeExprRequiresOrigin(ir.value());
             case Expr.Query q -> {
                 OpDesc desc = q.desc();
-                if (desc == FrontendOps.PRED_RESIDUAL_COND) {
+                if (desc == FrontendOps.PRED_RESIDUAL_COND
+                        || desc == OpRegistry.PREDICATE_EVAL_REF
+                        || desc == OpRegistry.PREDICATE_EVAL_INLINE) {
                     yield false;
                 }
                 if (desc.needsPos()) {

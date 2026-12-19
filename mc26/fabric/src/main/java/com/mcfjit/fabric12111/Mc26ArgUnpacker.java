@@ -111,7 +111,6 @@ import net.minecraft.world.scores.ScoreAccess;
 import org.jetbrains.annotations.Nullable;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.*;
 
 /**
@@ -578,36 +577,37 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
     }
 
     @SuppressWarnings("unchecked")
-    private static BlockMatcher unpackBlockPredicateResult(BlockPredicateArgument.Result res) {
+    static BlockMatcher unpackBlockPredicateResult(BlockPredicateArgument.Result res) {
         try {
             Class<?> cls = res.getClass();
             String name = cls.getName();
             if (name.endsWith("$BlockPredicate")) {
-                Method nbtM = cls.getDeclaredMethod("nbt");
-                nbtM.setAccessible(true);
-                if (nbtM.invoke(res) != null) return null; // Fail-closed on NBT filter!
-                Method stateM = cls.getDeclaredMethod("state");
-                Method propsM = cls.getDeclaredMethod("properties");
-                stateM.setAccessible(true);
-                propsM.setAccessible(true);
-                BlockState bs = (BlockState) stateM.invoke(res);
-                Set<Property<?>> props = (Set<Property<?>>) propsM.invoke(res);
+                Field nbtF = cls.getDeclaredField("nbt");
+                nbtF.setAccessible(true);
+                if (nbtF.get(res) != null) return null; // Fail-closed on NBT filter!
+                Field stateF = cls.getDeclaredField("state");
+                Field propsF = cls.getDeclaredField("properties");
+                stateF.setAccessible(true);
+                propsF.setAccessible(true);
+                BlockState bs = (BlockState) stateF.get(res);
+                Set<Property<?>> props = (Set<Property<?>>) propsF.get(res);
                 return buildBlockMatcherFromState(bs, props);
             }
             if (name.endsWith("$TagPredicate")) {
-                Method nbtM = cls.getDeclaredMethod("nbt");
-                nbtM.setAccessible(true);
-                if (nbtM.invoke(res) != null) return null; // Fail-closed on NBT filter!
-                Method tagM = cls.getDeclaredMethod("tag");
-                Method propsM = cls.getDeclaredMethod("vagueProperties");
-                tagM.setAccessible(true);
-                propsM.setAccessible(true);
-                HolderSet<Block> tagSet = (HolderSet<Block>) tagM.invoke(res);
+                Field nbtF = cls.getDeclaredField("nbt");
+                nbtF.setAccessible(true);
+                if (nbtF.get(res) != null) return null; // Fail-closed on NBT filter!
+                Field tagF = cls.getDeclaredField("tag");
+                Field propsF = cls.getDeclaredField("vagueProperties");
+                tagF.setAccessible(true);
+                propsF.setAccessible(true);
+                HolderSet<Block> tagSet = (HolderSet<Block>) tagF.get(res);
                 Optional<TagKey<Block>> keyOpt = tagSet.unwrapKey();
                 if (keyOpt.isEmpty()) return null;
-                Map<String, String> vague = (Map<String, String>) propsM.invoke(res);
+                Map<String, String> vague = (Map<String, String>) propsF.get(res);
                 Identifier tagLoc = keyOpt.get().location();
-                return new BlockMatcher(ResourceId.of(tagLoc.getNamespace(), tagLoc.getPath()), true, vague);
+                return new BlockMatcher(ResourceId.of(tagLoc.getNamespace(), tagLoc.getPath()), true,
+                        vague != null ? vague : Map.of());
             }
         } catch (Throwable t) {
             if (t instanceof VirtualMachineError vme) throw vme;

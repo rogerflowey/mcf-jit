@@ -12,14 +12,18 @@ import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
 import com.mcfjit.frontend.template.PolymorphicMacroCache;
 import com.mcfjit.frontend.template.TemplateCommandParser;
 import com.mcfjit.frontend.template.TemplateContextChain;
+import com.mcfjit.ir.model.FunctionKind;
 import com.mcfjit.ir.model.IrFunction;
+import com.mcfjit.ir.model.MacroParamSchema;
 import com.mcfjit.ir.model.ObjectiveKind;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.context.ContextChain;
+import com.mojang.brigadier.context.ParsedArgument;
 import com.mojang.brigadier.context.ParsedCommandNode;
+import com.mojang.brigadier.context.StringRange;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.ScoreHolderArgument;
@@ -36,6 +40,7 @@ import org.jetbrains.annotations.Nullable;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -178,6 +183,53 @@ public final class Mc26FunctionLifter {
         return out;
     }
 
+    private static IdentityHashMap<EntitySelector, String> captureSelectorsFromTemplateChain(
+            TemplateContextChain<?> chain,
+            @Nullable IdentityHashMap<EntitySelector, String> out
+    ) {
+        String raw = chain.rawTemplate();
+        if (raw == null) return out;
+        for (TemplateContextChain.TemplateStage<?> mod : chain.modifierStages()) {
+            out = captureSelectorsFromTemplateStage(mod, raw, out);
+        }
+        return captureSelectorsFromTemplateStage(chain.executableStage(), raw, out);
+    }
+
+    private static IdentityHashMap<EntitySelector, String> captureSelectorsFromTemplateStage(
+            TemplateContextChain.TemplateStage<?> stage,
+            String raw,
+            @Nullable IdentityHashMap<EntitySelector, String> out
+    ) {
+        for (ParsedCommandNode<?> pn : stage.nodes()) {
+            if (!(pn.getNode() instanceof ArgumentCommandNode<?, ?> an)) continue;
+            ParsedArgument<?, ?> pa = stage.staticArg(an.getName());
+            if (pa == null) continue;
+            Object val = pa.getResult();
+            EntitySelector es = null;
+            if (val instanceof EntitySelector direct) {
+                es = direct;
+            } else if (val instanceof ScoreHolderArgument.SelectorResult sr) {
+                es = Mc26ArgUnpacker.extractSelectorFromScoreHolderResult(sr);
+            }
+            if (es == null) continue;
+            StringRange range = pn.getRange();
+            if (range == null || range.getStart() < 0 || range.getEnd() > raw.length() || range.getStart() > range.getEnd()) {
+                continue;
+            }
+            String slice = range.get(raw);
+            if (slice == null || slice.isEmpty()) continue;
+            if (es instanceof RawSelectorAccess rsa) {
+                if (rsa.mcfjit$getRawSelector() == null) {
+                    rsa.mcfjit$setRawSelector(slice);
+                }
+            } else {
+                if (out == null) out = new IdentityHashMap<>();
+                out.put(es, slice);
+            }
+        }
+        return out;
+    }
+
     /**
      * Lifts a Vanilla {@link MacroFunction} via its {@code PlainTextEntry}s (pre-parsed
      * {@link ContextChain}s) and {@code MacroEntry}s ({@link TemplateCommandParser} +
@@ -194,6 +246,7 @@ public final class Mc26FunctionLifter {
             @Nullable BiConsumer<String, PolymorphicMacroCache<?>> polyMacroRegistrar
     ) {
         List<?> rawEntries = extractMacroEntries(mf);
+        List<String> declaredParams = ServerJitManager.getMacroParameters(mf);
         if (rawEntries == null) {
             return null;
         }
@@ -225,7 +278,9 @@ public final class Mc26FunctionLifter {
                             (CommandDispatcher<Object>) dispatcher, rawTemplate, compileSource, unpacker);
                 }
                 if (parsed.isPresent()) {
-                    entries.add(new BrigadierToIrLifter.FunctionEntry.TemplateCommand<>(parsed.get(), rawTemplate, line));
+                    TemplateContextChain<Object> tc = parsed.get();
+                    capturedSelectors = captureSelectorsFromTemplateChain(tc, capturedSelectors);
+                    entries.add(new BrigadierToIrLifter.FunctionEntry.TemplateCommand<>(tc, rawTemplate, line));
                 } else {
                     // Structural / keyword macro: register bounded PolymorphicMacroCache if structural var exists
                     if (dispatcher != null && polyMacroRegistrar != null) {
@@ -238,16 +293,44 @@ public final class Mc26FunctionLifter {
                 line++;
             }
         }
+        IrFunction lifted;
         if (capturedSelectors != null) {
             Mc26ArgUnpacker.beginSelectorCaptureScope(capturedSelectors);
         }
         try {
-            return new BrigadierToIrLifter().liftFunction(fnId, entries, unpacker, opts);
+            lifted = new BrigadierToIrLifter().liftFunction(fnId, entries, unpacker, opts);
         } finally {
             if (capturedSelectors != null) {
                 Mc26ArgUnpacker.endSelectorCaptureScope();
             }
         }
+
+        // Preserve exact Vanilla MacroFunction declared parameter order & completeness
+        // so missing required parameters are ALWAYS validated cleanly before entering compiled bytecode!
+        if (lifted != null && declaredParams != null && !declaredParams.isEmpty()) {
+            Map<String, MacroParamSchema.MacroParamType> inferred = new LinkedHashMap<>();
+            for (MacroParamSchema ps : lifted.params()) {
+                inferred.put(ps.name(), ps.type());
+            }
+            List<MacroParamSchema> aligned = new ArrayList<>(declaredParams.size());
+            for (String pName : declaredParams) {
+                aligned.add(new MacroParamSchema(pName,
+                        inferred.getOrDefault(pName, MacroParamSchema.MacroParamType.ANY)));
+            }
+            for (MacroParamSchema extra : lifted.params()) {
+                if (!declaredParams.contains(extra.name())) {
+                    aligned.add(extra);
+                }
+            }
+            if (!aligned.equals(lifted.params()) || lifted.kind() == FunctionKind.PLAIN) {
+                FunctionKind kind = lifted.kind() == FunctionKind.PLAIN
+                        ? FunctionKind.STRUCTURED_MACRO : lifted.kind();
+                return new IrFunction(
+                        lifted.id(), kind, aligned, lifted.body(), lifted.constPool(),
+                        lifted.sourceFile(), lifted.rawTemplateLines());
+            }
+        }
+        return lifted;
     }
 
     /**

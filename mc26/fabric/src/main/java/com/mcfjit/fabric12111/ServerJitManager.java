@@ -1407,28 +1407,33 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         return state;
     }
 
+    boolean isActiveState(@Nullable JitExecState state) {
+        if (state == null) return false;
+        ArrayDeque<ActiveFrame> stack = activeStack.get();
+        for (ActiveFrame af : stack) {
+            if (af.state == state) return true;
+        }
+        return false;
+    }
+
     void releaseState(JitExecState state, @Nullable ExecutionContext<?> enclosingCtx) {
         ArrayDeque<ActiveFrame> stack = activeStack.get();
         ActiveFrame popped = stack.isEmpty() ? null : stack.pop();
         ActiveFrame parentFrame = stack.peek();
         JitExecState parent = parentFrame != null ? parentFrame.state : null;
 
-        int remQuota = Math.max(0, state.remainingQuota);
-        int remForks = Math.max(0, state.remainingForks);
-
-        // Close lazily-allocated shared ExecutionContext if owned exclusively by this frame
+        // Drain any residual queued entries (e.g. advancement rewards) and close lazily-allocated
+        // shared ExecutionContext if owned exclusively by this frame
         if (state.executionContext instanceof ExecutionContext<?> ec
                 && ec != enclosingCtx
+                && (popped == null || ec != popped.savedVanillaCtx)
                 && (parent == null || ec != parent.executionContext)) {
-            try {
-                ec.close();
-            } catch (VirtualMachineError vme) {
-                throw vme;
-            } catch (Throwable ignored) {}
-            if (popped != null) {
-                CommandDispatchRuntimeOps.setCurrentVanillaExecutionContext(popped.savedVanillaCtx);
-            }
+            CommandDispatchRuntimeOps.drainAndCloseOwnedContext(
+                    ec, state, popped != null ? popped.savedVanillaCtx : null);
         }
+
+        int remQuota = Math.max(0, state.remainingQuota);
+        int remForks = Math.max(0, state.remainingForks);
 
         if (parent != null) {
             parent.remainingQuota = Math.min(parent.remainingQuota, remQuota);

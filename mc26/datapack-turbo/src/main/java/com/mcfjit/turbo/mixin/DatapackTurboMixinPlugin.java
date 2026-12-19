@@ -4,16 +4,33 @@ import org.objectweb.asm.tree.ClassNode;
 import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
 import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
 /**
  * Standard {@link IMixinConfigPlugin} gating MC-version-specific mixins cleanly by
  * runtime class resource presence (without early classloading or brittle JSON line-filtering).
+ * <p>
+ * Version-conditional mixins are omitted from static {@code datapack_turbo.mixins.json} and
+ * returned dynamically from {@link #getMixins()} ONLY for the active MC 26.x generation so
+ * Sponge Mixin never attempts to load excluded mixin classes before {@link #shouldApplyMixin}.
  */
 public final class DatapackTurboMixinPlugin implements IMixinConfigPlugin {
 
     private static final String MIXIN_PREFIX = "com.mcfjit.turbo.mixin.";
+
+    private static final List<String> PRE_26_3_SIMPLE_NAMES = List.of(
+            "AccessorContextAwarePredicate",
+            "AccessorIntRange",
+            "MixinConditionReference",
+            "MixinContextAwarePredicate"
+    );
+
+    private static final List<String> MC_26_3_PLUS_SIMPLE_NAMES = List.of(
+            "AccessorEntityPredicate",
+            "AccessorIntRangeLine"
+    );
 
     private static final Set<String> PRE_26_3_MIXINS = Set.of(
             MIXIN_PREFIX + "AccessorContextAwarePredicate",
@@ -57,7 +74,14 @@ public final class DatapackTurboMixinPlugin implements IMixinConfigPlugin {
 
     @Override
     public List<String> getMixins() {
-        return null;
+        List<String> candidates = this.is263Plus ? MC_26_3_PLUS_SIMPLE_NAMES : PRE_26_3_SIMPLE_NAMES;
+        List<String> active = new ArrayList<>(candidates.size());
+        for (String simpleName : candidates) {
+            if (hasClassResource(MIXIN_PREFIX + simpleName)) {
+                active.add(simpleName);
+            }
+        }
+        return active.isEmpty() ? null : List.copyOf(active);
     }
 
     @Override

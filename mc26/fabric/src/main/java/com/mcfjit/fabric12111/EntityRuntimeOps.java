@@ -8,7 +8,11 @@ import com.mojang.brigadier.StringReader;
 import com.mojang.math.Transformation;
 //? if >=26.4 {
 import net.minecraft.commands.ParseContext;
-import net.minecraft.util.parsing.packrat.commands.ParserBasedArgument;
+import net.minecraft.commands.arguments.ValidationWrapper;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.permissions.LevelBasedPermissionSet;
+import net.minecraft.world.flag.FeatureFlagSet;
+import net.minecraft.world.flag.FeatureFlags;
 //? } else {
 //import net.minecraft.commands.CommandBuildContext;
 //import net.minecraft.commands.Commands;
@@ -801,14 +805,12 @@ public final class EntityRuntimeOps {
         CommandDispatchRuntimeOps.executeCachedCommand(state, level, (String) rawCmdObj, false);
     }
 
-    @SuppressWarnings("unchecked")
     static Predicate<ItemStack> resolveItemPredicate(ServerLevel level, String raw) {
         return ITEM_PRED_CACHE.computeIfAbsent(raw, s -> {
             try {
                 //? if >=26.4 {
-                ParserBasedArgument<?, ItemPredicateArgument.Result> arg =
-                        (ParserBasedArgument<?, ItemPredicateArgument.Result>) ItemPredicateArgument.itemPredicate();
-                return arg.parse(new StringReader(s), ParseContext.of(level.getServer().createCommandSourceStack()));
+                ParseContext parseCtx = createItemPredicateParseContext(level);
+                return ItemPredicateArgument.INSTANCE.parse(new StringReader(s), parseCtx);
                 //? } else {
                 //CommandBuildContext ctx = Commands.createValidationContext(level.registryAccess());
                 //return ItemPredicateArgument.itemPredicate(ctx).parse(new StringReader(s));
@@ -818,6 +820,34 @@ public final class EntityRuntimeOps {
             }
         });
     }
+
+    //? if >=26.4 {
+    private static ParseContext createItemPredicateParseContext(ServerLevel level) {
+        MinecraftServer server = level.getServer();
+        if (server != null && server.reloadableRegistries() != null) {
+            try {
+                if (server.overworld() != null) {
+                    return ParseContext.of(server.createCommandSourceStack());
+                }
+            } catch (RuntimeException ignored) {
+                // Fall back to ParseContext.Simple when server stubs lack full level map initialization
+            }
+        }
+        FeatureFlagSet features = null;
+        try {
+            features = level.enabledFeatures();
+        } catch (RuntimeException ignored) {
+        }
+        if (features == null) {
+            features = FeatureFlags.VANILLA_SET;
+        }
+        return new ParseContext.Simple(
+                LevelBasedPermissionSet.GAMEMASTER,
+                level.registryAccess(),
+                features,
+                ValidationWrapper.Provider.IMMEDIATE);
+    }
+    //? }
 
     private static Optional<ItemInput> parseItemCached(ServerLevel level, String spec) {
         return ITEM_SPEC_CACHE.computeIfAbsent(spec, s -> {

@@ -7,12 +7,10 @@
   "mixins": [
     "AccessorBlockInput",
     "AccessorBuildContexts",
-    "AccessorCommandBox",
     "AccessorCommands",
     "AccessorExecutionContext",
     "AccessorMacroFunction",
     "AccessorScoreHolderSelectorResult",
-    "AccessorValidationWrapper",
     "InvokerDisplay",
     "MixinCommandFunction",
     "MixinEntitySelector",
