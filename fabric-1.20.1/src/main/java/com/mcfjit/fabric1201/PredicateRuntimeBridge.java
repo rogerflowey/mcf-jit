@@ -406,11 +406,9 @@ public final class PredicateRuntimeBridge {
     public static boolean predCanSeeSky(ServerLevel level, double x, double y, double z) {
         BlockPos.MutableBlockPos bp = TL_POS.get();
         bp.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
-        TriggerEvalCache cache = TriggerEvalCache.current();
-        boolean loaded = (cache != null && cache.matchesLevel(level))
-                ? cache.isLoaded(level, bp)
-                : level.isLoaded(bp);
-        return loaded && level.canSeeSky(bp);
+        // Vanilla LocationPredicate.matches() calls level.canSeeSky(bp) directly without isLoaded(bp)
+        // (queries LevelLightEngine sky brightness, never force-loading chunks).
+        return level.canSeeSky(bp);
     }
 
     public static boolean predIsSmokey(ServerLevel level, double x, double y, double z, boolean expected) {
@@ -519,20 +517,11 @@ public final class PredicateRuntimeBridge {
     }
 
     /**
-     * MC 1.20.1 safe fallback for {@code PRED_PLAYER_INPUT}: server-side {@code ServerPlayer.getLastClientInput()}
-     * was added in MC 1.21.2, so directional/jump inputs return {@code false} while {@code sneak}/{@code sprint}
-     * map cleanly to {@link ServerPlayer#isShiftKeyDown()} / {@link ServerPlayer#isSprinting()}.
+     * MC 1.20.1 parity for {@code PRED_PLAYER_INPUT}: MC 1.20.1 {@code PlayerPredicate} has no
+     * {@code input} field, so Vanilla's codec ignores unknown {@code "input"} and matches any {@link ServerPlayer}.
      */
     public static boolean predPlayerInput(Entity exec, int reqMask, int expMask) {
-        if (!(exec instanceof ServerPlayer sp)) return false;
-        if (reqMask == 0) return true;
-        int unsupported = reqMask & ~(PredicateLowerer.INPUT_SNEAK | PredicateLowerer.INPUT_SPRINT);
-        if (unsupported != 0) return false;
-        if ((reqMask & PredicateLowerer.INPUT_SNEAK) != 0
-                && sp.isShiftKeyDown() != ((expMask & PredicateLowerer.INPUT_SNEAK) != 0)) return false;
-        if ((reqMask & PredicateLowerer.INPUT_SPRINT) != 0
-                && sp.isSprinting() != ((expMask & PredicateLowerer.INPUT_SPRINT) != 0)) return false;
-        return true;
+        return exec instanceof ServerPlayer;
     }
 
     @SuppressWarnings("unchecked")

@@ -2124,6 +2124,7 @@ public final class McfBytecodeCompiler {
             return;
         }
         if (ii.desc().category() == OpDesc.OpCategory.VISUAL_AUDIO
+                && "invokeVisualAudio".equals(ii.desc().abiMethodName())
                 && ii.args().size() >= 2
                 && ii.args().get(1) instanceof Expr.Const c1 && c1.value() instanceof String rawCmd) {
             c.mv.visitVarInsn(ALOAD, L_STATE);
@@ -2132,6 +2133,30 @@ public final class McfBytecodeCompiler {
             emitConstDynamic(c.mv, c.pool.add(new CommandCacheSlot(rawCmd)), "Ljava/lang/Object;");
             c.mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "invokeVisualAudio",
                     "(" + abi.execStateDesc() + abi.levelDesc() + "ILjava/lang/Object;)V", false);
+            if (ii.captureResult()) {
+                emitCopyStateLastResultToLocals(c);
+            }
+            return;
+        }
+        // Static compile-time pre-split MacroTemplateSlot inline cache for hot macro template lines!
+        if (ii.desc() == OpRegistry.MACRO_TEMPLATE_LINE
+                && ii.args().size() >= 2
+                && ii.args().get(0) instanceof Expr.Const c0 && c0.value() instanceof String rawTemplate) {
+            List<String> fnParamNames = c.lf.params().stream().map(MacroParamSchema::name).toList();
+            MacroTemplateSlot slot = new MacroTemplateSlot(rawTemplate, fnParamNames);
+            c.mv.visitVarInsn(ALOAD, L_STATE);
+            c.mv.visitVarInsn(ALOAD, L_LEVEL);
+            emitConstDynamic(c.mv, c.pool.addUnique(slot), "Ljava/lang/Object;");
+            Object lineParamsPayload = (ii.args().get(1) instanceof Expr.Const c1) ? c1.value() : ii.args().get(1);
+            emitConstDynamic(c.mv, c.pool.add(lineParamsPayload), "Ljava/lang/Object;");
+            emitMacroArgsOrNull(c);
+            emitConstDynamic(c.mv, c.paramNamesConstId, "Ljava/lang/Object;");
+            c.mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "invokeMacroTemplateLine",
+                    "(" + abi.execStateDesc() + abi.levelDesc()
+                            + "Ljava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V", false);
+            c.mv.visitVarInsn(ALOAD, L_STATE);
+            c.mv.visitFieldInsn(GETFIELD, abi.execStateInternalName(), "hasReturned", "Z");
+            c.mv.visitJumpInsn(IFNE, c.blockLabels[c.lf.exitBlockId()]);
             if (ii.captureResult()) {
                 emitCopyStateLastResultToLocals(c);
             }
@@ -2371,6 +2396,46 @@ public final class McfBytecodeCompiler {
             case "score.swap" -> {
                 ScoreSlot slotB = (ScoreSlot) ((Expr.Const) ii.args().get(1)).value();
                 int pIdxB = c.lf.promotedIndexOf(slotB);
+                boolean isSelfB = slotB.holder() instanceof ScoreHolder.SelfEntity;
+                if (pIdx >= 0 && pIdxB >= 0) {
+                    mv.visitVarInsn(ILOAD, c.layout.promotedSlot(pIdx));
+                    mv.visitVarInsn(ISTORE, c.layout.scratchInt0);
+                    mv.visitVarInsn(ILOAD, c.layout.promotedSlot(pIdxB));
+                    mv.visitVarInsn(ISTORE, c.layout.scratchInt1);
+                    mv.visitVarInsn(ILOAD, c.layout.scratchInt1);
+                    mv.visitVarInsn(ISTORE, c.layout.promotedSlot(pIdx));
+                    emitMarkPromotedWritten(c, pIdx);
+                    mv.visitVarInsn(ILOAD, c.layout.scratchInt0);
+                    mv.visitVarInsn(ISTORE, c.layout.promotedSlot(pIdxB));
+                    emitMarkPromotedWritten(c, pIdxB);
+                    if (ii.captureResult()) {
+                        mv.visitInsn(ICONST_1); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
+                        mv.visitVarInsn(ILOAD, c.layout.scratchInt1); mv.visitVarInsn(ISTORE, c.layout.lastResult);
+                    }
+                    break;
+                }
+                // At least one operand is non-promoted (possibly read-only or missing):
+                // verify BOTH operands are writable & non-null BEFORE mutating either score!
+                Label fail = new Label(), done = new Label();
+                if (isSelf || isSelfB) {
+                    mv.visitVarInsn(ALOAD, L_EXECUTOR);
+                    mv.visitJumpInsn(IFNULL, fail);
+                }
+                if (pIdx < 0) {
+                    mv.visitVarInsn(ALOAD, L_LEVEL);
+                    emitConstDynamic(mv, c.pool.add(slot.objective()), "Ljava/lang/String;");
+                    mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "isObjectiveWritable",
+                            "(" + abi.levelDesc() + "Ljava/lang/String;)Z", false);
+                    mv.visitJumpInsn(IFEQ, fail);
+                }
+                if (pIdxB < 0 && (pIdx >= 0 || !slotB.objective().equals(slot.objective()))) {
+                    mv.visitVarInsn(ALOAD, L_LEVEL);
+                    emitConstDynamic(mv, c.pool.add(slotB.objective()), "Ljava/lang/String;");
+                    mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "isObjectiveWritable",
+                            "(" + abi.levelDesc() + "Ljava/lang/String;)Z", false);
+                    mv.visitJumpInsn(IFEQ, fail);
+                }
+
                 if (pIdx >= 0) mv.visitVarInsn(ILOAD, c.layout.promotedSlot(pIdx));
                 else emitReadScoreSlot(c, slot);
                 mv.visitVarInsn(ISTORE, c.layout.scratchInt0); // oldA
@@ -2395,6 +2460,14 @@ public final class McfBytecodeCompiler {
                     mv.visitInsn(ICONST_1); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
                     mv.visitVarInsn(ILOAD, c.layout.scratchInt1); mv.visitVarInsn(ISTORE, c.layout.lastResult);
                 }
+                mv.visitJumpInsn(GOTO, done);
+
+                mv.visitLabel(fail);
+                if (ii.captureResult()) {
+                    mv.visitInsn(ICONST_0); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
+                    mv.visitInsn(ICONST_0); mv.visitVarInsn(ISTORE, c.layout.lastResult);
+                }
+                mv.visitLabel(done);
             }
         }
     }
@@ -2435,14 +2508,23 @@ public final class McfBytecodeCompiler {
         Label trueLbl = c.blockLabels[cb.trueBlockId()];
         Label falseLbl = c.blockLabels[cb.falseBlockId()];
         if (cb.writeCountToLastResult()) {
-            // Terminal `execute if/unless <cond>`: preserve exact entity/items match count!
+            // Terminal `execute if/unless <cond>`: preserve exact entity/items/blocks match count!
+            // Treat <= 0 (including tri-state -1 error sentinel) as failure (lastResult=0, lastSuccess=0).
+            Label fail = new Label();
             emitCondCountOntoStack(c, cb.cond());
             c.mv.visitInsn(DUP);
+            c.mv.visitJumpInsn(IFLE, fail);
             c.mv.visitVarInsn(ISTORE, c.layout.lastResult);
-            c.mv.visitJumpInsn(IFEQ, falseLbl);
             c.mv.visitInsn(ICONST_1);
             c.mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
             c.mv.visitJumpInsn(GOTO, trueLbl);
+            c.mv.visitLabel(fail);
+            c.mv.visitInsn(POP);
+            c.mv.visitInsn(ICONST_0);
+            c.mv.visitVarInsn(ISTORE, c.layout.lastResult);
+            c.mv.visitInsn(ICONST_0);
+            c.mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
+            c.mv.visitJumpInsn(GOTO, falseLbl);
             return;
         }
         emitBranchOnExpr(c, cb.cond(), trueLbl, falseLbl);

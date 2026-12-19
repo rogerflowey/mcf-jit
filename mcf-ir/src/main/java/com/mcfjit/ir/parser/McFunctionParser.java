@@ -1129,6 +1129,8 @@ public final class McFunctionParser {
                         continue;
                     }
                     Expr cond;
+                    boolean triStateInt = false;
+                    Expr loadedGuard = null;
                     switch (condKind) {
                         case "score" -> {
                             String lh = t.get(++i);
@@ -1186,6 +1188,9 @@ public final class McFunctionParser {
                                 cond = new Expr.Query(OpRegistry.BLOCK_MATCHES,
                                         List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(matcher)));
                             }
+                            if (negated) {
+                                loadedGuard = new Expr.Query(OpRegistry.CHUNK_LOADED, List.of(xyz[0], xyz[1], xyz[2]));
+                            }
                             i += 5;
                         }
                         case "data" -> {
@@ -1216,6 +1221,7 @@ public final class McFunctionParser {
                                 Expr[] xyz = coordToExprs(pos);
                                 cond = new Expr.Query(OpRegistry.BLOCK_DATA_EXISTS,
                                         List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(CompiledPath.parse(pathRaw))));
+                                triStateInt = true;
                                 i += 4;
                             } else {
                                 return List.of(makeFallback(raw, line, isMacroLine));
@@ -1265,6 +1271,7 @@ public final class McFunctionParser {
                                 cond = new Expr.Query(OpRegistry.ITEMS_MATCH_BLOCK,
                                         List.of(xyz[0], xyz[1], xyz[2],
                                                 Expr.Const.ofString(slotSpec), Expr.Const.ofString(itemPred)));
+                                triStateInt = true;
                                 i += 6;
                             } else {
                                 return List.of(makeFallback(raw, line, isMacroLine));
@@ -1291,6 +1298,9 @@ public final class McFunctionParser {
                             Expr[] xyz = coordToExprs(pos);
                             cond = new Expr.Query(OpRegistry.BIOME_MATCHES,
                                     List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(biomeRaw)));
+                            if (negated) {
+                                loadedGuard = new Expr.Query(OpRegistry.CHUNK_LOADED, List.of(xyz[0], xyz[1], xyz[2]));
+                            }
                             i += 5;
                         }
                         case "blocks" -> {
@@ -1307,13 +1317,22 @@ public final class McFunctionParser {
                             cond = new Expr.Query(OpRegistry.BLOCKS_MATCH, List.of(
                                     s[0], s[1], s[2], e[0], e[1], e[2], d[0], d[1], d[2],
                                     Expr.Const.ofBool(scanMode.equals("masked"))));
+                            triStateInt = true;
                             i += 11;
                         }
                         default -> {
                             return List.of(makeFallback(raw, line, isMacroLine));
                         }
                     }
-                    final Expr finalCond = negated ? Expr.not(cond) : cond;
+                    final Expr finalCond;
+                    if (triStateInt) {
+                        // Tri-state int query: < 0 signals unloaded/out-of-bounds/invalid error and aborts BOTH if and unless!
+                        finalCond = negated ? Expr.eq(cond, Expr.Const.ofInt(0)) : cond;
+                    } else if (negated && loadedGuard != null) {
+                        finalCond = Expr.and(loadedGuard, Expr.not(cond));
+                    } else {
+                        finalCond = negated ? Expr.not(cond) : cond;
+                    }
                     frames.add(body -> Region.of(new IrOp.If(finalCond, body, Region.EMPTY, true, line)));
                 }
                 case "store" -> {
@@ -2268,7 +2287,10 @@ public final class McFunctionParser {
     }
 
     private static ScoreSlot makeSlot(ScoreHolder holder, String obj, Map<String, ObjectiveKind> objKinds) {
-        boolean isDummy = objKinds.getOrDefault(obj, ObjectiveKind.DUMMY) == ObjectiveKind.DUMMY;
+        ObjectiveKind kind = objKinds.get(obj);
+        boolean isDummy = (kind != null)
+                ? (kind == ObjectiveKind.DUMMY)
+                : !objKinds.containsKey(IrPack.AUTHORITATIVE_SNAPSHOT_KEY);
         return new ScoreSlot(holder, obj, isDummy);
     }
 

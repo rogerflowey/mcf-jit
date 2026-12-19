@@ -113,4 +113,12 @@ class FilteringCompoundTagTest {
         mismatch.putString("CustomName", "{\"text\":\"Other\"}");
         assertFalse(net.minecraft.nbt.NbtUtils.compareNbt(mismatch, plain, true));
     }
+
+    @Test
+    void p1_02_extractTopLevelKeysForMatchBailsOutOnSnbtEscapes() {
+        assertNull(com.mcfjit.turbo.nbt.EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"\\u0048ealth\":20.0f}"));
+        assertNull(com.mcfjit.turbo.nbt.EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"foo\\nbar\":1}"));
+        assertEquals(Set.of("foo\"bar", "Health"),
+                com.mcfjit.turbo.nbt.EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"foo\\\"bar\":1, Health:20.0f}"));
+    }
 }

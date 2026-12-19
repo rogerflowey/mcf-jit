@@ -602,4 +602,16 @@ class FilteringValueOutputTest {
             TurboConfig.advancementIndexEnabled = true;
         }
     }
+
+    @Test
+    void p1_02_extractTopLevelKeysForMatchBailsOutOnSnbtEscapesAndAllowsSimpleQuotedKeys() {
+        assertNull(EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"\\u0048ealth\":20.0f}"),
+                "Unicode escape in quoted key must bail out to unfiltered fallback");
+        assertNull(EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"\\x48ealth\":20.0f}"),
+                "Hex escape in quoted key must bail out to unfiltered fallback");
+        assertNull(EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"foo\\nbar\":1}"),
+                "Newline escape in quoted key must bail out to unfiltered fallback");
+        assertEquals(Set.of("foo\"bar", "Health"),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"foo\\\"bar\":1, Health:20.0f}"));
+    }
 }

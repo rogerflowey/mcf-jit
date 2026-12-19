@@ -61,6 +61,7 @@ import net.minecraft.world.entity.SlotAccess;
 import net.minecraft.world.entity.Targeting;
 import net.minecraft.world.entity.TraceableEntity;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.npc.AbstractVillager;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameRules;
@@ -145,23 +146,42 @@ public final class Mc1201RuntimeOps {
     private static final ScoreArithKind[] SCORE_ARITH_VALUES = ScoreArithKind.values();
     private static final StorageOpKind[] STORAGE_OP_VALUES = StorageOpKind.values();
 
+    private static final Set<String> DIRECT_LEAF_SAFE_ROOTS = Set.of(
+            "attribute", "bossbar", "clone", "data", "defaultgamemode", "difficulty",
+            "fill", "fillbiome", "forceload", "gamemode", "gamerule", "list",
+            "me", "msg", "particle", "playsound", "say", "scoreboard", "seed",
+            "setblock", "setworldspawn", "spawnpoint", "stopsound", "tag", "team",
+            "teammsg", "tell", "tellraw", "time", "title", "tm", "w", "weather", "worldborder"
+    );
+
+    static String firstCommandToken(String trimmedCmd) {
+        if (trimmedCmd == null || trimmedCmd.isEmpty()) return "";
+        int sp = trimmedCmd.indexOf(' ');
+        return sp < 0 ? trimmedCmd : trimmedCmd.substring(0, sp);
+    }
+
+    static boolean isDirectLeafSafeRoot(String trimmedCmd) {
+        return DIRECT_LEAF_SAFE_ROOTS.contains(firstCommandToken(trimmedCmd));
+    }
+
     static final class CachedCommandEntry {
         final String trimmedCmd;
         final ParseResults<CommandSourceStack> parsed;
         final Command<CommandSourceStack> directLeafCmd;
         final CommandContext<CommandSourceStack> directTopCtx;
         final boolean isDirectLeaf;
+        final boolean mayMutateCss;
 
         CachedCommandEntry(String trimmedCmd, ParseResults<CommandSourceStack> parsed) {
             this.trimmedCmd = trimmedCmd;
             this.parsed = parsed;
+            String root = firstCommandToken(trimmedCmd);
+            this.mayMutateCss = "team".equals(root) || "data".equals(root);
             CommandContext<CommandSourceStack> built = parsed != null ? parsed.getContext().build(trimmedCmd) : null;
             Command<CommandSourceStack> cmd = (built != null
                     && built.getChild() == null
                     && built.getRedirectModifier() == null
-                    && !trimmedCmd.startsWith("return")
-                    && !trimmedCmd.startsWith("function ")
-                    && !trimmedCmd.startsWith("execute "))
+                    && DIRECT_LEAF_SAFE_ROOTS.contains(root))
                     ? built.getCommand() : null;
             if (cmd != null) {
                 this.directLeafCmd = cmd;
@@ -395,6 +415,49 @@ public final class Mc1201RuntimeOps {
         }
         Objective obj = sb.getObjective(objective);
         return obj != null && sb.hasPlayerScore(holder, obj);
+    }
+
+    public static boolean isObjectiveWritable(ServerLevel level, String objective) {
+        ServerScoreboard sb = level.getScoreboard();
+        Objective obj = getObjectiveCached(sb, objective);
+        return obj != null && !obj.getCriteria().isReadOnly();
+    }
+
+    /**
+     * MC 1.20.1 {@code execute store result/success score} destination write:
+     * Vanilla 1.20.1 {@code ExecuteCommand.storeValue()} uses {@code ObjectiveArgument.getObjective()}
+     * and writes directly via {@code Score.setScore(int)}, permitting read-only criteria (e.g. {@code health}).
+     */
+    public static void setNamedScoreForStore(ServerLevel level, String holder, String objective, int value) {
+        ServerScoreboard sb = level.getScoreboard();
+        if (sb instanceof CachedServerScoreboard csb) {
+            ScoreSlotCache cache = scoreCache();
+            cache.ensureValid(sb, csb.mcfjit$getGeneration());
+            int idx = cache.findSlot(holder, objective);
+            if (idx >= 0) {
+                Score s = cache.scores[idx];
+                AccessorScore acc = (AccessorScore) s;
+                if (acc.mcfjit$getCount() != value || acc.mcfjit$getForceUpdate()) {
+                    acc.mcfjit$setCount(value);
+                    acc.mcfjit$setForceUpdate(false);
+                    if (cache.tracked[idx]) {
+                        csb.mcfjit$notifyScoreChanged(s);
+                    } else {
+                        csb.mcfjit$markDirty();
+                    }
+                }
+                return;
+            }
+            Objective obj = cache.getObjectiveFast(sb, objective);
+            if (obj == null) return;
+            Score score = sb.getOrCreatePlayerScore(holder, obj);
+            score.setScore(value);
+            cache.put(holder, objective, obj, score, csb.mcfjit$isTracked(obj));
+            return;
+        }
+        Objective obj = sb.getObjective(objective);
+        if (obj == null) return;
+        sb.getOrCreatePlayerScore(holder, obj).setScore(value);
     }
 
     public static void setNamedScore(ServerLevel level, String holder, String objective, int value) {
@@ -1389,7 +1452,7 @@ public final class Mc1201RuntimeOps {
 
         switch (plan.base()) {
             case SELF -> {
-                if (exec == null || !exec.isAlive()) return List.of();
+                if (exec == null) return List.of();
                 return matchesFast(level, exec, ox, oy, oz, cs) ? List.of(exec) : List.of();
             }
             case NAMED_ENTITY -> {
@@ -1435,63 +1498,132 @@ public final class Mc1201RuntimeOps {
             CompiledSelector cs,
             List<Entity> out
     ) {
+        boolean handledByIndex = false;
         if (TurboConfig.isEntityIndexEnabled()) {
             EntityIndexAccess idx = EntityIndexRegistry.get(searchLevel);
             if (idx != null && idx.isActive()) {
                 if (positiveType != null) {
                     Collection<Entity> bucket = idx.smallestCandidateBucket(positiveType, requiredTags);
                     if (bucket != null) {
-                        if (bucket.isEmpty()) return;
-                        for (Entity e : bucket) {
-                            if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
-                                out.add(e);
-                            }
-                        }
-                        return;
-                    }
-                } else if (!cs.positiveTypeTags.isEmpty()) {
-                    Collection<Entity> tagBucket = idx.smallestTagBucket(requiredTags);
-                    if (tagBucket != null && tagBucket.isEmpty()) return;
-                    EntityType<?>[] members = cs.resolvePrimaryTypeTagMembers();
-                    int typeGroupTotal = idx.countTypeGroupEntities(members);
-                    if (typeGroupTotal == 0) return;
-                    if (tagBucket != null && tagBucket.size() <= typeGroupTotal) {
-                        for (Entity e : tagBucket) {
-                            if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
-                                out.add(e);
-                            }
-                        }
-                    } else {
-                        for (int i = 0; i < members.length; i++) {
-                            Collection<Entity> tb = idx.rawTypeBucket(members[i]);
-                            if (tb == null) continue;
-                            for (Entity e : tb) {
+                        handledByIndex = true;
+                        if (!bucket.isEmpty()) {
+                            for (Entity e : bucket) {
                                 if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
                                     out.add(e);
                                 }
                             }
                         }
                     }
-                    return;
+                } else if (!cs.positiveTypeTags.isEmpty()) {
+                    handledByIndex = true;
+                    Collection<Entity> tagBucket = idx.smallestTagBucket(requiredTags);
+                    if (tagBucket == null || !tagBucket.isEmpty()) {
+                        EntityType<?>[] members = cs.resolvePrimaryTypeTagMembers();
+                        int typeGroupTotal = idx.countTypeGroupEntities(members);
+                        if (typeGroupTotal > 0) {
+                            if (tagBucket != null && tagBucket.size() <= typeGroupTotal) {
+                                for (Entity e : tagBucket) {
+                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
+                                        out.add(e);
+                                    }
+                                }
+                            } else {
+                                for (int i = 0; i < members.length; i++) {
+                                    Collection<Entity> tb = idx.rawTypeBucket(members[i]);
+                                    if (tb == null) continue;
+                                    for (Entity e : tb) {
+                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
+                                            out.add(e);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else if (!requiredTags.isEmpty()) {
                     Collection<Entity> bucket = idx.smallestTagBucket(requiredTags);
                     if (bucket != null) {
-                        if (bucket.isEmpty()) return;
-                        for (Entity e : bucket) {
-                            if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
-                                out.add(e);
+                        handledByIndex = true;
+                        if (!bucket.isEmpty()) {
+                            for (Entity e : bucket) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
+                                    out.add(e);
+                                }
                             }
                         }
-                        return;
                     }
                 }
             }
         }
-        for (Entity e : searchLevel.getAllEntities()) {
-            if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
-                out.add(e);
+        if (!handledByIndex) {
+            for (Entity e : searchLevel.getAllEntities()) {
+                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
+                    out.add(e);
+                }
             }
         }
+        if (cs.hasDeltaBox && (positiveType == null || positiveType == EntityType.ENDER_DRAGON)) {
+            collectMatchingDragonParts(searchLevel, x, y, z, cs, out);
+        }
+    }
+
+    private static void collectMatchingDragonParts(
+            ServerLevel searchLevel, double x, double y, double z, CompiledSelector cs, List<Entity> out
+    ) {
+        EntityIndexAccess idx = TurboConfig.isEntityIndexEnabled() ? EntityIndexRegistry.get(searchLevel) : null;
+        if (idx != null && idx.isActive()) {
+            Collection<Entity> dragons = idx.rawTypeBucket(EntityType.ENDER_DRAGON);
+            if (dragons == null || dragons.isEmpty()) return;
+            for (Entity d : dragons) {
+                if (d instanceof net.minecraft.world.entity.boss.enderdragon.EnderDragon ed) {
+                    for (Entity part : ed.getSubEntities()) {
+                        if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs)) {
+                            out.add(part);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        List<? extends net.minecraft.world.entity.boss.enderdragon.EnderDragon> dragons = searchLevel.getDragons();
+        for (int i = 0; i < dragons.size(); i++) {
+            for (Entity part : dragons.get(i).getSubEntities()) {
+                if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs)) {
+                    out.add(part);
+                }
+            }
+        }
+    }
+
+    private static int countMatchingDragonParts(
+            ServerLevel searchLevel, double x, double y, double z, CompiledSelector cs, int remainingCap
+    ) {
+        if (remainingCap <= 0) return 0;
+        int found = 0;
+        EntityIndexAccess idx = TurboConfig.isEntityIndexEnabled() ? EntityIndexRegistry.get(searchLevel) : null;
+        if (idx != null && idx.isActive()) {
+            Collection<Entity> dragons = idx.rawTypeBucket(EntityType.ENDER_DRAGON);
+            if (dragons == null || dragons.isEmpty()) return 0;
+            for (Entity d : dragons) {
+                if (d instanceof net.minecraft.world.entity.boss.enderdragon.EnderDragon ed) {
+                    for (Entity part : ed.getSubEntities()) {
+                        if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs)) {
+                            if (++found >= remainingCap) return found;
+                        }
+                    }
+                }
+            }
+            return found;
+        }
+        List<? extends net.minecraft.world.entity.boss.enderdragon.EnderDragon> dragons = searchLevel.getDragons();
+        for (int i = 0; i < dragons.size(); i++) {
+            for (Entity part : dragons.get(i).getSubEntities()) {
+                if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs)) {
+                    if (++found >= remainingCap) return found;
+                }
+            }
+        }
+        return found;
     }
 
     private static int countMatchingEntitiesInLevel(
@@ -1504,62 +1636,72 @@ public final class Mc1201RuntimeOps {
     ) {
         if (remainingCap <= 0) return 0;
         int found = 0;
+        boolean handledByIndex = false;
         if (TurboConfig.isEntityIndexEnabled()) {
             EntityIndexAccess idx = EntityIndexRegistry.get(searchLevel);
             if (idx != null && idx.isActive()) {
                 if (positiveType != null) {
                     Collection<Entity> bucket = idx.smallestCandidateBucket(positiveType, requiredTags);
                     if (bucket != null) {
-                        if (bucket.isEmpty()) return 0;
-                        for (Entity e : bucket) {
-                            if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
-                                if (++found >= remainingCap) return found;
-                            }
-                        }
-                        return found;
-                    }
-                } else if (!cs.positiveTypeTags.isEmpty()) {
-                    Collection<Entity> tagBucket = idx.smallestTagBucket(requiredTags);
-                    if (tagBucket != null && tagBucket.isEmpty()) return 0;
-                    EntityType<?>[] members = cs.resolvePrimaryTypeTagMembers();
-                    int typeGroupTotal = idx.countTypeGroupEntities(members);
-                    if (typeGroupTotal == 0) return 0;
-                    if (tagBucket != null && tagBucket.size() <= typeGroupTotal) {
-                        for (Entity e : tagBucket) {
-                            if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
-                                if (++found >= remainingCap) return found;
-                            }
-                        }
-                    } else {
-                        for (int i = 0; i < members.length; i++) {
-                            Collection<Entity> tb = idx.rawTypeBucket(members[i]);
-                            if (tb == null) continue;
-                            for (Entity e : tb) {
+                        handledByIndex = true;
+                        if (!bucket.isEmpty()) {
+                            for (Entity e : bucket) {
                                 if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
                                     if (++found >= remainingCap) return found;
                                 }
                             }
                         }
                     }
-                    return found;
+                } else if (!cs.positiveTypeTags.isEmpty()) {
+                    handledByIndex = true;
+                    Collection<Entity> tagBucket = idx.smallestTagBucket(requiredTags);
+                    if (tagBucket == null || !tagBucket.isEmpty()) {
+                        EntityType<?>[] members = cs.resolvePrimaryTypeTagMembers();
+                        int typeGroupTotal = idx.countTypeGroupEntities(members);
+                        if (typeGroupTotal > 0) {
+                            if (tagBucket != null && tagBucket.size() <= typeGroupTotal) {
+                                for (Entity e : tagBucket) {
+                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
+                                        if (++found >= remainingCap) return found;
+                                    }
+                                }
+                            } else {
+                                for (int i = 0; i < members.length; i++) {
+                                    Collection<Entity> tb = idx.rawTypeBucket(members[i]);
+                                    if (tb == null) continue;
+                                    for (Entity e : tb) {
+                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
+                                            if (++found >= remainingCap) return found;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else if (!requiredTags.isEmpty()) {
                     Collection<Entity> bucket = idx.smallestTagBucket(requiredTags);
                     if (bucket != null) {
-                        if (bucket.isEmpty()) return 0;
-                        for (Entity e : bucket) {
-                            if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
-                                if (++found >= remainingCap) return found;
+                        handledByIndex = true;
+                        if (!bucket.isEmpty()) {
+                            for (Entity e : bucket) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
+                                    if (++found >= remainingCap) return found;
+                                }
                             }
                         }
-                        return found;
                     }
                 }
             }
         }
-        for (Entity e : searchLevel.getAllEntities()) {
-            if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
-                if (++found >= remainingCap) return found;
+        if (!handledByIndex) {
+            for (Entity e : searchLevel.getAllEntities()) {
+                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
+                    if (++found >= remainingCap) return found;
+                }
             }
+        }
+        if (found < remainingCap && cs.hasDeltaBox && (positiveType == null || positiveType == EntityType.ENDER_DRAGON)) {
+            found += countMatchingDragonParts(searchLevel, x, y, z, cs, remainingCap - found);
         }
         return found;
     }
@@ -1632,6 +1774,7 @@ public final class Mc1201RuntimeOps {
             if (gt == null || (cs.gamemodeAllowedMask & gamemodeBitForType(gt)) == 0) return false;
         }
         if (cs.hasPositiveTeam || cs.requireAnyTeam || !cs.excludedTeams.isEmpty()) {
+            if (!(e instanceof LivingEntity)) return false;
             Team team = e.getTeam();
             String tname = team == null ? "" : team.getName();
             if (cs.hasPositiveTeam && !tname.equals(cs.positiveTeam)) return false;
@@ -1716,7 +1859,7 @@ public final class Mc1201RuntimeOps {
     ) {
         SelectorPlan plan = (SelectorPlan) selectorPlanObj;
         CompiledSelector cs = compileSelector(plan);
-        if (!cs.fastPath) {
+        if (!cs.fastPath || !cs.predicateFilters.isEmpty()) {
             return !selectEntitiesTyped(level, exec, x, y, z, plan, false).isEmpty();
         }
         Integer limit = plan.limit();
@@ -1727,7 +1870,7 @@ public final class Mc1201RuntimeOps {
         double oy = cs.hasSelY ? cs.selY : y;
         double oz = cs.hasSelZ ? cs.selZ : z;
         return switch (plan.base()) {
-            case SELF -> exec != null && exec.isAlive() && matchesFast(level, exec, ox, oy, oz, cs);
+            case SELF -> exec != null && matchesFast(level, exec, ox, oy, oz, cs);
             case NAMED_ENTITY -> {
                 Entity target = findByNameOrUuid(level, plan.namedTarget());
                 yield target != null && target.isAlive();
@@ -1765,7 +1908,7 @@ public final class Mc1201RuntimeOps {
     ) {
         SelectorPlan plan = (SelectorPlan) selectorPlanObj;
         CompiledSelector cs = compileSelector(plan);
-        if (!cs.fastPath) {
+        if (!cs.fastPath || !cs.predicateFilters.isEmpty()) {
             return selectEntitiesTyped(level, exec, x, y, z, plan, false).size();
         }
         Integer limit = plan.limit();
@@ -1775,7 +1918,7 @@ public final class Mc1201RuntimeOps {
         double oy = cs.hasSelY ? cs.selY : y;
         double oz = cs.hasSelZ ? cs.selZ : z;
         return switch (plan.base()) {
-            case SELF -> (exec != null && exec.isAlive() && matchesFast(level, exec, ox, oy, oz, cs)) ? 1 : 0;
+            case SELF -> (exec != null && matchesFast(level, exec, ox, oy, oz, cs)) ? 1 : 0;
             case NAMED_ENTITY -> {
                 Entity target = findByNameOrUuid(level, plan.namedTarget());
                 yield (target != null && target.isAlive()) ? 1 : 0;
@@ -1818,7 +1961,7 @@ public final class Mc1201RuntimeOps {
             double ox = cs.hasSelX ? cs.selX : x;
             double oy = cs.hasSelY ? cs.selY : y;
             double oz = cs.hasSelZ ? cs.selZ : z;
-            return (exec != null && exec.isAlive() && matchesFast(level, exec, ox, oy, oz, cs)) ? exec : null;
+            return (exec != null && matchesFast(level, exec, ox, oy, oz, cs)) ? exec : null;
         }
         List<Entity> list = selectEntitiesTyped(level, exec, x, y, z, plan, false);
         return list.isEmpty() ? null : list.get(0);
@@ -2242,6 +2385,7 @@ public final class Mc1201RuntimeOps {
             else full.remove(dstKey);
             e.load(full);
             e.setUUID(savedUuid);
+            state.invalidateCssCache();
             state.lastSuccess = true;
             state.lastResult = 1;
             return;
@@ -2252,6 +2396,7 @@ public final class Mc1201RuntimeOps {
         if (ok) {
             e.load(full);
             e.setUUID(savedUuid);
+            state.invalidateCssCache();
         }
         state.lastSuccess = ok;
         state.lastResult = ok ? 1 : 0;
@@ -2285,6 +2430,7 @@ public final class Mc1201RuntimeOps {
             else full.remove(dstKey);
             e.load(full);
             e.setUUID(savedUuid);
+            state.invalidateCssCache();
             state.lastSuccess = true;
             state.lastResult = 1;
             return;
@@ -2294,6 +2440,7 @@ public final class Mc1201RuntimeOps {
         if (ok) {
             e.load(full);
             e.setUUID(savedUuid);
+            state.invalidateCssCache();
         }
         state.lastSuccess = ok;
         state.lastResult = ok ? 1 : 0;
@@ -2303,14 +2450,14 @@ public final class Mc1201RuntimeOps {
         return level.isInWorldBounds(pos) && level.hasChunkAt(pos);
     }
 
-    public static boolean blockDataExists(ServerLevel level, double x, double y, double z, Object pathObj) {
+    public static int blockDataExists(ServerLevel level, double x, double y, double z, Object pathObj) {
         BlockPos pos = BlockPos.containing(x, y, z);
-        if (!isPosLoaded(level, pos)) return false;
+        if (!isPosLoaded(level, pos)) return -1;
         BlockEntity be = level.getBlockEntity(pos);
-        if (be == null) return false;
+        if (be == null) return -1;
         CompoundTag tag = be.saveWithFullMetadata();
         CompiledPath path = (CompiledPath) pathObj;
-        return path == null || path.isEmpty() || readMcTagPath(tag, path) != null;
+        return (path == null || path.isEmpty() || readMcTagPath(tag, path) != null) ? 1 : 0;
     }
 
     public static void blockDataGet(
@@ -2822,16 +2969,18 @@ public final class Mc1201RuntimeOps {
         int spanX = maxX - minX + 1, spanY = maxY - minY + 1, spanZ = maxZ - minZ + 1;
         long vol = (long) spanX * (long) spanY * (long) spanZ;
         int maxVol = level.getGameRules().getInt(GameRules.RULE_COMMAND_MODIFICATION_BLOCK_LIMIT);
-        if (vol > maxVol) return 0;
+        if (vol > maxVol) return -1;
 
         BlockPos srcMin = new BlockPos(minX, minY, minZ);
         BlockPos srcMax = new BlockPos(maxX, maxY, maxZ);
         BlockPos dstMin = new BlockPos(ox, oy, oz);
-        BlockPos dstMax = new BlockPos(ox + spanX - 1, oy + spanY - 1, oz + spanZ - 1);
-        if (!level.isInWorldBounds(srcMin) || !level.isInWorldBounds(srcMax)
-                || !level.isInWorldBounds(dstMin) || !level.isInWorldBounds(dstMax)
-                || !level.hasChunksAt(srcMin, srcMax) || !level.hasChunksAt(dstMin, dstMax)) {
-            return 0;
+        if (!isPosLoaded(level, srcMin) || !isPosLoaded(level, srcMax)
+                || !isPosLoaded(level, dstMin)
+                || !level.hasChunksAt(srcMin, srcMax)) {
+            return -1;
+        }
+        if (!masked && !level.hasChunksAt(ox, oz, ox + spanX - 1, oz + spanZ - 1)) {
+            return -1;
         }
 
         BlockPos.MutableBlockPos sPos = new BlockPos.MutableBlockPos();
@@ -2844,6 +2993,7 @@ public final class Mc1201RuntimeOps {
                     dPos.set(ox + x, oy + y, oz + z);
                     BlockState sState = level.getBlockState(sPos);
                     if (masked && sState.isAir()) continue;
+                    if (masked && !level.hasChunkAt(dPos)) return -1;
                     BlockState dState = level.getBlockState(dPos);
                     if (!sState.equals(dState)) return 0;
                     BlockEntity sBe = level.getBlockEntity(sPos);
@@ -3098,14 +3248,14 @@ public final class Mc1201RuntimeOps {
             String itemPredRaw
     ) {
         Integer slotId = parseSlotIdCached(slotSpec);
-        if (slotId == null) return 0;
+        if (slotId == null) return -1;
         Predicate<ItemStack> pred = resolveItemPredicate(level, itemPredRaw);
-        if (pred == null) return 0;
+        if (pred == null) return -1;
 
         BlockPos pos = BlockPos.containing(bx, by, bz);
-        if (!isPosLoaded(level, pos)) return 0;
+        if (!isPosLoaded(level, pos)) return -1;
         BlockEntity be = level.getBlockEntity(pos);
-        if (!(be instanceof Container container)) return 0;
+        if (!(be instanceof Container container)) return -1;
         if (slotId < 0 || slotId >= container.getContainerSize()) return 0;
         ItemStack stack = container.getItem(slotId);
         return (!stack.isEmpty() && pred.test(stack)) ? stack.getCount() : 0;
@@ -3205,6 +3355,9 @@ public final class Mc1201RuntimeOps {
             return EntityNbtFilterBridge.saveUnfiltered(entity);
         }
         if (keys.isEmpty()) {
+            if (entity instanceof AbstractVillager) {
+                return EntityNbtFilterBridge.saveFilteredForRead(entity, Set.of());
+            }
             return new CompoundTag();
         }
         if (keys.size() == 1) {
@@ -3237,7 +3390,7 @@ public final class Mc1201RuntimeOps {
     private static Boolean tryFastEntityDataExists(Entity e, CompiledPath path) {
         List<CompiledPath.PathSegment> segs = path.segments();
         if (segs.isEmpty()) {
-            return Boolean.TRUE;
+            return (e instanceof AbstractVillager) ? null : Boolean.TRUE;
         }
         if (segs.size() == 1 && segs.get(0) instanceof CompiledPath.PathSegment.FieldKey fk) {
             return switch (fk.key()) {
@@ -3250,7 +3403,7 @@ public final class Mc1201RuntimeOps {
             };
         }
         if (segs.size() == 1 && segs.get(0) instanceof CompiledPath.PathSegment.FilteredCompound fc && fc.filter().isEmpty()) {
-            return Boolean.TRUE;
+            return (e instanceof AbstractVillager) ? null : Boolean.TRUE;
         }
         return null;
     }
@@ -3434,11 +3587,11 @@ public final class Mc1201RuntimeOps {
         NumericType numType = (NumericType) numTypeObj;
         if (sink instanceof StateLoc.Score st) {
             if (st.slot().holder() instanceof ScoreHolder.Named n) {
-                setNamedScore(level, n.name(), st.slot().objective(), val);
+                setNamedScoreForStore(level, n.name(), st.slot().objective(), val);
             } else {
                 ServerScoreboard sb = level.getScoreboard();
                 Objective obj = getObjectiveCached(sb, st.slot().objective());
-                if (obj == null || obj.getCriteria().isReadOnly()) return;
+                if (obj == null) return;
                 List<String> holders = resolveScoreHolderNames(st.slot().holder(), level, exec, x, y, z, null, List.of());
                 for (int i = 0; i < holders.size(); i++) {
                     sb.getOrCreatePlayerScore(holders.get(i), obj).setScore(val);
@@ -3589,7 +3742,10 @@ public final class Mc1201RuntimeOps {
             JitExecState state, ServerLevel level, Object rawTemplateObj, Object lineParamNamesObj,
             Object[] macroArgs, Object fnParamNamesObj
     ) {
-        executeCachedCommand(state, level, String.valueOf(rawTemplateObj));
+        String cmd = (rawTemplateObj instanceof MacroTemplateSlot slot)
+                ? slot.trimmedTemplate()
+                : String.valueOf(rawTemplateObj);
+        executeCachedCommand(state, level, cmd);
         state.invalidateBlockCache();
     }
 
@@ -3822,6 +3978,12 @@ public final class Mc1201RuntimeOps {
         // Direct leaf command fast-path: skips Commands.mapSource, dispatcher.execute, and 5 box arrays
         // with 100% Vanilla MC 1.20.1 CommandFunction$CommandEntry parity!
         if (entry.isDirectLeaf) {
+            if (state.remainingQuota <= 0) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            state.remainingQuota--;
             CommandSourceStack css = getOrMaterializeDirectCss(state, execLevel, exec);
             try {
                 int result = entry.directLeafCmd.run(entry.directTopCtx.copyFor(css));
@@ -3834,6 +3996,10 @@ public final class Mc1201RuntimeOps {
                 ServerJitManager.LOGGER.debug("Cached leaf command error on '{}': {}", entry.trimmedCmd, t.toString());
                 state.lastSuccess = false;
                 state.lastResult = 0;
+            } finally {
+                if (entry.mayMutateCss) {
+                    state.invalidateCssCache();
+                }
             }
             return;
         }
@@ -3876,6 +4042,8 @@ public final class Mc1201RuntimeOps {
             ServerJitManager.LOGGER.debug("Cached command execution error on '{}': {}", entry.trimmedCmd, t.toString());
             state.lastSuccess = false;
             state.lastResult = 0;
+        } finally {
+            state.invalidateCssCache();
         }
         if (didReturn[0]) {
             state.hasReturned = true;
@@ -3885,6 +4053,7 @@ public final class Mc1201RuntimeOps {
     }
 
     private static CommandSourceStack getOrMaterializeDirectCss(JitExecState state, ServerLevel execLevel, Entity exec) {
+        Component curCustomName = exec != null ? exec.getCustomName() : null;
         if (state.cachedCss instanceof CommandSourceStack cached
                 && state.cachedCssLevel == execLevel
                 && state.cachedCssExec == exec
@@ -3894,7 +4063,8 @@ public final class Mc1201RuntimeOps {
                 && state.cachedCssYaw == state.matYaw
                 && state.cachedCssPitch == state.matPitch
                 && state.cachedCssAnchor == state.matAnchor
-                && Objects.equals(state.cachedCssDim, state.matDimension)) {
+                && Objects.equals(state.cachedCssDim, state.matDimension)
+                && Objects.equals(state.cachedCssCustomName, curCustomName)) {
             return cached;
         }
         CommandSourceStack css = materializeSource(
@@ -3913,6 +4083,7 @@ public final class Mc1201RuntimeOps {
         state.cachedCssPitch = state.matPitch;
         state.cachedCssAnchor = state.matAnchor;
         state.cachedCssDim = state.matDimension;
+        state.cachedCssCustomName = curCustomName;
         return css;
     }
 

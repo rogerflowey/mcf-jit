@@ -176,16 +176,18 @@ final class VanillaCommandRuntimeOps {
         //? } else {
         //int maxVol = level.getGameRules().getInt(GameRules.RULE_COMMAND_MODIFICATION_BLOCK_LIMIT);
         //? }
-        if (vol > maxVol) return 0;
+        if (vol > maxVol) return -1;
 
         BlockPos srcMin = new BlockPos(minX, minY, minZ);
         BlockPos srcMax = new BlockPos(maxX, maxY, maxZ);
         BlockPos dstMin = new BlockPos(ox, oy, oz);
-        BlockPos dstMax = new BlockPos(ox + spanX - 1, oy + spanY - 1, oz + spanZ - 1);
-        if (!level.isInWorldBounds(srcMin) || !level.isInWorldBounds(srcMax)
-                || !level.isInWorldBounds(dstMin) || !level.isInWorldBounds(dstMax)
-                || !level.hasChunksAt(srcMin, srcMax) || !level.hasChunksAt(dstMin, dstMax)) {
-            return 0;
+        if (!isPosLoaded(level, srcMin) || !isPosLoaded(level, srcMax)
+                || !isPosLoaded(level, dstMin)
+                || !level.hasChunksAt(srcMin, srcMax)) {
+            return -1;
+        }
+        if (!masked && !level.hasChunksAt(ox, oz, ox + spanX - 1, oz + spanZ - 1)) {
+            return -1;
         }
 
         BlockPos.MutableBlockPos sPos = new BlockPos.MutableBlockPos();
@@ -198,6 +200,7 @@ final class VanillaCommandRuntimeOps {
                     dPos.set(ox + x, oy + y, oz + z);
                     BlockState sState = level.getBlockState(sPos);
                     if (masked && sState.isAir()) continue;
+                    if (masked && !level.hasChunkAt(dPos)) return -1;
                     BlockState dState = level.getBlockState(dPos);
                     if (!sState.equals(dState)) return 0;
                     BlockEntity sBe = level.getBlockEntity(sPos);
@@ -215,14 +218,14 @@ final class VanillaCommandRuntimeOps {
         return matched;
     }
 
-    static boolean blockDataExists(ServerLevel level, double x, double y, double z, Object pathObj) {
+    static int blockDataExists(ServerLevel level, double x, double y, double z, Object pathObj) {
         BlockPos pos = BlockPos.containing(x, y, z);
-        if (!isPosLoaded(level, pos)) return false;
+        if (!isPosLoaded(level, pos)) return -1;
         BlockEntity be = level.getBlockEntity(pos);
-        if (be == null) return false;
+        if (be == null) return -1;
         CompoundTag tag = be.saveWithFullMetadata(level.registryAccess());
         CompiledPath path = (CompiledPath) pathObj;
-        return path == null || path.isEmpty() || Mc12111RuntimeOps.readMcTagPath(tag, path) != null;
+        return (path == null || path.isEmpty() || Mc12111RuntimeOps.readMcTagPath(tag, path) != null) ? 1 : 0;
     }
 
     // =========================================================================

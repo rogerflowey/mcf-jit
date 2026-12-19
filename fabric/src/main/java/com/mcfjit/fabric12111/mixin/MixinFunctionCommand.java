@@ -60,6 +60,7 @@ public abstract class MixinFunctionCommand {
                     slot, css, arguments, finalPreparedArgs, returnValueConsumer, isReturn ? frame : null, execCtx);
             if (outcome == ServerJitManager.ExecOutcome.PRE_EXEC_FALLBACK) {
                 if (!ServerJitManager.hasAllRequiredMacroParams(mcFn, arguments)) {
+                    if (returnValueConsumer != null) returnValueConsumer.onFailure();
                     return;
                 }
                 // Safe pre-exec fallback (e.g., /reload retired slot between queueing and execution):
@@ -68,7 +69,8 @@ public abstract class MixinFunctionCommand {
                     InstantiatedFunction<CommandSourceStack> inst = mcFn.instantiate(arguments, cssDispatcher);
                     new CallFunction<>(inst, returnValueConsumer, isReturn).execute(css, execCtx, frame);
                 } catch (Throwable ignored) {
-                    // Instantiation failed (missing/invalid arguments) — matches Vanilla failure behavior
+                    // Instantiation failed (missing/invalid arguments) — propagate failure callback per Vanilla
+                    if (returnValueConsumer != null) returnValueConsumer.onFailure();
                 }
             }
             // On MID_EXEC_FAILED: slot & callsite are already invalidated; NEVER re-execute in Vanilla!

@@ -69,12 +69,15 @@ public final class MockRuntimeOps {
     }
 
     public static void setNamedScore(MockWorld level, String holder, String objective, int value) {
-        level.setScore(holder, objective, value);
+        level.setScoreChecked(holder, objective, value);
+    }
+
+    public static boolean isObjectiveWritable(MockWorld level, String objective) {
+        return level.isObjectiveWritable(objective);
     }
 
     public static boolean setNamedScoreChecked(MockWorld level, String holder, String objective, int value) {
-        level.setScore(holder, objective, value);
-        return true;
+        return level.setScoreChecked(holder, objective, value);
     }
 
     public static int resetNamedScore(MockWorld level, String holder, String objective) {
@@ -91,13 +94,12 @@ public final class MockRuntimeOps {
     }
 
     public static void setEntityScore(MockWorld level, MockEntity entity, String objective, int value) {
-        if (entity != null) level.setScore(entity.name(), objective, value);
+        if (entity != null) level.setScoreChecked(entity.name(), objective, value);
     }
 
     public static boolean setEntityScoreChecked(MockWorld level, MockEntity entity, String objective, int value) {
         if (entity == null) return false;
-        level.setScore(entity.name(), objective, value);
-        return true;
+        return level.setScoreChecked(entity.name(), objective, value);
     }
 
     public static int resetEntityScore(MockWorld level, MockEntity entity, String objective) {
@@ -808,16 +810,21 @@ public final class MockRuntimeOps {
             Object[] macroArgs,
             Object fnParamNamesObj
     ) {
-        String expanded = (String) rawTemplateObj;
-        List<String> lineParams = (List<String>) lineParamNamesObj;
-        List<String> fnParams = (List<String>) fnParamNamesObj;
-        for (int i = 0; i < lineParams.size(); i++) {
-            String pname = lineParams.get(i);
-            int idx = fnParams.indexOf(pname);
-            if (macroArgs != null && idx >= 0 && idx < macroArgs.length && macroArgs[idx] != null) {
-                Object val = macroArgs[idx];
-                String str = (val instanceof NbtValue nv) ? nv.asString() : String.valueOf(val);
-                expanded = expanded.replace("$(" + pname + ")", str);
+        String expanded;
+        if (rawTemplateObj instanceof MacroTemplateSlot slot) {
+            expanded = slot.expand(macroArgs, val -> (val instanceof NbtValue nv) ? nv.asString() : String.valueOf(val));
+        } else {
+            expanded = (String) rawTemplateObj;
+            List<String> lineParams = (List<String>) lineParamNamesObj;
+            List<String> fnParams = (List<String>) fnParamNamesObj;
+            for (int i = 0; i < lineParams.size(); i++) {
+                String pname = lineParams.get(i);
+                int idx = fnParams.indexOf(pname);
+                if (macroArgs != null && idx >= 0 && idx < macroArgs.length && macroArgs[idx] != null) {
+                    Object val = macroArgs[idx];
+                    String str = (val instanceof NbtValue nv) ? nv.asString() : String.valueOf(val);
+                    expanded = expanded.replace("$(" + pname + ")", str);
+                }
             }
         }
 
@@ -1274,10 +1281,12 @@ public final class MockRuntimeOps {
         return level.checkBlocksRegion(x1, y1, z1, x2, y2, z2, dx, dy, dz, masked);
     }
 
-    public static boolean blockDataExists(MockWorld level, double x, double y, double z, Object pathObj) {
+    public static int blockDataExists(MockWorld level, double x, double y, double z, Object pathObj) {
+        if (!level.isLoaded(x, y, z)) return -1;
         CompiledPath p = (CompiledPath) pathObj;
         NbtValue.NbtCompound cmp = level.getBlockData((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
-        return cmp != null && (p.isEmpty() || MockWorld.readPath(cmp, p) != null);
+        if (cmp == null) return -1;
+        return (p.isEmpty() || MockWorld.readPath(cmp, p) != null) ? 1 : 0;
     }
 
     @SuppressWarnings("unchecked")

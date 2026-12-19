@@ -321,6 +321,7 @@ class Mc1201RuntimeBridgeTest {
         @Override public boolean isInWorldBounds(net.minecraft.core.BlockPos pos) { return true; }
         @Override public boolean isOutsideBuildHeight(int y) { return false; }
         @Override public boolean isLoaded(net.minecraft.core.BlockPos pos) { return false; }
+        @Override public boolean canSeeSky(net.minecraft.core.BlockPos pos) { return true; }
         @Override public net.minecraft.server.level.ServerChunkCache getChunkSource() { return null; }
         @Override public net.minecraft.server.ServerScoreboard getScoreboard() { return stubScoreboard; }
 
@@ -358,10 +359,11 @@ class Mc1201RuntimeBridgeTest {
             fld.set(level, new java.util.concurrent.atomic.AtomicInteger());
         }
 
-        // Fix #1: Unloaded chunk guard across all block / blockEntity paths
+        // Fix #1: Unloaded chunk guard across all block / blockEntity paths (P0-6 tri-state -1 sentinel)
         JitExecState state = new JitExecState();
         state.reset(1000, 1000, false);
-        assertFalse(Mc1201RuntimeOps.blockDataExists(level, 29965, 88, 30022, CompiledPath.ROOT));
+        assertEquals(-1, Mc1201RuntimeOps.blockDataExists(level, 29965, 88, 30022, CompiledPath.ROOT));
+        assertEquals(-1, Mc1201RuntimeOps.checkBlockItems(level, 29965, 88, 30022, "container.0", "minecraft:stone"));
         state.lastSuccess = true; state.lastResult = 55;
         Mc1201RuntimeOps.blockDataGet(state, level, 29965, 88, 30022, CompiledPath.ROOT, false, 1.0);
         assertFalse(state.lastSuccess);
@@ -376,7 +378,8 @@ class Mc1201RuntimeBridgeTest {
         assertFalse(state.lastSuccess);
         assertEquals(0, state.lastResult);
         assertFalse(Mc1201RuntimeOps.checkBlock(state, level, 29965, 88, 30022, BlockMatcher.parse("minecraft:stone")));
-        assertFalse(PredicateRuntimeBridge.predCanSeeSky(level, 29965, 88, 30022));
+        // P1-5: predCanSeeSky delegates directly to level.canSeeSky(bp) without loading chunks
+        assertTrue(PredicateRuntimeBridge.predCanSeeSky(level, 29965, 88, 30022));
         assertEquals(0, level.blockEntityCalls.get());
         assertEquals(0, level.blockStateCalls.get());
         assertEquals(0, level.getChunkCalls.get());
@@ -401,6 +404,54 @@ class Mc1201RuntimeBridgeTest {
         sb.getOrCreatePlayerScore("#p", roObj).setScore(7);
         assertEquals(1, Mc1201RuntimeOps.resetNamedScore(level, "#p", "ro_health"));
         assertFalse(Mc1201RuntimeOps.hasNamedScore(level, "#p", "ro_health"));
+
+        // P0-4: MC 1.20.1 execute store score PERMITS writing to read-only criteria (matching Score.setScore)
+        Mc1201RuntimeOps.commitStoreSink(level, null, 0, 64, 0,
+                new StateLoc.Score(new ScoreSlot(ScoreHolder.parse("#probe"), "ro_health", false)),
+                NumericType.INT, 1.0, 123);
+        assertEquals(123, Mc1201RuntimeOps.getNamedScore(level, "#probe", "ro_health"),
+                "P0-4: MC 1.20.1 execute store score must permit writing to read-only objective");
+        assertFalse(Mc1201RuntimeOps.isObjectiveWritable(level, "ro_health"));
+        assertTrue(Mc1201RuntimeOps.isObjectiveWritable(level, "rw_dummy"));
+
+        // P0-1: releaseState() clears cachedCss
+        ServerJitManager mgr = ServerJitManager.getOrCreate(dummyServer);
+        JitExecState pooled = mgr.borrowState(null);
+        pooled.cachedCss = new Object();
+        pooled.cachedCssLevel = level;
+        pooled.cachedCssExec = new Object();
+        pooled.cachedCssCustomName = net.minecraft.network.chat.Component.literal("X");
+        mgr.releaseState(pooled);
+        assertNull(pooled.cachedCss);
+        assertNull(pooled.cachedCssLevel);
+        assertNull(pooled.cachedCssExec);
+        assertNull(pooled.cachedCssCustomName);
+        ServerJitManager.shutdown(dummyServer);
+
+        // P0-2: Direct leaf allowlist rejects reentrant / advancement / modded commands
+        assertFalse(Mc1201RuntimeOps.isDirectLeafSafeRoot("advancement grant @s only demo:foo"));
+        assertFalse(Mc1201RuntimeOps.isDirectLeafSafeRoot("give @s minecraft:stone"));
+        assertTrue(Mc1201RuntimeOps.isDirectLeafSafeRoot("particle minecraft:flame ~ ~ ~ 0 0 0 0 1"));
+
+        // P0-3 & P1-4: team= rejects non-living Marker on 1.20.1; @s matches dead executor
+        net.minecraft.world.entity.Entity deadMarker =
+                (net.minecraft.world.entity.Entity) unsafe.allocateInstance(net.minecraft.world.entity.Marker.class);
+        java.lang.reflect.Field remField = net.minecraft.world.entity.Entity.class.getDeclaredField("removalReason");
+        remField.setAccessible(true);
+        remField.set(deadMarker, net.minecraft.world.entity.Entity.RemovalReason.KILLED);
+        assertFalse(deadMarker.isAlive());
+        assertTrue(Mc1201RuntimeOps.hasAnyEntity(level, deadMarker, 0, 64, 0, SelectorPlan.parse("@s")),
+                "P1-4: @s must match dead executor on 1.20.1");
+        assertFalse(Mc1201RuntimeOps.hasAnyEntity(level, deadMarker, 0, 64, 0, SelectorPlan.parse("@s[team=]")),
+                "P0-3: team= selector must reject non-LivingEntity Marker on 1.20.1");
+
+        // P1-6: MC 1.20.1 predPlayerInput ignores unknown input and matches any ServerPlayer
+        net.minecraft.server.level.ServerPlayer dummyPlayer =
+                (net.minecraft.server.level.ServerPlayer) unsafe.allocateInstance(net.minecraft.server.level.ServerPlayer.class);
+        assertTrue(PredicateRuntimeBridge.predPlayerInput(dummyPlayer,
+                com.mcfjit.ir.parser.PredicateLowerer.INPUT_JUMP, com.mcfjit.ir.parser.PredicateLowerer.INPUT_JUMP));
+        assertFalse(PredicateRuntimeBridge.predPlayerInput(deadMarker,
+                com.mcfjit.ir.parser.PredicateLowerer.INPUT_JUMP, com.mcfjit.ir.parser.PredicateLowerer.INPUT_JUMP));
 
         // Fix #4: PredicateCacheSlot & SelectorPredicateFilter epoch inline cache + reload invalidation + NOT_FOUND
         PredicateRuntimeBridge.clearCaches();

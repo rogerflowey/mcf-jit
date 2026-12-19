@@ -192,6 +192,16 @@ public sealed interface StateLoc permits
                     false, false, false, false);
         }
         if (this instanceof EntityPath ep) {
+            if (ep.entity() instanceof EntityRef.SingleSelector ss) {
+                EffectSummary selEff = EffectAnalyzer.selectorReadEffect(ss.selector());
+                EntityEffect ee = selEff.entities().merge(
+                        EntityEffect.readFields(EffectAnalyzer.entityRefTypeMask(ep.entity()), -1L, EffectAnalyzer.isNonSelf(ep.entity())));
+                return new EffectSummary(
+                        selEff.ctxReadMask() | EffectAnalyzer.entityRefCtxRead(ep.entity()),
+                        0, selEff.scores(), selEff.storage(), ee,
+                        selEff.readsBlocks(), false, selEff.opaqueWorldBarrier(), false,
+                        selEff.readsWorldGlobals(), false, selEff.usesRng());
+            }
             return new EffectSummary(
                     EffectAnalyzer.entityRefCtxRead(ep.entity()), 0, ScoreEffect.NONE, StorageEffect.NONE,
                     EntityEffect.readFields(EffectAnalyzer.entityRefTypeMask(ep.entity()), -1L, EffectAnalyzer.isNonSelf(ep.entity())),

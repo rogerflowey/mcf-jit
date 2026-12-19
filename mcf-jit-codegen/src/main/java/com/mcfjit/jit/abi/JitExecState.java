@@ -51,6 +51,7 @@ public final class JitExecState {
     public float cachedCssPitch;
     public int cachedCssAnchor;
     public String cachedCssDim;
+    public Object cachedCssCustomName;
 
     public JitExecState() {
         reset(65536, 65536, false);
@@ -69,6 +70,7 @@ public final class JitExecState {
         this.cachedCssLevel = null;
         this.cachedCssExec = null;
         this.cachedCssDim = null;
+        this.cachedCssCustomName = null;
     }
 
     public void reset(int maxQuota, int maxForks, boolean strictQuota) {

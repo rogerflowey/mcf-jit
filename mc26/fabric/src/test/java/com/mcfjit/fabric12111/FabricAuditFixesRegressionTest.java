@@ -1262,6 +1262,16 @@ class FabricAuditFixesRegressionTest {
         }
 
         @Override
+        public boolean canSeeSky(net.minecraft.core.BlockPos pos) {
+            return true;
+        }
+
+        @Override
+        public net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension() {
+            return net.minecraft.world.level.Level.OVERWORLD;
+        }
+
+        @Override
         public net.minecraft.core.RegistryAccess registryAccess() {
             return net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(
                     net.minecraft.core.registries.BuiltInRegistries.REGISTRY);
@@ -1304,8 +1314,8 @@ class FabricAuditFixesRegressionTest {
         JitExecState state = new JitExecState();
         state.reset(1000, 1000, false);
 
-        // 1. blockDataExists
-        assertFalse(VanillaCommandRuntimeOps.blockDataExists(level, 29965, 88, 30022, CompiledPath.ROOT));
+        // 1. blockDataExists (tri-state -1 sentinel aborts BOTH if and unless on unloaded pos!)
+        assertEquals(-1, VanillaCommandRuntimeOps.blockDataExists(level, 29965, 88, 30022, CompiledPath.ROOT));
 
         // 2. blockDataGet
         state.lastSuccess = true;
@@ -1345,8 +1355,8 @@ class FabricAuditFixesRegressionTest {
         assertFalse(Mc12111RuntimeOps.checkBlock(state, level, 29965, 88, 30022, BlockMatcher.parse("minecraft:stone")));
         assertTrue(chunkCache.getChunkNowCalls.get() >= 1);
 
-        // 8. predCanSeeSky
-        assertFalse(PredicateRuntimeBridge.predCanSeeSky(level, 29965, 88, 30022));
+        // 8. predCanSeeSky delegates directly to level.canSeeSky(bp) without loading chunks (Vanilla LocationPredicate parity)
+        assertTrue(PredicateRuntimeBridge.predCanSeeSky(level, 29965, 88, 30022));
 
         assertEquals(0, level.blockEntityCalls.get(), "getBlockEntity must never be called for unloaded pos");
         assertEquals(0, level.blockStateCalls.get(), "getBlockState must never be called for unloaded pos");
@@ -1525,5 +1535,93 @@ class FabricAuditFixesRegressionTest {
         f1.cachedEpoch = epoch2;
         f1.cachedEntry = new Object();
         assertEquals(f1, f2, "Inline cache fields must not affect SelectorPredicateFilter equality");
+    }
+
+    @Test
+    void codexFixes_p0AndP1AndMacroTemplateHotPath() throws Exception {
+        // P0-1: releaseState() must clear cachedCss / cachedCssExec / cachedCssLevel / cachedCssDim / cachedCssCustomName
+        MinecraftServer dummyServer = alloc(DedicatedServer.class);
+        ServerJitManager mgr = ServerJitManager.getOrCreate(dummyServer);
+        UnloadedGuardServerLevel level = alloc(UnloadedGuardServerLevel.class);
+        JitExecState state = mgr.borrowState(null, null);
+        state.cachedCss = new Object();
+        state.cachedCssLevel = level;
+        state.cachedCssExec = new Object();
+        state.cachedCssDim = "minecraft:overworld";
+        state.cachedCssCustomName = net.minecraft.network.chat.Component.literal("Custom");
+        mgr.releaseState(state, null);
+        assertNull(state.cachedCss, "P0-1: releaseState() must invalidate cachedCss");
+        assertNull(state.cachedCssLevel, "P0-1: releaseState() must invalidate cachedCssLevel");
+        assertNull(state.cachedCssExec, "P0-1: releaseState() must invalidate cachedCssExec");
+        assertNull(state.cachedCssDim, "P0-1: releaseState() must invalidate cachedCssDim");
+        assertNull(state.cachedCssCustomName, "P0-1: releaseState() must invalidate cachedCssCustomName");
+        ServerJitManager.shutdown(dummyServer);
+
+        // P0-2: Direct leaf allowlist rejects reentrant / advancement-triggering / modded commands
+        assertFalse(Mc12111RuntimeOps.isDirectLeafSafeRoot("advancement grant @s only demo:foo"));
+        assertFalse(Mc12111RuntimeOps.isDirectLeafSafeRoot("function demo:bar"));
+        assertFalse(Mc12111RuntimeOps.isDirectLeafSafeRoot("execute run say hi"));
+        assertFalse(Mc12111RuntimeOps.isDirectLeafSafeRoot("give @s minecraft:stone"));
+        assertFalse(Mc12111RuntimeOps.isDirectLeafSafeRoot("damage @s 1"));
+        assertFalse(Mc12111RuntimeOps.isDirectLeafSafeRoot("tp @s 0 64 0"));
+        assertFalse(Mc12111RuntimeOps.isDirectLeafSafeRoot("mymod:custom_cmd arg"));
+        assertTrue(Mc12111RuntimeOps.isDirectLeafSafeRoot("particle minecraft:flame ~ ~ ~ 0 0 0 0 1"));
+        assertTrue(Mc12111RuntimeOps.isDirectLeafSafeRoot("playsound minecraft:entity.experience_orb.pickup master @s"));
+        assertTrue(Mc12111RuntimeOps.isDirectLeafSafeRoot("scoreboard players set #a obj 1"));
+        assertTrue(Mc12111RuntimeOps.isDirectLeafSafeRoot("data modify storage demo:s x set value 1"));
+        assertTrue(Mc12111RuntimeOps.isDirectLeafSafeRoot("team join red @s"));
+
+        // P0-5: isObjectiveWritable rejects read-only and missing objectives
+        ServerScoreboard sb = new ServerScoreboard(dummyServer) {
+            @Override public void onPlayerRemoved(net.minecraft.world.scores.ScoreHolder holder) {}
+            @Override public void onPlayerScoreRemoved(net.minecraft.world.scores.ScoreHolder holder, Objective obj) {}
+        };
+        sb.addObjective("ro_hp", ObjectiveCriteria.HEALTH, net.minecraft.network.chat.Component.literal("HP"), ObjectiveCriteria.RenderType.HEARTS, false, null);
+        sb.addObjective("rw_tmp", ObjectiveCriteria.DUMMY, net.minecraft.network.chat.Component.literal("Tmp"), ObjectiveCriteria.RenderType.INTEGER, false, null);
+        level.stubScoreboard = sb;
+        assertFalse(Mc12111RuntimeOps.isObjectiveWritable(level, "ro_hp"));
+        assertFalse(Mc12111RuntimeOps.isObjectiveWritable(level, "nonexistent"));
+        assertTrue(Mc12111RuntimeOps.isObjectiveWritable(level, "rw_tmp"));
+
+        // P0-6: checkBlockItems returns -1 on unloaded position
+        assertEquals(-1, Mc12111RuntimeOps.checkBlockItems(level, 29965, 88, 30022, "container.0", "minecraft:stone"));
+
+        // P1-4: @s (SELF) selector matches dead executor
+        Entity deadExec = alloc(net.minecraft.world.entity.Marker.class);
+        setField(deadExec, Entity.class, "removalReason", Entity.RemovalReason.KILLED);
+        assertFalse(deadExec.isAlive());
+        SelectorPlan selfPlan = SelectorPlan.parse("@s");
+        assertTrue(Mc12111RuntimeOps.hasAnyEntity(level, deadExec, 0, 64, 0, selfPlan),
+                "P1-4: @s must match dead executor");
+        assertEquals(1, Mc12111RuntimeOps.countEntities(level, deadExec, 0, 64, 0, selfPlan));
+        assertSame(deadExec, Mc12111RuntimeOps.selectSingleEntity(level, deadExec, 0, 64, 0, selfPlan));
+
+        // Part C: MacroTemplateSlot score fast-path + per-callsite cache hit + COMPILED_PATH_CACHE
+        MacroTemplateSlot scoreSlot = new MacroTemplateSlot(
+                "scoreboard players set $(holder) rw_tmp $(val)", List.of("holder", "val"));
+        JitExecState mState = new JitExecState();
+        mState.reset(100, 100, false);
+        Mc12111RuntimeOps.invokeMacroTemplateLine(mState, level, scoreSlot, List.of("holder", "val"), new Object[]{"#m1", 42}, List.of("holder", "val"));
+        assertTrue(mState.lastSuccess);
+        assertEquals(42, mState.lastResult);
+        assertEquals(42, Mc12111RuntimeOps.getNamedScore(level, "#m1", "rw_tmp"));
+        assertEquals(99, mState.remainingQuota);
+        Object firstCache = scoreSlot.runtimeCache;
+        assertNotNull(firstCache, "MacroTemplateSlot must populate per-callsite runtimeCache");
+
+        Mc12111RuntimeOps.invokeMacroTemplateLine(mState, level, scoreSlot, List.of("holder", "val"), new Object[]{"#m1", 42}, List.of("holder", "val"));
+        assertSame(firstCache, scoreSlot.runtimeCache);
+        assertEquals(98, mState.remainingQuota);
+
+        MacroTemplateSlot roScoreSlot = new MacroTemplateSlot(
+                "scoreboard players set $(holder) ro_hp $(val)", List.of("holder", "val"));
+        Mc12111RuntimeOps.invokeMacroTemplateLine(mState, level, roScoreSlot, List.of("holder", "val"), new Object[]{"#m1", 10}, List.of("holder", "val"));
+        assertFalse(mState.lastSuccess);
+        assertEquals(0, mState.lastResult);
+
+        CompiledPath p1 = Mc12111RuntimeOps.parseCompiledPathCached("arr[0].val");
+        CompiledPath p2 = Mc12111RuntimeOps.parseCompiledPathCached("arr[0].val");
+        assertSame(p1, p2);
+        Mc12111RuntimeOps.clearCaches();
     }
 }

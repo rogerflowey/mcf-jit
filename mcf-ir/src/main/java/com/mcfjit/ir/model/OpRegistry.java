@@ -757,10 +757,10 @@ public final class OpRegistry {
                     true, false, false, false))
             .build());
 
-    /** {@code execute if/unless data block <pos> <path>} -> boolean. */
+    /** {@code execute if/unless data block <pos> <path>} -> tri-state int (-1 error/unloaded/no-BE, 0 absent, 1 exists). */
     public static final OpDesc BLOCK_DATA_EXISTS = register(OpDesc.builder("query.block_data_exists", "blockDataExists")
             .category(OpCategory.QUERY)
-            .returnType(ValueType.BOOL)
+            .returnType(ValueType.INT)
             .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.CONST_OBJ)
             .needsLevel(true).countsQuota(false).queryCost(90)
             .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,

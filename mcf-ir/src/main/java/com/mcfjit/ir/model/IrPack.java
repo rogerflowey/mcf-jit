@@ -74,8 +74,20 @@ public final class IrPack {
         return predicates.get(id);
     }
 
+    /**
+     * Sentinel key placed in {@code objectiveKinds} when the map represents an authoritative
+     * snapshot of all existing server objectives (e.g., from {@code ServerScoreboard}).
+     * When present, any objective absent from the map is treated as non-dummy (non-promotable)
+     * so writes to missing objectives go through checked runtime setters.
+     */
+    public static final String AUTHORITATIVE_SNAPSHOT_KEY = "\0__mcfjit_authoritative__";
+
     public boolean isDummyObjective(String objective) {
-        return objectiveKinds.getOrDefault(objective, ObjectiveKind.DUMMY) == ObjectiveKind.DUMMY;
+        ObjectiveKind kind = objectiveKinds.get(objective);
+        if (kind != null) {
+            return kind == ObjectiveKind.DUMMY;
+        }
+        return !objectiveKinds.containsKey(AUTHORITATIVE_SNAPSHOT_KEY);
     }
 
     public IrPack withFunctions(Map<ResourceId, IrFunction> newFunctions) {

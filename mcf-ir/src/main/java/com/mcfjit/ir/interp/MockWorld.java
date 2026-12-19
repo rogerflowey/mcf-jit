@@ -518,7 +518,29 @@ public final class MockWorld {
         }
     }
 
+    private final Set<String> readOnlyObjectives = new HashSet<>();
+    private final Set<String> missingObjectives = new HashSet<>();
+
+    public void markObjectiveReadOnly(String objective) {
+        readOnlyObjectives.add(objective);
+    }
+
+    public void markObjectiveMissing(String objective) {
+        missingObjectives.add(objective);
+    }
+
+    public boolean isObjectiveWritable(String objective) {
+        return !readOnlyObjectives.contains(objective) && !missingObjectives.contains(objective);
+    }
+
+    public boolean setScoreChecked(String holder, String objective, int value) {
+        if (!isObjectiveWritable(objective)) return false;
+        setScore(holder, objective, value);
+        return true;
+    }
+
     public int countBlockItems(double x, double y, double z, String slotSpec, String itemPred) {
+        if (!isLoaded(x, y, z)) return -1;
         long key = packBlockPos((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
         return MockEntity.countMatchingItemsInMap(blockItemSlots.get(key), slotSpec, itemPred);
     }
@@ -837,6 +859,7 @@ public final class MockWorld {
     }
 
     public boolean matchesBiome(double x, double y, double z, String biomeOrTag) {
+        if (!isLoaded(x, y, z)) return false;
         String actual = biomes.getOrDefault(packBlockPos((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z)), "minecraft:plains");
         if (biomeOrTag.startsWith("#")) {
             Set<String> members = biomeTags.get(ResourceId.parse(biomeOrTag).toString());
@@ -869,6 +892,9 @@ public final class MockWorld {
 
     public int checkBlocksRegion(double sx1, double sy1, double sz1, double sx2, double sy2, double sz2,
                                  double dx, double dy, double dz, boolean masked) {
+        if (!isLoaded(sx1, sy1, sz1) || !isLoaded(sx2, sy2, sz2) || !isLoaded(dx, dy, dz)) {
+            return -1;
+        }
         int x1 = (int) Math.floor(sx1), y1 = (int) Math.floor(sy1), z1 = (int) Math.floor(sz1);
         int x2 = (int) Math.floor(sx2), y2 = (int) Math.floor(sy2), z2 = (int) Math.floor(sz2);
         int minX = Math.min(x1, x2), maxX = Math.max(x1, x2);

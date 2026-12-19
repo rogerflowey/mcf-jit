@@ -739,8 +739,10 @@ public final class VanillaReferenceInterpreter {
                 double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
                 double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
                 CompiledPath p = (CompiledPath) ((Expr.Const) args.get(3)).value();
+                if (!world.isLoaded(bx, by, bz)) yield -1;
                 NbtValue.NbtCompound cmp = world.getBlockData((int) Math.floor(bx), (int) Math.floor(by), (int) Math.floor(bz));
-                yield cmp != null && (p.isEmpty() || MockWorld.readPath(cmp, p) != null);
+                if (cmp == null) yield -1;
+                yield (p.isEmpty() || MockWorld.readPath(cmp, p) != null) ? 1 : 0;
             }
             case "entity.teleport_entity" -> {
                 EntityRef srcRef = (EntityRef) ((Expr.Const) args.get(0)).value();

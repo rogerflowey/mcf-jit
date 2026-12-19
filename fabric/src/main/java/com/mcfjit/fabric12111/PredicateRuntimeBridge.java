@@ -439,11 +439,9 @@ public final class PredicateRuntimeBridge {
     public static boolean predCanSeeSky(ServerLevel level, double x, double y, double z) {
         BlockPos.MutableBlockPos bp = TL_POS.get();
         bp.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
-        TriggerEvalCache cache = TriggerEvalCache.current();
-        boolean loaded = (cache != null && cache.matchesLevel(level))
-                ? cache.isLoaded(level, bp)
-                : level.isLoaded(bp);
-        return loaded && level.canSeeSky(bp);
+        // Vanilla LocationPredicate.matches() calls level.canSeeSky(bp) directly without isLoaded(bp)
+        // (queries LevelLightEngine sky brightness, never force-loading chunks).
+        return level.canSeeSky(bp);
     }
 
     public static boolean predIsSmokey(ServerLevel level, double x, double y, double z, boolean expected) {
@@ -579,12 +577,8 @@ public final class PredicateRuntimeBridge {
                 && in.sprint() != ((expMask & PredicateLowerer.INPUT_SPRINT) != 0)) return false;
         return true;
         //? } else {
-        //int unsupported = reqMask & ~(PredicateLowerer.INPUT_SNEAK | PredicateLowerer.INPUT_SPRINT);
-        //if (unsupported != 0) return false;
-        //if ((reqMask & PredicateLowerer.INPUT_SNEAK) != 0
-        //        && sp.isShiftKeyDown() != ((expMask & PredicateLowerer.INPUT_SNEAK) != 0)) return false;
-        //if ((reqMask & PredicateLowerer.INPUT_SPRINT) != 0
-        //        && sp.isSprinting() != ((expMask & PredicateLowerer.INPUT_SPRINT) != 0)) return false;
+        //// MC <1.21.2 PlayerPredicate has no `input` field; Vanilla's codec ignores unknown "input"
+        //// and matches any ServerPlayer.
         //return true;
         //? }
     }

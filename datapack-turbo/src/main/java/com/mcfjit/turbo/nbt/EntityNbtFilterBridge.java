@@ -15,6 +15,11 @@ import net.minecraft.world.level.storage.TagValueOutput;
 //import net.minecraft.nbt.Tag;
 //? }
 import net.minecraft.world.entity.Entity;
+//? if >=1.21.11 {
+import net.minecraft.world.entity.npc.villager.AbstractVillager;
+//? } else {
+//import net.minecraft.world.entity.npc.AbstractVillager;
+//? }
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import org.jetbrains.annotations.Nullable;
@@ -199,6 +204,9 @@ public final class EntityNbtFilterBridge {
         }
         TurboStats.recordNbtFilteredRead();
         if (keys.isEmpty()) {
+            if (entity instanceof AbstractVillager) {
+                return saveFiltered(entity, Set.of());
+            }
             return new CompoundTag();
         }
         if (keys.size() == 1) {
@@ -234,6 +242,9 @@ public final class EntityNbtFilterBridge {
         int size = expected.size();
         if (size == 0) {
             TurboStats.recordNbtFilteredPredicate();
+            if (entity instanceof AbstractVillager) {
+                saveFiltered(entity, Set.of());
+            }
             return true;
         }
         if (size == 1) {
@@ -384,7 +395,13 @@ public final class EntityNbtFilterBridge {
                 while (i < len) {
                     char ch = rawPath.charAt(i++);
                     if (ch == '\\' && i < len) {
-                        sb.append(rawPath.charAt(i++));
+                        char esc = rawPath.charAt(i++);
+                        if (esc == '\\' || esc == '"' || esc == '\'') {
+                            sb.append(esc);
+                        } else {
+                            // MC 1.21.5+ SNBT unicode/hex/control escape: bail out to unfiltered fallback
+                            return null;
+                        }
                     } else if (ch == kc) {
                         closed = true;
                         break;

@@ -385,6 +385,7 @@ public final class ServerJitManager implements CallSiteResolver {
             reloadCount.incrementAndGet();
         }
         SwitchPoint.invalidateAll(new SwitchPoint[]{oldSp});
+        statePool.get().clear();
         Mc1201RuntimeOps.clearCaches();
     }
 
@@ -417,6 +418,7 @@ public final class ServerJitManager implements CallSiteResolver {
             tagCallSites.clear();
         }
         SwitchPoint.invalidateAll(new SwitchPoint[]{oldSp});
+        statePool.get().clear();
     }
 
     // ---- Entrypoint Interception (MixinServerFunctionManager) ----
@@ -920,6 +922,7 @@ public final class ServerJitManager implements CallSiteResolver {
             return Map.of();
         }
         Map<String, ObjectiveKind> map = new HashMap<>();
+        map.put(IrPack.AUTHORITATIVE_SNAPSHOT_KEY, ObjectiveKind.CRITERION);
         for (Objective obj : server.getScoreboard().getObjectives()) {
             map.put(obj.getName(),
                     obj.getCriteria() == ObjectiveCriteria.DUMMY ? ObjectiveKind.DUMMY : ObjectiveKind.CRITERION);
@@ -1030,6 +1033,7 @@ public final class ServerJitManager implements CallSiteResolver {
         } finally {
             BYPASS_INTERCEPT.set(prevBypass);
             state.invalidateBlockCache();
+            state.invalidateCssCache();
         }
     }
 
@@ -1068,6 +1072,7 @@ public final class ServerJitManager implements CallSiteResolver {
         state.matLevel = null;
         state.runtimeHost = null;
         state.invalidateBlockCache();
+        state.invalidateCssCache();
         ArrayDeque<JitExecState> pool = statePool.get();
         if (pool.size() < 16) {
             pool.push(state);

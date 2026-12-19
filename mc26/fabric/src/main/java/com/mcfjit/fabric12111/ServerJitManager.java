@@ -413,6 +413,7 @@ public final class ServerJitManager implements CallSiteResolver {
             reloadCount.incrementAndGet();
         }
         SwitchPoint.invalidateAll(new SwitchPoint[]{oldSp});
+        statePool.get().clear();
         Mc12111RuntimeOps.clearCaches();
     }
 
@@ -445,6 +446,7 @@ public final class ServerJitManager implements CallSiteResolver {
             tagCallSites.clear();
         }
         SwitchPoint.invalidateAll(new SwitchPoint[]{oldSp});
+        statePool.get().clear();
     }
 
     // ---- Entrypoint Interception (ServerFunctionManager.execute & FunctionCommand) ----
@@ -1307,6 +1309,7 @@ public final class ServerJitManager implements CallSiteResolver {
             return Map.of();
         }
         Map<String, ObjectiveKind> map = new HashMap<>();
+        map.put(IrPack.AUTHORITATIVE_SNAPSHOT_KEY, ObjectiveKind.CRITERION);
         for (Objective obj : server.getScoreboard().getObjectives()) {
             map.put(obj.getName(),
                     obj.getCriteria() == ObjectiveCriteria.DUMMY ? ObjectiveKind.DUMMY : ObjectiveKind.CRITERION);
@@ -1393,6 +1396,9 @@ public final class ServerJitManager implements CallSiteResolver {
                 if (opt.isPresent() && opt.get() instanceof MacroFunction<?> mf) {
                     List<String> reqParams = getMacroParameters(mf);
                     if (reqParams != null && !hasAllMacroArrayParams(reqParams, rawIr.params(), macroArgs)) {
+                        state.hasReturned = true;
+                        state.returnSuccess = false;
+                        state.returnValue = 0;
                         state.lastSuccess = false;
                         state.lastResult = 0;
                         return;
@@ -1425,6 +1431,22 @@ public final class ServerJitManager implements CallSiteResolver {
             CompoundTag macroArgs
     ) {
         List<ResourceId> targets = resolveTagTargetIds(tagId);
+        // Mirror Vanilla FunctionCommand.queueFunctionsNoReturn: pre-validate required macro params
+        // across all tag members before executing any member so instantiation failure aborts the tag.
+        ServerFunctionLibrary lib = this.activeGeneration.library();
+        if (lib != null) {
+            for (int i = 0; i < targets.size(); i++) {
+                Optional<CommandFunction<CommandSourceStack>> opt = lib.getFunction(toIdentifier(targets.get(i)));
+                if (opt.isPresent() && !hasAllRequiredMacroParams(opt.get(), macroArgs)) {
+                    state.hasReturned = true;
+                    state.returnSuccess = false;
+                    state.returnValue = 0;
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return;
+                }
+            }
+        }
         boolean anyRet = false;
         boolean lastSucc = false;
         int lastVal = 0;
@@ -1438,7 +1460,16 @@ public final class ServerJitManager implements CallSiteResolver {
                     target, state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim,
                     macroArgs, null, null, false, true);
             if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
-                runVanillaSubFunction(target, state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+                boolean instantiated = runVanillaSubFunctionChecked(
+                        target, state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+                if (!instantiated) {
+                    state.hasReturned = true;
+                    state.returnSuccess = false;
+                    state.returnValue = 0;
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return;
+                }
             }
             if (state.hasReturned) {
                 anyRet = true;
@@ -1484,19 +1515,36 @@ public final class ServerJitManager implements CallSiteResolver {
             String dim,
             CompoundTag macroArgs
     ) {
+        runVanillaSubFunctionChecked(fnId, state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+    }
+
+    private boolean runVanillaSubFunctionChecked(
+            ResourceId fnId,
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim,
+            CompoundTag macroArgs
+    ) {
         ServerFunctionLibrary lib = this.activeGeneration.library();
-        if (lib == null) return;
+        if (lib == null) return true;
         Optional<CommandFunction<CommandSourceStack>> opt = lib.getFunction(toIdentifier(fnId));
         if (opt.isEmpty()) {
             state.lastSuccess = false;
             state.lastResult = 0;
-            return;
+            return true;
         }
         CommandFunction<CommandSourceStack> fn = opt.get();
         if (!hasAllRequiredMacroParams(fn, macroArgs)) {
+            state.hasReturned = true;
+            state.returnSuccess = false;
+            state.returnValue = 0;
             state.lastSuccess = false;
             state.lastResult = 0;
-            return;
+            return false;
         }
 
         CommandSourceStack css = Mc12111RuntimeOps.materializeSource(
@@ -1514,15 +1562,22 @@ public final class ServerJitManager implements CallSiteResolver {
             //? }
             Mc12111RuntimeOps.runSynchronouslyInFreshContext(level, state,
                     ctx -> ExecutionContext.queueInitialFunctionCall(ctx, inst, css, css.callback()));
+            return true;
         } catch (net.minecraft.commands.FunctionInstantiationException e) {
             // Expected Vanilla gameplay rejection (e.g. missing/unconvertible macro argument):
-            // mirror Vanilla FunctionCommand by failing silently without spamming server WARN logs.
+            // mirror Vanilla FunctionCommand by failing cleanly and propagating failure to store callbacks.
+            state.hasReturned = true;
+            state.returnSuccess = false;
+            state.returnValue = 0;
             state.lastSuccess = false;
             state.lastResult = 0;
+            return false;
         } catch (Throwable t) {
             LOGGER.warn("Vanilla fallback execution failed for {}: {}", fnId, t.toString());
+            return true;
         } finally {
             state.invalidateBlockCache();
+            state.invalidateCssCache();
         }
     }
 
@@ -1735,7 +1790,11 @@ public final class ServerJitManager implements CallSiteResolver {
         state.matExecutor = null;
         state.matLevel = null;
         state.invalidateBlockCache();
-        statePool.get().push(state);
+        state.invalidateCssCache();
+        ArrayDeque<JitExecState> pool = statePool.get();
+        if (pool.size() < 16) {
+            pool.push(state);
+        }
     }
 
     public List<FunctionSlot> topCompiledSlots(int limit) {
