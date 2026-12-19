@@ -1,0 +1,583 @@
+package com.mcfjit.fabric12111;
+
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
+import com.mcfjit.ir.model.ObjectiveKind;
+import com.mcfjit.ir.model.ResourceId;
+import com.mcfjit.ir.parser.PredicateLowerer;
+import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.codegen.HiddenClassLoader;
+import com.mcfjit.jit.codegen.PredicateBytecodeCompiler;
+import com.mcfjit.turbo.advancement.TriggerEvalCache;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.RegistryOps;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.tags.TagKey;
+import net.minecraft.util.Mth;
+import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.CampfireBlock;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.storage.loot.LootContext;
+import net.minecraft.world.level.storage.loot.LootParams;
+import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
+import net.minecraft.world.level.storage.loot.parameters.LootContextParams;
+import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
+import net.minecraft.world.phys.Vec3;
+import org.jetbrains.annotations.Nullable;
+
+import java.lang.invoke.MethodHandle;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
+import java.util.function.Predicate;
+
+/**
+ * Minecraft 1.21.11 runtime bridge backing all Orthogonal IR v2 predicate queries
+ * ({@code pred.*}, {@code query.predicate_eval_inline}) AND compiled {@code @e[predicate=<id>]}
+ * entity selector filters without constructing {@link LootParams}/{@link LootContext} per entity.
+ */
+public final class PredicateRuntimeBridge {
+
+    private static final PredicateBytecodeCompiler PRED_COMPILER = new PredicateBytecodeCompiler(ServerJitManager.ABI);
+
+    private static final ThreadLocal<BlockPos.MutableBlockPos> TL_POS =
+            ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
+    private static final ThreadLocal<JitExecState> TL_PRED_STATE =
+            ThreadLocal.withInitial(JitExecState::new);
+
+    // Per-reload caches (cleared cleanly in clearCaches() on /reload & server stop)
+    private static final ConcurrentHashMap<List<String>, ResolvedBiomeSet> BIOME_SET_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<PredicateLowerer.BlockSetSpec, ResolvedBlockSet> BLOCK_SET_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<PredicateLowerer.EntityTypeSpec, ResolvedEntityTypeSet> ENTITY_TYPE_SET_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Predicate<Entity>> ENTITY_NBT_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<List<String>, Optional<List<Holder<MobEffect>>>> EFFECT_LIST_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Optional<LootItemCondition>> INLINE_COND_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<ResourceId, CompiledNamedPredicate> SELECTOR_PRED_CACHE = new ConcurrentHashMap<>();
+
+    private static final AtomicLong SELECTOR_COMPILED_HITS = new AtomicLong(0);
+    private static final AtomicLong SELECTOR_VANILLA_FALLBACKS = new AtomicLong(0);
+
+    private PredicateRuntimeBridge() {}
+
+    public static void clearCaches() {
+        BIOME_SET_CACHE.clear();
+        BLOCK_SET_CACHE.clear();
+        ENTITY_TYPE_SET_CACHE.clear();
+        ENTITY_NBT_CACHE.clear();
+        EFFECT_LIST_CACHE.clear();
+        INLINE_COND_CACHE.clear();
+        SELECTOR_PRED_CACHE.clear();
+        TL_PRED_STATE.remove();
+    }
+
+    public static long selectorCompiledHits() { return SELECTOR_COMPILED_HITS.get(); }
+    public static long selectorVanillaFallbacks() { return SELECTOR_VANILLA_FALLBACKS.get(); }
+    public static int compiledSelectorPredicateCount() { return SELECTOR_PRED_CACHE.size(); }
+
+    // =========================================================================
+    // 1. COMPILED @e[predicate=<id>] / @e[predicate=!<id>] SELECTOR FILTER
+    // =========================================================================
+
+    public record SelectorPredicateFilter(ResourceId predId, boolean negated) {}
+
+    private enum NamedPredState {
+        MISSING,
+        COMPILED,
+        VANILLA_FALLBACK
+    }
+
+    private record CompiledNamedPredicate(
+            NamedPredState state,
+            @Nullable HiddenClassLoader.LoadedClass loadedClass,
+            @Nullable LootItemCondition vanillaCondition
+    ) {}
+
+    @Nullable
+    public static SelectorPredicateFilter tryParseSelectorPredicate(String rawVal) {
+        if (rawVal == null || rawVal.isEmpty()) return null;
+        boolean negated = rawVal.startsWith("!");
+        String idStr = negated ? rawVal.substring(1).trim() : rawVal.trim();
+        if (idStr.isEmpty() || idStr.startsWith("{") || idStr.startsWith("[")) {
+            return null;
+        }
+        try {
+            return new SelectorPredicateFilter(ResourceId.parse(idStr), negated);
+        } catch (RuntimeException ex) {
+            return null;
+        }
+    }
+
+    /**
+     * Evaluates {@code @e[predicate=<id>]} / {@code @e[predicate=!<id>]} against candidate {@code entity}.
+     * <p>
+     * Preserves 100% Vanilla MC 1.21.11 {@code EntitySelectorOptions} parity:
+     * <ul>
+     *   <li>If {@code entity.level()} is not a {@link ServerLevel} or predicate ID is missing,
+     *       returns {@code false} even when {@code negated == true}.</li>
+     *   <li>Evaluates with {@code THIS_ENTITY = entity} and {@code ORIGIN = entity.position()}
+     *       (matching {@code LootContextParamSets.SELECTOR}).</li>
+     * </ul>
+     */
+    public static boolean testSelectorPredicate(ServerLevel callerLevel, Entity entity, SelectorPredicateFilter filter) {
+        if (entity == null || !(entity.level() instanceof ServerLevel entityLevel)) {
+            return false;
+        }
+        CompiledNamedPredicate entry = SELECTOR_PRED_CACHE.get(filter.predId());
+        if (entry == null) {
+            entry = SELECTOR_PRED_CACHE.computeIfAbsent(filter.predId(),
+                    id -> compileNamedPredicateForSelector(entityLevel, id));
+        }
+        if (entry.state() == NamedPredState.MISSING) {
+            // Exact Vanilla EntitySelectorOptions parity: missing predicate returns false even if negated!
+            return false;
+        }
+        if (entry.state() == NamedPredState.COMPILED && entry.loadedClass() != null) {
+            JitExecState st = TL_PRED_STATE.get();
+            try {
+                MethodHandle mh = entry.loadedClass().entryHandle();
+                String dim = entityLevel.dimension().identifier().toString();
+                boolean res = (boolean) mh.invoke(st, entityLevel, entity,
+                        entity.getX(), entity.getY(), entity.getZ(), dim);
+                SELECTOR_COMPILED_HITS.incrementAndGet();
+                return filter.negated() != res;
+            } catch (Throwable t) {
+                // Fall through to Vanilla safety net
+            } finally {
+                st.invalidateBlockCache();
+            }
+        }
+        LootItemCondition cond = entry.vanillaCondition();
+        if (cond == null) return false;
+        SELECTOR_VANILLA_FALLBACKS.incrementAndGet();
+        LootParams params = new LootParams.Builder(entityLevel)
+                .withParameter(LootContextParams.THIS_ENTITY, entity)
+                .withParameter(LootContextParams.ORIGIN, entity.position())
+                .create(LootContextParamSets.SELECTOR);
+        LootContext ctx = new LootContext.Builder(params).create(Optional.empty());
+        ctx.pushVisitedElement(LootContext.createVisitedEntry(cond));
+        return filter.negated() != cond.test(ctx);
+    }
+
+    private static CompiledNamedPredicate compileNamedPredicateForSelector(ServerLevel level, ResourceId predId) {
+        Identifier mcId = Identifier.tryBuild(predId.namespace(), predId.path());
+        if (mcId == null) {
+            return new CompiledNamedPredicate(NamedPredState.MISSING, null, null);
+        }
+        ResourceKey<LootItemCondition> key = ResourceKey.create(Registries.PREDICATE, mcId);
+        Optional<Holder.Reference<LootItemCondition>> holderOpt = level.getServer()
+                .reloadableRegistries().lookup()
+                .lookup(Registries.PREDICATE)
+                .flatMap(reg -> reg.get(key));
+        if (holderOpt.isEmpty()) {
+            return new CompiledNamedPredicate(NamedPredState.MISSING, null, null);
+        }
+        LootItemCondition vanillaCond = holderOpt.get().value();
+        try {
+            ServerJitManager mgr = ServerJitManager.active();
+            RegistryOps<JsonElement> ops = RegistryOps.create(JsonOps.INSTANCE, level.registryAccess());
+            Function<String, String> resolver = idStr -> {
+                if (mgr != null) {
+                    String s = mgr.resolvePredicateJson(idStr);
+                    if (s != null) return s;
+                }
+                return encodeNamedPredicateFromServer(level, ops, idStr);
+            };
+            Map<String, ObjectiveKind> objKinds = mgr != null ? mgr.snapshotObjectiveKindsPublic() : Map.of();
+            PredicateLowerer.LowerResult lr = PredicateLowerer.lowerNamed(
+                    predId, resolver, objKinds, PredicateLowerer.ContextMode.COMMAND);
+            // If entire predicate fell back to a single ref/inline with zero native checks, use Vanilla directly!
+            if (lr.nativeLeafCount() == 0 && !lr.fullyNative()) {
+                return new CompiledNamedPredicate(NamedPredState.VANILLA_FALLBACK, null, vanillaCond);
+            }
+            HiddenClassLoader.LoadedClass loaded = PRED_COMPILER.compileAndLoad(predId.toString(), lr.expr());
+            return new CompiledNamedPredicate(NamedPredState.COMPILED, loaded, vanillaCond);
+        } catch (Throwable t) {
+            ServerJitManager.LOGGER.debug("Selector predicate {} falling back to Vanilla: {}", predId, t.toString());
+            return new CompiledNamedPredicate(NamedPredState.VANILLA_FALLBACK, null, vanillaCond);
+        }
+    }
+
+    @Nullable
+    static String encodeNamedPredicateFromServer(ServerLevel level, RegistryOps<JsonElement> ops, String idStr) {
+        try {
+            ResourceId rid = ResourceId.parse(idStr);
+            Identifier mcId = Identifier.tryBuild(rid.namespace(), rid.path());
+            if (mcId == null) return null;
+            ResourceKey<LootItemCondition> key = ResourceKey.create(Registries.PREDICATE, mcId);
+            Optional<Holder.Reference<LootItemCondition>> opt = level.getServer()
+                    .reloadableRegistries().lookup()
+                    .lookup(Registries.PREDICATE)
+                    .flatMap(reg -> reg.get(key));
+            if (opt.isEmpty()) return null;
+            DataResult<JsonElement> enc = LootItemCondition.DIRECT_CODEC.encodeStart(ops, opt.get().value());
+            return enc.result().map(JsonElement::toString).orElse(null);
+        } catch (RuntimeException ex) {
+            return null;
+        }
+    }
+
+    // =========================================================================
+    // 2. WORLD / GLOBAL PURE PREDICATE QUERIES (LICM-HOISTABLE!)
+    // =========================================================================
+
+    public static int predDayTime(ServerLevel level, Object periodObj) {
+        long dt = level.getOverworldClockTime();
+        long period = ((Number) periodObj).longValue();
+        if (period > 0L) {
+            dt = dt % period;
+        }
+        return (int) dt;
+    }
+
+    public static boolean predIsRaining(ServerLevel level) {
+        return level.isRaining();
+    }
+
+    public static boolean predIsThundering(ServerLevel level) {
+        return level.isThundering();
+    }
+
+    public static boolean predRandomChance(ServerLevel level, float chance) {
+        return level.getRandom().nextFloat() < chance;
+    }
+
+    public static int predRoundScaled(int val, float scale) {
+        return Math.round((float) val * scale);
+    }
+
+    // =========================================================================
+    // 3. LOCATION PREDICATE QUERIES (SHARES 16^3 CHUNK CACHE + TRIGGER EVAL CACHE)
+    // =========================================================================
+
+    private record ResolvedBiomeSet(
+            Set<ResourceKey<Biome>> biomeKeys,
+            List<TagKey<Biome>> biomeTags
+    ) {}
+
+    private static ResolvedBiomeSet resolveBiomeSet(List<String> specs) {
+        ResolvedBiomeSet cached = BIOME_SET_CACHE.get(specs);
+        if (cached != null) return cached;
+        return BIOME_SET_CACHE.computeIfAbsent(specs, list -> {
+            Set<ResourceKey<Biome>> keys = new HashSet<>();
+            List<TagKey<Biome>> tags = new ArrayList<>();
+            for (String s : list) {
+                if (s.startsWith("#")) {
+                    Identifier id = Identifier.tryParse(s.substring(1));
+                    if (id != null) tags.add(TagKey.create(Registries.BIOME, id));
+                } else {
+                    Identifier id = Identifier.tryParse(s);
+                    if (id != null) keys.add(ResourceKey.create(Registries.BIOME, id));
+                }
+            }
+            return new ResolvedBiomeSet(Set.copyOf(keys), List.copyOf(tags));
+        });
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean predBiomeMatches(ServerLevel level, double x, double y, double z, Object biomeSpecsObj) {
+        BlockPos.MutableBlockPos bp = TL_POS.get();
+        bp.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
+        TriggerEvalCache cache = TriggerEvalCache.current();
+        boolean loaded = (cache != null && cache.matchesLevel(level))
+                ? cache.isLoaded(level, bp)
+                : level.isLoaded(bp);
+        if (!loaded) return false;
+        Holder<Biome> biome = (cache != null && cache.matchesLevel(level))
+                ? cache.getBiome(level, bp)
+                : level.getBiome(bp);
+        ResolvedBiomeSet set = resolveBiomeSet((List<String>) biomeSpecsObj);
+        for (ResourceKey<Biome> key : set.biomeKeys()) {
+            if (biome.is(key)) return true;
+        }
+        List<TagKey<Biome>> tags = set.biomeTags();
+        for (int i = 0; i < tags.size(); i++) {
+            if (biome.is(tags.get(i))) return true;
+        }
+        return false;
+    }
+
+    record ResolvedBlockSet(
+            boolean matchAnyBlock,
+            Set<Block> blocks,
+            List<TagKey<Block>> tags,
+            Map<String, String> stateProps
+    ) {}
+
+    static ResolvedBlockSet resolveBlockSet(PredicateLowerer.BlockSetSpec spec) {
+        ResolvedBlockSet cached = BLOCK_SET_CACHE.get(spec);
+        if (cached != null) return cached;
+        return BLOCK_SET_CACHE.computeIfAbsent(spec, s -> {
+            // Note: an empty list paired with no tags represents an omitted block constraint ONLY
+            // when PredicateLowerer had no explicit `"blocks":[]` key (state-only wildcard).
+            // Any explicit sentinel/blank or unregistered entry in blockIds/blockTags disables
+            // matchAnyBlock so it matches NO blocks (false).
+            boolean any = s.blockIds().isEmpty() && s.blockTags().isEmpty();
+            Set<Block> blocks = new HashSet<>();
+            for (String idStr : s.blockIds()) {
+                if (idStr == null || idStr.isEmpty()) continue;
+                Identifier id = Identifier.tryParse(idStr);
+                if (id != null) {
+                    BuiltInRegistries.BLOCK.getOptional(id).ifPresent(blocks::add);
+                }
+            }
+            List<TagKey<Block>> tags = new ArrayList<>(s.blockTags().size());
+            for (String tagStr : s.blockTags()) {
+                if (tagStr == null || tagStr.isEmpty()) continue;
+                Identifier id = Identifier.tryParse(tagStr);
+                if (id != null) tags.add(TagKey.create(Registries.BLOCK, id));
+            }
+            return new ResolvedBlockSet(any, Set.copyOf(blocks), List.copyOf(tags), s.exactStateProps());
+        });
+    }
+
+    public static boolean predBlockMatches(
+            JitExecState state, ServerLevel level, double x, double y, double z, Object specObj
+    ) {
+        BlockState bs = Mc12111RuntimeOps.getBlockStateCachedPackage(state, level, Mth.floor(x), Mth.floor(y), Mth.floor(z));
+        if (bs == null) return false;
+        ResolvedBlockSet rbs = resolveBlockSet((PredicateLowerer.BlockSetSpec) specObj);
+        if (!rbs.matchAnyBlock()) {
+            boolean matched = rbs.blocks().contains(bs.getBlock());
+            if (!matched) {
+                List<TagKey<Block>> tags = rbs.tags();
+                for (int i = 0; i < tags.size(); i++) {
+                    if (bs.is(tags.get(i))) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched) return false;
+        }
+        if (!rbs.stateProps().isEmpty()) {
+            for (var e : rbs.stateProps().entrySet()) {
+                Property<?> prop = bs.getBlock().getStateDefinition().getProperty(e.getKey());
+                if (prop == null) return false;
+                Optional<?> parsed = prop.getValue(e.getValue());
+                if (parsed.isEmpty() || !Objects.equals(bs.getValue(prop), parsed.get())) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    public static int predLightLevel(ServerLevel level, double x, double y, double z) {
+        BlockPos.MutableBlockPos bp = TL_POS.get();
+        bp.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
+        TriggerEvalCache cache = TriggerEvalCache.current();
+        boolean loaded = (cache != null && cache.matchesLevel(level))
+                ? cache.isLoaded(level, bp)
+                : level.isLoaded(bp);
+        if (!loaded) return -1;
+        return level.getMaxLocalRawBrightness(bp);
+    }
+
+    public static boolean predCanSeeSky(ServerLevel level, double x, double y, double z) {
+        BlockPos.MutableBlockPos bp = TL_POS.get();
+        bp.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
+        return level.canSeeSky(bp);
+    }
+
+    public static boolean predIsSmokey(ServerLevel level, double x, double y, double z, boolean expected) {
+        BlockPos.MutableBlockPos bp = TL_POS.get();
+        bp.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
+        TriggerEvalCache cache = TriggerEvalCache.current();
+        boolean loaded = (cache != null && cache.matchesLevel(level))
+                ? cache.isLoaded(level, bp)
+                : level.isLoaded(bp);
+        return loaded && (CampfireBlock.isSmokeyPos(level, bp) == expected);
+    }
+
+    // =========================================================================
+    // 4. ENTITY PROPERTY PREDICATE QUERIES (ZERO LootContext ALLOCATION!)
+    // =========================================================================
+
+    private record ResolvedEntityTypeSet(
+            Set<EntityType<?>> types,
+            List<TagKey<EntityType<?>>> tags
+    ) {}
+
+    private static ResolvedEntityTypeSet resolveEntityTypeSet(PredicateLowerer.EntityTypeSpec spec) {
+        ResolvedEntityTypeSet cached = ENTITY_TYPE_SET_CACHE.get(spec);
+        if (cached != null) return cached;
+        return ENTITY_TYPE_SET_CACHE.computeIfAbsent(spec, s -> {
+            Set<EntityType<?>> types = new HashSet<>();
+            for (String t : s.entityTypes()) {
+                Identifier id = Identifier.tryParse(t);
+                if (id != null) BuiltInRegistries.ENTITY_TYPE.getOptional(id).ifPresent(types::add);
+            }
+            List<TagKey<EntityType<?>>> tags = new ArrayList<>(s.entityTypeTags().size());
+            for (String tag : s.entityTypeTags()) {
+                Identifier id = Identifier.tryParse(tag);
+                if (id != null) tags.add(TagKey.create(Registries.ENTITY_TYPE, id));
+            }
+            return new ResolvedEntityTypeSet(Set.copyOf(types), List.copyOf(tags));
+        });
+    }
+
+    public static boolean predEntityType(ServerLevel level, Entity exec, Object specObj) {
+        if (exec == null) return false;
+        ResolvedEntityTypeSet set = resolveEntityTypeSet((PredicateLowerer.EntityTypeSpec) specObj);
+        EntityType<?> actual = exec.getType();
+        if (set.types().contains(actual)) return true;
+        List<TagKey<EntityType<?>>> tags = set.tags();
+        for (int i = 0; i < tags.size(); i++) {
+            if (actual.builtInRegistryHolder().is(tags.get(i))) return true;
+        }
+        return false;
+    }
+
+    /** Exact MC 1.21.11 {@code EntityFlagsPredicate.matches(Entity)} parity for all 9 flags in one packed call. */
+    public static boolean predEntityFlags(Entity exec, int reqMask, int expMask) {
+        if (exec == null) return false;
+        if ((reqMask & PredicateLowerer.FLAG_ON_GROUND) != 0
+                && exec.onGround() != ((expMask & PredicateLowerer.FLAG_ON_GROUND) != 0)) return false;
+        if ((reqMask & PredicateLowerer.FLAG_ON_FIRE) != 0
+                && exec.isOnFire() != ((expMask & PredicateLowerer.FLAG_ON_FIRE) != 0)) return false;
+        if ((reqMask & PredicateLowerer.FLAG_SNEAKING) != 0
+                && exec.isCrouching() != ((expMask & PredicateLowerer.FLAG_SNEAKING) != 0)) return false;
+        if ((reqMask & PredicateLowerer.FLAG_SPRINTING) != 0
+                && exec.isSprinting() != ((expMask & PredicateLowerer.FLAG_SPRINTING) != 0)) return false;
+        if ((reqMask & PredicateLowerer.FLAG_SWIMMING) != 0
+                && exec.isSwimming() != ((expMask & PredicateLowerer.FLAG_SWIMMING) != 0)) return false;
+        if ((reqMask & PredicateLowerer.FLAG_FLYING) != 0) {
+            boolean isFlying = (exec instanceof LivingEntity le)
+                    && (le.isFallFlying() || (le instanceof Player p && p.getAbilities().flying));
+            if (isFlying != ((expMask & PredicateLowerer.FLAG_FLYING) != 0)) return false;
+        }
+        if ((reqMask & PredicateLowerer.FLAG_IN_WATER) != 0
+                && exec.isInWater() != ((expMask & PredicateLowerer.FLAG_IN_WATER) != 0)) return false;
+        if ((reqMask & PredicateLowerer.FLAG_FALL_FLYING) != 0 && exec instanceof LivingEntity le) {
+            if (le.isFallFlying() != ((expMask & PredicateLowerer.FLAG_FALL_FLYING) != 0)) return false;
+        }
+        if ((reqMask & PredicateLowerer.FLAG_BABY) != 0 && exec instanceof LivingEntity le) {
+            if (le.isBaby() != ((expMask & PredicateLowerer.FLAG_BABY) != 0)) return false;
+        }
+        return true;
+    }
+
+    /** Routes {@code entity_properties.nbt} through base-entity fast checks + {@code EntityNbtFilterBridge}. */
+    public static boolean predEntityNbt(Entity exec, String snbt) {
+        if (exec == null || snbt == null) return false;
+        Predicate<Entity> pred = ENTITY_NBT_CACHE.get(snbt);
+        if (pred == null) {
+            pred = ENTITY_NBT_CACHE.computeIfAbsent(snbt, Mc12111RuntimeOps::compileFastNbtPredicatePackage);
+        }
+        return pred.test(exec);
+    }
+
+    public static boolean predEntityDistance(Entity exec, double ox, double oy, double oz, Object specObj) {
+        if (exec == null) return false;
+        PredicateLowerer.DistanceSpec spec = (PredicateLowerer.DistanceSpec) specObj;
+        return spec.matches(ox, oy, oz, exec.getX(), exec.getY(), exec.getZ());
+    }
+
+    public static boolean predPlayerGamemode(Entity exec, int mask) {
+        if (!(exec instanceof ServerPlayer sp)) return false;
+        GameType gt = sp.gameMode();
+        if (gt == null) return false;
+        int bit = switch (gt) {
+            case SURVIVAL -> PredicateLowerer.GAMEMODE_SURVIVAL;
+            case CREATIVE -> PredicateLowerer.GAMEMODE_CREATIVE;
+            case ADVENTURE -> PredicateLowerer.GAMEMODE_ADVENTURE;
+            case SPECTATOR -> PredicateLowerer.GAMEMODE_SPECTATOR;
+        };
+        return (mask & bit) != 0;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean predEntityEffects(Entity exec, Object effectIdsObj) {
+        if (!(exec instanceof LivingEntity le)) return false;
+        List<String> ids = (List<String>) effectIdsObj;
+        Optional<List<Holder<MobEffect>>> optHolders = EFFECT_LIST_CACHE.get(ids);
+        if (optHolders == null) {
+            optHolders = EFFECT_LIST_CACHE.computeIfAbsent(ids, list -> {
+                List<Holder<MobEffect>> out = new ArrayList<>(list.size());
+                for (String s : list) {
+                    Identifier id = Identifier.tryParse(s);
+                    Optional<Holder.Reference<MobEffect>> opt = (id == null) ? Optional.empty() : BuiltInRegistries.MOB_EFFECT.get(id);
+                    if (opt.isEmpty()) {
+                        // Unregistered effect can never be present -> cache Optional.empty() in O(1)
+                        return Optional.empty();
+                    }
+                    out.add(opt.get());
+                }
+                return Optional.of(List.copyOf(out));
+            });
+        }
+        if (optHolders.isEmpty()) return false;
+        List<Holder<MobEffect>> holders = optHolders.get();
+        for (int i = 0; i < holders.size(); i++) {
+            if (!le.hasEffect(holders.get(i))) return false;
+        }
+        return true;
+    }
+
+    // =========================================================================
+    // 5. PER-LEAF HYBRID INLINE PREDICATE FALLBACK
+    // =========================================================================
+
+    public static boolean evalPredicateInline(
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            String leafJson
+    ) {
+        if (leafJson == null || leafJson.isEmpty()) return false;
+        Optional<LootItemCondition> opt = INLINE_COND_CACHE.get(leafJson);
+        if (opt == null) {
+            opt = INLINE_COND_CACHE.computeIfAbsent(leafJson, raw -> parseInlineCondition(level, raw));
+        }
+        if (opt.isEmpty()) return false;
+        LootParams params = new LootParams.Builder(level)
+                .withParameter(LootContextParams.ORIGIN, new Vec3(x, y, z))
+                .withOptionalParameter(LootContextParams.THIS_ENTITY, exec)
+                //? if >=26.4 {
+                .create(LootContextParamSets.COMMAND_PREDICATE);
+                //? } else {
+                //.create(LootContextParamSets.COMMAND);
+                //? }
+        LootContext ctx = new LootContext.Builder(params).create(Optional.empty());
+        LootItemCondition cond = opt.get();
+        ctx.pushVisitedElement(LootContext.createVisitedEntry(cond));
+        return cond.test(ctx);
+    }
+
+    private static Optional<LootItemCondition> parseInlineCondition(ServerLevel level, String raw) {
+        try {
+            RegistryOps<JsonElement> ops = RegistryOps.create(JsonOps.INSTANCE, level.registryAccess());
+            JsonElement elem = JsonParser.parseString(raw);
+            return LootItemCondition.DIRECT_CODEC.parse(ops, elem).result();
+        } catch (RuntimeException ex) {
+            // If raw was non-JSON SNBT (e.g. failed parse inside PredicateLowerer), normalize via PredicateLowerer first
+            try {
+                Object tree = PredicateLowerer.parseJsonOrSnbt(raw);
+                String json = PredicateLowerer.toJsonString(tree);
+                RegistryOps<JsonElement> ops = RegistryOps.create(JsonOps.INSTANCE, level.registryAccess());
+                JsonElement elem = JsonParser.parseString(json);
+                return LootItemCondition.DIRECT_CODEC.parse(ops, elem).result();
+            } catch (RuntimeException ignored) {
+                return Optional.empty();
+            }
+        }
+    }
+}

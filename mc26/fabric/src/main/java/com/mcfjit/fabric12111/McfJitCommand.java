@@ -1,0 +1,82 @@
+package com.mcfjit.fabric12111;
+
+import com.mojang.brigadier.CommandDispatcher;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.permissions.PermissionCheck;
+import net.minecraft.server.permissions.Permissions;
+
+import java.util.List;
+
+/**
+ * Operator control & telemetry command:
+ * {@code /mcfjit status | enable | disable | stats}.
+ */
+public final class McfJitCommand {
+
+    private McfJitCommand() {}
+
+    public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
+        dispatcher.register(
+                Commands.literal("mcfjit")
+                        .requires(Commands.hasPermission(new PermissionCheck.Require(Permissions.COMMANDS_GAMEMASTER)))
+                        .then(Commands.literal("status").executes(ctx -> status(ctx.getSource())))
+                        .then(Commands.literal("enable").executes(ctx -> setEnabled(ctx.getSource(), true)))
+                        .then(Commands.literal("disable").executes(ctx -> setEnabled(ctx.getSource(), false)))
+                        .then(Commands.literal("stats").executes(ctx -> stats(ctx.getSource())))
+        );
+    }
+
+    private static int status(CommandSourceStack src) {
+        ServerJitManager mgr = ServerJitManager.getOrCreate(src.getServer());
+        String msg = String.format(
+                "[mcf-jit] enabled=%s | loadedSources=%d | compiled=%d | pendingAsync=%d | failures=%d | reloads=%d | " +
+                        "entries=%d (jit=%d, tier0=%d) | opaqueFallbacks=%d | macroFastDispatches=%d | compileMs=%.2f",
+                mgr.isEnabled(),
+                mgr.rawSourceCount(),
+                mgr.compiledCount(),
+                mgr.pendingAsyncCompiles(),
+                mgr.compileFailures(),
+                mgr.reloadCount(),
+                mgr.totalEntryInvocations(),
+                mgr.jitEntryInvocations(),
+                mgr.tier0VanillaInvocations(),
+                mgr.opaqueFallbackCount(),
+                mgr.macroTemplateFastDispatches(),
+                mgr.totalCompileNanos() / 1_000_000.0
+        );
+        src.sendSuccess(() -> Component.literal(msg), false);
+        return mgr.compiledCount();
+    }
+
+    private static int setEnabled(CommandSourceStack src, boolean enable) {
+        ServerJitManager mgr = ServerJitManager.getOrCreate(src.getServer());
+        mgr.setEnabled(enable);
+        McfJitPredicateFastPathProvider.INSTANCE.setEnabled(enable);
+        src.sendSuccess(() -> Component.literal("[mcf-jit] JIT execution " + (enable ? "ENABLED" : "DISABLED")), true);
+        return 1;
+    }
+
+    private static int stats(CommandSourceStack src) {
+        ServerJitManager mgr = ServerJitManager.getOrCreate(src.getServer());
+        List<ServerJitManager.FunctionSlot> top = mgr.topCompiledSlots(15);
+        StringBuilder sb = new StringBuilder();
+        sb.append(String.format(
+                "[mcf-jit stats] compiled=%d/%d | pendingAsync=%d | compileMs=%.2f | jitEntries=%d | opaque=%d | macroFast=%d",
+                mgr.compiledCount(), mgr.rawSourceCount(),
+                mgr.pendingAsyncCompiles(),
+                mgr.totalCompileNanos() / 1_000_000.0,
+                mgr.jitEntryInvocations(),
+                mgr.opaqueFallbackCount(),
+                mgr.macroTemplateFastDispatches()
+        ));
+        for (ServerJitManager.FunctionSlot s : top) {
+            sb.append(String.format("\n  - %s (%s): calls=%d",
+                    s.id, s.isMacro ? "MACRO" : "PLAIN", s.invocations.get()));
+        }
+        String out = sb.toString();
+        src.sendSuccess(() -> Component.literal(out), false);
+        return top.size();
+    }
+}

@@ -1,0 +1,28 @@
+package com.mcfjit.turbo.advancement;
+
+import net.minecraft.advancements.triggers.SimpleCriterionTrigger;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.PlayerAdvancements;
+
+/**
+ * Per-{@link SimpleCriterionTrigger} secondary inverted index synchronized with
+ * listener registration, unregistration, and reload clearing.
+ */
+public interface TriggerIndex<T extends SimpleCriterionTrigger.SimpleInstance> {
+
+    String triggerName();
+
+    void addListener(PlayerAdvancements playerAdvancements, TriggerEntry<T> listener);
+
+    void removeListener(PlayerAdvancements playerAdvancements, TriggerEntry<T> listener);
+
+    void removeAllListeners(PlayerAdvancements playerAdvancements);
+
+    default void onAdvancementCompleted(PlayerAdvancements playerAdvancements, Identifier advancementId) {
+    }
+
+    default void onAdvancementRevoked(PlayerAdvancements playerAdvancements, Identifier advancementId) {
+    }
+
+    IndexCoverageSnapshot coverageSnapshot();
+}

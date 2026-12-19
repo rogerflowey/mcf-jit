@@ -300,11 +300,15 @@ public final class PredicateLowerer {
         if (node instanceof List<?> list) {
             return lowerTermList(list, true, node, namedRoot, st, refDepth, nestDepth);
         }
+        // MC 26.3+ inline named predicate reference `"namespace:path"` (Holder.Reference encoded as String)
+        if (node instanceof String refStr && !refStr.isEmpty() && !refStr.startsWith("#")) {
+            return lowerReferenceByName(refStr, node, namedRoot, st, refDepth, nestDepth);
+        }
         if (!(node instanceof Map<?, ?> rawMap)) {
             return st.fallbackInlineNode(node, namedRoot);
         }
         Map<String, Object> map = (Map<String, Object>) rawMap;
-        Object condObj = map.get("condition");
+        Object condObj = map.containsKey("condition") ? map.get("condition") : map.get("type");
         if (!(condObj instanceof String condRaw) || condRaw.isEmpty()) {
             return st.fallbackInlineNode(map, namedRoot);
         }
@@ -326,17 +330,25 @@ public final class PredicateLowerer {
     }
 
     private static Expr lowerAllOf(Map<String, Object> map, ResourceId namedRoot, State st, int refDepth, int nestDepth) {
-        if (!(map.get("terms") instanceof List<?> terms)) {
-            return st.fallbackInlineNode(map, namedRoot);
+        Object termsObj = map.get("terms");
+        if (termsObj instanceof List<?> terms) {
+            return lowerTermList(terms, true, map, namedRoot, st, refDepth, nestDepth);
         }
-        return lowerTermList(terms, true, map, namedRoot, st, refDepth, nestDepth);
+        if (termsObj instanceof Map<?, ?> || (termsObj instanceof String s && !s.isEmpty() && !s.startsWith("#"))) {
+            return lowerTermList(List.of(termsObj), true, map, namedRoot, st, refDepth, nestDepth);
+        }
+        return st.fallbackInlineNode(map, namedRoot);
     }
 
     private static Expr lowerAnyOf(Map<String, Object> map, ResourceId namedRoot, State st, int refDepth, int nestDepth) {
-        if (!(map.get("terms") instanceof List<?> terms)) {
-            return st.fallbackInlineNode(map, namedRoot);
+        Object termsObj = map.get("terms");
+        if (termsObj instanceof List<?> terms) {
+            return lowerTermList(terms, false, map, namedRoot, st, refDepth, nestDepth);
         }
-        return lowerTermList(terms, false, map, namedRoot, st, refDepth, nestDepth);
+        if (termsObj instanceof Map<?, ?> || (termsObj instanceof String s && !s.isEmpty() && !s.startsWith("#"))) {
+            return lowerTermList(List.of(termsObj), false, map, namedRoot, st, refDepth, nestDepth);
+        }
+        return st.fallbackInlineNode(map, namedRoot);
     }
 
     /**
@@ -416,11 +428,15 @@ public final class PredicateLowerer {
         if (!(map.get("name") instanceof String nameRaw) || nameRaw.isEmpty()) {
             return st.fallbackInlineNode(map, namedRoot);
         }
+        return lowerReferenceByName(nameRaw, map, namedRoot, st, refDepth, nestDepth);
+    }
+
+    private static Expr lowerReferenceByName(String nameRaw, Object rawNode, ResourceId namedRoot, State st, int refDepth, int nestDepth) {
         ResourceId targetId;
         try {
             targetId = ResourceId.parse(nameRaw);
         } catch (RuntimeException ex) {
-            return st.fallbackInlineNode(map, namedRoot);
+            return st.fallbackInlineNode(rawNode, namedRoot);
         }
         if (st.resolver == null || refDepth >= MAX_REF_DEPTH
                 || nestDepth >= MAX_NESTING_DEPTH
@@ -450,6 +466,12 @@ public final class PredicateLowerer {
     // ---- World / Global Pure Checks (Hoistable by LicmPass!) ----
 
     private static Expr lowerTimeCheck(Map<String, Object> map, ResourceId namedRoot, State st) {
+        if (map.containsKey("clock")) {
+            Object clkObj = map.get("clock");
+            if (!(clkObj instanceof String clkStr) || !("minecraft:overworld".equals(clkStr) || "overworld".equals(clkStr))) {
+                return st.fallbackInlineNode(map, namedRoot);
+            }
+        }
         Object valObj = map.get("value");
         if (valObj == null) {
             return st.fallbackInlineNode(map, namedRoot);
