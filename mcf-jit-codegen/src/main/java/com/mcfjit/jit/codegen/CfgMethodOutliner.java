@@ -1096,6 +1096,8 @@ final class CfgMethodOutliner {
                     w.set(u.presentMaskVar); w.set(u.dirtyMaskVar);
                 } else if (sc.slot().holder() instanceof ScoreHolder.SelfEntity) {
                     r.set(u.ctxExec);
+                } else if (sc.slot().holder() instanceof ScoreHolder.Selected) {
+                    r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
                 }
             } else if (target instanceof StateLoc.EntityField ef) {
                 collectEntityRefReads(ef.entity(), u, r);
@@ -1130,6 +1132,9 @@ final class CfgMethodOutliner {
                 ScoreSlot slot = (ScoreSlot) ((Expr.Const) ii.args().get(0)).value();
                 int pIdx = u.lf.promotedIndexOf(slot);
                 if (slot.holder() instanceof ScoreHolder.SelfEntity) r.set(u.ctxExec);
+                else if (slot.holder() instanceof ScoreHolder.Selected) {
+                    r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+                }
                 if (pIdx >= 0) {
                     r.set(u.promotedVar(pIdx)); r.set(u.presentMaskVar); r.set(u.dirtyMaskVar);
                     if (!name.equals("score.get") && !name.equals("score.enable")) {
@@ -1140,6 +1145,9 @@ final class CfgMethodOutliner {
                     ScoreSlot slotB = (ScoreSlot) ((Expr.Const) ii.args().get(1)).value();
                     int pIdxB = u.lf.promotedIndexOf(slotB);
                     if (slotB.holder() instanceof ScoreHolder.SelfEntity) r.set(u.ctxExec);
+                    else if (slotB.holder() instanceof ScoreHolder.Selected) {
+                        r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+                    }
                     if (pIdxB >= 0) {
                         r.set(u.promotedVar(pIdxB)); r.set(u.presentMaskVar); r.set(u.dirtyMaskVar);
                         w.set(u.promotedVar(pIdxB)); w.set(u.presentMaskVar); w.set(u.dirtyMaskVar);
@@ -1294,6 +1302,8 @@ final class CfgMethodOutliner {
                 else r.set(u.promotedVar(pIdx));
             } else if (sc.slot().holder() instanceof ScoreHolder.SelfEntity) {
                 r.set(u.ctxExec);
+            } else if (sc.slot().holder() instanceof ScoreHolder.Selected) {
+                r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
             }
         } else if (loc instanceof StateLoc.EntityField ef) {
             collectEntityRefReads(ef.entity(), u, r);

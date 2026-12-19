@@ -80,6 +80,12 @@ public class ArchV2CodegenTest {
         public static boolean setEntityScoreChecked(MockWorld level, MockEntity e, String o, int v) { return MockRuntimeOps.setEntityScoreChecked(level, e, o, v); }
         public static int resetEntityScore(MockWorld level, MockEntity e, String o) { return MockRuntimeOps.resetEntityScore(level, e, o); }
         public static int enableEntityTrigger(MockWorld level, MockEntity e, String o) { return MockRuntimeOps.enableEntityTrigger(level, e, o); }
+        public static boolean hasSelectedScore(MockWorld level, MockEntity e, double x, double y, double z, Object sel, String o) {
+            return MockRuntimeOps.hasSelectedScore(level, e, x, y, z, sel, o);
+        }
+        public static int getSelectedScore(MockWorld level, MockEntity e, double x, double y, double z, Object sel, String o) {
+            return MockRuntimeOps.getSelectedScore(level, e, x, y, z, sel, o);
+        }
         public static boolean isObjectiveWritable(MockWorld level, String o) { return MockRuntimeOps.isObjectiveWritable(level, o); }
         public static void scoreOpComplex(JitExecState s, MockWorld l, MockEntity e, double x, double y, double z,
                                           Object d, int op, Object rhs, Object[] ma, Object pn) {

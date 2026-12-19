@@ -1178,29 +1178,61 @@ public final class ExprBytecodeEmitter {
 
     public static void emitHasScoreSlot(EmitTargetContext c, ScoreSlot slot) {
         MethodVisitor mv = c.mv();
-        mv.visitVarInsn(ALOAD, c.levelSlot());
-        if (slot.holder() instanceof ScoreHolder.Named n) {
-            emitConstDynamic(mv, c.pool().add(n.name()), "Ljava/lang/String;");
-            emitConstDynamic(mv, c.pool().add(slot.objective()), "Ljava/lang/String;");
-            RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.HAS_NAMED_SCORE);
-        } else {
-            mv.visitVarInsn(ALOAD, c.executorSlot());
-            emitConstDynamic(mv, c.pool().add(slot.objective()), "Ljava/lang/String;");
-            RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.HAS_ENTITY_SCORE);
+        switch (slot.holder()) {
+            case ScoreHolder.Named n -> {
+                mv.visitVarInsn(ALOAD, c.levelSlot());
+                emitConstDynamic(mv, c.pool().add(n.name()), "Ljava/lang/String;");
+                emitConstDynamic(mv, c.pool().add(slot.objective()), "Ljava/lang/String;");
+                RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.HAS_NAMED_SCORE);
+            }
+            case ScoreHolder.SelfEntity ignored -> {
+                mv.visitVarInsn(ALOAD, c.levelSlot());
+                mv.visitVarInsn(ALOAD, c.executorSlot());
+                emitConstDynamic(mv, c.pool().add(slot.objective()), "Ljava/lang/String;");
+                RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.HAS_ENTITY_SCORE);
+            }
+            case ScoreHolder.Selected sel -> {
+                mv.visitVarInsn(ALOAD, c.levelSlot());
+                mv.visitVarInsn(ALOAD, c.executorSlot());
+                mv.visitVarInsn(DLOAD, c.xSlot());
+                mv.visitVarInsn(DLOAD, c.ySlot());
+                mv.visitVarInsn(DLOAD, c.zSlot());
+                emitConstDynamic(mv, c.pool().add(sel.selector()), "Ljava/lang/Object;");
+                emitConstDynamic(mv, c.pool().add(slot.objective()), "Ljava/lang/String;");
+                RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.HAS_SELECTED_SCORE);
+            }
+            case ScoreHolder.MacroHolder mh ->
+                    throw new UnsupportedOperationException("MacroHolder must not reach direct scalar score read: " + mh);
         }
     }
 
     public static void emitReadScoreSlot(EmitTargetContext c, ScoreSlot slot) {
         MethodVisitor mv = c.mv();
-        mv.visitVarInsn(ALOAD, c.levelSlot());
-        if (slot.holder() instanceof ScoreHolder.Named n) {
-            emitConstDynamic(mv, c.pool().add(n.name()), "Ljava/lang/String;");
-            emitConstDynamic(mv, c.pool().add(slot.objective()), "Ljava/lang/String;");
-            RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.GET_NAMED_SCORE);
-        } else {
-            mv.visitVarInsn(ALOAD, c.executorSlot());
-            emitConstDynamic(mv, c.pool().add(slot.objective()), "Ljava/lang/String;");
-            RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.GET_ENTITY_SCORE);
+        switch (slot.holder()) {
+            case ScoreHolder.Named n -> {
+                mv.visitVarInsn(ALOAD, c.levelSlot());
+                emitConstDynamic(mv, c.pool().add(n.name()), "Ljava/lang/String;");
+                emitConstDynamic(mv, c.pool().add(slot.objective()), "Ljava/lang/String;");
+                RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.GET_NAMED_SCORE);
+            }
+            case ScoreHolder.SelfEntity ignored -> {
+                mv.visitVarInsn(ALOAD, c.levelSlot());
+                mv.visitVarInsn(ALOAD, c.executorSlot());
+                emitConstDynamic(mv, c.pool().add(slot.objective()), "Ljava/lang/String;");
+                RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.GET_ENTITY_SCORE);
+            }
+            case ScoreHolder.Selected sel -> {
+                mv.visitVarInsn(ALOAD, c.levelSlot());
+                mv.visitVarInsn(ALOAD, c.executorSlot());
+                mv.visitVarInsn(DLOAD, c.xSlot());
+                mv.visitVarInsn(DLOAD, c.ySlot());
+                mv.visitVarInsn(DLOAD, c.zSlot());
+                emitConstDynamic(mv, c.pool().add(sel.selector()), "Ljava/lang/Object;");
+                emitConstDynamic(mv, c.pool().add(slot.objective()), "Ljava/lang/String;");
+                RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.GET_SELECTED_SCORE);
+            }
+            case ScoreHolder.MacroHolder mh ->
+                    throw new UnsupportedOperationException("MacroHolder must not reach direct scalar score read: " + mh);
         }
     }
 
