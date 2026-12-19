@@ -3,8 +3,13 @@
   "id": "mcf_jit",
   "version": "${version}",
   "name": "MCF-JIT",
-  "description": "Tiered JVM bytecode JIT compiler for Minecraft .mcfunction datapacks (Orthogonal IR v2, 1.21.11)",
-  "authors": ["MCF-JIT"],
+  "description": "Tiered JVM bytecode JIT compiler for Minecraft .mcfunction datapacks and predicates (Orthogonal IR v2, bundles Datapack Turbo).",
+  "authors": ["rogerflowey"],
+  "contact": {
+    "homepage": "https://github.com/rogerflowey/mcf-jit",
+    "sources": "https://github.com/rogerflowey/mcf-jit",
+    "issues": "https://github.com/rogerflowey/mcf-jit/issues"
+  },
   "license": "MIT",
   "environment": "*",
   "entrypoints": {

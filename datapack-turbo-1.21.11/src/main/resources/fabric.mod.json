@@ -4,7 +4,12 @@
   "version": "${version}",
   "name": "Datapack Turbo",
   "description": "Zero-JIT runtime optimizations for Minecraft datapacks: live entity secondary indices, advancement trigger inverted indices, and selective entity NBT serialization.",
-  "authors": ["MCF-JIT"],
+  "authors": ["rogerflowey"],
+  "contact": {
+    "homepage": "https://github.com/rogerflowey/mcf-jit",
+    "sources": "https://github.com/rogerflowey/mcf-jit",
+    "issues": "https://github.com/rogerflowey/mcf-jit/issues"
+  },
   "license": "MIT",
   "environment": "*",
   "entrypoints": {
