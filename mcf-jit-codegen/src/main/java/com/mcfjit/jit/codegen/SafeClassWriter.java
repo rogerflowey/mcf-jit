@@ -1,0 +1,31 @@
+package com.mcfjit.jit.codegen;
+
+import org.objectweb.asm.ClassWriter;
+
+/**
+ * {@link ClassWriter} with {@code COMPUTE_FRAMES} that gracefully falls back to {@code java/lang/Object}
+ * when computing common superclasses for version-specific target types not loaded on the compiler classpath
+ * (e.g. {@code net.minecraft.*} descriptors in cross-version tests), while NEVER swallowing
+ * {@link VirtualMachineError} ({@link OutOfMemoryError}, {@link StackOverflowError}, etc.).
+ */
+final class SafeClassWriter extends ClassWriter {
+
+    SafeClassWriter() {
+        super(ClassWriter.COMPUTE_FRAMES);
+    }
+
+    @Override
+    protected String getCommonSuperClass(String type1, String type2) {
+        if (type1.equals(type2)) {
+            return type1;
+        }
+        try {
+            return super.getCommonSuperClass(type1, type2);
+        } catch (VirtualMachineError vme) {
+            throw vme;
+        } catch (Throwable ignored) {
+            // Handles ClassNotFoundException / TypeNotPresentException / NoClassDefFoundError / LinkageError
+            return "java/lang/Object";
+        }
+    }
+}

@@ -22,10 +22,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -131,6 +133,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
     private final Object installLock = new Object();
     private final Object executorLock = new Object();
     private final Object pendingMonitor = new Object();
+    private final BlockingQueue<Runnable> compileQueue = new LinkedBlockingQueue<>();
     private final AtomicLong generationSeq = new AtomicLong(0);
     private volatile PackGeneration activeGeneration;
     private volatile ExecutorService compilerExecutor;
@@ -283,6 +286,21 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
         }
     }
 
+    private static final class QueuedCompileTask implements Runnable {
+        final long generationId;
+        final Runnable body;
+
+        QueuedCompileTask(long generationId, Runnable body) {
+            this.generationId = generationId;
+            this.body = body;
+        }
+
+        @Override
+        public void run() {
+            body.run();
+        }
+    }
+
     private ExecutorService getOrCreateCompilerExecutor() {
         if (closed) return null;
         ExecutorService exec = this.compilerExecutor;
@@ -291,15 +309,32 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             if (closed) return null;
             exec = this.compilerExecutor;
             if (exec == null) {
-                exec = Executors.newSingleThreadExecutor(r -> {
-                    Thread t = new Thread(r, "mcf-jit-compiler");
-                    t.setDaemon(true);
-                    t.setPriority(Thread.MIN_PRIORITY);
-                    return t;
-                });
+                exec = new ThreadPoolExecutor(
+                        1, 1, 0L, TimeUnit.MILLISECONDS,
+                        compileQueue,
+                        r -> {
+                            Thread t = new Thread(r, "mcf-jit-compiler");
+                            t.setDaemon(true);
+                            t.setPriority(Thread.MIN_PRIORITY);
+                            return t;
+                        });
                 this.compilerExecutor = exec;
             }
             return exec;
+        }
+    }
+
+    private void drainStaleQueuedCompiles(long minKeepGenerationId) {
+        List<Runnable> drained = new ArrayList<>();
+        compileQueue.drainTo(drained);
+        for (Runnable r : drained) {
+            if (r instanceof QueuedCompileTask task && task.generationId < minKeepGenerationId) {
+                asyncCompilesDiscarded.incrementAndGet();
+                finishPendingAsync();
+            } else if (!compileQueue.offer(r)) {
+                asyncCompilesDiscarded.incrementAndGet();
+                finishPendingAsync();
+            }
         }
     }
 
@@ -355,23 +390,33 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
 
     @Override
     public MutableCallSite resolveTagCallSite(ResourceId tagId) {
-        return tagCallSites.computeIfAbsent(tagId, id -> {
+        MutableCallSite existing = tagCallSites.get(tagId);
+        if (existing != null) return existing;
+        synchronized (installLock) {
+            existing = tagCallSites.get(tagId);
+            if (existing != null) return existing;
             MutableCallSite mcs = new MutableCallSite(abi.plainMethodType());
-            MethodHandle dispatch = boundTagHandle(id);
+            MethodHandle dispatch = boundTagHandle(tagId);
             mcs.setTarget(activeGeneration.switchPoint().guardWithTest(dispatch, dispatch));
+            tagCallSites.put(tagId, mcs);
             return mcs;
-        });
+        }
     }
 
     private FunctionSlot getOrCreateSlot(ResourceId id, boolean isMacro) {
         Map<ResourceId, FunctionSlot> map = isMacro ? macroSlots : plainSlots;
-        return map.computeIfAbsent(id, key -> {
+        FunctionSlot existing = map.get(id);
+        if (existing != null) return existing;
+        synchronized (installLock) {
+            existing = map.get(id);
+            if (existing != null) return existing;
             MethodType mt = isMacro ? abi.macroMethodType() : abi.plainMethodType();
-            FunctionSlot slot = new FunctionSlot(key, isMacro, mt);
-            MethodHandle tramp = isMacro ? boundMacroTrampoline(key) : boundPlainTrampoline(key);
+            FunctionSlot slot = new FunctionSlot(id, isMacro, mt);
+            MethodHandle tramp = isMacro ? boundMacroTrampoline(id) : boundPlainTrampoline(id);
             slot.callSite.setTarget(activeGeneration.switchPoint().guardWithTest(tramp, tramp));
+            map.put(id, slot);
             return slot;
-        });
+        }
     }
 
     private MethodHandle boundPlainTrampoline(ResourceId id) {
@@ -533,13 +578,21 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
         }
         pendingAsyncCompiles.incrementAndGet();
         try {
-            exec.execute(() -> {
+            exec.execute(new QueuedCompileTask(submittedGen.generationId(), () -> {
                 try {
                     if (closed || activeGeneration.generationId() != submittedGen.generationId()) {
                         asyncCompilesDiscarded.incrementAndGet();
                         return;
                     }
                     compileAndInstall(slot, fn, submittedGen, Tier.TIER_1_COMPILED, true);
+                } catch (VirtualMachineError vme) {
+                    synchronized (installLock) {
+                        if (!closed && activeGeneration.generationId() == submittedGen.generationId()
+                                && slot.compilingGeneration == submittedGen.generationId()) {
+                            slot.tier.compareAndSet(Tier.TIER_1_COMPILING, Tier.TIER_0_INTERPRETED);
+                        }
+                    }
+                    throw vme;
                 } catch (Throwable t) {
                     synchronized (installLock) {
                         if (!closed && activeGeneration.generationId() == submittedGen.generationId()
@@ -551,7 +604,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
                 } finally {
                     finishPendingAsync();
                 }
-            });
+            }));
         } catch (RejectedExecutionException rejected) {
             synchronized (installLock) {
                 if (activeGeneration.generationId() == submittedGen.generationId()
@@ -643,6 +696,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             if (!toSync.isEmpty()) {
                 MutableCallSite.syncAll(toSync.toArray(new MutableCallSite[0]));
             }
+            drainStaleQueuedCompiles(newGen.generationId());
         }
         SwitchPoint.invalidateAll(new SwitchPoint[]{oldSp});
     }

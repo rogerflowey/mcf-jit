@@ -1,0 +1,617 @@
+package com.mcfjit.runtime;
+
+import com.mcfjit.ir.analysis.EffectSummary;
+import com.mcfjit.ir.interp.MockEntity;
+import com.mcfjit.ir.interp.MockWorld;
+import com.mcfjit.ir.interp.VanillaReferenceInterpreter;
+import com.mcfjit.ir.model.*;
+import com.mcfjit.ir.parser.McFunctionParser;
+import com.mcfjit.jit.abi.BridgeDomain;
+import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.MockRuntimeOps;
+import com.mcfjit.jit.abi.RuntimeAbiSpec;
+import com.mcfjit.jit.codegen.HiddenClassLoader;
+import org.junit.jupiter.api.Test;
+
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.SwitchPoint;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Comprehensive verification of {@link TieredCallSiteRuntime} and {@link BoundedLruCache} (ADR-4 &amp; ADR-7):
+ * <ul>
+ *   <li>Lazy promotion with ZERO eager {@code /reload} parsing/compilation + Tier-2 hot-swap</li>
+ *   <li>Async mega-function compilation + immediate stale-queue draining on {@code /reload}</li>
+ *   <li>Race-free concurrent slot creation vs {@code /reload} (zero ghost slots or stale SwitchPoints)</li>
+ *   <li>3-state {@link ExecOutcome} semantics (mid-exec failure NEVER double-executes in Tier-0)</li>
+ *   <li>{@link VirtualMachineError} transparency (NEVER swallowed!)</li>
+ *   <li>Runtime assumption deoptimization ({@link TieredCallSiteRuntime#invalidateAssumption(String)})</li>
+ *   <li>{@link BoundedLruCache} eviction, {@link JitExecState#scrub()} pooling, and deterministic {@link TieredCallSiteRuntime#close()}</li>
+ * </ul>
+ */
+public class TieredCallSiteRuntimeTest {
+
+    public static final class FaultyBridge {
+        public static void explodeMidExec(JitExecState state, MockWorld level) {
+            level.setScore("#partial", "s", level.getScore("#partial", "s") + 1);
+            throw new IllegalStateException("mid-exec-boom");
+        }
+
+        public static void triggerOom(JitExecState state, MockWorld level) {
+            throw new OutOfMemoryError("synthetic-oom");
+        }
+    }
+
+    private static Tier0FallbackInvoker<MockWorld, MockEntity> mockFallback(AtomicReference<IrPack> packRef, AtomicInteger calls) {
+        return (fnId, isMacro, state, world, exec, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs) -> {
+            calls.incrementAndGet();
+            IrPack pack = packRef.get();
+            if (pack == null || pack.function(fnId) == null) return;
+            Map<String, Object> named = Map.of();
+            if (isMacro && macroArgs != null) {
+                IrFunction fn = pack.function(fnId);
+                Map<String, Object> m = new LinkedHashMap<>();
+                for (int i = 0; i < fn.params().size() && i < macroArgs.length; i++) {
+                    m.put(fn.params().get(i).name(), macroArgs[i]);
+                }
+                named = m;
+            }
+            VanillaReferenceInterpreter.ExecResult res = new VanillaReferenceInterpreter(pack).execute(
+                    fnId, world, exec, x, y, z, yaw, pitch, dim, AnchorKind.fromFlagBit(ctxFlags), named,
+                    new VanillaReferenceInterpreter.ExecConfig(Math.max(0, state.remainingQuota), Math.max(0, state.remainingForks)));
+            state.remainingQuota -= res.commandsExecuted();
+            state.remainingForks -= res.forksConsumed();
+            state.hasReturned = res.hasReturned();
+            state.returnSuccess = res.returnSuccess();
+            state.returnValue = res.returnValue();
+        };
+    }
+
+    private static String buildMegaSource(int lines, int marker) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("scoreboard players set #acc mega 0\n");
+        for (int i = 1; i <= lines; i++) {
+            sb.append("execute if score #acc mega matches -1000000..1000000 run scoreboard players add #acc mega ")
+                    .append((i % 3) + 1).append("\n");
+        }
+        sb.append("scoreboard players set #ver mega ").append(marker).append("\n");
+        return sb.toString();
+    }
+
+    // ---- 1. Lazy Promotion, Zero Eager /reload Compile & Tier-2 Hot-Swap ----
+
+    @Test
+    void lazyPromotionHasZeroEagerReloadCompileAndSupportsTier2HotSwap() throws Throwable {
+        IrPack packV1 = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("s")
+                .function("demo:cold", "scoreboard players set #cold s 1\n")
+                .function("demo:callee", "scoreboard players set #x s 10\n")
+                .function("demo:caller", "function demo:callee\n")
+                .build();
+        AtomicReference<IrPack> packRef = new AtomicReference<>(packV1);
+        AtomicInteger loadClosureCalls = new AtomicInteger(0);
+        AtomicInteger fallbackCalls = new AtomicInteger(0);
+
+        LazyFunctionProvider spyProvider = new LazyFunctionProvider() {
+            final LazyFunctionProvider delegate = LazyFunctionProvider.fromStaticPack(packV1);
+            @Override public int estimateOpCount(ResourceId fnId) { return delegate.estimateOpCount(fnId); }
+            @Override public List<ResourceId> resolveTagTargets(ResourceId tagId) { return delegate.resolveTagTargets(tagId); }
+            @Override public Map<String, ObjectiveKind> snapshotObjectiveKinds() { return delegate.snapshotObjectiveKinds(); }
+            @Override public Optional<IrPack> loadClosurePack(ResourceId rootId, boolean expectMacro, Map<String, ObjectiveKind> objKinds) {
+                loadClosureCalls.incrementAndGet();
+                return delegate.loadClosurePack(rootId, expectMacro, objKinds);
+            }
+        };
+
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+                .tier1Threshold(3)
+                .verifyBytecodeOnCompile(true)
+                .build();
+
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, spyProvider, mockFallback(packRef, fallbackCalls))) {
+            // ZERO eager parsing/compiling at construction!
+            assertEquals(0, loadClosureCalls.get());
+            assertEquals(0, rt.compiledCount());
+
+            ResourceId callerId = ResourceId.parse("demo:caller");
+            ResourceId calleeId = ResourceId.parse("demo:callee");
+            MockWorld w = new MockWorld();
+            MockEntity p = w.spawnEntity("minecraft:player", "P", 0, 64, 0);
+
+            // Calls 1 & 2 (< threshold=3) stay Tier-0 (PRE_EXEC_FALLBACK) with ZERO lazy IR loads!
+            assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
+                    rt.executeOrFallback(callerId, new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+            assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
+                    rt.executeOrFallback(callerId, new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+            assertEquals(0, loadClosureCalls.get(), "Cold calls below threshold MUST NOT load IR!");
+            assertEquals(2, fallbackCalls.get());
+            assertEquals(10, w.getScore("#x", "s"));
+
+            // Call 3 promotes caller lazily to TIER_1_COMPILED and executes natively!
+            w.setScore("#x", "s", 0);
+            assertEquals(ExecOutcome.EXECUTED_OK,
+                    rt.executeOrFallback(callerId, new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(callerId));
+            assertEquals(1, loadClosureCalls.get());
+            assertEquals(10, w.getScore("#x", "s"));
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_0_FALLBACK, rt.tierOf(ResourceId.parse("demo:cold")),
+                    "Uninvoked cold functions MUST NEVER be compiled!");
+
+            // Cache caller's dynamicInvoker, compile callee, then Tier-2 hot-swap callee WITHOUT recompiling caller!
+            Class<?> callerHidden = rt.loadedClass(callerId).hiddenClass();
+            MethodHandle callerInvoker = rt.dynamicInvoker(callerId);
+            rt.compileNow(calleeId);
+            IrFunction tier2Callee = new McFunctionParser().parseFunction(calleeId, "scoreboard players set #x s 42\n");
+            rt.hotSwapTier2(calleeId, tier2Callee);
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_2_SPECIALIZED, rt.tierOf(calleeId));
+            assertSame(callerHidden, rt.loadedClass(callerId).hiddenClass());
+            assertEquals(1, rt.tier2HotSwapCount());
+
+            w.setScore("#x", "s", 0);
+            callerInvoker.invoke(new JitExecState(), w, p, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld");
+            assertEquals(42, w.getScore("#x", "s"));
+        }
+    }
+
+    // ---- 2. Stale-Queue Draining on /reload ----
+
+    @Test
+    void reloadImmediatelyDrainsObsoleteQueuedAsyncCompilationsWithoutStarvingNewGeneration() throws Throwable {
+        McFunctionParser.PackSourceBuilder b1 = new McFunctionParser.PackSourceBuilder().dummyObjective("mega");
+        McFunctionParser.PackSourceBuilder b2 = new McFunctionParser.PackSourceBuilder().dummyObjective("mega");
+        List<ResourceId> ids = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            String name = "demo:mega_" + i;
+            ids.add(ResourceId.parse(name));
+            b1.function(name, buildMegaSource(220, 100 + i));
+            b2.function(name, buildMegaSource(220, 200 + i));
+        }
+        IrPack packV1 = b1.build();
+        IrPack packV2 = b2.build();
+        AtomicReference<IrPack> packRef = new AtomicReference<>(packV1);
+        AtomicInteger fallbackCalls = new AtomicInteger(0);
+        List<String> discardReasons = new CopyOnWriteArrayList<>();
+
+        CompilationListener listener = new CompilationListener() {
+            @Override
+            public void onCompileDiscarded(ResourceId fnId, long generationId, String reason) {
+                discardReasons.add(fnId + ":" + reason);
+            }
+        };
+
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+                .tier1Threshold(1)
+                .asyncCompileOpThreshold(150)
+                .verifyBytecodeOnCompile(false)
+                .build();
+
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(packV1), mockFallback(packRef, fallbackCalls), listener)) {
+
+            CountDownLatch task0Paused = new CountDownLatch(1);
+            CountDownLatch releaseTask0 = new CountDownLatch(1);
+            AtomicInteger hookCalls = new AtomicInteger(0);
+            rt.setAsyncCompileTestHook(() -> {
+                if (hookCalls.getAndIncrement() == 0) {
+                    task0Paused.countDown();
+                    try {
+                        assertTrue(releaseTask0.await(10, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+
+            MockWorld w = new MockWorld();
+            MockEntity p = w.spawnEntity("minecraft:player", "P", 0, 64, 0);
+
+            // Submit task 0 and wait until the worker thread is paused inside task 0
+            assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
+                    rt.executeOrFallback(ids.get(0), new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+            assertTrue(task0Paused.await(5, TimeUnit.SECONDS));
+
+            // Queue tasks 1..9 behind paused task 0
+            for (int i = 1; i < 10; i++) {
+                assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
+                        rt.executeOrFallback(ids.get(i), new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+            }
+            assertEquals(9, rt.queuedAsyncCompiles(), "Tasks 1..9 must be queued behind paused task 0");
+            assertEquals(10, rt.pendingAsyncCompiles());
+
+            // Perform /reload WHILE task 0 is still paused!
+            packRef.set(packV2);
+            rt.reload(LazyFunctionProvider.fromStaticPack(packV2));
+
+            // Queued tasks 1..9 MUST be drained IMMEDIATELY BEFORE task 0 is even released!
+            assertEquals(0, rt.queuedAsyncCompiles(), "Stale queued Gen-1 tasks MUST be drained immediately on /reload!");
+            assertEquals(1, rt.pendingAsyncCompiles(), "Only currently executing task 0 should remain in-flight");
+            assertEquals(9L, rt.asyncCompilesDiscarded(), "All 9 queued Gen-1 tasks must be counted as discarded");
+            assertEquals(9, discardReasons.size());
+
+            // Now release in-flight task 0 -> it must also be discarded cleanly!
+            releaseTask0.countDown();
+            assertTrue(rt.awaitPendingCompilations(10_000));
+            assertEquals(10L, rt.asyncCompilesDiscarded());
+            assertEquals(0L, rt.asyncCompilesCompleted());
+
+            // Now trigger Gen-2 compilation for mega_0 -> completes cleanly with packV2 (200)!
+            w.setScore("#ver", "mega", 0);
+            rt.executeOrFallback(ids.get(0), new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld");
+            assertEquals(200, w.getScore("#ver", "mega"));
+            assertTrue(rt.awaitPendingCompilations(10_000));
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(ids.get(0)));
+
+            w.setScore("#ver", "mega", 0);
+            assertEquals(ExecOutcome.EXECUTED_OK,
+                    rt.executeOrFallback(ids.get(0), new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+            assertEquals(200, w.getScore("#ver", "mega"));
+        }
+    }
+
+    // ---- 3. Race-Free Concurrent Slot Creation vs /reload ----
+
+    @Test
+    void concurrentReloadAndSlotProbingNeverLeaksOrphanSlotsOrArmsStaleSwitchPoint() throws Exception {
+        IrPack packA = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("s")
+                .function("demo:shared", "scoreboard players set #x s 1\n")
+                .function("demo:only_a", "scoreboard players set #x s 2\n")
+                .build();
+        IrPack packB = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("s")
+                .function("demo:shared", "scoreboard players set #x s 3\n")
+                .function("demo:only_b", "scoreboard players set #x s 4\n")
+                .build();
+        AtomicReference<IrPack> packRef = new AtomicReference<>(packA);
+        AtomicInteger fallbackCalls = new AtomicInteger(0);
+
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock()).tier1Threshold(1).build();
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(packA), mockFallback(packRef, fallbackCalls))) {
+
+            AtomicBoolean stop = new AtomicBoolean(false);
+            ExecutorService pool = Executors.newFixedThreadPool(4);
+            List<Future<?>> futures = new ArrayList<>();
+            ResourceId sharedId = ResourceId.parse("demo:shared");
+            ResourceId onlyAId = ResourceId.parse("demo:only_a");
+            ResourceId onlyBId = ResourceId.parse("demo:only_b");
+
+            // 3 reader/executor threads concurrently hammering tryExecute & dynamicInvoker
+            for (int t = 0; t < 3; t++) {
+                futures.add(pool.submit(() -> {
+                    MockWorld w = new MockWorld();
+                    MockEntity p = w.spawnEntity("minecraft:player", "P", 0, 64, 0);
+                    while (!stop.get()) {
+                        rt.executeOrFallback(sharedId, new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld");
+                        rt.executeOrFallback(onlyAId, new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld");
+                        rt.executeOrFallback(onlyBId, new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld");
+                    }
+                }));
+            }
+
+            // Reloader thread rapidly toggling packA <-> packB 60 times
+            List<SwitchPoint> retiredSps = new ArrayList<>();
+            for (int i = 0; i < 60; i++) {
+                retiredSps.add(rt.currentSwitchPoint());
+                IrPack next = (i % 2 == 0) ? packB : packA;
+                packRef.set(next);
+                rt.reload(LazyFunctionProvider.fromStaticPack(next));
+            }
+            stop.set(true);
+            for (Future<?> f : futures) f.get(10, TimeUnit.SECONDS);
+            pool.shutdownNow();
+
+            // Final clean reload to packB: only_a must be pruned, all retired SwitchPoints invalidated, active SP live!
+            retiredSps.add(rt.currentSwitchPoint());
+            packRef.set(packB);
+            rt.reload(LazyFunctionProvider.fromStaticPack(packB));
+
+            for (SwitchPoint sp : retiredSps) {
+                assertTrue(sp.hasBeenInvalidated(), "Every retired SwitchPoint MUST be invalidated!");
+            }
+            assertFalse(rt.currentSwitchPoint().hasBeenInvalidated(), "Active SwitchPoint MUST be valid!");
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_0_FALLBACK, rt.tierOf(onlyAId));
+
+            // Execute sharedId under final packB -> MUST observe 3 (packB), never stale 1 (packA)!
+            MockWorld finalW = new MockWorld();
+            MockEntity finalP = finalW.spawnEntity("minecraft:player", "P", 0, 64, 0);
+            assertEquals(ExecOutcome.EXECUTED_OK,
+                    rt.executeOrFallback(sharedId, new JitExecState(), finalW, finalP, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+            assertEquals(3, finalW.getScore("#x", "s"));
+        }
+    }
+
+    // ---- 4. 3-State ExecOutcome & Immediate invalidateFailedSlot + VirtualMachineError Transparency ----
+
+    @Test
+    void midExecFailureInvalidatesSlotNeverDoubleExecutesAndNeverSwallowsVirtualMachineError() {
+        OpDesc boomOp = OpDesc.builder("test.boom_mid_exec", "explodeMidExec")
+                .category(OpDesc.OpCategory.ACTION)
+                .returnType(ValueType.VOID)
+                .needsState(true).needsLevel(true)
+                .countsQuota(false).producesResult(false)
+                .effect(EffectSummary.OPAQUE_BARRIER)
+                .build();
+        OpDesc oomOp = OpDesc.builder("test.oom_mid_exec", "triggerOom")
+                .category(OpDesc.OpCategory.ACTION)
+                .returnType(ValueType.VOID)
+                .needsState(true).needsLevel(true)
+                .countsQuota(false).producesResult(false)
+                .effect(EffectSummary.OPAQUE_BARRIER)
+                .build();
+
+        RuntimeAbiSpec base = RuntimeAbiSpec.forMock();
+        RuntimeAbiSpec faultyAbi = new RuntimeAbiSpec(
+                FaultyBridge.class.getName().replace('.', '/'),
+                base.execStateInternalName(),
+                base.levelInternalName(),
+                base.entityInternalName(),
+                base.nbtInternalName(),
+                MockWorld.class, MockEntity.class
+        ).withDomainOwnerClasses(Map.of(
+                BridgeDomain.SCORE, MockRuntimeOps.class,
+                BridgeDomain.SELECTOR, MockRuntimeOps.class,
+                BridgeDomain.ENTITY, MockRuntimeOps.class,
+                BridgeDomain.BLOCK, MockRuntimeOps.class,
+                BridgeDomain.NBT, MockRuntimeOps.class,
+                BridgeDomain.COMMAND, MockRuntimeOps.class,
+                BridgeDomain.PREDICATE, MockRuntimeOps.class
+        ));
+
+        ResourceId boomId = ResourceId.parse("demo:boom");
+        ResourceId oomId = ResourceId.parse("demo:oom");
+        IrPack pack = IrPack.builder()
+                .dummyObjective("s")
+                .addFunction(new IrFunction(boomId, FunctionKind.PLAIN, List.of(),
+                        Region.of(new IrOp.Intrinsic(boomOp, List.of(), -1, 1)), ConstPool.EMPTY))
+                .addFunction(new IrFunction(oomId, FunctionKind.PLAIN, List.of(),
+                        Region.of(new IrOp.Intrinsic(oomOp, List.of(), -1, 1)), ConstPool.EMPTY))
+                .build();
+
+        AtomicInteger fallbackCalls = new AtomicInteger(0);
+        AtomicInteger listenerExecFailures = new AtomicInteger(0);
+        CompilationListener listener = new CompilationListener() {
+            @Override
+            public void onExecutionFailed(ResourceId fnId, long generationId, Throwable cause) {
+                listenerExecFailures.incrementAndGet();
+            }
+        };
+
+        RuntimeConfig cfg = RuntimeConfig.builder(faultyAbi).tier1Threshold(1).verifyBytecodeOnCompile(true).build();
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(pack),
+                (fnId, isMacro, st, lvl, ex, x, y, z, yaw, pitch, fl, dim, ma) -> fallbackCalls.incrementAndGet(),
+                listener)) {
+
+            MockWorld w = new MockWorld();
+
+            // 1st call compiles boomId and executes it -> throws mid-exec -> MID_EXEC_FAILED, ZERO fallback!
+            ExecOutcome out1 = rt.executeOrFallback(boomId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld");
+            assertEquals(ExecOutcome.MID_EXEC_FAILED, out1);
+            assertEquals(0, fallbackCalls.get(), "MID_EXEC_FAILED MUST NEVER double-execute in Tier-0!");
+            assertEquals(1, w.getScore("#partial", "s"), "Partial side effect must have occurred exactly once");
+            assertEquals(TieredCallSiteRuntime.Tier.FAILED_FALLBACK, rt.tierOf(boomId));
+            assertNull(rt.loadedClass(boomId), "Failed slot MUST drop LoadedClass immediately");
+            assertEquals(1, rt.executionFailures());
+            assertEquals(1, listenerExecFailures.get());
+
+            // 2nd call sees FAILED_FALLBACK -> returns PRE_EXEC_FALLBACK and safely delegates to Tier-0!
+            ExecOutcome out2 = rt.executeOrFallback(boomId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld");
+            assertEquals(ExecOutcome.PRE_EXEC_FALLBACK, out2);
+            assertEquals(1, fallbackCalls.get());
+
+            // OutOfMemoryError (VirtualMachineError) MUST propagate unswallowed!
+            OutOfMemoryError oom = assertThrows(OutOfMemoryError.class,
+                    () -> rt.executeOrFallback(oomId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+            assertEquals("synthetic-oom", oom.getMessage());
+        }
+    }
+
+    // ---- 5. ADR-3 #6 Runtime Assumption Deoptimization (invalidateAssumption) ----
+
+    @Test
+    void invalidateAssumptionDeoptimizesViaSwitchPointAndReSnapshotsObjectiveKindsWithoutReload() {
+        String src = """
+                scoreboard players set #x hp 10
+                scoreboard players add #x hp 5
+                execute store success score #ok res run scoreboard players set #x hp 20
+                """;
+        ResourceId fnId = ResourceId.parse("demo:hp_check");
+        AtomicReference<ObjectiveKind> hpKind = new AtomicReference<>(ObjectiveKind.DUMMY);
+        AtomicReference<String> observedReason = new AtomicReference<>();
+
+        LazyFunctionProvider dynamicObjProvider = new LazyFunctionProvider() {
+            @Override public int estimateOpCount(ResourceId id) { return fnId.equals(id) ? 3 : -1; }
+            @Override public List<ResourceId> resolveTagTargets(ResourceId tagId) { return List.of(); }
+            @Override public Map<String, ObjectiveKind> snapshotObjectiveKinds() {
+                return Map.of("hp", hpKind.get(), "res", ObjectiveKind.DUMMY);
+            }
+            @Override public Optional<IrPack> loadClosurePack(ResourceId rootId, boolean expectMacro, Map<String, ObjectiveKind> objKinds) {
+                if (!fnId.equals(rootId) || expectMacro) return Optional.empty();
+                IrFunction fn = new McFunctionParser().parseFunction(fnId, src, objKinds);
+                return Optional.of(new IrPack(Map.of(fnId, fn), Map.of(), java.util.Set.of(), Map.of(), objKinds));
+            }
+        };
+
+        CompilationListener listener = new CompilationListener() {
+            @Override
+            public void onAssumptionInvalidated(long oldGen, long newGen, String reason) {
+                observedReason.set(reason);
+            }
+        };
+
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock()).tier1Threshold(1).verifyBytecodeOnCompile(true).build();
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, dynamicObjProvider, (id, m, s, l, e, x, y, z, yaw, p, fl, d, ma) -> {}, listener)) {
+
+            // Gen 1: hp is DUMMY (promoted -> optimistic writes succeed)
+            MockWorld w1 = new MockWorld();
+            assertEquals(ExecOutcome.EXECUTED_OK,
+                    rt.executeOrFallback(fnId, new JitExecState(), w1, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(fnId));
+            assertEquals(20, w1.getScore("#x", "hp"));
+            assertEquals(1, w1.getScore("#ok", "res"));
+            SwitchPoint sp1 = rt.currentSwitchPoint();
+
+            // Runtime assumption broken: ServerScoreboard recreated "hp" as read-only CRITERION!
+            hpKind.set(ObjectiveKind.CRITERION);
+            rt.invalidateAssumption("objective hp recreated as CRITERION");
+
+            assertTrue(sp1.hasBeenInvalidated(), "invalidateAssumption MUST invalidate SwitchPoint!");
+            assertFalse(rt.currentSwitchPoint().hasBeenInvalidated());
+            assertEquals(0, rt.reloadCount(), "invalidateAssumption is NOT a full /reload");
+            assertEquals(1, rt.assumptionInvalidationCount());
+            assertEquals("objective hp recreated as CRITERION", observedReason.get());
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_0_FALLBACK, rt.tierOf(fnId));
+
+            // Next call recompiles against updated CRITERION objective -> read-only write reports success=0!
+            MockWorld w2 = new MockWorld();
+            w2.markObjectiveReadOnly("hp");
+            assertEquals(ExecOutcome.EXECUTED_OK,
+                    rt.executeOrFallback(fnId, new JitExecState(), w2, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+            assertEquals(0, w2.getScore("#ok", "res"), "Deoptimized & recompiled function MUST respect read-only CRITERION!");
+        }
+    }
+
+    // ---- 6. BoundedLruCache, Scrubbed State Pool, Instance Isolation & Deterministic close() ----
+
+    @Test
+    void boundedLruCacheStatePoolScrubAndDeterministicCloseEnforceAdr7() throws Exception {
+        // 6a. Exact bounded LRU cache eviction
+        BoundedLruCache<String, Integer> cache = new BoundedLruCache<>(3);
+        cache.put("a", 1);
+        cache.put("b", 2);
+        cache.put("c", 3);
+        assertEquals(1, cache.get("a")); // touch "a" -> "b" is now LRU
+        cache.put("d", 4); // evicts "b"!
+        assertEquals(3, cache.size());
+        assertNull(cache.get("b"));
+        assertEquals(1, cache.get("a"));
+        assertEquals(3, cache.get("c"));
+        assertEquals(4, cache.get("d"));
+        assertEquals(1L, cache.evictions());
+        assertEquals(4L, cache.hits());
+        assertEquals(1L, cache.misses());
+        assertEquals(99, cache.computeIfAbsent("z", k -> 99));
+        assertEquals(3, cache.size());
+
+        // 6b. Two runtime instances are 100% isolated & close() shuts down daemon thread cleanly
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("mega")
+                .function("demo:big", buildMegaSource(210, 77))
+                .build();
+        AtomicReference<IrPack> packRef = new AtomicReference<>(pack);
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+                .tier1Threshold(1)
+                .asyncCompileOpThreshold(100)
+                .statePoolMaxSize(2)
+                .build();
+
+        TieredCallSiteRuntime<MockWorld, MockEntity> rt1 = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(pack), mockFallback(packRef, new AtomicInteger()));
+        TieredCallSiteRuntime<MockWorld, MockEntity> rt2 = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(pack), mockFallback(packRef, new AtomicInteger()));
+
+        try {
+            // Test pooled state scrubbing
+            JitExecState st = rt1.borrowState();
+            st.baseSource = new Object();
+            st.executionContext = new Object();
+            st.lootContext = new Object();
+            st.runtimeHost = rt1;
+            st.matExecutor = new Object();
+            rt1.releaseState(st);
+            JitExecState reused = rt1.borrowState();
+            assertSame(st, reused, "State should be reused from thread-local pool");
+            assertNull(reused.baseSource, "Pooled state MUST be scrubbed on release!");
+            assertNull(reused.executionContext);
+            assertNull(reused.lootContext);
+            assertNull(reused.runtimeHost);
+            assertNull(reused.matExecutor);
+
+            // Trigger async compile on rt1 only; rt2 must remain completely untouched (zero static state sharing!)
+            ResourceId bigId = ResourceId.parse("demo:big");
+            MockWorld w = new MockWorld();
+            rt1.executeOrFallback(bigId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld");
+            assertTrue(rt1.awaitPendingCompilations(10_000));
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt1.tierOf(bigId));
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_0_FALLBACK, rt2.tierOf(bigId),
+                    "Server-scoped runtimes MUST have zero shared static state!");
+
+            SwitchPoint sp1 = rt1.currentSwitchPoint();
+            rt1.close();
+            assertTrue(rt1.isClosed());
+            assertTrue(sp1.hasBeenInvalidated());
+            assertTrue(rt1.awaitExecutorTermination(5_000), "close() MUST shut down mcf-jit-compiler cleanly");
+            assertEquals(0, rt1.plainSlotCount());
+            assertDoesNotThrow(rt1::close, "close() must be idempotent");
+            assertFalse(rt2.isClosed());
+        } finally {
+            rt1.close();
+            rt2.close();
+        }
+    }
+
+    // ---- 7. Structured Macro Validation, Pre-Exec Fallback & #Tag Dispatch ----
+
+    @Test
+    void structuredMacroArgValidationAndFunctionTagDispatchWorkThroughUnifiedRuntime() {
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("m")
+                .function("demo:add_macro", "$scoreboard players add #sum m $(delta)\n")
+                .function("demo:t1", "scoreboard players add #tag m 3\n")
+                .function("demo:t2", "scoreboard players add #tag m 4\n")
+                .functionTag("demo:both", "demo:t1", "demo:t2")
+                .function("demo:run_tag", "function #demo:both\n")
+                .build();
+        AtomicReference<IrPack> packRef = new AtomicReference<>(pack);
+        AtomicInteger fallbackCalls = new AtomicInteger(0);
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+                .tier1Threshold(1)
+                .verifyBytecodeOnCompile(true)
+                .build();
+
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(pack), mockFallback(packRef, fallbackCalls))) {
+
+            ResourceId macroId = ResourceId.parse("demo:add_macro");
+            ResourceId runTagId = ResourceId.parse("demo:run_tag");
+            MockWorld w = new MockWorld();
+
+            // Valid macro arg compiles & runs natively
+            assertEquals(ExecOutcome.EXECUTED_OK,
+                    rt.executeMacroOrFallback(macroId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0,
+                            "minecraft:overworld", new Object[]{15}));
+            assertEquals(15, w.getScore("#sum", "m"));
+            assertEquals(0, fallbackCalls.get());
+
+            // Null/missing macro arg cleanly returns PRE_EXEC_FALLBACK (never NPE / MID_EXEC_FAILED!)
+            assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
+                    rt.tryExecuteMacro(macroId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0,
+                            "minecraft:overworld", new Object[]{null}));
+            assertEquals(0, rt.executionFailures());
+
+            // Function tag call through compiled caller executes both tag members cleanly
+            assertEquals(ExecOutcome.EXECUTED_OK,
+                    rt.executeOrFallback(runTagId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0,
+                            "minecraft:overworld"));
+            assertEquals(7, w.getScore("#tag", "m"));
+        }
+    }
+}

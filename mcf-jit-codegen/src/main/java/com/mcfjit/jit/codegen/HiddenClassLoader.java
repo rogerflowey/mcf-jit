@@ -28,12 +28,31 @@ public final class HiddenClassLoader {
 
     private HiddenClassLoader() {}
 
+    /**
+     * Compact handle to an unloadable hidden JIT class (ADR-7).
+     * <p>
+     * Intentionally retains ONLY {@code hiddenClass}, {@code entryHandle}, and lightweight debug size
+     * metrics — NEVER retaining raw {@code byte[]} classfiles or {@link ConstPool} arrays on live
+     * production runtime slots.
+     */
     public record LoadedClass(
             Class<?> hiddenClass,
             MethodHandle entryHandle,
-            byte[] bytecode,
-            ConstPool constPool
-    ) {}
+            int bytecodeSize,
+            int constPoolSize
+    ) {
+        /** Source-compatible constructor extracting size metrics without retaining raw buffers. */
+        public LoadedClass(
+                Class<?> hiddenClass,
+                MethodHandle entryHandle,
+                byte[] bytecode,
+                ConstPool constPool
+        ) {
+            this(hiddenClass, entryHandle,
+                    bytecode != null ? bytecode.length : 0,
+                    constPool != null ? constPool.size() : 0);
+        }
+    }
 
     public static LoadedClass defineHidden(
             byte[] bytecode,
@@ -51,7 +70,9 @@ public final class HiddenClassLoader {
             );
             Class<?> cls = hiddenLookup.lookupClass();
             MethodHandle mh = hiddenLookup.findStatic(cls, entryMethodName, entryMethodType);
-            return new LoadedClass(cls, mh, bytecode, constPool);
+            return new LoadedClass(cls, mh, bytecode.length, constPool.size());
+        } catch (VirtualMachineError vme) {
+            throw vme;
         } catch (Throwable t) {
             throw new IllegalStateException("Failed to define hidden JIT class", t);
         }
@@ -89,7 +110,7 @@ public final class HiddenClassLoader {
             @Override
             public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
                 org.objectweb.asm.ClassWriter mini = new org.objectweb.asm.ClassWriter(0);
-                mini.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "MeasureTmp", null, "java/lang/Object", null);
+                mini.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "MeasureTmp", null, "java/lang/Object", null);
                 MethodVisitor mv = mini.visitMethod(access, name, descriptor, signature, exceptions);
                 return new MethodVisitor(Opcodes.ASM9, mv) {
                     @Override

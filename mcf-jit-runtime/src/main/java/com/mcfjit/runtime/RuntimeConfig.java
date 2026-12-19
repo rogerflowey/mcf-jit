@@ -1,0 +1,76 @@
+package com.mcfjit.runtime;
+
+import com.mcfjit.ir.pass.IrPassPipeline;
+import com.mcfjit.jit.abi.RuntimeAbiSpec;
+import com.mcfjit.jit.codegen.McfBytecodeCompiler;
+import com.mcfjit.jit.codegen.TieredJitEngine;
+
+import java.util.Objects;
+
+/**
+ * Immutable configuration for {@link TieredCallSiteRuntime}.
+ */
+public record RuntimeConfig(
+        RuntimeAbiSpec abi,
+        IrPassPipeline pipeline,
+        boolean enableSlotPromotion,
+        int splitBudgetBytes,
+        int tier1Threshold,
+        int asyncCompileOpThreshold,
+        boolean verifyBytecodeOnCompile,
+        int maxPendingAsyncQueue,
+        int statePoolMaxSize
+) {
+    public static final int DEFAULT_TIER1_THRESHOLD = 4;
+    public static final int DEFAULT_MAX_PENDING_ASYNC_QUEUE = 1024;
+    public static final int DEFAULT_STATE_POOL_MAX_SIZE = 16;
+
+    public RuntimeConfig {
+        Objects.requireNonNull(abi, "abi");
+        Objects.requireNonNull(pipeline, "pipeline");
+        splitBudgetBytes = Math.max(400, splitBudgetBytes);
+        tier1Threshold = Math.max(1, tier1Threshold);
+        asyncCompileOpThreshold = Math.max(0, asyncCompileOpThreshold);
+        maxPendingAsyncQueue = Math.max(1, maxPendingAsyncQueue);
+        statePoolMaxSize = Math.max(0, statePoolMaxSize);
+    }
+
+    public static Builder builder(RuntimeAbiSpec abi) {
+        return new Builder(abi);
+    }
+
+    public static RuntimeConfig defaults(RuntimeAbiSpec abi) {
+        return builder(abi).build();
+    }
+
+    public static final class Builder {
+        private final RuntimeAbiSpec abi;
+        private IrPassPipeline pipeline = IrPassPipeline.allEnabled();
+        private boolean enableSlotPromotion = true;
+        private int splitBudgetBytes = McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES;
+        private int tier1Threshold = DEFAULT_TIER1_THRESHOLD;
+        private int asyncCompileOpThreshold = TieredJitEngine.DEFAULT_ASYNC_COMPILE_OP_THRESHOLD;
+        private boolean verifyBytecodeOnCompile = false;
+        private int maxPendingAsyncQueue = DEFAULT_MAX_PENDING_ASYNC_QUEUE;
+        private int statePoolMaxSize = DEFAULT_STATE_POOL_MAX_SIZE;
+
+        private Builder(RuntimeAbiSpec abi) {
+            this.abi = Objects.requireNonNull(abi, "abi");
+        }
+
+        public Builder pipeline(IrPassPipeline pipeline) { this.pipeline = Objects.requireNonNull(pipeline); return this; }
+        public Builder enableSlotPromotion(boolean v) { this.enableSlotPromotion = v; return this; }
+        public Builder splitBudgetBytes(int v) { this.splitBudgetBytes = v; return this; }
+        public Builder tier1Threshold(int v) { this.tier1Threshold = v; return this; }
+        public Builder asyncCompileOpThreshold(int v) { this.asyncCompileOpThreshold = v; return this; }
+        public Builder verifyBytecodeOnCompile(boolean v) { this.verifyBytecodeOnCompile = v; return this; }
+        public Builder maxPendingAsyncQueue(int v) { this.maxPendingAsyncQueue = v; return this; }
+        public Builder statePoolMaxSize(int v) { this.statePoolMaxSize = v; return this; }
+
+        public RuntimeConfig build() {
+            return new RuntimeConfig(
+                    abi, pipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
+                    asyncCompileOpThreshold, verifyBytecodeOnCompile, maxPendingAsyncQueue, statePoolMaxSize);
+        }
+    }
+}

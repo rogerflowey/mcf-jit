@@ -1,0 +1,80 @@
+package com.mcfjit.jit.codegen;
+
+import com.mcfjit.ir.model.ConstPool;
+import com.mcfjit.ir.model.ScoreSlot;
+import com.mcfjit.ir.model.ValueType;
+import com.mcfjit.jit.abi.RuntimeAbiSpec;
+import org.objectweb.asm.MethodVisitor;
+
+import java.util.function.Function;
+
+/**
+ * Lightweight target-method local-layout adapter parameterizing {@link ExprBytecodeEmitter}
+ * across compiled functions, outlined CFG regions, and standalone predicates (ADR-8).
+ */
+public interface EmitTargetContext {
+
+    record LocalSlot(int jvmSlot, ValueType type) {}
+
+    MethodVisitor mv();
+
+    RuntimeAbiSpec abi();
+
+    ConstPool.Builder pool();
+
+    int stateSlot();
+
+    int levelSlot();
+
+    int executorSlot();
+
+    int xSlot();
+
+    int ySlot();
+
+    int zSlot();
+
+    /** Returns {@code -1} when yaw is absent in this target signature (e.g. standalone predicate). */
+    int yawSlot();
+
+    /** Returns {@code -1} when pitch is absent in this target signature. */
+    int pitchSlot();
+
+    /** Returns {@code -1} when anchor/ctxFlags is absent in this target signature. */
+    int flagsSlot();
+
+    /** Returns {@code -1} when dim is absent in this target signature. */
+    int dimSlot();
+
+    /** Returns {@code -1} when macro args array is absent in this target signature. */
+    int macroArgsSlot();
+
+    /** Scratch {@code int} local slot used for bounded {@code Expr.InRange} evaluation. */
+    int scratchIntSlot();
+
+    /** ConstPool ID of {@code List<String>} macro parameter names, or {@code -1} if unavailable. */
+    int paramNamesConstId();
+
+    /** Returns macro parameter index for {@code paramName}, or {@code -1} if not a macro function. */
+    int paramIndex(String paramName);
+
+    /** Returns promoted scoreboard slot index {@code >= 0}, or {@code -1} if not promoted. */
+    int promotedIndexOf(ScoreSlot slot);
+
+    /** Returns JVM local slot holding promoted scoreboard register {@code promotedIdx}. */
+    int promotedLocalSlot(int promotedIdx);
+
+    /** Returns JVM {@code long} local slot holding promoted scoreboard presence bitmask, or {@code -1}. */
+    int presentMaskSlot();
+
+    /** Returns JVM local slot info for IR local {@code irLocalId}, or {@code null} if absent. */
+    LocalSlot irLocal(int irLocalId);
+
+    /**
+     * Optional ADR-8 compile-time residual predicate decoder converting a residual leaf JSON/SNBT string
+     * into a pre-decoded condition object stored directly in {@link ConstPool} ({@code classData}).
+     */
+    default Function<String, Object> residualPredicateDecoder() {
+        return null;
+    }
+}

@@ -1,0 +1,1315 @@
+package com.mcfjit.runtime;
+
+import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
+import com.mcfjit.ir.analysis.EffectAnalyzer;
+import com.mcfjit.ir.analysis.SelectorAliasAnalysis;
+import com.mcfjit.ir.lower.SemanticToCfgLowerer;
+import com.mcfjit.ir.model.FunctionKind;
+import com.mcfjit.ir.model.IrFunction;
+import com.mcfjit.ir.model.IrPack;
+import com.mcfjit.ir.model.MacroParamSchema;
+import com.mcfjit.ir.model.ObjectiveKind;
+import com.mcfjit.ir.model.ResourceId;
+import com.mcfjit.ir.pass.IrPassPipeline;
+import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.RuntimeAbiSpec;
+import com.mcfjit.jit.codegen.CallSiteResolver;
+import com.mcfjit.jit.codegen.HiddenClassLoader;
+import com.mcfjit.jit.codegen.McfBytecodeCompiler;
+
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.invoke.MutableCallSite;
+import java.lang.invoke.SwitchPoint;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Unified, MC-version-independent, server-scoped Tiered JIT CallSite Runtime (ADR-4 &amp; ADR-7).
+ * <p>
+ * Replaces BOTH the legacy test {@code TieredJitEngine} state machine AND all version-duplicated
+ * {@code ServerJitManager} state machines with a single race-free, leak-free engine:
+ * <ul>
+ *   <li><b>Zero static mutable state</b>: 100% anchored to the runtime instance lifecycle ({@link #close()})</li>
+ *   <li><b>Zero eager {@code /reload} compilation</b>: functions are lifted &amp; compiled lazily via
+ *       {@link LazyFunctionProvider} upon crossing {@link RuntimeConfig#tier1Threshold()}</li>
+ *   <li><b>Race-free generation &amp; slot management</b>: {@code installLock} serializes slot creation,
+ *       installation, {@link #reload}, and {@link #invalidateAssumption} so a slot can NEVER be armed
+ *       with an invalidated {@link SwitchPoint} or leak orphaned entries across reloads</li>
+ *   <li><b>Stale-queue draining on {@code /reload} &amp; deopt</b>: bounded drainable {@link BlockingQueue}
+ *       on the dedicated low-priority daemon thread ({@code mcf-jit-compiler}) immediately discards
+ *       superseded queued compilations so old generations GC promptly</li>
+ *   <li><b>3-state {@link ExecOutcome}</b>: mid-execution failures immediately call
+ *       {@link #invalidateFailedSlot} ({@link MutableCallSite#syncAll}) and return
+ *       {@link ExecOutcome#MID_EXEC_FAILED} so callers NEVER double-execute in Tier-0</li>
+ *   <li><b>Runtime Assumption Deoptimization ({@link #invalidateAssumption(String)})</b>: triggers
+ *       {@link SwitchPoint#invalidateAll} without a full datapack reload (e.g. non-dummy objective recreation)</li>
+ *   <li><b>Strict {@link VirtualMachineError} transparency</b>: NEVER swallows {@link OutOfMemoryError}
+ *       or other VM errors while catching compilation/execution {@link Exception}s &amp; {@link LinkageError}s</li>
+ * </ul>
+ */
+public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, AutoCloseable {
+
+    public enum Tier {
+        TIER_0_FALLBACK,
+        TIER_1_COMPILING,
+        TIER_1_COMPILED,
+        TIER_2_SPECIALIZED,
+        FAILED_FALLBACK
+    }
+
+    /**
+     * Lean runtime function slot (ADR-7): holds ONLY the {@link MutableCallSite}, tier/counters,
+     * compact {@link HiddenClassLoader.LoadedClass} handle, and lightweight macro param schema —
+     * NEVER retaining {@code CompiledArtifact}, {@code LoweredFunction}, {@code byte[]}, or IR AST!
+     */
+    public static final class FunctionSlot {
+        public final ResourceId id;
+        public final boolean isMacro;
+        public final MutableCallSite callSite;
+        public final AtomicLong invocations = new AtomicLong(0);
+        public final AtomicReference<Tier> tier = new AtomicReference<>(Tier.TIER_0_FALLBACK);
+        volatile long failedGeneration = -1L;
+        volatile long compilingGeneration = -1L;
+        volatile HiddenClassLoader.LoadedClass loadedClass;
+        volatile List<MacroParamSchema> macroParams = List.of();
+
+        FunctionSlot(ResourceId id, boolean isMacro, MethodType type) {
+            this.id = id;
+            this.isMacro = isMacro;
+            this.callSite = new MutableCallSite(type);
+        }
+
+        public Tier tier() { return tier.get(); }
+        public long invocations() { return invocations.get(); }
+        public HiddenClassLoader.LoadedClass loadedClass() { return loadedClass; }
+        public List<MacroParamSchema> macroParams() { return macroParams; }
+        public MutableCallSite callSite() { return callSite; }
+    }
+
+    /** Immutable per-reload/deopt generation snapshot shared lock-free with the background compiler thread. */
+    private record CompilationGeneration<L, E>(
+            long generationId,
+            SwitchPoint switchPoint,
+            LazyFunctionProvider provider,
+            Tier0FallbackInvoker<L, E> fallbackInvoker
+    ) {}
+
+    private static final class CompileTask implements Runnable {
+        final long generationId;
+        final ResourceId fnId;
+        final Runnable body;
+
+        CompileTask(long generationId, ResourceId fnId, Runnable body) {
+            this.generationId = generationId;
+            this.fnId = fnId;
+            this.body = body;
+        }
+
+        @Override
+        public void run() {
+            body.run();
+        }
+    }
+
+    // Pure immutable MethodHandle templates (ADR-7: zero mutable static state!)
+    private static final MethodHandle MH_PLAIN_TRAMPOLINE;
+    private static final MethodHandle MH_MACRO_TRAMPOLINE;
+    private static final MethodHandle MH_TAG_DISPATCH;
+    private static final MethodHandle MH_ALL_MACRO_ARGS_NON_NULL;
+
+    static {
+        try {
+            MethodHandles.Lookup l = MethodHandles.lookup();
+            MH_PLAIN_TRAMPOLINE = l.findVirtual(TieredCallSiteRuntime.class, "plainTrampoline",
+                    MethodType.methodType(void.class, ResourceId.class,
+                            JitExecState.class, Object.class, Object.class,
+                            double.class, double.class, double.class,
+                            float.class, float.class, int.class, String.class));
+            MH_MACRO_TRAMPOLINE = l.findVirtual(TieredCallSiteRuntime.class, "macroTrampoline",
+                    MethodType.methodType(void.class, ResourceId.class,
+                            JitExecState.class, Object.class, Object.class,
+                            double.class, double.class, double.class,
+                            float.class, float.class, int.class, String.class, Object[].class));
+            MH_TAG_DISPATCH = l.findVirtual(TieredCallSiteRuntime.class, "tagDispatch",
+                    MethodType.methodType(void.class, ResourceId.class,
+                            JitExecState.class, Object.class, Object.class,
+                            double.class, double.class, double.class,
+                            float.class, float.class, int.class, String.class));
+            MH_ALL_MACRO_ARGS_NON_NULL = l.findStatic(TieredCallSiteRuntime.class, "allMacroArgsNonNull",
+                    MethodType.methodType(boolean.class, Object[].class));
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    private static boolean allMacroArgsNonNull(Object[] args) {
+        if (args == null) return false;
+        for (int i = 0; i < args.length; i++) {
+            if (args[i] == null) return false;
+        }
+        return true;
+    }
+
+    private final RuntimeConfig config;
+    private final RuntimeAbiSpec abi;
+    private final IrPassPipeline pipeline;
+    private final SemanticToCfgLowerer lowerer;
+    private final McfBytecodeCompiler compiler;
+    private final CompilationListener listener;
+    private final MethodHandle adaptedMacroArgsGuard;
+
+    private final Object installLock = new Object();
+    private final Object executorLock = new Object();
+    private final Object pendingMonitor = new Object();
+    private final BlockingQueue<Runnable> compileQueue;
+
+    private final AtomicLong generationSeq = new AtomicLong(0);
+    private volatile CompilationGeneration<L, E> activeGeneration;
+    private volatile ThreadPoolExecutor compilerExecutor;
+    private volatile boolean enabled = true;
+    private volatile boolean closed = false;
+    private volatile int asyncCompileOpThreshold;
+
+    // Package-private deterministic concurrency test hooks
+    private volatile Runnable asyncCompileTestHook;
+    private volatile Runnable syncCompileTestHook;
+    private volatile Runnable beforeAsyncSubmitTestHook;
+
+    // Instance-scoped slots (NEVER static!)
+    private final Map<ResourceId, FunctionSlot> plainSlots = new ConcurrentHashMap<>();
+    private final Map<ResourceId, FunctionSlot> macroSlots = new ConcurrentHashMap<>();
+    private final Map<ResourceId, MutableCallSite> tagCallSites = new ConcurrentHashMap<>();
+
+    // Instance-scoped bounded per-thread JitExecState pool (always scrubbed on release!)
+    private final ThreadLocal<ArrayDeque<JitExecState>> statePool = ThreadLocal.withInitial(ArrayDeque::new);
+
+    // Instance-scoped telemetry
+    private final AtomicInteger reloadCount = new AtomicInteger(0);
+    private final AtomicInteger assumptionInvalidationCount = new AtomicInteger(0);
+    private final AtomicInteger compiledCount = new AtomicInteger(0);
+    private final AtomicInteger compileFailures = new AtomicInteger(0);
+    private final AtomicInteger executionFailures = new AtomicInteger(0);
+    private final AtomicInteger tier2HotSwapCount = new AtomicInteger(0);
+    private final AtomicInteger pendingAsyncCompiles = new AtomicInteger(0);
+    private final AtomicLong asyncCompilesCompleted = new AtomicLong(0);
+    private final AtomicLong asyncCompilesDiscarded = new AtomicLong(0);
+    private final AtomicLong totalCompileNanos = new AtomicLong(0);
+
+    public TieredCallSiteRuntime(
+            RuntimeConfig config,
+            LazyFunctionProvider initialProvider,
+            Tier0FallbackInvoker<L, E> fallbackInvoker
+    ) {
+        this(config, initialProvider, fallbackInvoker, CompilationListener.NOOP);
+    }
+
+    public TieredCallSiteRuntime(
+            RuntimeConfig config,
+            LazyFunctionProvider initialProvider,
+            Tier0FallbackInvoker<L, E> fallbackInvoker,
+            CompilationListener listener
+    ) {
+        this.config = Objects.requireNonNull(config, "config");
+        this.abi = config.abi();
+        this.pipeline = config.pipeline();
+        this.lowerer = new SemanticToCfgLowerer(
+                config.enableSlotPromotion(),
+                pipeline.options().snapshotElimination());
+        this.compiler = new McfBytecodeCompiler(abi, config.splitBudgetBytes());
+        this.listener = listener != null ? listener : CompilationListener.NOOP;
+        this.asyncCompileOpThreshold = config.asyncCompileOpThreshold();
+        this.compileQueue = new LinkedBlockingQueue<>(config.maxPendingAsyncQueue());
+        this.adaptedMacroArgsGuard = MethodHandles.dropArguments(
+                MH_ALL_MACRO_ARGS_NON_NULL, 0,
+                JitExecState.class, abi.levelClass(), abi.entityClass(),
+                double.class, double.class, double.class,
+                float.class, float.class, int.class, String.class);
+        this.activeGeneration = new CompilationGeneration<>(
+                generationSeq.incrementAndGet(),
+                new SwitchPoint(),
+                Objects.requireNonNull(initialProvider, "initialProvider"),
+                Objects.requireNonNull(fallbackInvoker, "fallbackInvoker"));
+    }
+
+    // ---- Configuration & Telemetry ----
+
+    public RuntimeConfig config() { return config; }
+    public RuntimeAbiSpec abi() { return abi; }
+    public boolean isEnabled() { return enabled; }
+    public void setEnabled(boolean enabled) { this.enabled = enabled; }
+    public boolean isClosed() { return closed; }
+    public int asyncCompileOpThreshold() { return asyncCompileOpThreshold; }
+    public void setAsyncCompileOpThreshold(int threshold) { this.asyncCompileOpThreshold = Math.max(0, threshold); }
+
+    public long reloadGeneration() { return activeGeneration.generationId(); }
+    public SwitchPoint currentSwitchPoint() { return activeGeneration.switchPoint(); }
+    public int reloadCount() { return reloadCount.get(); }
+    public int assumptionInvalidationCount() { return assumptionInvalidationCount.get(); }
+    public int compiledCount() { return compiledCount.get(); }
+    public int compileFailures() { return compileFailures.get(); }
+    public int executionFailures() { return executionFailures.get(); }
+    public int tier2HotSwapCount() { return tier2HotSwapCount.get(); }
+    public int pendingAsyncCompiles() { return pendingAsyncCompiles.get(); }
+    public int queuedAsyncCompiles() { return compileQueue.size(); }
+    public long asyncCompilesCompleted() { return asyncCompilesCompleted.get(); }
+    public long asyncCompilesDiscarded() { return asyncCompilesDiscarded.get(); }
+    public long totalCompileNanos() { return totalCompileNanos.get(); }
+    public int plainSlotCount() { return plainSlots.size(); }
+    public int macroSlotCount() { return macroSlots.size(); }
+    public int tagCallSiteCount() { return tagCallSites.size(); }
+
+    public Tier tierOf(ResourceId id, boolean isMacro) {
+        FunctionSlot slot = (isMacro ? macroSlots : plainSlots).get(id);
+        return slot == null ? Tier.TIER_0_FALLBACK : slot.tier();
+    }
+
+    public Tier tierOf(ResourceId id) {
+        FunctionSlot slot = plainSlots.get(id);
+        if (slot != null) return slot.tier();
+        slot = macroSlots.get(id);
+        return slot == null ? Tier.TIER_0_FALLBACK : slot.tier();
+    }
+
+    public long invocationCount(ResourceId id, boolean isMacro) {
+        FunctionSlot slot = (isMacro ? macroSlots : plainSlots).get(id);
+        return slot == null ? 0L : slot.invocations();
+    }
+
+    public HiddenClassLoader.LoadedClass loadedClass(ResourceId id, boolean isMacro) {
+        FunctionSlot slot = (isMacro ? macroSlots : plainSlots).get(id);
+        return slot == null ? null : slot.loadedClass;
+    }
+
+    public HiddenClassLoader.LoadedClass loadedClass(ResourceId id) {
+        FunctionSlot slot = plainSlots.get(id);
+        if (slot != null && slot.loadedClass != null) return slot.loadedClass;
+        slot = macroSlots.get(id);
+        return slot == null ? null : slot.loadedClass;
+    }
+
+    void setAsyncCompileTestHook(Runnable hook) { this.asyncCompileTestHook = hook; }
+    void setSyncCompileTestHook(Runnable hook) { this.syncCompileTestHook = hook; }
+    void setBeforeAsyncSubmitTestHook(Runnable hook) { this.beforeAsyncSubmitTestHook = hook; }
+
+    // ---- Pooled JitExecState Lifecycle (ADR-7: Mandatory scrub() on Release) ----
+
+    public JitExecState borrowState() {
+        ArrayDeque<JitExecState> pool = statePool.get();
+        JitExecState st = pool.pollFirst();
+        return st != null ? st : new JitExecState();
+    }
+
+    public void releaseState(JitExecState state) {
+        if (state == null) return;
+        state.scrub();
+        if (closed || config.statePoolMaxSize() <= 0) return;
+        ArrayDeque<JitExecState> pool = statePool.get();
+        if (pool.size() < config.statePoolMaxSize()) {
+            pool.addFirst(state);
+        }
+    }
+
+    // ---- CallSiteResolver (Race-Free under installLock) ----
+
+    @Override
+    public MutableCallSite resolveDirectCallSite(ResourceId target) {
+        return getOrCreateSlot(target, false).callSite;
+    }
+
+    @Override
+    public MutableCallSite resolveMacroCallSite(ResourceId target) {
+        return getOrCreateSlot(target, true).callSite;
+    }
+
+    @Override
+    public MutableCallSite resolveTagCallSite(ResourceId tagId) {
+        MutableCallSite existing = tagCallSites.get(tagId);
+        if (existing != null) return existing;
+        synchronized (installLock) {
+            existing = tagCallSites.get(tagId);
+            if (existing != null) return existing;
+            MutableCallSite mcs = new MutableCallSite(abi.plainMethodType());
+            MethodHandle dispatch = boundTagHandle(tagId);
+            mcs.setTarget(activeGeneration.switchPoint().guardWithTest(dispatch, dispatch));
+            tagCallSites.put(tagId, mcs);
+            return mcs;
+        }
+    }
+
+    private FunctionSlot getOrCreateSlot(ResourceId id, boolean isMacro) {
+        Map<ResourceId, FunctionSlot> map = isMacro ? macroSlots : plainSlots;
+        FunctionSlot existing = map.get(id);
+        if (existing != null) return existing;
+        synchronized (installLock) {
+            existing = map.get(id);
+            if (existing != null) return existing;
+            MethodType mt = isMacro ? abi.macroMethodType() : abi.plainMethodType();
+            FunctionSlot slot = new FunctionSlot(id, isMacro, mt);
+            MethodHandle tramp = isMacro ? boundMacroTrampoline(id) : boundPlainTrampoline(id);
+            slot.callSite.setTarget(activeGeneration.switchPoint().guardWithTest(tramp, tramp));
+            map.put(id, slot);
+            return slot;
+        }
+    }
+
+    private MethodHandle boundPlainTrampoline(ResourceId id) {
+        return MH_PLAIN_TRAMPOLINE.bindTo(this).bindTo(id).asType(abi.plainMethodType());
+    }
+
+    private MethodHandle boundMacroTrampoline(ResourceId id) {
+        return MH_MACRO_TRAMPOLINE.bindTo(this).bindTo(id).asType(abi.macroMethodType());
+    }
+
+    private MethodHandle boundTagHandle(ResourceId tagId) {
+        return MH_TAG_DISPATCH.bindTo(this).bindTo(tagId).asType(abi.plainMethodType());
+    }
+
+    public MethodHandle dynamicInvoker(ResourceId fnId, boolean isMacro) {
+        return getOrCreateSlot(fnId, isMacro).callSite.dynamicInvoker();
+    }
+
+    public MethodHandle dynamicInvoker(ResourceId fnId) {
+        return dynamicInvoker(fnId, false);
+    }
+
+    // ---- Entry Execution API (3-State ExecOutcome) ----
+
+    public ExecOutcome tryExecute(
+            ResourceId fnId,
+            JitExecState state,
+            L level,
+            E executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim
+    ) {
+        return tryExecuteInternal(fnId, false, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, null);
+    }
+
+    public ExecOutcome tryExecuteMacro(
+            ResourceId fnId,
+            JitExecState state,
+            L level,
+            E executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim,
+            Object[] macroArgs
+    ) {
+        return tryExecuteInternal(fnId, true, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+    }
+
+    /**
+     * Executes {@code fnId} in JIT if ready/promoted; falls back to {@link Tier0FallbackInvoker}
+     * ONLY on {@link ExecOutcome#PRE_EXEC_FALLBACK} (NEVER double-executing on {@link ExecOutcome#MID_EXEC_FAILED}!).
+     */
+    public ExecOutcome executeOrFallback(
+            ResourceId fnId,
+            JitExecState state,
+            L level,
+            E executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim
+    ) {
+        ExecOutcome outcome = tryExecute(fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim);
+        if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
+            activeGeneration.fallbackInvoker().invoke(
+                    fnId, false, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, null);
+        }
+        return outcome;
+    }
+
+    /**
+     * Executes structured macro {@code fnId} in JIT if ready/promoted; falls back to
+     * {@link Tier0FallbackInvoker} ONLY on {@link ExecOutcome#PRE_EXEC_FALLBACK}.
+     */
+    public ExecOutcome executeMacroOrFallback(
+            ResourceId fnId,
+            JitExecState state,
+            L level,
+            E executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim,
+            Object[] macroArgs
+    ) {
+        ExecOutcome outcome = tryExecuteMacro(fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+        if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
+            activeGeneration.fallbackInvoker().invoke(
+                    fnId, true, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+        }
+        return outcome;
+    }
+
+    private ExecOutcome tryExecuteInternal(
+            ResourceId fnId,
+            boolean isMacro,
+            JitExecState state,
+            L level,
+            E executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim,
+            Object[] macroArgs
+    ) {
+        if (!enabled || closed || fnId == null || state == null) {
+            return ExecOutcome.PRE_EXEC_FALLBACK;
+        }
+        for (int attempt = 0; attempt < 4; attempt++) {
+            CompilationGeneration<L, E> gen = this.activeGeneration;
+            FunctionSlot slot = getOrCreateSlot(fnId, isMacro);
+            Tier cur = slot.tier.get();
+
+            if (cur == Tier.FAILED_FALLBACK || cur == Tier.TIER_1_COMPILING) {
+                return ExecOutcome.PRE_EXEC_FALLBACK;
+            }
+
+            HiddenClassLoader.LoadedClass loaded = slot.loadedClass;
+            if (cur == Tier.TIER_0_FALLBACK || loaded == null) {
+                long count = slot.invocations.incrementAndGet();
+                if (count < config.tier1Threshold()) {
+                    return ExecOutcome.PRE_EXEC_FALLBACK;
+                }
+                loaded = promoteLazy(slot, gen);
+                if (loaded == null) {
+                    if (this.activeGeneration.generationId() != gen.generationId()) {
+                        continue;
+                    }
+                    return ExecOutcome.PRE_EXEC_FALLBACK;
+                }
+            }
+
+            if (gen.switchPoint().hasBeenInvalidated() || this.activeGeneration.generationId() != gen.generationId()) {
+                continue;
+            }
+
+            if (isMacro) {
+                if (!gen.provider().validateMacroArgs(slot.macroParams, macroArgs)) {
+                    return ExecOutcome.PRE_EXEC_FALLBACK;
+                }
+            }
+            if (state.remainingQuota <= 0) {
+                return ExecOutcome.EXECUTED_OK;
+            }
+
+            state.runtimeHost = this;
+            try {
+                if (isMacro) {
+                    loaded.entryHandle().invoke(state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+                } else {
+                    loaded.entryHandle().invoke(state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim);
+                }
+                return ExecOutcome.EXECUTED_OK;
+            } catch (VirtualMachineError vme) {
+                throw vme;
+            } catch (Throwable t) {
+                executionFailures.incrementAndGet();
+                invalidateFailedSlot(slot, gen.generationId());
+                listener.onExecutionFailed(fnId, gen.generationId(), t);
+                return ExecOutcome.MID_EXEC_FAILED;
+            }
+        }
+        return ExecOutcome.PRE_EXEC_FALLBACK;
+    }
+
+    // ---- Eager Sync Compilation & Tier-2 Atomic Hot-Swap ----
+
+    public HiddenClassLoader.LoadedClass compileNow(ResourceId fnId) {
+        return compileNow(fnId, false);
+    }
+
+    public HiddenClassLoader.LoadedClass compileNow(ResourceId fnId, boolean isMacro) {
+        if (closed) {
+            throw new IllegalStateException("TieredCallSiteRuntime is closed");
+        }
+        for (int attempt = 0; attempt < 8; attempt++) {
+            CompilationGeneration<L, E> gen = this.activeGeneration;
+            FunctionSlot slot = getOrCreateSlot(fnId, isMacro);
+            synchronized (installLock) {
+                if (this.activeGeneration.generationId() != gen.generationId()) {
+                    continue;
+                }
+                Tier cur = slot.tier.get();
+                HiddenClassLoader.LoadedClass existing = slot.loadedClass;
+                if (existing != null && (cur == Tier.TIER_1_COMPILED || cur == Tier.TIER_2_SPECIALIZED)) {
+                    return existing;
+                }
+                if (!slot.tier.compareAndSet(Tier.TIER_0_FALLBACK, Tier.TIER_1_COMPILING)) {
+                    if (slot.loadedClass != null) return slot.loadedClass;
+                    if (slot.tier.get() == Tier.FAILED_FALLBACK) {
+                        throw new IllegalStateException("Compilation previously failed for " + fnId);
+                    }
+                    continue;
+                }
+                slot.compilingGeneration = gen.generationId();
+            }
+            Map<String, ObjectiveKind> objKinds = gen.provider().snapshotObjectiveKinds();
+            HiddenClassLoader.LoadedClass installed = compileAndInstall(
+                    slot, gen, objKinds, Tier.TIER_1_COMPILED, false);
+            if (installed != null) {
+                return installed;
+            }
+            if (this.activeGeneration.generationId() == gen.generationId()) {
+                throw new IllegalStateException("Failed to compile " + fnId + " (missing, DYNAMIC_MACRO, or compile error)");
+            }
+        }
+        throw new IllegalStateException("Concurrent reload prevented compilation of " + fnId);
+    }
+
+    /**
+     * Atomically hot-swaps a Tier-2 specialized {@link IrFunction} onto the existing {@link MutableCallSite}
+     * via {@link MutableCallSite#setTarget} + {@link MutableCallSite#syncAll} without recompiling callers.
+     */
+    public HiddenClassLoader.LoadedClass hotSwapTier2(ResourceId fnId, IrFunction specializedFn) {
+        Objects.requireNonNull(fnId, "fnId");
+        Objects.requireNonNull(specializedFn, "specializedFn");
+        if (closed) {
+            throw new IllegalStateException("TieredCallSiteRuntime is closed");
+        }
+        boolean isMacro = specializedFn.kind() == FunctionKind.STRUCTURED_MACRO;
+        CompilationGeneration<L, E> gen = this.activeGeneration;
+        FunctionSlot slot = getOrCreateSlot(fnId, isMacro);
+        Map<String, ObjectiveKind> objKinds = gen.provider().snapshotObjectiveKinds();
+        IrPack basePack = gen.provider().loadClosurePack(fnId, isMacro, objKinds)
+                .orElseGet(() -> IrPack.builder().build());
+        IrPack merged = basePack.toBuilder().addFunction(specializedFn).build();
+
+        HiddenClassLoader.LoadedClass loaded = compilePackAndInstall(
+                slot, gen, merged, Tier.TIER_2_SPECIALIZED, false);
+        if (loaded != null) {
+            tier2HotSwapCount.incrementAndGet();
+        }
+        return loaded;
+    }
+
+    // ---- Lazy Promotion (Sync vs Non-Blocking Async on Drainable Queue) ----
+
+    private HiddenClassLoader.LoadedClass promoteLazy(FunctionSlot slot, CompilationGeneration<L, E> gen) {
+        if (closed || slot.failedGeneration == gen.generationId()) {
+            return null;
+        }
+        int estOps = gen.provider().estimateOpCount(slot.id);
+        if (estOps < 0) {
+            synchronized (installLock) {
+                if (activeGeneration.generationId() == gen.generationId()) {
+                    slot.failedGeneration = gen.generationId();
+                    slot.tier.compareAndSet(Tier.TIER_0_FALLBACK, Tier.FAILED_FALLBACK);
+                }
+            }
+            return null;
+        }
+
+        // Snapshot objective kinds STRICTLY on the calling/server thread!
+        Map<String, ObjectiveKind> objKinds = gen.provider().snapshotObjectiveKinds();
+
+        if (estOps > asyncCompileOpThreshold && !closed) {
+            submitAsyncCompile(slot, gen, objKinds);
+            return null;
+        }
+
+        // Small function (<= asyncCompileOpThreshold): compile synchronously
+        Map<ResourceId, FunctionSlot> map = slot.isMacro ? macroSlots : plainSlots;
+        synchronized (installLock) {
+            if (closed || activeGeneration.generationId() != gen.generationId()
+                    || map.get(slot.id) != slot
+                    || slot.failedGeneration == gen.generationId()) {
+                return null;
+            }
+            Tier cur = slot.tier.get();
+            if (cur == Tier.TIER_1_COMPILED || cur == Tier.TIER_2_SPECIALIZED) {
+                return slot.loadedClass;
+            }
+            if (!slot.tier.compareAndSet(Tier.TIER_0_FALLBACK, Tier.TIER_1_COMPILING)) {
+                return null;
+            }
+            slot.compilingGeneration = gen.generationId();
+        }
+        return compileAndInstall(slot, gen, objKinds, Tier.TIER_1_COMPILED, false);
+    }
+
+    private void submitAsyncCompile(
+            FunctionSlot slot,
+            CompilationGeneration<L, E> submittedGen,
+            Map<String, ObjectiveKind> objKinds
+    ) {
+        Runnable hook = this.beforeAsyncSubmitTestHook;
+        if (hook != null) hook.run();
+        if (closed) return;
+
+        Map<ResourceId, FunctionSlot> map = slot.isMacro ? macroSlots : plainSlots;
+        synchronized (installLock) {
+            if (closed || activeGeneration.generationId() != submittedGen.generationId()) {
+                return;
+            }
+            if (map.get(slot.id) != slot || slot.failedGeneration == submittedGen.generationId()) {
+                return;
+            }
+            if (!slot.tier.compareAndSet(Tier.TIER_0_FALLBACK, Tier.TIER_1_COMPILING)) {
+                return;
+            }
+            slot.compilingGeneration = submittedGen.generationId();
+        }
+
+        ThreadPoolExecutor exec = getOrCreateCompilerExecutor();
+        if (exec == null || closed) {
+            revertCompilingSlot(slot, submittedGen.generationId());
+            return;
+        }
+
+        pendingAsyncCompiles.incrementAndGet();
+        try {
+            exec.execute(new CompileTask(submittedGen.generationId(), slot.id, () -> {
+                try {
+                    if (closed || activeGeneration.generationId() != submittedGen.generationId()) {
+                        asyncCompilesDiscarded.incrementAndGet();
+                        listener.onCompileDiscarded(slot.id, submittedGen.generationId(), "superseded_before_start");
+                        return;
+                    }
+                    compileAndInstall(slot, submittedGen, objKinds, Tier.TIER_1_COMPILED, true);
+                } finally {
+                    finishPendingAsync();
+                }
+            }));
+        } catch (RejectedExecutionException rejected) {
+            revertCompilingSlot(slot, submittedGen.generationId());
+            finishPendingAsync();
+        }
+    }
+
+    private void revertCompilingSlot(FunctionSlot slot, long genId) {
+        synchronized (installLock) {
+            if (activeGeneration.generationId() == genId && slot.compilingGeneration == genId) {
+                slot.tier.compareAndSet(Tier.TIER_1_COMPILING, Tier.TIER_0_FALLBACK);
+            }
+        }
+    }
+
+    private HiddenClassLoader.LoadedClass compileAndInstall(
+            FunctionSlot slot,
+            CompilationGeneration<L, E> gen,
+            Map<String, ObjectiveKind> objKinds,
+            Tier targetTier,
+            boolean isAsync
+    ) {
+        if (closed || activeGeneration.generationId() != gen.generationId()) {
+            if (isAsync) {
+                asyncCompilesDiscarded.incrementAndGet();
+                listener.onCompileDiscarded(slot.id, gen.generationId(), "superseded_before_load");
+            }
+            return null;
+        }
+        try {
+            Optional<IrPack> rawPackOpt = gen.provider().loadClosurePack(slot.id, slot.isMacro, objKinds);
+            if (rawPackOpt.isEmpty()) {
+                synchronized (installLock) {
+                    if (!closed && activeGeneration.generationId() == gen.generationId()
+                            && slot.compilingGeneration == gen.generationId()) {
+                        slot.failedGeneration = gen.generationId();
+                        slot.tier.set(Tier.FAILED_FALLBACK);
+                    }
+                }
+                return null;
+            }
+            return compilePackAndInstall(slot, gen, rawPackOpt.get(), targetTier, isAsync);
+        } catch (VirtualMachineError vme) {
+            revertCompilingSlot(slot, gen.generationId());
+            throw vme;
+        } catch (Throwable t) {
+            recordCompileFailure(slot, gen.generationId(), targetTier, isAsync, t);
+            return null;
+        }
+    }
+
+    private HiddenClassLoader.LoadedClass compilePackAndInstall(
+            FunctionSlot slot,
+            CompilationGeneration<L, E> gen,
+            IrPack rawPack,
+            Tier targetTier,
+            boolean isAsync
+    ) {
+        long t0 = System.nanoTime();
+        listener.onCompileStarted(slot.id, gen.generationId(), isAsync);
+        try {
+            IrPack optPack = pipeline.run(rawPack);
+            IrFunction optFn = optPack.function(slot.id);
+            if (optFn == null || optFn.kind() == FunctionKind.DYNAMIC_MACRO
+                    || (optFn.kind() == FunctionKind.STRUCTURED_MACRO) != slot.isMacro) {
+                synchronized (installLock) {
+                    if (!closed && activeGeneration.generationId() == gen.generationId()) {
+                        slot.failedGeneration = gen.generationId();
+                        slot.tier.set(Tier.FAILED_FALLBACK);
+                    }
+                }
+                return null;
+            }
+
+            if (closed || activeGeneration.generationId() != gen.generationId()) {
+                if (isAsync) {
+                    asyncCompilesDiscarded.incrementAndGet();
+                    listener.onCompileDiscarded(slot.id, gen.generationId(), "superseded_after_opt");
+                }
+                return null;
+            }
+
+            EffectAnalyzer effects = new EffectAnalyzer(optPack);
+            ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(optPack, effects);
+            SelectorAliasAnalysis.SnapshotAnalysis snapshots =
+                    SelectorAliasAnalysis.analyzeFunctionSnapshots(optFn, effects);
+            McfBytecodeCompiler.CompiledArtifact artifact = compiler.compileFunction(
+                    optFn, optPack, lowerer, effects, liveness, snapshots, this);
+
+            if (config.verifyBytecodeOnCompile()) {
+                HiddenClassLoader.verifyBytecode(artifact.bytecode());
+            }
+
+            if (closed || activeGeneration.generationId() != gen.generationId()) {
+                if (isAsync) {
+                    asyncCompilesDiscarded.incrementAndGet();
+                    listener.onCompileDiscarded(slot.id, gen.generationId(), "superseded_after_codegen");
+                }
+                return null;
+            }
+
+            MethodType mt = artifact.isMacro() ? abi.macroMethodType() : abi.plainMethodType();
+            HiddenClassLoader.LoadedClass loaded = HiddenClassLoader.defineHidden(
+                    artifact.bytecode(), artifact.constPool(), artifact.entryMethodName(), mt);
+
+            if (isAsync) {
+                Runnable hook = this.asyncCompileTestHook;
+                if (hook != null) hook.run();
+            } else {
+                Runnable hook = this.syncCompileTestHook;
+                if (hook != null) hook.run();
+            }
+
+            Map<ResourceId, FunctionSlot> map = slot.isMacro ? macroSlots : plainSlots;
+            synchronized (installLock) {
+                if (closed || activeGeneration.generationId() != gen.generationId()
+                        || map.get(slot.id) != slot) {
+                    if (isAsync) {
+                        asyncCompilesDiscarded.incrementAndGet();
+                        listener.onCompileDiscarded(slot.id, gen.generationId(), "superseded_before_install");
+                    }
+                    return null;
+                }
+                Tier cur = slot.tier.get();
+                // Enforce strict tier precedence: TIER_1_COMPILED never downgrades TIER_2_SPECIALIZED!
+                if (targetTier == Tier.TIER_1_COMPILED
+                        && (cur == Tier.TIER_2_SPECIALIZED
+                            || (cur == Tier.TIER_1_COMPILED && slot.loadedClass != null))) {
+                    return slot.loadedClass;
+                }
+                if (cur == Tier.FAILED_FALLBACK && targetTier != Tier.TIER_2_SPECIALIZED) {
+                    return null;
+                }
+
+                MethodHandle fallback = artifact.isMacro()
+                        ? boundMacroTrampoline(slot.id)
+                        : boundPlainTrampoline(slot.id);
+                MethodHandle targetHandle = artifact.isMacro()
+                        ? MethodHandles.guardWithTest(adaptedMacroArgsGuard, loaded.entryHandle(), fallback)
+                        : loaded.entryHandle();
+                MethodHandle guarded = gen.switchPoint().guardWithTest(targetHandle, fallback);
+
+                slot.macroParams = optFn.params();
+                slot.loadedClass = loaded;
+                slot.tier.set(targetTier);
+                slot.callSite.setTarget(guarded);
+                MutableCallSite.syncAll(new MutableCallSite[]{slot.callSite});
+
+                long elapsed = System.nanoTime() - t0;
+                compiledCount.incrementAndGet();
+                totalCompileNanos.addAndGet(elapsed);
+                if (isAsync) asyncCompilesCompleted.incrementAndGet();
+                listener.onCompileSucceeded(slot.id, gen.generationId(), isAsync, elapsed,
+                        loaded.bytecodeSize(), artifact.methodCount());
+                return loaded;
+            }
+        } catch (VirtualMachineError vme) {
+            revertCompilingSlot(slot, gen.generationId());
+            throw vme;
+        } catch (Throwable t) {
+            recordCompileFailure(slot, gen.generationId(), targetTier, isAsync, t);
+            return null;
+        }
+    }
+
+    private void recordCompileFailure(
+            FunctionSlot slot, long genId, Tier targetTier, boolean isAsync, Throwable cause
+    ) {
+        synchronized (installLock) {
+            if (!closed && activeGeneration.generationId() == genId) {
+                compileFailures.incrementAndGet();
+                if (targetTier != Tier.TIER_2_SPECIALIZED
+                        || slot.tier.get() != Tier.TIER_1_COMPILED
+                        || slot.loadedClass == null) {
+                    slot.failedGeneration = genId;
+                    slot.tier.set(Tier.FAILED_FALLBACK);
+                }
+            }
+        }
+        listener.onCompileFailed(slot.id, genId, isAsync, cause);
+    }
+
+    /**
+     * Immediately marks {@code slot} as {@link Tier#FAILED_FALLBACK} for {@code expectedGenId},
+     * releases its {@link HiddenClassLoader.LoadedClass}, and resets + synchronizes its
+     * {@link MutableCallSite} back to the Tier-0 trampoline so no compiled caller retains a
+     * stale link to a failing hidden class.
+     */
+    public void invalidateFailedSlot(FunctionSlot slot, long expectedGenId) {
+        if (slot == null) return;
+        synchronized (installLock) {
+            if (activeGeneration.generationId() != expectedGenId) {
+                return;
+            }
+            slot.failedGeneration = expectedGenId;
+            slot.tier.set(Tier.FAILED_FALLBACK);
+            slot.loadedClass = null;
+            MethodHandle tramp = slot.isMacro ? boundMacroTrampoline(slot.id) : boundPlainTrampoline(slot.id);
+            SwitchPoint sp = activeGeneration.switchPoint();
+            slot.callSite.setTarget(sp.guardWithTest(tramp, tramp));
+            MutableCallSite.syncAll(new MutableCallSite[]{slot.callSite});
+        }
+    }
+
+    // ---- /reload & Runtime Assumption Deoptimization (ADR-3 #6 & ADR-7) ----
+
+    public void reload(LazyFunctionProvider newProvider) {
+        reload(newProvider, activeGeneration.fallbackInvoker());
+    }
+
+    /**
+     * Atomically transitions to a fresh {@link CompilationGeneration} with ZERO eager parsing:
+     * <ol>
+     *   <li>Drains superseded queued async compile tasks immediately from {@code compileQueue}</li>
+     *   <li>Releases all strong references to retired hidden classes for GC unloading</li>
+     *   <li>Re-arms surviving callsites under the new {@link SwitchPoint} and retires deleted slots</li>
+     *   <li>Atomically invalidates the prior {@link SwitchPoint} via {@link SwitchPoint#invalidateAll}</li>
+     * </ol>
+     */
+    public void reload(LazyFunctionProvider newProvider, Tier0FallbackInvoker<L, E> newFallbackInvoker) {
+        Objects.requireNonNull(newProvider, "newProvider");
+        Objects.requireNonNull(newFallbackInvoker, "newFallbackInvoker");
+        SwitchPoint newSp = new SwitchPoint();
+        long newGenId = generationSeq.incrementAndGet();
+        CompilationGeneration<L, E> newGen = new CompilationGeneration<>(newGenId, newSp, newProvider, newFallbackInvoker);
+
+        long oldGenId;
+        SwitchPoint oldSp;
+        synchronized (installLock) {
+            oldGenId = activeGeneration.generationId();
+            oldSp = activeGeneration.switchPoint();
+            this.activeGeneration = newGen;
+            reloadCount.incrementAndGet();
+            compiledCount.set(0);
+            compileFailures.set(0);
+
+            resetSlotsUnderLock(newProvider, newSp, true);
+            drainStaleQueuedTasks(newGenId, "reload");
+        }
+        SwitchPoint.invalidateAll(new SwitchPoint[]{oldSp});
+        statePool.get().clear();
+        listener.onReload(oldGenId, newGenId);
+    }
+
+    /**
+     * ADR-3 #6 runtime assumption deoptimization hook (e.g. {@code ServerScoreboard} recreated a
+     * previously-dummy objective with a non-dummy criterion).
+     * <p>
+     * Triggers {@link SwitchPoint#invalidateAll}, drains stale queued compilations, and resets all
+     * compiled slots to re-snapshot objective kinds lazily on next promotion — without requiring a full
+     * datapack {@code /reload}.
+     */
+    public void invalidateAssumption(String reason) {
+        String effectiveReason = (reason == null || reason.isEmpty()) ? "assumption_invalidated" : reason;
+        SwitchPoint newSp = new SwitchPoint();
+        long newGenId = generationSeq.incrementAndGet();
+
+        long oldGenId;
+        SwitchPoint oldSp;
+        synchronized (installLock) {
+            CompilationGeneration<L, E> oldGen = this.activeGeneration;
+            oldGenId = oldGen.generationId();
+            oldSp = oldGen.switchPoint();
+            this.activeGeneration = new CompilationGeneration<>(
+                    newGenId, newSp, oldGen.provider(), oldGen.fallbackInvoker());
+            assumptionInvalidationCount.incrementAndGet();
+            compiledCount.set(0);
+
+            resetSlotsUnderLock(oldGen.provider(), newSp, false);
+            drainStaleQueuedTasks(newGenId, "assumption:" + effectiveReason);
+        }
+        SwitchPoint.invalidateAll(new SwitchPoint[]{oldSp});
+        listener.onAssumptionInvalidated(oldGenId, newGenId, effectiveReason);
+    }
+
+    private void resetSlotsUnderLock(LazyFunctionProvider provider, SwitchPoint newSp, boolean pruneMissing) {
+        List<MutableCallSite> toSync = new ArrayList<>();
+
+        var plainIt = plainSlots.entrySet().iterator();
+        while (plainIt.hasNext()) {
+            var e = plainIt.next();
+            FunctionSlot slot = e.getValue();
+            slot.loadedClass = null;
+            slot.macroParams = List.of();
+            slot.failedGeneration = -1L;
+            slot.compilingGeneration = -1L;
+            slot.tier.set(Tier.TIER_0_FALLBACK);
+            slot.invocations.set(0);
+            MethodHandle tramp = boundPlainTrampoline(slot.id);
+            if (pruneMissing && !provider.functionExists(slot.id)) {
+                slot.callSite.setTarget(tramp);
+                plainIt.remove();
+            } else {
+                slot.callSite.setTarget(newSp.guardWithTest(tramp, tramp));
+            }
+            toSync.add(slot.callSite);
+        }
+
+        var macroIt = macroSlots.entrySet().iterator();
+        while (macroIt.hasNext()) {
+            var e = macroIt.next();
+            FunctionSlot slot = e.getValue();
+            slot.loadedClass = null;
+            slot.macroParams = List.of();
+            slot.failedGeneration = -1L;
+            slot.compilingGeneration = -1L;
+            slot.tier.set(Tier.TIER_0_FALLBACK);
+            slot.invocations.set(0);
+            MethodHandle tramp = boundMacroTrampoline(slot.id);
+            if (pruneMissing && !provider.functionExists(slot.id)) {
+                slot.callSite.setTarget(tramp);
+                macroIt.remove();
+            } else {
+                slot.callSite.setTarget(newSp.guardWithTest(tramp, tramp));
+            }
+            toSync.add(slot.callSite);
+        }
+
+        var tagIt = tagCallSites.entrySet().iterator();
+        while (tagIt.hasNext()) {
+            var e = tagIt.next();
+            MethodHandle disp = boundTagHandle(e.getKey());
+            if (pruneMissing && provider.resolveTagTargets(e.getKey()).isEmpty()) {
+                e.getValue().setTarget(disp);
+                tagIt.remove();
+            } else {
+                e.getValue().setTarget(newSp.guardWithTest(disp, disp));
+            }
+            toSync.add(e.getValue());
+        }
+
+        if (!toSync.isEmpty()) {
+            MutableCallSite.syncAll(toSync.toArray(new MutableCallSite[0]));
+        }
+    }
+
+    // ---- Compiler Executor & Queue Draining ----
+
+    private ThreadPoolExecutor getOrCreateCompilerExecutor() {
+        if (closed) return null;
+        ThreadPoolExecutor exec = this.compilerExecutor;
+        if (exec != null) return exec;
+        synchronized (executorLock) {
+            if (closed) return null;
+            exec = this.compilerExecutor;
+            if (exec == null) {
+                exec = new ThreadPoolExecutor(
+                        1, 1, 0L, TimeUnit.MILLISECONDS,
+                        compileQueue,
+                        r -> {
+                            Thread t = new Thread(r, "mcf-jit-compiler");
+                            t.setDaemon(true);
+                            t.setPriority(Thread.MIN_PRIORITY);
+                            return t;
+                        });
+                this.compilerExecutor = exec;
+            }
+            return exec;
+        }
+    }
+
+    private void drainStaleQueuedTasks(long minKeepGenId, String reason) {
+        List<Runnable> drained = new ArrayList<>();
+        compileQueue.drainTo(drained);
+        for (Runnable r : drained) {
+            if (r instanceof CompileTask task && task.generationId < minKeepGenId) {
+                asyncCompilesDiscarded.incrementAndGet();
+                listener.onCompileDiscarded(task.fnId, task.generationId, reason);
+                finishPendingAsync();
+            } else if (!compileQueue.offer(r)) {
+                if (r instanceof CompileTask task) {
+                    asyncCompilesDiscarded.incrementAndGet();
+                    listener.onCompileDiscarded(task.fnId, task.generationId, "queue_overflow");
+                }
+                finishPendingAsync();
+            }
+        }
+    }
+
+    private void finishPendingAsync() {
+        int rem = pendingAsyncCompiles.decrementAndGet();
+        if (rem <= 0) {
+            if (rem < 0) pendingAsyncCompiles.set(0);
+            synchronized (pendingMonitor) {
+                pendingMonitor.notifyAll();
+            }
+        }
+    }
+
+    public boolean awaitPendingCompilations(long timeoutMillis) throws InterruptedException {
+        long deadline = System.nanoTime() + Math.max(0L, timeoutMillis) * 1_000_000L;
+        synchronized (pendingMonitor) {
+            while (pendingAsyncCompiles.get() > 0) {
+                long remainingNanos = deadline - System.nanoTime();
+                if (remainingNanos <= 0L) {
+                    return false;
+                }
+                pendingMonitor.wait(remainingNanos / 1_000_000L, (int) (remainingNanos % 1_000_000L));
+            }
+            return true;
+        }
+    }
+
+    public boolean awaitExecutorTermination(long timeoutMillis) throws InterruptedException {
+        ThreadPoolExecutor exec = this.compilerExecutor;
+        if (exec == null) return true;
+        return exec.awaitTermination(Math.max(0L, timeoutMillis), TimeUnit.MILLISECONDS);
+    }
+
+    @Override
+    public void close() {
+        ThreadPoolExecutor exec;
+        synchronized (executorLock) {
+            if (closed) return;
+            closed = true;
+            exec = this.compilerExecutor;
+        }
+        drainStaleQueuedTasks(Long.MAX_VALUE, "runtime_closed");
+        if (exec != null) {
+            List<Runnable> dropped = exec.shutdownNow();
+            if (!dropped.isEmpty()) {
+                for (Runnable r : dropped) {
+                    if (r instanceof CompileTask task) {
+                        asyncCompilesDiscarded.incrementAndGet();
+                        listener.onCompileDiscarded(task.fnId, task.generationId, "runtime_closed");
+                    }
+                }
+                int rem = pendingAsyncCompiles.addAndGet(-dropped.size());
+                if (rem <= 0) {
+                    pendingAsyncCompiles.set(0);
+                    synchronized (pendingMonitor) {
+                        pendingMonitor.notifyAll();
+                    }
+                }
+            }
+        }
+        SwitchPoint oldSp;
+        synchronized (installLock) {
+            oldSp = activeGeneration.switchPoint();
+            plainSlots.clear();
+            macroSlots.clear();
+            tagCallSites.clear();
+        }
+        SwitchPoint.invalidateAll(new SwitchPoint[]{oldSp});
+        statePool.get().clear();
+    }
+
+    // ---- Internal Inter-Function Trampolines & #Tag Dispatcher ----
+
+    @SuppressWarnings("unchecked")
+    private void plainTrampoline(
+            ResourceId fnId,
+            JitExecState state,
+            Object levelObj,
+            Object execObj,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim
+    ) throws Throwable {
+        for (int attempt = 0; attempt < 8; attempt++) {
+            CompilationGeneration<L, E> gen = this.activeGeneration;
+            if (!enabled || closed) {
+                gen.fallbackInvoker().invoke(fnId, false, state, (L) levelObj, (E) execObj,
+                        x, y, z, yaw, pitch, ctxFlags, dim, null);
+                return;
+            }
+            FunctionSlot slot = getOrCreateSlot(fnId, false);
+            HiddenClassLoader.LoadedClass fastLoaded = null;
+            synchronized (installLock) {
+                if (this.activeGeneration.generationId() != gen.generationId()) continue;
+                Tier cur = slot.tier.get();
+                if (cur == Tier.TIER_1_COMPILED || cur == Tier.TIER_2_SPECIALIZED) {
+                    fastLoaded = slot.loadedClass;
+                }
+            }
+            if (fastLoaded != null) {
+                invokeCalleeCompiled(slot, gen.generationId(), fastLoaded, state, levelObj, execObj,
+                        x, y, z, yaw, pitch, ctxFlags, dim, null);
+                return;
+            }
+
+            Tier cur = slot.tier.get();
+            if (cur == Tier.TIER_0_FALLBACK && slot.failedGeneration != gen.generationId()) {
+                long count = slot.invocations.incrementAndGet();
+                if (count >= config.tier1Threshold()) {
+                    HiddenClassLoader.LoadedClass compiled = promoteLazy(slot, gen);
+                    if (compiled != null) {
+                        invokeCalleeCompiled(slot, gen.generationId(), compiled, state, levelObj, execObj,
+                                x, y, z, yaw, pitch, ctxFlags, dim, null);
+                        return;
+                    }
+                }
+            }
+            if (this.activeGeneration.generationId() != gen.generationId()) continue;
+            gen.fallbackInvoker().invoke(fnId, false, state, (L) levelObj, (E) execObj,
+                    x, y, z, yaw, pitch, ctxFlags, dim, null);
+            return;
+        }
+        CompilationGeneration<L, E> gen = this.activeGeneration;
+        gen.fallbackInvoker().invoke(fnId, false, state, (L) levelObj, (E) execObj,
+                x, y, z, yaw, pitch, ctxFlags, dim, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void macroTrampoline(
+            ResourceId fnId,
+            JitExecState state,
+            Object levelObj,
+            Object execObj,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim,
+            Object[] macroArgs
+    ) throws Throwable {
+        for (int attempt = 0; attempt < 8; attempt++) {
+            CompilationGeneration<L, E> gen = this.activeGeneration;
+            if (!enabled || closed) {
+                gen.fallbackInvoker().invoke(fnId, true, state, (L) levelObj, (E) execObj,
+                        x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+                return;
+            }
+            FunctionSlot slot = getOrCreateSlot(fnId, true);
+            HiddenClassLoader.LoadedClass fastLoaded = null;
+            synchronized (installLock) {
+                if (this.activeGeneration.generationId() != gen.generationId()) continue;
+                Tier cur = slot.tier.get();
+                if (cur == Tier.TIER_1_COMPILED || cur == Tier.TIER_2_SPECIALIZED) {
+                    fastLoaded = slot.loadedClass;
+                }
+            }
+            if (fastLoaded != null && gen.provider().validateMacroArgs(slot.macroParams, macroArgs)) {
+                invokeCalleeCompiled(slot, gen.generationId(), fastLoaded, state, levelObj, execObj,
+                        x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+                return;
+            }
+
+            Tier cur = slot.tier.get();
+            if (cur == Tier.TIER_0_FALLBACK && slot.failedGeneration != gen.generationId()) {
+                long count = slot.invocations.incrementAndGet();
+                if (count >= config.tier1Threshold()) {
+                    HiddenClassLoader.LoadedClass compiled = promoteLazy(slot, gen);
+                    if (compiled != null && gen.provider().validateMacroArgs(slot.macroParams, macroArgs)) {
+                        invokeCalleeCompiled(slot, gen.generationId(), compiled, state, levelObj, execObj,
+                                x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+                        return;
+                    }
+                }
+            }
+            if (this.activeGeneration.generationId() != gen.generationId()) continue;
+            gen.fallbackInvoker().invoke(fnId, true, state, (L) levelObj, (E) execObj,
+                    x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+            return;
+        }
+        CompilationGeneration<L, E> gen = this.activeGeneration;
+        gen.fallbackInvoker().invoke(fnId, true, state, (L) levelObj, (E) execObj,
+                x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+    }
+
+    private void invokeCalleeCompiled(
+            FunctionSlot slot,
+            long genId,
+            HiddenClassLoader.LoadedClass loaded,
+            JitExecState state,
+            Object levelObj,
+            Object execObj,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim,
+            Object[] macroArgs
+    ) throws Throwable {
+        try {
+            if (slot.isMacro) {
+                loaded.entryHandle().invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+            } else {
+                loaded.entryHandle().invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim);
+            }
+        } catch (VirtualMachineError vme) {
+            throw vme;
+        } catch (Throwable t) {
+            invalidateFailedSlot(slot, genId);
+            throw t;
+        }
+    }
+
+    private void tagDispatch(
+            ResourceId tagId,
+            JitExecState state,
+            Object levelObj,
+            Object execObj,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim
+    ) throws Throwable {
+        CompilationGeneration<L, E> gen = this.activeGeneration;
+        List<ResourceId> targets = gen.provider().resolveTagTargets(tagId);
+        boolean anyReturned = false;
+        boolean lastRetSuccess = false;
+        int lastRetValue = 0;
+        for (int i = 0; i < targets.size(); i++) {
+            if (state.remainingQuota <= 0) break;
+            ResourceId targetId = targets.get(i);
+            if (!gen.provider().functionExists(targetId)) continue;
+            state.hasReturned = false;
+            MethodHandle targetMh = getOrCreateSlot(targetId, false).callSite.dynamicInvoker();
+            targetMh.invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim);
+            if (state.hasReturned) {
+                anyReturned = true;
+                lastRetSuccess = state.returnSuccess;
+                lastRetValue = state.returnValue;
+            }
+            state.hasReturned = false;
+        }
+        if (anyReturned) {
+            state.hasReturned = true;
+            state.returnSuccess = lastRetSuccess;
+            state.returnValue = lastRetValue;
+        }
+    }
+}
