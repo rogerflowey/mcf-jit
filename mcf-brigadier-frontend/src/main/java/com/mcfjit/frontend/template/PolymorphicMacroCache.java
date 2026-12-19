@@ -127,7 +127,7 @@ public final class PolymorphicMacroCache<S> {
             S compileSource,
             McArgUnpacker unpacker
     ) {
-        return lookupOrSpecialize(macroArgs, compileSource, unpacker, defaultPermissionKey(compileSource));
+        return lookupOrSpecialize(macroArgs, compileSource, unpacker, null);
     }
 
     /**
@@ -155,7 +155,12 @@ public final class PolymorphicMacroCache<S> {
             values.add(val);
             subst.put(varName, val);
         }
-        Object effPermKey = permissionKey != null ? permissionKey : defaultPermissionKey(compileSource);
+        Object effPermKey = permissionKey != null
+                ? permissionKey
+                : (unpacker != null ? unpacker.permissionCacheKey(compileSource) : null);
+        if (effPermKey == null) {
+            effPermKey = defaultPermissionKey(compileSource);
+        }
         CacheKey cacheKey = new CacheKey(effPermKey, List.copyOf(values));
 
         synchronized (this) {
@@ -183,7 +188,7 @@ public final class PolymorphicMacroCache<S> {
      * Returns {@code null} on any fallback condition so the caller delegates to Vanilla {@code StringTemplate}.
      */
     public ContextChain<S> instantiate(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
-        return instantiate(source, macroArgs, unpacker, defaultPermissionKey(source));
+        return instantiate(source, macroArgs, unpacker, null);
     }
 
     /**

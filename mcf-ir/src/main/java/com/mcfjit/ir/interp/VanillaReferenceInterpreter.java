@@ -744,6 +744,17 @@ public final class VanillaReferenceInterpreter {
                 if (cmp == null) yield -1;
                 yield (p.isEmpty() || MockWorld.readPath(cmp, p) != null) ? 1 : 0;
             }
+            case "storage.data_count" -> {
+                ResourceId ns = (ResourceId) ((Expr.Const) args.get(0)).value();
+                CompiledPath path = (CompiledPath) ((Expr.Const) args.get(1)).value();
+                yield world.countStoragePath(ns, path);
+            }
+            case "entity.data_count" -> {
+                EntityRef ref = (EntityRef) ((Expr.Const) args.get(0)).value();
+                CompiledPath path = (CompiledPath) ((Expr.Const) args.get(1)).value();
+                MockEntity e = resolveSingleEntity(ref, world, ctx, macroArgs);
+                yield e == null ? 0 : e.countEntityPath(path);
+            }
             case "entity.teleport_entity" -> {
                 EntityRef srcRef = (EntityRef) ((Expr.Const) args.get(0)).value();
                 EntityRef dstRef = (EntityRef) ((Expr.Const) args.get(1)).value();

@@ -158,6 +158,15 @@ public final class TemplateContextChain<S> {
                     shiftedRange, argNames, shiftedStatic, shiftedBinders, keyToDynamicSlot);
         }
 
+        boolean canUseAllNodes(S source) {
+            for (int i = 0, n = nodes.size(); i < n; i++) {
+                if (!nodes.get(i).getNode().canUse(source)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         @SuppressWarnings("unchecked")
         CommandContext<S> instantiate(
                 S source,
@@ -256,6 +265,16 @@ public final class TemplateContextChain<S> {
      */
     public ContextChain<S> instantiate(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
         Objects.requireNonNull(unpacker, "unpacker");
+        if (source != null) {
+            for (int i = 0, n = modifierStages.size(); i < n; i++) {
+                if (!modifierStages.get(i).canUseAllNodes(source)) {
+                    return null;
+                }
+            }
+            if (!executableStage.canUseAllNodes(source)) {
+                return null;
+            }
+        }
         Map<String, Object> args = macroArgs == null ? Map.of() : macroArgs;
 
         CommandContext<S> execCtx = executableStage.instantiate(source, rawTemplate, args, unpacker, null);

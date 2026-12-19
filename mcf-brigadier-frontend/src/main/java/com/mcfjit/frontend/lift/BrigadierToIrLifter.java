@@ -450,7 +450,8 @@ public final class BrigadierToIrLifter {
                 break;
             }
 
-            ExecuteClauseResult clause = liftExecuteClause(st, nIdx, curSelfNonPlayer, ctx);
+            boolean isTerminalStage = (sIdx == stages.size() - 1);
+            ExecuteClauseResult clause = liftExecuteClause(st, nIdx, curSelfNonPlayer, isTerminalStage, ctx);
             if (clause == null) {
                 // Fail-closed on the ENTIRE execute chain so NO modifier is ever silently dropped!
                 return null;
@@ -473,6 +474,7 @@ public final class BrigadierToIrLifter {
             StageView<S> st,
             int nIdx,
             boolean curSelfNonPlayer,
+            boolean isTerminalStage,
             LiftCtx<S> ctx
     ) {
         List<ParsedCommandNode<S>> nodes = st.nodes();
@@ -548,9 +550,11 @@ public final class BrigadierToIrLifter {
                     CoordExpr coord = liftCoordArg(st, nodes.get(nIdx + 1), ctx);
                     if (coord == null) yield null;
                     Expr[] xyz = coordToExprs(coord);
+                    // Vanilla ExecuteCommand: `positioned <pos>` resets anchor to FEET after evaluating <pos>
+                    // against the prior anchor (unlike `positioned as` / `positioned over`, which preserve anchor).
                     FrameWrapper w = body -> wrapCtxWrites(
-                            List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z),
-                            List.of(xyz[0], xyz[1], xyz[2]), body, line);
+                            List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z, StateLoc.CTX_ANCHOR),
+                            List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofInt(AnchorKind.FEET.flagBit())), body, line);
                     yield new ExecuteClauseResult(w, curSelfNonPlayer);
                 }
                 yield null;
@@ -669,7 +673,7 @@ public final class BrigadierToIrLifter {
             }
             case "if", "unless" -> {
                 boolean negated = "unless".equals(kw);
-                FrameWrapper w = liftExecuteCondition(st, nIdx + 1, negated, ctx);
+                FrameWrapper w = liftExecuteCondition(st, nIdx + 1, negated, isTerminalStage, ctx);
                 yield w == null ? null : new ExecuteClauseResult(w, curSelfNonPlayer);
             }
             case "store" -> {
@@ -684,6 +688,7 @@ public final class BrigadierToIrLifter {
             StageView<S> st,
             int cIdx,
             boolean negated,
+            boolean isTerminal,
             LiftCtx<S> ctx
     ) {
         List<ParsedCommandNode<S>> nodes = st.nodes();
@@ -718,7 +723,8 @@ public final class BrigadierToIrLifter {
                     String lo = unpackStaticString(st, nodes.get(cIdx + 2));
                     ScoreRange range = unpackStaticIntRange(st, nodes.get(cIdx + 4), ctx);
                     if (lh == null || lo == null || range == null
-                            || (lh instanceof ScoreHolder.Named ln && ln.isWildcard())) {
+                            || (lh instanceof ScoreHolder.Named ln && ln.isWildcard())
+                            || (negated && lh instanceof ScoreHolder.Selected)) {
                         return null;
                     }
                     cond = Expr.scoreMatches(makeSlot(lh, lo, ctx), range);
@@ -730,7 +736,8 @@ public final class BrigadierToIrLifter {
                     String ro = unpackStaticString(st, nodes.get(cIdx + 5));
                     if (lh == null || lo == null || opLit == null || rh == null || ro == null
                             || (lh instanceof ScoreHolder.Named ln && ln.isWildcard())
-                            || (rh instanceof ScoreHolder.Named rn && rn.isWildcard())) {
+                            || (rh instanceof ScoreHolder.Named rn && rn.isWildcard())
+                            || (negated && (lh instanceof ScoreHolder.Selected || rh instanceof ScoreHolder.Selected))) {
                         return null;
                     }
                     CompareOp cmp;
@@ -807,12 +814,19 @@ public final class BrigadierToIrLifter {
                     case "storage" -> {
                         ResourceId ns = unpackStaticResourceId(st, nodes.get(cIdx + 2), ctx);
                         if (ns == null) return null;
-                        cond = new Expr.HasState(new StateLoc.Storage(ns, path));
+                        cond = (isTerminal && !negated)
+                                ? new Expr.Query(OpRegistry.STORAGE_DATA_COUNT,
+                                        List.of(Expr.Const.ofObj(ns), Expr.Const.ofObj(path)))
+                                : new Expr.HasState(new StateLoc.Storage(ns, path));
                     }
                     case "entity" -> {
                         SelectorPlan sel = unpackStaticSelector(st, nodes.get(cIdx + 2), ctx);
                         if (sel == null) return null;
-                        cond = new Expr.HasState(new StateLoc.EntityPath(EntityRef.fromSelector(sel), path));
+                        EntityRef ref = EntityRef.fromSelector(sel);
+                        cond = (isTerminal && !negated)
+                                ? new Expr.Query(OpRegistry.ENTITY_DATA_COUNT,
+                                        List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(path)))
+                                : new Expr.HasState(new StateLoc.EntityPath(ref, path));
                     }
                     case "block" -> {
                         CoordExpr pos = liftCoordArg(st, nodes.get(cIdx + 2), ctx);
@@ -937,7 +951,9 @@ public final class BrigadierToIrLifter {
                 if (nodes.size() != sIdx + 4) return null;
                 ScoreHolder holder = unpackStaticScoreHolder(st, nodes.get(sIdx + 2), ctx);
                 String obj = unpackStaticString(st, nodes.get(sIdx + 3));
+                // Selected score holders must be resolved BEFORE the child command runs (Vanilla captures store targets eagerly).
                 if (holder == null || obj == null
+                        || holder instanceof ScoreHolder.Selected
                         || (holder instanceof ScoreHolder.Named n && n.isWildcard())) {
                     return null;
                 }
@@ -961,7 +977,8 @@ public final class BrigadierToIrLifter {
                 CompiledPath path = unpackStaticNbtPath(st, nodes.get(sIdx + 3), ctx);
                 String typeLit = literalAt(nodes, sIdx + 4);
                 Double sc = unpackStaticDouble(st, nodes.get(sIdx + 5));
-                if (sel == null || path == null || typeLit == null || sc == null) return null;
+                // Non-@s entity selectors must be resolved BEFORE the child command runs (Vanilla captures store target eagerly).
+                if (sel == null || !sel.isSelfOnly() || path == null || typeLit == null || sc == null) return null;
                 numType = parseNumericType(typeLit);
                 if (numType == null) return null;
                 scale = sc;

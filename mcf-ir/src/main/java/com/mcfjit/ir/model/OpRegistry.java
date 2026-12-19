@@ -800,6 +800,50 @@ public final class OpRegistry {
                     true, false, false, false))
             .build());
 
+    /** {@code execute if data storage <ns> <path>} (terminal) -> exact NBT path match count (0 if absent). */
+    public static final OpDesc STORAGE_DATA_COUNT = register(OpDesc.builder("storage.data_count", "storageDataCount")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.CONST_OBJ, ArgKind.CONST_OBJ)
+            .needsLevel(true).countsQuota(false).queryCost(25)
+            .effectFn((args, pack) -> {
+                ResourceId ns = constArg(args, 0, ResourceId.class);
+                CompiledPath path = constArg(args, 1, CompiledPath.class);
+                StorageEffect ste = (ns != null)
+                        ? StorageEffect.read(ns, path != null ? path : CompiledPath.ROOT)
+                        : StorageEffect.READ_ALL;
+                return new EffectSummary(0, 0, ScoreEffect.NONE, ste, EntityEffect.NONE,
+                        false, false, false, false);
+            })
+            .build());
+
+    /** {@code execute if data entity <target> <path>} (terminal) -> exact NBT path match count (0 if absent). */
+    public static final OpDesc ENTITY_DATA_COUNT = register(OpDesc.builder("entity.data_count", "entityDataCount")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.CONST_OBJ, ArgKind.CONST_OBJ)
+            .needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).queryCost(100)
+            .effectFn((args, pack) -> {
+                EntityRef ref = constArg(args, 0, EntityRef.class);
+                CompiledPath path = constArg(args, 1, CompiledPath.class);
+                if (ref != null && path != null) {
+                    return new StateLoc.EntityPath(ref, path).readEffect();
+                }
+                long tMask = ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L;
+                boolean nonSelf = ref == null || EffectAnalyzer.isNonSelf(ref);
+                boolean readsTags = path == null || path.isEmpty() || "Tags".equals(path.topKey()) || "*".equals(path.topKey());
+                EntityEffect ee = readsTags
+                        ? EntityEffect.readSelector(tMask, java.util.Set.of(), true, -1L, nonSelf)
+                        : EntityEffect.readFields(tMask, -1L, nonSelf);
+                int fallbackCtx = ref == null
+                        ? (StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK)
+                        : 0;
+                return EffectAnalyzer.entityRefResolutionEffect(ref)
+                        .merge(new EffectSummary(fallbackCtx, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                                false, false, false, false));
+            })
+            .build());
+
     // ---- 8. Extended Teleport, Rotate, Scoreboard, Entity/Block Data ----
 
     /** {@code tp / teleport [<src>] <dst_entity>} */

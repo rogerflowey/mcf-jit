@@ -276,48 +276,74 @@ public final class TemplateCommandParser {
             return;
         }
 
-        // Partition children cleanly: match LiteralCommandNodes via static text, then ArgumentCommandNodes.
-        List<CommandNode<S>> candidates = new ArrayList<>();
+        // Partition usable children into LiteralCommandNodes and ArgumentCommandNodes.
+        List<LiteralCommandNode<S>> litChildren = new ArrayList<>();
+        List<ArgumentCommandNode<S, ?>> argChildren = new ArrayList<>();
         for (CommandNode<S> child : current.getChildren()) {
             if (state.compileSource != null && !child.canUse(state.compileSource)) {
                 continue;
             }
-            candidates.add(child);
+            if (child instanceof LiteralCommandNode<S> litNode) {
+                litChildren.add(litNode);
+            } else if (child instanceof ArgumentCommandNode<S, ?> argNode) {
+                argChildren.add(argNode);
+            }
         }
 
         // Count how many children actually match at `pos` to track branching accurately.
         int matchedChildrenAtThisNode = 0;
-        for (CommandNode<S> child : candidates) {
+        boolean matchedStaticLiteral = false;
+        for (LiteralCommandNode<S> litNode : litChildren) {
             if (state.aborted || state.matches.size() >= 2) {
                 return;
             }
-            if (child instanceof LiteralCommandNode<S> litNode) {
-                int end = matchStaticLiteral(litNode, pos, state);
-                if (end < 0) continue;
+            int end = matchStaticLiteral(litNode, pos, state);
+            if (end < 0) continue;
 
-                matchedChildrenAtThisNode++;
-                if (matchedChildrenAtThisNode > 1 && !state.consumeBranch()) {
-                    return;
-                }
-                StageAcc<S> nextStage = stage.copy();
-                nextStage.addLiteral(litNode, pos, end);
-                advanceAfterNode(litNode, end, nextStage, completedModifiers, redirectDepth, state);
-            } else if (child instanceof ArgumentCommandNode<S, ?> argNode) {
-                MatchArgResult<S> matched = matchArgument(argNode, pos, state);
-                if (matched == null) continue;
-
-                matchedChildrenAtThisNode++;
-                if (matchedChildrenAtThisNode > 1 && !state.consumeBranch()) {
-                    return;
-                }
-                StageAcc<S> nextStage = stage.copy();
-                if (matched.staticArg != null) {
-                    nextStage.addStaticArg(argNode, matched.staticArg);
-                } else {
-                    nextStage.addDynamicArg(argNode, matched.dynamicBinder);
-                }
-                advanceAfterNode(argNode, matched.endPos, nextStage, completedModifiers, redirectDepth, state);
+            matchedStaticLiteral = true;
+            matchedChildrenAtThisNode++;
+            if (matchedChildrenAtThisNode > 1 && !state.consumeBranch()) {
+                return;
             }
+            StageAcc<S> nextStage = stage.copy();
+            nextStage.addLiteral(litNode, pos, end);
+            advanceAfterNode(litNode, end, nextStage, completedModifiers, redirectDepth, state);
+        }
+
+        // Match Brigadier's CommandNode.getRelevantNodes literal precedence: when a static token matches
+        // a sibling LiteralCommandNode, Brigadier routes ONLY to that literal and never to sibling arguments.
+        if (matchedStaticLiteral) {
+            return;
+        }
+
+        int tokenEnd = ArgSpanScanner.scanSingleWord(state.raw, pos);
+        boolean tokenHasVar = tokenEnd > pos && state.template.hasVarInRange(pos, tokenEnd);
+
+        for (ArgumentCommandNode<S, ?> argNode : argChildren) {
+            if (state.aborted || state.matches.size() >= 2) {
+                return;
+            }
+            MatchArgResult<S> matched = matchArgument(argNode, pos, state);
+            if (matched == null) continue;
+            // If this dynamic macro token sits alongside sibling literals that argNode's ArgumentType
+            // could also parse (e.g. `demo list` vs `demo <word>`), reject dynamic matching so runtime
+            // values equal to a literal never bypass Brigadier's higher-precedence literal!
+            if (matched.staticArg == null && tokenHasVar && !litChildren.isEmpty()
+                    && canArgumentAcceptAnyLiteral(argNode.getType(), litChildren, state.compileSource)) {
+                continue;
+            }
+
+            matchedChildrenAtThisNode++;
+            if (matchedChildrenAtThisNode > 1 && !state.consumeBranch()) {
+                return;
+            }
+            StageAcc<S> nextStage = stage.copy();
+            if (matched.staticArg != null) {
+                nextStage.addStaticArg(argNode, matched.staticArg);
+            } else {
+                nextStage.addDynamicArg(argNode, matched.dynamicBinder);
+            }
+            advanceAfterNode(argNode, matched.endPos, nextStage, completedModifiers, redirectDepth, state);
         }
     }
 
@@ -448,6 +474,30 @@ public final class TemplateCommandParser {
         }
     }
 
+    /**
+     * Probes whether {@code argType} can parse any sibling literal string completely, indicating
+     * a runtime precedence collision with Brigadier's higher-priority {@link LiteralCommandNode}s.
+     */
+    private static <S> boolean canArgumentAcceptAnyLiteral(
+            ArgumentType<?> argType,
+            List<LiteralCommandNode<S>> litChildren,
+            S compileSource
+    ) {
+        for (LiteralCommandNode<S> litNode : litChildren) {
+            String lit = litNode.getLiteral();
+            StringReader reader = new StringReader(lit);
+            try {
+                argType.parse(reader, compileSource);
+                if (reader.getCursor() == lit.length()) {
+                    return true;
+                }
+            } catch (CommandSyntaxException | RuntimeException ignored) {
+                // Literal rejected by argType -> no collision
+            }
+        }
+        return false;
+    }
+
     // ---- Structural Variable Discovery for PolymorphicMacroCache ----
 
     private <S> void discoverStructural(
@@ -470,7 +520,7 @@ public final class TemplateCommandParser {
         }
 
         // Check if current token at `pos` contains a macro variable while all viable children are literals
-        // (or no argument child matches the variable span).
+        // (or every matching argument child collides with a sibling literal).
         int tokenEnd = ArgSpanScanner.scanSingleWord(raw, pos);
         boolean tokenHasVar = tokenEnd > pos && template.hasVarInRange(pos, tokenEnd);
 
@@ -483,11 +533,12 @@ public final class TemplateCommandParser {
         }
 
         if (tokenHasVar && !litChildren.isEmpty()) {
-            // If no argument child accepts this dynamic token, the variable is structural/keyword!
+            // If no non-colliding argument child accepts this dynamic token, the variable is structural/keyword!
             boolean anyArgAccepts = false;
             for (ArgumentCommandNode<S, ?> arg : argChildren) {
                 ArgSpanKind kind = ArgSpanScanner.classify(arg.getType(), unpacker);
-                if (ArgSpanScanner.scanDynamic(arg.getName(), arg.getType(), kind, template, pos, unpacker) != null) {
+                if (ArgSpanScanner.scanDynamic(arg.getName(), arg.getType(), kind, template, pos, unpacker) != null
+                        && !canArgumentAcceptAnyLiteral(arg.getType(), litChildren, compileSource)) {
                     anyArgAccepts = true;
                     break;
                 }
@@ -502,20 +553,29 @@ public final class TemplateCommandParser {
 
         // Advance along matching static literal(s) or argument(s) to find structural vars deeper in the command.
         WalkState<S> probe = new WalkState<>(template, compileSource, unpacker, maxRedirectDepth, maxBranches);
+        boolean matchedLiteral = false;
         for (LiteralCommandNode<S> lit : litChildren) {
             int end = matchStaticLiteral(lit, pos, probe);
-            if (end >= 0 && end < len && raw.charAt(end) == ' ') {
-                CommandNode<S> next = lit.getRedirect() != null ? lit.getRedirect() : lit;
-                int nextDepth = lit.getRedirect() != null ? redirectDepth + 1 : redirectDepth;
-                discoverStructural(next, end + 1, template, compileSource, unpacker, nextDepth, foundVars, steps);
+            if (end >= 0) {
+                matchedLiteral = true;
+                if (end < len && raw.charAt(end) == ' ') {
+                    CommandNode<S> next = lit.getRedirect() != null ? lit.getRedirect() : lit;
+                    int nextDepth = lit.getRedirect() != null ? redirectDepth + 1 : redirectDepth;
+                    discoverStructural(next, end + 1, template, compileSource, unpacker, nextDepth, foundVars, steps);
+                }
             }
         }
-        for (ArgumentCommandNode<S, ?> arg : argChildren) {
-            MatchArgResult<S> m = matchArgument(arg, pos, probe);
-            if (m != null && m.endPos() < len && raw.charAt(m.endPos()) == ' ') {
-                CommandNode<S> next = arg.getRedirect() != null ? arg.getRedirect() : arg;
-                int nextDepth = arg.getRedirect() != null ? redirectDepth + 1 : redirectDepth;
-                discoverStructural(next, m.endPos() + 1, template, compileSource, unpacker, nextDepth, foundVars, steps);
+        if (!matchedLiteral) {
+            for (ArgumentCommandNode<S, ?> arg : argChildren) {
+                MatchArgResult<S> m = matchArgument(arg, pos, probe);
+                if (m != null
+                        && !(m.staticArg == null && tokenHasVar && !litChildren.isEmpty()
+                                && canArgumentAcceptAnyLiteral(arg.getType(), litChildren, compileSource))
+                        && m.endPos() < len && raw.charAt(m.endPos()) == ' ') {
+                    CommandNode<S> next = arg.getRedirect() != null ? arg.getRedirect() : arg;
+                    int nextDepth = arg.getRedirect() != null ? redirectDepth + 1 : redirectDepth;
+                    discoverStructural(next, m.endPos() + 1, template, compileSource, unpacker, nextDepth, foundVars, steps);
+                }
             }
         }
     }

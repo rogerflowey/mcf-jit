@@ -36,6 +36,7 @@ public final class CfgGvnCsePass {
     private record ExprOccurrence(
             int defBlock,
             int defInstIdx,
+            int defIntraEpoch,
             Expr expr,
             EffectSummary effect,
             boolean readsNonSsa,
@@ -45,9 +46,16 @@ public final class CfgGvnCsePass {
 
     private record MatSiteKey(int defBlock, int defInstIdx, Object gvnKey) {}
 
-    private record PendingMaterialize(int blockId, int instIdx, StateLoc.Local local, Expr expr, int sourceLine) {
+    private record PendingMaterialize(
+            int blockId,
+            int instIdx,
+            StateLoc.Local local,
+            Expr expr,
+            boolean readsNonSsa,
+            int sourceLine
+    ) {
         PendingMaterialize withExpr(Expr nextExpr) {
-            return new PendingMaterialize(blockId, instIdx, local, nextExpr, sourceLine);
+            return new PendingMaterialize(blockId, instIdx, local, nextExpr, readsNonSsa, sourceLine);
         }
     }
 
@@ -206,10 +214,13 @@ public final class CfgGvnCsePass {
             // Never CSE ENTITY_COUNT out of a non-counting CondBranch (preserves O(1) hasAnyEntity vs O(N) countEntities!)
             final boolean disallowEntityCountCse =
                     (inst instanceof LoweredInst.CondBranch cb && !cb.writeCountToLastResult());
+            // Track intra-instruction side-effect epochs left-to-right so readsNonSsa subexpressions
+            // NEVER reuse values across an intervening side-effecting subexpression or hoist above one.
+            final int[] intraEpoch = new int[]{0};
 
             LoweredInst rewritten = CfgInstEffects.mapInstExprs(inst, rootExpr ->
                     rewriteExprGvn(rootExpr, true, finalBoundLocalId, false, disallowEntityCountCse,
-                            blockId, instIdx, inst.sourceLine(),
+                            blockId, instIdx, inst.sourceLine(), intraEpoch,
                             fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
                             reads, activeTable, addedKeys, materializedLocals, insertions, eliminated));
             // Also apply any same-instruction materializations (in strict inner-before-outer topological order)
@@ -217,8 +228,14 @@ public final class CfgGvnCsePass {
             if (sameInstMats != null) {
                 for (PendingMaterialize pm : sameInstMats) {
                     Expr loadFresh = new Expr.Load(pm.local(), pm.local().type());
-                    rewritten = CfgInstEffects.mapInstExprs(rewritten,
-                            e -> replaceFirstExactExpr(e, pm.expr(), loadFresh));
+                    if (pm.readsNonSsa()) {
+                        boolean[] stopped = new boolean[]{false};
+                        rewritten = CfgInstEffects.mapInstExprs(rewritten,
+                                e -> replaceExactExprBeforeSideEffect(e, pm.expr(), loadFresh, pack, stopped));
+                    } else {
+                        rewritten = CfgInstEffects.mapInstExprs(rewritten,
+                                e -> replaceFirstExactExpr(e, pm.expr(), loadFresh));
+                    }
                 }
             }
             if (rewritten != inst) {
@@ -236,6 +253,7 @@ public final class CfgGvnCsePass {
             int blockId,
             int instIdx,
             int sourceLine,
+            int[] intraEpoch,
             LoweredFunction fn,
             IrPack pack,
             CfgGraph cfg,
@@ -265,11 +283,17 @@ public final class CfgGvnCsePass {
                 Object key = buildGvnKey(expr, fn, pack, reads, origMaxLocalId);
                 if (key != null) {
                     boolean readsNonSsa = readsNonSsaState(expr, fn, pack);
-                    ExprOccurrence prev = activeTable.get(key);
-                    if (prev != null && (!readsNonSsa || !hasConflictingPath(
+                    boolean blockedByIntraSideEffect = readsNonSsa && intraEpoch[0] > 0;
+                    ExprOccurrence prev = blockedByIntraSideEffect ? null : activeTable.get(key);
+                    boolean sameInstEpochConflict = prev != null
+                            && prev.defBlock() == blockId
+                            && prev.defInstIdx() == instIdx
+                            && readsNonSsa
+                            && prev.defIntraEpoch() != intraEpoch[0];
+                    if (prev != null && !sameInstEpochConflict && (!readsNonSsa || !hasConflictingPath(
                             prev.defBlock(), prev.defInstIdx(), blockId, instIdx, eff, cfg, instEffs, blockEffs))) {
                         StateLoc.Local reuseLocal = materializeOrGetLocal(
-                                key, prev, blockId, instIdx,
+                                key, prev, blockId, instIdx, pack,
                                 mutableBlocks, localTypes, nextLocalId, materializedLocals, insertions, sourceLine);
                         if (reuseLocal != null) {
                             eliminated[0]++;
@@ -278,16 +302,17 @@ public final class CfgGvnCsePass {
                     }
                     // Not yet seen in dominating scope: recurse on children (marking short-circuit AND/OR RHS conditional!)
                     Expr mapped = mapChildrenGvn(expr, inConditionalRhs, disallowEntityCountCse,
-                            blockId, instIdx, sourceLine,
+                            blockId, instIdx, sourceLine, intraEpoch,
                             fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
                             reads, activeTable, addedKeys, materializedLocals, insertions, eliminated);
-                    // NEVER record subexpressions from conditionally-evaluated short-circuit AND/OR RHS into activeTable!
-                    if (!inConditionalRhs) {
+                    // NEVER record subexpressions from conditionally-evaluated short-circuit AND/OR RHS into activeTable,
+                    // and NEVER record readsNonSsa expressions after an intra-instruction side effect (would hoist read above it)!
+                    if (!inConditionalRhs && !blockedByIntraSideEffect && (!readsNonSsa || intraEpoch[0] == 0)) {
                         Object mappedKey = mapped == expr ? key : buildGvnKey(mapped, fn, pack, reads, origMaxLocalId);
                         if (mappedKey != null && !activeTable.containsKey(mappedKey)) {
                             int existingId = isRootOfWriteState ? boundLocalId : -1;
                             activeTable.put(mappedKey, new ExprOccurrence(
-                                    blockId, instIdx, mapped, eff, readsNonSsa, existingId, mapped.type()));
+                                    blockId, instIdx, intraEpoch[0], mapped, eff, readsNonSsa, existingId, mapped.type()));
                             addedKeys.add(mappedKey);
                         }
                     }
@@ -296,10 +321,14 @@ public final class CfgGvnCsePass {
             }
         }
 
-        return mapChildrenGvn(expr, inConditionalRhs, disallowEntityCountCse,
-                blockId, instIdx, sourceLine,
+        Expr mapped = mapChildrenGvn(expr, inConditionalRhs, disallowEntityCountCse,
+                blockId, instIdx, sourceLine, intraEpoch,
                 fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
                 reads, activeTable, addedKeys, materializedLocals, insertions, eliminated);
+        if (hasOwnSideEffect(expr, pack)) {
+            intraEpoch[0]++;
+        }
+        return mapped;
     }
 
     private static Expr mapChildrenGvn(
@@ -309,6 +338,7 @@ public final class CfgGvnCsePass {
             int blockId,
             int instIdx,
             int sourceLine,
+            int[] intraEpoch,
             LoweredFunction fn,
             IrPack pack,
             CfgGraph cfg,
@@ -327,18 +357,18 @@ public final class CfgGvnCsePass {
     ) {
         if (expr instanceof Expr.Binary b && (b.op() == Expr.BinaryOp.AND || b.op() == Expr.BinaryOp.OR)) {
             Expr nl = rewriteExprGvn(b.lhs(), false, -1, inConditionalRhs, disallowEntityCountCse,
-                    blockId, instIdx, sourceLine,
+                    blockId, instIdx, sourceLine, intraEpoch,
                     fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
                     reads, activeTable, addedKeys, materializedLocals, insertions, eliminated);
             Expr nr = rewriteExprGvn(b.rhs(), false, -1, true, disallowEntityCountCse,
-                    blockId, instIdx, sourceLine,
+                    blockId, instIdx, sourceLine, intraEpoch,
                     fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
                     reads, activeTable, addedKeys, materializedLocals, insertions, eliminated);
             return (nl == b.lhs() && nr == b.rhs()) ? b : new Expr.Binary(b.op(), nl, nr, b.type());
         }
         return expr.mapChildren(child -> rewriteExprGvn(
                 child, false, -1, inConditionalRhs, disallowEntityCountCse,
-                blockId, instIdx, sourceLine,
+                blockId, instIdx, sourceLine, intraEpoch,
                 fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
                 reads, activeTable, addedKeys, materializedLocals, insertions, eliminated));
     }
@@ -348,6 +378,7 @@ public final class CfgGvnCsePass {
             ExprOccurrence first,
             int curBlockId,
             int curInstIdx,
+            IrPack pack,
             List<List<LoweredInst>> mutableBlocks,
             Map<Integer, ValueType> localTypes,
             int[] nextLocalId,
@@ -387,7 +418,9 @@ public final class CfgGvnCsePass {
             }
         }
         LoweredInst origFirstInst = mutableBlocks.get(first.defBlock()).get(first.defInstIdx());
-        boolean inDefInst = instContainsExactExpr(origFirstInst, effectiveExpr);
+        boolean inDefInst = first.readsNonSsa()
+                ? instContainsExactExprBeforeSideEffect(origFirstInst, effectiveExpr, pack)
+                : instContainsExactExpr(origFirstInst, effectiveExpr);
         boolean sameInst = (first.defBlock() == curBlockId && first.defInstIdx() == curInstIdx);
         if (firstPendHit < 0 && !inDefInst && !sameInst) {
             // Defensive fail-closed: never emit a duplicate materialization if original site can't be rewritten!
@@ -401,7 +434,8 @@ public final class CfgGvnCsePass {
 
         int line = origFirstInst.sourceLine() > 0 ? origFirstInst.sourceLine() : fallbackLine;
         Expr loadFresh = new Expr.Load(fresh, fresh.type());
-        PendingMaterialize newPm = new PendingMaterialize(first.defBlock(), first.defInstIdx(), fresh, effectiveExpr, line);
+        PendingMaterialize newPm = new PendingMaterialize(
+                first.defBlock(), first.defInstIdx(), fresh, effectiveExpr, first.readsNonSsa(), line);
 
         if (pends == null) {
             pends = new ArrayList<>();
@@ -422,11 +456,77 @@ public final class CfgGvnCsePass {
 
         if (inDefInst) {
             final Expr target = effectiveExpr;
-            LoweredInst updatedFirst = CfgInstEffects.mapInstExprs(origFirstInst,
-                    e -> replaceFirstExactExpr(e, target, loadFresh));
+            LoweredInst updatedFirst;
+            if (first.readsNonSsa()) {
+                boolean[] stopped = new boolean[]{false};
+                updatedFirst = CfgInstEffects.mapInstExprs(origFirstInst,
+                        e -> replaceExactExprBeforeSideEffect(e, target, loadFresh, pack, stopped));
+            } else {
+                updatedFirst = CfgInstEffects.mapInstExprs(origFirstInst,
+                        e -> replaceFirstExactExpr(e, target, loadFresh));
+            }
             mutableBlocks.get(first.defBlock()).set(first.defInstIdx(), updatedFirst);
         }
         return fresh;
+    }
+
+    private static boolean hasOwnSideEffect(Expr expr, IrPack pack) {
+        if (expr == null) return false;
+        return switch (expr) {
+            case Expr.Load ld -> !ld.loc().readEffect().isSideEffectFree();
+            case Expr.HasState hs -> !hs.loc().readEffect().isSideEffectFree();
+            case Expr.NbtTemplate nt -> !EffectAnalyzer.analyzeNbtExpr(nt.template()).isSideEffectFree();
+            case Expr.Query q -> q.desc().isImpureRng()
+                    || q.desc().category() == OpDesc.OpCategory.ACTION
+                    || q.desc().category() == OpDesc.OpCategory.OPAQUE
+                    || q.desc().category() == OpDesc.OpCategory.MACRO_TEMPLATE
+                    || !q.desc().computeEffect(q.args(), pack).isSideEffectFree();
+            default -> false;
+        };
+    }
+
+    private static boolean instContainsExactExprBeforeSideEffect(LoweredInst inst, Expr target, IrPack pack) {
+        boolean[] found = new boolean[1];
+        boolean[] stopped = new boolean[1];
+        CfgInstEffects.mapInstExprs(inst, e -> {
+            if (!found[0] && !stopped[0] && containsExactExprBeforeSideEffect(e, target, pack, stopped)) {
+                found[0] = true;
+            }
+            return e;
+        });
+        return found[0];
+    }
+
+    private static boolean containsExactExprBeforeSideEffect(Expr root, Expr target, IrPack pack, boolean[] stopped) {
+        if (root == null || stopped[0]) return false;
+        if (root.equals(target)) return true;
+        boolean[] found = new boolean[1];
+        root.mapChildren(c -> {
+            if (!found[0] && !stopped[0] && containsExactExprBeforeSideEffect(c, target, pack, stopped)) {
+                found[0] = true;
+            }
+            return c;
+        });
+        if (!found[0] && !stopped[0] && hasOwnSideEffect(root, pack)) {
+            stopped[0] = true;
+        }
+        return found[0];
+    }
+
+    private static Expr replaceExactExprBeforeSideEffect(
+            Expr root,
+            Expr target,
+            Expr replacement,
+            IrPack pack,
+            boolean[] stopped
+    ) {
+        if (root == null || stopped[0]) return root;
+        if (root.equals(target)) return replacement;
+        Expr mapped = root.mapChildren(c -> replaceExactExprBeforeSideEffect(c, target, replacement, pack, stopped));
+        if (!stopped[0] && hasOwnSideEffect(root, pack)) {
+            stopped[0] = true;
+        }
+        return mapped;
     }
 
     private static boolean instContainsExactExpr(LoweredInst inst, Expr target) {
