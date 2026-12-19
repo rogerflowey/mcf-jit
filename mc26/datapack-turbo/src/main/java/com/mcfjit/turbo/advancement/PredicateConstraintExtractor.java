@@ -10,6 +10,7 @@ import net.minecraft.advancements.predicates.entity.EntityPredicate;
 import net.minecraft.advancements.predicates.entity.EntityTypePredicate;
 import net.minecraft.advancements.predicates.entity.PlayerPredicate;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
@@ -50,8 +51,24 @@ public final class PredicateConstraintExtractor {
     private PredicateConstraintExtractor() {
     }
 
-    public static boolean isHolderSetBound(HolderSet<?> hs) {
-        return hs.isBound();
+    public static boolean isHolderSetBound(@Nullable HolderSet<?> hs) {
+        return hs != null && hs.isBound();
+    }
+
+    /**
+     * Verifies both {@link HolderSet#isBound()} and {@link Holder#isBound()} on every element
+     * so downstream indexing can safely dereference {@link Holder#value()} without throwing.
+     */
+    public static boolean isHolderSetFullyBound(@Nullable HolderSet<?> hs) {
+        if (hs == null || !hs.isBound()) {
+            return false;
+        }
+        for (Holder<?> holder : hs) {
+            if (!holder.isBound()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     //? if >=26.3 {

@@ -1,11 +1,15 @@
 package com.mcfjit.turbo.mixin;
 
 import com.mcfjit.turbo.advancement.AdvancementIndexRegistry;
+import com.mcfjit.turbo.advancement.IndexedPlayerAdvancements;
 import net.minecraft.advancements.AdvancementHolder;
 import net.minecraft.server.PlayerAdvancements;
+import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 //? if >=26.3 {
 import com.mcfjit.turbo.advancement.IndexedCriterionTrigger;
@@ -16,20 +20,59 @@ import net.minecraft.advancements.triggers.Criterion;
 import net.minecraft.advancements.triggers.CriterionTrigger;
 import net.minecraft.advancements.triggers.SimpleCriterionTrigger;
 import org.spongepowered.asm.mixin.Shadow;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.Map;
 //? }
 
+import java.util.IdentityHashMap;
+
 /**
- * Synchronizes {@link AdvancementIndexRegistry} whenever:
+ * Owns per-player advancement trigger index buckets directly on {@link PlayerAdvancements}
+ * (ADR-6 &amp; ADR-7) and synchronizes {@link AdvancementIndexRegistry} whenever:
  * <ul>
  *   <li>an advancement transitions to completed (BEFORE {@code AdvancementRewards.grant} runs,
  *       so synchronous reward-function triggers see woken listeners) or is revoked;</li>
- *   <li>(MC 26.3+) listeners are added, removed, or cleared in {@code PlayerAdvancements.activeTriggers}.</li>
+ *   <li>listeners are added, removed, or cleared ({@code clearTriggers} on 26.3+,
+ *       {@code stopListening} on 26.1.x).</li>
  * </ul>
  */
 @Mixin(PlayerAdvancements.class)
-public abstract class MixinPlayerAdvancements {
+public abstract class MixinPlayerAdvancements implements IndexedPlayerAdvancements {
+
+    @Unique
+    @Nullable
+    private IdentityHashMap<Object, Object> dpturbo$triggerBuckets;
+
+    @Override
+    @Nullable
+    public Object dpturbo$getTriggerBucket(Object indexKey) {
+        return this.dpturbo$triggerBuckets == null ? null : this.dpturbo$triggerBuckets.get(indexKey);
+    }
+
+    @Override
+    public void dpturbo$putTriggerBucket(Object indexKey, Object bucket) {
+        if (this.dpturbo$triggerBuckets == null) {
+            this.dpturbo$triggerBuckets = new IdentityHashMap<>(8);
+        }
+        this.dpturbo$triggerBuckets.put(indexKey, bucket);
+    }
+
+    @Override
+    public void dpturbo$removeTriggerBucket(Object indexKey) {
+        if (this.dpturbo$triggerBuckets != null) {
+            this.dpturbo$triggerBuckets.remove(indexKey);
+            if (this.dpturbo$triggerBuckets.isEmpty()) {
+                this.dpturbo$triggerBuckets = null;
+            }
+        }
+    }
+
+    @Override
+    public void dpturbo$clearAllTriggerBuckets() {
+        if (this.dpturbo$triggerBuckets != null) {
+            this.dpturbo$triggerBuckets.clear();
+            this.dpturbo$triggerBuckets = null;
+        }
+    }
 
     //? if >=26.3 {
     @Shadow
@@ -80,7 +123,14 @@ public abstract class MixinPlayerAdvancements {
     @Inject(method = "clearTriggers", at = @At("HEAD"))
     private void dpturbo$onClearTriggers(CallbackInfo ci) {
         AdvancementIndexRegistry.clearPlayerListeners((PlayerAdvancements) (Object) this);
+        dpturbo$clearAllTriggerBuckets();
     }
+    //? } else {
+    //@Inject(method = "stopListening", at = @At("HEAD"))
+    //private void dpturbo$onStopListening(CallbackInfo ci) {
+    //    AdvancementIndexRegistry.clearPlayerListeners((PlayerAdvancements) (Object) this);
+    //    dpturbo$clearAllTriggerBuckets();
+    //}
     //? }
 
     @Inject(

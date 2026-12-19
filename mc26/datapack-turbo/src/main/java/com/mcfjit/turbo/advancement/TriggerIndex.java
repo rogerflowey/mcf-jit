@@ -1,5 +1,6 @@
 package com.mcfjit.turbo.advancement;
 
+import com.mcfjit.turbo.common.IndexCoverageSnapshot;
 import net.minecraft.advancements.triggers.SimpleCriterionTrigger;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.PlayerAdvancements;
@@ -17,6 +18,9 @@ public interface TriggerIndex<T extends SimpleCriterionTrigger.SimpleInstance> {
     void removeListener(PlayerAdvancements playerAdvancements, TriggerEntry<T> listener);
 
     void removeAllListeners(PlayerAdvancements playerAdvancements);
+
+    default void clear() {
+    }
 
     default void onAdvancementCompleted(PlayerAdvancements playerAdvancements, Identifier advancementId) {
     }

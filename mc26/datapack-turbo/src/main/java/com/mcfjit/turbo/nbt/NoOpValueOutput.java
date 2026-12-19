@@ -9,6 +9,9 @@ import org.jetbrains.annotations.Nullable;
  * Zero-allocation no-op {@link ValueOutput} singletons used by {@link FilteringValueOutput}
  * to sink unwanted nested compounds and lists without invoking any {@link Codec} encoders
  * or allocating any NBT tags.
+ * <p>
+ * Explicitly overrides every method on {@link ValueOutput} (including Fabric API's default
+ * {@code putLongArray} / {@code putByteArray} extensions).
  */
 public final class NoOpValueOutput implements ValueOutput {
 
@@ -57,6 +60,12 @@ public final class NoOpValueOutput implements ValueOutput {
 
     @Override
     public void putIntArray(String key, int[] value) {}
+
+    @Override
+    public void putLongArray(String key, long[] value) {}
+
+    @Override
+    public void putByteArray(String key, byte[] value) {}
 
     @Override
     public ValueOutput child(String key) {

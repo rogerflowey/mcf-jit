@@ -13,9 +13,12 @@ import net.minecraft.server.commands.data.DataAccessor;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
+import java.util.Set;
+
 /**
- * Accelerates Vanilla {@code execute if/unless data entity <target> <path>} by serializing only
- * the single required top-level key when {@link EntityNbtFilterBridge#extractTopLevelKey} succeeds.
+ * Accelerates Vanilla {@code execute if/unless data entity <target> <path>} by extracting the
+ * cached required top-level key(s) ONCE from {@code NbtPath} and serializing only those keys
+ * via {@link EntityNbtFilterBridge#saveForMatchKeys}.
  */
 @Mixin(ExecuteCommand.class)
 public abstract class MixinExecuteCommand {
@@ -33,9 +36,9 @@ public abstract class MixinExecuteCommand {
             @Local(argsOnly = true) NbtPathArgument.NbtPath path
     ) {
         if (TurboConfig.isNbtFilterEnabled() && instance instanceof AccessorEntityDataAccessor entityAcc) {
-            java.util.Set<String> keys = EntityNbtFilterBridge.extractTopLevelKeysForMatch(path);
+            Set<String> keys = EntityNbtFilterBridge.extractTopLevelKeysForMatch(path);
             if (keys != null) {
-                return EntityNbtFilterBridge.saveForMatchPath(entityAcc.dpturbo$getEntity(), path);
+                return EntityNbtFilterBridge.saveForMatchKeys(entityAcc.dpturbo$getEntity(), keys);
             }
             TurboStats.recordNbtUnfilteredFallback();
         }

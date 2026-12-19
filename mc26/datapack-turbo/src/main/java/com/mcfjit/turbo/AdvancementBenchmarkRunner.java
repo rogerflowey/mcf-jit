@@ -1,7 +1,7 @@
 package com.mcfjit.turbo;
 
 import com.mcfjit.turbo.advancement.AdvancementIndexRegistry;
-import com.mcfjit.turbo.advancement.IndexCoverageSnapshot;
+import com.mcfjit.turbo.common.IndexCoverageSnapshot;
 import com.mcfjit.turbo.mixin.AccessorPlayerAdvancements;
 import com.mojang.authlib.GameProfile;
 import io.netty.channel.ChannelFutureListener;
@@ -73,7 +73,7 @@ public final class AdvancementBenchmarkRunner {
 
     public static String run(MinecraftServer server, int iterations) {
         int iters = Math.max(100, Math.min(iterations, 50_000));
-        boolean prevAdvEnabled = TurboConfig.advancementIndexEnabled;
+        boolean prevAdvEnabled = TurboConfig.isAdvancementIndexEnabled();
 
         ServerLevel overworld = server.overworld();
         List<ItemStack> parityItems = buildParityItems(server);
@@ -94,11 +94,11 @@ public final class AdvancementBenchmarkRunner {
                 // Capture coverage snapshot right after loading a fresh player's advancements!
                 coverageSummary = formatCoverageSummary();
 
-                TurboConfig.advancementIndexEnabled = false;
+                TurboConfig.setAdvancementIndexEnabled(false);
                 runParityScenario(server, vanillaPlayer, parityItems, parityRecipes);
                 vanillaGrants = snapshotGrantedCriteria(vanillaPlayer.getAdvancements());
 
-                TurboConfig.advancementIndexEnabled = true;
+                TurboConfig.setAdvancementIndexEnabled(true);
                 runParityScenario(server, indexedPlayer, parityItems, parityRecipes);
                 indexedGrants = snapshotGrantedCriteria(indexedPlayer.getAdvancements());
             } finally {
@@ -148,9 +148,9 @@ public final class AdvancementBenchmarkRunner {
                 for (int i = 0; i < Math.min(timingItems.size(), 27); i++) {
                     timingPlayer.getInventory().setItem(i, timingItems.get(i).copy());
                 }
-                TurboConfig.advancementIndexEnabled = true;
+                TurboConfig.setAdvancementIndexEnabled(true);
                 runWarmup(timingPlayer, timingItems, parityRecipes, Math.min(200, iters));
-                TurboConfig.advancementIndexEnabled = false;
+                TurboConfig.setAdvancementIndexEnabled(false);
                 runWarmup(timingPlayer, timingItems, parityRecipes, Math.min(200, iters));
 
                 int activeInv = countTriggerListeners(CriteriaTriggers.INVENTORY_CHANGED, timingPlayer);
@@ -211,7 +211,7 @@ public final class AdvancementBenchmarkRunner {
                 //? }
             }
         } finally {
-            TurboConfig.advancementIndexEnabled = prevAdvEnabled;
+            TurboConfig.setAdvancementIndexEnabled(prevAdvEnabled);
         }
         return report.toString();
     }
@@ -240,9 +240,9 @@ public final class AdvancementBenchmarkRunner {
         double[] idx = new double[TRIALS];
 
         // Extra JIT warmup for both paths
-        TurboConfig.advancementIndexEnabled = false;
+        TurboConfig.setAdvancementIndexEnabled(false);
         workload.run();
-        TurboConfig.advancementIndexEnabled = true;
+        TurboConfig.setAdvancementIndexEnabled(true);
         workload.run();
 
         // Interleave trials to cancel out GC / CPU frequency drift
@@ -251,14 +251,14 @@ public final class AdvancementBenchmarkRunner {
         long cacheHits = 0;
 
         for (int t = 0; t < TRIALS; t++) {
-            TurboConfig.advancementIndexEnabled = false;
+            TurboConfig.setAdvancementIndexEnabled(false);
             long t0 = System.nanoTime();
             workload.run();
             long t1 = System.nanoTime();
             van[t] = (t1 - t0) / 1_000_000.0 * (1000.0 / iterations);
 
             TurboStats.reset();
-            TurboConfig.advancementIndexEnabled = true;
+            TurboConfig.setAdvancementIndexEnabled(true);
             long t2 = System.nanoTime();
             workload.run();
             long t3 = System.nanoTime();

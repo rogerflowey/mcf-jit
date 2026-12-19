@@ -1,146 +1,95 @@
 package com.mcfjit.turbo;
 
-import java.util.LinkedHashMap;
+import com.mcfjit.turbo.common.TurboServerContext;
+import com.mcfjit.turbo.common.TurboStatsCollector;
+
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.LongAdder;
 
 /**
- * Low-overhead observability counters for entity selector indices, advancement trigger indices,
- * and selective entity NBT serialization.
+ * Facade over the active server's {@link TurboStatsCollector} (ADR-7).
+ * <p>
+ * Holds ZERO mutable static counters: all telemetry lives on the active
+ * {@link TurboServerContext} so singleplayer world switches start with clean stats.
  */
 public final class TurboStats {
-
-    // Entity selector metrics
-    private static final LongAdder ENTITY_LOOKUPS = new LongAdder();
-    private static final LongAdder ENTITY_INDEX_HITS = new LongAdder();
-    private static final LongAdder ENTITY_EMPTY_SHORT_CIRCUITS = new LongAdder();
-    private static final LongAdder ENTITY_SPATIAL_FALLBACKS = new LongAdder();
-    private static final LongAdder ENTITY_CANDIDATES_SCANNED = new LongAdder();
-
-    // Advancement trigger metrics
-    private static final LongAdder ADV_TRIGGER_CALLS = new LongAdder();
-    private static final LongAdder ADV_TOTAL_LISTENERS = new LongAdder();
-    private static final LongAdder ADV_CANDIDATE_LISTENERS = new LongAdder();
-    private static final LongAdder ADV_PARKED_SKIPS = new LongAdder();
-    private static final LongAdder ADV_GATE_SKIPS = new LongAdder();
-    private static final LongAdder ADV_EVAL_CACHE_HITS = new LongAdder();
-
-    // Selective entity NBT serialization metrics
-    private static final LongAdder NBT_FILTERED_READS = new LongAdder();
-    private static final LongAdder NBT_FILTERED_PREDICATES = new LongAdder();
-    private static final LongAdder NBT_UNFILTERED_FALLBACKS = new LongAdder();
-
-    private static final ConcurrentHashMap<String, TriggerStat> PER_TRIGGER = new ConcurrentHashMap<>();
-
-    public static final class TriggerStat {
-        public final LongAdder calls = new LongAdder();
-        public final LongAdder totalListeners = new LongAdder();
-        public final LongAdder candidateListeners = new LongAdder();
-    }
 
     private TurboStats() {
     }
 
+    public static TurboStatsCollector activeCollector() {
+        return TurboServerContext.active().stats();
+    }
+
     public static void recordEntityLookup() {
-        ENTITY_LOOKUPS.increment();
+        activeCollector().recordEntityLookup();
     }
 
     public static void recordEntityIndexHit(int candidatesScanned) {
-        ENTITY_INDEX_HITS.increment();
-        ENTITY_CANDIDATES_SCANNED.add(candidatesScanned);
+        activeCollector().recordEntityIndexHit(candidatesScanned);
     }
 
     public static void recordEntityEmptyShortCircuit() {
-        ENTITY_EMPTY_SHORT_CIRCUITS.increment();
+        activeCollector().recordEntityEmptyShortCircuit();
     }
 
     public static void recordEntitySpatialFallback() {
-        ENTITY_SPATIAL_FALLBACKS.increment();
+        activeCollector().recordEntitySpatialFallback();
     }
 
     public static void recordTriggerDispatch(String triggerName, int totalListeners, int candidateListeners) {
-        ADV_TRIGGER_CALLS.increment();
-        ADV_TOTAL_LISTENERS.add(totalListeners);
-        ADV_CANDIDATE_LISTENERS.add(candidateListeners);
-        TriggerStat stat = PER_TRIGGER.computeIfAbsent(triggerName, k -> new TriggerStat());
-        stat.calls.increment();
-        stat.totalListeners.add(totalListeners);
-        stat.candidateListeners.add(candidateListeners);
+        activeCollector().recordTriggerDispatch(triggerName, totalListeners, candidateListeners);
     }
 
     public static void recordParkedSkips(int count) {
-        if (count > 0) ADV_PARKED_SKIPS.add(count);
+        activeCollector().recordParkedSkips(count);
     }
 
     public static void recordGateSkips(int count) {
-        if (count > 0) ADV_GATE_SKIPS.add(count);
+        activeCollector().recordGateSkips(count);
     }
 
     public static void recordEvalCacheHit() {
-        ADV_EVAL_CACHE_HITS.increment();
+        activeCollector().recordEvalCacheHit();
     }
 
     public static void recordNbtFilteredRead() {
-        NBT_FILTERED_READS.increment();
+        activeCollector().recordNbtFilteredRead();
     }
 
     public static void recordNbtFilteredPredicate() {
-        NBT_FILTERED_PREDICATES.increment();
+        activeCollector().recordNbtFilteredPredicate();
     }
 
     public static void recordNbtUnfilteredFallback() {
-        NBT_UNFILTERED_FALLBACKS.increment();
+        activeCollector().recordNbtUnfilteredFallback();
     }
 
-    public static long entityLookups() { return ENTITY_LOOKUPS.sum(); }
-    public static long entityIndexHits() { return ENTITY_INDEX_HITS.sum(); }
-    public static long entityEmptyShortCircuits() { return ENTITY_EMPTY_SHORT_CIRCUITS.sum(); }
-    public static long entitySpatialFallbacks() { return ENTITY_SPATIAL_FALLBACKS.sum(); }
-    public static long entityCandidatesScanned() { return ENTITY_CANDIDATES_SCANNED.sum(); }
+    public static long entityLookups() { return activeCollector().entityLookups(); }
+    public static long entityIndexHits() { return activeCollector().entityIndexHits(); }
+    public static long entityEmptyShortCircuits() { return activeCollector().entityEmptyShortCircuits(); }
+    public static long entitySpatialFallbacks() { return activeCollector().entitySpatialFallbacks(); }
+    public static long entityCandidatesScanned() { return activeCollector().entityCandidatesScanned(); }
 
-    public static long advTriggerCalls() { return ADV_TRIGGER_CALLS.sum(); }
-    public static long advTotalListeners() { return ADV_TOTAL_LISTENERS.sum(); }
-    public static long advCandidateListeners() { return ADV_CANDIDATE_LISTENERS.sum(); }
-    public static long advParkedSkips() { return ADV_PARKED_SKIPS.sum(); }
-    public static long advGateSkips() { return ADV_GATE_SKIPS.sum(); }
-    public static long advEvalCacheHits() { return ADV_EVAL_CACHE_HITS.sum(); }
+    public static long advTriggerCalls() { return activeCollector().advTriggerCalls(); }
+    public static long advTotalListeners() { return activeCollector().advTotalListeners(); }
+    public static long advCandidateListeners() { return activeCollector().advCandidateListeners(); }
+    public static long advParkedSkips() { return activeCollector().advParkedSkips(); }
+    public static long advGateSkips() { return activeCollector().advGateSkips(); }
+    public static long advEvalCacheHits() { return activeCollector().advEvalCacheHits(); }
 
-    public static long nbtFilteredReads() { return NBT_FILTERED_READS.sum(); }
-    public static long nbtFilteredPredicates() { return NBT_FILTERED_PREDICATES.sum(); }
-    public static long nbtUnfilteredFallbacks() { return NBT_UNFILTERED_FALLBACKS.sum(); }
+    public static long nbtFilteredReads() { return activeCollector().nbtFilteredReads(); }
+    public static long nbtFilteredPredicates() { return activeCollector().nbtFilteredPredicates(); }
+    public static long nbtUnfilteredFallbacks() { return activeCollector().nbtUnfilteredFallbacks(); }
 
     public static Map<String, long[]> perTriggerSnapshot() {
-        Map<String, long[]> out = new LinkedHashMap<>();
-        PER_TRIGGER.entrySet().stream()
-                .sorted(Map.Entry.comparingByKey())
-                .forEach(e -> out.put(e.getKey(), new long[]{
-                        e.getValue().calls.sum(),
-                        e.getValue().totalListeners.sum(),
-                        e.getValue().candidateListeners.sum()
-                }));
-        return out;
+        return activeCollector().perTriggerSnapshot();
     }
 
     public static void resetNbt() {
-        NBT_FILTERED_READS.reset();
-        NBT_FILTERED_PREDICATES.reset();
-        NBT_UNFILTERED_FALLBACKS.reset();
+        activeCollector().resetNbt();
     }
 
     public static void reset() {
-        ENTITY_LOOKUPS.reset();
-        ENTITY_INDEX_HITS.reset();
-        ENTITY_EMPTY_SHORT_CIRCUITS.reset();
-        ENTITY_SPATIAL_FALLBACKS.reset();
-        ENTITY_CANDIDATES_SCANNED.reset();
-        ADV_TRIGGER_CALLS.reset();
-        ADV_TOTAL_LISTENERS.reset();
-        ADV_CANDIDATE_LISTENERS.reset();
-        ADV_PARKED_SKIPS.reset();
-        ADV_GATE_SKIPS.reset();
-        ADV_EVAL_CACHE_HITS.reset();
-        resetNbt();
-        PER_TRIGGER.clear();
+        activeCollector().reset();
     }
 }

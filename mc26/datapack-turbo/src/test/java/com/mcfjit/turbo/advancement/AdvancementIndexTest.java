@@ -1,13 +1,21 @@
 package com.mcfjit.turbo.advancement;
 
+import com.mcfjit.turbo.common.IndexCoverageSnapshot;
+import com.mcfjit.turbo.mixin.DatapackTurboMixinPlugin;
 import net.minecraft.SharedConstants;
 import net.minecraft.advancements.Advancement;
 import net.minecraft.advancements.AdvancementHolder;
 import net.minecraft.advancements.predicates.BlockPredicate;
 import net.minecraft.advancements.predicates.DataComponentMatchers;
+//? if >=26.3 {
+import net.minecraft.advancements.predicates.EnchantmentPredicate;
+//? } else {
+//import net.minecraft.advancements.criterion.EnchantmentPredicate;
+//? }
 import net.minecraft.advancements.predicates.ItemPredicate;
 import net.minecraft.advancements.predicates.LocationPredicate;
 import net.minecraft.advancements.predicates.MinMaxBounds;
+import net.minecraft.advancements.predicates.entity.EntityEquipmentPredicate;
 import net.minecraft.advancements.predicates.entity.EntityPredicate;
 import net.minecraft.advancements.predicates.entity.EntityTypePredicate;
 import net.minecraft.advancements.predicates.entity.PlayerPredicate;
@@ -19,11 +27,14 @@ import net.minecraft.advancements.triggers.PlayerInteractTrigger;
 import net.minecraft.advancements.triggers.PlayerTrigger;
 import net.minecraft.advancements.triggers.RecipeCraftedTrigger;
 import net.minecraft.advancements.triggers.SimpleCriterionTrigger;
+import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
+import net.minecraft.core.HolderGetter;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.component.DataComponentMap;
 import net.minecraft.core.component.predicates.DataComponentPredicates;
+import net.minecraft.core.component.predicates.EnchantmentsPredicate;
 import net.minecraft.core.component.predicates.TrimPredicate;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
@@ -31,47 +42,62 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.PlayerAdvancements;
+import net.minecraft.tags.EnchantmentTags;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.crafting.Recipe;
+import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.storage.loot.LootContext;
+import net.minecraft.world.level.storage.loot.predicates.AllOfCondition;
 import net.minecraft.world.level.storage.loot.predicates.LocationCheck;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 import net.minecraft.world.level.storage.loot.predicates.LootItemRandomChanceCondition;
 import net.minecraft.world.level.storage.loot.predicates.MatchTool;
+import net.minecraft.world.level.storage.loot.providers.score.ScoreboardNameProvider;
+import net.minecraft.world.scores.ScoreHolder;
 //? if >=26.3 {
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.level.storage.loot.IntRangePredicate;
 import net.minecraft.world.level.storage.loot.predicates.IntValueCheck;
 import net.minecraft.world.level.storage.loot.predicates.MatchBlock;
+import net.minecraft.world.level.storage.loot.providers.number.StoredNumberAccess;
 import net.minecraft.world.level.storage.loot.providers.number.ints.ConstantValue;
 import net.minecraft.world.level.storage.loot.providers.number.ints.ScoreboardValue;
+import net.minecraft.world.level.storage.loot.providers.number.ints.StorageValue;
 import net.minecraft.world.level.storage.loot.providers.number.ints.UniformGenerator;
 import net.minecraft.world.level.storage.loot.providers.score.ContextScoreboardNameProvider;
 //? } else {
 //import net.minecraft.advancements.triggers.CriterionTrigger;
 //import net.minecraft.advancements.criterion.ContextAwarePredicate;
+//import net.minecraft.world.item.enchantment.LevelBasedValue;
 //import net.minecraft.world.level.storage.loot.IntRange;
 //import net.minecraft.world.level.storage.loot.predicates.ConditionReference;
 //import net.minecraft.world.level.storage.loot.predicates.LootItemBlockStatePropertyCondition;
 //import net.minecraft.world.level.storage.loot.predicates.ValueCheckCondition;
+//import net.minecraft.world.level.storage.loot.providers.number.EnchantmentLevelProvider;
 //import net.minecraft.world.level.storage.loot.providers.number.ScoreboardValue;
+//import net.minecraft.world.level.storage.loot.providers.number.StorageValue;
 //import net.minecraft.world.level.storage.loot.providers.number.UniformGenerator;
 //? }
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import sun.misc.Unsafe;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -730,6 +756,412 @@ class AdvancementIndexTest {
             String json = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
             assertFalse(json.contains("MixinAbstractVillagerFilterGuard"),
                     "MixinAbstractVillagerFilterGuard must be removed to preserve Vanilla getOffers() init");
+            assertTrue(json.contains("DatapackTurboMixinPlugin"),
+                    "datapack_turbo.mixins.json must declare IMixinConfigPlugin");
+        }
+    }
+
+    @Test
+    void testPlayerAdvancementsOwnedBucketGcAndClearCleanup() {
+        ConsumeItemTriggerIndex idx = new ConsumeItemTriggerIndex("consume_gc_test");
+        PlayerAdvancements pa = stubPA();
+        var l1 = listener(
+                new ConsumeItemTrigger.TriggerInstance(Optional.empty(), Optional.of(itemPred(Items.APPLE))),
+                "apple"
+        );
+        idx.addListener(pa, l1);
+        assertEquals(1, idx.coverageSnapshot().totalListeners());
+
+        WeakReference<PlayerAdvancements> weakPa = new WeakReference<>(pa);
+        pa = null;
+        for (int i = 0; i < 20 && weakPa.get() != null; i++) {
+            System.gc();
+            try { Thread.sleep(10); } catch (InterruptedException ignored) {}
+        }
+        assertNull(weakPa.get(), "TriggerIndex must NOT hold strong references to PlayerAdvancements");
+        assertEquals(0, idx.coverageSnapshot().totalListeners());
+
+        PlayerAdvancements pa2 = stubPA();
+        idx.addListener(pa2, l1);
+        assertEquals(1, idx.coverageSnapshot().totalListeners());
+        idx.clear();
+        assertEquals(0, idx.coverageSnapshot().totalListeners());
+    }
+
+    @Test
+    void testStorageValueCanonicalizationAndProviderDeterminismGuards() throws Exception {
+        Identifier storageId = Identifier.parse("test:my_storage");
+        NbtPathArgument.NbtPath path1 = NbtPathArgument.NbtPath.of("a.b[0].val");
+        NbtPathArgument.NbtPath path2 = NbtPathArgument.NbtPath.of("a.b[0].val");
+        assertNotEquals(path1, path2, "Vanilla NbtPath uses reference equality");
+
+        ScoreboardNameProvider customModTarget = new ScoreboardNameProvider() {
+            @Override
+            public ScoreHolder getScoreHolder(LootContext context) {
+                return null;
+            }
+
+            @Override
+            public com.mojang.serialization.MapCodec<? extends ScoreboardNameProvider> codec() {
+                return null;
+            }
+
+            public void validate(net.minecraft.world.level.storage.loot.ValidationContext ctx) {
+            }
+        };
+
+        //? if >=26.3 {
+        IntValueCheck svCheck1 = (IntValueCheck) IntValueCheck.hasValue(
+                Holder.direct(new StorageValue(
+                        new StoredNumberAccess(storageId, path1),
+                        Holder.direct(new ConstantValue(0))
+                )),
+                IntRangePredicate.exact(42)
+        ).build();
+        IntValueCheck svCheck2 = (IntValueCheck) IntValueCheck.hasValue(
+                Holder.direct(new StorageValue(
+                        new StoredNumberAccess(storageId, path2),
+                        Holder.direct(new ConstantValue(0))
+                )),
+                IntRangePredicate.exact(42)
+        ).build();
+
+        assertTrue(PredicateDeterminism.isDeterministic(svCheck1, null));
+        var key1 = PredicateDeterminism.canonicalValueCheckKey(svCheck1);
+        var key2 = PredicateDeterminism.canonicalValueCheckKey(svCheck2);
+        assertNotNull(key1);
+        assertEquals(key1, key2, "StorageValue keys with identical storage+path string must canonicalize equally");
+        assertEquals(key1.hashCode(), key2.hashCode());
+
+        // Random fallback inside StorageValue must be rejected as non-deterministic
+        IntValueCheck svRandomFallback = (IntValueCheck) IntValueCheck.hasValue(
+                Holder.direct(new StorageValue(
+                        new StoredNumberAccess(storageId, path1),
+                        Holder.direct(new UniformGenerator(
+                                Holder.direct(new ConstantValue(0)),
+                                Holder.direct(new ConstantValue(5))
+                        ))
+                )),
+                IntRangePredicate.exact(1)
+        ).build();
+        assertFalse(PredicateDeterminism.isDeterministic(svRandomFallback, null));
+        assertNull(PredicateDeterminism.canonicalValueCheckKey(svRandomFallback));
+
+        // Unknown/modded ScoreboardNameProvider must be rejected as non-deterministic
+        IntValueCheck modScoreTarget = (IntValueCheck) IntValueCheck.hasValue(
+                Holder.direct(new ScoreboardValue(customModTarget, "s", Holder.direct(new ConstantValue(0)))),
+                IntRangePredicate.exact(1)
+        ).build();
+        assertFalse(PredicateDeterminism.isDeterministic(modScoreTarget, null));
+        assertNull(PredicateDeterminism.canonicalValueCheckKey(modScoreTarget));
+        //? } else {
+        //ValueCheckCondition svCheck1 = (ValueCheckCondition) ValueCheckCondition.hasValue(
+        //        new StorageValue(storageId, path1),
+        //        IntRange.exact(42)
+        //).build();
+        //ValueCheckCondition svCheck2 = (ValueCheckCondition) ValueCheckCondition.hasValue(
+        //        new StorageValue(storageId, path2),
+        //        IntRange.exact(42)
+        //).build();
+        //
+        //assertTrue(PredicateDeterminism.isDeterministic(svCheck1, null));
+        //var key1 = PredicateDeterminism.canonicalValueCheckKey(svCheck1);
+        //var key2 = PredicateDeterminism.canonicalValueCheckKey(svCheck2);
+        //assertNotNull(key1);
+        //assertEquals(key1, key2, "StorageValue keys with identical storage+path string must canonicalize equally");
+        //assertEquals(key1.hashCode(), key2.hashCode());
+        //
+        //// Unknown/modded ScoreboardNameProvider must be rejected
+        //ValueCheckCondition modScoreTarget = (ValueCheckCondition) ValueCheckCondition.hasValue(
+        //        new ScoreboardValue(customModTarget, "s", 1.0f),
+        //        IntRange.exact(1)
+        //).build();
+        //assertFalse(PredicateDeterminism.isDeterministic(modScoreTarget, null));
+        //
+        //// Vanilla EnchantmentLevelProvider is deterministic, custom modded LevelBasedValue is rejected
+        //ValueCheckCondition vanillaEnchLvl = (ValueCheckCondition) ValueCheckCondition.hasValue(
+        //        EnchantmentLevelProvider.forEnchantmentLevel(LevelBasedValue.perLevel(2.0f)),
+        //        IntRange.exact(4)
+        //).build();
+        //assertTrue(PredicateDeterminism.isDeterministic(vanillaEnchLvl, null));
+        //
+        //LevelBasedValue customLbv = new LevelBasedValue() {
+        //    @Override public float calculate(int level) { return level; }
+        //    @Override public com.mojang.serialization.MapCodec<? extends LevelBasedValue> codec() { return null; }
+        //};
+        //ValueCheckCondition modEnchLvl = (ValueCheckCondition) ValueCheckCondition.hasValue(
+        //        EnchantmentLevelProvider.forEnchantmentLevel(customLbv),
+        //        IntRange.exact(4)
+        //).build();
+        //assertFalse(PredicateDeterminism.isDeterministic(modEnchLvl, null));
+        //? }
+    }
+
+    @Test
+    void testNestedConditionReferenceCachingAndCyclicRefNonDeterminism() throws Exception {
+        //? if >=26.3 {
+        ResourceKey<LootItemCondition> keyA = ResourceKey.create(Registries.PREDICATE, Identifier.parse("test:outer_a"));
+        ResourceKey<LootItemCondition> keyB = ResourceKey.create(Registries.PREDICATE, Identifier.parse("test:inner_b"));
+        Holder.Reference<LootItemCondition> refA = Holder.Reference.createStandAlone(null, keyA);
+        Holder.Reference<LootItemCondition> refB = Holder.Reference.createStandAlone(null, keyB);
+
+        // Bind value via reflection (Holder.Reference.bindValue is package-private)
+        Method bindValue = Holder.Reference.class.getDeclaredMethod("bindValue", Object.class);
+        bindValue.setAccessible(true);
+
+        // Build refB -> deterministic WeatherCheck, and refA -> AllOfCondition(refB)
+        LootItemCondition leafB = net.minecraft.world.level.storage.loot.predicates.WeatherCheck.weather().build();
+        bindValue.invoke(refB, leafB);
+        LootItemCondition outerA = AllOfCondition.allOf(HolderSet.direct(refB));
+        bindValue.invoke(refA, outerA);
+
+        assertTrue(PredicateDeterminism.isDeterministic(refA, null));
+        assertTrue(PredicateDeterminism.isDeterministic(refB, null));
+
+        // Verify TriggerEvalCache allows nested refB caching while evaluating refA!
+        LootContext stubCtx = (LootContext) UNSAFE.allocateInstance(LootContext.class);
+        TriggerEvalCache prev = TriggerEvalCache.open(null, stubCtx);
+        try {
+            TriggerEvalCache cache = TriggerEvalCache.current();
+            assertNotNull(cache);
+
+            // While evaluating keyA (not yet cached), simulating nested refB evaluation caches keyB cleanly!
+            AtomicInteger leafBCalls = new AtomicInteger();
+            com.mcfjit.turbo.api.PredicateFastPathSpi.CompiledEvaluator spy = (cond, ctx) -> {
+                if (cond == leafB) {
+                    leafBCalls.incrementAndGet();
+                    return Boolean.TRUE;
+                }
+                if (cond == outerA) {
+                    // Simulate nested lookup of refB while refA is in flight!
+                    Boolean inner = cache.tryEvalHolderReference(refB, ctx);
+                    return inner;
+                }
+                return null;
+            };
+            com.mcfjit.turbo.api.PredicateFastPathSpi.register(spy);
+            try {
+                assertEquals(Boolean.TRUE, cache.tryEvalHolderReference(refA, stubCtx));
+                assertEquals(1, leafBCalls.get(), "Inner refB must be evaluated once during outer refA");
+                assertEquals(Boolean.TRUE, cache.tryEvalHolderReference(refB, stubCtx));
+                assertEquals(1, leafBCalls.get(), "Inner refB MUST be cached after nested evaluation inside refA");
+            } finally {
+                com.mcfjit.turbo.api.PredicateFastPathSpi.unregister(spy);
+            }
+        } finally {
+            TriggerEvalCache.close(prev);
+        }
+
+        // Cyclic reference cycA -> cycB -> cycA MUST be classified as non-deterministic!
+        ResourceKey<LootItemCondition> keyCycA = ResourceKey.create(Registries.PREDICATE, Identifier.parse("test:cyc_a"));
+        ResourceKey<LootItemCondition> keyCycB = ResourceKey.create(Registries.PREDICATE, Identifier.parse("test:cyc_b"));
+        Holder.Reference<LootItemCondition> refCycA = Holder.Reference.createStandAlone(null, keyCycA);
+        Holder.Reference<LootItemCondition> refCycB = Holder.Reference.createStandAlone(null, keyCycB);
+        bindValue.invoke(refCycA, AllOfCondition.allOf(HolderSet.direct(refCycB)));
+        bindValue.invoke(refCycB, AllOfCondition.allOf(HolderSet.direct(refCycA)));
+        assertFalse(PredicateDeterminism.isDeterministic(refCycA, null),
+                "Cyclic Holder.Reference must be classified as non-deterministic");
+        //? } else {
+        //ResourceKey<LootItemCondition> keyA = ResourceKey.create(Registries.PREDICATE, Identifier.parse("test:outer_a"));
+        //ResourceKey<LootItemCondition> keyB = ResourceKey.create(Registries.PREDICATE, Identifier.parse("test:inner_b"));
+        //ResourceKey<LootItemCondition> keyCycA = ResourceKey.create(Registries.PREDICATE, Identifier.parse("test:cyc_a"));
+        //ResourceKey<LootItemCondition> keyCycB = ResourceKey.create(Registries.PREDICATE, Identifier.parse("test:cyc_b"));
+        //
+        //ConditionReference refA = (ConditionReference) ConditionReference.conditionReference(keyA).build();
+        //ConditionReference refB = (ConditionReference) ConditionReference.conditionReference(keyB).build();
+        //ConditionReference refCycA = (ConditionReference) ConditionReference.conditionReference(keyCycA).build();
+        //ConditionReference refCycB = (ConditionReference) ConditionReference.conditionReference(keyCycB).build();
+        //
+        //LootItemCondition leafB = net.minecraft.world.level.storage.loot.predicates.WeatherCheck.weather().build();
+        //Map<ResourceKey<LootItemCondition>, Holder.Reference<LootItemCondition>> table = new HashMap<>();
+        //Method bindValue = Holder.Reference.class.getDeclaredMethod("bindValue", Object.class);
+        //bindValue.setAccessible(true);
+        //
+        //Holder.Reference<LootItemCondition> hA = Holder.Reference.createStandAlone(null, keyA);
+        //Holder.Reference<LootItemCondition> hB = Holder.Reference.createStandAlone(null, keyB);
+        //Holder.Reference<LootItemCondition> hCycA = Holder.Reference.createStandAlone(null, keyCycA);
+        //Holder.Reference<LootItemCondition> hCycB = Holder.Reference.createStandAlone(null, keyCycB);
+        //bindValue.invoke(hB, leafB);
+        //bindValue.invoke(hA, AllOfCondition.allOf(List.of(refB)));
+        //bindValue.invoke(hCycA, AllOfCondition.allOf(List.of(refCycB)));
+        //bindValue.invoke(hCycB, AllOfCondition.allOf(List.of(refCycA)));
+        //table.put(keyA, hA);
+        //table.put(keyB, hB);
+        //table.put(keyCycA, hCycA);
+        //table.put(keyCycB, hCycB);
+        //
+        //HolderGetter.Provider resolver = new HolderGetter.Provider() {
+        //    @Override
+        //    @SuppressWarnings("unchecked")
+        //    public <T> Optional<HolderGetter<T>> lookup(ResourceKey<? extends net.minecraft.core.Registry<? extends T>> key) {
+        //        return Optional.empty();
+        //    }
+        //    @Override
+        //    @SuppressWarnings("unchecked")
+        //    public <T> Optional<Holder.Reference<T>> get(ResourceKey<T> key) {
+        //        return Optional.ofNullable((Holder.Reference<T>) table.get(key));
+        //    }
+        //};
+        //
+        //assertTrue(PredicateDeterminism.isDeterministic(refA, resolver));
+        //assertFalse(PredicateDeterminism.isDeterministic(refCycA, resolver),
+        //        "Cyclic ConditionReference must be classified as non-deterministic");
+        //
+        //LootContext stubCtx = (LootContext) UNSAFE.allocateInstance(LootContext.class);
+        //Field resolverField = LootContext.class.getDeclaredField("lootDataResolver");
+        //resolverField.setAccessible(true);
+        //resolverField.set(stubCtx, resolver);
+        //
+        //TriggerEvalCache prev = TriggerEvalCache.open(null, stubCtx);
+        //try {
+        //    TriggerEvalCache cache = TriggerEvalCache.current();
+        //    assertNotNull(cache);
+        //    AtomicInteger innerCalls = new AtomicInteger();
+        //    com.mcfjit.turbo.api.PredicateFastPathSpi.CompiledEvaluator spy = (cond, ctx) -> {
+        //        if (cond == refB) {
+        //            innerCalls.incrementAndGet();
+        //            return Boolean.TRUE;
+        //        }
+        //        if (cond == refA) {
+        //            return cache.tryEvalConditionReference(refB, ctx);
+        //        }
+        //        return null;
+        //    };
+        //    com.mcfjit.turbo.api.PredicateFastPathSpi.register(spy);
+        //    try {
+        //        assertEquals(Boolean.TRUE, cache.tryEvalConditionReference(refA, stubCtx));
+        //        assertEquals(1, innerCalls.get());
+        //        assertEquals(Boolean.TRUE, cache.tryEvalConditionReference(refB, stubCtx));
+        //        assertEquals(1, innerCalls.get(), "Nested ConditionReference B must be cached while evaluating A");
+        //    } finally {
+        //        com.mcfjit.turbo.api.PredicateFastPathSpi.unregister(spy);
+        //    }
+        //} finally {
+        //    TriggerEvalCache.close(prev);
+        //}
+        //? }
+    }
+
+    @Test
+    void testStaticInventoryPredicatesFailClosedOnUnboundHolderSetsWithoutCrashing() {
+        InventoryChangeTriggerIndex idx = new InventoryChangeTriggerIndex("inv_static_unbound");
+        PlayerAdvancements pa = stubPA();
+
+        // Unbound HolderSet<Enchantment> inside EnchantmentsPredicate must NOT crash addListener!
+        HolderSet.Named<Enchantment> unboundEnchTag = HolderSet.emptyNamed(null, EnchantmentTags.TREASURE);
+        EnchantmentPredicate epUnbound = new EnchantmentPredicate(Optional.of(unboundEnchTag), MinMaxBounds.Ints.ANY);
+        DataComponentMatchers enchMatchers = DataComponentMatchers.Builder.components()
+                .partial(DataComponentPredicates.ENCHANTMENTS, EnchantmentsPredicate.enchantments(List.of(epUnbound)))
+                .build();
+        ItemPredicate enchItemPred = new ItemPredicate(Optional.empty(), MinMaxBounds.Ints.ANY, enchMatchers);
+        var lUnboundEnch = listener(new InventoryChangeTrigger.TriggerInstance(
+                Optional.empty(), InventoryChangeTrigger.TriggerInstance.Slots.ANY, List.of(enchItemPred)
+        ), "unbound_ench");
+
+        // Unbound HolderSet<Item> inside EntityEquipmentPredicate must NOT crash extractRequiredEquipmentMask!
+        HolderSet.Named<Item> unboundItemTag = HolderSet.emptyNamed(BuiltInRegistries.ITEM, ItemTags.PLANKS);
+        ItemPredicate unboundHeadPred = itemPred(Optional.of(unboundItemTag), MinMaxBounds.Ints.ANY);
+        EntityPredicate epUnboundHead = EntityPredicate.Builder.entity()
+                .equipment(EntityEquipmentPredicate.Builder.equipment().head(
+                        ItemPredicate.Builder.item().of(BuiltInRegistries.ITEM, Items.DIAMOND_HELMET)
+                ).build())
+                .build();
+        // Directly test unbound equipment predicate
+        EntityPredicate epWithUnboundEquip = EntityPredicate.Builder.entity()
+                //? if >=26.4 {
+                .equipment(new EntityEquipmentPredicate(
+                        Optional.of(unboundHeadPred),
+                        Optional.empty(), Optional.empty(), Optional.empty(),
+                        Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty()
+                ))
+                //? } else {
+                //.equipment(new EntityEquipmentPredicate(
+                //        Optional.of(unboundHeadPred),
+                //        Optional.empty(), Optional.empty(), Optional.empty(),
+                //        Optional.empty(), Optional.empty(), Optional.empty()
+                //))
+                //? }
+                .build();
+        var lUnboundEquip = listener(new InventoryChangeTrigger.TriggerInstance(
+                Optional.of(EntityPredicate.wrap(epWithUnboundEquip)),
+                InventoryChangeTrigger.TriggerInstance.Slots.ANY,
+                List.of()
+        ), "unbound_equip");
+
+        var lBoundEquip = listener(new InventoryChangeTrigger.TriggerInstance(
+                Optional.of(EntityPredicate.wrap(epUnboundHead)),
+                InventoryChangeTrigger.TriggerInstance.Slots.ANY,
+                List.of()
+        ), "bound_equip");
+
+        assertDoesNotThrow(() -> idx.addListener(pa, lUnboundEnch));
+        assertDoesNotThrow(() -> idx.addListener(pa, lUnboundEquip));
+        assertDoesNotThrow(() -> idx.addListener(pa, lBoundEquip));
+
+        // Unbound enchantment & unbound equipment fail closed to wildcard; bound diamond helmet gates bit 1!
+        assertEquals(0, InventoryChangeTriggerIndex.extractRequiredEquipmentMask(lUnboundEquip.trigger()));
+        assertEquals(1, InventoryChangeTriggerIndex.extractRequiredEquipmentMask(lBoundEquip.trigger()));
+        assertEquals(InventoryChangeTriggerIndex.ComponentGate.NONE,
+                InventoryChangeTriggerIndex.classifyComponentGate(enchItemPred));
+
+        IndexCoverageSnapshot cov = idx.coverageSnapshot();
+        assertEquals(3, cov.totalListeners());
+        assertEquals(1, cov.gatedListeners());
+        assertEquals(2, cov.wildcardListeners());
+    }
+
+    @Test
+    void testMixinPluginVersionGatingAndZeroRedirects() throws Exception {
+        DatapackTurboMixinPlugin plugin = new DatapackTurboMixinPlugin();
+        plugin.onLoad("com.mcfjit.turbo.mixin");
+
+        //? if >=26.3 {
+        assertTrue(plugin.is263Plus());
+        assertTrue(plugin.shouldApplyMixin(
+                "net.minecraft.advancements.predicates.entity.EntityPredicate",
+                "com.mcfjit.turbo.mixin.AccessorEntityPredicate"));
+        assertTrue(plugin.shouldApplyMixin(
+                "net.minecraft.world.level.storage.loot.IntRangePredicate$Line",
+                "com.mcfjit.turbo.mixin.AccessorIntRangeLine"));
+        assertFalse(plugin.shouldApplyMixin(
+                "net.minecraft.advancements.criterion.ContextAwarePredicate",
+                "com.mcfjit.turbo.mixin.AccessorContextAwarePredicate"));
+        assertFalse(plugin.shouldApplyMixin(
+                "net.minecraft.world.level.storage.loot.predicates.ConditionReference",
+                "com.mcfjit.turbo.mixin.MixinConditionReference"));
+        //? } else {
+        //assertFalse(plugin.is263Plus());
+        //assertTrue(plugin.shouldApplyMixin(
+        //        "net.minecraft.advancements.criterion.ContextAwarePredicate",
+        //        "com.mcfjit.turbo.mixin.AccessorContextAwarePredicate"));
+        //assertTrue(plugin.shouldApplyMixin(
+        //        "net.minecraft.world.level.storage.loot.predicates.ConditionReference",
+        //        "com.mcfjit.turbo.mixin.MixinConditionReference"));
+        //assertFalse(plugin.shouldApplyMixin(
+        //        "net.minecraft.advancements.predicates.entity.EntityPredicate",
+        //        "com.mcfjit.turbo.mixin.AccessorEntityPredicate"));
+        //assertFalse(plugin.shouldApplyMixin(
+        //        "net.minecraft.world.level.storage.loot.IntRangePredicate$Line",
+        //        "com.mcfjit.turbo.mixin.AccessorIntRangeLine"));
+        //? }
+
+        // Enforce ADR-6 invariant: ZERO @Redirect annotations anywhere in datapack-turbo mixins!
+        Class<?>[] checkedMixins = {
+                com.mcfjit.turbo.mixin.MixinLocationPredicate.class,
+                com.mcfjit.turbo.mixin.MixinEntity.class,
+                com.mcfjit.turbo.mixin.MixinDataCommands.class,
+                com.mcfjit.turbo.mixin.MixinExecuteCommand.class,
+                com.mcfjit.turbo.mixin.MixinLivingEntityFilterGuard.class,
+                com.mcfjit.turbo.mixin.MixinServerPlayerFilterGuard.class,
+                com.mcfjit.turbo.mixin.MixinSimpleCriterionTrigger.class
+        };
+        for (Class<?> mixinClass : checkedMixins) {
+            for (Method m : mixinClass.getDeclaredMethods()) {
+                assertNull(
+                        m.getAnnotation(org.spongepowered.asm.mixin.injection.Redirect.class),
+                        "ADR-6 forbids @Redirect; found on " + mixinClass.getSimpleName() + "#" + m.getName()
+                );
+            }
         }
     }
 }
