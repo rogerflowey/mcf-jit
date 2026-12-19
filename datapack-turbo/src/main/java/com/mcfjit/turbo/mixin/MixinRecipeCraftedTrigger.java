@@ -6,8 +6,6 @@ import net.minecraft.advancements.criterion.RecipeCraftedTrigger;
 //? if >=1.21.2 {
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.item.crafting.Recipe;
-//? } else {
-//import net.minecraft.resources.Identifier;
 //? }
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.item.ItemStack;
@@ -47,7 +45,7 @@ public abstract class MixinRecipeCraftedTrigger {
     //)
     //private void dpturbo$fastTrigger(
     //        ServerPlayer player,
-    //        Identifier recipeId,
+    //        net.minecraft.resources.Identifier recipeId,
     //        List<ItemStack> ingredients,
     //        CallbackInfo ci
     //) {

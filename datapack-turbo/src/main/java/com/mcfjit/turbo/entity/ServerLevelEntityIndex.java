@@ -23,7 +23,7 @@ import java.util.Set;
  * {@code entityTag -> LinkedHashSet<Entity>} and {@code EntityType -> LinkedHashSet<Entity>}.
  * <p>
  * Preserves deterministic insertion order and tracks entity lifecycle transitions, tag mutations,
- * and NBT reloads ({@code Entity.load}) to guarantee zero stale index entries.
+ * and NBT reloads ({@code Entity.load}) via {@link ObservingTagSet} to guarantee zero stale index entries.
  */
 public final class ServerLevelEntityIndex implements EntityIndexAccess {
 
@@ -48,6 +48,9 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         EntityType<?> type = entity.getType();
         byType.computeIfAbsent(type, k -> new LinkedHashSet<>()).add(entity);
         Set<String> tags = entity.getTags();
+        if (tags instanceof ObservingTagSet obs) {
+            obs.attachIndex(this);
+        }
         if (!tags.isEmpty()) {
             for (String tag : tags) {
                 if (tag != null) {
@@ -69,6 +72,9 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             }
         }
         Set<String> tags = entity.getTags();
+        if (tags instanceof ObservingTagSet obs) {
+            obs.detachIndex(this);
+        }
         if (!tags.isEmpty()) {
             for (String tag : tags) {
                 removeFromTagBucket(tag, entity);
@@ -202,31 +208,54 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         }
         int tagBestSize = tagBest != null ? tagBest.size() : Integer.MAX_VALUE;
 
-        // Evaluate the first positive entity-type tag by summing live per-type buckets
-        TagKey<EntityType<?>> primaryTag = positiveTypeTags.get(0);
-        int groupTotal = 0;
-        LinkedHashSet<Entity> singleNonEmpty = null;
-        int nonEmptyCount = 0;
-        for (Holder<EntityType<?>> holder : BuiltInRegistries.ENTITY_TYPE.getTagOrEmpty(primaryTag)) {
-            LinkedHashSet<Entity> bucket = byType.get(holder.value());
-            if (bucket != null && !bucket.isEmpty()) {
-                groupTotal += bucket.size();
-                nonEmptyCount++;
-                singleNonEmpty = bucket;
+        TagKey<EntityType<?>> bestTag = null;
+        int bestGroupTotal = Integer.MAX_VALUE;
+        LinkedHashSet<Entity> bestSingleNonEmpty = null;
+        int bestNonEmptyCount = 0;
+
+        for (int i = 0, n = positiveTypeTags.size(); i < n; i++) {
+            TagKey<EntityType<?>> typeTag = positiveTypeTags.get(i);
+            int groupTotal = 0;
+            LinkedHashSet<Entity> singleNonEmpty = null;
+            int nonEmptyCount = 0;
+            Set<EntityType<?>> seen = Collections.newSetFromMap(new IdentityHashMap<>(8));
+            for (Holder<EntityType<?>> holder : BuiltInRegistries.ENTITY_TYPE.getTagOrEmpty(typeTag)) {
+                if (!holder.isBound()) continue;
+                EntityType<?> et = holder.value();
+                if (!seen.add(et)) continue;
+                LinkedHashSet<Entity> bucket = byType.get(et);
+                if (bucket != null && !bucket.isEmpty()) {
+                    groupTotal += bucket.size();
+                    nonEmptyCount++;
+                    singleNonEmpty = bucket;
+                }
+            }
+            if (groupTotal == 0) {
+                return Collections.emptyList();
+            }
+            if (groupTotal < bestGroupTotal) {
+                bestGroupTotal = groupTotal;
+                bestTag = typeTag;
+                bestSingleNonEmpty = singleNonEmpty;
+                bestNonEmptyCount = nonEmptyCount;
             }
         }
-        if (groupTotal == 0) {
-            return Collections.emptyList();
-        }
-        if (tagBest != null && tagBestSize <= groupTotal) {
+        if (bestTag == null) {
             return tagBest;
         }
-        if (nonEmptyCount == 1) {
-            return singleNonEmpty;
+        if (tagBest != null && tagBestSize <= bestGroupTotal) {
+            return tagBest;
         }
-        ArrayList<Entity> merged = new ArrayList<>(groupTotal);
-        for (Holder<EntityType<?>> holder : BuiltInRegistries.ENTITY_TYPE.getTagOrEmpty(primaryTag)) {
-            LinkedHashSet<Entity> bucket = byType.get(holder.value());
+        if (bestNonEmptyCount == 1) {
+            return bestSingleNonEmpty;
+        }
+        ArrayList<Entity> merged = new ArrayList<>(bestGroupTotal);
+        Set<EntityType<?>> seen = Collections.newSetFromMap(new IdentityHashMap<>(8));
+        for (Holder<EntityType<?>> holder : BuiltInRegistries.ENTITY_TYPE.getTagOrEmpty(bestTag)) {
+            if (!holder.isBound()) continue;
+            EntityType<?> et = holder.value();
+            if (!seen.add(et)) continue;
+            LinkedHashSet<Entity> bucket = byType.get(et);
             if (bucket != null && !bucket.isEmpty()) {
                 merged.addAll(bucket);
             }
@@ -302,6 +331,11 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
     }
 
     public void clear() {
+        for (Entity entity : tracked) {
+            if (entity.getTags() instanceof ObservingTagSet obs) {
+                obs.detachIndex(this);
+            }
+        }
         byTag.clear();
         byType.clear();
         tracked.clear();

@@ -10,6 +10,7 @@ import net.minecraft.core.HolderGetter;
 //import net.minecraft.core.registries.Registries;
 //? }
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.item.enchantment.LevelBasedValue;
 import net.minecraft.world.level.storage.loot.IntRange;
 import net.minecraft.world.level.storage.loot.predicates.AllOfCondition;
 import net.minecraft.world.level.storage.loot.predicates.AnyOfCondition;
@@ -33,6 +34,9 @@ import net.minecraft.world.level.storage.loot.providers.number.EnchantmentLevelP
 import net.minecraft.world.level.storage.loot.providers.number.NumberProvider;
 import net.minecraft.world.level.storage.loot.providers.number.ScoreboardValue;
 import net.minecraft.world.level.storage.loot.providers.number.StorageValue;
+import net.minecraft.world.level.storage.loot.providers.score.ContextScoreboardNameProvider;
+import net.minecraft.world.level.storage.loot.providers.score.FixedScoreboardNameProvider;
+import net.minecraft.world.level.storage.loot.providers.score.ScoreboardNameProvider;
 import org.jetbrains.annotations.Nullable;
 
 import java.lang.reflect.Field;
@@ -43,14 +47,22 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * Strictly conservative static determinism classifier and conjunct flattener for MC 1.21.11
- * {@link LootItemCondition} trees.
+ * Strictly conservative static determinism classifier, conjunct flattener, and canonical
+ * cache-key builder for MC 1.21.x {@link LootItemCondition} trees (ADR-6).
  * <p>
- * Any condition that may consume {@code LootContext.getRandom()} (e.g. {@code random_chance},
- * {@code bonus_level_table}, {@code survives_explosion}, {@code uniform}, {@code binomial})
- * or any unknown/modded condition class is conservatively classified as non-deterministic.
+ * Guarantees:
+ * <ul>
+ *     <li>Cyclic predicate references are classified as non-deterministic so Vanilla's exact
+ *         cycle detection and warning logs are preserved.</li>
+ *     <li>{@link StorageValue} keys canonicalize {@code NbtPath} by {@code path.asString()} rather
+ *         than broken {@code NbtPath} reference equality.</li>
+ *     <li>{@link ScoreboardValue#target()} and {@link EnchantmentLevelProvider#amount()} are
+ *         statically validated against known pure Vanilla providers.</li>
+ * </ul>
  */
 public final class PredicateDeterminism {
+
+    private static final int MAX_PROVIDER_DEPTH = 16;
 
     private static volatile @Nullable Field capConditionsField;
     private static volatile @Nullable Field compositeTermsField;
@@ -58,6 +70,11 @@ public final class PredicateDeterminism {
     private static volatile @Nullable Field intRangeMaxField;
 
     private PredicateDeterminism() {
+    }
+
+    private static boolean isDeterministicScoreTarget(@Nullable ScoreboardNameProvider target) {
+        return target instanceof ContextScoreboardNameProvider
+                || target instanceof FixedScoreboardNameProvider;
     }
 
     @SuppressWarnings("unchecked")
@@ -225,8 +242,8 @@ public final class PredicateDeterminism {
             ResourceKey<LootItemCondition> key = ref.name();
             Set<ResourceKey<LootItemCondition>> seen = (visiting != null) ? visiting : new HashSet<>(4);
             if (!seen.add(key)) {
-                // Cycle in references -> ConditionReference returns false deterministically on cycle
-                return true;
+                // Cyclic reference: classify as non-deterministic to preserve Vanilla cycle warnings!
+                return false;
             }
             try {
                 //? if >=1.21.2 {
@@ -255,34 +272,82 @@ public final class PredicateDeterminism {
                 && (max == null || isDeterministicNumber(max));
     }
 
+    private static boolean isDeterministicLevelBasedValue(@Nullable LevelBasedValue value, int depth) {
+        if (value == null || depth > MAX_PROVIDER_DEPTH) return false;
+        if (value instanceof LevelBasedValue.Constant
+                || value instanceof LevelBasedValue.Linear
+                || value instanceof LevelBasedValue.LevelsSquared) {
+            return true;
+        }
+        if (value instanceof LevelBasedValue.Clamped clamped) {
+            return isDeterministicLevelBasedValue(clamped.value(), depth + 1);
+        }
+        if (value instanceof LevelBasedValue.Lookup lookup) {
+            return isDeterministicLevelBasedValue(lookup.fallback(), depth + 1);
+        }
+        if (value instanceof LevelBasedValue.Fraction frac) {
+            return isDeterministicLevelBasedValue(frac.numerator(), depth + 1)
+                    && isDeterministicLevelBasedValue(frac.denominator(), depth + 1);
+        }
+        //? if >=1.21.11 {
+        if (value instanceof LevelBasedValue.Exponent exp) {
+            return isDeterministicLevelBasedValue(exp.base(), depth + 1)
+                    && isDeterministicLevelBasedValue(exp.power(), depth + 1);
+        }
+        //? }
+        return false;
+    }
+
     public static boolean isDeterministicNumber(@Nullable NumberProvider provider) {
-        return provider instanceof ConstantValue
-                || provider instanceof ScoreboardValue
-                || provider instanceof StorageValue
-                || provider instanceof EnchantmentLevelProvider;
+        if (provider instanceof ConstantValue) {
+            return true;
+        }
+        if (provider instanceof ScoreboardValue sv) {
+            return isDeterministicScoreTarget(sv.target());
+        }
+        if (provider instanceof StorageValue sv) {
+            return sv.storage() != null && sv.path() != null;
+        }
+        if (provider instanceof EnchantmentLevelProvider elp) {
+            return isDeterministicLevelBasedValue(elp.amount(), 0);
+        }
+        return false;
+    }
+
+    @Nullable
+    private static Object canonicalizeNumber(@Nullable NumberProvider provider) {
+        if (provider == null) return null;
+        if (provider instanceof StorageValue sv) {
+            return new CanonicalStorageKey(sv.storage(), sv.path().asString());
+        }
+        return provider;
     }
 
     /**
      * Builds a canonical value-equality key for a deterministic {@link ValueCheckCondition}
-     * (since MC's {@link IntRange} does not override {@code equals}/{@code hashCode}), or
-     * returns {@code null} if the condition is not safely keyable.
+     * (canonicalizing {@link StorageValue} by {@code (storage, path.asString())} and
+     * {@link IntRange} by its {@code min}/{@code max} providers), or returns {@code null}
+     * if the condition is not safely keyable.
      */
     @Nullable
     public static CanonicalValueCheckKey canonicalValueCheckKey(ValueCheckCondition vc) {
         if (!isDeterministicNumber(vc.provider()) || !isDeterministicRange(vc.range())) {
             return null;
         }
-        NumberProvider min = getRangeMin(vc.range());
-        NumberProvider max = getRangeMax(vc.range());
-        // ConstantValue / ScoreboardValue / StorageValue / EnchantmentLevelProvider are Java records
-        // with proper structural equals/hashCode!
-        return new CanonicalValueCheckKey(vc.provider(), min, max);
+        Object val = canonicalizeNumber(vc.provider());
+        if (val == null) return null;
+        Object min = canonicalizeNumber(getRangeMin(vc.range()));
+        Object max = canonicalizeNumber(getRangeMax(vc.range()));
+        return new CanonicalValueCheckKey(val, min, max);
+    }
+
+    public record CanonicalStorageKey(net.minecraft.resources.Identifier storage, String path) {
     }
 
     public record CanonicalValueCheckKey(
-            NumberProvider provider,
-            @Nullable NumberProvider min,
-            @Nullable NumberProvider max
+            Object provider,
+            @Nullable Object min,
+            @Nullable Object max
     ) {
     }
 }

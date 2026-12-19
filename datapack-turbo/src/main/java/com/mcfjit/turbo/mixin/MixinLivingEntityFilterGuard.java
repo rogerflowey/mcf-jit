@@ -15,12 +15,17 @@ import java.util.List;
 //? }
 import com.mojang.serialization.DataResult;
 import com.mojang.serialization.DynamicOps;
+import net.minecraft.core.Holder;
 import net.minecraft.nbt.EndTag;
 import net.minecraft.nbt.Tag;
+import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.Brain;
 import net.minecraft.world.entity.ai.attributes.AttributeMap;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 
@@ -29,7 +34,10 @@ import java.util.Map;
 /**
  * Skips eager pre-computations in {@code LivingEntity.addAdditionalSaveData(...)}
  * ({@code Brain.serializeStart}, {@code AttributeMap.pack/save}, and {@code active_effects}
- * serialization) when the filtered output does not want the corresponding key.
+ * serialization) when the filtered output does not want the corresponding key (ADR-6).
+ * <p>
+ * Strictly guards {@code Map.isEmpty()} by field identity ({@code instance == this.activeEffects})
+ * so unrelated {@code Map.isEmpty()} calls (Vanilla or modded) can never be swallowed.
  */
 @Mixin(LivingEntity.class)
 public abstract class MixinLivingEntityFilterGuard {
@@ -37,10 +45,9 @@ public abstract class MixinLivingEntityFilterGuard {
     @Unique
     private static final DataResult<Tag> DPTURBO$SKIPPED_BRAIN = DataResult.success(EndTag.INSTANCE);
 
-    //? if <1.21.6 {
-    //@Unique
-    //private static final ListTag DPTURBO$EMPTY_ATTRIBUTES = new ListTag();
-    //? }
+    @Shadow
+    @Final
+    private Map<Holder<MobEffect>, MobEffectInstance> activeEffects;
 
     //? if >=1.21.6 {
     @WrapOperation(
@@ -92,7 +99,7 @@ public abstract class MixinLivingEntityFilterGuard {
             Operation<Boolean> original,
             @Local(argsOnly = true) ValueOutput output
     ) {
-        if (FilteringValueOutput.shouldSkipKey(output, "active_effects")) {
+        if (instance == this.activeEffects && FilteringValueOutput.shouldSkipKey(output, "active_effects")) {
             return true;
         }
         return original.call(instance);
@@ -130,7 +137,7 @@ public abstract class MixinLivingEntityFilterGuard {
     //        @Local(argsOnly = true) CompoundTag output
     //) {
     //    if (FilteringCompoundTag.shouldSkipKey(output, "attributes")) {
-    //        return DPTURBO$EMPTY_ATTRIBUTES;
+    //        return new ListTag();
     //    }
     //    return original.call(instance);
     //}
@@ -147,7 +154,7 @@ public abstract class MixinLivingEntityFilterGuard {
     //        Operation<Boolean> original,
     //        @Local(argsOnly = true) CompoundTag output
     //) {
-    //    if (FilteringCompoundTag.shouldSkipKey(output, "active_effects")) {
+    //    if (instance == this.activeEffects && FilteringCompoundTag.shouldSkipKey(output, "active_effects")) {
     //        return true;
     //    }
     //    return original.call(instance);
