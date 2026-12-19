@@ -499,6 +499,76 @@ final class CodexP1FrontendRegressionTest {
         }
     }
 
+    @Test
+    void perf_directEntityFieldWriteLiftingForModifyAndMergePreservingTranslationSubpath() throws Exception {
+        BrigadierToIrLifter lifter = new BrigadierToIrLifter();
+
+        // Direct whole-field `data modify entity @s NoGravity set value 1b` lifts to WriteState(EntityField) + ENTITY_SYNC
+        String modCmd = "data modify entity @s NoGravity set value 1b";
+        Region modReg = lifter.liftPlainCommand(fx.parsePlain(modCmd), null, modCmd, 1, fx.unpacker, LiftOptions.DEFAULT);
+        List<IrOp> modOps = collectAllOps(modReg);
+        assertTrue(modOps.stream().anyMatch(op -> op instanceof IrOp.WriteState ws
+                        && ws.target() instanceof StateLoc.EntityField ef
+                        && ef.field() == EntityFieldId.NO_GRAVITY),
+                "data modify entity @s NoGravity set value 1b must lift directly to StateLoc.EntityField");
+        assertTrue(modOps.stream().anyMatch(op -> op instanceof IrOp.Intrinsic intr
+                        && intr.desc() == OpRegistry.ENTITY_SYNC),
+                "Direct EntityField write must be paired with ENTITY_SYNC for batching/coalescing");
+
+        // `data merge entity @s {NoGravity:1b,Invulnerable:1b,interpolation_duration:3}` splits into direct EntityField writes
+        String mergeCmd = "data merge entity @s {NoGravity:1b,Invulnerable:1b,interpolation_duration:3}";
+        Region mergeReg = lifter.liftPlainCommand(fx.parsePlain(mergeCmd), null, mergeCmd, 2, fx.unpacker, LiftOptions.DEFAULT);
+        List<IrOp> mergeOps = collectAllOps(mergeReg);
+        long directFieldWrites = mergeOps.stream()
+                .filter(op -> op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.EntityField)
+                .count();
+        assertEquals(3L, directFieldWrites, "All 3 direct fields in data merge entity must lift to WriteState(EntityField)");
+
+        // Partial `transformation.translation` MUST stay on ENTITY_DATA_MODIFY (never silently dropped by whole-transformation codec)
+        String transCmd = "data modify entity @s transformation.translation set value [0.5f,1.0f,-0.25f]";
+        Region transReg = lifter.liftPlainCommand(fx.parsePlain(transCmd), null, transCmd, 3, fx.unpacker, LiftOptions.DEFAULT);
+        List<IrOp> transOps = collectAllOps(transReg);
+        assertTrue(transOps.stream().anyMatch(op -> op instanceof IrOp.Intrinsic intr
+                        && intr.desc() == OpRegistry.ENTITY_DATA_MODIFY),
+                "Partial transformation.translation must remain on ENTITY_DATA_MODIFY to preserve rotation/scale");
+    }
+
+    @Test
+    void perf_unwrapBrigadierArgumentTypeEmitsTypedIntBinderForWrappedArguments() {
+        com.mojang.brigadier.arguments.IntegerArgumentType wrappedDelegate =
+                com.mojang.brigadier.arguments.IntegerArgumentType.integer(0, 100);
+        com.mojang.brigadier.arguments.ArgumentType<Integer> wrapperType = reader -> wrappedDelegate.parse(reader);
+
+        CommandDispatcher<TestSource> disp = new CommandDispatcher<>();
+        disp.register(LiteralArgumentBuilder.<TestSource>literal("addscore")
+                .then(RequiredArgumentBuilder.<TestSource, Integer>argument("amount", wrapperType)
+                        .executes(c -> c.getArgument("amount", Integer.class))));
+
+        McArgUnpacker unwrappingUnpacker = (McArgUnpacker) java.lang.reflect.Proxy.newProxyInstance(
+                McArgUnpacker.class.getClassLoader(),
+                new Class<?>[]{McArgUnpacker.class},
+                (proxy, method, args) -> {
+                    if ("classifyArgumentType".equals(method.getName()) && args != null && args[0] == wrapperType) {
+                        return ArgSpanKind.SCALAR_SINGLE_WORD;
+                    }
+                    if ("unwrapBrigadierArgumentType".equals(method.getName()) && args != null && args[0] == wrapperType) {
+                        return wrappedDelegate;
+                    }
+                    return method.invoke(fx.unpacker, args);
+                });
+
+        TemplateCommandParser parser = new TemplateCommandParser();
+        TemplateContextChain<TestSource> chain = parser.parse(disp, "addscore $(v)", compileSource, unwrappingUnpacker)
+                .orElseThrow();
+        List<com.mcfjit.frontend.template.ArgBinder<TestSource>> binders = chain.executableStage().dynamicBinders();
+        assertEquals(1, binders.size());
+        com.mcfjit.frontend.template.ArgBinder.IntBinder<TestSource> ib = assertInstanceOf(
+                com.mcfjit.frontend.template.ArgBinder.IntBinder.class, binders.get(0));
+        assertEquals("v", ib.varName());
+        assertEquals(0, ib.min());
+        assertEquals(100, ib.max());
+    }
+
     // ---- Helpers ----
 
     private EffectSummary derivePlain(CommandDispatcher<TestSource> disp, String cmd) {

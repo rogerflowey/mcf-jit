@@ -147,8 +147,42 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             @Nullable HolderGetter.Provider reloadableRegistries,
             @Nullable RegistryOps<JsonElement> predicateJsonOps,
             BoundedLruCache<ResourceId, Optional<JsonPredicateLowerer.ResolvedPredicate>> predicateCache,
-            Mc26ArgUnpacker argUnpacker
+            Mc26ArgUnpacker argUnpacker,
+            ParseContextCache parseContextCache
     ) {}
+
+    private record ParseContextKey(Object permissions, Object enabledFeatures) {}
+
+    /**
+     * Per-generation cache of MC 26.4+ immutable {@code ParseContext} instances, avoiding the
+     * expensive {@code reloadableRegistries().lookup().filterFeatures(...)} registry rebuild on
+     * every {@code invokeTemplateAction} / {@code PolymorphicMacroCache} dispatch.
+     */
+    private static final class ParseContextCache {
+        private final BoundedLruCache<ParseContextKey, Object> map = new BoundedLruCache<>(64);
+        private volatile Object lastPerms;
+        private volatile Object lastFeatures;
+        private volatile Object lastCtx;
+
+        Object getOrCompute(CommandSourceStack css) {
+            //? if >=26.4 {
+            Object perms = css.permissions();
+            Object features = css.enabledFeatures();
+            Object cached = lastCtx;
+            if (cached != null && lastPerms == perms && lastFeatures == features) {
+                return cached;
+            }
+            ParseContextKey key = new ParseContextKey(perms, features);
+            Object resolved = map.computeIfAbsent(key, k -> net.minecraft.commands.ParseContext.of(css));
+            lastPerms = perms;
+            lastFeatures = features;
+            lastCtx = resolved;
+            return resolved;
+            //? } else {
+            //return css;
+            //? }
+        }
+    }
 
     private record ActiveFrame(
             JitExecState state,
@@ -386,7 +420,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 new BoundedLruCache<>(512),
                 null, null,
                 new BoundedLruCache<>(1024),
-                unpacker);
+                unpacker,
+                new ParseContextCache());
     }
 
     // ---- Accessors & Telemetry ----
@@ -456,7 +491,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 new BoundedLruCache<>(512),
                 regLookup, predOps,
                 new BoundedLruCache<>(1024),
-                unpacker);
+                unpacker,
+                new ParseContextCache());
 
         this.activeGeneration = newGen;
         this.runtime.reload(new Mc26LazyFunctionProvider(this, newGen));
@@ -1303,6 +1339,15 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     PolymorphicMacroCache<?> lookupPolymorphicMacroCache(String rawTemplate) {
         if (rawTemplate == null) return null;
         return activeGeneration.polyMacroCaches().get(rawTemplate);
+    }
+
+    Mc26ArgUnpacker activeArgUnpacker() {
+        Mc26ArgUnpacker u = activeGeneration.argUnpacker();
+        return u != null ? u : Mc26ArgUnpacker.DEFAULT;
+    }
+
+    Object cachedParseContext(CommandSourceStack css) {
+        return activeGeneration.parseContextCache().getOrCompute(css);
     }
 
     List<ResourceId> resolveTagTargetIdsPublic(ResourceId tagId) {

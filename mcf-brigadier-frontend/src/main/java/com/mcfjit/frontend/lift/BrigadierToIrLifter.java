@@ -1388,6 +1388,8 @@ public final class BrigadierToIrLifter {
                 if (nodes.size() != 5) yield null;
                 NbtValueExpr val = liftNbtValueArg(st, nodes.get(4), ctx);
                 if (val == null) yield null;
+                List<IrOp> directWrites = liftEntityMergeCompound(ref, val, ctx, line);
+                if (directWrites != null && !directWrites.isEmpty()) yield directWrites;
                 yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_MODIFY,
                         List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(CompiledPath.ROOT),
                                 Expr.Const.ofInt(StorageOpKind.MERGE.ordinal()), Expr.ZERO_INT,
@@ -1399,12 +1401,190 @@ public final class BrigadierToIrLifter {
                 if (path == null) yield null;
                 ModifySpec mod = liftModifySpec(st, 5, ctx);
                 if (mod == null) yield null;
+                // `data modify entity <target> {} merge value <compound>` === `data merge entity`!
+                if ("{}".equals(path.rawPath()) && mod.kind() == StorageOpKind.MERGE) {
+                    List<IrOp> directWrites = liftEntityMergeCompound(ref, mod.source(), ctx, line);
+                    if (directWrites != null && !directWrites.isEmpty()) yield directWrites;
+                }
+                // Direct EntityFieldId fast-path for `set` (enables LoopFusionPass + EntityBatchingPass zero-NBT writes!)
+                EntityFieldId field = EntityFieldId.fromNbtPath(path.rawPath());
+                if (mod.kind() == StorageOpKind.SET && isDirectWritableEntityField(path.rawPath(), field)) {
+                    Expr valExpr = liftDirectEntityFieldSource(field, mod.source(), ctx);
+                    if (valExpr != null) {
+                        yield List.of(
+                                new IrOp.WriteState(new StateLoc.EntityField(ref, field), valExpr, true, line),
+                                new IrOp.Intrinsic(OpRegistry.ENTITY_SYNC, List.of(Expr.Const.ofObj(ref)), -1, line)
+                        );
+                    }
+                }
                 yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_MODIFY,
                         List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(path),
                                 Expr.Const.ofInt(mod.kind().ordinal()), Expr.Const.ofInt(mod.insertIdx()),
                                 Expr.Const.ofObj(mod.source())), -1, line));
             }
             default -> null;
+        };
+    }
+
+    private static boolean isDirectWritableEntityField(String rawPath, EntityFieldId field) {
+        if (field == null) return false;
+        // Partial `transformation.translation` sub-path must stay on ENTITY_DATA_MODIFY to preserve rotation/scale.
+        if ("transformation.translation".equals(rawPath)) return false;
+        return switch (field) {
+            case DISPLAY_TRANSFORMATION, DISPLAY_INTERPOLATION, DISPLAY_START_INTERPOLATION,
+                 DISPLAY_VIEW_RANGE, DISPLAY_BRIGHTNESS,
+                 POS_XYZ, POS_X, POS_Y, POS_Z,
+                 ROT_YP, ROT_YAW, ROT_PITCH,
+                 MOTION_XYZ, MOTION_X, MOTION_Y, MOTION_Z,
+                 HEALTH, ABSORPTION,
+                 NO_GRAVITY, INVULNERABLE, SILENT, GLOWING, ON_FIRE,
+                 CUSTOM_NAME_VISIBLE, ON_GROUND, AIR, FALL_DISTANCE,
+                 NO_AI, TAGS -> true;
+            default -> false;
+        };
+    }
+
+    private <S> List<IrOp> liftEntityMergeCompound(EntityRef ref, NbtValueExpr expr, LiftCtx<S> ctx, int line) {
+        List<Map.Entry<EntityFieldId, Expr>> pairs = new ArrayList<>();
+        if (expr instanceof NbtValueExpr.Literal lit && lit.value() instanceof NbtValue.NbtCompound cmp) {
+            NbtValue.NbtCompound residual = new NbtValue.NbtCompound();
+            for (var e : cmp.entries().entrySet()) {
+                EntityFieldId field = EntityFieldId.fromNbtPath(e.getKey());
+                if (isDirectWritableEntityField(e.getKey(), field)) {
+                    pairs.add(Map.entry(field, nbtValueToFieldExpr(field, e.getValue())));
+                } else {
+                    residual.put(e.getKey(), e.getValue());
+                }
+            }
+            if (!residual.entries().isEmpty()) {
+                pairs.add(Map.entry(EntityFieldId.CUSTOM_MERGE, Expr.Const.ofNbt(residual)));
+            }
+        } else if (expr instanceof NbtValueExpr.MacroTemplateCompound cmp) {
+            NbtValue.NbtCompound residualLit = new NbtValue.NbtCompound();
+            Map<String, NbtValueExpr> residualMacro = new LinkedHashMap<>();
+            boolean hasMacroResidual = false;
+            for (var e : cmp.entries().entrySet()) {
+                EntityFieldId field = EntityFieldId.fromNbtPath(e.getKey());
+                if (isDirectWritableEntityField(e.getKey(), field)) {
+                    Expr v = nbtExprToFieldExpr(field, e.getValue(), ctx);
+                    if (v == null) return null;
+                    pairs.add(Map.entry(field, v));
+                } else if (e.getValue() instanceof NbtValueExpr.Literal lit) {
+                    residualLit.put(e.getKey(), lit.value());
+                    residualMacro.put(e.getKey(), e.getValue());
+                } else {
+                    hasMacroResidual = true;
+                    residualMacro.put(e.getKey(), e.getValue());
+                }
+            }
+            if (!residualMacro.isEmpty()) {
+                if (hasMacroResidual) {
+                    pairs.add(Map.entry(EntityFieldId.CUSTOM_MERGE,
+                            new Expr.NbtTemplate(new NbtValueExpr.MacroTemplateCompound(residualMacro))));
+                } else {
+                    pairs.add(Map.entry(EntityFieldId.CUSTOM_MERGE, Expr.Const.ofNbt(residualLit)));
+                }
+            }
+        } else {
+            return null;
+        }
+        if (pairs.isEmpty()) return null;
+
+        if (!(ref instanceof EntityRef.Self)) {
+            int eLocal = localSeq.getAndIncrement();
+            EntityRef localRef = new EntityRef.EntityLocal(eLocal, false);
+            List<IrOp> inner = new ArrayList<>(pairs.size() * 2);
+            for (int idx = 0; idx < pairs.size(); idx++) {
+                var p = pairs.get(idx);
+                inner.add(new IrOp.WriteState(new StateLoc.EntityField(localRef, p.getKey()), p.getValue(), idx == 0, line));
+                inner.add(new IrOp.Intrinsic(OpRegistry.ENTITY_LOCAL_SYNC,
+                        List.of(new Expr.Load(new StateLoc.Local(eLocal, ValueType.ENTITY), ValueType.ENTITY)), -1, line));
+            }
+            IrOp resolve = new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY, List.of(Expr.Const.ofObj(ref)), eLocal, line);
+            Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL,
+                    new Expr.Load(new StateLoc.Local(eLocal, ValueType.ENTITY), ValueType.ENTITY), ValueType.BOOL);
+            return List.of(resolve, new IrOp.If(notNull, new Region(inner), Region.EMPTY, false, line));
+        }
+
+        List<IrOp> ops = new ArrayList<>(pairs.size() * 2);
+        for (int idx = 0; idx < pairs.size(); idx++) {
+            var p = pairs.get(idx);
+            ops.add(new IrOp.WriteState(new StateLoc.EntityField(EntityRef.SELF, p.getKey()), p.getValue(), idx == 0, line));
+            ops.add(new IrOp.Intrinsic(OpRegistry.ENTITY_SYNC, List.of(Expr.Const.ofObj(EntityRef.SELF)), -1, line));
+        }
+        return ops;
+    }
+
+    private <S> Expr liftDirectEntityFieldSource(EntityFieldId field, NbtValueExpr source, LiftCtx<S> ctx) {
+        if (source instanceof NbtValueExpr.FromStorage fs) {
+            return new Expr.Load(new StateLoc.Storage(fs.ns(), fs.path()), ValueType.NBT);
+        }
+        if (source instanceof NbtValueExpr.FromEntity fe) {
+            return new Expr.NbtTemplate(fe);
+        }
+        return nbtExprToFieldExpr(field, source, ctx);
+    }
+
+    private <S> Expr nbtExprToFieldExpr(EntityFieldId field, NbtValueExpr expr, LiftCtx<S> ctx) {
+        if (expr instanceof NbtValueExpr.Literal lit) {
+            return nbtValueToFieldExpr(field, lit.value());
+        }
+        if (expr instanceof NbtValueExpr.MacroParam mp) {
+            recordParamType(ctx, mp.paramName(), fieldParamType(field));
+            return new Expr.MacroArg(mp.paramName(), field.valueType());
+        }
+        if (expr instanceof NbtValueExpr.MacroTemplateList ml) {
+            if (ml.elements().size() == 3 && (field == EntityFieldId.POS_XYZ || field == EntityFieldId.MOTION_XYZ)) {
+                Expr vx = nbtExprToFieldExpr(EntityFieldId.POS_X, ml.elements().get(0), ctx);
+                Expr vy = nbtExprToFieldExpr(EntityFieldId.POS_Y, ml.elements().get(1), ctx);
+                Expr vz = nbtExprToFieldExpr(EntityFieldId.POS_Z, ml.elements().get(2), ctx);
+                if (vx != null && vy != null && vz != null) {
+                    return new Expr.Vec3(vx, vy, vz);
+                }
+            }
+            return new Expr.NbtTemplate(ml);
+        }
+        if (expr instanceof NbtValueExpr.MacroTemplateCompound mc) {
+            return new Expr.NbtTemplate(mc);
+        }
+        return null;
+    }
+
+    private static Expr nbtValueToFieldExpr(EntityFieldId field, NbtValue v) {
+        return switch (field) {
+            case NO_GRAVITY, INVULNERABLE, SILENT, GLOWING, CUSTOM_NAME_VISIBLE, ON_GROUND, NO_AI ->
+                    Expr.Const.ofBool(v.asBoolean());
+            case DISPLAY_BRIGHTNESS ->
+                    (v instanceof NbtValue.NbtCompound) ? Expr.Const.ofNbt(v) : Expr.Const.ofInt(v.asInt());
+            case DISPLAY_INTERPOLATION, DISPLAY_START_INTERPOLATION,
+                 ON_FIRE, AIR, SELECTED_ITEM_SLOT ->
+                    Expr.Const.ofInt(v.asInt());
+            case POS_X, POS_Y, POS_Z, MOTION_X, MOTION_Y, MOTION_Z,
+                 HEALTH, ABSORPTION, DISPLAY_VIEW_RANGE, ROT_YAW, ROT_PITCH, FALL_DISTANCE ->
+                    Expr.Const.ofDouble(v.asDouble());
+            case POS_XYZ, MOTION_XYZ -> {
+                if (v instanceof NbtValue.NbtList l && l.size() == 3) {
+                    yield Expr.Const.ofVec3(l.get(0).asDouble(), l.get(1).asDouble(), l.get(2).asDouble());
+                }
+                yield Expr.Const.ofNbt(v);
+            }
+            case ROT_YP -> {
+                if (v instanceof NbtValue.NbtList l && l.size() == 2) {
+                    yield Expr.Const.ofVec2((float) l.get(0).asDouble(), (float) l.get(1).asDouble());
+                }
+                yield Expr.Const.ofNbt(v);
+            }
+            default -> Expr.Const.ofNbt(v);
+        };
+    }
+
+    private static MacroParamSchema.MacroParamType fieldParamType(EntityFieldId field) {
+        return switch (field) {
+            case POS_X, POS_Y, POS_Z, MOTION_X, MOTION_Y, MOTION_Z -> MacroParamSchema.MacroParamType.DOUBLE;
+            case ROT_YAW, ROT_PITCH, HEALTH, ABSORPTION, DISPLAY_VIEW_RANGE, FALL_DISTANCE -> MacroParamSchema.MacroParamType.FLOAT;
+            case DISPLAY_INTERPOLATION, DISPLAY_START_INTERPOLATION, DISPLAY_BRIGHTNESS,
+                 ON_FIRE, AIR, SELECTED_ITEM_SLOT -> MacroParamSchema.MacroParamType.INT;
+            default -> MacroParamSchema.MacroParamType.NBT;
         };
     }
 

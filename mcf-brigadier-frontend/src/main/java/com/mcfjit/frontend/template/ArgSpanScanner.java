@@ -70,8 +70,12 @@ final class ArgSpanScanner {
             return null;
         }
 
-        // ---- 1. Built-in Brigadier Scalar & String ArgumentTypes ----
-        if (argType instanceof IntegerArgumentType iat) {
+        // ---- 1. Built-in Brigadier Scalar & String ArgumentTypes (including unwrapped MC 26.4+ wrappers) ----
+        ArgumentType<?> effectiveType = unpacker != null ? unpacker.unwrapBrigadierArgumentType(argType) : argType;
+        if (effectiveType == null) {
+            effectiveType = argType;
+        }
+        if (effectiveType instanceof IntegerArgumentType iat) {
             int end = scanSingleWord(raw, pos);
             if (end <= pos || !template.hasVarInRange(pos, end)) return null;
             String exactVar = template.exactSingleVar(pos, end);
@@ -80,7 +84,7 @@ final class ArgSpanScanner {
                     : new ArgBinder.SubTemplateArgBinder<>(argName, pos, end, argType, template.slice(pos, end), true);
             return new DynamicScanResult<>(end, binder);
         }
-        if (argType instanceof LongArgumentType lat) {
+        if (effectiveType instanceof LongArgumentType lat) {
             int end = scanSingleWord(raw, pos);
             if (end <= pos || !template.hasVarInRange(pos, end)) return null;
             String exactVar = template.exactSingleVar(pos, end);
@@ -89,7 +93,7 @@ final class ArgSpanScanner {
                     : new ArgBinder.SubTemplateArgBinder<>(argName, pos, end, argType, template.slice(pos, end), true);
             return new DynamicScanResult<>(end, binder);
         }
-        if (argType instanceof DoubleArgumentType dat) {
+        if (effectiveType instanceof DoubleArgumentType dat) {
             int end = scanSingleWord(raw, pos);
             if (end <= pos || !template.hasVarInRange(pos, end)) return null;
             String exactVar = template.exactSingleVar(pos, end);
@@ -98,7 +102,7 @@ final class ArgSpanScanner {
                     : new ArgBinder.SubTemplateArgBinder<>(argName, pos, end, argType, template.slice(pos, end), true);
             return new DynamicScanResult<>(end, binder);
         }
-        if (argType instanceof FloatArgumentType fat) {
+        if (effectiveType instanceof FloatArgumentType fat) {
             int end = scanSingleWord(raw, pos);
             if (end <= pos || !template.hasVarInRange(pos, end)) return null;
             String exactVar = template.exactSingleVar(pos, end);
@@ -107,7 +111,7 @@ final class ArgSpanScanner {
                     : new ArgBinder.SubTemplateArgBinder<>(argName, pos, end, argType, template.slice(pos, end), true);
             return new DynamicScanResult<>(end, binder);
         }
-        if (argType instanceof BoolArgumentType) {
+        if (effectiveType instanceof BoolArgumentType) {
             int end = scanSingleWord(raw, pos);
             if (end <= pos || !template.hasVarInRange(pos, end)) return null;
             String exactVar = template.exactSingleVar(pos, end);
@@ -116,7 +120,7 @@ final class ArgSpanScanner {
                     : new ArgBinder.SubTemplateArgBinder<>(argName, pos, end, argType, template.slice(pos, end), true);
             return new DynamicScanResult<>(end, binder);
         }
-        if (argType instanceof StringArgumentType sat) {
+        if (effectiveType instanceof StringArgumentType sat) {
             return switch (sat.getType()) {
                 case SINGLE_WORD -> {
                     int end = scanSingleWord(raw, pos);

@@ -4,8 +4,10 @@ import com.google.gson.JsonElement;
 import com.mcfjit.fabric12111.mixin.AccessorBlockInput;
 import com.mcfjit.fabric12111.mixin.AccessorScoreHolderSelectorResult;
 //? if >=26.4 {
+import com.mcfjit.fabric12111.mixin.AccessorBrigadierWrapperArgument;
 import com.mcfjit.fabric12111.mixin.AccessorValidationWrapper;
 import net.minecraft.commands.arguments.BooleanArgument;
+import net.minecraft.commands.arguments.BrigadierWrapperArgument;
 import net.minecraft.commands.arguments.ContextFloatProviderArgument;
 import net.minecraft.commands.arguments.ContextIntProviderArgument;
 import net.minecraft.commands.arguments.DialogArgument;
@@ -175,6 +177,55 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
         //? if >=26.4 {
         if (type instanceof SerializableArgument.BrigadierWrapper<?> wrapper) {
             return wrapper.argument();
+        }
+        //? }
+        return type;
+    }
+
+    //? if >=26.4 {
+    private static volatile Field BRIGADIER_WRAPPER_ORIGINAL_FIELD;
+    private static volatile boolean BRIGADIER_WRAPPER_ORIGINAL_INIT;
+
+    @Nullable
+    private static ArgumentType<?> extractBrigadierWrapperOriginal(BrigadierWrapperArgument<?, ?> bwa) {
+        if (bwa instanceof AccessorBrigadierWrapperArgument acc) {
+            return acc.mcfjit$getOriginal();
+        }
+        if (!BRIGADIER_WRAPPER_ORIGINAL_INIT) {
+            try {
+                Field f = BrigadierWrapperArgument.class.getDeclaredField("original");
+                f.setAccessible(true);
+                BRIGADIER_WRAPPER_ORIGINAL_FIELD = f;
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError vme) throw vme;
+            }
+            BRIGADIER_WRAPPER_ORIGINAL_INIT = true;
+        }
+        Field f = BRIGADIER_WRAPPER_ORIGINAL_FIELD;
+        if (f != null) {
+            try {
+                return (ArgumentType<?>) f.get(bwa);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError vme) throw vme;
+            }
+        }
+        return null;
+    }
+    //? }
+
+    @Override
+    public ArgumentType<?> unwrapBrigadierArgumentType(ArgumentType<?> type) {
+        if (type == null) return null;
+        //? if >=26.4 {
+        Object unwrapped = unwrapArgumentType(type);
+        if (unwrapped instanceof BrigadierWrapperArgument<?, ?> bwa) {
+            ArgumentType<?> orig = extractBrigadierWrapperOriginal(bwa);
+            if (orig != null) {
+                return orig;
+            }
+        }
+        if (unwrapped instanceof ArgumentType<?> at) {
+            return at;
         }
         //? }
         return type;

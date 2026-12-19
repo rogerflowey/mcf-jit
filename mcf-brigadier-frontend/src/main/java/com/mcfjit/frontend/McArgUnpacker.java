@@ -77,6 +77,20 @@ public interface McArgUnpacker {
      */
     ArgSpanKind classifyArgumentType(ArgumentType<?> type);
 
+    /**
+     * Optional hook for MC versions (e.g. MC 26.4+ {@code SerializableArgument.BrigadierWrapper}
+     * + {@code BrigadierWrapperArgument}) that wrap built-in Brigadier scalar/string
+     * {@link ArgumentType}s ({@code IntegerArgumentType}, {@code DoubleArgumentType},
+     * {@code StringArgumentType}, etc.) inside MC-specific wrapper types.
+     * <p>
+     * Returning the underlying Brigadier {@link ArgumentType} unlocks zero-reparse typed
+     * {@code ArgBinder} fast paths ({@code IntBinder}, {@code DoubleBinder}, ...) and native IR
+     * macro lifting while keeping the original {@code ArgumentType} for fallback parsing.
+     */
+    default ArgumentType<?> unwrapBrigadierArgumentType(ArgumentType<?> type) {
+        return type;
+    }
+
     // ---- 2. Typed Argument Extractors (Brigadier Parsed Object -> :mcf-ir Domain Types) ----
 
     /** Unpacks Vanilla {@code Coordinates} ({@code WorldCoordinates} / {@code LocalCoordinates}) into {@link CoordExpr}. */

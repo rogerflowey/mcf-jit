@@ -277,6 +277,8 @@ class Mc26AuditFixesRegressionTest {
         for (JsonElement el : staticArr) {
             String name = el.getAsString();
             staticMixins.add(name);
+            assertNotEquals("AccessorBrigadierWrapperArgument", name,
+                    "AccessorBrigadierWrapperArgument MUST NOT be statically listed in mcf_jit.mixins.json");
             assertNotEquals("AccessorCommandBox", name,
                     "AccessorCommandBox MUST NOT be statically listed in mcf_jit.mixins.json");
             assertNotEquals("AccessorValidationWrapper", name,
@@ -290,7 +292,8 @@ class Mc26AuditFixesRegressionTest {
         //? if >=26.4 {
         assertTrue(plugin.is264Plus(), "MC 26.4.1 must detect >=26.4");
         assertNotNull(dynamicMixins);
-        assertEquals(Set.of("AccessorCommandBox", "AccessorValidationWrapper"), new LinkedHashSet<>(dynamicMixins));
+        assertEquals(Set.of("AccessorBrigadierWrapperArgument", "AccessorCommandBox", "AccessorValidationWrapper"),
+                new LinkedHashSet<>(dynamicMixins));
         //? } else {
         //assertFalse(plugin.is264Plus(), "MC <26.4 must NOT detect >=26.4");
         //assertTrue(dynamicMixins == null || dynamicMixins.isEmpty(),

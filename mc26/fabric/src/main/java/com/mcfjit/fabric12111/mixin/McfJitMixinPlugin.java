@@ -24,11 +24,13 @@ public final class McfJitMixinPlugin implements IMixinConfigPlugin {
     private static final String COMMAND_PARSER_RESOURCE = "net/minecraft/commands/functions/CommandParser.class";
 
     private static final List<String> MC_26_4_PLUS_SIMPLE_NAMES = List.of(
+            "AccessorBrigadierWrapperArgument",
             "AccessorCommandBox",
             "AccessorValidationWrapper"
     );
 
     private static final Set<String> MC_26_4_PLUS_MIXINS = Set.of(
+            MIXIN_PREFIX + "AccessorBrigadierWrapperArgument",
             MIXIN_PREFIX + "AccessorCommandBox",
             MIXIN_PREFIX + "AccessorValidationWrapper"
     );

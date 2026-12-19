@@ -875,4 +875,31 @@ class CodexP1Mc26FabricRegressionTest {
         assertDoesNotThrow(() -> RuntimeBridgeContract.verifyImplementation(
                 ServerJitManager.ABI, ServerJitManager.DOMAIN_CLASSES));
     }
+
+    @Test
+    void perf_mc264BrigadierWrapperArgumentUnwrapsToTypedIntBinderForNativeMacroLifting() {
+        //? if >=26.4 {
+        com.mojang.brigadier.arguments.ArgumentType<Integer> wrappedInt =
+                net.minecraft.commands.arguments.IntegerArgument.integer(0, 100);
+        com.mojang.brigadier.arguments.ArgumentType<?> unwrapped =
+                Mc26ArgUnpacker.DEFAULT.unwrapBrigadierArgumentType(wrappedInt);
+        com.mojang.brigadier.arguments.IntegerArgumentType iat =
+                assertInstanceOf(com.mojang.brigadier.arguments.IntegerArgumentType.class, unwrapped,
+                        "MC 26.4+ IntegerArgument wrapper MUST unwrap to IntegerArgumentType for IntBinder fast-path");
+        assertEquals(0, iat.getMinimum());
+        assertEquals(100, iat.getMaximum());
+
+        com.mojang.brigadier.arguments.ArgumentType<Double> wrappedDouble =
+                net.minecraft.commands.arguments.DoubleArgument.doubleArg(-10.0, 10.0);
+        com.mojang.brigadier.arguments.DoubleArgumentType dat = assertInstanceOf(
+                com.mojang.brigadier.arguments.DoubleArgumentType.class,
+                Mc26ArgUnpacker.DEFAULT.unwrapBrigadierArgumentType(wrappedDouble));
+        assertEquals(-10.0, dat.getMinimum(), 1e-9);
+        assertEquals(10.0, dat.getMaximum(), 1e-9);
+        //? } else {
+        //com.mojang.brigadier.arguments.IntegerArgumentType iat =
+        //        com.mojang.brigadier.arguments.IntegerArgumentType.integer(0, 100);
+        //assertSame(iat, Mc26ArgUnpacker.DEFAULT.unwrapBrigadierArgumentType(iat));
+        //? }
+    }
 }

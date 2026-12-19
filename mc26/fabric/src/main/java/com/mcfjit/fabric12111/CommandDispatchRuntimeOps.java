@@ -559,10 +559,11 @@ public final class CommandDispatchRuntimeOps {
             }
 
             if (templateChain != null) {
-                Mc26ArgUnpacker unpacker = Mc26ArgUnpacker.forLevel(execLevel);
+                ServerJitManager mgr = ServerJitManager.resolveFromState(state, execLevel);
+                Mc26ArgUnpacker unpacker = mgr != null ? mgr.activeArgUnpacker() : Mc26ArgUnpacker.forLevel(execLevel);
                 Entity exec = (Entity) state.matExecutor;
                 CommandSourceStack probeCss = getOrMaterializeDirectCss(state, execLevel, exec);
-                Object parseSource = toParseSource(probeCss);
+                Object parseSource = toParseSource(mgr, probeCss);
 
                 ContextChain<CommandSourceStack> instantiated = (ContextChain<CommandSourceStack>) (ContextChain<?>)
                         ((TemplateContextChain<Object>) templateChain).instantiate(parseSource, argMap, unpacker);
@@ -1075,9 +1076,9 @@ public final class CommandDispatchRuntimeOps {
                 MacroParamMapView argMap = new MacroParamMapView(fnParams, macroArgs);
                 Entity exec = (Entity) state.matExecutor;
                 CommandSourceStack probeCss = getOrMaterializeDirectCss(state, execLevel, exec);
-                Object parseSource = toParseSource(probeCss);
+                Object parseSource = toParseSource(polyMgr, probeCss);
                 ContextChain<CommandSourceStack> chain = (ContextChain<CommandSourceStack>) (ContextChain<?>)
-                        ((PolymorphicMacroCache<Object>) poly).instantiate(parseSource, argMap, Mc26ArgUnpacker.forLevel(execLevel));
+                        ((PolymorphicMacroCache<Object>) poly).instantiate(parseSource, argMap, polyMgr.activeArgUnpacker());
                 if (chain != null) {
                     executeInstantiatedChain(state, execLevel, trimOptionalPrefix(rawTemplateStr.trim()), chain);
                     state.invalidateBlockCache();
@@ -2395,10 +2396,13 @@ public final class CommandDispatchRuntimeOps {
     // 6. baseSource-PRESERVING CommandSourceStack MATERIALIZATION (ADR-2)
     // =========================================================================
 
-    private static Object toParseSource(CommandSourceStack css) {
+    private static Object toParseSource(@Nullable ServerJitManager mgr, CommandSourceStack css) {
         //? if >=26.4 {
         if (css != null && css.getLevel() != null && css.getServer() != null
                 && css.getServer().reloadableRegistries() != null) {
+            if (mgr != null) {
+                return mgr.cachedParseContext(css);
+            }
             return ParseContext.of(css);
         }
         return css;
