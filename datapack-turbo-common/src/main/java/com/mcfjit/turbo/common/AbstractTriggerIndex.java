@@ -51,12 +51,14 @@ public abstract class AbstractTriggerIndex<T, P, L> {
      * where {@code P} does not expose an intrinsic bucket field.
      */
     public static final class WeakPlayerBucketStore<P> implements PlayerBucketStore<P> {
-        private final Map<P, Map<Object, Object>> map = Collections.synchronizedMap(new WeakHashMap<>());
+        private final Map<P, Map<Object, Object>> map = new WeakHashMap<>();
 
         @Override
         public Object get(P player, Object indexKey) {
-            Map<Object, Object> inner = map.get(player);
-            return inner == null ? null : inner.get(indexKey);
+            synchronized (map) {
+                Map<Object, Object> inner = map.get(player);
+                return inner == null ? null : inner.get(indexKey);
+            }
         }
 
         @Override
@@ -187,18 +189,42 @@ public abstract class AbstractTriggerIndex<T, P, L> {
 
     public void removeAllListeners(P player) {
         if (player == null) return;
-        PlayerBucketBase<L> bucket = getBucket(player);
-        if (bucket != null) {
-            bucket.clear();
-        }
-        store.remove(player, this);
+        clearOwnerBucket(player);
+    }
+
+    /**
+     * Clears and detaches per-player buckets ONLY for tracked owners matching {@code ownerPredicate},
+     * leaving all non-matching owners (e.g. players belonging to other servers running in the same JVM)
+     * completely intact.
+     *
+     * @param ownerPredicate predicate identifying owners to clear; must not be {@code null}
+     */
+    public final void clearMatching(Predicate<? super P> ownerPredicate) {
+        Objects.requireNonNull(ownerPredicate, "ownerPredicate");
+        List<P> snapshot;
         synchronized (trackedPlayers) {
-            trackedPlayers.remove(player);
+            snapshot = new ArrayList<>(trackedPlayers);
+        }
+        List<P> matched = null;
+        for (int i = 0, n = snapshot.size(); i < n; i++) {
+            P player = snapshot.get(i);
+            if (player != null && ownerPredicate.test(player)) {
+                if (matched == null) {
+                    matched = new ArrayList<>();
+                }
+                matched.add(player);
+            }
+        }
+        if (matched == null) {
+            return;
+        }
+        for (int i = 0, n = matched.size(); i < n; i++) {
+            clearOwnerBucket(matched.get(i));
         }
     }
 
     /**
-     * Clears all per-player buckets currently associated with this trigger index.
+     * Clears all per-player buckets currently associated with this trigger index (full global reset).
      */
     public void clear() {
         List<P> snapshot;
@@ -214,8 +240,28 @@ public abstract class AbstractTriggerIndex<T, P, L> {
                     bucket.clear();
                 }
                 store.remove(player, this);
+                onOwnerCleared(player);
             }
         }
+    }
+
+    private void clearOwnerBucket(P player) {
+        PlayerBucketBase<L> bucket = getBucket(player);
+        if (bucket != null) {
+            bucket.clear();
+        }
+        store.remove(player, this);
+        synchronized (trackedPlayers) {
+            trackedPlayers.remove(player);
+        }
+        onOwnerCleared(player);
+    }
+
+    /**
+     * Optional subclass hook invoked after an owner's bucket has been cleared and detached via
+     * {@link #removeAllListeners(Object)}, {@link #clearMatching(Predicate)}, or {@link #clear()}.
+     */
+    protected void onOwnerCleared(P player) {
     }
 
     public IndexCoverageSnapshot coverageSnapshot() {
