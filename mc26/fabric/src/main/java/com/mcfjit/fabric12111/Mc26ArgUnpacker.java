@@ -288,6 +288,36 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
         return type != null && unwrapArgumentType(type) instanceof CompoundTagArgument;
     }
 
+    @Override
+    public boolean requiresCenterCorrect(ArgumentType<?> type) {
+        if (type == null) return false;
+        Object unwrapped = unwrapArgumentType(type);
+        if (unwrapped instanceof Vec3Argument v3) {
+            try {
+                CoordExpr probe = unpackCoordinates(v3.parse(new com.mojang.brigadier.StringReader("0 0 0")));
+                return probe != null && probe.x().value() == 0.5;
+            } catch (Exception ignored) {
+                return true;
+            }
+        }
+        if (unwrapped instanceof Vec2Argument v2) {
+            try {
+                CoordExpr probe = unpackCoordinates(v2.parse(new com.mojang.brigadier.StringReader("0 0")));
+                return probe != null && probe.x().value() == 0.5;
+            } catch (Exception ignored) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public boolean isIntCoordsArgumentType(ArgumentType<?> type) {
+        if (type == null) return false;
+        Object unwrapped = unwrapArgumentType(type);
+        return unwrapped instanceof ColumnPosArgument || unwrapped instanceof BlockPosArgument;
+    }
+
     // ---- 2. Typed Argument Extractors ----
 
     @Override
