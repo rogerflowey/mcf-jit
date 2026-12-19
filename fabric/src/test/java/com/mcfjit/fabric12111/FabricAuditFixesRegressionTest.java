@@ -159,7 +159,6 @@ class FabricAuditFixesRegressionTest {
         return new HiddenClassLoader.LoadedClass(FabricAuditFixesRegressionTest.class, mh, new byte[0], ConstPool.EMPTY);
     }
 
-    @SuppressWarnings("unchecked")
     private static TieredCallSiteRuntime.FunctionSlot installCompiledSlot(
             ServerJitManager mgr,
             ResourceId fnId,
@@ -169,21 +168,9 @@ class FabricAuditFixesRegressionTest {
     ) {
         TieredCallSiteRuntime<ServerLevel, Entity> rt = mgr.runtime();
         if (isMacro) {
-            rt.resolveMacroCallSite(fnId);
             mgr.registerMacroParams(fnId, params);
-        } else {
-            rt.resolveDirectCallSite(fnId);
         }
-        Map<ResourceId, TieredCallSiteRuntime.FunctionSlot> map =
-                (Map<ResourceId, TieredCallSiteRuntime.FunctionSlot>) getField(
-                        rt, TieredCallSiteRuntime.class, isMacro ? "macroSlots" : "plainSlots");
-        TieredCallSiteRuntime.FunctionSlot slot = map.get(fnId);
-        assertNotNull(slot);
-        setField(slot, TieredCallSiteRuntime.FunctionSlot.class, "loadedClass", fakeLoadedClass(body));
-        setField(slot, TieredCallSiteRuntime.FunctionSlot.class, "macroParams", params != null ? params : List.of());
-        slot.tier.set(TieredCallSiteRuntime.Tier.TIER_1_COMPILED);
-        slot.callSite.setTarget(body);
-        return slot;
+        return rt.installCompiledSlotForTest(fnId, isMacro, fakeLoadedClass(body), params);
     }
 
     // =========================================================================

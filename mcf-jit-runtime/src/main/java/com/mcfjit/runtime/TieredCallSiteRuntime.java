@@ -331,6 +331,29 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     void setSyncCompileTestHook(Runnable hook) { this.syncCompileTestHook = hook; }
     void setBeforeAsyncSubmitTestHook(Runnable hook) { this.beforeAsyncSubmitTestHook = hook; }
 
+    /**
+     * Test-only helper to install a pre-built {@link HiddenClassLoader.LoadedClass} directly into a
+     * function slot with an atomic {@link CompiledSlotState} and pre-adapted {@code erasedEntryHandle}.
+     */
+    public FunctionSlot installCompiledSlotForTest(
+            ResourceId fnId,
+            boolean isMacro,
+            HiddenClassLoader.LoadedClass loaded,
+            List<MacroParamSchema> macroParams
+    ) {
+        FunctionSlot slot = getOrCreateSlot(fnId, isMacro);
+        List<MacroParamSchema> paramsSnapshot = macroParams != null ? List.copyOf(macroParams) : List.of();
+        MethodHandle erased = loaded.entryHandle()
+                .asType(isMacro ? ERASED_MACRO_MT : ERASED_PLAIN_MT);
+        synchronized (installLock) {
+            slot.compiledState = new CompiledSlotState(loaded, paramsSnapshot, erased);
+            slot.tier.set(Tier.TIER_1_COMPILED);
+            slot.callSite.setTarget(loaded.entryHandle().asType(slot.callSite.type()));
+            MutableCallSite.syncAll(new MutableCallSite[]{slot.callSite});
+        }
+        return slot;
+    }
+
     // ---- Pooled JitExecState Lifecycle (ADR-7: Mandatory scrub() on Release) ----
 
     public JitExecState borrowState() {

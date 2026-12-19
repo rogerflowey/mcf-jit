@@ -154,16 +154,10 @@ class FabricAuditFixesRegressionTest {
         ).bindTo(calls);
 
         // Install compiled slot directly into TieredCallSiteRuntime's macroSlots (simulating post-warmup Tier-1)
-        mgr.resolveMacroCallSite(fnId);
         mgr.registerMacroParamSchemaForTest(fnId, macroIr.params());
-        @SuppressWarnings("unchecked")
-        Map<ResourceId, TieredCallSiteRuntime.FunctionSlot> macroSlots =
-                (Map<ResourceId, TieredCallSiteRuntime.FunctionSlot>) getField(mgr.runtime(), TieredCallSiteRuntime.class, "macroSlots");
-        TieredCallSiteRuntime.FunctionSlot slot = macroSlots.get(fnId);
+        TieredCallSiteRuntime.FunctionSlot slot = mgr.runtime().installCompiledSlotForTest(
+                fnId, true, fakeLoadedClass(body), macroIr.params());
         assertNotNull(slot);
-        setField(slot, TieredCallSiteRuntime.FunctionSlot.class, "macroParams", macroIr.params());
-        setField(slot, TieredCallSiteRuntime.FunctionSlot.class, "loadedClass", fakeLoadedClass(body));
-        slot.tier.set(TieredCallSiteRuntime.Tier.TIER_1_COMPILED);
 
         CompoundTag args = new CompoundTag();
         args.putInt("x", 42);
@@ -493,12 +487,6 @@ class FabricAuditFixesRegressionTest {
         ServerJitManager mgr = ServerJitManager.getOrCreate(dummyServer);
 
         ResourceId fnId = ResourceId.parse("demo:fail_mid");
-        mgr.resolveDirectCallSite(fnId);
-        @SuppressWarnings("unchecked")
-        Map<ResourceId, TieredCallSiteRuntime.FunctionSlot> plainSlots =
-                (Map<ResourceId, TieredCallSiteRuntime.FunctionSlot>) getField(mgr.runtime(), TieredCallSiteRuntime.class, "plainSlots");
-        TieredCallSiteRuntime.FunctionSlot slot = plainSlots.get(fnId);
-
         AtomicInteger sideEffects = new AtomicInteger(0);
         MethodHandle failingHandle = MethodHandles.lookup().findStatic(
                 FabricAuditFixesRegressionTest.class, "plainFailingBody",
@@ -508,9 +496,8 @@ class FabricAuditFixesRegressionTest {
                         float.class, float.class, int.class, String.class)
         ).bindTo(sideEffects);
 
-        setField(slot, TieredCallSiteRuntime.FunctionSlot.class, "loadedClass", fakeLoadedClass(failingHandle));
-        slot.tier.set(TieredCallSiteRuntime.Tier.TIER_1_COMPILED);
-        slot.callSite.setTarget(failingHandle);
+        TieredCallSiteRuntime.FunctionSlot slot = mgr.runtime().installCompiledSlotForTest(
+                fnId, false, fakeLoadedClass(failingHandle), List.of());
 
         JitExecState state = new JitExecState();
         state.reset(1000, 1000, false);
@@ -687,12 +674,7 @@ class FabricAuditFixesRegressionTest {
         MinecraftServer dummyServer = alloc(DedicatedServer.class);
         ServerJitManager mgr = ServerJitManager.getOrCreate(dummyServer);
         ResourceId fnId = macroFn.id();
-        mgr.resolveMacroCallSite(fnId);
         mgr.registerMacroParamSchemaForTest(fnId, macroFn.params());
-        @SuppressWarnings("unchecked")
-        Map<ResourceId, TieredCallSiteRuntime.FunctionSlot> macroSlots =
-                (Map<ResourceId, TieredCallSiteRuntime.FunctionSlot>) getField(mgr.runtime(), TieredCallSiteRuntime.class, "macroSlots");
-        TieredCallSiteRuntime.FunctionSlot slot = macroSlots.get(fnId);
         AtomicInteger invoked = new AtomicInteger(0);
         MethodHandle mh = MethodHandles.lookup().findStatic(
                 FabricAuditFixesRegressionTest.class, "macroNoOpBody",
@@ -701,9 +683,7 @@ class FabricAuditFixesRegressionTest {
                         double.class, double.class, double.class,
                         float.class, float.class, int.class, String.class, Object[].class)
         ).bindTo(invoked);
-        setField(slot, TieredCallSiteRuntime.FunctionSlot.class, "macroParams", macroFn.params());
-        setField(slot, TieredCallSiteRuntime.FunctionSlot.class, "loadedClass", fakeLoadedClass(mh));
-        slot.tier.set(TieredCallSiteRuntime.Tier.TIER_1_COMPILED);
+        mgr.runtime().installCompiledSlotForTest(fnId, true, fakeLoadedClass(mh), macroFn.params());
 
         JitExecState state = new JitExecState();
         state.reset(1000, 1000, false);
@@ -747,20 +727,8 @@ class FabricAuditFixesRegressionTest {
         MethodHandle mhA = MethodHandles.insertArguments(baseRet, 0, runsA, 0);
         MethodHandle mhB = MethodHandles.insertArguments(baseRet, 0, runsB, 7);
 
-        mgr.resolveDirectCallSite(idA);
-        mgr.resolveDirectCallSite(idB);
-        @SuppressWarnings("unchecked")
-        Map<ResourceId, TieredCallSiteRuntime.FunctionSlot> plainSlots =
-                (Map<ResourceId, TieredCallSiteRuntime.FunctionSlot>) getField(mgr.runtime(), TieredCallSiteRuntime.class, "plainSlots");
-        TieredCallSiteRuntime.FunctionSlot slotA = plainSlots.get(idA);
-        setField(slotA, TieredCallSiteRuntime.FunctionSlot.class, "loadedClass", fakeLoadedClass(mhA));
-        slotA.tier.set(TieredCallSiteRuntime.Tier.TIER_1_COMPILED);
-        slotA.callSite.setTarget(mhA);
-
-        TieredCallSiteRuntime.FunctionSlot slotB = plainSlots.get(idB);
-        setField(slotB, TieredCallSiteRuntime.FunctionSlot.class, "loadedClass", fakeLoadedClass(mhB));
-        slotB.tier.set(TieredCallSiteRuntime.Tier.TIER_1_COMPILED);
-        slotB.callSite.setTarget(mhB);
+        mgr.runtime().installCompiledSlotForTest(idA, false, fakeLoadedClass(mhA), List.of());
+        mgr.runtime().installCompiledSlotForTest(idB, false, fakeLoadedClass(mhB), List.of());
 
         // P1 #8: Function A returns 0 -> evalFunctionPredicate MUST stop immediately and NOT run Function B!
         JitExecState state = new JitExecState();
