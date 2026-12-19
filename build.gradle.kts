@@ -9,6 +9,7 @@ allprojects {
 
     repositories {
         mavenCentral()
+        maven("https://libraries.minecraft.net/")
     }
 }
 

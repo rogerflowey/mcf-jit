@@ -13,10 +13,14 @@ plugins {
 
 rootProject.name = "mcf-jit"
 
+// Shared MC-version-independent core (Java 21+, P0: MC 1.20.1 isolated on branch legacy/mc-1.20.1)
 include(":mcf-ir")
+include(":mcf-brigadier-frontend")
 include(":mcf-jit-codegen")
-include(":datapack-turbo-1.20.1")
-include(":fabric-1.20.1")
+include(":mcf-jit-runtime")
+include(":datapack-turbo-common")
+
+// Transition LTS (MC 1.21.1 - 1.21.11)
 include(":datapack-turbo")
 include(":fabric")
 
