@@ -76,3 +76,80 @@ jobs:
             fabric/versions/*/build/libs/mcf-jit-fabric-*.jar
             !**/build/libs/*-sources.jar
             !**/build/libs/*-dev.jar
+
+  mc26-jdk25:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25 (Gradle 9 + unobfuscated Fabric Loom + MC 26.x)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run full MC 26.x test suite & build all 6 unobfuscated Fabric JARs (26.1.2, 26.3, 26.4.1)
+        working-directory: mc26
+        run: >
+          ./gradlew
+          :mcf-ir:test :mcf-jit-codegen:test
+          :datapack-turbo:chiseledTest :fabric:chiseledTest
+          :datapack-turbo:chiseledJar :fabric:chiseledJar
+
+      - name: Verify all 6 MC 26.x production JARs (Zero-JIT turbo, bit-identical JiJ, 0 @Overwrite)
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, zipfile
+
+          versions = ["26.1.2", "26.3", "26.4.1"]
+          count = 0
+          for v in versions:
+              turbo_dir = f"mc26/datapack-turbo/versions/{v}/build/libs"
+              fab_dir = f"mc26/fabric/versions/{v}/build/libs"
+              turbo = [
+                  os.path.join(turbo_dir, f) for f in sorted(os.listdir(turbo_dir))
+                  if f.startswith(f"datapack-turbo-{v}-") and f.endswith(".jar")
+                  and not f.endswith(("-sources.jar", "-dev.jar"))
+              ]
+              fab = [
+                  os.path.join(fab_dir, f) for f in sorted(os.listdir(fab_dir))
+                  if f.startswith(f"mcf-jit-fabric-{v}-") and f.endswith(".jar")
+                  and not f.endswith(("-sources.jar", "-dev.jar"))
+              ]
+              assert len(turbo) == 1 and len(fab) == 1, f"Expected 1 JAR each for {v}: {turbo} {fab}"
+              t_path, f_path = turbo[0], fab[0]
+              t_sha = hashlib.sha256(open(t_path, "rb").read()).hexdigest()
+              with zipfile.ZipFile(t_path) as zt:
+                  jit_cls = [n for n in zt.namelist() if ("com/mcfjit/ir/" in n or "com/mcfjit/jit/" in n) and n.endswith(".class")]
+                  assert not jit_cls, f"JIT classes found in standalone turbo JAR {t_path}: {jit_cls}"
+                  for n in zt.namelist():
+                      if n.endswith(".class"):
+                          assert b"Lorg/spongepowered/asm/mixin/Overwrite;" not in zt.read(n), f"@Overwrite found in {t_path}:{n}"
+              with zipfile.ZipFile(f_path) as zf:
+                  jij_name = f"META-INF/jars/{os.path.basename(t_path)}"
+                  assert jij_name in zf.namelist(), f"Missing JiJ {jij_name} in {f_path}"
+                  assert hashlib.sha256(zf.read(jij_name)).hexdigest() == t_sha, f"JiJ SHA mismatch in {f_path}"
+                  assert any(n.startswith("META-INF/jars/mcf-ir-") for n in zf.namelist()), f"Missing mcf-ir JiJ in {f_path}"
+                  assert any(n.startswith("META-INF/jars/mcf-jit-codegen-") for n in zf.namelist()), f"Missing mcf-jit-codegen JiJ in {f_path}"
+                  for n in zf.namelist():
+                      if n.endswith(".class"):
+                          assert b"Lorg/spongepowered/asm/mixin/Overwrite;" not in zf.read(n), f"@Overwrite found in {f_path}:{n}"
+              print(f"Verified {v}: {t_path} ({os.path.getsize(t_path)} B) + {f_path} ({os.path.getsize(f_path)} B)")
+              count += 2
+          assert count == 6, f"Expected 6 JARs, got {count}"
+          print("Verified 6 MC 26.x production JARs cleanly.")
+          PY
+
+      - name: Upload all 6 built MC 26.x mod JARs
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcf-jit-and-datapack-turbo-mc26
+          path: |
+            mc26/datapack-turbo/versions/*/build/libs/datapack-turbo-*.jar
+            mc26/fabric/versions/*/build/libs/mcf-jit-fabric-*.jar
+            !**/build/libs/*-sources.jar
+            !**/build/libs/*-dev.jar
