@@ -91,15 +91,15 @@ class CodexIrP0RegressionTest {
             for (Expr a : q.args()) if (exprContainsQuery(a, desc)) return true;
             return false;
         }
-        return switch (e) {
-            case Expr.Unary u -> exprContainsQuery(u.operand(), desc);
-            case Expr.Binary b -> exprContainsQuery(b.lhs(), desc) || exprContainsQuery(b.rhs(), desc);
-            case Expr.InRange ir -> exprContainsQuery(ir.value(), desc);
-            case Expr.Vec3 v -> exprContainsQuery(v.x(), desc) || exprContainsQuery(v.y(), desc) || exprContainsQuery(v.z(), desc);
-            case Expr.LocalDir ld -> exprContainsQuery(ld.yaw(), desc) || exprContainsQuery(ld.pitch(), desc)
+        if (e instanceof Expr.Unary u) return exprContainsQuery(u.operand(), desc);
+        if (e instanceof Expr.Binary b) return exprContainsQuery(b.lhs(), desc) || exprContainsQuery(b.rhs(), desc);
+        if (e instanceof Expr.InRange ir) return exprContainsQuery(ir.value(), desc);
+        if (e instanceof Expr.Vec3 v) return exprContainsQuery(v.x(), desc) || exprContainsQuery(v.y(), desc) || exprContainsQuery(v.z(), desc);
+        if (e instanceof Expr.LocalDir ld) {
+            return exprContainsQuery(ld.yaw(), desc) || exprContainsQuery(ld.pitch(), desc)
                     || exprContainsQuery(ld.lx(), desc) || exprContainsQuery(ld.ly(), desc) || exprContainsQuery(ld.lz(), desc);
-            default -> false;
-        };
+        }
+        return false;
     }
 
     // ---- P0 #1: Self-dependent Ctx/Local forwarding ----

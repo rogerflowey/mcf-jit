@@ -640,7 +640,7 @@ class OrthogonalIrV2EmergentTests {
 
         w1.assertEquivalentTo(w2);
         assertEquals(1, w2.getScore("#matched", "combo"));
-        assertTrue(w2.allEntities().get(0).hasEffect("minecraft:speed"));
+        assertTrue(w2.opaqueLog().stream().anyMatch(r -> r.rawText().equals("effect give @s minecraft:speed 30 1 true")));
     }
 
     private static long countOpsRec(Region r, java.util.function.Predicate<IrOp> pred) {

@@ -643,35 +643,29 @@ public final class MockWorld {
         NbtValue cur = root;
         for (CompiledPath.PathSegment seg : path.segments()) {
             if (cur == null) return null;
-            switch (seg) {
-                case CompiledPath.PathSegment.FieldKey fk -> {
-                    if (cur instanceof NbtValue.NbtCompound cmp) cur = cmp.get(fk.key());
-                    else return null;
-                }
-                case CompiledPath.PathSegment.Index idx -> {
-                    if (cur instanceof NbtValue.NbtList l) {
-                        int i = idx.index() < 0 ? l.size() + idx.index() : idx.index();
-                        cur = (i >= 0 && i < l.size()) ? l.get(i) : null;
-                    } else return null;
-                }
-                case CompiledPath.PathSegment.FilteredCompound fc -> {
-                    if (!(cur instanceof NbtValue.NbtCompound cmp && cmp.matchesFilter(fc.filter()))) return null;
-                }
-                case CompiledPath.PathSegment.FilteredList fl -> {
-                    if (cur instanceof NbtValue.NbtList l) {
-                        NbtValue found = null;
-                        for (NbtValue elem : l.elements()) {
-                            if (elem instanceof NbtValue.NbtCompound c && c.matchesFilter(fl.filter())) {
-                                found = c;
-                                break;
-                            }
+            if (seg instanceof CompiledPath.PathSegment.FieldKey fk) {
+                if (cur instanceof NbtValue.NbtCompound cmp) cur = cmp.get(fk.key());
+                else return null;
+            } else if (seg instanceof CompiledPath.PathSegment.Index idx) {
+                if (cur instanceof NbtValue.NbtList l) {
+                    int i = idx.index() < 0 ? l.size() + idx.index() : idx.index();
+                    cur = (i >= 0 && i < l.size()) ? l.get(i) : null;
+                } else return null;
+            } else if (seg instanceof CompiledPath.PathSegment.FilteredCompound fc) {
+                if (!(cur instanceof NbtValue.NbtCompound cmp && cmp.matchesFilter(fc.filter()))) return null;
+            } else if (seg instanceof CompiledPath.PathSegment.FilteredList fl) {
+                if (cur instanceof NbtValue.NbtList l) {
+                    NbtValue found = null;
+                    for (NbtValue elem : l.elements()) {
+                        if (elem instanceof NbtValue.NbtCompound c && c.matchesFilter(fl.filter())) {
+                            found = c;
+                            break;
                         }
-                        cur = found;
-                    } else return null;
-                }
-                case CompiledPath.PathSegment.AllElements ignored -> {
-                    if (!(cur instanceof NbtValue.NbtList l && !l.elements().isEmpty())) return null;
-                }
+                    }
+                    cur = found;
+                } else return null;
+            } else if (seg instanceof CompiledPath.PathSegment.AllElements) {
+                if (!(cur instanceof NbtValue.NbtList l && !l.elements().isEmpty())) return null;
             }
         }
         return cur;
@@ -1050,6 +1044,77 @@ public final class MockWorld {
             return opaqueHandler.execute(this, rec);
         }
         return new int[]{1, 1};
+    }
+
+    /**
+     * Mock execution for {@code OpRegistry.ANNOTATED_OPAQUE_CMD} shared by both
+     * {@link VanillaReferenceInterpreter} and {@code MockRuntimeOps} so unit tests can probe
+     * materialized 5D coordinates/anchors via {@code setblock} while logging all other annotated commands.
+     */
+    public int[] executeAnnotatedCommand(
+            MockEntity exec,
+            double x, double y, double z,
+            float yaw, float pitch,
+            String dimension,
+            AnchorKind anchor,
+            String rawCmd
+    ) {
+        if (rawCmd != null && rawCmd.startsWith("setblock ")) {
+            String[] parts = rawCmd.trim().split("\\s+");
+            if (parts.length >= 5) {
+                try {
+                    double[] pos = resolveMockCmdPos(exec, x, y, z, yaw, pitch, anchor, parts[1], parts[2], parts[3]);
+                    int bx = (int) Math.floor(pos[0]);
+                    int by = (int) Math.floor(pos[1]);
+                    int bz = (int) Math.floor(pos[2]);
+                    String blockSpec = parts[4];
+                    String mode = parts.length >= 6 ? parts[5] : "replace";
+                    if (mode.equals("keep") && !getBlock(bx, by, bz).equals("minecraft:air")) {
+                        return new int[]{0, 0};
+                    }
+                    setBlock(bx, by, bz, blockSpec);
+                    return new int[]{1, 1};
+                } catch (NumberFormatException ignored) {
+                    // Fall through to opaque log
+                }
+            }
+        }
+        return recordOpaque(new OpaqueRecord(
+                rawCmd,
+                exec != null ? exec.name() : null,
+                x, y, z, yaw, pitch, dimension, anchor));
+    }
+
+    private static double[] resolveMockCmdPos(
+            MockEntity exec, double x, double y, double z, float yaw, float pitch, AnchorKind anchor,
+            String sx, String sy, String sz
+    ) {
+        if (sx.startsWith("^")) {
+            double lx = sx.length() > 1 ? Double.parseDouble(sx.substring(1)) : 0.0;
+            double ly = sy.length() > 1 ? Double.parseDouble(sy.substring(1)) : 0.0;
+            double lz = sz.length() > 1 ? Double.parseDouble(sz.substring(1)) : 0.0;
+            double eyeOffset = (anchor == AnchorKind.EYES && exec != null) ? exec.eyeHeight() : 0.0;
+            double yawRad = Math.toRadians(yaw + 90.0f);
+            double pitchRad = Math.toRadians(-pitch);
+            double pitchUpRad = Math.toRadians(-pitch + 90.0f);
+            double cosYaw = Math.cos(yawRad), sinYaw = Math.sin(yawRad);
+            double cosPitch = Math.cos(pitchRad), sinPitch = Math.sin(pitchRad);
+            double cosUp = Math.cos(pitchUpRad), sinUp = Math.sin(pitchUpRad);
+            double fx = cosYaw * cosPitch, fy = sinPitch, fz = sinYaw * cosPitch;
+            double ux = cosYaw * cosUp, uy = sinUp, uz = sinYaw * cosUp;
+            double rx = fy * uz - fz * uy;
+            double ry = fz * ux - fx * uz;
+            double rz = fx * uy - fy * ux;
+            return new double[]{
+                    x + fx * lz + ux * ly + rx * lx,
+                    y + eyeOffset + fy * lz + uy * ly + ry * lx,
+                    z + fz * lz + uz * ly + rz * lx
+            };
+        }
+        double rx = sx.startsWith("~") ? x + (sx.length() > 1 ? Double.parseDouble(sx.substring(1)) : 0.0) : Double.parseDouble(sx);
+        double ry = sy.startsWith("~") ? y + (sy.length() > 1 ? Double.parseDouble(sy.substring(1)) : 0.0) : Double.parseDouble(sy);
+        double rz = sz.startsWith("~") ? z + (sz.length() > 1 ? Double.parseDouble(sz.substring(1)) : 0.0) : Double.parseDouble(sz);
+        return new double[]{rx, ry, rz};
     }
 
     public List<OpaqueRecord> opaqueLog() {

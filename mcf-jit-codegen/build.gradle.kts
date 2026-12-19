@@ -1,5 +1,18 @@
-// Pure Java 21 JVM Bytecode JIT Codegen module.
+// Pure Java 17+ JVM Bytecode JIT Codegen module.
 // Strictly ZERO net.minecraft.* imports!
+tasks.withType<JavaCompile>().configureEach {
+    options.release.set(17)
+}
+
+val testJavaVersion = findProperty("testJavaVersion")?.toString()?.toIntOrNull()
+if (testJavaVersion != null) {
+    tasks.withType<Test>().configureEach {
+        javaLauncher.set(javaToolchains.launcherFor {
+            languageVersion.set(JavaLanguageVersion.of(testJavaVersion))
+        })
+    }
+}
+
 dependencies {
     api(project(":mcf-ir"))
     implementation("org.ow2.asm:asm:9.7.1")

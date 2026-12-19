@@ -46,79 +46,76 @@ public final class SelectorCanonicalizePass implements IrPass {
     }
 
     private static void transformOp(IrOp op, boolean executorKnownPresent, IrPack pack, List<IrOp> out) {
-        switch (op) {
-            case IrOp.ForEachEntity f -> {
-                Region body = transformRegion(f.body(), true, pack);
-                // Redundant `as @s` inside a scope where executor is already guaranteed non-null
-                if (f.relation() == null && f.selector().isSelfOnly() && executorKnownPresent) {
-                    Region inlined = replaceLocalWithCtxExecutor(body, f.elemLocal());
-                    out.addAll(inlined.ops());
-                    return;
-                }
-                out.add(new IrOp.ForEachEntity(f.selector(), f.relation(), f.elemLocal(), body, f.sourceLine()));
+        if (op instanceof IrOp.ForEachEntity f) {
+            Region body = transformRegion(f.body(), true, pack);
+            // Redundant `as @s` inside a scope where executor is already guaranteed non-null
+            if (f.relation() == null && f.selector().isSelfOnly() && executorKnownPresent) {
+                Region inlined = replaceLocalWithCtxExecutor(body, f.elemLocal());
+                out.addAll(inlined.ops());
+                return;
             }
-            case IrOp.If g -> {
-                Region thenR = transformRegion(g.thenBody(), executorKnownPresent, pack);
-                Region elseR = transformRegion(g.elseBody(), executorKnownPresent, pack);
-                Expr cond = g.cond();
-                boolean negated = false;
-                if (cond instanceof Expr.Unary u && u.op() == Expr.UnaryOp.NOT) {
-                    negated = true;
-                    cond = u.operand();
-                }
-                if (cond instanceof Expr.Query q && q.desc().equals(OpRegistry.ENTITY_COUNT)
-                        && q.args().size() == 1 && q.args().get(0) instanceof Expr.Const c
-                        && c.value() instanceof SelectorPlan sel
-                        && sel.base() == SelectorPlan.SelectorBase.SELF
-                        && !sel.scoreFilters().isEmpty()) {
-                    if (sel.isSelfWithScoreFiltersOnly() && sel.scoreFilters().size() == 1) {
-                        var entry = sel.scoreFilters().entrySet().iterator().next();
-                        ScoreSlot slot = new ScoreSlot(ScoreHolder.SELF, entry.getKey(), pack.isDummyObjective(entry.getKey()));
-                        Expr scoreCond = Expr.scoreMatches(slot, entry.getValue());
-                        out.add(new IrOp.If(negated ? Expr.not(scoreCond) : scoreCond, thenR, elseR, g.countsQuota(), g.sourceLine()));
-                        return;
-                    }
-                    if (!negated && elseR.isEmpty() && !thenR.isEmpty()) {
-                        Map.Entry<String, ScoreRange> chosen = null;
-                        for (var entry : sel.scoreFilters().entrySet()) {
-                            if (entry.getValue().min() != null && entry.getValue().min().equals(entry.getValue().max())) {
-                                chosen = entry;
-                                break;
-                            }
-                        }
-                        if (chosen == null) chosen = sel.scoreFilters().entrySet().iterator().next();
-                        ScoreSlot slot = new ScoreSlot(ScoreHolder.SELF, chosen.getKey(), pack.isDummyObjective(chosen.getKey()));
-                        SelectorPlan rem = sel.withoutScoreFilter(chosen.getKey());
-                        Region innerBody = rem.isSelfOnly()
-                                ? thenR
-                                : Region.of(new IrOp.If(
-                                        new Expr.Query(OpRegistry.ENTITY_COUNT, List.of(Expr.Const.ofObj(rem))),
-                                        thenR, Region.EMPTY, false, g.sourceLine()));
-                        out.add(new IrOp.If(Expr.scoreMatches(slot, chosen.getValue()), innerBody, Region.EMPTY, g.countsQuota(), g.sourceLine()));
-                        return;
-                    }
-                }
-                out.add(new IrOp.If(g.cond(), thenR, elseR, g.countsQuota(), g.sourceLine()));
+            out.add(new IrOp.ForEachEntity(f.selector(), f.relation(), f.elemLocal(), body, f.sourceLine()));
+        } else if (op instanceof IrOp.If g) {
+            Region thenR = transformRegion(g.thenBody(), executorKnownPresent, pack);
+            Region elseR = transformRegion(g.elseBody(), executorKnownPresent, pack);
+            Expr cond = g.cond();
+            boolean negated = false;
+            if (cond instanceof Expr.Unary u && u.op() == Expr.UnaryOp.NOT) {
+                negated = true;
+                cond = u.operand();
             }
-            case IrOp.Intrinsic intr -> {
-                // Lift `tp @s[scores={obj=N}] ...` -> `If(ScoreMatches(@s, obj, N), [tp @s ...])` for SwitchFormationPass!
-                if (intr.desc().equals(OpRegistry.ENTITY_TELEPORT)
-                        && !intr.args().isEmpty()
-                        && intr.args().get(0) instanceof Expr.Const c
-                        && c.value() instanceof EntityRef.SingleSelector ss
-                        && ss.selector().isSelfWithScoreFiltersOnly()
-                        && ss.selector().scoreFilters().size() == 1) {
-                    var entry = ss.selector().scoreFilters().entrySet().iterator().next();
+            if (cond instanceof Expr.Query q && q.desc().equals(OpRegistry.ENTITY_COUNT)
+                    && q.args().size() == 1 && q.args().get(0) instanceof Expr.Const c
+                    && c.value() instanceof SelectorPlan sel
+                    && sel.base() == SelectorPlan.SelectorBase.SELF
+                    && !sel.scoreFilters().isEmpty()) {
+                if (sel.isSelfWithScoreFiltersOnly() && sel.scoreFilters().size() == 1) {
+                    var entry = sel.scoreFilters().entrySet().iterator().next();
                     ScoreSlot slot = new ScoreSlot(ScoreHolder.SELF, entry.getKey(), pack.isDummyObjective(entry.getKey()));
-                    List<Expr> newArgs = new ArrayList<>(intr.args());
-                    newArgs.set(0, Expr.Const.ofObj(EntityRef.SELF));
-                    IrOp innerTp = new IrOp.Intrinsic(OpRegistry.ENTITY_TELEPORT, newArgs, intr.dstLocal(), intr.sourceLine());
-                    out.add(new IrOp.If(Expr.scoreMatches(slot, entry.getValue()), Region.of(innerTp), Region.EMPTY, true, intr.sourceLine()));
+                    Expr scoreCond = Expr.scoreMatches(slot, entry.getValue());
+                    out.add(new IrOp.If(negated ? Expr.not(scoreCond) : scoreCond, thenR, elseR, g.countsQuota(), g.sourceLine()));
                     return;
                 }
-                out.add(intr);
+                if (!negated && elseR.isEmpty() && !thenR.isEmpty()) {
+                    Map.Entry<String, ScoreRange> chosen = null;
+                    for (var entry : sel.scoreFilters().entrySet()) {
+                        if (entry.getValue().min() != null && entry.getValue().min().equals(entry.getValue().max())) {
+                            chosen = entry;
+                            break;
+                        }
+                    }
+                    if (chosen == null) chosen = sel.scoreFilters().entrySet().iterator().next();
+                    ScoreSlot slot = new ScoreSlot(ScoreHolder.SELF, chosen.getKey(), pack.isDummyObjective(chosen.getKey()));
+                    SelectorPlan rem = sel.withoutScoreFilter(chosen.getKey());
+                    Region innerBody = rem.isSelfOnly()
+                            ? thenR
+                            : Region.of(new IrOp.If(
+                                    new Expr.Query(OpRegistry.ENTITY_COUNT, List.of(Expr.Const.ofObj(rem))),
+                                    thenR, Region.EMPTY, false, g.sourceLine()));
+                    out.add(new IrOp.If(Expr.scoreMatches(slot, chosen.getValue()), innerBody, Region.EMPTY, g.countsQuota(), g.sourceLine()));
+                    return;
+                }
             }
-            default -> out.add(op.mapRegions(r -> transformRegion(r, executorKnownPresent, pack)));
+            out.add(new IrOp.If(g.cond(), thenR, elseR, g.countsQuota(), g.sourceLine()));
+        } else if (op instanceof IrOp.Intrinsic intr) {
+            // Lift `tp @s[scores={obj=N}] ...` -> `If(ScoreMatches(@s, obj, N), [tp @s ...])` for SwitchFormationPass!
+            if (intr.desc().equals(OpRegistry.ENTITY_TELEPORT)
+                    && !intr.args().isEmpty()
+                    && intr.args().get(0) instanceof Expr.Const c
+                    && c.value() instanceof EntityRef.SingleSelector ss
+                    && ss.selector().isSelfWithScoreFiltersOnly()
+                    && ss.selector().scoreFilters().size() == 1) {
+                var entry = ss.selector().scoreFilters().entrySet().iterator().next();
+                ScoreSlot slot = new ScoreSlot(ScoreHolder.SELF, entry.getKey(), pack.isDummyObjective(entry.getKey()));
+                List<Expr> newArgs = new ArrayList<>(intr.args());
+                newArgs.set(0, Expr.Const.ofObj(EntityRef.SELF));
+                IrOp innerTp = new IrOp.Intrinsic(OpRegistry.ENTITY_TELEPORT, newArgs, intr.dstLocal(), intr.sourceLine());
+                out.add(new IrOp.If(Expr.scoreMatches(slot, entry.getValue()), Region.of(innerTp), Region.EMPTY, true, intr.sourceLine()));
+                return;
+            }
+            out.add(intr);
+        } else {
+            out.add(op.mapRegions(r -> transformRegion(r, executorKnownPresent, pack)));
         }
     }
 

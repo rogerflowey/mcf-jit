@@ -2582,7 +2582,7 @@ public final class Mc12111RuntimeOps {
     }
 
     /**
-     * Forward-compatible unified runtime entry point for precisely effect-annotated low/mid-frequency
+     * Unified runtime entry point for precisely effect-annotated low/mid-frequency
      * Vanilla commands ({@code OpRegistry.ANNOTATED_OPAQUE_CMD}).
      */
     public static void invokeAnnotatedCommand(

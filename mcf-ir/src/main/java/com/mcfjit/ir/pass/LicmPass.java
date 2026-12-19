@@ -148,76 +148,67 @@ public final class LicmPass implements IrPass {
     ) {
         List<IrOp> out = new ArrayList<>(region.ops().size());
         for (IrOp op : region.ops()) {
-            switch (op) {
-                case IrOp.WriteState ws -> {
-                    Expr newVal = hoistInExpr(ws.value(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx,
-                            pack, effects, nextLocal, hoistedExprs, preheader, ws.sourceLine());
-                    out.add(newVal == ws.value() ? ws : new IrOp.WriteState(ws.target(), newVal, ws.countsQuota(), ws.sourceLine()));
+            if (op instanceof IrOp.WriteState ws) {
+                Expr newVal = hoistInExpr(ws.value(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx,
+                        pack, effects, nextLocal, hoistedExprs, preheader, ws.sourceLine());
+                out.add(newVal == ws.value() ? ws : new IrOp.WriteState(ws.target(), newVal, ws.countsQuota(), ws.sourceLine()));
+            } else if (op instanceof IrOp.If g) {
+                Expr newCond = hoistInExpr(g.cond(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx,
+                        pack, effects, nextLocal, hoistedExprs, preheader, g.sourceLine());
+                Region nt = rewriteRegionForHoist(g.thenBody(), loopBody, false, loopEff, writtenLocals, writtenFineCtx,
+                        pack, effects, nextLocal, hoistedExprs, preheader);
+                Region ne = rewriteRegionForHoist(g.elseBody(), loopBody, false, loopEff, writtenLocals, writtenFineCtx,
+                        pack, effects, nextLocal, hoistedExprs, preheader);
+                out.add(new IrOp.If(newCond, nt, ne, g.countsQuota(), g.sourceLine()));
+            } else if (op instanceof IrOp.Switch sw) {
+                Expr ns = hoistInExpr(sw.scrutinee(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx,
+                        pack, effects, nextLocal, hoistedExprs, preheader, sw.sourceLine());
+                List<IrOp.SwitchCase> ncases = sw.cases().stream()
+                        .map(c -> new IrOp.SwitchCase(c.key(),
+                                rewriteRegionForHoist(c.body(), loopBody, false, loopEff, writtenLocals, writtenFineCtx,
+                                        pack, effects, nextLocal, hoistedExprs, preheader)))
+                        .toList();
+                Region nd = rewriteRegionForHoist(sw.defaultBody(), loopBody, false, loopEff, writtenLocals, writtenFineCtx,
+                        pack, effects, nextLocal, hoistedExprs, preheader);
+                out.add(new IrOp.Switch(ns, ncases, nd, sw.sourceLine()));
+            } else if (op instanceof IrOp.Return r) {
+                Expr nv = r.value() != null
+                        ? hoistInExpr(r.value(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx,
+                                pack, effects, nextLocal, hoistedExprs, preheader, r.sourceLine())
+                        : null;
+                Region nr = r.isRunWrapper()
+                        ? rewriteRegionForHoist(r.runBody(), loopBody, false, loopEff, writtenLocals, writtenFineCtx,
+                                pack, effects, nextLocal, hoistedExprs, preheader)
+                        : Region.EMPTY;
+                out.add(new IrOp.Return(nv, r.isFail(), r.isRunWrapper(), nr, r.sourceLine()));
+            } else if (op instanceof IrOp.CaptureResult cr) {
+                Region nb = rewriteRegionForHoist(cr.body(), loopBody, false, loopEff, writtenLocals, writtenFineCtx,
+                        pack, effects, nextLocal, hoistedExprs, preheader);
+                out.add(new IrOp.CaptureResult(cr.mode(), cr.sink(), cr.numericType(), cr.scale(), nb, cr.sourceLine()));
+            } else if (op instanceof IrOp.Call call) {
+                List<Expr> nargs = new ArrayList<>(call.args().size());
+                for (Expr a : call.args()) {
+                    nargs.add(hoistInExpr(a, guaranteedEntry, loopEff, writtenLocals, writtenFineCtx,
+                            pack, effects, nextLocal, hoistedExprs, preheader, call.sourceLine()));
                 }
-                case IrOp.If g -> {
-                    Expr newCond = hoistInExpr(g.cond(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx,
-                            pack, effects, nextLocal, hoistedExprs, preheader, g.sourceLine());
-                    Region nt = rewriteRegionForHoist(g.thenBody(), loopBody, false, loopEff, writtenLocals, writtenFineCtx,
-                            pack, effects, nextLocal, hoistedExprs, preheader);
-                    Region ne = rewriteRegionForHoist(g.elseBody(), loopBody, false, loopEff, writtenLocals, writtenFineCtx,
-                            pack, effects, nextLocal, hoistedExprs, preheader);
-                    out.add(new IrOp.If(newCond, nt, ne, g.countsQuota(), g.sourceLine()));
+                out.add(new IrOp.Call(call.target(), nargs, call.callSiteId(), call.sourceLine()));
+            } else if (op instanceof IrOp.Intrinsic intr) {
+                // Hoist pure PURE_FUNC intrinsics with invariant args directly out of the loop!
+                if (intr.desc().isPure() && intr.dstLocal() >= 0
+                        && allArgsInvariant(intr.args(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
+                        && countLocalDefs(loopBody, intr.dstLocal()) == 1) {
+                    preheader.add(intr);
+                    writtenLocals.remove(intr.dstLocal());
+                    continue;
                 }
-                case IrOp.Switch sw -> {
-                    Expr ns = hoistInExpr(sw.scrutinee(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx,
-                            pack, effects, nextLocal, hoistedExprs, preheader, sw.sourceLine());
-                    List<IrOp.SwitchCase> ncases = sw.cases().stream()
-                            .map(c -> new IrOp.SwitchCase(c.key(),
-                                    rewriteRegionForHoist(c.body(), loopBody, false, loopEff, writtenLocals, writtenFineCtx,
-                                            pack, effects, nextLocal, hoistedExprs, preheader)))
-                            .toList();
-                    Region nd = rewriteRegionForHoist(sw.defaultBody(), loopBody, false, loopEff, writtenLocals, writtenFineCtx,
-                            pack, effects, nextLocal, hoistedExprs, preheader);
-                    out.add(new IrOp.Switch(ns, ncases, nd, sw.sourceLine()));
+                List<Expr> nargs = new ArrayList<>(intr.args().size());
+                for (Expr a : intr.args()) {
+                    nargs.add(hoistInExpr(a, guaranteedEntry, loopEff, writtenLocals, writtenFineCtx,
+                            pack, effects, nextLocal, hoistedExprs, preheader, intr.sourceLine()));
                 }
-                case IrOp.Return r -> {
-                    Expr nv = r.value() != null
-                            ? hoistInExpr(r.value(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx,
-                                    pack, effects, nextLocal, hoistedExprs, preheader, r.sourceLine())
-                            : null;
-                    Region nr = r.isRunWrapper()
-                            ? rewriteRegionForHoist(r.runBody(), loopBody, false, loopEff, writtenLocals, writtenFineCtx,
-                                    pack, effects, nextLocal, hoistedExprs, preheader)
-                            : Region.EMPTY;
-                    out.add(new IrOp.Return(nv, r.isFail(), r.isRunWrapper(), nr, r.sourceLine()));
-                }
-                case IrOp.CaptureResult cr -> {
-                    Region nb = rewriteRegionForHoist(cr.body(), loopBody, false, loopEff, writtenLocals, writtenFineCtx,
-                            pack, effects, nextLocal, hoistedExprs, preheader);
-                    out.add(new IrOp.CaptureResult(cr.mode(), cr.sink(), cr.numericType(), cr.scale(), nb, cr.sourceLine()));
-                }
-                case IrOp.Call call -> {
-                    List<Expr> nargs = new ArrayList<>(call.args().size());
-                    for (Expr a : call.args()) {
-                        nargs.add(hoistInExpr(a, guaranteedEntry, loopEff, writtenLocals, writtenFineCtx,
-                                pack, effects, nextLocal, hoistedExprs, preheader, call.sourceLine()));
-                    }
-                    out.add(new IrOp.Call(call.target(), nargs, call.callSiteId(), call.sourceLine()));
-                }
-                case IrOp.Intrinsic intr -> {
-                    // Hoist pure PURE_FUNC intrinsics with invariant args directly out of the loop!
-                    if (intr.desc().isPure() && intr.dstLocal() >= 0
-                            && allArgsInvariant(intr.args(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
-                            && countLocalDefs(loopBody, intr.dstLocal()) == 1) {
-                        preheader.add(intr);
-                        writtenLocals.remove(intr.dstLocal());
-                        continue;
-                    }
-                    List<Expr> nargs = new ArrayList<>(intr.args().size());
-                    for (Expr a : intr.args()) {
-                        nargs.add(hoistInExpr(a, guaranteedEntry, loopEff, writtenLocals, writtenFineCtx,
-                                pack, effects, nextLocal, hoistedExprs, preheader, intr.sourceLine()));
-                    }
-                    out.add(new IrOp.Intrinsic(intr.desc(), nargs, intr.dstLocal(), intr.sourceLine()));
-                }
-                case IrOp.Loop ignored -> out.add(op);
-                case IrOp.ForEachEntity ignored -> out.add(op);
-                case IrOp.LoopControl ignored -> out.add(op);
+                out.add(new IrOp.Intrinsic(intr.desc(), nargs, intr.dstLocal(), intr.sourceLine()));
+            } else {
+                out.add(op);
             }
         }
         return new Region(out);
@@ -258,18 +249,17 @@ public final class LicmPass implements IrPass {
     }
 
     private static boolean isWorthHoisting(Expr expr) {
-        return switch (expr) {
-            // LocalDir involves Math.sin/Math.cos -> ALWAYS worth hoisting!
-            case Expr.LocalDir ignored -> true;
-            // Pure declarative function intrinsics -> ALWAYS worth hoisting!
-            case Expr.Query q -> q.desc().isPure();
-            // Compound pure arithmetic/unary expressions (skip trivial constants & simple comparisons!)
-            case Expr.Binary b -> !b.op().isLogical() && !b.op().isComparison()
+        if (expr instanceof Expr.LocalDir) return true;
+        if (expr instanceof Expr.Query q) return q.desc().isPure();
+        if (expr instanceof Expr.Binary b) {
+            return !b.op().isLogical() && !b.op().isComparison()
                     && !(b.lhs() instanceof Expr.Const && b.rhs() instanceof Expr.Const);
-            case Expr.Unary u -> (u.op() == Expr.UnaryOp.FLOOR || u.op() == Expr.UnaryOp.SCALE || u.op() == Expr.UnaryOp.NEG)
+        }
+        if (expr instanceof Expr.Unary u) {
+            return (u.op() == Expr.UnaryOp.FLOOR || u.op() == Expr.UnaryOp.SCALE || u.op() == Expr.UnaryOp.NEG)
                     && !(u.operand() instanceof Expr.Const);
-            default -> false;
-        };
+        }
+        return false;
     }
 
     private static boolean allArgsInvariant(
@@ -299,40 +289,39 @@ public final class LicmPass implements IrPass {
             EffectAnalyzer effects
     ) {
         if (expr == null) return true;
-        return switch (expr) {
-            case Expr.Const ignored -> true;
-            case Expr.MacroArg ignored -> true; // Macro args are immutable throughout function!
-            case Expr.Load ld -> isStateLocInvariant(ld.loc(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack);
-            case Expr.HasState hs -> isStateLocInvariant(hs.loc(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack);
-            case Expr.Unary u -> isInvariantAndSafe(u.operand(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
-            case Expr.Binary b -> {
-                // Reject potentially trapping div/mod by unknown divisor unless constant != 0
-                if ((b.op() == Expr.BinaryOp.FLOOR_DIV || b.op() == Expr.BinaryOp.FLOOR_MOD)
-                        && !(b.rhs() instanceof Expr.Const c && c.asInt() != 0)) {
-                    yield false;
-                }
-                yield isInvariantAndSafe(b.lhs(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
-                        && isInvariantAndSafe(b.rhs(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
+        if (expr instanceof Expr.Const || expr instanceof Expr.MacroArg) return true;
+        if (expr instanceof Expr.Load ld) return isStateLocInvariant(ld.loc(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack);
+        if (expr instanceof Expr.HasState hs) return isStateLocInvariant(hs.loc(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack);
+        if (expr instanceof Expr.Unary u) return isInvariantAndSafe(u.operand(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
+        if (expr instanceof Expr.Binary b) {
+            if ((b.op() == Expr.BinaryOp.FLOOR_DIV || b.op() == Expr.BinaryOp.FLOOR_MOD)
+                    && !(b.rhs() instanceof Expr.Const c && c.asInt() != 0)) {
+                return false;
             }
-            case Expr.InRange ir -> isInvariantAndSafe(ir.value(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
-            case Expr.LocalDir ld ->
-                    isInvariantAndSafe(ld.yaw(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
+            return isInvariantAndSafe(b.lhs(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
+                    && isInvariantAndSafe(b.rhs(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
+        }
+        if (expr instanceof Expr.InRange ir) return isInvariantAndSafe(ir.value(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
+        if (expr instanceof Expr.LocalDir ld) {
+            return isInvariantAndSafe(ld.yaw(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
                     && isInvariantAndSafe(ld.pitch(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
                     && isInvariantAndSafe(ld.lx(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
                     && isInvariantAndSafe(ld.ly(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
                     && isInvariantAndSafe(ld.lz(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
-            case Expr.Vec3 v ->
-                    isInvariantAndSafe(v.x(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
+        }
+        if (expr instanceof Expr.Vec3 v) {
+            return isInvariantAndSafe(v.x(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
                     && isInvariantAndSafe(v.y(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
                     && isInvariantAndSafe(v.z(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
-            case Expr.NbtTemplate ignored -> false;
-            case Expr.Query q -> {
-                if (!q.desc().isPure()) yield false;
-                EffectSummary qe = effects.analyzeExpr(q);
-                if (!qe.isSideEffectFree() || loopEff.conflictsWith(qe)) yield false;
-                yield allArgsInvariant(q.args(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
-            }
-        };
+        }
+        if (expr instanceof Expr.NbtTemplate) return false;
+        if (expr instanceof Expr.Query q) {
+            if (!q.desc().isPure()) return false;
+            EffectSummary qe = effects.analyzeExpr(q);
+            if (!qe.isSideEffectFree() || loopEff.conflictsWith(qe)) return false;
+            return allArgsInvariant(q.args(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
+        }
+        throw new IllegalStateException("Unhandled Expr: " + expr);
     }
 
     private static boolean isStateLocInvariant(
@@ -343,18 +332,18 @@ public final class LicmPass implements IrPass {
             int writtenFineCtx,
             IrPack pack
     ) {
-        return switch (loc) {
-            case StateLoc.Local l -> !writtenLocals.contains(l.id());
-            case StateLoc.Ctx c -> (writtenFineCtx & ContextLivenessAnalysis.slotBit(c.slot())) == 0;
-            case StateLoc.Score sc -> {
-                if (loopEff.opaqueWorldBarrier()) yield false;
-                if (!sc.slot().isPromotableNamedDummy() || !pack.isDummyObjective(sc.slot().objective())) yield false;
-                yield !loopEff.scores().conflictsWith(loc.readEffect().scores());
-            }
-            case StateLoc.Storage st -> guaranteedEntry && !loopEff.opaqueWorldBarrier()
+        if (loc instanceof StateLoc.Local l) return !writtenLocals.contains(l.id());
+        if (loc instanceof StateLoc.Ctx c) return (writtenFineCtx & ContextLivenessAnalysis.slotBit(c.slot())) == 0;
+        if (loc instanceof StateLoc.Score sc) {
+            if (loopEff.opaqueWorldBarrier()) return false;
+            if (!sc.slot().isPromotableNamedDummy() || !pack.isDummyObjective(sc.slot().objective())) return false;
+            return !loopEff.scores().conflictsWith(loc.readEffect().scores());
+        }
+        if (loc instanceof StateLoc.Storage st) {
+            return guaranteedEntry && !loopEff.opaqueWorldBarrier()
                     && !loopEff.storage().conflictsWith(st.readEffect().storage());
-            default -> false;
-        };
+        }
+        return false;
     }
 
     private static void collectLoopWrites(Region region, Set<Integer> writtenLocals, int[] writtenFineCtx) {

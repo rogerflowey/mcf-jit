@@ -119,7 +119,7 @@ public final class McfBytecodeCompiler {
 
         ConstPool.Builder pool = ConstPool.builder();
         ClassWriter cw = new SafeClassWriter();
-        cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+        cw.visit(V17, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
         cw.visitSource(lowered.sourceFile(), null);
 
         emitLoweredMethod(cw, entryName, methodDesc, isMacro, lowered, pool, resolver);
@@ -240,7 +240,7 @@ public final class McfBytecodeCompiler {
 
         ConstPool.Builder sharedPool = ConstPool.builder();
         ClassWriter cw = new SafeClassWriter();
-        cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+        cw.visit(V17, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
         cw.visitSource(fn.sourceFile(), null);
 
         emitSplitSwitchIntoClass(cw, ACC_PUBLIC | ACC_STATIC, className, entryName, "chunk$sw$",
@@ -271,7 +271,7 @@ public final class McfBytecodeCompiler {
 
         ConstPool.Builder sharedPool = ConstPool.builder();
         ClassWriter cw = new SafeClassWriter();
-        cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+        cw.visit(V17, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
         cw.visitSource(fn.sourceFile(), null);
 
         emitSplitSwitchIntoClass(cw, ACC_PUBLIC | ACC_STATIC, className, entryName, "chunk$sw$",
@@ -506,7 +506,7 @@ public final class McfBytecodeCompiler {
     ) {
         ConstPool.Builder pool = ConstPool.builder();
         ClassWriter cw = new SafeClassWriter();
-        cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, "com/mcfjit/jit/gen/Probe$Tmp", null, "java/lang/Object", null);
+        cw.visit(V17, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, "com/mcfjit/jit/gen/Probe$Tmp", null, "java/lang/Object", null);
         emitLoweredMethod(cw, ACC_PRIVATE | ACC_STATIC, "probe", desc, isMacro, lf, pool, resolver,
                 extraIntParamIrLocal, returnIntIrLocal, false);
         cw.visitEnd();
@@ -579,7 +579,7 @@ public final class McfBytecodeCompiler {
 
         ConstPool.Builder sharedPool = ConstPool.builder();
         ClassWriter cw = new SafeClassWriter();
-        cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+        cw.visit(V17, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
         cw.visitSource(fn.sourceFile(), null);
 
         emitSplitLoopIntoClass(cw, ACC_PUBLIC | ACC_STATIC, className, entryName, "loop$",
@@ -969,50 +969,45 @@ public final class McfBytecodeCompiler {
         for (int i = 0; i < n; i++) {
             IrOp op = allOps.get(i);
             maxLocalId = Math.max(maxLocalId, findMaxLocalIdOp(op));
-            switch (op) {
-                case IrOp.WriteState ws -> {
-                    if (ws.target() instanceof StateLoc.Local l) {
-                        localDefTypes.put(l.id(), l.type());
-                        Expr folded = Mem2RegAndDsePass.foldExpr(substSymExpr(ws.value(), sym));
-                        if (folded != null && replayExprCost(folded, 0) <= 16) sym.put(l, folded);
-                        else sym.remove(l);
-                    } else if (ws.target() instanceof StateLoc.Ctx c) {
-                        StateLoc.Ctx key = c.slot() == StateLoc.CtxSlot.FLAGS ? StateLoc.CTX_ANCHOR : c;
-                        Expr folded = Mem2RegAndDsePass.foldExpr(substSymExpr(ws.value(), sym));
-                        if (folded != null && replayExprCost(folded, 0) <= 16) sym.put(key, folded);
-                        else sym.remove(key);
-                    }
+            if (op instanceof IrOp.WriteState ws) {
+                if (ws.target() instanceof StateLoc.Local l) {
+                    localDefTypes.put(l.id(), l.type());
+                    Expr folded = Mem2RegAndDsePass.foldExpr(substSymExpr(ws.value(), sym));
+                    if (folded != null && replayExprCost(folded, 0) <= 16) sym.put(l, folded);
+                    else sym.remove(l);
+                } else if (ws.target() instanceof StateLoc.Ctx c) {
+                    StateLoc.Ctx key = c.slot() == StateLoc.CtxSlot.FLAGS ? StateLoc.CTX_ANCHOR : c;
+                    Expr folded = Mem2RegAndDsePass.foldExpr(substSymExpr(ws.value(), sym));
+                    if (folded != null && replayExprCost(folded, 0) <= 16) sym.put(key, folded);
+                    else sym.remove(key);
                 }
-                case IrOp.Intrinsic intr -> {
-                    if (intr.dstLocal() >= 0) {
-                        localDefTypes.put(intr.dstLocal(), intr.desc().returnType());
-                        sym.remove(new StateLoc.Local(intr.dstLocal(), intr.desc().returnType()));
-                    }
+            } else if (op instanceof IrOp.Intrinsic intr) {
+                if (intr.dstLocal() >= 0) {
+                    localDefTypes.put(intr.dstLocal(), intr.desc().returnType());
+                    sym.remove(new StateLoc.Local(intr.dstLocal(), intr.desc().returnType()));
                 }
-                case IrOp.ForEachEntity f -> {
-                    // ForEachEntity restores all 5D Ctx on exit; only invalidate locals written inside body
-                    Set<Integer> writtenLocals = new HashSet<>();
-                    collectAllWrittenLocals(f.body(), writtenLocals);
-                    if (!writtenLocals.isEmpty()) {
-                        sym.entrySet().removeIf(e -> e.getKey() instanceof StateLoc.Local l && writtenLocals.contains(l.id()));
-                    }
+            } else if (op instanceof IrOp.ForEachEntity f) {
+                // ForEachEntity restores all 5D Ctx on exit; only invalidate locals written inside body
+                Set<Integer> writtenLocals = new HashSet<>();
+                collectAllWrittenLocals(f.body(), writtenLocals);
+                if (!writtenLocals.isEmpty()) {
+                    sym.entrySet().removeIf(e -> e.getKey() instanceof StateLoc.Local l && writtenLocals.contains(l.id()));
                 }
-                default -> {
-                    Set<Integer> writtenLocals = new HashSet<>();
-                    int[] writtenFineCtx = new int[1];
-                    collectAllWrittenState(op, writtenLocals, writtenFineCtx);
-                    // Invalidate ANY Ctx slot that may actually differ on fallthrough exit (provably restored
-                    // lexical execute-positioned saves remain valid; un-restored conditional writes ALWAYS invalidate!).
-                    int invalidateCtx = opMayModifyOutgoingCtxMask(op);
-                    if (!writtenLocals.isEmpty() || invalidateCtx != 0) {
-                        sym.entrySet().removeIf(e -> {
-                            if (e.getKey() instanceof StateLoc.Local l) return writtenLocals.contains(l.id());
-                            if (e.getKey() instanceof StateLoc.Ctx c) {
-                                return (ContextLivenessAnalysis.slotBit(c.slot()) & invalidateCtx) != 0;
-                            }
-                            return false;
-                        });
-                    }
+            } else {
+                Set<Integer> writtenLocals = new HashSet<>();
+                int[] writtenFineCtx = new int[1];
+                collectAllWrittenState(op, writtenLocals, writtenFineCtx);
+                // Invalidate ANY Ctx slot that may actually differ on fallthrough exit (provably restored
+                // lexical execute-positioned saves remain valid; un-restored conditional writes ALWAYS invalidate!).
+                int invalidateCtx = opMayModifyOutgoingCtxMask(op);
+                if (!writtenLocals.isEmpty() || invalidateCtx != 0) {
+                    sym.entrySet().removeIf(e -> {
+                        if (e.getKey() instanceof StateLoc.Local l) return writtenLocals.contains(l.id());
+                        if (e.getKey() instanceof StateLoc.Ctx c) {
+                            return (ContextLivenessAnalysis.slotBit(c.slot()) & invalidateCtx) != 0;
+                        }
+                        return false;
+                    });
                 }
             }
 
@@ -1153,59 +1148,53 @@ public final class McfBytecodeCompiler {
             Expr rep = sym.get(key);
             return rep != null ? rep : null;
         }
-        return switch (expr) {
-            case Expr.Const ignored -> expr;
-            case Expr.MacroArg ignored -> expr;
-            case Expr.Unary u -> {
-                Expr s = substSymExpr(u.operand(), sym);
-                yield s == null ? null : new Expr.Unary(u.op(), s, u.factor(), u.type());
-            }
-            case Expr.Binary b -> {
-                Expr sl = substSymExpr(b.lhs(), sym);
-                Expr sr = substSymExpr(b.rhs(), sym);
-                yield (sl == null || sr == null) ? null : new Expr.Binary(b.op(), sl, sr, b.type());
-            }
-            case Expr.LocalDir ld -> {
-                Expr y = substSymExpr(ld.yaw(), sym), p = substSymExpr(ld.pitch(), sym);
-                Expr lx = substSymExpr(ld.lx(), sym), ly = substSymExpr(ld.ly(), sym), lz = substSymExpr(ld.lz(), sym);
-                yield (y == null || p == null || lx == null || ly == null || lz == null)
-                        ? null : new Expr.LocalDir(ld.axis(), y, p, lx, ly, lz);
-            }
-            default -> null;
-        };
+        if (expr instanceof Expr.Const || expr instanceof Expr.MacroArg) return expr;
+        if (expr instanceof Expr.Unary u) {
+            Expr s = substSymExpr(u.operand(), sym);
+            return s == null ? null : new Expr.Unary(u.op(), s, u.factor(), u.type());
+        }
+        if (expr instanceof Expr.Binary b) {
+            Expr sl = substSymExpr(b.lhs(), sym);
+            Expr sr = substSymExpr(b.rhs(), sym);
+            return (sl == null || sr == null) ? null : new Expr.Binary(b.op(), sl, sr, b.type());
+        }
+        if (expr instanceof Expr.LocalDir ld) {
+            Expr y = substSymExpr(ld.yaw(), sym), p = substSymExpr(ld.pitch(), sym);
+            Expr lx = substSymExpr(ld.lx(), sym), ly = substSymExpr(ld.ly(), sym), lz = substSymExpr(ld.lz(), sym);
+            return (y == null || p == null || lx == null || ly == null || lz == null)
+                    ? null : new Expr.LocalDir(ld.axis(), y, p, lx, ly, lz);
+        }
+        return null;
     }
 
     private static int replayExprCost(Expr expr, int acc) {
         if (expr == null || acc > 16) return 100;
-        return switch (expr) {
-            case Expr.Const ignored -> acc + 1;
-            case Expr.MacroArg ignored -> acc + 1;
-            case Expr.Load ld -> ld.loc() instanceof StateLoc.Ctx ? acc + 1 : 100;
-            case Expr.Unary u -> replayExprCost(u.operand(), acc + 1);
-            case Expr.Binary b -> replayExprCost(b.rhs(), replayExprCost(b.lhs(), acc + 1));
-            case Expr.LocalDir ld -> replayExprCost(ld.lz(), replayExprCost(ld.ly(),
+        if (expr instanceof Expr.Const || expr instanceof Expr.MacroArg) return acc + 1;
+        if (expr instanceof Expr.Load ld) return ld.loc() instanceof StateLoc.Ctx ? acc + 1 : 100;
+        if (expr instanceof Expr.Unary u) return replayExprCost(u.operand(), acc + 1);
+        if (expr instanceof Expr.Binary b) return replayExprCost(b.rhs(), replayExprCost(b.lhs(), acc + 1));
+        if (expr instanceof Expr.LocalDir ld) {
+            return replayExprCost(ld.lz(), replayExprCost(ld.ly(),
                     replayExprCost(ld.lx(), replayExprCost(ld.pitch(), replayExprCost(ld.yaw(), acc + 1)))));
-            default -> 100;
-        };
+        }
+        return 100;
     }
 
     private static void collectExprCtxReads(Expr expr, Set<StateLoc.Ctx> filter, Set<StateLoc.Ctx> out) {
         if (expr == null) return;
-        switch (expr) {
-            case Expr.Load ld -> {
-                if (ld.loc() instanceof StateLoc.Ctx c) {
-                    StateLoc.Ctx key = c.slot() == StateLoc.CtxSlot.FLAGS ? StateLoc.CTX_ANCHOR : c;
-                    if (filter.contains(key)) out.add(key);
-                }
+        if (expr instanceof Expr.Load ld) {
+            if (ld.loc() instanceof StateLoc.Ctx c) {
+                StateLoc.Ctx key = c.slot() == StateLoc.CtxSlot.FLAGS ? StateLoc.CTX_ANCHOR : c;
+                if (filter.contains(key)) out.add(key);
             }
-            case Expr.Unary u -> collectExprCtxReads(u.operand(), filter, out);
-            case Expr.Binary b -> { collectExprCtxReads(b.lhs(), filter, out); collectExprCtxReads(b.rhs(), filter, out); }
-            case Expr.LocalDir ld -> {
-                collectExprCtxReads(ld.yaw(), filter, out); collectExprCtxReads(ld.pitch(), filter, out);
-                collectExprCtxReads(ld.lx(), filter, out); collectExprCtxReads(ld.ly(), filter, out);
-                collectExprCtxReads(ld.lz(), filter, out);
-            }
-            default -> {}
+        } else if (expr instanceof Expr.Unary u) {
+            collectExprCtxReads(u.operand(), filter, out);
+        } else if (expr instanceof Expr.Binary b) {
+            collectExprCtxReads(b.lhs(), filter, out); collectExprCtxReads(b.rhs(), filter, out);
+        } else if (expr instanceof Expr.LocalDir ld) {
+            collectExprCtxReads(ld.yaw(), filter, out); collectExprCtxReads(ld.pitch(), filter, out);
+            collectExprCtxReads(ld.lx(), filter, out); collectExprCtxReads(ld.ly(), filter, out);
+            collectExprCtxReads(ld.lz(), filter, out);
         }
     }
 
@@ -1241,29 +1230,26 @@ public final class McfBytecodeCompiler {
      * un-restored conditional writes (e.g. {@code If(cond) { Ctx.X = 20 }}) ALWAYS report the written bit!
      */
     private static int opMayModifyOutgoingCtxMask(IrOp op) {
-        return switch (op) {
-            case IrOp.WriteState ws -> (ws.target() instanceof StateLoc.Ctx c)
-                    ? ContextLivenessAnalysis.slotBit(c.slot()) : 0;
-            case IrOp.ForEachEntity ignored -> 0; // ForEachEntity always saves & restores modified 5D Ctx on exit
-            case IrOp.Return ignored -> 0;
-            case IrOp.LoopControl ignored -> 0;
-            case IrOp.If g -> regionMayModifyOutgoingCtxMask(g.thenBody()) | regionMayModifyOutgoingCtxMask(g.elseBody());
-            case IrOp.Switch sw -> {
-                int mask = regionMayModifyOutgoingCtxMask(sw.defaultBody());
-                for (IrOp.SwitchCase sc : sw.cases()) {
-                    mask |= regionMayModifyOutgoingCtxMask(sc.body());
-                }
-                yield mask;
+        if (op instanceof IrOp.WriteState ws) {
+            return (ws.target() instanceof StateLoc.Ctx c) ? ContextLivenessAnalysis.slotBit(c.slot()) : 0;
+        }
+        if (op instanceof IrOp.If g) {
+            return regionMayModifyOutgoingCtxMask(g.thenBody()) | regionMayModifyOutgoingCtxMask(g.elseBody());
+        }
+        if (op instanceof IrOp.Switch sw) {
+            int mask = regionMayModifyOutgoingCtxMask(sw.defaultBody());
+            for (IrOp.SwitchCase sc : sw.cases()) {
+                mask |= regionMayModifyOutgoingCtxMask(sc.body());
             }
-            case IrOp.CaptureResult cr -> regionMayModifyOutgoingCtxMask(cr.body());
-            case IrOp.Loop l -> {
-                int[] fineCtx = new int[1];
-                collectAllWrittenState(l, new HashSet<>(), fineCtx);
-                yield fineCtx[0];
-            }
-            case IrOp.Call ignored -> 0;
-            case IrOp.Intrinsic ignored -> 0;
-        };
+            return mask;
+        }
+        if (op instanceof IrOp.CaptureResult cr) return regionMayModifyOutgoingCtxMask(cr.body());
+        if (op instanceof IrOp.Loop l) {
+            int[] fineCtx = new int[1];
+            collectAllWrittenState(l, new HashSet<>(), fineCtx);
+            return fineCtx[0];
+        }
+        return 0;
     }
 
     private static int regionMayModifyOutgoingCtxMask(Region r) {
@@ -1348,36 +1334,33 @@ public final class McfBytecodeCompiler {
     }
 
     private static void collectOpFreeUsedLocals(IrOp op, Set<Integer> out) {
-        switch (op) {
-            case IrOp.ForEachEntity f -> {
-                Set<Integer> bodyFree = new HashSet<>();
-                collectRegionFreeUsedLocals(f.body(), bodyFree);
-                bodyFree.remove(f.elemLocal());
-                out.addAll(bodyFree);
-            }
-            case IrOp.If g -> {
-                collectExprLocals(g.cond(), out);
-                collectRegionFreeUsedLocals(g.thenBody(), out);
-                collectRegionFreeUsedLocals(g.elseBody(), out);
-            }
-            case IrOp.Switch sw -> {
-                collectExprLocals(sw.scrutinee(), out);
-                for (IrOp.SwitchCase sc : sw.cases()) collectRegionFreeUsedLocals(sc.body(), out);
-                collectRegionFreeUsedLocals(sw.defaultBody(), out);
-            }
-            case IrOp.Loop l -> collectRegionFreeUsedLocals(l.body(), out);
-            case IrOp.Return r -> {
-                if (r.value() != null) collectExprLocals(r.value(), out);
-                if (r.isRunWrapper()) collectRegionFreeUsedLocals(r.runBody(), out);
-            }
-            case IrOp.CaptureResult cr -> {
-                collectLocLocals(cr.sink(), out);
-                collectRegionFreeUsedLocals(cr.body(), out);
-            }
-            case IrOp.WriteState ws -> { collectLocLocals(ws.target(), out); collectExprLocals(ws.value(), out); }
-            case IrOp.Call c -> { for (Expr a : c.args()) collectExprLocals(a, out); }
-            case IrOp.Intrinsic intr -> { for (Expr a : intr.args()) collectExprLocals(a, out); }
-            case IrOp.LoopControl ignored -> {}
+        if (op instanceof IrOp.ForEachEntity f) {
+            Set<Integer> bodyFree = new HashSet<>();
+            collectRegionFreeUsedLocals(f.body(), bodyFree);
+            bodyFree.remove(f.elemLocal());
+            out.addAll(bodyFree);
+        } else if (op instanceof IrOp.If g) {
+            collectExprLocals(g.cond(), out);
+            collectRegionFreeUsedLocals(g.thenBody(), out);
+            collectRegionFreeUsedLocals(g.elseBody(), out);
+        } else if (op instanceof IrOp.Switch sw) {
+            collectExprLocals(sw.scrutinee(), out);
+            for (IrOp.SwitchCase sc : sw.cases()) collectRegionFreeUsedLocals(sc.body(), out);
+            collectRegionFreeUsedLocals(sw.defaultBody(), out);
+        } else if (op instanceof IrOp.Loop l) {
+            collectRegionFreeUsedLocals(l.body(), out);
+        } else if (op instanceof IrOp.Return r) {
+            if (r.value() != null) collectExprLocals(r.value(), out);
+            if (r.isRunWrapper()) collectRegionFreeUsedLocals(r.runBody(), out);
+        } else if (op instanceof IrOp.CaptureResult cr) {
+            collectLocLocals(cr.sink(), out);
+            collectRegionFreeUsedLocals(cr.body(), out);
+        } else if (op instanceof IrOp.WriteState ws) {
+            collectLocLocals(ws.target(), out); collectExprLocals(ws.value(), out);
+        } else if (op instanceof IrOp.Call c) {
+            for (Expr a : c.args()) collectExprLocals(a, out);
+        } else if (op instanceof IrOp.Intrinsic intr) {
+            for (Expr a : intr.args()) collectExprLocals(a, out);
         }
     }
 
@@ -1519,7 +1502,7 @@ public final class McfBytecodeCompiler {
 
             ConstPool.Builder sharedPool = ConstPool.builder();
             ClassWriter cw = new SafeClassWriter();
-            cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+            cw.visit(V17, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
             cw.visitSource(fn.sourceFile(), null);
 
             List<String> currentLevelNames = new ArrayList<>(chunkUnitSpans.size());
@@ -1772,44 +1755,40 @@ public final class McfBytecodeCompiler {
 
     private void emitInst(MethodEmitCtx c, LoweredInst inst) {
         MethodVisitor mv = c.mv;
-        switch (inst) {
-            case LoweredInst.SlotLoad sl -> emitSlotLoad(c, sl.promotedIdx());
-            case LoweredInst.SlotFlush sf -> emitSlotFlush(c, sf.promotedIdx());
-            case LoweredInst.CtxSave cs -> emitCtxSave(c, cs.saveSlot(), cs.mask());
-            case LoweredInst.CtxRestore cr -> emitCtxRestore(c, cr.saveSlot(), cr.mask());
-            case LoweredInst.CtxMaterialize ignored -> emitCtxMaterialize(c);
-            case LoweredInst.QuotaCheck qc -> emitQuotaCheck(c, qc);
-            case LoweredInst.WriteStateInst ws -> emitWriteState(c, ws);
-            case LoweredInst.IntrinsicInst ii -> emitIntrinsic(c, ii);
-            case LoweredInst.StoreCommit sc -> emitStoreCommit(c, sc);
-            case LoweredInst.SetLastResult slr -> {
-                pushInt(mv, slr.success() ? 1 : 0); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
-                pushInt(mv, slr.result()); mv.visitVarInsn(ISTORE, c.layout.lastResult);
+        if (inst instanceof LoweredInst.SlotLoad sl) { emitSlotLoad(c, sl.promotedIdx()); }
+        else if (inst instanceof LoweredInst.SlotFlush sf) { emitSlotFlush(c, sf.promotedIdx()); }
+        else if (inst instanceof LoweredInst.CtxSave cs) { emitCtxSave(c, cs.saveSlot(), cs.mask()); }
+        else if (inst instanceof LoweredInst.CtxRestore cr) { emitCtxRestore(c, cr.saveSlot(), cr.mask()); }
+        else if (inst instanceof LoweredInst.CtxMaterialize) { emitCtxMaterialize(c); }
+        else if (inst instanceof LoweredInst.QuotaCheck qc) { emitQuotaCheck(c, qc); }
+        else if (inst instanceof LoweredInst.WriteStateInst ws) { emitWriteState(c, ws); }
+        else if (inst instanceof LoweredInst.IntrinsicInst ii) { emitIntrinsic(c, ii); }
+        else if (inst instanceof LoweredInst.StoreCommit sc) { emitStoreCommit(c, sc); }
+        else if (inst instanceof LoweredInst.SetLastResult slr) {
+            pushInt(mv, slr.success() ? 1 : 0); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
+            pushInt(mv, slr.result()); mv.visitVarInsn(ISTORE, c.layout.lastResult);
+        } else if (inst instanceof LoweredInst.CondBranch cb) { emitCondBranch(c, cb); }
+        else if (inst instanceof LoweredInst.SwitchInst sw) { emitSwitchInst(c, sw); }
+        else if (inst instanceof LoweredInst.Jump j) { mv.visitJumpInsn(GOTO, c.blockLabels[j.targetBlockId()]); }
+        else if (inst instanceof LoweredInst.ForkLoopBegin flb) { emitForkLoopBegin(c, flb); }
+        else if (inst instanceof LoweredInst.ForkLoopNext fln) { emitForkLoopNext(c, fln); }
+        else if (inst instanceof LoweredInst.LoopMarkIter lm) {
+            mv.visitInsn(lm.isFirstIter() ? ICONST_0 : ICONST_1);
+            mv.visitVarInsn(ISTORE, c.layout.loopIterFlag(lm.loopId()));
+        } else if (inst instanceof LoweredInst.CallInst ci) { emitCall(c, ci); }
+        else if (inst instanceof LoweredInst.BranchIfCalleeReturned br) { emitBranchIfCalleeReturned(c, br); }
+        else if (inst instanceof LoweredInst.ReturnInst ri) { emitReturnInst(c, ri); }
+        else if (inst instanceof LoweredInst.ExitInst) {
+            if (c.materializeCtxOnExit) {
+                emitCtxMaterialize(c);
             }
-            case LoweredInst.CondBranch cb -> emitCondBranch(c, cb);
-            case LoweredInst.SwitchInst sw -> emitSwitchInst(c, sw);
-            case LoweredInst.Jump j -> mv.visitJumpInsn(GOTO, c.blockLabels[j.targetBlockId()]);
-            case LoweredInst.ForkLoopBegin flb -> emitForkLoopBegin(c, flb);
-            case LoweredInst.ForkLoopNext fln -> emitForkLoopNext(c, fln);
-            case LoweredInst.LoopMarkIter lm -> {
-                mv.visitInsn(lm.isFirstIter() ? ICONST_0 : ICONST_1);
-                mv.visitVarInsn(ISTORE, c.layout.loopIterFlag(lm.loopId()));
-            }
-            case LoweredInst.CallInst ci -> emitCall(c, ci);
-            case LoweredInst.BranchIfCalleeReturned br -> emitBranchIfCalleeReturned(c, br);
-            case LoweredInst.ReturnInst ri -> emitReturnInst(c, ri);
-            case LoweredInst.ExitInst ignored -> {
-                if (c.materializeCtxOnExit) {
-                    emitCtxMaterialize(c);
-                }
-                if (c.returnIntIrLocal >= 0) {
-                    LocalSlotInfo retInfo = c.layout.irLocals.get(c.returnIntIrLocal);
-                    if (retInfo != null) mv.visitVarInsn(ILOAD, retInfo.jvmSlot());
-                    else mv.visitInsn(ICONST_0);
-                    mv.visitInsn(IRETURN);
-                } else {
-                    mv.visitInsn(RETURN);
-                }
+            if (c.returnIntIrLocal >= 0) {
+                LocalSlotInfo retInfo = c.layout.irLocals.get(c.returnIntIrLocal);
+                if (retInfo != null) mv.visitVarInsn(ILOAD, retInfo.jvmSlot());
+                else mv.visitInsn(ICONST_0);
+                mv.visitInsn(IRETURN);
+            } else {
+                mv.visitInsn(RETURN);
             }
         }
     }
@@ -1971,107 +1950,101 @@ public final class McfBytecodeCompiler {
 
     private void emitWriteState(MethodEmitCtx c, LoweredInst.WriteStateInst ws) {
         MethodVisitor mv = c.mv;
-        switch (ws.target()) {
-            case StateLoc.Local l -> {
-                LocalSlotInfo info = c.layout.irLocals.get(l.id());
-                if (info == null) return;
-                emitExprToType(c, ws.value(), info.type());
-                emitStoreLocal(mv, info);
-            }
-            case StateLoc.Ctx ctxLoc -> {
-                switch (ctxLoc.slot()) {
-                    case EXECUTOR -> { emitExprToType(c, ws.value(), ValueType.ENTITY); mv.visitVarInsn(ASTORE, L_EXECUTOR); }
-                    case X -> { emitExprAsDouble(c, ws.value()); mv.visitVarInsn(DSTORE, L_X); }
-                    case Y -> { emitExprAsDouble(c, ws.value()); mv.visitVarInsn(DSTORE, L_Y); }
-                    case Z -> { emitExprAsDouble(c, ws.value()); mv.visitVarInsn(DSTORE, L_Z); }
-                    case YAW -> { emitExprAsFloat(c, ws.value()); mv.visitVarInsn(FSTORE, L_YAW); }
-                    case PITCH -> { emitExprAsFloat(c, ws.value()); mv.visitVarInsn(FSTORE, L_PITCH); }
-                    case DIM -> { emitExprAsString(c, ws.value()); mv.visitVarInsn(ASTORE, L_DIM); }
-                    case ANCHOR, FLAGS -> {
-                        mv.visitVarInsn(ILOAD, L_FLAGS);
-                        pushInt(mv, ~1); mv.visitInsn(IAND);
-                        emitExprAsInt(c, ws.value());
-                        mv.visitInsn(ICONST_1); mv.visitInsn(IAND);
-                        mv.visitInsn(IOR);
-                        mv.visitVarInsn(ISTORE, L_FLAGS);
-                    }
+        StateLoc target = ws.target();
+        if (target instanceof StateLoc.Local l) {
+            LocalSlotInfo info = c.layout.irLocals.get(l.id());
+            if (info == null) return;
+            emitExprToType(c, ws.value(), info.type());
+            emitStoreLocal(mv, info);
+        } else if (target instanceof StateLoc.Ctx ctxLoc) {
+            switch (ctxLoc.slot()) {
+                case EXECUTOR -> { emitExprToType(c, ws.value(), ValueType.ENTITY); mv.visitVarInsn(ASTORE, L_EXECUTOR); }
+                case X -> { emitExprAsDouble(c, ws.value()); mv.visitVarInsn(DSTORE, L_X); }
+                case Y -> { emitExprAsDouble(c, ws.value()); mv.visitVarInsn(DSTORE, L_Y); }
+                case Z -> { emitExprAsDouble(c, ws.value()); mv.visitVarInsn(DSTORE, L_Z); }
+                case YAW -> { emitExprAsFloat(c, ws.value()); mv.visitVarInsn(FSTORE, L_YAW); }
+                case PITCH -> { emitExprAsFloat(c, ws.value()); mv.visitVarInsn(FSTORE, L_PITCH); }
+                case DIM -> { emitExprAsString(c, ws.value()); mv.visitVarInsn(ASTORE, L_DIM); }
+                case ANCHOR, FLAGS -> {
+                    mv.visitVarInsn(ILOAD, L_FLAGS);
+                    pushInt(mv, ~1); mv.visitInsn(IAND);
+                    emitExprAsInt(c, ws.value());
+                    mv.visitInsn(ICONST_1); mv.visitInsn(IAND);
+                    mv.visitInsn(IOR);
+                    mv.visitVarInsn(ISTORE, L_FLAGS);
                 }
             }
-            case StateLoc.Score sc -> {
-                if (ws.targetPromotedIdx() >= 0) {
-                    int slotLocal = c.layout.promotedSlot(ws.targetPromotedIdx());
-                    // Fast IINC specialization for `slot = slot + smallConst` or `slot - smallConst`!
-                    if (tryEmitPromotedIinc(c, sc, ws.value(), slotLocal)) {
-                        emitMarkPromotedWritten(c, ws.targetPromotedIdx());
-                    } else {
-                        emitExprAsInt(c, ws.value());
-                        mv.visitVarInsn(ISTORE, slotLocal);
-                        emitMarkPromotedWritten(c, ws.targetPromotedIdx());
-                    }
-                    if (ws.captureResult()) {
-                        mv.visitInsn(ICONST_1); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
-                        mv.visitVarInsn(ILOAD, slotLocal); mv.visitVarInsn(ISTORE, c.layout.lastResult);
-                    }
+        } else if (target instanceof StateLoc.Score sc) {
+            if (ws.targetPromotedIdx() >= 0) {
+                int slotLocal = c.layout.promotedSlot(ws.targetPromotedIdx());
+                // Fast IINC specialization for `slot = slot + smallConst` or `slot - smallConst`!
+                if (tryEmitPromotedIinc(c, sc, ws.value(), slotLocal)) {
+                    emitMarkPromotedWritten(c, ws.targetPromotedIdx());
                 } else {
                     emitExprAsInt(c, ws.value());
-                    mv.visitVarInsn(ISTORE, c.layout.scratchInt0);
-                    emitWriteNonPromotedScore(c, sc.slot(), c.layout.scratchInt0);
-                    if (ws.captureResult()) {
-                        mv.visitInsn(ICONST_1); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
-                        mv.visitVarInsn(ILOAD, c.layout.scratchInt0); mv.visitVarInsn(ISTORE, c.layout.lastResult);
-                    }
+                    mv.visitVarInsn(ISTORE, slotLocal);
+                    emitMarkPromotedWritten(c, ws.targetPromotedIdx());
+                }
+                if (ws.captureResult()) {
+                    mv.visitInsn(ICONST_1); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
+                    mv.visitVarInsn(ILOAD, slotLocal); mv.visitVarInsn(ISTORE, c.layout.lastResult);
+                }
+            } else {
+                emitExprAsInt(c, ws.value());
+                mv.visitVarInsn(ISTORE, c.layout.scratchInt0);
+                emitWriteNonPromotedScore(c, sc.slot(), c.layout.scratchInt0);
+                if (ws.captureResult()) {
+                    mv.visitInsn(ICONST_1); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
+                    mv.visitVarInsn(ILOAD, c.layout.scratchInt0); mv.visitVarInsn(ISTORE, c.layout.lastResult);
                 }
             }
-            case StateLoc.EntityField ef -> {
-                int fieldCid = c.pool.add(ef.field());
-                boolean isDirectEntity = (ef.entity() instanceof EntityRef.Self) || (ef.entity() instanceof EntityRef.EntityLocal);
-                if (isDirectEntity && ws.value() instanceof Expr.Const con) {
-                    // Ultra-fast path: zero selector resolution, zero Expr eval, NO sync!
-                    emitPushDirectEntityRef(c, ef.entity());
-                    emitConstDynamic(mv, fieldCid, "Ljava/lang/Object;");
-                    emitConstDynamic(mv, c.pool.add(con.value()), "Ljava/lang/Object;");
-                    mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "writeEntityLocalConstFieldNoSync",
-                            "(" + abi.entityDesc() + "Ljava/lang/Object;Ljava/lang/Object;)V", false);
-                } else if (isDirectEntity) {
-                    mv.visitVarInsn(ALOAD, L_LEVEL);
-                    emitPushDirectEntityRef(c, ef.entity());
-                    mv.visitVarInsn(ALOAD, L_EXECUTOR);
-                    mv.visitVarInsn(DLOAD, L_X); mv.visitVarInsn(DLOAD, L_Y); mv.visitVarInsn(DLOAD, L_Z);
-                    emitConstDynamic(mv, fieldCid, "Ljava/lang/Object;");
-                    emitConstDynamic(mv, c.pool.add(ws.value()), "Ljava/lang/Object;");
-                    emitMacroArgsOrNull(c);
-                    emitConstDynamic(mv, c.paramNamesConstId, "Ljava/lang/Object;");
-                    mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "writeEntityLocalFieldNoSync",
-                            "(" + abi.levelDesc() + abi.entityDesc() + abi.entityDesc()
-                                    + "DDDLjava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V", false);
-                } else {
-                    mv.visitVarInsn(ALOAD, L_LEVEL);
-                    mv.visitVarInsn(ALOAD, L_EXECUTOR);
-                    mv.visitVarInsn(DLOAD, L_X); mv.visitVarInsn(DLOAD, L_Y); mv.visitVarInsn(DLOAD, L_Z);
-                    emitConstDynamic(mv, c.pool.add(ef.entity()), "Ljava/lang/Object;");
-                    emitConstDynamic(mv, fieldCid, "Ljava/lang/Object;");
-                    emitConstDynamic(mv, c.pool.add(ws.value()), "Ljava/lang/Object;");
-                    emitMacroArgsOrNull(c);
-                    emitConstDynamic(mv, c.paramNamesConstId, "Ljava/lang/Object;");
-                    mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "writeEntityFieldNoSync",
-                            "(" + abi.levelDesc() + abi.entityDesc()
-                                    + "DDDLjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V", false);
-                }
-            }
-            case StateLoc.EntityTag et -> {
-                mv.visitVarInsn(ALOAD, L_STATE);
+        } else if (target instanceof StateLoc.EntityField ef) {
+            int fieldCid = c.pool.add(ef.field());
+            boolean isDirectEntity = (ef.entity() instanceof EntityRef.Self) || (ef.entity() instanceof EntityRef.EntityLocal);
+            if (isDirectEntity && ws.value() instanceof Expr.Const con) {
+                // Ultra-fast path: zero selector resolution, zero Expr eval, NO sync!
+                emitPushDirectEntityRef(c, ef.entity());
+                emitConstDynamic(mv, fieldCid, "Ljava/lang/Object;");
+                emitConstDynamic(mv, c.pool.add(con.value()), "Ljava/lang/Object;");
+                mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "writeEntityLocalConstFieldNoSync",
+                        "(" + abi.entityDesc() + "Ljava/lang/Object;Ljava/lang/Object;)V", false);
+            } else if (isDirectEntity) {
+                mv.visitVarInsn(ALOAD, L_LEVEL);
+                emitPushDirectEntityRef(c, ef.entity());
+                mv.visitVarInsn(ALOAD, L_EXECUTOR);
+                mv.visitVarInsn(DLOAD, L_X); mv.visitVarInsn(DLOAD, L_Y); mv.visitVarInsn(DLOAD, L_Z);
+                emitConstDynamic(mv, fieldCid, "Ljava/lang/Object;");
+                emitConstDynamic(mv, c.pool.add(ws.value()), "Ljava/lang/Object;");
+                emitMacroArgsOrNull(c);
+                emitConstDynamic(mv, c.paramNamesConstId, "Ljava/lang/Object;");
+                mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "writeEntityLocalFieldNoSync",
+                        "(" + abi.levelDesc() + abi.entityDesc() + abi.entityDesc()
+                                + "DDDLjava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V", false);
+            } else {
                 mv.visitVarInsn(ALOAD, L_LEVEL);
                 mv.visitVarInsn(ALOAD, L_EXECUTOR);
                 mv.visitVarInsn(DLOAD, L_X); mv.visitVarInsn(DLOAD, L_Y); mv.visitVarInsn(DLOAD, L_Z);
-                emitConstDynamic(mv, c.pool.add(et.entity()), "Ljava/lang/Object;");
-                emitConstDynamic(mv, c.pool.add(et.tag()), "Ljava/lang/String;");
-                emitExprAsBool(c, ws.value());
-                mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "modifyTag",
-                        "(" + abi.execStateDesc() + abi.levelDesc() + abi.entityDesc()
-                                + "DDDLjava/lang/Object;Ljava/lang/String;Z)V", false);
-                if (ws.captureResult()) emitCopyStateLastResultToLocals(c);
+                emitConstDynamic(mv, c.pool.add(ef.entity()), "Ljava/lang/Object;");
+                emitConstDynamic(mv, fieldCid, "Ljava/lang/Object;");
+                emitConstDynamic(mv, c.pool.add(ws.value()), "Ljava/lang/Object;");
+                emitMacroArgsOrNull(c);
+                emitConstDynamic(mv, c.paramNamesConstId, "Ljava/lang/Object;");
+                mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "writeEntityFieldNoSync",
+                        "(" + abi.levelDesc() + abi.entityDesc()
+                                + "DDDLjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V", false);
             }
-            default -> {}
+        } else if (target instanceof StateLoc.EntityTag et) {
+            mv.visitVarInsn(ALOAD, L_STATE);
+            mv.visitVarInsn(ALOAD, L_LEVEL);
+            mv.visitVarInsn(ALOAD, L_EXECUTOR);
+            mv.visitVarInsn(DLOAD, L_X); mv.visitVarInsn(DLOAD, L_Y); mv.visitVarInsn(DLOAD, L_Z);
+            emitConstDynamic(mv, c.pool.add(et.entity()), "Ljava/lang/Object;");
+            emitConstDynamic(mv, c.pool.add(et.tag()), "Ljava/lang/String;");
+            emitExprAsBool(c, ws.value());
+            mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "modifyTag",
+                    "(" + abi.execStateDesc() + abi.levelDesc() + abi.entityDesc()
+                            + "DDDLjava/lang/Object;Ljava/lang/String;Z)V", false);
+            if (ws.captureResult()) emitCopyStateLastResultToLocals(c);
         }
     }
 
@@ -2433,151 +2406,143 @@ public final class McfBytecodeCompiler {
 
     private void emitBranchOnExpr(MethodEmitCtx c, Expr expr, Label onTrue, Label onFalse) {
         MethodVisitor mv = c.mv;
-        switch (expr) {
-            case Expr.Const con -> mv.visitJumpInsn(GOTO, con.asBool() ? onTrue : onFalse);
-            case Expr.Unary u when u.op() == Expr.UnaryOp.NOT -> emitBranchOnExpr(c, u.operand(), onFalse, onTrue);
-            case Expr.Unary u when u.op() == Expr.UnaryOp.NOT_NULL -> {
-                emitExprToType(c, u.operand(), ValueType.OBJECT);
-                mv.visitJumpInsn(IFNONNULL, onTrue);
+        if (expr instanceof Expr.Const con) {
+            mv.visitJumpInsn(GOTO, con.asBool() ? onTrue : onFalse);
+        } else if (expr instanceof Expr.Unary u && u.op() == Expr.UnaryOp.NOT) {
+            emitBranchOnExpr(c, u.operand(), onFalse, onTrue);
+        } else if (expr instanceof Expr.Unary u && u.op() == Expr.UnaryOp.NOT_NULL) {
+            emitExprToType(c, u.operand(), ValueType.OBJECT);
+            mv.visitJumpInsn(IFNONNULL, onTrue);
+            mv.visitJumpInsn(GOTO, onFalse);
+        } else if (expr instanceof Expr.Unary u && u.op() == Expr.UnaryOp.IS_NULL) {
+            emitExprToType(c, u.operand(), ValueType.OBJECT);
+            mv.visitJumpInsn(IFNULL, onTrue);
+            mv.visitJumpInsn(GOTO, onFalse);
+        } else if (expr instanceof Expr.Binary b && b.op() == Expr.BinaryOp.AND) {
+            Label next = new Label();
+            emitBranchOnExpr(c, b.lhs(), next, onFalse);
+            mv.visitLabel(next);
+            emitBranchOnExpr(c, b.rhs(), onTrue, onFalse);
+        } else if (expr instanceof Expr.Binary b && b.op() == Expr.BinaryOp.OR) {
+            Label next = new Label();
+            emitBranchOnExpr(c, b.lhs(), onTrue, next);
+            mv.visitLabel(next);
+            emitBranchOnExpr(c, b.rhs(), onTrue, onFalse);
+        } else if (expr instanceof Expr.Binary b && b.op().isComparison()) {
+            if (b.lhs().type() == ValueType.STRING || b.rhs().type() == ValueType.STRING) {
+                emitExprAsString(c, b.lhs());
+                emitExprAsString(c, b.rhs());
+                mv.visitMethodInsn(INVOKESTATIC, "java/util/Objects", "equals", "(Ljava/lang/Object;Ljava/lang/Object;)Z", false);
+                mv.visitJumpInsn(b.op() == Expr.BinaryOp.EQ ? IFNE : IFEQ, onTrue);
+                mv.visitJumpInsn(GOTO, onFalse);
+            // === PREDICATE IR V2 ===
+            } else if (b.lhs().type() == ValueType.DOUBLE || b.rhs().type() == ValueType.DOUBLE) {
+                emitExprAsDouble(c, b.lhs());
+                emitExprAsDouble(c, b.rhs());
+                mv.visitInsn((b.op() == Expr.BinaryOp.LT || b.op() == Expr.BinaryOp.LE) ? DCMPG : DCMPL);
+                mv.visitJumpInsn(switch (b.op()) {
+                    case EQ -> IFEQ;
+                    case NE -> IFNE;
+                    case LT -> IFLT;
+                    case LE -> IFLE;
+                    case GT -> IFGT;
+                    case GE -> IFGE;
+                    default -> IFEQ;
+                }, onTrue);
+                mv.visitJumpInsn(GOTO, onFalse);
+            } else if (b.lhs().type() == ValueType.FLOAT || b.rhs().type() == ValueType.FLOAT) {
+                emitExprAsFloat(c, b.lhs());
+                emitExprAsFloat(c, b.rhs());
+                mv.visitInsn((b.op() == Expr.BinaryOp.LT || b.op() == Expr.BinaryOp.LE) ? FCMPG : FCMPL);
+                mv.visitJumpInsn(switch (b.op()) {
+                    case EQ -> IFEQ;
+                    case NE -> IFNE;
+                    case LT -> IFLT;
+                    case LE -> IFLE;
+                    case GT -> IFGT;
+                    case GE -> IFGE;
+                    default -> IFEQ;
+                }, onTrue);
+                mv.visitJumpInsn(GOTO, onFalse);
+            } else {
+                emitExprAsInt(c, b.lhs());
+                emitExprAsInt(c, b.rhs());
+                int op = switch (b.op()) {
+                    case EQ -> IF_ICMPEQ;
+                    case NE -> IF_ICMPNE;
+                    case LT -> IF_ICMPLT;
+                    case LE -> IF_ICMPLE;
+                    case GT -> IF_ICMPGT;
+                    case GE -> IF_ICMPGE;
+                    default -> IF_ICMPEQ;
+                };
+                mv.visitJumpInsn(op, onTrue);
                 mv.visitJumpInsn(GOTO, onFalse);
             }
-            case Expr.Unary u when u.op() == Expr.UnaryOp.IS_NULL -> {
-                emitExprToType(c, u.operand(), ValueType.OBJECT);
-                mv.visitJumpInsn(IFNULL, onTrue);
+        } else if (expr instanceof Expr.InRange ir) {
+            Integer min = ir.range().min();
+            Integer max = ir.range().max();
+            if (min == null && max == null) {
+                emitExprAsInt(c, ir.value());
+                mv.visitInsn(POP);
+                mv.visitJumpInsn(GOTO, onTrue);
+            } else if (min != null && min.equals(max)) {
+                emitExprAsInt(c, ir.value());
+                pushInt(mv, min);
+                mv.visitJumpInsn(IF_ICMPEQ, onTrue);
                 mv.visitJumpInsn(GOTO, onFalse);
+            } else if (min == null) {
+                emitExprAsInt(c, ir.value());
+                pushInt(mv, max);
+                mv.visitJumpInsn(IF_ICMPGT, onFalse);
+                mv.visitJumpInsn(GOTO, onTrue);
+            } else if (max == null) {
+                emitExprAsInt(c, ir.value());
+                pushInt(mv, min);
+                mv.visitJumpInsn(IF_ICMPLT, onFalse);
+                mv.visitJumpInsn(GOTO, onTrue);
+            } else {
+                emitExprAsInt(c, ir.value());
+                mv.visitVarInsn(ISTORE, c.layout.scratchInt0);
+                mv.visitVarInsn(ILOAD, c.layout.scratchInt0);
+                pushInt(mv, min);
+                mv.visitJumpInsn(IF_ICMPLT, onFalse);
+                mv.visitVarInsn(ILOAD, c.layout.scratchInt0);
+                pushInt(mv, max);
+                mv.visitJumpInsn(IF_ICMPGT, onFalse);
+                mv.visitJumpInsn(GOTO, onTrue);
             }
-            case Expr.Binary b when b.op() == Expr.BinaryOp.AND -> {
-                Label next = new Label();
-                emitBranchOnExpr(c, b.lhs(), next, onFalse);
-                mv.visitLabel(next);
-                emitBranchOnExpr(c, b.rhs(), onTrue, onFalse);
-            }
-            case Expr.Binary b when b.op() == Expr.BinaryOp.OR -> {
-                Label next = new Label();
-                emitBranchOnExpr(c, b.lhs(), onTrue, next);
-                mv.visitLabel(next);
-                emitBranchOnExpr(c, b.rhs(), onTrue, onFalse);
-            }
-            case Expr.Binary b when b.op().isComparison() -> {
-                if (b.lhs().type() == ValueType.STRING || b.rhs().type() == ValueType.STRING) {
-                    emitExprAsString(c, b.lhs());
-                    emitExprAsString(c, b.rhs());
-                    mv.visitMethodInsn(INVOKESTATIC, "java/util/Objects", "equals", "(Ljava/lang/Object;Ljava/lang/Object;)Z", false);
-                    mv.visitJumpInsn(b.op() == Expr.BinaryOp.EQ ? IFNE : IFEQ, onTrue);
+        } else if (expr instanceof Expr.HasState hs) {
+            if (hs.loc() instanceof StateLoc.Score sc) {
+                int pIdx = c.lf.promotedIndexOf(sc.slot());
+                if (pIdx >= 0) {
+                    mv.visitVarInsn(LLOAD, c.layout.presentMask);
+                    mv.visitLdcInsn(1L << pIdx);
+                    mv.visitInsn(LAND);
+                    mv.visitInsn(LCONST_0);
+                    mv.visitInsn(LCMP);
+                    mv.visitJumpInsn(IFNE, onTrue);
                     mv.visitJumpInsn(GOTO, onFalse);
-                // === PREDICATE IR V2 ===
-                } else if (b.lhs().type() == ValueType.DOUBLE || b.rhs().type() == ValueType.DOUBLE) {
-                    emitExprAsDouble(c, b.lhs());
-                    emitExprAsDouble(c, b.rhs());
-                    mv.visitInsn((b.op() == Expr.BinaryOp.LT || b.op() == Expr.BinaryOp.LE) ? DCMPG : DCMPL);
-                    mv.visitJumpInsn(switch (b.op()) {
-                        case EQ -> IFEQ;
-                        case NE -> IFNE;
-                        case LT -> IFLT;
-                        case LE -> IFLE;
-                        case GT -> IFGT;
-                        case GE -> IFGE;
-                        default -> IFEQ;
-                    }, onTrue);
-                    mv.visitJumpInsn(GOTO, onFalse);
-                } else if (b.lhs().type() == ValueType.FLOAT || b.rhs().type() == ValueType.FLOAT) {
-                    emitExprAsFloat(c, b.lhs());
-                    emitExprAsFloat(c, b.rhs());
-                    mv.visitInsn((b.op() == Expr.BinaryOp.LT || b.op() == Expr.BinaryOp.LE) ? FCMPG : FCMPL);
-                    mv.visitJumpInsn(switch (b.op()) {
-                        case EQ -> IFEQ;
-                        case NE -> IFNE;
-                        case LT -> IFLT;
-                        case LE -> IFLE;
-                        case GT -> IFGT;
-                        case GE -> IFGE;
-                        default -> IFEQ;
-                    }, onTrue);
-                    mv.visitJumpInsn(GOTO, onFalse);
-                } else {
-                    emitExprAsInt(c, b.lhs());
-                    emitExprAsInt(c, b.rhs());
-                    int op = switch (b.op()) {
-                        case EQ -> IF_ICMPEQ;
-                        case NE -> IF_ICMPNE;
-                        case LT -> IF_ICMPLT;
-                        case LE -> IF_ICMPLE;
-                        case GT -> IF_ICMPGT;
-                        case GE -> IF_ICMPGE;
-                        default -> IF_ICMPEQ;
-                    };
-                    mv.visitJumpInsn(op, onTrue);
-                    mv.visitJumpInsn(GOTO, onFalse);
+                    return;
                 }
             }
-            case Expr.InRange ir -> {
-                Integer min = ir.range().min();
-                Integer max = ir.range().max();
-                if (min == null && max == null) {
-                    emitExprAsInt(c, ir.value());
-                    mv.visitInsn(POP);
-                    mv.visitJumpInsn(GOTO, onTrue);
-                } else if (min != null && min.equals(max)) {
-                    emitExprAsInt(c, ir.value());
-                    pushInt(mv, min);
-                    mv.visitJumpInsn(IF_ICMPEQ, onTrue);
-                    mv.visitJumpInsn(GOTO, onFalse);
-                } else if (min == null) {
-                    emitExprAsInt(c, ir.value());
-                    pushInt(mv, max);
-                    mv.visitJumpInsn(IF_ICMPGT, onFalse);
-                    mv.visitJumpInsn(GOTO, onTrue);
-                } else if (max == null) {
-                    emitExprAsInt(c, ir.value());
-                    pushInt(mv, min);
-                    mv.visitJumpInsn(IF_ICMPLT, onFalse);
-                    mv.visitJumpInsn(GOTO, onTrue);
-                } else {
-                    emitExprAsInt(c, ir.value());
-                    mv.visitVarInsn(ISTORE, c.layout.scratchInt0);
-                    mv.visitVarInsn(ILOAD, c.layout.scratchInt0);
-                    pushInt(mv, min);
-                    mv.visitJumpInsn(IF_ICMPLT, onFalse);
-                    mv.visitVarInsn(ILOAD, c.layout.scratchInt0);
-                    pushInt(mv, max);
-                    mv.visitJumpInsn(IF_ICMPGT, onFalse);
-                    mv.visitJumpInsn(GOTO, onTrue);
-                }
+            emitHasStateOntoStack(c, hs.loc());
+            mv.visitJumpInsn(IFNE, onTrue);
+            mv.visitJumpInsn(GOTO, onFalse);
+        } else if (expr instanceof Expr.Query q) {
+            emitGenericOpDescCall(c, q.desc(), q.args());
+            switch (q.type()) {
+                case INT -> { mv.visitJumpInsn(IFGT, onTrue); mv.visitJumpInsn(GOTO, onFalse); }
+                case BOOL -> { mv.visitJumpInsn(IFNE, onTrue); mv.visitJumpInsn(GOTO, onFalse); }
+                case FLOAT -> { mv.visitInsn(FCONST_0); mv.visitInsn(FCMPL); mv.visitJumpInsn(IFNE, onTrue); mv.visitJumpInsn(GOTO, onFalse); }
+                case DOUBLE -> { mv.visitInsn(DCONST_0); mv.visitInsn(DCMPL); mv.visitJumpInsn(IFNE, onTrue); mv.visitJumpInsn(GOTO, onFalse); }
+                case VOID -> mv.visitJumpInsn(GOTO, onFalse);
+                default -> { mv.visitJumpInsn(IFNONNULL, onTrue); mv.visitJumpInsn(GOTO, onFalse); }
             }
-            case Expr.HasState hs -> {
-                if (hs.loc() instanceof StateLoc.Score sc) {
-                    int pIdx = c.lf.promotedIndexOf(sc.slot());
-                    if (pIdx >= 0) {
-                        mv.visitVarInsn(LLOAD, c.layout.presentMask);
-                        mv.visitLdcInsn(1L << pIdx);
-                        mv.visitInsn(LAND);
-                        mv.visitInsn(LCONST_0);
-                        mv.visitInsn(LCMP);
-                        mv.visitJumpInsn(IFNE, onTrue);
-                        mv.visitJumpInsn(GOTO, onFalse);
-                        return;
-                    }
-                }
-                emitHasStateOntoStack(c, hs.loc());
-                mv.visitJumpInsn(IFNE, onTrue);
-                mv.visitJumpInsn(GOTO, onFalse);
-            }
-            case Expr.Query q -> {
-                emitGenericOpDescCall(c, q.desc(), q.args());
-                switch (q.type()) {
-                    case INT -> { mv.visitJumpInsn(IFGT, onTrue); mv.visitJumpInsn(GOTO, onFalse); }
-                    case BOOL -> { mv.visitJumpInsn(IFNE, onTrue); mv.visitJumpInsn(GOTO, onFalse); }
-                    case FLOAT -> { mv.visitInsn(FCONST_0); mv.visitInsn(FCMPL); mv.visitJumpInsn(IFNE, onTrue); mv.visitJumpInsn(GOTO, onFalse); }
-                    case DOUBLE -> { mv.visitInsn(DCONST_0); mv.visitInsn(DCMPL); mv.visitJumpInsn(IFNE, onTrue); mv.visitJumpInsn(GOTO, onFalse); }
-                    case VOID -> mv.visitJumpInsn(GOTO, onFalse);
-                    default -> { mv.visitJumpInsn(IFNONNULL, onTrue); mv.visitJumpInsn(GOTO, onFalse); }
-                }
-            }
-            default -> {
-                emitExprAsBool(c, expr);
-                mv.visitJumpInsn(IFNE, onTrue);
-                mv.visitJumpInsn(GOTO, onFalse);
-            }
+        } else {
+            emitExprAsBool(c, expr);
+            mv.visitJumpInsn(IFNE, onTrue);
+            mv.visitJumpInsn(GOTO, onFalse);
         }
     }
 
@@ -2692,63 +2657,58 @@ public final class McfBytecodeCompiler {
         MethodVisitor mv = c.mv;
         emitClearStateReturn(c);
 
-        switch (ci.target()) {
-            case Callee.Direct d -> {
-                MutableCallSite mcs = c.resolver.resolveDirectCallSite(d.target());
-                int csCid = c.pool.addUnique(mcs);
+        Callee target = ci.target();
+        if (target instanceof Callee.Direct d) {
+            MutableCallSite mcs = c.resolver.resolveDirectCallSite(d.target());
+            int csCid = c.pool.addUnique(mcs);
+            pushMethodParams(mv, false);
+            mv.visitInvokeDynamicInsn("call_" + sanitizeName(d.target().path()), abi.plainMethodDesc(), CALLSITE_BSM, csCid);
+        } else if (target instanceof Callee.Tag t) {
+            MutableCallSite mcs = c.resolver.resolveTagCallSite(t.tagId());
+            int csCid = c.pool.addUnique(mcs);
+            pushMethodParams(mv, false);
+            mv.visitInvokeDynamicInsn("tag_" + sanitizeName(t.tagId().path()), abi.plainMethodDesc(), CALLSITE_BSM, csCid);
+        } else if (target instanceof Callee.ParamMacro pm) {
+            MutableCallSite mcs = c.resolver.resolveMacroCallSite(pm.target());
+            int csCid = c.pool.addUnique(mcs);
+            if (ci.prepackedStaticMacroArgs() != null) {
+                int staticCid = c.pool.addUnique(ci.prepackedStaticMacroArgs());
                 pushMethodParams(mv, false);
-                mv.visitInvokeDynamicInsn("call_" + sanitizeName(d.target().path()), abi.plainMethodDesc(), CALLSITE_BSM, csCid);
-            }
-            case Callee.Tag t -> {
-                MutableCallSite mcs = c.resolver.resolveTagCallSite(t.tagId());
-                int csCid = c.pool.addUnique(mcs);
-                pushMethodParams(mv, false);
-                mv.visitInvokeDynamicInsn("tag_" + sanitizeName(t.tagId().path()), abi.plainMethodDesc(), CALLSITE_BSM, csCid);
-            }
-            case Callee.ParamMacro pm -> {
-                MutableCallSite mcs = c.resolver.resolveMacroCallSite(pm.target());
-                int csCid = c.pool.addUnique(mcs);
-                if (ci.prepackedStaticMacroArgs() != null) {
-                    int staticCid = c.pool.addUnique(ci.prepackedStaticMacroArgs());
-                    pushMethodParams(mv, false);
-                    emitConstDynamic(mv, staticCid, "[Ljava/lang/Object;");
-                    mv.visitInvokeDynamicInsn("macro_" + sanitizeName(pm.target().path()), abi.macroMethodDesc(), CALLSITE_BSM, csCid);
-                } else {
-                    mv.visitVarInsn(ALOAD, L_LEVEL);
-                    mv.visitVarInsn(ALOAD, L_EXECUTOR);
-                    mv.visitVarInsn(DLOAD, L_X); mv.visitVarInsn(DLOAD, L_Y); mv.visitVarInsn(DLOAD, L_Z);
-                    emitConstDynamic(mv, c.pool.add(ci.macroDesc()), "Ljava/lang/Object;");
-                    emitMacroArgsOrNull(c);
-                    emitConstDynamic(mv, c.paramNamesConstId, "Ljava/lang/Object;");
-                    mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "extractMacroArgs",
-                            "(" + abi.levelDesc() + abi.entityDesc()
-                                    + "DDDLjava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)[Ljava/lang/Object;", false);
-                    mv.visitVarInsn(ASTORE, c.layout.scratchRef0);
+                emitConstDynamic(mv, staticCid, "[Ljava/lang/Object;");
+                mv.visitInvokeDynamicInsn("macro_" + sanitizeName(pm.target().path()), abi.macroMethodDesc(), CALLSITE_BSM, csCid);
+            } else {
+                mv.visitVarInsn(ALOAD, L_LEVEL);
+                mv.visitVarInsn(ALOAD, L_EXECUTOR);
+                mv.visitVarInsn(DLOAD, L_X); mv.visitVarInsn(DLOAD, L_Y); mv.visitVarInsn(DLOAD, L_Z);
+                emitConstDynamic(mv, c.pool.add(ci.macroDesc()), "Ljava/lang/Object;");
+                emitMacroArgsOrNull(c);
+                emitConstDynamic(mv, c.paramNamesConstId, "Ljava/lang/Object;");
+                mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "extractMacroArgs",
+                        "(" + abi.levelDesc() + abi.entityDesc()
+                                + "DDDLjava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)[Ljava/lang/Object;", false);
+                mv.visitVarInsn(ASTORE, c.layout.scratchRef0);
 
-                    pushMethodParams(mv, false);
-                    mv.visitVarInsn(ALOAD, c.layout.scratchRef0);
-                    mv.visitTypeInsn(CHECKCAST, "[Ljava/lang/Object;");
-                    mv.visitInvokeDynamicInsn("macro_" + sanitizeName(pm.target().path()), abi.macroMethodDesc(), CALLSITE_BSM, csCid);
-                }
+                pushMethodParams(mv, false);
+                mv.visitVarInsn(ALOAD, c.layout.scratchRef0);
+                mv.visitTypeInsn(CHECKCAST, "[Ljava/lang/Object;");
+                mv.visitInvokeDynamicInsn("macro_" + sanitizeName(pm.target().path()), abi.macroMethodDesc(), CALLSITE_BSM, csCid);
             }
-            case Callee.DynamicMacro dm -> {
-                mv.visitVarInsn(ALOAD, L_STATE);
-                mv.visitVarInsn(ALOAD, L_LEVEL);
-                emitConstDynamic(mv, c.pool.add(ci.macroDesc()), "Ljava/lang/Object;");
-                emitMacroArgsOrNull(c);
-                emitConstDynamic(mv, c.paramNamesConstId, "Ljava/lang/Object;");
-                mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "invokeDynamicMacro",
-                        "(" + abi.execStateDesc() + abi.levelDesc() + "Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V", false);
-            }
-            case Callee.TagMacro tm -> {
-                mv.visitVarInsn(ALOAD, L_STATE);
-                mv.visitVarInsn(ALOAD, L_LEVEL);
-                emitConstDynamic(mv, c.pool.add(ci.macroDesc()), "Ljava/lang/Object;");
-                emitMacroArgsOrNull(c);
-                emitConstDynamic(mv, c.paramNamesConstId, "Ljava/lang/Object;");
-                mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "invokeTagMacro",
-                        "(" + abi.execStateDesc() + abi.levelDesc() + "Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V", false);
-            }
+        } else if (target instanceof Callee.DynamicMacro) {
+            mv.visitVarInsn(ALOAD, L_STATE);
+            mv.visitVarInsn(ALOAD, L_LEVEL);
+            emitConstDynamic(mv, c.pool.add(ci.macroDesc()), "Ljava/lang/Object;");
+            emitMacroArgsOrNull(c);
+            emitConstDynamic(mv, c.paramNamesConstId, "Ljava/lang/Object;");
+            mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "invokeDynamicMacro",
+                    "(" + abi.execStateDesc() + abi.levelDesc() + "Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V", false);
+        } else if (target instanceof Callee.TagMacro) {
+            mv.visitVarInsn(ALOAD, L_STATE);
+            mv.visitVarInsn(ALOAD, L_LEVEL);
+            emitConstDynamic(mv, c.pool.add(ci.macroDesc()), "Ljava/lang/Object;");
+            emitMacroArgsOrNull(c);
+            emitConstDynamic(mv, c.paramNamesConstId, "Ljava/lang/Object;");
+            mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "invokeTagMacro",
+                    "(" + abi.execStateDesc() + abi.levelDesc() + "Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V", false);
         }
         if (!ci.captureResult()) emitClearStateReturn(c);
     }
@@ -2888,135 +2848,135 @@ public final class McfBytecodeCompiler {
     private void emitExprAsInt(MethodEmitCtx c, Expr expr) {
         MethodVisitor mv = c.mv;
         if (expr == null) { mv.visitInsn(ICONST_0); return; }
-        switch (expr) {
-            case Expr.Const con -> pushInt(mv, con.asInt());
-            case Expr.MacroArg ma -> {
-                emitMacroArgsOrNull(c);
-                pushInt(mv, c.lf.paramIndex(ma.paramName()));
-                mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "macroArgAsInt", "([Ljava/lang/Object;I)I", false);
-            }
-            case Expr.Load ld -> emitLoadAsInt(c, ld.loc());
-            case Expr.HasState hs -> emitHasStateOntoStack(c, hs.loc());
-            case Expr.Unary u -> {
-                switch (u.op()) {
-                    case NEG -> {
-                        if (u.type() == ValueType.DOUBLE || u.operand().type() == ValueType.DOUBLE) {
-                            emitExprAsDouble(c, u.operand()); mv.visitInsn(DNEG); mv.visitInsn(D2I);
-                        } else if (u.type() == ValueType.FLOAT || u.operand().type() == ValueType.FLOAT) {
-                            emitExprAsFloat(c, u.operand()); mv.visitInsn(FNEG); mv.visitInsn(F2I);
-                        } else {
-                            emitExprAsInt(c, u.operand()); mv.visitInsn(INEG);
-                        }
-                    }
-                    case FLOOR, SCALE, TO_DOUBLE -> { emitExprAsDouble(c, u); mv.visitInsn(D2I); }
-                    case TO_FLOAT -> { emitExprAsFloat(c, u); mv.visitInsn(F2I); }
-                    case TO_INT -> {
-                        if (u.operand().type() == ValueType.DOUBLE) { emitExprAsDouble(c, u.operand()); mv.visitInsn(D2I); }
-                        else if (u.operand().type() == ValueType.FLOAT) { emitExprAsFloat(c, u.operand()); mv.visitInsn(F2I); }
-                        else emitExprAsInt(c, u.operand());
-                    }
-                    default -> emitExprAsBool(c, expr);
-                }
-            }
-            case Expr.Binary b -> {
-                if (b.op().isComparison() || b.op().isLogical()) {
-                    emitExprAsBool(c, b);
-                } else if (b.type() == ValueType.DOUBLE || b.lhs().type() == ValueType.DOUBLE || b.rhs().type() == ValueType.DOUBLE) {
-                    emitExprAsDouble(c, b);
-                    mv.visitInsn(D2I);
-                } else if (b.type() == ValueType.FLOAT || b.lhs().type() == ValueType.FLOAT || b.rhs().type() == ValueType.FLOAT) {
-                    emitExprAsFloat(c, b);
-                    mv.visitInsn(F2I);
-                } else {
-                    emitExprAsInt(c, b.lhs());
-                    emitExprAsInt(c, b.rhs());
-                    switch (b.op()) {
-                        case ADD -> mv.visitInsn(IADD);
-                        case SUB -> mv.visitInsn(ISUB);
-                        case MUL -> mv.visitInsn(IMUL);
-                        case FLOOR_DIV -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "floorDiv", "(II)I", false);
-                        case FLOOR_MOD -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "floorMod", "(II)I", false);
-                        case MIN -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "min", "(II)I", false);
-                        case MAX -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "max", "(II)I", false);
-                        case BIT_AND -> mv.visitInsn(IAND);
-                        case BIT_OR -> mv.visitInsn(IOR);
-                        default -> mv.visitInsn(IADD);
+        if (expr instanceof Expr.Const con) {
+            pushInt(mv, con.asInt());
+        } else if (expr instanceof Expr.MacroArg ma) {
+            emitMacroArgsOrNull(c);
+            pushInt(mv, c.lf.paramIndex(ma.paramName()));
+            mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "macroArgAsInt", "([Ljava/lang/Object;I)I", false);
+        } else if (expr instanceof Expr.Load ld) {
+            emitLoadAsInt(c, ld.loc());
+        } else if (expr instanceof Expr.HasState hs) {
+            emitHasStateOntoStack(c, hs.loc());
+        } else if (expr instanceof Expr.Unary u) {
+            switch (u.op()) {
+                case NEG -> {
+                    if (u.type() == ValueType.DOUBLE || u.operand().type() == ValueType.DOUBLE) {
+                        emitExprAsDouble(c, u.operand()); mv.visitInsn(DNEG); mv.visitInsn(D2I);
+                    } else if (u.type() == ValueType.FLOAT || u.operand().type() == ValueType.FLOAT) {
+                        emitExprAsFloat(c, u.operand()); mv.visitInsn(FNEG); mv.visitInsn(F2I);
+                    } else {
+                        emitExprAsInt(c, u.operand()); mv.visitInsn(INEG);
                     }
                 }
+                case FLOOR, SCALE, TO_DOUBLE -> { emitExprAsDouble(c, u); mv.visitInsn(D2I); }
+                case TO_FLOAT -> { emitExprAsFloat(c, u); mv.visitInsn(F2I); }
+                case TO_INT -> {
+                    if (u.operand().type() == ValueType.DOUBLE) { emitExprAsDouble(c, u.operand()); mv.visitInsn(D2I); }
+                    else if (u.operand().type() == ValueType.FLOAT) { emitExprAsFloat(c, u.operand()); mv.visitInsn(F2I); }
+                    else emitExprAsInt(c, u.operand());
+                }
+                default -> emitExprAsBool(c, expr);
             }
-            case Expr.LocalDir ld -> { emitLocalDirComponent(c, ld); mv.visitInsn(D2I); }
-            case Expr.Query q -> {
-                emitGenericOpDescCall(c, q.desc(), q.args());
-                convertStackType(mv, q.type(), ValueType.INT);
+        } else if (expr instanceof Expr.Binary b) {
+            if (b.op().isComparison() || b.op().isLogical()) {
+                emitExprAsBool(c, b);
+            } else if (b.type() == ValueType.DOUBLE || b.lhs().type() == ValueType.DOUBLE || b.rhs().type() == ValueType.DOUBLE) {
+                emitExprAsDouble(c, b);
+                mv.visitInsn(D2I);
+            } else if (b.type() == ValueType.FLOAT || b.lhs().type() == ValueType.FLOAT || b.rhs().type() == ValueType.FLOAT) {
+                emitExprAsFloat(c, b);
+                mv.visitInsn(F2I);
+            } else {
+                emitExprAsInt(c, b.lhs());
+                emitExprAsInt(c, b.rhs());
+                switch (b.op()) {
+                    case ADD -> mv.visitInsn(IADD);
+                    case SUB -> mv.visitInsn(ISUB);
+                    case MUL -> mv.visitInsn(IMUL);
+                    case FLOOR_DIV -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "floorDiv", "(II)I", false);
+                    case FLOOR_MOD -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "floorMod", "(II)I", false);
+                    case MIN -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "min", "(II)I", false);
+                    case MAX -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "max", "(II)I", false);
+                    case BIT_AND -> mv.visitInsn(IAND);
+                    case BIT_OR -> mv.visitInsn(IOR);
+                    default -> mv.visitInsn(IADD);
+                }
             }
-            default -> emitExprAsBool(c, expr);
+        } else if (expr instanceof Expr.LocalDir ld) {
+            emitLocalDirComponent(c, ld); mv.visitInsn(D2I);
+        } else if (expr instanceof Expr.Query q) {
+            emitGenericOpDescCall(c, q.desc(), q.args());
+            convertStackType(mv, q.type(), ValueType.INT);
+        } else {
+            emitExprAsBool(c, expr);
         }
     }
 
     private void emitExprAsDouble(MethodEmitCtx c, Expr expr) {
         MethodVisitor mv = c.mv;
         if (expr == null) { mv.visitInsn(DCONST_0); return; }
-        switch (expr) {
-            case Expr.Const con -> mv.visitLdcInsn(con.asDouble());
-            case Expr.MacroArg ma -> {
-                emitMacroArgsOrNull(c);
-                pushInt(mv, c.lf.paramIndex(ma.paramName()));
-                mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "macroArgAsDouble", "([Ljava/lang/Object;I)D", false);
-            }
-            case Expr.Load ld -> emitLoadAsDouble(c, ld.loc());
-            case Expr.HasState hs -> { emitHasStateOntoStack(c, hs.loc()); mv.visitInsn(I2D); }
-            case Expr.Unary u -> {
-                switch (u.op()) {
-                    case NEG -> { emitExprAsDouble(c, u.operand()); mv.visitInsn(DNEG); }
-                    case FLOOR -> {
-                        emitExprAsDouble(c, u.operand());
-                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "floor", "(D)D", false);
-                    }
-                    case SCALE -> {
-                        emitExprAsDouble(c, u.operand());
-                        mv.visitLdcInsn(u.factor());
-                        mv.visitInsn(DMUL);
-                    }
-                    case TO_DOUBLE -> {
-                        if (u.operand().type() == ValueType.INT || u.operand().type() == ValueType.BOOL) {
-                            emitExprAsInt(c, u.operand()); mv.visitInsn(I2D);
-                        } else if (u.operand().type() == ValueType.FLOAT) {
-                            emitExprAsFloat(c, u.operand()); mv.visitInsn(F2D);
-                        } else {
-                            emitExprAsDouble(c, u.operand());
-                        }
-                    }
-                    case TO_INT -> { emitExprAsInt(c, u); mv.visitInsn(I2D); }
-                    case TO_FLOAT -> { emitExprAsFloat(c, u); mv.visitInsn(F2D); }
-                    case NOT, IS_NULL, NOT_NULL -> { emitExprAsBool(c, u); mv.visitInsn(I2D); }
-                    default -> emitExprAsDouble(c, u.operand());
+        if (expr instanceof Expr.Const con) {
+            mv.visitLdcInsn(con.asDouble());
+        } else if (expr instanceof Expr.MacroArg ma) {
+            emitMacroArgsOrNull(c);
+            pushInt(mv, c.lf.paramIndex(ma.paramName()));
+            mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "macroArgAsDouble", "([Ljava/lang/Object;I)D", false);
+        } else if (expr instanceof Expr.Load ld) {
+            emitLoadAsDouble(c, ld.loc());
+        } else if (expr instanceof Expr.HasState hs) {
+            emitHasStateOntoStack(c, hs.loc()); mv.visitInsn(I2D);
+        } else if (expr instanceof Expr.Unary u) {
+            switch (u.op()) {
+                case NEG -> { emitExprAsDouble(c, u.operand()); mv.visitInsn(DNEG); }
+                case FLOOR -> {
+                    emitExprAsDouble(c, u.operand());
+                    mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "floor", "(D)D", false);
                 }
-            }
-            case Expr.Binary b -> {
-                if (b.op().isComparison() || b.op().isLogical()) {
-                    emitExprAsBool(c, b); mv.visitInsn(I2D);
-                } else if (b.op() == Expr.BinaryOp.FLOOR_DIV || b.op() == Expr.BinaryOp.FLOOR_MOD
-                        || b.op() == Expr.BinaryOp.BIT_AND || b.op() == Expr.BinaryOp.BIT_OR) {
-                    emitExprAsInt(c, b); mv.visitInsn(I2D);
-                } else {
-                    emitExprAsDouble(c, b.lhs());
-                    emitExprAsDouble(c, b.rhs());
-                    switch (b.op()) {
-                        case ADD -> mv.visitInsn(DADD);
-                        case SUB -> mv.visitInsn(DSUB);
-                        case MUL -> mv.visitInsn(DMUL);
-                        case MIN -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "min", "(DD)D", false);
-                        case MAX -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "max", "(DD)D", false);
-                        default -> mv.visitInsn(DADD);
+                case SCALE -> {
+                    emitExprAsDouble(c, u.operand());
+                    mv.visitLdcInsn(u.factor());
+                    mv.visitInsn(DMUL);
+                }
+                case TO_DOUBLE -> {
+                    if (u.operand().type() == ValueType.INT || u.operand().type() == ValueType.BOOL) {
+                        emitExprAsInt(c, u.operand()); mv.visitInsn(I2D);
+                    } else if (u.operand().type() == ValueType.FLOAT) {
+                        emitExprAsFloat(c, u.operand()); mv.visitInsn(F2D);
+                    } else {
+                        emitExprAsDouble(c, u.operand());
                     }
                 }
+                case TO_INT -> { emitExprAsInt(c, u); mv.visitInsn(I2D); }
+                case TO_FLOAT -> { emitExprAsFloat(c, u); mv.visitInsn(F2D); }
+                case NOT, IS_NULL, NOT_NULL -> { emitExprAsBool(c, u); mv.visitInsn(I2D); }
+                default -> emitExprAsDouble(c, u.operand());
             }
-            case Expr.LocalDir ld -> emitLocalDirComponent(c, ld);
-            case Expr.Query q -> {
-                emitGenericOpDescCall(c, q.desc(), q.args());
-                convertStackType(mv, q.type(), ValueType.DOUBLE);
+        } else if (expr instanceof Expr.Binary b) {
+            if (b.op().isComparison() || b.op().isLogical()) {
+                emitExprAsBool(c, b); mv.visitInsn(I2D);
+            } else if (b.op() == Expr.BinaryOp.FLOOR_DIV || b.op() == Expr.BinaryOp.FLOOR_MOD
+                    || b.op() == Expr.BinaryOp.BIT_AND || b.op() == Expr.BinaryOp.BIT_OR) {
+                emitExprAsInt(c, b); mv.visitInsn(I2D);
+            } else {
+                emitExprAsDouble(c, b.lhs());
+                emitExprAsDouble(c, b.rhs());
+                switch (b.op()) {
+                    case ADD -> mv.visitInsn(DADD);
+                    case SUB -> mv.visitInsn(DSUB);
+                    case MUL -> mv.visitInsn(DMUL);
+                    case MIN -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "min", "(DD)D", false);
+                    case MAX -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "max", "(DD)D", false);
+                    default -> mv.visitInsn(DADD);
+                }
             }
-            default -> { emitExprAsInt(c, expr); mv.visitInsn(I2D); }
+        } else if (expr instanceof Expr.LocalDir ld) {
+            emitLocalDirComponent(c, ld);
+        } else if (expr instanceof Expr.Query q) {
+            emitGenericOpDescCall(c, q.desc(), q.args());
+            convertStackType(mv, q.type(), ValueType.DOUBLE);
+        } else {
+            emitExprAsInt(c, expr); mv.visitInsn(I2D);
         }
     }
 
@@ -3069,57 +3029,57 @@ public final class McfBytecodeCompiler {
     private void emitExprAsFloat(MethodEmitCtx c, Expr expr) {
         MethodVisitor mv = c.mv;
         if (expr == null) { mv.visitInsn(FCONST_0); return; }
-        switch (expr) {
-            case Expr.Const con -> mv.visitLdcInsn(con.asFloat());
-            case Expr.MacroArg ma -> {
-                emitMacroArgsOrNull(c);
-                pushInt(mv, c.lf.paramIndex(ma.paramName()));
-                mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "macroArgAsFloat", "([Ljava/lang/Object;I)F", false);
-            }
-            case Expr.Load ld -> emitLoadAsFloat(c, ld.loc());
-            case Expr.HasState hs -> { emitHasStateOntoStack(c, hs.loc()); mv.visitInsn(I2F); }
-            case Expr.Unary u -> {
-                switch (u.op()) {
-                    case NEG -> { emitExprAsFloat(c, u.operand()); mv.visitInsn(FNEG); }
-                    case TO_FLOAT -> {
-                        if (u.operand().type() == ValueType.DOUBLE) { emitExprAsDouble(c, u.operand()); mv.visitInsn(D2F); }
-                        else if (u.operand().type() == ValueType.INT || u.operand().type() == ValueType.BOOL) {
-                            emitExprAsInt(c, u.operand()); mv.visitInsn(I2F);
-                        } else {
-                            emitExprAsFloat(c, u.operand());
-                        }
-                    }
-                    case TO_INT -> { emitExprAsInt(c, u); mv.visitInsn(I2F); }
-                    case FLOOR, SCALE, TO_DOUBLE -> { emitExprAsDouble(c, u); mv.visitInsn(D2F); }
-                    case NOT, IS_NULL, NOT_NULL -> { emitExprAsBool(c, u); mv.visitInsn(I2F); }
-                    default -> emitExprAsFloat(c, u.operand());
-                }
-            }
-            case Expr.Binary b -> {
-                if (b.op().isComparison() || b.op().isLogical()) {
-                    emitExprAsBool(c, b); mv.visitInsn(I2F);
-                } else if (b.op() == Expr.BinaryOp.FLOOR_DIV || b.op() == Expr.BinaryOp.FLOOR_MOD
-                        || b.op() == Expr.BinaryOp.BIT_AND || b.op() == Expr.BinaryOp.BIT_OR) {
-                    emitExprAsInt(c, b); mv.visitInsn(I2F);
-                } else {
-                    emitExprAsFloat(c, b.lhs());
-                    emitExprAsFloat(c, b.rhs());
-                    switch (b.op()) {
-                        case ADD -> mv.visitInsn(FADD);
-                        case SUB -> mv.visitInsn(FSUB);
-                        case MUL -> mv.visitInsn(FMUL);
-                        case MIN -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "min", "(FF)F", false);
-                        case MAX -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "max", "(FF)F", false);
-                        default -> mv.visitInsn(FADD);
+        if (expr instanceof Expr.Const con) {
+            mv.visitLdcInsn(con.asFloat());
+        } else if (expr instanceof Expr.MacroArg ma) {
+            emitMacroArgsOrNull(c);
+            pushInt(mv, c.lf.paramIndex(ma.paramName()));
+            mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "macroArgAsFloat", "([Ljava/lang/Object;I)F", false);
+        } else if (expr instanceof Expr.Load ld) {
+            emitLoadAsFloat(c, ld.loc());
+        } else if (expr instanceof Expr.HasState hs) {
+            emitHasStateOntoStack(c, hs.loc()); mv.visitInsn(I2F);
+        } else if (expr instanceof Expr.Unary u) {
+            switch (u.op()) {
+                case NEG -> { emitExprAsFloat(c, u.operand()); mv.visitInsn(FNEG); }
+                case TO_FLOAT -> {
+                    if (u.operand().type() == ValueType.DOUBLE) { emitExprAsDouble(c, u.operand()); mv.visitInsn(D2F); }
+                    else if (u.operand().type() == ValueType.INT || u.operand().type() == ValueType.BOOL) {
+                        emitExprAsInt(c, u.operand()); mv.visitInsn(I2F);
+                    } else {
+                        emitExprAsFloat(c, u.operand());
                     }
                 }
+                case TO_INT -> { emitExprAsInt(c, u); mv.visitInsn(I2F); }
+                case FLOOR, SCALE, TO_DOUBLE -> { emitExprAsDouble(c, u); mv.visitInsn(D2F); }
+                case NOT, IS_NULL, NOT_NULL -> { emitExprAsBool(c, u); mv.visitInsn(I2F); }
+                default -> emitExprAsFloat(c, u.operand());
             }
-            case Expr.LocalDir ld -> { emitLocalDirComponent(c, ld); mv.visitInsn(D2F); }
-            case Expr.Query q -> {
-                emitGenericOpDescCall(c, q.desc(), q.args());
-                convertStackType(mv, q.type(), ValueType.FLOAT);
+        } else if (expr instanceof Expr.Binary b) {
+            if (b.op().isComparison() || b.op().isLogical()) {
+                emitExprAsBool(c, b); mv.visitInsn(I2F);
+            } else if (b.op() == Expr.BinaryOp.FLOOR_DIV || b.op() == Expr.BinaryOp.FLOOR_MOD
+                    || b.op() == Expr.BinaryOp.BIT_AND || b.op() == Expr.BinaryOp.BIT_OR) {
+                emitExprAsInt(c, b); mv.visitInsn(I2F);
+            } else {
+                emitExprAsFloat(c, b.lhs());
+                emitExprAsFloat(c, b.rhs());
+                switch (b.op()) {
+                    case ADD -> mv.visitInsn(FADD);
+                    case SUB -> mv.visitInsn(FSUB);
+                    case MUL -> mv.visitInsn(FMUL);
+                    case MIN -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "min", "(FF)F", false);
+                    case MAX -> mv.visitMethodInsn(INVOKESTATIC, "java/lang/Math", "max", "(FF)F", false);
+                    default -> mv.visitInsn(FADD);
+                }
             }
-            default -> { emitExprAsDouble(c, expr); mv.visitInsn(D2F); }
+        } else if (expr instanceof Expr.LocalDir ld) {
+            emitLocalDirComponent(c, ld); mv.visitInsn(D2F);
+        } else if (expr instanceof Expr.Query q) {
+            emitGenericOpDescCall(c, q.desc(), q.args());
+            convertStackType(mv, q.type(), ValueType.FLOAT);
+        } else {
+            emitExprAsDouble(c, expr); mv.visitInsn(D2F);
         }
     }
 
@@ -3243,169 +3203,158 @@ public final class McfBytecodeCompiler {
 
     private void emitLoadAsInt(MethodEmitCtx c, StateLoc loc) {
         MethodVisitor mv = c.mv;
-        switch (loc) {
-            case StateLoc.Local l -> {
-                LocalSlotInfo info = c.layout.irLocals.get(l.id());
-                if (info == null) { mv.visitInsn(ICONST_0); return; }
-                switch (info.type()) {
-                    case INT, BOOL -> mv.visitVarInsn(ILOAD, info.jvmSlot());
-                    case FLOAT -> { mv.visitVarInsn(FLOAD, info.jvmSlot()); mv.visitInsn(F2I); }
-                    case DOUBLE -> { mv.visitVarInsn(DLOAD, info.jvmSlot()); mv.visitInsn(D2I); }
-                    default -> mv.visitInsn(ICONST_0);
-                }
+        if (loc instanceof StateLoc.Local l) {
+            LocalSlotInfo info = c.layout.irLocals.get(l.id());
+            if (info == null) { mv.visitInsn(ICONST_0); return; }
+            switch (info.type()) {
+                case INT, BOOL -> mv.visitVarInsn(ILOAD, info.jvmSlot());
+                case FLOAT -> { mv.visitVarInsn(FLOAD, info.jvmSlot()); mv.visitInsn(F2I); }
+                case DOUBLE -> { mv.visitVarInsn(DLOAD, info.jvmSlot()); mv.visitInsn(D2I); }
+                default -> mv.visitInsn(ICONST_0);
             }
-            case StateLoc.Ctx ctx -> {
-                switch (ctx.slot()) {
-                    case ANCHOR, FLAGS -> { mv.visitVarInsn(ILOAD, L_FLAGS); mv.visitInsn(ICONST_1); mv.visitInsn(IAND); }
-                    case X -> { mv.visitVarInsn(DLOAD, L_X); mv.visitInsn(D2I); }
-                    case Y -> { mv.visitVarInsn(DLOAD, L_Y); mv.visitInsn(D2I); }
-                    case Z -> { mv.visitVarInsn(DLOAD, L_Z); mv.visitInsn(D2I); }
-                    case YAW -> { mv.visitVarInsn(FLOAD, L_YAW); mv.visitInsn(F2I); }
-                    case PITCH -> { mv.visitVarInsn(FLOAD, L_PITCH); mv.visitInsn(F2I); }
-                    default -> mv.visitInsn(ICONST_0);
-                }
+        } else if (loc instanceof StateLoc.Ctx ctx) {
+            switch (ctx.slot()) {
+                case ANCHOR, FLAGS -> { mv.visitVarInsn(ILOAD, L_FLAGS); mv.visitInsn(ICONST_1); mv.visitInsn(IAND); }
+                case X -> { mv.visitVarInsn(DLOAD, L_X); mv.visitInsn(D2I); }
+                case Y -> { mv.visitVarInsn(DLOAD, L_Y); mv.visitInsn(D2I); }
+                case Z -> { mv.visitVarInsn(DLOAD, L_Z); mv.visitInsn(D2I); }
+                case YAW -> { mv.visitVarInsn(FLOAD, L_YAW); mv.visitInsn(F2I); }
+                case PITCH -> { mv.visitVarInsn(FLOAD, L_PITCH); mv.visitInsn(F2I); }
+                default -> mv.visitInsn(ICONST_0);
             }
-            case StateLoc.EntityField ef -> {
-                switch (ef.field()) {
-                    case POS_X, POS_Y, POS_Z -> { emitLoadAsDouble(c, ef); mv.visitInsn(D2I); }
-                    case ROT_YAW, ROT_PITCH -> { emitLoadAsFloat(c, ef); mv.visitInsn(F2I); }
-                    default -> mv.visitInsn(ICONST_0);
-                }
+        } else if (loc instanceof StateLoc.EntityField ef) {
+            switch (ef.field()) {
+                case POS_X, POS_Y, POS_Z -> { emitLoadAsDouble(c, ef); mv.visitInsn(D2I); }
+                case ROT_YAW, ROT_PITCH -> { emitLoadAsFloat(c, ef); mv.visitInsn(F2I); }
+                default -> mv.visitInsn(ICONST_0);
             }
-            case StateLoc.Score sc -> {
-                int pIdx = c.lf.promotedIndexOf(sc.slot());
-                if (pIdx >= 0) mv.visitVarInsn(ILOAD, c.layout.promotedSlot(pIdx));
-                else emitReadScoreSlot(c, sc.slot());
-            }
-            default -> mv.visitInsn(ICONST_0);
+        } else if (loc instanceof StateLoc.Score sc) {
+            int pIdx = c.lf.promotedIndexOf(sc.slot());
+            if (pIdx >= 0) mv.visitVarInsn(ILOAD, c.layout.promotedSlot(pIdx));
+            else emitReadScoreSlot(c, sc.slot());
+        } else {
+            mv.visitInsn(ICONST_0);
         }
     }
 
     private void emitLoadAsDouble(MethodEmitCtx c, StateLoc loc) {
         MethodVisitor mv = c.mv;
-        switch (loc) {
-            case StateLoc.Local l -> {
-                LocalSlotInfo info = c.layout.irLocals.get(l.id());
-                if (info == null) { mv.visitInsn(DCONST_0); return; }
-                switch (info.type()) {
-                    case DOUBLE -> mv.visitVarInsn(DLOAD, info.jvmSlot());
-                    case FLOAT -> { mv.visitVarInsn(FLOAD, info.jvmSlot()); mv.visitInsn(F2D); }
-                    case INT, BOOL -> { mv.visitVarInsn(ILOAD, info.jvmSlot()); mv.visitInsn(I2D); }
-                    default -> mv.visitInsn(DCONST_0);
-                }
+        if (loc instanceof StateLoc.Local l) {
+            LocalSlotInfo info = c.layout.irLocals.get(l.id());
+            if (info == null) { mv.visitInsn(DCONST_0); return; }
+            switch (info.type()) {
+                case DOUBLE -> mv.visitVarInsn(DLOAD, info.jvmSlot());
+                case FLOAT -> { mv.visitVarInsn(FLOAD, info.jvmSlot()); mv.visitInsn(F2D); }
+                case INT, BOOL -> { mv.visitVarInsn(ILOAD, info.jvmSlot()); mv.visitInsn(I2D); }
+                default -> mv.visitInsn(DCONST_0);
             }
-            case StateLoc.Ctx ctx -> {
-                switch (ctx.slot()) {
-                    case X -> mv.visitVarInsn(DLOAD, L_X);
-                    case Y -> mv.visitVarInsn(DLOAD, L_Y);
-                    case Z -> mv.visitVarInsn(DLOAD, L_Z);
-                    case YAW -> { mv.visitVarInsn(FLOAD, L_YAW); mv.visitInsn(F2D); }
-                    case PITCH -> { mv.visitVarInsn(FLOAD, L_PITCH); mv.visitInsn(F2D); }
-                    case ANCHOR, FLAGS -> { mv.visitVarInsn(ILOAD, L_FLAGS); mv.visitInsn(ICONST_1); mv.visitInsn(IAND); mv.visitInsn(I2D); }
-                    default -> mv.visitInsn(DCONST_0);
-                }
+        } else if (loc instanceof StateLoc.Ctx ctx) {
+            switch (ctx.slot()) {
+                case X -> mv.visitVarInsn(DLOAD, L_X);
+                case Y -> mv.visitVarInsn(DLOAD, L_Y);
+                case Z -> mv.visitVarInsn(DLOAD, L_Z);
+                case YAW -> { mv.visitVarInsn(FLOAD, L_YAW); mv.visitInsn(F2D); }
+                case PITCH -> { mv.visitVarInsn(FLOAD, L_PITCH); mv.visitInsn(F2D); }
+                case ANCHOR, FLAGS -> { mv.visitVarInsn(ILOAD, L_FLAGS); mv.visitInsn(ICONST_1); mv.visitInsn(IAND); mv.visitInsn(I2D); }
+                default -> mv.visitInsn(DCONST_0);
             }
-            case StateLoc.EntityField ef -> {
-                if (ef.field() == EntityFieldId.ROT_YAW || ef.field() == EntityFieldId.ROT_PITCH) {
-                    emitLoadAsFloat(c, ef);
-                    mv.visitInsn(F2D);
-                    return;
-                }
-                emitPushDirectEntityRef(c, ef.entity());
-                String getter = switch (ef.field()) {
-                    case POS_X -> "getEntityX";
-                    case POS_Y -> "getEntityY";
-                    case POS_Z -> "getEntityZ";
-                    default -> null;
-                };
-                if (getter != null) {
-                    mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), getter, "(" + abi.entityDesc() + ")D", false);
-                } else {
-                    mv.visitInsn(POP); mv.visitInsn(DCONST_0);
-                }
+        } else if (loc instanceof StateLoc.EntityField ef) {
+            if (ef.field() == EntityFieldId.ROT_YAW || ef.field() == EntityFieldId.ROT_PITCH) {
+                emitLoadAsFloat(c, ef);
+                mv.visitInsn(F2D);
+                return;
             }
-            case StateLoc.Score sc -> { emitLoadAsInt(c, sc); mv.visitInsn(I2D); }
-            default -> mv.visitInsn(DCONST_0);
+            emitPushDirectEntityRef(c, ef.entity());
+            String getter = switch (ef.field()) {
+                case POS_X -> "getEntityX";
+                case POS_Y -> "getEntityY";
+                case POS_Z -> "getEntityZ";
+                default -> null;
+            };
+            if (getter != null) {
+                mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), getter, "(" + abi.entityDesc() + ")D", false);
+            } else {
+                mv.visitInsn(POP); mv.visitInsn(DCONST_0);
+            }
+        } else if (loc instanceof StateLoc.Score sc) {
+            emitLoadAsInt(c, sc); mv.visitInsn(I2D);
+        } else {
+            mv.visitInsn(DCONST_0);
         }
     }
 
     private void emitLoadAsFloat(MethodEmitCtx c, StateLoc loc) {
         MethodVisitor mv = c.mv;
-        switch (loc) {
-            case StateLoc.Local l -> {
-                LocalSlotInfo info = c.layout.irLocals.get(l.id());
-                if (info == null) { mv.visitInsn(FCONST_0); return; }
-                switch (info.type()) {
-                    case FLOAT -> mv.visitVarInsn(FLOAD, info.jvmSlot());
-                    case DOUBLE -> { mv.visitVarInsn(DLOAD, info.jvmSlot()); mv.visitInsn(D2F); }
-                    case INT, BOOL -> { mv.visitVarInsn(ILOAD, info.jvmSlot()); mv.visitInsn(I2F); }
-                    default -> mv.visitInsn(FCONST_0);
-                }
+        if (loc instanceof StateLoc.Local l) {
+            LocalSlotInfo info = c.layout.irLocals.get(l.id());
+            if (info == null) { mv.visitInsn(FCONST_0); return; }
+            switch (info.type()) {
+                case FLOAT -> mv.visitVarInsn(FLOAD, info.jvmSlot());
+                case DOUBLE -> { mv.visitVarInsn(DLOAD, info.jvmSlot()); mv.visitInsn(D2F); }
+                case INT, BOOL -> { mv.visitVarInsn(ILOAD, info.jvmSlot()); mv.visitInsn(I2F); }
+                default -> mv.visitInsn(FCONST_0);
             }
-            case StateLoc.Ctx ctx -> {
-                switch (ctx.slot()) {
-                    case YAW -> mv.visitVarInsn(FLOAD, L_YAW);
-                    case PITCH -> mv.visitVarInsn(FLOAD, L_PITCH);
-                    case X -> { mv.visitVarInsn(DLOAD, L_X); mv.visitInsn(D2F); }
-                    case Y -> { mv.visitVarInsn(DLOAD, L_Y); mv.visitInsn(D2F); }
-                    case Z -> { mv.visitVarInsn(DLOAD, L_Z); mv.visitInsn(D2F); }
-                    case ANCHOR, FLAGS -> { mv.visitVarInsn(ILOAD, L_FLAGS); mv.visitInsn(ICONST_1); mv.visitInsn(IAND); mv.visitInsn(I2F); }
-                    default -> mv.visitInsn(FCONST_0);
-                }
+        } else if (loc instanceof StateLoc.Ctx ctx) {
+            switch (ctx.slot()) {
+                case YAW -> mv.visitVarInsn(FLOAD, L_YAW);
+                case PITCH -> mv.visitVarInsn(FLOAD, L_PITCH);
+                case X -> { mv.visitVarInsn(DLOAD, L_X); mv.visitInsn(D2F); }
+                case Y -> { mv.visitVarInsn(DLOAD, L_Y); mv.visitInsn(D2F); }
+                case Z -> { mv.visitVarInsn(DLOAD, L_Z); mv.visitInsn(D2F); }
+                case ANCHOR, FLAGS -> { mv.visitVarInsn(ILOAD, L_FLAGS); mv.visitInsn(ICONST_1); mv.visitInsn(IAND); mv.visitInsn(I2F); }
+                default -> mv.visitInsn(FCONST_0);
             }
-            case StateLoc.EntityField ef -> {
-                if (ef.field() == EntityFieldId.POS_X || ef.field() == EntityFieldId.POS_Y || ef.field() == EntityFieldId.POS_Z) {
-                    emitLoadAsDouble(c, ef);
-                    mv.visitInsn(D2F);
-                    return;
-                }
-                if (ef.field() == EntityFieldId.ROT_YAW || ef.field() == EntityFieldId.ROT_PITCH) {
-                    emitPushDirectEntityRef(c, ef.entity());
-                    String getter = ef.field() == EntityFieldId.ROT_YAW ? "getEntityYaw" : "getEntityPitch";
-                    mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), getter, "(" + abi.entityDesc() + ")F", false);
-                } else {
-                    mv.visitInsn(FCONST_0);
-                }
+        } else if (loc instanceof StateLoc.EntityField ef) {
+            if (ef.field() == EntityFieldId.POS_X || ef.field() == EntityFieldId.POS_Y || ef.field() == EntityFieldId.POS_Z) {
+                emitLoadAsDouble(c, ef);
+                mv.visitInsn(D2F);
+                return;
             }
-            case StateLoc.Score sc -> { emitLoadAsInt(c, sc); mv.visitInsn(I2F); }
-            default -> mv.visitInsn(FCONST_0);
+            if (ef.field() == EntityFieldId.ROT_YAW || ef.field() == EntityFieldId.ROT_PITCH) {
+                emitPushDirectEntityRef(c, ef.entity());
+                String getter = ef.field() == EntityFieldId.ROT_YAW ? "getEntityYaw" : "getEntityPitch";
+                mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), getter, "(" + abi.entityDesc() + ")F", false);
+            } else {
+                mv.visitInsn(FCONST_0);
+            }
+        } else if (loc instanceof StateLoc.Score sc) {
+            emitLoadAsInt(c, sc); mv.visitInsn(I2F);
+        } else {
+            mv.visitInsn(FCONST_0);
         }
     }
 
     private void emitHasStateOntoStack(MethodEmitCtx c, StateLoc loc) {
         MethodVisitor mv = c.mv;
-        switch (loc) {
-            case StateLoc.Score sc -> {
-                int pIdx = c.lf.promotedIndexOf(sc.slot());
-                if (pIdx >= 0) {
-                    Label yes = new Label(), done = new Label();
-                    mv.visitVarInsn(LLOAD, c.layout.presentMask);
-                    mv.visitLdcInsn(1L << pIdx); mv.visitInsn(LAND); mv.visitInsn(LCONST_0); mv.visitInsn(LCMP);
-                    mv.visitJumpInsn(IFNE, yes);
-                    mv.visitInsn(ICONST_0); mv.visitJumpInsn(GOTO, done);
-                    mv.visitLabel(yes); mv.visitInsn(ICONST_1);
-                    mv.visitLabel(done);
-                } else {
-                    emitHasScoreSlot(c, sc.slot());
-                }
+        if (loc instanceof StateLoc.Score sc) {
+            int pIdx = c.lf.promotedIndexOf(sc.slot());
+            if (pIdx >= 0) {
+                Label yes = new Label(), done = new Label();
+                mv.visitVarInsn(LLOAD, c.layout.presentMask);
+                mv.visitLdcInsn(1L << pIdx); mv.visitInsn(LAND); mv.visitInsn(LCONST_0); mv.visitInsn(LCMP);
+                mv.visitJumpInsn(IFNE, yes);
+                mv.visitInsn(ICONST_0); mv.visitJumpInsn(GOTO, done);
+                mv.visitLabel(yes); mv.visitInsn(ICONST_1);
+                mv.visitLabel(done);
+            } else {
+                emitHasScoreSlot(c, sc.slot());
             }
-            case StateLoc.Storage st -> {
-                mv.visitVarInsn(ALOAD, L_LEVEL);
-                emitConstDynamic(mv, c.pool.add(st.ns()), "Ljava/lang/Object;");
-                emitConstDynamic(mv, c.pool.add(st.path()), "Ljava/lang/Object;");
-                mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "storageExists",
-                        "(" + abi.levelDesc() + "Ljava/lang/Object;Ljava/lang/Object;)Z", false);
-            }
-            case StateLoc.EntityPath ep -> {
-                mv.visitVarInsn(ALOAD, L_LEVEL);
-                mv.visitVarInsn(ALOAD, L_EXECUTOR);
-                mv.visitVarInsn(DLOAD, L_X); mv.visitVarInsn(DLOAD, L_Y); mv.visitVarInsn(DLOAD, L_Z);
-                emitConstDynamic(mv, c.pool.add(ep.entity()), "Ljava/lang/Object;");
-                emitConstDynamic(mv, c.pool.add(ep.path()), "Ljava/lang/Object;");
-                mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "entityDataExists",
-                        "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;Ljava/lang/Object;)Z", false);
-            }
-            default -> mv.visitInsn(ICONST_1);
+        } else if (loc instanceof StateLoc.Storage st) {
+            mv.visitVarInsn(ALOAD, L_LEVEL);
+            emitConstDynamic(mv, c.pool.add(st.ns()), "Ljava/lang/Object;");
+            emitConstDynamic(mv, c.pool.add(st.path()), "Ljava/lang/Object;");
+            mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "storageExists",
+                    "(" + abi.levelDesc() + "Ljava/lang/Object;Ljava/lang/Object;)Z", false);
+        } else if (loc instanceof StateLoc.EntityPath ep) {
+            mv.visitVarInsn(ALOAD, L_LEVEL);
+            mv.visitVarInsn(ALOAD, L_EXECUTOR);
+            mv.visitVarInsn(DLOAD, L_X); mv.visitVarInsn(DLOAD, L_Y); mv.visitVarInsn(DLOAD, L_Z);
+            emitConstDynamic(mv, c.pool.add(ep.entity()), "Ljava/lang/Object;");
+            emitConstDynamic(mv, c.pool.add(ep.path()), "Ljava/lang/Object;");
+            mv.visitMethodInsn(INVOKESTATIC, abi.runtimeOpsOwner(), "entityDataExists",
+                    "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;Ljava/lang/Object;)Z", false);
+        } else {
+            mv.visitInsn(ICONST_1);
         }
     }
 
@@ -3475,43 +3424,40 @@ public final class McfBytecodeCompiler {
 
     private static void collectExprLocals(Expr e, Set<Integer> out) {
         if (e == null) return;
-        switch (e) {
-            case Expr.Load ld -> {
-                if (ld.loc() instanceof StateLoc.Local l) out.add(l.id());
-                else collectLocLocals(ld.loc(), out);
-            }
-            case Expr.HasState hs -> {
-                if (hs.loc() instanceof StateLoc.Local l) out.add(l.id());
-                else collectLocLocals(hs.loc(), out);
-            }
-            case Expr.Const con -> { if (con.value() instanceof EntityRef.EntityLocal el) out.add(el.localIndex()); }
-            case Expr.Unary u -> collectExprLocals(u.operand(), out);
-            case Expr.Binary b -> { collectExprLocals(b.lhs(), out); collectExprLocals(b.rhs(), out); }
-            case Expr.InRange ir -> collectExprLocals(ir.value(), out);
-            case Expr.LocalDir ld -> {
-                collectExprLocals(ld.yaw(), out); collectExprLocals(ld.pitch(), out);
-                collectExprLocals(ld.lx(), out); collectExprLocals(ld.ly(), out); collectExprLocals(ld.lz(), out);
-            }
-            case Expr.Vec3 v -> { collectExprLocals(v.x(), out); collectExprLocals(v.y(), out); collectExprLocals(v.z(), out); }
-            case Expr.NbtTemplate nt -> collectNbtExprLocals(nt.template(), out);
-            case Expr.Query q -> { for (Expr a : q.args()) collectExprLocals(a, out); }
-            default -> {}
+        if (e instanceof Expr.Load ld) {
+            if (ld.loc() instanceof StateLoc.Local l) out.add(l.id());
+            else collectLocLocals(ld.loc(), out);
+        } else if (e instanceof Expr.HasState hs) {
+            if (hs.loc() instanceof StateLoc.Local l) out.add(l.id());
+            else collectLocLocals(hs.loc(), out);
+        } else if (e instanceof Expr.Const con) {
+            if (con.value() instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
+        } else if (e instanceof Expr.Unary u) {
+            collectExprLocals(u.operand(), out);
+        } else if (e instanceof Expr.Binary b) {
+            collectExprLocals(b.lhs(), out); collectExprLocals(b.rhs(), out);
+        } else if (e instanceof Expr.InRange ir) {
+            collectExprLocals(ir.value(), out);
+        } else if (e instanceof Expr.LocalDir ld) {
+            collectExprLocals(ld.yaw(), out); collectExprLocals(ld.pitch(), out);
+            collectExprLocals(ld.lx(), out); collectExprLocals(ld.ly(), out); collectExprLocals(ld.lz(), out);
+        } else if (e instanceof Expr.Vec3 v) {
+            collectExprLocals(v.x(), out); collectExprLocals(v.y(), out); collectExprLocals(v.z(), out);
+        } else if (e instanceof Expr.NbtTemplate nt) {
+            collectNbtExprLocals(nt.template(), out);
+        } else if (e instanceof Expr.Query q) {
+            for (Expr a : q.args()) collectExprLocals(a, out);
         }
     }
 
     private static void collectNbtExprLocals(NbtValueExpr expr, Set<Integer> out) {
         if (expr == null) return;
-        switch (expr) {
-            case NbtValueExpr.FromEntity fe -> {
-                if (fe.target() instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
-            }
-            case NbtValueExpr.MacroTemplateCompound c -> {
-                for (NbtValueExpr v : c.entries().values()) collectNbtExprLocals(v, out);
-            }
-            case NbtValueExpr.MacroTemplateList l -> {
-                for (NbtValueExpr v : l.elements()) collectNbtExprLocals(v, out);
-            }
-            default -> {}
+        if (expr instanceof NbtValueExpr.FromEntity fe) {
+            if (fe.target() instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
+        } else if (expr instanceof NbtValueExpr.MacroTemplateCompound c) {
+            for (NbtValueExpr v : c.entries().values()) collectNbtExprLocals(v, out);
+        } else if (expr instanceof NbtValueExpr.MacroTemplateList l) {
+            for (NbtValueExpr v : l.elements()) collectNbtExprLocals(v, out);
         }
     }
 

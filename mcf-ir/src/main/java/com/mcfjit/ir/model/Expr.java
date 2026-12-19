@@ -258,46 +258,38 @@ public sealed interface Expr permits
     // ---- Structural traversal & smart constructors ----
 
     default Expr mapChildren(UnaryOperator<Expr> fn) {
-        return switch (this) {
-            case Const c -> c;
-            case Load l -> l;
-            case HasState h -> h;
-            case MacroArg m -> m;
-            case NbtTemplate n -> n;
-            case Unary u -> {
-                Expr no = fn.apply(u.operand());
-                yield no == u.operand() ? u : new Unary(u.op(), no, u.factor(), u.type());
+        if (this instanceof Const || this instanceof Load || this instanceof HasState
+                || this instanceof MacroArg || this instanceof NbtTemplate) {
+            return this;
+        } else if (this instanceof Unary u) {
+            Expr no = fn.apply(u.operand());
+            return no == u.operand() ? u : new Unary(u.op(), no, u.factor(), u.type());
+        } else if (this instanceof Binary b) {
+            Expr nl = fn.apply(b.lhs());
+            Expr nr = fn.apply(b.rhs());
+            return (nl == b.lhs() && nr == b.rhs()) ? b : new Binary(b.op(), nl, nr, b.type());
+        } else if (this instanceof InRange ir) {
+            Expr nv = fn.apply(ir.value());
+            return nv == ir.value() ? ir : new InRange(nv, ir.range());
+        } else if (this instanceof LocalDir ld) {
+            Expr ny = fn.apply(ld.yaw()), np = fn.apply(ld.pitch());
+            Expr nlx = fn.apply(ld.lx()), nly = fn.apply(ld.ly()), nlz = fn.apply(ld.lz());
+            return (ny == ld.yaw() && np == ld.pitch() && nlx == ld.lx() && nly == ld.ly() && nlz == ld.lz())
+                    ? ld : new LocalDir(ld.axis(), ny, np, nlx, nly, nlz);
+        } else if (this instanceof Vec3 v) {
+            Expr nx = fn.apply(v.x()), ny = fn.apply(v.y()), nz = fn.apply(v.z());
+            return (nx == v.x() && ny == v.y() && nz == v.z()) ? v : new Vec3(nx, ny, nz);
+        } else if (this instanceof Query q) {
+            List<Expr> mapped = new ArrayList<>(q.args().size());
+            boolean changed = false;
+            for (Expr a : q.args()) {
+                Expr na = fn.apply(a);
+                if (na != a) changed = true;
+                mapped.add(na);
             }
-            case Binary b -> {
-                Expr nl = fn.apply(b.lhs());
-                Expr nr = fn.apply(b.rhs());
-                yield (nl == b.lhs() && nr == b.rhs()) ? b : new Binary(b.op(), nl, nr, b.type());
-            }
-            case InRange ir -> {
-                Expr nv = fn.apply(ir.value());
-                yield nv == ir.value() ? ir : new InRange(nv, ir.range());
-            }
-            case LocalDir ld -> {
-                Expr ny = fn.apply(ld.yaw()), np = fn.apply(ld.pitch());
-                Expr nlx = fn.apply(ld.lx()), nly = fn.apply(ld.ly()), nlz = fn.apply(ld.lz());
-                yield (ny == ld.yaw() && np == ld.pitch() && nlx == ld.lx() && nly == ld.ly() && nlz == ld.lz())
-                        ? ld : new LocalDir(ld.axis(), ny, np, nlx, nly, nlz);
-            }
-            case Vec3 v -> {
-                Expr nx = fn.apply(v.x()), ny = fn.apply(v.y()), nz = fn.apply(v.z());
-                yield (nx == v.x() && ny == v.y() && nz == v.z()) ? v : new Vec3(nx, ny, nz);
-            }
-            case Query q -> {
-                List<Expr> mapped = new ArrayList<>(q.args().size());
-                boolean changed = false;
-                for (Expr a : q.args()) {
-                    Expr na = fn.apply(a);
-                    if (na != a) changed = true;
-                    mapped.add(na);
-                }
-                yield changed ? new Query(q.desc(), mapped) : q;
-            }
-        };
+            return changed ? new Query(q.desc(), mapped) : q;
+        }
+        throw new IllegalStateException("Unhandled Expr: " + this);
     }
 
     /**
@@ -306,35 +298,37 @@ public sealed interface Expr permits
      */
     static boolean mayHaveSideEffects(Expr expr) {
         if (expr == null) return false;
-        return switch (expr) {
-            case Const ignored -> false;
-            case MacroArg ignored -> false;
-            case Load ignored -> false;
-            case HasState ignored -> false;
-            case NbtTemplate ignored -> false;
-            case Unary u -> mayHaveSideEffects(u.operand());
-            case Binary b -> mayHaveSideEffects(b.lhs()) || mayHaveSideEffects(b.rhs());
-            case InRange ir -> mayHaveSideEffects(ir.value());
-            case LocalDir ld -> mayHaveSideEffects(ld.yaw()) || mayHaveSideEffects(ld.pitch())
+        if (expr instanceof Const || expr instanceof MacroArg || expr instanceof Load
+                || expr instanceof HasState || expr instanceof NbtTemplate) {
+            return false;
+        } else if (expr instanceof Unary u) {
+            return mayHaveSideEffects(u.operand());
+        } else if (expr instanceof Binary b) {
+            return mayHaveSideEffects(b.lhs()) || mayHaveSideEffects(b.rhs());
+        } else if (expr instanceof InRange ir) {
+            return mayHaveSideEffects(ir.value());
+        } else if (expr instanceof LocalDir ld) {
+            return mayHaveSideEffects(ld.yaw()) || mayHaveSideEffects(ld.pitch())
                     || mayHaveSideEffects(ld.lx()) || mayHaveSideEffects(ld.ly()) || mayHaveSideEffects(ld.lz());
-            case Vec3 v -> mayHaveSideEffects(v.x()) || mayHaveSideEffects(v.y()) || mayHaveSideEffects(v.z());
-            case Query q -> {
-                OpDesc d = q.desc();
-                if (d.isImpureRng()
-                        || d.category() == OpDesc.OpCategory.ACTION
-                        || d.category() == OpDesc.OpCategory.OPAQUE
-                        || d.category() == OpDesc.OpCategory.MACRO_TEMPLATE
-                        || d.name().equals("query.predicate_eval")
-                        || d.name().equals("query.predicate_eval_inline")
-                        || d.name().equals("query.call_function")) {
-                    yield true;
-                }
-                for (Expr a : q.args()) {
-                    if (mayHaveSideEffects(a)) yield true;
-                }
-                yield false;
+        } else if (expr instanceof Vec3 v) {
+            return mayHaveSideEffects(v.x()) || mayHaveSideEffects(v.y()) || mayHaveSideEffects(v.z());
+        } else if (expr instanceof Query q) {
+            OpDesc d = q.desc();
+            if (d.isImpureRng()
+                    || d.category() == OpDesc.OpCategory.ACTION
+                    || d.category() == OpDesc.OpCategory.OPAQUE
+                    || d.category() == OpDesc.OpCategory.MACRO_TEMPLATE
+                    || d.name().equals("query.predicate_eval")
+                    || d.name().equals("query.predicate_eval_inline")
+                    || d.name().equals("query.call_function")) {
+                return true;
             }
-        };
+            for (Expr a : q.args()) {
+                if (mayHaveSideEffects(a)) return true;
+            }
+            return false;
+        }
+        throw new IllegalStateException("Unhandled Expr: " + expr);
     }
 
     static Expr not(Expr e) {

@@ -2,6 +2,9 @@ package com.mcfjit.ir.parser;
 
 import com.mcfjit.ir.analysis.EffectAnalyzer;
 import com.mcfjit.ir.analysis.EffectSummary;
+import com.mcfjit.ir.analysis.EntityEffect;
+import com.mcfjit.ir.analysis.ScoreEffect;
+import com.mcfjit.ir.analysis.StorageEffect;
 import com.mcfjit.ir.model.*;
 
 import java.io.IOException;
@@ -564,7 +567,7 @@ public final class McFunctionParser {
         if (action.equals("display")) {
             if (isMacroLine && containsMacroVar(raw)) return List.of(makeFallback(raw, line, isMacroLine));
             if (t.size() >= 6 && (t.get(3).equals("name") || t.get(3).equals("numberformat"))) {
-                return List.of(new IrOp.Intrinsic(OpRegistry.SCORE_DISPLAY, List.of(Expr.Const.ofString(raw)), -1, line));
+                return annotatedCmd(raw, OpRegistry.computeVisualAudioEffect(VisualAudioKind.TELLRAW, raw, false), false, line);
             }
             return List.of(makeFallback(raw, line, isMacroLine));
         }
@@ -1842,25 +1845,23 @@ public final class McFunctionParser {
     }
 
     private static Expr nbtExprToExpr(EntityFieldId field, NbtValueExpr expr) {
-        return switch (expr) {
-            case NbtValueExpr.Literal lit -> nbtToExpr(field, lit.value());
-            case NbtValueExpr.MacroParam mp -> new Expr.MacroArg(mp.paramName(), fieldValueType(field));
-            case NbtValueExpr.MacroTemplateList ml -> {
-                if (ml.elements().size() == 3 && (field == EntityFieldId.POS_XYZ || field == EntityFieldId.MOTION_XYZ
-                        || field == EntityFieldId.DISPLAY_TRANSFORMATION)) {
-                    Expr vx = nbtExprToExpr(EntityFieldId.POS_X, ml.elements().get(0));
-                    Expr vy = nbtExprToExpr(EntityFieldId.POS_Y, ml.elements().get(1));
-                    Expr vz = nbtExprToExpr(EntityFieldId.POS_Z, ml.elements().get(2));
-                    if (vx != null && vy != null && vz != null) {
-                        yield new Expr.Vec3(vx, vy, vz);
-                    }
+        if (expr instanceof NbtValueExpr.Literal lit) return nbtToExpr(field, lit.value());
+        if (expr instanceof NbtValueExpr.MacroParam mp) return new Expr.MacroArg(mp.paramName(), fieldValueType(field));
+        if (expr instanceof NbtValueExpr.MacroTemplateList ml) {
+            if (ml.elements().size() == 3 && (field == EntityFieldId.POS_XYZ || field == EntityFieldId.MOTION_XYZ
+                    || field == EntityFieldId.DISPLAY_TRANSFORMATION)) {
+                Expr vx = nbtExprToExpr(EntityFieldId.POS_X, ml.elements().get(0));
+                Expr vy = nbtExprToExpr(EntityFieldId.POS_Y, ml.elements().get(1));
+                Expr vz = nbtExprToExpr(EntityFieldId.POS_Z, ml.elements().get(2));
+                if (vx != null && vy != null && vz != null) {
+                    return new Expr.Vec3(vx, vy, vz);
                 }
-                // Group 1 fix: 2-element Rotation & 16-element transformation macro lists!
-                yield new Expr.NbtTemplate(ml);
             }
-            case NbtValueExpr.MacroTemplateCompound mc -> new Expr.NbtTemplate(mc);
-            default -> null;
-        };
+            // Group 1 fix: 2-element Rotation & 16-element transformation macro lists!
+            return new Expr.NbtTemplate(ml);
+        }
+        if (expr instanceof NbtValueExpr.MacroTemplateCompound mc) return new Expr.NbtTemplate(mc);
+        return null;
     }
 
     private List<IrOp> parseTeleport(
@@ -2155,16 +2156,14 @@ public final class McFunctionParser {
     }
 
     private static Expr literalNbtToArgExpr(NbtValue v) {
-        return switch (v) {
-            case NbtValue.NbtInt i -> Expr.Const.ofInt(i.value());
-            case NbtValue.NbtByte b -> Expr.Const.ofInt(b.value());
-            case NbtValue.NbtShort s -> Expr.Const.ofInt(s.value());
-            case NbtValue.NbtLong l -> Expr.Const.ofInt((int) l.value());
-            case NbtValue.NbtDouble d -> Expr.Const.ofDouble(d.value());
-            case NbtValue.NbtFloat f -> Expr.Const.ofDouble(f.value());
-            case NbtValue.NbtString s -> Expr.Const.ofString(s.value());
-            default -> Expr.Const.ofNbt(v);
-        };
+        if (v instanceof NbtValue.NbtInt i) return Expr.Const.ofInt(i.value());
+        if (v instanceof NbtValue.NbtByte b) return Expr.Const.ofInt(b.value());
+        if (v instanceof NbtValue.NbtShort s) return Expr.Const.ofInt(s.value());
+        if (v instanceof NbtValue.NbtLong l) return Expr.Const.ofInt((int) l.value());
+        if (v instanceof NbtValue.NbtDouble d) return Expr.Const.ofDouble(d.value());
+        if (v instanceof NbtValue.NbtFloat f) return Expr.Const.ofDouble(f.value());
+        if (v instanceof NbtValue.NbtString s) return Expr.Const.ofString(s.value());
+        return Expr.Const.ofNbt(v);
     }
 
     private List<IrOp> parseReturn(
@@ -2709,6 +2708,16 @@ public final class McFunctionParser {
         return Math.round(val * mult);
     }
 
+    private static final long ANNOTATED_PLAYER_MASK = SelectorPlan.typeBit("minecraft:player");
+    private static final long ANNOTATED_ITEM_MASK = SelectorPlan.typeBit("minecraft:item");
+
+    private static List<IrOp> annotatedCmd(String raw, EffectSummary effect, boolean invalidatesBlockCache, int line) {
+        return List.of(new IrOp.Intrinsic(
+                OpRegistry.ANNOTATED_OPAQUE_CMD,
+                List.of(Expr.Const.ofString(raw), Expr.Const.ofBool(invalidatesBlockCache), Expr.Const.ofObj(effect)),
+                -1, line));
+    }
+
     private List<IrOp> parseTrigger(
             List<String> t,
             String raw,
@@ -2716,25 +2725,18 @@ public final class McFunctionParser {
             boolean isMacroLine,
             Map<String, MacroParamSchema.MacroParamType> paramTypes
     ) {
-        if (t.size() < 2 || containsMacroVar(t.get(1))) return List.of(makeFallback(raw, line, isMacroLine));
+        if ((isMacroLine && containsMacroVar(raw)) || t.size() < 2 || containsMacroVar(t.get(1))) {
+            return List.of(makeFallback(raw, line, isMacroLine));
+        }
         String obj = t.get(1);
-        if (t.size() == 2) {
-            return List.of(new IrOp.Intrinsic(OpRegistry.SCORE_TRIGGER,
-                    List.of(Expr.Const.ofString(obj), Expr.Const.ofInt(0), Expr.Const.ofInt(1)), -1, line));
-        }
-        if (t.size() == 4) {
-            int mode = switch (t.get(2)) {
-                case "add" -> 1;
-                case "set" -> 2;
-                default -> -1;
-            };
-            if (mode < 0) return List.of(makeFallback(raw, line, isMacroLine));
-            Expr val = parseIntExpr(t.get(3), paramTypes);
-            if (val == null) return List.of(makeFallback(raw, line, isMacroLine));
-            return List.of(new IrOp.Intrinsic(OpRegistry.SCORE_TRIGGER,
-                    List.of(Expr.Const.ofString(obj), Expr.Const.ofInt(mode), val), -1, line));
-        }
-        return List.of(makeFallback(raw, line, isMacroLine));
+        boolean valid = (t.size() == 2)
+                || (t.size() == 4 && (t.get(2).equals("add") || t.get(2).equals("set"))
+                        && parseIntExpr(t.get(3), paramTypes) != null);
+        if (!valid) return List.of(makeFallback(raw, line, isMacroLine));
+        ScoreEffect se = new ScoreEffect(Set.of(), Set.of(), false, false, Set.of(obj), Set.of(obj), false, false);
+        EffectSummary eff = new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, se, StorageEffect.NONE, EntityEffect.NONE,
+                false, false, false, false);
+        return annotatedCmd(raw, eff, false, line);
     }
 
     private List<IrOp> parseItem(
@@ -2755,6 +2757,7 @@ public final class McFunctionParser {
             EntityRef ref = EntityRef.fromSelector(SelectorPlan.parse(t.get(3)));
             boolean nonPlayer = !canEntityRefBePlayer(ref, selfGuaranteedNonPlayer);
             String slot = t.get(4);
+            // Hot primitive fast-path kept direct: single-slot `item replace entity <sel> <slot> with <item> [count]`
             if (action.equals("replace") && t.get(5).equals("with") && (t.size() == 7 || t.size() == 8)) {
                 String itemSpec = t.get(6);
                 int count = t.size() == 8 ? Integer.parseInt(t.get(7)) : 1;
@@ -2770,12 +2773,19 @@ public final class McFunctionParser {
                 if (action.equals("replace") && t.get(6).equals("entity") && t.get(7).contains("scores=")) {
                     return List.of(makeFallback(raw, line, isMacroLine));
                 }
-                int mode = action.equals("modify") ? 2 : 1;
-                return List.of(new IrOp.Intrinsic(OpRegistry.ITEM_ENTITY_OP,
-                        List.of(Expr.Const.ofObj(ref), Expr.Const.ofBool(nonPlayer), Expr.Const.ofInt(mode),
-                                Expr.Const.ofString(slot), Expr.Const.ofString(""),
-                                Expr.ZERO_INT, Expr.Const.ofString(raw)),
-                        -1, line));
+                int ctx = EffectAnalyzer.entityRefCtxRead(ref) | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK;
+                EffectSummary eff;
+                if (!nonPlayer && EffectAnalyzer.canBePlayer(ref)) {
+                    eff = EffectSummary.callbackCapable(ctx);
+                } else {
+                    ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
+                    EntityEffect ee = EntityEffect.writeFields(
+                            EffectAnalyzer.entityRefTypeMask(ref),
+                            EntityFieldId.EQUIPMENT.bitMask(),
+                            EffectAnalyzer.isNonSelf(ref));
+                    eff = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, true, false, false, false);
+                }
+                return annotatedCmd(raw, eff, false, line);
             }
             return List.of(makeFallback(raw, line, isMacroLine));
         }
@@ -2784,8 +2794,13 @@ public final class McFunctionParser {
             if (readsEntity && t.size() >= 10 && t.get(9).contains("scores=")) {
                 return List.of(makeFallback(raw, line, isMacroLine));
             }
-            return List.of(new IrOp.Intrinsic(OpRegistry.ITEM_BLOCK_OP,
-                    List.of(Expr.Const.ofBool(readsEntity), Expr.Const.ofString(raw)), -1, line));
+            EntityEffect ee = readsEntity
+                    ? EntityEffect.readFields(-1L, EntityFieldId.EQUIPMENT.bitMask(), true)
+                    : EntityEffect.NONE;
+            EffectSummary eff = new EffectSummary(
+                    StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK | StateLoc.CTX_EXECUTOR_MASK, 0,
+                    ScoreEffect.NONE, StorageEffect.NONE, ee, true, true, false, false);
+            return annotatedCmd(raw, eff, false, line);
         }
         return List.of(makeFallback(raw, line, isMacroLine));
     }
@@ -2798,7 +2813,9 @@ public final class McFunctionParser {
             Map<String, MacroParamSchema.MacroParamType> paramTypes,
             boolean selfGuaranteedNonPlayer
     ) {
-        if (t.size() < 2) return List.of(makeFallback(raw, line, isMacroLine));
+        if ((isMacroLine && containsMacroVar(raw)) || t.size() < 2) {
+            return List.of(makeFallback(raw, line, isMacroLine));
+        }
         String action = t.get(1);
         if (action.equals("give")) {
             if (t.size() < 4 || t.size() > 7 || containsMacroVar(t.get(3))) {
@@ -2808,49 +2825,54 @@ public final class McFunctionParser {
             if (ref == null) return List.of(makeFallback(raw, line, isMacroLine));
             boolean nonPlayer = !canEntityRefBePlayer(ref, selfGuaranteedNonPlayer);
             String effectId = t.get(3);
-            Expr secondsExpr = Expr.Const.ofInt(-2); // sentinel: omitted (Vanilla default)
-            if (t.size() >= 5) {
-                if (t.get(4).equals("infinite")) {
-                    secondsExpr = Expr.Const.ofInt(-1);
-                } else {
-                    secondsExpr = parseIntExpr(t.get(4), paramTypes);
-                    if (secondsExpr == null) return List.of(makeFallback(raw, line, isMacroLine));
-                    if (secondsExpr instanceof Expr.Const c && c.asInt() < 1) {
-                        return List.of(makeFallback(raw, line, isMacroLine));
-                    }
-                }
-            }
-            Expr ampExpr = Expr.ZERO_INT;
-            if (t.size() >= 6) {
-                ampExpr = parseIntExpr(t.get(5), paramTypes);
-                if (ampExpr == null) return List.of(makeFallback(raw, line, isMacroLine));
-                if (ampExpr instanceof Expr.Const c && (c.asInt() < 0 || c.asInt() > 255)) {
+            if (t.size() >= 5 && !t.get(4).equals("infinite")) {
+                Expr sec = parseIntExpr(t.get(4), paramTypes);
+                if (sec == null || (sec instanceof Expr.Const c && c.asInt() < 1)) {
                     return List.of(makeFallback(raw, line, isMacroLine));
                 }
             }
-            boolean hideParticles = false;
-            if (t.size() >= 7) {
-                if (t.get(6).equals("true")) hideParticles = true;
-                else if (!t.get(6).equals("false")) return List.of(makeFallback(raw, line, isMacroLine));
+            if (t.size() >= 6) {
+                Expr amp = parseIntExpr(t.get(5), paramTypes);
+                if (amp == null || (amp instanceof Expr.Const c && (c.asInt() < 0 || c.asInt() > 255))) {
+                    return List.of(makeFallback(raw, line, isMacroLine));
+                }
             }
-            return List.of(new IrOp.Intrinsic(OpRegistry.EFFECT_GIVE,
-                    List.of(Expr.Const.ofObj(ref), Expr.Const.ofBool(nonPlayer),
-                            Expr.Const.ofString(effectId), secondsExpr, ampExpr, Expr.Const.ofBool(hideParticles)),
-                    -1, line));
+            if (t.size() >= 7 && !t.get(6).equals("true") && !t.get(6).equals("false")) {
+                return List.of(makeFallback(raw, line, isMacroLine));
+            }
+            int ctx = EffectAnalyzer.entityRefCtxRead(ref) | StateLoc.CTX_EXECUTOR_MASK;
+            boolean canKill = effectId.contains("instant_damage") || effectId.contains("instant_health");
+            EffectSummary eff;
+            if (canKill || (!nonPlayer && EffectAnalyzer.canBePlayer(ref))) {
+                eff = EffectSummary.callbackCapable(ctx);
+            } else {
+                ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
+                EntityEffect ee = EntityEffect.writeFields(
+                        EffectAnalyzer.entityRefTypeMask(ref),
+                        EntityFieldId.ACTIVE_EFFECTS.bitMask(),
+                        EffectAnalyzer.isNonSelf(ref));
+                eff = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+            }
+            return annotatedCmd(raw, eff, false, line);
         }
         if (action.equals("clear")) {
             if (t.size() > 4) return List.of(makeFallback(raw, line, isMacroLine));
             EntityRef ref = t.size() >= 3 ? parseEntityRefToken(t.get(2), paramTypes) : EntityRef.SELF;
             if (ref == null) return List.of(makeFallback(raw, line, isMacroLine));
             boolean nonPlayer = !canEntityRefBePlayer(ref, selfGuaranteedNonPlayer);
-            String effectId = "";
-            if (t.size() == 4) {
-                if (containsMacroVar(t.get(3))) return List.of(makeFallback(raw, line, isMacroLine));
-                effectId = t.get(3);
+            int ctx = EffectAnalyzer.entityRefCtxRead(ref);
+            EffectSummary eff;
+            if (!nonPlayer && EffectAnalyzer.canBePlayer(ref)) {
+                eff = EffectSummary.callbackCapable(ctx);
+            } else {
+                ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
+                EntityEffect ee = EntityEffect.writeFields(
+                        EffectAnalyzer.entityRefTypeMask(ref),
+                        EntityFieldId.ACTIVE_EFFECTS.bitMask(),
+                        EffectAnalyzer.isNonSelf(ref));
+                eff = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
             }
-            return List.of(new IrOp.Intrinsic(OpRegistry.EFFECT_CLEAR,
-                    List.of(Expr.Const.ofObj(ref), Expr.Const.ofBool(nonPlayer), Expr.Const.ofString(effectId)),
-                    -1, line));
+            return annotatedCmd(raw, eff, false, line);
         }
         return List.of(makeFallback(raw, line, isMacroLine));
     }
@@ -2862,99 +2884,61 @@ public final class McFunctionParser {
             boolean isMacroLine,
             Map<String, MacroParamSchema.MacroParamType> paramTypes
     ) {
-        if (t.size() < 4 || containsMacroVar(t.get(2))) return List.of(makeFallback(raw, line, isMacroLine));
-        EntityRef ref = parseEntityRefToken(t.get(1), paramTypes);
-        if (ref == null) return List.of(makeFallback(raw, line, isMacroLine));
-        String attrId = t.get(2);
-        String sub = t.get(3);
-        if (sub.equals("get") && (t.size() == 4 || t.size() == 5)) {
-            Expr scale = t.size() == 5 ? parseDoubleExpr(t.get(4), paramTypes) : Expr.Const.ofDouble(1.0);
-            if (scale == null) return List.of(makeFallback(raw, line, isMacroLine));
-            return List.of(new IrOp.Intrinsic(OpRegistry.ATTRIBUTE_OP,
-                    List.of(Expr.Const.ofObj(ref), Expr.Const.ofString(attrId),
-                            Expr.Const.ofInt(0), Expr.Const.ofString(""), scale), -1, line));
-        }
-        if (sub.equals("base") && t.size() >= 5) {
-            String bsub = t.get(4);
-            if (bsub.equals("get") && (t.size() == 5 || t.size() == 6)) {
-                Expr scale = t.size() == 6 ? parseDoubleExpr(t.get(5), paramTypes) : Expr.Const.ofDouble(1.0);
-                if (scale == null) return List.of(makeFallback(raw, line, isMacroLine));
-                return List.of(new IrOp.Intrinsic(OpRegistry.ATTRIBUTE_OP,
-                        List.of(Expr.Const.ofObj(ref), Expr.Const.ofString(attrId),
-                                Expr.Const.ofInt(1), Expr.Const.ofString(""), scale), -1, line));
-            }
-            if (bsub.equals("set") && t.size() == 6) {
-                Expr val = parseDoubleExpr(t.get(5), paramTypes);
-                if (val == null) return List.of(makeFallback(raw, line, isMacroLine));
-                return List.of(new IrOp.Intrinsic(OpRegistry.ATTRIBUTE_OP,
-                        List.of(Expr.Const.ofObj(ref), Expr.Const.ofString(attrId),
-                                Expr.Const.ofInt(2), Expr.Const.ofString(""), val), -1, line));
-            }
-            if (bsub.equals("reset") && t.size() == 5) {
-                return List.of(new IrOp.Intrinsic(OpRegistry.ATTRIBUTE_OP,
-                        List.of(Expr.Const.ofObj(ref), Expr.Const.ofString(attrId),
-                                Expr.Const.ofInt(3), Expr.Const.ofString(""), Expr.ZERO_DBL), -1, line));
-            }
+        if ((isMacroLine && containsMacroVar(raw)) || t.size() < 4 || containsMacroVar(t.get(2))) {
             return List.of(makeFallback(raw, line, isMacroLine));
         }
-        if (sub.equals("modifier") && t.size() >= 6) {
+        EntityRef ref = parseEntityRefToken(t.get(1), paramTypes);
+        if (ref == null) return List.of(makeFallback(raw, line, isMacroLine));
+        String sub = t.get(3);
+        Boolean readOnly = null;
+        if (sub.equals("get") && (t.size() == 4 || (t.size() == 5 && parseDoubleExpr(t.get(4), paramTypes) != null))) {
+            readOnly = Boolean.TRUE;
+        } else if (sub.equals("base") && t.size() >= 5) {
+            String bsub = t.get(4);
+            if (bsub.equals("get") && (t.size() == 5 || (t.size() == 6 && parseDoubleExpr(t.get(5), paramTypes) != null))) {
+                readOnly = Boolean.TRUE;
+            } else if ((bsub.equals("set") && t.size() == 6 && parseDoubleExpr(t.get(5), paramTypes) != null)
+                    || (bsub.equals("reset") && t.size() == 5)) {
+                readOnly = Boolean.FALSE;
+            }
+        } else if (sub.equals("modifier") && t.size() >= 6) {
             String msub = t.get(4);
-            if (msub.equals("add") && t.size() == 8 && !containsMacroVar(t.get(5))) {
-                String modId = t.get(5);
-                Expr val = parseDoubleExpr(t.get(6), paramTypes);
-                if (val == null) return List.of(makeFallback(raw, line, isMacroLine));
-                int opMode = switch (t.get(7)) {
-                    case "add_value" -> 4;
-                    case "add_multiplied_base" -> 5;
-                    case "add_multiplied_total" -> 6;
-                    default -> -1;
-                };
-                if (opMode < 0) return List.of(makeFallback(raw, line, isMacroLine));
-                return List.of(new IrOp.Intrinsic(OpRegistry.ATTRIBUTE_OP,
-                        List.of(Expr.Const.ofObj(ref), Expr.Const.ofString(attrId),
-                                Expr.Const.ofInt(opMode), Expr.Const.ofString(modId), val), -1, line));
-            }
-            if (msub.equals("remove") && t.size() == 6 && !containsMacroVar(t.get(5))) {
-                return List.of(new IrOp.Intrinsic(OpRegistry.ATTRIBUTE_OP,
-                        List.of(Expr.Const.ofObj(ref), Expr.Const.ofString(attrId),
-                                Expr.Const.ofInt(7), Expr.Const.ofString(t.get(5)), Expr.ZERO_DBL), -1, line));
-            }
-            if (msub.equals("value") && t.size() >= 7 && t.size() <= 8 && t.get(5).equals("get") && !containsMacroVar(t.get(6))) {
-                Expr scale = t.size() == 8 ? parseDoubleExpr(t.get(7), paramTypes) : Expr.Const.ofDouble(1.0);
-                if (scale == null) return List.of(makeFallback(raw, line, isMacroLine));
-                return List.of(new IrOp.Intrinsic(OpRegistry.ATTRIBUTE_OP,
-                        List.of(Expr.Const.ofObj(ref), Expr.Const.ofString(attrId),
-                                Expr.Const.ofInt(8), Expr.Const.ofString(t.get(6)), scale), -1, line));
+            if (msub.equals("add") && t.size() >= 8) {
+                readOnly = Boolean.FALSE;
+            } else if (msub.equals("remove") && t.size() == 6) {
+                readOnly = Boolean.FALSE;
+            } else if (msub.equals("value") && t.size() >= 7 && t.size() <= 8 && t.get(5).equals("get")) {
+                readOnly = Boolean.TRUE;
             }
         }
-        return List.of(makeFallback(raw, line, isMacroLine));
+        if (readOnly == null) return List.of(makeFallback(raw, line, isMacroLine));
+        int ctx = EffectAnalyzer.entityRefCtxRead(ref);
+        ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
+        long tMask = EffectAnalyzer.entityRefTypeMask(ref);
+        boolean nonSelf = EffectAnalyzer.isNonSelf(ref);
+        EntityEffect ee = readOnly
+                ? EntityEffect.readFields(tMask, EntityFieldId.ATTRIBUTES.bitMask(), nonSelf)
+                : EntityEffect.writeFields(tMask, EntityFieldId.ATTRIBUTES.bitMask(), nonSelf);
+        EffectSummary eff = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+        return annotatedCmd(raw, eff, false, line);
     }
 
     private List<IrOp> parseSchedule(List<String> t, String raw, int line, boolean isMacroLine) {
         if (isMacroLine && containsMacroVar(raw)) return List.of(makeFallback(raw, line, isMacroLine));
         if (t.size() < 3) return List.of(makeFallback(raw, line, isMacroLine));
         String action = t.get(1);
+        EffectSummary noCurrentTickEffect = new EffectSummary(
+                StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                false, false, false, false);
         if (action.equals("function") && (t.size() == 4 || t.size() == 5)) {
-            String target = t.get(2);
-            boolean isTag = target.startsWith("#");
-            ResourceId id = ResourceId.parse(target);
-            int delayTicks = parseTimeTicks(t.get(3));
-            if (delayTicks < 0) return List.of(makeFallback(raw, line, isMacroLine));
-            boolean replace = true;
-            if (t.size() == 5) {
-                if (t.get(4).equals("append")) replace = false;
-                else if (!t.get(4).equals("replace")) return List.of(makeFallback(raw, line, isMacroLine));
+            if (parseTimeTicks(t.get(3)) < 0) return List.of(makeFallback(raw, line, isMacroLine));
+            if (t.size() == 5 && !t.get(4).equals("append") && !t.get(4).equals("replace")) {
+                return List.of(makeFallback(raw, line, isMacroLine));
             }
-            return List.of(new IrOp.Intrinsic(OpRegistry.SCHEDULE_FUNCTION,
-                    List.of(Expr.Const.ofObj(id), Expr.Const.ofBool(isTag),
-                            Expr.Const.ofInt(delayTicks), Expr.Const.ofBool(replace)), -1, line));
+            return annotatedCmd(raw, noCurrentTickEffect, false, line);
         }
         if (action.equals("clear") && t.size() == 3) {
-            String target = t.get(2);
-            boolean isTag = target.startsWith("#");
-            ResourceId id = ResourceId.parse(target);
-            return List.of(new IrOp.Intrinsic(OpRegistry.SCHEDULE_CLEAR,
-                    List.of(Expr.Const.ofObj(id), Expr.Const.ofBool(isTag)), -1, line));
+            return annotatedCmd(raw, noCurrentTickEffect, false, line);
         }
         return List.of(makeFallback(raw, line, isMacroLine));
     }
@@ -2966,14 +2950,10 @@ public final class McFunctionParser {
             boolean isMacroLine,
             Map<String, MacroParamSchema.MacroParamType> paramTypes
     ) {
-        if (t.size() < 5 || t.size() > 7 || containsMacroVar(t.get(4))) {
+        if ((isMacroLine && containsMacroVar(raw)) || t.size() < 5 || t.size() > 7) {
             return List.of(makeFallback(raw, line, isMacroLine));
         }
-        CoordExpr pos = parseCoord(t.get(1), t.get(2), t.get(3), paramTypes);
-        Expr[] xyz = coordToExprs(pos);
-        String blockSpec = t.get(4);
         int mode = 0; // 0=replace, 1=destroy, 2=keep
-        boolean strict = false;
         int idx = 5;
         if (idx < t.size()) {
             String tok = t.get(idx);
@@ -2981,13 +2961,18 @@ public final class McFunctionParser {
             else if (tok.equals("destroy")) { mode = 1; idx++; }
             else if (tok.equals("keep")) { mode = 2; idx++; }
         }
-        if (idx < t.size()) {
-            if (t.get(idx).equals("strict")) { strict = true; idx++; }
+        if (idx < t.size() && t.get(idx).equals("strict")) {
+            idx++;
         }
         if (idx != t.size()) return List.of(makeFallback(raw, line, isMacroLine));
-        return List.of(new IrOp.Intrinsic(OpRegistry.WORLD_SETBLOCK,
-                List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofString(blockSpec),
-                        Expr.Const.ofInt(mode), Expr.Const.ofBool(strict)), -1, line));
+        boolean isDestroy = mode == 1;
+        boolean isKeep = mode == 2;
+        EntityEffect ee = isDestroy ? EntityEffect.spawnType(ANNOTATED_ITEM_MASK) : EntityEffect.NONE;
+        int posCtx = StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK
+                | (raw.contains("^") ? (StateLoc.CTX_ROT_MASK | StateLoc.CTX_ANCHOR_MASK | StateLoc.CTX_EXECUTOR_MASK) : 0);
+        EffectSummary eff = new EffectSummary(posCtx, 0,
+                ScoreEffect.NONE, StorageEffect.NONE, ee, isKeep || isDestroy, true, false, false);
+        return annotatedCmd(raw, eff, true, line);
     }
 
     private List<IrOp> parseFill(List<String> t, String raw, int line, boolean isMacroLine) {
@@ -2998,16 +2983,23 @@ public final class McFunctionParser {
         boolean isDestroy = mode.equals("destroy");
         boolean simpleReplace = mode.equals("replace") && (t.size() == 8 || t.size() == 9 || (t.size() == 10 && t.get(9).equals("strict")));
         boolean readsBlocks = !simpleReplace;
-        return List.of(new IrOp.Intrinsic(OpRegistry.WORLD_FILL,
-                List.of(Expr.Const.ofBool(isDestroy), Expr.Const.ofBool(readsBlocks), Expr.Const.ofString(raw)),
-                -1, line));
+        EntityEffect ee = isDestroy ? EntityEffect.spawnType(ANNOTATED_ITEM_MASK) : EntityEffect.NONE;
+        int posCtx = StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK
+                | (raw.contains("^") ? (StateLoc.CTX_ROT_MASK | StateLoc.CTX_ANCHOR_MASK | StateLoc.CTX_EXECUTOR_MASK) : 0);
+        EffectSummary eff = new EffectSummary(posCtx, 0,
+                ScoreEffect.NONE, StorageEffect.NONE, ee, readsBlocks, true, false, false);
+        return annotatedCmd(raw, eff, true, line);
     }
 
     private List<IrOp> parseClone(List<String> t, String raw, int line, boolean isMacroLine) {
         if ((isMacroLine && containsMacroVar(raw)) || t.size() < 10) {
             return List.of(makeFallback(raw, line, isMacroLine));
         }
-        return List.of(new IrOp.Intrinsic(OpRegistry.WORLD_CLONE, List.of(Expr.Const.ofString(raw)), -1, line));
+        int posCtx = StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK
+                | (raw.contains("^") ? (StateLoc.CTX_ROT_MASK | StateLoc.CTX_ANCHOR_MASK | StateLoc.CTX_EXECUTOR_MASK) : 0);
+        EffectSummary eff = new EffectSummary(posCtx, 0,
+                ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE, true, true, false, false);
+        return annotatedCmd(raw, eff, true, line);
     }
 
     private List<IrOp> parseRandom(List<String> t, String raw, int line, boolean isMacroLine) {
@@ -3038,29 +3030,23 @@ public final class McFunctionParser {
             boolean isMacroLine,
             Map<String, MacroParamSchema.MacroParamType> paramTypes
     ) {
-        if (t.size() < 2 || containsMacroVar(t.get(1))) {
+        if ((isMacroLine && containsMacroVar(raw)) || t.size() < 2 || containsMacroVar(t.get(1))) {
+            return List.of(makeFallback(raw, line, isMacroLine));
+        }
+        if (t.size() != 2 && t.size() < 5) {
             return List.of(makeFallback(raw, line, isMacroLine));
         }
         ResourceId typeId = ResourceId.parse(t.get(1));
-        CoordExpr pos;
-        String nbtStr = "";
-        if (t.size() == 2) {
-            pos = parseCoord("~", "~", "~", paramTypes);
-        } else if (t.size() >= 5) {
-            pos = parseCoord(t.get(2), t.get(3), t.get(4), paramTypes);
-            if (t.size() >= 6) {
-                nbtStr = joinTokens(t, 5);
-                if (containsMacroVar(nbtStr)) return List.of(makeFallback(raw, line, isMacroLine));
-            }
-        } else {
-            return List.of(makeFallback(raw, line, isMacroLine));
-        }
-        Expr[] xyz = coordToExprs(pos);
+        String nbtStr = t.size() >= 6 ? joinTokens(t, 5) : "";
         boolean hasPassengers = !nbtStr.isEmpty() && nbtStr.contains("Passengers");
-        return List.of(new IrOp.Intrinsic(OpRegistry.WORLD_SUMMON,
-                List.of(Expr.Const.ofObj(typeId), xyz[0], xyz[1], xyz[2],
-                        Expr.Const.ofString(nbtStr), Expr.Const.ofBool(hasPassengers)),
-                -1, line));
+        EntityEffect ee = !hasPassengers
+                ? EntityEffect.spawnType(SelectorPlan.typeBit(typeId.toString()))
+                : EntityEffect.SPAWN;
+        int posCtx = StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK
+                | (raw.contains("^") ? (StateLoc.CTX_ROT_MASK | StateLoc.CTX_ANCHOR_MASK | StateLoc.CTX_EXECUTOR_MASK) : 0);
+        EffectSummary eff = new EffectSummary(posCtx, 0,
+                ScoreEffect.NONE, StorageEffect.NONE, ee, false, false, false, false);
+        return annotatedCmd(raw, eff, false, line);
     }
 
     private List<IrOp> parseAdvancement(List<String> t, String raw, int line, boolean isMacroLine) {
@@ -3083,12 +3069,11 @@ public final class McFunctionParser {
         if (mode != 4 && t.size() < 5) return List.of(makeFallback(raw, line, isMacroLine));
         if (mode != 0 && mode != 4 && t.size() != 5) return List.of(makeFallback(raw, line, isMacroLine));
         if (mode == 0 && t.size() > 6) return List.of(makeFallback(raw, line, isMacroLine));
-        String advId = mode == 4 ? "" : t.get(4);
-        String criterion = (mode == 0 && t.size() == 6) ? t.get(5) : "";
-        return List.of(new IrOp.Intrinsic(OpRegistry.ADVANCEMENT_REVOKE,
-                List.of(Expr.Const.ofObj(ref), Expr.Const.ofInt(mode),
-                        Expr.Const.ofString(advId), Expr.Const.ofString(criterion), Expr.Const.ofString(raw)),
-                -1, line));
+        int ctx = EffectAnalyzer.entityRefCtxRead(ref);
+        ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
+        EntityEffect ee = EntityEffect.writeFields(ANNOTATED_PLAYER_MASK, 0L, EffectAnalyzer.isNonSelf(ref));
+        EffectSummary eff = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+        return annotatedCmd(raw, eff, false, line);
     }
 
     private List<IrOp> parseClear(List<String> t, String raw, int line, boolean isMacroLine) {
@@ -3096,15 +3081,22 @@ public final class McFunctionParser {
             return List.of(makeFallback(raw, line, isMacroLine));
         }
         EntityRef ref = t.size() >= 2 ? EntityRef.fromSelector(SelectorPlan.parse(t.get(1))) : EntityRef.SELF;
-        String itemPred = t.size() >= 3 ? t.get(2) : "";
         int maxCount = -1;
         if (t.size() == 4) {
             maxCount = Integer.parseInt(t.get(3));
             if (maxCount < 0) return List.of(makeFallback(raw, line, isMacroLine));
         }
-        return List.of(new IrOp.Intrinsic(OpRegistry.PLAYER_CLEAR,
-                List.of(Expr.Const.ofObj(ref), Expr.Const.ofString(itemPred), Expr.Const.ofInt(maxCount)),
-                -1, line));
+        int ctx = EffectAnalyzer.entityRefCtxRead(ref);
+        EffectSummary eff;
+        if (maxCount == 0) {
+            ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
+            EntityEffect ee = EntityEffect.readFields(
+                    ANNOTATED_PLAYER_MASK, EntityFieldId.EQUIPMENT.bitMask(), EffectAnalyzer.isNonSelf(ref));
+            eff = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+        } else {
+            eff = EffectSummary.callbackCapable(ctx);
+        }
+        return annotatedCmd(raw, eff, false, line);
     }
 
     private List<IrOp> parseGive(List<String> t, String raw, int line, boolean isMacroLine) {
@@ -3112,12 +3104,10 @@ public final class McFunctionParser {
             return List.of(makeFallback(raw, line, isMacroLine));
         }
         EntityRef ref = EntityRef.fromSelector(SelectorPlan.parse(t.get(1)));
-        String itemSpec = t.get(2);
         int count = t.size() == 4 ? Integer.parseInt(t.get(3)) : 1;
         if (count < 1) return List.of(makeFallback(raw, line, isMacroLine));
-        return List.of(new IrOp.Intrinsic(OpRegistry.PLAYER_GIVE,
-                List.of(Expr.Const.ofObj(ref), Expr.Const.ofString(itemSpec), Expr.Const.ofInt(count)),
-                -1, line));
+        int ctx = EffectAnalyzer.entityRefCtxRead(ref);
+        return annotatedCmd(raw, EffectSummary.callbackCapable(ctx), false, line);
     }
 
     private List<IrOp> parseDamage(
@@ -3127,28 +3117,14 @@ public final class McFunctionParser {
             boolean isMacroLine,
             Map<String, MacroParamSchema.MacroParamType> paramTypes
     ) {
-        if (t.size() < 3) return List.of(makeFallback(raw, line, isMacroLine));
-        if (t.size() <= 4) {
-            EntityRef ref = parseEntityRefToken(t.get(1), paramTypes);
-            Expr amt = parseFloatExpr(t.get(2), paramTypes);
-            if (ref == null || amt == null) return List.of(makeFallback(raw, line, isMacroLine));
-            if (amt instanceof Expr.Const c && c.asDouble() < 0.0) return List.of(makeFallback(raw, line, isMacroLine));
-            String dmgType = "minecraft:generic";
-            if (t.size() == 4) {
-                if (containsMacroVar(t.get(3))) return List.of(makeFallback(raw, line, isMacroLine));
-                dmgType = t.get(3);
-            }
-            return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DAMAGE,
-                    List.of(Expr.Const.ofObj(ref), amt, Expr.Const.ofString(dmgType),
-                            Expr.FALSE, Expr.Const.ofString(raw)), -1, line));
+        if ((isMacroLine && containsMacroVar(raw)) || t.size() < 3) {
+            return List.of(makeFallback(raw, line, isMacroLine));
         }
-        if (isMacroLine && containsMacroVar(raw)) return List.of(makeFallback(raw, line, isMacroLine));
         EntityRef ref = EntityRef.fromSelector(SelectorPlan.parse(t.get(1)));
         float amt = Float.parseFloat(t.get(2));
         if (amt < 0.0f) return List.of(makeFallback(raw, line, isMacroLine));
-        return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DAMAGE,
-                List.of(Expr.Const.ofObj(ref), Expr.Const.ofFloat(amt), Expr.Const.ofString(t.get(3)),
-                        Expr.TRUE, Expr.Const.ofString(raw)), -1, line));
+        int ctx = EffectAnalyzer.entityRefCtxRead(ref) | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK;
+        return annotatedCmd(raw, EffectSummary.callbackCapable(ctx), false, line);
     }
 
     private List<IrOp> parseExperience(
@@ -3158,53 +3134,53 @@ public final class McFunctionParser {
             boolean isMacroLine,
             Map<String, MacroParamSchema.MacroParamType> paramTypes
     ) {
-        if (t.size() < 4 || t.size() > 5) return List.of(makeFallback(raw, line, isMacroLine));
+        if ((isMacroLine && containsMacroVar(raw)) || t.size() < 4 || t.size() > 5) {
+            return List.of(makeFallback(raw, line, isMacroLine));
+        }
         String action = t.get(1);
         EntityRef ref = parseEntityRefToken(t.get(2), paramTypes);
         if (ref == null) return List.of(makeFallback(raw, line, isMacroLine));
-        if (action.equals("query") && t.size() == 4) {
-            int mode = switch (t.get(3)) {
-                case "points" -> 4;
-                case "levels" -> 5;
-                default -> -1;
-            };
-            if (mode < 0) return List.of(makeFallback(raw, line, isMacroLine));
-            return List.of(new IrOp.Intrinsic(OpRegistry.PLAYER_XP,
-                    List.of(Expr.Const.ofObj(ref), Expr.Const.ofInt(mode), Expr.ZERO_INT), -1, line));
-        }
-        if (action.equals("add") || action.equals("set")) {
+        boolean isQuery;
+        if (action.equals("query") && t.size() == 4 && (t.get(3).equals("points") || t.get(3).equals("levels"))) {
+            isQuery = true;
+        } else if (action.equals("add") || action.equals("set")) {
             Expr amt = parseIntExpr(t.get(3), paramTypes);
             if (amt == null) return List.of(makeFallback(raw, line, isMacroLine));
-            boolean isLevels = false;
-            if (t.size() == 5) {
-                if (t.get(4).equals("levels")) isLevels = true;
-                else if (!t.get(4).equals("points")) return List.of(makeFallback(raw, line, isMacroLine));
+            if (t.size() == 5 && !t.get(4).equals("levels") && !t.get(4).equals("points")) {
+                return List.of(makeFallback(raw, line, isMacroLine));
             }
             if (action.equals("set") && amt instanceof Expr.Const c && c.asInt() < 0) {
                 return List.of(makeFallback(raw, line, isMacroLine));
             }
-            int mode = (action.equals("add") ? 0 : 2) + (isLevels ? 1 : 0);
-            return List.of(new IrOp.Intrinsic(OpRegistry.PLAYER_XP,
-                    List.of(Expr.Const.ofObj(ref), Expr.Const.ofInt(mode), amt), -1, line));
+            isQuery = false;
+        } else {
+            return List.of(makeFallback(raw, line, isMacroLine));
         }
-        return List.of(makeFallback(raw, line, isMacroLine));
+        int ctx = EffectAnalyzer.entityRefCtxRead(ref);
+        ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
+        boolean nonSelf = EffectAnalyzer.isNonSelf(ref);
+        EntityEffect ee = isQuery
+                ? EntityEffect.readFields(ANNOTATED_PLAYER_MASK, EntityFieldId.XP.bitMask(), nonSelf)
+                : EntityEffect.writeFields(ANNOTATED_PLAYER_MASK, EntityFieldId.XP.bitMask(), nonSelf);
+        EffectSummary eff = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+        return annotatedCmd(raw, eff, false, line);
     }
 
     private List<IrOp> parseGameMode(List<String> t, String raw, int line, boolean isMacroLine) {
         if ((isMacroLine && containsMacroVar(raw)) || t.size() < 2 || t.size() > 3) {
             return List.of(makeFallback(raw, line, isMacroLine));
         }
-        int modeId = switch (t.get(1)) {
-            case "survival" -> 0;
-            case "creative" -> 1;
-            case "adventure" -> 2;
-            case "spectator" -> 3;
-            default -> -1;
-        };
-        if (modeId < 0) return List.of(makeFallback(raw, line, isMacroLine));
+        String m = t.get(1);
+        if (!m.equals("survival") && !m.equals("creative") && !m.equals("adventure") && !m.equals("spectator")) {
+            return List.of(makeFallback(raw, line, isMacroLine));
+        }
         EntityRef ref = t.size() == 3 ? EntityRef.fromSelector(SelectorPlan.parse(t.get(2))) : EntityRef.SELF;
-        return List.of(new IrOp.Intrinsic(OpRegistry.PLAYER_GAMEMODE,
-                List.of(Expr.Const.ofObj(ref), Expr.Const.ofInt(modeId)), -1, line));
+        int ctx = EffectAnalyzer.entityRefCtxRead(ref);
+        ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
+        EntityEffect ee = EntityEffect.writeFields(
+                ANNOTATED_PLAYER_MASK, EntityFieldId.GAMEMODE.bitMask(), EffectAnalyzer.isNonSelf(ref));
+        EffectSummary eff = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+        return annotatedCmd(raw, eff, false, line);
     }
 
     private List<IrOp> parseRide(
@@ -3215,24 +3191,35 @@ public final class McFunctionParser {
             Map<String, MacroParamSchema.MacroParamType> paramTypes,
             boolean selfGuaranteedNonPlayer
     ) {
-        if (t.size() < 3) return List.of(makeFallback(raw, line, isMacroLine));
+        if ((isMacroLine && containsMacroVar(raw)) || t.size() < 3) {
+            return List.of(makeFallback(raw, line, isMacroLine));
+        }
         EntityRef target = parseEntityRefToken(t.get(1), paramTypes);
         if (target == null) return List.of(makeFallback(raw, line, isMacroLine));
         boolean nonPlayer = !canEntityRefBePlayer(target, selfGuaranteedNonPlayer);
         String action = t.get(2);
+        boolean isMount;
+        EntityRef veh = null;
         if (action.equals("dismount") && t.size() == 3) {
-            return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_RIDE,
-                    List.of(Expr.Const.ofObj(target), Expr.Const.ofBool(nonPlayer),
-                            Expr.FALSE, Expr.Const.ofObj(EntityRef.SELF)), -1, line));
-        }
-        if (action.equals("mount") && t.size() == 4) {
-            EntityRef veh = parseEntityRefToken(t.get(3), paramTypes);
+            isMount = false;
+        } else if (action.equals("mount") && t.size() == 4) {
+            isMount = true;
+            veh = parseEntityRefToken(t.get(3), paramTypes);
             if (veh == null) return List.of(makeFallback(raw, line, isMacroLine));
-            return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_RIDE,
-                    List.of(Expr.Const.ofObj(target), Expr.Const.ofBool(nonPlayer),
-                            Expr.TRUE, Expr.Const.ofObj(veh)), -1, line));
+        } else {
+            return List.of(makeFallback(raw, line, isMacroLine));
         }
-        return List.of(makeFallback(raw, line, isMacroLine));
+        int ctx = EffectAnalyzer.entityRefCtxRead(target) | (veh != null ? EffectAnalyzer.entityRefCtxRead(veh) : 0);
+        EffectSummary eff;
+        if (isMount && !nonPlayer && EffectAnalyzer.canBePlayer(target)) {
+            eff = EffectSummary.callbackCapable(ctx);
+        } else {
+            ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(target)
+                    .merge(veh != null ? EffectAnalyzer.entityRefScoreEffect(veh) : ScoreEffect.NONE);
+            EntityEffect ee = EntityEffect.writeFields(-1L, EntityFieldId.PASSENGERS.bitMask(), true);
+            eff = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+        }
+        return annotatedCmd(raw, eff, false, line);
     }
 
     private List<IrOp> parseBossbar(
@@ -3242,54 +3229,16 @@ public final class McFunctionParser {
             boolean isMacroLine,
             Map<String, MacroParamSchema.MacroParamType> paramTypes
     ) {
-        if (t.size() < 2) return List.of(makeFallback(raw, line, isMacroLine));
-        String action = t.get(1);
-        if (action.equals("get") && t.size() == 4 && !containsMacroVar(t.get(2))) {
-            ResourceId id = ResourceId.parse(t.get(2));
-            int code = switch (t.get(3)) {
-                case "value" -> 0;
-                case "max" -> 1;
-                case "visible" -> 2;
-                case "players" -> 3;
-                default -> -1;
-            };
-            if (code >= 0) {
-                return List.of(new IrOp.Intrinsic(OpRegistry.WORLD_BOSSBAR,
-                        List.of(Expr.Const.ofInt(code), Expr.Const.ofObj(id),
-                                Expr.ZERO_INT, Expr.Const.ofString(raw)), -1, line));
-            }
-        }
-        if (action.equals("set") && t.size() == 5 && !containsMacroVar(t.get(2))) {
-            ResourceId id = ResourceId.parse(t.get(2));
-            String prop = t.get(3);
-            if (prop.equals("value")) {
-                Expr v = parseIntExpr(t.get(4), paramTypes);
-                if (v != null) {
-                    return List.of(new IrOp.Intrinsic(OpRegistry.WORLD_BOSSBAR,
-                            List.of(Expr.Const.ofInt(10), Expr.Const.ofObj(id), v, Expr.Const.ofString(raw)), -1, line));
-                }
-            } else if (prop.equals("max")) {
-                Expr v = parseIntExpr(t.get(4), paramTypes);
-                if (v != null) {
-                    return List.of(new IrOp.Intrinsic(OpRegistry.WORLD_BOSSBAR,
-                            List.of(Expr.Const.ofInt(11), Expr.Const.ofObj(id), v, Expr.Const.ofString(raw)), -1, line));
-                }
-            } else if (prop.equals("visible") && (t.get(4).equals("true") || t.get(4).equals("false"))) {
-                int v = t.get(4).equals("true") ? 1 : 0;
-                return List.of(new IrOp.Intrinsic(OpRegistry.WORLD_BOSSBAR,
-                        List.of(Expr.Const.ofInt(12), Expr.Const.ofObj(id),
-                                Expr.Const.ofInt(v), Expr.Const.ofString(raw)), -1, line));
-            }
-        }
-        if ((isMacroLine && containsMacroVar(raw)) || raw.contains("scores=")) {
+        if ((isMacroLine && containsMacroVar(raw)) || t.size() < 2 || raw.contains("scores=")) {
             return List.of(makeFallback(raw, line, isMacroLine));
         }
-        if (action.equals("set") || action.equals("add") || action.equals("remove") || action.equals("list")) {
-            ResourceId id = (t.size() >= 3 && !action.equals("list"))
-                    ? ResourceId.parse(t.get(2)) : new ResourceId("minecraft", "none");
-            return List.of(new IrOp.Intrinsic(OpRegistry.WORLD_BOSSBAR,
-                    List.of(Expr.Const.ofInt(99), Expr.Const.ofObj(id),
-                            Expr.ZERO_INT, Expr.Const.ofString(raw)), -1, line));
+        String action = t.get(1);
+        if (action.equals("get") || action.equals("set") || action.equals("add")
+                || action.equals("remove") || action.equals("list")) {
+            EffectSummary eff = new EffectSummary(
+                    StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK | StateLoc.CTX_EXECUTOR_MASK, 0,
+                    ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE, false, false, false, false);
+            return annotatedCmd(raw, eff, false, line);
         }
         return List.of(makeFallback(raw, line, isMacroLine));
     }
@@ -3299,29 +3248,23 @@ public final class McFunctionParser {
             return List.of(makeFallback(raw, line, isMacroLine));
         }
         String action = t.get(1);
+        ScoreHolder holder = null;
         if (action.equals("join") && (t.size() == 3 || t.size() == 4)) {
-            ScoreHolder holder = t.size() == 4 ? ScoreHolder.parse(t.get(3)) : ScoreHolder.SELF;
-            return List.of(new IrOp.Intrinsic(OpRegistry.SCORE_TEAM,
-                    List.of(Expr.Const.ofInt(0), Expr.Const.ofString(t.get(2)),
-                            Expr.Const.ofObj(holder), Expr.Const.ofString(raw)), -1, line));
+            holder = t.size() == 4 ? ScoreHolder.parse(t.get(3)) : ScoreHolder.SELF;
+        } else if (action.equals("leave") && t.size() == 3) {
+            holder = ScoreHolder.parse(t.get(2));
+        } else if (!action.equals("empty") && !action.equals("add") && !action.equals("remove")
+                && !action.equals("list") && !action.equals("modify")) {
+            return List.of(makeFallback(raw, line, isMacroLine));
         }
-        if (action.equals("leave") && t.size() == 3) {
-            ScoreHolder holder = ScoreHolder.parse(t.get(2));
-            return List.of(new IrOp.Intrinsic(OpRegistry.SCORE_TEAM,
-                    List.of(Expr.Const.ofInt(1), Expr.Const.ofString(""),
-                            Expr.Const.ofObj(holder), Expr.Const.ofString(raw)), -1, line));
-        }
-        if (action.equals("empty") && t.size() == 3) {
-            return List.of(new IrOp.Intrinsic(OpRegistry.SCORE_TEAM,
-                    List.of(Expr.Const.ofInt(2), Expr.Const.ofString(t.get(2)),
-                            Expr.Const.ofObj(ScoreHolder.SELF), Expr.Const.ofString(raw)), -1, line));
-        }
-        if (action.equals("add") || action.equals("remove") || action.equals("list") || action.equals("modify")) {
-            return List.of(new IrOp.Intrinsic(OpRegistry.SCORE_TEAM,
-                    List.of(Expr.Const.ofInt(99), Expr.Const.ofString(""),
-                            Expr.Const.ofObj(ScoreHolder.SELF), Expr.Const.ofString(raw)), -1, line));
-        }
-        return List.of(makeFallback(raw, line, isMacroLine));
+        int ctx = (holder != null ? EffectAnalyzer.scoreHolderCtxRead(holder) : 0)
+                | StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK;
+        ScoreEffect se = holder instanceof ScoreHolder.Selected sel
+                ? EffectAnalyzer.selectorReadEffect(sel.selector()).scores() : ScoreEffect.NONE;
+        EntityEffect ee = EntityEffect.writeFields(-1L, EntityFieldId.TEAM.bitMask(), true);
+        if (holder != null) ee = ee.merge(EffectAnalyzer.scoreHolderEntityEffect(holder));
+        EffectSummary eff = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+        return annotatedCmd(raw, eff, false, line);
     }
 
     private List<IrOp> parseEnchant(List<String> t, String raw, int line, boolean isMacroLine) {
@@ -3329,12 +3272,14 @@ public final class McFunctionParser {
             return List.of(makeFallback(raw, line, isMacroLine));
         }
         EntityRef ref = EntityRef.fromSelector(SelectorPlan.parse(t.get(1)));
-        String enchantId = t.get(2);
         int level = t.size() == 4 ? Integer.parseInt(t.get(3)) : 1;
         if (level < 0) return List.of(makeFallback(raw, line, isMacroLine));
-        return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_ENCHANT,
-                List.of(Expr.Const.ofObj(ref), Expr.Const.ofString(enchantId), Expr.Const.ofInt(level)),
-                -1, line));
+        int ctx = EffectAnalyzer.entityRefCtxRead(ref);
+        ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
+        EntityEffect ee = EntityEffect.writeFields(
+                EffectAnalyzer.entityRefTypeMask(ref), EntityFieldId.EQUIPMENT.bitMask(), EffectAnalyzer.isNonSelf(ref));
+        EffectSummary eff = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+        return annotatedCmd(raw, eff, false, line);
     }
 
     private List<IrOp> parseTime(List<String> t, String raw, int line, boolean isMacroLine) {
