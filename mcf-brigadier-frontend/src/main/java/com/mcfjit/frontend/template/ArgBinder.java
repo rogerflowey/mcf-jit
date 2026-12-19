@@ -38,6 +38,9 @@ public sealed interface ArgBinder<S> permits
     String rawTemplateSlice();
     List<String> referencedVars();
 
+    /** Returns a copy of this binder with {@code rangeStart} and {@code rangeEnd} shifted by {@code delta}. */
+    ArgBinder<S> shiftRange(int delta);
+
     /**
      * Binds this dynamic argument slot at runtime.
      *
@@ -57,6 +60,9 @@ public sealed interface ArgBinder<S> permits
     ) implements ArgBinder<S> {
         @Override public String rawTemplateSlice() { return "$(" + varName + ")"; }
         @Override public List<String> referencedVars() { return List.of(varName); }
+        @Override public ArgBinder<S> shiftRange(int delta) {
+            return delta == 0 ? this : new IntBinder<>(argName, rangeStart + delta, rangeEnd + delta, varName, min, max);
+        }
 
         @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
@@ -98,6 +104,9 @@ public sealed interface ArgBinder<S> permits
     ) implements ArgBinder<S> {
         @Override public String rawTemplateSlice() { return "$(" + varName + ")"; }
         @Override public List<String> referencedVars() { return List.of(varName); }
+        @Override public ArgBinder<S> shiftRange(int delta) {
+            return delta == 0 ? this : new LongBinder<>(argName, rangeStart + delta, rangeEnd + delta, varName, min, max);
+        }
 
         @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
@@ -134,6 +143,9 @@ public sealed interface ArgBinder<S> permits
     ) implements ArgBinder<S> {
         @Override public String rawTemplateSlice() { return "$(" + varName + ")"; }
         @Override public List<String> referencedVars() { return List.of(varName); }
+        @Override public ArgBinder<S> shiftRange(int delta) {
+            return delta == 0 ? this : new DoubleBinder<>(argName, rangeStart + delta, rangeEnd + delta, varName, min, max);
+        }
 
         @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
@@ -167,6 +179,9 @@ public sealed interface ArgBinder<S> permits
     ) implements ArgBinder<S> {
         @Override public String rawTemplateSlice() { return "$(" + varName + ")"; }
         @Override public List<String> referencedVars() { return List.of(varName); }
+        @Override public ArgBinder<S> shiftRange(int delta) {
+            return delta == 0 ? this : new FloatBinder<>(argName, rangeStart + delta, rangeEnd + delta, varName, min, max);
+        }
 
         @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
@@ -198,6 +213,9 @@ public sealed interface ArgBinder<S> permits
     ) implements ArgBinder<S> {
         @Override public String rawTemplateSlice() { return "$(" + varName + ")"; }
         @Override public List<String> referencedVars() { return List.of(varName); }
+        @Override public ArgBinder<S> shiftRange(int delta) {
+            return delta == 0 ? this : new BoolBinder<>(argName, rangeStart + delta, rangeEnd + delta, varName);
+        }
 
         @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
@@ -219,6 +237,9 @@ public sealed interface ArgBinder<S> permits
     ) implements ArgBinder<S> {
         @Override public String rawTemplateSlice() { return "$(" + varName + ")"; }
         @Override public List<String> referencedVars() { return List.of(varName); }
+        @Override public ArgBinder<S> shiftRange(int delta) {
+            return delta == 0 ? this : new WordBinder<>(argName, rangeStart + delta, rangeEnd + delta, varName);
+        }
 
         @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
@@ -246,6 +267,9 @@ public sealed interface ArgBinder<S> permits
     ) implements ArgBinder<S> {
         @Override public String rawTemplateSlice() { return "$(" + varName + ")"; }
         @Override public List<String> referencedVars() { return List.of(varName); }
+        @Override public ArgBinder<S> shiftRange(int delta) {
+            return delta == 0 ? this : new QuotableStringBinder<>(argName, rangeStart + delta, rangeEnd + delta, varName);
+        }
 
         @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
@@ -275,6 +299,9 @@ public sealed interface ArgBinder<S> permits
     ) implements ArgBinder<S> {
         @Override public String rawTemplateSlice() { return subTemplate.rawTemplate(); }
         @Override public List<String> referencedVars() { return subTemplate.uniqueVariables(); }
+        @Override public ArgBinder<S> shiftRange(int delta) {
+            return delta == 0 ? this : new GreedyStringBinder<>(argName, rangeStart + delta, rangeEnd + delta, subTemplate);
+        }
 
         @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
@@ -306,12 +333,36 @@ public sealed interface ArgBinder<S> permits
             AxisSpec y,
             AxisSpec z,
             boolean local,
+            boolean centerCorrect,
+            boolean intCoords,
             ArgumentType<?> fallbackType,
             StringTemplateParser.ParsedTemplate fallbackTemplate
     ) implements ArgBinder<S> {
+        public Vec3CoordsBinder(
+                String argName,
+                int rangeStart,
+                int rangeEnd,
+                String rawTemplateSlice,
+                AxisSpec x,
+                AxisSpec y,
+                AxisSpec z,
+                boolean local,
+                ArgumentType<?> fallbackType,
+                StringTemplateParser.ParsedTemplate fallbackTemplate
+        ) {
+            this(argName, rangeStart, rangeEnd, rawTemplateSlice, x, y, z, local, false, false, fallbackType, fallbackTemplate);
+        }
+
         @Override
         public List<String> referencedVars() {
             return fallbackTemplate.uniqueVariables();
+        }
+
+        @Override
+        public ArgBinder<S> shiftRange(int delta) {
+            return delta == 0 ? this : new Vec3CoordsBinder<>(
+                    argName, rangeStart + delta, rangeEnd + delta, rawTemplateSlice,
+                    x, y, z, local, centerCorrect, intCoords, fallbackType, fallbackTemplate);
         }
 
         @Override
@@ -328,17 +379,23 @@ public sealed interface ArgBinder<S> permits
                 }
                 Object raw = macroArgs.get(a.varName());
                 if (raw == null) return null;
+                boolean centerThisAxis = centerCorrect && !local && !intCoords && (i == 0 || i == 2);
+                boolean requireInt = intCoords && !local;
                 Number n = unpacker.unwrapNumericTag(raw);
                 if (n != null) {
                     double d = n.doubleValue();
                     if (!Double.isFinite(d)) return null;
-                    vals[i] = d;
+                    boolean isIntNum = isIntegerNumber(n);
+                    if (requireInt && !isValidIntCoordNumber(n, d, isIntNum)) {
+                        return null;
+                    }
+                    vals[i] = (centerThisAxis && !a.relative() && isIntNum) ? (d + 0.5) : d;
                     rels[i] = a.relative();
                     continue;
                 }
                 String s = unpacker.unwrapStringTag(raw);
                 if (s == null) return null;
-                if (!parseDynamicAxisString(s, a.relative(), local, vals, rels, i)) {
+                if (!parseDynamicAxisString(s, a.relative(), local, centerThisAxis, requireInt, vals, rels, i)) {
                     return null;
                 }
             }
@@ -358,12 +415,35 @@ public sealed interface ArgBinder<S> permits
             AxisSpec first,
             AxisSpec second,
             boolean isRotation,
+            boolean centerCorrect,
+            boolean intCoords,
             ArgumentType<?> fallbackType,
             StringTemplateParser.ParsedTemplate fallbackTemplate
     ) implements ArgBinder<S> {
+        public Vec2OrRotBinder(
+                String argName,
+                int rangeStart,
+                int rangeEnd,
+                String rawTemplateSlice,
+                AxisSpec first,
+                AxisSpec second,
+                boolean isRotation,
+                ArgumentType<?> fallbackType,
+                StringTemplateParser.ParsedTemplate fallbackTemplate
+        ) {
+            this(argName, rangeStart, rangeEnd, rawTemplateSlice, first, second, isRotation, false, false, fallbackType, fallbackTemplate);
+        }
+
         @Override
         public List<String> referencedVars() {
             return fallbackTemplate.uniqueVariables();
+        }
+
+        @Override
+        public ArgBinder<S> shiftRange(int delta) {
+            return delta == 0 ? this : new Vec2OrRotBinder<>(
+                    argName, rangeStart + delta, rangeEnd + delta, rawTemplateSlice,
+                    first, second, isRotation, centerCorrect, intCoords, fallbackType, fallbackTemplate);
         }
 
         @Override
@@ -371,6 +451,8 @@ public sealed interface ArgBinder<S> permits
             double[] vals = new double[2];
             boolean[] rels = new boolean[2];
             AxisSpec[] axes = {first, second};
+            boolean centerThisAxis = !isRotation && centerCorrect && !intCoords;
+            boolean requireInt = !isRotation && intCoords;
             for (int i = 0; i < 2; i++) {
                 AxisSpec a = axes[i];
                 if (!a.isDynamic()) {
@@ -384,13 +466,17 @@ public sealed interface ArgBinder<S> permits
                 if (n != null) {
                     double d = n.doubleValue();
                     if (!Double.isFinite(d)) return null;
-                    vals[i] = d;
+                    boolean isIntNum = isIntegerNumber(n);
+                    if (requireInt && !isValidIntCoordNumber(n, d, isIntNum)) {
+                        return null;
+                    }
+                    vals[i] = (centerThisAxis && !a.relative() && isIntNum) ? (d + 0.5) : d;
                     rels[i] = a.relative();
                     continue;
                 }
                 String s = unpacker.unwrapStringTag(raw);
                 if (s == null) return null;
-                if (!parseDynamicAxisString(s, a.relative(), false, vals, rels, i)) {
+                if (!parseDynamicAxisString(s, a.relative(), false, centerThisAxis, requireInt, vals, rels, i)) {
                     return null;
                 }
             }
@@ -417,6 +503,10 @@ public sealed interface ArgBinder<S> permits
     ) implements ArgBinder<S> {
         @Override public String rawTemplateSlice() { return "$(" + varName + ")"; }
         @Override public List<String> referencedVars() { return List.of(varName); }
+        @Override public ArgBinder<S> shiftRange(int delta) {
+            return delta == 0 ? this : new CompoundTagBinder<>(
+                    argName, rangeStart + delta, rangeEnd + delta, varName, compoundOnly, fallbackType, fallbackTemplate);
+        }
 
         @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
@@ -446,6 +536,10 @@ public sealed interface ArgBinder<S> permits
     ) implements ArgBinder<S> {
         @Override public String rawTemplateSlice() { return subTemplate.rawTemplate(); }
         @Override public List<String> referencedVars() { return subTemplate.uniqueVariables(); }
+        @Override public ArgBinder<S> shiftRange(int delta) {
+            return delta == 0 ? this : new SubTemplateArgBinder<>(
+                    argName, rangeStart + delta, rangeEnd + delta, argumentType, subTemplate, disallowSpacesInValues);
+        }
 
         @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
@@ -459,10 +553,25 @@ public sealed interface ArgBinder<S> permits
 
     // ---- Shared Injection Guard & Localized Single-Argument Parse Utilities ----
 
+    private static boolean isIntegerNumber(Number n) {
+        return n instanceof Byte || n instanceof Short || n instanceof Integer || n instanceof Long;
+    }
+
+    private static boolean isValidIntCoordNumber(Number n, double d, boolean isIntNum) {
+        if (isIntNum) {
+            long lv = n.longValue();
+            return lv >= Integer.MIN_VALUE && lv <= Integer.MAX_VALUE;
+        }
+        return Double.isFinite(d) && isPositiveZeroOrNonZero(d)
+                && d == (long) d && d >= Integer.MIN_VALUE && d <= Integer.MAX_VALUE;
+    }
+
     private static boolean parseDynamicAxisString(
             String s,
             boolean alreadyRelative,
             boolean isLocal,
+            boolean centerAxis,
+            boolean requireInt,
             double[] vals,
             boolean[] rels,
             int idx
@@ -482,6 +591,18 @@ public sealed interface ArgBinder<S> permits
         }
         if (alreadyRelative || isLocal) {
             // Static '~' or '^' prefix was already present: value MUST be a clean number (no extra '~' or '^').
+            if (requireInt) {
+                if (!isCleanSignedInteger(s)) return false;
+                try {
+                    long lv = Long.parseLong(s);
+                    if (lv < Integer.MIN_VALUE || lv > Integer.MAX_VALUE) return false;
+                    vals[idx] = lv;
+                    rels[idx] = alreadyRelative;
+                    return true;
+                } catch (NumberFormatException ignored) {
+                    return false;
+                }
+            }
             if (!isCleanBrigadierNumber(s)) return false;
             try {
                 double d = Double.parseDouble(s);
@@ -504,6 +625,18 @@ public sealed interface ArgBinder<S> permits
                 rels[idx] = true;
                 return true;
             }
+            if (requireInt) {
+                if (!isCleanSignedInteger(rest)) return false;
+                try {
+                    long lv = Long.parseLong(rest);
+                    if (lv < Integer.MIN_VALUE || lv > Integer.MAX_VALUE) return false;
+                    vals[idx] = lv;
+                    rels[idx] = true;
+                    return true;
+                } catch (NumberFormatException ignored) {
+                    return false;
+                }
+            }
             if (!isCleanBrigadierNumber(rest)) return false;
             try {
                 double d = Double.parseDouble(rest);
@@ -515,11 +648,23 @@ public sealed interface ArgBinder<S> permits
                 return false;
             }
         }
+        if (requireInt) {
+            if (!isCleanSignedInteger(s)) return false;
+            try {
+                long lv = Long.parseLong(s);
+                if (lv < Integer.MIN_VALUE || lv > Integer.MAX_VALUE) return false;
+                vals[idx] = lv;
+                rels[idx] = false;
+                return true;
+            } catch (NumberFormatException ignored) {
+                return false;
+            }
+        }
         if (!isCleanBrigadierNumber(s)) return false;
         try {
             double d = Double.parseDouble(s);
             if (!Double.isFinite(d)) return false;
-            vals[idx] = d;
+            vals[idx] = (centerAxis && s.indexOf('.') < 0) ? (d + 0.5) : d;
             rels[idx] = false;
             return true;
         } catch (NumberFormatException ignored) {

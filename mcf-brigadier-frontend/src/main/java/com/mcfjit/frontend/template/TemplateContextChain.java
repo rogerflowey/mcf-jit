@@ -122,6 +122,42 @@ public final class TemplateContextChain<S> {
             return out;
         }
 
+        /**
+         * Returns a copy of this stage with every {@link StringRange} (stage range, node ranges,
+         * static argument ranges, and dynamic binder ranges) rebased so {@code range.getStart()} becomes {@code 0}.
+         * Used when slicing a leaf stage out of an enclosing {@code execute ... run <leaf>} command.
+         */
+        @SuppressWarnings("unchecked")
+        public TemplateStage<S> rebaseToRangeStart() {
+            int offset = range.getStart();
+            if (offset == 0) return this;
+            int delta = -offset;
+            List<ParsedCommandNode<S>> shiftedNodes = new ArrayList<>(nodes.size());
+            for (ParsedCommandNode<S> pn : nodes) {
+                StringRange nr = pn.getRange();
+                shiftedNodes.add(new ParsedCommandNode<>(
+                        pn.getNode(),
+                        new StringRange(Math.max(0, nr.getStart() + delta), Math.max(0, nr.getEnd() + delta))));
+            }
+            ParsedArgument<S, ?>[] shiftedStatic = new ParsedArgument[staticArgs.length];
+            for (int i = 0; i < staticArgs.length; i++) {
+                ParsedArgument<S, ?> pa = staticArgs[i];
+                if (pa != null) {
+                    StringRange ar = pa.getRange();
+                    shiftedStatic[i] = new ParsedArgument<>(
+                            Math.max(0, ar.getStart() + delta), Math.max(0, ar.getEnd() + delta), pa.getResult());
+                }
+            }
+            ArgBinder<S>[] shiftedBinders = new ArgBinder[dynamicBinders.length];
+            for (int i = 0; i < dynamicBinders.length; i++) {
+                shiftedBinders[i] = dynamicBinders[i].shiftRange(delta);
+            }
+            StringRange shiftedRange = new StringRange(0, Math.max(0, range.getEnd() - offset));
+            return new TemplateStage<>(
+                    rootNode, shiftedNodes, command, redirectModifier, forks,
+                    shiftedRange, argNames, shiftedStatic, shiftedBinders, keyToDynamicSlot);
+        }
+
         @SuppressWarnings("unchecked")
         CommandContext<S> instantiate(
                 S source,

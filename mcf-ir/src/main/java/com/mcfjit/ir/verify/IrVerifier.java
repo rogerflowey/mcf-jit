@@ -749,6 +749,10 @@ public final class IrVerifier {
             case LoweredInst.CallInst ci -> {
                 checkBlockTarget(ci.bailoutBlockId(), blockCount, scope, "CallInst.bailout", violations);
                 for (Expr a : ci.args()) checkLoweredExprLocals(a, fn, scope, violations);
+                if (ci.macroDesc() != null && !ci.macroDesc().boundArgExprs().equals(ci.args())) {
+                    violations.add(new Violation(scope, "CallInst macroDesc.boundArgExprs "
+                            + ci.macroDesc().boundArgExprs() + " does not match CallInst.args " + ci.args()));
+                }
             }
             case LoweredInst.BranchIfCalleeReturned br -> {
                 checkBlockTarget(br.returnedBlockId(), blockCount, scope, "BranchIfCalleeReturned.returned", violations);

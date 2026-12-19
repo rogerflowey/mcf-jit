@@ -46,6 +46,16 @@ public final class OperandEffectDeriver {
     private static final long PLAYER_TYPE_MASK = SelectorPlan.typeBit("minecraft:player");
     private static final long ITEM_TYPE_MASK = SelectorPlan.typeBit("minecraft:item");
 
+    private static final EffectSummary DYNAMIC_SELECTOR_READ_EFFECT = new EffectSummary(
+            StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_ROT_MASK | StateLoc.CTX_DIM_MASK | StateLoc.CTX_ANCHOR_MASK,
+            0,
+            ScoreEffect.READ_ALL,
+            StorageEffect.READ_ALL,
+            EntityEffect.READ_ALL,
+            true, false, false, false,
+            true, false, true,
+            true, false, false);
+
     public record DerivedEffect(EffectSummary summary, boolean invalidatesBlockCache) {}
 
     private OperandEffectDeriver() {}
@@ -245,9 +255,7 @@ public final class OperandEffectDeriver {
         }
         if (kind == ArgSpanKind.ENTITY_SELECTOR) {
             scan.hasDynamicUnknownSelector = true;
-            scan.readEffect = scan.readEffect.merge(
-                    new EffectSummary(StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
-                            ScoreEffect.READ_ALL, StorageEffect.NONE, EntityEffect.READ_ALL, false, false, false, false));
+            scan.readEffect = scan.readEffect.merge(DYNAMIC_SELECTOR_READ_EFFECT);
         }
     }
 
@@ -276,9 +284,7 @@ public final class OperandEffectDeriver {
         ArgSpanKind kind = unpacker != null ? unpacker.classifyArgumentType(argNode.getType()) : ArgSpanKind.UNKNOWN;
         if (kind == ArgSpanKind.ENTITY_SELECTOR) {
             scan.hasDynamicUnknownSelector = true;
-            scan.readEffect = scan.readEffect.merge(
-                    new EffectSummary(StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
-                            ScoreEffect.READ_ALL, StorageEffect.NONE, EntityEffect.READ_ALL, false, false, false, false));
+            scan.readEffect = scan.readEffect.merge(DYNAMIC_SELECTOR_READ_EFFECT);
         } else if (kind == ArgSpanKind.COMPOUND_OR_NBT) {
             scan.hasDynamicNbt = true;
         } else if (kind == ArgSpanKind.VEC3_OR_BLOCKPOS) {
@@ -344,7 +350,9 @@ public final class OperandEffectDeriver {
                 EffectSummary eff = new EffectSummary(
                         StateLoc.CTX_DIM_MASK, 0,
                         ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
-                        false, false, false, false);
+                        false, false, false, false,
+                        false, true, false,
+                        false, false, false);
                 yield new DerivedEffect(eff.merge(scan.readEffect), false);
             }
             case "gamemode" -> {
@@ -361,8 +369,11 @@ public final class OperandEffectDeriver {
                 EntityEffect ee = isQuery
                         ? EntityEffect.readFields(PLAYER_TYPE_MASK, EntityFieldId.XP.bitMask(), nonSelf)
                         : EntityEffect.writeFields(PLAYER_TYPE_MASK, EntityFieldId.XP.bitMask(), nonSelf);
+                ScoreEffect se = isQuery
+                        ? ScoreEffect.NONE
+                        : new ScoreEffect(Set.of(), Set.of(), false, false, Set.of(), Set.of(), false, true);
                 EffectSummary eff = new EffectSummary(
-                        StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                        StateLoc.CTX_EXECUTOR_MASK, 0, se, StorageEffect.NONE, ee,
                         false, false, false, false);
                 yield new DerivedEffect(eff.merge(scan.readEffect), false);
             }
@@ -395,9 +406,15 @@ public final class OperandEffectDeriver {
                 yield new DerivedEffect(eff.merge(scan.readEffect), false);
             }
             case "bossbar" -> {
+                boolean mayReadTextComponents = scan.literals.contains("set") || scan.literals.contains("add") || isTemplate;
+                ScoreEffect se = mayReadTextComponents ? ScoreEffect.READ_ALL : ScoreEffect.NONE;
+                StorageEffect ste = mayReadTextComponents ? StorageEffect.READ_ALL : StorageEffect.NONE;
+                EntityEffect ee = mayReadTextComponents ? EntityEffect.READ_ALL : EntityEffect.NONE;
                 EffectSummary eff = new EffectSummary(
                         StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
-                        ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE, false, false, false, false);
+                        se, ste, ee, false, false, false, false,
+                        false, false, false,
+                        true, true, false);
                 yield new DerivedEffect(eff.merge(scan.readEffect), false);
             }
             case "advancement" -> {
@@ -406,7 +423,7 @@ public final class OperandEffectDeriver {
                     boolean nonSelf = scan.hasDynamicUnknownSelector || anyNonSelf(scan.selectors);
                     EffectSummary eff = new EffectSummary(
                             StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
-                            EntityEffect.writeFields(PLAYER_TYPE_MASK, 0L, nonSelf),
+                            EntityEffect.writeFields(PLAYER_TYPE_MASK, EntityFieldId.CUSTOM_MERGE.singleBit(), nonSelf),
                             false, false, false, false);
                     yield new DerivedEffect(eff.merge(scan.readEffect), false);
                 }

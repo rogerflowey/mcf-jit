@@ -20,6 +20,9 @@ public final class ScoreEffect {
 
         public static DummyKey fromSlot(ScoreSlot slot) {
             if (slot.holder() instanceof ScoreHolder.Named n) {
+                if (n.isWildcard()) {
+                    return new DummyKey(ANY_HOLDER, slot.objective());
+                }
                 return new DummyKey("N:" + n.name(), slot.objective());
             }
             if (slot.holder() instanceof ScoreHolder.SelfEntity) {

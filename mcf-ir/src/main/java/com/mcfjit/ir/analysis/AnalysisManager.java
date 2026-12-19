@@ -51,20 +51,22 @@ public final class AnalysisManager {
     }
 
     private static final class PackEntry {
-        CallGraph callGraph;
-        EffectAnalyzer effects;
-        ContextLivenessAnalysis contextLiveness;
-        SelectorAliasAnalysis.SnapshotAnalysis snapshots;
+        volatile CallGraph callGraph;
+        volatile EffectAnalyzer effects;
+        volatile ContextLivenessAnalysis contextLiveness;
+        volatile SelectorAliasAnalysis.SnapshotAnalysis snapshots;
     }
 
     private static final class FunctionEntry {
-        CfgGraph cfg;
-        DominatorTree dominatorTree;
-        DominatorTree postDominatorTree;
-        NaturalLoops naturalLoops;
-        LocalSsaForm ssaForm;
+        volatile CfgGraph cfg;
+        volatile DominatorTree dominatorTree;
+        volatile DominatorTree postDominatorTree;
+        volatile NaturalLoops naturalLoops;
+        volatile LocalSsaForm ssaForm;
     }
 
+    private final Object packLock = new Object();
+    private final Object fnLock = new Object();
     private final Map<IdentityKey<IrPack>, PackEntry> packCache;
     private final Map<IdentityKey<LoweredFunction>, FunctionEntry> fnCache;
 
@@ -95,112 +97,198 @@ public final class AnalysisManager {
         return am;
     }
 
-    private synchronized PackEntry packEntry(IrPack pack) {
+    /**
+     * Pre-populates cached pack-level analyses computed by a caller so downstream lowering/optimization
+     * reuses them in O(1) without recomputing full-pack fixed-point analyses.
+     */
+    public AnalysisManager prepopulate(
+            IrPack pack,
+            EffectAnalyzer effects,
+            ContextLivenessAnalysis contextLiveness
+    ) {
         Objects.requireNonNull(pack, "pack");
-        return packCache.computeIfAbsent(new IdentityKey<>(pack), k -> new PackEntry());
+        PackEntry entry = packEntry(pack);
+        synchronized (entry) {
+            if (effects != null && entry.effects == null) {
+                entry.effects = effects;
+            }
+            if (contextLiveness != null && entry.contextLiveness == null) {
+                entry.contextLiveness = contextLiveness;
+            }
+        }
+        return this;
     }
 
-    private synchronized FunctionEntry fnEntry(LoweredFunction fn) {
+    private PackEntry packEntry(IrPack pack) {
+        Objects.requireNonNull(pack, "pack");
+        synchronized (packLock) {
+            return packCache.computeIfAbsent(new IdentityKey<>(pack), k -> new PackEntry());
+        }
+    }
+
+    private FunctionEntry fnEntry(LoweredFunction fn) {
         Objects.requireNonNull(fn, "fn");
-        return fnCache.computeIfAbsent(new IdentityKey<>(fn), k -> new FunctionEntry());
+        synchronized (fnLock) {
+            return fnCache.computeIfAbsent(new IdentityKey<>(fn), k -> new FunctionEntry());
+        }
     }
 
     // ---- Layer-1 IrPack Analyses ----
 
-    public synchronized CallGraph callGraph(IrPack pack) {
+    public CallGraph callGraph(IrPack pack) {
         PackEntry entry = packEntry(pack);
-        if (entry.callGraph == null) {
-            entry.callGraph = CallGraph.build(pack);
+        CallGraph cached = entry.callGraph;
+        if (cached != null) return cached;
+        synchronized (entry) {
+            if (entry.callGraph == null) {
+                entry.callGraph = CallGraph.build(pack);
+            }
+            return entry.callGraph;
         }
-        return entry.callGraph;
     }
 
-    public synchronized EffectAnalyzer effects(IrPack pack) {
+    public EffectAnalyzer effects(IrPack pack) {
         PackEntry entry = packEntry(pack);
-        if (entry.effects == null) {
-            entry.effects = new EffectAnalyzer(pack);
+        EffectAnalyzer cached = entry.effects;
+        if (cached != null) return cached;
+        synchronized (entry) {
+            if (entry.effects == null) {
+                entry.effects = new EffectAnalyzer(pack);
+            }
+            return entry.effects;
         }
-        return entry.effects;
     }
 
-    public synchronized ContextLivenessAnalysis contextLiveness(IrPack pack) {
+    public ContextLivenessAnalysis contextLiveness(IrPack pack) {
         PackEntry entry = packEntry(pack);
-        if (entry.contextLiveness == null) {
-            entry.contextLiveness = new ContextLivenessAnalysis(pack, effects(pack));
+        ContextLivenessAnalysis cached = entry.contextLiveness;
+        if (cached != null) return cached;
+        EffectAnalyzer ea = effects(pack);
+        synchronized (entry) {
+            if (entry.contextLiveness == null) {
+                entry.contextLiveness = new ContextLivenessAnalysis(pack, ea);
+            }
+            return entry.contextLiveness;
         }
-        return entry.contextLiveness;
     }
 
-    public synchronized SelectorAliasAnalysis.SnapshotAnalysis snapshots(IrPack pack) {
+    public SelectorAliasAnalysis.SnapshotAnalysis snapshots(IrPack pack) {
         PackEntry entry = packEntry(pack);
-        if (entry.snapshots == null) {
-            entry.snapshots = SelectorAliasAnalysis.analyzeSnapshots(pack, effects(pack));
+        SelectorAliasAnalysis.SnapshotAnalysis cached = entry.snapshots;
+        if (cached != null) return cached;
+        EffectAnalyzer ea = effects(pack);
+        synchronized (entry) {
+            if (entry.snapshots == null) {
+                entry.snapshots = SelectorAliasAnalysis.analyzeSnapshots(pack, ea);
+            }
+            return entry.snapshots;
         }
-        return entry.snapshots;
     }
 
     // ---- Layer-2 LoweredFunction CFG/SSA Analyses ----
 
-    public synchronized CfgGraph cfg(LoweredFunction fn) {
+    public CfgGraph cfg(LoweredFunction fn) {
         FunctionEntry entry = fnEntry(fn);
-        if (entry.cfg == null) {
-            entry.cfg = CfgGraph.build(fn);
+        CfgGraph cached = entry.cfg;
+        if (cached != null) return cached;
+        synchronized (entry) {
+            if (entry.cfg == null) {
+                entry.cfg = CfgGraph.build(fn);
+            }
+            return entry.cfg;
         }
-        return entry.cfg;
     }
 
-    public synchronized DominatorTree dominatorTree(LoweredFunction fn) {
+    public DominatorTree dominatorTree(LoweredFunction fn) {
         FunctionEntry entry = fnEntry(fn);
-        if (entry.dominatorTree == null) {
-            entry.dominatorTree = DominatorTree.compute(cfg(fn));
+        DominatorTree cached = entry.dominatorTree;
+        if (cached != null) return cached;
+        CfgGraph cfg = cfg(fn);
+        synchronized (entry) {
+            if (entry.dominatorTree == null) {
+                entry.dominatorTree = DominatorTree.compute(cfg);
+            }
+            return entry.dominatorTree;
         }
-        return entry.dominatorTree;
     }
 
-    public synchronized DominatorTree postDominatorTree(LoweredFunction fn) {
+    public DominatorTree postDominatorTree(LoweredFunction fn) {
         FunctionEntry entry = fnEntry(fn);
-        if (entry.postDominatorTree == null) {
-            entry.postDominatorTree = DominatorTree.computePostDominators(cfg(fn));
+        DominatorTree cached = entry.postDominatorTree;
+        if (cached != null) return cached;
+        CfgGraph cfg = cfg(fn);
+        synchronized (entry) {
+            if (entry.postDominatorTree == null) {
+                entry.postDominatorTree = DominatorTree.computePostDominators(cfg);
+            }
+            return entry.postDominatorTree;
         }
-        return entry.postDominatorTree;
     }
 
-    public synchronized NaturalLoops naturalLoops(LoweredFunction fn) {
+    public NaturalLoops naturalLoops(LoweredFunction fn) {
         FunctionEntry entry = fnEntry(fn);
-        if (entry.naturalLoops == null) {
-            entry.naturalLoops = NaturalLoops.compute(cfg(fn), dominatorTree(fn));
+        NaturalLoops cached = entry.naturalLoops;
+        if (cached != null) return cached;
+        CfgGraph cfg = cfg(fn);
+        DominatorTree dom = dominatorTree(fn);
+        synchronized (entry) {
+            if (entry.naturalLoops == null) {
+                entry.naturalLoops = NaturalLoops.compute(cfg, dom);
+            }
+            return entry.naturalLoops;
         }
-        return entry.naturalLoops;
     }
 
-    public synchronized LocalSsaForm ssaForm(LoweredFunction fn) {
+    public LocalSsaForm ssaForm(LoweredFunction fn) {
         FunctionEntry entry = fnEntry(fn);
-        if (entry.ssaForm == null) {
-            entry.ssaForm = LocalSsaForm.build(fn, cfg(fn), dominatorTree(fn));
+        LocalSsaForm cached = entry.ssaForm;
+        if (cached != null) return cached;
+        CfgGraph cfg = cfg(fn);
+        DominatorTree dom = dominatorTree(fn);
+        synchronized (entry) {
+            if (entry.ssaForm == null) {
+                entry.ssaForm = LocalSsaForm.build(fn, cfg, dom);
+            }
+            return entry.ssaForm;
         }
-        return entry.ssaForm;
     }
 
     // ---- Cache Lifecycle ----
 
-    public synchronized void invalidate(IrPack pack) {
-        if (pack != null) packCache.remove(new IdentityKey<>(pack));
+    public void invalidate(IrPack pack) {
+        if (pack != null) {
+            synchronized (packLock) {
+                packCache.remove(new IdentityKey<>(pack));
+            }
+        }
     }
 
-    public synchronized void invalidate(LoweredFunction fn) {
-        if (fn != null) fnCache.remove(new IdentityKey<>(fn));
+    public void invalidate(LoweredFunction fn) {
+        if (fn != null) {
+            synchronized (fnLock) {
+                fnCache.remove(new IdentityKey<>(fn));
+            }
+        }
     }
 
-    public synchronized void clear() {
-        packCache.clear();
-        fnCache.clear();
+    public void clear() {
+        synchronized (packLock) {
+            packCache.clear();
+        }
+        synchronized (fnLock) {
+            fnCache.clear();
+        }
     }
 
-    public synchronized int cachedPackCount() {
-        return packCache.size();
+    public int cachedPackCount() {
+        synchronized (packLock) {
+            return packCache.size();
+        }
     }
 
-    public synchronized int cachedFunctionCount() {
-        return fnCache.size();
+    public int cachedFunctionCount() {
+        synchronized (fnLock) {
+            return fnCache.size();
+        }
     }
 }

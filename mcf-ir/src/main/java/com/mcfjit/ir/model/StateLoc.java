@@ -167,7 +167,7 @@ public sealed interface StateLoc permits
             case EntityField ef -> {
                 long tMask = EffectAnalyzer.entityRefTypeMask(ef.entity());
                 boolean nonSelf = EffectAnalyzer.isNonSelf(ef.entity());
-                EntityEffect ee = ef.field() == EntityFieldId.TAGS
+                EntityEffect ee = (ef.field().bitMask() & EntityFieldId.TAGS.bitMask()) != 0L
                         ? EntityEffect.readSelector(tMask, java.util.Set.of(), true, ef.field().bitMask(), nonSelf)
                         : EntityEffect.readFields(tMask, ef.field().bitMask(), nonSelf);
                 yield EffectAnalyzer.entityRefResolutionEffect(ef.entity())
@@ -225,7 +225,7 @@ public sealed interface StateLoc permits
             case EntityField ef -> {
                 long tMask = EffectAnalyzer.entityRefTypeMask(ef.entity());
                 boolean nonSelf = EffectAnalyzer.isNonSelf(ef.entity());
-                EntityEffect ee = (ef.field() == EntityFieldId.TAGS)
+                EntityEffect ee = (ef.field().bitMask() & EntityFieldId.TAGS.bitMask()) != 0L
                         ? EntityEffect.writeFieldsAndAllTags(tMask, ef.field().bitMask(), nonSelf)
                         : EntityEffect.writeFields(tMask, ef.field().bitMask(), nonSelf);
                 yield EffectAnalyzer.entityRefResolutionEffect(ef.entity())

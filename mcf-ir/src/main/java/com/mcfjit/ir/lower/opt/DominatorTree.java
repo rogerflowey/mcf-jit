@@ -108,9 +108,29 @@ public final class DominatorTree {
             rpoIdx[b] = i;
         }
 
-        // In the reversed graph, predecessors of b are b's forward normalSuccessors
+        // In the reversed graph, predecessors of b are b's forward normalSuccessors.
+        // Any forward successor that is NOT reverse-reachable from exitId (e.g. a non-exiting infinite loop)
+        // represents a path that never reaches exitId — map it to exitId so no strict post-dominator is forged!
         int[][] revPreds = new int[n][];
-        for (int i = 0; i < n; i++) revPreds[i] = cfg.normalSuccessors(i);
+        for (int i = 0; i < n; i++) {
+            int[] succs = cfg.normalSuccessors(i);
+            boolean hasNonExiting = false;
+            for (int s : succs) {
+                if (!visited[s]) {
+                    hasNonExiting = true;
+                    break;
+                }
+            }
+            if (!hasNonExiting) {
+                revPreds[i] = succs;
+            } else {
+                int[] adjusted = new int[succs.length];
+                for (int k = 0; k < succs.length; k++) {
+                    adjusted[k] = visited[succs[k]] ? succs[k] : exitId;
+                }
+                revPreds[i] = adjusted;
+            }
+        }
         return solve(exitId, n, rpo, rpoIdx, revPreds, true);
     }
 

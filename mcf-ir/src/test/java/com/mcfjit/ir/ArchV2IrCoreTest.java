@@ -728,16 +728,16 @@ class ArchV2IrCoreTest {
         ScoreSlot flag = ScoreSlot.dummyNamed("#flag", "s");
         ScoreSlot a = ScoreSlot.dummyNamed("#a", "s");
 
-        // 10a. Diamond with pure branches between two ENTITY_SYNC(@s) fences -> post-dominator eliminates first fence!
+        // 10a. Diamond with pure non-quota branches between two ENTITY_SYNC(@s) fences -> post-dominator eliminates first fence!
         IrFunction diamondFenceOk = new IrFunction(ResourceId.parse("demo:pd_fence_ok"), FunctionKind.PLAIN, List.of(),
                 Region.of(
                         new IrOp.WriteState(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.NO_GRAVITY), Expr.TRUE, true, 1),
                         new IrOp.Intrinsic(OpRegistry.ENTITY_SYNC, List.of(Expr.Const.ofObj(EntityRef.SELF)), -1, 1),
                         new IrOp.If(new Expr.HasState(new StateLoc.Score(flag)),
-                                Region.of(new IrOp.WriteState(new StateLoc.Score(a), Expr.ONE_INT, true, 2)),
-                                Region.of(new IrOp.WriteState(new StateLoc.Score(a), Expr.Const.ofInt(2), true, 3)),
+                                Region.of(new IrOp.WriteState(new StateLoc.Score(a), Expr.ONE_INT, false, 2)),
+                                Region.of(new IrOp.WriteState(new StateLoc.Score(a), Expr.Const.ofInt(2), false, 3)),
                                 false, 2),
-                        new IrOp.WriteState(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.INVULNERABLE), Expr.TRUE, true, 4),
+                        new IrOp.WriteState(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.INVULNERABLE), Expr.TRUE, false, 4),
                         new IrOp.Intrinsic(OpRegistry.ENTITY_SYNC, List.of(Expr.Const.ofObj(EntityRef.SELF)), -1, 4)
                 ), ConstPool.EMPTY);
 

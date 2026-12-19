@@ -196,10 +196,22 @@ public final class BrigadierToIrLifter {
         }
         views.add(StageView.ofTemplate(templateChain.executableStage(), templateChain.rawTemplate()));
 
-        LiftCtx<S> lctx = new LiftCtx<>(unpacker, opts, params, true, null, templateChain, templateChain.rawTemplate(), sourceLine);
+        LiftCtx<S> lctx = new LiftCtx<>(unpacker, opts, new LinkedHashMap<>(), true, null, templateChain, templateChain.rawTemplate(), sourceLine);
         List<IrOp> lifted = liftStageSequence(views, 0, false, false, lctx);
         if (lifted == null) {
+            for (String v : templateChain.referencedVariables()) {
+                params.put(v, MacroParamSchema.MacroParamType.ANY);
+            }
             return Region.of(makeWholeChainFallback(lctx, null, templateChain));
+        }
+        for (var e : lctx.paramTypes().entrySet()) {
+            params.merge(e.getKey(), e.getValue(),
+                    (prev, next) -> prev == next ? prev : MacroParamSchema.MacroParamType.ANY);
+        }
+        for (String v : templateChain.referencedVariables()) {
+            if (!lctx.paramTypes().containsKey(v)) {
+                params.put(v, MacroParamSchema.MacroParamType.ANY);
+            }
         }
         return new Region(lifted);
     }
@@ -233,9 +245,6 @@ public final class BrigadierToIrLifter {
             } else if (entry instanceof FunctionEntry.TemplateCommand<S> tc) {
                 hasMacro = true;
                 rawLines.add("$" + tc.rawText());
-                for (String v : tc.templateChain().referencedVariables()) {
-                    paramTypes.putIfAbsent(v, MacroParamSchema.MacroParamType.ANY);
-                }
                 Region r = liftTemplateCommand(tc.templateChain(), tc.sourceLine(), unpacker, opts, paramTypes);
                 for (IrOp op : r.ops()) {
                     if (!(op instanceof IrOp.Intrinsic intr && intr.desc().equals(FrontendOps.TEMPLATE_ACTION))) {
@@ -248,7 +257,7 @@ public final class BrigadierToIrLifter {
                 hasDynamicOnlyLine = true;
                 rawLines.add(dl.rawText().startsWith("$") ? dl.rawText() : ("$" + dl.rawText()));
                 for (String v : dl.lineVars()) {
-                    paramTypes.putIfAbsent(v, MacroParamSchema.MacroParamType.ANY);
+                    paramTypes.put(v, MacroParamSchema.MacroParamType.ANY);
                 }
                 allOps.add(new IrOp.Intrinsic(
                         OpRegistry.MACRO_TEMPLATE_LINE,
@@ -708,7 +717,10 @@ public final class BrigadierToIrLifter {
                     ScoreHolder lh = unpackStaticScoreHolder(st, nodes.get(cIdx + 1), ctx);
                     String lo = unpackStaticString(st, nodes.get(cIdx + 2));
                     ScoreRange range = unpackStaticIntRange(st, nodes.get(cIdx + 4), ctx);
-                    if (lh == null || lo == null || range == null) return null;
+                    if (lh == null || lo == null || range == null
+                            || (lh instanceof ScoreHolder.Named ln && ln.isWildcard())) {
+                        return null;
+                    }
                     cond = Expr.scoreMatches(makeSlot(lh, lo, ctx), range);
                 } else if (nodes.size() == cIdx + 6) {
                     ScoreHolder lh = unpackStaticScoreHolder(st, nodes.get(cIdx + 1), ctx);
@@ -716,7 +728,11 @@ public final class BrigadierToIrLifter {
                     String opLit = literalAt(nodes, cIdx + 3);
                     ScoreHolder rh = unpackStaticScoreHolder(st, nodes.get(cIdx + 4), ctx);
                     String ro = unpackStaticString(st, nodes.get(cIdx + 5));
-                    if (lh == null || lo == null || opLit == null || rh == null || ro == null) return null;
+                    if (lh == null || lo == null || opLit == null || rh == null || ro == null
+                            || (lh instanceof ScoreHolder.Named ln && ln.isWildcard())
+                            || (rh instanceof ScoreHolder.Named rn && rn.isWildcard())) {
+                        return null;
+                    }
                     CompareOp cmp;
                     try {
                         cmp = CompareOp.parse(opLit);
@@ -756,7 +772,7 @@ public final class BrigadierToIrLifter {
                 } else {
                     String macroVar = pureMacroVarName(st, blkNode);
                     if (macroVar == null) return null;
-                    ctx.paramTypes().putIfAbsent(macroVar, MacroParamSchema.MacroParamType.STRING);
+                    recordParamType(ctx, macroVar, MacroParamSchema.MacroParamType.STRING);
                     cond = new Expr.Query(OpRegistry.BLOCK_MATCHES_DYNAMIC,
                             List.of(xyz[0], xyz[1], xyz[2], new Expr.MacroArg(macroVar, ValueType.STRING)));
                 }
@@ -921,7 +937,10 @@ public final class BrigadierToIrLifter {
                 if (nodes.size() != sIdx + 4) return null;
                 ScoreHolder holder = unpackStaticScoreHolder(st, nodes.get(sIdx + 2), ctx);
                 String obj = unpackStaticString(st, nodes.get(sIdx + 3));
-                if (holder == null || obj == null) return null;
+                if (holder == null || obj == null
+                        || (holder instanceof ScoreHolder.Named n && n.isWildcard())) {
+                    return null;
+                }
                 sink = new StateLoc.Score(makeSlot(holder, obj, ctx));
             }
             case "storage" -> {
@@ -948,7 +967,9 @@ public final class BrigadierToIrLifter {
                 scale = sc;
                 EntityFieldId fieldId = EntityFieldId.fromNbtPath(path.rawPath());
                 EntityRef ref = EntityRef.fromSelector(sel);
-                sink = fieldId != null ? new StateLoc.EntityField(ref, fieldId) : new StateLoc.EntityPath(ref, path);
+                sink = (fieldId != null && isDirectScalarEntityField(fieldId))
+                        ? new StateLoc.EntityField(ref, fieldId)
+                        : new StateLoc.EntityPath(ref, path);
             }
             case "block" -> {
                 if (nodes.size() != sIdx + 6) return null;
@@ -1321,11 +1342,15 @@ public final class BrigadierToIrLifter {
                     if (path == null) yield null;
                     boolean hasScale = nodes.size() == 6;
                     EntityFieldId field = EntityFieldId.fromNbtPath(path.rawPath());
-                    if (field != null && (!hasScale || isStaticArgNode(st, nodes.get(5)))) {
-                        double scale = hasScale ? Objects.requireNonNull(unpackStaticDouble(st, nodes.get(5))) : 1.0;
-                        yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_FIELD_READ,
-                                List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(field), Expr.Const.ofDouble(scale)),
-                                localSeq.getAndIncrement(), line));
+                    boolean eligibleFastRead = field != null
+                            && (isDirectScalarEntityField(field) || (!hasScale && isDirectListLengthEntityField(field)));
+                    if (eligibleFastRead) {
+                        Double staticScale = hasScale ? unpackStaticDouble(st, nodes.get(5)) : Double.valueOf(1.0);
+                        if (staticScale != null) {
+                            yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_FIELD_READ,
+                                    List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(field), Expr.Const.ofDouble(staticScale)),
+                                    localSeq.getAndIncrement(), line));
+                        }
                     }
                     Expr scaleExpr = hasScale ? liftDoubleArg(st, nodes.get(5), ctx) : Expr.Const.ofDouble(1.0);
                     if (scaleExpr == null) yield null;
@@ -1658,7 +1683,7 @@ public final class BrigadierToIrLifter {
         return List.of(new IrOp.Intrinsic(OpRegistry.ITEM_ENTITY_OP,
                 List.of(Expr.Const.ofObj(ref), Expr.Const.ofBool(nonPlayer), Expr.Const.ofInt(0),
                         Expr.Const.ofString(slotSpec), Expr.Const.ofString(itemSpec),
-                        Expr.Const.ofInt(count), Expr.Const.ofString(ctx.rawCommand())),
+                        Expr.Const.ofInt(count), Expr.Const.ofString(sliceStageRaw(st))),
                 -1, ctx.line()));
     }
 
@@ -1688,11 +1713,18 @@ public final class BrigadierToIrLifter {
             TemplateContextChain.TemplateStage<S> ts = leafStage.templateStageOrNull();
             if (ts == null || ts.command() == null) return null;
             String fullInput = leafStage.rawInput();
-            String leafRaw = sliceStageRange(fullInput, ts.range());
-            // Preserve fullInput on TemplateContextChain so stage StringRange offsets remain exact!
+            StringRange sr = ts.range();
+            if (sr == null || sr.getStart() < 0 || sr.getEnd() > fullInput.length() || sr.getStart() > sr.getEnd()) {
+                return null;
+            }
+            String leafRaw = fullInput.substring(sr.getStart(), sr.getEnd());
+            TemplateContextChain.TemplateStage<S> rebasedStage = ts.rebaseToRangeStart();
             TemplateContextChain<S> leafChain = new TemplateContextChain<>(
-                    List.of(), ts, fullInput,
-                    com.mcfjit.frontend.template.StringTemplateParser.parse(fullInput));
+                    List.of(), rebasedStage, leafRaw,
+                    com.mcfjit.frontend.template.StringTemplateParser.parse(leafRaw));
+            for (String v : leafChain.referencedVariables()) {
+                recordParamType(ctx, v, MacroParamSchema.MacroParamType.ANY);
+            }
             OperandEffectDeriver.DerivedEffect derived =
                     OperandEffectDeriver.deriveForTemplate(leafChain, leafRaw, ctx.unpacker(), selfNonPlayer);
             VanillaCommandPayload payload = VanillaCommandPayload.forTemplate(leafChain, leafRaw);
@@ -1992,6 +2024,19 @@ public final class BrigadierToIrLifter {
         return null;
     }
 
+    private static <S> void recordParamType(
+            LiftCtx<S> ctx,
+            String varName,
+            MacroParamSchema.MacroParamType type
+    ) {
+        ctx.paramTypes().merge(varName, type,
+                (prev, next) -> prev == next ? prev : MacroParamSchema.MacroParamType.ANY);
+    }
+
+    private static boolean isUnprefixedDynamic(ArgBinder.AxisSpec axis) {
+        return axis.isDynamic() && !axis.relative() && !axis.local();
+    }
+
     private <S> Expr liftIntArg(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
         Object sv = staticArgValue(st, pn);
         if (sv instanceof Number n) {
@@ -1999,7 +2044,7 @@ public final class BrigadierToIrLifter {
         }
         ArgBinder<S> binder = dynamicBinderOf(st, pn);
         if (binder instanceof ArgBinder.IntBinder<S> ib) {
-            ctx.paramTypes().put(ib.varName(), MacroParamSchema.MacroParamType.INT);
+            recordParamType(ctx, ib.varName(), MacroParamSchema.MacroParamType.INT);
             return new Expr.MacroArg(ib.varName(), ValueType.INT);
         }
         return null;
@@ -2012,7 +2057,7 @@ public final class BrigadierToIrLifter {
         }
         ArgBinder<S> binder = dynamicBinderOf(st, pn);
         if (binder instanceof ArgBinder.DoubleBinder<S> db) {
-            ctx.paramTypes().put(db.varName(), MacroParamSchema.MacroParamType.DOUBLE);
+            recordParamType(ctx, db.varName(), MacroParamSchema.MacroParamType.DOUBLE);
             return new Expr.MacroArg(db.varName(), ValueType.DOUBLE);
         }
         return null;
@@ -2025,6 +2070,11 @@ public final class BrigadierToIrLifter {
         }
         ArgBinder<S> binder = dynamicBinderOf(st, pn);
         if (binder instanceof ArgBinder.Vec3CoordsBinder<S> vb) {
+            // Unprefixed `$(x)` can receive relative/local strings (`~5`, `^2`) or dotless centered integers at runtime ->
+            // fail closed to TEMPLATE_ACTION so Vec3CoordsBinder handles relativity & centering cleanly!
+            if (isUnprefixedDynamic(vb.x()) || isUnprefixedDynamic(vb.y()) || isUnprefixedDynamic(vb.z())) {
+                return null;
+            }
             return new CoordExpr(
                     axisToCoordComponent(vb.x(), ctx),
                     axisToCoordComponent(vb.y(), ctx),
@@ -2039,7 +2089,7 @@ public final class BrigadierToIrLifter {
                 ? CoordExpr.CoordKind.LOCAL
                 : (axis.relative() ? CoordExpr.CoordKind.RELATIVE : CoordExpr.CoordKind.ABSOLUTE);
         if (axis.isDynamic()) {
-            ctx.paramTypes().put(axis.varName(), MacroParamSchema.MacroParamType.DOUBLE);
+            recordParamType(ctx, axis.varName(), MacroParamSchema.MacroParamType.DOUBLE);
             return CoordExpr.CoordComponent.macro(kind, axis.varName());
         }
         return new CoordExpr.CoordComponent(axis.staticValue(), kind, null);
@@ -2052,6 +2102,9 @@ public final class BrigadierToIrLifter {
         }
         ArgBinder<S> binder = dynamicBinderOf(st, pn);
         if (binder instanceof ArgBinder.Vec2OrRotBinder<S> rb && rb.isRotation()) {
+            if (isUnprefixedDynamic(rb.first()) || isUnprefixedDynamic(rb.second())) {
+                return null;
+            }
             return new RotExpr(
                     axisToRotComponent(rb.first(), ctx),
                     axisToRotComponent(rb.second(), ctx)
@@ -2062,7 +2115,7 @@ public final class BrigadierToIrLifter {
 
     private <S> RotExpr.RotComponent axisToRotComponent(ArgBinder.AxisSpec axis, LiftCtx<S> ctx) {
         if (axis.isDynamic()) {
-            ctx.paramTypes().put(axis.varName(), MacroParamSchema.MacroParamType.FLOAT);
+            recordParamType(ctx, axis.varName(), MacroParamSchema.MacroParamType.FLOAT);
             return RotExpr.RotComponent.macro(axis.relative(), axis.varName());
         }
         return new RotExpr.RotComponent((float) axis.staticValue(), axis.relative(), null);
@@ -2075,7 +2128,7 @@ public final class BrigadierToIrLifter {
         }
         String varName = pureMacroVarName(st, pn);
         if (varName != null) {
-            ctx.paramTypes().putIfAbsent(varName, MacroParamSchema.MacroParamType.STRING);
+            recordParamType(ctx, varName, MacroParamSchema.MacroParamType.STRING);
             return new EntityRef.MacroEntity(varName);
         }
         return null;
@@ -2086,7 +2139,7 @@ public final class BrigadierToIrLifter {
         if (sh != null) return sh;
         String varName = pureMacroVarName(st, pn);
         if (varName != null) {
-            ctx.paramTypes().put(varName, MacroParamSchema.MacroParamType.STRING);
+            recordParamType(ctx, varName, MacroParamSchema.MacroParamType.STRING);
             return new ScoreHolder.MacroHolder(varName);
         }
         return null;
@@ -2099,7 +2152,7 @@ public final class BrigadierToIrLifter {
         }
         ArgBinder<S> binder = dynamicBinderOf(st, pn);
         if (binder instanceof ArgBinder.CompoundTagBinder<S> cb) {
-            ctx.paramTypes().putIfAbsent(cb.varName(), MacroParamSchema.MacroParamType.NBT);
+            recordParamType(ctx, cb.varName(), MacroParamSchema.MacroParamType.NBT);
             return new NbtValueExpr.MacroParam(cb.varName());
         }
         return null;
@@ -2246,7 +2299,29 @@ public final class BrigadierToIrLifter {
     }
 
     private static boolean isComplexHolder(ScoreHolder h) {
-        return h instanceof ScoreHolder.Selected || h instanceof ScoreHolder.MacroHolder;
+        return h instanceof ScoreHolder.Selected
+                || h instanceof ScoreHolder.MacroHolder
+                || (h instanceof ScoreHolder.Named n && n.isWildcard());
+    }
+
+    private static boolean isDirectScalarEntityField(EntityFieldId f) {
+        return switch (f) {
+            case POS_X, POS_Y, POS_Z,
+                 ROT_YAW, ROT_PITCH,
+                 MOTION_X, MOTION_Y, MOTION_Z,
+                 HEALTH, ABSORPTION,
+                 DISPLAY_INTERPOLATION, DISPLAY_START_INTERPOLATION, DISPLAY_VIEW_RANGE,
+                 NO_GRAVITY, INVULNERABLE, SILENT, GLOWING, ON_FIRE, ON_GROUND,
+                 AIR, FALL_DISTANCE, SELECTED_ITEM_SLOT, NO_AI, CUSTOM_NAME_VISIBLE -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean isDirectListLengthEntityField(EntityFieldId f) {
+        return switch (f) {
+            case POS_XYZ, ROT_YP, MOTION_XYZ, TAGS, PASSENGERS -> true;
+            default -> false;
+        };
     }
 
     private static IrOp.Intrinsic complexScoreOp(ScoreSlot dst, ScoreArithKind kind, Expr rhsExpr, int line) {
@@ -2267,11 +2342,29 @@ public final class BrigadierToIrLifter {
         if (v instanceof NbtValue.NbtInt i) return Expr.Const.ofInt(i.value());
         if (v instanceof NbtValue.NbtByte b) return Expr.Const.ofInt(b.value());
         if (v instanceof NbtValue.NbtShort s) return Expr.Const.ofInt(s.value());
-        if (v instanceof NbtValue.NbtLong l) return Expr.Const.ofInt((int) l.value());
+        if (v instanceof NbtValue.NbtLong l) return Expr.Const.ofNbt(l);
         if (v instanceof NbtValue.NbtDouble d) return Expr.Const.ofDouble(d.value());
-        if (v instanceof NbtValue.NbtFloat f) return Expr.Const.ofDouble(f.value());
+        if (v instanceof NbtValue.NbtFloat f) return Expr.Const.ofFloat(f.value());
         if (v instanceof NbtValue.NbtString s) return Expr.Const.ofString(s.value());
         return Expr.Const.ofNbt(v);
+    }
+
+    private static <S> String sliceStageRaw(StageView<S> st) {
+        CommandContext<S> cc = st.plainContextOrNull();
+        if (cc != null) {
+            return sliceStageRange(cc.getInput(), cc.getRange());
+        }
+        TemplateContextChain.TemplateStage<S> ts = st.templateStageOrNull();
+        if (ts != null) {
+            return sliceStageRange(st.rawInput(), ts.range());
+        }
+        List<ParsedCommandNode<S>> nodes = st.nodes();
+        if (!nodes.isEmpty()) {
+            StringRange r = new StringRange(nodes.get(0).getRange().getStart(),
+                    nodes.get(nodes.size() - 1).getRange().getEnd());
+            return sliceStageRange(st.rawInput(), r);
+        }
+        return st.rawInput() != null ? st.rawInput() : "";
     }
 
     private static NumericType parseNumericType(String raw) {

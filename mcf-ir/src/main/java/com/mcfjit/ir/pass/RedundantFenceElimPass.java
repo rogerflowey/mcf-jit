@@ -200,7 +200,7 @@ public final class RedundantFenceElimPass implements IrPass {
         return switch (ref) {
             case EntityRef.Self ignored -> EntityRef.SELF;
             case EntityRef.EntityLocal el -> Integer.valueOf(el.localIndex());
-            case EntityRef.MacroEntity me -> "MACRO:" + me.paramName();
+            case EntityRef.MacroEntity ignored -> null;
             case EntityRef.SingleSelector ignored -> null;
         };
     }

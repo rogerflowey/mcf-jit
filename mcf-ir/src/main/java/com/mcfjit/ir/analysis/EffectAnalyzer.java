@@ -611,6 +611,20 @@ public final class EffectAnalyzer {
     }
 
     /**
+     * Full conservative read effect for dynamic macro entity/score-holder arguments ({@link EntityRef.MacroEntity}
+     * / {@link ScoreHolder.MacroHolder}), which may expand at runtime to an arbitrary selector (e.g.
+     * {@code @e[predicate=...,scores=...,sort=random]}).
+     */
+    private static final EffectSummary MACRO_SELECTOR_READ_EFFECT = new EffectSummary(
+            StateLoc.CTX_ALL_MASK, 0,
+            ScoreEffect.READ_ALL,
+            StorageEffect.READ_ALL,
+            EntityEffect.READ_ALL,
+            true, false, false, false,
+            true, false, true,
+            true, false, false);
+
+    /**
      * Shared operand-driven helper returning the COMPLETE read {@link EffectSummary} needed
      * to resolve an {@link EntityRef} (including full selector score/storage/block/world-global/bossbar/RNG effects).
      */
@@ -625,10 +639,7 @@ public final class EffectAnalyzer {
                     EntityEffect.NONE, false, false, false, false);
             case EntityRef.SingleSelector ss -> selectorReadEffect(ss.selector());
             case EntityRef.EntityLocal ignored -> EffectSummary.PURE;
-            case EntityRef.MacroEntity ignored -> new EffectSummary(
-                    0, 0, ScoreEffect.NONE, StorageEffect.NONE,
-                    EntityEffect.readFields(-1L, 0L, true),
-                    false, false, false, false);
+            case EntityRef.MacroEntity ignored -> MACRO_SELECTOR_READ_EFFECT;
         };
     }
 
@@ -644,7 +655,7 @@ public final class EffectAnalyzer {
                     StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
                     EntityEffect.NONE, false, false, false, false);
             case ScoreHolder.Selected sel -> selectorReadEffect(sel.selector());
-            case ScoreHolder.MacroHolder ignored -> EffectSummary.PURE;
+            case ScoreHolder.MacroHolder ignored -> MACRO_SELECTOR_READ_EFFECT;
         };
     }
 

@@ -8,6 +8,7 @@ import com.mcfjit.ir.analysis.ScoreEffect;
 import com.mcfjit.ir.analysis.StorageEffect;
 import com.mcfjit.ir.lower.LoweredFunction;
 import com.mcfjit.ir.lower.LoweredInst;
+import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
 
 import java.util.ArrayList;
@@ -176,8 +177,33 @@ final class CfgInstEffects {
                         mapped.add(orig.get(i));
                     }
                 }
-                yield mapped == null ? ci : new LoweredInst.CallInst(
-                        ci.target(), mapped, ci.callSiteId(), ci.macroDesc(), ci.prepackedStaticMacroArgs(),
+                if (mapped == null) yield ci;
+                List<Expr> immMapped = List.copyOf(mapped);
+                SemanticToCfgLowerer.MacroCallDesc newDesc = ci.macroDesc();
+                Object[] newPrepacked = null;
+                if (newDesc != null) {
+                    newDesc = new SemanticToCfgLowerer.MacroCallDesc(
+                            newDesc.target(),
+                            newDesc.boundArgNames(),
+                            immMapped,
+                            newDesc.argStorageNs(),
+                            newDesc.argStoragePath(),
+                            newDesc.argEntityTarget(),
+                            newDesc.argEntityPath(),
+                            newDesc.targetParamNames(),
+                            newDesc.isTag(),
+                            newDesc.argBlockPos(),
+                            newDesc.argBlockPath()
+                    );
+                    if (ci.target() instanceof Callee.ParamMacro pm
+                            && pm.argStorageNs() == null && pm.argEntityTarget() == null
+                            && !newDesc.targetParamNames().isEmpty()) {
+                        newPrepacked = SemanticToCfgLowerer.tryPrepackConstantMacroArgs(
+                                newDesc.boundArgNames(), immMapped, newDesc.targetParamNames());
+                    }
+                }
+                yield new LoweredInst.CallInst(
+                        ci.target(), immMapped, ci.callSiteId(), newDesc, newPrepacked,
                         ci.captureResult(), ci.bailoutBlockId(), ci.sourceLine());
             }
             case LoweredInst.ReturnInst ri -> {
@@ -256,9 +282,17 @@ final class CfgInstEffects {
             }
             case LoweredInst.CtxSave cs -> ContextLivenessAnalysis.coarseToFineMask(cs.mask());
             case LoweredInst.CtxMaterialize ignored -> ContextLivenessAnalysis.BIT_ALL;
-            case LoweredInst.StoreCommit sc -> sc.boundCtxSaveSlot() >= 0
-                    ? 0
-                    : ContextLivenessAnalysis.coarseToFineMask(sc.sink().writeEffect().ctxReadMask());
+            case LoweredInst.StoreCommit sc -> {
+                int sinkFine = ContextLivenessAnalysis.coarseToFineMask(sc.sink().writeEffect().ctxReadMask());
+                if (sc.boundCtxSaveSlot() >= 0) {
+                    // StoreCommit reads bound EXECUTOR & POS from boundCtxSaveSlot;
+                    // DIM / ROT / ANCHOR remain live reads if required by the sink!
+                    int boundMask = ContextLivenessAnalysis.coarseToFineMask(
+                            StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK);
+                    yield sinkFine & ~boundMask;
+                }
+                yield sinkFine;
+            }
             case LoweredInst.CondBranch cb -> ContextLivenessAnalysis.exprFineCtxReadStatic(cb.cond(), pack);
             case LoweredInst.SwitchInst sw -> ContextLivenessAnalysis.exprFineCtxReadStatic(sw.scrutinee(), pack);
             case LoweredInst.ForkLoopBegin flb -> flb.relation() != null
