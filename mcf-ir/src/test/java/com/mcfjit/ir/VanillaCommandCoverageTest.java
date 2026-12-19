@@ -174,7 +174,7 @@ class VanillaCommandCoverageTest {
             assertEquals(0, midFlushes, "Barrier regression: non-barrier command unexpectedly flushed promoted scores: " + cmd);
         }
 
-        // 3. Advancement grant MUST stay OPAQUE_ACTION (never lowered to ADVANCEMENT_REVOKE)!
+        // 3. Advancement grant MUST stay OPAQUE_ACTION (never lowered to non-barrier ANNOTATED_OPAQUE_CMD)!
         IrFunction grantFn = new McFunctionParser().parseFunction(ResourceId.parse("demo:grant"),
                 "advancement grant @s only minecraft:story/root");
         assertEquals(1, countOp(grantFn.body(), OpRegistry.OPAQUE_ACTION));

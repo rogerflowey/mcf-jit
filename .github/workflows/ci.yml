@@ -13,7 +13,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up JDK 21
+      - name: Set up JDK 17 (core + MC 1.20.1 runtime tests)
+        id: setup-java-17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up JDK 21 (Gradle + Fabric Loom 1.13.6 + MC 1.21.x)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -22,14 +29,49 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run unit tests & build remapped Fabric JARs (MC 1.21.1, 1.21.4, 1.21.8, 1.21.11)
-        run: ./gradlew :mcf-ir:test :mcf-jit-codegen:test :datapack-turbo:chiseledTest :datapack-turbo:chiseledRemapJar :fabric:chiseledTest :fabric:chiseledRemapJar
+      - name: Run Java 17 runtime tests (core + MC 1.20.1)
+        run: >
+          ./gradlew
+          :mcf-ir:test :mcf-jit-codegen:test
+          :datapack-turbo-1.20.1:test :fabric-1.20.1:test
+          -PtestJavaVersion=17
+          -Porg.gradle.java.installations.paths=${{ steps.setup-java-17.outputs.path }}
 
-      - name: Upload built mod JARs
+      - name: Run full unit test suite & build all 10 remapped Fabric JARs (MC 1.20.1, 1.21.1, 1.21.4, 1.21.8, 1.21.11)
+        run: >
+          ./gradlew
+          :mcf-ir:test :mcf-jit-codegen:test
+          :datapack-turbo-1.20.1:test :fabric-1.20.1:test
+          chiseledTest
+          :datapack-turbo-1.20.1:remapJar :fabric-1.20.1:remapJar
+          chiseledRemapJar
+
+      - name: Verify all 10 remapped production JARs
+        run: |
+          set -euo pipefail
+          COUNT=0
+          for f in \
+            datapack-turbo-1.20.1/build/libs/datapack-turbo-1.20.1-*.jar \
+            fabric-1.20.1/build/libs/mcf-jit-fabric-1.20.1-*.jar \
+            datapack-turbo/versions/*/build/libs/datapack-turbo-*.jar \
+            fabric/versions/*/build/libs/mcf-jit-fabric-*.jar
+          do
+            case "$f" in
+              *-sources.jar|*-dev.jar) continue ;;
+            esac
+            ls -lh "$f"
+            COUNT=$((COUNT + 1))
+          done
+          echo "Verified ${COUNT} production remapped JARs."
+          test "${COUNT}" -eq 10
+
+      - name: Upload all 10 built mod JARs
         uses: actions/upload-artifact@v4
         with:
-          name: mcf-jit-and-datapack-turbo-mc-1.21.x
+          name: mcf-jit-and-datapack-turbo-all-versions
           path: |
+            datapack-turbo-1.20.1/build/libs/datapack-turbo-1.20.1-*.jar
+            fabric-1.20.1/build/libs/mcf-jit-fabric-1.20.1-*.jar
             datapack-turbo/versions/*/build/libs/datapack-turbo-*.jar
             fabric/versions/*/build/libs/mcf-jit-fabric-*.jar
             !**/build/libs/*-sources.jar

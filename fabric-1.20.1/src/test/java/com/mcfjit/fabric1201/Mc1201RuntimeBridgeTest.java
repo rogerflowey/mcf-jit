@@ -38,90 +38,31 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class Mc1201RuntimeBridgeTest {
 
-    private static final Set<OpDesc> ACTIVE_RUNTIME_OPS = Set.of(
-            OpRegistry.ENTITY_SYNC,
-            OpRegistry.ENTITY_LOCAL_SYNC,
-            OpRegistry.RESOLVE_ENTITY,
-            OpRegistry.ENTITY_TELEPORT,
-            OpRegistry.ENTITY_TELEPORT_TO_ENTITY,
-            OpRegistry.ENTITY_TELEPORT_FACING,
-            OpRegistry.SUMMON_ENTITY,
-            OpRegistry.ENTITY_ROTATE,
-            OpRegistry.ENTITY_ROTATE_FACING,
-            OpRegistry.ENTITY_KILL,
-            OpRegistry.CALL_FUNCTION_PRED,
-            OpRegistry.ENTITY_FIELD_READ,
-            OpRegistry.SCORE_OP_COMPLEX,
-            OpRegistry.SCORE_RESET_ALL,
-            OpRegistry.STORAGE_ACCESS,
-            OpRegistry.BLOCK_MATCHES,
-            OpRegistry.BLOCK_MATCHES_DYNAMIC,
-            OpRegistry.ENTITY_COUNT,
-            OpRegistry.PREDICATE_EVAL,
-            OpRegistry.PREDICATE_EVAL_INLINE,
-            OpRegistry.ITEMS_MATCH_ENTITY,
-            OpRegistry.ITEMS_MATCH_BLOCK,
-            OpRegistry.CHUNK_LOADED,
-            OpRegistry.PARTICLE,
-            OpRegistry.PLAYSOUND,
-            OpRegistry.TELLRAW,
-            OpRegistry.TITLE,
-            OpRegistry.MACRO_TEMPLATE_LINE,
-            OpRegistry.OPAQUE_ACTION,
-            OpRegistry.ANNOTATED_OPAQUE_CMD,
-            OpRegistry.FACING_POS_YAW,
-            OpRegistry.FACING_POS_PITCH,
-            OpRegistry.FACING_ENTITY_YAW,
-            OpRegistry.FACING_ENTITY_PITCH,
-            OpRegistry.HAS_CHUNK,
-            OpRegistry.HEIGHTMAP_Y,
-            OpRegistry.BIOME_MATCHES,
-            OpRegistry.BLOCKS_MATCH,
-            OpRegistry.BLOCK_DATA_EXISTS,
-            OpRegistry.ENTITY_DATA_GET,
-            OpRegistry.ENTITY_DATA_MODIFY,
-            OpRegistry.ENTITY_DATA_REMOVE,
-            OpRegistry.BLOCK_DATA_GET,
-            OpRegistry.BLOCK_DATA_MODIFY,
-            OpRegistry.BLOCK_DATA_REMOVE,
-            OpRegistry.ITEM_ENTITY_OP,
-            OpRegistry.WORLD_RANDOM,
-            OpRegistry.WORLD_TIME_QUERY,
-            OpRegistry.PRED_DAY_TIME,
-            OpRegistry.PRED_WEATHER_RAINING,
-            OpRegistry.PRED_WEATHER_THUNDERING,
-            OpRegistry.PRED_RANDOM_CHANCE,
-            OpRegistry.PRED_ROUND_SCALED,
-            OpRegistry.PRED_BIOME_MATCHES,
-            OpRegistry.PRED_BLOCK_MATCHES,
-            OpRegistry.PRED_LIGHT_LEVEL,
-            OpRegistry.PRED_CAN_SEE_SKY,
-            OpRegistry.PRED_IS_SMOKEY,
-            OpRegistry.PRED_ENTITY_TYPE,
-            OpRegistry.PRED_ENTITY_FLAGS,
-            OpRegistry.PRED_ENTITY_NBT,
-            OpRegistry.PRED_ENTITY_DISTANCE,
-            OpRegistry.PRED_PLAYER_GAMEMODE,
-            OpRegistry.PRED_ENTITY_EFFECTS,
-            OpRegistry.DIM_COORD_SCALE,
-            OpRegistry.ENTITY_DIMENSION_ID,
-            OpRegistry.ANCHOR_EYE_OFFSET
+    /** Compiler-inlined score intrinsics lowered directly by {@code McfBytecodeCompiler}. */
+    private static final Set<String> COMPILER_INLINED_OPS = Set.of(
+            "score.get", "score.reset", "score.enable", "score.div", "score.mod", "score.swap"
     );
 
     @Test
-    void allActiveOpRegistryDescriptorsMatchMc1201RuntimeOpsExactAbi() {
+    void allRegisteredOpRegistryDescriptorsMatchMc1201RuntimeOpsExactAbi() {
         RuntimeAbiSpec abi = ServerJitManager.ABI;
         Map<String, Set<String>> methodDescriptors = collectStaticMethodDescriptors(Mc1201RuntimeOps.class);
+        Map<String, OpDesc> allOps = OpRegistry.all();
+        assertTrue(allOps.size() >= 65, "Expected populated OpRegistry, got " + allOps.size());
 
-        for (OpDesc desc : ACTIVE_RUNTIME_OPS) {
+        int checked = 0;
+        for (OpDesc desc : allOps.values()) {
+            if (COMPILER_INLINED_OPS.contains(desc.name())) continue;
             String expectedSig = buildExpectedDescriptor(desc, abi);
             Set<String> actualSigs = methodDescriptors.get(desc.abiMethodName());
-            assertNotNull(actualSigs, "Missing static method on Mc1201RuntimeOps for OpDesc " + desc.name()
+            assertNotNull(actualSigs, "Missing public static method on Mc1201RuntimeOps for OpDesc " + desc.name()
                     + " (" + desc.abiMethodName() + expectedSig + ")");
             assertTrue(actualSigs.contains(expectedSig),
                     "Descriptor mismatch on Mc1201RuntimeOps." + desc.abiMethodName()
                             + " for " + desc.name() + ": expected " + expectedSig + " but found " + actualSigs);
+            checked++;
         }
+        assertTrue(checked >= 60, "Expected >= 60 runtime OpDesc ABI checks, checked " + checked);
     }
 
     @Test

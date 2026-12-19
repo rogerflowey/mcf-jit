@@ -1,7 +1,11 @@
 package com.mcfjit.fabric12111;
 
 import com.mcfjit.fabric12111.mixin.AccessorExecutionContext;
+import com.mcfjit.ir.analysis.EffectSummary;
+import com.mcfjit.ir.analysis.ScoreEffect;
+import com.mcfjit.ir.analysis.StorageEffect;
 import com.mcfjit.ir.model.*;
+import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
@@ -11,7 +15,6 @@ import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.selector.EntitySelectorParser;
 import net.minecraft.commands.execution.ExecutionContext;
 import net.minecraft.commands.functions.CommandFunction;
-import net.minecraft.core.component.DataComponents;
 import net.minecraft.nbt.*;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.Bootstrap;
@@ -34,8 +37,6 @@ import net.minecraft.world.entity.monster.skeleton.Skeleton;
 //import net.minecraft.world.entity.monster.Zombie;
 //import net.minecraft.world.entity.monster.Skeleton;
 //? }
-import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.Items;
 import net.minecraft.world.level.storage.loot.LootContext;
 import net.minecraft.world.level.storage.loot.predicates.WeatherCheck;
 import net.minecraft.world.phys.Vec3;
@@ -44,17 +45,13 @@ import net.minecraft.world.scores.criteria.ObjectiveCriteria;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
-import org.objectweb.asm.ClassVisitor;
-import org.objectweb.asm.MethodVisitor;
-import org.objectweb.asm.Opcodes;
 import sun.misc.Unsafe;
 
-import java.io.InputStream;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -194,38 +191,67 @@ class FabricAuditFixesRegressionTest {
     }
 
     // =========================================================================
-    // 2. P0 #1 — /give 100-stack limit & effective ItemStack.getMaxStackSize()
+    // 2. ANNOTATED_OPAQUE_CMD — /give & gameplay commands delegate via Vanilla dispatcher with exact EffectSummary
     // =========================================================================
 
     @Test
-    void giveRespects100StackLimitAndMaxStackSizeComponentOverride() {
-        // Default diamond (max stack 64 -> max allowed 6,400)
-        ItemStack diamond = new ItemStack(Items.DIAMOND, 1);
-        assertTrue(VanillaCommandRuntimeOps.isValidGiveCount(diamond, 1));
-        assertTrue(VanillaCommandRuntimeOps.isValidGiveCount(diamond, 6400));
-        assertFalse(VanillaCommandRuntimeOps.isValidGiveCount(diamond, 6401));
-        assertFalse(VanillaCommandRuntimeOps.isValidGiveCount(diamond, Integer.MAX_VALUE));
-        assertFalse(VanillaCommandRuntimeOps.isValidGiveCount(diamond, 0));
-        assertFalse(VanillaCommandRuntimeOps.isValidGiveCount(diamond, -5));
+    void annotatedGiveAndGameplayCommandsPreserveExactEffectsAndBlockCache() {
+        McFunctionParser parser = new McFunctionParser();
 
-        // Ender pearl (default max stack 16 -> max allowed 1,600)
-        ItemStack pearl = new ItemStack(Items.ENDER_PEARL, 1);
-        assertTrue(VanillaCommandRuntimeOps.isValidGiveCount(pearl, 1600));
-        assertFalse(VanillaCommandRuntimeOps.isValidGiveCount(pearl, 1601));
+        // /give MUST lift to ANNOTATED_OPAQUE_CMD (callback-capable, does NOT invalidate block cache)
+        IrFunction giveFn = parser.parseFunction(
+                ResourceId.parse("demo:annotated_give"),
+                "give @s minecraft:diamond[max_stack_size=1] 101");
+        IrOp.Intrinsic giveOp = assertInstanceOf(IrOp.Intrinsic.class, giveFn.body().ops().get(0));
+        assertSame(OpRegistry.ANNOTATED_OPAQUE_CMD, giveOp.desc());
+        assertEquals("give @s minecraft:diamond[max_stack_size=1] 101",
+                ((Expr.Const) giveOp.args().get(0)).value());
+        assertEquals(Boolean.FALSE, ((Expr.Const) giveOp.args().get(1)).value(),
+                "/give must not invalidate the 16^3 block section cache");
+        EffectSummary giveEff = assertInstanceOf(EffectSummary.class, ((Expr.Const) giveOp.args().get(2)).value());
+        assertFalse(giveEff.opaqueWorldBarrier());
+        assertSame(ScoreEffect.ALL, giveEff.scores(), "Callback-capable /give must flush/reload scores");
+        assertSame(StorageEffect.ALL, giveEff.storage());
+        assertTrue(giveEff.writesWorldGlobals());
 
-        // Component override: diamond[max_stack_size=1] -> max allowed 100!
-        ItemStack singleDiamond = new ItemStack(Items.DIAMOND, 1);
-        singleDiamond.set(DataComponents.MAX_STACK_SIZE, 1);
-        assertEquals(1, singleDiamond.getMaxStackSize());
-        assertTrue(VanillaCommandRuntimeOps.isValidGiveCount(singleDiamond, 100));
-        assertFalse(VanillaCommandRuntimeOps.isValidGiveCount(singleDiamond, 101));
+        // Non-player /effect give MUST stay non-barrier with zero score/storage flush
+        IrFunction effFn = parser.parseFunction(
+                ResourceId.parse("demo:annotated_effect"),
+                "effect give @e[type=zombie] minecraft:speed 10 1");
+        IrOp.Intrinsic effOp = assertInstanceOf(IrOp.Intrinsic.class, effFn.body().ops().get(0));
+        assertSame(OpRegistry.ANNOTATED_OPAQUE_CMD, effOp.desc());
+        assertEquals(Boolean.FALSE, ((Expr.Const) effOp.args().get(1)).value());
+        EffectSummary effSummary = assertInstanceOf(EffectSummary.class, ((Expr.Const) effOp.args().get(2)).value());
+        assertFalse(effSummary.opaqueWorldBarrier());
+        assertEquals(ScoreEffect.NONE, effSummary.scores());
+        assertEquals(StorageEffect.NONE, effSummary.storage());
+        assertFalse(effSummary.writesBlocks());
 
-        // Component override: snowball[max_stack_size=99] -> max allowed 9,900!
-        ItemStack bigSnowball = new ItemStack(Items.SNOWBALL, 1);
-        bigSnowball.set(DataComponents.MAX_STACK_SIZE, 99);
-        assertEquals(99, bigSnowball.getMaxStackSize());
-        assertTrue(VanillaCommandRuntimeOps.isValidGiveCount(bigSnowball, 9900));
-        assertFalse(VanillaCommandRuntimeOps.isValidGiveCount(bigSnowball, 9901));
+        // Runtime invokeAnnotatedCommand(..., invalidatesBlockCache=false) preserves the cached chunk section!
+        JitExecState state = new JitExecState();
+        Object sentinel = new Object();
+        state.cachedChunkSection = sentinel;
+        state.cachedSecX = 3;
+        state.cachedSecY = 4;
+        state.cachedSecZ = 5;
+        Mc12111RuntimeOps.invokeAnnotatedCommand(state, null, "", false);
+        assertSame(sentinel, state.cachedChunkSection,
+                "invalidatesBlockCache=false MUST preserve the 16^3 chunk section cache");
+        assertEquals(3, state.cachedSecX);
+        assertFalse(state.lastSuccess);
+
+        // Verify superseded hand-rolled methods were cleanly deleted from VanillaCommandRuntimeOps & Mc12111RuntimeOps
+        Set<String> vanillaNames = Arrays.stream(VanillaCommandRuntimeOps.class.getDeclaredMethods())
+                .map(Method::getName).collect(java.util.stream.Collectors.toSet());
+        Set<String> runtimeNames = Arrays.stream(Mc12111RuntimeOps.class.getDeclaredMethods())
+                .map(Method::getName).collect(java.util.stream.Collectors.toSet());
+        for (String removed : List.of("playerGiveItem", "worldSetBlock", "effectGive", "effectClear",
+                "attributeOp", "scheduleFunction", "scheduleClear", "worldSummon", "entityDamage",
+                "playerXp", "playerGameMode", "entityRide", "entityEnchant", "worldBossbar",
+                "scoreTeam", "scoreDisplay", "triggerScore", "invokeItemBlockOp")) {
+            assertFalse(vanillaNames.contains(removed), "Superseded method still in VanillaCommandRuntimeOps: " + removed);
+            assertFalse(runtimeNames.contains(removed), "Superseded method still in Mc12111RuntimeOps: " + removed);
+        }
     }
 
     // =========================================================================
@@ -396,45 +422,63 @@ class FabricAuditFixesRegressionTest {
     }
 
     // =========================================================================
-    // 5. P0 #4 — /setblock uses BlockInput.place and never calls Clearable.clearContent
+    // 5. ANNOTATED_OPAQUE_CMD — /setblock, /fill, /clone preserve exact effects & invalidate block cache
     // =========================================================================
 
     @Test
-    void worldSetBlockDelegatesToBlockInputPlaceWithoutClearableErase() throws Exception {
-        AtomicBoolean callsBlockInputPlace = new AtomicBoolean(false);
-        AtomicBoolean callsClearContent = new AtomicBoolean(false);
-        AtomicBoolean callsUpdateNeighbours = new AtomicBoolean(false);
+    void annotatedBlockCommandsPreserveExactEffectsAndInvalidateBlockCache() {
+        McFunctionParser parser = new McFunctionParser();
 
-        try (InputStream in = VanillaCommandRuntimeOps.class.getResourceAsStream("VanillaCommandRuntimeOps.class")) {
-            assertNotNull(in);
-            ClassReader cr = new ClassReader(in);
-            cr.accept(new ClassVisitor(Opcodes.ASM9) {
-                @Override
-                public MethodVisitor visitMethod(int access, String name, String descriptor, String sig, String[] exc) {
-                    if (!"worldSetBlock".equals(name)) return null;
-                    return new MethodVisitor(Opcodes.ASM9) {
-                        @Override
-                        public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean itf) {
-                            if (owner.endsWith("BlockInput") && "place".equals(mName)) {
-                                callsBlockInputPlace.set(true);
-                            }
-                            if ("clearContent".equals(mName)) {
-                                callsClearContent.set(true);
-                            }
-                            if ("updateNeighboursOnBlockSet".equals(mName)) {
-                                callsUpdateNeighbours.set(true);
-                            }
-                        }
-                    };
-                }
-            }, 0);
-        }
+        // setblock replace: writesBlocks=true, readsBlocks=false, no entity spawn, invalidatesBlockCache=true
+        IrFunction replaceFn = parser.parseFunction(
+                ResourceId.parse("demo:sb_replace"), "setblock ~ ~ ~ minecraft:stone replace");
+        IrOp.Intrinsic replaceOp = assertInstanceOf(IrOp.Intrinsic.class, replaceFn.body().ops().get(0));
+        assertSame(OpRegistry.ANNOTATED_OPAQUE_CMD, replaceOp.desc());
+        assertEquals(Boolean.TRUE, ((Expr.Const) replaceOp.args().get(1)).value());
+        EffectSummary replaceEff = assertInstanceOf(EffectSummary.class, ((Expr.Const) replaceOp.args().get(2)).value());
+        assertFalse(replaceEff.opaqueWorldBarrier());
+        assertEquals(ScoreEffect.NONE, replaceEff.scores());
+        assertEquals(StorageEffect.NONE, replaceEff.storage());
+        assertFalse(replaceEff.readsBlocks());
+        assertTrue(replaceEff.writesBlocks());
+        assertFalse(replaceEff.entities().spawnsEntities());
 
-        assertTrue(callsBlockInputPlace.get(), "worldSetBlock MUST call Vanilla BlockInput.place()");
-        assertFalse(callsClearContent.get(), "worldSetBlock MUST NOT call Clearable.clearContent() before placement");
-        //? if >=1.21.5 {
-        assertTrue(callsUpdateNeighbours.get(), "worldSetBlock MUST preserve neighbour updates when !strict");
-        //? }
+        // setblock destroy: readsBlocks=true, writesBlocks=true, spawns minecraft:item entity, invalidatesBlockCache=true
+        IrFunction destroyFn = parser.parseFunction(
+                ResourceId.parse("demo:sb_destroy"), "setblock ~ ~ ~ minecraft:air destroy");
+        IrOp.Intrinsic destroyOp = assertInstanceOf(IrOp.Intrinsic.class, destroyFn.body().ops().get(0));
+        assertSame(OpRegistry.ANNOTATED_OPAQUE_CMD, destroyOp.desc());
+        assertEquals(Boolean.TRUE, ((Expr.Const) destroyOp.args().get(1)).value());
+        EffectSummary destroyEff = assertInstanceOf(EffectSummary.class, ((Expr.Const) destroyOp.args().get(2)).value());
+        assertTrue(destroyEff.readsBlocks());
+        assertTrue(destroyEff.writesBlocks());
+        assertTrue(destroyEff.entities().spawnsEntities());
+        assertEquals(SelectorPlan.typeBit("minecraft:item"), destroyEff.entities().writeTypeMask());
+
+        // setblock keep: readsBlocks=true, writesBlocks=true, no spawn, invalidatesBlockCache=true
+        IrFunction keepFn = parser.parseFunction(
+                ResourceId.parse("demo:sb_keep"), "setblock 0 64 0 minecraft:glass keep");
+        IrOp.Intrinsic keepOp = assertInstanceOf(IrOp.Intrinsic.class, keepFn.body().ops().get(0));
+        assertSame(OpRegistry.ANNOTATED_OPAQUE_CMD, keepOp.desc());
+        assertEquals(Boolean.TRUE, ((Expr.Const) keepOp.args().get(1)).value());
+        EffectSummary keepEff = assertInstanceOf(EffectSummary.class, ((Expr.Const) keepOp.args().get(2)).value());
+        assertTrue(keepEff.readsBlocks());
+        assertTrue(keepEff.writesBlocks());
+        assertFalse(keepEff.entities().spawnsEntities());
+
+        // Runtime invokeAnnotatedCommand(..., invalidatesBlockCache=true) MUST clear cached chunk section!
+        JitExecState state = new JitExecState();
+        state.cachedChunkSection = new Object();
+        state.cachedChunkLevel = new Object();
+        state.cachedSecX = 11;
+        state.cachedSecY = 4;
+        state.cachedSecZ = -7;
+        Mc12111RuntimeOps.invokeAnnotatedCommand(state, null, "", true);
+        assertNull(state.cachedChunkSection, "invalidatesBlockCache=true MUST null cachedChunkSection");
+        assertNull(state.cachedChunkLevel, "invalidatesBlockCache=true MUST null cachedChunkLevel");
+        assertEquals(Integer.MIN_VALUE, state.cachedSecX);
+        assertEquals(Integer.MIN_VALUE, state.cachedSecY);
+        assertEquals(Integer.MIN_VALUE, state.cachedSecZ);
     }
 
     // =========================================================================

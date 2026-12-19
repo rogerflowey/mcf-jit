@@ -4054,15 +4054,6 @@ public final class Mc12111RuntimeOps {
         VanillaCommandRuntimeOps.scoreResetAll(state, level, exec, x, y, z, holderObj, optObj, macroArgs, paramNamesObj);
     }
 
-    public static void scoreDisplay(JitExecState state, ServerLevel level, Object rawCmdObj) {
-        VanillaCommandRuntimeOps.scoreDisplay(state, level, rawCmdObj);
-    }
-
-    public static void triggerScore(JitExecState state, ServerLevel level, Entity exec,
-                                    String obj, int mode, int val) {
-        VanillaCommandRuntimeOps.triggerScore(state, level, exec, obj, mode, val);
-    }
-
     public static void entityDataGetPath(
             JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
             Object refObj, Object pathObj, boolean hasScale, double scale,
@@ -4114,135 +4105,9 @@ public final class Mc12111RuntimeOps {
         VanillaCommandRuntimeOps.invokeItemEntityOp(state, level, exec, x, y, z, refObj, nonPlayer, opMode, slot, itemSpec, count, rawCmdObj);
     }
 
-    public static void invokeItemBlockOp(JitExecState state, ServerLevel level, boolean readsEntity, Object rawCmdObj) {
-        VanillaCommandRuntimeOps.invokeItemBlockOp(state, level, readsEntity, rawCmdObj);
-    }
-
-    public static void effectGive(
-            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
-            Object refObj, boolean nonPlayer, String effectId, int seconds, int amplifier, boolean hideParticles,
-            Object[] macroArgs, Object paramNamesObj
-    ) {
-        VanillaCommandRuntimeOps.effectGive(state, level, exec, x, y, z, refObj, nonPlayer, effectId, seconds, amplifier, hideParticles, macroArgs, paramNamesObj);
-    }
-
-    public static void effectClear(
-            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
-            Object refObj, boolean nonPlayer, String effectId, Object[] macroArgs, Object paramNamesObj
-    ) {
-        VanillaCommandRuntimeOps.effectClear(state, level, exec, x, y, z, refObj, nonPlayer, effectId, macroArgs, paramNamesObj);
-    }
-
-    public static void attributeOp(
-            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
-            Object refObj, String attrId, int mode, String modId, double valOrScale,
-            Object[] macroArgs, Object paramNamesObj
-    ) {
-        VanillaCommandRuntimeOps.attributeOp(state, level, exec, x, y, z, refObj, attrId, mode, modId, valOrScale, macroArgs, paramNamesObj);
-    }
-
-    public static void scheduleFunction(JitExecState state, ServerLevel level,
-                                        Object resIdObj, boolean isTag, int delayTicks, boolean replace) {
-        VanillaCommandRuntimeOps.scheduleFunction(state, level, resIdObj, isTag, delayTicks, replace);
-    }
-
-    public static void scheduleClear(JitExecState state, ServerLevel level, Object resIdObj, boolean isTag) {
-        VanillaCommandRuntimeOps.scheduleClear(state, level, resIdObj, isTag);
-    }
-
-    public static void worldSetBlock(JitExecState state, ServerLevel level,
-                                     double bx, double by, double bz, String blockSpec, int mode, boolean strict) {
-        VanillaCommandRuntimeOps.worldSetBlock(state, level, bx, by, bz, blockSpec, mode, strict);
-    }
-
-    public static void worldFill(JitExecState state, ServerLevel level,
-                                 boolean isDestroy, boolean readsBlocks, Object rawCmdObj) {
-        VanillaCommandRuntimeOps.worldFill(state, level, isDestroy, readsBlocks, rawCmdObj);
-    }
-
-    public static void worldClone(JitExecState state, ServerLevel level, Object rawCmdObj) {
-        VanillaCommandRuntimeOps.worldClone(state, level, rawCmdObj);
-    }
-
     public static void worldRandom(JitExecState state, ServerLevel level, Entity exec,
                                    int min, int max, boolean hasMin, boolean hasMax, String seqId, boolean isRoll) {
         VanillaCommandRuntimeOps.worldRandom(state, level, exec, min, max, hasMin, hasMax, seqId, isRoll);
-    }
-
-    public static void worldSummon(JitExecState state, ServerLevel level, Object typeIdObj,
-                                   double sx, double sy, double sz, String nbtStr, boolean hasPassengers) {
-        VanillaCommandRuntimeOps.worldSummon(state, level, typeIdObj, sx, sy, sz, nbtStr, hasPassengers);
-    }
-
-    public static void advancementRevoke(
-            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
-            Object refObj, int mode, String advId, String criterion, Object rawCmdObj
-    ) {
-        VanillaCommandRuntimeOps.advancementRevoke(state, level, exec, x, y, z, refObj, mode, advId, criterion, rawCmdObj);
-    }
-
-    public static void playerClearItems(
-            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
-            Object refObj, String itemPred, int maxCount
-    ) {
-        VanillaCommandRuntimeOps.playerClearItems(state, level, exec, x, y, z, refObj, itemPred, maxCount);
-    }
-
-    public static void playerGiveItem(
-            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
-            Object refObj, String itemSpec, int count
-    ) {
-        VanillaCommandRuntimeOps.playerGiveItem(state, level, exec, x, y, z, refObj, itemSpec, count);
-    }
-
-    public static void entityDamage(
-            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
-            Object refObj, float amount, String dmgType, boolean hasExtra, Object rawCmdObj,
-            Object[] macroArgs, Object paramNamesObj
-    ) {
-        VanillaCommandRuntimeOps.entityDamage(state, level, exec, x, y, z, refObj, amount, dmgType, hasExtra, rawCmdObj, macroArgs, paramNamesObj);
-    }
-
-    public static void playerXp(
-            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
-            Object refObj, int mode, int amount, Object[] macroArgs, Object paramNamesObj
-    ) {
-        VanillaCommandRuntimeOps.playerXp(state, level, exec, x, y, z, refObj, mode, amount, macroArgs, paramNamesObj);
-    }
-
-    public static void playerGameMode(
-            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
-            Object refObj, int gameModeId
-    ) {
-        VanillaCommandRuntimeOps.playerGameMode(state, level, exec, x, y, z, refObj, gameModeId);
-    }
-
-    public static void entityRide(
-            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
-            Object targetRefObj, boolean nonPlayer, boolean isMount, Object vehRefObj,
-            Object[] macroArgs, Object paramNamesObj
-    ) {
-        VanillaCommandRuntimeOps.entityRide(state, level, exec, x, y, z, targetRefObj, nonPlayer, isMount, vehRefObj, macroArgs, paramNamesObj);
-    }
-
-    public static void worldBossbar(
-            JitExecState state, ServerLevel level, int actionCode, Object resIdObj, int intArg, Object rawCmdObj
-    ) {
-        VanillaCommandRuntimeOps.worldBossbar(state, level, actionCode, resIdObj, intArg, rawCmdObj);
-    }
-
-    public static void scoreTeam(
-            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
-            int actionCode, String teamName, Object holderObj, Object rawCmdObj
-    ) {
-        VanillaCommandRuntimeOps.scoreTeam(state, level, exec, x, y, z, actionCode, teamName, holderObj, rawCmdObj);
-    }
-
-    public static void entityEnchant(
-            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
-            Object refObj, String enchantId, int levelInt
-    ) {
-        VanillaCommandRuntimeOps.entityEnchant(state, level, exec, x, y, z, refObj, enchantId, levelInt);
     }
 
     public static void worldTimeQuery(JitExecState state, ServerLevel level, int queryKind) {
