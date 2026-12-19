@@ -1,6 +1,11 @@
 package com.mcfjit.fabric12111;
 
 import com.google.gson.JsonElement;
+import com.mcfjit.fabric12111.mixin.AccessorBlockInput;
+import com.mcfjit.fabric12111.mixin.AccessorLocalCoordinates;
+import com.mcfjit.fabric12111.mixin.AccessorScoreHolderSelectorResult;
+import com.mcfjit.fabric12111.mixin.AccessorWorldCoordinate;
+import com.mcfjit.fabric12111.mixin.AccessorWorldCoordinates;
 import com.mcfjit.frontend.ArgSpanKind;
 import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.frontend.template.TemplateContextChain;
@@ -76,16 +81,21 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     private static final List<net.minecraft.world.scores.ScoreHolder> WILDCARD_SENTINEL =
             List.of(net.minecraft.world.scores.ScoreHolder.forNameOnly("\0__mcfjit_wildcard__\0"));
 
-    // Cached reflection handles for non-public / pre-1.21.11-non-record fields (immutable metadata, ADR-7 compliant)
+    // Non-Mixin JUnit fallback reflection handles ONLY.
+    // Production Fabric runtime uses Fabric-remapped @Accessor Mixins (AccessorBlockInput,
+    // AccessorScoreHolderSelectorResult, AccessorWorldCoordinates, AccessorWorldCoordinate,
+    // AccessorLocalCoordinates) so Intermediary remapping NEVER fails.
     private static final Field F_SELECTOR_RESULT_SELECTOR = findField(ScoreHolderArgument.SelectorResult.class, "selector");
     private static final Field F_BLOCK_INPUT_TAG = findField(BlockInput.class, "tag");
-    private static final Field F_WORLD_COORD_X = findField(WorldCoordinates.class, "x");
-    private static final Field F_WORLD_COORD_Y = findField(WorldCoordinates.class, "y");
-    private static final Field F_WORLD_COORD_Z = findField(WorldCoordinates.class, "z");
-    private static final Field F_WORLD_COORD_VAL = findField(WorldCoordinate.class, "value");
-    private static final Field F_LOCAL_COORD_LEFT = findField(LocalCoordinates.class, "left");
-    private static final Field F_LOCAL_COORD_UP = findField(LocalCoordinates.class, "up");
-    private static final Field F_LOCAL_COORD_FORWARDS = findField(LocalCoordinates.class, "forwards");
+    //? if <1.21.11 {
+    //private static final Field F_WORLD_COORD_X = findField(WorldCoordinates.class, "x");
+    //private static final Field F_WORLD_COORD_Y = findField(WorldCoordinates.class, "y");
+    //private static final Field F_WORLD_COORD_Z = findField(WorldCoordinates.class, "z");
+    //private static final Field F_WORLD_COORD_VAL = findField(WorldCoordinate.class, "value");
+    //private static final Field F_LOCAL_COORD_LEFT = findField(LocalCoordinates.class, "left");
+    //private static final Field F_LOCAL_COORD_UP = findField(LocalCoordinates.class, "up");
+    //private static final Field F_LOCAL_COORD_FORWARDS = findField(LocalCoordinates.class, "forwards");
+    //? }
     private static final Field F_ES_PLAYER_NAME = findField(EntitySelector.class, "playerName");
     private static final Field F_ES_ENTITY_UUID = findField(EntitySelector.class, "entityUUID");
     private static final Field F_ES_PREDS = findField(EntitySelector.class, "contextFreePredicates");
@@ -283,6 +293,13 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     public CoordExpr unpackCoordinates(Object argValue) {
         if (argValue instanceof CoordExpr ce) return ce;
         if (argValue instanceof LocalCoordinates lc) {
+            if ((Object) lc instanceof AccessorLocalCoordinates acc) {
+                return new CoordExpr(
+                        CoordExpr.CoordComponent.local(acc.mcfjit$getLeft()),
+                        CoordExpr.CoordComponent.local(acc.mcfjit$getUp()),
+                        CoordExpr.CoordComponent.local(acc.mcfjit$getForwards())
+                );
+            }
             //? if >=1.21.11 {
             return new CoordExpr(
                     CoordExpr.CoordComponent.local(lc.left()),
@@ -321,8 +338,8 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
             WorldCoordinate yawCoord = getWorldCoordAxis(wc, 1);
             if (pitchCoord == null || yawCoord == null) return null;
             return new RotExpr(
-                    new RotExpr.RotComponent((float) getWorldCoordVal(yawCoord), yawCoord.isRelative(), null),
-                    new RotExpr.RotComponent((float) getWorldCoordVal(pitchCoord), pitchCoord.isRelative(), null)
+                    new RotExpr.RotComponent((float) getWorldCoordVal(yawCoord), isWorldCoordRelative(yawCoord), null),
+                    new RotExpr.RotComponent((float) getWorldCoordVal(pitchCoord), isWorldCoordRelative(pitchCoord), null)
             );
         }
         return null;
@@ -330,11 +347,19 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
 
     private static CoordExpr.CoordComponent toCoordComp(WorldCoordinate c) {
         double v = getWorldCoordVal(c);
-        return c.isRelative() ? CoordExpr.CoordComponent.relative(v) : CoordExpr.CoordComponent.absolute(v);
+        return isWorldCoordRelative(c) ? CoordExpr.CoordComponent.relative(v) : CoordExpr.CoordComponent.absolute(v);
     }
 
     @Nullable
     private static WorldCoordinate getWorldCoordAxis(WorldCoordinates wc, int axis) {
+        if ((Object) wc instanceof AccessorWorldCoordinates acc) {
+            return switch (axis) {
+                case 0 -> acc.mcfjit$getX();
+                case 1 -> acc.mcfjit$getY();
+                case 2 -> acc.mcfjit$getZ();
+                default -> null;
+            };
+        }
         //? if >=1.21.11 {
         return switch (axis) {
             case 0 -> wc.x();
@@ -353,7 +378,17 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         //? }
     }
 
+    private static boolean isWorldCoordRelative(WorldCoordinate c) {
+        if ((Object) c instanceof AccessorWorldCoordinate acc) {
+            return acc.mcfjit$isRelative();
+        }
+        return c.isRelative();
+    }
+
     private static double getWorldCoordVal(WorldCoordinate c) {
+        if ((Object) c instanceof AccessorWorldCoordinate acc) {
+            return acc.mcfjit$getValue();
+        }
         //? if >=1.21.11 {
         return c.value();
         //? } else {
@@ -395,6 +430,11 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     @Nullable
     @SuppressWarnings("unchecked")
     private static SelectorPlan reconstructSimpleSelector(EntitySelector es) {
+        // Fail closed if reflective fields are unavailable (e.g. Intermediary without RawSelectorAccess/slice)
+        if (F_ES_PLAYER_NAME == null || F_ES_ENTITY_UUID == null || F_ES_PREDS == null
+                || F_ES_RANGE == null || F_ES_AABB == null || F_ES_TYPE == null || F_ES_ORDER == null) {
+            return null;
+        }
         String playerName = (String) readField(es, F_ES_PLAYER_NAME);
         if (playerName != null) {
             return safeParseSelectorPlan(playerName);
@@ -456,8 +496,19 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     public ScoreHolder unpackScoreHolders(Object argValue) {
         if (argValue instanceof ScoreHolder sh) return sh;
         if (argValue instanceof ScoreHolderArgument.SelectorResult sr) {
-            Object sel = readField(sr, F_SELECTOR_RESULT_SELECTOR);
-            SelectorPlan plan = unpackEntitySelector(sel);
+            EntitySelector sel = null;
+            if (sr instanceof AccessorScoreHolderSelectorResult acc) {
+                sel = acc.mcfjit$getSelector();
+            } else if (F_SELECTOR_RESULT_SELECTOR != null) {
+                sel = (EntitySelector) readField(sr, F_SELECTOR_RESULT_SELECTOR);
+            }
+            SelectorPlan plan = sel != null ? unpackEntitySelector(sel) : null;
+            if (plan == null) {
+                String slice = rawSliceOf(sr);
+                if (slice != null && !slice.isEmpty()) {
+                    plan = safeParseSelectorPlan(slice);
+                }
+            }
             if (plan == null) return null;
             return plan.isSelfOnly() ? ScoreHolder.SELF : new ScoreHolder.Selected(plan);
         }
@@ -598,39 +649,60 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
             return unpackBlockPredicateReflective(res);
         }
         if (argValue instanceof BlockInput bi) {
-            Object nbt = readField(bi, F_BLOCK_INPUT_TAG);
-            if (nbt != null) return null;
-            return blockStateToMatcher(bi.getState(), bi.getDefinedProperties());
+            return unpackBlockInput(bi, F_BLOCK_INPUT_TAG);
         }
         return null;
+    }
+
+    @Nullable
+    static BlockMatcher unpackBlockInput(BlockInput bi, @Nullable Field fallbackTagField) {
+        if (bi instanceof AccessorBlockInput acc) {
+            if (acc.mcfjit$getTag() != null) return null;
+            return blockStateToMatcher(acc.mcfjit$getState(), acc.mcfjit$getProperties());
+        }
+        // Non-Mixin JUnit fallback ONLY: fail CLOSED if NBT tag field cannot be verified!
+        if (fallbackTagField == null) return null;
+        try {
+            if (fallbackTagField.get(bi) != null) return null;
+        } catch (ReflectiveOperationException ignored) {
+            return null;
+        }
+        return blockStateToMatcher(bi.getState(), bi.getDefinedProperties());
     }
 
     @Nullable
     @SuppressWarnings("unchecked")
     private static BlockMatcher unpackBlockPredicateReflective(BlockPredicateArgument.Result res) {
         Class<?> cls = res.getClass();
-        String name = cls.getName();
+        BlockState foundState = null;
+        Set<Property<?>> foundProps = null;
+        HolderSet<Block> foundTag = null;
+        Map<String, String> foundVague = null;
         try {
-            if (name.endsWith("$BlockPredicate")) {
-                Field fState = cls.getDeclaredField("state");
-                Field fProps = cls.getDeclaredField("properties");
-                fState.setAccessible(true);
-                fProps.setAccessible(true);
-                BlockState state = (BlockState) fState.get(res);
-                Set<Property<?>> props = (Set<Property<?>>) fProps.get(res);
-                return blockStateToMatcher(state, props);
+            for (Field f : cls.getDeclaredFields()) {
+                Class<?> ft = f.getType();
+                if (BlockState.class.isAssignableFrom(ft)) {
+                    f.setAccessible(true);
+                    foundState = (BlockState) f.get(res);
+                } else if (Set.class.isAssignableFrom(ft)) {
+                    f.setAccessible(true);
+                    foundProps = (Set<Property<?>>) f.get(res);
+                } else if (HolderSet.class.isAssignableFrom(ft)) {
+                    f.setAccessible(true);
+                    foundTag = (HolderSet<Block>) f.get(res);
+                } else if (Map.class.isAssignableFrom(ft)) {
+                    f.setAccessible(true);
+                    foundVague = (Map<String, String>) f.get(res);
+                }
             }
-            if (name.endsWith("$TagPredicate")) {
-                Field fTag = cls.getDeclaredField("tag");
-                Field fVague = cls.getDeclaredField("vagueProperties");
-                fTag.setAccessible(true);
-                fVague.setAccessible(true);
-                HolderSet<Block> tagSet = (HolderSet<Block>) fTag.get(res);
-                Map<String, String> vague = (Map<String, String>) fVague.get(res);
-                Optional<TagKey<Block>> tk = tagSet.unwrapKey();
+            if (foundState != null) {
+                return blockStateToMatcher(foundState, foundProps);
+            }
+            if (foundTag != null) {
+                Optional<TagKey<Block>> tk = foundTag.unwrapKey();
                 if (tk.isEmpty()) return null;
                 ResourceId rid = McIds.toResourceId(tk.get().location());
-                return new BlockMatcher(rid, true, vague == null ? Map.of() : Map.copyOf(vague));
+                return new BlockMatcher(rid, true, foundVague == null ? Map.of() : Map.copyOf(foundVague));
             }
         } catch (ReflectiveOperationException ignored) {
         }
@@ -711,11 +783,14 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     @Nullable
     private static ResourceRef unpackFunctionArgReflective(FunctionArgument.Result fnRes) {
         Class<?> cls = fnRes.getClass();
+        if (cls.getEnclosingClass() != FunctionArgument.class) {
+            return null;
+        }
         String name = cls.getName();
         boolean isTag;
-        if (name.endsWith("FunctionArgument$1")) {
+        if (name.endsWith("$1")) {
             isTag = true;
-        } else if (name.endsWith("FunctionArgument$2")) {
+        } else if (name.endsWith("$2")) {
             isTag = false;
         } else {
             return null;

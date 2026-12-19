@@ -393,13 +393,16 @@ class EntityIndexTest {
             // World switch to ctxB MUST NOT leak ctxA's disabled flag!
             TurboServerContext.bindActive(ctxB);
             assertTrue(TurboConfig.isNbtFilterEnabled(), "New server context must start with default enabled flags");
+            TurboConfig.syncFieldsFromActive();
             assertTrue(TurboConfig.nbtFilterEnabled);
 
-            // Legacy direct field mutation on active server still takes effect cleanly
-            TurboConfig.nbtFilterEnabled = false;
+            // Mutations via TurboConfig setters keep deprecated compat fields in sync without hot-path polling
+            TurboConfig.setNbtFilterEnabled(false);
             assertFalse(TurboConfig.isNbtFilterEnabled());
-            TurboConfig.nbtFilterEnabled = true;
+            assertFalse(TurboConfig.nbtFilterEnabled);
+            TurboConfig.setNbtFilterEnabled(true);
             assertTrue(TurboConfig.isNbtFilterEnabled());
+            assertTrue(TurboConfig.nbtFilterEnabled);
         } finally {
             ctxA.close();
             ctxB.close();

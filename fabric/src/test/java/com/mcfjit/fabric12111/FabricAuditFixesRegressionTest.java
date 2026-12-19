@@ -1,6 +1,11 @@
 package com.mcfjit.fabric12111;
 
+import com.mcfjit.fabric12111.mixin.AccessorBlockInput;
 import com.mcfjit.fabric12111.mixin.AccessorExecutionContext;
+import com.mcfjit.fabric12111.mixin.AccessorLocalCoordinates;
+import com.mcfjit.fabric12111.mixin.AccessorScoreHolderSelectorResult;
+import com.mcfjit.fabric12111.mixin.AccessorWorldCoordinate;
+import com.mcfjit.fabric12111.mixin.AccessorWorldCoordinates;
 import com.mcfjit.ir.analysis.EffectSummary;
 import com.mcfjit.ir.analysis.ScoreEffect;
 import com.mcfjit.ir.analysis.StorageEffect;
@@ -13,12 +18,24 @@ import com.mcfjit.runtime.ExecOutcome;
 import com.mcfjit.runtime.TieredCallSiteRuntime;
 import com.mojang.brigadier.StringReader;
 import net.minecraft.SharedConstants;
+import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.arguments.ScoreHolderArgument;
+import net.minecraft.commands.arguments.blocks.BlockInput;
+import net.minecraft.commands.arguments.coordinates.Coordinates;
+import net.minecraft.commands.arguments.coordinates.LocalCoordinates;
+import net.minecraft.commands.arguments.coordinates.RotationArgument;
+import net.minecraft.commands.arguments.coordinates.Vec3Argument;
+import net.minecraft.commands.arguments.coordinates.WorldCoordinate;
+import net.minecraft.commands.arguments.coordinates.WorldCoordinates;
 import net.minecraft.commands.arguments.selector.EntitySelectorParser;
 import net.minecraft.commands.execution.CommandQueueEntry;
+import net.minecraft.commands.execution.EntryAction;
 import net.minecraft.commands.execution.ExecutionContext;
+import net.minecraft.commands.execution.Frame;
 import net.minecraft.commands.functions.CommandFunction;
 import net.minecraft.nbt.*;
+import net.minecraft.network.chat.Component;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerFunctionLibrary;
@@ -26,6 +43,9 @@ import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.dedicated.DedicatedServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+//? if >=1.21.11 {
+import net.minecraft.server.permissions.LevelBasedPermissionSet;
+//? }
 import net.minecraft.util.profiling.InactiveProfiler;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
@@ -37,8 +57,12 @@ import net.minecraft.world.entity.monster.zombie.Zombie;
 //? } else {
 //import net.minecraft.world.entity.monster.Zombie;
 //? }
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.storage.loot.LootContext;
+import net.minecraft.world.level.storage.loot.LootParams;
+import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 import net.minecraft.world.level.storage.loot.predicates.WeatherCheck;
+import net.minecraft.world.phys.Vec2;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.criteria.ObjectiveCriteria;
@@ -54,6 +78,7 @@ import java.lang.reflect.Field;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -526,6 +551,8 @@ class FabricAuditFixesRegressionTest {
             implements AccessorExecutionContext {
         private int quota;
         private int depth;
+        boolean overflow;
+        boolean closed;
         private final Deque<CommandQueueEntry<?>> queue = new ArrayDeque<>();
         private final List<CommandQueueEntry<?>> newTop = new ArrayList<>();
 
@@ -540,7 +567,7 @@ class FabricAuditFixesRegressionTest {
         @Override public List<CommandQueueEntry<?>> mcfjit$getNewTopCommands() { return newTop; }
         @Override public int mcfjit$getCurrentFrameDepth() { return depth; }
         @Override public void mcfjit$setCurrentFrameDepth(int depth) { this.depth = depth; }
-        @Override public boolean mcfjit$isQueueOverflow() { return false; }
+        @Override public boolean mcfjit$isQueueOverflow() { return overflow; }
 
         @Override
         public void queueNext(CommandQueueEntry<CommandSourceStack> entry) {
@@ -553,6 +580,12 @@ class FabricAuditFixesRegressionTest {
                 queue.addFirst(newTop.get(i));
             }
             newTop.clear();
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+            super.close();
         }
     }
 
@@ -1460,5 +1493,512 @@ class FabricAuditFixesRegressionTest {
         CompiledPath p1 = NbtRuntimeOps.parseCompiledPathCached(level, "arr[0].val");
         CompiledPath p2 = NbtRuntimeOps.parseCompiledPathCached(level, "arr[0].val");
         assertSame(p1, p2);
+    }
+
+    // =========================================================================
+    // 19. 1.21.x Audit P0 & P1 Regression Tests
+    // =========================================================================
+
+    @Test
+    void p0_2_drainWithWatermarkTerminatesCleanlyOnQuotaExhaustedAndOverflow() {
+        TestExecutionContext ctx = new TestExecutionContext(2, 10);
+        Frame outerFrame = new Frame(0, net.minecraft.commands.CommandResultCallback.EMPTY, () -> {});
+        AtomicBoolean outerExecuted = new AtomicBoolean(false);
+        CommandQueueEntry<CommandSourceStack> outerEntry = new CommandQueueEntry<>(
+                outerFrame, (c, f) -> outerExecuted.set(true));
+        ctx.mcfjit$getCommandQueue().addLast(outerEntry);
+
+        JitExecState state = new JitExecState();
+        state.reset(2, 10, false);
+
+        AtomicInteger stepRuns = new AtomicInteger(0);
+        EntryAction<CommandSourceStack> infiniteLoopingEntry = new EntryAction<>() {
+            @Override
+            public void execute(ExecutionContext<CommandSourceStack> c, Frame f) {
+                int n = stepRuns.incrementAndGet();
+                assertTrue(n <= 10, "drainWithWatermark MUST NOT loop infinitely when commandQuota <= 0!");
+                TestExecutionContext tc = (TestExecutionContext) c;
+                tc.mcfjit$setCommandQuota(tc.mcfjit$getCommandQuota() - 1);
+                // Re-queue self unconditionally (simulating unbounded recursive Vanilla chain)
+                c.queueNext(new CommandQueueEntry<>(f, this));
+            }
+        };
+
+        CommandDispatchRuntimeOps.drainWithWatermark(ctx, ctx, state, (c, f) ->
+                c.queueNext(new CommandQueueEntry<>(f, infiniteLoopingEntry)));
+
+        assertEquals(2, stepRuns.get(), "Must execute exactly up to quota=2 and then stop immediately");
+        assertEquals(0, state.remainingQuota);
+        assertEquals(1, ctx.mcfjit$getCommandQueue().size(), "Outer watermark entry must remain intact");
+        assertSame(outerEntry, ctx.mcfjit$getCommandQueue().peekFirst());
+        assertTrue(ctx.mcfjit$getNewTopCommands().isEmpty(), "Pending newTop entries above watermark must be cleared");
+        assertFalse(outerExecuted.get());
+
+        // Starting with quota == 0 must terminate immediately without running a single entry
+        JitExecState zeroQuotaState = new JitExecState();
+        zeroQuotaState.reset(0, 10, false);
+        AtomicInteger zeroRuns = new AtomicInteger(0);
+        CommandDispatchRuntimeOps.drainWithWatermark(ctx, ctx, zeroQuotaState, (c, f) ->
+                c.queueNext(new CommandQueueEntry<>(f, (ec, fr) -> zeroRuns.incrementAndGet())));
+        assertEquals(0, zeroRuns.get(), "quota == 0 must discard step entries and run 0 commands");
+        assertEquals(1, ctx.mcfjit$getCommandQueue().size());
+        assertSame(outerEntry, ctx.mcfjit$getCommandQueue().peekFirst());
+
+        // Overflow flag must also discard entries back down to watermark and terminate cleanly
+        ctx.overflow = true;
+        JitExecState okState = new JitExecState();
+        okState.reset(10, 10, false);
+        AtomicInteger overflowRuns = new AtomicInteger(0);
+        CommandDispatchRuntimeOps.drainWithWatermark(ctx, ctx, okState, (c, f) ->
+                c.queueNext(new CommandQueueEntry<>(f, (ec, fr) -> overflowRuns.incrementAndGet())));
+        assertEquals(0, overflowRuns.get());
+        assertEquals(1, ctx.mcfjit$getCommandQueue().size());
+        assertSame(outerEntry, ctx.mcfjit$getCommandQueue().peekFirst());
+    }
+
+    @Test
+    void p0_3_idleOwnedExecutionContextNotMountedAndDrainsResidualEntriesOnClose() {
+        MinecraftServer dummyServer = newStubServer();
+        ServerJitManager mgr = ServerJitManager.getOrCreate(dummyServer);
+        assertNull(ServerJitManager.currentVanillaExecutionContext(), "Precondition: no mounted context");
+
+        JitExecState state = mgr.borrowState(null, null);
+        state.remainingQuota = 50;
+        TestExecutionContext owned = new TestExecutionContext(50, 10);
+        mgr.attachOwnedSharedContext(state, owned);
+
+        // Ownership attachment MUST NOT leave CURRENT_EXECUTION_CONTEXT mounted while JIT bytecode runs!
+        assertNull(ServerJitManager.currentVanillaExecutionContext(),
+                "Owned ExecutionContext MUST NOT stay mounted between active drain loops");
+
+        AtomicReference<ExecutionContext<?>> observedDuringStep = new AtomicReference<>();
+        CommandDispatchRuntimeOps.runOnSharedExecutionContext(null, state, (ctx, frame) ->
+                ctx.queueNext(new CommandQueueEntry<>(frame, (ec, fr) -> {
+                    observedDuringStep.set(ServerJitManager.currentVanillaExecutionContext());
+                    ((TestExecutionContext) ec).mcfjit$setCommandQuota(
+                            ((TestExecutionContext) ec).mcfjit$getCommandQuota() - 1);
+                })));
+
+        assertSame(owned, observedDuringStep.get(),
+                "CURRENT_EXECUTION_CONTEXT must be mounted during active watermark drain");
+        assertNull(ServerJitManager.currentVanillaExecutionContext(),
+                "CURRENT_EXECUTION_CONTEXT MUST be unmounted immediately upon returning to JIT bytecode");
+        assertEquals(49, state.remainingQuota);
+
+        // Simulate a residual queued entry (e.g. advancement reward) remaining on owned context before releaseState
+        AtomicBoolean residualRanBeforeClose = new AtomicBoolean(false);
+        AtomicReference<ExecutionContext<?>> observedDuringResidual = new AtomicReference<>();
+        Frame residualFrame = new Frame(1, net.minecraft.commands.CommandResultCallback.EMPTY, () -> {});
+        owned.queueNext(new CommandQueueEntry<>(residualFrame, (ec, fr) -> {
+            assertFalse(owned.closed, "Residual entry MUST drain BEFORE ExecutionContext.close()");
+            observedDuringResidual.set(ServerJitManager.currentVanillaExecutionContext());
+            ((TestExecutionContext) ec).mcfjit$setCommandQuota(
+                    ((TestExecutionContext) ec).mcfjit$getCommandQuota() - 1);
+            residualRanBeforeClose.set(true);
+        }));
+
+        mgr.releaseState(state, null);
+
+        assertTrue(residualRanBeforeClose.get(), "releaseState MUST drain residual queued entries before closing");
+        assertSame(owned, observedDuringResidual.get());
+        assertEquals(48, owned.mcfjit$getCommandQuota(), "Residual drain must sync quota accurately");
+        assertTrue(owned.closed, "releaseState MUST close owned ExecutionContext after draining");
+        assertNull(ServerJitManager.currentVanillaExecutionContext(),
+                "CURRENT_EXECUTION_CONTEXT must remain clean after releaseState");
+    }
+
+    @Test
+    void p0_4_callDepthCapAndIncrementOnTryInvokeFromRuntimeAndBorrowState() throws Throwable {
+        MinecraftServer dummyServer = newStubServer();
+        ServerJitManager mgr = ServerJitManager.getOrCreate(dummyServer);
+
+        // 1. borrowState increments callDepth for nested frames
+        JitExecState d0 = mgr.borrowState(null, null);
+        assertEquals(0, d0.callDepth);
+        JitExecState d1 = mgr.borrowState(null, null);
+        assertEquals(1, d1.callDepth);
+        JitExecState d2 = mgr.borrowState(null, null);
+        assertEquals(2, d2.callDepth);
+        mgr.releaseState(d2, null);
+        mgr.releaseState(d1, null);
+        mgr.releaseState(d0, null);
+
+        // 2. tryInvokeFromRuntime increments callDepth around invocation, restores in finally, and caps at safeStackDepth
+        ResourceId fnId = ResourceId.parse("demo:depth_check");
+        AtomicInteger observedDepth = new AtomicInteger(-1);
+        AtomicInteger calls = new AtomicInteger(0);
+        MethodHandle depthBody = MethodHandles.lookup().findStatic(
+                FabricAuditFixesRegressionTest.class, "recordCallDepthBody",
+                MethodType.methodType(void.class, AtomicInteger.class, AtomicInteger.class,
+                        JitExecState.class, ServerLevel.class, Entity.class,
+                        double.class, double.class, double.class,
+                        float.class, float.class, int.class, String.class)
+        ).bindTo(calls).bindTo(observedDepth);
+        installCompiledSlot(mgr, fnId, false, List.of(), depthBody);
+
+        JitExecState st = new JitExecState();
+        st.reset(100, 100, false);
+        st.safeStackDepth = 6;
+        st.callDepth = 3;
+
+        assertEquals(ExecOutcome.EXECUTED_OK, mgr.tryInvokeFromRuntime(
+                fnId, st, null, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld",
+                null, null, null, false, false));
+        assertEquals(1, calls.get());
+        assertEquals(4, observedDepth.get(), "tryInvokeFromRuntime MUST increment state.callDepth during execution");
+        assertEquals(3, st.callDepth, "tryInvokeFromRuntime MUST restore state.callDepth in finally");
+
+        // At safeStackDepth cap -> must fail closed to PRE_EXEC_FALLBACK without invoking body
+        st.callDepth = 6;
+        assertEquals(ExecOutcome.PRE_EXEC_FALLBACK, mgr.tryInvokeFromRuntime(
+                fnId, st, null, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld",
+                null, null, null, false, false));
+        assertEquals(1, calls.get(), "Must NOT invoke compiled slot once callDepth >= safeStackDepth");
+        assertEquals(6, st.callDepth);
+
+        // Exception unwind must ALSO restore callDepth cleanly
+        ResourceId failId = ResourceId.parse("demo:depth_throw");
+        AtomicInteger failCalls = new AtomicInteger(0);
+        MethodHandle failBody = MethodHandles.lookup().findStatic(
+                FabricAuditFixesRegressionTest.class, "plainFailingBody",
+                MethodType.methodType(void.class, AtomicInteger.class,
+                        JitExecState.class, ServerLevel.class, Entity.class,
+                        double.class, double.class, double.class,
+                        float.class, float.class, int.class, String.class)
+        ).bindTo(failCalls);
+        installCompiledSlot(mgr, failId, false, List.of(), failBody);
+        st.callDepth = 2;
+        assertEquals(ExecOutcome.MID_EXEC_FAILED, mgr.tryInvokeFromRuntime(
+                failId, st, null, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld",
+                null, null, null, false, false));
+        assertEquals(2, st.callDepth, "callDepth MUST restore even on mid-execution exception");
+    }
+
+    @SuppressWarnings("unused")
+    private static void recordCallDepthBody(
+            AtomicInteger calls, AtomicInteger observedDepth,
+            JitExecState state, ServerLevel level, Entity exec,
+            double x, double y, double z, float yaw, float pitch, int ctxFlags, String dim
+    ) {
+        calls.incrementAndGet();
+        observedDepth.set(state.callDepth);
+    }
+
+    @Test
+    void p0_5_argUnpackerUsesAccessorsAndFailsClosedOnBlockInputNbtAcross121x() throws Exception {
+        // Verify all 5 @Accessor Mixin interfaces are present and compile against MC 1.21.x targets
+        assertTrue(AccessorBlockInput.class.isInterface());
+        assertTrue(AccessorScoreHolderSelectorResult.class.isInterface());
+        assertTrue(AccessorWorldCoordinates.class.isInterface());
+        assertTrue(AccessorWorldCoordinate.class.isInterface());
+        assertTrue(AccessorLocalCoordinates.class.isInterface());
+
+        Mc121ArgUnpacker unpacker = new Mc121ArgUnpacker();
+
+        // 1. BlockInput without NBT -> unpacks cleanly
+        BlockInput stoneInput = new BlockInput(Blocks.STONE.defaultBlockState(), Set.of(), null);
+        BlockMatcher stoneMatcher = unpacker.unpackBlockMatcher(stoneInput);
+        assertNotNull(stoneMatcher);
+        assertEquals(ResourceId.parse("minecraft:stone"), stoneMatcher.blockId());
+        assertFalse(stoneMatcher.isTag());
+
+        // 2. BlockInput WITH NBT -> MUST fail closed (return null)
+        CompoundTag chestNbt = new CompoundTag();
+        chestNbt.putString("CustomName", "\"Secret\"");
+        BlockInput chestWithNbt = new BlockInput(Blocks.CHEST.defaultBlockState(), Set.of(), chestNbt);
+        assertNull(unpacker.unpackBlockMatcher(chestWithNbt),
+                "BlockInput carrying block-entity NBT MUST fail closed");
+
+        // 3. Simulated Intermediary fallback without Mixin & without Mojmap Field -> MUST FAIL CLOSED (never drop NBT!)
+        assertNull(Mc121ArgUnpacker.unpackBlockInput(stoneInput, null),
+                "When neither AccessorBlockInput nor tag Field is readable, BlockInput MUST fail CLOSED");
+
+        // 4. ScoreHolderArgument.SelectorResult unpacking (direct & rawSlice fallback)
+        ScoreHolderArgument.Result selfRes = ScoreHolderArgument.scoreHolders().parse(new StringReader("@s"));
+        assertInstanceOf(ScoreHolderArgument.SelectorResult.class, selfRes);
+        assertEquals(com.mcfjit.ir.model.ScoreHolder.SELF, unpacker.unpackScoreHolders(selfRes));
+
+        ScoreHolderArgument.Result taggedRes = ScoreHolderArgument.scoreHolders().parse(new StringReader("@e[tag=boss]"));
+        assertInstanceOf(ScoreHolderArgument.SelectorResult.class, taggedRes);
+        IdentityHashMap<Object, String> slices = new IdentityHashMap<>();
+        slices.put(taggedRes, "@e[tag=boss]");
+        com.mcfjit.ir.model.ScoreHolder unpackedTagged = unpacker.withSliceIndex(slices).unpackScoreHolders(taggedRes);
+        com.mcfjit.ir.model.ScoreHolder.Selected selected =
+                assertInstanceOf(com.mcfjit.ir.model.ScoreHolder.Selected.class, unpackedTagged);
+        assertEquals(SelectorPlan.parse("@e[tag=boss]"), selected.selector());
+
+        // 5. WorldCoordinates & Rotation unpacking
+        Coordinates parsedWorld = Vec3Argument.vec3().parse(new StringReader("~1 64 ~-2.5"));
+        assertInstanceOf(WorldCoordinates.class, parsedWorld);
+        CoordExpr worldCoord = unpacker.unpackCoordinates(parsedWorld);
+        assertNotNull(worldCoord);
+        assertEquals(CoordExpr.CoordComponent.relative(1.0), worldCoord.x());
+        assertEquals(CoordExpr.CoordComponent.absolute(64.0), worldCoord.y());
+        assertEquals(CoordExpr.CoordComponent.relative(-2.5), worldCoord.z());
+
+        Coordinates parsedRot = RotationArgument.rotation().parse(new StringReader("~90 -45"));
+        RotExpr rot = unpacker.unpackRotation(parsedRot);
+        assertNotNull(rot);
+        assertEquals(90.0f, rot.yaw().value(), 1e-4f);
+        assertTrue(rot.yaw().relative());
+        assertEquals(-45.0f, rot.pitch().value(), 1e-4f);
+        assertFalse(rot.pitch().relative());
+
+        // 6. LocalCoordinates unpacking
+        Coordinates parsedLocal = Vec3Argument.vec3().parse(new StringReader("^1 ^2 ^-3"));
+        assertInstanceOf(LocalCoordinates.class, parsedLocal);
+        CoordExpr localCoord = unpacker.unpackCoordinates(parsedLocal);
+        assertNotNull(localCoord);
+        assertEquals(CoordExpr.CoordComponent.local(1.0), localCoord.x());
+        assertEquals(CoordExpr.CoordComponent.local(2.0), localCoord.y());
+        assertEquals(CoordExpr.CoordComponent.local(-3.0), localCoord.z());
+    }
+
+    @Test
+    void p0_9_wildcardScoreHolderAndMultiTargetScoreSum() {
+        ServerScoreboard sb = new ServerScoreboard(null);
+        Objective pts = sb.addObjective("pts", ObjectiveCriteria.DUMMY,
+                Component.literal("pts"), ObjectiveCriteria.RenderType.INTEGER, false, null);
+
+        net.minecraft.world.scores.ScoreHolder hA = net.minecraft.world.scores.ScoreHolder.forNameOnly("#a");
+        net.minecraft.world.scores.ScoreHolder hB = net.minecraft.world.scores.ScoreHolder.forNameOnly("#b");
+        net.minecraft.world.scores.ScoreHolder hC = net.minecraft.world.scores.ScoreHolder.forNameOnly("#c");
+        sb.getOrCreatePlayerScore(hA, pts).set(10);
+        sb.getOrCreatePlayerScore(hB, pts).set(20);
+        sb.getOrCreatePlayerScore(hC, pts).set(5);
+
+        Entity e1 = stubEntity(EntityType.MARKER, "team1");
+        Entity e2 = stubEntity(EntityType.MARKER, "team1");
+        setField(e1, Entity.class, "stringUUID", "00000000-0000-0000-0000-000000000101");
+        setField(e2, Entity.class, "stringUUID", "00000000-0000-0000-0000-000000000102");
+
+        ServerLevelWithEntities level = alloc(ServerLevelWithEntities.class);
+        level.scoreboard = sb;
+        level.entities = List.of(e1, e2);
+
+        // 1. Wildcard `*` resolves to all tracked players
+        List<net.minecraft.world.scores.ScoreHolder> resolved = ScoreRuntimeOps.resolveScoreHolders(
+                new com.mcfjit.ir.model.ScoreHolder.Named("*"), level, null, 0, 0, 0, null, List.of());
+        assertEquals(3, resolved.size());
+
+        JitExecState state = new JitExecState();
+        ScoreSlot wildcardSlot = new ScoreSlot(new com.mcfjit.ir.model.ScoreHolder.Named("*"), "pts", false);
+
+        // ADD 5: (10+5) + (20+5) + (5+5) = 15 + 25 + 10 = 50
+        ScoreRuntimeOps.scoreOpComplex(state, level, null, 0, 0, 0,
+                wildcardSlot, ScoreArithKind.ADD.ordinal(), Expr.Const.ofInt(5), null, List.of());
+        assertTrue(state.lastSuccess);
+        assertEquals(50, state.lastResult, "ADD across `*` must return Vanilla sum across all targets");
+        assertEquals(15, sb.getPlayerScoreInfo(hA, pts).value());
+        assertEquals(25, sb.getPlayerScoreInfo(hB, pts).value());
+        assertEquals(10, sb.getPlayerScoreInfo(hC, pts).value());
+
+        // SUB 3: (15-3) + (25-3) + (10-3) = 12 + 22 + 7 = 41
+        ScoreRuntimeOps.scoreOpComplex(state, level, null, 0, 0, 0,
+                wildcardSlot, ScoreArithKind.SUB.ordinal(), Expr.Const.ofInt(3), null, List.of());
+        assertTrue(state.lastSuccess);
+        assertEquals(41, state.lastResult, "SUB across `*` must return Vanilla sum across all targets");
+
+        // SET 4: 4 * 3 = 12
+        ScoreRuntimeOps.scoreOpComplex(state, level, null, 0, 0, 0,
+                wildcardSlot, ScoreArithKind.SET.ordinal(), Expr.Const.ofInt(4), null, List.of());
+        assertTrue(state.lastSuccess);
+        assertEquals(12, state.lastResult, "SET across `*` must return Vanilla sum (value * targetCount)");
+
+        // 2. Multi-entity selector sum parity for SET / ADD / SUB
+        ScoreSlot multiEntSlot = new ScoreSlot(
+                new com.mcfjit.ir.model.ScoreHolder.Selected(SelectorPlan.parse("@e[tag=team1,distance=..10]")),
+                "pts", false);
+        ScoreRuntimeOps.scoreOpComplex(state, level, null, 0, 0, 0,
+                multiEntSlot, ScoreArithKind.SET.ordinal(), Expr.Const.ofInt(7), null, List.of());
+        assertTrue(state.lastSuccess);
+        assertEquals(14, state.lastResult);
+
+        ScoreRuntimeOps.scoreOpComplex(state, level, null, 0, 0, 0,
+                multiEntSlot, ScoreArithKind.ADD.ordinal(), Expr.Const.ofInt(3), null, List.of());
+        assertTrue(state.lastSuccess);
+        assertEquals(20, state.lastResult);
+
+        ScoreRuntimeOps.scoreOpComplex(state, level, null, 0, 0, 0,
+                multiEntSlot, ScoreArithKind.SUB.ordinal(), Expr.Const.ofInt(4), null, List.of());
+        assertTrue(state.lastSuccess);
+        assertEquals(12, state.lastResult);
+    }
+
+    @Test
+    void p0_12_reentrantPredicateFastPathPreservesOuterTlState() throws Throwable {
+        MinecraftServer srvA = newStubServer();
+        MinecraftServer srvB = newStubServer();
+        ServerJitManager mgrA = ServerJitManager.getOrCreate(srvA);
+        ServerJitManager mgrB = ServerJitManager.getOrCreate(srvB);
+
+        UnloadedGuardServerLevel level = alloc(UnloadedGuardServerLevel.class);
+        level.stubServer = srvA;
+
+        LootParams paramsA = alloc(LootParams.class);
+        setField(paramsA, LootParams.class, "level", level);
+        LootContext outerCtx = alloc(LootContext.class);
+        setField(outerCtx, LootContext.class, "params", paramsA);
+
+        LootParams paramsB = alloc(LootParams.class);
+        setField(paramsB, LootParams.class, "level", level);
+        LootContext innerCtx = alloc(LootContext.class);
+        setField(innerCtx, LootContext.class, "params", paramsB);
+
+        LootItemCondition outerCond = new WeatherCheck(Optional.of(true), Optional.empty());
+        LootItemCondition innerCond = new WeatherCheck(Optional.of(false), Optional.empty());
+
+        AtomicReference<JitExecState> capturedState = new AtomicReference<>();
+        AtomicReference<Object> innerObservedCtx = new AtomicReference<>();
+        AtomicReference<Object> innerObservedHost = new AtomicReference<>();
+        AtomicReference<Object> outerAfterInnerCtx = new AtomicReference<>();
+        AtomicReference<Object> outerAfterInnerHost = new AtomicReference<>();
+
+        MethodHandle innerMh = MethodHandles.lookup().findStatic(
+                FabricAuditFixesRegressionTest.class, "innerPredBody",
+                MethodType.methodType(boolean.class, AtomicReference.class, AtomicReference.class,
+                        JitExecState.class, ServerLevel.class, Entity.class,
+                        double.class, double.class, double.class, String.class)
+        ).bindTo(innerObservedCtx).bindTo(innerObservedHost);
+
+        MethodHandle outerMh = MethodHandles.lookup().findStatic(
+                FabricAuditFixesRegressionTest.class, "outerPredBody",
+                MethodType.methodType(boolean.class,
+                        McfJitPredicateFastPathProvider.class, LootItemCondition.class, LootContext.class,
+                        AtomicReference.class, AtomicReference.class, AtomicReference.class,
+                        JitExecState.class, ServerLevel.class, Entity.class,
+                        double.class, double.class, double.class, String.class)
+        ).bindTo(mgrB.predicateFastPath()).bindTo(innerCond).bindTo(innerCtx)
+                .bindTo(capturedState).bindTo(outerAfterInnerCtx).bindTo(outerAfterInnerHost);
+
+        mgrB.predicateFastPath().installCompiledForTest(innerCond, fakeLoadedClass(innerMh));
+        mgrA.predicateFastPath().installCompiledForTest(outerCond, fakeLoadedClass(outerMh));
+
+        Boolean result = mgrA.predicateFastPath().tryEvaluate(outerCond, outerCtx);
+        assertEquals(Boolean.TRUE, result);
+        assertSame(innerCtx, innerObservedCtx.get(), "Inner predicate must see inner LootContext");
+        assertSame(mgrB, innerObservedHost.get(), "Inner predicate must see inner runtimeHost");
+        assertSame(outerCtx, outerAfterInnerCtx.get(),
+                "Outer predicate MUST retain its LootContext after re-entrant inner evaluation!");
+        assertSame(mgrA, outerAfterInnerHost.get(),
+                "Outer predicate MUST retain its runtimeHost after re-entrant inner evaluation!");
+
+        // After outermost invocation returns, execState MUST be scrubbed cleanly
+        assertNotNull(capturedState.get());
+        assertNull(capturedState.get().lootContext, "Outermost exit MUST scrub TL_STATE.lootContext");
+        assertNull(capturedState.get().runtimeHost, "Outermost exit MUST scrub TL_STATE.runtimeHost");
+    }
+
+    @SuppressWarnings("unused")
+    private static boolean innerPredBody(
+            AtomicReference<Object> obsCtx, AtomicReference<Object> obsHost,
+            JitExecState state, ServerLevel level, Entity entity,
+            double x, double y, double z, String dim
+    ) {
+        obsCtx.set(state.lootContext);
+        obsHost.set(state.runtimeHost);
+        return true;
+    }
+
+    @SuppressWarnings("unused")
+    private static boolean outerPredBody(
+            McfJitPredicateFastPathProvider innerProvider, LootItemCondition innerCond, LootContext innerCtx,
+            AtomicReference<JitExecState> capturedState,
+            AtomicReference<Object> afterCtx, AtomicReference<Object> afterHost,
+            JitExecState state, ServerLevel level, Entity entity,
+            double x, double y, double z, String dim
+    ) {
+        capturedState.set(state);
+        Boolean innerRes = innerProvider.tryEvaluate(innerCond, innerCtx);
+        afterCtx.set(state.lootContext);
+        afterHost.set(state.runtimeHost);
+        return Boolean.TRUE.equals(innerRes);
+    }
+
+    @Test
+    void p1_2_byRuntimeFastLookupResolvesManagerAndCachesFromTieredRuntime() {
+        MinecraftServer dummyServer = newStubServer();
+        ServerJitManager mgr = ServerJitManager.getOrCreate(dummyServer);
+
+        JitExecState state = new JitExecState();
+        // TieredCallSiteRuntime.tryExecute overwrites state.runtimeHost with itself!
+        state.runtimeHost = mgr.runtime();
+
+        assertSame(mgr, ServerJitManager.resolve(state, null),
+                "ServerJitManager.resolve MUST resolve O(1) via BY_RUNTIME when runtimeHost is TieredCallSiteRuntime");
+        assertSame(mgr.caches(), ServerRuntimeCaches.forState(state, null),
+                "ServerRuntimeCaches.forState MUST resolve O(1) via BY_RUNTIME when runtimeHost is TieredCallSiteRuntime");
+
+        // On close/shutdown, BY_RUNTIME entry MUST be removed cleanly (zero leak!)
+        ServerJitManager.shutdown(dummyServer);
+        assertNull(ServerJitManager.resolve(state, null),
+                "Closed ServerJitManager MUST be evicted from BY_RUNTIME");
+        assertSame(ServerRuntimeCaches.HEADLESS_FALLBACK, ServerRuntimeCaches.forState(state, null));
+    }
+
+    @Test
+    void p1_4_topLevelEntryQuotaDeductsOneAndRestoresOnPreExecFallback() throws Throwable {
+        MinecraftServer dummyServer = newStubServer();
+        ServerJitManager mgr = ServerJitManager.getOrCreate(dummyServer);
+
+        CommandSourceStack source = new CommandSourceStack(
+                CommandSource.NULL,
+                Vec3.ZERO,
+                Vec2.ZERO,
+                null,
+                //? if >=1.21.11 {
+                LevelBasedPermissionSet.OWNER,
+                //? } else {
+                //4,
+                //? }
+                "TestSender",
+                Component.literal("TestSender"),
+                dummyServer,
+                null
+        );
+
+        ResourceId fnId = ResourceId.parse("demo:entry_quota_fn");
+        AtomicInteger observedQuota = new AtomicInteger(-1);
+        MethodHandle body = MethodHandles.lookup().findStatic(
+                FabricAuditFixesRegressionTest.class, "captureQuotaBody",
+                MethodType.methodType(void.class, AtomicInteger.class,
+                        JitExecState.class, ServerLevel.class, Entity.class,
+                        double.class, double.class, double.class,
+                        float.class, float.class, int.class, String.class)
+        ).bindTo(observedQuota);
+        installCompiledSlot(mgr, fnId, false, List.of(), body);
+
+        CommandFunction<CommandSourceStack> stubFn = stubCommandFunction(McIds.tryParse("demo:entry_quota_fn"));
+        TestExecutionContext mounted = new TestExecutionContext(100, 100);
+        ThreadLocal<ExecutionContext<CommandSourceStack>> tl =
+                CommandDispatchRuntimeOps.getCurrentExecutionContextThreadLocal();
+        assertNotNull(tl);
+        ExecutionContext<CommandSourceStack> prev = tl.get();
+        tl.set(mounted);
+        try {
+            ExecOutcome outcome = mgr.tryExecuteEntry(stubFn, source, null, null);
+            assertEquals(ExecOutcome.EXECUTED_OK, outcome);
+            assertEquals(99, observedQuota.get(),
+                    "tryExecuteEntry MUST deduct 1 entry quota matching Vanilla CallFunction.execute");
+            assertEquals(99, mounted.mcfjit$getCommandQuota());
+
+            // PRE_EXEC_FALLBACK (cold/missing function) MUST NOT lose entry quota!
+            CommandFunction<CommandSourceStack> missingFn = stubCommandFunction(McIds.tryParse("demo:missing_entry"));
+            ExecOutcome fallback = mgr.tryExecuteEntry(missingFn, source, null, null);
+            assertEquals(ExecOutcome.PRE_EXEC_FALLBACK, fallback);
+            assertEquals(99, mounted.mcfjit$getCommandQuota(),
+                    "PRE_EXEC_FALLBACK must restore entry quota so Vanilla charges it once");
+        } finally {
+            tl.set(prev);
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static void captureQuotaBody(
+            AtomicInteger observedQuota,
+            JitExecState state, ServerLevel level, Entity exec,
+            double x, double y, double z, float yaw, float pitch, int ctxFlags, String dim
+    ) {
+        observedQuota.set(state.remainingQuota);
     }
 }
