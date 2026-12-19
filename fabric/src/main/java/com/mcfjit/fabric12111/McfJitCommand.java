@@ -8,7 +8,7 @@ import net.minecraft.network.chat.Component;
 import java.util.List;
 
 /**
- * Operator control & telemetry command:
+ * Operator control &amp; telemetry command:
  * {@code /mcfjit status | enable | disable | stats}.
  */
 public final class McfJitCommand {
@@ -33,7 +33,7 @@ public final class McfJitCommand {
     private static int status(CommandSourceStack src) {
         ServerJitManager mgr = ServerJitManager.getOrCreate(src.getServer());
         String msg = String.format(
-                "[mcf-jit] enabled=%s | loadedSources=%d | compiled=%d | pendingAsync=%d | failures=%d | reloads=%d | " +
+                "[mcf-jit] enabled=%s | loadedFns=%d | compiled=%d | pendingAsync=%d | failures=%d | reloads=%d | deopts=%d | " +
                         "entries=%d (jit=%d, tier0=%d) | opaqueFallbacks=%d | macroFastDispatches=%d | compileMs=%.2f",
                 mgr.isEnabled(),
                 mgr.rawSourceCount(),
@@ -41,6 +41,7 @@ public final class McfJitCommand {
                 mgr.pendingAsyncCompiles(),
                 mgr.compileFailures(),
                 mgr.reloadCount(),
+                mgr.assumptionInvalidationCount(),
                 mgr.totalEntryInvocations(),
                 mgr.jitEntryInvocations(),
                 mgr.tier0VanillaInvocations(),
@@ -55,27 +56,27 @@ public final class McfJitCommand {
     private static int setEnabled(CommandSourceStack src, boolean enable) {
         ServerJitManager mgr = ServerJitManager.getOrCreate(src.getServer());
         mgr.setEnabled(enable);
-        McfJitPredicateFastPathProvider.INSTANCE.setEnabled(enable);
         src.sendSuccess(() -> Component.literal("[mcf-jit] JIT execution " + (enable ? "ENABLED" : "DISABLED")), true);
         return 1;
     }
 
     private static int stats(CommandSourceStack src) {
         ServerJitManager mgr = ServerJitManager.getOrCreate(src.getServer());
-        List<ServerJitManager.FunctionSlot> top = mgr.topCompiledSlots(15);
+        List<ServerJitManager.CompiledSlotInfo> top = mgr.topCompiledSlots(15);
         StringBuilder sb = new StringBuilder();
         sb.append(String.format(
-                "[mcf-jit stats] compiled=%d/%d | pendingAsync=%d | compileMs=%.2f | jitEntries=%d | opaque=%d | macroFast=%d",
+                "[mcf-jit stats] compiled=%d/%d | pendingAsync=%d | deopts=%d | compileMs=%.2f | jitEntries=%d | opaque=%d | macroFast=%d",
                 mgr.compiledCount(), mgr.rawSourceCount(),
                 mgr.pendingAsyncCompiles(),
+                mgr.assumptionInvalidationCount(),
                 mgr.totalCompileNanos() / 1_000_000.0,
                 mgr.jitEntryInvocations(),
                 mgr.opaqueFallbackCount(),
                 mgr.macroTemplateFastDispatches()
         ));
-        for (ServerJitManager.FunctionSlot s : top) {
+        for (ServerJitManager.CompiledSlotInfo s : top) {
             sb.append(String.format("\n  - %s (%s): calls=%d",
-                    s.id, s.isMacro ? "MACRO" : "PLAIN", s.invocations.get()));
+                    s.id(), s.isMacro() ? "MACRO" : "PLAIN", s.invocations()));
         }
         String out = sb.toString();
         src.sendSuccess(() -> Component.literal(out), false);

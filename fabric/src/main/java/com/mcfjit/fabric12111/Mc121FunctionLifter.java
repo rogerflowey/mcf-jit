@@ -1,0 +1,345 @@
+package com.mcfjit.fabric12111;
+
+import com.google.gson.JsonElement;
+import com.mcfjit.fabric12111.mixin.AccessorBuildContexts;
+import com.mcfjit.fabric12111.mixin.AccessorMacroEntry;
+import com.mcfjit.fabric12111.mixin.AccessorMacroFunction;
+import com.mcfjit.fabric12111.mixin.AccessorMacroPlainTextEntry;
+import com.mcfjit.frontend.lift.BrigadierToIrLifter;
+import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
+import com.mcfjit.frontend.template.TemplateCommandParser;
+import com.mcfjit.frontend.template.TemplateContextChain;
+import com.mcfjit.ir.model.FunctionKind;
+import com.mcfjit.ir.model.IrFunction;
+import com.mcfjit.ir.model.MacroParamSchema;
+import com.mcfjit.ir.model.ObjectiveKind;
+import com.mcfjit.ir.model.ResourceId;
+import com.mcfjit.ir.parser.McFunctionParser;
+import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.context.ContextChain;
+import com.mojang.serialization.DynamicOps;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.execution.UnboundEntryAction;
+import net.minecraft.commands.execution.tasks.BuildContexts;
+import net.minecraft.commands.functions.CommandFunction;
+import net.minecraft.commands.functions.MacroFunction;
+import net.minecraft.commands.functions.PlainTextFunction;
+import net.minecraft.commands.functions.StringTemplate;
+import org.jetbrains.annotations.Nullable;
+
+import java.lang.reflect.Field;
+import java.util.*;
+import java.util.function.Function;
+
+/**
+ * Unified MC 1.21.1–1.21.11 Brigadier function lifter (ADR-1 &amp; ADR-2):
+ * <ul>
+ *   <li>{@link PlainTextFunction}: lifts directly from pre-parsed {@link PlainTextFunction#entries()}
+ *       ({@link BuildContexts} &rarr; {@link ContextChain} + original {@link UnboundEntryAction})
+ *       with ZERO re-parsing!</li>
+ *   <li>{@link MacroFunction}: lifts {@code PlainTextEntry} directly from its pre-parsed
+ *       {@link UnboundEntryAction}, and lifts {@code MacroEntry} via {@link TemplateCommandParser}
+ *       into {@link TemplateContextChain} (falling back cleanly to {@code DynamicMacroLine} /
+ *       Vanilla {@link StringTemplate} when structural, ambiguous, or unrecognized).</li>
+ *   <li>Custom third-party {@link CommandFunction} implementations fall back cleanly to
+ *       {@link FunctionSourceCapture} + {@link McFunctionParser}.</li>
+ * </ul>
+ */
+public final class Mc121FunctionLifter {
+
+    private static final TemplateCommandParser TEMPLATE_PARSER = new TemplateCommandParser();
+
+    // Reflection fallbacks ONLY for non-Mixin JUnit environments
+    private static final Field F_BUILD_INPUT = findField(BuildContexts.class, "commandInput");
+    private static final Field F_BUILD_COMMAND = findField(BuildContexts.class, "command");
+    private static final Field F_MACRO_ENTRIES = findField(MacroFunction.class, "entries");
+    private static final Field F_MACRO_PARAMS = findField(MacroFunction.class, "parameters");
+
+    private Mc121FunctionLifter() {}
+
+    /**
+     * Lifts any Vanilla {@link PlainTextFunction} or {@link MacroFunction} directly from its
+     * pre-parsed entries via {@link BrigadierToIrLifter}, falling back to {@code fallbackRawLines}
+     * ONLY for non-standard/custom {@link CommandFunction} subclasses.
+     */
+    @Nullable
+    public static IrFunction liftFunction(
+            ResourceId fnId,
+            @Nullable CommandFunction<CommandSourceStack> mcFn,
+            @Nullable List<String> fallbackRawLines,
+            @Nullable CommandDispatcher<CommandSourceStack> dispatcher,
+            @Nullable CommandSourceStack compileSource,
+            @Nullable DynamicOps<JsonElement> predicateJsonOps,
+            Map<String, ObjectiveKind> objectiveKinds,
+            @Nullable Function<ResourceId, JsonPredicateLowerer.ResolvedPredicate> predicateResolver
+    ) {
+        if (mcFn instanceof PlainTextFunction<CommandSourceStack> ptf) {
+            return liftPlainTextFunction(fnId, ptf, predicateJsonOps, objectiveKinds, predicateResolver);
+        }
+        if (mcFn instanceof MacroFunction<CommandSourceStack> mf) {
+            return liftMacroFunction(fnId, mf, dispatcher, compileSource, predicateJsonOps, objectiveKinds, predicateResolver);
+        }
+        if (fallbackRawLines != null) {
+            String joined = String.join("\n", fallbackRawLines);
+            Function<String, String> legacyPredResolver = predicateResolver == null ? null : idStr -> {
+                try {
+                    var rp = predicateResolver.apply(ResourceId.parse(idStr));
+                    return (rp != null && rp.json() != null) ? rp.json().toString() : null;
+                } catch (RuntimeException ex) {
+                    return null;
+                }
+            };
+            return new McFunctionParser().parseFunction(fnId, joined, objectiveKinds, null, legacyPredResolver);
+        }
+        return null;
+    }
+
+    /** Zero-reparse lift of a Vanilla {@link PlainTextFunction} directly from {@code entries()}. */
+    public static IrFunction liftPlainTextFunction(
+            ResourceId fnId,
+            PlainTextFunction<CommandSourceStack> ptf,
+            @Nullable DynamicOps<JsonElement> predicateJsonOps,
+            Map<String, ObjectiveKind> objectiveKinds,
+            @Nullable Function<ResourceId, JsonPredicateLowerer.ResolvedPredicate> predicateResolver
+    ) {
+        List<UnboundEntryAction<CommandSourceStack>> rawEntries = ptf.entries();
+        List<BrigadierToIrLifter.FunctionEntry<CommandSourceStack>> entries = new ArrayList<>(rawEntries.size());
+        IdentityHashMap<Object, String> slices = new IdentityHashMap<>(rawEntries.size() * 4);
+
+        int lineNo = 1;
+        for (UnboundEntryAction<CommandSourceStack> uea : rawEntries) {
+            BuildContextsExtract extracted = extractBuildContexts(uea);
+            if (extracted == null) {
+                return null; // Custom/synthetic non-BuildContexts entry -> fail closed to Vanilla!
+            }
+            Mc121ArgUnpacker.indexPlainChainSlices(extracted.chain(), slices);
+            entries.add(new BrigadierToIrLifter.FunctionEntry.PlainCommand<>(
+                    extracted.chain(), uea, extracted.commandInput(), lineNo++));
+        }
+
+        Mc121ArgUnpacker unpacker = new Mc121ArgUnpacker(predicateJsonOps).withSliceIndex(slices);
+        BrigadierToIrLifter.LiftOptions opts = new BrigadierToIrLifter.LiftOptions(
+                objectiveKinds, predicateResolver, JsonPredicateLowerer.DEFAULT);
+        return new BrigadierToIrLifter().liftFunction(fnId, entries, unpacker, opts);
+    }
+
+    /** Lifts a Vanilla {@link MacroFunction} using pre-parsed plain entries + {@link TemplateCommandParser}. */
+    @SuppressWarnings("unchecked")
+    public static IrFunction liftMacroFunction(
+            ResourceId fnId,
+            MacroFunction<CommandSourceStack> mf,
+            @Nullable CommandDispatcher<CommandSourceStack> dispatcher,
+            @Nullable CommandSourceStack compileSource,
+            @Nullable DynamicOps<JsonElement> predicateJsonOps,
+            Map<String, ObjectiveKind> objectiveKinds,
+            @Nullable Function<ResourceId, JsonPredicateLowerer.ResolvedPredicate> predicateResolver
+    ) {
+        List<?> rawEntries = getMacroEntries(mf);
+        List<String> declaredParams = getMacroParameters(mf);
+        if (rawEntries == null) {
+            return null;
+        }
+
+        Mc121ArgUnpacker baseUnpacker = new Mc121ArgUnpacker(predicateJsonOps);
+        IdentityHashMap<Object, String> slices = new IdentityHashMap<>(rawEntries.size() * 4);
+        List<BrigadierToIrLifter.FunctionEntry<CommandSourceStack>> entries = new ArrayList<>(rawEntries.size());
+
+        int lineNo = 1;
+        for (Object rawEntry : rawEntries) {
+            UnboundEntryAction<CommandSourceStack> plainAction = extractPlainTextEntryAction(rawEntry);
+            if (plainAction != null) {
+                BuildContextsExtract extracted = extractBuildContexts(plainAction);
+                if (extracted == null) return null;
+                Mc121ArgUnpacker.indexPlainChainSlices(extracted.chain(), slices);
+                entries.add(new BrigadierToIrLifter.FunctionEntry.PlainCommand<>(
+                        extracted.chain(), plainAction, extracted.commandInput(), lineNo++));
+                continue;
+            }
+
+            MacroEntryExtract macroEntry = extractMacroEntry(rawEntry);
+            if (macroEntry == null) {
+                return null;
+            }
+            StringTemplate st = macroEntry.template();
+            String rawTemplate = reconstructTemplateString(st);
+            CommandSourceStack effectiveCompileSource =
+                    macroEntry.compilationContext() != null ? macroEntry.compilationContext() : compileSource;
+
+            Optional<TemplateContextChain<CommandSourceStack>> parsed = (dispatcher != null)
+                    ? TEMPLATE_PARSER.parse(dispatcher, rawTemplate, effectiveCompileSource, baseUnpacker)
+                    : Optional.empty();
+            if (parsed.isPresent()) {
+                TemplateContextChain<CommandSourceStack> tc = parsed.get();
+                Mc121ArgUnpacker.indexTemplateChainSlices(tc, slices);
+                entries.add(new BrigadierToIrLifter.FunctionEntry.TemplateCommand<>(tc, rawTemplate, lineNo++));
+            } else {
+                entries.add(new BrigadierToIrLifter.FunctionEntry.DynamicMacroLine<>(
+                        rawTemplate, st.variables(), lineNo++));
+            }
+        }
+
+        Mc121ArgUnpacker unpacker = baseUnpacker.withSliceIndex(slices);
+        BrigadierToIrLifter.LiftOptions opts = new BrigadierToIrLifter.LiftOptions(
+                objectiveKinds, predicateResolver, JsonPredicateLowerer.DEFAULT);
+        IrFunction lifted = new BrigadierToIrLifter().liftFunction(fnId, entries, unpacker, opts);
+
+        // Preserve exact Vanilla MacroFunction declared parameter order & completeness
+        // so missing required parameters are ALWAYS validated cleanly before entering compiled bytecode!
+        if (declaredParams != null && !declaredParams.isEmpty()) {
+            Map<String, MacroParamSchema.MacroParamType> inferred = new LinkedHashMap<>();
+            for (MacroParamSchema ps : lifted.params()) {
+                inferred.put(ps.name(), ps.type());
+            }
+            List<MacroParamSchema> aligned = new ArrayList<>(declaredParams.size());
+            for (String pName : declaredParams) {
+                aligned.add(new MacroParamSchema(pName,
+                        inferred.getOrDefault(pName, MacroParamSchema.MacroParamType.ANY)));
+            }
+            for (MacroParamSchema extra : lifted.params()) {
+                if (!declaredParams.contains(extra.name())) {
+                    aligned.add(extra);
+                }
+            }
+            if (!aligned.equals(lifted.params()) || lifted.kind() == FunctionKind.PLAIN) {
+                FunctionKind kind = lifted.kind() == FunctionKind.PLAIN
+                        ? FunctionKind.STRUCTURED_MACRO : lifted.kind();
+                return new IrFunction(
+                        lifted.id(), kind, aligned, lifted.body(), lifted.constPool(),
+                        lifted.sourceFile(), lifted.rawTemplateLines());
+            }
+        }
+        return lifted;
+    }
+
+    /** Reconstructs the exact macro template text from a Vanilla {@link StringTemplate}. */
+    static String reconstructTemplateString(StringTemplate template) {
+        List<String> segs = template.segments();
+        List<String> vars = template.variables();
+        StringBuilder sb = new StringBuilder(64);
+        for (int i = 0; i < vars.size(); i++) {
+            sb.append(segs.get(i)).append("$(").append(vars.get(i)).append(')');
+        }
+        if (vars.size() < segs.size()) {
+            sb.append(segs.get(vars.size()));
+        }
+        return sb.toString();
+    }
+
+    /** Fast O(1) entry count estimate without parsing or lifting. */
+    static int estimateEntryCount(@Nullable CommandFunction<CommandSourceStack> mcFn, @Nullable List<String> rawLines) {
+        if (mcFn instanceof PlainTextFunction<CommandSourceStack> ptf) {
+            return ptf.entries().size();
+        }
+        if (mcFn instanceof MacroFunction<CommandSourceStack> mf) {
+            List<?> entries = getMacroEntries(mf);
+            if (entries != null) return entries.size();
+        }
+        return rawLines != null ? rawLines.size() : -1;
+    }
+
+    @SuppressWarnings("unchecked")
+    @Nullable
+    static List<String> getMacroParameters(MacroFunction<?> mf) {
+        if (mf instanceof AccessorMacroFunction acc) {
+            return acc.mcfjit$getParameters();
+        }
+        return (List<String>) readField(mf, F_MACRO_PARAMS);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Nullable
+    static List<?> getMacroEntries(MacroFunction<?> mf) {
+        if (mf instanceof AccessorMacroFunction acc) {
+            return acc.mcfjit$getEntries();
+        }
+        return (List<?>) readField(mf, F_MACRO_ENTRIES);
+    }
+
+    private record BuildContextsExtract(String commandInput, ContextChain<CommandSourceStack> chain) {}
+
+    @SuppressWarnings("unchecked")
+    @Nullable
+    private static BuildContextsExtract extractBuildContexts(UnboundEntryAction<CommandSourceStack> action) {
+        if (action instanceof AccessorBuildContexts<?> acc) {
+            String input = acc.mcfjit$getCommandInput();
+            ContextChain<CommandSourceStack> chain = (ContextChain<CommandSourceStack>) acc.mcfjit$getCommand();
+            if (input != null && chain != null) {
+                return new BuildContextsExtract(input, chain);
+            }
+        }
+        if (action instanceof BuildContexts<?> bc) {
+            String input = (String) readField(bc, F_BUILD_INPUT);
+            ContextChain<CommandSourceStack> chain = (ContextChain<CommandSourceStack>) readField(bc, F_BUILD_COMMAND);
+            if (input != null && chain != null) {
+                return new BuildContextsExtract(input, chain);
+            }
+        }
+        return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    @Nullable
+    private static UnboundEntryAction<CommandSourceStack> extractPlainTextEntryAction(Object rawEntry) {
+        if (rawEntry instanceof AccessorMacroPlainTextEntry acc) {
+            return (UnboundEntryAction<CommandSourceStack>) acc.mcfjit$getCompiledAction();
+        }
+        if (rawEntry != null && rawEntry.getClass().getName().endsWith("MacroFunction$PlainTextEntry")) {
+            try {
+                Field f = rawEntry.getClass().getDeclaredField("compiledAction");
+                f.setAccessible(true);
+                return (UnboundEntryAction<CommandSourceStack>) f.get(rawEntry);
+            } catch (ReflectiveOperationException ignored) {
+            }
+        }
+        return null;
+    }
+
+    private record MacroEntryExtract(StringTemplate template, @Nullable CommandSourceStack compilationContext) {}
+
+    @Nullable
+    private static MacroEntryExtract extractMacroEntry(Object rawEntry) {
+        if (rawEntry instanceof AccessorMacroEntry acc) {
+            StringTemplate st = acc.mcfjit$getTemplate();
+            Object ctx = acc.mcfjit$getCompilationContext();
+            if (st != null) {
+                return new MacroEntryExtract(st, ctx instanceof CommandSourceStack css ? css : null);
+            }
+        }
+        if (rawEntry != null && rawEntry.getClass().getName().endsWith("MacroFunction$MacroEntry")) {
+            try {
+                Field fTpl = rawEntry.getClass().getDeclaredField("template");
+                Field fCtx = rawEntry.getClass().getDeclaredField("compilationContext");
+                fTpl.setAccessible(true);
+                fCtx.setAccessible(true);
+                StringTemplate st = (StringTemplate) fTpl.get(rawEntry);
+                Object ctx = fCtx.get(rawEntry);
+                if (st != null) {
+                    return new MacroEntryExtract(st, ctx instanceof CommandSourceStack css ? css : null);
+                }
+            } catch (ReflectiveOperationException ignored) {
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    private static Field findField(Class<?> cls, String name) {
+        try {
+            Field f = cls.getDeclaredField(name);
+            f.setAccessible(true);
+            return f;
+        } catch (ReflectiveOperationException ignored) {
+            return null;
+        }
+    }
+
+    @Nullable
+    private static Object readField(Object obj, @Nullable Field f) {
+        if (obj == null || f == null) return null;
+        try {
+            return f.get(obj);
+        } catch (ReflectiveOperationException ignored) {
+            return null;
+        }
+    }
+}
