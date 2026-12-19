@@ -7,7 +7,9 @@ import com.llamalad7.mixinextras.sugar.Share;
 import com.llamalad7.mixinextras.sugar.ref.LocalBooleanRef;
 import com.llamalad7.mixinextras.sugar.ref.LocalRef;
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.advancement.IndexedCriterionTrigger;
+import com.mcfjit.turbo.advancement.McTriggerIndex;
 import com.mcfjit.turbo.advancement.TriggerEvalCache;
 import com.mcfjit.turbo.advancement.TriggerIndex;
 import net.minecraft.advancements.CriterionTrigger;
@@ -58,6 +60,9 @@ public abstract class MixinSimpleCriterionTrigger<T extends SimpleCriterionTrigg
     @Override
     public void dpturbo$setTriggerIndex(TriggerIndex<T> index) {
         this.dpturbo$triggerIndex = index;
+        if (index instanceof McTriggerIndex<T> mcIndex) {
+            mcIndex.attachTrigger(this);
+        }
         if (index != null && !this.players.isEmpty()) {
             for (Map.Entry<PlayerAdvancements, Set<CriterionTrigger.Listener<T>>> e : this.players.entrySet()) {
                 for (CriterionTrigger.Listener<T> listener : e.getValue()) {
@@ -82,7 +87,7 @@ public abstract class MixinSimpleCriterionTrigger<T extends SimpleCriterionTrigg
             Predicate<T> testTrigger,
             Operation<Void> original
     ) {
-        if (!TurboConfig.isAdvancementIndexEnabled()) {
+        if (!TurboConfig.isAdvancementIndexEnabled(TurboServerAccess.serverOf(player))) {
             original.call(player, testTrigger);
             return;
         }
@@ -111,7 +116,7 @@ public abstract class MixinSimpleCriterionTrigger<T extends SimpleCriterionTrigg
             @Share("dpturboCacheOpened") LocalBooleanRef openedRef
     ) {
         LootContext ctx = original.call(player, entity);
-        if (TurboConfig.isAdvancementIndexEnabled()) {
+        if (TurboConfig.isAdvancementIndexEnabled(TurboServerAccess.serverOf(player))) {
             //? if >=1.21.5 {
             prevRef.set(TriggerEvalCache.open(player.level(), ctx));
             //? } else {

@@ -3,6 +3,7 @@ package com.mcfjit.fabric12111;
 import com.mcfjit.ir.model.Expr;
 import com.mcfjit.ir.model.ScoreArithKind;
 import com.mcfjit.ir.model.ScoreSlot;
+import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.ir.model.StateLoc;
 import com.mcfjit.jit.abi.JitExecState;
 import net.minecraft.server.ServerScoreboard;
@@ -149,6 +150,34 @@ public final class ScoreRuntimeOps {
         ServerScoreboard sb = level.getScoreboard();
         Objective obj = getObjectiveCached(level, sb, objective);
         return obj != null && sb.getPlayerScoreInfo(entity, obj) != null;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean hasSelectedScore(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object selectorPlanObj,
+            String objective
+    ) {
+        if (level == null || objective == null || !(selectorPlanObj instanceof SelectorPlan)) return false;
+        List<Entity> entities = SelectorRuntimeOps.selectEntities(level, exec, x, y, z, selectorPlanObj, true);
+        if (entities.size() != 1) return false;
+        return hasEntityScore(level, entities.get(0), objective);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static int getSelectedScore(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object selectorPlanObj,
+            String objective
+    ) {
+        if (level == null || objective == null || !(selectorPlanObj instanceof SelectorPlan)) return 0;
+        List<Entity> entities = SelectorRuntimeOps.selectEntities(level, exec, x, y, z, selectorPlanObj, true);
+        if (entities.size() != 1) return 0;
+        return getEntityScore(level, entities.get(0), objective);
     }
 
     public static void setEntityScore(ServerLevel level, Entity entity, String objective, int value) {

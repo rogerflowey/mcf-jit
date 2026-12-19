@@ -5,6 +5,8 @@ import net.minecraft.advancements.CriterionTrigger;
 import net.minecraft.advancements.criterion.SimpleCriterionTrigger;
 import net.minecraft.server.PlayerAdvancements;
 
+import java.util.function.Predicate;
+
 /**
  * Per-{@link SimpleCriterionTrigger} secondary inverted index synchronized with
  * {@code addPlayerListener} / {@code removePlayerListener} / {@code removePlayerListeners}.
@@ -18,6 +20,9 @@ public interface TriggerIndex<T extends SimpleCriterionTrigger.SimpleInstance> {
     void removeListener(PlayerAdvancements playerAdvancements, CriterionTrigger.Listener<T> listener);
 
     void removeAllListeners(PlayerAdvancements playerAdvancements);
+
+    default void clearMatching(Predicate<? super PlayerAdvancements> ownerPredicate) {
+    }
 
     default void clear() {
     }

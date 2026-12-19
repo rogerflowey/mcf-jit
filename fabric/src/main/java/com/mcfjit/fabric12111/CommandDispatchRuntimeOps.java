@@ -689,11 +689,11 @@ public final class CommandDispatchRuntimeOps {
             fnId = d.target();
         } else if (targetObj instanceof Callee.ParamMacro pm) {
             fnId = pm.target();
-            macroTag = packMacroArgsToCompound(mgr.macroParamsFor(fnId), macroArgs);
+            macroTag = packMacroArgsToCompound(mgr.resolveMacroParamsForFallback(fnId), macroArgs);
         } else if (targetObj instanceof ResourceId rid) {
             fnId = rid;
             if (macroArgs != null) {
-                macroTag = packMacroArgsToCompound(mgr.macroParamsFor(fnId), macroArgs);
+                macroTag = packMacroArgsToCompound(mgr.resolveMacroParamsForFallback(fnId), macroArgs);
             }
         } else {
             return;

@@ -4,6 +4,7 @@ import com.mcfjit.ir.model.EntityRef;
 import com.mcfjit.ir.model.EntityRelation;
 import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.api.EntityIndexAccess;
 import com.mcfjit.turbo.api.EntityIndexRegistry;
 import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
@@ -743,7 +744,7 @@ public final class SelectorRuntimeOps {
             List<Entity> out
     ) {
         boolean handledByIndex = false;
-        if (TurboConfig.isEntityIndexEnabled()) {
+        if (TurboConfig.isEntityIndexEnabled(TurboServerAccess.serverOf(searchLevel))) {
             EntityIndexAccess idx = EntityIndexRegistry.get(searchLevel);
             if (idx != null && idx.isActive()) {
                 if (positiveType != null) {
@@ -811,7 +812,7 @@ public final class SelectorRuntimeOps {
             if (part.isAlive() && matchesFast(searchLevel, part, x, y, z, cs)) out.add(part);
         }
         //? } else {
-        //EntityIndexAccess idx = TurboConfig.isEntityIndexEnabled() ? EntityIndexRegistry.get(searchLevel) : null;
+        //EntityIndexAccess idx = TurboConfig.isEntityIndexEnabled(TurboServerAccess.serverOf(searchLevel)) ? EntityIndexRegistry.get(searchLevel) : null;
         //if (idx != null && idx.isActive()) {
         //    Collection<Entity> dragons = idx.rawTypeBucket(EntityType.ENDER_DRAGON);
         //    if (dragons == null || dragons.isEmpty()) return;
@@ -848,7 +849,7 @@ public final class SelectorRuntimeOps {
         }
         return found;
         //? } else {
-        //EntityIndexAccess idx = TurboConfig.isEntityIndexEnabled() ? EntityIndexRegistry.get(searchLevel) : null;
+        //EntityIndexAccess idx = TurboConfig.isEntityIndexEnabled(TurboServerAccess.serverOf(searchLevel)) ? EntityIndexRegistry.get(searchLevel) : null;
         //if (idx != null && idx.isActive()) {
         //    Collection<Entity> dragons = idx.rawTypeBucket(EntityType.ENDER_DRAGON);
         //    if (dragons == null || dragons.isEmpty()) return 0;
@@ -886,7 +887,7 @@ public final class SelectorRuntimeOps {
         if (remainingCap <= 0) return 0;
         int found = 0;
         boolean handledByIndex = false;
-        if (TurboConfig.isEntityIndexEnabled()) {
+        if (TurboConfig.isEntityIndexEnabled(TurboServerAccess.serverOf(searchLevel))) {
             EntityIndexAccess idx = EntityIndexRegistry.get(searchLevel);
             if (idx != null && idx.isActive()) {
                 if (positiveType != null) {

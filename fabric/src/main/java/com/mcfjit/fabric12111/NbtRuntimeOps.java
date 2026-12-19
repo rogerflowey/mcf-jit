@@ -4,6 +4,7 @@ import com.mcfjit.fabric12111.mixin.InvokerDisplay;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
 import com.mojang.brigadier.StringReader;
 import net.minecraft.commands.arguments.NbtPathArgument;
@@ -76,6 +77,17 @@ public final class NbtRuntimeOps {
         var id = ServerRuntimeCaches.forLevel(level).toMcId((ResourceId) nsObj);
         CompoundTag root = level.getServer().getCommandStorage().get(id);
         return readMcTagPath(level, root, (CompiledPath) pathObj) != null;
+    }
+
+    public static int storageDataCount(ServerLevel level, Object storageIdObj, Object compiledPathObj) {
+        if (level == null || level.getServer() == null
+                || !(storageIdObj instanceof ResourceId ns)
+                || !(compiledPathObj instanceof CompiledPath path)) {
+            return 0;
+        }
+        var id = ServerRuntimeCaches.forLevel(level).toMcId(ns);
+        CompoundTag root = level.getServer().getCommandStorage().get(id);
+        return countMcTagPath(level, root, path);
     }
 
     @SuppressWarnings("unchecked")
@@ -294,7 +306,7 @@ public final class NbtRuntimeOps {
         StorageOpKind op = STORAGE_OP_VALUES[opOrd];
         UUID savedUuid = e.getUUID();
 
-        String dstKey = TurboConfig.isNbtFilterEnabled() ? extractTopLevelKey(path) : null;
+        String dstKey = TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(level)) ? extractTopLevelKey(path) : null;
         if (dstKey != null) {
             CompoundTag partialDst = EntityNbtFilterBridge.saveForTopKey(e, dstKey);
             boolean changed = modifyMcTagPath(level, partialDst, path, op, val, insertIdx);
@@ -364,7 +376,7 @@ public final class NbtRuntimeOps {
         }
         CompiledPath path = (CompiledPath) pathObj;
         UUID savedUuid = e.getUUID();
-        String dstKey = TurboConfig.isNbtFilterEnabled() ? extractTopLevelKey(path) : null;
+        String dstKey = TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(level)) ? extractTopLevelKey(path) : null;
         if (dstKey != null) {
             CompoundTag partialDst = EntityNbtFilterBridge.saveForTopKey(e, dstKey);
             boolean changed = removeMcTagPath(level, partialDst, path);
@@ -768,6 +780,16 @@ public final class NbtRuntimeOps {
                     int pos = idx.index() < 0 ? a.length + idx.index() : idx.index();
                     if (pos < 0 || pos >= a.length) return null;
                     cur = IntTag.valueOf(a[pos]);
+                } else if (cur instanceof ByteArrayTag arr) {
+                    byte[] a = arr.getAsByteArray();
+                    int pos = idx.index() < 0 ? a.length + idx.index() : idx.index();
+                    if (pos < 0 || pos >= a.length) return null;
+                    cur = ByteTag.valueOf(a[pos]);
+                } else if (cur instanceof LongArrayTag arr) {
+                    long[] a = arr.getAsLongArray();
+                    int pos = idx.index() < 0 ? a.length + idx.index() : idx.index();
+                    if (pos < 0 || pos >= a.length) return null;
+                    cur = LongTag.valueOf(a[pos]);
                 } else {
                     return null;
                 }
@@ -776,6 +798,20 @@ public final class NbtRuntimeOps {
             }
         }
         return cur;
+    }
+
+    static int countMcTagPath(ServerLevel level, CompoundTag root, CompiledPath path) {
+        if (root == null) return 0;
+        if (path == null || path.isEmpty()) return 1;
+        if (hasComplexSegment(path)) {
+            try {
+                NbtPathArgument.NbtPath p = getCachedNbtPath(level, path.rawPath());
+                return p.countMatching(root);
+            } catch (Exception e) {
+                return 0;
+            }
+        }
+        return readMcTagPath(level, root, path) != null ? 1 : 0;
     }
 
     static boolean removeMcTagPath(ServerLevel level, CompoundTag root, CompiledPath path) {

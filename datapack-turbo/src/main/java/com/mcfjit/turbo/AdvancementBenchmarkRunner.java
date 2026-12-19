@@ -87,7 +87,7 @@ public final class AdvancementBenchmarkRunner {
 
     public static String run(MinecraftServer server, int iterations) {
         int iters = Math.max(100, Math.min(iterations, 50_000));
-        boolean prevAdvEnabled = TurboConfig.isAdvancementIndexEnabled();
+        boolean prevAdvEnabled = TurboConfig.isAdvancementIndexEnabled(server);
 
         ServerLevel overworld = server.overworld();
         List<ItemStack> parityItems = buildParityItems(server);
@@ -112,11 +112,11 @@ public final class AdvancementBenchmarkRunner {
                 // Capture coverage snapshot right after loading a fresh player's advancements!
                 coverageSummary = formatCoverageSummary();
 
-                TurboConfig.setAdvancementIndexEnabled(false);
+                TurboConfig.setAdvancementIndexEnabled(server, false);
                 runParityScenario(server, vanillaPlayer, parityItems, parityRecipes);
                 vanillaGrants = snapshotGrantedCriteria(vanillaPlayer.getAdvancements());
 
-                TurboConfig.setAdvancementIndexEnabled(true);
+                TurboConfig.setAdvancementIndexEnabled(server, true);
                 runParityScenario(server, indexedPlayer, parityItems, parityRecipes);
                 indexedGrants = snapshotGrantedCriteria(indexedPlayer.getAdvancements());
             } finally {
@@ -158,9 +158,9 @@ public final class AdvancementBenchmarkRunner {
                 for (int i = 0; i < Math.min(timingItems.size(), 27); i++) {
                     timingPlayer.getInventory().setItem(i, timingItems.get(i).copy());
                 }
-                TurboConfig.setAdvancementIndexEnabled(true);
+                TurboConfig.setAdvancementIndexEnabled(server, true);
                 runWarmup(timingPlayer, timingItems, parityRecipes, Math.min(200, iters));
-                TurboConfig.setAdvancementIndexEnabled(false);
+                TurboConfig.setAdvancementIndexEnabled(server, false);
                 runWarmup(timingPlayer, timingItems, parityRecipes, Math.min(200, iters));
 
                 int activeInv = countTriggerListeners(CriteriaTriggers.INVENTORY_CHANGED, timingPlayer);
@@ -174,7 +174,7 @@ public final class AdvancementBenchmarkRunner {
                 ));
 
                 // 1. INVENTORY_CHANGED
-                BenchResult invRes = benchTrigger(iters, () -> {
+                BenchResult invRes = benchTrigger(server, iters, () -> {
                     for (int i = 0; i < iters; i++) {
                         ItemStack st = timingItems.get(i % timingItems.size());
                         CriteriaTriggers.INVENTORY_CHANGED.trigger(timingPlayer, timingPlayer.getInventory(), st);
@@ -182,14 +182,14 @@ public final class AdvancementBenchmarkRunner {
                 });
 
                 // 2. LOCATION
-                BenchResult locRes = benchTrigger(iters, () -> {
+                BenchResult locRes = benchTrigger(server, iters, () -> {
                     for (int i = 0; i < iters; i++) {
                         CriteriaTriggers.LOCATION.trigger(timingPlayer);
                     }
                 });
 
                 // 3. RECIPE_CRAFTED
-                BenchResult recRes = benchTrigger(iters, () -> {
+                BenchResult recRes = benchTrigger(server, iters, () -> {
                     List<ItemStack> emptyIng = List.of();
                     for (int i = 0; i < iters; i++) {
                         //? if >=1.21.2 {
@@ -202,7 +202,7 @@ public final class AdvancementBenchmarkRunner {
                 });
 
                 // 4. TICK
-                BenchResult tickRes = benchTrigger(iters, () -> {
+                BenchResult tickRes = benchTrigger(server, iters, () -> {
                     for (int i = 0; i < iters; i++) {
                         CriteriaTriggers.TICK.trigger(timingPlayer);
                     }
@@ -221,7 +221,7 @@ public final class AdvancementBenchmarkRunner {
                 timingPlayer.getAdvancements().stopListening();
             }
         } finally {
-            TurboConfig.setAdvancementIndexEnabled(prevAdvEnabled);
+            TurboConfig.setAdvancementIndexEnabled(server, prevAdvEnabled);
         }
         return report.toString();
     }
@@ -245,37 +245,38 @@ public final class AdvancementBenchmarkRunner {
         }
     }
 
-    private static BenchResult benchTrigger(int iterations, Runnable workload) {
+    private static BenchResult benchTrigger(MinecraftServer server, int iterations, Runnable workload) {
         double[] van = new double[TRIALS];
         double[] idx = new double[TRIALS];
 
-        TurboConfig.setAdvancementIndexEnabled(false);
+        TurboConfig.setAdvancementIndexEnabled(server, false);
         workload.run();
-        TurboConfig.setAdvancementIndexEnabled(true);
+        TurboConfig.setAdvancementIndexEnabled(server, true);
         workload.run();
 
         long totalSeen = 0;
         long candSeen = 0;
         long cacheHits = 0;
+        var collector = TurboStats.collectorFor(server);
 
         for (int t = 0; t < TRIALS; t++) {
-            TurboConfig.setAdvancementIndexEnabled(false);
+            TurboConfig.setAdvancementIndexEnabled(server, false);
             long t0 = System.nanoTime();
             workload.run();
             long t1 = System.nanoTime();
             van[t] = (t1 - t0) / 1_000_000.0 * (1000.0 / iterations);
 
-            TurboStats.reset();
-            TurboConfig.setAdvancementIndexEnabled(true);
+            collector.reset();
+            TurboConfig.setAdvancementIndexEnabled(server, true);
             long t2 = System.nanoTime();
             workload.run();
             long t3 = System.nanoTime();
             idx[t] = (t3 - t2) / 1_000_000.0 * (1000.0 / iterations);
 
             if (t == TRIALS - 1) {
-                totalSeen = TurboStats.advTotalListeners();
-                candSeen = TurboStats.advCandidateListeners();
-                cacheHits = TurboStats.advEvalCacheHits();
+                totalSeen = collector.advTotalListeners();
+                candSeen = collector.advCandidateListeners();
+                cacheHits = collector.advEvalCacheHits();
             }
         }
 

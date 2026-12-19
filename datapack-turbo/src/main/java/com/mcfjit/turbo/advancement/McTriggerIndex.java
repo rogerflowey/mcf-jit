@@ -1,12 +1,16 @@
 package com.mcfjit.turbo.advancement;
 
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.common.AbstractTriggerIndex;
 import com.mcfjit.turbo.common.HolderSetBucket;
 import net.minecraft.advancements.CriterionTrigger;
 import net.minecraft.advancements.criterion.SimpleCriterionTrigger;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.PlayerAdvancements;
+import net.minecraft.server.level.ServerPlayer;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.List;
 import java.util.function.Consumer;
@@ -57,8 +61,34 @@ public abstract class McTriggerIndex<T extends SimpleCriterionTrigger.SimpleInst
         }
     };
 
+    private volatile @Nullable IndexedCriterionTrigger<T> attachedTrigger;
+
     protected McTriggerIndex(String triggerName) {
         super(triggerName, PLAYER_STORE);
+    }
+
+    /**
+     * Associates this index with its owning {@link IndexedCriterionTrigger} so dispatch can
+     * verify that an absent/empty bucket does not hide unindexed live Vanilla listeners.
+     */
+    public void attachTrigger(@Nullable IndexedCriterionTrigger<T> trigger) {
+        this.attachedTrigger = trigger;
+    }
+
+    /**
+     * Returns {@code true} iff the attached Vanilla {@code SimpleCriterionTrigger} currently
+     * retains active listeners for {@code pa} while this index has no populated bucket for it.
+     */
+    protected final boolean hasUnindexedVanillaListeners(@Nullable PlayerAdvancements pa) {
+        IndexedCriterionTrigger<T> trigger = this.attachedTrigger;
+        return pa != null && trigger != null && trigger.dpturbo$listenerCount(pa) > 0;
+    }
+
+    @Nullable
+    protected static MinecraftServer serverOf(@Nullable ServerPlayer player) {
+        if (player == null) return null;
+        MinecraftServer server = TurboServerAccess.serverOf(player);
+        return server != null ? server : AdvancementIndexRegistry.serverOf(player.getAdvancements());
     }
 
     /**

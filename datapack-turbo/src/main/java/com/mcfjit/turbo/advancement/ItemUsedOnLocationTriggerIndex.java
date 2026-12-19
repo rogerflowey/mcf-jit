@@ -10,6 +10,7 @@ import net.minecraft.advancements.criterion.EntityPredicate;
 import net.minecraft.advancements.criterion.ItemUsedOnLocationTrigger;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderSet;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.PlayerAdvancements;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -47,13 +48,14 @@ public final class ItemUsedOnLocationTriggerIndex
     }
 
     public boolean dispatch(ServerPlayer player, BlockPos pos, ItemStack stack) {
-        if (!TurboConfig.isAdvancementIndexEnabled()) {
+        MinecraftServer server = serverOf(player);
+        if (!TurboConfig.isAdvancementIndexEnabled(server)) {
             return false;
         }
         PlayerAdvancements pa = player.getAdvancements();
         PlayerBucket bucket = getBucket(pa);
         if (bucket == null || bucket.isEmpty()) {
-            return true;
+            return !hasUnindexedVanillaListeners(pa);
         }
 
         bucket.tryResolvePendingTags();
@@ -68,7 +70,7 @@ public final class ItemUsedOnLocationTriggerIndex
 
         List<CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> candidates =
                 bucket.collectCandidates(block, toolItem);
-        TurboStats.recordTriggerDispatch(triggerName(), bucket.totalCount(), candidates.size());
+        TurboStats.recordTriggerDispatch(server, triggerName(), bucket.totalCount(), candidates.size());
 
         if (candidates.isEmpty()) {
             return true;

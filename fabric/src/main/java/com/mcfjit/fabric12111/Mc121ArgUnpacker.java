@@ -33,6 +33,7 @@ import com.mojang.serialization.DataResult;
 import com.mojang.serialization.DynamicOps;
 import com.mojang.serialization.JsonOps;
 import net.minecraft.advancements.criterion.MinMaxBounds;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.*;
 import net.minecraft.commands.arguments.blocks.BlockInput;
 import net.minecraft.commands.arguments.blocks.BlockPredicateArgument;
@@ -50,6 +51,10 @@ import net.minecraft.nbt.*;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.numbers.NumberFormat;
 import net.minecraft.resources.ResourceKey;
+//? if >=1.21.11 {
+import net.minecraft.server.permissions.LevelBasedPermissionSet;
+import net.minecraft.server.permissions.PermissionSet;
+//? }
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
@@ -1057,6 +1062,31 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         if (val instanceof LongTag lt) return Long.toString(NbtRuntimeOps.tagLong(lt));
         if (val instanceof NbtValue nv) return nv.asString();
         return String.valueOf(val);
+    }
+
+    @Override
+    public @Nullable Object permissionCacheKey(Object source) {
+        if (!(source instanceof CommandSourceStack css)) {
+            return null;
+        }
+        //? if >=1.21.11 {
+        PermissionSet perms = css.permissions();
+        if (perms == null) {
+            return PermissionSet.NO_PERMISSIONS;
+        }
+        if (perms instanceof LevelBasedPermissionSet lb
+                && perms == LevelBasedPermissionSet.forLevel(lb.level())) {
+            return lb.level();
+        }
+        return perms;
+        //? } else {
+        //int mask = (css.hasPermission(0) ? 1 : 0)
+        //        | (css.hasPermission(1) ? 2 : 0)
+        //        | (css.hasPermission(2) ? 4 : 0)
+        //        | (css.hasPermission(3) ? 8 : 0)
+        //        | (css.hasPermission(4) ? 16 : 0);
+        //return Integer.valueOf(mask);
+        //? }
     }
 
     // ---- Internal Helpers ----
