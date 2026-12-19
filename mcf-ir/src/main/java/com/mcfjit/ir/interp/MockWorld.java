@@ -631,6 +631,12 @@ public final class MockWorld {
         return getStoragePath(ns, path) != null;
     }
 
+    public int countStoragePath(ResourceId ns, CompiledPath path) {
+        NbtValue.NbtCompound root = storage.get(ns);
+        if (root == null) return 0;
+        return countPathMatches(root, path);
+    }
+
     public void setStoragePath(ResourceId ns, CompiledPath path, NbtValue value) {
         NbtValue.NbtCompound root = getOrCreateStorage(ns);
         if (path.isEmpty()) {
@@ -695,6 +701,55 @@ public final class MockWorld {
             }
         }
         return cur;
+    }
+
+    /** Counts exact Vanilla {@code NbtPath.countMatching} matches for {@code path} rooted at {@code root}. */
+    public static int countPathMatches(NbtValue root, CompiledPath path) {
+        if (root == null) return 0;
+        if (path == null || path.isEmpty()) return 1;
+        return countPathMatches(root, path.segments());
+    }
+
+    /** Counts exact Vanilla {@code NbtPath.countMatching} matches for {@code segments} rooted at {@code root}. */
+    public static int countPathMatches(NbtValue root, List<CompiledPath.PathSegment> segments) {
+        if (root == null) return 0;
+        if (segments == null || segments.isEmpty()) return 1;
+        List<NbtValue> current = List.of(root);
+        for (CompiledPath.PathSegment seg : segments) {
+            List<NbtValue> next = new ArrayList<>();
+            for (NbtValue cur : current) {
+                if (seg instanceof CompiledPath.PathSegment.FieldKey fk) {
+                    if (cur instanceof NbtValue.NbtCompound cmp) {
+                        NbtValue v = cmp.get(fk.key());
+                        if (v != null) next.add(v);
+                    }
+                } else if (seg instanceof CompiledPath.PathSegment.Index idx) {
+                    if (cur instanceof NbtValue.NbtList l) {
+                        int i = idx.index() < 0 ? l.size() + idx.index() : idx.index();
+                        if (i >= 0 && i < l.size()) next.add(l.get(i));
+                    }
+                } else if (seg instanceof CompiledPath.PathSegment.AllElements) {
+                    if (cur instanceof NbtValue.NbtList l) {
+                        next.addAll(l.elements());
+                    }
+                } else if (seg instanceof CompiledPath.PathSegment.FilteredCompound fc) {
+                    if (cur instanceof NbtValue.NbtCompound cmp && cmp.matchesFilter(fc.filter())) {
+                        next.add(cmp);
+                    }
+                } else if (seg instanceof CompiledPath.PathSegment.FilteredList fl) {
+                    if (cur instanceof NbtValue.NbtList l) {
+                        for (NbtValue elem : l.elements()) {
+                            if (elem instanceof NbtValue.NbtCompound c && c.matchesFilter(fl.filter())) {
+                                next.add(c);
+                            }
+                        }
+                    }
+                }
+            }
+            if (next.isEmpty()) return 0;
+            current = next;
+        }
+        return current.size();
     }
 
     private static boolean writePath(NbtValue.NbtCompound root, CompiledPath path, NbtValue value, StorageOpKind op) {

@@ -245,4 +245,13 @@ public interface McArgUnpacker {
     default Object copyNbtTag(Object nbtTag) {
         return copyCompoundTag(nbtTag);
     }
+
+    /**
+     * Returns a stable cache key capturing the command permission scope of {@code source}
+     * (e.g. Minecraft's {@code CommandSourceStack} permission level) for {@code PolymorphicMacroCache},
+     * or {@code null} if unavailable.
+     */
+    default Object permissionCacheKey(Object source) {
+        return null;
+    }
 }

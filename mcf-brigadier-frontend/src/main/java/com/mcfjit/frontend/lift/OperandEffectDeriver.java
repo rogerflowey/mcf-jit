@@ -445,11 +445,21 @@ public final class OperandEffectDeriver {
                 yield new DerivedEffect(eff.merge(scan.readEffect), false);
             }
             case "item" -> {
+                boolean isStrictReplace = scan.literals.size() >= 2
+                        && "replace".equals(scan.literals.get(1))
+                        && !scan.literals.contains("modify")
+                        && !scan.literals.contains("from");
                 boolean isBlock = scan.literals.contains("block");
                 if (isBlock) {
-                    EffectSummary eff = new EffectSummary(
-                            StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK | StateLoc.CTX_EXECUTOR_MASK, 0,
-                            ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE, true, true, false, false);
+                    EffectSummary eff = isStrictReplace
+                            ? new EffectSummary(
+                                    StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK | StateLoc.CTX_EXECUTOR_MASK, 0,
+                                    ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE, true, true, false, false)
+                            : new EffectSummary(
+                                    StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK | StateLoc.CTX_EXECUTOR_MASK, 0,
+                                    ScoreEffect.READ_ALL, StorageEffect.READ_ALL, EntityEffect.READ_ALL,
+                                    true, true, false, false,
+                                    true, true, true);
                     yield new DerivedEffect(eff.merge(scan.readEffect), false);
                 }
                 boolean nonPlayer = !scan.hasDynamicUnknownSelector && allSelectorsNonPlayer(scan.selectors, selfGuaranteedNonPlayer);
@@ -459,9 +469,14 @@ public final class OperandEffectDeriver {
                 }
                 long tMask = combinedTypeMask(scan.selectors, false);
                 boolean nonSelf = anyNonSelf(scan.selectors);
-                EntityEffect ee = EntityEffect.writeFields(tMask, EntityFieldId.EQUIPMENT.bitMask(), nonSelf);
-                EffectSummary eff = new EffectSummary(ctxMask, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
-                        true, false, false, false);
+                EntityEffect writeEquip = EntityEffect.writeFields(tMask, EntityFieldId.EQUIPMENT.bitMask(), nonSelf);
+                EffectSummary eff = isStrictReplace
+                        ? new EffectSummary(ctxMask, 0, ScoreEffect.NONE, StorageEffect.NONE, writeEquip,
+                                true, false, false, false)
+                        : new EffectSummary(ctxMask, 0,
+                                ScoreEffect.READ_ALL, StorageEffect.READ_ALL, EntityEffect.READ_ALL.merge(writeEquip),
+                                true, false, false, false,
+                                true, true, true);
                 yield new DerivedEffect(eff.merge(scan.readEffect), false);
             }
             case "ride" -> {
