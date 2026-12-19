@@ -1,13 +1,17 @@
 package com.mcfjit.turbo.advancement;
 
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.common.IndexCoverageSnapshot;
+import com.mcfjit.turbo.mixin.AccessorPlayerAdvancements;
 import net.minecraft.advancements.CriteriaTriggers;
 import net.minecraft.advancements.criterion.SimpleCriterionTrigger;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.PlayerAdvancements;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.players.PlayerList;
 import org.jetbrains.annotations.Nullable;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -21,6 +25,10 @@ public final class AdvancementIndexRegistry {
 
     private static final CopyOnWriteArrayList<TriggerIndex<?>> ALL_INDICES = new CopyOnWriteArrayList<>();
 
+    // Unmixed JUnit fallback reflection handles ONLY (production Fabric uses AccessorPlayerAdvancements).
+    private static volatile @Nullable Field paPlayerListField;
+    private static volatile @Nullable Field paPlayerField;
+
     private AdvancementIndexRegistry() {
     }
 
@@ -31,12 +39,27 @@ public final class AdvancementIndexRegistry {
         if (trigger instanceof IndexedCriterionTrigger<?> raw) {
             @SuppressWarnings("unchecked")
             IndexedCriterionTrigger<T> indexed = (IndexedCriterionTrigger<T>) raw;
+            if (index instanceof McTriggerIndex<T> mcIndex) {
+                mcIndex.attachTrigger(indexed);
+            }
             indexed.dpturbo$setTriggerIndex(index);
             if (!ALL_INDICES.contains(index)) {
                 ALL_INDICES.add(index);
             }
         }
         return index;
+    }
+
+    static void registerForTest(TriggerIndex<?> index) {
+        if (index != null && !ALL_INDICES.contains(index)) {
+            ALL_INDICES.add(index);
+        }
+    }
+
+    static void unregisterForTest(TriggerIndex<?> index) {
+        if (index != null) {
+            ALL_INDICES.remove(index);
+        }
     }
 
     public static void onAdvancementCompleted(
@@ -70,11 +93,20 @@ public final class AdvancementIndexRegistry {
     }
 
     /**
-     * Cleans up all per-player advancement index buckets when a {@link MinecraftServer} stops
-     * (ADR-7), guaranteeing zero stale buckets across singleplayer world switches.
+     * Cleans up per-player advancement index buckets when a {@link MinecraftServer} stops (ADR-7).
+     * <p>
+     * When {@code server != null}, ONLY clears players belonging to {@code server} so other live
+     * servers running concurrently in the same JVM retain their buckets intact. When
+     * {@code server == null} (explicit global reset in tests), clears all tracked buckets.
      */
     public static void onServerStopped(@Nullable MinecraftServer server) {
-        if (server != null && server.getPlayerList() != null) {
+        if (server == null) {
+            for (TriggerIndex<?> index : ALL_INDICES) {
+                index.clear();
+            }
+            return;
+        }
+        if (server.getPlayerList() != null) {
             for (ServerPlayer player : server.getPlayerList().getPlayers()) {
                 if (player != null) {
                     clearPlayerListeners(player.getAdvancements());
@@ -82,8 +114,52 @@ public final class AdvancementIndexRegistry {
             }
         }
         for (TriggerIndex<?> index : ALL_INDICES) {
-            index.clear();
+            index.clearMatching(pa -> belongsToServer(pa, server));
         }
+    }
+
+    static boolean belongsToServer(@Nullable PlayerAdvancements pa, @Nullable MinecraftServer server) {
+        if (pa == null || server == null) return false;
+        return serverOf(pa) == server;
+    }
+
+    @Nullable
+    static MinecraftServer serverOf(@Nullable PlayerAdvancements pa) {
+        if (pa == null) return null;
+        if (pa instanceof AccessorPlayerAdvancements acc) {
+            PlayerList playerList = acc.dpturbo$getPlayerList();
+            if (playerList != null && playerList.getServer() != null) {
+                return playerList.getServer();
+            }
+            return TurboServerAccess.serverOf(acc.dpturbo$getPlayer());
+        }
+        try {
+            Field plf = paPlayerListField;
+            if (plf == null) {
+                plf = PlayerAdvancements.class.getDeclaredField("playerList");
+                plf.setAccessible(true);
+                paPlayerListField = plf;
+            }
+            Object plObj = plf.get(pa);
+            if (plObj instanceof PlayerList playerList && playerList.getServer() != null) {
+                return playerList.getServer();
+            }
+        } catch (ReflectiveOperationException ignored) {
+        }
+        try {
+            Field pf = paPlayerField;
+            if (pf == null) {
+                pf = PlayerAdvancements.class.getDeclaredField("player");
+                pf.setAccessible(true);
+                paPlayerField = pf;
+            }
+            Object pObj = pf.get(pa);
+            if (pObj instanceof ServerPlayer player) {
+                return TurboServerAccess.serverOf(player);
+            }
+        } catch (ReflectiveOperationException ignored) {
+        }
+        return null;
     }
 
     public static List<IndexCoverageSnapshot> coverageSnapshots() {

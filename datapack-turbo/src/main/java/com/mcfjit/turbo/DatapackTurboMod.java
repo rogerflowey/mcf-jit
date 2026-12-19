@@ -33,7 +33,10 @@ public final class DatapackTurboMod implements ModInitializer {
         });
         ServerLifecycleEvents.SERVER_STOPPED.register(server -> {
             AdvancementIndexRegistry.onServerStopped(server);
-            TurboServerAccess.of(server).close();
+            TurboServerContext ctx = TurboServerAccess.get(server);
+            if (ctx != null) {
+                ctx.close();
+            }
             TurboConfig.syncFieldsFromActive();
         });
         LOGGER.info("[datapack-turbo] Initialized (entityIndex={}, advancementIndex={}, nbtFilter={}, zero-JIT mode)",

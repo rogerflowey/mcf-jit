@@ -26,6 +26,7 @@ import net.minecraft.core.component.predicates.TrimPredicate;
 //import net.minecraft.advancements.criterion.ItemSubPredicates;
 //import net.minecraft.advancements.criterion.ItemTrimPredicate;
 //? }
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.PlayerAdvancements;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.EquipmentSlot;
@@ -91,13 +92,14 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
             Inventory inventory,
             ItemStack changedStack
     ) {
-        if (!TurboConfig.isAdvancementIndexEnabled()) {
+        MinecraftServer server = serverOf(player);
+        if (!TurboConfig.isAdvancementIndexEnabled(server)) {
             return false;
         }
         PlayerAdvancements pa = player.getAdvancements();
         PlayerBucket bucket = getBucket(pa);
         if (bucket == null || bucket.isEmpty()) {
-            return true;
+            return !hasUnindexedVanillaListeners(pa);
         }
 
         bucket.tryResolvePendingTags();
@@ -106,7 +108,7 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
         List<CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance>> candidates =
                 bucket.collectCandidates(changedStack, equippedMask);
 
-        TurboStats.recordTriggerDispatch(triggerName(), bucket.totalCount(), candidates.size());
+        TurboStats.recordTriggerDispatch(server, triggerName(), bucket.totalCount(), candidates.size());
 
         if (candidates.isEmpty()) {
             return true;

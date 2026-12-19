@@ -519,10 +519,27 @@ public final class ServerJitManager implements AutoCloseable {
             if (!hasAllRequiredMacroParams(fn, macroArgsTag)) {
                 return ExecOutcome.PRE_EXEC_FALLBACK;
             }
-            List<MacroParamSchema> params = macroParamsFor(fnId);
-            if (!params.isEmpty()) {
+            if (tier == TieredCallSiteRuntime.Tier.TIER_1_COMPILED
+                    || tier == TieredCallSiteRuntime.Tier.TIER_2_SPECIALIZED) {
+                List<MacroParamSchema> params = runtime.compiledMacroParams(fnId);
+                if (params == null) {
+                    tier0VanillaInvocations.incrementAndGet();
+                    return ExecOutcome.PRE_EXEC_FALLBACK;
+                }
                 boundArgs = bindCompoundToMacroArgsStrict(params, macroArgsTag);
-                if (boundArgs == null) return ExecOutcome.PRE_EXEC_FALLBACK;
+                if (boundArgs == null) {
+                    tier0VanillaInvocations.incrementAndGet();
+                    return ExecOutcome.PRE_EXEC_FALLBACK;
+                }
+            } else {
+                List<MacroParamSchema> cachedParams = macroParamsFor(fnId);
+                if (cachedParams != null) {
+                    boundArgs = bindCompoundToMacroArgsStrict(cachedParams, macroArgsTag);
+                    if (boundArgs == null) {
+                        tier0VanillaInvocations.incrementAndGet();
+                        return ExecOutcome.PRE_EXEC_FALLBACK;
+                    }
+                }
             }
         }
 
@@ -569,8 +586,16 @@ public final class ServerJitManager implements AutoCloseable {
                 || cur == TieredCallSiteRuntime.Tier.TIER_2_SPECIALIZED) {
             Object[] bound = null;
             if (isMacroCall) {
-                bound = bindCompoundToMacroArgsStrict(macroParamsFor(fnId), arguments);
-                if (bound == null) return null;
+                List<MacroParamSchema> params = runtime.compiledMacroParams(fnId);
+                if (params == null) {
+                    tier0VanillaInvocations.incrementAndGet();
+                    return null;
+                }
+                bound = bindCompoundToMacroArgsStrict(params, arguments);
+                if (bound == null) {
+                    tier0VanillaInvocations.incrementAndGet();
+                    return null;
+                }
             }
             return new PreparedCall(fnId, isMacroCall, bound);
         }
@@ -607,8 +632,16 @@ public final class ServerJitManager implements AutoCloseable {
         }
         Object[] bound = null;
         if (isMacroCall) {
-            bound = bindCompoundToMacroArgsStrict(macroParamsFor(fnId), arguments);
-            if (bound == null) return null;
+            List<MacroParamSchema> params = runtime.compiledMacroParams(fnId);
+            if (params == null) {
+                tier0VanillaInvocations.incrementAndGet();
+                return null;
+            }
+            bound = bindCompoundToMacroArgsStrict(params, arguments);
+            if (bound == null) {
+                tier0VanillaInvocations.incrementAndGet();
+                return null;
+            }
         }
         return new PreparedCall(fnId, isMacroCall, bound);
     }
@@ -627,7 +660,7 @@ public final class ServerJitManager implements AutoCloseable {
                 TieredCallSiteRuntime.Tier t = runtime.tierOf(fnId, isMacro);
                 if (t != TieredCallSiteRuntime.Tier.TIER_0_FALLBACK) break;
                 if (isMacro) {
-                    runtime.tryExecuteMacro(fnId, probe, null, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld", EMPTY_ARGS);
+                    runtime.tryExecuteMacro(fnId, probe, null, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld", null);
                 } else {
                     runtime.tryExecute(fnId, probe, null, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld");
                 }
@@ -700,8 +733,14 @@ public final class ServerJitManager implements AutoCloseable {
                 Object[] args = prevalidatedMacroArgs;
                 if (args == null) {
                     List<MacroParamSchema> params = macroParamsFor(fnId);
-                    args = bindCompoundToMacroArgsStrict(params, macroArgsTag);
-                    if (args == null) {
+                    if (params != null) {
+                        args = bindCompoundToMacroArgsStrict(params, macroArgsTag);
+                        if (args == null) {
+                            if (deducted) state.remainingQuota++;
+                            return ExecOutcome.PRE_EXEC_FALLBACK;
+                        }
+                    } else if (runtime.tierOf(fnId, true) != TieredCallSiteRuntime.Tier.TIER_0_FALLBACK) {
+                        // Compiled/non-warmup macro with unavailable schema: fail closed, NEVER substitute EMPTY_ARGS!
                         if (deducted) state.remainingQuota++;
                         return ExecOutcome.PRE_EXEC_FALLBACK;
                     }
@@ -788,13 +827,14 @@ public final class ServerJitManager implements AutoCloseable {
         }
 
         Object[] boundArgs = null;
-        if (isMacroTarget) {
-            List<MacroParamSchema> params = macroParamsFor(fnId);
-            if (!params.isEmpty()) {
-                boundArgs = bindCompoundToMacroArgsStrict(params, macroArgsTag);
-                if (boundArgs == null) return ExecOutcome.PRE_EXEC_FALLBACK;
-            } else {
-                boundArgs = EMPTY_ARGS;
+        if (isMacroTarget && tier != TieredCallSiteRuntime.Tier.TIER_0_FALLBACK) {
+            List<MacroParamSchema> params = runtime.compiledMacroParams(fnId);
+            if (params == null) {
+                return ExecOutcome.PRE_EXEC_FALLBACK;
+            }
+            boundArgs = bindCompoundToMacroArgsStrict(params, macroArgsTag);
+            if (boundArgs == null) {
+                return ExecOutcome.PRE_EXEC_FALLBACK;
             }
         }
 
@@ -824,7 +864,12 @@ public final class ServerJitManager implements AutoCloseable {
                     restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
                     return ExecOutcome.PRE_EXEC_FALLBACK;
                 }
-                boundArgs = bindCompoundToMacroArgsStrict(macroParamsFor(fnId), macroArgsTag);
+                List<MacroParamSchema> params = runtime.compiledMacroParams(fnId);
+                if (params == null) {
+                    restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
+                    return ExecOutcome.PRE_EXEC_FALLBACK;
+                }
+                boundArgs = bindCompoundToMacroArgsStrict(params, macroArgsTag);
                 if (boundArgs == null) {
                     restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
                     return ExecOutcome.PRE_EXEC_FALLBACK;
@@ -1068,13 +1113,9 @@ public final class ServerJitManager implements AutoCloseable {
     ) {
         CompoundTag tag = null;
         if (isMacro) {
-            List<MacroParamSchema> params = macroParamsFor(fnId);
-            if (params.isEmpty()) {
-                IrFunction raw = getOrLiftRawIr(activeGeneration, fnId, snapshotObjectiveKinds());
-                if (raw != null) params = raw.params();
-            }
+            List<MacroParamSchema> params = resolveMacroParamsForFallback(fnId);
             tag = new CompoundTag();
-            if (macroArgs != null) {
+            if (params != null && macroArgs != null) {
                 for (int i = 0; i < params.size() && i < macroArgs.length; i++) {
                     if (macroArgs[i] != null) {
                         tag.put(params.get(i).name(), NbtRuntimeOps.javaToMcTag(macroArgs[i]));
@@ -1342,15 +1383,59 @@ public final class ServerJitManager implements AutoCloseable {
         return ids;
     }
 
+    @Nullable
     List<MacroParamSchema> macroParamsFor(ResourceId fnId) {
-        List<MacroParamSchema> params = activeGeneration.macroParamSchemas.get(fnId);
-        return params != null ? params : List.of();
+        if (fnId == null) return null;
+        List<MacroParamSchema> compiled = runtime.compiledMacroParams(fnId);
+        if (compiled != null) {
+            return compiled;
+        }
+        TieredCallSiteRuntime.Tier tier = runtime.tierOf(fnId, true);
+        if (tier == TieredCallSiteRuntime.Tier.TIER_1_COMPILED
+                || tier == TieredCallSiteRuntime.Tier.TIER_2_SPECIALIZED) {
+            return null;
+        }
+        return activeGeneration.macroParamSchemas.get(fnId);
+    }
+
+    @Nullable
+    List<MacroParamSchema> resolveMacroParamsForFallback(ResourceId fnId) {
+        List<MacroParamSchema> params = macroParamsFor(fnId);
+        if (params != null && !params.isEmpty()) {
+            return params;
+        }
+        ServerGeneration gen = this.activeGeneration;
+        if (gen.library != null) {
+            Optional<CommandFunction<CommandSourceStack>> optFn = gen.library.getFunction(caches.toMcId(fnId));
+            if (optFn.isPresent() && optFn.get() instanceof MacroFunction<?> mf) {
+                List<String> declared = Mc121FunctionLifter.getMacroParameters(mf);
+                if (declared != null && !declared.isEmpty()) {
+                    List<MacroParamSchema> out = new ArrayList<>(declared.size());
+                    for (String name : declared) {
+                        out.add(new MacroParamSchema(name, MacroParamSchema.MacroParamType.ANY));
+                    }
+                    return out;
+                }
+            }
+        }
+        IrFunction raw = getOrLiftRawIr(gen, fnId, snapshotObjectiveKinds());
+        return raw != null ? raw.params() : null;
     }
 
     void registerMacroParams(ResourceId fnId, List<MacroParamSchema> params) {
         if (params != null && !params.isEmpty()) {
             activeGeneration.macroParamSchemas.put(fnId, List.copyOf(params));
         }
+    }
+
+    void evictMacroParamCacheForTest(ResourceId fnId) {
+        if (fnId != null) {
+            activeGeneration.macroParamSchemas.remove(fnId);
+        }
+    }
+
+    void clearMacroParamCacheForTest() {
+        activeGeneration.macroParamSchemas.clear();
     }
 
     // ---- Predicate & Objective Helpers ----

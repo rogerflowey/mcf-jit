@@ -4,12 +4,15 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
 import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
 import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.commands.ExecuteCommand;
 import net.minecraft.server.commands.data.DataAccessor;
+import net.minecraft.world.entity.Entity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
@@ -35,12 +38,16 @@ public abstract class MixinExecuteCommand {
             Operation<CompoundTag> original,
             @Local(argsOnly = true) NbtPathArgument.NbtPath path
     ) {
-        if (TurboConfig.isNbtFilterEnabled() && instance instanceof AccessorEntityDataAccessor entityAcc) {
-            Set<String> keys = EntityNbtFilterBridge.extractTopLevelKeysForMatch(path);
-            if (keys != null) {
-                return EntityNbtFilterBridge.saveForMatchKeys(entityAcc.dpturbo$getEntity(), keys);
+        if (instance instanceof AccessorEntityDataAccessor entityAcc) {
+            Entity entity = entityAcc.dpturbo$getEntity();
+            MinecraftServer server = TurboServerAccess.serverOf(entity);
+            if (TurboConfig.isNbtFilterEnabled(server)) {
+                Set<String> keys = EntityNbtFilterBridge.extractTopLevelKeysForMatch(path);
+                if (keys != null) {
+                    return EntityNbtFilterBridge.saveForMatchKeys(entity, keys);
+                }
+                TurboStats.recordNbtUnfilteredFallback(server);
             }
-            TurboStats.recordNbtUnfilteredFallback();
         }
         return original.call(instance);
     }

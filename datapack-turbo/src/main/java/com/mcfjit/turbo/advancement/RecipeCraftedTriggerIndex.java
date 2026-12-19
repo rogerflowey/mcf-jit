@@ -13,6 +13,7 @@ import net.minecraft.advancements.criterion.RecipeCraftedTrigger;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.item.crafting.Recipe;
 //? }
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.PlayerAdvancements;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.item.ItemStack;
@@ -49,18 +50,19 @@ public final class RecipeCraftedTriggerIndex extends McTriggerIndex<RecipeCrafte
             //? }
             List<ItemStack> ingredients
     ) {
-        if (!TurboConfig.isAdvancementIndexEnabled()) {
+        MinecraftServer server = serverOf(player);
+        if (!TurboConfig.isAdvancementIndexEnabled(server)) {
             return false;
         }
         PlayerAdvancements pa = player.getAdvancements();
         PlayerBucket bucket = getBucket(pa);
         if (bucket == null || bucket.isEmpty()) {
-            return true;
+            return !hasUnindexedVanillaListeners(pa);
         }
 
         List<CriterionTrigger.Listener<RecipeCraftedTrigger.TriggerInstance>> candidates =
                 bucket.collectCandidates(recipeId);
-        TurboStats.recordTriggerDispatch(triggerName(), bucket.totalCount(), candidates.size());
+        TurboStats.recordTriggerDispatch(server, triggerName(), bucket.totalCount(), candidates.size());
 
         if (candidates.isEmpty()) {
             return true;

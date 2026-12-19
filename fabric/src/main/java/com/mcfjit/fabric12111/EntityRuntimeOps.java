@@ -809,6 +809,34 @@ public final class EntityRuntimeOps {
         return NbtRuntimeOps.readMcTagPath(level, partial, path) != null;
     }
 
+    public static int entityDataCount(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object entityRefObj,
+            Object compiledPathObj
+    ) {
+        if (!(entityRefObj instanceof EntityRef ref) || !(compiledPathObj instanceof CompiledPath path)) {
+            return 0;
+        }
+        Entity e;
+        if (ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal) {
+            e = exec;
+        } else if (ref instanceof EntityRef.SingleSelector ss) {
+            if (level == null) return 0;
+            List<Entity> list = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, ss.selector(), false);
+            e = list.size() == 1 ? list.get(0) : null;
+        } else {
+            if (level == null) return 0;
+            e = SelectorRuntimeOps.resolveEntityRef(ref, level, exec, x, y, z, null, List.of());
+        }
+        if (e == null) return 0;
+        Boolean fast = NbtRuntimeOps.tryFastEntityDataExists(e, path);
+        if (fast != null) return fast ? 1 : 0;
+        CompoundTag partial = NbtRuntimeOps.saveEntityForDataExists(e, path);
+        return NbtRuntimeOps.countMcTagPath(level, partial, path);
+    }
+
     // =========================================================================
     // 4. ENTITY ITEM QUERIES & REPLACE FAST-PATH
     // =========================================================================
