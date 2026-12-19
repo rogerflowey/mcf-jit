@@ -1,11 +1,14 @@
 package com.mcfjit.fabric12111.mixin;
 
 import com.mcfjit.fabric12111.CachedServerScoreboard;
+import com.mcfjit.fabric12111.ServerJitManager;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerScoreboard;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.Score;
 import net.minecraft.world.scores.ScoreHolder;
 import net.minecraft.world.scores.ScoreboardSaveData;
+import net.minecraft.world.scores.criteria.ObjectiveCriteria;
 //? if <1.21.9 {
 //import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 //? }
@@ -24,12 +27,17 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.Set;
 
 /**
- * Non-intrusive generation counter on {@link ServerScoreboard} enabling O(1) direct {@link Score}
- * handle caching in {@code Mc12111RuntimeOps} with exact invalidation on score/objective removal,
- * reload, or display tracking changes. Zero {@code @Overwrite}.
+ * Non-intrusive generation counter and ADR-3 assumption-deoptimization hook on
+ * {@link ServerScoreboard}: enables O(1) direct {@link Score} handle caching with exact
+ * invalidation on score/objective changes and triggers {@code SwitchPoint} deopt when
+ * objectives are removed or recreated with non-{@code DUMMY} criteria.
  */
 @Mixin(ServerScoreboard.class)
 public abstract class MixinServerScoreboard implements CachedServerScoreboard {
+
+    @Shadow
+    @Final
+    private MinecraftServer server;
 
     @Shadow
     @Final
@@ -74,9 +82,18 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
         this.mcfjit$generation++;
     }
 
+    @Inject(method = "onObjectiveAdded", at = @At("HEAD"))
+    private void mcfjit$onObjectiveAdded(Objective objective, CallbackInfo ci) {
+        this.mcfjit$generation++;
+        if (objective != null && objective.getCriteria() != ObjectiveCriteria.DUMMY) {
+            ServerJitManager.invalidateScoreboardAssumptions(this.server);
+        }
+    }
+
     @Inject(method = "onObjectiveRemoved", at = @At("HEAD"))
     private void mcfjit$onObjectiveRemoved(Objective objective, CallbackInfo ci) {
         this.mcfjit$generation++;
+        ServerJitManager.invalidateScoreboardAssumptions(this.server);
     }
 
     @Inject(method = "startTrackingObjective", at = @At("HEAD"))

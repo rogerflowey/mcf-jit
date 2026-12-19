@@ -1,0 +1,698 @@
+package com.mcfjit.fabric12111;
+
+import com.google.gson.JsonElement;
+import com.mcfjit.frontend.FrontendOps;
+import com.mcfjit.frontend.VanillaCommandPayload;
+import com.mcfjit.frontend.template.TemplateCommandParser;
+import com.mcfjit.frontend.template.TemplateContextChain;
+import com.mcfjit.ir.model.*;
+import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.runtime.ExecOutcome;
+import com.mcfjit.runtime.TieredCallSiteRuntime;
+import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.StringReader;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.context.ContextChain;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.SharedConstants;
+import net.minecraft.commands.CommandResultCallback;
+import net.minecraft.commands.CommandSource;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
+import net.minecraft.commands.arguments.*;
+import net.minecraft.commands.arguments.blocks.BlockPredicateArgument;
+import net.minecraft.commands.arguments.coordinates.*;
+import net.minecraft.commands.execution.CommandQueueEntry;
+import net.minecraft.commands.execution.Frame;
+import net.minecraft.commands.execution.tasks.BuildContexts;
+import net.minecraft.commands.functions.CommandFunction;
+import net.minecraft.commands.functions.MacroFunction;
+import net.minecraft.commands.functions.PlainTextFunction;
+import net.minecraft.core.Direction;
+import net.minecraft.nbt.*;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.ServerFunctionLibrary;
+import net.minecraft.server.ServerScoreboard;
+import net.minecraft.server.dedicated.DedicatedServer;
+import net.minecraft.server.level.ServerLevel;
+//? if >=1.21.11 {
+import net.minecraft.server.permissions.LevelBasedPermissionSet;
+//? }
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.storage.loot.LootContext;
+import net.minecraft.world.level.storage.loot.predicates.AllOfCondition;
+import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
+import net.minecraft.world.level.storage.loot.predicates.LootItemRandomChanceCondition;
+import net.minecraft.world.level.storage.loot.predicates.WeatherCheck;
+import net.minecraft.world.phys.Vec2;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.scores.Objective;
+import net.minecraft.world.scores.criteria.ObjectiveCriteria;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import sun.misc.Unsafe;
+
+import java.lang.invoke.SwitchPoint;
+import java.lang.reflect.Field;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * End-to-end Architecture v2 integration tests for {@code :fabric} across MC 1.21.1–1.21.11:
+ * covers {@link Mc121ArgUnpacker}, {@link Mc121FunctionLifter}, {@link CommandDispatchRuntimeOps}
+ * ({@code invokeVanillaAction}, {@code invokeTemplateAction}, {@code invokeHeapQueueFallback},
+ * watermark drain, {@code baseSource} preservation), {@link PredicateRuntimeBridge#evalDecodedPredicate},
+ * {@link McfJitPredicateFastPathProvider} mixed partial-native {@code LootContext} passthrough,
+ * ADR-3 {@code ObjectiveKind} assumption deoptimization, and multi-server isolation.
+ */
+class ArchV2FabricIntegrationTest {
+
+    private static Unsafe UNSAFE;
+    private final List<MinecraftServer> serversToClean = new ArrayList<>();
+
+    @BeforeAll
+    static void init() throws Exception {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        FrontendOps.ensureRegistered();
+        Field f = Unsafe.class.getDeclaredField("theUnsafe");
+        f.setAccessible(true);
+        UNSAFE = (Unsafe) f.get(null);
+    }
+
+    @AfterEach
+    void cleanup() {
+        for (MinecraftServer s : serversToClean) {
+            ServerJitManager.shutdown(s);
+        }
+        serversToClean.clear();
+        ServerJitManager.shutdown(null);
+    }
+
+    private MinecraftServer newStubServer() {
+        MinecraftServer s = alloc(DedicatedServer.class);
+        serversToClean.add(s);
+        return s;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> T alloc(Class<T> cls) {
+        try {
+            return (T) UNSAFE.allocateInstance(cls);
+        } catch (InstantiationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static void setField(Object target, Class<?> declaring, String name, Object value) {
+        try {
+            Field f = declaring.getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(target, value);
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static CommandSourceStack makeSource(
+            ServerLevel level, MinecraftServer server, CommandSource cmdSrc, boolean silent
+    ) {
+        CommandSourceStack css = new CommandSourceStack(
+                cmdSrc,
+                new Vec3(1.0, 64.0, -2.0),
+                new Vec2(15.0f, 90.0f),
+                level,
+                //? if >=1.21.11 {
+                LevelBasedPermissionSet.OWNER,
+                //? } else {
+                //4,
+                //? }
+                "TestSender",
+                Component.literal("TestSender"),
+                server,
+                null
+        );
+        return silent ? css.withSuppressedOutput() : css;
+    }
+
+    private static CommandDispatcher<CommandSourceStack> buildMiniCommandDispatcher(
+            AtomicReference<String> lastCustomArg,
+            AtomicInteger customCalls,
+            AtomicReference<CommandSourceStack> capturedSource
+    ) {
+        CommandDispatcher<CommandSourceStack> d = new CommandDispatcher<>();
+        // Register scoreboard subset matching real MC Brigadier argument types
+        d.register(Commands.literal("scoreboard")
+                .then(Commands.literal("players")
+                        .then(Commands.literal("set")
+                                .then(Commands.argument("targets", ScoreHolderArgument.scoreHolders())
+                                        .then(Commands.argument("objective", ObjectiveArgument.objective())
+                                                .then(Commands.argument("score", IntegerArgumentType.integer())
+                                                        .executes(ctx -> IntegerArgumentType.getInteger(ctx, "score"))))))
+                        .then(Commands.literal("add")
+                                .then(Commands.argument("targets", ScoreHolderArgument.scoreHolders())
+                                        .then(Commands.argument("objective", ObjectiveArgument.objective())
+                                                .then(Commands.argument("score", IntegerArgumentType.integer(0))
+                                                        .executes(ctx -> IntegerArgumentType.getInteger(ctx, "score"))))))));
+        // Register a custom modded command that exercises VanillaCommandPayload + TemplateContextChain!
+        d.register(Commands.literal("mymod_ping")
+                .then(Commands.argument("val", IntegerArgumentType.integer(0, 1000))
+                        .then(Commands.argument("label", StringArgumentType.word())
+                                .executes(ctx -> {
+                                    customCalls.incrementAndGet();
+                                    capturedSource.set(ctx.getSource());
+                                    int v = IntegerArgumentType.getInteger(ctx, "val");
+                                    String lbl = StringArgumentType.getString(ctx, "label");
+                                    lastCustomArg.set(v + ":" + lbl);
+                                    return v;
+                                }))));
+        return d;
+    }
+
+    // =========================================================================
+    // 1. Mc121ArgUnpacker — Comprehensive Brigadier Argument Unpacking
+    // =========================================================================
+
+    @Test
+    void argUnpackerHandlesAllCoordinateRotationSelectorScoreOpNbtAndPredicateTypes() throws Exception {
+        Mc121ArgUnpacker unpacker = new Mc121ArgUnpacker(JsonOps.INSTANCE);
+
+        // WorldCoordinates (absolute + relative, verifying Vanilla center-correction & raw modes!)
+        Coordinates worldCoordsCentered = Vec3Argument.vec3(true).parse(new StringReader("10 ~-2.5 ~"));
+        CoordExpr ceCentered = unpacker.unpackCoordinates(worldCoordsCentered);
+        assertNotNull(ceCentered);
+        assertEquals(CoordExpr.CoordKind.ABSOLUTE, ceCentered.x().kind());
+        assertEquals(10.5, ceCentered.x().value(), 1e-9, "Vec3Argument(centerCorrect=true) centers integer X to 10.5");
+        assertEquals(CoordExpr.CoordKind.RELATIVE, ceCentered.y().kind());
+        assertEquals(-2.5, ceCentered.y().value(), 1e-9);
+        assertEquals(CoordExpr.CoordKind.RELATIVE, ceCentered.z().kind());
+        assertEquals(0.0, ceCentered.z().value(), 1e-9);
+
+        Coordinates worldCoordsRaw = Vec3Argument.vec3(false).parse(new StringReader("10 ~-2.5 ~"));
+        CoordExpr ce = unpacker.unpackCoordinates(worldCoordsRaw);
+        assertNotNull(ce);
+        assertEquals(10.0, ce.x().value(), 1e-9);
+
+        // LocalCoordinates (^1 ^2 ^-3)
+        Coordinates localCoords = Vec3Argument.vec3().parse(new StringReader("^1 ^2 ^-3"));
+        CoordExpr lce = unpacker.unpackCoordinates(localCoords);
+        assertNotNull(lce);
+        assertEquals(CoordExpr.CoordKind.LOCAL, lce.x().kind());
+        assertEquals(1.0, lce.x().value(), 1e-9);
+        assertEquals(2.0, lce.y().value(), 1e-9);
+        assertEquals(-3.0, lce.z().value(), 1e-9);
+
+        // RotationArgument: EXACT Vanilla yaw (1st token) / pitch (2nd token) mapping!
+        Coordinates absRot = RotationArgument.rotation().parse(new StringReader("90 -45"));
+        RotExpr rAbs = unpacker.unpackRotation(absRot);
+        assertNotNull(rAbs);
+        assertEquals(90.0f, rAbs.yaw().value(), 1e-5f);
+        assertFalse(rAbs.yaw().relative());
+        assertEquals(-45.0f, rAbs.pitch().value(), 1e-5f);
+        assertFalse(rAbs.pitch().relative());
+
+        Coordinates relRot = RotationArgument.rotation().parse(new StringReader("~15 ~-10"));
+        RotExpr rRel = unpacker.unpackRotation(relRot);
+        assertNotNull(rRel);
+        assertEquals(15.0f, rRel.yaw().value(), 1e-5f);
+        assertTrue(rRel.yaw().relative());
+        assertEquals(-10.0f, rRel.pitch().value(), 1e-5f);
+        assertTrue(rRel.pitch().relative());
+
+        // ScoreHolderArgument: named, wildcard *, and @s
+        assertEquals(new ScoreHolder.Named("#tmp"),
+                unpacker.unpackScoreHolders(ScoreHolderArgument.scoreHolders().parse(new StringReader("#tmp"))));
+        assertEquals(new ScoreHolder.Named("*"),
+                unpacker.unpackScoreHolders(ScoreHolderArgument.scoreHolders().parse(new StringReader("*"))));
+        assertEquals(ScoreHolder.SELF,
+                unpacker.unpackScoreHolders(ScoreHolderArgument.scoreHolders().parse(new StringReader("@s"))));
+
+        // RangeArgument.Ints
+        ScoreRange rng = unpacker.unpackIntRange(RangeArgument.intRange().parse(new StringReader("5..20")));
+        assertEquals(new ScoreRange(5, 20), rng);
+
+        // SwizzleArgument
+        EnumSet<Direction.Axis> swiz = SwizzleArgument.swizzle().parse(new StringReader("xz"));
+        assertEquals(StateLoc.ALIGN_X | StateLoc.ALIGN_Z, unpacker.unpackSwizzle(swiz));
+
+        // ALL 9 OperationArgument.Operation variants!
+        Map<String, ScoreArithKind> expectedOps = Map.of(
+                "=", ScoreArithKind.ASSIGN,
+                "+=", ScoreArithKind.ADD,
+                "-=", ScoreArithKind.SUB,
+                "*=", ScoreArithKind.MUL,
+                "/=", ScoreArithKind.DIV,
+                "%=", ScoreArithKind.MOD,
+                "<", ScoreArithKind.MIN,
+                ">", ScoreArithKind.MAX,
+                "><", ScoreArithKind.SWAP
+        );
+        for (var e : expectedOps.entrySet()) {
+            OperationArgument.Operation op = OperationArgument.operation().parse(new StringReader(e.getKey()));
+            assertEquals(e.getValue(), unpacker.unpackScoreOp(op), "Mismatch for score op: " + e.getKey());
+        }
+
+        // NBT Tag unpacking + fail-closed on ByteArrayTag / LongArrayTag
+        CompoundTag cmp = new CompoundTag();
+        cmp.putInt("a", 7);
+        cmp.putString("s", "hi");
+        NbtValue unpackedCmp = unpacker.unpackNbtTag(cmp);
+        assertInstanceOf(NbtValue.NbtCompound.class, unpackedCmp);
+        assertNull(unpacker.unpackNbtTag(new ByteArrayTag(new byte[]{1, 2})),
+                "ByteArrayTag must fail closed to Vanilla");
+        assertNull(unpacker.unpackNbtTag(new LongArrayTag(new long[]{1L})),
+                "LongArrayTag must fail closed to Vanilla");
+
+        // NbtPathArgument
+        CompiledPath cp = unpacker.unpackNbtPath(NbtPathArgument.nbtPath().parse(new StringReader("Items[0].id")));
+        assertNotNull(cp);
+        assertEquals(3, cp.segments().size());
+
+        // Identifier unpacking
+        assertEquals(ResourceId.of("demo", "foo"),
+                unpacker.unpackResourceId(McIds.fromNamespaceAndPath("demo", "foo")));
+
+        // Predicate encode + decode round-trip via DIRECT_CODEC
+        LootItemCondition rain = new WeatherCheck(Optional.of(true), Optional.empty());
+        var predPayload = unpacker.unpackPredicateToJson(rain);
+        assertNotNull(predPayload);
+        JsonElement encoded = predPayload.encodedJson();
+        assertNotNull(encoded);
+        Object decoded = unpacker.decodeResidualPredicate(encoded);
+        assertInstanceOf(WeatherCheck.class, decoded);
+    }
+
+    // =========================================================================
+    // 2. Mc121FunctionLifter — PlainTextFunction & MacroFunction Zero-Reparse Lifting
+    // =========================================================================
+
+    @Test
+    void functionLifterLiftsPlainTextAndMacroFunctionsDirectlyFromBrigadier() {
+        AtomicReference<String> lastArg = new AtomicReference<>();
+        AtomicInteger customCalls = new AtomicInteger();
+        AtomicReference<CommandSourceStack> capturedSrc = new AtomicReference<>();
+        CommandDispatcher<CommandSourceStack> dispatcher = buildMiniCommandDispatcher(lastArg, customCalls, capturedSrc);
+        CommandSourceStack compSrc = makeSource(null, null, CommandSource.NULL, true);
+
+        // 1. Real Vanilla PlainTextFunction built via CommandFunction.fromLines
+        CommandFunction<CommandSourceStack> plainFn = CommandFunction.fromLines(
+                McIds.fromNamespaceAndPath("demo", "plain_lift"),
+                dispatcher,
+                compSrc,
+                List.of(
+                        "scoreboard players set #x obj 10",
+                        "mymod_ping 77 hello"
+                )
+        );
+        assertInstanceOf(PlainTextFunction.class, plainFn);
+
+        IrFunction liftedPlain = Mc121FunctionLifter.liftFunction(
+                ResourceId.parse("demo:plain_lift"),
+                plainFn, null, dispatcher, compSrc, JsonOps.INSTANCE,
+                Map.of("obj", ObjectiveKind.DUMMY), null);
+        assertNotNull(liftedPlain);
+        assertEquals(FunctionKind.PLAIN, liftedPlain.kind());
+        assertEquals(2, liftedPlain.body().ops().size());
+
+        // Second op MUST be VANILLA_ACTION carrying the exact original UnboundEntryAction!
+        IrOp secondOp = liftedPlain.body().ops().get(1);
+        IrOp.Intrinsic vanillaIntr = assertInstanceOf(IrOp.Intrinsic.class, secondOp);
+        assertEquals(FrontendOps.VANILLA_ACTION, vanillaIntr.desc());
+        VanillaCommandPayload payload = assertInstanceOf(
+                VanillaCommandPayload.class, ((Expr.Const) vanillaIntr.args().get(0)).value());
+        assertNotNull(payload.originalUnboundAction(), "Must preserve exact Vanilla UnboundEntryAction");
+        assertNotNull(payload.contextChainOrTemplate(), "Must preserve exact Brigadier ContextChain");
+        assertFalse(payload.isTemplate());
+
+        // 2. Real Vanilla MacroFunction built via CommandFunction.fromLines
+        CommandFunction<CommandSourceStack> macroFn = CommandFunction.fromLines(
+                McIds.fromNamespaceAndPath("demo", "macro_lift"),
+                dispatcher,
+                compSrc,
+                List.of(
+                        "scoreboard players set #base obj 1",
+                        "$mymod_ping $(n) $(tag)"
+                )
+        );
+        assertInstanceOf(MacroFunction.class, macroFn);
+
+        IrFunction liftedMacro = Mc121FunctionLifter.liftFunction(
+                ResourceId.parse("demo:macro_lift"),
+                macroFn, null, dispatcher, compSrc, JsonOps.INSTANCE,
+                Map.of("obj", ObjectiveKind.DUMMY), null);
+        assertNotNull(liftedMacro);
+        assertEquals(FunctionKind.STRUCTURED_MACRO, liftedMacro.kind());
+        assertEquals(List.of("n", "tag"),
+                liftedMacro.params().stream().map(MacroParamSchema::name).toList());
+
+        IrOp.Intrinsic tplIntr = assertInstanceOf(IrOp.Intrinsic.class, liftedMacro.body().ops().get(1));
+        assertEquals(FrontendOps.TEMPLATE_ACTION, tplIntr.desc());
+        VanillaCommandPayload tplPayload = assertInstanceOf(
+                VanillaCommandPayload.class, ((Expr.Const) tplIntr.args().get(0)).value());
+        assertTrue(tplPayload.isTemplate());
+        assertInstanceOf(TemplateContextChain.class, tplPayload.contextChainOrTemplate());
+    }
+
+    // =========================================================================
+    // 3. invokeVanillaAction + invokeTemplateAction + baseSource + Watermark Drain
+    // =========================================================================
+
+    @Test
+    void invokeVanillaActionAndTemplateActionPreserveBaseSourceWatermarkAndInjectionFallback() {
+        MinecraftServer srv = newStubServer();
+        AtomicReference<String> lastArg = new AtomicReference<>();
+        AtomicInteger customCalls = new AtomicInteger();
+        AtomicReference<CommandSourceStack> capturedSrc = new AtomicReference<>();
+        CommandDispatcher<CommandSourceStack> dispatcher = buildMiniCommandDispatcher(lastArg, customCalls, capturedSrc);
+
+        // Attach dispatcher to stub server so StringTemplate fallback can re-parse cleanly!
+        net.minecraft.commands.Commands fakeCommands = alloc(net.minecraft.commands.Commands.class);
+        setField(fakeCommands, net.minecraft.commands.Commands.class, "dispatcher", dispatcher);
+        net.minecraft.server.ServerFunctionManager fakeFnMgr = alloc(net.minecraft.server.ServerFunctionManager.class);
+        setField(fakeFnMgr, net.minecraft.server.ServerFunctionManager.class, "server", srv);
+        CommandSourceStack customSender = makeSource(null, srv, CommandSource.NULL, false);
+        try {
+            var resourcesField = MinecraftServer.class.getDeclaredField("resources");
+            resourcesField.setAccessible(true);
+            Object reloadableResources = alloc(net.minecraft.server.ReloadableServerResources.class);
+            setField(reloadableResources, net.minecraft.server.ReloadableServerResources.class, "commands", fakeCommands);
+            var ctor = resourcesField.getType().getDeclaredConstructors()[0];
+            ctor.setAccessible(true);
+            Object[] ctorArgs = new Object[ctor.getParameterCount()];
+            Class<?>[] ptypes = ctor.getParameterTypes();
+            for (int i = 0; i < ptypes.length; i++) {
+                if (ptypes[i].equals(net.minecraft.server.ReloadableServerResources.class)) {
+                    ctorArgs[i] = reloadableResources;
+                }
+            }
+            resourcesField.set(srv, ctor.newInstance(ctorArgs));
+            setField(srv, MinecraftServer.class, "functionManager", fakeFnMgr);
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+
+        FabricAuditFixesRegressionTest.UnloadedGuardServerLevel level =
+                alloc(FabricAuditFixesRegressionTest.UnloadedGuardServerLevel.class);
+        level.stubServer = srv;
+        CommandSourceStack nonSilentBase = makeSource(level, srv, CommandSource.NULL, false);
+
+        // Build pre-parsed PlainTextFunction action & TemplateContextChain
+        var parsedPlain = dispatcher.parse("mymod_ping 123 alpha", nonSilentBase);
+        ContextChain<CommandSourceStack> plainChain =
+                ContextChain.tryFlatten(parsedPlain.getContext().build("mymod_ping 123 alpha")).orElseThrow();
+        BuildContexts.Unbound<CommandSourceStack> unboundAction =
+                new BuildContexts.Unbound<>("mymod_ping 123 alpha", plainChain);
+        VanillaCommandPayload plainPayload =
+                VanillaCommandPayload.forPlain(unboundAction, plainChain, "mymod_ping 123 alpha");
+
+        // Mount shared TestExecutionContext with 1 outer queued entry to verify watermark drain preserves it!
+        FabricAuditFixesRegressionTest.TestExecutionContext sharedCtx =
+                new FabricAuditFixesRegressionTest.TestExecutionContext(500, 100);
+        AtomicBoolean outerEntryRan = new AtomicBoolean(false);
+        Frame outerFrame = new Frame(0, CommandResultCallback.EMPTY, () -> {});
+        sharedCtx.mcfjit$getCommandQueue().addLast(
+                new CommandQueueEntry<>(outerFrame, (c, f) -> outerEntryRan.set(true)));
+        assertEquals(1, sharedCtx.mcfjit$getCommandQueue().size());
+
+        JitExecState state = new JitExecState();
+        state.reset(500, 100, false);
+        state.baseSource = nonSilentBase;
+        state.executionContext = sharedCtx;
+        state.matLevel = level;
+        state.matX = 1.0;
+        state.matY = 64.0;
+        state.matZ = -2.0;
+        state.matYaw = 90.0f;
+        state.matPitch = 15.0f;
+        state.matDimension = "minecraft:overworld";
+
+        // 1. invokeVanillaAction runs via shared ExecutionContext watermark drain without touching outerEntry!
+        CommandDispatchRuntimeOps.invokeVanillaAction(state, level, plainPayload, false);
+        assertTrue(state.lastSuccess);
+        assertEquals(123, state.lastResult);
+        assertEquals("123:alpha", lastArg.get());
+        assertFalse(outerEntryRan.get(), "Watermark drain MUST NOT execute outer queued entries!");
+        assertEquals(1, sharedCtx.mcfjit$getCommandQueue().size(), "Outer queued entry must remain on queue!");
+        assertNotNull(capturedSrc.get());
+        assertFalse(capturedSrc.get().isSilent(), "state.baseSource non-silent flag MUST be preserved!");
+        assertEquals("TestSender", capturedSrc.get().getTextName(), "state.baseSource textName MUST be preserved!");
+
+        // 2. invokeTemplateAction instantiates TemplateContextChain with zero-HashMap MacroArgMapView!
+        TemplateContextChain<CommandSourceStack> tplChain = new TemplateCommandParser()
+                .parse(dispatcher, "mymod_ping $(val) $(lbl)", nonSilentBase, new Mc121ArgUnpacker())
+                .orElseThrow();
+        VanillaCommandPayload tplPayload = VanillaCommandPayload.forTemplate(tplChain, "mymod_ping $(val) $(lbl)");
+
+        CommandDispatchRuntimeOps.invokeTemplateAction(
+                state, level, tplPayload, false, new Object[]{456, "beta"}, List.of("val", "lbl"));
+        assertTrue(state.lastSuccess);
+        assertEquals(456, state.lastResult);
+        assertEquals("456:beta", lastArg.get());
+        assertFalse(outerEntryRan.get());
+
+        // 3. Injection guard trip: pass "789 gamma" into $(val) (has whitespace -> ArgBinder rejects ->
+        //    single-call Vanilla StringTemplate fallback expands "mymod_ping 789 gamma" if valid or fails cleanly!)
+        TemplateContextChain<CommandSourceStack> singleVarTpl = new TemplateCommandParser()
+                .parse(dispatcher, "mymod_ping $(val) ok", nonSilentBase, new Mc121ArgUnpacker())
+                .orElseThrow();
+        // Passing an out-of-range int 9999 trips range validation -> returns null -> falls back to StringTemplate -> syntax fail cleanly!
+        CommandDispatchRuntimeOps.invokeTemplateAction(
+                state, level, VanillaCommandPayload.forTemplate(singleVarTpl, "mymod_ping $(val) ok"),
+                false, new Object[]{9999}, List.of("val"));
+        assertFalse(state.lastSuccess, "Out-of-range value must fail cleanly via StringTemplate fallback");
+        assertEquals(0, state.lastResult);
+    }
+
+    // =========================================================================
+    // 4. ADR-3 Stack-Depth Trampoline (invokeHeapQueueFallback)
+    // =========================================================================
+
+    @Test
+    void stackDepthTrampolineRoutesDeepRecursionToHeapQueueWithoutStackOverflow() {
+        MinecraftServer srv = newStubServer();
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+
+        // Compile a recursive function demo:countdown that calls itself via INVOKEDYNAMIC until score reaches 0!
+        ServerScoreboard sb = new ServerScoreboard(srv) {
+            @Override public void onPlayerRemoved(net.minecraft.world.scores.ScoreHolder holder) {}
+            @Override public void onPlayerScoreRemoved(net.minecraft.world.scores.ScoreHolder holder, Objective obj) {}
+        };
+        sb.addObjective("n", ObjectiveCriteria.DUMMY, Component.literal("n"),
+                ObjectiveCriteria.RenderType.INTEGER, false, null);
+
+        FabricAuditFixesRegressionTest.UnloadedGuardServerLevel level =
+                alloc(FabricAuditFixesRegressionTest.UnloadedGuardServerLevel.class);
+        level.stubScoreboard = sb;
+        level.stubServer = srv;
+
+        // Build strictly NON-TAIL recursive IR for demo:countdown so TailCallPass cannot loopify it,
+        // forcing JVM callDepth to hit safeStackDepth=8 and trampoline onto invokeHeapQueueFallback!
+        ResourceId fnId = ResourceId.parse("demo:countdown");
+        IrFunction countdownFn = new com.mcfjit.ir.parser.McFunctionParser().parseFunction(
+                fnId,
+                "scoreboard players remove #n n 1\n"
+                        + "execute if score #n n matches 1.. run function demo:countdown\n"
+                        + "scoreboard players add #post n 1",
+                Map.of("n", ObjectiveKind.DUMMY));
+
+        // Compile via TieredCallSiteRuntime directly using a static provider
+        IrPack pack = IrPack.builder()
+                .objectiveKind("n", ObjectiveKind.DUMMY)
+                .addFunction(countdownFn)
+                .build();
+        mgr.runtime().reload(
+                com.mcfjit.runtime.LazyFunctionProvider.fromStaticPack(pack),
+                (id, isMacro, st, lv, ex, x, y, z, yaw, pitch, flags, dim, args) -> {}
+        );
+        mgr.runtime().compileNow(fnId, false);
+
+        // Mount an iterative heap queue handler in state.executionContext and set safeStackDepth = 8!
+        // Run depth = 500 -> JVM stack never exceeds 8 frames, heap queue drains all remaining frames iteratively!
+        ScoreRuntimeOps.setNamedScore(level, "#n", "n", 500);
+        ScoreRuntimeOps.setNamedScore(level, "#post", "n", 0);
+        AtomicInteger heapTrampolineTrips = new AtomicInteger(0);
+        AtomicInteger maxObservedCallDepth = new AtomicInteger(0);
+
+        JitExecState state = new JitExecState();
+        state.reset(10000, 1000, false);
+        state.safeStackDepth = 8;
+
+        ArrayDeque<ResourceId> heapQueue = new ArrayDeque<>();
+        AtomicBoolean drainingHeap = new AtomicBoolean(false);
+        CommandDispatchRuntimeOps.HeapQueueHandler iterativeHandler =
+                (st, targetObj, lv, ex, x, y, z, yaw, pitch, flags, dim, args) -> {
+                    heapTrampolineTrips.incrementAndGet();
+                    maxObservedCallDepth.accumulateAndGet(st.callDepth, Math::max);
+                    ResourceId target = targetObj instanceof Callee.Direct d ? d.target() : (ResourceId) targetObj;
+                    heapQueue.addFirst(target);
+                    if (drainingHeap.compareAndSet(false, true)) {
+                        try {
+                            int savedDepth = st.callDepth;
+                            st.callDepth = 0; // Reset JVM stack depth for iterative trampoline pump
+                            while (!heapQueue.isEmpty() && st.remainingQuota > 0) {
+                                ResourceId next = heapQueue.pollFirst();
+                                mgr.runtime().tryExecute(next, st, lv, ex, x, y, z, yaw, pitch, flags, dim);
+                            }
+                            st.callDepth = savedDepth;
+                        } finally {
+                            drainingHeap.set(false);
+                        }
+                    }
+                };
+        state.executionContext = iterativeHandler;
+
+        ExecOutcome outcome = mgr.runtime().tryExecute(
+                fnId, state, level, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld");
+        assertEquals(ExecOutcome.EXECUTED_OK, outcome);
+        assertEquals(0, ScoreRuntimeOps.getNamedScore(level, "#n", "n"),
+                "All 500 recursive decrements must complete cleanly!");
+        assertEquals(500, ScoreRuntimeOps.getNamedScore(level, "#post", "n"),
+                "All 500 post-recursion increments must execute cleanly!");
+        assertTrue(heapTrampolineTrips.get() > 0, "Heap queue trampoline MUST have fired when callDepth reached 8");
+        assertEquals(8, maxObservedCallDepth.get(), "JVM callDepth must NEVER exceed safeStackDepth=8");
+    }
+
+    // =========================================================================
+    // 5. ADR-8 evalDecodedPredicate + Mixed Partial-Native LootContext Passthrough
+    // =========================================================================
+
+    @Test
+    void evalDecodedPredicateAndMixedFastPathPreserveCustomLootContextRngWithoutOrigin() {
+        MinecraftServer srv = newStubServer();
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+
+        FabricAuditFixesRegressionTest.UnloadedGuardServerLevel level =
+                alloc(FabricAuditFixesRegressionTest.UnloadedGuardServerLevel.class);
+        level.stubServer = srv;
+
+        // Real Vanilla LootParams with EMPTY param set (NO ORIGIN, NO THIS_ENTITY) + custom deterministic RNG!
+        AtomicBoolean randomNextReturnsLow = new AtomicBoolean(true);
+        RandomSource fixedRng = new FixedFloatRandomSource(randomNextReturnsLow);
+        net.minecraft.world.level.storage.loot.LootParams emptyParams =
+                new net.minecraft.world.level.storage.loot.LootParams.Builder(level)
+                        .create(net.minecraft.world.level.storage.loot.parameters.LootContextParamSets.EMPTY);
+        LootContext fakeLootCtx = alloc(LootContext.class);
+        setField(fakeLootCtx, LootContext.class, "random", fixedRng);
+        setField(fakeLootCtx, LootContext.class, "params", emptyParams);
+
+        // 1. Direct evalDecodedPredicate uses state.lootContext directly (preserves custom RNG!)
+        LootItemCondition halfChance = LootItemRandomChanceCondition.randomChance(0.5f).build();
+        JitExecState st = new JitExecState();
+        st.lootContext = fakeLootCtx;
+
+        randomNextReturnsLow.set(true); // 0.1f < 0.5f -> true
+        assertTrue(PredicateRuntimeBridge.evalDecodedPredicate(
+                st, level, null, 0, 0, 0, "minecraft:overworld", halfChance));
+        randomNextReturnsLow.set(false); // 0.9f < 0.5f -> false
+        assertFalse(PredicateRuntimeBridge.evalDecodedPredicate(
+                st, level, null, 0, 0, 0, "minecraft:overworld", halfChance));
+
+        // 2. Mixed partial-native predicate via McfJitPredicateFastPathProvider:
+        //    AllOf(WeatherCheck(raining=false), RandomChance(0.5))
+        //    -> WeatherCheck compiles natively (level.isRaining()==false -> true),
+        //    -> RandomChance pre-decodes at compile time & evaluates via evalDecodedPredicate + state.lootContext!
+        LootItemCondition notRaining = new WeatherCheck(Optional.of(false), Optional.empty());
+        LootItemCondition mixed = AllOfCondition.allOf(() -> notRaining, () -> halfChance).build();
+
+        McfJitPredicateFastPathProvider provider = mgr.predicateFastPath();
+        provider.setHotThreshold(1);
+
+        randomNextReturnsLow.set(true);
+        assertEquals(Boolean.TRUE, provider.tryEvaluate(mixed, fakeLootCtx),
+                "Mixed predicate must compile & return TRUE when not raining and fixed RNG=0.1");
+        assertEquals(1, provider.compiledCount());
+
+        randomNextReturnsLow.set(false);
+        assertEquals(Boolean.FALSE, provider.tryEvaluate(mixed, fakeLootCtx),
+                "Mixed predicate must preserve custom LootContext RNG=0.9 -> FALSE");
+        assertTrue(provider.fastPathHits() >= 2);
+    }
+
+    private static final class FixedFloatRandomSource implements RandomSource {
+        private final AtomicBoolean low;
+        FixedFloatRandomSource(AtomicBoolean low) { this.low = low; }
+        @Override public RandomSource fork() { return this; }
+        @Override public net.minecraft.world.level.levelgen.PositionalRandomFactory forkPositional() { return null; }
+        @Override public void setSeed(long seed) {}
+        @Override public int nextInt() { return 0; }
+        @Override public int nextInt(int bound) { return 0; }
+        @Override public long nextLong() { return 0L; }
+        @Override public boolean nextBoolean() { return low.get(); }
+        @Override public float nextFloat() { return low.get() ? 0.1f : 0.9f; }
+        @Override public double nextDouble() { return low.get() ? 0.1 : 0.9; }
+        @Override public double nextGaussian() { return 0.0; }
+    }
+
+    // =========================================================================
+    // 6. ADR-3 ObjectiveKind Assumption Deopt & ADR-7 Multi-Server Isolation
+    // =========================================================================
+
+    @Test
+    void scoreboardAssumptionInvalidationDeoptsSwitchPointAndBumpsGeneration() {
+        MinecraftServer srv = newStubServer();
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+
+        ResourceId fnId = ResourceId.parse("demo:score_bump");
+        IrPack pack = IrPack.builder()
+                .objectiveKind("x", ObjectiveKind.DUMMY)
+                .addFunction(new com.mcfjit.ir.parser.McFunctionParser().parseFunction(
+                        fnId, "scoreboard players set #a x 1", Map.of("x", ObjectiveKind.DUMMY)))
+                .build();
+        mgr.runtime().reload(
+                com.mcfjit.runtime.LazyFunctionProvider.fromStaticPack(pack),
+                (id, isMacro, st, lv, ex, x, y, z, yaw, pitch, flags, dim, args) -> {}
+        );
+        mgr.runtime().compileNow(fnId, false);
+        assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, mgr.runtime().tierOf(fnId, false));
+
+        SwitchPoint spBefore = mgr.runtime().currentSwitchPoint();
+        long genBefore = mgr.reloadGeneration();
+        assertFalse(spBefore.hasBeenInvalidated());
+
+        // Trigger MixinServerScoreboard deopt hook!
+        ServerJitManager.invalidateScoreboardAssumptions(srv);
+
+        assertTrue(spBefore.hasBeenInvalidated(),
+                "invalidateScoreboardAssumptions MUST atomically invalidate the active SwitchPoint!");
+        assertTrue(mgr.reloadGeneration() > genBefore);
+        assertEquals(1, mgr.assumptionInvalidationCount());
+        assertEquals(TieredCallSiteRuntime.Tier.TIER_0_FALLBACK, mgr.runtime().tierOf(fnId, false),
+                "Compiled slot must reset to TIER_0_FALLBACK to re-snapshot ObjectiveKinds lazily");
+    }
+
+    @Test
+    void multiServerIsolationPreventsCrossWorldStateAndFlagLeakage() {
+        MinecraftServer serverA = newStubServer();
+        MinecraftServer serverB = newStubServer();
+
+        ServerJitManager mgrA = ServerJitManager.getOrCreate(serverA);
+        ServerJitManager mgrB = ServerJitManager.getOrCreate(serverB);
+        assertNotSame(mgrA, mgrB);
+        assertNotSame(mgrA.caches(), mgrB.caches());
+        assertNotSame(mgrA.predicateFastPath(), mgrB.predicateFastPath());
+
+        // Disabling server A MUST NOT disable server B or server B's predicate SPI!
+        mgrA.setEnabled(false);
+        assertFalse(mgrA.isEnabled());
+        assertFalse(mgrA.predicateFastPath().isEnabled());
+        assertTrue(mgrB.isEnabled(), "Server B must stay enabled when Server A is disabled");
+        assertTrue(mgrB.predicateFastPath().isEnabled(), "Server B predicate SPI must stay enabled");
+
+        // Shutting down server A MUST NOT close or clear server B!
+        ServerJitManager.shutdown(serverA);
+        assertNull(ServerJitManager.get(serverA));
+        assertTrue(mgrA.isClosed());
+        assertSame(mgrB, ServerJitManager.get(serverB));
+        assertFalse(mgrB.isClosed());
+        assertTrue(mgrB.isEnabled());
+    }
+}

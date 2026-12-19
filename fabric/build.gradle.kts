@@ -33,15 +33,24 @@ dependencies {
     modImplementation("net.fabricmc.fabric-api:fabric-api:$fabricApiVersion")
 
     implementation(project(":mcf-ir"))
+    implementation(project(":mcf-brigadier-frontend")) {
+        exclude(group = "com.mojang", module = "brigadier")
+        exclude(group = "com.google.code.gson")
+    }
     implementation(project(":mcf-jit-codegen")) {
+        exclude(group = "org.ow2.asm")
+    }
+    implementation(project(":mcf-jit-runtime")) {
         exclude(group = "org.ow2.asm")
     }
     implementation(project(path = ":datapack-turbo:$mcVersion", configuration = "namedElements"))
 
-    // Jar-in-Jar bundle of version-independent IR v2, JIT codegen, and matching standalone datapack-turbo
-    // (Fabric Loader supplies OW2 ASM)
+    // Jar-in-Jar bundle of version-independent IR v2, Brigadier frontend, JIT codegen, tiered runtime,
+    // and matching standalone datapack-turbo (Fabric Loader supplies OW2 ASM; MC supplies Brigadier & Gson)
     include(project(":mcf-ir"))
+    include(project(":mcf-brigadier-frontend"))
     include(project(":mcf-jit-codegen"))
+    include(project(":mcf-jit-runtime"))
     include(project(":datapack-turbo:$mcVersion"))
 }
 
