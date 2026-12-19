@@ -1,6 +1,7 @@
 package com.mcfjit.ir.model;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.UnaryOperator;
@@ -155,6 +156,56 @@ public sealed interface Expr permits
             if (value instanceof Number n) return n.intValue() != 0;
             return Boolean.parseBoolean(String.valueOf(value));
         }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof Const other)) return false;
+            return this.type == other.type && valueEquals(this.value, other.value);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * type.hashCode() + valueHashCode(value);
+        }
+
+        @Override
+        public String toString() {
+            return "Const[value=" + valueToString(value) + ", type=" + type + "]";
+        }
+
+        private static boolean valueEquals(Object a, Object b) {
+            if (a == b) return true;
+            if (a == null || b == null) return false;
+            if (a instanceof double[] da && b instanceof double[] db) return Arrays.equals(da, db);
+            if (a instanceof float[] fa && b instanceof float[] fb) return Arrays.equals(fa, fb);
+            if (a instanceof int[] ia && b instanceof int[] ib) return Arrays.equals(ia, ib);
+            if (a instanceof long[] la && b instanceof long[] lb) return Arrays.equals(la, lb);
+            if (a instanceof byte[] ba && b instanceof byte[] bb) return Arrays.equals(ba, bb);
+            if (a instanceof Object[] oa && b instanceof Object[] ob) return Arrays.deepEquals(oa, ob);
+            return a.equals(b);
+        }
+
+        private static int valueHashCode(Object v) {
+            if (v == null) return 0;
+            if (v instanceof double[] da) return Arrays.hashCode(da);
+            if (v instanceof float[] fa) return Arrays.hashCode(fa);
+            if (v instanceof int[] ia) return Arrays.hashCode(ia);
+            if (v instanceof long[] la) return Arrays.hashCode(la);
+            if (v instanceof byte[] ba) return Arrays.hashCode(ba);
+            if (v instanceof Object[] oa) return Arrays.deepHashCode(oa);
+            return v.hashCode();
+        }
+
+        private static String valueToString(Object v) {
+            if (v instanceof double[] da) return Arrays.toString(da);
+            if (v instanceof float[] fa) return Arrays.toString(fa);
+            if (v instanceof int[] ia) return Arrays.toString(ia);
+            if (v instanceof long[] la) return Arrays.toString(la);
+            if (v instanceof byte[] ba) return Arrays.toString(ba);
+            if (v instanceof Object[] oa) return Arrays.deepToString(oa);
+            return String.valueOf(v);
+        }
     }
 
     /** Reads the current value of any {@link StateLoc} (Local, Ctx, Score, Storage, EntityField, ...). */
@@ -258,38 +309,46 @@ public sealed interface Expr permits
     // ---- Structural traversal & smart constructors ----
 
     default Expr mapChildren(UnaryOperator<Expr> fn) {
-        if (this instanceof Const || this instanceof Load || this instanceof HasState
-                || this instanceof MacroArg || this instanceof NbtTemplate) {
-            return this;
-        } else if (this instanceof Unary u) {
-            Expr no = fn.apply(u.operand());
-            return no == u.operand() ? u : new Unary(u.op(), no, u.factor(), u.type());
-        } else if (this instanceof Binary b) {
-            Expr nl = fn.apply(b.lhs());
-            Expr nr = fn.apply(b.rhs());
-            return (nl == b.lhs() && nr == b.rhs()) ? b : new Binary(b.op(), nl, nr, b.type());
-        } else if (this instanceof InRange ir) {
-            Expr nv = fn.apply(ir.value());
-            return nv == ir.value() ? ir : new InRange(nv, ir.range());
-        } else if (this instanceof LocalDir ld) {
-            Expr ny = fn.apply(ld.yaw()), np = fn.apply(ld.pitch());
-            Expr nlx = fn.apply(ld.lx()), nly = fn.apply(ld.ly()), nlz = fn.apply(ld.lz());
-            return (ny == ld.yaw() && np == ld.pitch() && nlx == ld.lx() && nly == ld.ly() && nlz == ld.lz())
-                    ? ld : new LocalDir(ld.axis(), ny, np, nlx, nly, nlz);
-        } else if (this instanceof Vec3 v) {
-            Expr nx = fn.apply(v.x()), ny = fn.apply(v.y()), nz = fn.apply(v.z());
-            return (nx == v.x() && ny == v.y() && nz == v.z()) ? v : new Vec3(nx, ny, nz);
-        } else if (this instanceof Query q) {
-            List<Expr> mapped = new ArrayList<>(q.args().size());
-            boolean changed = false;
-            for (Expr a : q.args()) {
-                Expr na = fn.apply(a);
-                if (na != a) changed = true;
-                mapped.add(na);
+        return switch (this) {
+            case Const ignored -> this;
+            case Load ignored -> this;
+            case HasState ignored -> this;
+            case MacroArg ignored -> this;
+            case NbtTemplate ignored -> this;
+            case Unary u -> {
+                Expr no = fn.apply(u.operand());
+                yield no == u.operand() ? u : new Unary(u.op(), no, u.factor(), u.type());
             }
-            return changed ? new Query(q.desc(), mapped) : q;
-        }
-        throw new IllegalStateException("Unhandled Expr: " + this);
+            case Binary b -> {
+                Expr nl = fn.apply(b.lhs());
+                Expr nr = fn.apply(b.rhs());
+                yield (nl == b.lhs() && nr == b.rhs()) ? b : new Binary(b.op(), nl, nr, b.type());
+            }
+            case InRange ir -> {
+                Expr nv = fn.apply(ir.value());
+                yield nv == ir.value() ? ir : new InRange(nv, ir.range());
+            }
+            case LocalDir ld -> {
+                Expr ny = fn.apply(ld.yaw()), np = fn.apply(ld.pitch());
+                Expr nlx = fn.apply(ld.lx()), nly = fn.apply(ld.ly()), nlz = fn.apply(ld.lz());
+                yield (ny == ld.yaw() && np == ld.pitch() && nlx == ld.lx() && nly == ld.ly() && nlz == ld.lz())
+                        ? ld : new LocalDir(ld.axis(), ny, np, nlx, nly, nlz);
+            }
+            case Vec3 v -> {
+                Expr nx = fn.apply(v.x()), ny = fn.apply(v.y()), nz = fn.apply(v.z());
+                yield (nx == v.x() && ny == v.y() && nz == v.z()) ? v : new Vec3(nx, ny, nz);
+            }
+            case Query q -> {
+                List<Expr> mapped = new ArrayList<>(q.args().size());
+                boolean changed = false;
+                for (Expr a : q.args()) {
+                    Expr na = fn.apply(a);
+                    if (na != a) changed = true;
+                    mapped.add(na);
+                }
+                yield changed ? new Query(q.desc(), mapped) : q;
+            }
+        };
     }
 
     /**
@@ -298,37 +357,38 @@ public sealed interface Expr permits
      */
     static boolean mayHaveSideEffects(Expr expr) {
         if (expr == null) return false;
-        if (expr instanceof Const || expr instanceof MacroArg || expr instanceof Load
-                || expr instanceof HasState || expr instanceof NbtTemplate) {
-            return false;
-        } else if (expr instanceof Unary u) {
-            return mayHaveSideEffects(u.operand());
-        } else if (expr instanceof Binary b) {
-            return mayHaveSideEffects(b.lhs()) || mayHaveSideEffects(b.rhs());
-        } else if (expr instanceof InRange ir) {
-            return mayHaveSideEffects(ir.value());
-        } else if (expr instanceof LocalDir ld) {
-            return mayHaveSideEffects(ld.yaw()) || mayHaveSideEffects(ld.pitch())
+        return switch (expr) {
+            case Const ignored -> false;
+            case MacroArg ignored -> false;
+            case Load ld -> !ld.loc().readEffect().isSideEffectFree();
+            case HasState hs -> !hs.loc().readEffect().isSideEffectFree();
+            case NbtTemplate nt -> !com.mcfjit.ir.analysis.EffectAnalyzer.analyzeNbtExpr(nt.template()).isSideEffectFree();
+            case Unary u -> mayHaveSideEffects(u.operand());
+            case Binary b -> mayHaveSideEffects(b.lhs()) || mayHaveSideEffects(b.rhs());
+            case InRange ir -> mayHaveSideEffects(ir.value());
+            case LocalDir ld -> mayHaveSideEffects(ld.yaw()) || mayHaveSideEffects(ld.pitch())
                     || mayHaveSideEffects(ld.lx()) || mayHaveSideEffects(ld.ly()) || mayHaveSideEffects(ld.lz());
-        } else if (expr instanceof Vec3 v) {
-            return mayHaveSideEffects(v.x()) || mayHaveSideEffects(v.y()) || mayHaveSideEffects(v.z());
-        } else if (expr instanceof Query q) {
-            OpDesc d = q.desc();
-            if (d.isImpureRng()
-                    || d.category() == OpDesc.OpCategory.ACTION
-                    || d.category() == OpDesc.OpCategory.OPAQUE
-                    || d.category() == OpDesc.OpCategory.MACRO_TEMPLATE
-                    || d.name().equals("query.predicate_eval")
-                    || d.name().equals("query.predicate_eval_inline")
-                    || d.name().equals("query.call_function")) {
-                return true;
+            case Vec3 v -> mayHaveSideEffects(v.x()) || mayHaveSideEffects(v.y()) || mayHaveSideEffects(v.z());
+            case Query q -> {
+                OpDesc d = q.desc();
+                if (d.isImpureRng()
+                        || d.category() == OpDesc.OpCategory.ACTION
+                        || d.category() == OpDesc.OpCategory.OPAQUE
+                        || d.category() == OpDesc.OpCategory.MACRO_TEMPLATE
+                        || d.name().equals("query.predicate_eval")
+                        || d.name().equals("query.predicate_eval_inline")
+                        || d.name().equals("query.call_function")) {
+                    yield true;
+                }
+                if (!d.computeEffect(q.args(), null).isSideEffectFree()) {
+                    yield true;
+                }
+                for (Expr a : q.args()) {
+                    if (mayHaveSideEffects(a)) yield true;
+                }
+                yield false;
             }
-            for (Expr a : q.args()) {
-                if (mayHaveSideEffects(a)) return true;
-            }
-            return false;
-        }
-        throw new IllegalStateException("Unhandled Expr: " + expr);
+        };
     }
 
     static Expr not(Expr e) {

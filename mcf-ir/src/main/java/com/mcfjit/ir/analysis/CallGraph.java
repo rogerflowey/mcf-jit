@@ -46,29 +46,27 @@ public final class CallGraph {
     private static void collectCalls(Region region, IrPack pack, Set<ResourceId> out) {
         for (IrOp op : region.ops()) {
             if (op instanceof IrOp.Call call) {
-                Callee target = call.target();
-                if (target instanceof Callee.Direct d) {
-                    out.add(d.target());
-                } else if (target instanceof Callee.Tag t) {
-                    out.addAll(pack.tagTargets(t.tagId()));
-                } else if (target instanceof Callee.TagMacro tm) {
-                    out.addAll(pack.tagTargets(tm.tagId()));
-                } else if (target instanceof Callee.ParamMacro pm) {
-                    out.add(pm.target());
-                } else if (target instanceof Callee.DynamicMacro dm) {
-                    out.add(dm.target());
-                }
+                addCalleeTargets(call.target(), pack, out);
             } else if (op instanceof IrOp.Intrinsic intr
                     && intr.desc() == OpRegistry.CALL_FUNCTION_PRED
                     && !intr.args().isEmpty()
                     && intr.args().get(0) instanceof Expr.Const con
                     && con.value() instanceof Callee callee) {
-                if (callee instanceof Callee.Direct d) out.add(d.target());
-                else if (callee instanceof Callee.Tag t) out.addAll(pack.tagTargets(t.tagId()));
+                addCalleeTargets(callee, pack, out);
             }
             for (Region child : op.childRegions()) {
                 collectCalls(child, pack, out);
             }
+        }
+    }
+
+    private static void addCalleeTargets(Callee target, IrPack pack, Set<ResourceId> out) {
+        switch (target) {
+            case Callee.Direct d -> out.add(d.target());
+            case Callee.Tag t -> out.addAll(pack.tagTargets(t.tagId()));
+            case Callee.TagMacro tm -> out.addAll(pack.tagTargets(tm.tagId()));
+            case Callee.ParamMacro pm -> out.add(pm.target());
+            case Callee.DynamicMacro dm -> out.add(dm.target());
         }
     }
 

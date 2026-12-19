@@ -1,5 +1,6 @@
 package com.mcfjit.ir.pass;
 
+import com.mcfjit.ir.analysis.AnalysisManager;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
 import com.mcfjit.ir.analysis.EffectSummary;
 import com.mcfjit.ir.model.*;
@@ -34,6 +35,11 @@ public final class SwitchFormationPass implements IrPass {
 
     @Override
     public IrPack run(IrPack pack) {
+        return run(pack, null);
+    }
+
+    @Override
+    public IrPack run(IrPack pack, AnalysisManager analyses) {
         EffectAnalyzer effects = null;
         Map<ResourceId, IrFunction> out = new LinkedHashMap<>();
         boolean anyCandidate = false;
@@ -43,7 +49,9 @@ public final class SwitchFormationPass implements IrPass {
                 out.put(e.getKey(), fn);
                 continue;
             }
-            if (effects == null) effects = new EffectAnalyzer(pack);
+            if (effects == null) {
+                effects = analyses != null ? analyses.effects(pack) : new EffectAnalyzer(pack);
+            }
             anyCandidate = true;
             out.put(e.getKey(), fn.withBody(transformRegion(fn.body(), effects)));
         }

@@ -1250,136 +1250,131 @@ public final class VanillaReferenceInterpreter {
     }
 
     private Object evalExpr(Expr expr, MockWorld world, MutableCtx ctx, Map<String, Object> macroArgs) {
-        if (expr instanceof Expr.Const c) return (c.value() instanceof NbtValue nv) ? nv.deepCopy() : c.value();
-        if (expr instanceof Expr.Load ld) return evalLoad(ld.loc(), world, ctx, macroArgs);
-        if (expr instanceof Expr.HasState hs) return evalHasState(hs.loc(), world, ctx, macroArgs);
-        if (expr instanceof Expr.MacroArg ma) return macroArgs.get(ma.paramName());
-        if (expr instanceof Expr.Unary u) {
-            Object v = evalExpr(u.operand(), world, ctx, macroArgs);
-            return switch (u.op()) {
-                case NOT -> !toBool(v);
-                case NEG -> u.type() == ValueType.DOUBLE ? -toDouble(v)
-                        : (u.type() == ValueType.FLOAT ? (float) -toDouble(v) : -toInt(v));
-                case FLOOR -> Math.floor(toDouble(v));
-                case IS_NULL -> v == null;
-                case NOT_NULL -> v != null;
-                case TO_INT -> toInt(v);
-                case TO_DOUBLE -> toDouble(v);
-                case TO_FLOAT -> (float) toDouble(v);
-                case SCALE -> toDouble(v) * u.factor();
-            };
-        }
-        if (expr instanceof Expr.Binary b) {
-            if (b.op() == Expr.BinaryOp.AND) {
-                return toBool(evalExpr(b.lhs(), world, ctx, macroArgs))
-                        && toBool(evalExpr(b.rhs(), world, ctx, macroArgs));
+        return switch (expr) {
+            case Expr.Const c -> (c.value() instanceof NbtValue nv) ? nv.deepCopy() : c.value();
+            case Expr.Load ld -> evalLoad(ld.loc(), world, ctx, macroArgs);
+            case Expr.HasState hs -> evalHasState(hs.loc(), world, ctx, macroArgs);
+            case Expr.MacroArg ma -> macroArgs.get(ma.paramName());
+            case Expr.Unary u -> {
+                Object v = evalExpr(u.operand(), world, ctx, macroArgs);
+                yield switch (u.op()) {
+                    case NOT -> !toBool(v);
+                    case NEG -> u.type() == ValueType.DOUBLE ? -toDouble(v)
+                            : (u.type() == ValueType.FLOAT ? (float) -toDouble(v) : -toInt(v));
+                    case FLOOR -> Math.floor(toDouble(v));
+                    case IS_NULL -> v == null;
+                    case NOT_NULL -> v != null;
+                    case TO_INT -> toInt(v);
+                    case TO_DOUBLE -> toDouble(v);
+                    case TO_FLOAT -> (float) toDouble(v);
+                    case SCALE -> toDouble(v) * u.factor();
+                };
             }
-            if (b.op() == Expr.BinaryOp.OR) {
-                return toBool(evalExpr(b.lhs(), world, ctx, macroArgs))
-                        || toBool(evalExpr(b.rhs(), world, ctx, macroArgs));
-            }
-            Object lv = evalExpr(b.lhs(), world, ctx, macroArgs);
-            Object rv = evalExpr(b.rhs(), world, ctx, macroArgs);
-            // === PREDICATE IR V2 ===
-            if (b.op().isComparison()) {
-                if (b.lhs().type() == ValueType.STRING || b.rhs().type() == ValueType.STRING) {
-                    boolean eq = Objects.equals(String.valueOf(lv), String.valueOf(rv));
-                    return b.op() == Expr.BinaryOp.NE ? !eq : eq;
+            case Expr.Binary b -> {
+                if (b.op() == Expr.BinaryOp.AND) {
+                    yield toBool(evalExpr(b.lhs(), world, ctx, macroArgs))
+                            && toBool(evalExpr(b.rhs(), world, ctx, macroArgs));
                 }
-                if (b.lhs().type() == ValueType.DOUBLE || b.rhs().type() == ValueType.DOUBLE) {
-                    double dx = toDouble(lv), dy = toDouble(rv);
-                    return switch (b.op()) {
-                        case EQ -> dx == dy;
-                        case NE -> dx != dy;
-                        case LT -> dx < dy;
-                        case LE -> dx <= dy;
-                        case GT -> dx > dy;
-                        case GE -> dx >= dy;
-                        default -> false;
+                if (b.op() == Expr.BinaryOp.OR) {
+                    yield toBool(evalExpr(b.lhs(), world, ctx, macroArgs))
+                            || toBool(evalExpr(b.rhs(), world, ctx, macroArgs));
+                }
+                Object lv = evalExpr(b.lhs(), world, ctx, macroArgs);
+                Object rv = evalExpr(b.rhs(), world, ctx, macroArgs);
+                // === PREDICATE IR V2 ===
+                if (b.op().isComparison()) {
+                    if (b.lhs().type() == ValueType.STRING || b.rhs().type() == ValueType.STRING) {
+                        boolean eq = Objects.equals(String.valueOf(lv), String.valueOf(rv));
+                        yield b.op() == Expr.BinaryOp.NE ? !eq : eq;
+                    }
+                    if (b.lhs().type() == ValueType.DOUBLE || b.rhs().type() == ValueType.DOUBLE) {
+                        double dx = toDouble(lv), dy = toDouble(rv);
+                        yield switch (b.op()) {
+                            case EQ -> dx == dy;
+                            case NE -> dx != dy;
+                            case LT -> dx < dy;
+                            case LE -> dx <= dy;
+                            case GT -> dx > dy;
+                            case GE -> dx >= dy;
+                            default -> false;
+                        };
+                    }
+                    if (b.lhs().type() == ValueType.FLOAT || b.rhs().type() == ValueType.FLOAT) {
+                        float fx = (float) toDouble(lv), fy = (float) toDouble(rv);
+                        yield switch (b.op()) {
+                            case EQ -> fx == fy;
+                            case NE -> fx != fy;
+                            case LT -> fx < fy;
+                            case LE -> fx <= fy;
+                            case GT -> fx > fy;
+                            case GE -> fx >= fy;
+                            default -> false;
+                        };
+                    }
+                }
+                if (b.op() == Expr.BinaryOp.EQ) yield toInt(lv) == toInt(rv);
+                if (b.op() == Expr.BinaryOp.NE) yield toInt(lv) != toInt(rv);
+                if (b.type() == ValueType.DOUBLE) {
+                    double x = toDouble(lv), y = toDouble(rv);
+                    yield switch (b.op()) {
+                        case ADD -> x + y;
+                        case SUB -> x - y;
+                        case MUL -> x * y;
+                        case MIN -> Math.min(x, y);
+                        case MAX -> Math.max(x, y);
+                        default -> x + y;
                     };
                 }
-                if (b.lhs().type() == ValueType.FLOAT || b.rhs().type() == ValueType.FLOAT) {
-                    float fx = (float) toDouble(lv), fy = (float) toDouble(rv);
-                    return switch (b.op()) {
-                        case EQ -> fx == fy;
-                        case NE -> fx != fy;
-                        case LT -> fx < fy;
-                        case LE -> fx <= fy;
-                        case GT -> fx > fy;
-                        case GE -> fx >= fy;
-                        default -> false;
+                if (b.type() == ValueType.FLOAT) {
+                    float x = (float) toDouble(lv), y = (float) toDouble(rv);
+                    yield switch (b.op()) {
+                        case ADD -> x + y;
+                        case SUB -> x - y;
+                        case MUL -> x * y;
+                        default -> x + y;
                     };
                 }
-            }
-            if (b.op() == Expr.BinaryOp.EQ) {
-                return toInt(lv) == toInt(rv);
-            }
-            if (b.op() == Expr.BinaryOp.NE) {
-                return toInt(lv) != toInt(rv);
-            }
-            if (b.type() == ValueType.DOUBLE) {
-                double x = toDouble(lv), y = toDouble(rv);
-                return switch (b.op()) {
+                int x = toInt(lv), y = toInt(rv);
+                yield switch (b.op()) {
                     case ADD -> x + y;
                     case SUB -> x - y;
                     case MUL -> x * y;
+                    case FLOOR_DIV -> y == 0 ? 0 : Math.floorDiv(x, y);
+                    case FLOOR_MOD -> y == 0 ? 0 : Math.floorMod(x, y);
                     case MIN -> Math.min(x, y);
                     case MAX -> Math.max(x, y);
-                    default -> x + y;
+                    case BIT_AND -> x & y;
+                    case BIT_OR -> x | y;
+                    case LT -> x < y;
+                    case LE -> x <= y;
+                    case GT -> x > y;
+                    case GE -> x >= y;
+                    default -> 0;
                 };
             }
-            if (b.type() == ValueType.FLOAT) {
-                float x = (float) toDouble(lv), y = (float) toDouble(rv);
-                return switch (b.op()) {
-                    case ADD -> x + y;
-                    case SUB -> x - y;
-                    case MUL -> x * y;
-                    default -> x + y;
-                };
+            case Expr.InRange ir -> ir.range().matches(toInt(evalExpr(ir.value(), world, ctx, macroArgs)));
+            case Expr.LocalDir ld -> {
+                float yaw = (float) toDouble(evalExpr(ld.yaw(), world, ctx, macroArgs));
+                float pitch = (float) toDouble(evalExpr(ld.pitch(), world, ctx, macroArgs));
+                double lx = toDouble(evalExpr(ld.lx(), world, ctx, macroArgs));
+                double ly = toDouble(evalExpr(ld.ly(), world, ctx, macroArgs));
+                double lz = toDouble(evalExpr(ld.lz(), world, ctx, macroArgs));
+                yield CoordExpr.computeLocalDelta(yaw, pitch, lx, ly, lz)[ld.axis()];
             }
-            int x = toInt(lv), y = toInt(rv);
-            return switch (b.op()) {
-                case ADD -> x + y;
-                case SUB -> x - y;
-                case MUL -> x * y;
-                case FLOOR_DIV -> y == 0 ? 0 : Math.floorDiv(x, y);
-                case FLOOR_MOD -> y == 0 ? 0 : Math.floorMod(x, y);
-                case MIN -> Math.min(x, y);
-                case MAX -> Math.max(x, y);
-                case BIT_AND -> x & y;
-                case BIT_OR -> x | y;
-                case LT -> x < y;
-                case LE -> x <= y;
-                case GT -> x > y;
-                case GE -> x >= y;
-                default -> 0;
-            };
-        }
-        if (expr instanceof Expr.InRange ir) return ir.range().matches(toInt(evalExpr(ir.value(), world, ctx, macroArgs)));
-        if (expr instanceof Expr.LocalDir ld) {
-            float yaw = (float) toDouble(evalExpr(ld.yaw(), world, ctx, macroArgs));
-            float pitch = (float) toDouble(evalExpr(ld.pitch(), world, ctx, macroArgs));
-            double lx = toDouble(evalExpr(ld.lx(), world, ctx, macroArgs));
-            double ly = toDouble(evalExpr(ld.ly(), world, ctx, macroArgs));
-            double lz = toDouble(evalExpr(ld.lz(), world, ctx, macroArgs));
-            return CoordExpr.computeLocalDelta(yaw, pitch, lx, ly, lz)[ld.axis()];
-        }
-        if (expr instanceof Expr.Vec3 v) {
-            return new double[]{
+            case Expr.Vec3 v -> new double[]{
                     toDouble(evalExpr(v.x(), world, ctx, macroArgs)),
                     toDouble(evalExpr(v.y(), world, ctx, macroArgs)),
                     toDouble(evalExpr(v.z(), world, ctx, macroArgs))
             };
-        }
-        if (expr instanceof Expr.NbtTemplate nt) return evalNbtExpr(nt.template(), world, ctx, macroArgs);
-        if (expr instanceof Expr.Query q) return execIntrinsic(q.desc(), q.args(), world, ctx, macroArgs, null);
-        throw new IllegalStateException("Unhandled Expr: " + expr);
+            case Expr.NbtTemplate nt -> evalNbtExpr(nt.template(), world, ctx, macroArgs);
+            case Expr.Query q -> execIntrinsic(q.desc(), q.args(), world, ctx, macroArgs, null);
+        };
     }
 
     private Object evalLoad(StateLoc loc, MockWorld world, MutableCtx ctx, Map<String, Object> macroArgs) {
-        if (loc instanceof StateLoc.Local l) return ctx.locals.get(l.id());
-        if (loc instanceof StateLoc.Ctx c) {
-            return switch (c.slot()) {
+        return switch (loc) {
+            case StateLoc.Local l -> ctx.locals.get(l.id());
+            case StateLoc.Ctx c -> switch (c.slot()) {
                 case EXECUTOR -> ctx.executor;
                 case X -> ctx.x;
                 case Y -> ctx.y;
@@ -1389,46 +1384,45 @@ public final class VanillaReferenceInterpreter {
                 case DIM -> ctx.dimension;
                 case ANCHOR, FLAGS -> ctx.anchor.flagBit();
             };
-        }
-        if (loc instanceof StateLoc.Score s) {
-            List<String> hs = resolveScoreHolders(s.slot().holder(), world, ctx, macroArgs);
-            return hs.isEmpty() ? 0 : world.getScore(hs.get(0), s.slot().objective());
-        }
-        if (loc instanceof StateLoc.Storage st) {
-            NbtValue nv = world.getStoragePath(st.ns(), st.path());
-            return nv == null ? null : nv.deepCopy();
-        }
-        if (loc instanceof StateLoc.EntityField ef) {
-            MockEntity e = resolveSingleEntity(ef.entity(), world, ctx, macroArgs);
-            if (e == null) return ef.valueType() == ValueType.FLOAT ? 0.0f : 0.0;
-            return switch (ef.field()) {
-                case POS_X -> e.x();
-                case POS_Y -> e.y();
-                case POS_Z -> e.z();
-                case ROT_YAW -> e.yaw();
-                case ROT_PITCH -> e.pitch();
-                default -> e.readFieldNumeric(ef.field());
-            };
-        }
-        if (loc instanceof StateLoc.EntityTag et) {
-            MockEntity e = resolveSingleEntity(et.entity(), world, ctx, macroArgs);
-            return e != null && e.hasTag(et.tag());
-        }
-        if (loc instanceof StateLoc.EntityPath ep) {
-            MockEntity e = resolveSingleEntity(ep.entity(), world, ctx, macroArgs);
-            return e == null ? null : e.readEntityPath(ep.path());
-        }
-        if (loc instanceof StateLoc.Block) return null;
-        if (loc instanceof StateLoc.BlockPath bp) {
-            int[] bpos = evalCoordBlockPos(bp.pos(), ctx);
-            NbtValue.NbtCompound cmp = world.getBlockData(bpos[0], bpos[1], bpos[2]);
-            return cmp == null ? null : MockWorld.readPath(cmp, bp.path());
-        }
-        if (loc instanceof StateLoc.Bossbar bb) {
-            int[] bar = world.getBossbar(bb.id());
-            return bar == null ? 0 : (bb.isMax() ? bar[1] : bar[0]);
-        }
-        throw new IllegalStateException("Unhandled StateLoc: " + loc);
+            case StateLoc.Score s -> {
+                List<String> hs = resolveScoreHolders(s.slot().holder(), world, ctx, macroArgs);
+                yield hs.isEmpty() ? 0 : world.getScore(hs.get(0), s.slot().objective());
+            }
+            case StateLoc.Storage st -> {
+                NbtValue nv = world.getStoragePath(st.ns(), st.path());
+                yield nv == null ? null : nv.deepCopy();
+            }
+            case StateLoc.EntityField ef -> {
+                MockEntity e = resolveSingleEntity(ef.entity(), world, ctx, macroArgs);
+                if (e == null) yield ef.valueType() == ValueType.FLOAT ? 0.0f : 0.0;
+                yield switch (ef.field()) {
+                    case POS_X -> e.x();
+                    case POS_Y -> e.y();
+                    case POS_Z -> e.z();
+                    case ROT_YAW -> e.yaw();
+                    case ROT_PITCH -> e.pitch();
+                    default -> e.readFieldNumeric(ef.field());
+                };
+            }
+            case StateLoc.EntityTag et -> {
+                MockEntity e = resolveSingleEntity(et.entity(), world, ctx, macroArgs);
+                yield e != null && e.hasTag(et.tag());
+            }
+            case StateLoc.EntityPath ep -> {
+                MockEntity e = resolveSingleEntity(ep.entity(), world, ctx, macroArgs);
+                yield e == null ? null : e.readEntityPath(ep.path());
+            }
+            case StateLoc.Block ignored -> null;
+            case StateLoc.BlockPath bp -> {
+                int[] bpos = evalCoordBlockPos(bp.pos(), ctx);
+                NbtValue.NbtCompound cmp = world.getBlockData(bpos[0], bpos[1], bpos[2]);
+                yield cmp == null ? null : MockWorld.readPath(cmp, bp.path());
+            }
+            case StateLoc.Bossbar bb -> {
+                int[] bar = world.getBossbar(bb.id());
+                yield bar == null ? 0 : (bb.isMax() ? bar[1] : bar[0]);
+            }
+        };
     }
 
     private boolean evalHasState(StateLoc loc, MockWorld world, MutableCtx ctx, Map<String, Object> macroArgs) {
@@ -1594,33 +1588,33 @@ public final class VanillaReferenceInterpreter {
     }
 
     private List<String> resolveScoreHolders(ScoreHolder holder, MockWorld world, MutableCtx ctx, Map<String, Object> macroArgs) {
-        if (holder instanceof ScoreHolder.Named n) return List.of(n.name());
-        if (holder instanceof ScoreHolder.SelfEntity) return ctx.executor != null ? List.of(ctx.executor.name()) : List.of();
-        if (holder instanceof ScoreHolder.Selected sel) {
-            return world.selectEntities(sel.selector(), ctx.executor, ctx.x, ctx.y, ctx.z, true)
+        return switch (holder) {
+            case ScoreHolder.Named n -> List.of(n.name());
+            case ScoreHolder.SelfEntity ignored -> ctx.executor != null ? List.of(ctx.executor.name()) : List.of();
+            case ScoreHolder.Selected sel -> world.selectEntities(sel.selector(), ctx.executor, ctx.x, ctx.y, ctx.z, true)
                     .stream().map(MockEntity::name).toList();
-        }
-        if (holder instanceof ScoreHolder.MacroHolder mh) return List.of(String.valueOf(macroArgs.get(mh.paramName())));
-        throw new IllegalStateException("Unhandled ScoreHolder: " + holder);
+            case ScoreHolder.MacroHolder mh -> List.of(String.valueOf(macroArgs.get(mh.paramName())));
+        };
     }
 
     private MockEntity resolveSingleEntity(EntityRef ref, MockWorld world, MutableCtx ctx, Map<String, Object> macroArgs) {
-        if (ref instanceof EntityRef.Self) return ctx.executor;
-        if (ref instanceof EntityRef.EntityLocal el) return (MockEntity) ctx.locals.get(el.localIndex());
-        if (ref instanceof EntityRef.SingleSelector ss) {
-            List<MockEntity> list = world.selectEntities(ss.selector(), ctx.executor, ctx.x, ctx.y, ctx.z, false);
-            return list.isEmpty() ? null : list.get(0);
-        }
-        if (ref instanceof EntityRef.MacroEntity me) {
-            Object v = macroArgs.get(me.paramName());
-            if (v == null) return null;
-            String targetName = formatMacroArg(v);
-            for (MockEntity e : world.allEntities()) {
-                if (e.alive() && e.name().equals(targetName)) return e;
+        return switch (ref) {
+            case EntityRef.Self ignored -> ctx.executor;
+            case EntityRef.EntityLocal el -> (MockEntity) ctx.locals.get(el.localIndex());
+            case EntityRef.SingleSelector ss -> {
+                List<MockEntity> list = world.selectEntities(ss.selector(), ctx.executor, ctx.x, ctx.y, ctx.z, false);
+                yield list.isEmpty() ? null : list.get(0);
             }
-            return null;
-        }
-        throw new IllegalStateException("Unhandled EntityRef: " + ref);
+            case EntityRef.MacroEntity me -> {
+                Object v = macroArgs.get(me.paramName());
+                if (v == null) yield null;
+                String targetName = formatMacroArg(v);
+                for (MockEntity e : world.allEntities()) {
+                    if (e.alive() && e.name().equals(targetName)) yield e;
+                }
+                yield null;
+            }
+        };
     }
 
     private List<MockEntity> resolveEntitiesForRef(EntityRef ref, MockWorld world, MutableCtx ctx) {

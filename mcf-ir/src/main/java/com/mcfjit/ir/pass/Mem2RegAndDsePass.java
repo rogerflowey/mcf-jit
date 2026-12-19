@@ -1,5 +1,6 @@
 package com.mcfjit.ir.pass;
 
+import com.mcfjit.ir.analysis.AnalysisManager;
 import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
 import com.mcfjit.ir.analysis.EffectSummary;
@@ -38,11 +39,16 @@ public final class Mem2RegAndDsePass implements IrPass {
 
     @Override
     public IrPack run(IrPack pack) {
+        return run(pack, null);
+    }
+
+    @Override
+    public IrPack run(IrPack pack, AnalysisManager analyses) {
         IrPack current = pack;
         // Two clean iterations: pass 1 folds algebra + kills dead writes; pass 2 kills newly redundant restores & dead save locals!
         for (int iter = 0; iter < 2; iter++) {
-            EffectAnalyzer effects = new EffectAnalyzer(current);
-            ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(current, effects);
+            EffectAnalyzer effects = analyses != null ? analyses.effects(current) : new EffectAnalyzer(current);
+            ContextLivenessAnalysis liveness = analyses != null ? analyses.contextLiveness(current) : new ContextLivenessAnalysis(current, effects);
             Map<ResourceId, IrFunction> out = new LinkedHashMap<>();
             boolean anyChanged = false;
             for (var e : current.functions().entrySet()) {
@@ -59,8 +65,8 @@ public final class Mem2RegAndDsePass implements IrPass {
                 if (changed[0]) anyChanged = true;
                 out.put(e.getKey(), fn.withBody(dse));
             }
-            current = current.withFunctions(out);
             if (!anyChanged) break;
+            current = current.withFunctions(out);
         }
         return current;
     }
@@ -1062,78 +1068,16 @@ public final class Mem2RegAndDsePass implements IrPass {
     }
 
     private static void collectRegionUsedLocals(Region r, Set<Integer> out) {
-        for (IrOp op : r.ops()) {
-            if (op instanceof IrOp.If g) {
-                collectExprUsedLocals(g.cond(), out); collectRegionUsedLocals(g.thenBody(), out); collectRegionUsedLocals(g.elseBody(), out);
-            } else if (op instanceof IrOp.Switch sw) {
-                collectExprUsedLocals(sw.scrutinee(), out);
-                for (IrOp.SwitchCase sc : sw.cases()) collectRegionUsedLocals(sc.body(), out);
-                collectRegionUsedLocals(sw.defaultBody(), out);
-            } else if (op instanceof IrOp.Loop l) {
-                collectRegionUsedLocals(l.body(), out);
-            } else if (op instanceof IrOp.Return rOp) {
-                if (rOp.value() != null) collectExprUsedLocals(rOp.value(), out);
-                if (rOp.isRunWrapper()) collectRegionUsedLocals(rOp.runBody(), out);
-            } else if (op instanceof IrOp.ForEachEntity f) {
-                collectRegionUsedLocals(f.body(), out);
-            } else if (op instanceof IrOp.CaptureResult cr) {
-                collectLocUsedLocals(cr.sink(), out); collectRegionUsedLocals(cr.body(), out);
-            } else if (op instanceof IrOp.WriteState ws) {
-                collectLocUsedLocals(ws.target(), out); collectExprUsedLocals(ws.value(), out);
-            } else if (op instanceof IrOp.Call c) {
-                for (Expr a : c.args()) collectExprUsedLocals(a, out);
-            } else if (op instanceof IrOp.Intrinsic intr) {
-                for (Expr a : intr.args()) collectExprUsedLocals(a, out);
-            }
-        }
+        IrTraversal.collectUsedLocals(r, out);
     }
 
     private static void collectLocUsedLocals(StateLoc loc, Set<Integer> out) {
-        if (loc instanceof StateLoc.EntityField ef) {
-            if (ef.entity() instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
-        } else if (loc instanceof StateLoc.EntityTag et) {
-            if (et.entity() instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
-        } else if (loc instanceof StateLoc.EntityPath ep) {
-            if (ep.entity() instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
+        if (!(loc instanceof StateLoc.Local)) {
+            IrTraversal.collectUsedLocals(loc, out);
         }
     }
 
     private static void collectExprUsedLocals(Expr expr, Set<Integer> out) {
-        if (expr == null) return;
-        if (expr instanceof Expr.Load ld) {
-            if (ld.loc() instanceof StateLoc.Local l) out.add(l.id());
-            else collectLocUsedLocals(ld.loc(), out);
-        } else if (expr instanceof Expr.HasState hs) {
-            if (hs.loc() instanceof StateLoc.Local l) out.add(l.id());
-            else collectLocUsedLocals(hs.loc(), out);
-        } else if (expr instanceof Expr.Const c) {
-            if (c.value() instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
-        } else if (expr instanceof Expr.Unary u) {
-            collectExprUsedLocals(u.operand(), out);
-        } else if (expr instanceof Expr.Binary b) {
-            collectExprUsedLocals(b.lhs(), out); collectExprUsedLocals(b.rhs(), out);
-        } else if (expr instanceof Expr.InRange ir) {
-            collectExprUsedLocals(ir.value(), out);
-        } else if (expr instanceof Expr.LocalDir ld) {
-            collectExprUsedLocals(ld.yaw(), out); collectExprUsedLocals(ld.pitch(), out);
-            collectExprUsedLocals(ld.lx(), out); collectExprUsedLocals(ld.ly(), out); collectExprUsedLocals(ld.lz(), out);
-        } else if (expr instanceof Expr.Vec3 v) {
-            collectExprUsedLocals(v.x(), out); collectExprUsedLocals(v.y(), out); collectExprUsedLocals(v.z(), out);
-        } else if (expr instanceof Expr.NbtTemplate nt) {
-            collectNbtExprUsedLocals(nt.template(), out);
-        } else if (expr instanceof Expr.Query q) {
-            for (Expr a : q.args()) collectExprUsedLocals(a, out);
-        }
-    }
-
-    private static void collectNbtExprUsedLocals(NbtValueExpr expr, Set<Integer> out) {
-        if (expr == null) return;
-        if (expr instanceof NbtValueExpr.FromEntity fe) {
-            if (fe.target() instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
-        } else if (expr instanceof NbtValueExpr.MacroTemplateCompound c) {
-            for (NbtValueExpr v : c.entries().values()) collectNbtExprUsedLocals(v, out);
-        } else if (expr instanceof NbtValueExpr.MacroTemplateList l) {
-            for (NbtValueExpr v : l.elements()) collectNbtExprUsedLocals(v, out);
-        }
+        IrTraversal.collectUsedLocals(expr, out);
     }
 }

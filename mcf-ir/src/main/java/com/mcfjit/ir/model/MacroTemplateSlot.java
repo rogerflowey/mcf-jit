@@ -30,8 +30,19 @@ public final class MacroTemplateSlot {
     private final TemplateKind kind;
     private final boolean allParamsResolved;
 
-    /** Epoch-validated per-callsite runtime inline cache (excluded from equals/hashCode). */
+    /**
+     * Epoch-validated per-callsite runtime inline cache (excluded from equals/hashCode).
+     *
+     * @deprecated ADR-7: IR AST value objects must be pure/immutable; scheduled for removal in Wave 2
+     *             in favor of server/generation-scoped template caches.
+     */
+    @Deprecated(forRemoval = true)
     public transient volatile Object runtimeCache;
+
+    /**
+     * @deprecated ADR-7: scheduled for removal in Wave 2 alongside {@link #runtimeCache}.
+     */
+    @Deprecated(forRemoval = true)
     public transient volatile long runtimeCacheEpoch;
 
     public MacroTemplateSlot(String rawTemplate, List<String> fnParamNames) {

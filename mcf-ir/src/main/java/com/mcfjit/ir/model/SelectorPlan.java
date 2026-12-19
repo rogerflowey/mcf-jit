@@ -61,8 +61,19 @@ public final class SelectorPlan {
     private final String rawSelector;
     private final int extraFilterFlags;
 
-    /** Inline epoch-validated runtime compiled selector cache (excluded from equals/hashCode/toString). */
+    /**
+     * Inline epoch-validated runtime compiled selector cache (excluded from equals/hashCode/toString).
+     *
+     * @deprecated ADR-7: IR AST value objects must be pure/immutable; scheduled for removal in Wave 2
+     *             in favor of server/generation-scoped selector caches.
+     */
+    @Deprecated(forRemoval = true)
     public transient volatile Object runtimeCache;
+
+    /**
+     * @deprecated ADR-7: scheduled for removal in Wave 2 alongside {@link #runtimeCache}.
+     */
+    @Deprecated(forRemoval = true)
     public transient volatile long runtimeCacheEpoch;
 
     public SelectorPlan(
