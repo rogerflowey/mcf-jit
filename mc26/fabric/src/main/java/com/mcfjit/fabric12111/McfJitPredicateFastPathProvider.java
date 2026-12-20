@@ -13,7 +13,7 @@ import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.PredicateBytecodeCompiler;
-import com.mcfjit.runtime.BoundedReadCache;
+import com.mcfjit.runtime.BoundedIdentityCache;
 import com.mcfjit.turbo.api.PredicateFastPathSpi;
 import com.mojang.serialization.DataResult;
 import com.mojang.serialization.DynamicOps;
@@ -36,7 +36,9 @@ import org.jetbrains.annotations.Nullable;
 import java.lang.invoke.MethodHandle;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
@@ -64,6 +66,14 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     public static final int DEFAULT_HOT_THRESHOLD = 16;
     private static final int MAX_CACHE_ENTRIES = 4096;
 
+    // 2-row Count-Min admission sketch (2 * 4096 = 8192 ints = 32 KB) filtering 1-shot cold predicates
+    private static final int ADMISSION_ROW_SIZE = 4096;
+    private static final int ADMISSION_SHIFT = 20; // 32 - log2(4096)
+    private static final int ADMISSION_SKETCH_LEN = ADMISSION_ROW_SIZE * 2;
+    private static final int ADMISSION_MAX_COUNT = 1_000_000;
+    private static final int HASH_MUL_1 = 0x9E3779B9;
+    private static final int HASH_MUL_2 = 0x85EBCA6B;
+
     /**
      * Stateless global SPI dispatcher registered once at mod init; routes EVERY evaluation strictly
      * to the target {@link MinecraftServer}'s own server-scoped {@link McfJitPredicateFastPathProvider}
@@ -83,6 +93,9 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     private static final class PredicateThreadState {
         final JitExecState execState = new JitExecState();
         int depth;
+        int lastBlockCacheTick = Integer.MIN_VALUE;
+        long lastClearEpoch = Long.MIN_VALUE;
+        Object lastProvider;
     }
 
     private static final ThreadLocal<PredicateThreadState> TL_STATE =
@@ -94,39 +107,25 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
         UNSUPPORTED
     }
 
-    /** Identity-equality key so conditions without structural equals/hashCode cache safely in O(1). */
-    private static final class IdentityKey {
-        final LootItemCondition ref;
-        final int hash;
-
-        IdentityKey(LootItemCondition ref) {
-            this.ref = ref;
-            this.hash = System.identityHashCode(ref);
-        }
-
-        @Override
-        public int hashCode() {
-            return hash;
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            return (o instanceof IdentityKey other) && this.ref == other.ref;
-        }
-    }
-
     private static final class ConditionSlot {
         volatile SlotState state = SlotState.COLD;
-        final AtomicInteger hits = new AtomicInteger(0);
+        final AtomicBoolean compileClaimed = new AtomicBoolean(false);
         volatile HiddenClassLoader.LoadedClass loadedClass;
+        volatile MethodHandle exactHandle;
         volatile boolean usesOrigin;
         volatile boolean usesThisEntity;
+
+        boolean claimCompilation() {
+            return compileClaimed.compareAndSet(false, true);
+        }
     }
 
     @Nullable
     private final ServerJitManager ownerManager;
     private final PredicateBytecodeCompiler compiler;
-    private final BoundedReadCache<IdentityKey, ConditionSlot> cache = new BoundedReadCache<>(MAX_CACHE_ENTRIES);
+    private final BoundedIdentityCache<LootItemCondition, ConditionSlot> cache;
+    private final AtomicIntegerArray admissionSketch = new AtomicIntegerArray(ADMISSION_SKETCH_LEN);
+    private final AtomicInteger coldMissCounter = new AtomicInteger(0);
 
     private volatile boolean enabled = true;
     private volatile int hotThreshold = DEFAULT_HOT_THRESHOLD;
@@ -137,7 +136,7 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     private final AtomicLong reloadClearCount = new AtomicLong(0);
 
     public McfJitPredicateFastPathProvider() {
-        this(null, new PredicateBytecodeCompiler(ServerJitManager.ABI));
+        this(null, new PredicateBytecodeCompiler(ServerJitManager.ABI), MAX_CACHE_ENTRIES);
     }
 
     ServerJitManager ownerManager() {
@@ -145,18 +144,19 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     }
 
     McfJitPredicateFastPathProvider(@Nullable ServerJitManager ownerManager) {
-        this(ownerManager, new PredicateBytecodeCompiler(ServerJitManager.ABI));
+        this(ownerManager, new PredicateBytecodeCompiler(ServerJitManager.ABI), MAX_CACHE_ENTRIES);
     }
 
     public McfJitPredicateFastPathProvider(PredicateBytecodeCompiler compiler) {
-        this(null, compiler);
+        this(null, compiler, MAX_CACHE_ENTRIES);
     }
 
-    private McfJitPredicateFastPathProvider(
-            @Nullable ServerJitManager ownerManager, PredicateBytecodeCompiler compiler
+    McfJitPredicateFastPathProvider(
+            @Nullable ServerJitManager ownerManager, PredicateBytecodeCompiler compiler, int maxCacheEntries
     ) {
         this.ownerManager = ownerManager;
         this.compiler = compiler;
+        this.cache = new BoundedIdentityCache<>(maxCacheEntries);
     }
 
     public boolean isEnabled() { return enabled; }
@@ -171,18 +171,59 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
 
     /** Package-private test hook for installing a prebuilt compiled predicate handle. */
     void installCompiledForTest(LootItemCondition condition, HiddenClassLoader.LoadedClass loaded) {
-        ConditionSlot slot = cache.computeIfAbsent(new IdentityKey(condition), k -> new ConditionSlot());
+        ConditionSlot slot = cache.computeIfAbsent(condition, k -> new ConditionSlot());
         slot.usesOrigin = false;
         slot.usesThisEntity = false;
         slot.loadedClass = loaded;
+        slot.exactHandle = loaded != null ? loaded.entryHandle().asType(PredicateRuntimeBridge.EXACT_PREDICATE_TYPE) : null;
+        slot.compileClaimed.set(true);
         slot.state = SlotState.COMPILED;
     }
 
-    /** Clears all cached compiled hidden classes and unsupported markers (called on {@code /reload}, deopt, &amp; stop). */
+    /** Clears all cached compiled hidden classes, admission counters, and thread-local block caches. */
     public void clearCaches() {
         cache.clear();
+        clearAdmissionSketch();
+        PredicateThreadState tls = TL_STATE.get();
+        if (tls != null) {
+            tls.execState.scrub();
+        }
         TL_STATE.remove();
         reloadClearCount.incrementAndGet();
+    }
+
+    private void clearAdmissionSketch() {
+        for (int i = 0; i < ADMISSION_SKETCH_LEN; i++) {
+            admissionSketch.set(i, 0);
+        }
+        coldMissCounter.set(0);
+    }
+
+    private int recordColdHitAndEstimate(LootItemCondition condition, int threshold) {
+        int h = System.identityHashCode(condition);
+        int b1 = (h * HASH_MUL_1) >>> ADMISSION_SHIFT;
+        int b2 = ADMISSION_ROW_SIZE + (((h ^ (h >>> 16)) * HASH_MUL_2) >>> ADMISSION_SHIFT);
+        int c1 = incrementCapped(b1);
+        int c2 = incrementCapped(b2);
+        int halveInterval = Math.max(8192, threshold * 512);
+        int misses = coldMissCounter.incrementAndGet();
+        if (misses >= halveInterval && coldMissCounter.compareAndSet(misses, 0)) {
+            for (int i = 0; i < ADMISSION_SKETCH_LEN; i++) {
+                int cur = admissionSketch.get(i);
+                if (cur > 0) {
+                    admissionSketch.compareAndSet(i, cur, cur >>> 1);
+                }
+            }
+        }
+        return Math.min(c1, c2);
+    }
+
+    private int incrementCapped(int idx) {
+        int prev = admissionSketch.get(idx);
+        if (prev >= ADMISSION_MAX_COUNT) {
+            return prev;
+        }
+        return admissionSketch.incrementAndGet(idx);
     }
 
     @Override
@@ -195,31 +236,34 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
         if (mgr != null && !mgr.isEnabled()) {
             return null;
         }
-        IdentityKey key = new IdentityKey(condition);
-        ConditionSlot slot = cache.get(key);
-        if (slot == null) {
-            slot = cache.computeIfAbsent(key, k -> new ConditionSlot());
-        }
-        if (slot == null) {
-            return null;
-        }
-
-        SlotState st = slot.state;
-        if (st == SlotState.UNSUPPORTED) {
-            return null;
-        }
-        if (st == SlotState.COMPILED) {
-            return invokeCompiled(slot, context, mgr);
-        }
-
-        int count = slot.hits.incrementAndGet();
-        if (count < hotThreshold) {
-            return null;
-        }
-        if (count == hotThreshold) {
-            promoteCondition(condition, context, slot, mgr);
-            if (slot.state == SlotState.COMPILED) {
+        // Zero-allocation lock-free pointer-identity lookup (lazy-promotes previous-gen hot hits)
+        ConditionSlot slot = cache.getPromoting(condition);
+        if (slot != null) {
+            SlotState st = slot.state;
+            if (st == SlotState.COMPILED) {
                 return invokeCompiled(slot, context, mgr);
+            }
+            return null;
+        }
+
+        // Cold admission filter: 1-shot loot/advancement conditions stay strictly out of cache!
+        int threshold = this.hotThreshold;
+        if (threshold > 1 && recordColdHitAndEstimate(condition, threshold) < threshold) {
+            return null;
+        }
+
+        ConditionSlot admitted = cache.computeIfAbsent(condition, k -> new ConditionSlot());
+        if (admitted == null) {
+            return null;
+        }
+        SlotState st = admitted.state;
+        if (st == SlotState.COMPILED) {
+            return invokeCompiled(admitted, context, mgr);
+        }
+        if (st == SlotState.COLD && admitted.claimCompilation()) {
+            promoteCondition(condition, context, admitted, mgr);
+            if (admitted.state == SlotState.COMPILED) {
+                return invokeCompiled(admitted, context, mgr);
             }
         }
         return null;
@@ -229,8 +273,8 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     private Boolean invokeCompiled(
             ConditionSlot slot, LootContext context, @Nullable ServerJitManager mgr
     ) {
-        HiddenClassLoader.LoadedClass loaded = slot.loadedClass;
-        if (loaded == null) return null;
+        MethodHandle mh = slot.exactHandle;
+        if (mh == null) return null;
 
         // Strictly conservative: if native leaves read ORIGIN and LootContext lacks ORIGIN, fall back to Vanilla!
         double ox = 0.0, oy = 0.0, oz = 0.0;
@@ -256,16 +300,30 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
         if (level == null) {
             return null;
         }
+        MinecraftServer srv = level.getServer();
+        int tick = (srv != null) ? srv.getTickCount() : Integer.MIN_VALUE;
+        long clearEpoch = this.reloadClearCount.get();
+
         PredicateThreadState tls = TL_STATE.get();
         JitExecState execState = tls.execState;
+        if (srv == null || tls.depth > 0
+                || tls.lastProvider != this
+                || tls.lastClearEpoch != clearEpoch
+                || tls.lastBlockCacheTick != tick
+                || execState.cachedChunkLevel != level) {
+            execState.invalidateBlockCache();
+            tls.lastProvider = this;
+            tls.lastClearEpoch = clearEpoch;
+            tls.lastBlockCacheTick = tick;
+        }
+
         Object prevLootContext = execState.lootContext;
         Object prevRuntimeHost = execState.runtimeHost;
         tls.depth++;
         execState.lootContext = context;
         execState.runtimeHost = mgr;
         try {
-            MethodHandle mh = loaded.entryHandle();
-            boolean result = (boolean) mh.invoke(execState, level, thisEntity, ox, oy, oz);
+            boolean result = (boolean) mh.invokeExact(execState, level, thisEntity, ox, oy, oz);
             fastPathHits.incrementAndGet();
             return result ? Boolean.TRUE : Boolean.FALSE;
         } catch (VirtualMachineError vme) {
@@ -273,13 +331,18 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
         } catch (Throwable t) {
             slot.state = SlotState.UNSUPPORTED;
             slot.loadedClass = null;
+            slot.exactHandle = null;
             unsupportedCount.incrementAndGet();
             return null;
         } finally {
             tls.depth--;
             if (tls.depth <= 0) {
                 tls.depth = 0;
-                execState.scrub();
+                if (srv != null) {
+                    execState.scrubPredicateKeepingBlockCache();
+                } else {
+                    execState.scrub();
+                }
             } else {
                 execState.lootContext = prevLootContext;
                 execState.runtimeHost = prevRuntimeHost;
@@ -333,11 +396,14 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
                 return;
             }
 
+            ServerRuntimeCaches caches = effectiveMgr != null ? effectiveMgr.caches() : ServerRuntimeCaches.forLevel(level);
             HiddenClassLoader.LoadedClass loaded = compiler.compileAndLoad(
-                    "spi_" + condition.getClass().getSimpleName(), lr.expr());
+                    "spi_" + condition.getClass().getSimpleName(), lr.expr(), null,
+                    entry -> PredicateRuntimeBridge.linkPredicateConstPoolEntry(caches, entry));
             slot.usesOrigin = nativeExprRequiresOrigin(lr.expr());
             slot.usesThisEntity = lr.usesThisEntity();
             slot.loadedClass = loaded;
+            slot.exactHandle = loaded.entryHandle().asType(PredicateRuntimeBridge.EXACT_PREDICATE_TYPE);
             slot.state = SlotState.COMPILED;
             compiledCount.incrementAndGet();
         } catch (VirtualMachineError vme) {
@@ -349,6 +415,7 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
 
     private void markUnsupported(ConditionSlot slot) {
         slot.loadedClass = null;
+        slot.exactHandle = null;
         slot.state = SlotState.UNSUPPORTED;
         unsupportedCount.incrementAndGet();
     }

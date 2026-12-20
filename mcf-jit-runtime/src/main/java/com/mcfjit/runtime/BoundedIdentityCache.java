@@ -84,6 +84,66 @@ public final class BoundedIdentityCache<K, V> {
         return prev != null ? lookup(prev, key, hash) : null;
     }
 
+    /**
+     * Lock-free, write-free identity lookup on the active {@code current} generation; if found
+     * only in {@code previous}, lazily promotes the entry into {@code current} so hot entries
+     * survive subsequent generation rotations. Never calls {@code key.hashCode()} or
+     * {@code key.equals(Object)}.
+     */
+    @SuppressWarnings("unchecked")
+    public V getPromoting(K key) {
+        if (key == null) {
+            return null;
+        }
+        int hash = mix(System.identityHashCode(key));
+        V v = lookup(current, key, hash);
+        if (v != null) {
+            return v;
+        }
+        Table prev = previous;
+        if (prev == null) {
+            return null;
+        }
+        v = lookup(prev, key, hash);
+        if (v == null) {
+            return null;
+        }
+        synchronized (writeLock) {
+            Table cur = current;
+            int idx = findSlot(cur, key, hash);
+            if (idx >= 0) {
+                Object curVal = cur.vals[idx];
+                if (curVal != REMOVED) {
+                    return (V) curVal;
+                }
+            }
+            Table curPrev = previous;
+            if (curPrev != prev) {
+                return v;
+            }
+            int prevIdx = findSlot(curPrev, key, hash);
+            if (prevIdx < 0) {
+                return v;
+            }
+            Object livePrevVal = curPrev.vals[prevIdx];
+            if (livePrevVal == REMOVED) {
+                return v;
+            }
+            if (idx >= 0) {
+                OBJ_ARRAY_VH.setRelease(cur.vals, idx, livePrevVal);
+                cur.liveCount++;
+            } else {
+                cur = ensureCapacityForInsert(cur);
+                insertNew(cur, key, livePrevVal, hash);
+            }
+            if (previous == curPrev) {
+                OBJ_ARRAY_VH.setRelease(curPrev.vals, prevIdx, REMOVED);
+                curPrev.liveCount--;
+            }
+            return (V) livePrevVal;
+        }
+    }
+
     @SuppressWarnings("unchecked")
     public V put(K key, V value) {
         Objects.requireNonNull(key, "key");

@@ -19,6 +19,7 @@ import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.commands.arguments.item.ItemInput;
 import net.minecraft.core.Holder;
+import net.minecraft.nbt.Tag;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
@@ -84,9 +85,10 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<String, Optional<TagKey<Biome>>> biomeTags = new BoundedReadCache<>(512);
     final BoundedReadCache<String, Optional<ResourceKey<Biome>>> biomeKeys = new BoundedReadCache<>(512);
 
-    // NBT Path caches
+    // NBT Path & Literal caches
     final BoundedReadCache<String, NbtPathArgument.NbtPath> nbtPaths = new BoundedReadCache<>(4096);
     final BoundedReadCache<String, CompiledPath> compiledPaths = new BoundedReadCache<>(4096);
+    final BoundedReadCache<NbtValue, Tag> literalNbtTags = new BoundedReadCache<>(2048);
 
     // Command Dispatch & Macro caches
     final BoundedReadCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> opaqueCommands = new BoundedReadCache<>(4096);
@@ -267,6 +269,7 @@ final class ServerRuntimeCaches {
         uuidParse.clear();
         transformations.clear();
         transformationsByIdentity.clear();
+        literalNbtTags.clear();
     }
 
     static void clearHeadlessCaches() {
