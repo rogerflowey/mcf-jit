@@ -20,13 +20,14 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.Set;
 
 /**
- * Non-intrusive generation counter and ADR-3 #6 runtime assumption deoptimization hook on
- * {@link ServerScoreboard}:
+ * Non-intrusive objective-generation counter and ADR-3 #6 runtime assumption deoptimization hook on
+ * {@link ServerScoreboard} (Battle C1):
  * <ul>
- *   <li>Bumps {@code mcfjit$generation} on score/objective/tracking/load changes for O(1) score handle caching</li>
+ *   <li>Bumps {@code mcfjit$objectiveGeneration} ONLY on objective lifecycle, tracking, and load
+ *       changes — NEVER on mob deaths or individual score resets</li>
  *   <li>Invalidates JIT {@code ObjectiveKind} assumptions via
- *       {@link ServerJitManager#invalidateScoreboardAssumptions(String)} on objective removal or
- *       non-dummy objective creation (ADR-3 #6)</li>
+ *       {@link ServerJitManager#invalidateScoreboardAssumptions(String, String)} on objective removal
+ *       or non-dummy objective creation (ADR-3 #6)</li>
  * </ul>
  */
 @Mixin(ServerScoreboard.class)
@@ -47,11 +48,16 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
     protected abstract void onScoreChanged(ScoreHolder holder, Objective objective, Score score);
 
     @Unique
-    private volatile long mcfjit$generation = 1L;
+    private volatile long mcfjit$objectiveGeneration = 1L;
 
     @Override
     public long mcfjit$getGeneration() {
-        return this.mcfjit$generation;
+        return this.mcfjit$objectiveGeneration;
+    }
+
+    @Override
+    public long mcfjit$getObjectiveGeneration() {
+        return this.mcfjit$objectiveGeneration;
     }
 
     @Override
@@ -69,19 +75,9 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
         this.onScoreChanged(holder, objective, score);
     }
 
-    @Inject(method = "onPlayerRemoved", at = @At("HEAD"))
-    private void mcfjit$onPlayerRemoved(ScoreHolder holder, CallbackInfo ci) {
-        this.mcfjit$generation++;
-    }
-
-    @Inject(method = "onPlayerScoreRemoved", at = @At("HEAD"))
-    private void mcfjit$onPlayerScoreRemoved(ScoreHolder holder, Objective objective, CallbackInfo ci) {
-        this.mcfjit$generation++;
-    }
-
     @Inject(method = "onObjectiveAdded", at = @At("HEAD"))
     private void mcfjit$onObjectiveAdded(Objective objective, CallbackInfo ci) {
-        this.mcfjit$generation++;
+        this.mcfjit$objectiveGeneration++;
         if (this.server != null) {
             ServerJitManager mgr = ServerJitManager.getIfPresent(this.server);
             if (mgr != null) {
@@ -96,7 +92,7 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
 
     @Inject(method = "onObjectiveRemoved", at = @At("HEAD"))
     private void mcfjit$onObjectiveRemoved(Objective objective, CallbackInfo ci) {
-        this.mcfjit$generation++;
+        this.mcfjit$objectiveGeneration++;
         if (this.server != null) {
             ServerJitManager mgr = ServerJitManager.getIfPresent(this.server);
             if (mgr != null) {
@@ -106,19 +102,20 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
         }
     }
 
-    @Inject(method = "startTrackingObjective", at = @At("HEAD"))
+    @Inject(method = "startTrackingObjective", at = @At("RETURN"))
     private void mcfjit$onStartTracking(Objective objective, CallbackInfo ci) {
-        this.mcfjit$generation++;
+        this.mcfjit$objectiveGeneration++;
     }
 
-    @Inject(method = "stopTrackingObjective", at = @At("HEAD"))
+    @Inject(method = "stopTrackingObjective", at = @At("RETURN"))
     private void mcfjit$onStopTracking(Objective objective, CallbackInfo ci) {
-        this.mcfjit$generation++;
+        this.mcfjit$objectiveGeneration++;
     }
 
     @Inject(method = "load", at = @At("RETURN"))
     private void mcfjit$onLoad(ScoreboardSaveData.Packed packed, CallbackInfo ci) {
-        this.mcfjit$generation++;
+        this.mcfjit$objectiveGeneration++;
+        this.mcfjit$bumpNewHolderEpoch();
         if (this.server != null) {
             ServerJitManager mgr = ServerJitManager.getIfPresent(this.server);
             if (mgr != null) {
