@@ -442,10 +442,16 @@ public final class EntityRuntimeOps {
                 Transformation next = null;
                 if (val instanceof NbtValue nv) {
                     ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
-                    Optional<Transformation> opt = caches.transformations.computeIfAbsent(nv, key -> {
-                        Tag mcTag = NbtRuntimeOps.irNbtToMcTag(key);
-                        return Transformation.EXTENDED_CODEC.parse(NbtOps.INSTANCE, mcTag).result();
-                    });
+                    Optional<Transformation> opt = caches.transformationsByIdentity.get(nv);
+                    if (opt == null) {
+                        opt = caches.transformations.computeIfAbsent(nv, key -> {
+                            Tag mcTag = NbtRuntimeOps.irNbtToMcTag(key);
+                            return Transformation.EXTENDED_CODEC.parse(NbtOps.INSTANCE, mcTag).result();
+                        });
+                        if (opt != null) {
+                            caches.transformationsByIdentity.put(nv, opt);
+                        }
+                    }
                     if (opt != null && opt.isPresent()) next = opt.get();
                 } else if (val instanceof Tag mcTag) {
                     next = Transformation.EXTENDED_CODEC.parse(NbtOps.INSTANCE, mcTag).result().orElse(null);

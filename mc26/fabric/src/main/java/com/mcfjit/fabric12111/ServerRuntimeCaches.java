@@ -10,6 +10,7 @@ import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.runtime.BoundedIdentityCache;
 import com.mcfjit.runtime.BoundedReadCache;
 import com.mcfjit.runtime.ScoreSlotTable;
 import com.mcfjit.runtime.TieredCallSiteRuntime;
@@ -73,6 +74,7 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<ResourceId, Optional<EntityType<?>>> entityTypes = new BoundedReadCache<>(512);
     final BoundedReadCache<SelectorPlan, SelectorRuntimeOps.CompiledSelector> selectors = new BoundedReadCache<>(4096);
     final BoundedReadCache<NbtValue, Optional<Transformation>> transformations = new BoundedReadCache<>(2048);
+    final BoundedIdentityCache<NbtValue, Optional<Transformation>> transformationsByIdentity = new BoundedIdentityCache<>(2048);
     final BoundedReadCache<String, Optional<ItemInput>> itemSpecs = new BoundedReadCache<>(2048);
     final BoundedReadCache<String, Predicate<ItemStack>> itemPredicates = new BoundedReadCache<>(2048);
 
@@ -264,6 +266,7 @@ final class ServerRuntimeCaches {
         parsedResourceIds.clear();
         uuidParse.clear();
         transformations.clear();
+        transformationsByIdentity.clear();
     }
 
     static void clearHeadlessCaches() {

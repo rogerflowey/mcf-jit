@@ -1300,7 +1300,6 @@ public final class CommandDispatchRuntimeOps {
             return;
         }
         ServerRuntimeCaches caches = mgr.caches();
-        ResourceId targetId = caches.parsedResourceIds.computeIfAbsent(rt.resourceId(), ResourceId::parse);
         Entity exec = (Entity) state.matExecutor;
 
         CompoundTag argTag = null;
@@ -1362,15 +1361,17 @@ public final class CommandDispatchRuntimeOps {
         state.returnSuccess = false;
         state.returnValue = 0;
         if (rt.isTag()) {
+            ResourceId targetId = caches.parsedResourceIds.computeIfAbsent(rt.resourceId(), ResourceId::parse);
             mgr.invokeTagWithMacroArgs(targetId, state, execLevel, exec,
                     state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
                     state.matAnchor, argTag);
             mgr.recordMacroTemplateFastDispatch();
         } else {
-            ExecOutcome outcome = mgr.tryInvokeFromRuntime(targetId, state, execLevel, exec,
+            ExecOutcome outcome = mgr.tryInvokeDynamicFunction(rt.resourceId(), state, execLevel, exec,
                     state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
-                    state.matAnchor, argTag, null, null, false, true);
+                    state.matAnchor, argTag);
             if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
+                ResourceId targetId = caches.parsedResourceIds.computeIfAbsent(rt.resourceId(), ResourceId::parse);
                 mgr.runVanillaSubFunction(targetId, state, execLevel, exec,
                         state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
                         state.matAnchor, argTag);

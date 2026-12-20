@@ -148,6 +148,28 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             @Nullable Object[] preparedMacroArgs
     ) {}
 
+    private static final class ResolvedDynamicTarget {
+        final ResourceId targetId;
+        final long runtimeGenerationId;
+        final TieredCallSiteRuntime.FunctionSlot slot;
+        final boolean isMacro;
+        final List<MacroParamSchema> macroParams;
+
+        ResolvedDynamicTarget(
+                ResourceId targetId,
+                long runtimeGenerationId,
+                TieredCallSiteRuntime.FunctionSlot slot,
+                boolean isMacro,
+                List<MacroParamSchema> macroParams
+        ) {
+            this.targetId = targetId;
+            this.runtimeGenerationId = runtimeGenerationId;
+            this.slot = slot;
+            this.isMacro = isMacro;
+            this.macroParams = macroParams;
+        }
+    }
+
     /** Immutable per-reload datapack generation snapshot (all caches strictly bounded LRU). */
     private record ServerGeneration(
             long generationId,
@@ -160,7 +182,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             @Nullable RegistryOps<JsonElement> predicateJsonOps,
             BoundedReadCache<ResourceId, Optional<JsonPredicateLowerer.ResolvedPredicate>> predicateCache,
             Mc26ArgUnpacker argUnpacker,
-            ParseContextCache parseContextCache
+            ParseContextCache parseContextCache,
+            BoundedReadCache<String, ResolvedDynamicTarget> dynamicTargets
     ) {}
 
     private record ParseContextKey(Object permissions, Object enabledFeatures) {}
@@ -461,7 +484,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 null, null,
                 new BoundedReadCache<>(1024),
                 unpacker,
-                new ParseContextCache());
+                new ParseContextCache(),
+                new BoundedReadCache<>(8192));
     }
 
     // ---- Accessors & Telemetry ----
@@ -532,7 +556,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 regLookup, predOps,
                 new BoundedReadCache<>(1024),
                 unpacker,
-                new ParseContextCache());
+                new ParseContextCache(),
+                new BoundedReadCache<>(8192));
 
         this.activeGeneration = newGen;
         invalidateObjectiveSnapshotCache();
@@ -1143,6 +1168,109 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             state.hasReturned = savedHasRet;
             state.returnSuccess = savedRetSucc;
             state.returnValue = savedRetVal;
+        }
+        return outcome;
+    }
+
+    int dynamicTargetCacheSize() {
+        return activeGeneration.dynamicTargets().size();
+    }
+
+    /**
+     * O(1) string-keyed fast-path dispatch for Layer-2 dynamic function calls ({@code $function ns:$(var)}).
+     */
+    public ExecOutcome tryInvokeDynamicFunction(
+            String targetIdStr,
+            JitExecState state,
+            ServerLevel level,
+            Entity executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            @Nullable CompoundTag macroArgsTag
+    ) {
+        if (!isEnabled() || isClosed() || targetIdStr == null || state == null) {
+            return ExecOutcome.PRE_EXEC_FALLBACK;
+        }
+        if (state.callDepth >= state.safeStackDepth) {
+            return ExecOutcome.PRE_EXEC_FALLBACK;
+        }
+        ServerGeneration gen = this.activeGeneration;
+        ResolvedDynamicTarget cached = gen.dynamicTargets().get(targetIdStr);
+        long curGen = runtime.reloadGeneration();
+        boolean hasArgs = macroArgsTag != null;
+
+        if (cached != null
+                && cached.runtimeGenerationId == curGen
+                && cached.slot != null
+                && (!cached.isMacro || hasArgs)) {
+            Object[] boundArgs = null;
+            if (cached.isMacro) {
+                boundArgs = bindCompoundToMacroArgsStrict(cached.macroParams, macroArgsTag);
+                if (boundArgs == null) {
+                    return ExecOutcome.PRE_EXEC_FALLBACK;
+                }
+            }
+            if (state.remainingQuota <= 0) {
+                return ExecOutcome.EXECUTED_OK;
+            }
+            boolean savedHasRet = state.hasReturned;
+            boolean savedRetSucc = state.returnSuccess;
+            int savedRetVal = state.returnValue;
+            state.hasReturned = false;
+            state.returnSuccess = false;
+            state.returnValue = 0;
+
+            ExecOutcome fastOutcome;
+            state.callDepth++;
+            try {
+                fastOutcome = runtime.tryExecuteCompiledSlot(
+                        cached.slot, state, level, executor,
+                        x, y, z, yaw, pitch, ctxFlags, boundArgs, true);
+            } finally {
+                state.callDepth--;
+            }
+
+            if (fastOutcome == ExecOutcome.EXECUTED_OK) {
+                boolean didReturn = state.hasReturned;
+                boolean retSucc = state.returnSuccess;
+                int retVal = state.returnValue;
+                state.lastSuccess = didReturn && retSucc;
+                state.lastResult = didReturn ? retVal : 0;
+                state.hasReturned = didReturn;
+                state.returnSuccess = didReturn && retSucc;
+                state.returnValue = didReturn ? retVal : 0;
+                return ExecOutcome.EXECUTED_OK;
+            }
+            if (fastOutcome == ExecOutcome.MID_EXEC_FAILED) {
+                state.hasReturned = false;
+                state.returnSuccess = false;
+                state.returnValue = 0;
+                return ExecOutcome.MID_EXEC_FAILED;
+            }
+            state.hasReturned = savedHasRet;
+            state.returnSuccess = savedRetSucc;
+            state.returnValue = savedRetVal;
+        }
+
+        ResourceId targetId = (cached != null)
+                ? cached.targetId
+                : caches.parsedResourceIds.computeIfAbsent(targetIdStr, ResourceId::parse);
+        ExecOutcome outcome = tryInvokeFromRuntime(
+                targetId, state, level, executor,
+                x, y, z, yaw, pitch, ctxFlags,
+                macroArgsTag, null, null, false, true);
+        if (outcome == ExecOutcome.EXECUTED_OK && this.activeGeneration == gen) {
+            long postGen = runtime.reloadGeneration();
+            TieredCallSiteRuntime.FunctionSlot slot = hasArgs ? runtime.getCompiledSlot(targetId, true) : null;
+            boolean isMacro = slot != null;
+            if (slot == null) {
+                slot = runtime.getCompiledSlot(targetId, false);
+            }
+            if (slot != null) {
+                List<MacroParamSchema> params = isMacro ? slot.macroParams() : List.of();
+                gen.dynamicTargets().put(targetIdStr, new ResolvedDynamicTarget(targetId, postGen, slot, isMacro, params));
+            }
         }
         return outcome;
     }

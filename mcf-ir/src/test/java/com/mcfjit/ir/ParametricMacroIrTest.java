@@ -137,6 +137,131 @@ class ParametricMacroIrTest {
     }
 
     @Test
+    void resourceIdTemplatePreValidatedFastPathMatchesFullReferenceExhaustively() {
+        List<String> singleVarTemplates = List.of(
+                "mypack:frames/$(a)",
+                "stellarity:very/long/static/prefix_segment_0123456789/frames/$(a)",
+                "mypack:$(a)",
+                "#mypack:$(a)",
+                "#mypack:frames/$(a)",
+                "mypack:frames/$(a)_tail",
+                "$(a):path",
+                "$(a):frames/step",
+                "#$(a):path",
+                "$(a)",
+                "#$(a)",
+                "frames/$(a)",
+                "prefix_$(a)",
+                "$(a)_suffix",
+                ":$(a)",
+                "$(a):",
+                "a:b:$(a)",
+                "a/b:$(a)"
+        );
+
+        List<String> singleInputs = List.of(
+                "", "ok", "0", "a/b", "a/b/c", "a.b-c_0", "a:b", ":b", "a:", "a:b:c",
+                "a/b:c", "a:b/c", "#mypack:tag", "#mypack", "#ok", "##tag", "#",
+                "Upper", "a b", "a\tb", "a\nb", "a\rb", "a\0b", "/", ":", "mypack:frames/1"
+        );
+
+        for (String raw : singleVarTemplates) {
+            ResourceIdTemplate tpl = ResourceIdTemplate.tryParse(raw);
+            assertNotNull(tpl, "Expected template to parse: " + raw);
+            List<String> params = List.of("a");
+            int[] slots = tpl.resolveParamSlots(params);
+
+            for (String v : singleInputs) {
+                Object[] args = new Object[]{v};
+                ResourceIdTemplate.ResolvedTarget actualTarget =
+                        tpl.resolveStrictTarget(args, slots, params, String::valueOf);
+                ResourceIdTemplate.ResolvedTarget expectedTarget = referenceResolveTarget(tpl, args);
+                assertEquals(expectedTarget, actualTarget,
+                        "resolveStrictTarget mismatch for template=" + raw + " arg=" + escape(v));
+
+                String actualRes = tpl.resolveStrictResourceId(args, params, String::valueOf);
+                String expectedRes = referenceResolveResourceId(tpl, args);
+                assertEquals(expectedRes, actualRes,
+                        "resolveStrictResourceId mismatch for template=" + raw + " arg=" + escape(v));
+            }
+        }
+
+        // Multi-variable templates spanning namespace/path/colon boundaries
+        List<String> twoVarTemplates = List.of(
+                "$(a):$(b)",
+                "#$(a):$(b)",
+                "mypack:$(a)/$(b)",
+                "$(a)_ns:$(b)_path",
+                "$(a)$(b):path",
+                "$(a)$(b)",
+                "$(a)/$(b)",
+                "$(a)_mid_$(b)",
+                "prefix_$(a)/$(b)"
+        );
+        List<String> pairInputs = List.of(
+                "", "ns", "path/sub", "a:b", ":b", "a:", "#ns", "#a:b", "Bad", "a b", "a\nb"
+        );
+        for (String raw : twoVarTemplates) {
+            ResourceIdTemplate tpl = ResourceIdTemplate.tryParse(raw);
+            assertNotNull(tpl, "Expected 2-var template to parse: " + raw);
+            List<String> params = List.of("a", "b");
+            int[] slots = tpl.resolveParamSlots(params);
+
+            for (String v1 : pairInputs) {
+                for (String v2 : pairInputs) {
+                    Object[] args = new Object[]{v1, v2};
+                    ResourceIdTemplate.ResolvedTarget actualTarget =
+                            tpl.resolveStrictTarget(args, slots, params, String::valueOf);
+                    ResourceIdTemplate.ResolvedTarget expectedTarget = referenceResolveTarget(tpl, args);
+                    assertEquals(expectedTarget, actualTarget,
+                            "2-var resolveStrictTarget mismatch for template=" + raw
+                                    + " a=" + escape(v1) + " b=" + escape(v2));
+
+                    String actualRes = tpl.resolveStrictResourceId(args, params, String::valueOf);
+                    String expectedRes = referenceResolveResourceId(tpl, args);
+                    assertEquals(expectedRes, actualRes,
+                            "2-var resolveStrictResourceId mismatch for template=" + raw
+                                    + " a=" + escape(v1) + " b=" + escape(v2));
+                }
+            }
+        }
+    }
+
+    private static ResourceIdTemplate.ResolvedTarget referenceResolveTarget(ResourceIdTemplate tpl, Object[] args) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < tpl.varNames().size(); i++) {
+            sb.append(tpl.literals().get(i)).append(args[i]);
+        }
+        sb.append(tpl.literals().get(tpl.varNames().size()));
+        String assembled = sb.toString();
+        if (assembled.isEmpty()) return null;
+        boolean resolvedTag = tpl.isTag();
+        String idPart = assembled;
+        if (!tpl.isTag() && tpl.literals().get(0).isEmpty() && assembled.charAt(0) == '#') {
+            resolvedTag = true;
+            idPart = assembled.substring(1);
+        }
+        return ResourceIdTemplate.isValidResourceLocation(idPart)
+                ? new ResourceIdTemplate.ResolvedTarget(idPart, resolvedTag)
+                : null;
+    }
+
+    private static String referenceResolveResourceId(ResourceIdTemplate tpl, Object[] args) {
+        if (tpl.isTag()) return null;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < tpl.varNames().size(); i++) {
+            sb.append(tpl.literals().get(i)).append(args[i]);
+        }
+        sb.append(tpl.literals().get(tpl.varNames().size()));
+        String assembled = sb.toString();
+        return ResourceIdTemplate.isValidResourceLocation(assembled) ? assembled : null;
+    }
+
+    private static String escape(String s) {
+        return s.replace("\n", "\\n").replace("\r", "\\r").replace("\0", "\\0");
+    }
+
+    @Test
     void dynamicObjectiveScoreSlotNeverPromotesAsDummyAndAliasesAllObjectives() {
         ScoreSlot dyn = ScoreSlot.dynamicObjective(new ScoreHolder.MacroHolder("h"), "obj");
         assertTrue(dyn.hasDynamicObjective());

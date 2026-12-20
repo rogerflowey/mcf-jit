@@ -3,8 +3,10 @@ package com.mcfjit.fabric12111;
 import com.mcfjit.frontend.VanillaCommandPayload;
 import com.mcfjit.frontend.template.TemplateCommandParser;
 import com.mcfjit.frontend.template.TemplateContextChain;
+import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
@@ -25,9 +27,16 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import sun.misc.Unsafe;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -209,7 +218,7 @@ class ParametricMacroFabricIntegrationTest {
                                 }))));
 
         CommandSourceStack baseSrc = CommandDispatchRuntimeOps.materializeSource(
-                null, level, null, 0, 64, 0, 0f, 0f, 0, "minecraft:overworld", CommandResultCallback.EMPTY);
+                null, level, null, 0, 64, 0, 0f, 0f, 0, CommandResultCallback.EMPTY);
 
         TemplateContextChain<CommandSourceStack> tc = new TemplateCommandParser()
                 .parse(dispatcher, "particle $(n) $(tag)", baseSrc, new Mc121ArgUnpacker())
@@ -225,7 +234,6 @@ class ParametricMacroFabricIntegrationTest {
         state.baseSource = baseSrc;
         state.runtimeHost = mgr;
         state.matLevel = level;
-        state.matDimension = "minecraft:overworld";
 
         List<String> fnParams = List.of("unused", "n", "tag");
         long fastBefore = mgr.macroTemplateFastDispatches();
@@ -288,7 +296,7 @@ class ParametricMacroFabricIntegrationTest {
 
         var level = newStubLevel();
         CommandSourceStack src = CommandDispatchRuntimeOps.materializeSource(
-                null, level, null, 0, 64, 0, 0f, 0f, 0, "minecraft:overworld", CommandResultCallback.EMPTY);
+                null, level, null, 0, 64, 0, 0f, 0f, 0, CommandResultCallback.EMPTY);
 
         ContextChain<CommandSourceStack> sayChain =
                 ContextChain.tryFlatten(disp.parse("say a function b", src).getContext().build("say a function b")).orElseThrow();
@@ -303,5 +311,168 @@ class ParametricMacroFabricIntegrationTest {
         assertTrue(Mc121FunctionLifter.chainCallsFunction(fnChain));
         assertTrue(Mc121FunctionLifter.chainCallsFunction(execFnChain));
         assertTrue(Mc121FunctionLifter.chainCallsFunction(execIfFnChain));
+    }
+
+    static final class UuidLookupStubLevel extends FabricAuditFixesRegressionTest.UnloadedGuardServerLevel {
+        Map<UUID, net.minecraft.world.entity.Entity> entitiesByUuid;
+
+        @Override
+        public net.minecraft.world.entity.Entity getEntity(UUID uuid) {
+            return entitiesByUuid != null ? entitiesByUuid.get(uuid) : null;
+        }
+    }
+
+    private static void dynTargetBody(
+            AtomicInteger calls, int retVal,
+            JitExecState state, net.minecraft.server.level.ServerLevel level, net.minecraft.world.entity.Entity exec,
+            double x, double y, double z, float yaw, float pitch, int ctxFlags
+    ) {
+        calls.incrementAndGet();
+        state.hasReturned = true;
+        state.returnSuccess = true;
+        state.returnValue = retVal;
+    }
+
+    @Test
+    void hotPathFix1_transformationIdentityCacheFastPathAndValueFallback() {
+        var level = newStubLevel();
+        ServerJitManager mgr = ServerJitManager.getOrCreate(level.stubServer);
+        try {
+            ServerRuntimeCaches caches = mgr.caches();
+            caches.transformationsByIdentity.clear();
+            caches.transformations.clear();
+
+            List<NbtValue> mat = List.of(
+                    new NbtValue.NbtFloat(1f), new NbtValue.NbtFloat(0f), new NbtValue.NbtFloat(0f), new NbtValue.NbtFloat(0f),
+                    new NbtValue.NbtFloat(0f), new NbtValue.NbtFloat(1f), new NbtValue.NbtFloat(0f), new NbtValue.NbtFloat(0f),
+                    new NbtValue.NbtFloat(0f), new NbtValue.NbtFloat(0f), new NbtValue.NbtFloat(1f), new NbtValue.NbtFloat(0f),
+                    new NbtValue.NbtFloat(0f), new NbtValue.NbtFloat(0f), new NbtValue.NbtFloat(0f), new NbtValue.NbtFloat(1f));
+            NbtValue.NbtList constMat = new NbtValue.NbtList(mat);
+            NbtValue.NbtList equalCopy = new NbtValue.NbtList(mat);
+
+            // Zero ConstPool pollution: NbtValue stays unwrapped
+            assertSame(constMat, SelectorRuntimeOps.linkConstPoolEntry(caches, constMat));
+
+            // Simulate first lookup populating both caches, then identity hit and value-equal fallback
+            Optional<com.mojang.math.Transformation> parsed = caches.transformations.computeIfAbsent(constMat, key -> {
+                Tag mcTag = NbtRuntimeOps.irNbtToMcTag(key);
+                return com.mojang.math.Transformation.EXTENDED_CODEC.parse(NbtOps.INSTANCE, mcTag).result();
+            });
+            assertTrue(parsed.isPresent());
+            caches.transformationsByIdentity.put(constMat, parsed);
+
+            assertSame(parsed, caches.transformationsByIdentity.get(constMat),
+                    "Constant NbtValue must hit lock-free BoundedIdentityCache directly");
+            assertNull(caches.transformationsByIdentity.get(equalCopy),
+                    "Fresh equal NbtValue misses identity cache and falls back cleanly to value cache");
+            assertSame(parsed, caches.transformations.get(equalCopy));
+        } finally {
+            ServerJitManager.shutdown(level.stubServer);
+        }
+    }
+
+    @Test
+    void hotPathFix2_findByNameOrUuidCacheFastPathAndControlCharFailClosed() {
+        MinecraftServer srv = alloc(net.minecraft.server.dedicated.DedicatedServer.class);
+        UuidLookupStubLevel level = alloc(UuidLookupStubLevel.class);
+        level.stubServer = srv;
+        level.entitiesByUuid = new HashMap<>();
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+        try {
+            UUID targetUuid = UUID.fromString("12345678-1234-4321-abcd-0123456789ef");
+            net.minecraft.world.entity.Entity dummyEntity = alloc(net.minecraft.world.entity.Marker.class);
+            level.entitiesByUuid.put(targetUuid, dummyEntity);
+
+            // Cold parse + warm uuidParse cache hit both return exact entity
+            assertSame(dummyEntity, SelectorRuntimeOps.findByNameOrUuid(level, targetUuid.toString()));
+            assertTrue(mgr.caches().uuidParse.get(targetUuid.toString()).isPresent());
+            assertSame(dummyEntity, SelectorRuntimeOps.findByNameOrUuid(level, targetUuid.toString()));
+
+            // Control characters MUST fail closed on cold miss AND never get cached as present
+            for (String evil : List.of(
+                    targetUuid + "\nsay pwn",
+                    targetUuid + "\rsay pwn",
+                    targetUuid + "\0",
+                    "Steve\n",
+                    "Alex\r",
+                    "Bot\0",
+                    "@e[limit=1]\n",
+                    "@e[limit=1]\r",
+                    "@e[limit=1]\0")) {
+                assertNull(SelectorRuntimeOps.findByNameOrUuid(level, evil),
+                        "Control-char entity lookup must fail closed: " + evil);
+                assertNull(mgr.caches().uuidParse.get(evil),
+                        "Control-char input must never pollute uuidParse cache");
+            }
+
+            // Even if Optional.empty() was cached for a control-char key, guard STILL fails closed
+            String preCachedEvil = "bad-name\ninjected";
+            mgr.caches().uuidParse.put(preCachedEvil, Optional.empty());
+            assertNull(SelectorRuntimeOps.findByNameOrUuid(level, preCachedEvil));
+        } finally {
+            ServerJitManager.shutdown(srv);
+        }
+    }
+
+    @Test
+    void hotPathFix3_dynamicFunctionDispatchCaches220TargetsInO1AndResetsOnReload() throws Throwable {
+        var level = newStubLevel();
+        ServerJitManager mgr = ServerJitManager.getOrCreate(level.stubServer);
+        try {
+            MethodHandle baseMh = MethodHandles.lookup().findStatic(
+                    ParametricMacroFabricIntegrationTest.class, "dynTargetBody",
+                    MethodType.methodType(void.class, AtomicInteger.class, int.class,
+                            JitExecState.class, net.minecraft.server.level.ServerLevel.class,
+                            net.minecraft.world.entity.Entity.class,
+                            double.class, double.class, double.class,
+                            float.class, float.class, int.class));
+
+            AtomicInteger totalCalls = new AtomicInteger();
+            int targetCount = 220; // Well beyond any 32-entry cap!
+            for (int i = 0; i < targetCount; i++) {
+                ResourceId fnId = ResourceId.parse("bench:frames/f_" + i);
+                MethodHandle bound = MethodHandles.insertArguments(baseMh, 0, totalCalls, 1000 + i);
+                HiddenClassLoader.LoadedClass lc = new HiddenClassLoader.LoadedClass(
+                        ParametricMacroFabricIntegrationTest.class, bound, new byte[0], ConstPool.EMPTY);
+                mgr.runtime().installCompiledSlotForTest(fnId, false, lc, List.of());
+            }
+
+            ResourceIdTemplate tpl = ResourceIdTemplate.tryParse("bench:frames/f_$(id)");
+            assertNotNull(tpl);
+            SemanticToCfgLowerer.DynamicTargetCallDesc desc = new SemanticToCfgLowerer.DynamicTargetCallDesc(
+                    tpl, new int[]{0}, List.of(), List.of(), null, null, null, null, null, null, null);
+
+            JitExecState state = new JitExecState();
+            state.reset(100_000, 100_000, false);
+            state.runtimeHost = mgr;
+            state.matLevel = level;
+
+            // Pass 1 (cold populate) + Pass 2 (hot O(1) string-keyed hit) across all 220 targets
+            for (int pass = 0; pass < 2; pass++) {
+                for (int i = 0; i < targetCount; i++) {
+                    CommandDispatchRuntimeOps.invokeDynamicFunctionCall(
+                            state, level, desc, new Object[]{i}, List.of("id"));
+                    assertTrue(state.lastSuccess);
+                    assertEquals(1000 + i, state.lastResult);
+                }
+            }
+            assertEquals(targetCount * 2, totalCalls.get());
+            assertEquals(targetCount, mgr.dynamicTargetCacheSize(),
+                    "All 220 dynamic targets must be cached with zero 32-entry cap");
+
+            // Injection payload must fail closed without invoking any target
+            int callsBefore = totalCalls.get();
+            CommandDispatchRuntimeOps.invokeDynamicFunctionCall(
+                    state, level, desc, new Object[]{"0 with storage x:y z"}, List.of("id"));
+            assertFalse(state.lastSuccess);
+            assertEquals(callsBefore, totalCalls.get());
+
+            // Reload resets dynamicTargets cache cleanly
+            mgr.onReload(null);
+            assertEquals(0, mgr.dynamicTargetCacheSize(),
+                    "Reload must reset string-keyed dynamic target cache");
+        } finally {
+            ServerJitManager.shutdown(level.stubServer);
+        }
     }
 }

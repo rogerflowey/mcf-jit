@@ -3016,6 +3016,10 @@ public final class SelectorRuntimeOps {
         if (targetName == null || targetName.isEmpty()) return null;
         if ("@s".equals(targetName)) return exec;
         if (targetName.startsWith("@")) {
+            for (int i = 0; i < targetName.length(); i++) {
+                char c = targetName.charAt(i);
+                if (c == '\n' || c == '\r' || c == '\0') return null;
+            }
             try {
                 StringReader reader = new StringReader(targetName);
                 EntitySelector es = new EntitySelectorParser(reader, true).parse();
@@ -3036,6 +3040,10 @@ public final class SelectorRuntimeOps {
     ) {
         if (targetName == null || targetName.isEmpty()) return List.of();
         if (targetName.startsWith("@")) {
+            for (int i = 0; i < targetName.length(); i++) {
+                char c = targetName.charAt(i);
+                if (c == '\n' || c == '\r' || c == '\0') return List.of();
+            }
             try {
                 StringReader reader = new StringReader(targetName);
                 EntitySelector es = new EntitySelectorParser(reader, true).parse();
@@ -3059,12 +3067,20 @@ public final class SelectorRuntimeOps {
     static Entity findByNameOrUuid(ServerLevel level, Entity exec, double x, double y, double z, String nameOrUuid) {
         if (nameOrUuid == null || nameOrUuid.isEmpty()) return null;
         if ("@s".equals(nameOrUuid)) return exec;
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
+        // Fast path: check uuidParse cache BEFORE scanning control chars.
+        // Any cached present UUID is already validated and cannot contain control chars or whitespace.
+        Optional<UUID> cachedUuid = caches.uuidParse.get(nameOrUuid);
+        if (cachedUuid != null && cachedUuid.isPresent()) {
+            return lookupEntityByUuid(level, cachedUuid.get());
+        }
+        // Fail-closed control-char guard on cache miss or cached Optional.empty()
+        // BEFORE parsing UUID, looking up players, or parsing selectors.
         for (int i = 0; i < nameOrUuid.length(); i++) {
             char c = nameOrUuid.charAt(i);
             if (c == '\n' || c == '\r' || c == '\0') return null;
         }
-        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
-        if (nameOrUuid.indexOf('-') > 0) {
+        if (cachedUuid == null && nameOrUuid.indexOf('-') > 0) {
             Optional<UUID> optUuid = caches.uuidParse.computeIfAbsent(nameOrUuid, s -> {
                 try {
                     return Optional.of(UUID.fromString(s));
@@ -3073,25 +3089,14 @@ public final class SelectorRuntimeOps {
                 }
             });
             if (optUuid != null && optUuid.isPresent()) {
-                UUID uuid = optUuid.get();
-                Entity e = level.getEntity(uuid);
-                if (e != null) return e;
-                if (level.getServer() != null) {
-                    for (ServerLevel other : level.getServer().getAllLevels()) {
-                        if (other != level) {
-                            e = other.getEntity(uuid);
-                            if (e != null) return e;
-                        }
-                    }
-                }
-                return null;
+                return lookupEntityByUuid(level, optUuid.get());
             }
         }
-        if (level.getServer() != null && level.getServer().getPlayerList() != null) {
+        if (level != null && level.getServer() != null && level.getServer().getPlayerList() != null) {
             ServerPlayer player = level.getServer().getPlayerList().getPlayerByName(nameOrUuid);
             if (player != null) return player;
         }
-        if (nameOrUuid.startsWith("@")) {
+        if (level != null && nameOrUuid.startsWith("@")) {
             try {
                 StringReader reader = new StringReader(nameOrUuid);
                 EntitySelector es = new EntitySelectorParser(reader, true).parse();
@@ -3101,6 +3106,21 @@ public final class SelectorRuntimeOps {
                 List<? extends Entity> found = es.findEntities(css);
                 return found.isEmpty() ? null : found.get(0);
             } catch (Exception ignored) {}
+        }
+        return null;
+    }
+
+    private static Entity lookupEntityByUuid(ServerLevel level, UUID uuid) {
+        if (level == null || uuid == null) return null;
+        Entity e = level.getEntity(uuid);
+        if (e != null) return e;
+        if (level.getServer() != null) {
+            for (ServerLevel other : level.getServer().getAllLevels()) {
+                if (other != level) {
+                    e = other.getEntity(uuid);
+                    if (e != null) return e;
+                }
+            }
         }
         return null;
     }

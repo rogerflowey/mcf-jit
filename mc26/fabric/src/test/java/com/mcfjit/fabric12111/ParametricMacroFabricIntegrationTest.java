@@ -3,8 +3,10 @@ package com.mcfjit.fabric12111;
 import com.mcfjit.frontend.VanillaCommandPayload;
 import com.mcfjit.frontend.template.TemplateCommandParser;
 import com.mcfjit.frontend.template.TemplateContextChain;
+import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
@@ -25,9 +27,16 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import sun.misc.Unsafe;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -58,9 +67,10 @@ class ParametricMacroFabricIntegrationTest {
         }
     }
 
-    static final class StubServerLevel extends net.minecraft.server.level.ServerLevel {
+    static class StubServerLevel extends net.minecraft.server.level.ServerLevel {
         MinecraftServer stubServer;
         ServerScoreboard stubScoreboard;
+        Map<UUID, net.minecraft.world.entity.Entity> entitiesByUuid;
 
         StubServerLevel() {
             //? if >=26.4 {
@@ -72,8 +82,17 @@ class ParametricMacroFabricIntegrationTest {
 
         @Override public MinecraftServer getServer() { return stubServer; }
         @Override public ServerScoreboard getScoreboard() { return stubScoreboard; }
+        @Override public net.minecraft.world.entity.Entity getEntity(UUID uuid) {
+            return entitiesByUuid != null ? entitiesByUuid.get(uuid) : null;
+        }
         @Override public net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension() {
             return net.minecraft.world.level.Level.OVERWORLD;
+        }
+        @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() {
+            return net.minecraft.world.flag.FeatureFlags.VANILLA_SET;
+        }
+        @Override public net.minecraft.core.RegistryAccess registryAccess() {
+            return net.minecraft.core.RegistryAccess.EMPTY;
         }
     }
 
@@ -225,7 +244,7 @@ class ParametricMacroFabricIntegrationTest {
                                 }))));
 
         CommandSourceStack baseSrc = CommandDispatchRuntimeOps.materializeSource(
-                level, null, 0, 64, 0, 0f, 0f, 0, "minecraft:overworld", CommandResultCallback.EMPTY);
+                level, null, 0, 64, 0, 0f, 0f, 0, CommandResultCallback.EMPTY);
 
         TemplateContextChain<CommandSourceStack> tc = new TemplateCommandParser()
                 .parse(dispatcher, "particle $(n) $(tag)", baseSrc, Mc26ArgUnpacker.forLevel(level))
@@ -241,7 +260,6 @@ class ParametricMacroFabricIntegrationTest {
         state.baseSource = baseSrc;
         state.runtimeHost = mgr;
         state.matLevel = level;
-        state.matDimension = "minecraft:overworld";
 
         List<String> fnParams = List.of("unused", "n", "tag");
         long fastBefore = mgr.macroTemplateFastDispatches();
@@ -300,7 +318,7 @@ class ParametricMacroFabricIntegrationTest {
 
         var level = newStubLevel();
         CommandSourceStack src = CommandDispatchRuntimeOps.materializeSource(
-                level, null, 0, 64, 0, 0f, 0f, 0, "minecraft:overworld", CommandResultCallback.EMPTY);
+                level, null, 0, 64, 0, 0f, 0f, 0, CommandResultCallback.EMPTY);
 
         ContextChain<CommandSourceStack> sayChain =
                 ContextChain.tryFlatten(disp.parse("say a function b", src).getContext().build("say a function b")).orElseThrow();
@@ -315,5 +333,113 @@ class ParametricMacroFabricIntegrationTest {
         assertTrue(Mc26FunctionLifter.chainCallsFunction(fnChain));
         assertTrue(Mc26FunctionLifter.chainCallsFunction(execFnChain));
         assertTrue(Mc26FunctionLifter.chainCallsFunction(execIfFnChain));
+    }
+
+    private static void dynTargetBody(
+            AtomicInteger calls, int retVal,
+            JitExecState state, net.minecraft.server.level.ServerLevel level, net.minecraft.world.entity.Entity exec,
+            double x, double y, double z, float yaw, float pitch, int ctxFlags
+    ) {
+        calls.incrementAndGet();
+        state.hasReturned = true;
+        state.returnSuccess = true;
+        state.returnValue = retVal;
+    }
+
+    @Test
+    void hotPathFix2_findByNameOrUuidCacheFastPathAndControlCharFailClosed() {
+        var level = newStubLevel();
+        level.entitiesByUuid = new HashMap<>();
+        ServerJitManager mgr = ServerJitManager.getOrCreate(level.stubServer);
+        try {
+            UUID targetUuid = UUID.fromString("12345678-1234-4321-abcd-0123456789ef");
+            net.minecraft.world.entity.Entity dummyEntity = alloc(net.minecraft.world.entity.Marker.class);
+            level.entitiesByUuid.put(targetUuid, dummyEntity);
+
+            assertSame(dummyEntity, SelectorRuntimeOps.findByNameOrUuid(level, targetUuid.toString()));
+            assertTrue(mgr.caches().uuidParse.get(targetUuid.toString()).isPresent());
+            assertSame(dummyEntity, SelectorRuntimeOps.findByNameOrUuid(level, targetUuid.toString()));
+
+            for (String evil : List.of(
+                    targetUuid + "\nsay pwn",
+                    targetUuid + "\rsay pwn",
+                    targetUuid + "\0",
+                    "Steve\n",
+                    "Alex\r",
+                    "Bot\0",
+                    "@e[limit=1]\n",
+                    "@e[limit=1]\r",
+                    "@e[limit=1]\0")) {
+                assertNull(SelectorRuntimeOps.findByNameOrUuid(level, evil),
+                        "Control-char entity lookup must fail closed: " + evil);
+                assertNull(mgr.caches().uuidParse.get(evil),
+                        "Control-char input must never pollute uuidParse cache");
+            }
+
+            String preCachedEvil = "bad-name\ninjected";
+            mgr.caches().uuidParse.put(preCachedEvil, Optional.empty());
+            assertNull(SelectorRuntimeOps.findByNameOrUuid(level, preCachedEvil));
+        } finally {
+            ServerJitManager.shutdown(level.stubServer);
+        }
+    }
+
+    @Test
+    void hotPathFix3_dynamicFunctionDispatchCaches220TargetsInO1AndResetsOnReload() throws Throwable {
+        var level = newStubLevel();
+        ServerJitManager mgr = ServerJitManager.getOrCreate(level.stubServer);
+        try {
+            MethodHandle baseMh = MethodHandles.lookup().findStatic(
+                    ParametricMacroFabricIntegrationTest.class, "dynTargetBody",
+                    MethodType.methodType(void.class, AtomicInteger.class, int.class,
+                            JitExecState.class, net.minecraft.server.level.ServerLevel.class,
+                            net.minecraft.world.entity.Entity.class,
+                            double.class, double.class, double.class,
+                            float.class, float.class, int.class));
+
+            AtomicInteger totalCalls = new AtomicInteger();
+            int targetCount = 220;
+            for (int i = 0; i < targetCount; i++) {
+                ResourceId fnId = ResourceId.parse("bench:frames/f_" + i);
+                MethodHandle bound = MethodHandles.insertArguments(baseMh, 0, totalCalls, 1000 + i);
+                HiddenClassLoader.LoadedClass lc = new HiddenClassLoader.LoadedClass(
+                        ParametricMacroFabricIntegrationTest.class, bound, new byte[0], ConstPool.EMPTY);
+                mgr.runtime().installCompiledSlotForTest(fnId, false, lc, List.of());
+            }
+
+            ResourceIdTemplate tpl = ResourceIdTemplate.tryParse("bench:frames/f_$(id)");
+            assertNotNull(tpl);
+            SemanticToCfgLowerer.DynamicTargetCallDesc desc = new SemanticToCfgLowerer.DynamicTargetCallDesc(
+                    tpl, new int[]{0}, List.of(), List.of(), null, null, null, null, null, null, null);
+
+            JitExecState state = new JitExecState();
+            state.reset(100_000, 100_000, false);
+            state.runtimeHost = mgr;
+            state.matLevel = level;
+
+            for (int pass = 0; pass < 2; pass++) {
+                for (int i = 0; i < targetCount; i++) {
+                    CommandDispatchRuntimeOps.invokeDynamicFunctionCall(
+                            state, level, desc, new Object[]{i}, List.of("id"));
+                    assertTrue(state.lastSuccess);
+                    assertEquals(1000 + i, state.lastResult);
+                }
+            }
+            assertEquals(targetCount * 2, totalCalls.get());
+            assertEquals(targetCount, mgr.dynamicTargetCacheSize(),
+                    "All 220 dynamic targets must be cached with zero 32-entry cap");
+
+            int callsBefore = totalCalls.get();
+            CommandDispatchRuntimeOps.invokeDynamicFunctionCall(
+                    state, level, desc, new Object[]{"0 with storage x:y z"}, List.of("id"));
+            assertFalse(state.lastSuccess);
+            assertEquals(callsBefore, totalCalls.get());
+
+            mgr.onReload(null);
+            assertEquals(0, mgr.dynamicTargetCacheSize(),
+                    "Reload must reset string-keyed dynamic target cache");
+        } finally {
+            ServerJitManager.shutdown(level.stubServer);
+        }
     }
 }

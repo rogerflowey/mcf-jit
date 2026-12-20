@@ -363,6 +363,25 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         return cs.macroParams();
     }
 
+    /**
+     * Returns the live {@link FunctionSlot} for {@code fnId} if it is currently compiled
+     * ({@link Tier#TIER_1_COMPILED} or {@link Tier#TIER_2_SPECIALIZED}) in the active generation,
+     * or {@code null} otherwise.
+     */
+    public FunctionSlot getCompiledSlot(ResourceId fnId, boolean isMacro) {
+        if (fnId == null || closed) return null;
+        CompilationGeneration<L, E> gen = this.activeGeneration;
+        if (gen.switchPoint().hasBeenInvalidated()) return null;
+        FunctionSlot slot = (isMacro ? macroSlots : plainSlots).get(fnId);
+        if (slot == null) return null;
+        Tier cur = slot.tier.get();
+        if (cur != Tier.TIER_1_COMPILED && cur != Tier.TIER_2_SPECIALIZED) return null;
+        CompiledSlotState cs = slot.compiledState;
+        return (cs != null
+                && cs.generationId() == gen.generationId()
+                && !hasObjectiveChangedSince(cs.assumedDummyObjectives(), cs.objSnapStamp())) ? slot : null;
+    }
+
     void setAsyncCompileTestHook(Runnable hook) { this.asyncCompileTestHook = hook; }
     void setSyncCompileTestHook(Runnable hook) { this.syncCompileTestHook = hook; }
     void setBeforeAsyncSubmitTestHook(Runnable hook) { this.beforeAsyncSubmitTestHook = hook; }
@@ -561,6 +580,78 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             Object[] macroArgs
     ) {
         return tryExecuteInternal(fnId, true, state, level, executor, x, y, z, yaw, pitch, ctxFlags, macroArgs, true);
+    }
+
+    /**
+     * Direct lock-free execution of an already-resolved compiled {@link FunctionSlot}, skipping
+     * {@code ConcurrentHashMap<ResourceId, FunctionSlot>} lookups on hot indirect/dynamic dispatch.
+     * Returns {@link ExecOutcome#PRE_EXEC_FALLBACK} immediately if the slot is not compiled for
+     * the active generation or has been invalidated/deoptimized.
+     */
+    public ExecOutcome tryExecuteCompiledSlot(
+            FunctionSlot slot,
+            JitExecState state,
+            L level,
+            E executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            Object[] macroArgs,
+            boolean argsPrevalidated
+    ) {
+        if (!enabled || closed || slot == null || state == null) {
+            return ExecOutcome.PRE_EXEC_FALLBACK;
+        }
+        CompilationGeneration<L, E> gen = this.activeGeneration;
+        if (gen.switchPoint().hasBeenInvalidated()) {
+            return ExecOutcome.PRE_EXEC_FALLBACK;
+        }
+        Tier cur = slot.tier.get();
+        if (cur != Tier.TIER_1_COMPILED && cur != Tier.TIER_2_SPECIALIZED) {
+            return ExecOutcome.PRE_EXEC_FALLBACK;
+        }
+        CompiledSlotState compiled = slot.compiledState;
+        if (compiled == null
+                || compiled.generationId() != gen.generationId()
+                || hasObjectiveChangedSince(compiled.assumedDummyObjectives(), compiled.objSnapStamp())
+                || this.activeGeneration.generationId() != gen.generationId()) {
+            return ExecOutcome.PRE_EXEC_FALLBACK;
+        }
+        if (slot.isMacro) {
+            if (macroArgs == null) {
+                return ExecOutcome.PRE_EXEC_FALLBACK;
+            }
+            if (!(argsPrevalidated && macroArgs.length == compiled.macroParams().size())
+                    && !gen.provider().validateMacroArgs(compiled.macroParams(), macroArgs)) {
+                return ExecOutcome.PRE_EXEC_FALLBACK;
+            }
+        }
+        if (state.remainingQuota <= 0) {
+            return ExecOutcome.EXECUTED_OK;
+        }
+        if (state.runtimeHost == null) {
+            state.runtimeHost = this;
+        }
+        int savedDepth = state.callDepth;
+        try {
+            if (slot.isMacro) {
+                compiled.erasedEntryHandle().invokeExact(
+                        state, (Object) level, (Object) executor, x, y, z, yaw, pitch, ctxFlags, macroArgs);
+            } else {
+                compiled.erasedEntryHandle().invokeExact(
+                        state, (Object) level, (Object) executor, x, y, z, yaw, pitch, ctxFlags);
+            }
+            return ExecOutcome.EXECUTED_OK;
+        } catch (VirtualMachineError vme) {
+            throw vme;
+        } catch (Throwable t) {
+            executionFailures.incrementAndGet();
+            invalidateFailedSlot(slot, gen.generationId());
+            listener.onExecutionFailed(slot.id, gen.generationId(), t);
+            return ExecOutcome.MID_EXEC_FAILED;
+        } finally {
+            state.callDepth = savedDepth;
+        }
     }
 
     /**
