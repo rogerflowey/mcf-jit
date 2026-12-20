@@ -96,4 +96,106 @@ class MacroInlineCacheTest {
         assertNull(cache.lookupTuple(new Object[]{k0}, "P"));
         assertEquals("one-arg", cache.lookup1(k0, "P"));
     }
+
+    @Test
+    void twoWaySetAssociativityEliminatesSinglePairCollisionsAndPreservesPerms() {
+        assertEquals(64, MacroInlineCache.CAPACITY);
+        assertEquals(32, MacroInlineCache.SETS);
+        assertEquals(2, MacroInlineCache.WAYS);
+
+        MacroInlineCache cache = new MacroInlineCache();
+        // Find two distinct keys that map to the EXACT same set index
+        String kA = "key_0";
+        int targetSet = MacroInlineCache.bucket1(kA);
+        String kB = null;
+        String kC = null;
+        for (int i = 1; i < 10_000; i++) {
+            String candidate = "key_" + i;
+            if (MacroInlineCache.bucket1(candidate) == targetSet) {
+                if (kB == null) kB = candidate;
+                else {
+                    kC = candidate;
+                    break;
+                }
+            }
+        }
+        assertNotNull(kB);
+        assertNotNull(kC);
+
+        // Both colliding keys coexist cleanly in the 2 ways of the same set!
+        cache.put1(kA, "GM", "valA");
+        cache.put1(kB, "GM", "valB");
+        assertEquals("valA", cache.lookup1(kA, "GM"), "2-way set must keep first key alive on single collision");
+        assertEquals("valB", cache.lookup1(kB, "GM"));
+        assertNull(cache.lookup1(kA, "USER"), "Permission isolation must hold across both ways");
+        assertNull(cache.lookup1(kB, "USER"));
+
+        // Updating kA in-place must NOT evict kB!
+        cache.put1(kA, "GM", "valA2");
+        assertEquals("valA2", cache.lookup1(kA, "GM"));
+        assertEquals("valB", cache.lookup1(kB, "GM"));
+
+        // 3rd key in the same set evicts the older way (kB) while preserving MRU way (kA)
+        cache.put1(kC, "GM", "valC");
+        assertEquals("valC", cache.lookup1(kC, "GM"));
+        assertEquals("valA2", cache.lookup1(kA, "GM"));
+        assertNull(cache.lookup1(kB, "GM"));
+
+        // 0-arg set 0 also holds two distinct permission levels simultaneously!
+        cache.put0("GM", "zero-gm");
+        cache.put0("USER", "zero-user");
+        assertEquals("zero-gm", cache.lookup0("GM"));
+        assertEquals("zero-user", cache.lookup0("USER"));
+    }
+
+    @Test
+    void megamorphicDetectionTripsAtThresholdAndClearsSlots() {
+        MacroInlineCache cache = new MacroInlineCache();
+        cache.put1("hot", "GM", "payload");
+        assertFalse(cache.isMegamorphic());
+
+        // 63 misses with 0 hits -> not yet megamorphic (< 64)
+        for (int i = 0; i < 63; i++) {
+            cache.recordMiss();
+        }
+        assertFalse(cache.isMegamorphic());
+        assertEquals("payload", cache.lookup1("hot", "GM"));
+
+        // 64th miss with >50% miss rate -> trips megamorphic and drops cached slots!
+        cache.recordMiss();
+        assertTrue(cache.isMegamorphic());
+        assertEquals(64, cache.misses());
+        assertNull(cache.lookup1("hot", "GM"), "Transition to megamorphic must release retained entries");
+
+        // Clear resets megamorphic state
+        cache.clear();
+        assertFalse(cache.isMegamorphic());
+        assertEquals(0, cache.hits());
+        assertEquals(0, cache.misses());
+
+        // High hit rate (>50% hits) does NOT trip megamorphic even after 64 misses!
+        for (int i = 0; i < 100; i++) {
+            cache.recordHit();
+        }
+        for (int i = 0; i < 64; i++) {
+            cache.recordMiss();
+        }
+        assertFalse(cache.isMegamorphic(), "64 misses with 100 hits (<50% miss rate) must NOT trip megamorphic");
+    }
+
+    @Test
+    void negativeSentinelCachingRespectsPermissionIsolation() {
+        MacroInlineCache cache = new MacroInlineCache();
+        assertTrue(MacroInlineCache.isNegative(MacroInlineCache.NEGATIVE_SENTINEL));
+        assertFalse(MacroInlineCache.isNegative(null));
+        assertFalse(MacroInlineCache.isNegative("valid"));
+
+        cache.put1("bad_cmd 1", "USER", MacroInlineCache.NEGATIVE_SENTINEL);
+        Object hitUser = cache.lookup1("bad_cmd 1", "USER");
+        assertSame(MacroInlineCache.NEGATIVE_SENTINEL, hitUser);
+        assertTrue(MacroInlineCache.isNegative(hitUser));
+
+        // Different permission key must NOT receive the cached negative sentinel
+        assertNull(cache.lookup1("bad_cmd 1", "GM"));
+    }
 }

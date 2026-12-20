@@ -379,7 +379,9 @@ class Mc26AuditFixesRegressionTest {
         ParseResults<CommandSourceStack> parsed = dispatcher.parse("probe_ctx", baseSource);
         ContextChain<CommandSourceStack> chain = ContextChain.tryFlatten(parsed.getContext().build("probe_ctx")).orElseThrow();
         BuildContexts.Unbound<CommandSourceStack> unbound = new BuildContexts.Unbound<>("probe_ctx", chain);
-        VanillaCommandPayload payload = VanillaCommandPayload.forPlain(unbound, chain, "probe_ctx");
+        // Pass opaque UnboundEntryAction payload (no single-stage direct-leaf chain bypass) to exercise
+        // lazy owned ExecutionContext acquisition, active mount, idle unmount, and releaseState drain!
+        VanillaCommandPayload payload = VanillaCommandPayload.forPlain(unbound, null, "probe_ctx");
 
         assertNull(ServerJitManager.currentVanillaExecutionContext());
 

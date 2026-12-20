@@ -442,11 +442,16 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
 
     public void releaseState(JitExecState state) {
         if (state == null) return;
-        state.scrub();
-        if (closed || config.statePoolMaxSize() <= 0) return;
+        if (closed || config.statePoolMaxSize() <= 0) {
+            state.releaseAll();
+            return;
+        }
         ArrayDeque<JitExecState> pool = statePool.get();
         if (pool.size() < config.statePoolMaxSize()) {
+            state.scrub();
             pool.addFirst(state);
+        } else {
+            state.releaseAll();
         }
     }
 

@@ -11,37 +11,66 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 
 /**
- * Bounded per-callsite polymorphic inline cache (IC) for structural/keyword macros such as
- * {@code $scoreboard players $(op) @s obj $(val)} or {@code $$(cmd) @s ...} (ADR-1 &amp; ADR-7).
+ * Stage 1 bounded per-callsite polymorphic inline cache (IC) for structural/keyword macros such as
+ * {@code $scoreboard players $(op) @s obj $(val)} or {@code $$(cmd) @s ...} (ADR-1, ADR-7, Battle C3).
  * <p>
  * Substitutes ONLY the structural variable(s) (preserving all value variables like {@code $(val)}),
  * parses the specialized template with {@link TemplateCommandParser}, and caches the resulting
- * {@link TemplateContextChain} in a strictly bounded LRU table (default capacity {@code 8}).
+ * {@link TemplateContextChain} in a strictly bounded LRU table (default capacity {@code 32}).
+ * <p>
+ * Battle C3 lock-free fast path: when {@code structuralVariables.size() == 1} (the dominant case),
+ * cache hits probe an immutable volatile snapshot array ({@link #fastSnapshot}) with ZERO
+ * {@code ArrayList}, ZERO {@code LinkedHashMap}, ZERO {@code List.copyOf}, ZERO {@code CacheKey},
+ * and ZERO {@code synchronized} contention!
  * <p>
  * Negative results (unspecializable structural keys) are also cached within the same bounded table
  * so repeated calls with unsupported structural variants do not re-run backtracking.
  */
 public final class PolymorphicMacroCache<S> {
 
-    public static final int DEFAULT_MAX_ENTRIES = 8;
+    public static final int DEFAULT_MAX_ENTRIES = 32;
     private static final int MAX_STRUCTURAL_VALUE_LEN = 128;
+
+    private static final AtomicLongFieldUpdater<PolymorphicMacroCache> FAST_HITS_UPDATER =
+            AtomicLongFieldUpdater.newUpdater(PolymorphicMacroCache.class, "fastHits");
 
     private final RootCommandNode<S> root;
     private final StringTemplateParser.ParsedTemplate baseTemplate;
     private final List<String> structuralVariables;
+    /** Non-null when {@code structuralVariables.size() == 1}, enabling lock-free zero-alloc hit probes. */
+    private final String singleStructuralVar;
     private final TemplateCommandParser parser;
     private final int maxEntries;
 
-    // Strictly bounded LRU cache guarded by monitor lock (maxEntries <= 8 -> tiny, zero unbounded growth).
+    // Strictly bounded LRU cache guarded by monitor lock (maxEntries <= 32 -> tiny, zero unbounded growth).
     // Keyed by (permissionKey, structuralValues) to prevent cross-permission cache poisoning!
     private final LinkedHashMap<CacheKey, CacheEntry<S>> cache;
+    /** Immutable lock-free snapshot (newest-first) for the common 1-structural-variable case. */
+    private volatile SingleEntry<S>[] fastSnapshot;
+    private volatile long fastHits = 0L;
     private long hits = 0L;
     private long misses = 0L;
 
     private record CacheKey(Object permissionKey, List<String> structuralValues) {}
     private record CacheEntry<S>(TemplateContextChain<S> chain) {}
+
+    private static final class SingleEntry<S> {
+        final Object permKey;
+        final String value;
+        final TemplateContextChain<S> chain; // null => cached negative entry
+
+        SingleEntry(Object permKey, String value, TemplateContextChain<S> chain) {
+            this.permKey = permKey;
+            this.value = value;
+            this.chain = chain;
+        }
+    }
+
+    @SuppressWarnings("rawtypes")
+    private static final SingleEntry[] EMPTY_SINGLE_SNAPSHOT = new SingleEntry[0];
 
     public PolymorphicMacroCache(
             CommandDispatcher<S> dispatcher,
@@ -54,6 +83,7 @@ public final class PolymorphicMacroCache<S> {
                 rawTemplate, structuralVariables, parser, maxEntries);
     }
 
+    @SuppressWarnings("unchecked")
     public PolymorphicMacroCache(
             RootCommandNode<S> root,
             String rawTemplate,
@@ -67,17 +97,19 @@ public final class PolymorphicMacroCache<S> {
         if (this.structuralVariables.isEmpty()) {
             throw new IllegalArgumentException("structuralVariables must not be empty");
         }
+        this.singleStructuralVar = this.structuralVariables.size() == 1 ? this.structuralVariables.get(0) : null;
         this.parser = Objects.requireNonNull(parser, "parser");
         if (maxEntries < 1) {
             throw new IllegalArgumentException("maxEntries must be >= 1");
         }
         this.maxEntries = maxEntries;
-        this.cache = new LinkedHashMap<>(Math.min(maxEntries, 16), 0.75f, true) {
+        this.cache = new LinkedHashMap<>(Math.min(maxEntries, 32), 0.75f, true) {
             @Override
             protected boolean removeEldestEntry(Map.Entry<CacheKey, CacheEntry<S>> eldest) {
                 return size() > PolymorphicMacroCache.this.maxEntries;
             }
         };
+        this.fastSnapshot = (SingleEntry<S>[]) EMPTY_SINGLE_SNAPSHOT;
     }
 
     /**
@@ -110,11 +142,12 @@ public final class PolymorphicMacroCache<S> {
     }
 
     public List<String> structuralVariables() { return structuralVariables; }
+    public boolean isSingleStructuralVariable() { return singleStructuralVar != null; }
     public String rawTemplate() { return baseTemplate.rawTemplate(); }
     public int maxEntries() { return maxEntries; }
 
     public synchronized int size() { return cache.size(); }
-    public synchronized long hits() { return hits; }
+    public synchronized long hits() { return hits + fastHits; }
     public synchronized long misses() { return misses; }
 
     /** Pre-resolves structural variable slot indices against {@code fnParamNames} once. */
@@ -128,6 +161,46 @@ public final class PolymorphicMacroCache<S> {
     }
 
     /**
+     * Zero-{@code Optional}, zero-{@code Map}, lock-free indexed lookup/specialization keyed strictly
+     * by structural variables (and permission key). Returns {@code null} when unspecializable.
+     */
+    public TemplateContextChain<S> lookupOrSpecializeChainIndexed(
+            Object[] macroArgs,
+            int[] structuralParamSlots,
+            S compileSource,
+            McArgUnpacker unpacker,
+            Object permissionKey
+    ) {
+        Objects.requireNonNull(unpacker, "unpacker");
+        if (macroArgs == null || structuralParamSlots == null
+                || structuralParamSlots.length != structuralVariables.size()) {
+            return null;
+        }
+        if (singleStructuralVar != null) {
+            int slot = structuralParamSlots[0];
+            if (slot < 0 || slot >= macroArgs.length) return null;
+            Object raw = macroArgs[slot];
+            if (raw == null) return null;
+            return lookupOrSpecializeSingle(raw, compileSource, unpacker, permissionKey);
+        }
+
+        int n = structuralVariables.size();
+        List<String> values = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            int slot = structuralParamSlots[i];
+            if (slot < 0 || slot >= macroArgs.length) return null;
+            Object raw = macroArgs[slot];
+            if (raw == null) return null;
+            String val = unpacker.stringifyVanillaTag(raw);
+            if (!isSafeStructuralValue(val)) {
+                return null;
+            }
+            values.add(val);
+        }
+        return lookupOrSpecializeMulti(values, compileSource, unpacker, permissionKey);
+    }
+
+    /**
      * Zero-{@code MacroArgMapView} indexed lookup/specialization keyed strictly by structural variables
      * only (never by high-cardinality data variables).
      */
@@ -138,53 +211,180 @@ public final class PolymorphicMacroCache<S> {
             McArgUnpacker unpacker,
             Object permissionKey
     ) {
-        Objects.requireNonNull(unpacker, "unpacker");
-        if (macroArgs == null || structuralParamSlots == null
-                || structuralParamSlots.length != structuralVariables.size()) {
-            return Optional.empty();
+        return Optional.ofNullable(lookupOrSpecializeChainIndexed(
+                macroArgs, structuralParamSlots, compileSource, unpacker, permissionKey));
+    }
+
+    /**
+     * Lock-free zero-allocation single-structural-variable hit path + synchronized miss specialization.
+     */
+    private TemplateContextChain<S> lookupOrSpecializeSingle(
+            Object raw,
+            S compileSource,
+            McArgUnpacker unpacker,
+            Object permissionKey
+    ) {
+        String val = (raw instanceof String s) ? s : unpacker.stringifyVanillaTag(raw);
+        if (!isSafeStructuralValue(val)) {
+            return null;
         }
-        int n = structuralVariables.size();
-        List<String> values = new ArrayList<>(n);
-        for (int i = 0; i < n; i++) {
-            int slot = structuralParamSlots[i];
-            if (slot < 0 || slot >= macroArgs.length) return Optional.empty();
-            Object raw = macroArgs[slot];
-            if (raw == null) return Optional.empty();
-            String val = unpacker.stringifyVanillaTag(raw);
-            if (!isSafeStructuralValue(val)) {
-                return Optional.empty();
+        Object effPermKey = resolvePermKey(permissionKey, compileSource, unpacker);
+
+        // Lock-free probe over volatile immutable snapshot (ZERO ArrayList/LinkedHashMap/CacheKey/synchronized!)
+        SingleEntry<S>[] snap = this.fastSnapshot;
+        for (int i = 0, len = snap.length; i < len; i++) {
+            SingleEntry<S> e = snap[i];
+            if (val.equals(e.value) && Objects.equals(effPermKey, e.permKey)) {
+                FAST_HITS_UPDATER.lazySet(this, this.fastHits + 1L);
+                return e.chain;
             }
-            values.add(val);
         }
-        Object effPermKey = permissionKey != null
-                ? permissionKey
-                : unpacker.permissionCacheKey(compileSource);
-        if (effPermKey == null) {
-            effPermKey = defaultPermissionKey(compileSource);
+
+        CacheKey cacheKey = new CacheKey(effPermKey, List.of(val));
+        synchronized (this) {
+            CacheEntry<S> existing = cache.get(cacheKey);
+            if (existing != null) {
+                hits++;
+                rebuildFastSnapshotLocked();
+                return existing.chain();
+            }
+            misses++;
         }
+
+        String specializedTemplate = baseTemplate.substitutePartial(Map.of(singleStructuralVar, val));
+        Optional<TemplateContextChain<S>> parsed = parser.parse(root, specializedTemplate, compileSource, unpacker);
+        TemplateContextChain<S> result = parsed.orElse(null);
+        CacheEntry<S> entry = new CacheEntry<>(result);
+
+        synchronized (this) {
+            cache.putIfAbsent(cacheKey, entry);
+            rebuildFastSnapshotLocked();
+        }
+        return result;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void rebuildFastSnapshotLocked() {
+        int n = cache.size();
+        if (n == 0) {
+            this.fastSnapshot = (SingleEntry<S>[]) EMPTY_SINGLE_SNAPSHOT;
+            return;
+        }
+        // LinkedHashMap iteration order is oldest -> newest; store newest -> oldest so hot entries hit at index 0!
+        SingleEntry<S>[] next = new SingleEntry[n];
+        int idx = n - 1;
+        for (Map.Entry<CacheKey, CacheEntry<S>> e : cache.entrySet()) {
+            CacheKey k = e.getKey();
+            next[idx--] = new SingleEntry<>(k.permissionKey(), k.structuralValues().get(0), e.getValue().chain());
+        }
+        this.fastSnapshot = next;
+    }
+
+    private TemplateContextChain<S> lookupOrSpecializeMulti(
+            List<String> values,
+            S compileSource,
+            McArgUnpacker unpacker,
+            Object permissionKey
+    ) {
+        Object effPermKey = resolvePermKey(permissionKey, compileSource, unpacker);
         CacheKey cacheKey = new CacheKey(effPermKey, List.copyOf(values));
 
         synchronized (this) {
             CacheEntry<S> existing = cache.get(cacheKey);
             if (existing != null) {
                 hits++;
-                return Optional.ofNullable(existing.chain());
+                return existing.chain();
             }
             misses++;
         }
 
+        int n = structuralVariables.size();
         Map<String, String> subst = new LinkedHashMap<>(n);
         for (int i = 0; i < n; i++) {
             subst.put(structuralVariables.get(i), values.get(i));
         }
         String specializedTemplate = baseTemplate.substitutePartial(subst);
         Optional<TemplateContextChain<S>> parsed = parser.parse(root, specializedTemplate, compileSource, unpacker);
-        CacheEntry<S> entry = new CacheEntry<>(parsed.orElse(null));
+        TemplateContextChain<S> result = parsed.orElse(null);
+        CacheEntry<S> entry = new CacheEntry<>(result);
 
         synchronized (this) {
             cache.putIfAbsent(cacheKey, entry);
         }
-        return parsed;
+        return result;
+    }
+
+    private Object resolvePermKey(Object permissionKey, S compileSource, McArgUnpacker unpacker) {
+        Object effPermKey = permissionKey != null
+                ? permissionKey
+                : unpacker.permissionCacheKey(compileSource);
+        return effPermKey != null ? effPermKey : defaultPermissionKey(compileSource);
+    }
+
+    /**
+     * Zero-{@code Optional} lookup/specialization from a named {@link Map}. Returns {@code null}
+     * if unspecializable or missing structural variables.
+     */
+    public TemplateContextChain<S> lookupOrSpecializeChain(
+            Map<String, Object> macroArgs,
+            S compileSource,
+            McArgUnpacker unpacker,
+            Object permissionKey
+    ) {
+        Objects.requireNonNull(unpacker, "unpacker");
+        if (macroArgs == null) return null;
+        if (singleStructuralVar != null) {
+            Object raw = macroArgs.get(singleStructuralVar);
+            if (raw == null) return null;
+            return lookupOrSpecializeSingle(raw, compileSource, unpacker, permissionKey);
+        }
+        int n = structuralVariables.size();
+        List<String> values = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            Object raw = macroArgs.get(structuralVariables.get(i));
+            if (raw == null) return null;
+            String val = unpacker.stringifyVanillaTag(raw);
+            if (!isSafeStructuralValue(val)) {
+                return null;
+            }
+            values.add(val);
+        }
+        return lookupOrSpecializeMulti(values, compileSource, unpacker, permissionKey);
+    }
+
+    /**
+     * Zero-{@code Map} array overload accepting positional {@code macroArgs} and {@code fnParams}.
+     */
+    public TemplateContextChain<S> lookupOrSpecializeChain(
+            Object[] macroArgs,
+            List<String> fnParams,
+            S compileSource,
+            McArgUnpacker unpacker,
+            Object permissionKey
+    ) {
+        Objects.requireNonNull(unpacker, "unpacker");
+        if (macroArgs == null || fnParams == null) return null;
+        if (singleStructuralVar != null) {
+            int slot = fnParams.indexOf(singleStructuralVar);
+            if (slot < 0 || slot >= macroArgs.length) return null;
+            Object raw = macroArgs[slot];
+            if (raw == null) return null;
+            return lookupOrSpecializeSingle(raw, compileSource, unpacker, permissionKey);
+        }
+        int n = structuralVariables.size();
+        List<String> values = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            int slot = fnParams.indexOf(structuralVariables.get(i));
+            if (slot < 0 || slot >= macroArgs.length) return null;
+            Object raw = macroArgs[slot];
+            if (raw == null) return null;
+            String val = unpacker.stringifyVanillaTag(raw);
+            if (!isSafeStructuralValue(val)) {
+                return null;
+            }
+            values.add(val);
+        }
+        return lookupOrSpecializeMulti(values, compileSource, unpacker, permissionKey);
     }
 
     /**
@@ -210,47 +410,7 @@ public final class PolymorphicMacroCache<S> {
             McArgUnpacker unpacker,
             Object permissionKey
     ) {
-        Objects.requireNonNull(unpacker, "unpacker");
-        if (macroArgs == null) return Optional.empty();
-
-        List<String> values = new ArrayList<>(structuralVariables.size());
-        Map<String, String> subst = new LinkedHashMap<>(structuralVariables.size());
-        for (String varName : structuralVariables) {
-            Object raw = macroArgs.get(varName);
-            if (raw == null) return Optional.empty();
-            String val = unpacker.stringifyVanillaTag(raw);
-            if (!isSafeStructuralValue(val)) {
-                return Optional.empty();
-            }
-            values.add(val);
-            subst.put(varName, val);
-        }
-        Object effPermKey = permissionKey != null
-                ? permissionKey
-                : (unpacker != null ? unpacker.permissionCacheKey(compileSource) : null);
-        if (effPermKey == null) {
-            effPermKey = defaultPermissionKey(compileSource);
-        }
-        CacheKey cacheKey = new CacheKey(effPermKey, List.copyOf(values));
-
-        synchronized (this) {
-            CacheEntry<S> existing = cache.get(cacheKey);
-            if (existing != null) {
-                hits++;
-                return Optional.ofNullable(existing.chain());
-            }
-            misses++;
-        }
-
-        // Specialize outside the cache lock (TemplateCommandParser is read-only over Brigadier root).
-        String specializedTemplate = baseTemplate.substitutePartial(subst);
-        Optional<TemplateContextChain<S>> parsed = parser.parse(root, specializedTemplate, compileSource, unpacker);
-        CacheEntry<S> entry = new CacheEntry<>(parsed.orElse(null));
-
-        synchronized (this) {
-            cache.putIfAbsent(cacheKey, entry);
-        }
-        return parsed;
+        return Optional.ofNullable(lookupOrSpecializeChain(macroArgs, compileSource, unpacker, permissionKey));
     }
 
     /**
@@ -271,8 +431,24 @@ public final class PolymorphicMacroCache<S> {
             McArgUnpacker unpacker,
             Object permissionKey
     ) {
-        Optional<TemplateContextChain<S>> specialized = lookupOrSpecialize(macroArgs, source, unpacker, permissionKey);
-        return specialized.map(chain -> chain.instantiate(source, macroArgs, unpacker)).orElse(null);
+        TemplateContextChain<S> specialized = lookupOrSpecializeChain(macroArgs, source, unpacker, permissionKey);
+        return specialized != null ? specialized.instantiate(source, macroArgs, unpacker) : null;
+    }
+
+    /**
+     * Zero-{@code Map} array overload combining {@link #lookupOrSpecializeChain(Object[], List, Object, McArgUnpacker, Object)}
+     * + {@link TemplateContextChain.BoundTemplate#instantiateIndexed}.
+     */
+    public ContextChain<S> instantiate(
+            S source,
+            Object[] macroArgs,
+            List<String> fnParams,
+            McArgUnpacker unpacker,
+            Object permissionKey
+    ) {
+        TemplateContextChain<S> specialized = lookupOrSpecializeChain(macroArgs, fnParams, source, unpacker, permissionKey);
+        if (specialized == null) return null;
+        return specialized.bindToParams(fnParams).instantiateIndexed(source, macroArgs, unpacker);
     }
 
     private static Object defaultPermissionKey(Object source) {

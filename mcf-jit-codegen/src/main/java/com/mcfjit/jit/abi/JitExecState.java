@@ -10,6 +10,17 @@ import com.mcfjit.ir.model.AnchorKind;
 public final class JitExecState {
 
     /**
+     * Optional contract for adapter-owned reusable callback / frame-control objects stored in
+     * {@link #reusableResultCallback} or {@link #reusableFrameControl} that can reset all
+     * transient execution references in place when {@link #scrub()} returns this state to the pool
+     * (Battle C2), avoiding per-call reallocation of wrapper + lambda + cached {@code Frame} objects
+     * while strictly upholding ADR-7's zero retained world/entity/server/ExecutionContext invariant.
+     */
+    public interface ResettableCallback {
+        void resetForPool();
+    }
+
+    /**
      * Default safe JVM call-stack depth before non-tail function calls trampoline onto
      * the shared heap-backed execution queue (ADR-3), eliminating {@link StackOverflowError}
      * up to the full 65,536 command quota.
@@ -169,8 +180,16 @@ public final class JitExecState {
         this.baseSource = null;
         this.executionContext = null;
         this.lootContext = null;
-        this.reusableResultCallback = null;
-        this.reusableFrameControl = null;
+        if (this.reusableResultCallback instanceof ResettableCallback rc) {
+            rc.resetForPool();
+        } else {
+            this.reusableResultCallback = null;
+        }
+        if (this.reusableFrameControl instanceof ResettableCallback rc) {
+            rc.resetForPool();
+        } else {
+            this.reusableFrameControl = null;
+        }
         this.cachedCssX = 0;
         this.cachedCssY = 0;
         this.cachedCssZ = 0;
@@ -206,8 +225,26 @@ public final class JitExecState {
         this.baseSource = null;
         this.executionContext = null;
         this.lootContext = null;
+        if (this.reusableResultCallback instanceof ResettableCallback rc) {
+            rc.resetForPool();
+        } else {
+            this.reusableResultCallback = null;
+        }
+        if (this.reusableFrameControl instanceof ResettableCallback rc) {
+            rc.resetForPool();
+        } else {
+            this.reusableFrameControl = null;
+        }
+        invalidateCssCache();
+    }
+
+    /**
+     * Full teardown scrub invoked when discarding a {@link JitExecState} instead of returning it
+     * to a pool: calls {@link #scrub()} and explicitly drops even {@link ResettableCallback} slots.
+     */
+    public void releaseAll() {
+        scrub();
         this.reusableResultCallback = null;
         this.reusableFrameControl = null;
-        invalidateCssCache();
     }
 }
