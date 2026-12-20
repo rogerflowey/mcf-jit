@@ -4,7 +4,9 @@ import com.mcfjit.turbo.entity.EntitySelectorFastPath;
 import com.mcfjit.turbo.entity.IndexedEntitySelector;
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.level.entity.EntityTypeTest;
 import net.minecraft.world.phys.AABB;
 import org.jetbrains.annotations.Nullable;
@@ -43,6 +45,10 @@ public abstract class MixinEntitySelector implements IndexedEntitySelector {
     @Nullable
     private Set<String> dpturbo$positiveTags;
 
+    @Unique
+    @Nullable
+    private List<TagKey<EntityType<?>>> dpturbo$positiveTypeTags;
+
     @Override
     public void dpturbo$setSinglePositiveTag(@Nullable String tag) {
         this.dpturbo$singlePositiveTag = (tag == null || tag.isEmpty()) ? null : tag;
@@ -67,6 +73,19 @@ public abstract class MixinEntitySelector implements IndexedEntitySelector {
         return this.dpturbo$singlePositiveTag != null ? Set.of(this.dpturbo$singlePositiveTag) : Set.of();
     }
 
+    @Override
+    public void dpturbo$setPositiveTypeTags(@Nullable List<TagKey<EntityType<?>>> positiveTypeTags) {
+        this.dpturbo$positiveTypeTags = (positiveTypeTags == null || positiveTypeTags.isEmpty())
+                ? null
+                : positiveTypeTags;
+    }
+
+    @Override
+    @Nullable
+    public List<TagKey<EntityType<?>>> dpturbo$getPositiveTypeTags() {
+        return this.dpturbo$positiveTypeTags;
+    }
+
     @Inject(method = "addEntities", at = @At("HEAD"), cancellable = true)
     private void dpturbo$fastAddEntities(
             List<Entity> result,
@@ -81,6 +100,7 @@ public abstract class MixinEntitySelector implements IndexedEntitySelector {
                 aabb,
                 predicate,
                 this.type,
+                this.dpturbo$positiveTypeTags,
                 this.dpturbo$singlePositiveTag,
                 this.dpturbo$positiveTags,
                 this.getResultLimit()

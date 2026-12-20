@@ -1,5 +1,7 @@
 package com.mcfjit.turbo.advancement;
 
+import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.api.PredicateFastPathSpi;
 import net.minecraft.advancements.predicates.LocationPredicate;
 import net.minecraft.advancements.predicates.entity.EntityEquipmentPredicate;
@@ -20,6 +22,7 @@ import net.minecraft.advancements.predicates.entity.PassengerPredicate;
 import net.minecraft.advancements.predicates.entity.SteppingOnPredicate;
 import net.minecraft.advancements.predicates.entity.VehiclePredicate;
 import net.minecraft.core.Holder;
+import net.minecraft.world.level.storage.loot.predicates.IntValueCheck;
 import java.lang.reflect.Field;
 import java.util.Map;
 //? } else {
@@ -32,6 +35,9 @@ import java.util.Optional;
  * Version-bridge helpers isolating MC 26.1.x ({@code ContextAwarePredicate} + flat
  * {@code EntityPredicate}) from MC 26.3+ ({@code Holder<LootItemCondition>} + modular
  * {@code EntityPredicate.parts}).
+ * <p>
+ * Enforces strict evaluation ordering (ADR-6 &amp; ADR-8):
+ * {@code TriggerIndex -> TriggerEvalCache -> PredicateFastPathSpi (fail-open) -> Vanilla}.
  */
 public final class TriggerCompat {
 
@@ -58,19 +64,42 @@ public final class TriggerCompat {
     }
 
     //? if >=26.3 {
+    /**
+     * Evaluates a {@link Holder}{@code <LootItemCondition>} following strict ADR-6/ADR-8 ordering:
+     * {@code TriggerEvalCache -> PredicateFastPathSpi (fail-open) -> Vanilla}.
+     */
     public static boolean testConditionHolder(Holder<LootItemCondition> holder, LootContext ctx) {
-        if (holder instanceof Holder.Reference<LootItemCondition> ref) {
-            TriggerEvalCache cache = TriggerEvalCache.current();
-            if (cache != null && !cache.isEvaluatingRef() && cache.matchesContext(ctx)) {
-                Boolean cached = cache.tryEvalHolderReference(ref, ctx);
-                if (cached != null) {
-                    return cached;
-                }
+        if (!TurboConfig.isAdvancementIndexEnabled(TurboServerAccess.serverOf(ctx))) {
+            return holder.value().test(ctx);
+        }
+        TriggerEvalCache cache = TriggerEvalCache.current();
+        boolean hasCache = cache != null && cache.matchesContext(ctx);
+
+        // Layer 2: TriggerEvalCache FIRST (Holder.Reference or deterministic IntValueCheck)
+        if (hasCache && holder instanceof Holder.Reference<LootItemCondition> ref
+                && !cache.isEvaluatingRef(ref.key())) {
+            Boolean cached = cache.tryEvalHolderReference(ref, ctx);
+            if (cached != null) {
+                return cached;
             }
         }
+
         LootItemCondition cond = holder.value();
-        Boolean spi = PredicateFastPathSpi.tryEvaluate(cond, ctx);
-        return spi != null ? spi : cond.test(ctx);
+        if (hasCache && cond instanceof IntValueCheck vc) {
+            PredicateDeterminism.CanonicalValueCheckKey key = PredicateDeterminism.canonicalValueCheckKey(vc);
+            if (key != null) {
+                return cache.evalDeterministicGate(key, vc, ctx);
+            }
+        }
+
+        // Layer 3: PredicateFastPathSpi SECOND (fail-open via PredicateFastPathGate)
+        Boolean spi = PredicateFastPathSpi.tryEvaluateAdvancement(cond, ctx);
+        if (spi != null) {
+            return spi;
+        }
+
+        // Layer 4: Vanilla fallback LAST
+        return cond.test(ctx);
     }
 
     @SuppressWarnings("unchecked")

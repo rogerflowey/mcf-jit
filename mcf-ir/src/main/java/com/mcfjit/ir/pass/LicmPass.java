@@ -1,5 +1,6 @@
 package com.mcfjit.ir.pass;
 
+import com.mcfjit.ir.analysis.AnalysisManager;
 import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
 import com.mcfjit.ir.analysis.EffectSummary;
@@ -11,7 +12,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Generic Loop-Invariant Code Motion ({@code LICM}) pass over {@link IrOp.Loop} and {@link IrOp.ForEachEntity}.
@@ -28,19 +28,24 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class LicmPass implements IrPass {
 
-    private final AtomicInteger lastHoistedCount = new AtomicInteger(0);
+    public record LicmResult(IrPack pack, int hoistedExprs) {}
 
     @Override
     public String name() {
         return "Licm";
     }
 
-    public int lastHoistedExprCount() {
-        return lastHoistedCount.get();
+    @Override
+    public IrPack run(IrPack pack) {
+        return runWithStats(pack, null).pack();
     }
 
     @Override
-    public IrPack run(IrPack pack) {
+    public IrPack run(IrPack pack, AnalysisManager analyses) {
+        return runWithStats(pack, analyses).pack();
+    }
+
+    public LicmResult runWithStats(IrPack pack, AnalysisManager analyses) {
         EffectAnalyzer effects = null;
         int totalHoisted = 0;
         Map<ResourceId, IrFunction> out = new LinkedHashMap<>();
@@ -51,16 +56,17 @@ public final class LicmPass implements IrPass {
                 out.put(e.getKey(), fn);
                 continue;
             }
-            if (effects == null) effects = new EffectAnalyzer(pack);
+            if (effects == null) {
+                effects = analyses != null ? analyses.effects(pack) : new EffectAnalyzer(pack);
+            }
             anyCandidate = true;
-            int[] nextLocal = new int[]{findMaxLocalId(fn.body()) + 1};
+            int[] nextLocal = new int[]{Math.max(0, IrTraversal.maxLocalId(fn.body())) + 1};
             int[] hoistCount = new int[1];
             Region opt = transformRegion(fn.body(), pack, effects, nextLocal, hoistCount);
             totalHoisted += hoistCount[0];
             out.put(e.getKey(), fn.withBody(opt));
         }
-        lastHoistedCount.set(totalHoisted);
-        return anyCandidate ? pack.withFunctions(out) : pack;
+        return new LicmResult(anyCandidate && totalHoisted > 0 ? pack.withFunctions(out) : pack, totalHoisted);
     }
 
     private static boolean containsLoop(Region r) {
@@ -289,39 +295,37 @@ public final class LicmPass implements IrPass {
             EffectAnalyzer effects
     ) {
         if (expr == null) return true;
-        if (expr instanceof Expr.Const || expr instanceof Expr.MacroArg) return true;
-        if (expr instanceof Expr.Load ld) return isStateLocInvariant(ld.loc(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack);
-        if (expr instanceof Expr.HasState hs) return isStateLocInvariant(hs.loc(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack);
-        if (expr instanceof Expr.Unary u) return isInvariantAndSafe(u.operand(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
-        if (expr instanceof Expr.Binary b) {
-            if ((b.op() == Expr.BinaryOp.FLOOR_DIV || b.op() == Expr.BinaryOp.FLOOR_MOD)
-                    && !(b.rhs() instanceof Expr.Const c && c.asInt() != 0)) {
-                return false;
+        return switch (expr) {
+            case Expr.Const ignored -> true;
+            case Expr.MacroArg ignored -> true;
+            case Expr.Load ld -> isStateLocInvariant(ld.loc(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack);
+            case Expr.HasState hs -> isStateLocInvariant(hs.loc(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack);
+            case Expr.Unary u -> isInvariantAndSafe(u.operand(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
+            case Expr.Binary b -> {
+                if ((b.op() == Expr.BinaryOp.FLOOR_DIV || b.op() == Expr.BinaryOp.FLOOR_MOD)
+                        && !(b.rhs() instanceof Expr.Const c && c.asInt() != 0)) {
+                    yield false;
+                }
+                yield isInvariantAndSafe(b.lhs(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
+                        && isInvariantAndSafe(b.rhs(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
             }
-            return isInvariantAndSafe(b.lhs(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
-                    && isInvariantAndSafe(b.rhs(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
-        }
-        if (expr instanceof Expr.InRange ir) return isInvariantAndSafe(ir.value(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
-        if (expr instanceof Expr.LocalDir ld) {
-            return isInvariantAndSafe(ld.yaw(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
+            case Expr.InRange ir -> isInvariantAndSafe(ir.value(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
+            case Expr.LocalDir ld -> isInvariantAndSafe(ld.yaw(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
                     && isInvariantAndSafe(ld.pitch(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
                     && isInvariantAndSafe(ld.lx(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
                     && isInvariantAndSafe(ld.ly(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
                     && isInvariantAndSafe(ld.lz(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
-        }
-        if (expr instanceof Expr.Vec3 v) {
-            return isInvariantAndSafe(v.x(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
+            case Expr.Vec3 v -> isInvariantAndSafe(v.x(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
                     && isInvariantAndSafe(v.y(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
                     && isInvariantAndSafe(v.z(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
-        }
-        if (expr instanceof Expr.NbtTemplate) return false;
-        if (expr instanceof Expr.Query q) {
-            if (!q.desc().isPure()) return false;
-            EffectSummary qe = effects.analyzeExpr(q);
-            if (!qe.isSideEffectFree() || loopEff.conflictsWith(qe)) return false;
-            return allArgsInvariant(q.args(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
-        }
-        throw new IllegalStateException("Unhandled Expr: " + expr);
+            case Expr.NbtTemplate ignored -> false;
+            case Expr.Query q -> {
+                if (!q.desc().isPure()) yield false;
+                EffectSummary qe = effects.analyzeExpr(q);
+                if (!qe.isSideEffectFree() || loopEff.conflictsWith(qe)) yield false;
+                yield allArgsInvariant(q.args(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
+            }
+        };
     }
 
     private static boolean isStateLocInvariant(
@@ -332,18 +336,23 @@ public final class LicmPass implements IrPass {
             int writtenFineCtx,
             IrPack pack
     ) {
-        if (loc instanceof StateLoc.Local l) return !writtenLocals.contains(l.id());
-        if (loc instanceof StateLoc.Ctx c) return (writtenFineCtx & ContextLivenessAnalysis.slotBit(c.slot())) == 0;
-        if (loc instanceof StateLoc.Score sc) {
-            if (loopEff.opaqueWorldBarrier()) return false;
-            if (!sc.slot().isPromotableNamedDummy() || !pack.isDummyObjective(sc.slot().objective())) return false;
-            return !loopEff.scores().conflictsWith(loc.readEffect().scores());
-        }
-        if (loc instanceof StateLoc.Storage st) {
-            return guaranteedEntry && !loopEff.opaqueWorldBarrier()
+        return switch (loc) {
+            case StateLoc.Local l -> !writtenLocals.contains(l.id());
+            case StateLoc.Ctx c -> (writtenFineCtx & ContextLivenessAnalysis.slotBit(c.slot())) == 0;
+            case StateLoc.Score sc -> {
+                if (loopEff.opaqueWorldBarrier()) yield false;
+                if (!sc.slot().isPromotableNamedDummy() || !pack.isDummyObjective(sc.slot().objective())) yield false;
+                yield !loopEff.scores().conflictsWith(loc.readEffect().scores());
+            }
+            case StateLoc.Storage st -> guaranteedEntry && !loopEff.opaqueWorldBarrier()
                     && !loopEff.storage().conflictsWith(st.readEffect().storage());
-        }
-        return false;
+            case StateLoc.EntityField ignored -> false;
+            case StateLoc.EntityTag ignored -> false;
+            case StateLoc.EntityPath ignored -> false;
+            case StateLoc.Block ignored -> false;
+            case StateLoc.BlockPath ignored -> false;
+            case StateLoc.Bossbar ignored -> false;
+        };
     }
 
     private static void collectLoopWrites(Region region, Set<Integer> writtenLocals, int[] writtenFineCtx) {

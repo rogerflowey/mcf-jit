@@ -1,7 +1,10 @@
 package com.mcfjit.turbo.advancement;
 
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
+import com.mcfjit.turbo.common.AbstractTriggerIndex;
+import com.mcfjit.turbo.common.HolderSetBucket;
 import com.mcfjit.turbo.mixin.InvokerRecipeCraftedInstance;
 import net.minecraft.advancements.predicates.entity.EntityPredicate;
 import net.minecraft.advancements.triggers.RecipeCraftedTrigger;
@@ -12,63 +15,28 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.crafting.Recipe;
 import net.minecraft.world.level.storage.loot.LootContext;
 //? if >=26.3 {
-import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
-import org.jetbrains.annotations.Nullable;
-import java.util.Iterator;
 //? }
 
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.IdentityHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
-import java.util.Optional;
 
 /**
  * O(1) inverted index for {@link RecipeCraftedTrigger} ({@code RECIPE_CRAFTED} and
- * {@code CRAFTER_RECIPE_CRAFTED}) keyed by {@link ResourceKey}{@code <Recipe<?>>}.
+ * {@code CRAFTER_RECIPE_CRAFTED}) keyed by {@link ResourceKey}{@code <Recipe<?>>},
+ * backed by {@link McTriggerIndex} and {@link HolderSetBucket} (ADR-6 &amp; ADR-7).
  */
-public final class RecipeCraftedTriggerIndex implements TriggerIndex<RecipeCraftedTrigger.TriggerInstance> {
-
-    private final String name;
-    private final Map<PlayerAdvancements, PlayerBucket> perPlayer = new IdentityHashMap<>();
+public final class RecipeCraftedTriggerIndex extends McTriggerIndex<RecipeCraftedTrigger.TriggerInstance> {
 
     public RecipeCraftedTriggerIndex(String name) {
-        this.name = name;
+        super(name);
     }
 
     @Override
-    public String triggerName() {
-        return name;
-    }
-
-    @Override
-    public void addListener(
-            PlayerAdvancements pa,
-            TriggerEntry<RecipeCraftedTrigger.TriggerInstance> listener
+    protected PlayerBucketBase<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> createBucket(
+            PlayerAdvancements player
     ) {
-        PlayerBucket bucket = perPlayer.computeIfAbsent(pa, k -> new PlayerBucket());
-        bucket.add(listener);
-    }
-
-    @Override
-    public void removeListener(
-            PlayerAdvancements pa,
-            TriggerEntry<RecipeCraftedTrigger.TriggerInstance> listener
-    ) {
-        PlayerBucket bucket = perPlayer.get(pa);
-        if (bucket == null) return;
-        bucket.remove(listener);
-        if (bucket.totalCount == 0) {
-            perPlayer.remove(pa);
-        }
-    }
-
-    @Override
-    public void removeAllListeners(PlayerAdvancements pa) {
-        perPlayer.remove(pa);
+        return new PlayerBucket();
     }
 
     public boolean dispatch(
@@ -76,61 +44,49 @@ public final class RecipeCraftedTriggerIndex implements TriggerIndex<RecipeCraft
             ResourceKey<Recipe<?>> recipeId,
             List<ItemStack> ingredients
     ) {
-        if (!TurboConfig.advancementIndexEnabled) {
+        if (!TurboConfig.isAdvancementIndexEnabled(TurboServerAccess.serverOf(player))) {
             return false;
         }
         PlayerAdvancements pa = player.getAdvancements();
-        PlayerBucket bucket = perPlayer.get(pa);
-        if (bucket == null || bucket.totalCount == 0) {
+        PlayerBucket bucket = getBucket(pa);
+        if (bucket == null || bucket.isEmpty()) {
             return true;
         }
 
-        //? if >=26.3 {
         bucket.tryResolvePendingTags();
-        //? }
         List<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> candidates = bucket.collectCandidates(recipeId);
-        TurboStats.recordTriggerDispatch(name, bucket.totalCount, candidates.size());
+        TurboStats.recordTriggerDispatch(triggerName(), bucket.totalCount(), candidates.size());
 
         if (candidates.isEmpty()) {
             return true;
         }
 
-        LootContext playerContext = null;
-        TriggerEvalCache prevCache = null;
-        List<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> matched = null;
+        LootContext[] playerCtxHolder = new LootContext[1];
+        TriggerEvalCache[] prevCacheHolder = new TriggerEvalCache[1];
+        List<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> matched;
 
         try {
-            for (int i = 0, n = candidates.size(); i < n; i++) {
-                TriggerEntry<RecipeCraftedTrigger.TriggerInstance> listener = candidates.get(i);
+            matched = AbstractTriggerIndex.collectMatches(candidates, listener -> {
                 RecipeCraftedTrigger.TriggerInstance inst = listener.trigger();
                 if (!((InvokerRecipeCraftedInstance) (Object) inst).dpturbo$matches(recipeId, ingredients)) {
-                    continue;
+                    return false;
                 }
                 if (TriggerCompat.hasPlayerPredicate(inst)) {
-                    if (playerContext == null) {
-                        playerContext = EntityPredicate.createContext(player, player);
-                        prevCache = TriggerEvalCache.open(player.level(), playerContext);
+                    if (playerCtxHolder[0] == null) {
+                        playerCtxHolder[0] = EntityPredicate.createContext(player, player);
+                        prevCacheHolder[0] = TriggerEvalCache.open(player.level(), playerCtxHolder[0]);
                     }
-                    if (!TriggerCompat.matchesPlayerPredicate(inst, playerContext)) {
-                        continue;
-                    }
+                    return TriggerCompat.matchesPlayerPredicate(inst, playerCtxHolder[0]);
                 }
-                if (matched == null) {
-                    matched = new ArrayList<>(2);
-                }
-                matched.add(listener);
-            }
+                return true;
+            });
         } finally {
-            if (playerContext != null) {
-                TriggerEvalCache.close(prevCache);
+            if (playerCtxHolder[0] != null) {
+                TriggerEvalCache.close(prevCacheHolder[0]);
             }
         }
 
-        if (matched != null) {
-            for (int i = 0, n = matched.size(); i < n; i++) {
-                matched.get(i).run(pa);
-            }
-        }
+        AbstractTriggerIndex.runMatches(matched, l -> l.run(pa));
         return true;
     }
 
@@ -138,171 +94,65 @@ public final class RecipeCraftedTriggerIndex implements TriggerIndex<RecipeCraft
             PlayerAdvancements pa,
             ResourceKey<Recipe<?>> recipeId
     ) {
-        PlayerBucket bucket = perPlayer.get(pa);
+        PlayerBucket bucket = getBucket(pa);
         if (bucket == null) return List.of();
-        //? if >=26.3 {
         bucket.tryResolvePendingTags();
-        //? }
         return bucket.collectCandidates(recipeId);
     }
 
-    @Override
-    public IndexCoverageSnapshot coverageSnapshot() {
-        int total = 0;
-        int indexed = 0;
-        int wildcard = 0;
-        int pending = 0;
-        for (PlayerBucket b : perPlayer.values()) {
-            total += b.totalCount;
+    private static final class PlayerBucket
+            extends PlayerBucketBase<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> {
+
+        final HolderSetBucket<ResourceKey<Recipe<?>>, TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> byRecipe =
+                HolderSetBucket.equalityKeyed();
+
+        @Override
+        public boolean add(TriggerEntry<RecipeCraftedTrigger.TriggerInstance> listener) {
+            if (byRecipe.contains(listener) || wildcardListeners.contains(listener)) {
+                return false;
+            }
             //? if >=26.3 {
-            indexed += b.indexedCount;
-            wildcard += b.wildcardListeners.size();
-            pending += b.pendingRecipeTags.size();
-            //? } else {
-            //indexed += b.totalCount;
-            //? }
-        }
-        return new IndexCoverageSnapshot(name, perPlayer.size(), total, indexed, 0, 0, wildcard, pending);
-    }
-
-    //? if >=26.3 {
-    private enum Kind { BY_RECIPE, PENDING_TAG, WILDCARD }
-
-    private static final class EntryRec {
-        Kind kind;
-        @Nullable HolderSet<Recipe<?>> recipeSet;
-        @Nullable List<ResourceKey<Recipe<?>>> boundKeys;
-    }
-
-    private static final class PlayerBucket {
-        final Map<ResourceKey<Recipe<?>>, LinkedHashSet<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>>> byRecipe =
-                new HashMap<>();
-        final LinkedHashSet<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> pendingRecipeTags =
-                new LinkedHashSet<>();
-        final LinkedHashSet<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> wildcardListeners =
-                new LinkedHashSet<>();
-        final Map<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>, EntryRec> records =
-                new HashMap<>();
-        int totalCount;
-        int indexedCount;
-
-        void add(TriggerEntry<RecipeCraftedTrigger.TriggerInstance> listener) {
-            if (records.containsKey(listener)) return;
-            EntryRec rec = new EntryRec();
-            totalCount++;
             HolderSet<Recipe<?>> recipes = listener.trigger().recipes();
-            rec.recipeSet = recipes;
-            if (recipes != null && PredicateConstraintExtractor.isHolderSetBound(recipes)) {
-                bindRecipes(listener, rec, recipes);
-            } else if (recipes != null) {
-                rec.kind = Kind.PENDING_TAG;
-                pendingRecipeTags.add(listener);
-            } else {
-                rec.kind = Kind.WILDCARD;
-                wildcardListeners.add(listener);
-            }
-            records.put(listener, rec);
-        }
-
-        private void bindRecipes(
-                TriggerEntry<RecipeCraftedTrigger.TriggerInstance> listener,
-                EntryRec rec,
-                HolderSet<Recipe<?>> hs
-        ) {
-            List<ResourceKey<Recipe<?>>> keys = new ArrayList<>(Math.max(1, hs.size()));
-            for (Holder<Recipe<?>> h : hs) {
-                Optional<ResourceKey<Recipe<?>>> keyOpt = h.unwrapKey();
-                if (keyOpt.isEmpty()) {
-                    rec.kind = Kind.WILDCARD;
+            if (recipes != null) {
+                var res = byRecipe.add(listener, recipeHolderSetKeys(recipes));
+                if (res == HolderSetBucket.AddResult.FALLBACK_WILDCARD) {
                     wildcardListeners.add(listener);
-                    return;
                 }
-                keys.add(keyOpt.get());
+                return res != HolderSetBucket.AddResult.ALREADY_PRESENT;
             }
-            rec.kind = Kind.BY_RECIPE;
-            rec.boundKeys = keys;
-            for (ResourceKey<Recipe<?>> key : keys) {
-                byRecipe.computeIfAbsent(key, k -> new LinkedHashSet<>()).add(listener);
-            }
-            indexedCount++;
+            return wildcardListeners.add(listener);
+            //? } else {
+            //ResourceKey<Recipe<?>> key = listener.trigger().recipeId();
+            //return byRecipe.addDirectKey(listener, key) == HolderSetBucket.AddResult.BOUND;
+            //? }
         }
 
         void tryResolvePendingTags() {
-            if (pendingRecipeTags.isEmpty()) return;
-            Iterator<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> it = pendingRecipeTags.iterator();
-            while (it.hasNext()) {
-                var l = it.next();
-                EntryRec rec = records.get(l);
-                if (rec == null || rec.recipeSet == null) {
-                    it.remove();
-                } else if (PredicateConstraintExtractor.isHolderSetBound(rec.recipeSet)) {
-                    it.remove();
-                    bindRecipes(l, rec, rec.recipeSet);
-                }
-            }
+            byRecipe.tryResolvePending(wildcardListeners::add);
         }
 
-        void remove(TriggerEntry<RecipeCraftedTrigger.TriggerInstance> listener) {
-            EntryRec rec = records.remove(listener);
-            if (rec == null) return;
-            totalCount--;
-            switch (rec.kind) {
-                case BY_RECIPE -> {
-                    indexedCount--;
-                    if (rec.boundKeys != null) {
-                        for (ResourceKey<Recipe<?>> key : rec.boundKeys) {
-                            var set = byRecipe.get(key);
-                            if (set != null) {
-                                set.remove(listener);
-                                if (set.isEmpty()) byRecipe.remove(key);
-                            }
-                        }
-                    }
-                }
-                case PENDING_TAG -> pendingRecipeTags.remove(listener);
-                case WILDCARD -> wildcardListeners.remove(listener);
-            }
+        @Override
+        public boolean remove(TriggerEntry<RecipeCraftedTrigger.TriggerInstance> listener) {
+            return byRecipe.remove(listener) || wildcardListeners.remove(listener);
         }
 
         List<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> collectCandidates(ResourceKey<Recipe<?>> recipeId) {
-            var set = byRecipe.get(recipeId);
-            int cap = (set != null ? set.size() : 0) + pendingRecipeTags.size() + wildcardListeners.size();
+            int cap = byRecipe.candidateCount(recipeId) + wildcardListeners.size();
             if (cap == 0) return List.of();
             List<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> out = new ArrayList<>(cap);
-            if (set != null) out.addAll(set);
-            if (!pendingRecipeTags.isEmpty()) out.addAll(pendingRecipeTags);
+            byRecipe.collectInto(recipeId, out);
             if (!wildcardListeners.isEmpty()) out.addAll(wildcardListeners);
             return out;
         }
+
+        @Override public int totalCount() { return byRecipe.totalCount() + wildcardListeners.size(); }
+        @Override public int indexedCount() { return byRecipe.indexedCount(); }
+        @Override public int pendingTagCount() { return byRecipe.pendingCount(); }
+
+        @Override
+        public void clear() {
+            byRecipe.clear();
+            super.clear();
+        }
     }
-    //? } else {
-    //private static final class PlayerBucket {
-    //    final Map<ResourceKey<Recipe<?>>, LinkedHashSet<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>>> byRecipe =
-    //            new HashMap<>();
-    //    int totalCount;
-    //
-    //    void add(TriggerEntry<RecipeCraftedTrigger.TriggerInstance> listener) {
-    //        ResourceKey<Recipe<?>> key = listener.trigger().recipeId();
-    //        if (byRecipe.computeIfAbsent(key, k -> new LinkedHashSet<>()).add(listener)) {
-    //            totalCount++;
-    //        }
-    //    }
-    //
-    //    void remove(TriggerEntry<RecipeCraftedTrigger.TriggerInstance> listener) {
-    //        ResourceKey<Recipe<?>> key = listener.trigger().recipeId();
-    //        var set = byRecipe.get(key);
-    //        if (set != null && set.remove(listener)) {
-    //            totalCount--;
-    //            if (set.isEmpty()) {
-    //                byRecipe.remove(key);
-    //            }
-    //        }
-    //    }
-    //
-    //    List<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> collectCandidates(ResourceKey<Recipe<?>> recipeId) {
-    //        var set = byRecipe.get(recipeId);
-    //        return set == null ? List.of() : new ArrayList<>(set);
-    //    }
-    //}
-    //? }
 }

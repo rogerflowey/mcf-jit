@@ -11,19 +11,18 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.PlayerEnderChestContainer;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 
 /**
  * Skips eager {@code Inventory.save(ListTag)} and {@code PlayerEnderChestContainer.createTag(...)}
  * serialization in {@link Player#addAdditionalSaveData(CompoundTag)} on MC {@code < 1.21.6}
  * when {@link FilteringCompoundTag} does not want {@code "Inventory"} or {@code "EnderItems"}.
+ * <p>
+ * Returns fresh non-shared empty {@link ListTag} instances to avoid cross-call mutation hazards
+ * if downstream wrappers inspect or modify the returned tag.
  */
 @Mixin(Player.class)
 public abstract class MixinPlayerFilterGuard {
-
-    @Unique
-    private static final ListTag DPTURBO$EMPTY_LIST = new ListTag();
 
     @WrapOperation(
             method = "addAdditionalSaveData(Lnet/minecraft/nbt/CompoundTag;)V",
@@ -58,7 +57,7 @@ public abstract class MixinPlayerFilterGuard {
             @Local(argsOnly = true) CompoundTag nbt
     ) {
         if (FilteringCompoundTag.shouldSkipKey(nbt, "EnderItems")) {
-            return DPTURBO$EMPTY_LIST;
+            return new ListTag();
         }
         return original.call(instance, registries);
     }

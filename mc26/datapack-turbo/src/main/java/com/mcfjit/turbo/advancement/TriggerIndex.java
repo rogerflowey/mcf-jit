@@ -1,8 +1,11 @@
 package com.mcfjit.turbo.advancement;
 
+import com.mcfjit.turbo.common.IndexCoverageSnapshot;
 import net.minecraft.advancements.triggers.SimpleCriterionTrigger;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.PlayerAdvancements;
+
+import java.util.function.Predicate;
 
 /**
  * Per-{@link SimpleCriterionTrigger} secondary inverted index synchronized with
@@ -17,6 +20,12 @@ public interface TriggerIndex<T extends SimpleCriterionTrigger.SimpleInstance> {
     void removeListener(PlayerAdvancements playerAdvancements, TriggerEntry<T> listener);
 
     void removeAllListeners(PlayerAdvancements playerAdvancements);
+
+    default void clearMatching(Predicate<? super PlayerAdvancements> ownerPredicate) {
+    }
+
+    default void clear() {
+    }
 
     default void onAdvancementCompleted(PlayerAdvancements playerAdvancements, Identifier advancementId) {
     }

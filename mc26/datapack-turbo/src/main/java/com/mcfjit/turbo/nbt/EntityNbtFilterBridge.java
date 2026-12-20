@@ -1,6 +1,7 @@
 package com.mcfjit.turbo.nbt;
 
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
 import com.mojang.brigadier.StringReader;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
@@ -8,29 +9,38 @@ import net.minecraft.advancements.predicates.NbtPredicate;
 import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtUtils;
+import net.minecraft.nbt.TagParser;
 import net.minecraft.util.ProblemReporter;
-import net.minecraft.world.level.storage.TagValueOutput;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.npc.villager.AbstractVillager;
+//? if <26.3 {
+//import net.minecraft.world.entity.npc.villager.AbstractVillager;
+//? }
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.storage.TagValueOutput;
 import org.jetbrains.annotations.Nullable;
 
+import java.lang.reflect.Field;
+import java.util.LinkedHashSet;
 import java.util.Set;
 
 /**
- * General, zero-special-case Entity NBT filtering bridge backed by {@link FilteringValueOutput}.
+ * General, zero-special-case Entity NBT filtering bridge backed by {@link FilteringValueOutput}
+ * (ADR-6).
  * <p>
  * Completely standalone (zero {@code mcf-ir} / {@code mcf-jit} dependencies) and shared by both
  * Vanilla hooks in {@code datapack_turbo} and compiled runtime calls in {@code mcf_jit}.
- * All high-level entry points are gated by {@link TurboConfig#nbtFilterEnabled}.
+ * All high-level entry points are gated by {@link TurboConfig#isNbtFilterEnabled()}.
  * <p>
- * Preserves 100% bit-exact parity with Vanilla MC 1.21.11 {@link NbtPredicate#getEntityTagToCompare(Entity)}
- * and {@link net.minecraft.server.commands.data.EntityDataAccessor#getData()} (which delegates directly to
- * {@code NbtPredicate.getEntityTagToCompare(entity)}), including synthetic {@code SelectedItem} synthesis
- * for {@link Player} entities.
+ * Extracts top-level keys directly from Vanilla's already-parsed {@link NbtPathArgument.NbtPath}
+ * node array ({@code nodes[0]} / {@code nodes[1]}) and caches results on the {@code NbtPath}
+ * instance via {@link NbtPathAccess}, eliminating hand-rolled SNBT rescanning completely.
  */
 public final class EntityNbtFilterBridge {
+
+    private static volatile @Nullable Field nbtPathNodesField;
+    private static volatile @Nullable Field compoundChildNameField;
+    private static volatile @Nullable Field matchObjectNameField;
 
     private EntityNbtFilterBridge() {}
 
@@ -50,6 +60,20 @@ public final class EntityNbtFilterBridge {
         TurboStats.resetNbt();
     }
 
+    /**
+     * Preserves Vanilla's MC &lt;26.3 {@code AbstractVillager.addAdditionalSaveData} side effect
+     * (which lazily initialized merchant offers via {@code getOffers()}). In MC 26.3+,
+     * {@code AbstractVillager.addAdditionalSaveData} reads {@code this.offers} directly with zero
+     * side effect.
+     */
+    private static void preserveEmptyFilterSideEffects(Entity entity) {
+        //? if <26.3 {
+        //if (entity instanceof AbstractVillager villager && !villager.level().isClientSide()) {
+        //    villager.getOffers();
+        //}
+        //? }
+    }
+
     // =========================================================================
     // 1. FILTERED ENTITY NBT EXTRACTION
     // =========================================================================
@@ -59,7 +83,7 @@ public final class EntityNbtFilterBridge {
      * matching {@link NbtPredicate#getEntityTagToCompare(Entity)} bit-for-bit on that key.
      * <p>
      * If {@code wantedKey} is {@code "SelectedItem"}, {@code Entity.saveWithoutId} is skipped
-     * completely (in MC 1.21.11, {@code SelectedItem} is synthesized solely for {@link Player}
+     * completely (in MC 26.x, {@code SelectedItem} is synthesized solely for {@link Player}
      * by {@code NbtPredicate.getEntityTagToCompare}; no entity writes it inside {@code saveWithoutId}).
      */
     public static CompoundTag saveFilteredSingle(Entity entity, String wantedKey) {
@@ -72,6 +96,7 @@ public final class EntityNbtFilterBridge {
                     return out.buildResult();
                 }
             }
+            preserveEmptyFilterSideEffects(entity);
             return new CompoundTag();
         }
         TagValueOutput delegate = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, entity.registryAccess());
@@ -87,6 +112,7 @@ public final class EntityNbtFilterBridge {
     public static CompoundTag saveFiltered(Entity entity, Set<String> wantedTopLevelKeys) {
         int size = wantedTopLevelKeys.size();
         if (size == 0) {
+            preserveEmptyFilterSideEffects(entity);
             return new CompoundTag();
         }
         if (size == 1) {
@@ -122,12 +148,11 @@ public final class EntityNbtFilterBridge {
     }
 
     /**
-     * Saves either the single {@code topKey} (when non-null and {@link TurboConfig#nbtFilterEnabled})
+     * Saves either the single {@code topKey} (when non-null and {@link TurboConfig#isNbtFilterEnabled()})
      * or falls back cleanly to {@link #saveUnfiltered(Entity)}.
-     * Records filtered read / unfiltered fallback counters accordingly.
      */
     public static CompoundTag saveForTopKey(Entity entity, @Nullable String topKey) {
-        if (topKey != null && TurboConfig.nbtFilterEnabled) {
+        if (topKey != null && TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
             TurboStats.recordNbtFilteredRead();
             return saveFilteredSingle(entity, topKey);
         }
@@ -136,7 +161,6 @@ public final class EntityNbtFilterBridge {
 
     /**
      * Saves the minimal top-level entity NBT needed to evaluate a Vanilla {@link NbtPathArgument.NbtPath}.
-     * <p>
      * Never filters root-level {@code MatchRootObjectNode} paths (e.g. {@code {Health:20.0f}}),
      * preserving exact {@code DataCommands.getData} {@code CompoundTag.size()} semantics.
      */
@@ -145,26 +169,16 @@ public final class EntityNbtFilterBridge {
     }
 
     /**
-     * Saves the minimal top-level entity NBT needed to evaluate a Vanilla {@link NbtPathArgument.NbtPath}
-     * for {@code execute if/unless data entity} existence/matching checks.
-     * <p>
-     * Unlike {@link #saveForPath}, this ALSO filters root compound filters ({@code {k1:..., k2:...}})
-     * because {@code execute if/unless data} only tests whether the filter matches (never observing
-     * root {@code CompoundTag.size()}).
+     * Saves the minimal top-level entity NBT for already-extracted match keys
+     * (used by {@code MixinExecuteCommand} to avoid re-inspecting {@code NbtPath}).
      */
-    public static CompoundTag saveForMatchPath(Entity entity, @Nullable NbtPathArgument.NbtPath path) {
-        if (!TurboConfig.nbtFilterEnabled) {
-            return saveUnfiltered(entity);
-        }
-        Set<String> keys = extractTopLevelKeysForMatch(path);
-        if (keys == null) {
+    public static CompoundTag saveForMatchKeys(Entity entity, Set<String> keys) {
+        if (!TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
             return saveUnfiltered(entity);
         }
         TurboStats.recordNbtFilteredRead();
         if (keys.isEmpty()) {
-            if (entity instanceof AbstractVillager) {
-                return saveFiltered(entity, Set.of());
-            }
+            preserveEmptyFilterSideEffects(entity);
             return new CompoundTag();
         }
         if (keys.size() == 1) {
@@ -174,11 +188,27 @@ public final class EntityNbtFilterBridge {
     }
 
     /**
+     * Saves the minimal top-level entity NBT needed to evaluate a Vanilla {@link NbtPathArgument.NbtPath}
+     * for {@code execute if/unless data entity} existence/matching checks.
+     */
+    public static CompoundTag saveForMatchPath(Entity entity, @Nullable NbtPathArgument.NbtPath path) {
+        if (!TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
+            return saveUnfiltered(entity);
+        }
+        Set<String> keys = extractTopLevelKeysForMatch(path);
+        if (keys == null) {
+            return saveUnfiltered(entity);
+        }
+        return saveForMatchKeys(entity, keys);
+    }
+
+    /**
      * Saves a filtered subset of top-level keys for entity read operations (e.g. macro parameter binding)
-     * when {@link TurboConfig#nbtFilterEnabled} is enabled, or falls back to {@link #saveUnfiltered(Entity)}.
+     * when {@link TurboConfig#isNbtFilterEnabled(net.minecraft.server.MinecraftServer)} is enabled,
+     * or falls back to {@link #saveUnfiltered(Entity)}.
      */
     public static CompoundTag saveFilteredForRead(Entity entity, Set<String> wantedKeys) {
-        if (!TurboConfig.nbtFilterEnabled) {
+        if (!TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
             return saveUnfiltered(entity);
         }
         TurboStats.recordNbtFilteredRead();
@@ -190,20 +220,26 @@ public final class EntityNbtFilterBridge {
     // =========================================================================
 
     /**
+     * Handles an empty {@code {}} NBT predicate match while preserving any version-specific
+     * side effects and recording telemetry.
+     */
+    public static boolean matchesEmptyNbtPredicate(Entity entity) {
+        TurboStats.recordNbtFilteredPredicate();
+        preserveEmptyFilterSideEffects(entity);
+        return true;
+    }
+
+    /**
      * Matches {@code entity} against {@code expected} with 100% bit-exact parity to
      * {@link NbtPredicate#matches(Entity)} while only serializing top-level keys present in {@code expected}.
      */
     public static boolean matchesNbtPredicate(Entity entity, CompoundTag expected) {
-        if (!TurboConfig.nbtFilterEnabled) {
+        if (!TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
             return NbtUtils.compareNbt(expected, saveUnfiltered(entity), true);
         }
         int size = expected.size();
         if (size == 0) {
-            TurboStats.recordNbtFilteredPredicate();
-            if (entity instanceof AbstractVillager) {
-                saveFiltered(entity, Set.of());
-            }
-            return true;
+            return matchesEmptyNbtPredicate(entity);
         }
         if (size == 1) {
             return matchesNbtPredicateSingle(entity, expected, expected.keySet().iterator().next());
@@ -215,7 +251,7 @@ public final class EntityNbtFilterBridge {
      * Hot single-key predicate matching overload avoiding repeated key-set iteration.
      */
     public static boolean matchesNbtPredicateSingle(Entity entity, CompoundTag expected, String singleKey) {
-        if (!TurboConfig.nbtFilterEnabled) {
+        if (!TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
             return NbtUtils.compareNbt(expected, saveUnfiltered(entity), true);
         }
         TurboStats.recordNbtFilteredPredicate();
@@ -227,7 +263,7 @@ public final class EntityNbtFilterBridge {
      * Hot multi-key predicate matching overload using a pre-captured immutable wanted key set.
      */
     public static boolean matchesNbtPredicateMulti(Entity entity, CompoundTag expected, Set<String> wantedKeys) {
-        if (!TurboConfig.nbtFilterEnabled) {
+        if (!TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
             return NbtUtils.compareNbt(expected, saveUnfiltered(entity), true);
         }
         TurboStats.recordNbtFilteredPredicate();
@@ -236,209 +272,192 @@ public final class EntityNbtFilterBridge {
     }
 
     // =========================================================================
-    // 3. TOP-LEVEL ROOT KEY EXTRACTION FROM NBT PATHS
+    // 3. TOP-LEVEL ROOT KEY EXTRACTION DIRECTLY FROM NbtPath.nodes[0] (CACHED!)
     // =========================================================================
 
     /**
-     * Extracts the required top-level root compound key from a Vanilla {@link NbtPathArgument.NbtPath},
-     * or returns {@code null} if the path starts with a root filter ({@code {...}}), list selector,
-     * or cannot be statically mapped to a single top-level key.
+     * Extracts the required top-level root compound key directly from Vanilla's parsed
+     * {@link NbtPathArgument.NbtPath} {@code nodes[0]} and memoizes the result on the
+     * {@code NbtPath} instance via {@link NbtPathAccess}.
+     * <p>
+     * Returns {@code null} if {@code nodes[0]} is a root filter ({@code MatchRootObjectNode}),
+     * list selector, or cannot be mapped to a single non-empty top-level key.
      */
     public static @Nullable String extractTopLevelKey(@Nullable NbtPathArgument.NbtPath path) {
         if (path == null) return null;
-        return extractTopLevelKey(path.asString());
+        if (path instanceof NbtPathAccess acc) {
+            if (acc.dpturbo$isTopKeyCached()) {
+                return acc.dpturbo$getCachedTopKey();
+            }
+            String key = computeTopLevelKey(acc.dpturbo$getNodes());
+            acc.dpturbo$cacheTopKey(key);
+            return key;
+        }
+        return computeTopLevelKey(getNodesReflective(path));
     }
 
     /**
-     * Extracts the top-level root compound key from a raw Minecraft NBT path string,
-     * matching MC 1.21.11 {@link NbtPathArgument}'s node lexer rules:
-     * <ul>
-     *   <li>{@code Xp} &rarr; {@code "Xp"}</li>
-     *   <li>{@code VillagerData.level} &rarr; {@code "VillagerData"}</li>
-     *   <li>{@code VillagerData{level:2}.profession} &rarr; {@code "VillagerData"}</li>
-     *   <li>{@code Inventory[0].components."minecraft:custom_data"} &rarr; {@code "Inventory"}</li>
-     *   <li>{@code Pos[1]} &rarr; {@code "Pos"}</li>
-     *   <li>{@code "minecraft:custom"} &rarr; {@code "minecraft:custom"}</li>
-     *   <li>{@code "quoted.key".sub} &rarr; {@code "quoted.key"}</li>
-     *   <li>{@code 'quoted.key'.sub} &rarr; {@code "quoted.key"}</li>
-     *   <li>{@code {Filter:1}} / {@code {Filter:1}.Xp} / {@code [0]} / {@code ""} &rarr; {@code null}</li>
-     * </ul>
+     * Extracts the top-level root compound key from a raw Minecraft NBT path string by parsing
+     * it through Vanilla's {@link NbtPathArgument} and inspecting {@code nodes[0]}.
      */
     public static @Nullable String extractTopLevelKey(@Nullable String rawPath) {
-        if (rawPath == null || rawPath.isEmpty()) return null;
-        char first = rawPath.charAt(0);
-        if (first == '{' || first == '[' || first == '.' || first == ' ' || first == '}' || first == ']') {
-            return null;
-        }
-        if (first == '"' || first == '\'') {
-            StringReader reader = new StringReader(rawPath);
-            try {
-                String key = reader.readString();
-                if (key.isEmpty()) return null;
-                if (reader.canRead()) {
-                    char next = reader.peek();
-                    if (next != '.' && next != '[' && next != '{') {
-                        return null;
-                    }
-                }
-                return key;
-            } catch (CommandSyntaxException e) {
-                return null;
-            }
-        }
-        int len = rawPath.length();
-        int i = 0;
-        while (i < len && isAllowedInUnquotedName(rawPath.charAt(i))) {
-            i++;
-        }
-        if (i == 0) return null;
-        if (i < len) {
-            char next = rawPath.charAt(i);
-            if (next != '.' && next != '[' && next != '{') {
-                return null;
-            }
-        }
-        return rawPath.substring(0, i);
+        NbtPathArgument.NbtPath parsed = parseFullPath(rawPath);
+        return parsed == null ? null : extractTopLevelKey(parsed);
     }
 
     /**
      * Extracts the set of required top-level root compound keys for existence/matching checks
-     * ({@code execute if/unless data entity <target> <path>}), including root compound filters
-     * such as {@code {active_effects:[{id:"minecraft:strength"}]}} or {@code {OnGround:1b}.Xp}.
-     * Returns {@code null} if the path cannot be safely restricted to a static top-level key set.
+     * ({@code execute if/unless data entity <target> <path>}) directly from Vanilla's parsed
+     * {@link NbtPathArgument.NbtPath} {@code nodes[0]} (and {@code nodes[1]} after a leading
+     * {@code MatchRootObjectNode}), caching the result on the {@code NbtPath} instance.
      */
     public static @Nullable Set<String> extractTopLevelKeysForMatch(@Nullable NbtPathArgument.NbtPath path) {
         if (path == null) return null;
-        return extractTopLevelKeysForMatch(path.asString());
+        if (path instanceof NbtPathAccess acc) {
+            if (acc.dpturbo$isMatchKeysCached()) {
+                return acc.dpturbo$getCachedMatchKeys();
+            }
+            Set<String> keys = computeMatchKeys(path, acc.dpturbo$getNodes());
+            acc.dpturbo$cacheMatchKeys(keys);
+            return keys;
+        }
+        return computeMatchKeys(path, getNodesReflective(path));
     }
 
     /**
      * Extracts the required top-level root compound keys from a raw Minecraft NBT path string
-     * for existence/matching checks, including leading root compound filters ({@code {k1:..., k2:...}}).
+     * for existence/matching checks using Vanilla's {@link NbtPathArgument} parser.
      */
     public static @Nullable Set<String> extractTopLevelKeysForMatch(@Nullable String rawPath) {
-        if (rawPath == null || rawPath.isEmpty()) return null;
-        String single = extractTopLevelKey(rawPath);
+        NbtPathArgument.NbtPath parsed = parseFullPath(rawPath);
+        return parsed == null ? null : extractTopLevelKeysForMatch(parsed);
+    }
+
+    @Nullable
+    private static NbtPathArgument.NbtPath parseFullPath(@Nullable String rawPath) {
+        if (rawPath == null || rawPath.isEmpty()) {
+            return null;
+        }
+        StringReader reader = new StringReader(rawPath);
+        try {
+            NbtPathArgument.NbtPath parsed = NbtPathArgument.nbtPath().parse(reader);
+            if (reader.canRead()) {
+                return null;
+            }
+            return parsed;
+        } catch (CommandSyntaxException e) {
+            return null;
+        }
+    }
+
+    @Nullable
+    private static String computeTopLevelKey(@Nullable Object[] nodes) {
+        if (nodes == null || nodes.length == 0) {
+            return null;
+        }
+        return extractKeyFromNode(nodes[0]);
+    }
+
+    @Nullable
+    private static Set<String> computeMatchKeys(NbtPathArgument.NbtPath path, @Nullable Object[] nodes) {
+        if (nodes == null || nodes.length == 0) {
+            return null;
+        }
+        String single = extractKeyFromNode(nodes[0]);
         if (single != null) {
             return Set.of(single);
         }
-        if (rawPath.charAt(0) != '{') {
+        Set<String> rootKeys = extractRootFilterKeysFromNode(nodes[0], path);
+        if (rootKeys == null) {
             return null;
         }
-        int len = rawPath.length();
-        int i = 1;
-        java.util.LinkedHashSet<String> keys = new java.util.LinkedHashSet<>(4);
-        while (true) {
-            while (i < len && Character.isWhitespace(rawPath.charAt(i))) i++;
-            if (i >= len) return null;
-            if (rawPath.charAt(i) == '}') {
-                i++;
-                break;
-            }
-            String key;
-            char kc = rawPath.charAt(i);
-            if (kc == '"' || kc == '\'') {
-                StringBuilder sb = new StringBuilder();
-                i++;
-                boolean closed = false;
-                while (i < len) {
-                    char ch = rawPath.charAt(i++);
-                    if (ch == '\\' && i < len) {
-                        char esc = rawPath.charAt(i++);
-                        if (esc == '\\' || esc == '"' || esc == '\'') {
-                            sb.append(esc);
-                        } else {
-                            // MC 1.21.5+ SNBT unicode/hex/control escape: bail out to unfiltered fallback
-                            return null;
-                        }
-                    } else if (ch == kc) {
-                        closed = true;
-                        break;
-                    } else {
-                        sb.append(ch);
-                    }
-                }
-                if (!closed) return null;
-                key = sb.toString();
-            } else {
-                int start = i;
-                while (i < len) {
-                    char ch = rawPath.charAt(i);
-                    if (ch == ':' || ch == '}' || ch == ',' || Character.isWhitespace(ch)) break;
-                    i++;
-                }
-                key = rawPath.substring(start, i);
-                if (key.isEmpty()) return null;
-            }
-            while (i < len && Character.isWhitespace(rawPath.charAt(i))) i++;
-            if (i >= len || rawPath.charAt(i) != ':') return null;
-            i++;
-            keys.add(key);
+        if (nodes.length == 1) {
+            return rootKeys;
+        }
+        String nextKey = extractKeyFromNode(nodes[1]);
+        if (nextKey == null) {
+            return null;
+        }
+        if (rootKeys.isEmpty()) {
+            return Set.of(nextKey);
+        }
+        if (rootKeys.contains(nextKey)) {
+            return rootKeys;
+        }
+        LinkedHashSet<String> merged = new LinkedHashSet<>(rootKeys.size() + 1);
+        merged.addAll(rootKeys);
+        merged.add(nextKey);
+        return Set.copyOf(merged);
+    }
 
-            int depth = 0;
-            boolean inQuote = false;
-            char qChar = 0;
-            boolean sawVal = false;
-            while (i < len) {
-                char ch = rawPath.charAt(i);
-                if (inQuote) {
-                    if (ch == '\\' && i + 1 < len) {
-                        i += 2;
-                        continue;
-                    }
-                    if (ch == qChar) inQuote = false;
-                    i++;
-                    continue;
-                }
-                if (ch == '"' || ch == '\'') {
-                    inQuote = true;
-                    qChar = ch;
-                    sawVal = true;
-                    i++;
-                } else if (ch == '{' || ch == '[' || ch == '(') {
-                    depth++;
-                    sawVal = true;
-                    i++;
-                } else if (ch == '}' || ch == ']' || ch == ')') {
-                    if (depth == 0) {
-                        if (ch == '}') break;
-                        return null;
-                    }
-                    depth--;
-                    i++;
-                } else if (ch == ',' && depth == 0) {
-                    break;
-                } else {
-                    if (!Character.isWhitespace(ch)) sawVal = true;
-                    i++;
-                }
-            }
-            if (!sawVal || inQuote || depth != 0 || i >= len) return null;
-            if (rawPath.charAt(i) == ',') {
-                i++;
-            } else if (rawPath.charAt(i) == '}') {
-                i++;
-                break;
-            } else {
-                return null;
-            }
+    @Nullable
+    private static String extractKeyFromNode(@Nullable Object node) {
+        if (node == null) {
+            return null;
         }
-        if (i == len) {
-            return keys.isEmpty() ? Set.of() : Set.copyOf(keys);
+        if (node instanceof NbtPathKeyNodeAccess keyNode) {
+            String key = keyNode.dpturbo$nodeKey();
+            return (key == null || key.isEmpty()) ? null : key;
         }
-        if (rawPath.charAt(i) == '.') {
-            String nextKey = extractTopLevelKey(rawPath.substring(i + 1));
-            if (nextKey == null) return null;
-            keys.add(nextKey);
-            return Set.copyOf(keys);
+        String className = node.getClass().getName();
+        try {
+            if (className.endsWith("$CompoundChildNode")) {
+                Field f = compoundChildNameField;
+                if (f == null) {
+                    f = node.getClass().getDeclaredField("name");
+                    f.setAccessible(true);
+                    compoundChildNameField = f;
+                }
+                String key = (String) f.get(node);
+                return (key == null || key.isEmpty()) ? null : key;
+            }
+            if (className.endsWith("$MatchObjectNode")) {
+                Field f = matchObjectNameField;
+                if (f == null) {
+                    f = node.getClass().getDeclaredField("name");
+                    f.setAccessible(true);
+                    matchObjectNameField = f;
+                }
+                String key = (String) f.get(node);
+                return (key == null || key.isEmpty()) ? null : key;
+            }
+        } catch (ReflectiveOperationException ignored) {
         }
         return null;
     }
 
-    /**
-     * Mirrors {@code NbtPathArgument.isAllowedInUnquotedName(char)} in MC 1.21.11.
-     */
-    private static boolean isAllowedInUnquotedName(char c) {
-        return c != ' ' && c != '"' && c != '\'' && c != '[' && c != ']' && c != '.' && c != '{' && c != '}';
+    @Nullable
+    private static Set<String> extractRootFilterKeysFromNode(@Nullable Object node, NbtPathArgument.NbtPath path) {
+        if (node == null) {
+            return null;
+        }
+        if (node instanceof NbtPathRootFilterNodeAccess rootNode) {
+            return rootNode.dpturbo$rootFilterKeys();
+        }
+        if (node.getClass().getName().endsWith("$MatchRootObjectNode")) {
+            // Unmixed fallback (e.g. standalone JUnit): reuse Vanilla TagParser directly
+            try {
+                CompoundTag tag = TagParser.parseCompoundAsArgument(new StringReader(path.asString()));
+                return tag.isEmpty() ? Set.of() : Set.copyOf(tag.keySet());
+            } catch (CommandSyntaxException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    private static Object[] getNodesReflective(NbtPathArgument.NbtPath path) {
+        try {
+            Field f = nbtPathNodesField;
+            if (f == null) {
+                f = NbtPathArgument.NbtPath.class.getDeclaredField("nodes");
+                f.setAccessible(true);
+                nbtPathNodesField = f;
+            }
+            return (Object[]) f.get(path);
+        } catch (ReflectiveOperationException ignored) {
+            return null;
+        }
     }
 }

@@ -1,10 +1,12 @@
 package com.mcfjit.turbo.advancement;
 
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
+import com.mcfjit.turbo.common.AbstractTriggerIndex;
+import com.mcfjit.turbo.common.HolderSetBucket;
 import net.minecraft.advancements.predicates.entity.EntityPredicate;
 import net.minecraft.advancements.triggers.SimpleCriterionTrigger;
-import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
 import net.minecraft.server.PlayerAdvancements;
 import net.minecraft.server.level.ServerPlayer;
@@ -14,27 +16,19 @@ import net.minecraft.world.level.storage.loot.LootContext;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.HashMap;
-import java.util.IdentityHashMap;
-import java.util.Iterator;
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
-import java.util.Optional;
-import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Shared inverted index for entity- and item-keyed event triggers:
  * {@code KilledTrigger}, {@code PlayerHurtEntityTrigger}, {@code EntityHurtPlayerTrigger},
- * and {@code PlayerInteractTrigger}.
- * <p>
- * Each listener is placed in at most one disjoint bucket ({@code byEntityType}, {@code byItem},
- * pending tag queue, or {@code wildcardListeners}) so there are zero duplicate evaluations.
+ * and {@code PlayerInteractTrigger}, backed by {@link McTriggerIndex} and {@link HolderSetBucket}
+ * (ADR-6 &amp; ADR-7).
  */
-public final class EntityEventTriggerIndex<T extends SimpleCriterionTrigger.SimpleInstance> implements TriggerIndex<T> {
+public final class EntityEventTriggerIndex<T extends SimpleCriterionTrigger.SimpleInstance>
+        extends McTriggerIndex<T> {
 
     public record ExtractedConstraint(
             @Nullable HolderSet<EntityType<?>> entityTypes,
@@ -43,107 +37,74 @@ public final class EntityEventTriggerIndex<T extends SimpleCriterionTrigger.Simp
         public static final ExtractedConstraint NONE = new ExtractedConstraint(null, null);
     }
 
-    private final String name;
     private final Function<T, ExtractedConstraint> extractor;
-    private final Map<PlayerAdvancements, PlayerBucket<T>> perPlayer = new IdentityHashMap<>();
 
     public EntityEventTriggerIndex(String name, Function<T, ExtractedConstraint> extractor) {
-        this.name = name;
+        super(name);
         this.extractor = extractor;
     }
 
     @Override
-    public String triggerName() {
-        return name;
-    }
-
-    @Override
-    public void addListener(PlayerAdvancements pa, TriggerEntry<T> listener) {
-        perPlayer.computeIfAbsent(pa, k -> new PlayerBucket<>()).add(listener, extractor.apply(listener.trigger()));
-    }
-
-    @Override
-    public void removeListener(PlayerAdvancements pa, TriggerEntry<T> listener) {
-        PlayerBucket<T> bucket = perPlayer.get(pa);
-        if (bucket != null) {
-            bucket.remove(listener);
-            if (bucket.totalCount == 0) {
-                perPlayer.remove(pa);
-            }
-        }
-    }
-
-    @Override
-    public void removeAllListeners(PlayerAdvancements pa) {
-        perPlayer.remove(pa);
+    protected PlayerBucketBase<TriggerEntry<T>> createBucket(PlayerAdvancements player) {
+        return new PlayerBucket<>(extractor);
     }
 
     /**
      * Dispatches the trigger using {@code entityType} and optional {@code item}.
      *
      * @param lazyMatcherFactory lazily supplies the instance predicate ONLY if at least one candidate exists
-     *                           (avoiding unnecessary {@code LootContext} creation when 0 listeners match!).
+     *                           (avoiding unnecessary {@code LootContext} creation when 0 listeners match).
      */
     public boolean dispatch(
             ServerPlayer player,
             @Nullable EntityType<?> entityType,
             @Nullable Item item,
-            java.util.function.Supplier<Predicate<T>> lazyMatcherFactory
+            Supplier<Predicate<T>> lazyMatcherFactory
     ) {
-        if (!TurboConfig.advancementIndexEnabled) {
+        if (!TurboConfig.isAdvancementIndexEnabled(TurboServerAccess.serverOf(player))) {
             return false;
         }
         PlayerAdvancements pa = player.getAdvancements();
-        PlayerBucket<T> bucket = perPlayer.get(pa);
-        if (bucket == null || bucket.totalCount == 0) {
+        PlayerBucket<T> bucket = getBucket(pa);
+        if (bucket == null || bucket.isEmpty()) {
             return true;
         }
 
         bucket.tryResolvePendingTags();
         List<TriggerEntry<T>> candidates = bucket.collectCandidates(entityType, item);
-        TurboStats.recordTriggerDispatch(name, bucket.totalCount, candidates.size());
+        TurboStats.recordTriggerDispatch(triggerName(), bucket.totalCount(), candidates.size());
 
         if (candidates.isEmpty()) {
             return true;
         }
 
         Predicate<T> matcher = lazyMatcherFactory.get();
-        LootContext playerContext = null;
-        TriggerEvalCache prevCache = null;
-        List<TriggerEntry<T>> matched = null;
+        LootContext[] playerCtxHolder = new LootContext[1];
+        TriggerEvalCache[] prevCacheHolder = new TriggerEvalCache[1];
+        List<TriggerEntry<T>> matched;
 
         try {
-            for (int i = 0, n = candidates.size(); i < n; i++) {
-                TriggerEntry<T> listener = candidates.get(i);
+            matched = AbstractTriggerIndex.collectMatches(candidates, listener -> {
                 T inst = listener.trigger();
                 if (!matcher.test(inst)) {
-                    continue;
+                    return false;
                 }
                 if (TriggerCompat.hasPlayerPredicate(inst)) {
-                    if (playerContext == null) {
-                        playerContext = EntityPredicate.createContext(player, player);
-                        prevCache = TriggerEvalCache.open(player.level(), playerContext);
+                    if (playerCtxHolder[0] == null) {
+                        playerCtxHolder[0] = EntityPredicate.createContext(player, player);
+                        prevCacheHolder[0] = TriggerEvalCache.open(player.level(), playerCtxHolder[0]);
                     }
-                    if (!TriggerCompat.matchesPlayerPredicate(inst, playerContext)) {
-                        continue;
-                    }
+                    return TriggerCompat.matchesPlayerPredicate(inst, playerCtxHolder[0]);
                 }
-                if (matched == null) {
-                    matched = new ArrayList<>(2);
-                }
-                matched.add(listener);
-            }
+                return true;
+            });
         } finally {
-            if (playerContext != null) {
-                TriggerEvalCache.close(prevCache);
+            if (playerCtxHolder[0] != null) {
+                TriggerEvalCache.close(prevCacheHolder[0]);
             }
         }
 
-        if (matched != null) {
-            for (int i = 0, n = matched.size(); i < n; i++) {
-                matched.get(i).run(pa);
-            }
-        }
+        AbstractTriggerIndex.runMatches(matched, l -> l.run(pa));
         return true;
     }
 
@@ -155,186 +116,77 @@ public final class EntityEventTriggerIndex<T extends SimpleCriterionTrigger.Simp
             @Nullable EntityType<?> entityType,
             @Nullable Item item
     ) {
-        PlayerBucket<T> bucket = perPlayer.get(pa);
+        PlayerBucket<T> bucket = getBucket(pa);
         if (bucket == null) return List.of();
         bucket.tryResolvePendingTags();
         return bucket.collectCandidates(entityType, item);
     }
 
-    @Override
-    public IndexCoverageSnapshot coverageSnapshot() {
-        int total = 0;
-        int indexed = 0;
-        int wildcard = 0;
-        int pending = 0;
-        for (PlayerBucket<T> b : perPlayer.values()) {
-            total += b.totalCount;
-            indexed += b.indexedCount;
-            wildcard += b.wildcardListeners.size();
-            pending += b.pendingEntityTags.size() + b.pendingItemTags.size();
+    private static final class PlayerBucket<T extends SimpleCriterionTrigger.SimpleInstance>
+            extends PlayerBucketBase<TriggerEntry<T>> {
+
+        private final Function<T, ExtractedConstraint> extractor;
+        final HolderSetBucket<EntityType<?>, TriggerEntry<T>> byEntityType = HolderSetBucket.identityKeyed();
+        final HolderSetBucket<Item, TriggerEntry<T>> byItem = HolderSetBucket.identityKeyed();
+
+        PlayerBucket(Function<T, ExtractedConstraint> extractor) {
+            this.extractor = extractor;
         }
-        return new IndexCoverageSnapshot(name, perPlayer.size(), total, indexed, 0, 0, wildcard, pending);
-    }
 
-    private enum Kind { BY_ENTITY_TYPE, BY_ITEM, PENDING_ENTITY_TAG, PENDING_ITEM_TAG, WILDCARD }
-
-    private static final class RecordEntry {
-        Kind kind;
-        @Nullable HolderSet<EntityType<?>> entitySet;
-        @Nullable HolderSet<Item> itemSet;
-        @Nullable List<EntityType<?>> boundTypes;
-        @Nullable List<Item> boundItems;
-    }
-
-    private static final class PlayerBucket<T extends SimpleCriterionTrigger.SimpleInstance> {
-        final Map<EntityType<?>, LinkedHashSet<TriggerEntry<T>>> byEntityType = new IdentityHashMap<>();
-        final Map<Item, LinkedHashSet<TriggerEntry<T>>> byItem = new IdentityHashMap<>();
-        final LinkedHashSet<TriggerEntry<T>> pendingEntityTags = new LinkedHashSet<>();
-        final LinkedHashSet<TriggerEntry<T>> pendingItemTags = new LinkedHashSet<>();
-        final LinkedHashSet<TriggerEntry<T>> wildcardListeners = new LinkedHashSet<>();
-        final Map<TriggerEntry<T>, RecordEntry> records = new HashMap<>();
-
-        int totalCount;
-        int indexedCount;
-
-        void add(TriggerEntry<T> listener, ExtractedConstraint c) {
-            if (records.containsKey(listener)) return;
-            RecordEntry rec = new RecordEntry();
-            totalCount++;
-
+        @Override
+        public boolean add(TriggerEntry<T> listener) {
+            if (byEntityType.contains(listener) || byItem.contains(listener) || wildcardListeners.contains(listener)) {
+                return false;
+            }
+            ExtractedConstraint c = extractor.apply(listener.trigger());
             if (c.entityTypes() != null) {
-                rec.entitySet = c.entityTypes();
-                if (PredicateConstraintExtractor.isHolderSetBound(rec.entitySet)) {
-                    bindTypes(listener, rec, rec.entitySet);
-                } else {
-                    rec.kind = Kind.PENDING_ENTITY_TAG;
-                    pendingEntityTags.add(listener);
+                var res = byEntityType.add(listener, holderSetValues(c.entityTypes()));
+                if (res == HolderSetBucket.AddResult.FALLBACK_WILDCARD) {
+                    wildcardListeners.add(listener);
                 }
-            } else if (c.items() != null) {
-                rec.itemSet = c.items();
-                if (PredicateConstraintExtractor.isHolderSetBound(rec.itemSet)) {
-                    bindItems(listener, rec, rec.itemSet);
-                } else {
-                    rec.kind = Kind.PENDING_ITEM_TAG;
-                    pendingItemTags.add(listener);
-                }
-            } else {
-                rec.kind = Kind.WILDCARD;
-                wildcardListeners.add(listener);
+                return res != HolderSetBucket.AddResult.ALREADY_PRESENT;
             }
-            records.put(listener, rec);
-        }
-
-        private void bindTypes(TriggerEntry<T> listener, RecordEntry rec, HolderSet<EntityType<?>> hs) {
-            rec.kind = Kind.BY_ENTITY_TYPE;
-            List<EntityType<?>> list = new ArrayList<>(4);
-            Set<EntityType<?>> dedup = Collections.newSetFromMap(new IdentityHashMap<>());
-            for (Holder<EntityType<?>> h : hs) {
-                EntityType<?> et = h.value();
-                if (dedup.add(et)) {
-                    list.add(et);
-                    byEntityType.computeIfAbsent(et, k -> new LinkedHashSet<>()).add(listener);
+            if (c.items() != null) {
+                var res = byItem.add(listener, holderSetValues(c.items()));
+                if (res == HolderSetBucket.AddResult.FALLBACK_WILDCARD) {
+                    wildcardListeners.add(listener);
                 }
+                return res != HolderSetBucket.AddResult.ALREADY_PRESENT;
             }
-            rec.boundTypes = list;
-            indexedCount++;
-        }
-
-        private void bindItems(TriggerEntry<T> listener, RecordEntry rec, HolderSet<Item> hs) {
-            rec.kind = Kind.BY_ITEM;
-            List<Item> list = new ArrayList<>(4);
-            Set<Item> dedup = Collections.newSetFromMap(new IdentityHashMap<>());
-            for (Holder<Item> h : hs) {
-                Item it = h.value();
-                if (dedup.add(it)) {
-                    list.add(it);
-                    byItem.computeIfAbsent(it, k -> new LinkedHashSet<>()).add(listener);
-                }
-            }
-            rec.boundItems = list;
-            indexedCount++;
+            return wildcardListeners.add(listener);
         }
 
         void tryResolvePendingTags() {
-            if (!pendingEntityTags.isEmpty()) {
-                Iterator<TriggerEntry<T>> it = pendingEntityTags.iterator();
-                while (it.hasNext()) {
-                    TriggerEntry<T> l = it.next();
-                    RecordEntry rec = records.get(l);
-                    if (rec == null || rec.entitySet == null) {
-                        it.remove();
-                    } else if (PredicateConstraintExtractor.isHolderSetBound(rec.entitySet)) {
-                        it.remove();
-                        bindTypes(l, rec, rec.entitySet);
-                    }
-                }
-            }
-            if (!pendingItemTags.isEmpty()) {
-                Iterator<TriggerEntry<T>> it = pendingItemTags.iterator();
-                while (it.hasNext()) {
-                    TriggerEntry<T> l = it.next();
-                    RecordEntry rec = records.get(l);
-                    if (rec == null || rec.itemSet == null) {
-                        it.remove();
-                    } else if (PredicateConstraintExtractor.isHolderSetBound(rec.itemSet)) {
-                        it.remove();
-                        bindItems(l, rec, rec.itemSet);
-                    }
-                }
-            }
+            byEntityType.tryResolvePending(wildcardListeners::add);
+            byItem.tryResolvePending(wildcardListeners::add);
         }
 
-        void remove(TriggerEntry<T> listener) {
-            RecordEntry rec = records.remove(listener);
-            if (rec == null) return;
-            totalCount--;
-            switch (rec.kind) {
-                case BY_ENTITY_TYPE -> {
-                    indexedCount--;
-                    if (rec.boundTypes != null) {
-                        for (EntityType<?> et : rec.boundTypes) {
-                            LinkedHashSet<TriggerEntry<T>> set = byEntityType.get(et);
-                            if (set != null) {
-                                set.remove(listener);
-                                if (set.isEmpty()) byEntityType.remove(et);
-                            }
-                        }
-                    }
-                }
-                case BY_ITEM -> {
-                    indexedCount--;
-                    if (rec.boundItems != null) {
-                        for (Item it : rec.boundItems) {
-                            LinkedHashSet<TriggerEntry<T>> set = byItem.get(it);
-                            if (set != null) {
-                                set.remove(listener);
-                                if (set.isEmpty()) byItem.remove(it);
-                            }
-                        }
-                    }
-                }
-                case PENDING_ENTITY_TAG -> pendingEntityTags.remove(listener);
-                case PENDING_ITEM_TAG -> pendingItemTags.remove(listener);
-                case WILDCARD -> wildcardListeners.remove(listener);
-            }
+        @Override
+        public boolean remove(TriggerEntry<T> listener) {
+            return byEntityType.remove(listener) || byItem.remove(listener) || wildcardListeners.remove(listener);
         }
 
         List<TriggerEntry<T>> collectCandidates(@Nullable EntityType<?> entityType, @Nullable Item item) {
-            LinkedHashSet<TriggerEntry<T>> typeSet = (entityType != null) ? byEntityType.get(entityType) : null;
-            LinkedHashSet<TriggerEntry<T>> itemSet = (item != null) ? byItem.get(item) : null;
-            int cap = (typeSet != null ? typeSet.size() : 0)
-                    + (itemSet != null ? itemSet.size() : 0)
-                    + pendingEntityTags.size()
-                    + pendingItemTags.size()
+            int cap = byEntityType.candidateCount(entityType)
+                    + byItem.candidateCount(item)
                     + wildcardListeners.size();
             if (cap == 0) return List.of();
             List<TriggerEntry<T>> out = new ArrayList<>(cap);
-            if (typeSet != null) out.addAll(typeSet);
-            if (itemSet != null) out.addAll(itemSet);
-            if (!pendingEntityTags.isEmpty()) out.addAll(pendingEntityTags);
-            if (!pendingItemTags.isEmpty()) out.addAll(pendingItemTags);
+            byEntityType.collectInto(entityType, out);
+            byItem.collectInto(item, out);
             if (!wildcardListeners.isEmpty()) out.addAll(wildcardListeners);
             return out;
+        }
+
+        @Override public int totalCount() { return byEntityType.totalCount() + byItem.totalCount() + wildcardListeners.size(); }
+        @Override public int indexedCount() { return byEntityType.indexedCount() + byItem.indexedCount(); }
+        @Override public int pendingTagCount() { return byEntityType.pendingCount() + byItem.pendingCount(); }
+
+        @Override
+        public void clear() {
+            byEntityType.clear();
+            byItem.clear();
+            super.clear();
         }
     }
 }

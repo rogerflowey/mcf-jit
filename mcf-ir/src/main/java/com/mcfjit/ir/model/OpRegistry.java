@@ -69,9 +69,7 @@ public final class OpRegistry {
             .countsQuota(false).producesResult(false)
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
-                int ctx = ref != null ? EffectAnalyzer.entityRefCtxRead(ref) : StateLoc.CTX_EXECUTOR_MASK;
-                return new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
-                        false, false, false, false);
+                return EffectAnalyzer.entityRefResolutionEffect(ref);
             })
             .build());
 
@@ -98,13 +96,7 @@ public final class OpRegistry {
             .countsQuota(false).producesResult(false).queryCost(20)
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
-                if (ref == null) return EffectSummary.PURE;
-                int ctx = EffectAnalyzer.entityRefCtxRead(ref);
-                EntityEffect ee = EffectAnalyzer.entityRefReadEffect(ref);
-                ScoreEffect se = ref instanceof EntityRef.SingleSelector ss
-                        ? EffectAnalyzer.selectorReadEffect(ss.selector()).scores()
-                        : ScoreEffect.NONE;
-                return new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+                return ref == null ? EffectSummary.PURE : EffectAnalyzer.entityRefResolutionEffect(ref);
             })
             .build());
 
@@ -118,16 +110,14 @@ public final class OpRegistry {
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
                 Boolean hasRot = constArg(args, 6, Boolean.class);
-                int ctx = ref != null ? EffectAnalyzer.entityRefCtxRead(ref) : StateLoc.CTX_EXECUTOR_MASK;
-                ScoreEffect se = ref instanceof EntityRef.SingleSelector ss
-                        ? EffectAnalyzer.selectorReadEffect(ss.selector()).scores()
-                        : ScoreEffect.NONE;
                 long fMask = EntityFieldId.ALL_POS_MASK | (Boolean.TRUE.equals(hasRot) ? EntityFieldId.ALL_ROT_MASK : 0L);
                 EntityEffect ee = EntityEffect.writeFields(
                         ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L,
                         fMask,
                         ref == null || EffectAnalyzer.isNonSelf(ref));
-                return new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+                return EffectAnalyzer.entityRefResolutionEffect(ref)
+                        .merge(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                                false, false, false, false));
             })
             .build());
 
@@ -157,15 +147,13 @@ public final class OpRegistry {
             .countsQuota(true).producesResult(true)
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
-                int ctx = ref != null ? EffectAnalyzer.entityRefCtxRead(ref) : StateLoc.CTX_EXECUTOR_MASK;
-                ScoreEffect se = ref instanceof EntityRef.SingleSelector ss
-                        ? EffectAnalyzer.selectorReadEffect(ss.selector()).scores()
-                        : ScoreEffect.NONE;
                 EntityEffect ee = EntityEffect.writeFields(
                         ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L,
                         EntityFieldId.ALL_ROT_MASK,
                         ref == null || EffectAnalyzer.isNonSelf(ref));
-                return new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+                return EffectAnalyzer.entityRefResolutionEffect(ref)
+                        .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                                false, false, false, false));
             })
             .build());
 
@@ -178,8 +166,8 @@ public final class OpRegistry {
             .countsQuota(true).producesResult(true)
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
-                int ctx = ref != null ? EffectAnalyzer.entityRefCtxRead(ref) : StateLoc.CTX_EXECUTOR_MASK;
-                return EffectSummary.callbackCapable(ctx);
+                EffectSummary resEff = EffectAnalyzer.entityRefResolutionEffect(ref);
+                return resEff.merge(EffectSummary.callbackCapable(resEff.ctxReadMask()));
             })
             .build());
 
@@ -203,16 +191,15 @@ public final class OpRegistry {
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
                 EntityFieldId field = constArg(args, 1, EntityFieldId.class);
-                int ctx = ref != null ? EffectAnalyzer.entityRefCtxRead(ref) : StateLoc.CTX_EXECUTOR_MASK;
-                ScoreEffect se = ref instanceof EntityRef.SingleSelector ss
-                        ? EffectAnalyzer.selectorReadEffect(ss.selector()).scores()
-                        : ScoreEffect.NONE;
+                long tMask = ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L;
                 long fMask = field != null ? field.bitMask() : -1L;
-                EntityEffect ee = EntityEffect.readFields(
-                        ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L,
-                        fMask,
-                        ref == null || EffectAnalyzer.isNonSelf(ref));
-                return new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+                boolean nonSelf = ref == null || EffectAnalyzer.isNonSelf(ref);
+                EntityEffect ee = (field == EntityFieldId.TAGS || field == null)
+                        ? EntityEffect.readSelector(tMask, java.util.Set.of(), true, fMask, nonSelf)
+                        : EntityEffect.readFields(tMask, fMask, nonSelf);
+                return EffectAnalyzer.entityRefResolutionEffect(ref)
+                        .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                                false, false, false, false));
             })
             .build());
 
@@ -412,12 +399,13 @@ public final class OpRegistry {
             .needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).queryCost(25)
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
-                int ctx = ref != null ? EffectAnalyzer.entityRefCtxRead(ref) : StateLoc.CTX_EXECUTOR_MASK;
                 EntityEffect ee = EntityEffect.readFields(
                         ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L,
                         -1L,
                         ref == null || EffectAnalyzer.isNonSelf(ref));
-                return new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, ee, false, false, false, false);
+                return EffectAnalyzer.entityRefResolutionEffect(ref)
+                        .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                                false, false, false, false));
             })
             .build());
 
@@ -483,7 +471,7 @@ public final class OpRegistry {
             return new EffectSummary(
                     StateLoc.CTX_ALL_MASK, 0,
                     ScoreEffect.READ_ALL, StorageEffect.READ_ALL, EntityEffect.READ_ALL,
-                    true, false, false, false, false, false, false);
+                    true, false, false, false, false, false, false, false, false, true);
         }
         boolean readsScores = false;
         boolean readsStorage = false;
@@ -534,7 +522,7 @@ public final class OpRegistry {
                 readsScores ? ScoreEffect.READ_ALL : ScoreEffect.NONE,
                 readsStorage ? StorageEffect.READ_ALL : StorageEffect.NONE,
                 readsEntities ? EntityEffect.READ_ALL : EntityEffect.NONE,
-                readsBlocks, false, false, false, false, false, false);
+                readsBlocks, false, false, false, false, false, false, false, false, true);
     }
 
     private static boolean containsFilteredSelector(String text) {
@@ -616,12 +604,13 @@ public final class OpRegistry {
 
     /**
      * Per-line hybrid macro fallback inside {@link FunctionKind#STRUCTURED_MACRO}:
-     * {@code args = [rawTemplate (CONST_OBJ), lineParamNames (CONST_OBJ), EffectSummary (CONST_OBJ)]}.
+     * {@code args = [rawTemplate (CONST_OBJ), lineParamNames (CONST_OBJ), EffectSummary (IR metadata)]}.
      */
     public static final OpDesc MACRO_TEMPLATE_LINE = register(OpDesc.builder("macro.template_line", "invokeMacroTemplateLine")
             .category(OpCategory.MACRO_TEMPLATE)
             .returnType(ValueType.VOID)
             .argKinds(ArgKind.CONST_OBJ, ArgKind.CONST_OBJ)
+            .metadataArgCount(1)
             .needsState(true).needsLevel(true).needsMacroContext(true)
             .materializeCtx(true).countsQuota(true).producesResult(true)
             .effectFn((args, pack) -> {
@@ -632,12 +621,13 @@ public final class OpRegistry {
 
     /**
      * Unrecognized opaque command fallback:
-     * {@code args = [rawText (CONST_OBJ), EffectSummary (CONST_OBJ)]}.
+     * {@code args = [rawText (CONST_OBJ), EffectSummary (IR metadata)]}.
      */
     public static final OpDesc OPAQUE_ACTION = register(OpDesc.builder("world.opaque", "invokeOpaque")
             .category(OpCategory.OPAQUE)
             .returnType(ValueType.VOID)
             .argKinds(ArgKind.CONST_OBJ)
+            .metadataArgCount(1)
             .needsState(true).needsLevel(true)
             .materializeCtx(true).countsQuota(true).producesResult(true)
             .effectFn((args, pack) -> {
@@ -648,7 +638,7 @@ public final class OpRegistry {
 
     /**
      * Precisely effect-annotated Vanilla command executed via cached Brigadier dispatcher:
-     * {@code args = [rawCmd (STRING), invalidatesBlockCache (BOOL), EffectSummary (IR-only metadata at idx 2)]}.
+     * {@code args = [rawCmd (STRING), invalidatesBlockCache (BOOL), EffectSummary (IR metadata at idx 2)]}.
      * <p>
      * Separates compile-time effect analysis (barrier removal, LICM, Fence-Elim, typed spawn
      * disambiguation) from hand-rolled Vanilla command execution across Minecraft versions.
@@ -658,7 +648,50 @@ public final class OpRegistry {
             .category(OpCategory.ACTION)
             .returnType(ValueType.VOID)
             .argKinds(ArgKind.STRING, ArgKind.BOOL)
+            .metadataArgCount(1)
             .needsState(true).needsLevel(true)
+            .materializeCtx(true).countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                EffectSummary eff = constArg(args, 2, EffectSummary.class);
+                return eff != null ? eff : EffectSummary.OPAQUE_BARRIER;
+            })
+            .build());
+
+    // === ADR-1 / ADR-2: Pre-Parsed Vanilla Action & Parameterized Template Action ===
+
+    /**
+     * Pre-parsed Vanilla command action embedded directly from Brigadier ({@code UnboundEntryAction} / {@code ContextChain})
+     * with explicit compile-time {@link EffectSummary} metadata (ADR-1 / ADR-2):
+     * {@code args = [actionHandle (CONST_OBJ), invalidatesBlockCache (BOOL), EffectSummary (IR metadata at idx 2)]}.
+     * <p>
+     * Runtime signature: {@code invokeVanillaAction(JitExecState, Level, Object actionHandle, boolean invalidatesBlockCache)}.
+     */
+    public static final OpDesc VANILLA_ACTION_CMD = register(OpDesc.builder("vanilla.action_cmd", "invokeVanillaAction")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.CONST_OBJ, ArgKind.BOOL)
+            .metadataArgCount(1)
+            .needsState(true).needsLevel(true)
+            .materializeCtx(true).countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                EffectSummary eff = constArg(args, 2, EffectSummary.class);
+                return eff != null ? eff : EffectSummary.OPAQUE_BARRIER;
+            })
+            .build());
+
+    /**
+     * Parameterized Brigadier {@code TemplateContextChain} macro command handle with explicit compile-time
+     * {@link EffectSummary} metadata (ADR-1 / ADR-2):
+     * {@code args = [templateHandle (CONST_OBJ), invalidatesBlockCache (BOOL), EffectSummary (IR metadata at idx 2)]}.
+     * <p>
+     * Runtime signature: {@code invokeTemplateAction(JitExecState, Level, Object templateHandle, boolean invalidatesBlockCache, Object[] macroArgs, Object fnParamNames)}.
+     */
+    public static final OpDesc TEMPLATE_ACTION_CMD = register(OpDesc.builder("vanilla.template_action_cmd", "invokeTemplateAction")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.CONST_OBJ, ArgKind.BOOL)
+            .metadataArgCount(1)
+            .needsState(true).needsLevel(true).needsMacroContext(true)
             .materializeCtx(true).countsQuota(true).producesResult(true)
             .effectFn((args, pack) -> {
                 EffectSummary eff = constArg(args, 2, EffectSummary.class);
@@ -767,6 +800,50 @@ public final class OpRegistry {
                     true, false, false, false))
             .build());
 
+    /** {@code execute if data storage <ns> <path>} (terminal) -> exact NBT path match count (0 if absent). */
+    public static final OpDesc STORAGE_DATA_COUNT = register(OpDesc.builder("storage.data_count", "storageDataCount")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.CONST_OBJ, ArgKind.CONST_OBJ)
+            .needsLevel(true).countsQuota(false).queryCost(25)
+            .effectFn((args, pack) -> {
+                ResourceId ns = constArg(args, 0, ResourceId.class);
+                CompiledPath path = constArg(args, 1, CompiledPath.class);
+                StorageEffect ste = (ns != null)
+                        ? StorageEffect.read(ns, path != null ? path : CompiledPath.ROOT)
+                        : StorageEffect.READ_ALL;
+                return new EffectSummary(0, 0, ScoreEffect.NONE, ste, EntityEffect.NONE,
+                        false, false, false, false);
+            })
+            .build());
+
+    /** {@code execute if data entity <target> <path>} (terminal) -> exact NBT path match count (0 if absent). */
+    public static final OpDesc ENTITY_DATA_COUNT = register(OpDesc.builder("entity.data_count", "entityDataCount")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.CONST_OBJ, ArgKind.CONST_OBJ)
+            .needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).queryCost(100)
+            .effectFn((args, pack) -> {
+                EntityRef ref = constArg(args, 0, EntityRef.class);
+                CompiledPath path = constArg(args, 1, CompiledPath.class);
+                if (ref != null && path != null) {
+                    return new StateLoc.EntityPath(ref, path).readEffect();
+                }
+                long tMask = ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L;
+                boolean nonSelf = ref == null || EffectAnalyzer.isNonSelf(ref);
+                boolean readsTags = path == null || path.isEmpty() || "Tags".equals(path.topKey()) || "*".equals(path.topKey());
+                EntityEffect ee = readsTags
+                        ? EntityEffect.readSelector(tMask, java.util.Set.of(), true, -1L, nonSelf)
+                        : EntityEffect.readFields(tMask, -1L, nonSelf);
+                int fallbackCtx = ref == null
+                        ? (StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK)
+                        : 0;
+                return EffectAnalyzer.entityRefResolutionEffect(ref)
+                        .merge(new EffectSummary(fallbackCtx, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                                false, false, false, false));
+            })
+            .build());
+
     // ---- 8. Extended Teleport, Rotate, Scoreboard, Entity/Block Data ----
 
     /** {@code tp / teleport [<src>] <dst_entity>} */
@@ -779,10 +856,6 @@ public final class OpRegistry {
             .effectFn((args, pack) -> {
                 EntityRef src = constArg(args, 0, EntityRef.class);
                 EntityRef dst = constArg(args, 1, EntityRef.class);
-                int ctx = (src != null ? EffectAnalyzer.entityRefCtxRead(src) : StateLoc.CTX_EXECUTOR_MASK)
-                        | (dst != null ? EffectAnalyzer.entityRefCtxRead(dst) : StateLoc.CTX_EXECUTOR_MASK)
-                        | StateLoc.CTX_DIM_MASK;
-                ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(src).merge(EffectAnalyzer.entityRefScoreEffect(dst));
                 EntityEffect readDst = EntityEffect.readFields(
                         dst != null ? EffectAnalyzer.entityRefTypeMask(dst) : -1L,
                         EntityFieldId.ALL_POS_MASK | EntityFieldId.ALL_ROT_MASK, true);
@@ -790,8 +863,10 @@ public final class OpRegistry {
                         src != null ? EffectAnalyzer.entityRefTypeMask(src) : -1L,
                         EntityFieldId.ALL_POS_MASK | EntityFieldId.ALL_ROT_MASK,
                         src == null || EffectAnalyzer.isNonSelf(src));
-                return new EffectSummary(ctx, 0, se, StorageEffect.NONE, readDst.merge(writeSrc),
-                        false, false, false, false);
+                return EffectAnalyzer.entityRefResolutionEffect(src)
+                        .merge(EffectAnalyzer.entityRefResolutionEffect(dst))
+                        .merge(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                                readDst.merge(writeSrc), false, false, false, false));
             })
             .build());
 
@@ -807,11 +882,6 @@ public final class OpRegistry {
                 EntityRef src = constArg(args, 0, EntityRef.class);
                 Boolean isEnt = constArg(args, 4, Boolean.class);
                 EntityRef faceRef = Boolean.TRUE.equals(isEnt) ? constArg(args, 5, EntityRef.class) : null;
-                int ctx = (src != null ? EffectAnalyzer.entityRefCtxRead(src) : StateLoc.CTX_EXECUTOR_MASK)
-                        | (faceRef != null ? EffectAnalyzer.entityRefCtxRead(faceRef) : 0)
-                        | StateLoc.CTX_DIM_MASK | StateLoc.CTX_ANCHOR_MASK;
-                ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(src)
-                        .merge(faceRef != null ? EffectAnalyzer.entityRefScoreEffect(faceRef) : ScoreEffect.NONE);
                 EntityEffect ee = EntityEffect.writeFields(
                         src != null ? EffectAnalyzer.entityRefTypeMask(src) : -1L,
                         EntityFieldId.ALL_POS_MASK | EntityFieldId.ALL_ROT_MASK,
@@ -820,7 +890,13 @@ public final class OpRegistry {
                     ee = ee.merge(EntityEffect.readFields(EffectAnalyzer.entityRefTypeMask(faceRef),
                             EntityFieldId.ALL_POS_MASK, true));
                 }
-                return new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+                EffectSummary acc = EffectAnalyzer.entityRefResolutionEffect(src)
+                        .merge(new EffectSummary(StateLoc.CTX_DIM_MASK | StateLoc.CTX_ANCHOR_MASK, 0,
+                                ScoreEffect.NONE, StorageEffect.NONE, ee, false, false, false, false));
+                if (faceRef != null) {
+                    acc = acc.merge(EffectAnalyzer.entityRefResolutionEffect(faceRef));
+                }
+                return acc;
             })
             .build());
 
@@ -836,11 +912,6 @@ public final class OpRegistry {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
                 Boolean isEnt = constArg(args, 1, Boolean.class);
                 EntityRef faceRef = Boolean.TRUE.equals(isEnt) ? constArg(args, 2, EntityRef.class) : null;
-                int ctx = (ref != null ? EffectAnalyzer.entityRefCtxRead(ref) : StateLoc.CTX_EXECUTOR_MASK)
-                        | (faceRef != null ? EffectAnalyzer.entityRefCtxRead(faceRef) : 0)
-                        | StateLoc.CTX_ANCHOR_MASK;
-                ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref)
-                        .merge(faceRef != null ? EffectAnalyzer.entityRefScoreEffect(faceRef) : ScoreEffect.NONE);
                 EntityEffect ee = EntityEffect.writeFields(
                         ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L,
                         EntityFieldId.ALL_ROT_MASK,
@@ -849,7 +920,13 @@ public final class OpRegistry {
                     ee = ee.merge(EntityEffect.readFields(EffectAnalyzer.entityRefTypeMask(faceRef),
                             EntityFieldId.ALL_POS_MASK, true));
                 }
-                return new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+                EffectSummary acc = EffectAnalyzer.entityRefResolutionEffect(ref)
+                        .merge(new EffectSummary(StateLoc.CTX_ANCHOR_MASK, 0,
+                                ScoreEffect.NONE, StorageEffect.NONE, ee, false, false, false, false));
+                if (faceRef != null) {
+                    acc = acc.merge(EffectAnalyzer.entityRefResolutionEffect(faceRef));
+                }
+                return acc;
             })
             .build());
 
@@ -863,8 +940,6 @@ public final class OpRegistry {
             .effectFn((args, pack) -> {
                 ScoreHolder holder = constArg(args, 0, ScoreHolder.class);
                 String optObj = constArg(args, 1, String.class);
-                int ctx = holder != null ? EffectAnalyzer.scoreHolderCtxRead(holder) : 0;
-                EntityEffect ee = holder != null ? EffectAnalyzer.scoreHolderEntityEffect(holder) : EntityEffect.NONE;
                 ScoreEffect se;
                 if (optObj != null && !optObj.isEmpty()) {
                     se = new ScoreEffect(java.util.Set.of(),
@@ -874,10 +949,9 @@ public final class OpRegistry {
                     se = new ScoreEffect(java.util.Set.of(), java.util.Set.of(), false, true,
                             java.util.Set.of(), java.util.Set.of(), false, true);
                 }
-                if (holder instanceof ScoreHolder.Selected sel) {
-                    se = se.merge(EffectAnalyzer.selectorReadEffect(sel.selector()).scores());
-                }
-                return new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+                return EffectAnalyzer.scoreHolderResolutionEffect(holder)
+                        .merge(new EffectSummary(0, 0, se, StorageEffect.NONE, EntityEffect.NONE,
+                                false, false, false, false));
             })
             .build());
 
@@ -890,12 +964,16 @@ public final class OpRegistry {
             .countsQuota(true).producesResult(true)
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
-                int ctx = ref != null ? EffectAnalyzer.entityRefCtxRead(ref) : StateLoc.CTX_EXECUTOR_MASK;
-                ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
-                EntityEffect ee = EntityEffect.readFields(
-                        ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L,
-                        -1L, ref == null || EffectAnalyzer.isNonSelf(ref));
-                return new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+                CompiledPath path = constArg(args, 1, CompiledPath.class);
+                long tMask = ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L;
+                boolean nonSelf = ref == null || EffectAnalyzer.isNonSelf(ref);
+                boolean readsTags = path == null || path.isEmpty() || "Tags".equals(path.topKey()) || "*".equals(path.topKey());
+                EntityEffect ee = readsTags
+                        ? EntityEffect.readSelector(tMask, java.util.Set.of(), true, -1L, nonSelf)
+                        : EntityEffect.readFields(tMask, -1L, nonSelf);
+                return EffectAnalyzer.entityRefResolutionEffect(ref)
+                        .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                                false, false, false, false));
             })
             .build());
 
@@ -910,15 +988,15 @@ public final class OpRegistry {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
                 CompiledPath path = constArg(args, 1, CompiledPath.class);
                 NbtValueExpr val = constArg(args, 4, NbtValueExpr.class);
-                int ctx = ref != null ? EffectAnalyzer.entityRefCtxRead(ref) : StateLoc.CTX_EXECUTOR_MASK;
-                ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
                 long tMask = ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L;
                 boolean nonSelf = ref == null || EffectAnalyzer.isNonSelf(ref);
-                boolean touchesTags = path == null || path.isEmpty() || "Tags".equals(path.topKey());
+                boolean touchesTags = path == null || path.isEmpty() || "Tags".equals(path.topKey()) || "*".equals(path.topKey());
                 EntityEffect ee = touchesTags
                         ? EntityEffect.writeFieldsAndAllTags(tMask, -1L, nonSelf)
                         : EntityEffect.writeFields(tMask, -1L, nonSelf);
-                EffectSummary acc = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+                EffectSummary acc = EffectAnalyzer.entityRefResolutionEffect(ref)
+                        .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                                false, false, false, false));
                 if (val != null) acc = acc.merge(EffectAnalyzer.analyzeNbtExpr(val));
                 return acc;
             })
@@ -934,15 +1012,15 @@ public final class OpRegistry {
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
                 CompiledPath path = constArg(args, 1, CompiledPath.class);
-                int ctx = ref != null ? EffectAnalyzer.entityRefCtxRead(ref) : StateLoc.CTX_EXECUTOR_MASK;
-                ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
                 long tMask = ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L;
                 boolean nonSelf = ref == null || EffectAnalyzer.isNonSelf(ref);
-                boolean touchesTags = path == null || path.isEmpty() || "Tags".equals(path.topKey());
+                boolean touchesTags = path == null || path.isEmpty() || "Tags".equals(path.topKey()) || "*".equals(path.topKey());
                 EntityEffect ee = touchesTags
                         ? EntityEffect.writeFieldsAndAllTags(tMask, -1L, nonSelf)
                         : EntityEffect.writeFields(tMask, -1L, nonSelf);
-                return new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+                return EffectAnalyzer.entityRefResolutionEffect(ref)
+                        .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                                false, false, false, false));
             })
             .build());
 
@@ -1001,17 +1079,17 @@ public final class OpRegistry {
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
                 Boolean nonPlayer = constArg(args, 1, Boolean.class);
-                int ctx = (ref != null ? EffectAnalyzer.entityRefCtxRead(ref) : StateLoc.CTX_EXECUTOR_MASK)
-                        | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK;
+                EffectSummary resEff = EffectAnalyzer.entityRefResolutionEffect(ref);
+                int ctx = resEff.ctxReadMask() | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK;
                 if (!Boolean.TRUE.equals(nonPlayer) && (ref == null || EffectAnalyzer.canBePlayer(ref))) {
-                    return EffectSummary.callbackCapable(ctx);
+                    return resEff.merge(EffectSummary.callbackCapable(ctx));
                 }
-                ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
                 EntityEffect ee = EntityEffect.writeFields(
                         ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L,
                         EntityFieldId.EQUIPMENT.bitMask(),
                         ref == null || EffectAnalyzer.isNonSelf(ref));
-                return new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, true, false, false, false);
+                return resEff.merge(new EffectSummary(StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
+                        ScoreEffect.NONE, StorageEffect.NONE, ee, true, false, false, false));
             })
             .build());
 
@@ -1218,7 +1296,7 @@ public final class OpRegistry {
             .argKinds(ArgKind.INT)
             .needsExecutor(true).countsQuota(false).queryCost(2)
             .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
-                    EntityEffect.readFields(-1L, 0L, false), false, false, false, false))
+                    EntityEffect.readFields(-1L, EntityFieldId.GAMEMODE.bitMask(), false), false, false, false, false))
             .build());
 
     /** Player client input bitmask check for MC 1.21.2+ {@code entity_properties.type_specific.player.input}. */
@@ -1244,24 +1322,26 @@ public final class OpRegistry {
     /** Returns {@code true} iff {@code expr} contains any {@link OpCategory#IMPURE_RNG} query. */
     public static boolean containsImpureRng(Expr expr) {
         if (expr == null) return false;
-        if (expr instanceof Expr.Query q) {
-            if (q.desc().isImpureRng()) return true;
-            for (Expr a : q.args()) {
-                if (containsImpureRng(a)) return true;
-            }
-            return false;
-        }
-        if (expr instanceof Expr.Unary u) return containsImpureRng(u.operand());
-        if (expr instanceof Expr.Binary b) return containsImpureRng(b.lhs()) || containsImpureRng(b.rhs());
-        if (expr instanceof Expr.InRange ir) return containsImpureRng(ir.value());
-        if (expr instanceof Expr.LocalDir ld) {
-            return containsImpureRng(ld.yaw()) || containsImpureRng(ld.pitch())
+        return switch (expr) {
+            case Expr.Const ignored -> false;
+            case Expr.Load ignored -> false;
+            case Expr.HasState ignored -> false;
+            case Expr.MacroArg ignored -> false;
+            case Expr.NbtTemplate ignored -> false;
+            case Expr.Unary u -> containsImpureRng(u.operand());
+            case Expr.Binary b -> containsImpureRng(b.lhs()) || containsImpureRng(b.rhs());
+            case Expr.InRange ir -> containsImpureRng(ir.value());
+            case Expr.LocalDir ld -> containsImpureRng(ld.yaw()) || containsImpureRng(ld.pitch())
                     || containsImpureRng(ld.lx()) || containsImpureRng(ld.ly()) || containsImpureRng(ld.lz());
-        }
-        if (expr instanceof Expr.Vec3 v) {
-            return containsImpureRng(v.x()) || containsImpureRng(v.y()) || containsImpureRng(v.z());
-        }
-        return false;
+            case Expr.Vec3 v -> containsImpureRng(v.x()) || containsImpureRng(v.y()) || containsImpureRng(v.z());
+            case Expr.Query q -> {
+                if (q.desc().isImpureRng()) yield true;
+                for (Expr a : q.args()) {
+                    if (containsImpureRng(a)) yield true;
+                }
+                yield false;
+            }
+        };
     }
 
     // ---- 10. Execution Dimension & Local-Coordinate Anchor Queries (Codex P0 #17 & #18) ----

@@ -48,27 +48,18 @@ dependencies {
     mappings(loom.officialMojangMappings())
     modImplementation("net.fabricmc:fabric-loader:0.20.1")
     modImplementation("net.fabricmc.fabric-api:fabric-api:$fabricApiVersion")
+    implementation(project(":datapack-turbo-common"))
+    add("namedElements", project(":datapack-turbo-common"))
+    include(project(":datapack-turbo-common"))
 }
 
 tasks.processResources {
     inputs.property("version", project.version)
     inputs.property("minecraft_dependency", minecraftDependency)
-    inputs.property("is_pre_1_21_6", isPre1216)
     filesMatching("fabric.mod.json") {
         expand(
             "version" to project.version,
             "minecraft_dependency" to minecraftDependency
         )
-    }
-    if (isPre1216) {
-        filesMatching("datapack_turbo.mixins.json") {
-            filter { line ->
-                if (line.contains("\"MixinLivingEntityFilterGuard\",")) {
-                    "$line\n    \"MixinPlayerFilterGuard\","
-                } else {
-                    line
-                }
-            }
-        }
     }
 }

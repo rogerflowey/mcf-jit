@@ -1,11 +1,18 @@
 package com.mcfjit.fabric12111.mixin;
 
 import com.mcfjit.fabric12111.ServerJitManager;
+import com.mcfjit.runtime.ExecOutcome;
 import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.execution.ExecutionContext;
 import net.minecraft.commands.functions.CommandFunction;
+import net.minecraft.commands.functions.MacroFunction;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerFunctionLibrary;
 import net.minecraft.server.ServerFunctionManager;
+//? if >=1.21.2 {
+import net.minecraft.util.profiling.Profiler;
+//? }
+import net.minecraft.util.profiling.ProfilerFiller;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -31,12 +38,37 @@ public abstract class MixinServerFunctionManager {
             CommandSourceStack source,
             CallbackInfo ci
     ) {
+        // ADR-2 & ADR-3: When an ExecutionContext is ALREADY mounted (e.g. advancement reward triggered
+        // mid-command, or /debug tracer active), NEVER interrupt synchronously! Let Vanilla queue the
+        // function onto the active ExecutionContext so watermark drain runs it in exact Vanilla order.
+        ExecutionContext<CommandSourceStack> activeCtx = ServerJitManager.currentVanillaExecutionContext();
+        if (activeCtx != null) {
+            return;
+        }
+        if (function instanceof MacroFunction<?>) {
+            // Vanilla ServerFunctionManager.execute calls instantiate(null, ...) which throws for macros.
+            return;
+        }
+
         ServerJitManager mgr = ServerJitManager.getOrCreate(this.server);
-        ServerJitManager.ExecOutcome outcome = mgr.tryExecuteEntry(function, source, null, source.callback());
-        // Cancel Vanilla on EXECUTED_OK and MID_EXEC_FAILED (NEVER re-execute partially completed JIT code!).
-        // Only fall back to Vanilla on PRE_EXEC_FALLBACK (cold, disabled, compiling, or pre-exec rejected).
-        if (outcome != ServerJitManager.ExecOutcome.PRE_EXEC_FALLBACK) {
-            ci.cancel();
+        if (!mgr.isEnabled()) {
+            return;
+        }
+
+        //? if >=1.21.2 {
+        ProfilerFiller profiler = Profiler.get();
+        //? } else {
+        //ProfilerFiller profiler = this.server.getProfiler();
+        //? }
+        profiler.push(() -> "function " + function.id());
+        try {
+            ExecOutcome outcome = mgr.tryExecuteEntry(function, source, null, source.callback());
+            // Cancel Vanilla on EXECUTED_OK and MID_EXEC_FAILED (NEVER re-execute partially completed JIT code!).
+            if (outcome != ExecOutcome.PRE_EXEC_FALLBACK) {
+                ci.cancel();
+            }
+        } finally {
+            profiler.pop();
         }
     }
 }

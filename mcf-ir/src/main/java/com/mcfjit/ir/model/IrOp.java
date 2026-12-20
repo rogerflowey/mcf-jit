@@ -233,62 +233,66 @@ public sealed interface IrOp permits
 
     /** Returns all immediately nested child {@link Region}s of this instruction. */
     default List<Region> childRegions() {
-        if (this instanceof If g) {
-            return g.elseBody().isEmpty() ? List.of(g.thenBody()) : List.of(g.thenBody(), g.elseBody());
-        } else if (this instanceof Switch sw) {
-            List<Region> out = new ArrayList<>(sw.cases().size() + 1);
-            for (SwitchCase sc : sw.cases()) out.add(sc.body());
-            if (!sw.defaultBody().isEmpty()) out.add(sw.defaultBody());
-            return out;
-        } else if (this instanceof Loop l) {
-            return List.of(l.body());
-        } else if (this instanceof ForEachEntity f) {
-            return List.of(f.body());
-        } else if (this instanceof CaptureResult c) {
-            return List.of(c.body());
-        } else if (this instanceof Return r) {
-            return r.isRunWrapper() ? List.of(r.runBody()) : List.of();
-        } else if (this instanceof LoopControl || this instanceof WriteState
-                || this instanceof Call || this instanceof Intrinsic) {
-            return List.of();
-        }
-        throw new IllegalStateException("Unhandled IrOp: " + this);
+        return switch (this) {
+            case If g -> g.elseBody().isEmpty() ? List.of(g.thenBody()) : List.of(g.thenBody(), g.elseBody());
+            case Switch sw -> {
+                List<Region> out = new ArrayList<>(sw.cases().size() + 1);
+                for (SwitchCase sc : sw.cases()) out.add(sc.body());
+                if (!sw.defaultBody().isEmpty()) out.add(sw.defaultBody());
+                yield out;
+            }
+            case Loop l -> List.of(l.body());
+            case ForEachEntity f -> List.of(f.body());
+            case CaptureResult c -> List.of(c.body());
+            case Return r -> r.isRunWrapper() ? List.of(r.runBody()) : List.of();
+            case LoopControl ignored -> List.of();
+            case WriteState ignored -> List.of();
+            case Call ignored -> List.of();
+            case Intrinsic ignored -> List.of();
+        };
     }
 
     /** Rebuilds this instruction after applying {@code fn} to every immediately nested {@link Region}. */
     default IrOp mapRegions(UnaryOperator<Region> fn) {
-        if (this instanceof If g) {
-            Region nt = fn.apply(g.thenBody());
-            Region ne = g.elseBody().isEmpty() ? g.elseBody() : fn.apply(g.elseBody());
-            return (nt == g.thenBody() && ne == g.elseBody()) ? g : new If(g.cond(), nt, ne, g.countsQuota(), g.sourceLine());
-        } else if (this instanceof Switch sw) {
-            boolean changed = false;
-            List<SwitchCase> ncases = new ArrayList<>(sw.cases().size());
-            for (SwitchCase sc : sw.cases()) {
-                Region nb = fn.apply(sc.body());
-                if (nb != sc.body()) changed = true;
-                ncases.add(nb == sc.body() ? sc : new SwitchCase(sc.key(), nb));
+        return switch (this) {
+            case If g -> {
+                Region nt = fn.apply(g.thenBody());
+                Region ne = g.elseBody().isEmpty() ? g.elseBody() : fn.apply(g.elseBody());
+                yield (nt == g.thenBody() && ne == g.elseBody()) ? g : new If(g.cond(), nt, ne, g.countsQuota(), g.sourceLine());
             }
-            Region nd = sw.defaultBody().isEmpty() ? sw.defaultBody() : fn.apply(sw.defaultBody());
-            if (nd != sw.defaultBody()) changed = true;
-            return changed ? new Switch(sw.scrutinee(), ncases, nd, sw.sourceLine()) : sw;
-        } else if (this instanceof Loop l) {
-            Region nb = fn.apply(l.body());
-            return nb == l.body() ? l : new Loop(nb, l.quotaWeight(), l.propagateReturn(), l.sourceLine());
-        } else if (this instanceof ForEachEntity f) {
-            Region nb = fn.apply(f.body());
-            return nb == f.body() ? f : new ForEachEntity(f.selector(), f.relation(), f.elemLocal(), nb, f.sourceLine());
-        } else if (this instanceof CaptureResult c) {
-            Region nb = fn.apply(c.body());
-            return nb == c.body() ? c : new CaptureResult(c.mode(), c.sink(), c.numericType(), c.scale(), nb, c.sourceLine());
-        } else if (this instanceof Return r) {
-            if (!r.isRunWrapper()) return r;
-            Region nb = fn.apply(r.runBody());
-            return nb == r.runBody() ? r : new Return(r.value(), r.isFail(), true, nb, r.sourceLine());
-        } else if (this instanceof LoopControl || this instanceof WriteState
-                || this instanceof Call || this instanceof Intrinsic) {
-            return this;
-        }
-        throw new IllegalStateException("Unhandled IrOp: " + this);
+            case Switch sw -> {
+                boolean changed = false;
+                List<SwitchCase> ncases = new ArrayList<>(sw.cases().size());
+                for (SwitchCase sc : sw.cases()) {
+                    Region nb = fn.apply(sc.body());
+                    if (nb != sc.body()) changed = true;
+                    ncases.add(nb == sc.body() ? sc : new SwitchCase(sc.key(), nb));
+                }
+                Region nd = sw.defaultBody().isEmpty() ? sw.defaultBody() : fn.apply(sw.defaultBody());
+                if (nd != sw.defaultBody()) changed = true;
+                yield changed ? new Switch(sw.scrutinee(), ncases, nd, sw.sourceLine()) : sw;
+            }
+            case Loop l -> {
+                Region nb = fn.apply(l.body());
+                yield nb == l.body() ? l : new Loop(nb, l.quotaWeight(), l.propagateReturn(), l.sourceLine());
+            }
+            case ForEachEntity f -> {
+                Region nb = fn.apply(f.body());
+                yield nb == f.body() ? f : new ForEachEntity(f.selector(), f.relation(), f.elemLocal(), nb, f.sourceLine());
+            }
+            case CaptureResult c -> {
+                Region nb = fn.apply(c.body());
+                yield nb == c.body() ? c : new CaptureResult(c.mode(), c.sink(), c.numericType(), c.scale(), nb, c.sourceLine());
+            }
+            case Return r -> {
+                if (!r.isRunWrapper()) yield r;
+                Region nb = fn.apply(r.runBody());
+                yield nb == r.runBody() ? r : new Return(r.value(), r.isFail(), true, nb, r.sourceLine());
+            }
+            case LoopControl ignored -> this;
+            case WriteState ignored -> this;
+            case Call ignored -> this;
+            case Intrinsic ignored -> this;
+        };
     }
 }

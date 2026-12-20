@@ -1,0 +1,1996 @@
+package com.mcfjit.jit.codegen;
+
+import com.mcfjit.ir.lower.BasicBlock;
+import com.mcfjit.ir.lower.LoweredFunction;
+import com.mcfjit.ir.lower.LoweredInst;
+import com.mcfjit.ir.model.*;
+import com.mcfjit.jit.abi.RuntimeAbiSpec;
+import com.mcfjit.jit.abi.RuntimeBridgeContract;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Label;
+import org.objectweb.asm.MethodTooLargeException;
+import org.objectweb.asm.MethodVisitor;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.BitSet;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
+
+import static org.objectweb.asm.Opcodes.*;
+
+/**
+ * Generic Layer-2 CFG Region Outliner (ADR-5 &amp; ADR-8).
+ * <p>
+ * Splits ANY oversized {@link LoweredFunction} (giant {@code ForEachEntity}, giant {@code If},
+ * giant {@code SwitchCase}, giant {@code Loop} with live locals, or giant straight-line block)
+ * AND any oversized standalone predicate {@link Expr} into connected bytecode regions strictly
+ * below {@code splitBudgetBytes} (&ll; HotSpot C2 {@code HugeMethodLimit = 8 KB} &ll; JVM 64 KB):
+ * <ol>
+ *   <li>Chunks oversized individual {@link BasicBlock}s into chained blocks while preserving atomic groups</li>
+ *   <li>Runs exact backward CFG liveness analysis over all mutable state variables (5D Ctx,
+ *       promoted scoreboard registers + masks, IR locals, ctx-save slots, fork-loop iterators,
+ *       loop iteration flags, and lastResult/lastSuccess)</li>
+ *   <li>Partitions RPO-ordered basic blocks into connected regions with adaptive bisection until
+ *       every emitted method's exact bytecode length is {@code <= splitBudgetBytes}</li>
+ *   <li>Passes unmodified parameters directly on the JVM stack (zero spill for read-only regions
+ *       and standalone predicates!) and spills ONLY mutated cross-region live variables through
+ *       a single compact {@code Object[]} carrier</li>
+ *   <li>Preserves ADR-3 zero-cost JVM exception-table {@code SlotFlush} across outlined regions</li>
+ * </ol>
+ */
+final class CfgMethodOutliner {
+
+    private static final int PRED_TRUE_EXIT = -1;
+    private static final int PRED_FALSE_EXIT = -2;
+
+    private CfgMethodOutliner() {}
+
+    // =========================================================================
+    // 1. Generic Layer-2 LoweredFunction CFG Region Outlining
+    // =========================================================================
+
+    static McfBytecodeCompiler.CompiledArtifact compileOutlinedFunction(
+            McfBytecodeCompiler compiler,
+            LoweredFunction originalLf,
+            CallSiteResolver resolver,
+            String className,
+            String entryName,
+            boolean isMacro,
+            int splitBudgetBytes,
+            Map<Integer, int[]> nonPropLoopByBlock
+    ) {
+        RuntimeAbiSpec abi = compiler.abi();
+        String entryDesc = isMacro ? abi.macroMethodDesc() : abi.plainMethodDesc();
+
+        // Step 1: Normalize/chunk oversized individual BasicBlocks into chained blocks
+        int initialMaxBlockEst = Math.max(220, splitBudgetBytes / 3);
+        ChunkedCfg chunked = chunkOversizedBlocks(originalLf, nonPropLoopByBlock, initialMaxBlockEst);
+
+        for (int attempt = 0; attempt < 32; attempt++) {
+            LoweredFunction lf = chunked.lf;
+            Map<Integer, int[]> nonPropMap = chunked.nonPropByBlock;
+            int blockCount = lf.blocks().size();
+            int exitId = lf.exitBlockId();
+
+            // Step 2: Build CFG edges & RPO ordering of reachable non-exit blocks
+            int[][] succs = buildSuccessors(lf, nonPropMap);
+            List<Integer> rpoNonExit = computeRpoNonExit(blockCount, exitId, succs);
+
+            if (rpoNonExit.isEmpty()) {
+                // Degenerate empty function -> emit directly
+                return emitSingleFallback(compiler, lf, resolver, className, entryName, entryDesc, isMacro, nonPropMap);
+            }
+
+            // Step 3: Exact backward CFG liveness analysis
+            StateUniverse universe = new StateUniverse(lf);
+            LivenessResult liveness = analyzeLiveness(lf, universe, succs, nonPropMap);
+
+            // Step 4: Initial greedy region partitioning (or refine existing regions on retry)
+            int targetRegionEst = Math.max(250, (int) (splitBudgetBytes * 0.50));
+            List<List<Integer>> regions = partitionRpoBlocks(rpoNonExit, lf, targetRegionEst);
+
+            // Inner refinement loop: bisect ALL oversized regions in parallel per pass (O(log maxRegion) passes)
+            List<Integer> blocksToSplit = new ArrayList<>();
+
+            for (int refine = 0; refine < 64; refine++) {
+                try {
+                    EmitResult res = tryEmitOutlinedClass(
+                            compiler, lf, nonPropMap, resolver, className, entryName, entryDesc,
+                            isMacro, succs, universe, liveness, regions, splitBudgetBytes);
+
+                    boolean bisectedAny = false;
+                    blocksToSplit.clear();
+                    for (int r = regions.size() - 1; r >= 0; r--) {
+                        int sz = res.sizes.getOrDefault("region$" + r, 0);
+                        if (sz <= splitBudgetBytes) continue;
+                        List<Integer> bigReg = regions.get(r);
+                        if (bigReg.size() > 1) {
+                            int mid = bigReg.size() >>> 1;
+                            regions.set(r, new ArrayList<>(bigReg.subList(0, mid)));
+                            regions.add(r + 1, new ArrayList<>(bigReg.subList(mid, bigReg.size())));
+                            bisectedAny = true;
+                        } else {
+                            int soleBlock = bigReg.get(0);
+                            if (canSplitBlock(lf.blocks().get(soleBlock))) {
+                                blocksToSplit.add(soleBlock);
+                            }
+                            // Indivisible 1-instruction block cannot split further: ignore and keep splitting other regions!
+                        }
+                    }
+
+                    if (bisectedAny) {
+                        continue;
+                    }
+                    if (!blocksToSplit.isEmpty()) {
+                        break;
+                    }
+                    return new McfBytecodeCompiler.CompiledArtifact(
+                            originalLf.id(), className, entryName, isMacro,
+                            res.bytes, res.pool, originalLf, res.sizes.size(), res.sizes);
+                } catch (MethodTooLargeException tooLarge) {
+                    boolean bisectedAny = false;
+                    blocksToSplit.clear();
+                    for (int r = regions.size() - 1; r >= 0; r--) {
+                        List<Integer> reg = regions.get(r);
+                        if (reg.size() > 1) {
+                            int mid = reg.size() >>> 1;
+                            regions.set(r, new ArrayList<>(reg.subList(0, mid)));
+                            regions.add(r + 1, new ArrayList<>(reg.subList(mid, reg.size())));
+                            bisectedAny = true;
+                        } else if (canSplitBlock(lf.blocks().get(reg.get(0)))) {
+                            blocksToSplit.add(reg.get(0));
+                        }
+                    }
+                    if (bisectedAny) continue;
+                    if (!blocksToSplit.isEmpty()) break;
+                    throw tooLarge;
+                }
+            }
+
+            if (!blocksToSplit.isEmpty()) {
+                chunked = splitBlocksInHalf(chunked, blocksToSplit);
+            } else {
+                break;
+            }
+        }
+        throw new IllegalStateException("CfgMethodOutliner failed to outline " + originalLf.id()
+                + " within split budget " + splitBudgetBytes);
+    }
+
+    private record EmitResult(byte[] bytes, ConstPool pool, Map<String, Integer> sizes) {}
+
+    private static McfBytecodeCompiler.CompiledArtifact emitSingleFallback(
+            McfBytecodeCompiler compiler,
+            LoweredFunction lf,
+            CallSiteResolver resolver,
+            String className,
+            String entryName,
+            String entryDesc,
+            boolean isMacro,
+            Map<Integer, int[]> nonPropMap
+    ) {
+        ConstPool.Builder pool = ConstPool.builder();
+        ClassWriter cw = new SafeClassWriter();
+        cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+        cw.visitSource(lf.sourceFile(), null);
+        compiler.emitLoweredMethod(cw, ACC_PUBLIC | ACC_STATIC, entryName, entryDesc, isMacro,
+                lf, pool, resolver, -1, -1, false, nonPropMap);
+        cw.visitEnd();
+        byte[] bytes = cw.toByteArray();
+        Map<String, Integer> sizes = HiddenClassLoader.measureMethodBytecodeSizes(bytes);
+        return new McfBytecodeCompiler.CompiledArtifact(
+                lf.id(), className, entryName, isMacro, bytes, pool.build(), lf, sizes.size(), sizes);
+    }
+
+    private static EmitResult tryEmitOutlinedClass(
+            McfBytecodeCompiler compiler,
+            LoweredFunction lf,
+            Map<Integer, int[]> nonPropMap,
+            CallSiteResolver resolver,
+            String className,
+            String entryName,
+            String entryDesc,
+            boolean isMacro,
+            int[][] succs,
+            StateUniverse u,
+            LivenessResult liveness,
+            List<List<Integer>> regions,
+            int splitBudgetBytes
+    ) {
+        RuntimeAbiSpec abi = compiler.abi();
+        int blockCount = lf.blocks().size();
+        int exitId = lf.exitBlockId();
+
+        int[] blockToRegion = new int[blockCount];
+        Arrays.fill(blockToRegion, -1);
+        for (int r = 0; r < regions.size(); r++) {
+            for (int b : regions.get(r)) {
+                blockToRegion[b] = r;
+            }
+        }
+
+        // Compute external entry blocks per region and inter-region spill variables
+        List<List<Integer>> regionEntries = new ArrayList<>(regions.size());
+        List<BitSet> regionMayDefs = new ArrayList<>(regions.size());
+        List<BitSet> regionLiveIns = new ArrayList<>(regions.size());
+        BitSet allMayDef = new BitSet(u.numVars);
+        for (int r = 0; r < regions.size(); r++) {
+            BitSet md = new BitSet(u.numVars);
+            for (int b : regions.get(r)) {
+                md.or(liveness.mayDef[b]);
+            }
+            regionMayDefs.add(md);
+            allMayDef.or(md);
+            regionEntries.add(new ArrayList<>());
+            regionLiveIns.add(new BitSet(u.numVars));
+        }
+
+        // Collect all external entry blocks for each region
+        List<Set<Integer>> entrySets = new ArrayList<>(regions.size());
+        for (int r = 0; r < regions.size(); r++) entrySets.add(new LinkedHashSet<>());
+        if (blockToRegion[0] >= 0) {
+            entrySets.get(blockToRegion[0]).add(0);
+        }
+        BitSet spillSet = new BitSet(u.numVars);
+        for (int r = 0; r < regions.size(); r++) {
+            for (int b : regions.get(r)) {
+                for (int s : succs[b]) {
+                    int targetReg = (s >= 0 && s < blockCount) ? blockToRegion[s] : -1;
+                    if (targetReg != r) {
+                        if (targetReg >= 0) {
+                            entrySets.get(targetReg).add(s);
+                        }
+                        // Any variable live-in at s that is mutated somewhere must be spilled
+                        BitSet crossing = (BitSet) liveness.liveIn[s].clone();
+                        crossing.and(allMayDef);
+                        spillSet.or(crossing);
+                    }
+                }
+            }
+        }
+        // If promoted slots exist and any region modifies dirtyMask/promoted, ensure dirtyMask + promoted are in spillSet
+        // so exitBlock and exception-table SlotFlush always see consistent state!
+        boolean hasPromoted = !lf.promotedSlots().isEmpty();
+        if (hasPromoted && allMayDef.get(u.dirtyMaskVar)) {
+            spillSet.set(u.dirtyMaskVar);
+            spillSet.set(u.presentMaskVar);
+            for (int p = 0; p < lf.promotedSlots().size(); p++) {
+                spillSet.set(u.promotedVar(p));
+            }
+        }
+
+        for (int r = 0; r < regions.size(); r++) {
+            List<Integer> entries = new ArrayList<>(entrySets.get(r));
+            Collections.sort(entries);
+            regionEntries.set(r, entries);
+            BitSet li = new BitSet(u.numVars);
+            for (int e : entries) {
+                li.or(liveness.liveIn[e]);
+            }
+            // Whenever emitRegionMethod installs a promoted-slot exception handler, unpack dirtyMask
+            // AND every promoted slot this region may def BEFORE tryStart so catchLbl never overwrites
+            // prior live dirty spill slots with zero-initialized locals on an early exception!
+            if (hasPromoted && regionMayDefs.get(r).get(u.dirtyMaskVar)
+                    && regionHasExternalCallOrAction(lf, regions.get(r))) {
+                li.set(u.dirtyMaskVar);
+                for (int p = 0; p < lf.promotedSlots().size(); p++) {
+                    int pv = u.promotedVar(p);
+                    if (regionMayDefs.get(r).get(pv)) {
+                        li.set(pv);
+                    }
+                }
+            }
+            li.and(spillSet);
+            regionLiveIns.set(r, li);
+        }
+
+        // Assign dense spill indices 0..spillCount-1
+        int[] varToSpillIdx = new int[u.numVars];
+        Arrays.fill(varToSpillIdx, -1);
+        List<Integer> spillVarList = new ArrayList<>();
+        for (int v = spillSet.nextSetBit(0); v >= 0; v = spillSet.nextSetBit(v + 1)) {
+            varToSpillIdx[v] = spillVarList.size();
+            spillVarList.add(v);
+        }
+        int spillCount = spillVarList.size();
+
+        // Region helper descriptor: (standard params..., [Object[] spill,] int entryBlock) -> int nextBlockId
+        String paramPrefix = entryDesc.substring(0, entryDesc.length() - 2); // strip ")V"
+        String regionDesc = spillCount > 0
+                ? paramPrefix + "[Ljava/lang/Object;I)I"
+                : paramPrefix + "I)I";
+
+        ConstPool.Builder pool = ConstPool.builder();
+        int paramNamesConstId = pool.add(lf.params().stream().map(MacroParamSchema::name).toList());
+
+        ClassWriter cw = new SafeClassWriter();
+        cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+        cw.visitSource(lf.sourceFile(), null);
+
+        // Emit each region helper method
+        for (int r = 0; r < regions.size(); r++) {
+            emitRegionMethod(
+                    cw, compiler, lf, nonPropMap, resolver, pool, paramNamesConstId,
+                    "region$" + r, regionDesc, isMacro,
+                    regions.get(r), regionEntries.get(r), regionLiveIns.get(r), regionMayDefs.get(r),
+                    succs, blockToRegion, r, u, liveness, varToSpillIdx, spillCount);
+        }
+
+        // Emit entry dispatcher (with hierarchical sub-dispatchers & dedicated promoted-slot flush helper)
+        emitOutlinedDispatcher(
+                cw, compiler, lf, pool, className, entryName, entryDesc, regionDesc, isMacro,
+                regions, regionEntries, u, varToSpillIdx, spillVarList, spillCount, splitBudgetBytes);
+
+        cw.visitEnd();
+        byte[] bytes = cw.toByteArray();
+        Map<String, Integer> sizes = HiddenClassLoader.measureMethodBytecodeSizes(bytes);
+        return new EmitResult(bytes, pool.build(), sizes);
+    }
+
+    private static void emitRegionMethod(
+            ClassWriter cw,
+            McfBytecodeCompiler compiler,
+            LoweredFunction lf,
+            Map<Integer, int[]> nonPropMap,
+            CallSiteResolver resolver,
+            ConstPool.Builder pool,
+            int paramNamesConstId,
+            String methodName,
+            String regionDesc,
+            boolean isMacro,
+            List<Integer> regionBlocks,
+            List<Integer> entryBlocks,
+            BitSet liveInSpilled,
+            BitSet regionMayDef,
+            int[][] succs,
+            int[] blockToRegion,
+            int regionIdx,
+            StateUniverse u,
+            LivenessResult liveness,
+            int[] varToSpillIdx,
+            int spillCount
+    ) {
+        MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, methodName, regionDesc, null, null);
+        mv.visitCode();
+
+        int extraParamsStart = isMacro ? (McfBytecodeCompiler.L_MACRO + 1) : (McfBytecodeCompiler.L_DIM + 1);
+        int spillLocal = spillCount > 0 ? extraParamsStart : -1;
+        int entryBlockLocal = spillCount > 0 ? extraParamsStart + 1 : extraParamsStart;
+        int layoutExtraSlots = spillCount > 0 ? 2 : 1;
+
+        McfBytecodeCompiler.LocalLayout layout = new McfBytecodeCompiler.LocalLayout(isMacro, lf, -1, layoutExtraSlots);
+
+        // Pre-initialize all non-parameter local slots for deterministic COMPUTE_FRAMES stackmaps
+        compiler.emitLocalZeroInits(mv, lf, layout, -1);
+
+        // Unpack live-in spilled variables into native unboxed JVM local registers
+        if (spillCount > 0) {
+            for (int v = liveInSpilled.nextSetBit(0); v >= 0; v = liveInSpilled.nextSetBit(v + 1)) {
+                emitUnpackVar(mv, compiler.abi(), u, layout, spillLocal, v, varToSpillIdx[v]);
+            }
+        }
+
+        // Collect all external target block IDs referenced by instructions in this region
+        Set<Integer> externalTargets = new LinkedHashSet<>();
+        for (int b : regionBlocks) {
+            for (int s : succs[b]) {
+                if (s >= 0 && s < blockToRegion.length && blockToRegion[s] != regionIdx) {
+                    externalTargets.add(s);
+                }
+            }
+        }
+
+        Label[] blockLabels = new Label[lf.blocks().size()];
+        for (int b : regionBlocks) blockLabels[b] = new Label();
+        for (int ext : externalTargets) blockLabels[ext] = new Label();
+
+        // Check if this region writes promoted slots & can throw -> pack dirty promoted slots back to spill on throw!
+        boolean needsPromotedCatch = spillCount > 0 && !lf.promotedSlots().isEmpty()
+                && regionMayDef.get(u.dirtyMaskVar)
+                && regionHasExternalCallOrAction(lf, regionBlocks);
+        Label tryStart = needsPromotedCatch ? new Label() : null;
+        Label tryEnd = needsPromotedCatch ? new Label() : null;
+        Label catchLbl = needsPromotedCatch ? new Label() : null;
+
+        if (needsPromotedCatch) {
+            mv.visitLabel(tryStart);
+        }
+
+        // Entry dispatch to the right block in this region
+        if (entryBlocks.size() == 1) {
+            int onlyEntry = entryBlocks.get(0);
+            if (onlyEntry != regionBlocks.get(0)) {
+                mv.visitJumpInsn(GOTO, blockLabels[onlyEntry]);
+            }
+        } else if (entryBlocks.size() > 1) {
+            int[] keys = new int[entryBlocks.size()];
+            Label[] lbls = new Label[entryBlocks.size()];
+            for (int i = 0; i < entryBlocks.size(); i++) {
+                keys[i] = entryBlocks.get(i);
+                lbls[i] = blockLabels[keys[i]];
+            }
+            mv.visitVarInsn(ILOAD, entryBlockLocal);
+            mv.visitLookupSwitchInsn(lbls[0], keys, lbls);
+        }
+
+        McfBytecodeCompiler.MethodEmitCtx emitCtx = new McfBytecodeCompiler.MethodEmitCtx(
+                mv, compiler.abi(), lf, layout, pool, resolver, blockLabels, isMacro,
+                paramNamesConstId, -1, false, nonPropMap);
+
+        int[] lastEmittedLine = new int[]{-1};
+        for (int bi = 0; bi < regionBlocks.size(); bi++) {
+            int blockId = regionBlocks.get(bi);
+            int nextBlockId = (bi + 1 < regionBlocks.size()) ? regionBlocks.get(bi + 1) : -1;
+            mv.visitLabel(blockLabels[blockId]);
+            compiler.emitBlockInstructions(emitCtx, lf.blocks().get(blockId), nextBlockId, lastEmittedLine);
+        }
+
+        if (needsPromotedCatch) {
+            mv.visitLabel(tryEnd);
+        }
+
+        // Emit per-external-target exit stubs: pack modified live-out vars into spill, then IRETURN targetBlockId!
+        for (int ext : externalTargets) {
+            mv.visitLabel(blockLabels[ext]);
+            if (spillCount > 0) {
+                BitSet toPack = (BitSet) liveness.liveIn[ext].clone();
+                if (ext == lf.exitBlockId() && !lf.promotedSlots().isEmpty()) {
+                    toPack.set(u.dirtyMaskVar);
+                    for (int p = 0; p < lf.promotedSlots().size(); p++) {
+                        toPack.set(u.promotedVar(p));
+                    }
+                }
+                toPack.and(regionMayDef);
+                for (int v = toPack.nextSetBit(0); v >= 0; v = toPack.nextSetBit(v + 1)) {
+                    int sIdx = varToSpillIdx[v];
+                    if (sIdx >= 0) {
+                        emitPackVar(mv, u, layout, spillLocal, v, sIdx);
+                    }
+                }
+            }
+            ExprBytecodeEmitter.pushInt(mv, ext);
+            mv.visitInsn(IRETURN);
+        }
+
+        // Zero-cost exception handler: pack updated dirtyMask & modified promoted slots back into spill, then ATHROW!
+        if (needsPromotedCatch) {
+            // Register AFTER inner CallInst handlers so callDepth restores before promoted-slot packing!
+            mv.visitTryCatchBlock(tryStart, tryEnd, catchLbl, null);
+            mv.visitLabel(catchLbl);
+            mv.visitVarInsn(ASTORE, layout.scratchRef0);
+            if (varToSpillIdx[u.dirtyMaskVar] >= 0) {
+                emitPackVar(mv, u, layout, spillLocal, u.dirtyMaskVar, varToSpillIdx[u.dirtyMaskVar]);
+            }
+            for (int p = 0; p < lf.promotedSlots().size(); p++) {
+                int pv = u.promotedVar(p);
+                if (regionMayDef.get(pv) && varToSpillIdx[pv] >= 0) {
+                    emitPackVar(mv, u, layout, spillLocal, pv, varToSpillIdx[pv]);
+                }
+            }
+            mv.visitVarInsn(ALOAD, layout.scratchRef0);
+            mv.visitInsn(ATHROW);
+        }
+
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+    }
+
+    private static void emitOutlinedDispatcher(
+            ClassWriter cw,
+            McfBytecodeCompiler compiler,
+            LoweredFunction lf,
+            ConstPool.Builder pool,
+            String className,
+            String entryName,
+            String entryDesc,
+            String regionDesc,
+            boolean isMacro,
+            List<List<Integer>> regions,
+            List<List<Integer>> regionEntries,
+            StateUniverse u,
+            int[] varToSpillIdx,
+            List<Integer> spillVarList,
+            int spillCount,
+            int splitBudgetBytes
+    ) {
+        RuntimeAbiSpec abi = compiler.abi();
+        int exitId = lf.exitBlockId();
+
+        // Flatten sorted (entryBlockId -> regionIdx) dispatch table
+        List<int[]> dispatchPairs = new ArrayList<>();
+        for (int r = 0; r < regions.size(); r++) {
+            for (int entryBlock : regionEntries.get(r)) {
+                dispatchPairs.add(new int[]{entryBlock, r});
+            }
+        }
+        dispatchPairs.sort((a, b) -> Integer.compare(a[0], b[0]));
+
+        boolean needsCatchFlush = !lf.promotedSlots().isEmpty() && spillCount > 0
+                && varToSpillIdx[u.dirtyMaskVar] >= 0;
+        String flushHelperDesc = "(" + abi.levelDesc() + "[Ljava/lang/Object;)V";
+        if (needsCatchFlush) {
+            emitPromotedFlushHelper(cw, abi, lf, pool, u, flushHelperDesc, varToSpillIdx);
+        }
+
+        // Dynamically scale max inline switch cases to splitBudgetBytes so even the dispatcher stays <= splitBudgetBytes!
+        int maxCasesPerDispatcher = Math.max(8, Math.min(80, (splitBudgetBytes - 300 - spillCount * 14) / 36));
+        List<int[]> subRanges = new ArrayList<>();
+        List<String> subNames = new ArrayList<>();
+        if (dispatchPairs.size() > maxCasesPerDispatcher) {
+            int subIdx = 0;
+            for (int i = 0; i < dispatchPairs.size(); i += maxCasesPerDispatcher) {
+                int end = Math.min(dispatchPairs.size(), i + maxCasesPerDispatcher);
+                List<int[]> slice = dispatchPairs.subList(i, end);
+                String subName = "disp$" + (subIdx++);
+                emitSubDispatcher(cw, className, subName, regionDesc, isMacro, spillCount > 0, exitId, slice);
+                subNames.add(subName);
+                subRanges.add(new int[]{slice.get(0)[0], slice.get(slice.size() - 1)[0]});
+            }
+        }
+
+        MethodVisitor mv = cw.visitMethod(ACC_PUBLIC | ACC_STATIC, entryName, entryDesc, null, null);
+        mv.visitCode();
+
+        int nextLocal = isMacro ? (McfBytecodeCompiler.L_MACRO + 1) : (McfBytecodeCompiler.L_DIM + 1);
+        int spillLocal = spillCount > 0 ? nextLocal++ : -1;
+        int nextBlockLocal = nextLocal++;
+        int exLocal = nextLocal++;
+
+        // Initialize spill array (entry Ctx values + zero-boxed primitives)
+        if (spillCount > 0) {
+            ExprBytecodeEmitter.pushInt(mv, spillCount);
+            mv.visitTypeInsn(ANEWARRAY, "java/lang/Object");
+            mv.visitVarInsn(ASTORE, spillLocal);
+
+            for (int idx = 0; idx < spillVarList.size(); idx++) {
+                int v = spillVarList.get(idx);
+                emitInitSpillSlot(mv, u, spillLocal, v, idx);
+            }
+        }
+
+        mv.visitInsn(ICONST_0);
+        mv.visitVarInsn(ISTORE, nextBlockLocal);
+
+        Label tryStart = new Label();
+        Label tryEnd = new Label();
+        Label catchLbl = new Label();
+        Label loopHead = new Label();
+        Label exitLbl = new Label();
+
+        if (needsCatchFlush) {
+            mv.visitLabel(tryStart);
+        }
+
+        mv.visitLabel(loopHead);
+        mv.visitVarInsn(ILOAD, nextBlockLocal);
+        ExprBytecodeEmitter.pushInt(mv, exitId);
+        mv.visitJumpInsn(IF_ICMPEQ, exitLbl);
+
+        if (subNames.isEmpty()) {
+            emitInlineDispatchSwitch(mv, className, regionDesc, isMacro, spillLocal, nextBlockLocal, exitLbl, dispatchPairs);
+        } else {
+            emitBinarySubDispatch(mv, className, regionDesc, isMacro, spillLocal, nextBlockLocal,
+                    subNames, subRanges, 0, subNames.size() - 1, exitLbl);
+        }
+        mv.visitJumpInsn(GOTO, loopHead);
+
+        if (needsCatchFlush) {
+            mv.visitLabel(tryEnd);
+        }
+
+        // Normal exit: flush all dirty promoted slots from spill via shared helper!
+        mv.visitLabel(exitLbl);
+        if (needsCatchFlush) {
+            mv.visitVarInsn(ALOAD, McfBytecodeCompiler.L_LEVEL);
+            mv.visitVarInsn(ALOAD, spillLocal);
+            mv.visitMethodInsn(INVOKESTATIC, className, "flush$promoted", flushHelperDesc, false);
+        }
+        mv.visitInsn(RETURN);
+
+        // Zero-cost exception handler: flush all dirty promoted slots from spill before rethrowing!
+        if (needsCatchFlush) {
+            mv.visitTryCatchBlock(tryStart, tryEnd, catchLbl, null);
+            mv.visitLabel(catchLbl);
+            mv.visitVarInsn(ASTORE, exLocal);
+            mv.visitVarInsn(ALOAD, McfBytecodeCompiler.L_LEVEL);
+            mv.visitVarInsn(ALOAD, spillLocal);
+            mv.visitMethodInsn(INVOKESTATIC, className, "flush$promoted", flushHelperDesc, false);
+            mv.visitVarInsn(ALOAD, exLocal);
+            mv.visitInsn(ATHROW);
+        }
+
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+    }
+
+    private static void emitPromotedFlushHelper(
+            ClassWriter cw, RuntimeAbiSpec abi, LoweredFunction lf, ConstPool.Builder pool,
+            StateUniverse u, String flushHelperDesc, int[] varToSpillIdx
+    ) {
+        MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, "flush$promoted", flushHelperDesc, null, null);
+        mv.visitCode();
+        // local 0 = Level, local 1 = Object[] spill, local 2..3 = long dirtyMask
+        int dmIdx = varToSpillIdx[u.dirtyMaskVar];
+        mv.visitVarInsn(ALOAD, 1);
+        ExprBytecodeEmitter.pushInt(mv, dmIdx);
+        mv.visitInsn(AALOAD);
+        mv.visitTypeInsn(CHECKCAST, "java/lang/Long");
+        mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Long", "longValue", "()J", false);
+        mv.visitVarInsn(LSTORE, 2);
+
+        Label allClean = new Label();
+        mv.visitVarInsn(LLOAD, 2);
+        mv.visitInsn(LCONST_0);
+        mv.visitInsn(LCMP);
+        mv.visitJumpInsn(IFEQ, allClean);
+
+        for (int p = 0; p < lf.promotedSlots().size(); p++) {
+            int pIdx = varToSpillIdx[u.promotedVar(p)];
+            if (pIdx < 0) continue;
+            var ps = lf.promotedSlots().get(p);
+            long bit = 1L << p;
+            Label skip = new Label();
+            mv.visitVarInsn(LLOAD, 2);
+            mv.visitLdcInsn(bit);
+            mv.visitInsn(LAND);
+            mv.visitInsn(LCONST_0);
+            mv.visitInsn(LCMP);
+            mv.visitJumpInsn(IFEQ, skip);
+
+            mv.visitVarInsn(ALOAD, 0);
+            ExprBytecodeEmitter.emitConstDynamic(mv, pool.add(ps.holderName()), "Ljava/lang/String;");
+            ExprBytecodeEmitter.emitConstDynamic(mv, pool.add(ps.objective()), "Ljava/lang/String;");
+            mv.visitVarInsn(ALOAD, 1);
+            ExprBytecodeEmitter.pushInt(mv, pIdx);
+            mv.visitInsn(AALOAD);
+            mv.visitTypeInsn(CHECKCAST, "java/lang/Integer");
+            mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Integer", "intValue", "()I", false);
+            RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.SET_NAMED_SCORE);
+
+            mv.visitLabel(skip);
+        }
+        mv.visitLabel(allClean);
+        mv.visitInsn(RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+    }
+
+    private static void emitSubDispatcher(
+            ClassWriter cw, String className, String subName, String regionDesc,
+            boolean isMacro, boolean hasSpill, int exitId, List<int[]> slice
+    ) {
+        MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, subName, regionDesc, null, null);
+        mv.visitCode();
+        int extraStart = isMacro ? (McfBytecodeCompiler.L_MACRO + 1) : (McfBytecodeCompiler.L_DIM + 1);
+        int spillLocal = hasSpill ? extraStart : -1;
+        int blockLocal = hasSpill ? extraStart + 1 : extraStart;
+
+        Label defLbl = new Label();
+        int[] keys = new int[slice.size()];
+        Label[] lbls = new Label[slice.size()];
+        for (int i = 0; i < slice.size(); i++) {
+            keys[i] = slice.get(i)[0];
+            lbls[i] = new Label();
+        }
+        mv.visitVarInsn(ILOAD, blockLocal);
+        mv.visitLookupSwitchInsn(defLbl, keys, lbls);
+        for (int i = 0; i < slice.size(); i++) {
+            mv.visitLabel(lbls[i]);
+            pushRegionArgs(mv, isMacro, spillLocal, blockLocal);
+            mv.visitMethodInsn(INVOKESTATIC, className, "region$" + slice.get(i)[1], regionDesc, false);
+            mv.visitInsn(IRETURN);
+        }
+        mv.visitLabel(defLbl);
+        ExprBytecodeEmitter.pushInt(mv, exitId);
+        mv.visitInsn(IRETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+    }
+
+    private static void emitInlineDispatchSwitch(
+            MethodVisitor mv, String className, String regionDesc, boolean isMacro,
+            int spillLocal, int nextBlockLocal, Label exitLbl, List<int[]> dispatchPairs
+    ) {
+        int[] keys = new int[dispatchPairs.size()];
+        Label[] lbls = new Label[dispatchPairs.size()];
+        for (int i = 0; i < dispatchPairs.size(); i++) {
+            keys[i] = dispatchPairs.get(i)[0];
+            lbls[i] = new Label();
+        }
+        Label afterSwitch = new Label();
+        mv.visitVarInsn(ILOAD, nextBlockLocal);
+        mv.visitLookupSwitchInsn(exitLbl, keys, lbls);
+        for (int i = 0; i < dispatchPairs.size(); i++) {
+            mv.visitLabel(lbls[i]);
+            pushRegionArgs(mv, isMacro, spillLocal, nextBlockLocal);
+            mv.visitMethodInsn(INVOKESTATIC, className, "region$" + dispatchPairs.get(i)[1], regionDesc, false);
+            mv.visitVarInsn(ISTORE, nextBlockLocal);
+            mv.visitJumpInsn(GOTO, afterSwitch);
+        }
+        mv.visitLabel(afterSwitch);
+    }
+
+    private static void emitBinarySubDispatch(
+            MethodVisitor mv, String className, String regionDesc, boolean isMacro,
+            int spillLocal, int nextBlockLocal,
+            List<String> subNames, List<int[]> subRanges,
+            int lo, int hi, Label exitLbl
+    ) {
+        if (lo > hi) {
+            mv.visitJumpInsn(GOTO, exitLbl);
+            return;
+        }
+        if (lo == hi) {
+            pushRegionArgs(mv, isMacro, spillLocal, nextBlockLocal);
+            mv.visitMethodInsn(INVOKESTATIC, className, subNames.get(lo), regionDesc, false);
+            mv.visitVarInsn(ISTORE, nextBlockLocal);
+            return;
+        }
+        int mid = (lo + hi) >>> 1;
+        int splitKey = subRanges.get(mid)[1];
+        Label rightLbl = new Label();
+        Label doneLbl = new Label();
+        mv.visitVarInsn(ILOAD, nextBlockLocal);
+        ExprBytecodeEmitter.pushInt(mv, splitKey);
+        mv.visitJumpInsn(IF_ICMPGT, rightLbl);
+        emitBinarySubDispatch(mv, className, regionDesc, isMacro, spillLocal, nextBlockLocal,
+                subNames, subRanges, lo, mid, exitLbl);
+        mv.visitJumpInsn(GOTO, doneLbl);
+        mv.visitLabel(rightLbl);
+        emitBinarySubDispatch(mv, className, regionDesc, isMacro, spillLocal, nextBlockLocal,
+                subNames, subRanges, mid + 1, hi, exitLbl);
+        mv.visitLabel(doneLbl);
+    }
+
+    private static void pushRegionArgs(MethodVisitor mv, boolean isMacro, int spillLocal, int blockLocal) {
+        McfBytecodeCompiler.pushMethodParams(mv, isMacro);
+        if (spillLocal >= 0) mv.visitVarInsn(ALOAD, spillLocal);
+        mv.visitVarInsn(ILOAD, blockLocal);
+    }
+
+    // ---- Spill Slot Init / Pack / Unpack ----
+
+    private static void emitInitSpillSlot(MethodVisitor mv, StateUniverse u, int spillLocal, int v, int sIdx) {
+        VarDesc vd = u.vars.get(v);
+        mv.visitVarInsn(ALOAD, spillLocal);
+        ExprBytecodeEmitter.pushInt(mv, sIdx);
+        switch (vd.kind) {
+            case CTX_EXEC -> mv.visitVarInsn(ALOAD, McfBytecodeCompiler.L_EXECUTOR);
+            case CTX_X -> { mv.visitVarInsn(DLOAD, McfBytecodeCompiler.L_X); boxDouble(mv); }
+            case CTX_Y -> { mv.visitVarInsn(DLOAD, McfBytecodeCompiler.L_Y); boxDouble(mv); }
+            case CTX_Z -> { mv.visitVarInsn(DLOAD, McfBytecodeCompiler.L_Z); boxDouble(mv); }
+            case CTX_YAW -> { mv.visitVarInsn(FLOAD, McfBytecodeCompiler.L_YAW); boxFloat(mv); }
+            case CTX_PITCH -> { mv.visitVarInsn(FLOAD, McfBytecodeCompiler.L_PITCH); boxFloat(mv); }
+            case CTX_FLAGS -> { mv.visitVarInsn(ILOAD, McfBytecodeCompiler.L_FLAGS); boxInt(mv); }
+            case CTX_DIM -> mv.visitVarInsn(ALOAD, McfBytecodeCompiler.L_DIM);
+            default -> {
+                switch (vd.jvmKind) {
+                    case INT -> { mv.visitInsn(ICONST_0); boxInt(mv); }
+                    case LONG -> { mv.visitInsn(LCONST_0); boxLong(mv); }
+                    case DOUBLE -> { mv.visitInsn(DCONST_0); boxDouble(mv); }
+                    case FLOAT -> { mv.visitInsn(FCONST_0); boxFloat(mv); }
+                    case OBJECT -> mv.visitInsn(ACONST_NULL);
+                }
+            }
+        }
+        mv.visitInsn(AASTORE);
+    }
+
+    private static void emitPackVar(
+            MethodVisitor mv, StateUniverse u, McfBytecodeCompiler.LocalLayout layout,
+            int spillLocal, int v, int sIdx
+    ) {
+        VarDesc vd = u.vars.get(v);
+        int jvmSlot = resolveJvmSlot(u, layout, vd);
+        mv.visitVarInsn(ALOAD, spillLocal);
+        ExprBytecodeEmitter.pushInt(mv, sIdx);
+        switch (vd.jvmKind) {
+            case INT -> { mv.visitVarInsn(ILOAD, jvmSlot); boxInt(mv); }
+            case LONG -> { mv.visitVarInsn(LLOAD, jvmSlot); boxLong(mv); }
+            case DOUBLE -> { mv.visitVarInsn(DLOAD, jvmSlot); boxDouble(mv); }
+            case FLOAT -> { mv.visitVarInsn(FLOAD, jvmSlot); boxFloat(mv); }
+            case OBJECT -> mv.visitVarInsn(ALOAD, jvmSlot);
+        }
+        mv.visitInsn(AASTORE);
+    }
+
+    private static void emitUnpackVar(
+            MethodVisitor mv, RuntimeAbiSpec abi, StateUniverse u, McfBytecodeCompiler.LocalLayout layout,
+            int spillLocal, int v, int sIdx
+    ) {
+        VarDesc vd = u.vars.get(v);
+        int jvmSlot = resolveJvmSlot(u, layout, vd);
+        mv.visitVarInsn(ALOAD, spillLocal);
+        ExprBytecodeEmitter.pushInt(mv, sIdx);
+        mv.visitInsn(AALOAD);
+        switch (vd.jvmKind) {
+            case INT -> {
+                mv.visitTypeInsn(CHECKCAST, "java/lang/Integer");
+                mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Integer", "intValue", "()I", false);
+                mv.visitVarInsn(ISTORE, jvmSlot);
+            }
+            case LONG -> {
+                mv.visitTypeInsn(CHECKCAST, "java/lang/Long");
+                mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Long", "longValue", "()J", false);
+                mv.visitVarInsn(LSTORE, jvmSlot);
+            }
+            case DOUBLE -> {
+                mv.visitTypeInsn(CHECKCAST, "java/lang/Double");
+                mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Double", "doubleValue", "()D", false);
+                mv.visitVarInsn(DSTORE, jvmSlot);
+            }
+            case FLOAT -> {
+                mv.visitTypeInsn(CHECKCAST, "java/lang/Float");
+                mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Float", "floatValue", "()F", false);
+                mv.visitVarInsn(FSTORE, jvmSlot);
+            }
+            case OBJECT -> {
+                String cast = vd.refInternalName(abi);
+                if (cast != null && !"java/lang/Object".equals(cast)) {
+                    mv.visitTypeInsn(CHECKCAST, cast);
+                }
+                mv.visitVarInsn(ASTORE, jvmSlot);
+            }
+        }
+    }
+
+    private static int resolveJvmSlot(StateUniverse u, McfBytecodeCompiler.LocalLayout layout, VarDesc vd) {
+        return switch (vd.kind) {
+            case CTX_EXEC -> McfBytecodeCompiler.L_EXECUTOR;
+            case CTX_X -> McfBytecodeCompiler.L_X;
+            case CTX_Y -> McfBytecodeCompiler.L_Y;
+            case CTX_Z -> McfBytecodeCompiler.L_Z;
+            case CTX_YAW -> McfBytecodeCompiler.L_YAW;
+            case CTX_PITCH -> McfBytecodeCompiler.L_PITCH;
+            case CTX_FLAGS -> McfBytecodeCompiler.L_FLAGS;
+            case CTX_DIM -> McfBytecodeCompiler.L_DIM;
+            case LAST_SUCCESS -> layout.lastSuccess;
+            case LAST_RESULT -> layout.lastResult;
+            case DIRTY_MASK -> layout.dirtyMask;
+            case PRESENT_MASK -> layout.presentMask;
+            case PROMOTED -> layout.promotedSlot(vd.index);
+            case IR_LOCAL -> layout.irLocals.get(vd.index).jvmSlot();
+            case CTX_SAVE -> layout.ctxSaveBase(vd.index) + vd.subOffset;
+            case FORK_LIST -> layout.forkLoopBase(vd.index);
+            case FORK_IDX -> layout.forkLoopBase(vd.index) + 1;
+            case FORK_SIZE -> layout.forkLoopBase(vd.index) + 2;
+            case LOOP_FLAG -> layout.loopIterFlag(vd.index);
+        };
+    }
+
+    private static void boxInt(MethodVisitor mv) {
+        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", false);
+    }
+
+    private static void boxLong(MethodVisitor mv) {
+        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Long", "valueOf", "(J)Ljava/lang/Long;", false);
+    }
+
+    private static void boxDouble(MethodVisitor mv) {
+        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Double", "valueOf", "(D)Ljava/lang/Double;", false);
+    }
+
+    private static void boxFloat(MethodVisitor mv) {
+        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;", false);
+    }
+
+    // ---- State Variable Universe & Exact Backward Liveness ----
+
+    private enum VarKind {
+        CTX_EXEC, CTX_X, CTX_Y, CTX_Z, CTX_YAW, CTX_PITCH, CTX_FLAGS, CTX_DIM,
+        LAST_SUCCESS, LAST_RESULT, DIRTY_MASK, PRESENT_MASK,
+        PROMOTED, IR_LOCAL, CTX_SAVE, FORK_LIST, FORK_IDX, FORK_SIZE, LOOP_FLAG
+    }
+
+    private enum JvmKind { INT, LONG, DOUBLE, FLOAT, OBJECT }
+
+    private record VarDesc(VarKind kind, int index, int subOffset, JvmKind jvmKind, ValueType irType) {
+        String refInternalName(RuntimeAbiSpec abi) {
+            return switch (kind) {
+                case CTX_EXEC -> abi.entityInternalName();
+                case CTX_DIM -> "java/lang/String";
+                case FORK_LIST -> "java/util/List";
+                case CTX_SAVE -> subOffset == 0 ? abi.entityInternalName()
+                        : (subOffset == 10 ? "java/lang/String" : "java/lang/Object");
+                case IR_LOCAL -> {
+                    if (irType == ValueType.ENTITY) yield abi.entityInternalName();
+                    if (irType == ValueType.STRING) yield "java/lang/String";
+                    yield "java/lang/Object";
+                }
+                default -> "java/lang/Object";
+            };
+        }
+    }
+
+    private static final class StateUniverse {
+        final List<VarDesc> vars = new ArrayList<>();
+        final int ctxExec = 0, ctxX = 1, ctxY = 2, ctxZ = 3, ctxYaw = 4, ctxPitch = 5, ctxFlags = 6, ctxDim = 7;
+        final int lastSuccess = 8, lastResult = 9, dirtyMaskVar = 10, presentMaskVar = 11;
+        final int promotedStart;
+        final Map<Integer, Integer> irLocalToVar = new HashMap<>();
+        final int ctxSaveStart;
+        final int forkStart;
+        final int loopFlagStart;
+        final int numVars;
+        final LoweredFunction lf;
+
+        StateUniverse(LoweredFunction lf) {
+            this.lf = lf;
+            vars.add(new VarDesc(VarKind.CTX_EXEC, 0, 0, JvmKind.OBJECT, ValueType.ENTITY));
+            vars.add(new VarDesc(VarKind.CTX_X, 0, 0, JvmKind.DOUBLE, ValueType.DOUBLE));
+            vars.add(new VarDesc(VarKind.CTX_Y, 0, 0, JvmKind.DOUBLE, ValueType.DOUBLE));
+            vars.add(new VarDesc(VarKind.CTX_Z, 0, 0, JvmKind.DOUBLE, ValueType.DOUBLE));
+            vars.add(new VarDesc(VarKind.CTX_YAW, 0, 0, JvmKind.FLOAT, ValueType.FLOAT));
+            vars.add(new VarDesc(VarKind.CTX_PITCH, 0, 0, JvmKind.FLOAT, ValueType.FLOAT));
+            vars.add(new VarDesc(VarKind.CTX_FLAGS, 0, 0, JvmKind.INT, ValueType.INT));
+            vars.add(new VarDesc(VarKind.CTX_DIM, 0, 0, JvmKind.OBJECT, ValueType.STRING));
+            vars.add(new VarDesc(VarKind.LAST_SUCCESS, 0, 0, JvmKind.INT, ValueType.INT));
+            vars.add(new VarDesc(VarKind.LAST_RESULT, 0, 0, JvmKind.INT, ValueType.INT));
+            vars.add(new VarDesc(VarKind.DIRTY_MASK, 0, 0, JvmKind.LONG, ValueType.OBJECT));
+            vars.add(new VarDesc(VarKind.PRESENT_MASK, 0, 0, JvmKind.LONG, ValueType.OBJECT));
+
+            this.promotedStart = vars.size();
+            for (int i = 0; i < lf.promotedSlots().size(); i++) {
+                vars.add(new VarDesc(VarKind.PROMOTED, i, 0, JvmKind.INT, ValueType.INT));
+            }
+            for (var e : lf.localTypes().entrySet()) {
+                ValueType vt = e.getValue();
+                JvmKind jk = switch (vt) {
+                    case INT, BOOL -> JvmKind.INT;
+                    case DOUBLE -> JvmKind.DOUBLE;
+                    case FLOAT -> JvmKind.FLOAT;
+                    default -> JvmKind.OBJECT;
+                };
+                irLocalToVar.put(e.getKey(), vars.size());
+                vars.add(new VarDesc(VarKind.IR_LOCAL, e.getKey(), 0, jk, vt));
+            }
+            this.ctxSaveStart = vars.size();
+            for (int s = 0; s < lf.ctxSaveSlotCount(); s++) {
+                vars.add(new VarDesc(VarKind.CTX_SAVE, s, 0, JvmKind.OBJECT, ValueType.ENTITY));
+                vars.add(new VarDesc(VarKind.CTX_SAVE, s, 1, JvmKind.DOUBLE, ValueType.DOUBLE));
+                vars.add(new VarDesc(VarKind.CTX_SAVE, s, 3, JvmKind.DOUBLE, ValueType.DOUBLE));
+                vars.add(new VarDesc(VarKind.CTX_SAVE, s, 5, JvmKind.DOUBLE, ValueType.DOUBLE));
+                vars.add(new VarDesc(VarKind.CTX_SAVE, s, 7, JvmKind.FLOAT, ValueType.FLOAT));
+                vars.add(new VarDesc(VarKind.CTX_SAVE, s, 8, JvmKind.FLOAT, ValueType.FLOAT));
+                vars.add(new VarDesc(VarKind.CTX_SAVE, s, 9, JvmKind.INT, ValueType.INT));
+                vars.add(new VarDesc(VarKind.CTX_SAVE, s, 10, JvmKind.OBJECT, ValueType.STRING));
+            }
+            this.forkStart = vars.size();
+            for (int f = 0; f < lf.forkLoopCount(); f++) {
+                vars.add(new VarDesc(VarKind.FORK_LIST, f, 0, JvmKind.OBJECT, ValueType.OBJECT));
+                vars.add(new VarDesc(VarKind.FORK_IDX, f, 0, JvmKind.INT, ValueType.INT));
+                vars.add(new VarDesc(VarKind.FORK_SIZE, f, 0, JvmKind.INT, ValueType.INT));
+            }
+            this.loopFlagStart = vars.size();
+            for (int l = 0; l < lf.loopCount(); l++) {
+                vars.add(new VarDesc(VarKind.LOOP_FLAG, l, 0, JvmKind.INT, ValueType.INT));
+            }
+            this.numVars = vars.size();
+        }
+
+        int promotedVar(int idx) { return promotedStart + idx; }
+        int ctxSaveVar(int slot, int fieldIdx0to7) { return ctxSaveStart + slot * 8 + fieldIdx0to7; }
+        int forkListVar(int loopId) { return forkStart + loopId * 3; }
+        int forkIdxVar(int loopId) { return forkStart + loopId * 3 + 1; }
+        int forkSizeVar(int loopId) { return forkStart + loopId * 3 + 2; }
+        int loopFlagVar(int loopId) { return loopFlagStart + loopId; }
+        int irLocalVar(int irLocalId) { return irLocalToVar.getOrDefault(irLocalId, -1); }
+    }
+
+    private record LivenessResult(BitSet[] liveIn, BitSet[] mayDef) {}
+
+    private static LivenessResult analyzeLiveness(
+            LoweredFunction lf, StateUniverse u, int[][] succs, Map<Integer, int[]> nonPropMap
+    ) {
+        int n = lf.blocks().size();
+        BitSet[] use = new BitSet[n];
+        BitSet[] mustDef = new BitSet[n];
+        BitSet[] mayDef = new BitSet[n];
+        BitSet[] liveIn = new BitSet[n];
+
+        for (int b = 0; b < n; b++) {
+            use[b] = new BitSet(u.numVars);
+            mustDef[b] = new BitSet(u.numVars);
+            mayDef[b] = new BitSet(u.numVars);
+            liveIn[b] = new BitSet(u.numVars);
+
+            boolean seenEarlyExit = false;
+            boolean hasPromoted = !lf.promotedSlots().isEmpty();
+            for (LoweredInst inst : lf.blocks().get(b).instructions()) {
+                BitSet r = new BitSet(u.numVars);
+                BitSet w = new BitSet(u.numVars);
+                collectInstReadWrite(inst, b, nonPropMap, u, r, w);
+                // Any potentially throwing external call/action unwinds directly to flush$promoted,
+                // which reads dirtyMask and every promoted slot — expose them as live-in across prior regions!
+                boolean mayThrow = hasPromoted && McfBytecodeCompiler.instHasExternalCallOrAction(inst);
+                if (mayThrow) {
+                    r.set(u.dirtyMaskVar);
+                    for (int p = 0; p < lf.promotedSlots().size(); p++) {
+                        r.set(u.promotedVar(p));
+                    }
+                }
+
+                // Upward-exposed uses: any read not killed by an earlier guaranteed def in this block
+                r.andNot(mustDef[b]);
+                use[b].or(r);
+
+                mayDef[b].or(w);
+                if (!seenEarlyExit) {
+                    mustDef[b].or(w);
+                }
+                if (mayThrow
+                        || inst instanceof LoweredInst.QuotaCheck
+                        || (inst instanceof LoweredInst.IntrinsicInst ii
+                        && McfBytecodeCompiler.mayTriggerOpaqueReturn(ii.desc()))) {
+                    seenEarlyExit = true;
+                }
+            }
+        }
+
+        boolean changed = true;
+        while (changed) {
+            changed = false;
+            for (int b = n - 1; b >= 0; b--) {
+                BitSet out = new BitSet(u.numVars);
+                for (int s : succs[b]) {
+                    if (s >= 0 && s < n) out.or(liveIn[s]);
+                }
+                BitSet in = (BitSet) out.clone();
+                in.andNot(mustDef[b]);
+                in.or(use[b]);
+                if (!in.equals(liveIn[b])) {
+                    liveIn[b] = in;
+                    changed = true;
+                }
+            }
+        }
+        return new LivenessResult(liveIn, mayDef);
+    }
+
+    private static void collectInstReadWrite(
+            LoweredInst inst, int blockId, Map<Integer, int[]> nonPropMap, StateUniverse u, BitSet r, BitSet w
+    ) {
+        if (inst instanceof LoweredInst.SlotLoad sl) {
+            r.set(u.dirtyMaskVar); r.set(u.presentMaskVar);
+            w.set(u.dirtyMaskVar); w.set(u.presentMaskVar); w.set(u.promotedVar(sl.promotedIdx()));
+        } else if (inst instanceof LoweredInst.SlotFlush sf) {
+            r.set(u.dirtyMaskVar); r.set(u.promotedVar(sf.promotedIdx()));
+            w.set(u.dirtyMaskVar);
+        } else if (inst instanceof LoweredInst.CtxSave cs) {
+            markCtxMask(cs.mask(), u, r, cs.saveSlot(), w, true);
+        } else if (inst instanceof LoweredInst.CtxRestore cr) {
+            markCtxMask(cr.mask(), u, w, cr.saveSlot(), r, false);
+        } else if (inst instanceof LoweredInst.CtxMaterialize) {
+            markAllCtx(u, r);
+        } else if (inst instanceof LoweredInst.WriteStateInst ws) {
+            collectExprReads(ws.value(), u, r);
+            StateLoc target = ws.target();
+            if (target instanceof StateLoc.Local l) {
+                int v = u.irLocalVar(l.id());
+                if (v >= 0) w.set(v);
+            } else if (target instanceof StateLoc.Ctx c) {
+                switch (c.slot()) {
+                    case EXECUTOR -> w.set(u.ctxExec);
+                    case X -> w.set(u.ctxX);
+                    case Y -> w.set(u.ctxY);
+                    case Z -> w.set(u.ctxZ);
+                    case YAW -> w.set(u.ctxYaw);
+                    case PITCH -> w.set(u.ctxPitch);
+                    case DIM -> w.set(u.ctxDim);
+                    case ANCHOR, FLAGS -> { r.set(u.ctxFlags); w.set(u.ctxFlags); }
+                }
+            } else if (target instanceof StateLoc.Score sc) {
+                if (ws.targetPromotedIdx() >= 0) {
+                    r.set(u.presentMaskVar); r.set(u.dirtyMaskVar);
+                    w.set(u.promotedVar(ws.targetPromotedIdx()));
+                    w.set(u.presentMaskVar); w.set(u.dirtyMaskVar);
+                } else if (sc.slot().holder() instanceof ScoreHolder.SelfEntity) {
+                    r.set(u.ctxExec);
+                } else if (sc.slot().holder() instanceof ScoreHolder.Selected) {
+                    r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+                }
+            } else if (target instanceof StateLoc.EntityField ef) {
+                collectEntityRefReads(ef.entity(), u, r);
+                if (!(ef.entity() instanceof EntityRef.Self || ef.entity() instanceof EntityRef.EntityLocal)
+                        || !(ws.value() instanceof Expr.Const)) {
+                    r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+                }
+            } else if (target instanceof StateLoc.EntityTag et) {
+                collectEntityRefReads(et.entity(), u, r);
+                r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+            }
+            if (ws.captureResult()) {
+                w.set(u.lastSuccess); w.set(u.lastResult);
+            }
+        } else if (inst instanceof LoweredInst.IntrinsicInst ii) {
+            OpDesc desc = ii.desc();
+            if (desc.needsExecutor()) r.set(u.ctxExec);
+            if (desc.needsPos()) { r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ); }
+            if (desc == OpRegistry.PREDICATE_EVAL_INLINE || "pred.residual_condition".equals(desc.name())) {
+                r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ); r.set(u.ctxDim);
+            }
+            if (McfBytecodeCompiler.mayTriggerOpaqueReturn(desc)) {
+                int[] np = nonPropMap != null ? nonPropMap.get(blockId) : null;
+                if (np != null && np[0] >= 0) {
+                    r.set(u.loopFlagVar(np[0]));
+                }
+            }
+            for (Expr a : ii.args()) collectExprReads(a, u, r);
+            String name = desc.name();
+            if (name.equals("score.get") || name.equals("score.reset") || name.equals("score.enable")
+                    || name.equals("score.div") || name.equals("score.mod") || name.equals("score.swap")) {
+                ScoreSlot slot = (ScoreSlot) ((Expr.Const) ii.args().get(0)).value();
+                int pIdx = u.lf.promotedIndexOf(slot);
+                if (slot.holder() instanceof ScoreHolder.SelfEntity) r.set(u.ctxExec);
+                else if (slot.holder() instanceof ScoreHolder.Selected) {
+                    r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+                }
+                if (pIdx >= 0) {
+                    r.set(u.promotedVar(pIdx)); r.set(u.presentMaskVar); r.set(u.dirtyMaskVar);
+                    if (!name.equals("score.get") && !name.equals("score.enable")) {
+                        w.set(u.promotedVar(pIdx)); w.set(u.presentMaskVar); w.set(u.dirtyMaskVar);
+                    }
+                }
+                if (name.equals("score.swap") && ii.args().size() >= 2) {
+                    ScoreSlot slotB = (ScoreSlot) ((Expr.Const) ii.args().get(1)).value();
+                    int pIdxB = u.lf.promotedIndexOf(slotB);
+                    if (slotB.holder() instanceof ScoreHolder.SelfEntity) r.set(u.ctxExec);
+                    else if (slotB.holder() instanceof ScoreHolder.Selected) {
+                        r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+                    }
+                    if (pIdxB >= 0) {
+                        r.set(u.promotedVar(pIdxB)); r.set(u.presentMaskVar); r.set(u.dirtyMaskVar);
+                        w.set(u.promotedVar(pIdxB)); w.set(u.presentMaskVar); w.set(u.dirtyMaskVar);
+                    }
+                }
+            }
+            if (ii.dstLocal() >= 0) {
+                int v = u.irLocalVar(ii.dstLocal());
+                if (v >= 0) w.set(v);
+            }
+            if (ii.captureResult()) {
+                w.set(u.lastSuccess); w.set(u.lastResult);
+            }
+        } else if (inst instanceof LoweredInst.StoreCommit sc) {
+            r.set(sc.mode() == StoreMode.SUCCESS ? u.lastSuccess : u.lastResult);
+            if (sc.promotedIdx() >= 0) {
+                r.set(u.presentMaskVar); r.set(u.dirtyMaskVar);
+                w.set(u.promotedVar(sc.promotedIdx())); w.set(u.presentMaskVar); w.set(u.dirtyMaskVar);
+            } else if (sc.boundCtxSaveSlot() >= 0) {
+                int s = sc.boundCtxSaveSlot();
+                r.set(u.ctxSaveVar(s, 0)); r.set(u.ctxSaveVar(s, 1));
+                r.set(u.ctxSaveVar(s, 2)); r.set(u.ctxSaveVar(s, 3));
+            } else {
+                r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+            }
+        } else if (inst instanceof LoweredInst.SetLastResult) {
+            w.set(u.lastSuccess); w.set(u.lastResult);
+        } else if (inst instanceof LoweredInst.CondBranch cb) {
+            collectExprReads(cb.cond(), u, r);
+            if (cb.writeCountToLastResult()) {
+                w.set(u.lastSuccess); w.set(u.lastResult);
+            }
+        } else if (inst instanceof LoweredInst.SwitchInst sw) {
+            collectExprReads(sw.scrutinee(), u, r);
+        } else if (inst instanceof LoweredInst.ForkLoopBegin flb) {
+            r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+            w.set(u.forkListVar(flb.loopId()));
+            w.set(u.forkIdxVar(flb.loopId()));
+            w.set(u.forkSizeVar(flb.loopId()));
+            int ev = u.irLocalVar(flb.elemLocal());
+            if (ev >= 0) w.set(ev);
+        } else if (inst instanceof LoweredInst.ForkLoopNext fln) {
+            r.set(u.forkListVar(fln.loopId()));
+            r.set(u.forkIdxVar(fln.loopId()));
+            r.set(u.forkSizeVar(fln.loopId()));
+            w.set(u.forkIdxVar(fln.loopId()));
+            int ev = u.irLocalVar(fln.elemLocal());
+            if (ev >= 0) w.set(ev);
+        } else if (inst instanceof LoweredInst.LoopMarkIter lm) {
+            w.set(u.loopFlagVar(lm.loopId()));
+        } else if (inst instanceof LoweredInst.CallInst ci) {
+            markAllCtx(u, r);
+            for (Expr a : ci.args()) collectExprReads(a, u, r);
+        } else if (inst instanceof LoweredInst.BranchIfCalleeReturned) {
+            r.set(u.lastSuccess); r.set(u.lastResult);
+            w.set(u.lastSuccess); w.set(u.lastResult);
+        } else if (inst instanceof LoweredInst.ReturnInst ri) {
+            if (ri.fromLastResult()) { r.set(u.lastSuccess); r.set(u.lastResult); }
+            if (ri.value() != null) collectExprReads(ri.value(), u, r);
+            if (ri.nonPropLoopId() >= 0) r.set(u.loopFlagVar(ri.nonPropLoopId()));
+        }
+    }
+
+    private static void markAllCtx(StateUniverse u, BitSet set) {
+        set.set(u.ctxExec); set.set(u.ctxX); set.set(u.ctxY); set.set(u.ctxZ);
+        set.set(u.ctxYaw); set.set(u.ctxPitch); set.set(u.ctxFlags); set.set(u.ctxDim);
+    }
+
+    private static void markCtxMask(int mask, StateUniverse u, BitSet ctxTarget, int saveSlot, BitSet saveTarget, boolean save) {
+        if ((mask & StateLoc.CTX_EXECUTOR_MASK) != 0) {
+            ctxTarget.set(u.ctxExec); saveTarget.set(u.ctxSaveVar(saveSlot, 0));
+        }
+        if ((mask & StateLoc.CTX_POS_MASK) != 0) {
+            ctxTarget.set(u.ctxX); ctxTarget.set(u.ctxY); ctxTarget.set(u.ctxZ);
+            saveTarget.set(u.ctxSaveVar(saveSlot, 1));
+            saveTarget.set(u.ctxSaveVar(saveSlot, 2));
+            saveTarget.set(u.ctxSaveVar(saveSlot, 3));
+        }
+        if ((mask & StateLoc.CTX_ROT_MASK) != 0) {
+            ctxTarget.set(u.ctxYaw); ctxTarget.set(u.ctxPitch);
+            saveTarget.set(u.ctxSaveVar(saveSlot, 4));
+            saveTarget.set(u.ctxSaveVar(saveSlot, 5));
+        }
+        if ((mask & StateLoc.CTX_ANCHOR_MASK) != 0) {
+            ctxTarget.set(u.ctxFlags); saveTarget.set(u.ctxSaveVar(saveSlot, 6));
+        }
+        if ((mask & StateLoc.CTX_DIM_MASK) != 0) {
+            ctxTarget.set(u.ctxDim); saveTarget.set(u.ctxSaveVar(saveSlot, 7));
+        }
+    }
+
+    private static void collectEntityRefReads(EntityRef ref, StateUniverse u, BitSet r) {
+        if (ref instanceof EntityRef.Self) {
+            r.set(u.ctxExec);
+        } else if (ref instanceof EntityRef.EntityLocal el) {
+            int v = u.irLocalVar(el.localIndex());
+            if (v >= 0) r.set(v);
+        } else if (ref instanceof EntityRef.SingleSelector) {
+            r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+        }
+    }
+
+    private static void collectExprReads(Expr expr, StateUniverse u, BitSet r) {
+        if (expr == null) return;
+        if (expr instanceof Expr.Load ld) {
+            collectLocReads(ld.loc(), u, r, false);
+        } else if (expr instanceof Expr.HasState hs) {
+            collectLocReads(hs.loc(), u, r, true);
+        } else if (expr instanceof Expr.Const con) {
+            if (con.value() instanceof EntityRef ref) collectEntityRefReads(ref, u, r);
+        } else if (expr instanceof Expr.Unary un) {
+            collectExprReads(un.operand(), u, r);
+        } else if (expr instanceof Expr.Binary b) {
+            collectExprReads(b.lhs(), u, r); collectExprReads(b.rhs(), u, r);
+        } else if (expr instanceof Expr.InRange ir) {
+            collectExprReads(ir.value(), u, r);
+        } else if (expr instanceof Expr.LocalDir ld) {
+            collectExprReads(ld.yaw(), u, r); collectExprReads(ld.pitch(), u, r);
+            collectExprReads(ld.lx(), u, r); collectExprReads(ld.ly(), u, r); collectExprReads(ld.lz(), u, r);
+        } else if (expr instanceof Expr.Vec3 v) {
+            collectExprReads(v.x(), u, r); collectExprReads(v.y(), u, r); collectExprReads(v.z(), u, r);
+        } else if (expr instanceof Expr.Query q) {
+            OpDesc d = q.desc();
+            if (d.needsExecutor()) r.set(u.ctxExec);
+            if (d.needsPos()) { r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ); }
+            if (d == OpRegistry.PREDICATE_EVAL_INLINE || "pred.residual_condition".equals(d.name())) {
+                r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ); r.set(u.ctxDim);
+            }
+            for (Expr a : q.args()) collectExprReads(a, u, r);
+        }
+    }
+
+    private static void collectLocReads(StateLoc loc, StateUniverse u, BitSet r, boolean isHasCheck) {
+        if (loc instanceof StateLoc.Local l) {
+            int v = u.irLocalVar(l.id());
+            if (v >= 0) r.set(v);
+        } else if (loc instanceof StateLoc.Ctx c) {
+            switch (c.slot()) {
+                case EXECUTOR -> r.set(u.ctxExec);
+                case X -> r.set(u.ctxX);
+                case Y -> r.set(u.ctxY);
+                case Z -> r.set(u.ctxZ);
+                case YAW -> r.set(u.ctxYaw);
+                case PITCH -> r.set(u.ctxPitch);
+                case DIM -> r.set(u.ctxDim);
+                case ANCHOR, FLAGS -> r.set(u.ctxFlags);
+            }
+        } else if (loc instanceof StateLoc.Score sc) {
+            int pIdx = u.lf.promotedIndexOf(sc.slot());
+            if (pIdx >= 0) {
+                if (isHasCheck) r.set(u.presentMaskVar);
+                else r.set(u.promotedVar(pIdx));
+            } else if (sc.slot().holder() instanceof ScoreHolder.SelfEntity) {
+                r.set(u.ctxExec);
+            } else if (sc.slot().holder() instanceof ScoreHolder.Selected) {
+                r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+            }
+        } else if (loc instanceof StateLoc.EntityField ef) {
+            collectEntityRefReads(ef.entity(), u, r);
+        } else if (loc instanceof StateLoc.EntityPath ep) {
+            collectEntityRefReads(ep.entity(), u, r);
+            r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+        }
+    }
+
+    // ---- BasicBlock Chunking & CFG Traversal ----
+
+    private record ChunkedCfg(LoweredFunction lf, Map<Integer, int[]> nonPropByBlock) {}
+
+    private static ChunkedCfg chunkOversizedBlocks(
+            LoweredFunction lf, Map<Integer, int[]> nonPropByBlock, int maxBlockEst
+    ) {
+        List<BasicBlock> outBlocks = new ArrayList<>(lf.blocks());
+        Map<Integer, int[]> outNonProp = new HashMap<>(nonPropByBlock);
+        int origCount = outBlocks.size();
+        boolean changed = false;
+
+        for (int b = 0; b < origCount; b++) {
+            if (b == lf.exitBlockId()) continue;
+            BasicBlock blk = outBlocks.get(b);
+            List<int[]> groups = atomicInstGroups(blk.instructions());
+            if (groups.size() <= 1) continue;
+            int totalEst = estimateBlockBytes(blk);
+            if (totalEst <= maxBlockEst) continue;
+
+            changed = true;
+            List<List<LoweredInst>> pieces = new ArrayList<>();
+            List<LoweredInst> cur = new ArrayList<>();
+            int curEst = 0;
+            for (int[] grp : groups) {
+                int gEst = 0;
+                for (int i = grp[0]; i < grp[1]; i++) gEst += estimateInstBytes(blk.instructions().get(i));
+                if (!cur.isEmpty() && curEst + gEst > maxBlockEst) {
+                    pieces.add(cur);
+                    cur = new ArrayList<>();
+                    curEst = 0;
+                }
+                for (int i = grp[0]; i < grp[1]; i++) cur.add(blk.instructions().get(i));
+                curEst += gEst;
+            }
+            if (!cur.isEmpty()) pieces.add(cur);
+            if (pieces.size() <= 1) continue;
+
+            int[] inheritedNonProp = outNonProp.get(b);
+            int[] ids = new int[pieces.size()];
+            ids[0] = b;
+            for (int p = 1; p < pieces.size(); p++) {
+                ids[p] = outBlocks.size();
+                outBlocks.add(null);
+                if (inheritedNonProp != null) outNonProp.put(ids[p], inheritedNonProp);
+            }
+            for (int p = 0; p < pieces.size(); p++) {
+                List<LoweredInst> insts = pieces.get(p);
+                if (p + 1 < pieces.size()) {
+                    int line = insts.isEmpty() ? 0 : insts.get(insts.size() - 1).sourceLine();
+                    insts.add(new LoweredInst.Jump(ids[p + 1], line));
+                }
+                outBlocks.set(ids[p], new BasicBlock(ids[p], insts));
+            }
+        }
+
+        if (!changed) return new ChunkedCfg(lf, outNonProp);
+        LoweredFunction rebuilt = new LoweredFunction(
+                lf.id(), lf.kind(), lf.params(), lf.sourceFile(),
+                lf.promotedSlots(), lf.localTypes(), lf.ctxSaveSlotCount(),
+                lf.forkLoopCount(), lf.loopCount(), lf.liveInCtxMask(),
+                lf.exitBlockId(), outBlocks, lf.rawTemplateLines(), lf.containsOpaqueBarrier());
+        return new ChunkedCfg(rebuilt, outNonProp);
+    }
+
+    private static boolean canSplitBlock(BasicBlock blk) {
+        return atomicInstGroups(blk.instructions()).size() >= 2;
+    }
+
+    private static ChunkedCfg splitBlocksInHalf(ChunkedCfg chunked, List<Integer> blockIds) {
+        LoweredFunction lf = chunked.lf;
+        List<BasicBlock> blocks = new ArrayList<>(lf.blocks());
+        Map<Integer, int[]> nonProp = new HashMap<>(chunked.nonPropByBlock);
+        boolean changed = false;
+
+        for (int blockId : blockIds) {
+            BasicBlock blk = blocks.get(blockId);
+            List<int[]> groups = atomicInstGroups(blk.instructions());
+            if (groups.size() < 2) continue;
+
+            int midGroup = groups.size() >>> 1;
+            int splitIdx = groups.get(midGroup)[0];
+            int contId = blocks.size();
+
+            List<LoweredInst> firstHalf = new ArrayList<>(blk.instructions().subList(0, splitIdx));
+            int line = firstHalf.isEmpty() ? 0 : firstHalf.get(firstHalf.size() - 1).sourceLine();
+            firstHalf.add(new LoweredInst.Jump(contId, line));
+            List<LoweredInst> secondHalf = new ArrayList<>(blk.instructions().subList(splitIdx, blk.instructions().size()));
+
+            blocks.set(blockId, new BasicBlock(blockId, firstHalf));
+            blocks.add(new BasicBlock(contId, secondHalf));
+            if (nonProp.containsKey(blockId)) {
+                nonProp.put(contId, nonProp.get(blockId));
+            }
+            changed = true;
+        }
+        if (!changed) return chunked;
+
+        LoweredFunction rebuilt = new LoweredFunction(
+                lf.id(), lf.kind(), lf.params(), lf.sourceFile(),
+                lf.promotedSlots(), lf.localTypes(), lf.ctxSaveSlotCount(),
+                lf.forkLoopCount(), lf.loopCount(), lf.liveInCtxMask(),
+                lf.exitBlockId(), blocks, lf.rawTemplateLines(), lf.containsOpaqueBarrier());
+        return new ChunkedCfg(rebuilt, nonProp);
+    }
+
+    /**
+     * Groups instructions into atomic spans so we never split between an {@code OPAQUE_ACTION} /
+     * {@code MACRO_TEMPLATE_LINE} and its immediately following {@code SlotLoad*} / {@code StoreCommit*}.
+     */
+    private static List<int[]> atomicInstGroups(List<LoweredInst> insts) {
+        List<int[]> groups = new ArrayList<>();
+        int i = 0;
+        int n = insts.size();
+        while (i < n) {
+            int start = i;
+            LoweredInst inst = insts.get(i++);
+            if (inst instanceof LoweredInst.IntrinsicInst ii
+                    && McfBytecodeCompiler.mayTriggerOpaqueReturn(ii.desc())) {
+                while (i < n && (insts.get(i) instanceof LoweredInst.SlotLoad
+                        || insts.get(i) instanceof LoweredInst.StoreCommit)) {
+                    i++;
+                }
+            }
+            groups.add(new int[]{start, i});
+        }
+        return groups;
+    }
+
+    private static int[][] buildSuccessors(LoweredFunction lf, Map<Integer, int[]> nonPropMap) {
+        int n = lf.blocks().size();
+        int[][] succs = new int[n][];
+        for (int b = 0; b < n; b++) {
+            LinkedHashSet<Integer> set = new LinkedHashSet<>();
+            for (LoweredInst inst : lf.blocks().get(b).instructions()) {
+                if (inst instanceof LoweredInst.QuotaCheck qc) {
+                    set.add(qc.bailoutBlockId());
+                } else if (inst instanceof LoweredInst.CondBranch cb) {
+                    set.add(cb.trueBlockId());
+                    set.add(cb.falseBlockId());
+                } else if (inst instanceof LoweredInst.SwitchInst sw) {
+                    set.add(sw.defaultBlockId());
+                    for (int t : sw.targetBlockIds()) set.add(t);
+                } else if (inst instanceof LoweredInst.Jump j) {
+                    set.add(j.targetBlockId());
+                } else if (inst instanceof LoweredInst.ForkLoopBegin flb) {
+                    set.add(flb.bodyBlockId());
+                    set.add(flb.emptyBlockId());
+                    set.add(flb.exitBlockId());
+                } else if (inst instanceof LoweredInst.ForkLoopNext fln) {
+                    set.add(fln.bodyBlockId());
+                    set.add(fln.exitBlockId());
+                } else if (inst instanceof LoweredInst.BranchIfCalleeReturned br) {
+                    set.add(br.returnedBlockId());
+                    set.add(br.noReturnBlockId());
+                } else if (inst instanceof LoweredInst.ReturnInst ri) {
+                    set.add(ri.exitBlockId());
+                    if (ri.nonPropLoopId() >= 0) set.add(ri.nonPropLoopExitBlockId());
+                } else if (inst instanceof LoweredInst.IntrinsicInst ii
+                        && McfBytecodeCompiler.mayTriggerOpaqueReturn(ii.desc())) {
+                    set.add(lf.exitBlockId());
+                    int[] np = nonPropMap.get(b);
+                    if (np != null) set.add(np[1]);
+                }
+            }
+            int[] arr = new int[set.size()];
+            int idx = 0;
+            for (int t : set) arr[idx++] = t;
+            succs[b] = arr;
+        }
+        return succs;
+    }
+
+    private static List<Integer> computeRpoNonExit(int blockCount, int exitId, int[][] succs) {
+        boolean[] visited = new boolean[blockCount];
+        List<Integer> postOrder = new ArrayList<>(blockCount);
+        // Iterative DFS to avoid JVM stack overflow on deep CFGs!
+        Deque<int[]> stack = new ArrayDeque<>();
+        visited[0] = true;
+        stack.push(new int[]{0, 0});
+        while (!stack.isEmpty()) {
+            int[] top = stack.peek();
+            int b = top[0];
+            int idx = top[1];
+            int[] s = succs[b];
+            if (idx < s.length) {
+                top[1] = idx + 1;
+                int next = s[idx];
+                if (next >= 0 && next < blockCount && !visited[next]) {
+                    visited[next] = true;
+                    stack.push(new int[]{next, 0});
+                }
+            } else {
+                stack.pop();
+                if (b != exitId) postOrder.add(b);
+            }
+        }
+        Collections.reverse(postOrder);
+        return postOrder;
+    }
+
+    private static List<List<Integer>> partitionRpoBlocks(
+            List<Integer> rpoNonExit, LoweredFunction lf, int targetRegionEst
+    ) {
+        List<List<Integer>> regions = new ArrayList<>();
+        List<Integer> cur = new ArrayList<>();
+        int curEst = 0;
+        for (int b : rpoNonExit) {
+            int est = estimateBlockBytes(lf.blocks().get(b));
+            if (!cur.isEmpty() && curEst + est > targetRegionEst) {
+                regions.add(cur);
+                cur = new ArrayList<>();
+                curEst = 0;
+            }
+            cur.add(b);
+            curEst += est;
+        }
+        if (!cur.isEmpty()) regions.add(cur);
+        return regions;
+    }
+
+    private static boolean regionHasExternalCallOrAction(LoweredFunction lf, List<Integer> regionBlocks) {
+        for (int b : regionBlocks) {
+            if (McfBytecodeCompiler.blockHasExternalCallOrAction(lf.blocks().get(b))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int estimateBlockBytes(BasicBlock blk) {
+        int sum = 8;
+        for (LoweredInst inst : blk.instructions()) {
+            sum += estimateInstBytes(inst);
+        }
+        return sum;
+    }
+
+    private static int estimateInstBytes(LoweredInst inst) {
+        if (inst instanceof LoweredInst.SlotLoad) return 44;
+        if (inst instanceof LoweredInst.SlotFlush) return 36;
+        if (inst instanceof LoweredInst.CtxSave || inst instanceof LoweredInst.CtxRestore) return 32;
+        if (inst instanceof LoweredInst.CtxMaterialize) return 54;
+        if (inst instanceof LoweredInst.QuotaCheck) return 30;
+        if (inst instanceof LoweredInst.WriteStateInst ws) return 34 + estimateExprBytes(ws.value());
+        if (inst instanceof LoweredInst.IntrinsicInst ii) {
+            int argBytes = 0;
+            for (Expr a : ii.args()) argBytes += estimateExprBytes(a);
+            return 48 + argBytes;
+        }
+        if (inst instanceof LoweredInst.StoreCommit) return 36;
+        if (inst instanceof LoweredInst.CondBranch cb) return 30 + estimateExprBytes(cb.cond());
+        if (inst instanceof LoweredInst.SwitchInst sw) return 32 + sw.keys().length * 10 + estimateExprBytes(sw.scrutinee());
+        if (inst instanceof LoweredInst.ForkLoopBegin) return 70;
+        if (inst instanceof LoweredInst.ForkLoopNext) return 56;
+        if (inst instanceof LoweredInst.CallInst) return 110;
+        if (inst instanceof LoweredInst.ReturnInst ri) return 32 + estimateExprBytes(ri.value());
+        return 16;
+    }
+
+    private static int estimateExprBytes(Expr expr) {
+        if (expr == null) return 0;
+        if (expr instanceof Expr.Const) return 4;
+        if (expr instanceof Expr.Load) return 14;
+        if (expr instanceof Expr.HasState) return 22;
+        if (expr instanceof Expr.MacroArg) return 12;
+        if (expr instanceof Expr.Unary u) return 8 + estimateExprBytes(u.operand());
+        if (expr instanceof Expr.Binary b) return 10 + estimateExprBytes(b.lhs()) + estimateExprBytes(b.rhs());
+        if (expr instanceof Expr.InRange ir) return 20 + estimateExprBytes(ir.value());
+        if (expr instanceof Expr.LocalDir ld) {
+            return 56 + estimateExprBytes(ld.yaw()) + estimateExprBytes(ld.pitch())
+                    + estimateExprBytes(ld.lx()) + estimateExprBytes(ld.ly()) + estimateExprBytes(ld.lz());
+        }
+        if (expr instanceof Expr.Query q) {
+            int s = 26;
+            for (Expr a : q.args()) s += estimateExprBytes(a);
+            return s;
+        }
+        return 12;
+    }
+
+    // =========================================================================
+    // 2. Standalone Oversized Predicate CFG Region Outlining (ADR-8, ZERO Spill!)
+    // =========================================================================
+
+    private record PredBlock(int id, Expr leaf, int trueTarget, int falseTarget) {}
+
+    static PredicateBytecodeCompiler.CompiledPredicateArtifact compileOutlinedPredicate(
+            RuntimeAbiSpec abi,
+            String debugName,
+            String className,
+            String predicateDesc,
+            Expr predicateExpr,
+            int splitBudgetBytes,
+            Function<String, Object> residualLeafDecoder
+    ) {
+        // Lower AND / OR / NOT boolean tree into flat short-circuiting CFG of PredBlocks
+        List<PredBlock> blocks = new ArrayList<>();
+        int entryBlockId = lowerPredicateToCfg(predicateExpr, PRED_TRUE_EXIT, PRED_FALSE_EXIT, blocks);
+
+        if (entryBlockId < 0 || blocks.isEmpty()) {
+            // Trivial constant predicate
+            ConstPool.Builder pool = ConstPool.builder();
+            ClassWriter cw = new SafeClassWriter();
+            cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+            cw.visitSource("predicate/" + debugName, null);
+            MethodVisitor mv = cw.visitMethod(ACC_PUBLIC | ACC_STATIC, "test", predicateDesc, null, null);
+            mv.visitCode();
+            mv.visitInsn(entryBlockId == PRED_TRUE_EXIT ? ICONST_1 : ICONST_0);
+            mv.visitInsn(IRETURN);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
+            cw.visitEnd();
+            byte[] bytes = cw.toByteArray();
+            return new PredicateBytecodeCompiler.CompiledPredicateArtifact(
+                    debugName, className, "test", bytes, pool.build(),
+                    HiddenClassLoader.measureMethodBytecodeSizes(bytes));
+        }
+
+        // Compute RPO order from entryBlockId
+        List<Integer> rpo = computePredRpo(blocks, entryBlockId);
+        int targetRegionEst = Math.max(250, (int) (splitBudgetBytes * 0.55));
+        List<List<Integer>> regions = new ArrayList<>();
+        List<Integer> cur = new ArrayList<>();
+        int curEst = 0;
+        for (int b : rpo) {
+            int est = 16 + estimateExprBytes(blocks.get(b).leaf());
+            if (!cur.isEmpty() && curEst + est > targetRegionEst) {
+                regions.add(cur);
+                cur = new ArrayList<>();
+                curEst = 0;
+            }
+            cur.add(b);
+            curEst += est;
+        }
+        if (!cur.isEmpty()) regions.add(cur);
+
+        String regionDesc = predicateDesc.substring(0, predicateDesc.length() - 2) + "I)I";
+
+        for (int refine = 0; refine < 64; refine++) {
+            try {
+                EmitResult res = emitOutlinedPredicateClass(
+                        abi, debugName, className, predicateDesc, regionDesc,
+                        blocks, entryBlockId, regions, residualLeafDecoder, splitBudgetBytes);
+
+                boolean bisectedAny = false;
+                for (int r = regions.size() - 1; r >= 0; r--) {
+                    int sz = res.sizes.getOrDefault("pred$r" + r, 0);
+                    List<Integer> reg = regions.get(r);
+                    if (sz > splitBudgetBytes && reg.size() > 1) {
+                        int mid = reg.size() >>> 1;
+                        regions.set(r, new ArrayList<>(reg.subList(0, mid)));
+                        regions.add(r + 1, new ArrayList<>(reg.subList(mid, reg.size())));
+                        bisectedAny = true;
+                    }
+                }
+                if (!bisectedAny) {
+                    return new PredicateBytecodeCompiler.CompiledPredicateArtifact(
+                            debugName, className, "test", res.bytes, res.pool, res.sizes);
+                }
+            } catch (MethodTooLargeException tooLarge) {
+                boolean bisected = false;
+                for (int r = regions.size() - 1; r >= 0; r--) {
+                    List<Integer> reg = regions.get(r);
+                    if (reg.size() > 1) {
+                        int mid = reg.size() >>> 1;
+                        regions.set(r, new ArrayList<>(reg.subList(0, mid)));
+                        regions.add(r + 1, new ArrayList<>(reg.subList(mid, reg.size())));
+                        bisected = true;
+                    }
+                }
+                if (!bisected) throw tooLarge;
+            }
+        }
+        throw new IllegalStateException("CfgMethodOutliner failed to outline predicate " + debugName);
+    }
+
+    private static int lowerPredicateToCfg(Expr expr, int onTrue, int onFalse, List<PredBlock> blocks) {
+        if (expr instanceof Expr.Const con) {
+            return con.asBool() ? onTrue : onFalse;
+        }
+        if (expr instanceof Expr.Unary u && u.op() == Expr.UnaryOp.NOT) {
+            return lowerPredicateToCfg(u.operand(), onFalse, onTrue, blocks);
+        }
+        if (expr instanceof Expr.Binary b && b.op() == Expr.BinaryOp.AND) {
+            int rhsEntry = lowerPredicateToCfg(b.rhs(), onTrue, onFalse, blocks);
+            return lowerPredicateToCfg(b.lhs(), rhsEntry, onFalse, blocks);
+        }
+        if (expr instanceof Expr.Binary b && b.op() == Expr.BinaryOp.OR) {
+            int rhsEntry = lowerPredicateToCfg(b.rhs(), onTrue, onFalse, blocks);
+            return lowerPredicateToCfg(b.lhs(), onTrue, rhsEntry, blocks);
+        }
+        int id = blocks.size();
+        blocks.add(new PredBlock(id, expr, onTrue, onFalse));
+        return id;
+    }
+
+    private static List<Integer> computePredRpo(List<PredBlock> blocks, int entryId) {
+        boolean[] vis = new boolean[blocks.size()];
+        List<Integer> post = new ArrayList<>(blocks.size());
+        Deque<int[]> stack = new ArrayDeque<>();
+        vis[entryId] = true;
+        stack.push(new int[]{entryId, 0});
+        while (!stack.isEmpty()) {
+            int[] top = stack.peek();
+            int b = top[0];
+            int step = top[1];
+            PredBlock pb = blocks.get(b);
+            if (step == 0) {
+                top[1] = 1;
+                if (pb.trueTarget() >= 0 && !vis[pb.trueTarget()]) {
+                    vis[pb.trueTarget()] = true;
+                    stack.push(new int[]{pb.trueTarget(), 0});
+                }
+            } else if (step == 1) {
+                top[1] = 2;
+                if (pb.falseTarget() >= 0 && !vis[pb.falseTarget()]) {
+                    vis[pb.falseTarget()] = true;
+                    stack.push(new int[]{pb.falseTarget(), 0});
+                }
+            } else {
+                stack.pop();
+                post.add(b);
+            }
+        }
+        Collections.reverse(post);
+        return post;
+    }
+
+    private static EmitResult emitOutlinedPredicateClass(
+            RuntimeAbiSpec abi,
+            String debugName,
+            String className,
+            String predicateDesc,
+            String regionDesc,
+            List<PredBlock> blocks,
+            int entryBlockId,
+            List<List<Integer>> regions,
+            Function<String, Object> residualLeafDecoder,
+            int splitBudgetBytes
+    ) {
+        int[] blockToRegion = new int[blocks.size()];
+        Arrays.fill(blockToRegion, -1);
+        for (int r = 0; r < regions.size(); r++) {
+            for (int b : regions.get(r)) blockToRegion[b] = r;
+        }
+
+        List<Set<Integer>> entrySets = new ArrayList<>(regions.size());
+        for (int r = 0; r < regions.size(); r++) entrySets.add(new LinkedHashSet<>());
+        entrySets.get(blockToRegion[entryBlockId]).add(entryBlockId);
+        for (int r = 0; r < regions.size(); r++) {
+            for (int b : regions.get(r)) {
+                PredBlock pb = blocks.get(b);
+                if (pb.trueTarget() >= 0 && blockToRegion[pb.trueTarget()] != r) {
+                    entrySets.get(blockToRegion[pb.trueTarget()]).add(pb.trueTarget());
+                }
+                if (pb.falseTarget() >= 0 && blockToRegion[pb.falseTarget()] != r) {
+                    entrySets.get(blockToRegion[pb.falseTarget()]).add(pb.falseTarget());
+                }
+            }
+        }
+
+        ConstPool.Builder pool = ConstPool.builder();
+        ClassWriter cw = new SafeClassWriter();
+        cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+        cw.visitSource("predicate/" + debugName, null);
+
+        List<int[]> dispatchPairs = new ArrayList<>();
+        for (int r = 0; r < regions.size(); r++) {
+            List<Integer> entries = new ArrayList<>(entrySets.get(r));
+            Collections.sort(entries);
+            for (int e : entries) dispatchPairs.add(new int[]{e, r});
+
+            emitPredicateRegionHelper(cw, abi, pool, "pred$r" + r, regionDesc,
+                    blocks, regions.get(r), entries, blockToRegion, r, residualLeafDecoder);
+        }
+        dispatchPairs.sort((a, b) -> Integer.compare(a[0], b[0]));
+
+        // Hierarchical sub-dispatchers scaled to splitBudgetBytes
+        int maxPredCases = Math.max(8, Math.min(80, (splitBudgetBytes - 200) / 30));
+        List<String> subNames = new ArrayList<>();
+        List<int[]> subRanges = new ArrayList<>();
+        if (dispatchPairs.size() > maxPredCases) {
+            int subIdx = 0;
+            for (int i = 0; i < dispatchPairs.size(); i += maxPredCases) {
+                int end = Math.min(dispatchPairs.size(), i + maxPredCases);
+                List<int[]> slice = dispatchPairs.subList(i, end);
+                String subName = "pred$d" + (subIdx++);
+                emitPredSubDispatcher(cw, className, subName, regionDesc, slice);
+                subNames.add(subName);
+                subRanges.add(new int[]{slice.get(0)[0], slice.get(slice.size() - 1)[0]});
+            }
+        }
+
+        // Emit entry test(...)Z dispatcher loop (ZERO allocations!)
+        MethodVisitor mv = cw.visitMethod(ACC_PUBLIC | ACC_STATIC, "test", predicateDesc, null, null);
+        mv.visitCode();
+        final int blockLocal = 10;
+        ExprBytecodeEmitter.pushInt(mv, entryBlockId);
+        mv.visitVarInsn(ISTORE, blockLocal);
+
+        Label loopHead = new Label();
+        Label doneLbl = new Label();
+        Label retTrue = new Label();
+
+        mv.visitLabel(loopHead);
+        mv.visitVarInsn(ILOAD, blockLocal);
+        mv.visitJumpInsn(IFLT, doneLbl);
+
+        if (subNames.isEmpty()) {
+            int[] keys = new int[dispatchPairs.size()];
+            Label[] lbls = new Label[dispatchPairs.size()];
+            for (int i = 0; i < dispatchPairs.size(); i++) {
+                keys[i] = dispatchPairs.get(i)[0];
+                lbls[i] = new Label();
+            }
+            mv.visitVarInsn(ILOAD, blockLocal);
+            mv.visitLookupSwitchInsn(doneLbl, keys, lbls);
+            for (int i = 0; i < dispatchPairs.size(); i++) {
+                mv.visitLabel(lbls[i]);
+                pushPredRegionArgs(mv, blockLocal);
+                mv.visitMethodInsn(INVOKESTATIC, className, "pred$r" + dispatchPairs.get(i)[1], regionDesc, false);
+                mv.visitVarInsn(ISTORE, blockLocal);
+                mv.visitJumpInsn(GOTO, loopHead);
+            }
+        } else {
+            emitPredBinarySubDispatch(mv, className, regionDesc, blockLocal,
+                    subNames, subRanges, 0, subNames.size() - 1, doneLbl);
+            mv.visitJumpInsn(GOTO, loopHead);
+        }
+
+        mv.visitLabel(doneLbl);
+        mv.visitVarInsn(ILOAD, blockLocal);
+        ExprBytecodeEmitter.pushInt(mv, PRED_TRUE_EXIT);
+        mv.visitJumpInsn(IF_ICMPEQ, retTrue);
+        mv.visitInsn(ICONST_0);
+        mv.visitInsn(IRETURN);
+        mv.visitLabel(retTrue);
+        mv.visitInsn(ICONST_1);
+        mv.visitInsn(IRETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+
+        cw.visitEnd();
+        byte[] bytes = cw.toByteArray();
+        return new EmitResult(bytes, pool.build(), HiddenClassLoader.measureMethodBytecodeSizes(bytes));
+    }
+
+    private static void emitPredicateRegionHelper(
+            ClassWriter cw, RuntimeAbiSpec abi, ConstPool.Builder pool,
+            String methodName, String regionDesc,
+            List<PredBlock> blocks, List<Integer> regionBlocks, List<Integer> entries,
+            int[] blockToRegion, int regionIdx, Function<String, Object> residualLeafDecoder
+    ) {
+        MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, methodName, regionDesc, null, null);
+        mv.visitCode();
+        final int entryBlockLocal = 10;
+        final int scratchIntLocal = 11;
+        mv.visitInsn(ICONST_0);
+        mv.visitVarInsn(ISTORE, scratchIntLocal);
+
+        Map<Integer, Label> internalLabels = new HashMap<>();
+        Map<Integer, Label> externalLabels = new LinkedHashMap<>();
+        for (int b : regionBlocks) internalLabels.put(b, new Label());
+        for (int b : regionBlocks) {
+            PredBlock pb = blocks.get(b);
+            if (pb.trueTarget() < 0 || blockToRegion[pb.trueTarget()] != regionIdx) {
+                externalLabels.computeIfAbsent(pb.trueTarget(), k -> new Label());
+            }
+            if (pb.falseTarget() < 0 || blockToRegion[pb.falseTarget()] != regionIdx) {
+                externalLabels.computeIfAbsent(pb.falseTarget(), k -> new Label());
+            }
+        }
+
+        if (entries.size() == 1) {
+            if (entries.get(0) != regionBlocks.get(0)) {
+                mv.visitJumpInsn(GOTO, internalLabels.get(entries.get(0)));
+            }
+        } else if (entries.size() > 1) {
+            int[] keys = new int[entries.size()];
+            Label[] lbls = new Label[entries.size()];
+            for (int i = 0; i < entries.size(); i++) {
+                keys[i] = entries.get(i);
+                lbls[i] = internalLabels.get(keys[i]);
+            }
+            mv.visitVarInsn(ILOAD, entryBlockLocal);
+            mv.visitLookupSwitchInsn(lbls[0], keys, lbls);
+        }
+
+        EmitTargetContext ctx = PredicateBytecodeCompiler.predicateEmitContext(
+                mv, abi, pool, scratchIntLocal, residualLeafDecoder);
+
+        for (int b : regionBlocks) {
+            PredBlock pb = blocks.get(b);
+            mv.visitLabel(internalLabels.get(b));
+            Label tLbl = internalLabels.containsKey(pb.trueTarget())
+                    ? internalLabels.get(pb.trueTarget())
+                    : externalLabels.get(pb.trueTarget());
+            Label fLbl = internalLabels.containsKey(pb.falseTarget())
+                    ? internalLabels.get(pb.falseTarget())
+                    : externalLabels.get(pb.falseTarget());
+            ExprBytecodeEmitter.emitBranchOnExpr(ctx, pb.leaf(), tLbl, fLbl);
+        }
+
+        for (var e : externalLabels.entrySet()) {
+            mv.visitLabel(e.getValue());
+            ExprBytecodeEmitter.pushInt(mv, e.getKey());
+            mv.visitInsn(IRETURN);
+        }
+
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+    }
+
+    private static void emitPredSubDispatcher(
+            ClassWriter cw, String className, String subName, String regionDesc, List<int[]> slice
+    ) {
+        MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, subName, regionDesc, null, null);
+        mv.visitCode();
+        final int blockLocal = 10;
+        Label defLbl = new Label();
+        int[] keys = new int[slice.size()];
+        Label[] lbls = new Label[slice.size()];
+        for (int i = 0; i < slice.size(); i++) {
+            keys[i] = slice.get(i)[0];
+            lbls[i] = new Label();
+        }
+        mv.visitVarInsn(ILOAD, blockLocal);
+        mv.visitLookupSwitchInsn(defLbl, keys, lbls);
+        for (int i = 0; i < slice.size(); i++) {
+            mv.visitLabel(lbls[i]);
+            pushPredRegionArgs(mv, blockLocal);
+            mv.visitMethodInsn(INVOKESTATIC, className, "pred$r" + slice.get(i)[1], regionDesc, false);
+            mv.visitInsn(IRETURN);
+        }
+        mv.visitLabel(defLbl);
+        ExprBytecodeEmitter.pushInt(mv, PRED_FALSE_EXIT);
+        mv.visitInsn(IRETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+    }
+
+    private static void emitPredBinarySubDispatch(
+            MethodVisitor mv, String className, String regionDesc, int blockLocal,
+            List<String> subNames, List<int[]> subRanges, int lo, int hi, Label doneLbl
+    ) {
+        if (lo > hi) {
+            mv.visitJumpInsn(GOTO, doneLbl);
+            return;
+        }
+        if (lo == hi) {
+            pushPredRegionArgs(mv, blockLocal);
+            mv.visitMethodInsn(INVOKESTATIC, className, subNames.get(lo), regionDesc, false);
+            mv.visitVarInsn(ISTORE, blockLocal);
+            return;
+        }
+        int mid = (lo + hi) >>> 1;
+        int splitKey = subRanges.get(mid)[1];
+        Label rightLbl = new Label();
+        Label afterLbl = new Label();
+        mv.visitVarInsn(ILOAD, blockLocal);
+        ExprBytecodeEmitter.pushInt(mv, splitKey);
+        mv.visitJumpInsn(IF_ICMPGT, rightLbl);
+        emitPredBinarySubDispatch(mv, className, regionDesc, blockLocal, subNames, subRanges, lo, mid, doneLbl);
+        mv.visitJumpInsn(GOTO, afterLbl);
+        mv.visitLabel(rightLbl);
+        emitPredBinarySubDispatch(mv, className, regionDesc, blockLocal, subNames, subRanges, mid + 1, hi, doneLbl);
+        mv.visitLabel(afterLbl);
+    }
+
+    private static void pushPredRegionArgs(MethodVisitor mv, int blockLocal) {
+        mv.visitVarInsn(ALOAD, 0);
+        mv.visitVarInsn(ALOAD, 1);
+        mv.visitVarInsn(ALOAD, 2);
+        mv.visitVarInsn(DLOAD, 3);
+        mv.visitVarInsn(DLOAD, 5);
+        mv.visitVarInsn(DLOAD, 7);
+        mv.visitVarInsn(ALOAD, 9);
+        mv.visitVarInsn(ILOAD, blockLocal);
+    }
+}

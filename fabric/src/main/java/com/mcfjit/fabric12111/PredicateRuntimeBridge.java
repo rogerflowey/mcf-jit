@@ -2,6 +2,7 @@ package com.mcfjit.fabric12111;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
+import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
 import com.mcfjit.ir.model.ObjectiveKind;
 import com.mcfjit.ir.model.PredicateCacheSlot;
 import com.mcfjit.ir.model.ResourceId;
@@ -11,14 +12,15 @@ import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.PredicateBytecodeCompiler;
 import com.mcfjit.turbo.advancement.TriggerEvalCache;
 import com.mojang.serialization.DataResult;
+import com.mojang.serialization.DynamicOps;
 import com.mojang.serialization.JsonOps;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.TagKey;
@@ -44,15 +46,16 @@ import org.jetbrains.annotations.Nullable;
 
 import java.lang.invoke.MethodHandle;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
 /**
- * Minecraft 1.21.11 runtime bridge backing all Orthogonal IR v2 predicate queries
- * ({@code pred.*}, {@code query.predicate_eval_inline}) AND compiled {@code @e[predicate=<id>]}
- * entity selector filters without constructing {@link LootParams}/{@link LootContext} per entity.
+ * {@link com.mcfjit.jit.abi.BridgeDomain#PREDICATE} static runtime bridge (ADR-4, ADR-7, ADR-8):
+ * backs all Orthogonal IR v2 {@code pred.*} queries, compile-time pre-decoded residual
+ * {@link LootItemCondition} leaves ({@link #evalDecodedPredicate}), named/inline predicate fallback,
+ * and compiled {@code @e[predicate=<id>]} entity selector filters — all using server-scoped
+ * bounded LRU caches in {@link ServerRuntimeCaches}.
  */
 public final class PredicateRuntimeBridge {
 
@@ -63,40 +66,18 @@ public final class PredicateRuntimeBridge {
     private static final ThreadLocal<JitExecState> TL_PRED_STATE =
             ThreadLocal.withInitial(JitExecState::new);
 
-    // Per-reload caches (cleared cleanly in clearCaches() on /reload & server stop)
-    private static final ConcurrentHashMap<List<String>, ResolvedBiomeSet> BIOME_SET_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<PredicateLowerer.BlockSetSpec, ResolvedBlockSet> BLOCK_SET_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<PredicateLowerer.EntityTypeSpec, ResolvedEntityTypeSet> ENTITY_TYPE_SET_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<String, Predicate<Entity>> ENTITY_NBT_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<List<String>, Optional<List<Holder<MobEffect>>>> EFFECT_LIST_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<String, Optional<LootItemCondition>> INLINE_COND_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<ResourceId, CompiledNamedPredicate> SELECTOR_PRED_CACHE = new ConcurrentHashMap<>();
-
-    private static final AtomicLong RELOAD_EPOCH = new AtomicLong(1L);
-    static final Object NOT_FOUND = new Object();
-
     private static final AtomicLong SELECTOR_COMPILED_HITS = new AtomicLong(0);
     private static final AtomicLong SELECTOR_VANILLA_FALLBACKS = new AtomicLong(0);
 
     private PredicateRuntimeBridge() {}
 
-    public static long reloadEpoch() { return RELOAD_EPOCH.get(); }
-
-    public static void clearCaches() {
-        RELOAD_EPOCH.incrementAndGet();
-        BIOME_SET_CACHE.clear();
-        BLOCK_SET_CACHE.clear();
-        ENTITY_TYPE_SET_CACHE.clear();
-        ENTITY_NBT_CACHE.clear();
-        EFFECT_LIST_CACHE.clear();
-        INLINE_COND_CACHE.clear();
-        SELECTOR_PRED_CACHE.clear();
+    public static void clearThreadLocals() {
         TL_PRED_STATE.remove();
+        TL_POS.remove();
     }
 
     public static long selectorCompiledHits() { return SELECTOR_COMPILED_HITS.get(); }
     public static long selectorVanillaFallbacks() { return SELECTOR_VANILLA_FALLBACKS.get(); }
-    public static int compiledSelectorPredicateCount() { return SELECTOR_PRED_CACHE.size(); }
 
     // =========================================================================
     // 1. COMPILED @e[predicate=<id>] / @e[predicate=!<id>] SELECTOR FILTER
@@ -106,7 +87,8 @@ public final class PredicateRuntimeBridge {
         private final ResourceId predId;
         private final boolean negated;
 
-        /** Epoch-validated inline cache holding {@link CompiledNamedPredicate} (excluded from equals/hashCode). */
+        /** Server+epoch-validated inline cache holding {@link CompiledNamedPredicate}. */
+        transient volatile ServerRuntimeCaches cachedOwner;
         transient volatile Object cachedEntry;
         transient volatile long cachedEpoch;
 
@@ -135,13 +117,13 @@ public final class PredicateRuntimeBridge {
         }
     }
 
-    private enum NamedPredState {
+    enum NamedPredState {
         MISSING,
         COMPILED,
         VANILLA_FALLBACK
     }
 
-    private record CompiledNamedPredicate(
+    record CompiledNamedPredicate(
             NamedPredState state,
             @Nullable HiddenClassLoader.LoadedClass loadedClass,
             @Nullable LootItemCondition vanillaCondition
@@ -164,49 +146,47 @@ public final class PredicateRuntimeBridge {
 
     /**
      * Evaluates {@code @e[predicate=<id>]} / {@code @e[predicate=!<id>]} against candidate {@code entity}.
-     * <p>
-     * Preserves 100% Vanilla MC 1.21.11 {@code EntitySelectorOptions} parity:
-     * <ul>
-     *   <li>If {@code entity.level()} is not a {@link ServerLevel} or predicate ID is missing,
-     *       returns {@code false} even when {@code negated == true}.</li>
-     *   <li>Evaluates with {@code THIS_ENTITY = entity} and {@code ORIGIN = entity.position()}
-     *       (matching {@code LootContextParamSets.SELECTOR}).</li>
-     * </ul>
+     * Preserves 100% Vanilla {@code EntitySelectorOptions} parity (missing predicate returns {@code false}
+     * even when negated).
      */
     public static boolean testSelectorPredicate(ServerLevel callerLevel, Entity entity, SelectorPredicateFilter filter) {
         if (entity == null || !(entity.level() instanceof ServerLevel entityLevel)) {
             return false;
         }
-        long epoch = RELOAD_EPOCH.get();
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(entityLevel);
+        long epoch = caches.cacheEpoch.get();
         CompiledNamedPredicate entry;
-        if (filter.cachedEpoch == epoch && filter.cachedEntry instanceof CompiledNamedPredicate cached) {
+        if (filter.cachedOwner == caches && filter.cachedEpoch == epoch
+                && filter.cachedEntry instanceof CompiledNamedPredicate cached) {
             entry = cached;
         } else {
-            entry = SELECTOR_PRED_CACHE.get(filter.predId());
+            entry = caches.selectorPredicates.get(filter.predId());
             if (entry == null) {
-                entry = SELECTOR_PRED_CACHE.computeIfAbsent(filter.predId(),
+                entry = caches.selectorPredicates.computeIfAbsent(filter.predId(),
                         id -> compileNamedPredicateForSelector(entityLevel, id));
             }
+            filter.cachedOwner = caches;
             filter.cachedEntry = entry;
             filter.cachedEpoch = epoch;
         }
-        if (entry.state() == NamedPredState.MISSING) {
-            // Exact Vanilla EntitySelectorOptions parity: missing predicate returns false even if negated!
+        if (entry == null || entry.state() == NamedPredState.MISSING) {
             return false;
         }
         if (entry.state() == NamedPredState.COMPILED && entry.loadedClass() != null) {
             JitExecState st = TL_PRED_STATE.get();
             try {
                 MethodHandle mh = entry.loadedClass().entryHandle();
-                String dim = entityLevel.dimension().identifier().toString();
+                String dim = McIds.dimensionId(entityLevel);
                 boolean res = (boolean) mh.invoke(st, entityLevel, entity,
                         entity.getX(), entity.getY(), entity.getZ(), dim);
                 SELECTOR_COMPILED_HITS.incrementAndGet();
                 return filter.negated() != res;
+            } catch (VirtualMachineError vme) {
+                throw vme;
             } catch (Throwable t) {
                 // Fall through to Vanilla safety net
             } finally {
-                st.invalidateBlockCache();
+                st.scrub();
             }
         }
         LootItemCondition cond = entry.vanillaCondition();
@@ -222,38 +202,39 @@ public final class PredicateRuntimeBridge {
     }
 
     private static CompiledNamedPredicate compileNamedPredicateForSelector(ServerLevel level, ResourceId predId) {
-        Identifier mcId = Identifier.tryBuild(predId.namespace(), predId.path());
-        if (mcId == null) {
-            return new CompiledNamedPredicate(NamedPredState.MISSING, null, null);
-        }
-        ResourceKey<LootItemCondition> key = ResourceKey.create(Registries.PREDICATE, mcId);
-        Optional<Holder.Reference<LootItemCondition>> holderOpt = level.getServer()
-                .reloadableRegistries().lookup()
-                .lookup(Registries.PREDICATE)
-                .flatMap(reg -> reg.get(key));
+        Optional<Holder.Reference<LootItemCondition>> holderOpt = lookupNamedPredicate(level, predId);
         if (holderOpt.isEmpty()) {
             return new CompiledNamedPredicate(NamedPredState.MISSING, null, null);
         }
         LootItemCondition vanillaCond = holderOpt.get().value();
         try {
-            ServerJitManager mgr = ServerJitManager.active();
-            RegistryOps<JsonElement> ops = RegistryOps.create(JsonOps.INSTANCE, level.registryAccess());
-            Function<String, String> resolver = idStr -> {
+            ServerJitManager mgr = ServerJitManager.get(level.getServer());
+            DynamicOps<JsonElement> ops = RegistryOps.create(JsonOps.INSTANCE, level.registryAccess());
+            DataResult<JsonElement> encoded = LootItemCondition.DIRECT_CODEC.encodeStart(ops, vanillaCond);
+            JsonElement rootJson = encoded.result().orElse(null);
+            if (rootJson == null) {
+                return new CompiledNamedPredicate(NamedPredState.VANILLA_FALLBACK, null, vanillaCond);
+            }
+
+            Function<ResourceId, JsonPredicateLowerer.ResolvedPredicate> resolver = id -> {
                 if (mgr != null) {
-                    String s = mgr.resolvePredicateJson(idStr);
-                    if (s != null) return s;
+                    JsonPredicateLowerer.ResolvedPredicate rp = mgr.resolvePredicate(id);
+                    if (rp != null) return rp;
                 }
-                return encodeNamedPredicateFromServer(level, ops, idStr);
+                return resolveNamedPredicateFromServer(level, ops, id);
             };
             Map<String, ObjectiveKind> objKinds = mgr != null ? mgr.snapshotObjectiveKindsPublic() : Map.of();
-            PredicateLowerer.LowerResult lr = PredicateLowerer.lowerNamed(
-                    predId, resolver, objKinds, PredicateLowerer.ContextMode.COMMAND);
-            // If entire predicate fell back to a single ref/inline with zero native checks, use Vanilla directly!
+            Mc121ArgUnpacker unpacker = new Mc121ArgUnpacker(ops);
+            JsonPredicateLowerer.Options opts = new JsonPredicateLowerer.Options(
+                    resolver, objKinds, PredicateLowerer.ContextMode.COMMAND, unpacker::decodeResidualPredicate);
+            PredicateLowerer.LowerResult lr = JsonPredicateLowerer.DEFAULT.lower(rootJson, vanillaCond, predId, opts);
             if (lr.nativeLeafCount() == 0 && !lr.fullyNative()) {
                 return new CompiledNamedPredicate(NamedPredState.VANILLA_FALLBACK, null, vanillaCond);
             }
             HiddenClassLoader.LoadedClass loaded = PRED_COMPILER.compileAndLoad(predId.toString(), lr.expr());
             return new CompiledNamedPredicate(NamedPredState.COMPILED, loaded, vanillaCond);
+        } catch (VirtualMachineError vme) {
+            throw vme;
         } catch (Throwable t) {
             ServerJitManager.LOGGER.debug("Selector predicate {} falling back to Vanilla: {}", predId, t.toString());
             return new CompiledNamedPredicate(NamedPredState.VANILLA_FALLBACK, null, vanillaCond);
@@ -261,26 +242,28 @@ public final class PredicateRuntimeBridge {
     }
 
     @Nullable
-    static String encodeNamedPredicateFromServer(ServerLevel level, RegistryOps<JsonElement> ops, String idStr) {
-        try {
-            ResourceId rid = ResourceId.parse(idStr);
-            Identifier mcId = Identifier.tryBuild(rid.namespace(), rid.path());
-            if (mcId == null) return null;
-            ResourceKey<LootItemCondition> key = ResourceKey.create(Registries.PREDICATE, mcId);
-            Optional<Holder.Reference<LootItemCondition>> opt = level.getServer()
-                    .reloadableRegistries().lookup()
-                    .lookup(Registries.PREDICATE)
-                    .flatMap(reg -> reg.get(key));
-            if (opt.isEmpty()) return null;
-            DataResult<JsonElement> enc = LootItemCondition.DIRECT_CODEC.encodeStart(ops, opt.get().value());
-            return enc.result().map(JsonElement::toString).orElse(null);
-        } catch (RuntimeException ex) {
-            return null;
-        }
+    static JsonPredicateLowerer.ResolvedPredicate resolveNamedPredicateFromServer(
+            ServerLevel level, DynamicOps<JsonElement> ops, ResourceId id
+    ) {
+        Optional<Holder.Reference<LootItemCondition>> opt = lookupNamedPredicate(level, id);
+        if (opt.isEmpty()) return null;
+        LootItemCondition cond = opt.get().value();
+        JsonElement encoded = LootItemCondition.DIRECT_CODEC.encodeStart(ops, cond).result().orElse(null);
+        return encoded != null ? JsonPredicateLowerer.ResolvedPredicate.of(encoded, cond) : null;
+    }
+
+    private static Optional<Holder.Reference<LootItemCondition>> lookupNamedPredicate(ServerLevel level, ResourceId id) {
+        if (level == null || level.getServer() == null) return Optional.empty();
+        var mcId = McIds.tryBuild(id.namespace(), id.path());
+        if (mcId == null) return Optional.empty();
+        ResourceKey<LootItemCondition> key = ResourceKey.create(Registries.PREDICATE, mcId);
+        return level.getServer().reloadableRegistries().lookup()
+                .lookup(Registries.PREDICATE)
+                .flatMap(reg -> reg.get(key));
     }
 
     // =========================================================================
-    // 2. WORLD / GLOBAL PURE PREDICATE QUERIES (LICM-HOISTABLE!)
+    // 2. WORLD / GLOBAL PURE PREDICATE QUERIES (LICM-HOISTABLE)
     // =========================================================================
 
     public static int predDayTime(ServerLevel level, Object periodObj) {
@@ -312,23 +295,24 @@ public final class PredicateRuntimeBridge {
     // 3. LOCATION PREDICATE QUERIES (SHARES 16^3 CHUNK CACHE + TRIGGER EVAL CACHE)
     // =========================================================================
 
-    private record ResolvedBiomeSet(
+    record ResolvedBiomeSet(
             Set<ResourceKey<Biome>> biomeKeys,
             List<TagKey<Biome>> biomeTags
     ) {}
 
-    private static ResolvedBiomeSet resolveBiomeSet(List<String> specs) {
-        ResolvedBiomeSet cached = BIOME_SET_CACHE.get(specs);
+    private static ResolvedBiomeSet resolveBiomeSet(ServerLevel level, List<String> specs) {
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
+        ResolvedBiomeSet cached = caches.predBiomeSets.get(specs);
         if (cached != null) return cached;
-        return BIOME_SET_CACHE.computeIfAbsent(specs, list -> {
+        return caches.predBiomeSets.computeIfAbsent(specs, list -> {
             Set<ResourceKey<Biome>> keys = new HashSet<>();
             List<TagKey<Biome>> tags = new ArrayList<>();
             for (String s : list) {
                 if (s.startsWith("#")) {
-                    Identifier id = Identifier.tryParse(s.substring(1));
+                    var id = McIds.tryParse(s.substring(1));
                     if (id != null) tags.add(TagKey.create(Registries.BIOME, id));
                 } else {
-                    Identifier id = Identifier.tryParse(s);
+                    var id = McIds.tryParse(s);
                     if (id != null) keys.add(ResourceKey.create(Registries.BIOME, id));
                 }
             }
@@ -348,7 +332,7 @@ public final class PredicateRuntimeBridge {
         Holder<Biome> biome = (cache != null && cache.matchesLevel(level))
                 ? cache.getBiome(level, bp)
                 : level.getBiome(bp);
-        ResolvedBiomeSet set = resolveBiomeSet((List<String>) biomeSpecsObj);
+        ResolvedBiomeSet set = resolveBiomeSet(level, (List<String>) biomeSpecsObj);
         for (ResourceKey<Biome> key : set.biomeKeys()) {
             if (biome.is(key)) return true;
         }
@@ -367,18 +351,19 @@ public final class PredicateRuntimeBridge {
     ) {}
 
     static ResolvedBlockSet resolveBlockSet(PredicateLowerer.BlockSetSpec spec) {
-        ResolvedBlockSet cached = BLOCK_SET_CACHE.get(spec);
+        return resolveBlockSet(null, spec);
+    }
+
+    static ResolvedBlockSet resolveBlockSet(@Nullable ServerLevel level, PredicateLowerer.BlockSetSpec spec) {
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
+        ResolvedBlockSet cached = caches.predBlockSets.get(spec);
         if (cached != null) return cached;
-        return BLOCK_SET_CACHE.computeIfAbsent(spec, s -> {
-            // Note: an empty list paired with no tags represents an omitted block constraint ONLY
-            // when PredicateLowerer had no explicit `"blocks":[]` key (state-only wildcard).
-            // Any explicit sentinel/blank or unregistered entry in blockIds/blockTags disables
-            // matchAnyBlock so it matches NO blocks (false).
+        return caches.predBlockSets.computeIfAbsent(spec, s -> {
             boolean any = s.blockIds().isEmpty() && s.blockTags().isEmpty();
             Set<Block> blocks = new HashSet<>();
             for (String idStr : s.blockIds()) {
                 if (idStr == null || idStr.isEmpty()) continue;
-                Identifier id = Identifier.tryParse(idStr);
+                var id = McIds.tryParse(idStr);
                 if (id != null) {
                     BuiltInRegistries.BLOCK.getOptional(id).ifPresent(blocks::add);
                 }
@@ -386,7 +371,7 @@ public final class PredicateRuntimeBridge {
             List<TagKey<Block>> tags = new ArrayList<>(s.blockTags().size());
             for (String tagStr : s.blockTags()) {
                 if (tagStr == null || tagStr.isEmpty()) continue;
-                Identifier id = Identifier.tryParse(tagStr);
+                var id = McIds.tryParse(tagStr);
                 if (id != null) tags.add(TagKey.create(Registries.BLOCK, id));
             }
             return new ResolvedBlockSet(any, Set.copyOf(blocks), List.copyOf(tags), s.exactStateProps());
@@ -396,9 +381,9 @@ public final class PredicateRuntimeBridge {
     public static boolean predBlockMatches(
             JitExecState state, ServerLevel level, double x, double y, double z, Object specObj
     ) {
-        BlockState bs = Mc12111RuntimeOps.getBlockStateCachedPackage(state, level, Mth.floor(x), Mth.floor(y), Mth.floor(z));
+        BlockState bs = BlockRuntimeOps.getBlockStateCached(state, level, Mth.floor(x), Mth.floor(y), Mth.floor(z));
         if (bs == null) return false;
-        ResolvedBlockSet rbs = resolveBlockSet((PredicateLowerer.BlockSetSpec) specObj);
+        ResolvedBlockSet rbs = resolveBlockSet(level, (PredicateLowerer.BlockSetSpec) specObj);
         if (!rbs.matchAnyBlock()) {
             boolean matched = rbs.blocks().contains(bs.getBlock());
             if (!matched) {
@@ -439,8 +424,6 @@ public final class PredicateRuntimeBridge {
     public static boolean predCanSeeSky(ServerLevel level, double x, double y, double z) {
         BlockPos.MutableBlockPos bp = TL_POS.get();
         bp.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
-        // Vanilla LocationPredicate.matches() calls level.canSeeSky(bp) directly without isLoaded(bp)
-        // (queries LevelLightEngine sky brightness, never force-loading chunks).
         return level.canSeeSky(bp);
     }
 
@@ -455,26 +438,27 @@ public final class PredicateRuntimeBridge {
     }
 
     // =========================================================================
-    // 4. ENTITY PROPERTY PREDICATE QUERIES (ZERO LootContext ALLOCATION!)
+    // 4. ENTITY PROPERTY PREDICATE QUERIES (ZERO LootContext ALLOCATION)
     // =========================================================================
 
-    private record ResolvedEntityTypeSet(
+    record ResolvedEntityTypeSet(
             Set<EntityType<?>> types,
             List<TagKey<EntityType<?>>> tags
     ) {}
 
-    private static ResolvedEntityTypeSet resolveEntityTypeSet(PredicateLowerer.EntityTypeSpec spec) {
-        ResolvedEntityTypeSet cached = ENTITY_TYPE_SET_CACHE.get(spec);
+    private static ResolvedEntityTypeSet resolveEntityTypeSet(ServerLevel level, PredicateLowerer.EntityTypeSpec spec) {
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
+        ResolvedEntityTypeSet cached = caches.predEntityTypeSets.get(spec);
         if (cached != null) return cached;
-        return ENTITY_TYPE_SET_CACHE.computeIfAbsent(spec, s -> {
+        return caches.predEntityTypeSets.computeIfAbsent(spec, s -> {
             Set<EntityType<?>> types = new HashSet<>();
             for (String t : s.entityTypes()) {
-                Identifier id = Identifier.tryParse(t);
+                var id = McIds.tryParse(t);
                 if (id != null) BuiltInRegistries.ENTITY_TYPE.getOptional(id).ifPresent(types::add);
             }
             List<TagKey<EntityType<?>>> tags = new ArrayList<>(s.entityTypeTags().size());
             for (String tag : s.entityTypeTags()) {
-                Identifier id = Identifier.tryParse(tag);
+                var id = McIds.tryParse(tag);
                 if (id != null) tags.add(TagKey.create(Registries.ENTITY_TYPE, id));
             }
             return new ResolvedEntityTypeSet(Set.copyOf(types), List.copyOf(tags));
@@ -483,7 +467,7 @@ public final class PredicateRuntimeBridge {
 
     public static boolean predEntityType(ServerLevel level, Entity exec, Object specObj) {
         if (exec == null) return false;
-        ResolvedEntityTypeSet set = resolveEntityTypeSet((PredicateLowerer.EntityTypeSpec) specObj);
+        ResolvedEntityTypeSet set = resolveEntityTypeSet(level, (PredicateLowerer.EntityTypeSpec) specObj);
         EntityType<?> actual = exec.getType();
         if (set.types().contains(actual)) return true;
         List<TagKey<EntityType<?>>> tags = set.tags();
@@ -493,7 +477,6 @@ public final class PredicateRuntimeBridge {
         return false;
     }
 
-    /** Exact MC 1.21.11 {@code EntityFlagsPredicate.matches(Entity)} parity for all 9 flags in one packed call. */
     public static boolean predEntityFlags(Entity exec, int reqMask, int expMask) {
         if (exec == null) return false;
         if ((reqMask & PredicateLowerer.FLAG_ON_GROUND) != 0
@@ -522,14 +505,15 @@ public final class PredicateRuntimeBridge {
         return true;
     }
 
-    /** Routes {@code entity_properties.nbt} through base-entity fast checks + {@code EntityNbtFilterBridge}. */
     public static boolean predEntityNbt(Entity exec, String snbt) {
         if (exec == null || snbt == null) return false;
-        Predicate<Entity> pred = ENTITY_NBT_CACHE.get(snbt);
+        ServerLevel level = (exec.level() instanceof ServerLevel sl) ? sl : null;
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
+        Predicate<Entity> pred = caches.predEntityNbt.get(snbt);
         if (pred == null) {
-            pred = ENTITY_NBT_CACHE.computeIfAbsent(snbt, Mc12111RuntimeOps::compileFastNbtPredicatePackage);
+            pred = caches.predEntityNbt.computeIfAbsent(snbt, SelectorRuntimeOps::compileFastNbtPredicate);
         }
-        return pred.test(exec);
+        return pred != null && pred.test(exec);
     }
 
     public static boolean predEntityDistance(Entity exec, double ox, double oy, double oz, Object specObj) {
@@ -555,7 +539,6 @@ public final class PredicateRuntimeBridge {
         return (mask & bit) != 0;
     }
 
-    /** Exact MC 1.21.2+ {@code InputPredicate.matches(sp.getLastClientInput())} parity with zero LootContext allocation. */
     public static boolean predPlayerInput(Entity exec, int reqMask, int expMask) {
         if (!(exec instanceof ServerPlayer sp)) return false;
         if (reqMask == 0) return true;
@@ -577,8 +560,6 @@ public final class PredicateRuntimeBridge {
                 && in.sprint() != ((expMask & PredicateLowerer.INPUT_SPRINT) != 0)) return false;
         return true;
         //? } else {
-        //// MC <1.21.2 PlayerPredicate has no `input` field; Vanilla's codec ignores unknown "input"
-        //// and matches any ServerPlayer.
         //return true;
         //? }
     }
@@ -587,27 +568,26 @@ public final class PredicateRuntimeBridge {
     public static boolean predEntityEffects(Entity exec, Object effectIdsObj) {
         if (!(exec instanceof LivingEntity le)) return false;
         List<String> ids = (List<String>) effectIdsObj;
-        Optional<List<Holder<MobEffect>>> optHolders = EFFECT_LIST_CACHE.get(ids);
+        ServerLevel level = (exec.level() instanceof ServerLevel sl) ? sl : null;
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
+        Optional<List<Holder<MobEffect>>> optHolders = caches.predEffectLists.get(ids);
         if (optHolders == null) {
-            optHolders = EFFECT_LIST_CACHE.computeIfAbsent(ids, list -> {
+            optHolders = caches.predEffectLists.computeIfAbsent(ids, list -> {
                 List<Holder<MobEffect>> out = new ArrayList<>(list.size());
                 for (String s : list) {
-                    Identifier id = Identifier.tryParse(s);
+                    var id = McIds.tryParse(s);
                     //? if >=1.21.2 {
                     Optional<Holder.Reference<MobEffect>> opt = (id == null) ? Optional.empty() : BuiltInRegistries.MOB_EFFECT.get(id);
                     //? } else {
                     //Optional<Holder.Reference<MobEffect>> opt = (id == null) ? Optional.empty() : BuiltInRegistries.MOB_EFFECT.getHolder(id);
                     //? }
-                    if (opt.isEmpty()) {
-                        // Unregistered effect can never be present -> cache Optional.empty() in O(1)
-                        return Optional.empty();
-                    }
+                    if (opt.isEmpty()) return Optional.empty();
                     out.add(opt.get());
                 }
                 return Optional.of(List.copyOf(out));
             });
         }
-        if (optHolders.isEmpty()) return false;
+        if (optHolders == null || optHolders.isEmpty()) return false;
         List<Holder<MobEffect>> holders = optHolders.get();
         for (int i = 0; i < holders.size(); i++) {
             if (!le.hasEffect(holders.get(i))) return false;
@@ -616,8 +596,69 @@ public final class PredicateRuntimeBridge {
     }
 
     // =========================================================================
-    // 5. PER-LEAF HYBRID INLINE PREDICATE FALLBACK
+    // 5. ADR-8 PRE-DECODED RESIDUAL, NAMED, AND INLINE PREDICATE FALLBACKS
     // =========================================================================
+
+    /**
+     * ADR-8 compile-time decoded residual {@link LootItemCondition} evaluation hook (zero re-parsing!).
+     * When {@code state.lootContext} carries a live {@link LootContext} (e.g. from
+     * {@link McfJitPredicateFastPathProvider} mixed partial-native evaluation), delegates directly
+     * to {@code cond.test(lc)} so custom seeded RNG and all loot parameters are preserved bit-for-bit.
+     */
+    public static boolean evalDecodedPredicate(
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            String dim,
+            Object compiledCondition
+    ) {
+        if (!(compiledCondition instanceof LootItemCondition cond)) {
+            return false;
+        }
+        if (state != null && state.lootContext instanceof LootContext lc) {
+            return cond.test(lc);
+        }
+        ServerLevel effectiveLevel = resolveDimensionLevel(level, dim);
+        return evalLootCondition(effectiveLevel, exec, x, y, z, cond);
+    }
+
+    public static boolean evalPredicateById(
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object predIdObj
+    ) {
+        ResourceId predId;
+        if (predIdObj instanceof PredicateCacheSlot slot) {
+            predId = slot.resourceId();
+        } else if (predIdObj instanceof ResourceId rid) {
+            predId = rid;
+        } else {
+            return false;
+        }
+        if (predId == null) return false;
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forState(state, level);
+        Optional<Holder.Reference<LootItemCondition>> opt = caches.namedPredicates.get(predId);
+        if (opt == null) {
+            opt = caches.namedPredicates.computeIfAbsent(predId, id -> lookupNamedPredicate(level, id));
+        }
+        if (opt == null || opt.isEmpty()) return false;
+        LootItemCondition cond = opt.get().value();
+        if (state != null && state.lootContext instanceof LootContext lc) {
+            LootContext.VisitedEntry<?> entry = LootContext.createVisitedEntry(cond);
+            if (lc.pushVisitedElement(entry)) {
+                try {
+                    return cond.test(lc);
+                } finally {
+                    lc.popVisitedElement(entry);
+                }
+            }
+            return false;
+        }
+        return evalLootCondition(level, exec, x, y, z, cond);
+    }
 
     public static boolean evalPredicateInline(
             JitExecState state,
@@ -626,37 +667,20 @@ public final class PredicateRuntimeBridge {
             double x, double y, double z,
             Object predRefOrStr
     ) {
+        String leafJson;
         if (predRefOrStr instanceof PredicateCacheSlot slot) {
-            long epoch = RELOAD_EPOCH.get();
-            Object cached = (slot.runtimeCacheEpoch == epoch) ? slot.runtimeCache : null;
-            if (cached == NOT_FOUND) return false;
-            LootItemCondition cond;
-            if (cached instanceof LootItemCondition c) {
-                cond = c;
-            } else {
-                String leafJson = slot.predicateKey();
-                if (leafJson.isEmpty()) {
-                    slot.runtimeCache = NOT_FOUND;
-                    slot.runtimeCacheEpoch = epoch;
-                    return false;
-                }
-                Optional<LootItemCondition> opt = INLINE_COND_CACHE.get(leafJson);
-                if (opt == null) {
-                    opt = INLINE_COND_CACHE.computeIfAbsent(leafJson, raw -> parseInlineCondition(level, raw));
-                }
-                if (opt.isEmpty()) {
-                    slot.runtimeCache = NOT_FOUND;
-                    slot.runtimeCacheEpoch = epoch;
-                    return false;
-                }
-                cond = opt.get();
-                slot.runtimeCache = cond;
-                slot.runtimeCacheEpoch = epoch;
+            leafJson = slot.predicateKey();
+        } else if (predRefOrStr instanceof String s) {
+            leafJson = s;
+        } else if (predRefOrStr instanceof LootItemCondition cond) {
+            if (state != null && state.lootContext instanceof LootContext lc) {
+                return cond.test(lc);
             }
             return evalLootCondition(level, exec, x, y, z, cond);
+        } else {
+            return false;
         }
-        return (predRefOrStr instanceof String leafJson)
-                && evalPredicateInline(state, level, exec, x, y, z, leafJson);
+        return evalPredicateInline(state, level, exec, x, y, z, leafJson);
     }
 
     public static boolean evalPredicateInline(
@@ -667,17 +691,23 @@ public final class PredicateRuntimeBridge {
             String leafJson
     ) {
         if (leafJson == null || leafJson.isEmpty()) return false;
-        Optional<LootItemCondition> opt = INLINE_COND_CACHE.get(leafJson);
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forState(state, level);
+        Optional<LootItemCondition> opt = caches.predInlineConds.get(leafJson);
         if (opt == null) {
-            opt = INLINE_COND_CACHE.computeIfAbsent(leafJson, raw -> parseInlineCondition(level, raw));
+            opt = caches.predInlineConds.computeIfAbsent(leafJson, raw -> parseInlineCondition(level, raw));
         }
-        if (opt.isEmpty()) return false;
-        return evalLootCondition(level, exec, x, y, z, opt.get());
+        if (opt == null || opt.isEmpty()) return false;
+        LootItemCondition cond = opt.get();
+        if (state != null && state.lootContext instanceof LootContext lc) {
+            return cond.test(lc);
+        }
+        return evalLootCondition(level, exec, x, y, z, cond);
     }
 
     private static boolean evalLootCondition(
             ServerLevel level, Entity exec, double x, double y, double z, LootItemCondition cond
     ) {
+        if (level == null) return false;
         LootParams params = new LootParams.Builder(level)
                 .withParameter(LootContextParams.ORIGIN, new Vec3(x, y, z))
                 .withOptionalParameter(LootContextParams.THIS_ENTITY, exec)
@@ -687,17 +717,32 @@ public final class PredicateRuntimeBridge {
         return cond.test(ctx);
     }
 
+    private static ServerLevel resolveDimensionLevel(@Nullable ServerLevel fallback, @Nullable String dim) {
+        if (fallback == null || dim == null || dim.isEmpty() || dim.equals(McIds.dimensionId(fallback))) {
+            return fallback;
+        }
+        MinecraftServer server = fallback.getServer();
+        if (server == null) return fallback;
+        var dimId = ServerRuntimeCaches.forServer(server).parseMcIdCached(dim);
+        if (dimId == null) return fallback;
+        ServerLevel target = server.getLevel(ResourceKey.create(Registries.DIMENSION, dimId));
+        return target != null ? target : fallback;
+    }
+
     private static Optional<LootItemCondition> parseInlineCondition(ServerLevel level, String raw) {
         try {
-            RegistryOps<JsonElement> ops = RegistryOps.create(JsonOps.INSTANCE, level.registryAccess());
+            DynamicOps<JsonElement> ops = (level != null && level.registryAccess() != null)
+                    ? RegistryOps.create(JsonOps.INSTANCE, level.registryAccess())
+                    : JsonOps.INSTANCE;
             JsonElement elem = JsonParser.parseString(raw);
             return LootItemCondition.DIRECT_CODEC.parse(ops, elem).result();
         } catch (RuntimeException ex) {
-            // If raw was non-JSON SNBT (e.g. failed parse inside PredicateLowerer), normalize via PredicateLowerer first
             try {
                 Object tree = PredicateLowerer.parseJsonOrSnbt(raw);
                 String json = PredicateLowerer.toJsonString(tree);
-                RegistryOps<JsonElement> ops = RegistryOps.create(JsonOps.INSTANCE, level.registryAccess());
+                DynamicOps<JsonElement> ops = (level != null && level.registryAccess() != null)
+                        ? RegistryOps.create(JsonOps.INSTANCE, level.registryAccess())
+                        : JsonOps.INSTANCE;
                 JsonElement elem = JsonParser.parseString(json);
                 return LootItemCondition.DIRECT_CODEC.parse(ops, elem).result();
             } catch (RuntimeException ignored) {

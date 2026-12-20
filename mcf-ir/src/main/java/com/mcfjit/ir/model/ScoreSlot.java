@@ -27,7 +27,7 @@ public record ScoreSlot(ScoreHolder holder, String objective, boolean isDummy) {
     }
 
     public boolean isPromotableNamedDummy() {
-        return isDummy && holder instanceof ScoreHolder.Named;
+        return isDummy && holder instanceof ScoreHolder.Named n && !n.isWildcard();
     }
 
     public ScoreSlot withDummy(boolean dummy) {

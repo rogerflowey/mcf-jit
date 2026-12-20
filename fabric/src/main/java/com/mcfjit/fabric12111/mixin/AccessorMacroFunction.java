@@ -7,12 +7,15 @@ import org.spongepowered.asm.mixin.gen.Accessor;
 import java.util.List;
 
 /**
- * Zero-allocation access to {@link MacroFunction#parameters} so the JIT runtime can pre-check
- * required macro parameter presence in O(numParams) nanoseconds without invoking
- * {@code MacroFunction.instantiate} and paying {@code FunctionInstantiationException.fillInStackTrace()}.
+ * Zero-allocation access to {@link MacroFunction#parameters} and {@link MacroFunction#entries}
+ * for fast parameter pre-checks and direct Brigadier/template lifting without re-parsing (ADR-1).
  */
 @Mixin(MacroFunction.class)
 public interface AccessorMacroFunction {
+
     @Accessor("parameters")
     List<String> mcfjit$getParameters();
+
+    @Accessor("entries")
+    List<?> mcfjit$getEntries();
 }

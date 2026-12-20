@@ -3257,9 +3257,13 @@ public final class McFunctionParser {
         String action = t.get(1);
         if (action.equals("get") || action.equals("set") || action.equals("add")
                 || action.equals("remove") || action.equals("list")) {
+            boolean reads = action.equals("get") || action.equals("list") || action.equals("set");
+            boolean writes = action.equals("set") || action.equals("add") || action.equals("remove");
             EffectSummary eff = new EffectSummary(
                     StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK | StateLoc.CTX_EXECUTOR_MASK, 0,
-                    ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE, false, false, false, false);
+                    ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    false, false, false, false, false, false, false,
+                    reads, writes, false);
             return annotatedCmd(raw, eff, false, line);
         }
         return List.of(makeFallback(raw, line, isMacroLine));

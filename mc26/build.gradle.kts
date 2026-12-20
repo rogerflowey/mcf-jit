@@ -5,10 +5,11 @@ plugins {
 
 allprojects {
     group = "com.mcfjit"
-    version = findProperty("projectVersion")?.toString() ?: "0.3.0-alpha.1"
+    version = findProperty("projectVersion")?.toString() ?: "0.4.0-alpha.1"
 
     repositories {
         mavenCentral()
+        maven("https://libraries.minecraft.net/")
     }
 }
 
@@ -19,7 +20,18 @@ subprojects {
 
     apply(plugin = "java-library")
 
-    val isSharedCore = project.path == ":mcf-ir" || project.path == ":mcf-jit-codegen"
+    val sharedCores = setOf(
+        ":mcf-ir",
+        ":mcf-brigadier-frontend",
+        ":mcf-jit-codegen",
+        ":mcf-jit-runtime",
+        ":datapack-turbo-common"
+    )
+    val isSharedCore = project.path in sharedCores
+    if (isSharedCore) {
+        // Isolate Gradle 9 / JDK 25 build outputs from root Gradle 8 / JDK 21 build/ directories!
+        layout.buildDirectory.set(rootProject.layout.buildDirectory.dir("shared-core/${project.name}"))
+    }
 
     java {
         toolchain {
@@ -29,9 +41,7 @@ subprojects {
 
     tasks.withType<JavaCompile>().configureEach {
         options.encoding = "UTF-8"
-        if (!isSharedCore) {
-            options.release.set(25)
-        }
+        options.release.set(if (isSharedCore) 21 else 25)
     }
 
     dependencies {

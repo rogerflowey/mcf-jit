@@ -61,8 +61,19 @@ public final class SelectorPlan {
     private final String rawSelector;
     private final int extraFilterFlags;
 
-    /** Inline epoch-validated runtime compiled selector cache (excluded from equals/hashCode/toString). */
+    /**
+     * Inline epoch-validated runtime compiled selector cache (excluded from equals/hashCode/toString).
+     *
+     * @deprecated ADR-7: IR AST value objects must be pure/immutable; scheduled for removal in Wave 2
+     *             in favor of server/generation-scoped selector caches.
+     */
+    @Deprecated(forRemoval = true)
     public transient volatile Object runtimeCache;
+
+    /**
+     * @deprecated ADR-7: scheduled for removal in Wave 2 alongside {@link #runtimeCache}.
+     */
+    @Deprecated(forRemoval = true)
     public transient volatile long runtimeCacheEpoch;
 
     public SelectorPlan(
@@ -419,11 +430,27 @@ public final class SelectorPlan {
         java.util.List<String> parts = new java.util.ArrayList<>();
         int depth = 0;
         int start = 0;
+        char quote = 0;
+        boolean escaped = false;
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
-            if (c == '{' || c == '[') depth++;
-            else if (c == '}' || c == ']') depth--;
-            else if (c == ',' && depth == 0) {
+            if (quote != 0) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == quote) {
+                    quote = 0;
+                }
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '{' || c == '[') {
+                depth++;
+            } else if (c == '}' || c == ']') {
+                if (depth > 0) depth--;
+            } else if (c == ',' && depth == 0) {
                 parts.add(s.substring(start, i).trim());
                 start = i + 1;
             }

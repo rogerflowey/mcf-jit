@@ -1,8 +1,11 @@
 package com.mcfjit.turbo.entity;
 
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.level.entity.EntityTypeTest;
@@ -17,17 +20,9 @@ import java.util.function.Predicate;
 /**
  * Pure-mechanism fast path for {@link net.minecraft.commands.arguments.selector.EntitySelector#addEntities}.
  * <p>
- * Applies a smart spatial-vs-index heuristic:
- * <ul>
- *     <li>If positive {@code tag=} constraints exist and the smallest bucket is empty, short-circuits in O(1).</li>
- *     <li>If an AABB is present and NO positive {@code tag=} exists (only {@code type=}), delegates to
- *         Vanilla spatial chunk-section lookup whenever the {@code byType} bucket exceeds 32 entities.</li>
- *     <li>If an AABB is present with positive {@code tag=} constraints, uses the indexed bucket unless
- *         the bucket is huge ({@code > 256}) and the AABB is a tiny local box.</li>
- *     <li>If an AABB is present and {@link EntityType#ENDER_DRAGON} is alive in the level while the
- *         selector could match {@code EnderDragonPart}s, conservatively defers to Vanilla so multipart
- *         sub-entity semantics remain 100% bit-exact.</li>
- * </ul>
+ * Applies a smart spatial-vs-index heuristic across positive {@code tag=}, {@code type=},
+ * and {@code type=#tag} constraints while preserving exact Vanilla semantics (including
+ * {@code EnderDragonPart} spatial lookups).
  */
 public final class EntitySelectorFastPath {
 
@@ -39,10 +34,7 @@ public final class EntitySelectorFastPath {
     }
 
     /**
-     * Attempts to satisfy {@code EntitySelector.addEntities} using the live secondary index.
-     *
-     * @return {@code true} if handled (caller must cancel Vanilla method),
-     *         {@code false} if caller should fall through to Vanilla.
+     * Backward-compatible overload without {@code type=#tag} constraints.
      */
     public static boolean tryAddEntities(
             List<Entity> result,
@@ -54,7 +46,29 @@ public final class EntitySelectorFastPath {
             @Nullable Set<String> positiveTags,
             int limit
     ) {
-        if (!TurboConfig.entityIndexEnabled) {
+        return tryAddEntities(result, level, aabb, predicate, typeTest, null, singlePositiveTag, positiveTags, limit);
+    }
+
+    /**
+     * Attempts to satisfy {@code EntitySelector.addEntities} using the live secondary index,
+     * supporting positive {@code type=}, {@code type=#tag}, and {@code tag=} constraints.
+     *
+     * @return {@code true} if handled (caller must cancel Vanilla method),
+     *         {@code false} if caller should fall through to Vanilla.
+     */
+    public static boolean tryAddEntities(
+            List<Entity> result,
+            ServerLevel level,
+            @Nullable AABB aabb,
+            Predicate<Entity> predicate,
+            EntityTypeTest<Entity, ?> typeTest,
+            @Nullable List<TagKey<EntityType<?>>> positiveTypeTags,
+            @Nullable String singlePositiveTag,
+            @Nullable Set<String> positiveTags,
+            int limit
+    ) {
+        MinecraftServer server = TurboServerAccess.serverOf(level);
+        if (!TurboConfig.isEntityIndexEnabled(server)) {
             return false;
         }
         if (!(level instanceof IndexedServerLevel indexedLevel)) {
@@ -67,7 +81,8 @@ public final class EntitySelectorFastPath {
 
         EntityType<?> positiveType = (typeTest instanceof EntityType<?> et) ? et : null;
         boolean hasPositiveTags = singlePositiveTag != null || (positiveTags != null && !positiveTags.isEmpty());
-        if (!hasPositiveTags && positiveType == null) {
+        boolean hasPositiveTypeTags = positiveTypeTags != null && !positiveTypeTags.isEmpty();
+        if (!hasPositiveTags && positiveType == null && !hasPositiveTypeTags) {
             return false;
         }
 
@@ -78,21 +93,29 @@ public final class EntitySelectorFastPath {
         // Preserve exact EnderDragonPart sub-entity lookup when spatial AABB is used and a dragon exists.
         if (aabb != null && index.hasEnderDragons()
                 && (positiveType == null || positiveType == EntityType.ENDER_DRAGON)) {
-            TurboStats.recordEntitySpatialFallback();
+            TurboStats.recordEntitySpatialFallback(server);
             return false;
         }
 
-        Collection<Entity> bucket = (positiveTags != null && !positiveTags.isEmpty())
-                ? index.smallestCandidateBucket(positiveType, positiveTags)
-                : index.smallestCandidateBucketSingleTag(positiveType, singlePositiveTag);
+        Collection<Entity> bucket;
+        if (hasPositiveTypeTags && positiveType == null) {
+            Set<String> tagsSet = (positiveTags != null && !positiveTags.isEmpty())
+                    ? positiveTags
+                    : (singlePositiveTag != null ? Set.of(singlePositiveTag) : null);
+            bucket = index.smallestCandidateBucket(null, positiveTypeTags, tagsSet);
+        } else if (positiveTags != null && !positiveTags.isEmpty()) {
+            bucket = index.smallestCandidateBucket(positiveType, positiveTags);
+        } else {
+            bucket = index.smallestCandidateBucketSingleTag(positiveType, singlePositiveTag);
+        }
         if (bucket == null) {
             return false;
         }
 
-        TurboStats.recordEntityLookup();
+        TurboStats.recordEntityLookup(server);
 
         if (bucket.isEmpty()) {
-            TurboStats.recordEntityEmptyShortCircuit();
+            TurboStats.recordEntityEmptyShortCircuit(server);
             return true;
         }
 
@@ -100,16 +123,16 @@ public final class EntitySelectorFastPath {
         if (aabb != null) {
             int size = bucket.size();
             if (!hasPositiveTags && size > TYPE_ONLY_SPATIAL_THRESHOLD) {
-                TurboStats.recordEntitySpatialFallback();
+                TurboStats.recordEntitySpatialFallback(server);
                 return false;
             }
             if (hasPositiveTags && size > TAG_SPATIAL_FALLBACK_THRESHOLD && isTinySpatialBox(aabb)) {
-                TurboStats.recordEntitySpatialFallback();
+                TurboStats.recordEntitySpatialFallback(server);
                 return false;
             }
         }
 
-        TurboStats.recordEntityIndexHit(bucket.size());
+        TurboStats.recordEntityIndexHit(server, bucket.size());
 
         boolean needTypeCheck = positiveType != null && hasPositiveTags;
         for (Entity entity : bucket) {

@@ -1,6 +1,7 @@
 package com.mcfjit.turbo.mixin;
 
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
 import net.minecraft.advancements.criterion.NbtPredicate;
 import net.minecraft.nbt.CompoundTag;
@@ -30,7 +31,7 @@ public abstract class MixinNbtPredicate {
             cancellable = true
     )
     private void dpturbo$matchesEntityFiltered(Entity entity, CallbackInfoReturnable<Boolean> cir) {
-        if (entity != null && TurboConfig.isNbtFilterEnabled()) {
+        if (entity != null && TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
             cir.setReturnValue(EntityNbtFilterBridge.matchesNbtPredicate(entity, this.tag));
         }
     }

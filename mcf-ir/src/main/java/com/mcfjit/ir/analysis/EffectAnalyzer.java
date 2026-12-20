@@ -102,7 +102,8 @@ public final class EffectAnalyzer {
                     raw.scores(), raw.storage(), raw.entities(),
                     raw.readsBlocks(), raw.writesBlocks(),
                     raw.opaqueWorldBarrier(), false,
-                    raw.readsWorldGlobals(), raw.writesWorldGlobals(), raw.usesRng()
+                    raw.readsWorldGlobals(), raw.writesWorldGlobals(), raw.usesRng(),
+                    raw.readsBossbar(), raw.writesBossbar(), raw.observableIo()
             );
             if (!next.equals(map.get(id))) {
                 map.put(id, next);
@@ -119,15 +120,16 @@ public final class EffectAnalyzer {
     private static void collectCallEdges(ResourceId caller, Region r, IrPack pack, Map<ResourceId, Set<ResourceId>> callersOf) {
         for (IrOp op : r.ops()) {
             if (op instanceof IrOp.Call call) {
-                Callee target = call.target();
-                if (target instanceof Callee.Direct d) {
-                    addCallerEdge(d.target(), caller, callersOf);
-                } else if (target instanceof Callee.ParamMacro pm) {
-                    addCallerEdge(pm.target(), caller, callersOf);
-                } else if (target instanceof Callee.Tag ct) {
-                    for (ResourceId tid : pack.tagTargets(ct.tagId())) addCallerEdge(tid, caller, callersOf);
-                } else if (target instanceof Callee.TagMacro tm) {
-                    for (ResourceId tid : pack.tagTargets(tm.tagId())) addCallerEdge(tid, caller, callersOf);
+                switch (call.target()) {
+                    case Callee.Direct d -> addCallerEdge(d.target(), caller, callersOf);
+                    case Callee.ParamMacro pm -> addCallerEdge(pm.target(), caller, callersOf);
+                    case Callee.Tag ct -> {
+                        for (ResourceId tid : pack.tagTargets(ct.tagId())) addCallerEdge(tid, caller, callersOf);
+                    }
+                    case Callee.TagMacro tm -> {
+                        for (ResourceId tid : pack.tagTargets(tm.tagId())) addCallerEdge(tid, caller, callersOf);
+                    }
+                    case Callee.DynamicMacro dm -> addCallerEdge(dm.target(), caller, callersOf);
                 }
             }
             for (Region child : op.childRegions()) {
@@ -150,6 +152,7 @@ public final class EffectAnalyzer {
         int ctxWriteMask;
         boolean readsBlocks, writesBlocks, opaqueWorldBarrier, mayReturn;
         boolean readsWorldGlobals, writesWorldGlobals, usesRng;
+        boolean readsBossbar, writesBossbar, observableIo;
 
         boolean scoreAll;
         boolean dummyReadAll, dummyWriteAll, criterionReadAll, criterionWriteAll;
@@ -175,6 +178,9 @@ public final class EffectAnalyzer {
             readsWorldGlobals |= e.readsWorldGlobals();
             writesWorldGlobals |= e.writesWorldGlobals();
             usesRng |= e.usesRng();
+            readsBossbar |= e.readsBossbar();
+            writesBossbar |= e.writesBossbar();
+            observableIo |= e.observableIo();
 
             ScoreEffect se = e.scores();
             if (!scoreAll && se != ScoreEffect.NONE) {
@@ -296,12 +302,14 @@ public final class EffectAnalyzer {
 
             if (ctxReadMask == 0 && ctxWriteMask == 0 && se == ScoreEffect.NONE && st == StorageEffect.NONE
                     && ee == EntityEffect.NONE && !readsBlocks && !writesBlocks && !opaqueWorldBarrier && !mayReturn
-                    && !readsWorldGlobals && !writesWorldGlobals && !usesRng) {
+                    && !readsWorldGlobals && !writesWorldGlobals && !usesRng
+                    && !readsBossbar && !writesBossbar && !observableIo) {
                 return EffectSummary.PURE;
             }
             return new EffectSummary(ctxReadMask, ctxWriteMask, se, st, ee,
                     readsBlocks, writesBlocks, opaqueWorldBarrier, mayReturn,
-                    readsWorldGlobals, writesWorldGlobals, usesRng);
+                    readsWorldGlobals, writesWorldGlobals, usesRng,
+                    readsBossbar, writesBossbar, observableIo);
         }
     }
 
@@ -314,119 +322,123 @@ public final class EffectAnalyzer {
 
         MutableEffectAcc acc = new MutableEffectAcc();
         int writtenCtxSlots = 0; // Fine-grained 8-bit CtxSlot mask written unconditionally earlier in this region
-        int readCtxBeforeWrite = 0;
+        int fineReadCtxBeforeWrite = 0; // Exact 8-bit fine reads not killed by earlier writes
 
         for (int i = 0; i < ops.size(); i++) {
             IrOp op = ops.get(i);
             EffectSummary opEff = analyzeOpStatic(op, fnMap, pack);
             int opCtxReads = opEff.ctxReadMask();
             if (opCtxReads != 0) {
-                int coveredMask = ContextLivenessAnalysis.fineToCoarseMask(writtenCtxSlots);
-                readCtxBeforeWrite |= (opCtxReads & ~coveredMask);
+                int fineOpReads = (op instanceof IrOp.WriteState ws
+                        && (ws.target() instanceof StateLoc.Ctx || ws.target() instanceof StateLoc.Local))
+                        ? ContextLivenessAnalysis.exprFineCtxReadStatic(ws.value(), pack)
+                        : ContextLivenessAnalysis.coarseToFineMask(opCtxReads);
+                fineReadCtxBeforeWrite |= (fineOpReads & ~writtenCtxSlots);
             }
             acc.merge(opEff);
             if (op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Ctx c) {
                 writtenCtxSlots |= ContextLivenessAnalysis.slotBit(c.slot());
             }
         }
-        return acc.build(readCtxBeforeWrite);
+        return acc.build(ContextLivenessAnalysis.fineToCoarseMask(fineReadCtxBeforeWrite));
     }
 
     private static EffectSummary analyzeOpStatic(IrOp op, Map<ResourceId, EffectSummary> fnMap, IrPack pack) {
-        if (op instanceof IrOp.If g) {
-            EffectSummary ce = analyzeExprStatic(g.cond(), pack);
-            EffectSummary te = analyzeRegionStatic(g.thenBody(), fnMap, pack);
-            EffectSummary ee = analyzeRegionStatic(g.elseBody(), fnMap, pack);
-            return ce.merge(te).merge(ee);
-        } else if (op instanceof IrOp.Switch sw) {
-            MutableEffectAcc acc = new MutableEffectAcc();
-            EffectSummary se = analyzeExprStatic(sw.scrutinee(), pack);
-            int ctxReads = se.ctxReadMask();
-            acc.merge(se);
-            for (IrOp.SwitchCase sc : sw.cases()) {
-                EffectSummary ce = analyzeRegionStatic(sc.body(), fnMap, pack);
-                ctxReads |= ce.ctxReadMask();
-                acc.merge(ce);
+        return switch (op) {
+            case IrOp.If g -> {
+                EffectSummary ce = analyzeExprStatic(g.cond(), pack);
+                EffectSummary te = analyzeRegionStatic(g.thenBody(), fnMap, pack);
+                EffectSummary ee = analyzeRegionStatic(g.elseBody(), fnMap, pack);
+                yield ce.merge(te).merge(ee);
             }
-            EffectSummary de = analyzeRegionStatic(sw.defaultBody(), fnMap, pack);
-            ctxReads |= de.ctxReadMask();
-            acc.merge(de);
-            return acc.build(ctxReads);
-        } else if (op instanceof IrOp.Loop l) {
-            return analyzeRegionStatic(l.body(), fnMap, pack);
-        } else if (op instanceof IrOp.LoopControl) {
-            return EffectSummary.PURE;
-        } else if (op instanceof IrOp.Return r) {
-            EffectSummary inner = r.isRunWrapper()
-                    ? analyzeRegionStatic(r.runBody(), fnMap, pack)
-                    : (r.value() != null ? analyzeExprStatic(r.value(), pack) : EffectSummary.PURE);
-            return new EffectSummary(
-                    inner.ctxReadMask(), inner.ctxWriteMask(),
-                    inner.scores(), inner.storage(), inner.entities(),
-                    inner.readsBlocks(), inner.writesBlocks(),
-                    inner.opaqueWorldBarrier(), true,
-                    inner.readsWorldGlobals(), inner.writesWorldGlobals(), inner.usesRng());
-        } else if (op instanceof IrOp.ForEachEntity f) {
-            EffectSummary selEff;
-            if (f.relation() != null) {
-                long relFields = (f.relation() == EntityRelation.PASSENGERS
-                        || f.relation() == EntityRelation.VEHICLE
-                        || f.relation() == EntityRelation.CONTROLLER)
-                        ? EntityFieldId.PASSENGERS.bitMask()
-                        : -1L;
-                selEff = new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
-                        EntityEffect.readFields(-1L, relFields, true), false, false, false, false);
-            } else {
-                selEff = selectorReadEffect(f.selector());
+            case IrOp.Switch sw -> {
+                MutableEffectAcc acc = new MutableEffectAcc();
+                EffectSummary se = analyzeExprStatic(sw.scrutinee(), pack);
+                int ctxReads = se.ctxReadMask();
+                acc.merge(se);
+                for (IrOp.SwitchCase sc : sw.cases()) {
+                    EffectSummary ce = analyzeRegionStatic(sc.body(), fnMap, pack);
+                    ctxReads |= ce.ctxReadMask();
+                    acc.merge(ce);
+                }
+                EffectSummary de = analyzeRegionStatic(sw.defaultBody(), fnMap, pack);
+                ctxReads |= de.ctxReadMask();
+                acc.merge(de);
+                yield acc.build(ctxReads);
             }
-            EffectSummary body = analyzeRegionStatic(f.body(), fnMap, pack);
-            // ForEachEntity restores modified 5D Ctx on exit, so it does NOT leak ctxWriteMask outward!
-            return new EffectSummary(
-                    selEff.ctxReadMask() | body.ctxReadMask(),
-                    0,
-                    selEff.scores().merge(body.scores()),
-                    selEff.storage().merge(body.storage()),
-                    selEff.entities().merge(body.entities()),
-                    selEff.readsBlocks() || body.readsBlocks(), body.writesBlocks(),
-                    selEff.opaqueWorldBarrier() || body.opaqueWorldBarrier(), body.mayReturn(),
-                    selEff.readsWorldGlobals() || body.readsWorldGlobals(), body.writesWorldGlobals(),
-                    selEff.usesRng() || body.usesRng());
-        } else if (op instanceof IrOp.CaptureResult cr) {
-            return analyzeRegionStatic(cr.body(), fnMap, pack).merge(cr.sink().writeEffect());
-        } else if (op instanceof IrOp.WriteState ws) {
-            return analyzeExprStatic(ws.value(), pack).merge(ws.target().writeEffect());
-        } else if (op instanceof IrOp.Call call) {
-            return analyzeCall(call, fnMap, pack);
-        } else if (op instanceof IrOp.Intrinsic intr) {
-            EffectSummary acc = intr.desc().computeEffect(intr.args(), pack);
-            for (Expr arg : intr.args()) {
-                acc = acc.merge(analyzeExprStatic(arg, pack));
+            case IrOp.Loop l -> analyzeRegionStatic(l.body(), fnMap, pack);
+            case IrOp.LoopControl ignored -> EffectSummary.PURE;
+            case IrOp.Return r -> {
+                EffectSummary inner = r.isRunWrapper()
+                        ? analyzeRegionStatic(r.runBody(), fnMap, pack)
+                        : (r.value() != null ? analyzeExprStatic(r.value(), pack) : EffectSummary.PURE);
+                yield new EffectSummary(
+                        inner.ctxReadMask(), inner.ctxWriteMask(),
+                        inner.scores(), inner.storage(), inner.entities(),
+                        inner.readsBlocks(), inner.writesBlocks(),
+                        inner.opaqueWorldBarrier(), true,
+                        inner.readsWorldGlobals(), inner.writesWorldGlobals(), inner.usesRng(),
+                        inner.readsBossbar(), inner.writesBossbar(), inner.observableIo());
             }
-            return acc;
-        }
-        throw new IllegalStateException("Unhandled IrOp: " + op);
+            case IrOp.ForEachEntity f -> {
+                EffectSummary selEff;
+                if (f.relation() != null) {
+                    long relFields = (f.relation() == EntityRelation.PASSENGERS
+                            || f.relation() == EntityRelation.VEHICLE
+                            || f.relation() == EntityRelation.CONTROLLER)
+                            ? EntityFieldId.PASSENGERS.bitMask()
+                            : -1L;
+                    selEff = new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                            EntityEffect.readFields(-1L, relFields, true), false, false, false, false);
+                } else {
+                    selEff = selectorReadEffect(f.selector());
+                }
+                EffectSummary body = analyzeRegionStatic(f.body(), fnMap, pack);
+                // ForEachEntity restores modified 5D Ctx on exit, so it does NOT leak ctxWriteMask outward!
+                yield new EffectSummary(
+                        selEff.ctxReadMask() | body.ctxReadMask(),
+                        0,
+                        selEff.scores().merge(body.scores()),
+                        selEff.storage().merge(body.storage()),
+                        selEff.entities().merge(body.entities()),
+                        selEff.readsBlocks() || body.readsBlocks(), body.writesBlocks(),
+                        selEff.opaqueWorldBarrier() || body.opaqueWorldBarrier(), body.mayReturn(),
+                        selEff.readsWorldGlobals() || body.readsWorldGlobals(), body.writesWorldGlobals(),
+                        selEff.usesRng() || body.usesRng(),
+                        selEff.readsBossbar() || body.readsBossbar(), body.writesBossbar(),
+                        selEff.observableIo() || body.observableIo());
+            }
+            case IrOp.CaptureResult cr -> analyzeRegionStatic(cr.body(), fnMap, pack).merge(cr.sink().writeEffect());
+            case IrOp.WriteState ws -> analyzeExprStatic(ws.value(), pack).merge(ws.target().writeEffect());
+            case IrOp.Call call -> analyzeCall(call, fnMap, pack);
+            case IrOp.Intrinsic intr -> {
+                EffectSummary acc = intr.desc().computeEffect(intr.args(), pack);
+                for (Expr arg : intr.args()) {
+                    acc = acc.merge(analyzeExprStatic(arg, pack));
+                }
+                yield acc;
+            }
+        };
     }
 
     private static EffectSummary analyzeCall(IrOp.Call call, Map<ResourceId, EffectSummary> fnMap, IrPack pack) {
-        EffectSummary acc;
-        Callee target = call.target();
-        if (target instanceof Callee.Direct d) {
-            acc = fnMap.getOrDefault(d.target(), EffectSummary.OPAQUE_BARRIER);
-        } else if (target instanceof Callee.Tag ct) {
-            if (pack.isTagUnresolved(ct.tagId())) {
-                acc = EffectSummary.OPAQUE_BARRIER;
-            } else {
+        EffectSummary acc = switch (call.target()) {
+            case Callee.Direct d -> fnMap.getOrDefault(d.target(), EffectSummary.OPAQUE_BARRIER);
+            case Callee.Tag ct -> {
+                if (pack.isTagUnresolved(ct.tagId())) {
+                    yield EffectSummary.OPAQUE_BARRIER;
+                }
                 List<ResourceId> targets = pack.tagTargets(ct.tagId());
                 EffectSummary tagAcc = EffectSummary.PURE;
                 for (ResourceId tid : targets) {
                     tagAcc = tagAcc.merge(fnMap.getOrDefault(tid, EffectSummary.OPAQUE_BARRIER));
                 }
-                acc = tagAcc;
+                yield tagAcc;
             }
-        } else if (target instanceof Callee.TagMacro tm) {
-            if (pack.isTagUnresolved(tm.tagId())) {
-                acc = EffectSummary.OPAQUE_BARRIER;
-            } else {
+            case Callee.TagMacro tm -> {
+                if (pack.isTagUnresolved(tm.tagId())) {
+                    yield EffectSummary.OPAQUE_BARRIER;
+                }
                 List<ResourceId> targets = pack.tagTargets(tm.tagId());
                 EffectSummary tmAcc = targets.isEmpty() ? EffectSummary.OPAQUE_BARRIER : EffectSummary.PURE;
                 for (ResourceId tid : targets) {
@@ -443,21 +455,21 @@ public final class EffectAnalyzer {
                     tmAcc = tmAcc.merge(new StateLoc.BlockPath(tm.argBlockPos(),
                             tm.argBlockPath() == null ? CompiledPath.ROOT : tm.argBlockPath()).readEffect());
                 }
-                acc = tmAcc;
+                yield tmAcc;
             }
-        } else if (target instanceof Callee.ParamMacro pm) {
-            EffectSummary pmAcc = fnMap.getOrDefault(pm.target(), EffectSummary.OPAQUE_BARRIER);
-            if (pm.argStorageNs() != null && pm.argStoragePath() != null) {
-                pmAcc = pmAcc.merge(new StateLoc.Storage(pm.argStorageNs(), pm.argStoragePath()).readEffect());
+            case Callee.ParamMacro pm -> {
+                EffectSummary pmAcc = fnMap.getOrDefault(pm.target(), EffectSummary.OPAQUE_BARRIER);
+                if (pm.argStorageNs() != null && pm.argStoragePath() != null) {
+                    pmAcc = pmAcc.merge(new StateLoc.Storage(pm.argStorageNs(), pm.argStoragePath()).readEffect());
+                }
+                if (pm.argEntityTarget() != null) {
+                    pmAcc = pmAcc.merge(new StateLoc.EntityPath(pm.argEntityTarget(),
+                            pm.argEntityPath() == null ? CompiledPath.ROOT : pm.argEntityPath()).readEffect());
+                }
+                yield pmAcc;
             }
-            if (pm.argEntityTarget() != null) {
-                pmAcc = pmAcc.merge(new StateLoc.EntityPath(pm.argEntityTarget(),
-                        pm.argEntityPath() == null ? CompiledPath.ROOT : pm.argEntityPath()).readEffect());
-            }
-            acc = pmAcc;
-        } else {
-            acc = EffectSummary.OPAQUE_BARRIER;
-        }
+            case Callee.DynamicMacro ignored -> EffectSummary.OPAQUE_BARRIER;
+        };
         for (Expr arg : call.args()) {
             acc = acc.merge(analyzeExprStatic(arg, pack));
         }
@@ -466,66 +478,63 @@ public final class EffectAnalyzer {
 
     public static EffectSummary analyzeExprStatic(Expr expr, IrPack pack) {
         if (expr == null) return EffectSummary.PURE;
-        if (expr instanceof Expr.Const || expr instanceof Expr.MacroArg) return EffectSummary.PURE;
-        if (expr instanceof Expr.Load ld) return ld.loc().readEffect();
-        if (expr instanceof Expr.HasState hs) return hs.loc().readEffect();
-        if (expr instanceof Expr.Unary u) return analyzeExprStatic(u.operand(), pack);
-        if (expr instanceof Expr.Binary b) return analyzeExprStatic(b.lhs(), pack).merge(analyzeExprStatic(b.rhs(), pack));
-        if (expr instanceof Expr.InRange ir) return analyzeExprStatic(ir.value(), pack);
-        if (expr instanceof Expr.LocalDir ld) {
-            return analyzeExprStatic(ld.yaw(), pack)
+        return switch (expr) {
+            case Expr.Const ignored -> EffectSummary.PURE;
+            case Expr.MacroArg ignored -> EffectSummary.PURE;
+            case Expr.Load ld -> ld.loc().readEffect();
+            case Expr.HasState hs -> hs.loc().readEffect();
+            case Expr.Unary u -> analyzeExprStatic(u.operand(), pack);
+            case Expr.Binary b -> analyzeExprStatic(b.lhs(), pack).merge(analyzeExprStatic(b.rhs(), pack));
+            case Expr.InRange ir -> analyzeExprStatic(ir.value(), pack);
+            case Expr.LocalDir ld -> analyzeExprStatic(ld.yaw(), pack)
                     .merge(analyzeExprStatic(ld.pitch(), pack))
                     .merge(analyzeExprStatic(ld.lx(), pack))
                     .merge(analyzeExprStatic(ld.ly(), pack))
                     .merge(analyzeExprStatic(ld.lz(), pack));
-        }
-        if (expr instanceof Expr.Vec3 v) {
-            return analyzeExprStatic(v.x(), pack)
+            case Expr.Vec3 v -> analyzeExprStatic(v.x(), pack)
                     .merge(analyzeExprStatic(v.y(), pack))
                     .merge(analyzeExprStatic(v.z(), pack));
-        }
-        if (expr instanceof Expr.NbtTemplate nt) return analyzeNbtExpr(nt.template());
-        if (expr instanceof Expr.Query q) {
-            EffectSummary acc = q.desc().computeEffect(q.args(), pack);
-            for (Expr a : q.args()) acc = acc.merge(analyzeExprStatic(a, pack));
-            return acc;
-        }
-        throw new IllegalStateException("Unhandled Expr: " + expr);
+            case Expr.NbtTemplate nt -> analyzeNbtExpr(nt.template());
+            case Expr.Query q -> {
+                EffectSummary acc = q.desc().computeEffect(q.args(), pack);
+                for (Expr a : q.args()) acc = acc.merge(analyzeExprStatic(a, pack));
+                yield acc;
+            }
+        };
     }
 
     public static EffectSummary analyzePredicate(PredExpr pred) {
-        if (pred instanceof PredExpr.RandomChance) {
-            return new EffectSummary(
+        return switch (pred) {
+            case PredExpr.RandomChance ignored -> new EffectSummary(
                     0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     false, false, false, false, false, false, true);
-        } else if (pred instanceof PredExpr.Inverted inv) {
-            return analyzePredicate(inv.term());
-        } else if (pred instanceof PredExpr.AllOf a) {
-            EffectSummary acc = EffectSummary.PURE;
-            for (PredExpr t : a.terms()) acc = acc.merge(analyzePredicate(t));
-            return acc;
-        } else if (pred instanceof PredExpr.AnyOf a) {
-            EffectSummary acc = EffectSummary.PURE;
-            for (PredExpr t : a.terms()) acc = acc.merge(analyzePredicate(t));
-            return acc;
-        } else if (pred instanceof PredExpr.ValueCheck vc) {
-            return new StateLoc.Score(vc.slot()).readEffect();
-        } else if (pred instanceof PredExpr.EntityProps ep) {
-            Set<String> tags = new LinkedHashSet<>(ep.requiredTags());
-            tags.addAll(ep.excludedTags());
-            ScoreEffect se = ScoreEffect.NONE;
-            for (String obj : ep.scores().keySet()) {
-                se = se.merge(ScoreEffect.readObjectiveWildcard(obj));
+            case PredExpr.Inverted inv -> analyzePredicate(inv.term());
+            case PredExpr.AllOf a -> {
+                EffectSummary acc = EffectSummary.PURE;
+                for (PredExpr t : a.terms()) acc = acc.merge(analyzePredicate(t));
+                yield acc;
             }
-            long typeMask = ep.entityType() != null ? SelectorPlan.typeBit(ep.entityType()) : -1L;
-            return new EffectSummary(
-                    StateLoc.CTX_EXECUTOR_MASK, 0, se, StorageEffect.NONE,
-                    EntityEffect.readSelector(typeMask, tags, -1L, false),
-                    false, false, false, false);
-        } else if (pred instanceof PredExpr.OpaquePredicate) {
-            return EffectSummary.OPAQUE_BARRIER;
-        }
-        throw new IllegalStateException("Unhandled PredExpr: " + pred);
+            case PredExpr.AnyOf a -> {
+                EffectSummary acc = EffectSummary.PURE;
+                for (PredExpr t : a.terms()) acc = acc.merge(analyzePredicate(t));
+                yield acc;
+            }
+            case PredExpr.ValueCheck vc -> new StateLoc.Score(vc.slot()).readEffect();
+            case PredExpr.EntityProps ep -> {
+                Set<String> tags = new LinkedHashSet<>(ep.requiredTags());
+                tags.addAll(ep.excludedTags());
+                ScoreEffect se = ScoreEffect.NONE;
+                for (String obj : ep.scores().keySet()) {
+                    se = se.merge(ScoreEffect.readObjectiveWildcard(obj));
+                }
+                long typeMask = ep.entityType() != null ? SelectorPlan.typeBit(ep.entityType()) : -1L;
+                yield new EffectSummary(
+                        StateLoc.CTX_EXECUTOR_MASK, 0, se, StorageEffect.NONE,
+                        EntityEffect.readSelector(typeMask, tags, -1L, false),
+                        false, false, false, false);
+            }
+            case PredExpr.OpaquePredicate ignored -> EffectSummary.OPAQUE_BARRIER;
+        };
     }
 
     public static EffectSummary selectorReadEffect(SelectorPlan sel) {
@@ -544,7 +553,7 @@ public final class EffectAnalyzer {
         if ((flags & SelectorPlan.FILTER_TEAM) != 0) fields |= EntityFieldId.TEAM.bitMask();
         if ((flags & SelectorPlan.FILTER_LEVEL) != 0) fields |= EntityFieldId.XP.bitMask();
         if (sel.namedTarget() != null && sel.base() != SelectorPlan.SelectorBase.NAMED_ENTITY) {
-            fields |= EntityFieldId.CUSTOM_MERGE.bitMask();
+            fields |= EntityFieldId.CUSTOM_MERGE.singleBit();
         }
         if ((flags & (SelectorPlan.FILTER_NBT | SelectorPlan.FILTER_PREDICATE | SelectorPlan.FILTER_ADVANCEMENTS | SelectorPlan.FILTER_OPAQUE)) != 0) {
             fields = -1L;
@@ -558,102 +567,157 @@ public final class EffectAnalyzer {
         boolean readsBlocks = false;
         boolean readsWorldGlobals = false;
         boolean usesRng = sel.isRandom();
+        boolean readsBossbar = false;
         if ((flags & (SelectorPlan.FILTER_PREDICATE | SelectorPlan.FILTER_OPAQUE)) != 0) {
             se = ScoreEffect.READ_ALL;
             ste = StorageEffect.READ_ALL;
             readsBlocks = true;
             readsWorldGlobals = true;
             usesRng = true;
+            readsBossbar = true;
         }
 
         boolean nonSelf = !sel.isSelfOnly();
         return new EffectSummary(
                 ctxRead, 0, se, ste,
                 EntityEffect.readSelector(sel.entityTypeMask(), tags, sel.readsAllTags(), fields, nonSelf),
-                readsBlocks, false, false, false, readsWorldGlobals, false, usesRng);
+                readsBlocks, false, false, false, readsWorldGlobals, false, usesRng,
+                readsBossbar, false, false);
     }
 
     public static EffectSummary analyzeNbtExpr(NbtValueExpr expr) {
-        if (expr instanceof NbtValueExpr.Literal || expr instanceof NbtValueExpr.MacroParam || expr instanceof NbtValueExpr.None) {
-            return EffectSummary.PURE;
-        }
-        if (expr instanceof NbtValueExpr.FromStorage fs) {
-            return new StateLoc.Storage(fs.ns(), fs.path()).readEffect();
-        }
-        if (expr instanceof NbtValueExpr.FromEntity fe) {
-            return new StateLoc.EntityPath(fe.target(), fe.path()).readEffect();
-        }
-        if (expr instanceof NbtValueExpr.FromBlock fb) {
-            return new StateLoc.BlockPath(fb.pos(), fb.path()).readEffect();
-        }
-        if (expr instanceof NbtValueExpr.StringSlice ss) {
-            return analyzeNbtExpr(ss.source())
+        if (expr == null) return EffectSummary.PURE;
+        return switch (expr) {
+            case NbtValueExpr.Literal ignored -> EffectSummary.PURE;
+            case NbtValueExpr.MacroParam ignored -> EffectSummary.PURE;
+            case NbtValueExpr.None ignored -> EffectSummary.PURE;
+            case NbtValueExpr.FromStorage fs -> new StateLoc.Storage(fs.ns(), fs.path()).readEffect();
+            case NbtValueExpr.FromEntity fe -> new StateLoc.EntityPath(fe.target(), fe.path()).readEffect();
+            case NbtValueExpr.FromBlock fb -> new StateLoc.BlockPath(fb.pos(), fb.path()).readEffect();
+            case NbtValueExpr.StringSlice ss -> analyzeNbtExpr(ss.source())
                     .merge(analyzeExprStatic(ss.start(), null))
                     .merge(analyzeExprStatic(ss.end(), null));
+            case NbtValueExpr.MacroTemplateCompound c -> {
+                EffectSummary acc = EffectSummary.PURE;
+                for (NbtValueExpr v : c.entries().values()) acc = acc.merge(analyzeNbtExpr(v));
+                yield acc;
+            }
+            case NbtValueExpr.MacroTemplateList l -> {
+                EffectSummary acc = EffectSummary.PURE;
+                for (NbtValueExpr v : l.elements()) acc = acc.merge(analyzeNbtExpr(v));
+                yield acc;
+            }
+        };
+    }
+
+    /**
+     * Full conservative read effect for dynamic macro entity/score-holder arguments ({@link EntityRef.MacroEntity}
+     * / {@link ScoreHolder.MacroHolder}), which may expand at runtime to an arbitrary selector (e.g.
+     * {@code @e[predicate=...,scores=...,sort=random]}).
+     */
+    private static final EffectSummary MACRO_SELECTOR_READ_EFFECT = new EffectSummary(
+            StateLoc.CTX_ALL_MASK, 0,
+            ScoreEffect.READ_ALL,
+            StorageEffect.READ_ALL,
+            EntityEffect.READ_ALL,
+            true, false, false, false,
+            true, false, true,
+            true, false, false);
+
+    /**
+     * Shared operand-driven helper returning the COMPLETE read {@link EffectSummary} needed
+     * to resolve an {@link EntityRef} (including full selector score/storage/block/world-global/bossbar/RNG effects).
+     */
+    public static EffectSummary entityRefResolutionEffect(EntityRef ref) {
+        if (ref == null) {
+            return new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.NONE, false, false, false, false);
         }
-        if (expr instanceof NbtValueExpr.MacroTemplateCompound c) {
-            EffectSummary acc = EffectSummary.PURE;
-            for (NbtValueExpr v : c.entries().values()) acc = acc.merge(analyzeNbtExpr(v));
-            return acc;
-        }
-        if (expr instanceof NbtValueExpr.MacroTemplateList l) {
-            EffectSummary acc = EffectSummary.PURE;
-            for (NbtValueExpr v : l.elements()) acc = acc.merge(analyzeNbtExpr(v));
-            return acc;
-        }
-        throw new IllegalStateException("Unhandled NbtValueExpr: " + expr);
+        return switch (ref) {
+            case EntityRef.Self ignored -> new EffectSummary(
+                    StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.NONE, false, false, false, false);
+            case EntityRef.SingleSelector ss -> selectorReadEffect(ss.selector());
+            case EntityRef.EntityLocal ignored -> EffectSummary.PURE;
+            case EntityRef.MacroEntity ignored -> MACRO_SELECTOR_READ_EFFECT;
+        };
+    }
+
+    /**
+     * Shared operand-driven helper returning the COMPLETE read {@link EffectSummary} needed
+     * to resolve a {@link ScoreHolder} (including full selector read effects for {@link ScoreHolder.Selected}).
+     */
+    public static EffectSummary scoreHolderResolutionEffect(ScoreHolder holder) {
+        if (holder == null) return EffectSummary.PURE;
+        return switch (holder) {
+            case ScoreHolder.Named ignored -> EffectSummary.PURE;
+            case ScoreHolder.SelfEntity ignored -> new EffectSummary(
+                    StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.NONE, false, false, false, false);
+            case ScoreHolder.Selected sel -> selectorReadEffect(sel.selector());
+            case ScoreHolder.MacroHolder ignored -> MACRO_SELECTOR_READ_EFFECT;
+        };
     }
 
     public static int scoreHolderCtxRead(ScoreHolder holder) {
-        if (holder instanceof ScoreHolder.SelfEntity) return StateLoc.CTX_EXECUTOR_MASK;
-        if (holder instanceof ScoreHolder.Selected sel) return selectorReadEffect(sel.selector()).ctxReadMask();
-        return 0;
+        return scoreHolderResolutionEffect(holder).ctxReadMask();
     }
 
     public static EntityEffect scoreHolderEntityEffect(ScoreHolder holder) {
-        if (holder instanceof ScoreHolder.Selected sel) return selectorReadEffect(sel.selector()).entities();
-        return EntityEffect.NONE;
+        return scoreHolderResolutionEffect(holder).entities();
     }
 
     public static int entityRefCtxRead(EntityRef ref) {
-        if (ref instanceof EntityRef.Self) return StateLoc.CTX_EXECUTOR_MASK;
-        if (ref instanceof EntityRef.SingleSelector ss) return selectorReadEffect(ss.selector()).ctxReadMask();
-        return 0;
+        if (ref == null) return 0;
+        return entityRefResolutionEffect(ref).ctxReadMask();
     }
 
     public static EntityEffect entityRefReadEffect(EntityRef ref) {
-        if (ref instanceof EntityRef.SingleSelector ss) return selectorReadEffect(ss.selector()).entities();
-        if (ref instanceof EntityRef.MacroEntity) return EntityEffect.readFields(-1L, 0L, true);
-        return EntityEffect.NONE;
+        if (ref == null) return EntityEffect.NONE;
+        return entityRefResolutionEffect(ref).entities();
     }
 
     public static long entityRefTypeMask(EntityRef ref) {
-        if (ref instanceof EntityRef.SingleSelector ss) return ss.selector().entityTypeMask();
-        return -1L;
+        if (ref == null) return -1L;
+        return switch (ref) {
+            case EntityRef.SingleSelector ss -> ss.selector().entityTypeMask();
+            case EntityRef.Self ignored -> -1L;
+            case EntityRef.EntityLocal ignored -> -1L;
+            case EntityRef.MacroEntity ignored -> -1L;
+        };
     }
 
     public static boolean isNonSelf(EntityRef ref) {
-        if (ref instanceof EntityRef.Self) return false;
-        if (ref instanceof EntityRef.EntityLocal el) return !el.isSelfEntity();
-        return true;
+        if (ref == null) return true;
+        return switch (ref) {
+            case EntityRef.Self ignored -> false;
+            case EntityRef.EntityLocal el -> !el.isSelfEntity();
+            case EntityRef.SingleSelector ignored -> true;
+            case EntityRef.MacroEntity ignored -> true;
+        };
     }
 
     // === VANILLA COMMAND COVERAGE ===
     public static boolean canBePlayer(EntityRef ref) {
-        if (ref instanceof EntityRef.SingleSelector ss) {
-            SelectorPlan sp = ss.selector();
-            if (sp.entityType() != null && !sp.entityType().contains("#")) {
-                boolean isPlayerType = "minecraft:player".equals(sp.entityType());
-                if (!sp.entityTypeNegated() && !isPlayerType) return false;
-                if (sp.entityTypeNegated() && isPlayerType) return false;
+        if (ref == null) return true;
+        return switch (ref) {
+            case EntityRef.SingleSelector ss -> {
+                SelectorPlan sp = ss.selector();
+                if (sp.entityType() != null && !sp.entityType().contains("#")) {
+                    boolean isPlayerType = "minecraft:player".equals(sp.entityType());
+                    if (!sp.entityTypeNegated() && !isPlayerType) yield false;
+                    if (sp.entityTypeNegated() && isPlayerType) yield false;
+                }
+                yield true;
             }
-        }
-        return true;
+            case EntityRef.Self ignored -> true;
+            case EntityRef.EntityLocal ignored -> true;
+            case EntityRef.MacroEntity ignored -> true;
+        };
     }
 
     public static ScoreEffect entityRefScoreEffect(EntityRef ref) {
-        return ref instanceof EntityRef.SingleSelector ss
-                ? selectorReadEffect(ss.selector()).scores()
-                : ScoreEffect.NONE;
+        if (ref == null) return ScoreEffect.NONE;
+        return entityRefResolutionEffect(ref).scores();
     }
 }

@@ -597,21 +597,82 @@ class FilteringValueOutputTest {
             assertEquals(0, TurboStats.nbtFilteredPredicates());
             assertEquals(0, TurboStats.nbtUnfilteredFallbacks());
         } finally {
-            TurboConfig.nbtFilterEnabled = prev;
-            TurboConfig.entityIndexEnabled = true;
-            TurboConfig.advancementIndexEnabled = true;
+            TurboConfig.setNbtFilterEnabled(prev);
+            TurboConfig.setEntityIndexEnabled(true);
+            TurboConfig.setAdvancementIndexEnabled(true);
         }
     }
 
     @Test
-    void p1_02_extractTopLevelKeysForMatchBailsOutOnSnbtEscapesAndAllowsSimpleQuotedKeys() {
-        assertNull(EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"\\u0048ealth\":20.0f}"),
-                "Unicode escape in quoted key must bail out to unfiltered fallback");
-        assertNull(EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"\\x48ealth\":20.0f}"),
-                "Hex escape in quoted key must bail out to unfiltered fallback");
-        assertNull(EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"foo\\nbar\":1}"),
-                "Newline escape in quoted key must bail out to unfiltered fallback");
+    void nbtPathDirectNodeInspectionHandlesSnbtEscapesAndRootFiltersViaVanillaParser() throws Exception {
+        // Direct NbtPath.nodes[0] + Vanilla TagParser decodes SNBT escapes cleanly (zero hand-rolled scanner!)
+        assertEquals(Set.of("Health"),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"\\u0048ealth\":20.0f}"));
+        assertEquals(Set.of("Health"),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"\\x48ealth\":20.0f}"));
+        assertEquals(Set.of("foo\nbar"),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"foo\\nbar\":1}"));
         assertEquals(Set.of("foo\"bar", "Health"),
                 EntityNbtFilterBridge.extractTopLevelKeysForMatch("{\"foo\\\"bar\":1, Health:20.0f}"));
+        assertEquals(Set.of("Filter", "Xp"),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch(NbtPathArgument.NbtPath.of("{Filter:1}.Xp")));
+        assertEquals(Set.of(),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch(NbtPathArgument.NbtPath.of("{}")));
+        assertNull(EntityNbtFilterBridge.extractTopLevelKeysForMatch(NbtPathArgument.NbtPath.of("{Filter:1}[0]")));
+        assertEquals(Set.of("VillagerData"),
+                EntityNbtFilterBridge.extractTopLevelKeysForMatch(NbtPathArgument.NbtPath.of("VillagerData{level:2}.profession")));
+
+        // Verify MixinNbtPath, MixinLivingEntityFilterGuard, and MixinServerPlayerFilterGuard invariants
+        assertTrue(NbtPathAccess.class.isAssignableFrom(com.mcfjit.turbo.mixin.MixinNbtPath.class));
+        assertNotNull(com.mcfjit.turbo.mixin.MixinLivingEntityFilterGuard.class.getDeclaredField("activeEffects"));
+        var emptyBookField = com.mcfjit.turbo.mixin.MixinServerPlayerFilterGuard.class
+                .getDeclaredField("DPTURBO$EMPTY_RECIPE_BOOK");
+        emptyBookField.setAccessible(true);
+        var packed = (net.minecraft.stats.ServerRecipeBook.Packed) emptyBookField.get(null);
+        assertNotNull(packed, "ServerPlayerFilterGuard must use non-null immutable empty Packed");
+        assertTrue(packed.known().isEmpty());
+        assertTrue(packed.highlight().isEmpty());
+        assertThrows(UnsupportedOperationException.class, () -> packed.known().add(null));
+    }
+
+    @Test
+    void valueOutputReflectionGuardEnsuresNoUnhandledDefaultMethods() throws Exception {
+        // Guard against future MC or Fabric API versions adding default methods to ValueOutput
+        // (or superinterfaces like FabricValueOutput) without explicit FilteringValueOutput/NoOpValueOutput overrides!
+        java.lang.reflect.Method[] interfaceMethods = ValueOutput.class.getMethods();
+        assertTrue(interfaceMethods.length >= 17, "Expected ValueOutput to expose >= 17 methods");
+        for (java.lang.reflect.Method m : interfaceMethods) {
+            if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) {
+                continue;
+            }
+            java.lang.reflect.Method fvoMethod = FilteringValueOutput.class.getMethod(m.getName(), m.getParameterTypes());
+            assertEquals(
+                    FilteringValueOutput.class,
+                    fvoMethod.getDeclaringClass(),
+                    "FilteringValueOutput must explicitly override ValueOutput method: " + m
+            );
+            java.lang.reflect.Method noopMethod = NoOpValueOutput.class.getMethod(m.getName(), m.getParameterTypes());
+            assertEquals(
+                    NoOpValueOutput.class,
+                    noopMethod.getDeclaringClass(),
+                    "NoOpValueOutput must explicitly override ValueOutput method: " + m
+            );
+        }
+
+        // Also exercise FabricValueOutput default array methods directly
+        TagValueOutput delegate = TagValueOutput.createWithoutContext(ProblemReporter.DISCARDING);
+        FilteringValueOutput fvo = FilteringValueOutput.forKeys(delegate, Set.of("wantedLongs", "wantedBytes"));
+        fvo.putLongArray("wantedLongs", new long[]{1L, 2L});
+        fvo.putLongArray("droppedLongs", new long[]{9L});
+        fvo.putByteArray("wantedBytes", new byte[]{3, 4});
+        fvo.putByteArray("droppedBytes", new byte[]{9});
+        CompoundTag out = fvo.buildResult();
+        assertEquals(Set.of("wantedLongs", "wantedBytes"), out.keySet());
+        assertArrayEquals(new long[]{1L, 2L}, out.getLongArray("wantedLongs").orElseThrow());
+        assertArrayEquals(new byte[]{3, 4}, out.getByteArray("wantedBytes").orElseThrow());
+
+        NoOpValueOutput.INSTANCE.putLongArray("ignored", new long[]{1L});
+        NoOpValueOutput.INSTANCE.putByteArray("ignored", new byte[]{1});
+        assertTrue(NoOpValueOutput.INSTANCE.isEmpty());
     }
 }

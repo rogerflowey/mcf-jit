@@ -12,8 +12,8 @@ import net.minecraft.advancements.criterion.LocationPredicate;
 import net.minecraft.advancements.criterion.MinMaxBounds;
 import net.minecraft.advancements.criterion.PlayerPredicate;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
-import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.EntityType;
@@ -21,7 +21,6 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.levelgen.structure.Structure;
 import net.minecraft.world.level.storage.loot.LootContext;
 import net.minecraft.world.level.storage.loot.predicates.ConditionReference;
 import net.minecraft.world.level.storage.loot.predicates.LocationCheck;
@@ -38,7 +37,7 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * Strictly conservative static extractor of necessary constraints from MC 1.21.11
+ * Strictly conservative static extractor of necessary constraints from MC 1.21.x
  * {@link ContextAwarePredicate} / {@link EntityPredicate} / {@link LocationPredicate} trees.
  * <p>
  * Every extracted constraint is mathematically guaranteed to be a NECESSARY condition for
@@ -55,7 +54,10 @@ public final class PredicateConstraintExtractor {
      * initializes with an empty list before tag binding, so a zero-sized named set is treated
      * conservatively as pending until bound with elements.
      */
-    public static boolean isHolderSetBound(HolderSet<?> hs) {
+    public static boolean isHolderSetBound(@Nullable HolderSet<?> hs) {
+        if (hs == null) {
+            return false;
+        }
         //? if >=1.21.2 {
         return hs.isBound();
         //? } else {
@@ -68,6 +70,22 @@ public final class PredicateConstraintExtractor {
         //}
         //return true;
         //? }
+    }
+
+    /**
+     * Verifies both {@link #isHolderSetBound(HolderSet)} and {@link Holder#isBound()} on every
+     * element so downstream indexing can safely dereference {@link Holder#value()} without throwing.
+     */
+    public static boolean isHolderSetFullyBound(@Nullable HolderSet<?> hs) {
+        if (!isHolderSetBound(hs)) {
+            return false;
+        }
+        for (Holder<?> holder : hs) {
+            if (!holder.isBound()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -136,7 +154,7 @@ public final class PredicateConstraintExtractor {
      * Extracted static metadata for a {@code PlayerTrigger} listener's {@code player} predicate.
      */
     public record PlayerPredicateProfile(
-            List<Identifier> requiredDoneAdvancements,
+            List<net.minecraft.resources.Identifier> requiredDoneAdvancements,
             @Nullable GateSpec gateSpec,
             @Nullable ResourceKey<Level> requiredDimension,
             @Nullable HolderSet<Biome> requiredBiomes,
@@ -192,7 +210,7 @@ public final class PredicateConstraintExtractor {
             return PlayerPredicateProfile.EMPTY;
         }
 
-        List<Identifier> requiredAdvs = null;
+        List<net.minecraft.resources.Identifier> requiredAdvs = null;
         List<ConditionReference> refGates = null;
         List<ResourceKey<LootItemCondition>> refKeys = null;
         ValueCheckCondition firstDetValueCheck = null;
@@ -242,7 +260,6 @@ public final class PredicateConstraintExtractor {
                     && epc.predicate().isPresent()) {
                 EntityPredicate ep = epc.predicate().get();
 
-                // Extract located LocationPredicate constraints
                 Optional<LocationPredicate> locatedOpt = ep.location().located();
                 if (locatedOpt.isPresent()) {
                     LocationPredicate lp = locatedOpt.get();
@@ -257,9 +274,9 @@ public final class PredicateConstraintExtractor {
                     }
                     if (lp.position().isPresent()) {
                         Object posPred = lp.position().get();
-                        MinMaxBounds.Doubles px = null;
-                        MinMaxBounds.Doubles py = null;
-                        MinMaxBounds.Doubles pz = null;
+                        MinMaxBounds.Doubles px;
+                        MinMaxBounds.Doubles py;
+                        MinMaxBounds.Doubles pz;
                         if (posPred instanceof PositionPredicateAccess ppa) {
                             px = ppa.dpturbo$x();
                             py = ppa.dpturbo$y();
@@ -275,7 +292,6 @@ public final class PredicateConstraintExtractor {
                     }
                 }
 
-                // Extract steppingOn dimension (same level as player!)
                 Optional<LocationPredicate> stepOpt = ep.location().steppingOn();
                 if (dimension == null && stepOpt.isPresent() && stepOpt.get().dimension().isPresent()) {
                     dimension = stepOpt.get().dimension().get();
@@ -291,15 +307,14 @@ public final class PredicateConstraintExtractor {
                     flags = ep.flags().get();
                 }
 
-                // Extract PlayerPredicate constraints (required completed advancements + gamemode)
                 Optional<EntitySubPredicate> subOpt = ep.subPredicate();
                 if (subOpt.isPresent() && subOpt.get() instanceof PlayerPredicate pp) {
                     if (gameType == null && !pp.gameType().equals(GameTypePredicate.ANY)) {
                         gameType = pp.gameType();
                     }
-                    Map<Identifier, ?> advs = pp.advancements();
+                    Map<net.minecraft.resources.Identifier, ?> advs = pp.advancements();
                     if (!advs.isEmpty()) {
-                        for (Map.Entry<Identifier, ?> entry : advs.entrySet()) {
+                        for (Map.Entry<net.minecraft.resources.Identifier, ?> entry : advs.entrySet()) {
                             if (isRequiredDoneTrue(entry.getValue())) {
                                 if (requiredAdvs == null) {
                                     requiredAdvs = new ArrayList<>(2);

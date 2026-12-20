@@ -1,7 +1,7 @@
 package com.mcfjit.turbo;
 
 import com.mcfjit.turbo.advancement.AdvancementIndexRegistry;
-import com.mcfjit.turbo.advancement.IndexCoverageSnapshot;
+import com.mcfjit.turbo.common.IndexCoverageSnapshot;
 import com.mcfjit.turbo.mixin.AccessorPlayerAdvancements;
 import com.mojang.authlib.GameProfile;
 //? if >=1.21.6 {
@@ -20,7 +20,6 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
-import net.minecraft.resources.Identifier;
 //? if >=1.21.2 {
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.item.crafting.Recipe;
@@ -88,14 +87,14 @@ public final class AdvancementBenchmarkRunner {
 
     public static String run(MinecraftServer server, int iterations) {
         int iters = Math.max(100, Math.min(iterations, 50_000));
-        boolean prevAdvEnabled = TurboConfig.advancementIndexEnabled;
+        boolean prevAdvEnabled = TurboConfig.isAdvancementIndexEnabled(server);
 
         ServerLevel overworld = server.overworld();
         List<ItemStack> parityItems = buildParityItems(server);
         //? if >=1.21.2 {
         List<ResourceKey<Recipe<?>>> parityRecipes = buildRecipes();
         //? } else {
-        //List<Identifier> parityRecipes = buildRecipes();
+        //List<net.minecraft.resources.Identifier> parityRecipes = buildRecipes();
         //? }
         List<ItemStack> timingItems = buildTimingItems();
 
@@ -113,11 +112,11 @@ public final class AdvancementBenchmarkRunner {
                 // Capture coverage snapshot right after loading a fresh player's advancements!
                 coverageSummary = formatCoverageSummary();
 
-                TurboConfig.advancementIndexEnabled = false;
+                TurboConfig.setAdvancementIndexEnabled(server, false);
                 runParityScenario(server, vanillaPlayer, parityItems, parityRecipes);
                 vanillaGrants = snapshotGrantedCriteria(vanillaPlayer.getAdvancements());
 
-                TurboConfig.advancementIndexEnabled = true;
+                TurboConfig.setAdvancementIndexEnabled(server, true);
                 runParityScenario(server, indexedPlayer, parityItems, parityRecipes);
                 indexedGrants = snapshotGrantedCriteria(indexedPlayer.getAdvancements());
             } finally {
@@ -156,15 +155,12 @@ public final class AdvancementBenchmarkRunner {
             ServerPlayer timingPlayer = createBenchPlayer(server, overworld, "dp_timing_ply");
             try {
                 timingPlayer.setPos(0.5, 70.0, 0.5);
-                // Put timing items into inventory and do a quick warmup pass so any immediate
-                // one-shot grants settle BEFORE timed trials (ensuring identical active listener counts
-                // across ALL Vanilla and Indexed trials!).
                 for (int i = 0; i < Math.min(timingItems.size(), 27); i++) {
                     timingPlayer.getInventory().setItem(i, timingItems.get(i).copy());
                 }
-                TurboConfig.advancementIndexEnabled = true;
+                TurboConfig.setAdvancementIndexEnabled(server, true);
                 runWarmup(timingPlayer, timingItems, parityRecipes, Math.min(200, iters));
-                TurboConfig.advancementIndexEnabled = false;
+                TurboConfig.setAdvancementIndexEnabled(server, false);
                 runWarmup(timingPlayer, timingItems, parityRecipes, Math.min(200, iters));
 
                 int activeInv = countTriggerListeners(CriteriaTriggers.INVENTORY_CHANGED, timingPlayer);
@@ -178,7 +174,7 @@ public final class AdvancementBenchmarkRunner {
                 ));
 
                 // 1. INVENTORY_CHANGED
-                BenchResult invRes = benchTrigger(iters, () -> {
+                BenchResult invRes = benchTrigger(server, iters, () -> {
                     for (int i = 0; i < iters; i++) {
                         ItemStack st = timingItems.get(i % timingItems.size());
                         CriteriaTriggers.INVENTORY_CHANGED.trigger(timingPlayer, timingPlayer.getInventory(), st);
@@ -186,27 +182,27 @@ public final class AdvancementBenchmarkRunner {
                 });
 
                 // 2. LOCATION
-                BenchResult locRes = benchTrigger(iters, () -> {
+                BenchResult locRes = benchTrigger(server, iters, () -> {
                     for (int i = 0; i < iters; i++) {
                         CriteriaTriggers.LOCATION.trigger(timingPlayer);
                     }
                 });
 
                 // 3. RECIPE_CRAFTED
-                BenchResult recRes = benchTrigger(iters, () -> {
+                BenchResult recRes = benchTrigger(server, iters, () -> {
                     List<ItemStack> emptyIng = List.of();
                     for (int i = 0; i < iters; i++) {
                         //? if >=1.21.2 {
                         ResourceKey<Recipe<?>> rk = parityRecipes.get(i % parityRecipes.size());
                         //? } else {
-                        //Identifier rk = parityRecipes.get(i % parityRecipes.size());
+                        //net.minecraft.resources.Identifier rk = parityRecipes.get(i % parityRecipes.size());
                         //? }
                         CriteriaTriggers.RECIPE_CRAFTED.trigger(timingPlayer, rk, emptyIng);
                     }
                 });
 
                 // 4. TICK
-                BenchResult tickRes = benchTrigger(iters, () -> {
+                BenchResult tickRes = benchTrigger(server, iters, () -> {
                     for (int i = 0; i < iters; i++) {
                         CriteriaTriggers.TICK.trigger(timingPlayer);
                     }
@@ -225,7 +221,7 @@ public final class AdvancementBenchmarkRunner {
                 timingPlayer.getAdvancements().stopListening();
             }
         } finally {
-            TurboConfig.advancementIndexEnabled = prevAdvEnabled;
+            TurboConfig.setAdvancementIndexEnabled(server, prevAdvEnabled);
         }
         return report.toString();
     }
@@ -249,39 +245,38 @@ public final class AdvancementBenchmarkRunner {
         }
     }
 
-    private static BenchResult benchTrigger(int iterations, Runnable workload) {
+    private static BenchResult benchTrigger(MinecraftServer server, int iterations, Runnable workload) {
         double[] van = new double[TRIALS];
         double[] idx = new double[TRIALS];
 
-        // Extra JIT warmup for both paths
-        TurboConfig.advancementIndexEnabled = false;
+        TurboConfig.setAdvancementIndexEnabled(server, false);
         workload.run();
-        TurboConfig.advancementIndexEnabled = true;
+        TurboConfig.setAdvancementIndexEnabled(server, true);
         workload.run();
 
-        // Interleave trials to cancel out GC / CPU frequency drift
         long totalSeen = 0;
         long candSeen = 0;
         long cacheHits = 0;
+        var collector = TurboStats.collectorFor(server);
 
         for (int t = 0; t < TRIALS; t++) {
-            TurboConfig.advancementIndexEnabled = false;
+            TurboConfig.setAdvancementIndexEnabled(server, false);
             long t0 = System.nanoTime();
             workload.run();
             long t1 = System.nanoTime();
             van[t] = (t1 - t0) / 1_000_000.0 * (1000.0 / iterations);
 
-            TurboStats.reset();
-            TurboConfig.advancementIndexEnabled = true;
+            collector.reset();
+            TurboConfig.setAdvancementIndexEnabled(server, true);
             long t2 = System.nanoTime();
             workload.run();
             long t3 = System.nanoTime();
             idx[t] = (t3 - t2) / 1_000_000.0 * (1000.0 / iterations);
 
             if (t == TRIALS - 1) {
-                totalSeen = TurboStats.advTotalListeners();
-                candSeen = TurboStats.advCandidateListeners();
-                cacheHits = TurboStats.advEvalCacheHits();
+                totalSeen = collector.advTotalListeners();
+                candSeen = collector.advCandidateListeners();
+                cacheHits = collector.advEvalCacheHits();
             }
         }
 
@@ -314,7 +309,7 @@ public final class AdvancementBenchmarkRunner {
             //? if >=1.21.2 {
             List<ResourceKey<Recipe<?>>> recipes,
             //? } else {
-            //List<Identifier> recipes,
+            //List<net.minecraft.resources.Identifier> recipes,
             //? }
             int count
     ) {
@@ -333,13 +328,12 @@ public final class AdvancementBenchmarkRunner {
             //? if >=1.21.2 {
             List<ResourceKey<Recipe<?>>> recipes
             //? } else {
-            //List<Identifier> recipes
+            //List<net.minecraft.resources.Identifier> recipes
             //? }
     ) {
         ServerLevel overworld = server.overworld();
         player.setPos(0.5, 70.0, 0.5);
 
-        // 1. Inventory changes across plain, enchanted, stored-enchanted, trimmed, and empty stacks
         int slot = 0;
         for (ItemStack stack : items) {
             ItemStack copy = stack.copy();
@@ -353,7 +347,6 @@ public final class AdvancementBenchmarkRunner {
             CriteriaTriggers.INVENTORY_CHANGED.trigger(player, player.getInventory(), copy);
         }
 
-        // 2. Consume item & placed block / item used on block
         BlockPos pos = BlockPos.containing(0.5, 69.0, 0.5);
         for (ItemStack stack : items) {
             if (!stack.isEmpty()) {
@@ -363,19 +356,16 @@ public final class AdvancementBenchmarkRunner {
             }
         }
 
-        // 3. Recipe crafted across diverse recipes
         //? if >=1.21.2 {
         for (ResourceKey<Recipe<?>> rk : recipes) {
             CriteriaTriggers.RECIPE_CRAFTED.trigger(player, rk, List.of(new ItemStack(Items.OAK_PLANKS)));
         }
         //? } else {
-        //for (Identifier rk : recipes) {
+        //for (net.minecraft.resources.Identifier rk : recipes) {
         //    CriteriaTriggers.RECIPE_CRAFTED.trigger(player, rk, List.of(new ItemStack(Items.OAK_PLANKS)));
         //}
         //? }
 
-        // 4. Location across multiple coordinates / Y heights (tests biome, structure, Y bounds, AND
-        //    meta-advancement wakeup after Phase 1-3 granted prerequisite advancements!)
         double[][] coords = {
                 {0.5, 70.0, 0.5},
                 {0.5, 200.0, 0.5},
@@ -388,26 +378,22 @@ public final class AdvancementBenchmarkRunner {
             CriteriaTriggers.LOCATION.trigger(player);
         }
 
-        // Test Nether dimension location if available
         ServerLevel nether = server.getLevel(Level.NETHER);
         if (nether != null) {
             player.setPos(0.5, 70.0, 0.5);
             CriteriaTriggers.LOCATION.trigger(player);
         }
 
-        // 5. Tick triggers (exercises ConditionReference & ValueCheck gate groups + biome sub-buckets)
         for (int i = 0; i < 10; i++) {
             CriteriaTriggers.TICK.trigger(player);
         }
 
-        // 6. Entity kill & hurt triggers
         Zombie zombie = new Zombie(EntityType.ZOMBIE, overworld);
         zombie.setPos(0.5, 70.0, 0.5);
         CriteriaTriggers.PLAYER_KILLED_ENTITY.trigger(player, zombie, overworld.damageSources().playerAttack(player));
         CriteriaTriggers.PLAYER_HURT_ENTITY.trigger(player, zombie, overworld.damageSources().playerAttack(player), 6.0f, 6.0f, false);
         CriteriaTriggers.PLAYER_INTERACTED_WITH_ENTITY.trigger(player, new ItemStack(Items.APPLE), zombie);
 
-        // 7. Re-run LOCATION once more to verify newly-unlocked prerequisite advancements woke up Tier-1 parked listeners!
         player.setPos(0.5, 70.0, 0.5);
         CriteriaTriggers.LOCATION.trigger(player);
     }
@@ -439,7 +425,7 @@ public final class AdvancementBenchmarkRunner {
         Set<String> out = new TreeSet<>();
         if (pa instanceof AccessorPlayerAdvancements acc) {
             for (Map.Entry<AdvancementHolder, AdvancementProgress> e : acc.dpturbo$getProgress().entrySet()) {
-                Identifier advId = e.getKey().id();
+                net.minecraft.resources.Identifier advId = e.getKey().id();
                 AdvancementProgress prog = e.getValue();
                 for (String crit : prog.getCompletedCriteria()) {
                     out.add(advId + "#" + crit);
@@ -457,8 +443,7 @@ public final class AdvancementBenchmarkRunner {
             ServerPlayer player
     ) {
         if (trigger instanceof com.mcfjit.turbo.advancement.IndexedCriterionTrigger<?> indexed) {
-            Set<?> set = indexed.dpturbo$getPlayersMap().get(player.getAdvancements());
-            return set == null ? 0 : set.size();
+            return indexed.dpturbo$listenerCount(player.getAdvancements());
         }
         return -1;
     }
@@ -499,7 +484,6 @@ public final class AdvancementBenchmarkRunner {
         }
         list.add(ItemStack.EMPTY);
 
-        // Enchanted item (tests REQUIRES_ENCHANTMENTS component gate)
         ItemStack enchSword = new ItemStack(Items.DIAMOND_SWORD);
         //? if >=1.21.2 {
         Registry<Enchantment> enchReg = server.registryAccess().lookupOrThrow(Registries.ENCHANTMENT);
@@ -510,7 +494,6 @@ public final class AdvancementBenchmarkRunner {
         //? }
         list.add(enchSword);
 
-        // Enchanted book with stored enchantment (tests REQUIRES_STORED_ENCHANTMENTS gate)
         ItemStack enchBook = new ItemStack(Items.ENCHANTED_BOOK);
         //? if >=1.21.2 {
         enchReg.get(Enchantments.MENDING).ifPresent(h -> {
@@ -523,7 +506,6 @@ public final class AdvancementBenchmarkRunner {
         });
         list.add(enchBook);
 
-        // Trimmed armor (tests REQUIRES_TRIM gate)
         ItemStack trimmed = new ItemStack(Items.IRON_CHESTPLATE);
         //? if >=1.21.2 {
         Registry<TrimMaterial> matReg = server.registryAccess().lookupOrThrow(Registries.TRIM_MATERIAL);
@@ -544,7 +526,6 @@ public final class AdvancementBenchmarkRunner {
     }
 
     private static List<ItemStack> buildTimingItems() {
-        // Diverse mix of common gameplay items (plus empty stack) for steady-state benchmarking
         Item[] items = {
                 Items.DIRT, Items.GRASS_BLOCK, Items.STONE, Items.COBBLESTONE,
                 Items.OAK_PLANKS, Items.STICK, Items.TORCH, Items.COAL,
@@ -564,7 +545,7 @@ public final class AdvancementBenchmarkRunner {
     //? if >=1.21.2 {
     private static List<ResourceKey<Recipe<?>>> buildRecipes() {
     //? } else {
-    //private static List<Identifier> buildRecipes() {
+    //private static List<net.minecraft.resources.Identifier> buildRecipes() {
     //? }
         String[] ids = {
                 "minecraft:oak_planks", "minecraft:stick", "minecraft:crafting_table",
@@ -579,12 +560,12 @@ public final class AdvancementBenchmarkRunner {
         //? if >=1.21.2 {
         List<ResourceKey<Recipe<?>>> out = new ArrayList<>(ids.length);
         for (String id : ids) {
-            out.add(ResourceKey.create(Registries.RECIPE, Identifier.parse(id)));
+            out.add(ResourceKey.create(Registries.RECIPE, net.minecraft.resources.Identifier.parse(id)));
         }
         //? } else {
-        //List<Identifier> out = new ArrayList<>(ids.length);
+        //List<net.minecraft.resources.Identifier> out = new ArrayList<>(ids.length);
         //for (String id : ids) {
-        //    out.add(Identifier.parse(id));
+        //    out.add(net.minecraft.resources.Identifier.parse(id));
         //}
         //? }
         return Collections.unmodifiableList(out);

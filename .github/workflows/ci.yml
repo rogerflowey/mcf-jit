@@ -7,20 +7,13 @@ on:
     branches: [ main ]
 
 jobs:
-  build-and-test:
+  mc121-jdk21:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17 (core + MC 1.20.1 runtime tests)
-        id: setup-java-17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-
-      - name: Set up JDK 21 (Gradle + Fabric Loom 1.13.6 + MC 1.21.x)
+      - name: Set up JDK 21 (Shared Cores + Fabric Loom 1.13.6 + MC 1.21.x)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -29,49 +22,72 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run Java 17 runtime tests (core + MC 1.20.1)
+      - name: Run full unit test suite & build all 8 remapped Fabric JARs (MC 1.21.1, 1.21.4, 1.21.8, 1.21.11)
         run: >
           ./gradlew
-          :mcf-ir:test :mcf-jit-codegen:test
-          :datapack-turbo-1.20.1:test :fabric-1.20.1:test
-          -PtestJavaVersion=17
-          -Porg.gradle.java.installations.paths=${{ steps.setup-java-17.outputs.path }}
+          :mcf-ir:test :mcf-brigadier-frontend:test :mcf-jit-codegen:test
+          :mcf-jit-runtime:test :datapack-turbo-common:test
+          :datapack-turbo:chiseledTest :fabric:chiseledTest
+          :datapack-turbo:chiseledRemapJar :fabric:chiseledRemapJar
 
-      - name: Run full unit test suite & build all 10 remapped Fabric JARs (MC 1.20.1, 1.21.1, 1.21.4, 1.21.8, 1.21.11)
-        run: >
-          ./gradlew
-          :mcf-ir:test :mcf-jit-codegen:test
-          :datapack-turbo-1.20.1:test :fabric-1.20.1:test
-          chiseledTest
-          :datapack-turbo-1.20.1:remapJar :fabric-1.20.1:remapJar
-          chiseledRemapJar
-
-      - name: Verify all 10 remapped production JARs
+      - name: Verify 5 zero-MC core JARs & 8 MC 1.21.x production remapped JARs
         run: |
-          set -euo pipefail
-          COUNT=0
-          for f in \
-            datapack-turbo-1.20.1/build/libs/datapack-turbo-1.20.1-*.jar \
-            fabric-1.20.1/build/libs/mcf-jit-fabric-1.20.1-*.jar \
-            datapack-turbo/versions/*/build/libs/datapack-turbo-*.jar \
-            fabric/versions/*/build/libs/mcf-jit-fabric-*.jar
-          do
-            case "$f" in
-              *-sources.jar|*-dev.jar) continue ;;
-            esac
-            ls -lh "$f"
-            COUNT=$((COUNT + 1))
-          done
-          echo "Verified ${COUNT} production remapped JARs."
-          test "${COUNT}" -eq 10
+          python3 - <<'PY'
+          import hashlib, os, zipfile
 
-      - name: Upload all 10 built mod JARs
+          for core in ["mcf-ir", "mcf-brigadier-frontend", "mcf-jit-codegen", "mcf-jit-runtime", "datapack-turbo-common"]:
+              libs = f"{core}/build/libs"
+              jars = [os.path.join(libs, f) for f in sorted(os.listdir(libs)) if f.endswith(".jar") and not f.endswith(("-sources.jar", "-dev.jar"))]
+              assert jars, f"No JAR found for {core}"
+              with zipfile.ZipFile(jars[-1]) as zf:
+                  for n in zf.namelist():
+                      if n.endswith(".class"):
+                          assert b"net/minecraft/" not in zf.read(n), f"MC reference leaked into {jars[-1]}:{n}"
+
+          versions = ["1.21.1", "1.21.4", "1.21.8", "1.21.11"]
+          count = 0
+          for v in versions:
+              turbo_dir = f"datapack-turbo/versions/{v}/build/libs"
+              fab_dir = f"fabric/versions/{v}/build/libs"
+              turbo = [
+                  os.path.join(turbo_dir, f) for f in sorted(os.listdir(turbo_dir))
+                  if f.startswith(f"datapack-turbo-{v}-") and f.endswith(".jar")
+                  and not f.endswith(("-sources.jar", "-dev.jar"))
+              ]
+              fab = [
+                  os.path.join(fab_dir, f) for f in sorted(os.listdir(fab_dir))
+                  if f.startswith(f"mcf-jit-fabric-{v}-") and f.endswith(".jar")
+                  and not f.endswith(("-sources.jar", "-dev.jar"))
+              ]
+              assert len(turbo) == 1 and len(fab) == 1, f"Expected 1 JAR each for {v}: {turbo} {fab}"
+              t_path, f_path = turbo[0], fab[0]
+              with zipfile.ZipFile(t_path) as zt:
+                  jit_cls = [n for n in zt.namelist() if ("com/mcfjit/ir/" in n or "com/mcfjit/jit/" in n) and n.endswith(".class")]
+                  assert not jit_cls, f"JIT classes found in standalone turbo JAR {t_path}: {jit_cls}"
+                  for n in zt.namelist():
+                      if n.endswith(".class"):
+                          raw = zt.read(n)
+                          assert b"Lorg/spongepowered/asm/mixin/Overwrite;" not in raw, f"@Overwrite found in {t_path}:{n}"
+                          assert b"Lorg/spongepowered/asm/mixin/injection/Redirect;" not in raw, f"@Redirect found in {t_path}:{n}"
+              with zipfile.ZipFile(f_path) as zf:
+                  jij = [n for n in zf.namelist() if n.startswith("META-INF/jars/") and n.endswith(".jar")]
+                  assert len(jij) == 5, f"Expected 5 JiJ jars in {f_path}, got {jij}"
+                  for n in zf.namelist():
+                      if n.endswith(".class"):
+                          raw = zf.read(n)
+                          assert b"Lorg/spongepowered/asm/mixin/Overwrite;" not in raw, f"@Overwrite found in {f_path}:{n}"
+                          assert b"Lorg/spongepowered/asm/mixin/injection/Redirect;" not in raw, f"@Redirect found in {f_path}:{n}"
+              print(f"Verified {v}: {t_path} ({os.path.getsize(t_path)} B) + {f_path} ({os.path.getsize(f_path)} B)")
+              count += 2
+          assert count == 8, f"Expected 8 JARs, got {count}"
+          print("Verified 8 MC 1.21.x production remapped JARs cleanly.")
+          PY
+
+      - name: Upload all 8 built MC 1.21.x mod JARs
         uses: actions/upload-artifact@v4
         with:
-          name: mcf-jit-and-datapack-turbo-all-versions
+          name: mcf-jit-and-datapack-turbo-mc121
           path: |
-            datapack-turbo-1.20.1/build/libs/datapack-turbo-1.20.1-*.jar
-            fabric-1.20.1/build/libs/mcf-jit-fabric-1.20.1-*.jar
             datapack-turbo/versions/*/build/libs/datapack-turbo-*.jar
             fabric/versions/*/build/libs/mcf-jit-fabric-*.jar
             !**/build/libs/*-sources.jar
@@ -96,11 +112,12 @@ jobs:
         working-directory: mc26
         run: >
           ./gradlew
-          :mcf-ir:test :mcf-jit-codegen:test
+          :mcf-ir:test :mcf-brigadier-frontend:test :mcf-jit-codegen:test
+          :mcf-jit-runtime:test :datapack-turbo-common:test
           :datapack-turbo:chiseledTest :fabric:chiseledTest
           :datapack-turbo:chiseledJar :fabric:chiseledJar
 
-      - name: Verify all 6 MC 26.x production JARs (Zero-JIT turbo, bit-identical JiJ, 0 @Overwrite)
+      - name: Verify all 6 MC 26.x production JARs (Zero-JIT turbo, 5 JiJ, 0 @Overwrite/@Redirect)
         run: |
           python3 - <<'PY'
           import hashlib, os, zipfile
@@ -128,16 +145,20 @@ jobs:
                   assert not jit_cls, f"JIT classes found in standalone turbo JAR {t_path}: {jit_cls}"
                   for n in zt.namelist():
                       if n.endswith(".class"):
-                          assert b"Lorg/spongepowered/asm/mixin/Overwrite;" not in zt.read(n), f"@Overwrite found in {t_path}:{n}"
+                          raw = zt.read(n)
+                          assert b"Lorg/spongepowered/asm/mixin/Overwrite;" not in raw, f"@Overwrite found in {t_path}:{n}"
+                          assert b"Lorg/spongepowered/asm/mixin/injection/Redirect;" not in raw, f"@Redirect found in {t_path}:{n}"
               with zipfile.ZipFile(f_path) as zf:
+                  jij = [n for n in zf.namelist() if n.startswith("META-INF/jars/") and n.endswith(".jar")]
+                  assert len(jij) == 5, f"Expected 5 JiJ jars in {f_path}, got {jij}"
                   jij_name = f"META-INF/jars/{os.path.basename(t_path)}"
                   assert jij_name in zf.namelist(), f"Missing JiJ {jij_name} in {f_path}"
                   assert hashlib.sha256(zf.read(jij_name)).hexdigest() == t_sha, f"JiJ SHA mismatch in {f_path}"
-                  assert any(n.startswith("META-INF/jars/mcf-ir-") for n in zf.namelist()), f"Missing mcf-ir JiJ in {f_path}"
-                  assert any(n.startswith("META-INF/jars/mcf-jit-codegen-") for n in zf.namelist()), f"Missing mcf-jit-codegen JiJ in {f_path}"
                   for n in zf.namelist():
                       if n.endswith(".class"):
-                          assert b"Lorg/spongepowered/asm/mixin/Overwrite;" not in zf.read(n), f"@Overwrite found in {f_path}:{n}"
+                          raw = zf.read(n)
+                          assert b"Lorg/spongepowered/asm/mixin/Overwrite;" not in raw, f"@Overwrite found in {f_path}:{n}"
+                          assert b"Lorg/spongepowered/asm/mixin/injection/Redirect;" not in raw, f"@Redirect found in {f_path}:{n}"
               print(f"Verified {v}: {t_path} ({os.path.getsize(t_path)} B) + {f_path} ({os.path.getsize(f_path)} B)")
               count += 2
           assert count == 6, f"Expected 6 JARs, got {count}"

@@ -14,9 +14,15 @@ plugins {
 rootProject.name = "mcf-jit-mc26"
 
 include(":mcf-ir")
+include(":mcf-brigadier-frontend")
 include(":mcf-jit-codegen")
+include(":mcf-jit-runtime")
+include(":datapack-turbo-common")
 project(":mcf-ir").projectDir = file("../mcf-ir")
+project(":mcf-brigadier-frontend").projectDir = file("../mcf-brigadier-frontend")
 project(":mcf-jit-codegen").projectDir = file("../mcf-jit-codegen")
+project(":mcf-jit-runtime").projectDir = file("../mcf-jit-runtime")
+project(":datapack-turbo-common").projectDir = file("../datapack-turbo-common")
 
 include(":datapack-turbo")
 include(":fabric")

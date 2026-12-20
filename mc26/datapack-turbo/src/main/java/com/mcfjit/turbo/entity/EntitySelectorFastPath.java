@@ -1,8 +1,10 @@
 package com.mcfjit.turbo.entity;
 
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 //? if >=26.3 {
@@ -20,15 +22,25 @@ import java.util.function.Predicate;
 /**
  * Pure-mechanism fast path for {@link net.minecraft.commands.arguments.selector.EntitySelector#addEntities}.
  * <p>
+ * <b>Iteration-order contract ({@code ORDER_ARBITRARY})</b>:
+ * When {@code EntitySelector} uses an explicit sort ({@code nearest}, {@code furthest}, {@code random}),
+ * Vanilla passes {@code limit = Integer.MAX_VALUE} so every matching entity is collected before
+ * {@code sortAndLimit} establishes the exact deterministic/random order. When {@code sort=arbitrary}
+ * ({@link net.minecraft.commands.arguments.selector.EntitySelector#ORDER_ARBITRARY}), Vanilla
+ * defines iteration order as implementation-defined (chunk-section storage order in Vanilla vs.
+ * deterministic insertion order per tag/type bucket here), which preserves the {@code ORDER_ARBITRARY}
+ * contract cleanly across {@code tag=}, {@code type=}, and {@code type=#tag} buckets.
+ * <p>
  * Applies a smart spatial-vs-index heuristic:
  * <ul>
- *     <li>If positive {@code tag=} constraints exist and the smallest bucket is empty, short-circuits in O(1).</li>
- *     <li>If an AABB is present and NO positive {@code tag=} exists (only {@code type=}), delegates to
- *         Vanilla spatial chunk-section lookup whenever the {@code byType} bucket exceeds 32 entities.</li>
+ *     <li>If positive {@code tag=}, {@code type=}, or {@code type=#tag} constraints exist and the
+ *         smallest candidate bucket is empty, short-circuits in O(1).</li>
+ *     <li>If an AABB is present and NO positive {@code tag=} exists (only {@code type=} or {@code type=#tag}),
+ *         delegates to Vanilla spatial chunk-section lookup whenever the candidate bucket exceeds 32 entities.</li>
  *     <li>If an AABB is present with positive {@code tag=} constraints, uses the indexed bucket unless
  *         the bucket is huge ({@code > 256}) and the AABB is a tiny local box.</li>
- *     <li>If an AABB is present and {@link EntityType#ENDER_DRAGON} is alive in the level while the
- *         selector could match {@code EnderDragonPart}s, conservatively defers to Vanilla so multipart
+ *     <li>If an AABB is present and {@code ENDER_DRAGON} is alive in the level while the selector
+ *         could match {@code EnderDragonPart}s, conservatively defers to Vanilla so multipart
  *         sub-entity semantics remain 100% bit-exact.</li>
  * </ul>
  */
@@ -42,10 +54,7 @@ public final class EntitySelectorFastPath {
     }
 
     /**
-     * Attempts to satisfy {@code EntitySelector.addEntities} using the live secondary index.
-     *
-     * @return {@code true} if handled (caller must cancel Vanilla method),
-     *         {@code false} if caller should fall through to Vanilla.
+     * Backward-compatible overload without {@code type=#tag} constraints.
      */
     public static boolean tryAddEntities(
             List<Entity> result,
@@ -57,7 +66,28 @@ public final class EntitySelectorFastPath {
             @Nullable Set<String> positiveTags,
             int limit
     ) {
-        if (!TurboConfig.entityIndexEnabled) {
+        return tryAddEntities(result, level, aabb, predicate, typeTest, null, singlePositiveTag, positiveTags, limit);
+    }
+
+    /**
+     * Attempts to satisfy {@code EntitySelector.addEntities} using the live secondary index,
+     * supporting positive {@code type=}, {@code type=#tag}, and {@code tag=} constraints.
+     *
+     * @return {@code true} if handled (caller must cancel Vanilla method),
+     *         {@code false} if caller should fall through to Vanilla.
+     */
+    public static boolean tryAddEntities(
+            List<Entity> result,
+            ServerLevel level,
+            @Nullable AABB aabb,
+            Predicate<Entity> predicate,
+            EntityTypeTest<Entity, ?> typeTest,
+            @Nullable List<TagKey<EntityType<?>>> positiveTypeTags,
+            @Nullable String singlePositiveTag,
+            @Nullable Set<String> positiveTags,
+            int limit
+    ) {
+        if (!TurboConfig.isEntityIndexEnabled(TurboServerAccess.serverOf(level))) {
             return false;
         }
         if (!(level instanceof IndexedServerLevel indexedLevel)) {
@@ -70,7 +100,8 @@ public final class EntitySelectorFastPath {
 
         EntityType<?> positiveType = (typeTest instanceof EntityType<?> et) ? et : null;
         boolean hasPositiveTags = singlePositiveTag != null || (positiveTags != null && !positiveTags.isEmpty());
-        if (!hasPositiveTags && positiveType == null) {
+        boolean hasPositiveTypeTags = positiveTypeTags != null && !positiveTypeTags.isEmpty();
+        if (!hasPositiveTags && positiveType == null && !hasPositiveTypeTags) {
             return false;
         }
 
@@ -89,9 +120,17 @@ public final class EntitySelectorFastPath {
             return false;
         }
 
-        Collection<Entity> bucket = (positiveTags != null && !positiveTags.isEmpty())
-                ? index.smallestCandidateBucket(positiveType, positiveTags)
-                : index.smallestCandidateBucketSingleTag(positiveType, singlePositiveTag);
+        Collection<Entity> bucket;
+        if (hasPositiveTypeTags && positiveType == null) {
+            Set<String> tagsSet = (positiveTags != null && !positiveTags.isEmpty())
+                    ? positiveTags
+                    : (singlePositiveTag != null ? Set.of(singlePositiveTag) : null);
+            bucket = index.smallestCandidateBucket(null, positiveTypeTags, tagsSet);
+        } else if (positiveTags != null && !positiveTags.isEmpty()) {
+            bucket = index.smallestCandidateBucket(positiveType, positiveTags);
+        } else {
+            bucket = index.smallestCandidateBucketSingleTag(positiveType, singlePositiveTag);
+        }
         if (bucket == null) {
             return false;
         }

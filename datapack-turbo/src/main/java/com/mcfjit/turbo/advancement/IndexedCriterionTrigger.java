@@ -19,4 +19,9 @@ public interface IndexedCriterionTrigger<T extends SimpleCriterionTrigger.Simple
     void dpturbo$setTriggerIndex(TriggerIndex<T> index);
 
     Map<PlayerAdvancements, Set<CriterionTrigger.Listener<T>>> dpturbo$getPlayersMap();
+
+    default int dpturbo$listenerCount(PlayerAdvancements playerAdvancements) {
+        Set<CriterionTrigger.Listener<T>> set = dpturbo$getPlayersMap().get(playerAdvancements);
+        return set == null ? 0 : set.size();
+    }
 }

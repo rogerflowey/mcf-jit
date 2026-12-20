@@ -473,6 +473,22 @@ public final class MockEntity {
         return MockWorld.readPath(customData, path);
     }
 
+    /** Counts exact Vanilla {@code NbtPath.countMatching} matches against this entity's canonical fields or custom NBT. */
+    public int countEntityPath(com.mcfjit.ir.model.CompiledPath path) {
+        if (path == null || path.isEmpty()) return 1;
+        List<com.mcfjit.ir.model.CompiledPath.PathSegment> segs = path.segments();
+        if (segs.get(0) instanceof com.mcfjit.ir.model.CompiledPath.PathSegment.FieldKey fk) {
+            EntityFieldId topField = EntityFieldId.fromNbtPath(fk.key());
+            if (topField != null && topField != EntityFieldId.CUSTOM_DATA && topField != EntityFieldId.CUSTOM_MERGE) {
+                NbtValue topVal = readEntityPath(new com.mcfjit.ir.model.CompiledPath(List.of(segs.get(0)), fk.key()));
+                if (topVal != null) {
+                    return MockWorld.countPathMatches(topVal, segs.subList(1, segs.size()));
+                }
+            }
+        }
+        return MockWorld.countPathMatches(customData, path);
+    }
+
     public void writeFieldUnchecked(EntityFieldId field, Object value) {
         switch (field) {
             case POS_XYZ -> {

@@ -55,6 +55,7 @@ public final class OpDesc {
     private final OpCategory category;
     private final ValueType returnType;
     private final List<ArgKind> argKinds;
+    private final int metadataArgCount;
     private final boolean needsState;
     private final boolean needsLevel;
     private final boolean needsExecutor;
@@ -84,10 +85,37 @@ public final class OpDesc {
             String abiMethodName,
             EffectFn effectFn
     ) {
+        this(name, category, returnType, argKinds, 0,
+                needsState, needsLevel, needsExecutor, needsPos, needsMacroContext,
+                materializeCtx, countsQuota, producesResult, queryCost, abiMethodName, effectFn);
+    }
+
+    public OpDesc(
+            String name,
+            OpCategory category,
+            ValueType returnType,
+            List<ArgKind> argKinds,
+            int metadataArgCount,
+            boolean needsState,
+            boolean needsLevel,
+            boolean needsExecutor,
+            boolean needsPos,
+            boolean needsMacroContext,
+            boolean materializeCtx,
+            boolean countsQuota,
+            boolean producesResult,
+            int queryCost,
+            String abiMethodName,
+            EffectFn effectFn
+    ) {
         this.name = Objects.requireNonNull(name, "name");
         this.category = Objects.requireNonNull(category, "category");
         this.returnType = Objects.requireNonNull(returnType, "returnType");
         this.argKinds = List.copyOf(Objects.requireNonNull(argKinds, "argKinds"));
+        if (metadataArgCount < 0) {
+            throw new IllegalArgumentException("metadataArgCount must be >= 0: " + metadataArgCount);
+        }
+        this.metadataArgCount = metadataArgCount;
         this.needsState = needsState;
         this.needsLevel = needsLevel;
         this.needsExecutor = needsExecutor;
@@ -105,6 +133,11 @@ public final class OpDesc {
     public OpCategory category() { return category; }
     public ValueType returnType() { return returnType; }
     public List<ArgKind> argKinds() { return argKinds; }
+    /** Number of optional trailing IR-only metadata arguments (not emitted to the runtime ABI call). */
+    public int metadataArgCount() { return metadataArgCount; }
+    public int minArgCount() { return argKinds.size(); }
+    public int maxArgCount() { return argKinds.size() + metadataArgCount; }
+    public boolean acceptsArgCount(int count) { return count >= argKinds.size() && count <= argKinds.size() + metadataArgCount; }
     public boolean needsState() { return needsState; }
     public boolean needsLevel() { return needsLevel; }
     public boolean needsExecutor() { return needsExecutor; }
@@ -160,6 +193,7 @@ public final class OpDesc {
         private OpCategory category = OpCategory.ACTION;
         private ValueType returnType = ValueType.VOID;
         private List<ArgKind> argKinds = List.of();
+        private int metadataArgCount = 0;
         private boolean needsState = false;
         private boolean needsLevel = false;
         private boolean needsExecutor = false;
@@ -179,6 +213,7 @@ public final class OpDesc {
         public Builder category(OpCategory c) { this.category = c; return this; }
         public Builder returnType(ValueType t) { this.returnType = t; return this; }
         public Builder argKinds(ArgKind... kinds) { this.argKinds = List.of(kinds); return this; }
+        public Builder metadataArgCount(int count) { this.metadataArgCount = count; return this; }
         public Builder needsState(boolean v) { this.needsState = v; return this; }
         public Builder needsLevel(boolean v) { this.needsLevel = v; return this; }
         public Builder needsExecutor(boolean v) { this.needsExecutor = v; return this; }
@@ -192,7 +227,7 @@ public final class OpDesc {
         public Builder effectFn(EffectFn fn) { this.effectFn = fn; return this; }
 
         public OpDesc build() {
-            return new OpDesc(name, category, returnType, argKinds,
+            return new OpDesc(name, category, returnType, argKinds, metadataArgCount,
                     needsState, needsLevel, needsExecutor, needsPos, needsMacroContext,
                     materializeCtx, countsQuota, producesResult, queryCost, abiMethodName, effectFn);
         }

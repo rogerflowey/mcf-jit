@@ -9,8 +9,22 @@ import com.mcfjit.ir.model.AnchorKind;
  */
 public final class JitExecState {
 
+    /**
+     * Default safe JVM call-stack depth before non-tail function calls trampoline onto
+     * the shared heap-backed execution queue (ADR-3), eliminating {@link StackOverflowError}
+     * up to the full 65,536 command quota.
+     */
+    public static final int DEFAULT_SAFE_STACK_DEPTH = 256;
+
     public int remainingQuota;
     public int remainingForks;
+    /** Read-only per-chain fork cap matching Vanilla {@code BuildContexts} (ADR-3). */
+    public int forkLimit;
+    /** Current JVM call-stack depth for non-tail function calls (ADR-3). */
+    public int callDepth;
+    /** Configurable safe JVM stack depth threshold (defaults to {@link #DEFAULT_SAFE_STACK_DEPTH}). */
+    public int safeStackDepth = DEFAULT_SAFE_STACK_DEPTH;
+
     public int returnValue;
     public boolean returnSuccess;
     public boolean hasReturned;
@@ -30,8 +44,20 @@ public final class JitExecState {
     public int matAnchor;
     public String matDimension;
 
-    /** Optional host reference (e.g. TieredJitEngine / ServerJitManager) for predicates and dynamic macros. */
+    /** Optional host reference (e.g. TieredCallSiteRuntime / TieredJitEngine) for predicates and dynamic macros. */
     public Object runtimeHost;
+
+    // ADR-2 / ADR-3 / ADR-8 zero-hot-path-cost adapter slots (never passed in hot method signatures)
+    /** Original entry {@code CommandSourceStack} template preserving permissions, sender, and silent flag. */
+    public Object baseSource;
+    /** Borrowed or lazily-pooled shared Vanilla {@code ExecutionContext} (or test heap-queue handler). */
+    public Object executionContext;
+    /** Optional {@code LootContext} passthrough for {@code PredicateFastPathSpi} mixed partial-native leaves. */
+    public Object lootContext;
+    /** Adapter-owned reusable zero-allocation {@code CommandResultCallback} slot. */
+    public Object reusableResultCallback;
+    /** Adapter-owned reusable zero-allocation {@code Frame.FrameControl} slot. */
+    public Object reusableFrameControl;
 
     // Intra-LevelChunkSection 16^3 block lookup cache (MC-version-independent Object ref, invalidated per reset & world barrier)
     public Object cachedChunkLevel;
@@ -76,6 +102,11 @@ public final class JitExecState {
     public void reset(int maxQuota, int maxForks, boolean strictQuota) {
         this.remainingQuota = maxQuota;
         this.remainingForks = maxForks;
+        this.forkLimit = maxForks;
+        this.callDepth = 0;
+        if (this.safeStackDepth <= 0) {
+            this.safeStackDepth = DEFAULT_SAFE_STACK_DEPTH;
+        }
         this.returnValue = 0;
         this.returnSuccess = false;
         this.hasReturned = false;
@@ -91,6 +122,48 @@ public final class JitExecState {
         this.matLevel = null;
         this.matAnchor = AnchorKind.FEET.flagBit();
         this.matDimension = "minecraft:overworld";
+        invalidateBlockCache();
+        invalidateCssCache();
+    }
+
+    /**
+     * Nulls ALL object references and resets all transient state so pooled {@link JitExecState}
+     * instances NEVER retain {@code ServerLevel}, {@code Entity}, {@code CommandSourceStack},
+     * {@code ExecutionContext}, {@code LootContext}, or runtime host references between top-level calls (ADR-7).
+     */
+    public void scrub() {
+        this.remainingQuota = 0;
+        this.remainingForks = 0;
+        this.forkLimit = 0;
+        this.callDepth = 0;
+        this.safeStackDepth = DEFAULT_SAFE_STACK_DEPTH;
+        this.returnValue = 0;
+        this.returnSuccess = false;
+        this.hasReturned = false;
+        this.strictQuota = false;
+        this.lastResult = 0;
+        this.lastSuccess = false;
+        this.matX = 0;
+        this.matY = 0;
+        this.matZ = 0;
+        this.matYaw = 0;
+        this.matPitch = 0;
+        this.matExecutor = null;
+        this.matLevel = null;
+        this.matAnchor = AnchorKind.FEET.flagBit();
+        this.matDimension = "minecraft:overworld";
+        this.runtimeHost = null;
+        this.baseSource = null;
+        this.executionContext = null;
+        this.lootContext = null;
+        this.reusableResultCallback = null;
+        this.reusableFrameControl = null;
+        this.cachedCssX = 0;
+        this.cachedCssY = 0;
+        this.cachedCssZ = 0;
+        this.cachedCssYaw = 0;
+        this.cachedCssPitch = 0;
+        this.cachedCssAnchor = 0;
         invalidateBlockCache();
         invalidateCssCache();
     }

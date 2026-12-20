@@ -1,5 +1,8 @@
 package com.mcfjit.fabric12111;
 
+import com.google.gson.JsonElement;
+import com.mcfjit.frontend.FrontendOps;
+import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
@@ -19,14 +22,15 @@ import net.minecraft.world.level.storage.loot.predicates.WeatherCheck;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Verifies Stage B {@link PredicateFastPathSpi} wiring, {@link McfJitPredicateFastPathProvider}
- * codec encoding + conservative fallback + reload clearing, and {@link PredicateRuntimeBridge}
- * selector predicate parsing in {@code :fabric-1.21.11}.
+ * Verifies ADR-8 {@link PredicateFastPathSpi} wiring, server-scoped {@link McfJitPredicateFastPathProvider}
+ * Gson-native lowering + compile-time residual decoding + reload clearing, and
+ * {@link PredicateRuntimeBridge} selector predicate parsing across all MC 1.21.x targets.
  */
 class PredicateFastPathIntegrationTest {
 
@@ -34,6 +38,7 @@ class PredicateFastPathIntegrationTest {
     static void bootstrapMinecraftRegistries() {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+        FrontendOps.ensureRegistered();
     }
 
     @Test
@@ -44,7 +49,6 @@ class PredicateFastPathIntegrationTest {
         PredicateFastPathSpi.register(provider);
         try {
             assertTrue(PredicateFastPathSpi.hasEvaluators());
-            // Null condition/context safely returns null (no NPE, falls back to Vanilla)
             assertNull(PredicateFastPathSpi.tryEvaluate(null, null));
             assertEquals(0, provider.cacheSize());
 
@@ -56,18 +60,18 @@ class PredicateFastPathIntegrationTest {
             PredicateFastPathSpi.unregister(provider);
         }
 
-        // Also verify Mc12111RuntimeOps.clearCaches() clears the singleton SPI provider & PredicateRuntimeBridge!
-        long singletonClearsBefore = McfJitPredicateFastPathProvider.INSTANCE.reloadClearCount();
-        Mc12111RuntimeOps.clearCaches();
-        assertEquals(singletonClearsBefore + 1, McfJitPredicateFastPathProvider.INSTANCE.reloadClearCount());
-        assertEquals(0, PredicateRuntimeBridge.compiledSelectorPredicateCount());
+        // Stateless SPI_DISPATCHER safely returns null for null args without touching any global state
+        assertNull(McfJitPredicateFastPathProvider.SPI_DISPATCHER.tryEvaluate(null, null));
     }
 
     @Test
-    void encodesRealMc12111ConditionsLowersAndCompilesWithCheckClassAdapterClean() {
+    void encodesRealMcConditionsLowersViaJsonPredicateLowererAndCompilesCleanly() {
         PredicateBytecodeCompiler compiler = new PredicateBytecodeCompiler(ServerJitManager.ABI);
+        Mc121ArgUnpacker unpacker = new Mc121ArgUnpacker(JsonOps.INSTANCE);
+        JsonPredicateLowerer.Options lootOpts = new JsonPredicateLowerer.Options(
+                null, Map.of(), PredicateLowerer.ContextMode.LOOT_CONTEXT, unpacker::decodeResidualPredicate);
 
-        // 1. Supported deterministic composite condition (WeatherCheck + TimeCheck + Inverted)
+        // 1. Fully native composite condition (WeatherCheck + TimeCheck + Inverted)
         LootItemCondition weatherRain = new WeatherCheck(Optional.of(true), Optional.of(false));
         LootItemCondition timeDay = new TimeCheck(Optional.of(24000L), IntRange.range(0, 12000));
         LootItemCondition composite = AllOfCondition.allOf(
@@ -75,37 +79,54 @@ class PredicateFastPathIntegrationTest {
                 () -> InvertedLootItemCondition.invert(() -> timeDay).build()
         ).build();
 
-        String json = McfJitPredicateFastPathProvider.encodeConditionToJson(composite, JsonOps.INSTANCE);
-        assertNotNull(json, "DIRECT_CODEC must encode WeatherCheck+TimeCheck composite to JSON");
+        JsonElement jsonEl = McfJitPredicateFastPathProvider.encodeConditionToJsonElement(composite, JsonOps.INSTANCE);
+        assertNotNull(jsonEl, "DIRECT_CODEC must encode WeatherCheck+TimeCheck composite to JsonElement");
 
-        PredicateLowerer.LowerResult lr = PredicateLowerer.lowerInline(
-                json, null, java.util.Map.of(), PredicateLowerer.ContextMode.LOOT_CONTEXT);
+        PredicateLowerer.LowerResult lr = JsonPredicateLowerer.DEFAULT.lower(jsonEl, composite, null, lootOpts);
         assertTrue(lr.fullyNative(), "Expected WeatherCheck+TimeCheck composite to lower 100% natively");
         assertFalse(lr.usesRng());
         assertFalse(lr.usesNonThisEntity());
+        assertFalse(McfJitPredicateFastPathProvider.exprNeedsOriginNatively(lr.expr()));
 
         PredicateBytecodeCompiler.CompiledPredicateArtifact art = compiler.compile("mc_composite", lr.expr());
         assertDoesNotThrow(() -> HiddenClassLoader.verifyBytecode(art.bytecode()),
-                "Generated MC 1.21.11 predicate hidden class MUST pass ASM CheckClassAdapter!");
+                "Generated MC 1.21.x predicate hidden class MUST pass ASM CheckClassAdapter!");
         HiddenClassLoader.LoadedClass loaded = HiddenClassLoader.defineHidden(
                 art.bytecode(), art.constPool(), art.entryMethodName(), compiler.predicateMethodType());
         assertNotNull(loaded.entryHandle());
 
-        // 2. Conservative rejection: RNG condition (`random_chance`) marks usesRng=true (rejected by SPI!)
+        // 2. Standalone RNG condition (`random_chance`) in LOOT_CONTEXT mode -> 0 native leaves, pre-decoded residual!
         LootItemCondition rngCond = LootItemRandomChanceCondition.randomChance(0.25f).build();
-        String rngJson = McfJitPredicateFastPathProvider.encodeConditionToJson(rngCond, JsonOps.INSTANCE);
-        assertNotNull(rngJson);
-        PredicateLowerer.LowerResult rngLr = PredicateLowerer.lowerInline(
-                rngJson, null, java.util.Map.of(), PredicateLowerer.ContextMode.LOOT_CONTEXT);
-        assertTrue(rngLr.usesRng(), "random_chance MUST set usesRng=true so SPI falls back conservatively");
+        JsonElement rngEl = McfJitPredicateFastPathProvider.encodeConditionToJsonElement(rngCond, JsonOps.INSTANCE);
+        assertNotNull(rngEl);
+        PredicateLowerer.LowerResult rngLr = JsonPredicateLowerer.DEFAULT.lower(rngEl, rngCond, null, lootOpts);
+        assertTrue(rngLr.usesRng(), "random_chance MUST mark usesRng=true");
+        assertEquals(0, rngLr.nativeLeafCount(), "Standalone random_chance has 0 native leaves in LOOT_CONTEXT");
+        assertFalse(rngLr.fullyNative());
 
-        // 3. Conservative rejection: unsupported condition (`killed_by_player`) marks fullyNative=false!
+        // 3. Mixed partial-native predicate: AllOf(WeatherCheck, RandomChance) -> native weather check +
+        //    compile-time pre-decoded LootItemCondition residual leaf, needsOriginForNative=false!
+        LootItemCondition mixed = AllOfCondition.allOf(() -> weatherRain, () -> rngCond).build();
+        JsonElement mixedEl = McfJitPredicateFastPathProvider.encodeConditionToJsonElement(mixed, JsonOps.INSTANCE);
+        assertNotNull(mixedEl);
+        PredicateLowerer.LowerResult mixedLr = JsonPredicateLowerer.DEFAULT.lower(mixedEl, mixed, null, lootOpts);
+        assertFalse(mixedLr.fullyNative());
+        assertEquals(1, mixedLr.nativeLeafCount(), "WeatherCheck must lower natively");
+        assertEquals(1, mixedLr.fallbackLeafCount(), "RandomChance must lower to pre-decoded residual leaf");
+        assertFalse(McfJitPredicateFastPathProvider.exprNeedsOriginNatively(mixedLr.expr()),
+                "Residual leaf uses state.lootContext and must NOT force native ORIGIN requirement!");
+
+        PredicateBytecodeCompiler.CompiledPredicateArtifact mixedArt = compiler.compile("mc_mixed", mixedLr.expr());
+        assertDoesNotThrow(() -> HiddenClassLoader.verifyBytecode(mixedArt.bytecode()),
+                "Mixed partial-native predicate with EVAL_DECODED_PREDICATE MUST pass ASM CheckClassAdapter!");
+
+        // 4. Pure residual unsupported condition (`killed_by_player`) -> 0 native leaves!
         LootItemCondition killedCond = LootItemKilledByPlayerCondition.killedByPlayer().build();
-        String killedJson = McfJitPredicateFastPathProvider.encodeConditionToJson(killedCond, JsonOps.INSTANCE);
-        assertNotNull(killedJson);
-        PredicateLowerer.LowerResult killedLr = PredicateLowerer.lowerInline(
-                killedJson, null, java.util.Map.of(), PredicateLowerer.ContextMode.LOOT_CONTEXT);
-        assertFalse(killedLr.fullyNative(), "killed_by_player MUST lower with fallbackLeafCount > 0");
+        JsonElement killedEl = McfJitPredicateFastPathProvider.encodeConditionToJsonElement(killedCond, JsonOps.INSTANCE);
+        assertNotNull(killedEl);
+        PredicateLowerer.LowerResult killedLr = JsonPredicateLowerer.DEFAULT.lower(killedEl, killedCond, null, lootOpts);
+        assertFalse(killedLr.fullyNative());
+        assertEquals(0, killedLr.nativeLeafCount());
     }
 
     @Test

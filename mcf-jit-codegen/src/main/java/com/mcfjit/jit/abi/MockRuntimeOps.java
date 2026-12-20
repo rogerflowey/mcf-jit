@@ -123,6 +123,32 @@ public final class MockRuntimeOps {
         return 0;
     }
 
+    public static boolean hasSelectedScore(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object selectorPlanObj,
+            String objective
+    ) {
+        if (level == null || !(selectorPlanObj instanceof SelectorPlan plan)) return false;
+        List<MockEntity> entities = level.selectEntities(plan, exec, x, y, z, true);
+        if (entities.size() != 1) return false;
+        return hasEntityScore(level, entities.get(0), objective);
+    }
+
+    public static int getSelectedScore(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object selectorPlanObj,
+            String objective
+    ) {
+        if (level == null || !(selectorPlanObj instanceof SelectorPlan plan)) return 0;
+        List<MockEntity> entities = level.selectEntities(plan, exec, x, y, z, true);
+        if (entities.size() != 1) return 0;
+        return getEntityScore(level, entities.get(0), objective);
+    }
+
     @SuppressWarnings("unchecked")
     public static void scoreOpComplex(
             JitExecState state,
@@ -597,10 +623,39 @@ public final class MockRuntimeOps {
         return e != null && MockWorld.readPath(e.customData(), (CompiledPath) pathObj) != null;
     }
 
+    public static int entityDataCount(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object entityRefObj,
+            Object compiledPathObj
+    ) {
+        if (level == null || !(entityRefObj instanceof EntityRef ref) || !(compiledPathObj instanceof CompiledPath path)) {
+            return 0;
+        }
+        MockEntity target;
+        if (ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal) {
+            target = exec;
+        } else if (ref instanceof EntityRef.SingleSelector ss) {
+            List<MockEntity> list = level.selectEntities(ss.selector(), exec, x, y, z, false);
+            target = list.size() == 1 ? list.get(0) : null;
+        } else {
+            target = resolveEntityRef(ref, level, exec, x, y, z);
+        }
+        return target == null ? 0 : target.countEntityPath(path);
+    }
+
     // ---- Command Storage & CaptureResult Sink ----
 
     public static boolean storageExists(MockWorld level, Object nsObj, Object pathObj) {
         return level.storagePathExists((ResourceId) nsObj, (CompiledPath) pathObj);
+    }
+
+    public static int storageDataCount(MockWorld level, Object storageIdObj, Object compiledPathObj) {
+        if (level == null || !(storageIdObj instanceof ResourceId ns) || !(compiledPathObj instanceof CompiledPath path)) {
+            return 0;
+        }
+        return level.countStoragePath(ns, path);
     }
 
     @SuppressWarnings("unchecked")
@@ -1604,5 +1659,172 @@ public final class MockRuntimeOps {
 
     public static double dimensionCoordScale(MockWorld level, String fromDim, String toDim) {
         return MockWorld.dimensionCoordScale(fromDim, toDim);
+    }
+
+    // === ADR-2 / ADR-3 / ADR-8 CONTRACT HOOKS ===
+
+    /**
+     * Optional test/runtime handler stored in {@link JitExecState#executionContext} to intercept
+     * ADR-3 stack-depth heap-queue trampoline invocations without static mutable state.
+     */
+    @FunctionalInterface
+    public interface HeapQueueHandler {
+        void invoke(
+                JitExecState state,
+                Object targetObj,
+                MockWorld level,
+                MockEntity exec,
+                double x, double y, double z,
+                float yaw, float pitch,
+                int ctxFlags,
+                String dim,
+                Object[] macroArgs
+        );
+    }
+
+    /**
+     * ADR-3 stack-depth trampoline fallback when {@code state.callDepth >= state.safeStackDepth}.
+     * Dispatches to an installed {@link HeapQueueHandler} in {@code state.executionContext} if present,
+     * or executes via {@link VanillaReferenceInterpreter} against the host's pack without growing the
+     * compiled JVM call stack further.
+     */
+    public static void invokeHeapQueueFallback(
+            JitExecState state,
+            Object targetObj,
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim,
+            Object[] macroArgs
+    ) {
+        if (state.executionContext instanceof HeapQueueHandler handler) {
+            handler.invoke(state, targetObj, level, exec, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+            return;
+        }
+        if (!(state.runtimeHost instanceof TieredJitEngine engine)) {
+            return;
+        }
+        IrPack pack = engine.currentPack();
+        AnchorKind anchor = AnchorKind.fromFlagBit(ctxFlags);
+        VanillaReferenceInterpreter interp = new VanillaReferenceInterpreter(pack);
+        List<ResourceId> targets;
+        Map<String, Object> namedArgs = Map.of();
+        if (targetObj instanceof Callee.Direct d) {
+            targets = List.of(d.target());
+        } else if (targetObj instanceof Callee.Tag t) {
+            targets = pack.tagTargets(t.tagId());
+        } else if (targetObj instanceof Callee.ParamMacro pm) {
+            targets = List.of(pm.target());
+            IrFunction fn = pack.function(pm.target());
+            if (fn != null && macroArgs != null) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                for (int i = 0; i < fn.params().size() && i < macroArgs.length; i++) {
+                    m.put(fn.params().get(i).name(), macroArgs[i]);
+                }
+                namedArgs = m;
+            }
+        } else if (targetObj instanceof ResourceId rid) {
+            targets = List.of(rid);
+        } else {
+            return;
+        }
+
+        boolean anyReturned = false;
+        boolean lastRetSucc = false;
+        int lastRetVal = 0;
+        for (int i = 0; i < targets.size(); i++) {
+            if (state.remainingQuota <= 0) break;
+            ResourceId tid = targets.get(i);
+            if (pack.function(tid) == null) continue;
+            VanillaReferenceInterpreter.ExecResult res = interp.execute(
+                    tid, level, exec, x, y, z, yaw, pitch, dim, anchor, namedArgs,
+                    new VanillaReferenceInterpreter.ExecConfig(
+                            Math.max(0, state.remainingQuota),
+                            Math.max(0, state.remainingForks)));
+            state.remainingQuota -= res.commandsExecuted();
+            state.remainingForks -= res.forksConsumed();
+            if (res.hasReturned()) {
+                anyReturned = true;
+                lastRetSucc = res.returnSuccess();
+                lastRetVal = res.returnValue();
+            }
+        }
+        state.hasReturned = anyReturned;
+        state.returnSuccess = lastRetSucc;
+        state.returnValue = lastRetVal;
+    }
+
+    /**
+     * ADR-2 pre-parsed Vanilla action execution hook.
+     */
+    @SuppressWarnings("unchecked")
+    public static void invokeVanillaAction(
+            JitExecState state,
+            MockWorld level,
+            Object actionObj,
+            boolean invalidatesBlockCache
+    ) {
+        if (actionObj instanceof java.util.function.BiConsumer<?, ?> bc) {
+            ((java.util.function.BiConsumer<JitExecState, MockWorld>) bc).accept(state, level);
+            if (invalidatesBlockCache) state.invalidateBlockCache();
+            return;
+        }
+        if (actionObj instanceof Runnable r) {
+            r.run();
+            state.lastSuccess = true;
+            state.lastResult = 1;
+            if (invalidatesBlockCache) state.invalidateBlockCache();
+            return;
+        }
+        invokeAnnotatedCommand(state, level, actionObj, invalidatesBlockCache);
+    }
+
+    /**
+     * ADR-2 pre-parsed parameterized template action execution hook.
+     */
+    public static void invokeTemplateAction(
+            JitExecState state,
+            MockWorld level,
+            Object templateObj,
+            boolean invalidatesBlockCache,
+            Object[] macroArgs,
+            Object fnParamNamesObj
+    ) {
+        invokeMacroTemplateLine(state, level, templateObj, List.of(), macroArgs, fnParamNamesObj);
+        if (invalidatesBlockCache) {
+            state.invalidateBlockCache();
+        }
+    }
+
+    /**
+     * ADR-8 compile-time decoded residual predicate evaluation hook (zero re-parsing at runtime).
+     */
+    @SuppressWarnings("unchecked")
+    public static boolean evalDecodedPredicate(
+            JitExecState state,
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            String dim,
+            Object compiledCondition
+    ) {
+        if (compiledCondition == null) return false;
+        if (compiledCondition instanceof Boolean b) return b;
+        if (compiledCondition instanceof java.util.function.Predicate<?> p) {
+            Object arg = state.lootContext != null ? state.lootContext : exec;
+            return ((java.util.function.Predicate<Object>) p).test(arg);
+        }
+        if (compiledCondition instanceof PredExpr pe) {
+            return evalPredInternal(pe, level, exec);
+        }
+        if (compiledCondition instanceof PredicateCacheSlot slot) {
+            return level.evalInlinePredicateFallback(slot.predicateKey(), exec);
+        }
+        if (compiledCondition instanceof String s) {
+            return level.evalInlinePredicateFallback(s, exec);
+        }
+        return false;
     }
 }

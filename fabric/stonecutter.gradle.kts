@@ -5,13 +5,15 @@ plugins {
 stonecutter active "1.21.11" /* [SC] DO NOT EDIT */
 
 stonecutter parameters {
-    replacements.regex(eval(current.version, "<1.21.11")) {
-        replace("net\\.minecraft\\.resources\\.Identifier", "net.minecraft.resources.ResourceLocation")
-        reverse("net\\.minecraft\\.resources\\.ResourceLocation", "net.minecraft.resources.Identifier")
+    // Scoped, exact type/package/descriptor replacements (NO global \bIdentifier\b regex that mangles prose/strings!)
+    replacements.string(eval(current.version, "<1.21.11")) {
+        replace("net.minecraft.resources.Identifier", "net.minecraft.resources.ResourceLocation")
     }
-    replacements.regex(eval(current.version, "<1.21.11")) {
-        replace("\\bIdentifier\\b", "ResourceLocation")
-        reverse("\\bResourceLocation\\b", "Identifier")
+    replacements.string(eval(current.version, "<1.21.11")) {
+        replace("Lnet/minecraft/resources/Identifier;", "Lnet/minecraft/resources/ResourceLocation;")
+    }
+    replacements.string(eval(current.version, "<1.21.11")) {
+        replace("net.minecraft.commands.arguments.IdentifierArgument", "net.minecraft.commands.arguments.ResourceLocationArgument")
     }
     replacements.string(eval(current.version, "<1.21.11")) {
         replace(".dimension().identifier()", ".dimension().location()")

@@ -1,12 +1,19 @@
 package com.mcfjit.fabric12111;
 
 import com.google.gson.JsonElement;
+import com.mcfjit.frontend.FrontendOps;
+import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
+import com.mcfjit.ir.model.Expr;
 import com.mcfjit.ir.model.ObjectiveKind;
+import com.mcfjit.ir.model.OpDesc;
+import com.mcfjit.ir.model.OpRegistry;
 import com.mcfjit.ir.model.ResourceId;
+import com.mcfjit.ir.model.StateLoc;
 import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.PredicateBytecodeCompiler;
+import com.mcfjit.runtime.BoundedLruCache;
 import com.mcfjit.turbo.api.PredicateFastPathSpi;
 import com.mojang.serialization.DataResult;
 import com.mojang.serialization.DynamicOps;
@@ -14,9 +21,9 @@ import com.mojang.serialization.JsonOps;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderGetter;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.storage.loot.LootContext;
@@ -28,34 +35,55 @@ import org.jetbrains.annotations.Nullable;
 import java.lang.invoke.MethodHandle;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
 /**
- * Stage B {@link PredicateFastPathSpi} provider registered by {@code :fabric-1.21.11} into
- * standalone {@code :datapack-turbo-1.21.11} (keeping {@code :datapack-turbo-1.21.11} strictly ZERO-JIT!).
- * <p>
- * Lazily promotes hot {@link LootItemCondition} instances after {@link #DEFAULT_HOT_THRESHOLD} calls
- * (zero {@code /reload} overhead for cold predicates):
- * <ol>
- *   <li>Encodes {@code condition} once via {@link LootItemCondition#DIRECT_CODEC}</li>
- *   <li>Lowers via pure-Java {@link PredicateLowerer} ({@link PredicateLowerer.ContextMode#LOOT_CONTEXT})</li>
- *   <li>Strictly conservative gate: promotes ONLY if {@code fullyNative() && !usesRng && !usesNonThisEntity};
- *       otherwise marks {@code UNSUPPORTED} and falls back cleanly to Vanilla {@code cond.test(ctx)} with zero overhead</li>
- *   <li>Compiles via {@link PredicateBytecodeCompiler} into an unloadable Java 21 hidden-class static predicate</li>
- *   <li>Clears all compiled entries and releases hidden classes cleanly on every {@code /reload} and server shutdown</li>
- * </ol>
+ * Server-scoped ADR-8 {@link PredicateFastPathSpi} provider registered by {@code :fabric} into
+ * standalone {@code :datapack-turbo-common}:
+ * <ul>
+ *   <li><b>Zero static leakage across singleplayer worlds (ADR-7)</b>: each {@link MinecraftServer}
+ *       owns its own {@link McfJitPredicateFastPathProvider} inside {@link ServerJitManager} with
+ *       per-server {@code enabled} flag and bounded {@link BoundedLruCache}.</li>
+ *   <li><b>Unified Gson-native lowering (ADR-8)</b>: encodes {@link LootItemCondition} once via
+ *       {@link LootItemCondition#DIRECT_CODEC} directly to {@link JsonElement} and lowers via
+ *       {@link JsonPredicateLowerer} ({@link PredicateLowerer.ContextMode#LOOT_CONTEXT}).</li>
+ *   <li><b>Mixed partial-native compilation with {@link LootContext} passthrough</b>: residual
+ *       sub-predicates (such as {@code random_chance} or non-{@code this} entity targets) are
+ *       pre-decoded ONCE at compile time into live {@link LootItemCondition} objects embedded in
+ *       {@code ConstantDynamic} and evaluated directly via
+ *       {@link PredicateRuntimeBridge#evalDecodedPredicate} using {@code execState.lootContext},
+ *       preserving custom seeded RNG and all loot parameters bit-for-bit!</li>
+ * </ul>
  */
 public final class McfJitPredicateFastPathProvider implements PredicateFastPathSpi.CompiledEvaluator {
 
     public static final int DEFAULT_HOT_THRESHOLD = 16;
     private static final int MAX_CACHE_ENTRIES = 4096;
 
-    public static final McfJitPredicateFastPathProvider INSTANCE = new McfJitPredicateFastPathProvider();
+    /**
+     * Stateless global SPI dispatcher registered once at mod init; routes EVERY evaluation to the
+     * target {@link MinecraftServer}'s own server-scoped {@link McfJitPredicateFastPathProvider}
+     * (zero cross-server state or singleplayer leakage!).
+     */
+    public static final PredicateFastPathSpi.CompiledEvaluator SPI_DISPATCHER = (condition, context) -> {
+        if (condition == null || context == null) return null;
+        ServerLevel level = context.getLevel();
+        if (level == null) return null;
+        MinecraftServer server = level.getServer();
+        if (server == null) return null;
+        ServerJitManager mgr = ServerJitManager.get(server);
+        if (mgr == null || !mgr.isEnabled()) return null;
+        return mgr.predicateFastPath().tryEvaluate(condition, context);
+    };
 
-    private static final ThreadLocal<JitExecState> TL_STATE = ThreadLocal.withInitial(JitExecState::new);
+    private static final class ThreadSlot {
+        final JitExecState state = new JitExecState();
+        int depth;
+    }
+
+    private static final ThreadLocal<ThreadSlot> TL_STATE = ThreadLocal.withInitial(ThreadSlot::new);
 
     private enum SlotState {
         COLD,
@@ -63,7 +91,7 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
         UNSUPPORTED
     }
 
-    /** Identity-equality key so conditions without structural equals/hashCode (e.g. IntRange) cache safely in O(1). */
+    /** Identity-equality key so conditions without structural equals/hashCode cache safely in O(1). */
     private static final class IdentityKey {
         final LootItemCondition ref;
         final int hash;
@@ -88,12 +116,14 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
         volatile SlotState state = SlotState.COLD;
         final AtomicInteger hits = new AtomicInteger(0);
         volatile HiddenClassLoader.LoadedClass loadedClass;
-        volatile boolean usesOrigin;
+        volatile boolean needsOriginForNative;
         volatile boolean usesThisEntity;
     }
 
+    @Nullable
+    private final ServerJitManager owner;
     private final PredicateBytecodeCompiler compiler;
-    private final ConcurrentHashMap<IdentityKey, ConditionSlot> cache = new ConcurrentHashMap<>();
+    private final BoundedLruCache<IdentityKey, ConditionSlot> cache = new BoundedLruCache<>(MAX_CACHE_ENTRIES);
 
     private volatile boolean enabled = true;
     private volatile int hotThreshold = DEFAULT_HOT_THRESHOLD;
@@ -104,10 +134,15 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     private final AtomicLong reloadClearCount = new AtomicLong(0);
 
     public McfJitPredicateFastPathProvider() {
-        this(new PredicateBytecodeCompiler(ServerJitManager.ABI));
+        this(null, new PredicateBytecodeCompiler(ServerJitManager.ABI));
     }
 
-    public McfJitPredicateFastPathProvider(PredicateBytecodeCompiler compiler) {
+    public McfJitPredicateFastPathProvider(@Nullable ServerJitManager owner) {
+        this(owner, new PredicateBytecodeCompiler(ServerJitManager.ABI));
+    }
+
+    public McfJitPredicateFastPathProvider(@Nullable ServerJitManager owner, PredicateBytecodeCompiler compiler) {
+        this.owner = owner;
         this.compiler = compiler;
     }
 
@@ -121,7 +156,16 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     public long reloadClearCount() { return reloadClearCount.get(); }
     public int cacheSize() { return cache.size(); }
 
-    /** Clears all cached compiled hidden classes and unsupported markers (called on {@code /reload} &amp; stop). */
+    /** Package-private test hook for installing a prebuilt compiled predicate handle. */
+    void installCompiledForTest(LootItemCondition condition, HiddenClassLoader.LoadedClass loaded) {
+        ConditionSlot slot = cache.computeIfAbsent(new IdentityKey(condition), k -> new ConditionSlot());
+        slot.needsOriginForNative = false;
+        slot.usesThisEntity = false;
+        slot.loadedClass = loaded;
+        slot.state = SlotState.COMPILED;
+    }
+
+    /** Clears all cached compiled hidden classes and unsupported markers (called on {@code /reload}, deopt, and stop). */
     public void clearCaches() {
         cache.clear();
         TL_STATE.remove();
@@ -134,17 +178,13 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
         if (!enabled || condition == null || context == null) {
             return null;
         }
-        ServerJitManager activeMgr = ServerJitManager.active();
-        if (activeMgr != null && !activeMgr.isEnabled()) {
+        if (owner != null && !owner.isEnabled()) {
             return null;
         }
         IdentityKey key = new IdentityKey(condition);
-        ConditionSlot slot = cache.get(key);
+        ConditionSlot slot = cache.computeIfAbsent(key, k -> new ConditionSlot());
         if (slot == null) {
-            if (cache.size() >= MAX_CACHE_ENTRIES) {
-                return null;
-            }
-            slot = cache.computeIfAbsent(key, k -> new ConditionSlot());
+            return null;
         }
 
         SlotState st = slot.state;
@@ -173,9 +213,10 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
         HiddenClassLoader.LoadedClass loaded = slot.loadedClass;
         if (loaded == null) return null;
 
-        // Strictly conservative: if predicate reads ORIGIN and LootContext lacks ORIGIN, fall back to Vanilla!
+        // Strictly conservative: if ANY native leaf reads ORIGIN and LootContext lacks ORIGIN, fall back!
+        // Residual leaves (PRED_RESIDUAL_COND) consume state.lootContext directly and do NOT require ORIGIN here.
         double ox = 0.0, oy = 0.0, oz = 0.0;
-        if (slot.usesOrigin) {
+        if (slot.needsOriginForNative) {
             //? if >=1.21.2 {
             Vec3 origin = context.getOptionalParameter(LootContextParams.ORIGIN);
             //? } else {
@@ -197,20 +238,35 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
         if (level == null) {
             return null;
         }
-        String dim = level.dimension().identifier().toString();
-        JitExecState execState = TL_STATE.get();
+        String dim = McIds.dimensionId(level);
+        ThreadSlot tlSlot = TL_STATE.get();
+        JitExecState execState = tlSlot.state;
+        Object prevLootContext = execState.lootContext;
+        Object prevRuntimeHost = execState.runtimeHost;
+        tlSlot.depth++;
+        execState.lootContext = context;
+        execState.runtimeHost = owner;
         try {
             MethodHandle mh = loaded.entryHandle();
             boolean result = (boolean) mh.invoke(execState, level, thisEntity, ox, oy, oz, dim);
             fastPathHits.incrementAndGet();
             return result ? Boolean.TRUE : Boolean.FALSE;
+        } catch (VirtualMachineError vme) {
+            throw vme;
         } catch (Throwable t) {
             slot.state = SlotState.UNSUPPORTED;
             slot.loadedClass = null;
             unsupportedCount.incrementAndGet();
             return null;
         } finally {
-            execState.invalidateBlockCache();
+            tlSlot.depth--;
+            if (tlSlot.depth <= 0) {
+                tlSlot.depth = 0;
+                execState.scrub();
+            } else {
+                execState.lootContext = prevLootContext;
+                execState.runtimeHost = prevRuntimeHost;
+            }
         }
     }
 
@@ -221,35 +277,41 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
                     ? RegistryOps.create(JsonOps.INSTANCE, level.registryAccess())
                     : JsonOps.INSTANCE;
 
-            String encodedJson = encodeConditionToJson(condition, ops);
+            JsonElement encodedJson = encodeConditionToJsonElement(condition, ops);
             if (encodedJson == null) {
                 markUnsupported(slot);
                 return;
             }
 
             HolderGetter.Provider resolverProvider = context.getResolver();
-            ServerJitManager mgr = ServerJitManager.active();
-            Function<String, String> refResolver = idStr -> resolveRefJson(idStr, mgr, resolverProvider, ops);
+            ServerJitManager mgr = owner != null
+                    ? owner
+                    : (level != null ? ServerJitManager.get(level.getServer()) : null);
+            Function<ResourceId, JsonPredicateLowerer.ResolvedPredicate> refResolver =
+                    id -> resolveRefPredicate(id, mgr, resolverProvider, ops);
             Map<String, ObjectiveKind> objKinds = (mgr != null) ? mgr.snapshotObjectiveKindsPublic() : Map.of();
+            Mc121ArgUnpacker unpacker = new Mc121ArgUnpacker(ops);
 
-            PredicateLowerer.LowerResult lr = PredicateLowerer.lowerInline(
-                    encodedJson, refResolver, objKinds, PredicateLowerer.ContextMode.LOOT_CONTEXT);
+            JsonPredicateLowerer.Options opts = new JsonPredicateLowerer.Options(
+                    refResolver, objKinds, PredicateLowerer.ContextMode.LOOT_CONTEXT, unpacker::decodeResidualPredicate);
+            PredicateLowerer.LowerResult lr = JsonPredicateLowerer.DEFAULT.lower(encodedJson, condition, null, opts);
 
-            // Strictly conservative gate:
-            // - Zero fallback leaves (must be 100% natively lowered)
-            // - Zero non-"this" entity references
-            // - Zero RNG (LootTables may use a custom seeded LootContext.getRandom())
-            if (!lr.fullyNative() || lr.usesNonThisEntity() || lr.usesRng()) {
+            // Promote when fully native OR mixed partial-native (at least 1 native leaf short-circuiting residual leaves).
+            // Pure-residual predicates with 0 native leaves stay on Vanilla cond.test(ctx) with zero wrapper overhead!
+            if (!lr.fullyNative() && lr.nativeLeafCount() == 0) {
                 markUnsupported(slot);
                 return;
             }
 
-            HiddenClassLoader.LoadedClass loaded = compiler.compileAndLoad("spi_" + condition.getClass().getSimpleName(), lr.expr());
-            slot.usesOrigin = lr.usesOrigin();
+            HiddenClassLoader.LoadedClass loaded =
+                    compiler.compileAndLoad("spi_" + condition.getClass().getSimpleName(), lr.expr());
+            slot.needsOriginForNative = exprNeedsOriginNatively(lr.expr());
             slot.usesThisEntity = lr.usesThisEntity();
             slot.loadedClass = loaded;
             slot.state = SlotState.COMPILED;
             compiledCount.incrementAndGet();
+        } catch (VirtualMachineError vme) {
+            throw vme;
         } catch (Throwable t) {
             markUnsupported(slot);
         }
@@ -262,34 +324,81 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     }
 
     /**
-     * Encodes a MC 1.21.11 {@link LootItemCondition} into JSON using {@link LootItemCondition#DIRECT_CODEC}.
-     * Package-private for direct unit testing.
+     * Returns {@code true} iff any NATIVE IR node in {@code expr} actually consumes {@code (ox, oy, oz)}.
+     * Residual leaves ({@link FrontendOps#PRED_RESIDUAL_COND}, {@link OpRegistry#PREDICATE_EVAL_REF},
+     * {@link OpRegistry#PREDICATE_EVAL_INLINE}) evaluate directly via {@code state.lootContext} and
+     * do NOT require {@code LootContextParams.ORIGIN} to be pre-extracted.
      */
+    static boolean exprNeedsOriginNatively(@Nullable Expr expr) {
+        if (expr == null) return false;
+        if (expr instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Ctx ctx) {
+            return ctx.slot() == StateLoc.CtxSlot.X
+                    || ctx.slot() == StateLoc.CtxSlot.Y
+                    || ctx.slot() == StateLoc.CtxSlot.Z;
+        }
+        if (expr instanceof Expr.Query q) {
+            OpDesc desc = q.desc();
+            if (desc == FrontendOps.PRED_RESIDUAL_COND
+                    || desc == OpRegistry.PREDICATE_EVAL_REF
+                    || desc == OpRegistry.PREDICATE_EVAL_INLINE) {
+                return false;
+            }
+            if (desc.needsPos()) {
+                return true;
+            }
+            for (Expr arg : q.args()) {
+                if (exprNeedsOriginNatively(arg)) return true;
+            }
+            return false;
+        }
+        if (expr instanceof Expr.Unary u) {
+            return exprNeedsOriginNatively(u.operand());
+        }
+        if (expr instanceof Expr.Binary b) {
+            return exprNeedsOriginNatively(b.lhs()) || exprNeedsOriginNatively(b.rhs());
+        }
+        if (expr instanceof Expr.InRange ir) {
+            return exprNeedsOriginNatively(ir.value());
+        }
+        if (expr instanceof Expr.Vec3 v) {
+            return exprNeedsOriginNatively(v.x())
+                    || exprNeedsOriginNatively(v.y())
+                    || exprNeedsOriginNatively(v.z());
+        }
+        return false;
+    }
+
     @Nullable
-    static String encodeConditionToJson(LootItemCondition condition, DynamicOps<JsonElement> ops) {
+    static JsonElement encodeConditionToJsonElement(LootItemCondition condition, DynamicOps<JsonElement> ops) {
         try {
             DataResult<JsonElement> res = LootItemCondition.DIRECT_CODEC.encodeStart(ops, condition);
-            return res.result().map(JsonElement::toString).orElse(null);
+            return res.result().orElse(null);
         } catch (RuntimeException ex) {
             return null;
         }
     }
 
+    /** Backwards-compatible helper for tests. */
     @Nullable
-    private static String resolveRefJson(
-            String idStr,
+    static String encodeConditionToJson(LootItemCondition condition, DynamicOps<JsonElement> ops) {
+        JsonElement el = encodeConditionToJsonElement(condition, ops);
+        return el != null ? el.toString() : null;
+    }
+
+    @Nullable
+    private static JsonPredicateLowerer.ResolvedPredicate resolveRefPredicate(
+            ResourceId predId,
             @Nullable ServerJitManager mgr,
             @Nullable HolderGetter.Provider resolverProvider,
             DynamicOps<JsonElement> ops
     ) {
         if (mgr != null) {
-            String cached = mgr.resolvePredicateJson(idStr);
+            JsonPredicateLowerer.ResolvedPredicate cached = mgr.resolvePredicate(predId);
             if (cached != null) return cached;
         }
         if (resolverProvider == null) return null;
         try {
-            ResourceId rid = ResourceId.parse(idStr);
-            Identifier mcId = Identifier.tryBuild(rid.namespace(), rid.path());
+            var mcId = McIds.tryBuild(predId.namespace(), predId.path());
             if (mcId == null) return null;
             ResourceKey<LootItemCondition> key = ResourceKey.create(Registries.PREDICATE, mcId);
             //? if >=1.21.2 {
@@ -298,7 +407,9 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
             //Optional<Holder.Reference<LootItemCondition>> opt = resolverProvider.get(Registries.PREDICATE, key);
             //? }
             if (opt.isEmpty()) return null;
-            return encodeConditionToJson(opt.get().value(), ops);
+            LootItemCondition cond = opt.get().value();
+            JsonElement json = encodeConditionToJsonElement(cond, ops);
+            return json != null ? JsonPredicateLowerer.ResolvedPredicate.of(json, cond) : null;
         } catch (RuntimeException ex) {
             return null;
         }

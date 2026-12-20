@@ -3,18 +3,25 @@ package com.mcfjit.jit.abi;
 import com.mcfjit.ir.interp.MockEntity;
 import com.mcfjit.ir.interp.MockWorld;
 import com.mcfjit.ir.model.NbtValue;
+import com.mcfjit.ir.model.OpDesc;
 import org.objectweb.asm.Type;
 
 import java.lang.invoke.MethodType;
+import java.util.Collections;
+import java.util.EnumMap;
+import java.util.Map;
 import java.util.Objects;
 
 /**
- * MC-version-independent runtime bridge ABI specification.
+ * MC-version-independent runtime bridge ABI specification (ADR-4).
  * <p>
- * {@code McfBytecodeCompiler} NEVER hardcodes {@code net.minecraft.*} class or method names:
- * every bridge {@code INVOKESTATIC} call uses {@link #runtimeOpsOwner()} and descriptors built
- * exclusively from this spec. Swapping to {@code :adapter-1.21.11} or {@code :adapter-26.x}
- * requires only supplying a version-specific {@link RuntimeAbiSpec}.
+ * Supports both legacy single-owner bridge classes (defaulting every {@link BridgeDomain} to
+ * {@link #runtimeOpsOwner()}) and domain-partitioned multi-owner bridge classes via
+ * {@link #domainOwners()} / {@link #withDomainOwners(Map)}.
+ * <p>
+ * Bytecode compilers NEVER hardcode {@code net.minecraft.*} class or method names: every
+ * bridge {@code INVOKESTATIC} call routes through {@link #ownerFor(BridgeDomain)} /
+ * {@link #ownerFor(OpDesc)} and {@link RuntimeBridgeContract}.
  */
 public record RuntimeAbiSpec(
         String runtimeOpsOwner,
@@ -23,7 +30,8 @@ public record RuntimeAbiSpec(
         String entityInternalName,
         String nbtInternalName,
         Class<?> levelClass,
-        Class<?> entityClass
+        Class<?> entityClass,
+        Map<BridgeDomain, String> domainOwners
 ) {
     public RuntimeAbiSpec {
         Objects.requireNonNull(runtimeOpsOwner, "runtimeOpsOwner");
@@ -31,8 +39,31 @@ public record RuntimeAbiSpec(
         Objects.requireNonNull(levelInternalName, "levelInternalName");
         Objects.requireNonNull(entityInternalName, "entityInternalName");
         Objects.requireNonNull(nbtInternalName, "nbtInternalName");
+        EnumMap<BridgeDomain, String> normalized = new EnumMap<>(BridgeDomain.class);
+        for (BridgeDomain d : BridgeDomain.values()) {
+            String owner = (domainOwners != null && domainOwners.containsKey(d))
+                    ? domainOwners.get(d)
+                    : runtimeOpsOwner;
+            normalized.put(d, Objects.requireNonNull(owner, "domain owner for " + d));
+        }
+        domainOwners = Collections.unmodifiableMap(normalized);
     }
 
+    /** Legacy 7-argument single-owner constructor (maps all {@link BridgeDomain}s to {@code runtimeOpsOwner}). */
+    public RuntimeAbiSpec(
+            String runtimeOpsOwner,
+            String execStateInternalName,
+            String levelInternalName,
+            String entityInternalName,
+            String nbtInternalName,
+            Class<?> levelClass,
+            Class<?> entityClass
+    ) {
+        this(runtimeOpsOwner, execStateInternalName, levelInternalName, entityInternalName, nbtInternalName,
+                levelClass, entityClass, defaultDomainOwners(runtimeOpsOwner));
+    }
+
+    /** Legacy 5-argument single-owner constructor (maps all {@link BridgeDomain}s to {@code runtimeOpsOwner}). */
     public RuntimeAbiSpec(
             String runtimeOpsOwner,
             String execStateInternalName,
@@ -41,7 +72,15 @@ public record RuntimeAbiSpec(
             String nbtInternalName
     ) {
         this(runtimeOpsOwner, execStateInternalName, levelInternalName, entityInternalName, nbtInternalName,
-                Object.class, Object.class);
+                Object.class, Object.class, defaultDomainOwners(runtimeOpsOwner));
+    }
+
+    private static Map<BridgeDomain, String> defaultDomainOwners(String defaultOwner) {
+        EnumMap<BridgeDomain, String> map = new EnumMap<>(BridgeDomain.class);
+        for (BridgeDomain d : BridgeDomain.values()) {
+            map.put(d, defaultOwner);
+        }
+        return map;
     }
 
     public static RuntimeAbiSpec forMock() {
@@ -54,6 +93,68 @@ public record RuntimeAbiSpec(
                 MockWorld.class,
                 MockEntity.class
         );
+    }
+
+    /**
+     * Returns a copy of this spec overriding one or more {@link BridgeDomain} owner internal names.
+     */
+    public RuntimeAbiSpec withDomainOwners(Map<BridgeDomain, String> overrides) {
+        EnumMap<BridgeDomain, String> merged = new EnumMap<>(this.domainOwners);
+        if (overrides != null) {
+            for (var e : overrides.entrySet()) {
+                merged.put(Objects.requireNonNull(e.getKey(), "domain"),
+                        Objects.requireNonNull(e.getValue(), "owner"));
+            }
+        }
+        return new RuntimeAbiSpec(runtimeOpsOwner, execStateInternalName, levelInternalName,
+                entityInternalName, nbtInternalName, levelClass, entityClass, merged);
+    }
+
+    /**
+     * Returns a copy of this spec overriding domain owners from Java {@link Class} objects.
+     */
+    public RuntimeAbiSpec withDomainOwnerClasses(Map<BridgeDomain, Class<?>> ownerClasses) {
+        EnumMap<BridgeDomain, String> overrides = new EnumMap<>(BridgeDomain.class);
+        if (ownerClasses != null) {
+            for (var e : ownerClasses.entrySet()) {
+                overrides.put(Objects.requireNonNull(e.getKey(), "domain"),
+                        Type.getInternalName(Objects.requireNonNull(e.getValue(), "ownerClass")));
+            }
+        }
+        return withDomainOwners(overrides);
+    }
+
+    /** Returns the JVM internal class name owning bridge methods for {@code domain}. */
+    public String ownerFor(BridgeDomain domain) {
+        Objects.requireNonNull(domain, "domain");
+        return domainOwners.getOrDefault(domain, runtimeOpsOwner);
+    }
+
+    /** Returns the JVM internal class name owning bridge methods for {@code desc}. */
+    public String ownerFor(OpDesc desc) {
+        BridgeDomain domain = RuntimeBridgeContract.domainForOp(desc);
+        return domain != null ? ownerFor(domain) : runtimeOpsOwner;
+    }
+
+    /**
+     * Reflectively verifies EVERY method in {@link RuntimeBridgeContract} AND {@link com.mcfjit.ir.model.OpRegistry}
+     * exists on the given domain-partitioned implementation classes with the EXACT JVM descriptor.
+     */
+    public void verifyImplementation(Map<BridgeDomain, Class<?>> domainClasses) {
+        RuntimeBridgeContract.verifyImplementation(this, domainClasses);
+    }
+
+    /**
+     * Single-class overload verifying EVERY method in {@link RuntimeBridgeContract} AND
+     * {@link com.mcfjit.ir.model.OpRegistry} against a single monolithic bridge class.
+     */
+    public void verifyImplementation(Class<?> singleOwnerClass) {
+        Objects.requireNonNull(singleOwnerClass, "singleOwnerClass");
+        EnumMap<BridgeDomain, Class<?>> all = new EnumMap<>(BridgeDomain.class);
+        for (BridgeDomain d : BridgeDomain.values()) {
+            all.put(d, singleOwnerClass);
+        }
+        verifyImplementation(all);
     }
 
     public String execStateDesc() { return "L" + execStateInternalName + ";"; }

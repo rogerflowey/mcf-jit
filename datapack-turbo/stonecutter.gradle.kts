@@ -5,24 +5,25 @@ plugins {
 stonecutter active "1.21.11" /* [SC] DO NOT EDIT */
 
 stonecutter parameters {
-    replacements.regex(eval(current.version, "<1.21.11")) {
-        replace("net\\.minecraft\\.resources\\.Identifier", "net.minecraft.resources.ResourceLocation")
-        reverse("net\\.minecraft\\.resources\\.ResourceLocation", "net.minecraft.resources.Identifier")
+    val pre12111 = eval(current.version, "<1.21.11")
+
+    // Exact bijective MC-package replacements (zero global word-boundary regexes that mangle prose/comments)
+    replacements.string(pre12111) {
+        replace("net.minecraft.resources.Identifier", "net.minecraft.resources.ResourceLocation")
     }
-    replacements.regex(eval(current.version, "<1.21.11")) {
-        replace("\\bIdentifier\\b", "ResourceLocation")
-        reverse("\\bResourceLocation\\b", "Identifier")
+    replacements.string(pre12111) {
+        replace("Lnet/minecraft/resources/Identifier;", "Lnet/minecraft/resources/ResourceLocation;")
     }
-    replacements.string(eval(current.version, "<1.21.11")) {
+    replacements.string(pre12111) {
         replace(".dimension().identifier()", ".dimension().location()")
     }
-    replacements.string(eval(current.version, "<1.21.11")) {
+    replacements.string(pre12111) {
         replace("net.minecraft.world.level.gamerules.GameRules", "net.minecraft.world.level.GameRules")
     }
-    replacements.string(eval(current.version, "<1.21.11")) {
+    replacements.string(pre12111) {
         replace("net.minecraft.advancements.criterion.", "net.minecraft.advancements.critereon.")
     }
-    replacements.string(eval(current.version, "<1.21.11")) {
+    replacements.string(pre12111) {
         replace("Lnet/minecraft/advancements/criterion/", "Lnet/minecraft/advancements/critereon/")
     }
 }

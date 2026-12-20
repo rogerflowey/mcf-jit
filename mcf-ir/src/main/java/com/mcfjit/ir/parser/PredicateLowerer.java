@@ -257,7 +257,11 @@ public final class PredicateLowerer {
         }
 
         boolean isDummy(String obj) {
-            return objKinds.getOrDefault(obj, ObjectiveKind.DUMMY) == ObjectiveKind.DUMMY;
+            ObjectiveKind kind = objKinds.get(obj);
+            if (kind != null) {
+                return kind == ObjectiveKind.DUMMY;
+            }
+            return !objKinds.containsKey(IrPack.AUTHORITATIVE_SNAPSHOT_KEY);
         }
 
         Expr fallbackRef(ResourceId predId) {
@@ -735,8 +739,9 @@ public final class PredicateLowerer {
                     if (want == null) {
                         residualLoc.put(key, val);
                     } else {
+                        Expr loaded = new Expr.Query(OpRegistry.CHUNK_LOADED, List.of(lx, ly, lz));
                         Expr q = new Expr.Query(OpRegistry.PRED_CAN_SEE_SKY, List.of(lx, ly, lz));
-                        acc = Expr.and(acc, want ? q : Expr.not(q));
+                        acc = Expr.and(acc, Expr.and(loaded, want ? q : Expr.not(q)));
                         st.nativeLeaves++;
                     }
                 }
@@ -1134,7 +1139,7 @@ public final class PredicateLowerer {
     @SuppressWarnings("unchecked")
     private static Expr lowerIntRange(Expr valueExpr, Object rangeObj, State st) {
         if (rangeObj instanceof Number n) {
-            int exact = (int) Math.round(n.doubleValue());
+            int exact = Math.round((float) n.doubleValue());
             return Expr.eq(valueExpr, Expr.Const.ofInt(exact));
         }
         if (!(rangeObj instanceof Map<?, ?> rawMap)) return null;
@@ -1173,7 +1178,7 @@ public final class PredicateLowerer {
     @SuppressWarnings("unchecked")
     private static Expr lowerIntNumberProvider(Object obj, State st) {
         if (obj instanceof Number n) {
-            return Expr.Const.ofInt((int) Math.round(n.doubleValue()));
+            return Expr.Const.ofInt(Math.round((float) n.doubleValue()));
         }
         if (!(obj instanceof Map<?, ?> rawMap)) return null;
         Map<String, Object> m = (Map<String, Object>) rawMap;
@@ -1183,7 +1188,7 @@ public final class PredicateLowerer {
         return switch (type) {
             case "minecraft:constant" -> {
                 Double d = asDoubleOrNull(m.get("value"));
-                yield d == null ? null : Expr.Const.ofInt((int) Math.round(d));
+                yield d == null ? null : Expr.Const.ofInt(Math.round(d.floatValue()));
             }
             case "minecraft:score" -> lowerScoreboardValueInt(m, st);
             default -> null;
@@ -1276,12 +1281,12 @@ public final class PredicateLowerer {
 
     @SuppressWarnings("unchecked")
     private static Integer extractConstantInt(Object obj) {
-        if (obj instanceof Number n) return (int) Math.round(n.doubleValue());
+        if (obj instanceof Number n) return Math.round((float) n.doubleValue());
         if (obj instanceof Map<?, ?> rawMap) {
             Map<String, Object> m = (Map<String, Object>) rawMap;
             if (m.get("type") instanceof String s && "minecraft:constant".equals(normalizeId(s))) {
                 Double d = asDoubleOrNull(m.get("value"));
-                return d == null ? null : (int) Math.round(d);
+                return d == null ? null : Math.round(d.floatValue());
             }
         }
         return null;
@@ -1290,7 +1295,7 @@ public final class PredicateLowerer {
     @SuppressWarnings("unchecked")
     private static ScoreRange parseConstantIntRange(Object obj) {
         if (obj instanceof Number n) {
-            return ScoreRange.exact((int) Math.round(n.doubleValue()));
+            return ScoreRange.exact(Math.round((float) n.doubleValue()));
         }
         if (!(obj instanceof Map<?, ?> rawMap)) return null;
         Map<String, Object> m = (Map<String, Object>) rawMap;

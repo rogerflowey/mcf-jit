@@ -1,7 +1,7 @@
-package com.mcfjit.turbo.advancement;
+package com.mcfjit.turbo.common;
 
 /**
- * Snapshot of listener indexing coverage for a single {@link net.minecraft.advancements.CriterionTrigger}.
+ * Snapshot of listener indexing coverage for a single advancement criterion trigger (ADR-6).
  */
 public record IndexCoverageSnapshot(
         String triggerName,

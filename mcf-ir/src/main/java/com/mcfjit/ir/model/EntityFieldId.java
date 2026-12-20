@@ -47,8 +47,57 @@ public enum EntityFieldId {
     TEAM,
     XP;
 
-    public long bitMask() {
+    /**
+     * Single-bit identifier for this specific enum constant (without composite expansion).
+     * Useful when checking fine-grained component overlap or {@code name=} residual-merge targets.
+     */
+    public long singleBit() {
         return 1L << this.ordinal();
+    }
+
+    public static final long ALL_POS_MASK =
+            (1L << POS_XYZ.ordinal()) | (1L << POS_X.ordinal()) | (1L << POS_Y.ordinal()) | (1L << POS_Z.ordinal());
+
+    public static final long ALL_ROT_MASK =
+            (1L << ROT_YP.ordinal()) | (1L << ROT_YAW.ordinal()) | (1L << ROT_PITCH.ordinal());
+
+    public static final long ALL_MOTION_MASK =
+            (1L << MOTION_XYZ.ordinal()) | (1L << MOTION_X.ordinal()) | (1L << MOTION_Y.ordinal()) | (1L << MOTION_Z.ordinal());
+
+    /**
+     * Returns the hierarchical bitmask of all entity fields covered by this field ID.
+     * Composite fields return the bitwise OR of their component masks ({@link #POS_XYZ} &rarr; {@link #ALL_POS_MASK},
+     * {@link #ROT_YP} &rarr; {@link #ALL_ROT_MASK}, {@link #MOTION_XYZ} &rarr; {@link #ALL_MOTION_MASK},
+     * {@link #CUSTOM_MERGE} &rarr; {@code -1L}), guaranteeing sound alias/conflict intersection!
+     */
+    public long bitMask() {
+        return switch (this) {
+            case POS_XYZ -> ALL_POS_MASK;
+            case ROT_YP -> ALL_ROT_MASK;
+            case MOTION_XYZ -> ALL_MOTION_MASK;
+            case CUSTOM_MERGE -> -1L;
+            default -> 1L << this.ordinal();
+        };
+    }
+
+    /**
+     * Canonical {@link ValueType} for this entity field (single source of truth across IR, passes, and codegen).
+     */
+    public ValueType valueType() {
+        return switch (this) {
+            case POS_XYZ, MOTION_XYZ -> ValueType.VEC3;
+            case POS_X, POS_Y, POS_Z,
+                 MOTION_X, MOTION_Y, MOTION_Z,
+                 HEALTH, ABSORPTION, DISPLAY_VIEW_RANGE, FALL_DISTANCE -> ValueType.DOUBLE;
+            case ROT_YP -> ValueType.VEC2;
+            case ROT_YAW, ROT_PITCH -> ValueType.FLOAT;
+            case DISPLAY_INTERPOLATION, DISPLAY_START_INTERPOLATION, DISPLAY_BRIGHTNESS,
+                 ON_FIRE, AIR, SELECTED_ITEM_SLOT, XP -> ValueType.INT;
+            case NO_GRAVITY, INVULNERABLE, SILENT, GLOWING, ON_GROUND, NO_AI,
+                 CUSTOM_NAME_VISIBLE -> ValueType.BOOL;
+            case DISPLAY_TRANSFORMATION, CUSTOM_DATA, CUSTOM_MERGE, TAGS, PASSENGERS,
+                 EQUIPMENT, ACTIVE_EFFECTS, ATTRIBUTES, GAMEMODE, TEAM -> ValueType.OBJECT;
+        };
     }
 
     /**
@@ -58,12 +107,6 @@ public enum EntityFieldId {
     public boolean isPartialMerge() {
         return this == CUSTOM_MERGE || this == CUSTOM_DATA || this == DISPLAY_TRANSFORMATION;
     }
-
-    public static final long ALL_POS_MASK =
-            POS_XYZ.bitMask() | POS_X.bitMask() | POS_Y.bitMask() | POS_Z.bitMask();
-
-    public static final long ALL_ROT_MASK =
-            ROT_YP.bitMask() | ROT_YAW.bitMask() | ROT_PITCH.bitMask();
 
     /**
      * Maps a canonical NBT path string (e.g. {@code "Pos"}, {@code "Pos[0]"},

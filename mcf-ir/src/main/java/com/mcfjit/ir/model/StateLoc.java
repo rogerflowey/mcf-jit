@@ -136,153 +136,134 @@ public sealed interface StateLoc permits
      * Returns the canonical {@link ValueType} stored at this location.
      */
     default ValueType valueType() {
-        if (this instanceof Local l) return l.type();
-        if (this instanceof Ctx c) return c.slot().valueType();
-        if (this instanceof Score) return ValueType.INT;
-        if (this instanceof Storage) return ValueType.NBT;
-        if (this instanceof EntityField ef) {
-            return switch (ef.field()) {
-                case POS_X, POS_Y, POS_Z, MOTION_X, MOTION_Y, MOTION_Z, HEALTH, ABSORPTION, DISPLAY_VIEW_RANGE -> ValueType.DOUBLE;
-                case ROT_YAW, ROT_PITCH -> ValueType.FLOAT;
-                case DISPLAY_INTERPOLATION, DISPLAY_BRIGHTNESS, ON_FIRE -> ValueType.INT;
-                case NO_GRAVITY, INVULNERABLE, SILENT, GLOWING, CUSTOM_NAME_VISIBLE -> ValueType.BOOL;
-                case POS_XYZ, MOTION_XYZ -> ValueType.VEC3;
-                case ROT_YP -> ValueType.VEC2;
-                default -> ValueType.OBJECT;
-            };
-        }
-        if (this instanceof EntityTag) return ValueType.BOOL;
-        if (this instanceof EntityPath) return ValueType.NBT;
-        if (this instanceof Block) return ValueType.OBJECT;
-        if (this instanceof BlockPath) return ValueType.NBT;
-        if (this instanceof Bossbar) return ValueType.INT;
-        throw new IllegalStateException("Unhandled StateLoc: " + this);
+        return switch (this) {
+            case Local l -> l.type();
+            case Ctx c -> c.slot().valueType();
+            case Score ignored -> ValueType.INT;
+            case Storage ignored -> ValueType.NBT;
+            case EntityField ef -> ef.field().valueType();
+            case EntityTag ignored -> ValueType.BOOL;
+            case EntityPath ignored -> ValueType.NBT;
+            case Block ignored -> ValueType.OBJECT;
+            case BlockPath ignored -> ValueType.NBT;
+            case Bossbar ignored -> ValueType.INT;
+        };
     }
 
     /**
-     * Computes the exact 6-domain {@link EffectSummary} of reading this state location.
+     * Computes the exact compositional {@link EffectSummary} of reading this state location,
+     * automatically merging full operand-driven selector read effects for {@link EntityRef} and {@link ScoreHolder}.
      */
     default EffectSummary readEffect() {
-        if (this instanceof Local) return EffectSummary.PURE;
-        if (this instanceof Ctx c) {
-            return new EffectSummary(c.slot().ctxMask(), 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+        return switch (this) {
+            case Local ignored -> EffectSummary.PURE;
+            case Ctx c -> new EffectSummary(c.slot().ctxMask(), 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     false, false, false, false);
-        }
-        if (this instanceof Score s) {
-            return new EffectSummary(
-                    EffectAnalyzer.scoreHolderCtxRead(s.slot().holder()), 0,
-                    ScoreEffect.readSlot(s.slot()), StorageEffect.NONE,
-                    EffectAnalyzer.scoreHolderEntityEffect(s.slot().holder()),
-                    false, false, false, false);
-        }
-        if (this instanceof Storage st) {
-            return new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.read(st.ns(), st.path()),
+            case Score s -> EffectAnalyzer.scoreHolderResolutionEffect(s.slot().holder())
+                    .merge(new EffectSummary(0, 0, ScoreEffect.readSlot(s.slot()), StorageEffect.NONE, EntityEffect.NONE,
+                            false, false, false, false));
+            case Storage st -> new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.read(st.ns(), st.path()),
                     EntityEffect.NONE, false, false, false, false);
-        }
-        if (this instanceof EntityField ef) {
-            return new EffectSummary(
-                    EffectAnalyzer.entityRefCtxRead(ef.entity()), 0, ScoreEffect.NONE, StorageEffect.NONE,
-                    EntityEffect.readFields(EffectAnalyzer.entityRefTypeMask(ef.entity()), ef.field().bitMask(), EffectAnalyzer.isNonSelf(ef.entity())),
-                    false, false, false, false);
-        }
-        if (this instanceof EntityTag et) {
-            return new EffectSummary(
-                    EffectAnalyzer.entityRefCtxRead(et.entity()), 0, ScoreEffect.NONE, StorageEffect.NONE,
-                    EntityEffect.readSelector(EffectAnalyzer.entityRefTypeMask(et.entity()), java.util.Set.of(et.tag()), 0L, EffectAnalyzer.isNonSelf(et.entity())),
-                    false, false, false, false);
-        }
-        if (this instanceof EntityPath ep) {
-            if (ep.entity() instanceof EntityRef.SingleSelector ss) {
-                EffectSummary selEff = EffectAnalyzer.selectorReadEffect(ss.selector());
-                EntityEffect ee = selEff.entities().merge(
-                        EntityEffect.readFields(EffectAnalyzer.entityRefTypeMask(ep.entity()), -1L, EffectAnalyzer.isNonSelf(ep.entity())));
-                return new EffectSummary(
-                        selEff.ctxReadMask() | EffectAnalyzer.entityRefCtxRead(ep.entity()),
-                        0, selEff.scores(), selEff.storage(), ee,
-                        selEff.readsBlocks(), false, selEff.opaqueWorldBarrier(), false,
-                        selEff.readsWorldGlobals(), false, selEff.usesRng());
+            case EntityField ef -> {
+                long tMask = EffectAnalyzer.entityRefTypeMask(ef.entity());
+                boolean nonSelf = EffectAnalyzer.isNonSelf(ef.entity());
+                EntityEffect ee = (ef.field().bitMask() & EntityFieldId.TAGS.bitMask()) != 0L
+                        ? EntityEffect.readSelector(tMask, java.util.Set.of(), true, ef.field().bitMask(), nonSelf)
+                        : EntityEffect.readFields(tMask, ef.field().bitMask(), nonSelf);
+                yield EffectAnalyzer.entityRefResolutionEffect(ef.entity())
+                        .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                                false, false, false, false));
             }
-            return new EffectSummary(
-                    EffectAnalyzer.entityRefCtxRead(ep.entity()), 0, ScoreEffect.NONE, StorageEffect.NONE,
-                    EntityEffect.readFields(EffectAnalyzer.entityRefTypeMask(ep.entity()), -1L, EffectAnalyzer.isNonSelf(ep.entity())),
-                    false, false, false, false);
-        }
-        if (this instanceof Block b) {
-            int ctx = CTX_DIM_MASK;
-            if (b.pos().readsPosition()) ctx |= CTX_POS_MASK;
-            if (b.pos().readsRotation()) ctx |= CTX_ROT_MASK | CTX_ANCHOR_MASK;
-            return new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
-                    true, false, false, false);
-        }
-        if (this instanceof BlockPath bp) {
-            int ctx = CTX_DIM_MASK;
-            if (bp.pos().readsPosition()) ctx |= CTX_POS_MASK;
-            if (bp.pos().readsRotation()) ctx |= CTX_ROT_MASK | CTX_ANCHOR_MASK;
-            return new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
-                    true, false, false, false);
-        }
-        if (this instanceof Bossbar) return EffectSummary.PURE;
-        throw new IllegalStateException("Unhandled StateLoc: " + this);
+            case EntityTag et -> EffectAnalyzer.entityRefResolutionEffect(et.entity())
+                    .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                            EntityEffect.readSelector(EffectAnalyzer.entityRefTypeMask(et.entity()),
+                                    java.util.Set.of(et.tag()), 0L, EffectAnalyzer.isNonSelf(et.entity())),
+                            false, false, false, false));
+            case EntityPath ep -> {
+                long tMask = EffectAnalyzer.entityRefTypeMask(ep.entity());
+                boolean nonSelf = EffectAnalyzer.isNonSelf(ep.entity());
+                boolean readsTags = ep.path().isEmpty() || "Tags".equals(ep.path().topKey()) || "*".equals(ep.path().topKey());
+                EntityEffect ee = readsTags
+                        ? EntityEffect.readSelector(tMask, java.util.Set.of(), true, -1L, nonSelf)
+                        : EntityEffect.readFields(tMask, -1L, nonSelf);
+                yield EffectAnalyzer.entityRefResolutionEffect(ep.entity())
+                        .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                                false, false, false, false));
+            }
+            case Block b -> {
+                int ctx = CTX_DIM_MASK;
+                if (b.pos().readsPosition()) ctx |= CTX_POS_MASK;
+                if (b.pos().readsRotation()) ctx |= CTX_ROT_MASK | CTX_ANCHOR_MASK;
+                yield new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                        true, false, false, false);
+            }
+            case BlockPath bp -> {
+                int ctx = CTX_DIM_MASK;
+                if (bp.pos().readsPosition()) ctx |= CTX_POS_MASK;
+                if (bp.pos().readsRotation()) ctx |= CTX_ROT_MASK | CTX_ANCHOR_MASK;
+                yield new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                        true, false, false, false);
+            }
+            case Bossbar ignored -> EffectSummary.READ_BOSSBAR;
+        };
     }
 
     /**
-     * Computes the exact 6-domain {@link EffectSummary} of writing this state location.
+     * Computes the exact compositional {@link EffectSummary} of writing this state location,
+     * automatically merging full operand-driven selector read effects for {@link EntityRef} and {@link ScoreHolder}.
      */
     default EffectSummary writeEffect() {
-        if (this instanceof Local) return EffectSummary.PURE;
-        if (this instanceof Ctx c) {
-            return new EffectSummary(0, c.slot().ctxMask(), ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+        return switch (this) {
+            case Local ignored -> EffectSummary.PURE;
+            case Ctx c -> new EffectSummary(0, c.slot().ctxMask(), ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     false, false, false, false);
-        }
-        if (this instanceof Score s) {
-            return new EffectSummary(
-                    EffectAnalyzer.scoreHolderCtxRead(s.slot().holder()), 0,
-                    ScoreEffect.writeSlot(s.slot()), StorageEffect.NONE,
-                    EffectAnalyzer.scoreHolderEntityEffect(s.slot().holder()),
-                    false, false, false, false);
-        }
-        if (this instanceof Storage st) {
-            return new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.write(st.ns(), st.path()),
+            case Score s -> EffectAnalyzer.scoreHolderResolutionEffect(s.slot().holder())
+                    .merge(new EffectSummary(0, 0, ScoreEffect.writeSlot(s.slot()), StorageEffect.NONE, EntityEffect.NONE,
+                            false, false, false, false));
+            case Storage st -> new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.write(st.ns(), st.path()),
                     EntityEffect.NONE, false, false, false, false);
-        }
-        if (this instanceof EntityField ef) {
-            long tMask = EffectAnalyzer.entityRefTypeMask(ef.entity());
-            boolean nonSelf = EffectAnalyzer.isNonSelf(ef.entity());
-            EntityEffect ee = (ef.field() == EntityFieldId.TAGS)
-                    ? EntityEffect.writeFieldsAndAllTags(tMask, ef.field().bitMask(), nonSelf)
-                    : EntityEffect.writeFields(tMask, ef.field().bitMask(), nonSelf);
-            return new EffectSummary(
-                    EffectAnalyzer.entityRefCtxRead(ef.entity()), 0, ScoreEffect.NONE, StorageEffect.NONE,
-                    ee, false, false, false, false);
-        }
-        if (this instanceof EntityTag et) {
-            return new EffectSummary(
-                    EffectAnalyzer.entityRefCtxRead(et.entity()), 0, ScoreEffect.NONE, StorageEffect.NONE,
-                    EntityEffect.writeTag(EffectAnalyzer.entityRefTypeMask(et.entity()), et.tag(), EffectAnalyzer.isNonSelf(et.entity())),
-                    false, false, false, false);
-        }
-        if (this instanceof EntityPath ep) {
-            return new EffectSummary(
-                    EffectAnalyzer.entityRefCtxRead(ep.entity()), 0, ScoreEffect.NONE, StorageEffect.NONE,
-                    EntityEffect.writeFields(EffectAnalyzer.entityRefTypeMask(ep.entity()), -1L, EffectAnalyzer.isNonSelf(ep.entity())),
-                    false, false, false, false);
-        }
-        if (this instanceof Block b) {
-            int ctx = CTX_DIM_MASK;
-            if (b.pos().readsPosition()) ctx |= CTX_POS_MASK;
-            if (b.pos().readsRotation()) ctx |= CTX_ROT_MASK | CTX_ANCHOR_MASK;
-            return new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
-                    false, true, false, false);
-        }
-        if (this instanceof BlockPath bp) {
-            int ctx = CTX_DIM_MASK;
-            if (bp.pos().readsPosition()) ctx |= CTX_POS_MASK;
-            if (bp.pos().readsRotation()) ctx |= CTX_ROT_MASK | CTX_ANCHOR_MASK;
-            return new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
-                    false, true, false, false);
-        }
-        if (this instanceof Bossbar) return EffectSummary.PURE;
-        throw new IllegalStateException("Unhandled StateLoc: " + this);
+            case EntityField ef -> {
+                long tMask = EffectAnalyzer.entityRefTypeMask(ef.entity());
+                boolean nonSelf = EffectAnalyzer.isNonSelf(ef.entity());
+                EntityEffect ee = (ef.field().bitMask() & EntityFieldId.TAGS.bitMask()) != 0L
+                        ? EntityEffect.writeFieldsAndAllTags(tMask, ef.field().bitMask(), nonSelf)
+                        : EntityEffect.writeFields(tMask, ef.field().bitMask(), nonSelf);
+                yield EffectAnalyzer.entityRefResolutionEffect(ef.entity())
+                        .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                                false, false, false, false));
+            }
+            case EntityTag et -> EffectAnalyzer.entityRefResolutionEffect(et.entity())
+                    .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                            EntityEffect.writeTag(EffectAnalyzer.entityRefTypeMask(et.entity()),
+                                    et.tag(), EffectAnalyzer.isNonSelf(et.entity())),
+                            false, false, false, false));
+            case EntityPath ep -> {
+                long tMask = EffectAnalyzer.entityRefTypeMask(ep.entity());
+                boolean nonSelf = EffectAnalyzer.isNonSelf(ep.entity());
+                boolean touchesTags = ep.path().isEmpty() || "Tags".equals(ep.path().topKey()) || "*".equals(ep.path().topKey());
+                EntityEffect ee = touchesTags
+                        ? EntityEffect.writeFieldsAndAllTags(tMask, -1L, nonSelf)
+                        : EntityEffect.writeFields(tMask, -1L, nonSelf);
+                yield EffectAnalyzer.entityRefResolutionEffect(ep.entity())
+                        .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                                false, false, false, false));
+            }
+            case Block b -> {
+                int ctx = CTX_DIM_MASK;
+                if (b.pos().readsPosition()) ctx |= CTX_POS_MASK;
+                if (b.pos().readsRotation()) ctx |= CTX_ROT_MASK | CTX_ANCHOR_MASK;
+                yield new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                        false, true, false, false);
+            }
+            case BlockPath bp -> {
+                int ctx = CTX_DIM_MASK;
+                if (bp.pos().readsPosition()) ctx |= CTX_POS_MASK;
+                if (bp.pos().readsRotation()) ctx |= CTX_ROT_MASK | CTX_ANCHOR_MASK;
+                yield new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                        false, true, false, false);
+            }
+            case Bossbar ignored -> EffectSummary.WRITE_BOSSBAR;
+        };
     }
 
     static int parseAlignMask(String axes) {
