@@ -25,8 +25,8 @@ Large RPG/CTM adventure maps, Animated Java rigs, massive advancement packs (lik
 - **Massive Real-World Speedups** — **5×–29× faster** on heavy `.mcfunction` workloads, **10×–250× faster** on advancement triggers, and **16%–32% lower whole-server MSPT** on real multiplayer CTM/RPG maps (*Apiary CTM*, *Across The Time II*, *Ascension: Aftertide*).
 - **100% Bit-Exact Vanilla Parity** — Verified across 40,000+ real-world functions and live multiplayer sessions. Zero semantic drift, safe `/reload`, and an instant in-game toggle.
 - **Server-Side Only** — Drop it on your Fabric server and vanilla clients can join with nothing to install (also works seamlessly in singleplayer).
-- **Drop-In Modpack Compatibility** — **Zero `@Overwrite` Mixins** across all 8 Minecraft versions; tested conflict-free alongside **Lithium** and **Moonrise**.
-- **Broad Version Coverage** — Official builds for **MC `1.20.1`, `1.21.1`, `1.21.4`, `1.21.8`, `1.21.11`, `26.1.2`, `26.3`, and `26.4.1`** (Java 17, 21 & 25).
+- **Drop-In Modpack Compatibility** — **Zero `@Overwrite` and zero `@Redirect` Mixins** across all active Minecraft versions; tested conflict-free alongside **Lithium** and **Moonrise**.
+- **Broad Version Coverage** — Active `v0.4.x` builds for **MC `1.21.1`, `1.21.4`, `1.21.8`, `1.21.11`** (Java 21+) and **`26.1.2`, `26.3`, `26.4.1`** (Java 25+), with **MC `1.20.1`** (Java 17) maintained on [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1) (`v0.3.0-alpha.1`).
 
 ---
 
@@ -69,9 +69,9 @@ On **MC `26.3`** (OpenJDK 25), direct same-server benchmarks against **Bellows `
 
 - **Fabric Loader** (`>=0.18.0` for `1.20.1`/`1.21.x`; `>=0.19.0` for `26.x`) + matching **Fabric API**
 - **Supported Minecraft & Java versions:**
-  - **Java 17+**: `1.20.1`
   - **Java 21+**: `1.21.1`, `1.21.4`, `1.21.8`, `1.21.11`
   - **Java 25+**: `26.1.2`, `26.3`, `26.4.1`
+  - **Java 17+** *(legacy)*: `1.20.1` on [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1) (`v0.3.0-alpha.1`)
 
 ### 2. Install
 
@@ -100,7 +100,7 @@ Both mods include live status reporting and instant kill-switches (require OP):
 
 ## Compatibility & Safety
 
-- **Zero `@Overwrite` Mixins & Super-Additive Synergy**: Verified conflict-free alongside **Lithium `0.21.4` + Moonrise `0.9.0-beta.4` + FerriteCore `8.2.0` + Krypton `0.2.10`** with **23/23 exact entity-index parity** after active chunk-crossing gameplay — cutting MSPT an extra **-17.7%** on top of the full optimization stack (**1.81× super-additive** vs standalone gains).
+- **Zero `@Overwrite` / `@Redirect` Mixins & Super-Additive Synergy**: Verified conflict-free alongside **Lithium `0.21.4` + Moonrise `0.9.0-beta.4` + FerriteCore `8.2.0` + Krypton `0.2.10`** with **23/23 exact entity-index parity** after active chunk-crossing gameplay — cutting MSPT an extra **-17.7%** on top of the full optimization stack (**1.81× super-additive** vs standalone gains).
 - **Zero Metaspace Leaks on `/reload`**: Compiled functions use unloadable JVM `HiddenClass`es invalidated via `SwitchPoint`, so reloading datapacks cleanly frees old bytecode.
 - **No Reload Lag Spikes**: Large functions compile asynchronously off the tick thread while Vanilla handles initial calls seamlessly.
 - **Graceful Fallback**: Any unsupported command or modded command syntax transparently falls back to Vanilla Brigadier dispatch with exact semantics.
@@ -113,10 +113,10 @@ Both mods include live status reporting and instant kill-switches (require OP):
 .mcfunction / Predicate JSON
         │
         ▼
-  Orthogonal IR v2      ──  Version-independent IR (0 MC imports) + effect & alias optimization
+  Orthogonal IR v2      ──  Unified Brigadier frontend + version-independent IR (0 MC imports) + Layer-2 SSA/CFG
         │
         ▼
-  JVM Bytecode JIT      ──  Unloadable Java 17 HiddenClasses, async Tier-1, <5.5 KB splitting
+  JVM Bytecode JIT      ──  Unloadable JVM HiddenClasses, async Tier-1, CFG chunk outliner, 7-domain runtime ABI
         │
         ▼
   Fabric + Turbo Layer  ──  Live entity & advancement indices + general selective NBT serialization
@@ -127,24 +127,24 @@ Both mods include live status reporting and instant kill-switches (require OP):
 <details>
 <summary><strong>Building from Source</strong></summary>
 
-#### MC `1.20.1` & `1.21.x` (Gradle 8 + JDK 21)
+#### MC `1.21.x` (Gradle 8 + JDK 21)
 
 ```bash
-# Run all JUnit 5 tests across 1.20.1 & 1.21.1 / .4 / .8 / .11
-./gradlew :mcf-ir:test :mcf-jit-codegen:test :datapack-turbo-1.20.1:test :fabric-1.20.1:test chiseledTest
+# Run all JUnit 5 tests across all 5 shared cores + MC 1.21.1 / .4 / .8 / .11
+./gradlew :mcf-ir:test :mcf-brigadier-frontend:test :mcf-jit-codegen:test :mcf-jit-runtime:test :datapack-turbo-common:test :datapack-turbo:chiseledTest :fabric:chiseledTest
 
-# Build all 10 production Fabric JARs
-./gradlew :datapack-turbo-1.20.1:remapJar :fabric-1.20.1:remapJar chiseledRemapJar
+# Build all 8 production Fabric JARs (1.21.1 / .4 / .8 / .11)
+./gradlew :datapack-turbo:chiseledRemapJar :fabric:chiseledRemapJar
 ```
 
 #### MC `26.1.2` / `26.3` / `26.4.1` (`mc26/` Gradle 9 + JDK 25)
 
 ```bash
 cd mc26
-./gradlew :mcf-ir:test :mcf-jit-codegen:test :datapack-turbo:chiseledTest :fabric:chiseledTest :datapack-turbo:chiseledJar :fabric:chiseledJar
+./gradlew :mcf-ir:test :mcf-brigadier-frontend:test :mcf-jit-codegen:test :mcf-jit-runtime:test :datapack-turbo-common:test :datapack-turbo:chiseledTest :fabric:chiseledTest :datapack-turbo:chiseledJar :fabric:chiseledJar
 ```
 
-See [docs/ARCHITECTURE.md#automated-verification--building-from-source](docs/ARCHITECTURE.md#automated-verification--building-from-source) for JDK 17 native testing and output JAR paths.
+For MC `1.20.1` (JDK 17), check out the [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1) branch. See [docs/ARCHITECTURE.md#automated-verification--building-from-source](docs/ARCHITECTURE.md#automated-verification--building-from-source) for output JAR paths.
 
 </details>
 

@@ -25,8 +25,8 @@
 - **显著的真实提速** — 重度 `.mcfunction` 负载提速 **5×–29×**，成就触发器提速 **10×–250×**；在真实多人 CTM/RPG 冒险地图（*Apiary CTM*、*Across The Time II*、*Ascension: Aftertide*）中整服 MSPT 降低 **16%–32%**。
 - **100% 原版行为等价** — 经 40,000+ 真实数据包函数与实机游玩验证，零语义漂移，支持安全 `/reload` 与游戏内一键开关。
 - **纯服务端生效** — 只需安装在 Fabric 服务端，原版客户端无需装任何模组即可直连（单人游戏同样适用）。
-- **无缝融入现有整合包** — 全 8 个 MC 版本 **零 `@Overwrite` Mixin**，实测与 **Lithium**、**Moonrise** 零冲突叠加。
-- **全主流版本覆盖** — 官方支持 **MC `1.20.1`、`1.21.1`、`1.21.4`、`1.21.8`、`1.21.11`、`26.1.2`、`26.3`、`26.4.1`**（覆盖 Java 17 / 21 / 25）。
+- **无缝融入现有整合包** — 全活跃 MC 版本 **零 `@Overwrite`、零 `@Redirect` Mixin**，实测与 **Lithium**、**Moonrise** 零冲突叠加。
+- **全主流版本覆盖** — `v0.4.x` 主线支持 **MC `1.21.1`、`1.21.4`、`1.21.8`、`1.21.11`**（Java 21+）与 **`26.1.2`、`26.3`、`26.4.1`**（Java 25+）；**MC `1.20.1`**（Java 17）独立维护于 [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1)（`v0.3.0-alpha.1`）。
 
 ---
 
@@ -69,9 +69,9 @@
 
 - **Fabric Loader**（`1.20.1`/`1.21.x` 需 `>=0.18.0`；`26.x` 需 `>=0.19.0`）+ 对应版本 **Fabric API**
 - **支持的 Minecraft 与 Java 版本**：
-  - **Java 17+**：`1.20.1`
   - **Java 21+**：`1.21.1`、`1.21.4`、`1.21.8`、`1.21.11`
   - **Java 25+**：`26.1.2`、`26.3`、`26.4.1`
+  - **Java 17+** *（长期维护分支）*：`1.20.1`，见 [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1)（`v0.3.0-alpha.1`）
 
 ### 2. 安装步骤
 
@@ -100,7 +100,7 @@
 
 ## 兼容性与安全性
 
-- **零 `@Overwrite` Mixin & 超线性协同**：实测与 **`Lithium 0.21.4` + `Moonrise 0.9.0-beta.4` + `FerriteCore 8.2.0` + `Krypton 0.2.10`** 零冲突叠加，高强度跨区块实机游玩后 **23/23 实体索引 0 漂移**，且在全家桶基础上再降 **-17.7% MSPT**（相对各自独立收益呈 **1.81× 超线性协同**）。
+- **零 `@Overwrite` / `@Redirect` Mixin & 超线性协同**：实测与 **`Lithium 0.21.4` + `Moonrise 0.9.0-beta.4` + `FerriteCore 8.2.0` + `Krypton 0.2.10`** 零冲突叠加，高强度跨区块实机游玩后 **23/23 实体索引 0 漂移**，且在全家桶基础上再降 **-17.7% MSPT**（相对各自独立收益呈 **1.81× 超线性协同**）。
 - **`/reload` 零内存泄漏**：编译产物采用可卸载 JVM `HiddenClass` 配合 `SwitchPoint`，重载数据包后旧字节码可被 GC 完整回收，不撑爆 Metaspace。
 - **后台异步编译不卡服**：超长函数在独立后台线程完成编译，就绪前无缝由原版兜底执行，避免重载瞬时卡顿。
 - **透明兜底兼容**：遇到非常规或第三方模组自定义命令时，自动透明回退至原版 Brigadier 分发，保证逻辑不出错。
@@ -113,10 +113,10 @@
 .mcfunction / Predicate JSON
         │
         ▼
-  Orthogonal IR v2      ──  版本无关中间表示（零 MC 依赖）+ 效应分析与通用优化
+  Orthogonal IR v2      ──  统一 Brigadier 前端 + 版本无关中间表示（零 MC 依赖）+ Layer-2 SSA/CFG
         │
         ▼
-  JVM Bytecode JIT      ──  可卸载 Java 17 HiddenClass、后台异步分层编译、<5.5 KB 自动分块
+  JVM Bytecode JIT      ──  可卸载 JVM HiddenClass、后台异步分层编译、CFG 自动分块、7 域运行时 ABI
         │
         ▼
   Fabric + Turbo 适配层  ──  实体/成就二级索引 + 全版本通用按需实体 NBT 序列化
@@ -127,24 +127,24 @@
 <details>
 <summary><strong>从源码构建</strong></summary>
 
-#### MC `1.20.1` 与 `1.21.x`（Gradle 8 + JDK 21）
+#### MC `1.21.x`（Gradle 8 + JDK 21）
 
 ```bash
-# 运行 1.20.1 与 1.21.1 / .4 / .8 / .11 全套 JUnit 5 单测
-./gradlew :mcf-ir:test :mcf-jit-codegen:test :datapack-turbo-1.20.1:test :fabric-1.20.1:test chiseledTest
+# 运行全部 5 个共享核心 + MC 1.21.1 / .4 / .8 / .11 全套 JUnit 5 单测
+./gradlew :mcf-ir:test :mcf-brigadier-frontend:test :mcf-jit-codegen:test :mcf-jit-runtime:test :datapack-turbo-common:test :datapack-turbo:chiseledTest :fabric:chiseledTest
 
-# 构建全部 10 个生产环境 Fabric JAR
-./gradlew :datapack-turbo-1.20.1:remapJar :fabric-1.20.1:remapJar chiseledRemapJar
+# 构建全部 8 个生产环境 Fabric JAR（1.21.1 / .4 / .8 / .11）
+./gradlew :datapack-turbo:chiseledRemapJar :fabric:chiseledRemapJar
 ```
 
 #### MC `26.1.2` / `26.3` / `26.4.1`（`mc26/` Gradle 9 + JDK 25）
 
 ```bash
 cd mc26
-./gradlew :mcf-ir:test :mcf-jit-codegen:test :datapack-turbo:chiseledTest :fabric:chiseledTest :datapack-turbo:chiseledJar :fabric:chiseledJar
+./gradlew :mcf-ir:test :mcf-brigadier-frontend:test :mcf-jit-codegen:test :mcf-jit-runtime:test :datapack-turbo-common:test :datapack-turbo:chiseledTest :fabric:chiseledTest :datapack-turbo:chiseledJar :fabric:chiseledJar
 ```
 
-JDK 17 原生测试命令与 16 个产出 JAR 的完整路径见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#automated-verification--building-from-source)。
+MC `1.20.1`（JDK 17）请检出 [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1) 分支。各版本产出 JAR 路径见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#automated-verification--building-from-source)。
 
 </details>
 
