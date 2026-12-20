@@ -29,9 +29,11 @@ import net.minecraft.world.entity.*;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.entity.EntityTypeTest;
 import net.minecraft.world.phys.AABB;
+import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.PlayerTeam;
 import net.minecraft.world.scores.ReadOnlyScoreInfo;
+import net.minecraft.world.scores.Score;
 
 import java.util.*;
 import java.util.concurrent.ThreadLocalRandom;
@@ -2539,23 +2541,45 @@ public final class SelectorRuntimeOps {
             }
         }
 
-        // 7. Scoreboard (using hoisted Objective[]), NBT, and predicate checks (most expensive last)
+        // 7. Scoreboard (using hoisted Objective[] + entity-first PlayerScores fast path), NBT, and predicate checks
         if (cs.scoreFilterObjs.length > 0) {
             ScoreRange[] ranges = cs.scoreFilterRanges;
             if (hoistedObjs != null) {
-                for (int i = 0; i < hoistedObjs.length; i++) {
-                    ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(e, hoistedObjs[i]);
-                    if (info == null || !ranges[i].matches(info.value())) return false;
+                if (sb instanceof TrackableScoreboard tsb) {
+                    TrackablePlayerScores ps = ScoreRuntimeOps.resolveEntityPlayerScores(sb, tsb, e);
+                    if (ps == null) return false;
+                    Reference2ObjectOpenHashMap<Objective, Score> scores = ps.mcfjit$getScores();
+                    for (int i = 0; i < hoistedObjs.length; i++) {
+                        Score s = scores.get(hoistedObjs[i]);
+                        if (s == null || !ranges[i].matches(s.value())) return false;
+                    }
+                } else {
+                    for (int i = 0; i < hoistedObjs.length; i++) {
+                        ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(e, hoistedObjs[i]);
+                        if (info == null || !ranges[i].matches(info.value())) return false;
+                    }
                 }
             } else {
                 ServerScoreboard curSb = sb != null ? sb : (level != null ? level.getScoreboard() : null);
                 if (curSb == null) return false;
                 String[] objs = cs.scoreFilterObjs;
-                for (int i = 0; i < objs.length; i++) {
-                    Objective obj = ScoreRuntimeOps.getObjectiveCached(level, curSb, objs[i]);
-                    if (obj == null) return false;
-                    ReadOnlyScoreInfo info = curSb.getPlayerScoreInfo(e, obj);
-                    if (info == null || !ranges[i].matches(info.value())) return false;
+                if (curSb instanceof TrackableScoreboard tsb) {
+                    TrackablePlayerScores ps = ScoreRuntimeOps.resolveEntityPlayerScores(curSb, tsb, e);
+                    if (ps == null) return false;
+                    Reference2ObjectOpenHashMap<Objective, Score> scores = ps.mcfjit$getScores();
+                    for (int i = 0; i < objs.length; i++) {
+                        Objective obj = ScoreRuntimeOps.getObjectiveCached(level, curSb, objs[i]);
+                        if (obj == null) return false;
+                        Score s = scores.get(obj);
+                        if (s == null || !ranges[i].matches(s.value())) return false;
+                    }
+                } else {
+                    for (int i = 0; i < objs.length; i++) {
+                        Objective obj = ScoreRuntimeOps.getObjectiveCached(level, curSb, objs[i]);
+                        if (obj == null) return false;
+                        ReadOnlyScoreInfo info = curSb.getPlayerScoreInfo(e, obj);
+                        if (info == null || !ranges[i].matches(info.value())) return false;
+                    }
                 }
             }
         }

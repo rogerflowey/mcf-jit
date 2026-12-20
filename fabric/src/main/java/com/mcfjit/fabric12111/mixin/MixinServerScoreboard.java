@@ -27,10 +27,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.Set;
 
 /**
- * Non-intrusive generation counter and ADR-3 assumption-deoptimization hook on
- * {@link ServerScoreboard}: enables O(1) direct {@link Score} handle caching with exact
- * invalidation on score/objective changes and triggers {@code SwitchPoint} deopt when
- * objectives are removed or recreated with non-{@code DUMMY} criteria.
+ * Non-intrusive objective-generation counter and ADR-3 assumption-deoptimization hook on
+ * {@link ServerScoreboard}: enables zero-wipe O(1) direct {@link Score} handle caching where
+ * {@code mcfjit$objectiveGeneration} is bumped ONLY on objective lifecycle, tracking, and load
+ * transitions — NEVER on mob deaths or individual score resets (Battle C1).
  */
 @Mixin(ServerScoreboard.class)
 public abstract class MixinServerScoreboard implements CachedServerScoreboard {
@@ -50,11 +50,16 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
     protected abstract void onScoreChanged(ScoreHolder holder, Objective objective, Score score);
 
     @Unique
-    private volatile long mcfjit$generation = 1L;
+    private volatile long mcfjit$objectiveGeneration = 1L;
 
     @Override
     public long mcfjit$getGeneration() {
-        return this.mcfjit$generation;
+        return this.mcfjit$objectiveGeneration;
+    }
+
+    @Override
+    public long mcfjit$getObjectiveGeneration() {
+        return this.mcfjit$objectiveGeneration;
     }
 
     @Override
@@ -72,19 +77,9 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
         this.onScoreChanged(holder, objective, score);
     }
 
-    @Inject(method = "onPlayerRemoved", at = @At("HEAD"))
-    private void mcfjit$onPlayerRemoved(ScoreHolder holder, CallbackInfo ci) {
-        this.mcfjit$generation++;
-    }
-
-    @Inject(method = "onPlayerScoreRemoved", at = @At("HEAD"))
-    private void mcfjit$onPlayerScoreRemoved(ScoreHolder holder, Objective objective, CallbackInfo ci) {
-        this.mcfjit$generation++;
-    }
-
     @Inject(method = "onObjectiveAdded", at = @At("HEAD"))
     private void mcfjit$onObjectiveAdded(Objective objective, CallbackInfo ci) {
-        this.mcfjit$generation++;
+        this.mcfjit$objectiveGeneration++;
         if (objective != null && objective.getCriteria() != ObjectiveCriteria.DUMMY) {
             ServerJitManager.invalidateScoreboardAssumptions(this.server, objective.getName());
         } else {
@@ -94,24 +89,25 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
 
     @Inject(method = "onObjectiveRemoved", at = @At("HEAD"))
     private void mcfjit$onObjectiveRemoved(Objective objective, CallbackInfo ci) {
-        this.mcfjit$generation++;
+        this.mcfjit$objectiveGeneration++;
         ServerJitManager.invalidateScoreboardAssumptions(this.server, objective != null ? objective.getName() : null);
     }
 
-    @Inject(method = "startTrackingObjective", at = @At("HEAD"))
+    @Inject(method = "startTrackingObjective", at = @At("RETURN"))
     private void mcfjit$onStartTracking(Objective objective, CallbackInfo ci) {
-        this.mcfjit$generation++;
+        this.mcfjit$objectiveGeneration++;
     }
 
-    @Inject(method = "stopTrackingObjective", at = @At("HEAD"))
+    @Inject(method = "stopTrackingObjective", at = @At("RETURN"))
     private void mcfjit$onStopTracking(Objective objective, CallbackInfo ci) {
-        this.mcfjit$generation++;
+        this.mcfjit$objectiveGeneration++;
     }
 
     //? if >=1.21.9 {
     @Inject(method = "load", at = @At("RETURN"))
     private void mcfjit$onLoad(ScoreboardSaveData.Packed packed, CallbackInfo ci) {
-        this.mcfjit$generation++;
+        this.mcfjit$objectiveGeneration++;
+        this.mcfjit$bumpNewHolderEpoch();
         ServerJitManager.invalidateScoreboardAssumptions(this.server, null);
     }
     //? } else if >=1.21.5 {
@@ -123,7 +119,8 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
     //        ScoreboardSaveData.Packed packed,
     //        CallbackInfoReturnable<ScoreboardSaveData> cir
     //) {
-    //    this.mcfjit$generation++;
+    //    this.mcfjit$objectiveGeneration++;
+    //    this.mcfjit$bumpNewHolderEpoch();
     //    ServerJitManager.invalidateScoreboardAssumptions(this.server, null);
     //}
     //? } else {
@@ -136,7 +133,8 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
     //        HolderLookup.Provider registries,
     //        CallbackInfoReturnable<ScoreboardSaveData> cir
     //) {
-    //    this.mcfjit$generation++;
+    //    this.mcfjit$objectiveGeneration++;
+    //    this.mcfjit$bumpNewHolderEpoch();
     //    ServerJitManager.invalidateScoreboardAssumptions(this.server, null);
     //}
     //? }
