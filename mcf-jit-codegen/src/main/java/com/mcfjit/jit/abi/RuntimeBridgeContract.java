@@ -232,6 +232,8 @@ public final class RuntimeBridgeContract {
         m.put("score.swap", BridgeDomain.SCORE);
         m.put("score.op_complex", BridgeDomain.SCORE);
         m.put("score.reset_all", BridgeDomain.SCORE);
+        m.put("query.score_matches_check", BridgeDomain.SCORE);
+        m.put("query.score_compare_check", BridgeDomain.SCORE);
 
         // SELECTOR
         m.put("entity.resolve", BridgeDomain.SELECTOR);
@@ -261,8 +263,11 @@ public final class RuntimeBridgeContract {
         // BLOCK
         m.put("query.block_matches", BridgeDomain.BLOCK);
         m.put("query.block_matches_dynamic", BridgeDomain.BLOCK);
+        m.put("query.block_predicate_eval", BridgeDomain.BLOCK);
         m.put("query.items_match_block", BridgeDomain.BLOCK);
         m.put("query.chunk_loaded", BridgeDomain.BLOCK);
+        m.put("query.pos_loaded", BridgeDomain.BLOCK);
+        m.put("query.stopwatch_check", BridgeDomain.BLOCK);
         m.put("query.has_chunk", BridgeDomain.BLOCK);
         m.put("query.heightmap_y", BridgeDomain.BLOCK);
         m.put("query.biome_matches", BridgeDomain.BLOCK);

@@ -86,6 +86,12 @@ public class ArchV2CodegenTest {
         public static int getSelectedScore(MockWorld level, MockEntity e, double x, double y, double z, Object sel, String o) {
             return MockRuntimeOps.getSelectedScore(level, e, x, y, z, sel, o);
         }
+        public static int checkScoreMatches(MockWorld level, MockEntity e, double x, double y, double z, Object h, String o, Object r) {
+            return MockRuntimeOps.checkScoreMatches(level, e, x, y, z, h, o, r);
+        }
+        public static int checkScoreCompare(MockWorld level, MockEntity e, double x, double y, double z, Object lh, String lo, int cmp, Object rh, String ro) {
+            return MockRuntimeOps.checkScoreCompare(level, e, x, y, z, lh, lo, cmp, rh, ro);
+        }
         public static boolean isObjectiveWritable(MockWorld level, String o) { return MockRuntimeOps.isObjectiveWritable(level, o); }
         public static void scoreOpComplex(JitExecState s, MockWorld l, MockEntity e, double x, double y, double z,
                                           Object d, int op, Object rhs, Object[] ma, Object pn) {

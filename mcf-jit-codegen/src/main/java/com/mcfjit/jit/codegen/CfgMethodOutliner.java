@@ -1163,6 +1163,13 @@ final class CfgMethodOutliner {
             }
         } else if (inst instanceof LoweredInst.StoreCommit sc) {
             r.set(sc.mode() == StoreMode.SUCCESS ? u.lastSuccess : u.lastResult);
+            if (sc.sink() instanceof StateLoc.EntityField ef && ef.entity() instanceof EntityRef.EntityLocal el) {
+                int v = u.irLocalVar(el.localIndex());
+                if (v >= 0) r.set(v);
+            } else if (sc.sink() instanceof StateLoc.EntityPath ep && ep.entity() instanceof EntityRef.EntityLocal el) {
+                int v = u.irLocalVar(el.localIndex());
+                if (v >= 0) r.set(v);
+            }
             if (sc.promotedIdx() >= 0) {
                 r.set(u.presentMaskVar); r.set(u.dirtyMaskVar);
                 w.set(u.promotedVar(sc.promotedIdx())); w.set(u.presentMaskVar); w.set(u.dirtyMaskVar);

@@ -703,14 +703,14 @@ class CodexP1Mc26FabricRegressionTest {
         assertEquals(3, EntityRuntimeOps.entityDataCount(level, e1, 0, 0, 0, self, CompiledPath.parse("items[]")));
         assertEquals(2, EntityRuntimeOps.entityDataCount(level, e1, 0, 0, 0, self, CompiledPath.parse("items[{kind:\"sword\"}]")));
 
-        // Single-entity rule: 0 matches -> 0, 1 match -> exact count, 2 matches -> 0!
+        // Single-entity rule: 0 matches -> -1 (abort), 1 match -> exact count, 2 matches -> -1 (abort)!
         EntityRef noneSel = new EntityRef.SingleSelector(SelectorPlan.parse("@e[tag=none]"));
         EntityRef oneSel = new EntityRef.SingleSelector(SelectorPlan.parse("@e[tag=unique]"));
         EntityRef multiSel = new EntityRef.SingleSelector(SelectorPlan.parse("@e[tag=dup]"));
-        assertEquals(0, EntityRuntimeOps.entityDataCount(level, e1, 0, 0, 0, noneSel, CompiledPath.parse("items[]")));
+        assertEquals(-1, EntityRuntimeOps.entityDataCount(level, e1, 0, 0, 0, noneSel, CompiledPath.parse("items[]")));
         assertEquals(3, EntityRuntimeOps.entityDataCount(level, e1, 0, 0, 0, oneSel, CompiledPath.parse("items[]")));
-        assertEquals(0, EntityRuntimeOps.entityDataCount(level, e1, 0, 0, 0, multiSel, CompiledPath.parse("items[]")),
-                "entityDataCount MUST enforce Vanilla single-entity rule when selector matches >1 entity");
+        assertEquals(-1, EntityRuntimeOps.entityDataCount(level, e1, 0, 0, 0, multiSel, CompiledPath.parse("items[]")),
+                "entityDataCount MUST enforce Vanilla single-entity tri-state abort when selector matches >1 entity");
     }
 
     // =========================================================================

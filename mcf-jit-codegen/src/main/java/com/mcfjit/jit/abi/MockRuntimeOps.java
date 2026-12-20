@@ -1827,4 +1827,86 @@ public final class MockRuntimeOps {
         }
         return false;
     }
+
+    public static boolean isPosLoaded(MockWorld level, double x, double y, double z) {
+        return isChunkLoaded(level, x, y, z);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static int matchesBlockPredicate(MockWorld level, double x, double y, double z, Object predObj) {
+        if (!isPosLoaded(level, x, y, z)) return -1;
+        if (predObj instanceof BlockMatcher bm) {
+            return level.matchesBlock(x, y, z, bm) ? 1 : 0;
+        }
+        if (predObj instanceof java.util.function.Predicate<?> p) {
+            return ((java.util.function.Predicate<Object>) p).test(level) ? 1 : 0;
+        }
+        return 0;
+    }
+
+    public static int checkScoreMatches(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object holderObj,
+            String objective,
+            Object rangeObj
+    ) {
+        if (level == null || !(holderObj instanceof ScoreHolder holder) || objective == null || !(rangeObj instanceof ScoreRange range)) {
+            return -1;
+        }
+        String key = resolveSingleMockScoreKey(level, exec, x, y, z, holder);
+        if (key == null) return -1;
+        if (!level.hasScore(key, objective)) return 0;
+        return range.matches(level.getScore(key, objective)) ? 1 : 0;
+    }
+
+    public static int checkScoreCompare(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object lHolderObj,
+            String lObj,
+            int cmpOrd,
+            Object rHolderObj,
+            String rObj
+    ) {
+        if (level == null || !(lHolderObj instanceof ScoreHolder lh) || lObj == null
+                || !(rHolderObj instanceof ScoreHolder rh) || rObj == null) {
+            return -1;
+        }
+        String lk = resolveSingleMockScoreKey(level, exec, x, y, z, lh);
+        if (lk == null) return -1;
+        String rk = resolveSingleMockScoreKey(level, exec, x, y, z, rh);
+        if (rk == null) return -1;
+        if (!level.hasScore(lk, lObj) || !level.hasScore(rk, rObj)) return 0;
+        int lv = level.getScore(lk, lObj);
+        int rv = level.getScore(rk, rObj);
+        CompareOp[] ops = CompareOp.values();
+        if (cmpOrd < 0 || cmpOrd >= ops.length) return -1;
+        boolean ok = switch (ops[cmpOrd]) {
+            case EQ -> lv == rv;
+            case LT -> lv < rv;
+            case LE -> lv <= rv;
+            case GT -> lv > rv;
+            case GE -> lv >= rv;
+        };
+        return ok ? 1 : 0;
+    }
+
+    private static String resolveSingleMockScoreKey(
+            MockWorld level, MockEntity exec, double x, double y, double z, ScoreHolder holder
+    ) {
+        if (holder instanceof ScoreHolder.Named n) return n.isWildcard() ? null : n.name();
+        if (holder instanceof ScoreHolder.SelfEntity) return exec == null ? null : exec.name();
+        if (holder instanceof ScoreHolder.Selected sel) {
+            List<MockEntity> found = selectEntities(level, exec, x, y, z, sel.selector(), false);
+            return found.size() == 1 ? found.get(0).name() : null;
+        }
+        return null;
+    }
+
+    public static int checkStopwatch(MockWorld level, Object idObj, Object rangeObj) {
+        return -1;
+    }
 }

@@ -195,6 +195,17 @@ class EntityIndexTest {
         assertEquals(1, idx.rawTypeBucket(EntityType.PIG).size());
         assertNull(idx.rawTypeBucket(EntityType.ZOMBIE));
 
+        // rawTypeBuckets() exposes non-empty EntityType buckets for O(types) negated-type scans
+        var buckets = idx.rawTypeBuckets();
+        assertNotNull(buckets);
+        assertEquals(2, buckets.size());
+        assertEquals(11, buckets.get(EntityType.MARKER).size());
+        assertEquals(1, buckets.get(EntityType.PIG).size());
+        idx.onEntityRemoved(pig);
+        assertEquals(1, idx.rawTypeBuckets().size());
+        assertFalse(idx.rawTypeBuckets().containsKey(EntityType.PIG));
+        idx.onEntityAdded(pig);
+
         // type=#tag lookup via smallestCandidateBucket(null, positiveTypeTags, requiredTags)
         var arrowTag = net.minecraft.tags.EntityTypeTags.ARROWS;
         Collection<Entity> emptyTypeTagBucket = idx.smallestCandidateBucket(null, List.of(arrowTag), Set.of("common"));

@@ -60,6 +60,7 @@ public final class SelectorPlan {
     private final String namedTarget;
     private final String rawSelector;
     private final int extraFilterFlags;
+    private final int cachedHashCode;
 
     /**
      * Inline epoch-validated runtime compiled selector cache (excluded from equals/hashCode/toString).
@@ -104,6 +105,9 @@ public final class SelectorPlan {
         this.namedTarget = namedTarget;
         this.rawSelector = Objects.requireNonNull(rawSelector, "rawSelector");
         this.extraFilterFlags = extraFilterFlags;
+        this.cachedHashCode = Objects.hash(this.base, this.entityType, this.entityTypeNegated,
+                this.requiredTags, this.excludedTags, this.minDistance, this.maxDistance,
+                this.limit, this.sort, this.scoreFilters, this.namedTarget, this.rawSelector, this.extraFilterFlags);
     }
 
     public SelectorPlan(
@@ -159,8 +163,7 @@ public final class SelectorPlan {
 
     @Override
     public int hashCode() {
-        return Objects.hash(base, entityType, entityTypeNegated, requiredTags, excludedTags,
-                minDistance, maxDistance, limit, sort, scoreFilters, namedTarget, rawSelector, extraFilterFlags);
+        return cachedHashCode;
     }
 
     @Override

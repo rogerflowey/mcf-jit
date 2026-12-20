@@ -239,7 +239,7 @@ public final class NbtRuntimeOps {
                 .get(ServerRuntimeCaches.forLevel(level).toMcId(bb.id()));
         if (bar == null) return;
         if (bb.isMax()) {
-            bar.setMax(Math.max(1, val));
+            bar.setMax(val);
         } else {
             bar.setValue(val);
         }

@@ -161,6 +161,16 @@ public final class SelectorRuntimeOps {
             this.primaryTypeTagMembers = arr;
             return arr;
         }
+
+        boolean isTypeExcluded(EntityType<?> et) {
+            for (int i = 0, n = excludedTypes.size(); i < n; i++) {
+                if (et == excludedTypes.get(i)) return true;
+            }
+            for (int i = 0, n = excludedTypeTags.size(); i < n; i++) {
+                if (et.is(excludedTypeTags.get(i))) return true;
+            }
+            return false;
+        }
     }
 
     private SelectorRuntimeOps() {}
@@ -174,9 +184,7 @@ public final class SelectorRuntimeOps {
     }
 
     static CompiledSelector compileSelector(ServerRuntimeCaches caches, SelectorPlan plan) {
-        CompiledSelector cached = caches.selectors.get(plan);
-        if (cached != null) return cached;
-        return caches.selectors.computeIfAbsent(plan, p -> buildCompiledSelector(caches, p));
+        return caches.getOrCompileSelector(plan, p -> buildCompiledSelector(caches, p));
     }
 
     private static int gamemodeBitForName(String name) {
@@ -789,6 +797,40 @@ public final class SelectorRuntimeOps {
                             }
                         }
                     }
+                } else if (!cs.excludedTypes.isEmpty() || !cs.excludedTypeTags.isEmpty()) {
+                    Map<EntityType<?>, ? extends Collection<Entity>> buckets = idx.rawTypeBuckets();
+                    if (buckets != null) {
+                        if (cs.plan.sort() != SelectorPlan.SelectorSort.ARBITRARY) {
+                            handledByIndex = true;
+                            for (var entry : buckets.entrySet()) {
+                                if (cs.isTypeExcluded(entry.getKey())) continue;
+                                for (Entity e : entry.getValue()) {
+                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) out.add(e);
+                                }
+                            }
+                        } else {
+                            Collection<Entity> singleBucket = null;
+                            int nonExcluded = 0;
+                            for (var entry : buckets.entrySet()) {
+                                if (!cs.isTypeExcluded(entry.getKey())) {
+                                    nonExcluded++;
+                                    if (nonExcluded == 1) {
+                                        singleBucket = entry.getValue();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            if (nonExcluded == 0) {
+                                handledByIndex = true;
+                            } else if (nonExcluded == 1) {
+                                handledByIndex = true;
+                                for (Entity e : singleBucket) {
+                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) out.add(e);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -934,6 +976,19 @@ public final class SelectorRuntimeOps {
                         handledByIndex = true;
                         if (!bucket.isEmpty()) {
                             for (Entity e : bucket) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
+                                    if (++found >= remainingCap) return found;
+                                }
+                            }
+                        }
+                    }
+                } else if (!cs.excludedTypes.isEmpty() || !cs.excludedTypeTags.isEmpty()) {
+                    Map<EntityType<?>, ? extends Collection<Entity>> buckets = idx.rawTypeBuckets();
+                    if (buckets != null) {
+                        handledByIndex = true;
+                        for (var entry : buckets.entrySet()) {
+                            if (cs.isTypeExcluded(entry.getKey())) continue;
+                            for (Entity e : entry.getValue()) {
                                 if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
                                     if (++found >= remainingCap) return found;
                                 }

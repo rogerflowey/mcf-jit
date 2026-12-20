@@ -412,16 +412,66 @@ public final class EntityRuntimeOps {
     }
 
     static void applyPostTeleportState(Entity target) {
+        applyPostTeleportState(null, null, target);
+    }
+
+    static void applyPostTeleportState(JitExecState state, ServerLevel level, Entity target) {
         if (!(target instanceof LivingEntity le) || !le.isFallFlying()) {
             Vec3 dm = target.getDeltaMovement();
             if (dm.y != 0.0) {
                 target.setDeltaMovement(dm.x, 0.0, dm.z);
             }
-            target.setOnGround(true);
+            if (!canSkipRedundantMarkerOnGround(state, level, target)) {
+                target.setOnGround(true);
+            }
         }
         if (target instanceof PathfinderMob mob) {
             mob.getNavigation().stop();
         }
+    }
+
+    /**
+     * Exact fast-path for already-on-ground {@link net.minecraft.world.entity.Marker} entities whose
+     * zero-width bounding box cannot intersect any non-full VoxelShape ({@code Shapes.create} returns
+     * {@code Shapes.empty()}) and whose 1-2 candidate full-block positions are air (or lie on exact
+     * integer planes where strict {@code AABB.intersects} is false). Preserves {@code onGround},
+     * {@code mainSupportingBlockPos}, and {@code stepping_on} predicates 100% bit-identically to Vanilla
+     * while avoiding a 27-block {@code BlockCollisions} scan on every projectile tick.
+     */
+    private static boolean canSkipRedundantMarkerOnGround(JitExecState state, ServerLevel level, Entity target) {
+        if (!(target instanceof net.minecraft.world.entity.Marker)
+                || !target.onGround()
+                || target.mainSupportingBlockPos == null
+                || target.mainSupportingBlockPos.isPresent()
+                || level == null
+                || target.level() != level) {
+            return false;
+        }
+        net.minecraft.world.phys.AABB box = target.getBoundingBox();
+        if (box.getXsize() >= 1.0E-7 || box.getZsize() >= 1.0E-7) {
+            return false;
+        }
+        double px = box.minX;
+        double pz = box.minZ;
+        int bx = Mth.floor(px);
+        int bz = Mth.floor(pz);
+        if (px == bx || pz == bz) {
+            return true;
+        }
+        double py = box.minY;
+        int by1 = Mth.floor(py - 1.0E-6);
+        net.minecraft.world.level.block.state.BlockState bs1 =
+                BlockRuntimeOps.getBlockStateCached(state, level, bx, by1, bz);
+        if (bs1 == null || !bs1.isAir()) {
+            return false;
+        }
+        int by2 = Mth.floor(py);
+        if (by2 != by1 && py > by2) {
+            net.minecraft.world.level.block.state.BlockState bs2 =
+                    BlockRuntimeOps.getBlockStateCached(state, level, bx, by2, bz);
+            return bs2 != null && bs2.isAir();
+        }
+        return true;
     }
 
     public static void teleportEntity(
@@ -470,7 +520,7 @@ public final class EntityRuntimeOps {
                 }
             }
         }
-        applyPostTeleportState(target);
+        applyPostTeleportState(state, level, target);
         state.lastSuccess = true;
         state.lastResult = 1;
     }
@@ -506,7 +556,7 @@ public final class EntityRuntimeOps {
                 s.setXRot(pitch);
                 s.setYHeadRot(yaw);
             }
-            applyPostTeleportState(s);
+            applyPostTeleportState(state, dstLevel, s);
         }
         state.lastSuccess = true;
         state.lastResult = srcs.size();
@@ -556,7 +606,7 @@ public final class EntityRuntimeOps {
             } else {
                 s.lookAt(srcAnchor, targetVec);
             }
-            applyPostTeleportState(s);
+            applyPostTeleportState(state, level, s);
         }
         state.lastSuccess = true;
         state.lastResult = srcs.size();
@@ -817,20 +867,20 @@ public final class EntityRuntimeOps {
             Object compiledPathObj
     ) {
         if (!(entityRefObj instanceof EntityRef ref) || !(compiledPathObj instanceof CompiledPath path)) {
-            return 0;
+            return -1;
         }
         Entity e;
         if (ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal) {
             e = exec;
         } else if (ref instanceof EntityRef.SingleSelector ss) {
-            if (level == null) return 0;
+            if (level == null) return -1;
             List<Entity> list = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, ss.selector(), false);
             e = list.size() == 1 ? list.get(0) : null;
         } else {
-            if (level == null) return 0;
+            if (level == null) return -1;
             e = SelectorRuntimeOps.resolveEntityRef(ref, level, exec, x, y, z, null, List.of());
         }
-        if (e == null) return 0;
+        if (e == null) return -1;
         Boolean fast = NbtRuntimeOps.tryFastEntityDataExists(e, path);
         if (fast != null) return fast ? 1 : 0;
         CompoundTag partial = NbtRuntimeOps.saveEntityForDataExists(e, path);
@@ -850,9 +900,9 @@ public final class EntityRuntimeOps {
             String itemPredRaw
     ) {
         SlotRange slotRange = SlotRanges.nameToIds(slotSpec);
-        if (slotRange == null) return 0;
+        if (slotRange == null) return -1;
         Predicate<ItemStack> pred = resolveItemPredicate(level, itemPredRaw);
-        if (pred == null) return 0;
+        if (pred == null) return -1;
 
         EntityRef ref = (EntityRef) targetRefObj;
         List<Entity> targets;
@@ -864,6 +914,7 @@ public final class EntityRuntimeOps {
             Entity e = SelectorRuntimeOps.resolveEntityRef(ref, level, exec, x, y, z, null, List.of());
             targets = e == null ? List.of() : List.of(e);
         }
+        if (targets.isEmpty()) return -1;
 
         int total = 0;
         var slotIds = slotRange.slots();

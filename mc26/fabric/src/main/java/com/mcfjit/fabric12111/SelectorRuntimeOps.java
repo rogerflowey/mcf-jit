@@ -49,7 +49,12 @@ public final class SelectorRuntimeOps {
 
     private static final EntityType<?>[] EMPTY_ENTITY_TYPES = new EntityType<?>[0];
 
-    // Strictly bounded LRU caches (ADR-7: zero unbounded maps, zero IR AST mutation!)
+    // Strictly bounded LRU caches + lock-free direct-mapped fast cache (ADR-7: zero unbounded maps, zero IR AST mutation!)
+    private static final int FAST_SELECTOR_CAP = 512;
+    private static final int FAST_SELECTOR_MASK = FAST_SELECTOR_CAP - 1;
+    private record FastSelectorEntry(SelectorPlan plan, CompiledSelector compiled) {}
+    private static final FastSelectorEntry[] FAST_SELECTORS = new FastSelectorEntry[FAST_SELECTOR_CAP];
+
     private static final BoundedLruCache<SelectorPlan, CompiledSelector> SELECTOR_CACHE = new BoundedLruCache<>(4096);
     private static final BoundedLruCache<String, Optional<UUID>> UUID_PARSE_CACHE = new BoundedLruCache<>(4096);
 
@@ -58,6 +63,7 @@ public final class SelectorRuntimeOps {
     private SelectorRuntimeOps() {}
 
     public static void clearCaches() {
+        Arrays.fill(FAST_SELECTORS, null);
         SELECTOR_CACHE.clear();
         UUID_PARSE_CACHE.clear();
     }
@@ -177,10 +183,28 @@ public final class SelectorRuntimeOps {
             this.primaryTypeTagMembers = arr;
             return arr;
         }
+
+        boolean isTypeExcluded(EntityType<?> et) {
+            for (int i = 0, n = excludedTypes.size(); i < n; i++) {
+                if (et == excludedTypes.get(i)) return true;
+            }
+            for (int i = 0, n = excludedTypeTags.size(); i < n; i++) {
+                if (et.builtInRegistryHolder().is(excludedTypeTags.get(i))) return true;
+            }
+            return false;
+        }
     }
 
     static CompiledSelector compileSelector(SelectorPlan plan) {
-        return SELECTOR_CACHE.computeIfAbsent(plan, SelectorRuntimeOps::buildCompiledSelector);
+        int h = plan.hashCode();
+        int slot = (h ^ (h >>> 16)) & FAST_SELECTOR_MASK;
+        FastSelectorEntry entry = FAST_SELECTORS[slot];
+        if (entry != null && entry.plan == plan) {
+            return entry.compiled;
+        }
+        CompiledSelector cs = SELECTOR_CACHE.computeIfAbsent(plan, SelectorRuntimeOps::buildCompiledSelector);
+        FAST_SELECTORS[slot] = new FastSelectorEntry(plan, cs);
+        return cs;
     }
 
     private static int gamemodeBitForName(String name) {
@@ -807,6 +831,44 @@ public final class SelectorRuntimeOps {
                             }
                         }
                     }
+                } else if (!cs.excludedTypes.isEmpty() || !cs.excludedTypeTags.isEmpty()) {
+                    Map<EntityType<?>, ? extends Collection<Entity>> buckets = idx.rawTypeBuckets();
+                    if (buckets != null) {
+                        if (cs.plan.sort() != SelectorPlan.SelectorSort.ARBITRARY) {
+                            handledByIndex = true;
+                            for (var entry : buckets.entrySet()) {
+                                if (cs.isTypeExcluded(entry.getKey())) continue;
+                                for (Entity e : entry.getValue()) {
+                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
+                                        out.add(e);
+                                    }
+                                }
+                            }
+                        } else {
+                            Collection<Entity> singleBucket = null;
+                            int nonExcluded = 0;
+                            for (var entry : buckets.entrySet()) {
+                                if (!cs.isTypeExcluded(entry.getKey())) {
+                                    nonExcluded++;
+                                    if (nonExcluded == 1) {
+                                        singleBucket = entry.getValue();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            if (nonExcluded == 0) {
+                                handledByIndex = true;
+                            } else if (nonExcluded == 1) {
+                                handledByIndex = true;
+                                for (Entity e : singleBucket) {
+                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
+                                        out.add(e);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -887,6 +949,19 @@ public final class SelectorRuntimeOps {
                         handledByIndex = true;
                         if (!bucket.isEmpty()) {
                             for (Entity e : bucket) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
+                                    if (++found >= remainingCap) return found;
+                                }
+                            }
+                        }
+                    }
+                } else if (!cs.excludedTypes.isEmpty() || !cs.excludedTypeTags.isEmpty()) {
+                    Map<EntityType<?>, ? extends Collection<Entity>> buckets = idx.rawTypeBuckets();
+                    if (buckets != null) {
+                        handledByIndex = true;
+                        for (var entry : buckets.entrySet()) {
+                            if (cs.isTypeExcluded(entry.getKey())) continue;
+                            for (Entity e : entry.getValue()) {
                                 if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
                                     if (++found >= remainingCap) return found;
                                 }

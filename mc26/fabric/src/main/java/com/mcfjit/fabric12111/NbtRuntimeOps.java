@@ -232,7 +232,7 @@ public final class NbtRuntimeOps {
         CustomBossEvent bar = level.getServer().getCustomBossEvents().get(BlockRuntimeOps.toIdentifier(bb.id()));
         if (bar == null) return;
         if (bb.isMax()) {
-            bar.setMax(Math.max(1, val));
+            bar.setMax(val);
         } else {
             bar.setValue(val);
         }

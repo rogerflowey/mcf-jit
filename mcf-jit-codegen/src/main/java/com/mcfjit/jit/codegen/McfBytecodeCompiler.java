@@ -2785,14 +2785,22 @@ public final class McfBytecodeCompiler {
             return;
         }
         mv.visitVarInsn(ALOAD, L_LEVEL);
+        int localEntitySlot = -1;
+        if (sc.sink() instanceof StateLoc.EntityField ef && ef.entity() instanceof EntityRef.EntityLocal el) {
+            EmitTargetContext.LocalSlot info = c.layout.irLocals.get(el.localIndex());
+            if (info != null) localEntitySlot = info.jvmSlot();
+        } else if (sc.sink() instanceof StateLoc.EntityPath ep && ep.entity() instanceof EntityRef.EntityLocal el) {
+            EmitTargetContext.LocalSlot info = c.layout.irLocals.get(el.localIndex());
+            if (info != null) localEntitySlot = info.jvmSlot();
+        }
         if (sc.boundCtxSaveSlot() >= 0) {
             int base = c.layout.ctxSaveBase(sc.boundCtxSaveSlot());
-            mv.visitVarInsn(ALOAD, base);
+            mv.visitVarInsn(ALOAD, localEntitySlot >= 0 ? localEntitySlot : base);
             mv.visitVarInsn(DLOAD, base + 1);
             mv.visitVarInsn(DLOAD, base + 3);
             mv.visitVarInsn(DLOAD, base + 5);
         } else {
-            mv.visitVarInsn(ALOAD, L_EXECUTOR);
+            mv.visitVarInsn(ALOAD, localEntitySlot >= 0 ? localEntitySlot : L_EXECUTOR);
             mv.visitVarInsn(DLOAD, L_X); mv.visitVarInsn(DLOAD, L_Y); mv.visitVarInsn(DLOAD, L_Z);
         }
         ExprBytecodeEmitter.emitConstDynamic(mv, c.pool.add(sc.sink()), "Ljava/lang/Object;");

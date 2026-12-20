@@ -419,7 +419,10 @@ public final class OpRegistry {
                     true, false, false, false))
             .build());
 
-    /** {@code execute if loaded <x> <y> <z>} -> boolean */
+    /**
+     * {@code execute if loaded <x> <y> <z>} &rarr; boolean matching Vanilla {@code ExecuteCommand.isChunkLoaded}
+     * ({@code FullChunkStatus.ENTITY_TICKING && level.areEntitiesLoaded}, no vertical world-bounds restriction).
+     */
     public static final OpDesc CHUNK_LOADED = register(OpDesc.builder("query.chunk_loaded", "isChunkLoaded")
             .category(OpCategory.QUERY)
             .returnType(ValueType.BOOL)
@@ -427,6 +430,88 @@ public final class OpRegistry {
             .needsLevel(true).countsQuota(false).queryCost(10)
             .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     true, false, false, false))
+            .build());
+
+    /**
+     * {@code BlockPosArgument.getLoadedBlockPos} guard ({@code level.isLoaded(pos)} = in world bounds &amp;&amp; chunk present)
+     * used by {@code execute unless block} and {@code execute unless biome}.
+     */
+    public static final OpDesc POS_LOADED_IN_BOUNDS = register(OpDesc.builder("query.pos_loaded", "isPosLoaded")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE)
+            .needsLevel(true).countsQuota(false).queryCost(8)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    true, false, false, false))
+            .build());
+
+    /**
+     * Tri-state pre-parsed Vanilla {@code BlockPredicateArgument.Result} evaluation for block predicates containing
+     * block-entity NBT (e.g. {@code execute if/unless block ~ ~ ~ chest{Items:[...]}}):
+     * returns {@code -1} if position is unloaded/out-of-bounds, {@code 0} on mismatch, {@code 1} on match.
+     * {@code args = [x (DOUBLE), y (DOUBLE), z (DOUBLE), preParsedBlockPredicate (CONST_OBJ)] -> INT}.
+     */
+    public static final OpDesc BLOCK_PREDICATE_EVAL = register(OpDesc.builder("query.block_predicate_eval", "matchesBlockPredicate")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.CONST_OBJ)
+            .needsLevel(true).countsQuota(false).queryCost(25)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    true, false, false, false))
+            .build());
+
+    /**
+     * Tri-state {@code execute if/unless score <holder> <obj> matches <range>} check with exact Vanilla
+     * single-entity resolution &amp; missing-objective error abort semantics (and single resolution for {@code @r}):
+     * returns {@code -1} if holder resolves to != 1 entity (or null {@code @s}) or objective is missing,
+     * {@code 0} if score is absent or out of range, {@code 1} if in range.
+     * {@code args = [ScoreHolder (CONST_OBJ), objective (STRING), ScoreRange (CONST_OBJ)] -> INT}.
+     */
+    public static final OpDesc SCORE_MATCHES_CHECK = register(OpDesc.builder("query.score_matches_check", "checkScoreMatches")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.CONST_OBJ, ArgKind.STRING, ArgKind.CONST_OBJ)
+            .needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).queryCost(25)
+            .effectFn((args, pack) -> scoreHolderCheckEffect(
+                    constArg(args, 0, ScoreHolder.class),
+                    constArg(args, 1, String.class), pack))
+            .build());
+
+    /**
+     * Tri-state {@code execute if/unless score <lhs> <lObj> <op> <rhs> <rObj>} comparison with exact Vanilla
+     * single-entity resolution &amp; missing-objective error abort semantics:
+     * returns {@code -1} if either holder resolves to != 1 entity (or null {@code @s}) or either objective is missing,
+     * {@code 0} if either score is absent or comparison is false, {@code 1} if comparison holds.
+     * {@code args = [lhsHolder (CONST_OBJ), lObj (STRING), cmpOrdinal (INT), rhsHolder (CONST_OBJ), rObj (STRING)] -> INT}.
+     */
+    public static final OpDesc SCORE_COMPARE_CHECK = register(OpDesc.builder("query.score_compare_check", "checkScoreCompare")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.CONST_OBJ, ArgKind.STRING, ArgKind.INT, ArgKind.CONST_OBJ, ArgKind.STRING)
+            .needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).queryCost(30)
+            .effectFn((args, pack) -> {
+                EffectSummary l = scoreHolderCheckEffect(
+                        constArg(args, 0, ScoreHolder.class),
+                        constArg(args, 1, String.class), pack);
+                EffectSummary r = scoreHolderCheckEffect(
+                        constArg(args, 3, ScoreHolder.class),
+                        constArg(args, 4, String.class), pack);
+                return l.merge(r);
+            })
+            .build());
+
+    /**
+     * Tri-state {@code execute if/unless stopwatch <id> <doubleRange>} check (MC 1.21.11+ &amp; MC 26.x):
+     * returns {@code -1} if the stopwatch does not exist, {@code 0} if out of range, {@code 1} if elapsed seconds match.
+     * Marked {@link OpCategory#IMPURE_RNG} because wall-clock time advances between reads (never CSE'd/hoisted).
+     * {@code args = [ResourceId (CONST_OBJ), DoubleRange (CONST_OBJ)] -> INT}.
+     */
+    public static final OpDesc STOPWATCH_CHECK = register(OpDesc.builder("query.stopwatch_check", "checkStopwatch")
+            .category(OpCategory.IMPURE_RNG)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.CONST_OBJ, ArgKind.CONST_OBJ)
+            .needsLevel(true).countsQuota(false).queryCost(15)
+            .effect(EffectSummary.PURE)
             .build());
 
     // ---- 6. Non-Mutating Visual/Audio, Hybrid Macro Template, and Opaque World Action ----
@@ -1336,6 +1421,9 @@ public final class OpRegistry {
             case Expr.Vec3 v -> containsImpureRng(v.x()) || containsImpureRng(v.y()) || containsImpureRng(v.z());
             case Expr.Query q -> {
                 if (q.desc().isImpureRng()) yield true;
+                if (q.desc().equals(SCORE_MATCHES_CHECK) || q.desc().equals(SCORE_COMPARE_CHECK)) {
+                    if (scoreCheckUsesRandomSelector(q.args())) yield true;
+                }
                 for (Expr a : q.args()) {
                     if (containsImpureRng(a)) yield true;
                 }
@@ -1386,4 +1474,28 @@ public final class OpRegistry {
             .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
                     EntityEffect.NONE, false, false, false, false))
             .build());
+
+    private static EffectSummary scoreHolderCheckEffect(ScoreHolder holder, String obj, IrPack pack) {
+        boolean isDummy = obj != null && pack != null && pack.isDummyObjective(obj);
+        ScoreEffect se = (holder != null && obj != null)
+                ? ScoreEffect.readSlot(new ScoreSlot(holder, obj, isDummy))
+                : ScoreEffect.READ_ALL;
+        int ctxRead = (holder instanceof ScoreHolder.SelfEntity) ? StateLoc.CTX_EXECUTOR_MASK : 0;
+        EffectSummary base = new EffectSummary(ctxRead, 0, se, StorageEffect.NONE, EntityEffect.NONE,
+                false, false, false, false);
+        if (holder instanceof ScoreHolder.Selected sel) {
+            return base.merge(EffectAnalyzer.selectorReadEffect(sel.selector()));
+        }
+        return base;
+    }
+
+    private static boolean scoreCheckUsesRandomSelector(List<Expr> args) {
+        for (Expr a : args) {
+            if (a instanceof Expr.Const c && c.value() instanceof ScoreHolder.Selected sel
+                    && sel.selector().sort() == SelectorPlan.SelectorSort.RANDOM) {
+                return true;
+            }
+        }
+        return false;
+    }
 }

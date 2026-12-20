@@ -14,6 +14,7 @@ import com.mcfjit.ir.model.CompareOp;
 import com.mcfjit.ir.model.CompiledPath;
 import com.mcfjit.ir.model.ConstPool;
 import com.mcfjit.ir.model.CoordExpr;
+import com.mcfjit.ir.model.DoubleRange;
 import com.mcfjit.ir.model.EntityFieldId;
 import com.mcfjit.ir.model.EntityRef;
 import com.mcfjit.ir.model.EntityRelation;
@@ -723,11 +724,17 @@ public final class BrigadierToIrLifter {
                     String lo = unpackStaticString(st, nodes.get(cIdx + 2));
                     ScoreRange range = unpackStaticIntRange(st, nodes.get(cIdx + 4), ctx);
                     if (lh == null || lo == null || range == null
-                            || (lh instanceof ScoreHolder.Named ln && ln.isWildcard())
-                            || (negated && lh instanceof ScoreHolder.Selected)) {
+                            || (lh instanceof ScoreHolder.Named ln && ln.isWildcard())) {
                         return null;
                     }
-                    cond = Expr.scoreMatches(makeSlot(lh, lo, ctx), range);
+                    if (lh instanceof ScoreHolder.Selected sel
+                            && (negated || sel.selector().sort() == SelectorPlan.SelectorSort.RANDOM)) {
+                        cond = new Expr.Query(OpRegistry.SCORE_MATCHES_CHECK,
+                                List.of(Expr.Const.ofObj(lh), Expr.Const.ofString(lo), Expr.Const.ofObj(range)));
+                        triStateInt = true;
+                    } else {
+                        cond = Expr.scoreMatches(makeSlot(lh, lo, ctx), range);
+                    }
                 } else if (nodes.size() == cIdx + 6) {
                     ScoreHolder lh = unpackStaticScoreHolder(st, nodes.get(cIdx + 1), ctx);
                     String lo = unpackStaticString(st, nodes.get(cIdx + 2));
@@ -736,8 +743,7 @@ public final class BrigadierToIrLifter {
                     String ro = unpackStaticString(st, nodes.get(cIdx + 5));
                     if (lh == null || lo == null || opLit == null || rh == null || ro == null
                             || (lh instanceof ScoreHolder.Named ln && ln.isWildcard())
-                            || (rh instanceof ScoreHolder.Named rn && rn.isWildcard())
-                            || (negated && (lh instanceof ScoreHolder.Selected || rh instanceof ScoreHolder.Selected))) {
+                            || (rh instanceof ScoreHolder.Named rn && rn.isWildcard())) {
                         return null;
                     }
                     CompareOp cmp;
@@ -746,16 +752,28 @@ public final class BrigadierToIrLifter {
                     } catch (IllegalArgumentException ex) {
                         return null;
                     }
-                    StateLoc.Score lLoc = new StateLoc.Score(makeSlot(lh, lo, ctx));
-                    StateLoc.Score rLoc = new StateLoc.Score(makeSlot(rh, ro, ctx));
-                    cond = Expr.and(
-                            new Expr.HasState(lLoc),
-                            Expr.and(
-                                    new Expr.HasState(rLoc),
-                                    new Expr.Binary(Expr.BinaryOp.fromCompareOp(cmp),
-                                            new Expr.Load(lLoc, ValueType.INT),
-                                            new Expr.Load(rLoc, ValueType.INT),
-                                            ValueType.BOOL)));
+                    boolean lSel = lh instanceof ScoreHolder.Selected;
+                    boolean rSel = rh instanceof ScoreHolder.Selected;
+                    boolean anyRandom = (lSel && ((ScoreHolder.Selected) lh).selector().sort() == SelectorPlan.SelectorSort.RANDOM)
+                            || (rSel && ((ScoreHolder.Selected) rh).selector().sort() == SelectorPlan.SelectorSort.RANDOM);
+                    if ((negated && (lSel || rSel)) || anyRandom) {
+                        cond = new Expr.Query(OpRegistry.SCORE_COMPARE_CHECK,
+                                List.of(Expr.Const.ofObj(lh), Expr.Const.ofString(lo),
+                                        Expr.Const.ofInt(cmp.ordinal()),
+                                        Expr.Const.ofObj(rh), Expr.Const.ofString(ro)));
+                        triStateInt = true;
+                    } else {
+                        StateLoc.Score lLoc = new StateLoc.Score(makeSlot(lh, lo, ctx));
+                        StateLoc.Score rLoc = new StateLoc.Score(makeSlot(rh, ro, ctx));
+                        cond = Expr.and(
+                                new Expr.HasState(lLoc),
+                                Expr.and(
+                                        new Expr.HasState(rLoc),
+                                        new Expr.Binary(Expr.BinaryOp.fromCompareOp(cmp),
+                                                new Expr.Load(lLoc, ValueType.INT),
+                                                new Expr.Load(rLoc, ValueType.INT),
+                                                ValueType.BOOL)));
+                    }
                 } else {
                     return null;
                 }
@@ -776,15 +794,25 @@ public final class BrigadierToIrLifter {
                 if (bm != null) {
                     cond = new Expr.Query(OpRegistry.BLOCK_MATCHES,
                             List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(bm)));
+                    if (negated) {
+                        loadedGuard = new Expr.Query(OpRegistry.POS_LOADED_IN_BOUNDS, List.of(xyz[0], xyz[1], xyz[2]));
+                    }
                 } else {
-                    String macroVar = pureMacroVarName(st, blkNode);
-                    if (macroVar == null) return null;
-                    recordParamType(ctx, macroVar, MacroParamSchema.MacroParamType.STRING);
-                    cond = new Expr.Query(OpRegistry.BLOCK_MATCHES_DYNAMIC,
-                            List.of(xyz[0], xyz[1], xyz[2], new Expr.MacroArg(macroVar, ValueType.STRING)));
-                }
-                if (negated) {
-                    loadedGuard = new Expr.Query(OpRegistry.CHUNK_LOADED, List.of(xyz[0], xyz[1], xyz[2]));
+                    Object rawPred = staticArgValue(st, blkNode);
+                    if (rawPred != null && ctx.unpacker().isBlockPredicate(rawPred)) {
+                        cond = new Expr.Query(OpRegistry.BLOCK_PREDICATE_EVAL,
+                                List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(rawPred)));
+                        triStateInt = true;
+                    } else {
+                        String macroVar = pureMacroVarName(st, blkNode);
+                        if (macroVar == null) return null;
+                        recordParamType(ctx, macroVar, MacroParamSchema.MacroParamType.STRING);
+                        cond = new Expr.Query(OpRegistry.BLOCK_MATCHES_DYNAMIC,
+                                List.of(xyz[0], xyz[1], xyz[2], new Expr.MacroArg(macroVar, ValueType.STRING)));
+                        if (negated) {
+                            loadedGuard = new Expr.Query(OpRegistry.POS_LOADED_IN_BOUNDS, List.of(xyz[0], xyz[1], xyz[2]));
+                        }
+                    }
                 }
             }
             case "blocks" -> {
@@ -823,10 +851,13 @@ public final class BrigadierToIrLifter {
                         SelectorPlan sel = unpackStaticSelector(st, nodes.get(cIdx + 2), ctx);
                         if (sel == null) return null;
                         EntityRef ref = EntityRef.fromSelector(sel);
-                        cond = (isTerminal && !negated)
-                                ? new Expr.Query(OpRegistry.ENTITY_DATA_COUNT,
-                                        List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(path)))
-                                : new Expr.HasState(new StateLoc.EntityPath(ref, path));
+                        if (isTerminal || negated) {
+                            cond = new Expr.Query(OpRegistry.ENTITY_DATA_COUNT,
+                                    List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(path)));
+                            triStateInt = true;
+                        } else {
+                            cond = new Expr.HasState(new StateLoc.EntityPath(ref, path));
+                        }
                     }
                     case "block" -> {
                         CoordExpr pos = liftCoordArg(st, nodes.get(cIdx + 2), ctx);
@@ -887,7 +918,7 @@ public final class BrigadierToIrLifter {
                 cond = new Expr.Query(OpRegistry.BIOME_MATCHES,
                         List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(biomeRef.toRawString())));
                 if (negated) {
-                    loadedGuard = new Expr.Query(OpRegistry.CHUNK_LOADED, List.of(xyz[0], xyz[1], xyz[2]));
+                    loadedGuard = new Expr.Query(OpRegistry.POS_LOADED_IN_BOUNDS, List.of(xyz[0], xyz[1], xyz[2]));
                 }
             }
             case "items" -> {
@@ -896,15 +927,16 @@ public final class BrigadierToIrLifter {
                 ParsedCommandNode<S> slotNode = nodes.get(cIdx + 3);
                 ParsedCommandNode<S> predNode = nodes.get(cIdx + 4);
                 if (!isStaticArgNode(st, slotNode) || !isStaticArgNode(st, predNode)) return null;
-                String slotSpec = st.sliceOf(slotNode);
+                String slotSpec = ctx.unpacker().unpackSlotRange(staticArgValue(st, slotNode), st.sliceOf(slotNode));
                 String itemPred = st.sliceOf(predNode);
-                if (slotSpec.isEmpty() || itemPred.isEmpty()) return null;
+                if (slotSpec == null || slotSpec.isEmpty() || itemPred.isEmpty()) return null;
                 if ("entity".equals(targetKind)) {
                     SelectorPlan sel = unpackStaticSelector(st, nodes.get(cIdx + 2), ctx);
                     if (sel == null) return null;
                     cond = new Expr.Query(OpRegistry.ITEMS_MATCH_ENTITY,
                             List.of(Expr.Const.ofObj(EntityRef.fromSelector(sel)),
                                     Expr.Const.ofString(slotSpec), Expr.Const.ofString(itemPred)));
+                    triStateInt = true;
                 } else if ("block".equals(targetKind)) {
                     CoordExpr pos = liftCoordArg(st, nodes.get(cIdx + 2), ctx);
                     if (pos == null) return null;
@@ -916,6 +948,15 @@ public final class BrigadierToIrLifter {
                 } else {
                     return null;
                 }
+            }
+            case "stopwatch" -> {
+                if (nodes.size() != cIdx + 3) return null;
+                ResourceId swId = unpackStaticResourceId(st, nodes.get(cIdx + 1), ctx);
+                DoubleRange range = unpackStaticDoubleRange(st, nodes.get(cIdx + 2), ctx);
+                if (swId == null || range == null) return null;
+                cond = new Expr.Query(OpRegistry.STOPWATCH_CHECK,
+                        List.of(Expr.Const.ofObj(swId), Expr.Const.ofObj(range)));
+                triStateInt = true;
             }
             default -> {
                 return null;
@@ -951,10 +992,22 @@ public final class BrigadierToIrLifter {
                 if (nodes.size() != sIdx + 4) return null;
                 ScoreHolder holder = unpackStaticScoreHolder(st, nodes.get(sIdx + 2), ctx);
                 String obj = unpackStaticString(st, nodes.get(sIdx + 3));
-                // Selected score holders must be resolved BEFORE the child command runs (Vanilla captures store targets eagerly).
                 if (holder == null || obj == null
-                        || holder instanceof ScoreHolder.Selected
                         || (holder instanceof ScoreHolder.Named n && n.isWildcard())) {
+                    return null;
+                }
+                if (holder instanceof ScoreHolder.Selected sel) {
+                    // `@s[...]` can be resolved eagerly before child runs; CaptureResult preserves pre-body executor!
+                    if (sel.selector().base() == SelectorPlan.SelectorBase.SELF) {
+                        final StateLoc selfSink = new StateLoc.Score(makeSlot(ScoreHolder.SELF, obj, ctx));
+                        final SelectorPlan selfSel = sel.selector();
+                        final int line = ctx.line();
+                        return body -> Region.of(new IrOp.If(
+                                new Expr.Query(OpRegistry.ENTITY_COUNT, List.of(Expr.Const.ofObj(selfSel))),
+                                Region.of(new IrOp.CaptureResult(mode, selfSink, NumericType.INT, 1.0, body, line)),
+                                Region.EMPTY, false, line));
+                    }
+                    // Multi-holder / non-@s Selected store targets stay fail-closed to preserve eager collection capture.
                     return null;
                 }
                 sink = new StateLoc.Score(makeSlot(holder, obj, ctx));
@@ -977,16 +1030,41 @@ public final class BrigadierToIrLifter {
                 CompiledPath path = unpackStaticNbtPath(st, nodes.get(sIdx + 3), ctx);
                 String typeLit = literalAt(nodes, sIdx + 4);
                 Double sc = unpackStaticDouble(st, nodes.get(sIdx + 5));
-                // Non-@s entity selectors must be resolved BEFORE the child command runs (Vanilla captures store target eagerly).
-                if (sel == null || !sel.isSelfOnly() || path == null || typeLit == null || sc == null) return null;
+                if (sel == null || path == null || typeLit == null || sc == null) return null;
                 numType = parseNumericType(typeLit);
                 if (numType == null) return null;
                 scale = sc;
                 EntityFieldId fieldId = EntityFieldId.fromNbtPath(path.rawPath());
-                EntityRef ref = EntityRef.fromSelector(sel);
-                sink = (fieldId != null && isDirectScalarEntityField(fieldId))
-                        ? new StateLoc.EntityField(ref, fieldId)
-                        : new StateLoc.EntityPath(ref, path);
+                if (sel.isSelfOnly()) {
+                    EntityRef ref = EntityRef.fromSelector(sel);
+                    sink = (fieldId != null && isDirectScalarEntityField(fieldId))
+                            ? new StateLoc.EntityField(ref, fieldId)
+                            : new StateLoc.EntityPath(ref, path);
+                } else if (sel.isSingleEntity()) {
+                    // Eagerly resolve single entity target BEFORE child runs (matching Vanilla EntityArgument.getEntity!).
+                    final int targetLocal = localSeq.getAndIncrement();
+                    final EntityRef selRef = EntityRef.fromSelector(sel);
+                    final EntityRef localRef = new EntityRef.EntityLocal(
+                            targetLocal, sel.base() == SelectorPlan.SelectorBase.SELF);
+                    final StateLoc localSink = (fieldId != null && isDirectScalarEntityField(fieldId))
+                            ? new StateLoc.EntityField(localRef, fieldId)
+                            : new StateLoc.EntityPath(localRef, path);
+                    final NumericType fNum = numType;
+                    final double fScale = scale;
+                    final int line = ctx.line();
+                    return body -> {
+                        IrOp resolve = new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY,
+                                List.of(Expr.Const.ofObj(selRef)), targetLocal, line);
+                        Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL,
+                                new Expr.Load(new StateLoc.Local(targetLocal, ValueType.ENTITY), ValueType.ENTITY),
+                                ValueType.BOOL);
+                        return Region.of(resolve, new IrOp.If(notNull,
+                                Region.of(new IrOp.CaptureResult(mode, localSink, fNum, fScale, body, line)),
+                                Region.EMPTY, false, line));
+                    };
+                } else {
+                    return null;
+                }
             }
             case "block" -> {
                 if (nodes.size() != sIdx + 6) return null;
@@ -2368,6 +2446,11 @@ public final class BrigadierToIrLifter {
     private <S> ScoreRange unpackStaticIntRange(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
         Object sv = staticArgValue(st, pn);
         return sv != null ? ctx.unpacker().unpackIntRange(sv) : null;
+    }
+
+    private <S> DoubleRange unpackStaticDoubleRange(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
+        Object sv = staticArgValue(st, pn);
+        return sv != null ? ctx.unpacker().unpackDoubleRange(sv) : null;
     }
 
     private <S> NbtValue unpackStaticNbt(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {

@@ -2,9 +2,11 @@ package com.mcfjit.fabric12111;
 
 import com.mcfjit.ir.model.BlockMatcher;
 import com.mcfjit.ir.model.CompiledPath;
+import com.mcfjit.ir.model.DoubleRange;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.runtime.BoundedLruCache;
+import net.minecraft.commands.arguments.blocks.BlockPredicateArgument;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.SectionPos;
@@ -15,20 +17,25 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.FullChunkStatus;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.TagKey;
 import net.minecraft.util.Mth;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.Container;
+import net.minecraft.world.Stopwatch;
+import net.minecraft.world.Stopwatches;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.inventory.SlotRange;
 import net.minecraft.world.inventory.SlotRanges;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.pattern.BlockInWorld;
 import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -239,9 +246,36 @@ public final class BlockRuntimeOps {
     }
 
     public static boolean isChunkLoaded(ServerLevel level, double x, double y, double z) {
+        int cx = SectionPos.blockToSectionCoord(Mth.floor(x));
+        int cz = SectionPos.blockToSectionCoord(Mth.floor(z));
+        LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
+        return chunk != null
+                && chunk.getFullStatus() == FullChunkStatus.ENTITY_TICKING
+                && level.areEntitiesLoaded(ChunkPos.pack(cx, cz));
+    }
+
+    public static boolean isPosLoaded(ServerLevel level, double x, double y, double z) {
         BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
         pos.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
-        return level.isLoaded(pos);
+        return isPosLoaded(level, pos);
+    }
+
+    public static int matchesBlockPredicate(ServerLevel level, double x, double y, double z, Object predObj) {
+        if (level == null || !(predObj instanceof BlockPredicateArgument.Result pred)) return -1;
+        BlockPos pos = BlockPos.containing(x, y, z);
+        if (!isPosLoaded(level, pos)) return -1;
+        return pred.test(new BlockInWorld(level, pos, false)) ? 1 : 0;
+    }
+
+    public static int checkStopwatch(ServerLevel level, Object idObj, Object rangeObj) {
+        if (level == null || !(idObj instanceof ResourceId id) || !(rangeObj instanceof DoubleRange range)) {
+            return -1;
+        }
+        MinecraftServer server = level.getServer();
+        if (server == null) return -1;
+        Stopwatch sw = server.getStopwatches().get(toIdentifier(id));
+        if (sw == null) return -1;
+        return range.matches(sw.elapsedSeconds(Stopwatches.currentTime())) ? 1 : 0;
     }
 
     public static boolean hasChunk(ServerLevel level, double x, double z) {
@@ -340,7 +374,7 @@ public final class BlockRuntimeOps {
         if (be == null) return -1;
         CompoundTag tag = be.saveWithFullMetadata(level.registryAccess());
         CompiledPath path = (CompiledPath) pathObj;
-        return (path == null || path.isEmpty() || NbtRuntimeOps.readMcTagPath(tag, path) != null) ? 1 : 0;
+        return (path == null || path.isEmpty()) ? 1 : NbtRuntimeOps.countMcTagPath(tag, path);
     }
 
     public static double dimensionCoordScale(ServerLevel level, String fromDim, String toDim) {

@@ -13,6 +13,7 @@ import com.mcfjit.ir.model.AnchorKind;
 import com.mcfjit.ir.model.BlockMatcher;
 import com.mcfjit.ir.model.CompiledPath;
 import com.mcfjit.ir.model.CoordExpr;
+import com.mcfjit.ir.model.DoubleRange;
 import com.mcfjit.ir.model.NbtValue;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.model.RotExpr;
@@ -606,6 +607,17 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     }
 
     @Override
+    public DoubleRange unpackDoubleRange(Object argValue) {
+        if (argValue instanceof DoubleRange dr) return dr;
+        if (argValue instanceof MinMaxBounds.Doubles dbls) {
+            Double min = dbls.min().orElse(null);
+            Double max = dbls.max().orElse(null);
+            return new DoubleRange(min, max);
+        }
+        return null;
+    }
+
+    @Override
     public NbtValue unpackNbtTag(Object argValue) {
         if (argValue instanceof NbtValue nv) return nv;
         if (argValue instanceof Tag tag) {
@@ -683,6 +695,11 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
             return unpackBlockInput(bi, F_BLOCK_INPUT_TAG);
         }
         return null;
+    }
+
+    @Override
+    public boolean isBlockPredicate(Object argValue) {
+        return argValue instanceof BlockPredicateArgument.Result;
     }
 
     @Nullable

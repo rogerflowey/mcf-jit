@@ -10,6 +10,7 @@ import com.mcfjit.ir.pass.*;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -139,6 +140,54 @@ class AnalysisAndPassesTest {
         assertEquals(p1, p2);
         assertEquals(p1.hashCode(), p2.hashCode());
         assertEquals(p1.toString(), p2.toString());
+    }
+
+    @Test
+    void conditionCostReorderNeverHoistsSelectedScoreCompareAheadOfEntityCount() {
+        // Exact guns_plus_plus thepa:projectiles/move pattern:
+        // `if entity @e[type=!#thepa:unaffected,distance=..3]` (ENTITY_COUNT, cost 60) MUST stay ahead of
+        // `unless score @s killCredit = @n[type=!#thepa:unaffected,dx=0,dy=0,dz=0] killCredit`
+        // (SCORE_COMPARE_CHECK with ScoreHolder.Selected, cost 72).
+        SelectorPlan entityCheckSel = SelectorPlan.parse("@e[type=!#thepa:unaffected,distance=..3]");
+        SelectorPlan nearestSel = SelectorPlan.parse("@n[type=!#thepa:unaffected,dx=0,dy=0,dz=0]");
+        Expr entityCond = new Expr.Binary(
+                Expr.BinaryOp.GT,
+                new Expr.Query(OpRegistry.ENTITY_COUNT, List.of(new Expr.Const(entityCheckSel, ValueType.OBJECT))),
+                new Expr.Const(0, ValueType.INT),
+                ValueType.BOOL);
+        Expr scoreCmpCond = new Expr.Binary(
+                Expr.BinaryOp.EQ,
+                new Expr.Query(OpRegistry.SCORE_COMPARE_CHECK, List.of(
+                        new Expr.Const(new ScoreHolder.SelfEntity(), ValueType.OBJECT),
+                        new Expr.Const("killCredit", ValueType.STRING),
+                        new Expr.Const(0, ValueType.INT),
+                        new Expr.Const(new ScoreHolder.Selected(nearestSel), ValueType.OBJECT),
+                        new Expr.Const("killCredit", ValueType.STRING)
+                )),
+                new Expr.Const(0, ValueType.INT),
+                ValueType.BOOL);
+
+        assertTrue(ConditionCostReorderPass.exprCost(scoreCmpCond) > ConditionCostReorderPass.exprCost(entityCond),
+                "SCORE_COMPARE_CHECK with @n[...] (" + ConditionCostReorderPass.exprCost(scoreCmpCond)
+                        + ") must strictly exceed ENTITY_COUNT (" + ConditionCostReorderPass.exprCost(entityCond) + ")");
+
+        // Build nested If(entityCond -> If(scoreCmpCond -> Return(1))) and reversed order; both must put entityCond outermost!
+        IrOp body = new IrOp.Return(new Expr.Const(1, ValueType.INT), false, false, 1);
+        IrOp.If normalOrder = new IrOp.If(entityCond, Region.of(new IrOp.If(scoreCmpCond, Region.of(body), Region.EMPTY, true, 1)), Region.EMPTY, true, 1);
+        IrOp.If reversedOrder = new IrOp.If(scoreCmpCond, Region.of(new IrOp.If(entityCond, Region.of(body), Region.EMPTY, true, 2)), Region.EMPTY, true, 2);
+
+        ResourceId fnId = ResourceId.parse("thepa:projectiles/move");
+        IrFunction fn = new IrFunction(fnId, FunctionKind.PLAIN, List.of(), Region.of(normalOrder, reversedOrder), ConstPool.EMPTY);
+        IrPack pack = new IrPack(Map.of(fnId, fn), Map.of(), Map.of(), Map.of("killCredit", ObjectiveKind.DUMMY));
+
+        IrPack opt = new ConditionCostReorderPass().run(pack);
+        IrFunction outFn = opt.function(fnId);
+        for (int i = 0; i < 2; i++) {
+            IrOp.If outer = assertInstanceOf(IrOp.If.class, outFn.body().ops().get(i));
+            assertEquals(entityCond, outer.cond(), "Line " + i + " MUST keep ENTITY_COUNT outermost");
+            IrOp.If inner = assertInstanceOf(IrOp.If.class, outer.thenBody().ops().get(0));
+            assertEquals(scoreCmpCond, inner.cond(), "Line " + i + " MUST keep SCORE_COMPARE_CHECK innermost");
+        }
     }
 
     private static IrOp.If findFirstIf(Region r) {

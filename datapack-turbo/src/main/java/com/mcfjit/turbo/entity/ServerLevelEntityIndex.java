@@ -291,6 +291,12 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
     }
 
     @Override
+    @Nullable
+    public Map<EntityType<?>, ? extends Collection<Entity>> rawTypeBuckets() {
+        return active ? byType : null;
+    }
+
+    @Override
     public int countTypeGroupEntities(EntityType<?>[] types) {
         if (!active || types == null || types.length == 0) return 0;
         int total = 0;

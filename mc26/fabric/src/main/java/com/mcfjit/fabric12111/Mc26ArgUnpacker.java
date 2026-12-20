@@ -29,6 +29,7 @@ import net.minecraft.commands.arguments.ValidationWrapper;
 //? }
 //? if >=26.3 {
 import net.minecraft.advancements.predicates.MinMaxBounds;
+import net.minecraft.commands.arguments.SlotSourceArgument;
 import net.minecraft.commands.arguments.TeamColorArgument;
 //? } else {
 //import net.minecraft.advancements.criterion.MinMaxBounds;
@@ -293,6 +294,9 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
                 || unwrapped instanceof BlockPredicateArgument
                 || unwrapped instanceof ItemArgument
                 || unwrapped instanceof ItemPredicateArgument
+                //? if >=26.3 {
+                || unwrapped instanceof SlotSourceArgument
+                //? }
                 || unwrapped instanceof ParticleArgument
                 || unwrapped instanceof ComponentArgument
                 || unwrapped instanceof StyleArgument
@@ -607,6 +611,16 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
     }
 
     @Override
+    public DoubleRange unpackDoubleRange(Object argValue) {
+        if (argValue instanceof DoubleRange dr) return dr;
+        if (argValue instanceof MinMaxBounds.Doubles dbls) {
+            var bounds = dbls.bounds();
+            return new DoubleRange(bounds.min().orElse(null), bounds.max().orElse(null));
+        }
+        return null;
+    }
+
+    @Override
     public NbtValue unpackNbtTag(Object argValue) {
         if (argValue instanceof NbtValue nv) return nv;
         if (argValue instanceof Tag tag) {
@@ -642,6 +656,26 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
             return unpackBlockPredicateResult(res);
         }
         return null;
+    }
+
+    @Override
+    public boolean isBlockPredicate(Object argValue) {
+        return argValue instanceof BlockPredicateArgument.Result;
+    }
+
+    @Override
+    public String unpackSlotRange(Object argValue, String rawSlice) {
+        if (rawSlice == null || rawSlice.isEmpty()) return null;
+        //? if >=26.4 {
+        if (argValue instanceof SlotSourceArgument.SlotResult sr) {
+            return sr.originalSlotRange().isPresent() ? sr.name().orElse(rawSlice) : null;
+        }
+        //? } else if >=26.3 {
+        //if (argValue instanceof SlotSourceArgument.Result sr) {
+        //    return sr.name().orElse(null);
+        //}
+        //? }
+        return rawSlice;
     }
 
     private static CompoundTag extractBlockInputTag(BlockInput bi) {

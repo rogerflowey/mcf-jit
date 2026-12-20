@@ -131,26 +131,41 @@ final class CodexP1FrontendRegressionTest {
     // =========================================================================
 
     @Test
-    void executeStoreSelectedScoreAndNonSelfEntityFailClosedWhileSelfAndFakeStayNative() throws CommandSyntaxException {
-        // Selected score holder -> must fall back cleanly to VANILLA_ACTION
+    void executeStoreSelectedScoreAndNonSelfEntityCaptureTargetsEagerlyWhileMultiHolderFailsClosed() throws CommandSyntaxException {
+        // Multi-entity Selected score holder -> must still fail closed cleanly to VANILLA_ACTION
         String selScoreCmd = "execute store result score @e[tag=tracked] output run tag @e[tag=tracked] remove tracked";
         Region r1 = lifter.liftPlainCommand(fx.parsePlain(selScoreCmd), null, selScoreCmd, 1, fx.unpacker, LiftOptions.DEFAULT);
         assertEquals(FrontendOps.VANILLA_ACTION, assertInstanceOf(IrOp.Intrinsic.class, r1.ops().get(0)).desc(),
-                "execute store score <selector> MUST fail closed to VANILLA_ACTION");
+                "execute store score <multi-entity selector> MUST fail closed to VANILLA_ACTION");
 
-        // Non-@s entity selector -> must fall back cleanly to VANILLA_ACTION
-        String selEntCmd = "execute store result entity @e[tag=tracked,limit=1] Health float 1 run tag @e[tag=tracked] remove tracked";
-        Region r2 = lifter.liftPlainCommand(fx.parsePlain(selEntCmd), null, selEntCmd, 2, fx.unpacker, LiftOptions.DEFAULT);
-        assertEquals(FrontendOps.VANILLA_ACTION, assertInstanceOf(IrOp.Intrinsic.class, r2.ops().get(0)).desc(),
-                "execute store entity <non-self selector> MUST fail closed to VANILLA_ACTION");
+        // Filtered @s[tag=tracked] score target -> eagerly guards ENTITY_COUNT(@s[tag=tracked]) BEFORE child runs, then stores to SELF!
+        String selfFilteredScore = "execute store result score @s[tag=tracked] output run tag @s remove tracked";
+        Region rSelfScore = lifter.liftPlainCommand(fx.parsePlain(selfFilteredScore), null, selfFilteredScore, 1, fx.unpacker, LiftOptions.DEFAULT);
+        IrOp.If selfScoreGuard = assertInstanceOf(IrOp.If.class, rSelfScore.ops().get(0));
+        Expr.Query selfCnt = assertInstanceOf(Expr.Query.class, selfScoreGuard.cond());
+        assertEquals(OpRegistry.ENTITY_COUNT, selfCnt.desc());
+        IrOp.CaptureResult selfCr = assertInstanceOf(IrOp.CaptureResult.class, selfScoreGuard.thenBody().ops().get(0));
+        assertEquals(ScoreHolder.SELF, assertInstanceOf(StateLoc.Score.class, selfCr.sink()).slot().holder());
 
-        // Filtered @s[tag=tracked] -> isSelfOnly() == false -> must fall back cleanly
-        String filteredSelfEnt = "execute store result entity @s[tag=tracked] Health float 1 run tag @s remove tracked";
-        Region r3 = lifter.liftPlainCommand(fx.parsePlain(filteredSelfEnt), null, filteredSelfEnt, 3, fx.unpacker, LiftOptions.DEFAULT);
-        assertEquals(FrontendOps.VANILLA_ACTION, assertInstanceOf(IrOp.Intrinsic.class, r3.ops().get(0)).desc(),
-                "execute store entity @s[tag=...] MUST fail closed to VANILLA_ACTION");
+        // Single-entity non-@s selector & @s[tag=...] entity target -> eagerly RESOLVE_ENTITY into EntityLocal BEFORE child runs!
+        for (String selEntCmd : List.of(
+                "execute store result entity @e[tag=tracked,limit=1] Health float 1 run tag @e[tag=tracked] remove tracked",
+                "execute store result entity @s[tag=tracked] Health float 1 run tag @s remove tracked"
+        )) {
+            Region rEnt = lifter.liftPlainCommand(fx.parsePlain(selEntCmd), null, selEntCmd, 2, fx.unpacker, LiftOptions.DEFAULT);
+            assertEquals(2, rEnt.ops().size(), "Expected [RESOLVE_ENTITY, If(NOT_NULL, CaptureResult)] for: " + selEntCmd);
+            IrOp.Intrinsic resolve = assertInstanceOf(IrOp.Intrinsic.class, rEnt.ops().get(0));
+            assertEquals(OpRegistry.RESOLVE_ENTITY, resolve.desc());
+            assertTrue(resolve.dstLocal() >= 0);
+            IrOp.If notNullGuard = assertInstanceOf(IrOp.If.class, rEnt.ops().get(1));
+            assertEquals(Expr.UnaryOp.NOT_NULL, assertInstanceOf(Expr.Unary.class, notNullGuard.cond()).op());
+            IrOp.CaptureResult entCr = assertInstanceOf(IrOp.CaptureResult.class, notNullGuard.thenBody().ops().get(0));
+            StateLoc.EntityField ef = assertInstanceOf(StateLoc.EntityField.class, entCr.sink());
+            EntityRef.EntityLocal localRef = assertInstanceOf(EntityRef.EntityLocal.class, ef.entity());
+            assertEquals(resolve.dstLocal(), localRef.localIndex());
+        }
 
-        // @s and #fake score targets and bare @s entity target remain natively lifted!
+        // @s and #fake score targets and bare @s entity target remain natively lifted directly!
         for (String nativeCmd : List.of(
                 "execute store result score @s output run scoreboard players get #x obj",
                 "execute store result score #fake output run scoreboard players get #x obj",
@@ -284,20 +299,30 @@ final class CodexP1FrontendRegressionTest {
         assertEquals(3, world.getScore("#scnt", "obj"));
         assertEquals(3, world.getScore("#ecnt", "obj"));
 
-        // 4. Non-terminal `if data ... run ...` and negated `unless data ...` MUST keep Expr.HasState!
+        // 4. Non-terminal `if data ... run ...` and negated `unless data storage` keep Expr.HasState;
+        //    negated `unless data entity` uses tri-state ENTITY_DATA_COUNT == 0 so missing/multi-entity aborts!
         for (String nonCountCmd : List.of(
                 "execute if data storage test:data values[] run return 1",
                 "execute if data entity @s Inventory[] run return 1",
                 "execute unless data storage test:data values[]",
-                "execute unless data entity @s Inventory[]",
-                "execute unless data storage test:data values[] run return 1",
-                "execute unless data entity @s Inventory[] run return 1"
+                "execute unless data storage test:data values[] run return 1"
         )) {
             Region rn = lifter.liftPlainCommand(fx.parsePlain(nonCountCmd), null, nonCountCmd, 5, fx.unpacker, LiftOptions.DEFAULT);
             IrOp.If g = assertInstanceOf(IrOp.If.class, rn.ops().get(0));
             Expr unwrapped = (g.cond() instanceof Expr.Unary u && u.op() == Expr.UnaryOp.NOT) ? u.operand() : g.cond();
             assertInstanceOf(Expr.HasState.class, unwrapped,
-                    "Non-terminal or negated data condition must keep Expr.HasState for: " + nonCountCmd);
+                    "Non-terminal or storage negated data condition must keep Expr.HasState for: " + nonCountCmd);
+        }
+        for (String triStateEntityCmd : List.of(
+                "execute unless data entity @s Inventory[]",
+                "execute unless data entity @s Inventory[] run return 1"
+        )) {
+            Region rn = lifter.liftPlainCommand(fx.parsePlain(triStateEntityCmd), null, triStateEntityCmd, 5, fx.unpacker, LiftOptions.DEFAULT);
+            IrOp.If g = assertInstanceOf(IrOp.If.class, rn.ops().get(0));
+            Expr.Binary eq0 = assertInstanceOf(Expr.Binary.class, g.cond());
+            assertEquals(Expr.BinaryOp.EQ, eq0.op());
+            assertEquals(OpRegistry.ENTITY_DATA_COUNT, assertInstanceOf(Expr.Query.class, eq0.lhs()).desc(),
+                    "unless data entity must emit tri-state ENTITY_DATA_COUNT == 0 for: " + triStateEntityCmd);
         }
     }
 
@@ -463,17 +488,34 @@ final class CodexP1FrontendRegressionTest {
     // =========================================================================
 
     @Test
-    void executeUnlessScoreWithSelectedHolderFailsClosedWhileIfScoreSelectedStaysNative() throws CommandSyntaxException {
-        // `unless score` with Selected holder on LHS or RHS -> must fall back cleanly to VANILLA_ACTION
-        for (String fallbackCmd : List.of(
-                "execute unless score @p obj matches 5 run return 1",
+    void executeUnlessScoreWithSelectedHolderLiftsToTriStateCheckWhileIfScoreSelectedStaysNative() throws CommandSyntaxException {
+        // `unless score` with Selected holder on matches -> lifts natively to tri-state SCORE_MATCHES_CHECK == 0!
+        String unlessMatches = "execute unless score @p obj matches 5 run return 1";
+        Region rm = lifter.liftPlainCommand(fx.parsePlain(unlessMatches), null, unlessMatches, 1, fx.unpacker, LiftOptions.DEFAULT);
+        IrOp.If gm = assertInstanceOf(IrOp.If.class, rm.ops().get(0));
+        Expr.Binary eq0m = assertInstanceOf(Expr.Binary.class, gm.cond());
+        assertEquals(Expr.BinaryOp.EQ, eq0m.op());
+        assertEquals(OpRegistry.SCORE_MATCHES_CHECK, assertInstanceOf(Expr.Query.class, eq0m.lhs()).desc());
+
+        // `unless score` with Selected holder on LHS or RHS comparison -> lifts natively to tri-state SCORE_COMPARE_CHECK == 0!
+        for (String cmpCmd : List.of(
                 "execute unless score @p a = @s b run return 1",
                 "execute unless score @s a = @p b run return 1"
         )) {
-            Region r = lifter.liftPlainCommand(fx.parsePlain(fallbackCmd), null, fallbackCmd, 1, fx.unpacker, LiftOptions.DEFAULT);
-            assertEquals(FrontendOps.VANILLA_ACTION, assertInstanceOf(IrOp.Intrinsic.class, r.ops().get(0)).desc(),
-                    "unless score with Selected holder MUST fall back to VANILLA_ACTION: " + fallbackCmd);
+            Region r = lifter.liftPlainCommand(fx.parsePlain(cmpCmd), null, cmpCmd, 1, fx.unpacker, LiftOptions.DEFAULT);
+            IrOp.If gc = assertInstanceOf(IrOp.If.class, r.ops().get(0));
+            Expr.Binary eq0 = assertInstanceOf(Expr.Binary.class, gc.cond());
+            assertEquals(Expr.BinaryOp.EQ, eq0.op());
+            assertEquals(OpRegistry.SCORE_COMPARE_CHECK, assertInstanceOf(Expr.Query.class, eq0.lhs()).desc(),
+                    "unless score with Selected holder MUST lift natively to tri-state SCORE_COMPARE_CHECK: " + cmpCmd);
         }
+
+        // `if score @r ...` (random selector) ALSO uses single-resolution tri-state SCORE_MATCHES_CHECK!
+        String ifRandom = "execute if score @r obj matches 5 run return 1";
+        Region rRand = lifter.liftPlainCommand(fx.parsePlain(ifRandom), null, ifRandom, 2, fx.unpacker, LiftOptions.DEFAULT);
+        IrOp.If gRand = assertInstanceOf(IrOp.If.class, rRand.ops().get(0));
+        assertEquals(OpRegistry.SCORE_MATCHES_CHECK, assertInstanceOf(Expr.Query.class, gRand.cond()).desc());
+        assertTrue(OpRegistry.containsImpureRng(gRand.cond()), "@r score check MUST be marked impure/non-hoistable");
 
         // `if score @p ...` stays natively lifted with ScoreHolder.Selected!
         String ifSelected = "execute if score @p obj matches 5 run return 1";
@@ -497,6 +539,30 @@ final class CodexP1FrontendRegressionTest {
             assertInstanceOf(IrOp.If.class, rn.ops().get(0),
                     "unless score with @s/#fake MUST remain natively lifted: " + nativeUnless);
         }
+    }
+
+    @Test
+    void executeTriStateDataEntityAndPosLoadedGuardSoundness() throws CommandSyntaxException {
+        // `unless data entity @p ...` uses tri-state ENTITY_DATA_COUNT == 0 so 0/>1 matches abort cleanly
+        String unlessDataEnt = "execute unless data entity @p CustomName run return 1";
+        Region rd = lifter.liftPlainCommand(fx.parsePlain(unlessDataEnt), null, unlessDataEnt, 1, fx.unpacker, LiftOptions.DEFAULT);
+        IrOp.If gd = assertInstanceOf(IrOp.If.class, rd.ops().get(0));
+        Expr.Binary eq0 = assertInstanceOf(Expr.Binary.class, gd.cond());
+        assertEquals(Expr.BinaryOp.EQ, eq0.op());
+        assertEquals(OpRegistry.ENTITY_DATA_COUNT, assertInstanceOf(Expr.Query.class, eq0.lhs()).desc());
+
+        // `unless block` guards with POS_LOADED_IN_BOUNDS (distinct from CHUNK_LOADED for `if loaded`)
+        String unlessBlk = "execute unless block 0 64 0 minecraft:air run return 1";
+        Region rb = lifter.liftPlainCommand(fx.parsePlain(unlessBlk), null, unlessBlk, 2, fx.unpacker, LiftOptions.DEFAULT);
+        IrOp.If gb = assertInstanceOf(IrOp.If.class, rb.ops().get(0));
+        Expr.Binary andLoaded = assertInstanceOf(Expr.Binary.class, gb.cond());
+        assertEquals(OpRegistry.POS_LOADED_IN_BOUNDS, assertInstanceOf(Expr.Query.class, andLoaded.lhs()).desc());
+
+        // `if loaded` keeps CHUNK_LOADED (ENTITY_TICKING + areEntitiesLoaded)
+        String ifLoaded = "execute if loaded 0 64 0 run return 1";
+        Region rl = lifter.liftPlainCommand(fx.parsePlain(ifLoaded), null, ifLoaded, 3, fx.unpacker, LiftOptions.DEFAULT);
+        IrOp.If gl = assertInstanceOf(IrOp.If.class, rl.ops().get(0));
+        assertEquals(OpRegistry.CHUNK_LOADED, assertInstanceOf(Expr.Query.class, gl.cond()).desc());
     }
 
     @Test

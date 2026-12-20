@@ -116,26 +116,26 @@ public final class ConditionCostReorderPass implements IrPass {
             case Expr.Load ld -> switch (ld.loc()) {
                 case StateLoc.Local ignored -> 0;
                 case StateLoc.Ctx ignored -> 1;
-                case StateLoc.Score ignored -> 1;
-                case StateLoc.EntityField ignored -> 5;
-                case StateLoc.EntityTag ignored -> 5;
+                case StateLoc.Score sc -> scoreLocCost(sc);
+                case StateLoc.EntityField ef -> 5 + entityRefCost(ef.entity());
+                case StateLoc.EntityTag et -> 5 + entityRefCost(et.entity());
                 case StateLoc.Bossbar ignored -> 5;
                 case StateLoc.Block ignored -> 15;
                 case StateLoc.Storage ignored -> 25;
                 case StateLoc.BlockPath ignored -> 90;
-                case StateLoc.EntityPath ep -> entityPathCost(ep);
+                case StateLoc.EntityPath ep -> entityPathCost(ep) + entityRefCost(ep.entity());
             };
             case Expr.HasState hs -> switch (hs.loc()) {
                 case StateLoc.Local ignored -> 0;
                 case StateLoc.Ctx ignored -> 1;
-                case StateLoc.Score ignored -> 1;
-                case StateLoc.EntityField ignored -> 1;
-                case StateLoc.EntityTag ignored -> 1;
+                case StateLoc.Score sc -> scoreLocCost(sc);
+                case StateLoc.EntityField ef -> 1 + entityRefCost(ef.entity());
+                case StateLoc.EntityTag et -> 1 + entityRefCost(et.entity());
                 case StateLoc.Block ignored -> 1;
                 case StateLoc.Bossbar ignored -> 1;
                 case StateLoc.Storage ignored -> 25;
                 case StateLoc.BlockPath ignored -> 90;
-                case StateLoc.EntityPath ep -> entityPathCost(ep);
+                case StateLoc.EntityPath ep -> entityPathCost(ep) + entityRefCost(ep.entity());
             };
             case Expr.Unary u -> exprCost(u.operand());
             case Expr.Binary b -> Math.max(exprCost(b.lhs()), exprCost(b.rhs()));
@@ -143,16 +143,62 @@ public final class ConditionCostReorderPass implements IrPass {
             case Expr.LocalDir ignored -> 4;
             case Expr.Vec3 v -> exprCost(v.x()) + exprCost(v.y()) + exprCost(v.z());
             case Expr.NbtTemplate ignored -> 10;
-            case Expr.Query q -> {
-                if (q.desc().equals(OpRegistry.ENTITY_COUNT)
-                        && !q.args().isEmpty()
-                        && q.args().get(0) instanceof Expr.Const c
-                        && c.value() instanceof SelectorPlan sp) {
-                    yield selectorQueryCost(sp);
-                }
-                yield q.desc().queryCost();
-            }
+            case Expr.Query q -> queryExprCost(q);
         };
+    }
+
+    private static int queryExprCost(Expr.Query q) {
+        OpDesc desc = q.desc();
+        if (desc.equals(OpRegistry.ENTITY_COUNT)
+                && !q.args().isEmpty()
+                && q.args().get(0) instanceof Expr.Const c
+                && c.value() instanceof SelectorPlan sp) {
+            return selectorQueryCost(sp);
+        }
+        if (desc.equals(OpRegistry.SCORE_MATCHES_CHECK) || desc.equals(OpRegistry.SCORE_COMPARE_CHECK)) {
+            int cost = 0;
+            for (Expr arg : q.args()) {
+                if (arg instanceof Expr.Const c) {
+                    if (c.value() instanceof ScoreHolder.Selected sel) {
+                        // Resolving a score holder selector collects/sorts entities AND reads scoreboard,
+                        // strictly more expensive than an early-exiting existence check (`ENTITY_COUNT`).
+                        cost += selectorQueryCost(sel.selector()) + 10;
+                    } else if (c.value() instanceof ScoreHolder.SelfEntity) {
+                        cost += 2;
+                    } else if (c.value() instanceof ScoreHolder.Named) {
+                        cost += 1;
+                    }
+                }
+            }
+            return Math.max(2, cost);
+        }
+        if ((desc.equals(OpRegistry.ITEMS_MATCH_ENTITY)
+                || desc.equals(OpRegistry.ENTITY_DATA_COUNT)
+                || desc.equals(OpRegistry.RESOLVE_ENTITY))
+                && !q.args().isEmpty()
+                && q.args().get(0) instanceof Expr.Const c
+                && c.value() instanceof EntityRef ref) {
+            int refCost = entityRefCost(ref);
+            if (desc.equals(OpRegistry.RESOLVE_ENTITY)) {
+                return Math.max(5, refCost + 5);
+            }
+            return desc.queryCost() + refCost;
+        }
+        return desc.queryCost();
+    }
+
+    private static int scoreLocCost(StateLoc.Score sc) {
+        if (sc.slot().holder() instanceof ScoreHolder.Selected sel) {
+            return selectorQueryCost(sel.selector()) + 10;
+        }
+        return 1;
+    }
+
+    private static int entityRefCost(EntityRef ref) {
+        if (ref instanceof EntityRef.SingleSelector ss) {
+            return selectorQueryCost(ss.selector()) + 5;
+        }
+        return 0;
     }
 
     private static int entityPathCost(StateLoc.EntityPath ep) {

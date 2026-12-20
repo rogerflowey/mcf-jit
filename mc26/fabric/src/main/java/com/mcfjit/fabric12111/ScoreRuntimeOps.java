@@ -1,7 +1,9 @@
 package com.mcfjit.fabric12111;
 
+import com.mcfjit.ir.model.CompareOp;
 import com.mcfjit.ir.model.Expr;
 import com.mcfjit.ir.model.ScoreArithKind;
+import com.mcfjit.ir.model.ScoreRange;
 import com.mcfjit.ir.model.ScoreSlot;
 import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.ir.model.StateLoc;
@@ -32,6 +34,7 @@ import java.util.List;
 public final class ScoreRuntimeOps {
 
     private static final ScoreArithKind[] SCORE_ARITH_VALUES = ScoreArithKind.values();
+    private static final CompareOp[] COMPARE_OP_VALUES = CompareOp.values();
 
     private static volatile long CACHE_EPOCH = 1L;
 
@@ -442,6 +445,86 @@ public final class ScoreRuntimeOps {
             return 0;
         }
         return getEntityScore(level, entities.get(0), objective);
+    }
+
+    private static ScoreHolder resolveSingleMcScoreHolder(
+            ServerLevel level, Entity exec, double x, double y, double z,
+            com.mcfjit.ir.model.ScoreHolder holder
+    ) {
+        if (holder instanceof com.mcfjit.ir.model.ScoreHolder.Named n) {
+            return n.isWildcard() ? null : holderForName(n.name());
+        }
+        if (holder instanceof com.mcfjit.ir.model.ScoreHolder.SelfEntity) {
+            return exec;
+        }
+        if (holder instanceof com.mcfjit.ir.model.ScoreHolder.Selected sel) {
+            List<Entity> found = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, sel.selector(), false);
+            return found.size() == 1 ? found.get(0) : null;
+        }
+        return null;
+    }
+
+    public static int checkScoreMatches(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object holderObj,
+            String objective,
+            Object rangeObj
+    ) {
+        if (level == null || !(holderObj instanceof com.mcfjit.ir.model.ScoreHolder holder)
+                || objective == null || !(rangeObj instanceof ScoreRange range)) {
+            return -1;
+        }
+        ScoreHolder sh = resolveSingleMcScoreHolder(level, exec, x, y, z, holder);
+        if (sh == null) return -1;
+        ServerScoreboard sb = level.getScoreboard();
+        Objective obj = getObjectiveCached(sb, objective);
+        if (obj == null) return -1;
+        ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(sh, obj);
+        if (info == null) return 0;
+        return range.matches(info.value()) ? 1 : 0;
+    }
+
+    public static int checkScoreCompare(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object lHolderObj,
+            String lObjName,
+            int cmpOrd,
+            Object rHolderObj,
+            String rObjName
+    ) {
+        if (level == null
+                || !(lHolderObj instanceof com.mcfjit.ir.model.ScoreHolder lh) || lObjName == null
+                || !(rHolderObj instanceof com.mcfjit.ir.model.ScoreHolder rh) || rObjName == null
+                || cmpOrd < 0 || cmpOrd >= COMPARE_OP_VALUES.length) {
+            return -1;
+        }
+        ScoreHolder lSh = resolveSingleMcScoreHolder(level, exec, x, y, z, lh);
+        if (lSh == null) return -1;
+        ServerScoreboard sb = level.getScoreboard();
+        Objective lObj = getObjectiveCached(sb, lObjName);
+        if (lObj == null) return -1;
+        ScoreHolder rSh = resolveSingleMcScoreHolder(level, exec, x, y, z, rh);
+        if (rSh == null) return -1;
+        Objective rObj = getObjectiveCached(sb, rObjName);
+        if (rObj == null) return -1;
+        ReadOnlyScoreInfo lInfo = sb.getPlayerScoreInfo(lSh, lObj);
+        if (lInfo == null) return 0;
+        ReadOnlyScoreInfo rInfo = sb.getPlayerScoreInfo(rSh, rObj);
+        if (rInfo == null) return 0;
+        int lv = lInfo.value();
+        int rv = rInfo.value();
+        boolean ok = switch (COMPARE_OP_VALUES[cmpOrd]) {
+            case EQ -> lv == rv;
+            case LT -> lv < rv;
+            case LE -> lv <= rv;
+            case GT -> lv > rv;
+            case GE -> lv >= rv;
+        };
+        return ok ? 1 : 0;
     }
 
     @SuppressWarnings("unchecked")

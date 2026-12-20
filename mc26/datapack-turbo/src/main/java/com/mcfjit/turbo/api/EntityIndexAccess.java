@@ -7,6 +7,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -67,6 +68,16 @@ public interface EntityIndexAccess {
         if (type == null || !isActive()) return null;
         Collection<Entity> c = entitiesByType(type);
         return c.isEmpty() ? null : c;
+    }
+
+    /**
+     * Returns the live internal map of non-empty {@code EntityType -> Collection<Entity>} buckets,
+     * or {@code null} if inactive or unsupported (zero allocations; caller must NOT mutate).
+     * Enables O(distinct types) scanning for negated-type selectors such as {@code @e[type=!#tag]}.
+     */
+    @Nullable
+    default Map<EntityType<?>, ? extends Collection<Entity>> rawTypeBuckets() {
+        return null;
     }
 
     /**

@@ -454,16 +454,16 @@ class CodexP1FabricRegressionTest {
         assertEquals(0, EntityRuntimeOps.entityDataCount(level, e1, 0, 0, 0, EntityRef.SELF, CompiledPath.parse("{CustomFlag:0b}.Items[]")));
         assertEquals(0, EntityRuntimeOps.entityDataCount(level, e1, 0, 0, 0, EntityRef.SELF, CompiledPath.parse("MissingKey")));
 
-        // Single-entity selector resolution: 1 match succeeds, 0 or >1 matches return 0!
+        // Single-entity selector resolution: 1 match succeeds, 0 or >1 matches return tri-state -1 (error/abort)!
         EntityRef singleSel = new EntityRef.SingleSelector(SelectorPlan.parse("@e[tag=alpha]"));
         EntityRef multiSel = new EntityRef.SingleSelector(SelectorPlan.parse("@e[tag=group]"));
         EntityRef emptySel = new EntityRef.SingleSelector(SelectorPlan.parse("@e[tag=none]"));
 
         assertEquals(2, EntityRuntimeOps.entityDataCount(level, e1, 0, 0, 0, singleSel, CompiledPath.parse("Items[{kind:\"gem\"}]")));
-        assertEquals(0, EntityRuntimeOps.entityDataCount(level, e1, 0, 0, 0, multiSel, CompiledPath.parse("Items[]")),
-                "entityDataCount MUST return 0 when selector matches >1 entities");
-        assertEquals(0, EntityRuntimeOps.entityDataCount(level, e1, 0, 0, 0, emptySel, CompiledPath.parse("Items[]")),
-                "entityDataCount MUST return 0 when selector matches 0 entities");
+        assertEquals(-1, EntityRuntimeOps.entityDataCount(level, e1, 0, 0, 0, multiSel, CompiledPath.parse("Items[]")),
+                "entityDataCount MUST return -1 (tri-state abort) when selector matches >1 entities");
+        assertEquals(-1, EntityRuntimeOps.entityDataCount(level, e1, 0, 0, 0, emptySel, CompiledPath.parse("Items[]")),
+                "entityDataCount MUST return -1 (tri-state abort) when selector matches 0 entities");
     }
 
     private static StubNbtMarker stubNbtEntity(CompoundTag savedNbt, String... tags) {

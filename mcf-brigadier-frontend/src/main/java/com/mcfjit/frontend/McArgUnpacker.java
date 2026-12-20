@@ -5,6 +5,7 @@ import com.mcfjit.ir.model.AnchorKind;
 import com.mcfjit.ir.model.BlockMatcher;
 import com.mcfjit.ir.model.CompiledPath;
 import com.mcfjit.ir.model.CoordExpr;
+import com.mcfjit.ir.model.DoubleRange;
 import com.mcfjit.ir.model.NbtValue;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.model.RotExpr;
@@ -108,6 +109,12 @@ public interface McArgUnpacker {
     /** Unpacks Vanilla {@code MinMaxBounds.Ints} into {@link ScoreRange}. */
     ScoreRange unpackIntRange(Object argValue);
 
+    /** Unpacks Vanilla {@code MinMaxBounds.Doubles} into {@link DoubleRange}, or {@code null} if unsupported. */
+    default DoubleRange unpackDoubleRange(Object argValue) {
+        if (argValue instanceof DoubleRange dr) return dr;
+        return null;
+    }
+
     /** Unpacks Vanilla {@code Tag} / {@code CompoundTag} into {@link NbtValue}. */
     NbtValue unpackNbtTag(Object argValue);
 
@@ -116,6 +123,24 @@ public interface McArgUnpacker {
 
     /** Unpacks Vanilla {@code BlockPredicateArgument.Result} or {@code BlockInput} into {@link BlockMatcher}. */
     BlockMatcher unpackBlockMatcher(Object argValue);
+
+    /**
+     * Returns {@code true} if {@code argValue} is a pre-parsed Vanilla {@code BlockPredicateArgument.Result}
+     * suitable for direct evaluation via {@link com.mcfjit.ir.model.OpRegistry#BLOCK_PREDICATE_EVAL}
+     * (e.g. when a block predicate includes block-entity NBT that {@link #unpackBlockMatcher} declines).
+     */
+    default boolean isBlockPredicate(Object argValue) {
+        return false;
+    }
+
+    /**
+     * Validates and unpacks a slot-range argument (Vanilla {@code SlotRange} on 1.21.x–26.1.2,
+     * or {@code SlotSourceArgument.Result/SlotResult} on 26.3+). Returns {@code null} for inline
+     * SNBT {@code SlotSource} values that have no classic slot-range name so callers fail closed.
+     */
+    default String unpackSlotRange(Object argValue, String rawSlice) {
+        return (rawSlice == null || rawSlice.isEmpty()) ? null : rawSlice;
+    }
 
     /** Unpacks Vanilla {@code ResourceLocation} / {@code Identifier} / {@code ResourceKey} into {@link ResourceId}. */
     ResourceId unpackResourceId(Object argValue);
