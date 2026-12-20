@@ -1133,7 +1133,6 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         if (val instanceof ShortTag st) return Short.toString(NbtRuntimeOps.tagShort(st));
         if (val instanceof IntTag it) return Integer.toString(NbtRuntimeOps.tagInt(it));
         if (val instanceof LongTag lt) return Long.toString(NbtRuntimeOps.tagLong(lt));
-        if (val instanceof EntityRuntimeOps.LinkedTransformation lt) return lt.raw().asString();
         if (val instanceof NbtValue nv) return nv.asString();
         return String.valueOf(val);
     }

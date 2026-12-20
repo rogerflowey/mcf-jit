@@ -167,53 +167,6 @@ public final class EntityRuntimeOps {
 
     private static final EntityFieldId[] ENTITY_FIELD_VALUES = EntityFieldId.values();
 
-    /** Link-time pre-parsed Display {@link Transformation} stored directly in hidden-class {@code classData}. */
-    record LinkedTransformation(NbtValue raw, Transformation transformation) {}
-
-    /**
-     * Link-time {@link com.mcfjit.ir.model.ConstPool} mapper pre-parsing constant Display
-     * {@code transformation} {@link NbtValue}s once at compile time so per-tick bone updates
-     * skip 16-float {@code NbtList.equals()} hashing and cache lookup completely.
-     */
-    static Object linkConstPoolEntry(ServerRuntimeCaches caches, Object entry) {
-        if (entry instanceof NbtValue nv) {
-            LinkedTransformation lt = tryLinkTransformation(caches, nv);
-            return lt != null ? lt : entry;
-        }
-        return entry;
-    }
-
-    private static LinkedTransformation tryLinkTransformation(ServerRuntimeCaches caches, NbtValue nv) {
-        if (!looksLikeTransformation(nv)) return null;
-        try {
-            Optional<Transformation> opt = caches.transformations.get(nv);
-            if (opt == null) {
-                opt = caches.transformations.computeIfAbsent(nv, key -> {
-                    Tag mcTag = NbtRuntimeOps.irNbtToMcTag(key);
-                    return Transformation.EXTENDED_CODEC.parse(NbtOps.INSTANCE, mcTag).result();
-                });
-            }
-            return (opt != null && opt.isPresent()) ? new LinkedTransformation(nv, opt.get()) : null;
-        } catch (RuntimeException ignored) {
-            return null;
-        }
-    }
-
-    private static boolean looksLikeTransformation(NbtValue nv) {
-        if (nv instanceof NbtValue.NbtList list) {
-            return list.size() == 16;
-        }
-        if (nv instanceof NbtValue.NbtCompound cmp) {
-            Map<String, NbtValue> m = cmp.entries();
-            return m.size() == 4
-                    && m.containsKey("translation")
-                    && m.containsKey("scale")
-                    && m.containsKey("left_rotation")
-                    && m.containsKey("right_rotation");
-        }
-        return false;
-    }
-
     public static boolean writeEntityLocalFieldDouble(Entity target, int fieldOrdinal, double val) {
         if (target == null || target instanceof Player) return false;
         return switch (ENTITY_FIELD_VALUES[fieldOrdinal]) {
@@ -474,17 +427,12 @@ public final class EntityRuntimeOps {
         // Exact Vanilla EntityDataAccessor.setData() parity: players cannot be modified via entity data,
         // and missing (null) storage/entity sources fail without mutating the target!
         if (target == null || target instanceof Player || val == null) return false;
-        if (field != EntityFieldId.DISPLAY_TRANSFORMATION && val instanceof LinkedTransformation lt) {
-            val = lt.raw();
-        }
         return switch (field) {
             case DISPLAY_TRANSFORMATION -> {
                 if (!(target instanceof Display display)) yield false;
                 InvokerDisplay inv = (InvokerDisplay) display;
                 Transformation next = null;
-                if (val instanceof LinkedTransformation lt) {
-                    next = lt.transformation();
-                } else if (val instanceof NbtValue nv) {
+                if (val instanceof NbtValue nv) {
                     ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
                     Optional<Transformation> t = caches.transformations.get(nv);
                     if (t == null) {
@@ -676,13 +624,29 @@ public final class EntityRuntimeOps {
             Object targetRefObj,
             Object pathObj
     ) {
-        Entity e = SelectorRuntimeOps.resolveEntityRefObj(targetRefObj, level, exec, x, y, z, null, List.of());
+        return entityDataExists(level, exec, x, y, z, targetRefObj, pathObj, null, List.of());
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean entityDataExists(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object targetRefObj,
+            Object pathObj,
+            Object[] macroArgs,
+            Object paramNamesObj
+    ) {
+        List<String> params = paramNamesObj instanceof List<?> l ? (List<String>) l : List.of();
+        Entity e = SelectorRuntimeOps.resolveEntityRefObj(targetRefObj, level, exec, x, y, z, macroArgs, params);
         if (e == null) return false;
         CompiledPath path = (CompiledPath) pathObj;
-        Boolean fast = NbtRuntimeOps.tryFastEntityDataExists(e, path);
-        if (fast != null) return fast;
+        if (!path.hasDynamicSegments()) {
+            Boolean fast = NbtRuntimeOps.tryFastEntityDataExists(e, path);
+            if (fast != null) return fast;
+        }
         CompoundTag partial = NbtRuntimeOps.saveEntityForDataExists(e, path);
-        return NbtRuntimeOps.readMcTagPath(level, partial, path) != null;
+        return NbtRuntimeOps.readMcTagPath(level, partial, path, macroArgs, params) != null;
     }
 
     public static int entityDataCount(
@@ -692,9 +656,23 @@ public final class EntityRuntimeOps {
             Object entityRefObj,
             Object compiledPathObj
     ) {
+        return entityDataCount(level, exec, x, y, z, entityRefObj, compiledPathObj, null, List.of());
+    }
+
+    @SuppressWarnings("unchecked")
+    public static int entityDataCount(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object entityRefObj,
+            Object compiledPathObj,
+            Object[] macroArgs,
+            Object paramNamesObj
+    ) {
         if (!(compiledPathObj instanceof CompiledPath path)) {
             return -1;
         }
+        List<String> params = paramNamesObj instanceof List<?> l ? (List<String>) l : List.of();
         Entity e;
         if (entityRefObj instanceof SelectorRuntimeOps.LinkedSingleSelectorRef linked) {
             if (level == null) return -1;
@@ -709,16 +687,18 @@ public final class EntityRuntimeOps {
                 e = list.size() == 1 ? list.get(0) : null;
             } else {
                 if (level == null) return -1;
-                e = SelectorRuntimeOps.resolveEntityRef(ref, level, exec, x, y, z, null, List.of());
+                e = SelectorRuntimeOps.resolveEntityRef(ref, level, exec, x, y, z, macroArgs, params);
             }
         } else {
             return -1;
         }
         if (e == null) return -1;
-        Boolean fast = NbtRuntimeOps.tryFastEntityDataExists(e, path);
-        if (fast != null) return fast ? 1 : 0;
+        if (!path.hasDynamicSegments()) {
+            Boolean fast = NbtRuntimeOps.tryFastEntityDataExists(e, path);
+            if (fast != null) return fast ? 1 : 0;
+        }
         CompoundTag partial = NbtRuntimeOps.saveEntityForDataExists(e, path);
-        return NbtRuntimeOps.countMcTagPath(level, partial, path);
+        return NbtRuntimeOps.countMcTagPath(level, partial, path, macroArgs, params);
     }
 
     static boolean teleportEntityInternal(

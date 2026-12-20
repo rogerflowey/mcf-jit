@@ -6,6 +6,10 @@ import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.runtime.TieredCallSiteRuntime;
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.ArgumentType;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+import com.mojang.brigadier.builder.RequiredArgumentBuilder;
 import net.minecraft.SharedConstants;
 import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.CommandSourceStack;
@@ -61,7 +65,11 @@ class Wave2AMc26FabricFix3Test {
         ServerScoreboard stubScoreboard;
 
         StubLevel() {
+            //? if >=26.4 {
             super(null, null, null, null, null, null, null, false);
+            //? } else {
+            //super(null, null, null, null, null, null, false, 0L, null, false);
+            //? }
         }
 
         @Override
@@ -78,6 +86,52 @@ class Wave2AMc26FabricFix3Test {
         public ResourceKey<Level> dimension() {
             return Level.OVERWORLD;
         }
+
+        @Override
+        public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() {
+            return net.minecraft.world.flag.FeatureFlags.VANILLA_SET;
+        }
+
+        @Override
+        public net.minecraft.core.RegistryAccess registryAccess() {
+            return net.minecraft.core.RegistryAccess.EMPTY;
+        }
+    }
+
+    private static final class StubCmdServer extends DedicatedServer {
+        Commands stubCommands;
+        net.minecraft.server.ServerFunctionManager stubFunctions;
+        net.minecraft.server.ReloadableServerRegistries.Holder stubReloadable;
+
+        StubCmdServer() {
+            //? if >=26.3 {
+            super(null, null, null, null, null, null, null, null, null, null);
+            //? } else {
+            //super(null, null, null, null, null, null, null, null);
+            //? }
+        }
+
+        @Override public Commands getCommands() { return stubCommands; }
+        @Override public net.minecraft.server.ServerFunctionManager getFunctions() { return stubFunctions; }
+        @Override public net.minecraft.server.ReloadableServerRegistries.Holder reloadableRegistries() { return stubReloadable; }
+    }
+
+    private static final class StubCommands extends Commands {
+        //? if >=26.4 {
+        net.minecraft.commands.ParseBox stubBox;
+        StubCommands() { super(d -> {}); }
+        @Override public net.minecraft.commands.ParseBox parseBox() { return stubBox; }
+        //? } else {
+        //CommandDispatcher<CommandSourceStack> disp;
+        //StubCommands() { super(null, null); }
+        //@Override public CommandDispatcher<CommandSourceStack> getDispatcher() { return disp; }
+        //? }
+    }
+
+    private static final class StubFunctionManager extends net.minecraft.server.ServerFunctionManager {
+        CommandSourceStack gls;
+        StubFunctionManager() { super(null, null); }
+        @Override public CommandSourceStack getGameLoopSender() { return gls; }
     }
 
     @BeforeAll
@@ -118,7 +172,7 @@ class Wave2AMc26FabricFix3Test {
     }
 
     private MinecraftServer newStubServerWithScoreboard(ServerScoreboard[] outSb) {
-        DedicatedServer srv = alloc(DedicatedServer.class);
+        StubCmdServer srv = alloc(StubCmdServer.class);
         ServerScoreboard sb = new ServerScoreboard(srv) {
             @Override public void onPlayerRemoved(net.minecraft.world.scores.ScoreHolder holder) {}
             @Override public void onPlayerScoreRemoved(net.minecraft.world.scores.ScoreHolder holder, Objective obj) {}
@@ -150,7 +204,11 @@ class Wave2AMc26FabricFix3Test {
         ServerFunctionLibrary lib = alloc(ServerFunctionLibrary.class);
         CommandFunction<CommandSourceStack> stubFn = new CommandFunction<>() {
             @Override public Identifier id() { return mcId; }
+            //? if >=26.4 {
             @Override public InstantiatedFunction<CommandSourceStack> instantiate(CompoundTag args) { return null; }
+            //? } else {
+            //@Override public InstantiatedFunction<CommandSourceStack> instantiate(CompoundTag args, CommandDispatcher<CommandSourceStack> disp) { return null; }
+            //? }
         };
         setField(lib, ServerFunctionLibrary.class, "functions", Map.of(mcId, stubFn));
         setField(lib, ServerFunctionLibrary.class, "tags", Map.of());
@@ -218,12 +276,71 @@ class Wave2AMc26FabricFix3Test {
         level.stubServer = srv;
         level.stubScoreboard = sb;
 
+        CommandSourceStack gls =
+                //? if >=26.3 {
+                new CommandSourceStack(
+                        CommandSource.NULL, Vec3.ZERO, Vec2.ZERO, level,
+                        LevelBasedPermissionSet.GAMEMASTER,
+                        Component.literal("test"), srv);
+                //? } else {
+                //new CommandSourceStack(
+                //        CommandSource.NULL, Vec3.ZERO, Vec2.ZERO, level,
+                //        LevelBasedPermissionSet.GAMEMASTER,
+                //        "test", Component.literal("test"), srv, null);
+                //? }
+        ArgumentType<String> holderArg = reader -> {
+            int start = reader.getCursor();
+            while (reader.canRead() && reader.peek() != ' ') reader.skip();
+            return reader.getString().substring(start, reader.getCursor());
+        };
+        StubCommands stubCmds = alloc(StubCommands.class);
+        //? if >=26.4 {
+        CommandDispatcher<net.minecraft.commands.ParseContext> scoreDisp = new CommandDispatcher<>();
+        scoreDisp.register(LiteralArgumentBuilder.<net.minecraft.commands.ParseContext>literal("scoreboard")
+                .then(LiteralArgumentBuilder.<net.minecraft.commands.ParseContext>literal("players")
+                        .then(LiteralArgumentBuilder.<net.minecraft.commands.ParseContext>literal("set")
+                                .then(RequiredArgumentBuilder.<net.minecraft.commands.ParseContext, String>argument("h", holderArg)
+                                        .then(LiteralArgumentBuilder.<net.minecraft.commands.ParseContext>literal("qobj")
+                                                .then(RequiredArgumentBuilder.<net.minecraft.commands.ParseContext, Integer>argument("v", IntegerArgumentType.integer())
+                                                        .executes(ctx -> {
+                                                            String h = ctx.getArgument("h", String.class);
+                                                            int v = IntegerArgumentType.getInteger(ctx, "v");
+                                                            ScoreRuntimeOps.setNamedScore(level, h, "qobj", v);
+                                                            return v;
+                                                        })))))));
+        net.minecraft.commands.ParseBox box = alloc(net.minecraft.commands.ParseBox.class);
+        setField(box, net.minecraft.commands.CommandBox.class, "dispatcher", scoreDisp);
+        stubCmds.stubBox = box;
+        //? } else {
+        //CommandDispatcher<CommandSourceStack> scoreDisp = new CommandDispatcher<>();
+        //scoreDisp.register(LiteralArgumentBuilder.<CommandSourceStack>literal("scoreboard")
+        //        .then(LiteralArgumentBuilder.<CommandSourceStack>literal("players")
+        //                .then(LiteralArgumentBuilder.<CommandSourceStack>literal("set")
+        //                        .then(RequiredArgumentBuilder.<CommandSourceStack, String>argument("h", holderArg)
+        //                                .then(LiteralArgumentBuilder.<CommandSourceStack>literal("qobj")
+        //                                        .then(RequiredArgumentBuilder.<CommandSourceStack, Integer>argument("v", IntegerArgumentType.integer())
+        //                                                .executes(ctx -> {
+        //                                                    String h = ctx.getArgument("h", String.class);
+        //                                                    int v = IntegerArgumentType.getInteger(ctx, "v");
+        //                                                    ScoreRuntimeOps.setNamedScore(level, h, "qobj", v);
+        //                                                    return v;
+        //                                                })))))));
+        //stubCmds.disp = scoreDisp;
+        //? }
+        StubFunctionManager stubFns = alloc(StubFunctionManager.class);
+        stubFns.gls = gls;
+        ((StubCmdServer) srv).stubCommands = stubCmds;
+        ((StubCmdServer) srv).stubFunctions = stubFns;
+        ((StubCmdServer) srv).stubReloadable = new net.minecraft.server.ReloadableServerRegistries.Holder(
+                net.minecraft.core.RegistryAccess.EMPTY);
+
         MacroTemplateSlot scoreSlot = new MacroTemplateSlot(
                 "scoreboard players set $(h) qobj $(v)", List.of("h", "v"));
 
         // 1. strictQuota = true with remainingQuota = 0 (post-QuotaCheck for quota=1): MUST execute!
         JitExecState strictState = new JitExecState();
         strictState.reset(0, 100, true);
+        strictState.baseSource = gls;
         strictState.runtimeHost = mgr;
         CommandDispatchRuntimeOps.invokeMacroTemplateLine(
                 strictState, level, scoreSlot, List.of("h", "v"), new Object[]{"#strict1", 77}, List.of("h", "v"));
@@ -235,6 +352,7 @@ class Wave2AMc26FabricFix3Test {
         // 2. strictQuota = false with remainingQuota = 1: bridge deducts 1 -> 0!
         JitExecState fastState = new JitExecState();
         fastState.reset(1, 100, false);
+        fastState.baseSource = gls;
         fastState.runtimeHost = mgr;
         CommandDispatchRuntimeOps.invokeMacroTemplateLine(
                 fastState, level, scoreSlot, List.of("h", "v"), new Object[]{"#fast1", 88}, List.of("h", "v"));
@@ -249,10 +367,18 @@ class Wave2AMc26FabricFix3Test {
             leafCalls.incrementAndGet();
             return 1;
         }));
-        CommandSourceStack baseSrc = new CommandSourceStack(
-                CommandSource.NULL, Vec3.ZERO, Vec2.ZERO, level,
-                LevelBasedPermissionSet.GAMEMASTER,
-                Component.literal("test"), srv);
+        CommandSourceStack baseSrc =
+                //? if >=26.3 {
+                new CommandSourceStack(
+                        CommandSource.NULL, Vec3.ZERO, Vec2.ZERO, level,
+                        LevelBasedPermissionSet.GAMEMASTER,
+                        Component.literal("test"), srv);
+                //? } else {
+                //new CommandSourceStack(
+                //        CommandSource.NULL, Vec3.ZERO, Vec2.ZERO, level,
+                //        LevelBasedPermissionSet.GAMEMASTER,
+                //        "test", Component.literal("test"), srv, null);
+                //? }
         var parsed = disp.parse("say", baseSrc);
         var flat = com.mojang.brigadier.context.ContextChain.tryFlatten(parsed.getContext().build("say")).orElseThrow();
         var payload = com.mcfjit.frontend.VanillaCommandPayload.forPlain(null, flat, "say");

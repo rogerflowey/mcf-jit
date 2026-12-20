@@ -355,15 +355,19 @@ public final class ExprBytecodeEmitter {
 
         if (desc.needsMacroContext()) {
             emitMacroArgsOrNull(c);
-            int pCid = c.paramNamesConstId();
-            if (pCid >= 0) {
-                emitConst(c, pCid, "Ljava/lang/Object;");
-            } else {
-                emitConst(c, c.pool().add(List.of()), "Ljava/lang/Object;");
-            }
+            emitParamNamesOrEmpty(c);
         }
 
         RuntimeBridgeContract.emitOpCall(mv, abi, desc);
+    }
+
+    static void emitParamNamesOrEmpty(EmitTargetContext c) {
+        int pCid = c.paramNamesConstId();
+        if (pCid >= 0) {
+            emitConst(c, pCid, "Ljava/lang/Object;");
+        } else {
+            emitConst(c, c.pool().add(List.of()), "Ljava/lang/Object;");
+        }
     }
 
     /** Emits a call to {@link RuntimeBridgeContract#EVAL_DECODED_PREDICATE} with {@code decodedCondition} stored in {@code classData}. */
@@ -1295,6 +1299,8 @@ public final class ExprBytecodeEmitter {
             mv.visitVarInsn(ALOAD, c.levelSlot());
             emitConst(c, c.pool().add(st.ns()), "Ljava/lang/Object;");
             emitConst(c, c.pool().add(st.path()), "Ljava/lang/Object;");
+            emitMacroArgsOrNull(c);
+            emitParamNamesOrEmpty(c);
             RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.STORAGE_EXISTS);
         } else if (loc instanceof StateLoc.EntityPath ep) {
             mv.visitVarInsn(ALOAD, c.levelSlot());
@@ -1304,6 +1310,8 @@ public final class ExprBytecodeEmitter {
             mv.visitVarInsn(DLOAD, c.zSlot());
             emitConst(c, c.pool().add(ep.entity()), "Ljava/lang/Object;");
             emitConst(c, c.pool().add(ep.path()), "Ljava/lang/Object;");
+            emitMacroArgsOrNull(c);
+            emitParamNamesOrEmpty(c);
             RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.ENTITY_DATA_EXISTS);
         } else {
             mv.visitInsn(ICONST_1);

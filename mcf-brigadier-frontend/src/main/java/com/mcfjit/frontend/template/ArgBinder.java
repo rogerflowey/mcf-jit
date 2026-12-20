@@ -42,11 +42,43 @@ public sealed interface ArgBinder<S> permits
     ArgBinder<S> shiftRange(int delta);
 
     /**
-     * Binds this dynamic argument slot at runtime.
+     * Binds this dynamic argument slot at runtime from a named argument map.
      *
      * @return typed parsed argument object, or {@code null} to trigger Vanilla fallback
      */
     Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker);
+
+    /**
+     * Pre-resolves the macro parameter slot index(es) required by this binder against {@code fnParamNames}
+     * once at link/first-use time so hot execution performs O(1) indexed {@code macroArgs[slot]} reads
+     * with ZERO {@link Map} lookups and ZERO {@code MacroArgMapView} allocations.
+     */
+    int[] resolveParamSlots(List<String> fnParamNames);
+
+    /**
+     * Zero-{@code Map}, zero-{@code HashMap} indexed runtime binder using slots pre-resolved by
+     * {@link #resolveParamSlots(List)}.
+     */
+    Object bindIndexed(S source, Object[] macroArgs, int[] paramSlots, McArgUnpacker unpacker);
+
+    static Object readIndexed(Object[] macroArgs, int[] paramSlots, int idx) {
+        if (macroArgs == null || paramSlots == null || idx < 0 || idx >= paramSlots.length) return null;
+        int slot = paramSlots[idx];
+        return (slot >= 0 && slot < macroArgs.length) ? macroArgs[slot] : null;
+    }
+
+    private static int[] singleSlot(String varName, List<String> fnParamNames) {
+        return new int[]{fnParamNames != null ? fnParamNames.indexOf(varName) : -1};
+    }
+
+    private static int[] templateSlots(StringTemplateParser.ParsedTemplate tpl, List<String> fnParamNames) {
+        List<String> vars = tpl.variables();
+        int[] slots = new int[vars.size()];
+        for (int i = 0; i < vars.size(); i++) {
+            slots[i] = fnParamNames != null ? fnParamNames.indexOf(vars.get(i)) : -1;
+        }
+        return slots;
+    }
 
     // ---- Built-in Scalar Binders (Zero-Parse Fast Path + O(len) String Injection Guard) ----
 
@@ -65,8 +97,21 @@ public sealed interface ArgBinder<S> permits
         }
 
         @Override
+        public int[] resolveParamSlots(List<String> fnParamNames) {
+            return singleSlot(varName, fnParamNames);
+        }
+
+        @Override
+        public Object bindIndexed(S source, Object[] macroArgs, int[] paramSlots, McArgUnpacker unpacker) {
+            return bindRaw(readIndexed(macroArgs, paramSlots, 0), unpacker);
+        }
+
+        @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
-            Object raw = macroArgs.get(varName);
+            return bindRaw(macroArgs.get(varName), unpacker);
+        }
+
+        private Object bindRaw(Object raw, McArgUnpacker unpacker) {
             if (raw == null) return null;
             Number n = unpacker.unwrapNumericTag(raw);
             if (n != null) {
@@ -109,8 +154,21 @@ public sealed interface ArgBinder<S> permits
         }
 
         @Override
+        public int[] resolveParamSlots(List<String> fnParamNames) {
+            return singleSlot(varName, fnParamNames);
+        }
+
+        @Override
+        public Object bindIndexed(S source, Object[] macroArgs, int[] paramSlots, McArgUnpacker unpacker) {
+            return bindRaw(readIndexed(macroArgs, paramSlots, 0), unpacker);
+        }
+
+        @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
-            Object raw = macroArgs.get(varName);
+            return bindRaw(macroArgs.get(varName), unpacker);
+        }
+
+        private Object bindRaw(Object raw, McArgUnpacker unpacker) {
             if (raw == null) return null;
             Number n = unpacker.unwrapNumericTag(raw);
             if (n != null) {
@@ -148,8 +206,21 @@ public sealed interface ArgBinder<S> permits
         }
 
         @Override
+        public int[] resolveParamSlots(List<String> fnParamNames) {
+            return singleSlot(varName, fnParamNames);
+        }
+
+        @Override
+        public Object bindIndexed(S source, Object[] macroArgs, int[] paramSlots, McArgUnpacker unpacker) {
+            return bindRaw(readIndexed(macroArgs, paramSlots, 0), unpacker);
+        }
+
+        @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
-            Object raw = macroArgs.get(varName);
+            return bindRaw(macroArgs.get(varName), unpacker);
+        }
+
+        private Object bindRaw(Object raw, McArgUnpacker unpacker) {
             if (raw == null) return null;
             Number n = unpacker.unwrapNumericTag(raw);
             if (n != null) {
@@ -184,8 +255,21 @@ public sealed interface ArgBinder<S> permits
         }
 
         @Override
+        public int[] resolveParamSlots(List<String> fnParamNames) {
+            return singleSlot(varName, fnParamNames);
+        }
+
+        @Override
+        public Object bindIndexed(S source, Object[] macroArgs, int[] paramSlots, McArgUnpacker unpacker) {
+            return bindRaw(readIndexed(macroArgs, paramSlots, 0), unpacker);
+        }
+
+        @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
-            Object raw = macroArgs.get(varName);
+            return bindRaw(macroArgs.get(varName), unpacker);
+        }
+
+        private Object bindRaw(Object raw, McArgUnpacker unpacker) {
             if (raw == null) return null;
             Number n = unpacker.unwrapNumericTag(raw);
             if (n != null) {
@@ -218,8 +302,21 @@ public sealed interface ArgBinder<S> permits
         }
 
         @Override
+        public int[] resolveParamSlots(List<String> fnParamNames) {
+            return singleSlot(varName, fnParamNames);
+        }
+
+        @Override
+        public Object bindIndexed(S source, Object[] macroArgs, int[] paramSlots, McArgUnpacker unpacker) {
+            return bindRaw(readIndexed(macroArgs, paramSlots, 0), unpacker);
+        }
+
+        @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
-            Object raw = macroArgs.get(varName);
+            return bindRaw(macroArgs.get(varName), unpacker);
+        }
+
+        private Object bindRaw(Object raw, McArgUnpacker unpacker) {
             if (raw == null) return null;
             if (raw instanceof Boolean b) return b;
             String s = unpacker.unwrapStringTag(raw);
@@ -242,8 +339,21 @@ public sealed interface ArgBinder<S> permits
         }
 
         @Override
+        public int[] resolveParamSlots(List<String> fnParamNames) {
+            return singleSlot(varName, fnParamNames);
+        }
+
+        @Override
+        public Object bindIndexed(S source, Object[] macroArgs, int[] paramSlots, McArgUnpacker unpacker) {
+            return bindRaw(readIndexed(macroArgs, paramSlots, 0), unpacker);
+        }
+
+        @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
-            Object raw = macroArgs.get(varName);
+            return bindRaw(macroArgs.get(varName), unpacker);
+        }
+
+        private Object bindRaw(Object raw, McArgUnpacker unpacker) {
             if (raw == null) return null;
             String s = unpacker.unwrapStringTag(raw);
             if (s == null) {
@@ -272,8 +382,21 @@ public sealed interface ArgBinder<S> permits
         }
 
         @Override
+        public int[] resolveParamSlots(List<String> fnParamNames) {
+            return singleSlot(varName, fnParamNames);
+        }
+
+        @Override
+        public Object bindIndexed(S source, Object[] macroArgs, int[] paramSlots, McArgUnpacker unpacker) {
+            return bindRaw(readIndexed(macroArgs, paramSlots, 0), unpacker);
+        }
+
+        @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
-            Object raw = macroArgs.get(varName);
+            return bindRaw(macroArgs.get(varName), unpacker);
+        }
+
+        private Object bindRaw(Object raw, McArgUnpacker unpacker) {
             if (raw == null) return null;
             String s = unpacker.unwrapStringTag(raw);
             if (s == null) {
@@ -301,6 +424,16 @@ public sealed interface ArgBinder<S> permits
         @Override public List<String> referencedVars() { return subTemplate.uniqueVariables(); }
         @Override public ArgBinder<S> shiftRange(int delta) {
             return delta == 0 ? this : new GreedyStringBinder<>(argName, rangeStart + delta, rangeEnd + delta, subTemplate);
+        }
+
+        @Override
+        public int[] resolveParamSlots(List<String> fnParamNames) {
+            return templateSlots(subTemplate, fnParamNames);
+        }
+
+        @Override
+        public Object bindIndexed(S source, Object[] macroArgs, int[] paramSlots, McArgUnpacker unpacker) {
+            return expandSubTemplateIndexed(subTemplate, macroArgs, paramSlots, unpacker, false);
         }
 
         @Override
@@ -363,6 +496,61 @@ public sealed interface ArgBinder<S> permits
             return delta == 0 ? this : new Vec3CoordsBinder<>(
                     argName, rangeStart + delta, rangeEnd + delta, rawTemplateSlice,
                     x, y, z, local, centerCorrect, intCoords, fallbackType, fallbackTemplate);
+        }
+
+        @Override
+        public int[] resolveParamSlots(List<String> fnParamNames) {
+            int fbLen = fallbackTemplate.variables().size();
+            int[] slots = new int[3 + fbLen];
+            slots[0] = (x.isDynamic() && fnParamNames != null) ? fnParamNames.indexOf(x.varName()) : -1;
+            slots[1] = (y.isDynamic() && fnParamNames != null) ? fnParamNames.indexOf(y.varName()) : -1;
+            slots[2] = (z.isDynamic() && fnParamNames != null) ? fnParamNames.indexOf(z.varName()) : -1;
+            List<String> fbVars = fallbackTemplate.variables();
+            for (int i = 0; i < fbLen; i++) {
+                slots[3 + i] = fnParamNames != null ? fnParamNames.indexOf(fbVars.get(i)) : -1;
+            }
+            return slots;
+        }
+
+        @Override
+        public Object bindIndexed(S source, Object[] macroArgs, int[] paramSlots, McArgUnpacker unpacker) {
+            double[] vals = new double[3];
+            boolean[] rels = new boolean[3];
+            AxisSpec[] axes = {x, y, z};
+            for (int i = 0; i < 3; i++) {
+                AxisSpec a = axes[i];
+                if (!a.isDynamic()) {
+                    vals[i] = a.staticValue();
+                    rels[i] = a.relative();
+                    continue;
+                }
+                Object raw = readIndexed(macroArgs, paramSlots, i);
+                if (raw == null) return null;
+                boolean centerThisAxis = centerCorrect && !local && !intCoords && (i == 0 || i == 2);
+                boolean requireInt = intCoords && !local;
+                Number n = unpacker.unwrapNumericTag(raw);
+                if (n != null) {
+                    double d = n.doubleValue();
+                    if (!Double.isFinite(d)) return null;
+                    boolean isIntNum = isIntegerNumber(n);
+                    if (requireInt && !isValidIntCoordNumber(n, d, isIntNum)) {
+                        return null;
+                    }
+                    vals[i] = (centerThisAxis && !a.relative() && isIntNum) ? (d + 0.5) : d;
+                    rels[i] = a.relative();
+                    continue;
+                }
+                String s = unpacker.unwrapStringTag(raw);
+                if (s == null) return null;
+                if (!parseDynamicAxisString(s, a.relative(), local, centerThisAxis, requireInt, vals, rels, i)) {
+                    return null;
+                }
+            }
+            Object coords = unpacker.makeVec3Coordinates(vals[0], rels[0], vals[1], rels[1], vals[2], rels[2], local);
+            if (coords != null) {
+                return coords;
+            }
+            return parseViaFallbackIndexed(source, macroArgs, paramSlots, 3, unpacker, fallbackType, fallbackTemplate);
         }
 
         @Override
@@ -447,6 +635,62 @@ public sealed interface ArgBinder<S> permits
         }
 
         @Override
+        public int[] resolveParamSlots(List<String> fnParamNames) {
+            int fbLen = fallbackTemplate.variables().size();
+            int[] slots = new int[2 + fbLen];
+            slots[0] = (first.isDynamic() && fnParamNames != null) ? fnParamNames.indexOf(first.varName()) : -1;
+            slots[1] = (second.isDynamic() && fnParamNames != null) ? fnParamNames.indexOf(second.varName()) : -1;
+            List<String> fbVars = fallbackTemplate.variables();
+            for (int i = 0; i < fbLen; i++) {
+                slots[2 + i] = fnParamNames != null ? fnParamNames.indexOf(fbVars.get(i)) : -1;
+            }
+            return slots;
+        }
+
+        @Override
+        public Object bindIndexed(S source, Object[] macroArgs, int[] paramSlots, McArgUnpacker unpacker) {
+            double[] vals = new double[2];
+            boolean[] rels = new boolean[2];
+            AxisSpec[] axes = {first, second};
+            boolean centerThisAxis = !isRotation && centerCorrect && !intCoords;
+            boolean requireInt = !isRotation && intCoords;
+            for (int i = 0; i < 2; i++) {
+                AxisSpec a = axes[i];
+                if (!a.isDynamic()) {
+                    vals[i] = a.staticValue();
+                    rels[i] = a.relative();
+                    continue;
+                }
+                Object raw = readIndexed(macroArgs, paramSlots, i);
+                if (raw == null) return null;
+                Number n = unpacker.unwrapNumericTag(raw);
+                if (n != null) {
+                    double d = n.doubleValue();
+                    if (!Double.isFinite(d)) return null;
+                    boolean isIntNum = isIntegerNumber(n);
+                    if (requireInt && !isValidIntCoordNumber(n, d, isIntNum)) {
+                        return null;
+                    }
+                    vals[i] = (centerThisAxis && !a.relative() && isIntNum) ? (d + 0.5) : d;
+                    rels[i] = a.relative();
+                    continue;
+                }
+                String s = unpacker.unwrapStringTag(raw);
+                if (s == null) return null;
+                if (!parseDynamicAxisString(s, a.relative(), false, centerThisAxis, requireInt, vals, rels, i)) {
+                    return null;
+                }
+            }
+            Object built = isRotation
+                    ? unpacker.makeRotation((float) vals[0], rels[0], (float) vals[1], rels[1])
+                    : unpacker.makeVec2Coordinates(vals[0], rels[0], vals[1], rels[1]);
+            if (built != null) {
+                return built;
+            }
+            return parseViaFallbackIndexed(source, macroArgs, paramSlots, 2, unpacker, fallbackType, fallbackTemplate);
+        }
+
+        @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
             double[] vals = new double[2];
             boolean[] rels = new boolean[2];
@@ -509,6 +753,29 @@ public sealed interface ArgBinder<S> permits
         }
 
         @Override
+        public int[] resolveParamSlots(List<String> fnParamNames) {
+            int fbLen = fallbackTemplate.variables().size();
+            int[] slots = new int[1 + fbLen];
+            slots[0] = fnParamNames != null ? fnParamNames.indexOf(varName) : -1;
+            List<String> fbVars = fallbackTemplate.variables();
+            for (int i = 0; i < fbLen; i++) {
+                slots[1 + i] = fnParamNames != null ? fnParamNames.indexOf(fbVars.get(i)) : -1;
+            }
+            return slots;
+        }
+
+        @Override
+        public Object bindIndexed(S source, Object[] macroArgs, int[] paramSlots, McArgUnpacker unpacker) {
+            Object raw = readIndexed(macroArgs, paramSlots, 0);
+            if (raw == null) return null;
+            Object directCopy = unpacker.copyCompoundTag(raw);
+            if (directCopy != null) {
+                return directCopy;
+            }
+            return parseViaFallbackIndexed(source, macroArgs, paramSlots, 1, unpacker, fallbackType, fallbackTemplate);
+        }
+
+        @Override
         public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
             Object raw = macroArgs.get(varName);
             if (raw == null) return null;
@@ -539,6 +806,20 @@ public sealed interface ArgBinder<S> permits
         @Override public ArgBinder<S> shiftRange(int delta) {
             return delta == 0 ? this : new SubTemplateArgBinder<>(
                     argName, rangeStart + delta, rangeEnd + delta, argumentType, subTemplate, disallowSpacesInValues);
+        }
+
+        @Override
+        public int[] resolveParamSlots(List<String> fnParamNames) {
+            return templateSlots(subTemplate, fnParamNames);
+        }
+
+        @Override
+        public Object bindIndexed(S source, Object[] macroArgs, int[] paramSlots, McArgUnpacker unpacker) {
+            String expanded = expandSubTemplateIndexed(subTemplate, macroArgs, paramSlots, unpacker, disallowSpacesInValues);
+            if (expanded == null) {
+                return null;
+            }
+            return parseSingleArgumentStrict(argumentType, expanded, source);
         }
 
         @Override
@@ -670,6 +951,64 @@ public sealed interface ArgBinder<S> permits
         } catch (NumberFormatException ignored) {
             return false;
         }
+    }
+
+    private static Object parseViaFallbackIndexed(
+            Object source,
+            Object[] macroArgs,
+            int[] paramSlots,
+            int offset,
+            McArgUnpacker unpacker,
+            ArgumentType<?> argType,
+            StringTemplateParser.ParsedTemplate template
+    ) {
+        String expanded = expandSubTemplateIndexedOffset(template, macroArgs, paramSlots, offset, unpacker, false);
+        if (expanded == null) return null;
+        return parseSingleArgumentStrict(argType, expanded, source);
+    }
+
+    static String expandSubTemplateIndexed(
+            StringTemplateParser.ParsedTemplate subTemplate,
+            Object[] macroArgs,
+            int[] paramSlots,
+            McArgUnpacker unpacker,
+            boolean disallowSpacesInValues
+    ) {
+        return expandSubTemplateIndexedOffset(subTemplate, macroArgs, paramSlots, 0, unpacker, disallowSpacesInValues);
+    }
+
+    private static String expandSubTemplateIndexedOffset(
+            StringTemplateParser.ParsedTemplate subTemplate,
+            Object[] macroArgs,
+            int[] paramSlots,
+            int offset,
+            McArgUnpacker unpacker,
+            boolean disallowSpacesInValues
+    ) {
+        List<String> vars = subTemplate.variables();
+        List<String> segs = subTemplate.segments();
+        int n = vars.size();
+        if (n == 1 && segs.get(0).isEmpty() && segs.get(1).isEmpty()) {
+            Object raw = readIndexed(macroArgs, paramSlots, offset);
+            if (raw == null) return null;
+            String valStr = unpacker.stringifyVanillaTag(raw);
+            if (valStr == null || !isSafeForSubTemplate(valStr, disallowSpacesInValues)) return null;
+            return valStr;
+        }
+        StringBuilder sb = new StringBuilder(subTemplate.rawTemplate().length() + 16);
+        for (int i = 0; i < n; i++) {
+            sb.append(segs.get(i));
+            Object raw = readIndexed(macroArgs, paramSlots, offset + i);
+            if (raw == null) return null;
+            String valStr = unpacker.stringifyVanillaTag(raw);
+            if (valStr == null) return null;
+            if (!isSafeForSubTemplate(valStr, disallowSpacesInValues)) {
+                return null;
+            }
+            sb.append(valStr);
+        }
+        sb.append(segs.get(n));
+        return sb.toString();
     }
 
     private static Object parseViaFallback(

@@ -102,12 +102,6 @@ public final class SelectorRuntimeOps {
     /** Link-time bound {@link EntityRef.SingleSelector} stored directly in hidden-class {@code classData}. */
     record LinkedSingleSelectorRef(CompiledSelector compiled) {}
 
-    /** Link-time bound {@link com.mcfjit.ir.model.ScoreSlot} with {@link com.mcfjit.ir.model.ScoreHolder.Selected}. */
-    record LinkedScoreSlot(com.mcfjit.ir.model.ScoreSlot slot, CompiledSelector compiled) {}
-
-    /** Link-time bound {@link com.mcfjit.ir.model.Expr.Load} of a selected {@link com.mcfjit.ir.model.StateLoc.Score}. */
-    record LinkedScoreLoad(com.mcfjit.ir.model.Expr.Load expr, com.mcfjit.ir.model.ScoreSlot slot, CompiledSelector compiled) {}
-
     private SelectorRuntimeOps() {}
 
     static final class CompiledSelector {
@@ -374,15 +368,6 @@ public final class SelectorRuntimeOps {
         }
         if (entry instanceof EntityRef.SingleSelector ss) {
             return new LinkedSingleSelectorRef(compileSelector(caches, ss.selector()));
-        }
-        if (entry instanceof com.mcfjit.ir.model.ScoreSlot slot
-                && slot.holder() instanceof com.mcfjit.ir.model.ScoreHolder.Selected sel) {
-            return new LinkedScoreSlot(slot, compileSelector(caches, sel.selector()));
-        }
-        if (entry instanceof com.mcfjit.ir.model.Expr.Load ld
-                && ld.loc() instanceof com.mcfjit.ir.model.StateLoc.Score sc
-                && sc.slot().holder() instanceof com.mcfjit.ir.model.ScoreHolder.Selected sel) {
-            return new LinkedScoreLoad(ld, sc.slot(), compileSelector(caches, sel.selector()));
         }
         return entry;
     }
@@ -2984,7 +2969,7 @@ public final class SelectorRuntimeOps {
     private static String resolveMacroEntityTarget(
             EntityRef.MacroEntity me, Object[] macroArgs, List<String> paramNames
     ) {
-        int idx = paramNames.indexOf(me.paramName());
+        int idx = paramNames != null ? paramNames.indexOf(me.paramName()) : -1;
         if (macroArgs == null || idx < 0 || idx >= macroArgs.length || macroArgs[idx] == null) {
             return null;
         }
@@ -2995,6 +2980,7 @@ public final class SelectorRuntimeOps {
             ServerLevel level, Entity exec, double x, double y, double z, String targetName
     ) {
         if (targetName == null || targetName.isEmpty()) return null;
+        if ("@s".equals(targetName)) return exec;
         if (targetName.startsWith("@")) {
             try {
                 StringReader reader = new StringReader(targetName);

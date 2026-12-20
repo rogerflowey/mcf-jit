@@ -130,6 +130,7 @@ public final class EffectAnalyzer {
                         for (ResourceId tid : pack.tagTargets(tm.tagId())) addCallerEdge(tid, caller, callersOf);
                     }
                     case Callee.DynamicMacro dm -> addCallerEdge(dm.target(), caller, callersOf);
+                    case Callee.DynamicTarget ignored -> {}
                 }
             }
             for (Region child : op.childRegions()) {
@@ -687,6 +688,7 @@ public final class EffectAnalyzer {
                 yield pmAcc;
             }
             case Callee.DynamicMacro ignored -> EffectSummary.OPAQUE_BARRIER;
+            case Callee.DynamicTarget ignored -> EffectSummary.OPAQUE_BARRIER;
         };
         for (Expr arg : call.args()) {
             acc = acc.merge(analyzeExprStatic(arg, pack));

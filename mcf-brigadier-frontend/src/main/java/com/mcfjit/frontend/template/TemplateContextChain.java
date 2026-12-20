@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 
 /**
  * Compiled parametric Brigadier command chain produced by {@link TemplateCommandParser} (ADR-1 &amp; ADR-2).
@@ -167,6 +168,56 @@ public final class TemplateContextChain<S> {
             return true;
         }
 
+        int[][] resolveDynamicBinderSlots(List<String> fnParamNames) {
+            int n = dynamicBinders.length;
+            if (n == 0) return EMPTY_SLOTS_2D;
+            int[][] out = new int[n][];
+            for (int i = 0; i < n; i++) {
+                out[i] = dynamicBinders[i].resolveParamSlots(fnParamNames);
+            }
+            return out;
+        }
+
+        private static final int[][] EMPTY_SLOTS_2D = new int[0][];
+
+        @SuppressWarnings("unchecked")
+        CommandContext<S> instantiateIndexed(
+                S source,
+                String input,
+                Object[] macroArgs,
+                int[][] binderParamSlots,
+                McArgUnpacker unpacker,
+                CommandContext<S> child
+        ) {
+            TemplateArgumentMap<S> argMap;
+            if (dynamicBinders.length == 0) {
+                argMap = staticMapTemplate;
+            } else {
+                ParsedArgument<S, ?>[] bound = new ParsedArgument[dynamicBinders.length];
+                for (int i = 0; i < dynamicBinders.length; i++) {
+                    ArgBinder<S> binder = dynamicBinders[i];
+                    Object value = binder.bindIndexed(source, macroArgs, binderParamSlots[i], unpacker);
+                    if (value == null) {
+                        return null; // Fail closed: caller triggers single-call Vanilla StringTemplate fallback!
+                    }
+                    bound[i] = new ParsedArgument<>(binder.rangeStart(), binder.rangeEnd(), value);
+                }
+                argMap = staticMapTemplate.withDynamicValues(bound);
+            }
+            return new CommandContext<>(
+                    source,
+                    input,
+                    argMap,
+                    command,
+                    rootNode,
+                    nodes,
+                    range,
+                    child,
+                    redirectModifier,
+                    forks
+            );
+        }
+
         @SuppressWarnings("unchecked")
         CommandContext<S> instantiate(
                 S source,
@@ -253,6 +304,141 @@ public final class TemplateContextChain<S> {
             if (st.hasDynamicArgs()) return true;
         }
         return false;
+    }
+
+    /**
+     * Pre-resolved indexed parameter binding for a {@link TemplateContextChain} linked once against
+     * a function's {@code List<String> fnParamNames} (Layer 3):
+     * <ul>
+     *   <li>Zero {@link Map} lookups and zero {@code MacroArgMapView} allocations per call.</li>
+     *   <li>Single-stage direct leaf commands instantiate ONLY a lightweight {@link CommandContext}
+     *       (zero {@link ContextChain}, zero {@code copyFor(css)}) ready to pass directly to
+     *       {@code executableStage().command().run(ctx)}!</li>
+     * </ul>
+     */
+    public static final class BoundTemplate<S> {
+        private final TemplateContextChain<S> chain;
+        private final List<String> fnParamNames;
+        private final int[][][] modifierBinderSlots;
+        private final int[][] execBinderSlots;
+        private final int[] fallbackVarSlots;
+
+        private BoundTemplate(TemplateContextChain<S> chain, List<String> fnParamNames) {
+            this.chain = chain;
+            this.fnParamNames = fnParamNames;
+            int modCount = chain.modifierStages.size();
+            this.modifierBinderSlots = new int[modCount][][];
+            for (int i = 0; i < modCount; i++) {
+                this.modifierBinderSlots[i] = chain.modifierStages.get(i).resolveDynamicBinderSlots(fnParamNames);
+            }
+            this.execBinderSlots = chain.executableStage.resolveDynamicBinderSlots(fnParamNames);
+            List<String> fbVars = chain.parsedTemplate.variables();
+            this.fallbackVarSlots = new int[fbVars.size()];
+            for (int i = 0; i < fbVars.size(); i++) {
+                this.fallbackVarSlots[i] = fnParamNames != null ? fnParamNames.indexOf(fbVars.get(i)) : -1;
+            }
+        }
+
+        public TemplateContextChain<S> templateChain() { return chain; }
+        public List<String> fnParamNames() { return fnParamNames; }
+        public boolean isSingleStage() { return chain.modifierStages.isEmpty(); }
+
+        /**
+         * Ultra-fast single-stage direct-leaf instantiation: binds ONLY the dynamic {@link ArgBinder}s
+         * directly from {@code macroArgs[slot]} into a {@link TemplateArgumentMap} and constructs a
+         * single {@link CommandContext} ready for direct {@code leafCmd.run(ctx)} execution
+         * (zero {@link ContextChain}, zero {@code HashMap}, zero {@code MacroArgMapView}).
+         * <p>
+         * Returns {@code null} if this chain has modifier stages, if any permission check fails, or
+         * if any binder's injection/range guard trips.
+         */
+        public CommandContext<S> instantiateLeafContext(S source, Object[] macroArgs, McArgUnpacker unpacker) {
+            if (!chain.modifierStages.isEmpty()) {
+                return null;
+            }
+            if (source != null && !chain.executableStage.canUseAllNodes(source)) {
+                return null;
+            }
+            return chain.executableStage.instantiateIndexed(
+                    source, chain.rawTemplate, macroArgs, execBinderSlots, unpacker, null);
+        }
+
+        /**
+         * Zero-{@code HashMap}, zero-{@code MacroArgMapView} indexed instantiation for full
+         * (single- or multi-stage) {@link ContextChain} execution.
+         */
+        @SuppressWarnings("unchecked")
+        public ContextChain<S> instantiateIndexed(S source, Object[] macroArgs, McArgUnpacker unpacker) {
+            Objects.requireNonNull(unpacker, "unpacker");
+            int modCount = chain.modifierStages.size();
+            if (source != null) {
+                for (int i = 0; i < modCount; i++) {
+                    if (!chain.modifierStages.get(i).canUseAllNodes(source)) {
+                        return null;
+                    }
+                }
+                if (!chain.executableStage.canUseAllNodes(source)) {
+                    return null;
+                }
+            }
+            CommandContext<S> execCtx = chain.executableStage.instantiateIndexed(
+                    source, chain.rawTemplate, macroArgs, execBinderSlots, unpacker, null);
+            if (execCtx == null) {
+                return null;
+            }
+            if (modCount == 0) {
+                return new ContextChain<>(List.of(), execCtx);
+            }
+            CommandContext<S>[] mods = new CommandContext[modCount];
+            CommandContext<S> child = execCtx;
+            for (int i = modCount - 1; i >= 0; i--) {
+                CommandContext<S> modCtx = chain.modifierStages.get(i).instantiateIndexed(
+                        source, chain.rawTemplate, macroArgs, modifierBinderSlots[i], unpacker, child);
+                if (modCtx == null) {
+                    return null;
+                }
+                mods[i] = modCtx;
+                child = modCtx;
+            }
+            return new ContextChain<>(List.of(mods), execCtx);
+        }
+
+        /**
+         * Single-pass indexed {@code StringTemplate} fallback expansion using pre-resolved
+         * {@code fallbackVarSlots} (zero {@code Map}, zero {@code MacroArgMapView}).
+         * Returns {@code null} if any required macro argument is missing.
+         */
+        public String expandFallbackIndexed(Object[] macroArgs, Function<Object, String> stringifier) {
+            List<String> segs = chain.parsedTemplate.segments();
+            int n = fallbackVarSlots.length;
+            if (n == 0) {
+                return chain.rawTemplate;
+            }
+            if (macroArgs == null) {
+                return null;
+            }
+            StringBuilder sb = new StringBuilder(chain.rawTemplate.length() + 16);
+            for (int i = 0; i < n; i++) {
+                sb.append(segs.get(i));
+                int slot = fallbackVarSlots[i];
+                if (slot < 0 || slot >= macroArgs.length || macroArgs[slot] == null) {
+                    return null;
+                }
+                String v = stringifier.apply(macroArgs[slot]);
+                if (v == null) return null;
+                sb.append(v);
+            }
+            sb.append(segs.get(n));
+            return sb.toString();
+        }
+    }
+
+    /**
+     * Links this {@link TemplateContextChain} against {@code fnParamNames} once so subsequent calls
+     * execute with O(1) indexed {@code macroArgs[slot]} reads (zero {@code Map} / {@code HashMap}).
+     */
+    public BoundTemplate<S> bindToParams(List<String> fnParamNames) {
+        return new BoundTemplate<>(this, fnParamNames);
     }
 
     /**

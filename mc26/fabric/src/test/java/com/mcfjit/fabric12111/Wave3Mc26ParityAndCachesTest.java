@@ -177,6 +177,8 @@ class Wave3Mc26ParityAndCachesTest {
         ServerScoreboard scoreboard;
         ReloadableServerRegistries.Holder reloadableHolder;
         List<ServerLevel> levels;
+        net.minecraft.commands.Commands stubCommands;
+        net.minecraft.server.ServerFunctionManager stubFunctions;
 
         StubServer() {
             //? if >=26.3 {
@@ -190,6 +192,26 @@ class Wave3Mc26ParityAndCachesTest {
         @Override public ServerScoreboard getScoreboard() { return scoreboard; }
         @Override public ReloadableServerRegistries.Holder reloadableRegistries() { return reloadableHolder; }
         @Override public Iterable<ServerLevel> getAllLevels() { return levels != null ? levels : List.of(); }
+        @Override public net.minecraft.commands.Commands getCommands() { return stubCommands; }
+        @Override public net.minecraft.server.ServerFunctionManager getFunctions() { return stubFunctions; }
+    }
+
+    private static final class StubCommands extends net.minecraft.commands.Commands {
+        //? if >=26.4 {
+        net.minecraft.commands.ParseBox stubBox;
+        StubCommands() { super(d -> {}); }
+        @Override public net.minecraft.commands.ParseBox parseBox() { return stubBox; }
+        //? } else {
+        //CommandDispatcher<CommandSourceStack> disp;
+        //StubCommands() { super(null, null); }
+        //@Override public CommandDispatcher<CommandSourceStack> getDispatcher() { return disp; }
+        //? }
+    }
+
+    private static final class StubFunctionManager extends net.minecraft.server.ServerFunctionManager {
+        CommandSourceStack gls;
+        StubFunctionManager() { super(null, null); }
+        @Override public CommandSourceStack getGameLoopSender() { return gls; }
     }
 
     private static final class StubLevel extends ServerLevel {
@@ -693,6 +715,55 @@ class Wave3Mc26ParityAndCachesTest {
         ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
         srv.scoreboard.addObjective("obj", ObjectiveCriteria.DUMMY,
                 Component.literal("obj"), ObjectiveCriteria.RenderType.INTEGER, false, null);
+
+        CommandSourceStack gls = makeBaseSource(lvl, srv, null, LevelBasedPermissionSet.GAMEMASTER, true, "GM");
+        com.mojang.brigadier.arguments.ArgumentType<String> holderArg = reader -> {
+            int start = reader.getCursor();
+            while (reader.canRead() && reader.peek() != ' ') reader.skip();
+            return reader.getString().substring(start, reader.getCursor());
+        };
+        StubCommands stubCmds = alloc(StubCommands.class);
+        //? if >=26.4 {
+        CommandDispatcher<net.minecraft.commands.ParseContext> scoreDisp = new CommandDispatcher<>();
+        scoreDisp.register(LiteralArgumentBuilder.<net.minecraft.commands.ParseContext>literal("scoreboard")
+                .requires(pc -> pc.permissions() != null
+                        && pc.permissions().hasPermission(net.minecraft.server.permissions.Permissions.COMMANDS_GAMEMASTER))
+                .then(LiteralArgumentBuilder.<net.minecraft.commands.ParseContext>literal("players")
+                        .then(LiteralArgumentBuilder.<net.minecraft.commands.ParseContext>literal("set")
+                                .then(RequiredArgumentBuilder.<net.minecraft.commands.ParseContext, String>argument("h", holderArg)
+                                        .then(LiteralArgumentBuilder.<net.minecraft.commands.ParseContext>literal("obj")
+                                                .then(RequiredArgumentBuilder.<net.minecraft.commands.ParseContext, Integer>argument("v", IntegerArgumentType.integer())
+                                                        .executes(ctx -> {
+                                                            String h = ctx.getArgument("h", String.class);
+                                                            int v = IntegerArgumentType.getInteger(ctx, "v");
+                                                            ScoreRuntimeOps.setNamedScore(lvl, h, "obj", v);
+                                                            return v;
+                                                        })))))));
+        net.minecraft.commands.ParseBox box = alloc(net.minecraft.commands.ParseBox.class);
+        setField(box, net.minecraft.commands.CommandBox.class, "dispatcher", scoreDisp);
+        stubCmds.stubBox = box;
+        //? } else {
+        //CommandDispatcher<CommandSourceStack> scoreDisp = new CommandDispatcher<>();
+        //scoreDisp.register(LiteralArgumentBuilder.<CommandSourceStack>literal("scoreboard")
+        //        .requires(css -> css.permissions() != null
+        //                && css.permissions().hasPermission(net.minecraft.server.permissions.Permissions.COMMANDS_GAMEMASTER))
+        //        .then(LiteralArgumentBuilder.<CommandSourceStack>literal("players")
+        //                .then(LiteralArgumentBuilder.<CommandSourceStack>literal("set")
+        //                        .then(RequiredArgumentBuilder.<CommandSourceStack, String>argument("h", holderArg)
+        //                                .then(LiteralArgumentBuilder.<CommandSourceStack>literal("obj")
+        //                                        .then(RequiredArgumentBuilder.<CommandSourceStack, Integer>argument("v", IntegerArgumentType.integer())
+        //                                                .executes(ctx -> {
+        //                                                    String h = ctx.getArgument("h", String.class);
+        //                                                    int v = IntegerArgumentType.getInteger(ctx, "v");
+        //                                                    ScoreRuntimeOps.setNamedScore(lvl, h, "obj", v);
+        //                                                    return v;
+        //                                                })))))));
+        //stubCmds.disp = scoreDisp;
+        //? }
+        StubFunctionManager stubFns = alloc(StubFunctionManager.class);
+        stubFns.gls = gls;
+        srv.stubCommands = stubCmds;
+        srv.stubFunctions = stubFns;
 
         MacroTemplateSlot slot = new MacroTemplateSlot("scoreboard players set #x obj $(val)", List.of("val"));
         Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(slot);

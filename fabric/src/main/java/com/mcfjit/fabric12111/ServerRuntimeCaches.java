@@ -4,14 +4,12 @@ import com.mcfjit.frontend.VanillaCommandPayload;
 import com.mcfjit.frontend.template.PolymorphicMacroCache;
 import com.mcfjit.ir.model.BlockMatcher;
 import com.mcfjit.ir.model.CompiledPath;
-import com.mcfjit.ir.model.MacroTemplateSlot;
 import com.mcfjit.ir.model.NbtValue;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.runtime.BoundedReadCache;
-import com.mcfjit.runtime.MacroInlineCache;
 import com.mcfjit.runtime.ScoreSlotTable;
 import com.mcfjit.runtime.TieredCallSiteRuntime;
 import com.mojang.math.Transformation;
@@ -65,6 +63,7 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<String, ScoreHolder> scoreHolders = new BoundedReadCache<>(4096);
     final BoundedReadCache<ResourceId, net.minecraft.resources.Identifier> resourceIds = new BoundedReadCache<>(4096);
     final BoundedReadCache<String, Optional<net.minecraft.resources.Identifier>> stringIds = new BoundedReadCache<>(4096);
+    final BoundedReadCache<String, ResourceId> parsedResourceIds = new BoundedReadCache<>(4096);
 
     // Selector & Entity caches
     final BoundedReadCache<String, Optional<UUID>> uuidParse = new BoundedReadCache<>(2048);
@@ -87,10 +86,8 @@ final class ServerRuntimeCaches {
     // Command Dispatch & Macro caches
     final BoundedReadCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> opaqueCommands = new BoundedReadCache<>(4096);
     final BoundedReadCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> macroCommands = new BoundedReadCache<>(4096);
-    final BoundedReadCache<String, CommandDispatchRuntimeOps.ParsedDataGetEntity> dataGetEntity = new BoundedReadCache<>(2048);
     final BoundedReadCache<String, Optional<PolymorphicMacroCache<CommandSourceStack>>> polyMacroCaches = new BoundedReadCache<>(512);
-    final BoundedReadCache<MacroTemplateSlot, MacroInlineCache> macroSiteCaches = new BoundedReadCache<>(2048);
-    final BoundedReadCache<Object, CommandDispatchRuntimeOps.TemplateSiteCache> templateSiteCaches = new BoundedReadCache<>(2048);
+    final BoundedReadCache<Object, CommandDispatchRuntimeOps.LinkedTemplateAction> templateActionCache = new BoundedReadCache<>(2048);
     final BoundedReadCache<VanillaCommandPayload, CommandDispatchRuntimeOps.LinkedVanillaAction> actionMetaCache = new BoundedReadCache<>(2048);
 
     // Predicate caches
@@ -212,10 +209,8 @@ final class ServerRuntimeCaches {
         itemPredicates.clear();
         opaqueCommands.clear();
         macroCommands.clear();
-        dataGetEntity.clear();
         polyMacroCaches.clear();
-        macroSiteCaches.clear();
-        templateSiteCaches.clear();
+        templateActionCache.clear();
         actionMetaCache.clear();
         clearPredicateCaches();
     }
@@ -237,6 +232,7 @@ final class ServerRuntimeCaches {
         scoreHolders.clear();
         resourceIds.clear();
         stringIds.clear();
+        parsedResourceIds.clear();
         uuidParse.clear();
         transformations.clear();
     }

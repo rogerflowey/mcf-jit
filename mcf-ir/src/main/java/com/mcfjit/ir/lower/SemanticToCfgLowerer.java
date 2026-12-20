@@ -32,6 +32,35 @@ import java.util.Map;
 public final class SemanticToCfgLowerer {
 
     /**
+     * Descriptor stored in {@code ConstPool} for Layer-2 native indirect dynamic function dispatch
+     * ({@link Callee.DynamicTarget}) with pre-resolved caller macro parameter slot indices.
+     */
+    public record DynamicTargetCallDesc(
+            ResourceIdTemplate targetTemplate,
+            int[] targetParamSlots,
+            List<String> boundArgNames,
+            List<Expr> boundArgExprs,
+            ResourceId argStorageNs,
+            CompiledPath argStoragePath,
+            EntityRef argEntityTarget,
+            CompiledPath argEntityPath,
+            CoordExpr argBlockPos,
+            CompiledPath argBlockPath,
+            String rawFallbackTemplate
+    ) {
+        public DynamicTargetCallDesc {
+            targetParamSlots = targetParamSlots == null ? new int[0] : targetParamSlots.clone();
+            boundArgNames = List.copyOf(boundArgNames == null ? List.of() : boundArgNames);
+            boundArgExprs = List.copyOf(boundArgExprs == null ? List.of() : boundArgExprs);
+        }
+
+        public boolean hasMacroArgs() {
+            return !boundArgNames.isEmpty() || argStorageNs != null
+                    || argEntityTarget != null || argBlockPos != null;
+        }
+    }
+
+    /**
      * Descriptor stored in {@code ConstPool} for macro invocation sites.
      */
     public record MacroCallDesc(
@@ -832,7 +861,8 @@ public final class SemanticToCfgLowerer {
                     long flushMask = 0L;
                     long reloadMask = 0L;
                     if (!promoted.isEmpty()) {
-                        if (effects == null || call.target() instanceof Callee.DynamicMacro) {
+                        if (effects == null || call.target() instanceof Callee.DynamicMacro
+                                || call.target() instanceof Callee.DynamicTarget) {
                             flushMask = allPromotedMask();
                             reloadMask = allPromotedMask();
                         } else {
@@ -873,6 +903,10 @@ public final class SemanticToCfgLowerer {
                             desc = new MacroCallDesc(tm.tagId(), tm.boundArgNames(), call.args(),
                                     tm.argStorageNs(), tm.argStoragePath(), tm.argEntityTarget(), tm.argEntityPath(),
                                     List.of(), true, tm.argBlockPos(), tm.argBlockPath());
+                        }
+                        case Callee.DynamicTarget dt -> {
+                            containsOpaqueBarrier = true;
+                            emit(new LoweredInst.CtxMaterialize(line));
                         }
                     }
 

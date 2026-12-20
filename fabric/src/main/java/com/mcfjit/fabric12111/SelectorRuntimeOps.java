@@ -84,12 +84,6 @@ public final class SelectorRuntimeOps {
     /** Link-time bound {@link EntityRef.SingleSelector} stored directly in hidden-class {@code classData}. */
     record LinkedSingleSelectorRef(CompiledSelector compiled) {}
 
-    /** Link-time bound {@link com.mcfjit.ir.model.ScoreSlot} with {@link com.mcfjit.ir.model.ScoreHolder.Selected}. */
-    record LinkedScoreSlot(com.mcfjit.ir.model.ScoreSlot slot, CompiledSelector compiled) {}
-
-    /** Link-time bound {@link com.mcfjit.ir.model.Expr.Load} of a selected {@link com.mcfjit.ir.model.StateLoc.Score}. */
-    record LinkedScoreLoad(com.mcfjit.ir.model.Expr.Load expr, com.mcfjit.ir.model.ScoreSlot slot, CompiledSelector compiled) {}
-
     static final class CompiledSelector {
         final SelectorPlan plan;
         final boolean fastPath;
@@ -356,15 +350,6 @@ public final class SelectorRuntimeOps {
         }
         if (entry instanceof EntityRef.SingleSelector ss) {
             return new LinkedSingleSelectorRef(compileSelector(caches, ss.selector()));
-        }
-        if (entry instanceof com.mcfjit.ir.model.ScoreSlot slot
-                && slot.holder() instanceof com.mcfjit.ir.model.ScoreHolder.Selected sel) {
-            return new LinkedScoreSlot(slot, compileSelector(caches, sel.selector()));
-        }
-        if (entry instanceof com.mcfjit.ir.model.Expr.Load ld
-                && ld.loc() instanceof com.mcfjit.ir.model.StateLoc.Score sc
-                && sc.slot().holder() instanceof com.mcfjit.ir.model.ScoreHolder.Selected sel) {
-            return new LinkedScoreLoad(ld, sc.slot(), compileSelector(caches, sel.selector()));
         }
         return entry;
     }
@@ -3018,7 +3003,7 @@ public final class SelectorRuntimeOps {
     private static String resolveMacroEntityTarget(
             EntityRef.MacroEntity me, Object[] macroArgs, List<String> paramNames
     ) {
-        int idx = paramNames.indexOf(me.paramName());
+        int idx = paramNames != null ? paramNames.indexOf(me.paramName()) : -1;
         if (macroArgs == null || idx < 0 || idx >= macroArgs.length || macroArgs[idx] == null) {
             return null;
         }
@@ -3029,6 +3014,7 @@ public final class SelectorRuntimeOps {
             ServerLevel level, Entity exec, double x, double y, double z, String targetName
     ) {
         if (targetName == null || targetName.isEmpty()) return null;
+        if ("@s".equals(targetName)) return exec;
         if (targetName.startsWith("@")) {
             try {
                 StringReader reader = new StringReader(targetName);
@@ -3067,7 +3053,16 @@ public final class SelectorRuntimeOps {
     }
 
     static Entity findByNameOrUuid(ServerLevel level, String nameOrUuid) {
+        return findByNameOrUuid(level, null, 0.0, 0.0, 0.0, nameOrUuid);
+    }
+
+    static Entity findByNameOrUuid(ServerLevel level, Entity exec, double x, double y, double z, String nameOrUuid) {
         if (nameOrUuid == null || nameOrUuid.isEmpty()) return null;
+        if ("@s".equals(nameOrUuid)) return exec;
+        for (int i = 0; i < nameOrUuid.length(); i++) {
+            char c = nameOrUuid.charAt(i);
+            if (c == '\n' || c == '\r' || c == '\0') return null;
+        }
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
         if (nameOrUuid.indexOf('-') > 0) {
             Optional<UUID> optUuid = caches.uuidParse.computeIfAbsent(nameOrUuid, s -> {
@@ -3095,6 +3090,17 @@ public final class SelectorRuntimeOps {
         if (level.getServer() != null && level.getServer().getPlayerList() != null) {
             ServerPlayer player = level.getServer().getPlayerList().getPlayerByName(nameOrUuid);
             if (player != null) return player;
+        }
+        if (nameOrUuid.startsWith("@")) {
+            try {
+                StringReader reader = new StringReader(nameOrUuid);
+                EntitySelector es = new EntitySelectorParser(reader, true).parse();
+                if (reader.canRead()) return null;
+                CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
+                        null, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
+                List<? extends Entity> found = es.findEntities(css);
+                return found.isEmpty() ? null : found.get(0);
+            } catch (Exception ignored) {}
         }
         return null;
     }

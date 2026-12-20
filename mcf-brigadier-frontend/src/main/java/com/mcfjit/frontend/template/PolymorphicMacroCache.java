@@ -117,6 +117,76 @@ public final class PolymorphicMacroCache<S> {
     public synchronized long hits() { return hits; }
     public synchronized long misses() { return misses; }
 
+    /** Pre-resolves structural variable slot indices against {@code fnParamNames} once. */
+    public int[] resolveStructuralParamSlots(List<String> fnParamNames) {
+        int n = structuralVariables.size();
+        int[] slots = new int[n];
+        for (int i = 0; i < n; i++) {
+            slots[i] = fnParamNames != null ? fnParamNames.indexOf(structuralVariables.get(i)) : -1;
+        }
+        return slots;
+    }
+
+    /**
+     * Zero-{@code MacroArgMapView} indexed lookup/specialization keyed strictly by structural variables
+     * only (never by high-cardinality data variables).
+     */
+    public Optional<TemplateContextChain<S>> lookupOrSpecializeIndexed(
+            Object[] macroArgs,
+            int[] structuralParamSlots,
+            S compileSource,
+            McArgUnpacker unpacker,
+            Object permissionKey
+    ) {
+        Objects.requireNonNull(unpacker, "unpacker");
+        if (macroArgs == null || structuralParamSlots == null
+                || structuralParamSlots.length != structuralVariables.size()) {
+            return Optional.empty();
+        }
+        int n = structuralVariables.size();
+        List<String> values = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            int slot = structuralParamSlots[i];
+            if (slot < 0 || slot >= macroArgs.length) return Optional.empty();
+            Object raw = macroArgs[slot];
+            if (raw == null) return Optional.empty();
+            String val = unpacker.stringifyVanillaTag(raw);
+            if (!isSafeStructuralValue(val)) {
+                return Optional.empty();
+            }
+            values.add(val);
+        }
+        Object effPermKey = permissionKey != null
+                ? permissionKey
+                : unpacker.permissionCacheKey(compileSource);
+        if (effPermKey == null) {
+            effPermKey = defaultPermissionKey(compileSource);
+        }
+        CacheKey cacheKey = new CacheKey(effPermKey, List.copyOf(values));
+
+        synchronized (this) {
+            CacheEntry<S> existing = cache.get(cacheKey);
+            if (existing != null) {
+                hits++;
+                return Optional.ofNullable(existing.chain());
+            }
+            misses++;
+        }
+
+        Map<String, String> subst = new LinkedHashMap<>(n);
+        for (int i = 0; i < n; i++) {
+            subst.put(structuralVariables.get(i), values.get(i));
+        }
+        String specializedTemplate = baseTemplate.substitutePartial(subst);
+        Optional<TemplateContextChain<S>> parsed = parser.parse(root, specializedTemplate, compileSource, unpacker);
+        CacheEntry<S> entry = new CacheEntry<>(parsed.orElse(null));
+
+        synchronized (this) {
+            cache.putIfAbsent(cacheKey, entry);
+        }
+        return parsed;
+    }
+
     /**
      * Looks up or specializes the {@link TemplateContextChain} for the current structural variable
      * values in {@code macroArgs}. Returns {@link Optional#empty()} if any structural variable is

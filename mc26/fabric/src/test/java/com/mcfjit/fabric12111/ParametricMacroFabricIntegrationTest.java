@@ -1,0 +1,319 @@
+package com.mcfjit.fabric12111;
+
+import com.mcfjit.frontend.VanillaCommandPayload;
+import com.mcfjit.frontend.template.TemplateCommandParser;
+import com.mcfjit.frontend.template.TemplateContextChain;
+import com.mcfjit.ir.model.*;
+import com.mcfjit.jit.abi.JitExecState;
+import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+import com.mojang.brigadier.builder.RequiredArgumentBuilder;
+import com.mojang.brigadier.context.ContextChain;
+import net.minecraft.SharedConstants;
+import net.minecraft.commands.CommandResultCallback;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.nbt.*;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.ServerScoreboard;
+import net.minecraft.world.scores.Objective;
+import net.minecraft.world.scores.criteria.ObjectiveCriteria;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import sun.misc.Unsafe;
+
+import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * End-to-end MC 26.x Fabric integration tests for the 3-Layer Structured Macro architecture and Cleanups #1, #4b, #4c.
+ */
+class ParametricMacroFabricIntegrationTest {
+
+    private static Unsafe UNSAFE;
+
+    @BeforeAll
+    static void init() throws Exception {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        Field f = Unsafe.class.getDeclaredField("theUnsafe");
+        f.setAccessible(true);
+        UNSAFE = (Unsafe) f.get(null);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> T alloc(Class<T> cls) {
+        try {
+            return (T) UNSAFE.allocateInstance(cls);
+        } catch (InstantiationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    static final class StubServerLevel extends net.minecraft.server.level.ServerLevel {
+        MinecraftServer stubServer;
+        ServerScoreboard stubScoreboard;
+
+        StubServerLevel() {
+            //? if >=26.4 {
+            super(null, null, null, null, null, null, List.of(), false);
+            //? } else {
+            //super(null, null, null, null, null, null, false, 0L, List.of(), false);
+            //? }
+        }
+
+        @Override public MinecraftServer getServer() { return stubServer; }
+        @Override public ServerScoreboard getScoreboard() { return stubScoreboard; }
+        @Override public net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension() {
+            return net.minecraft.world.level.Level.OVERWORLD;
+        }
+    }
+
+    static final class StubServer extends net.minecraft.server.dedicated.DedicatedServer {
+        StubServer() {
+            //? if >=26.3 {
+            super(null, null, null, null, null, null, null, null, null, null);
+            //? } else {
+            //super(null, null, null, null, null, null, null, null);
+            //? }
+        }
+
+        @Override
+        public net.minecraft.server.ReloadableServerRegistries.Holder reloadableRegistries() {
+            return null;
+        }
+    }
+
+    private static StubServerLevel newStubLevel() {
+        MinecraftServer srv = alloc(StubServer.class);
+        StubServerLevel level = alloc(StubServerLevel.class);
+        level.stubServer = srv;
+        ServerScoreboard sb = new ServerScoreboard(srv) {
+            @Override public void onPlayerRemoved(net.minecraft.world.scores.ScoreHolder holder) {}
+            @Override public void onPlayerScoreRemoved(net.minecraft.world.scores.ScoreHolder holder, Objective obj) {}
+        };
+        sb.addObjective("pts", ObjectiveCriteria.DUMMY, Component.literal("Pts"), ObjectiveCriteria.RenderType.INTEGER, false, null);
+        sb.addObjective("hp", ObjectiveCriteria.DUMMY, Component.literal("HP"), ObjectiveCriteria.RenderType.INTEGER, false, null);
+        sb.addObjective("ro_health", ObjectiveCriteria.HEALTH, Component.literal("RO"), ObjectiveCriteria.RenderType.HEARTS, false, null);
+        level.stubScoreboard = sb;
+        return level;
+    }
+
+    @Test
+    void layer1_dynamicCompiledPathHandles150UniqueKeysIndicesAndInjectionFallbackCleanly() {
+        CompoundTag root = new CompoundTag();
+        CompiledPath dynKeyPath = CompiledPath.tryParseTemplate("players.$(id).score");
+        assertNotNull(dynKeyPath);
+        List<String> params = List.of("id");
+
+        for (int i = 0; i < 150; i++) {
+            Object[] args = new Object[]{"user_" + i};
+            assertTrue(NbtRuntimeOps.modifyMcTagPath(
+                    root, dynKeyPath, StorageOpKind.SET, IntTag.valueOf(i * 3), 0, args, params));
+            Tag read = NbtRuntimeOps.readMcTagPath(root, dynKeyPath, args, params);
+            assertEquals(IntTag.valueOf(i * 3), read);
+        }
+
+        ListTag list = new ListTag();
+        for (int i = 0; i < 10; i++) list.add(IntTag.valueOf(100 + i));
+        root.put("arr", list);
+        CompiledPath dynIdxPath = CompiledPath.tryParseTemplate("arr[$(i)]");
+        assertNotNull(dynIdxPath);
+        assertEquals(IntTag.valueOf(107),
+                NbtRuntimeOps.readMcTagPath(root, dynIdxPath, new Object[]{7}, List.of("i")));
+        assertEquals(IntTag.valueOf(109),
+                NbtRuntimeOps.readMcTagPath(root, dynIdxPath, new Object[]{-1}, List.of("i")));
+        assertTrue(NbtRuntimeOps.modifyMcTagPath(
+                root, dynIdxPath, StorageOpKind.SET, IntTag.valueOf(999), 0, new Object[]{4}, List.of("i")));
+        assertEquals(IntTag.valueOf(999),
+                NbtRuntimeOps.readMcTagPath(root, dynIdxPath, new Object[]{4}, List.of("i")));
+
+        CompoundTag fallbackRoot = new CompoundTag();
+        CompiledPath unquoted = CompiledPath.tryParseTemplate("a.$(k)");
+        assertNotNull(unquoted);
+        assertTrue(NbtRuntimeOps.modifyMcTagPath(
+                fallbackRoot, unquoted, StorageOpKind.SET, IntTag.valueOf(77), 0, new Object[]{"b.c"}, List.of("k")));
+        assertEquals(IntTag.valueOf(77),
+                NbtRuntimeOps.readMcTagPath(fallbackRoot, CompiledPath.parse("a.b.c")));
+
+        CompoundTag cleanRoot = new CompoundTag();
+        CompiledPath preValid = CompiledPath.tryParseTemplate("fresh.$(k)");
+        assertNotNull(preValid);
+        assertFalse(NbtRuntimeOps.modifyMcTagPath(
+                cleanRoot, preValid, StorageOpKind.SET, IntTag.valueOf(1), 0, new Object[]{"bad[syntax"}, List.of("k")));
+        assertFalse(cleanRoot.contains("fresh"),
+                "Pre-validation must prevent half-mutated intermediate compounds when dynamic segment fails");
+
+        CompoundTag quotedRoot = new CompoundTag();
+        CompiledPath quoted = CompiledPath.tryParseTemplate("map.\"$(k)\"");
+        assertNotNull(quoted);
+        assertTrue(NbtRuntimeOps.modifyMcTagPath(
+                quotedRoot, quoted, StorageOpKind.SET, IntTag.valueOf(55), 0, new Object[]{"foo.bar"}, List.of("k")));
+        Tag mapTag = quotedRoot.get("map");
+        assertInstanceOf(CompoundTag.class, mapTag);
+        assertEquals(IntTag.valueOf(55), ((CompoundTag) mapTag).get("foo.bar"));
+        assertFalse(NbtRuntimeOps.modifyMcTagPath(
+                quotedRoot, quoted, StorageOpKind.SET, IntTag.valueOf(99), 0, new Object[]{"a\"b"}, List.of("k")));
+    }
+
+    @Test
+    void layer1_parametricScoreboardHandles150UniqueHoldersDynamicObjectiveAndInjectionGuard() {
+        var level = newStubLevel();
+        JitExecState state = new JitExecState();
+        state.reset(1000, 1000, false);
+
+        ScoreSlot dynSlot = ScoreSlot.dynamicObjective(new ScoreHolder.MacroHolder("h"), "obj");
+        List<String> params = List.of("h", "obj", "v");
+
+        for (int i = 0; i < 150; i++) {
+            String holder = "#p_" + i;
+            String obj = (i % 2 == 0) ? "pts" : "hp";
+            ScoreRuntimeOps.scoreOpComplex(
+                    state, level, null, 0, 0, 0,
+                    dynSlot, ScoreArithKind.ASSIGN.ordinal(), new Expr.MacroArg("v", ValueType.INT),
+                    new Object[]{holder, obj, i * 11}, params);
+            assertTrue(state.lastSuccess);
+            assertEquals(i * 11, state.lastResult);
+            assertEquals(i * 11, ScoreRuntimeOps.getNamedScore(level, holder, obj));
+        }
+
+        ScoreRuntimeOps.scoreOpComplex(
+                state, level, null, 0, 0, 0,
+                dynSlot, ScoreArithKind.ASSIGN.ordinal(), new Expr.Const(1, ValueType.INT),
+                new Object[]{"#bad holder", "pts", 1}, params);
+        assertFalse(state.lastSuccess);
+
+        ScoreRuntimeOps.scoreOpComplex(
+                state, level, null, 0, 0, 0,
+                dynSlot, ScoreArithKind.ASSIGN.ordinal(), new Expr.Const(1, ValueType.INT),
+                new Object[]{"#ok", "pts extra", 1}, params);
+        assertFalse(state.lastSuccess);
+
+        ScoreRuntimeOps.scoreOpComplex(
+                state, level, null, 0, 0, 0,
+                dynSlot, ScoreArithKind.ASSIGN.ordinal(), new Expr.Const(5, ValueType.INT),
+                new Object[]{"#ok", "ro_health", 5}, params);
+        assertFalse(state.lastSuccess);
+    }
+
+    @Test
+    void layer3_directLeafTemplateActionExecutes150UniqueArgsWithZeroValueCache() {
+        var level = newStubLevel();
+        MinecraftServer srv = level.stubServer;
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+
+        AtomicInteger callCount = new AtomicInteger();
+        AtomicReference<String> lastSeen = new AtomicReference<>();
+        CommandDispatcher<CommandSourceStack> dispatcher = new CommandDispatcher<>();
+        dispatcher.register(LiteralArgumentBuilder.<CommandSourceStack>literal("particle")
+                .then(RequiredArgumentBuilder.<CommandSourceStack, Integer>argument("n", IntegerArgumentType.integer())
+                        .then(RequiredArgumentBuilder.<CommandSourceStack, String>argument("tag", StringArgumentType.word())
+                                .executes(ctx -> {
+                                    int n = IntegerArgumentType.getInteger(ctx, "n");
+                                    String tag = StringArgumentType.getString(ctx, "tag");
+                                    callCount.incrementAndGet();
+                                    lastSeen.set(n + ":" + tag);
+                                    return n;
+                                }))));
+
+        CommandSourceStack baseSrc = CommandDispatchRuntimeOps.materializeSource(
+                level, null, 0, 64, 0, 0f, 0f, 0, "minecraft:overworld", CommandResultCallback.EMPTY);
+
+        TemplateContextChain<CommandSourceStack> tc = new TemplateCommandParser()
+                .parse(dispatcher, "particle $(n) $(tag)", baseSrc, Mc26ArgUnpacker.forLevel(level))
+                .orElseThrow();
+        VanillaCommandPayload payload = VanillaCommandPayload.forTemplate(tc, "particle $(n) $(tag)");
+        Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(payload);
+        CommandDispatchRuntimeOps.LinkedTemplateAction lta =
+                assertInstanceOf(CommandDispatchRuntimeOps.LinkedTemplateAction.class, linked);
+        assertTrue(lta.isDirectLeafSafe, "Single-stage particle template must take direct-leaf zero-ContextChain fast path");
+
+        JitExecState state = new JitExecState();
+        state.reset(1000, 1000, false);
+        state.baseSource = baseSrc;
+        state.runtimeHost = mgr;
+        state.matLevel = level;
+        state.matDimension = "minecraft:overworld";
+
+        List<String> fnParams = List.of("unused", "n", "tag");
+        long fastBefore = mgr.macroTemplateFastDispatches();
+        for (int i = 0; i < 150; i++) {
+            CommandDispatchRuntimeOps.invokeTemplateAction(
+                    state, level, linked, false, new Object[]{"skip", i, "lbl_" + i}, fnParams);
+            assertTrue(state.lastSuccess);
+            assertEquals(i, state.lastResult);
+            assertEquals(i + ":lbl_" + i, lastSeen.get());
+        }
+        assertEquals(150, callCount.get());
+        assertEquals(fastBefore + 150, mgr.macroTemplateFastDispatches(),
+                "All 150 unique direct-leaf macro calls must execute on Layer-3 fast path without any value cache");
+        assertEquals(850, state.remainingQuota);
+    }
+
+    @Test
+    void cleanup4c_hasSubFunctionCallScansPastLine32AndRejectsSayAFunctionB() throws Exception {
+        List<String> linesPast32 = new ArrayList<>();
+        for (int i = 0; i < 49; i++) {
+            linesPast32.add("scoreboard players add #c obj 1");
+        }
+        linesPast32.add("function demo:deep_sub");
+        assertTrue(Mc26FunctionLifter.hasSubFunctionCall(null, linesPast32),
+                "hasSubFunctionCall must inspect lines past line 32");
+
+        List<String> falsePositives = List.of(
+                "say a function b",
+                "say execute run function demo:nope",
+                "tellraw @a \"function demo:nope\"",
+                "data modify storage demo:s msg set value \"run function demo:nope\""
+        );
+        assertFalse(Mc26FunctionLifter.hasSubFunctionCall(null, falsePositives),
+                "say/tellraw/data text containing 'function' must NOT trigger hasSubFunctionCall");
+
+        assertTrue(Mc26FunctionLifter.macroLineMayCallFunction("$function demo:$(id)"));
+        assertTrue(Mc26FunctionLifter.macroLineMayCallFunction("$execute as @a run function demo:$(id)"));
+        assertTrue(Mc26FunctionLifter.macroLineMayCallFunction("$execute if function demo:pred run say hi"));
+        assertFalse(Mc26FunctionLifter.macroLineMayCallFunction("$say a function $(x)"));
+        assertFalse(Mc26FunctionLifter.macroLineMayCallFunction("$execute as @a run say function $(x)"));
+
+        CommandDispatcher<CommandSourceStack> disp = new CommandDispatcher<>();
+        disp.register(LiteralArgumentBuilder.<CommandSourceStack>literal("say")
+                .then(RequiredArgumentBuilder.<CommandSourceStack, String>argument("msg", StringArgumentType.greedyString())
+                        .executes(ctx -> 1)));
+        disp.register(LiteralArgumentBuilder.<CommandSourceStack>literal("function")
+                .then(RequiredArgumentBuilder.<CommandSourceStack, String>argument("name", StringArgumentType.word())
+                        .executes(ctx -> 1)));
+        var execNode = disp.register(LiteralArgumentBuilder.<CommandSourceStack>literal("execute"));
+        disp.register(LiteralArgumentBuilder.<CommandSourceStack>literal("execute")
+                .then(LiteralArgumentBuilder.<CommandSourceStack>literal("run").redirect(disp.getRoot()))
+                .then(LiteralArgumentBuilder.<CommandSourceStack>literal("if")
+                        .then(LiteralArgumentBuilder.<CommandSourceStack>literal("function")
+                                .then(RequiredArgumentBuilder.<CommandSourceStack, String>argument("name", StringArgumentType.word())
+                                        .redirect(execNode)))));
+
+        var level = newStubLevel();
+        CommandSourceStack src = CommandDispatchRuntimeOps.materializeSource(
+                level, null, 0, 64, 0, 0f, 0f, 0, "minecraft:overworld", CommandResultCallback.EMPTY);
+
+        ContextChain<CommandSourceStack> sayChain =
+                ContextChain.tryFlatten(disp.parse("say a function b", src).getContext().build("say a function b")).orElseThrow();
+        ContextChain<CommandSourceStack> fnChain =
+                ContextChain.tryFlatten(disp.parse("function demo_sub", src).getContext().build("function demo_sub")).orElseThrow();
+        ContextChain<CommandSourceStack> execFnChain =
+                ContextChain.tryFlatten(disp.parse("execute run function demo_sub", src).getContext().build("execute run function demo_sub")).orElseThrow();
+        ContextChain<CommandSourceStack> execIfFnChain =
+                ContextChain.tryFlatten(disp.parse("execute if function demo_pred run say ok", src).getContext().build("execute if function demo_pred run say ok")).orElseThrow();
+
+        assertFalse(Mc26FunctionLifter.chainCallsFunction(sayChain));
+        assertTrue(Mc26FunctionLifter.chainCallsFunction(fnChain));
+        assertTrue(Mc26FunctionLifter.chainCallsFunction(execFnChain));
+        assertTrue(Mc26FunctionLifter.chainCallsFunction(execIfFnChain));
+    }
+}

@@ -70,7 +70,11 @@ final class Wave2BMc26LevelAbiTest {
         DimensionType stubDimType;
 
         StubDimLevel() {
+            //? if >=26.4 {
             super(null, null, null, null, null, null, null, false);
+            //? } else {
+            //super(null, null, null, null, null, null, false, 0L, null, false);
+            //? }
         }
 
         @Override

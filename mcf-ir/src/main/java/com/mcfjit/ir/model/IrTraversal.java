@@ -219,6 +219,19 @@ public final class IrTraversal {
                             dm.argEntityPath() == null ? CompiledPath.ROOT : dm.argEntityPath()));
                 }
             }
+            case Callee.DynamicTarget dt -> {
+                if (dt.argStorageNs() != null && dt.argStoragePath() != null) {
+                    visitor.accept(new StateLoc.Storage(dt.argStorageNs(), dt.argStoragePath()));
+                }
+                if (dt.argEntityTarget() != null) {
+                    visitor.accept(new StateLoc.EntityPath(dt.argEntityTarget(),
+                            dt.argEntityPath() == null ? CompiledPath.ROOT : dt.argEntityPath()));
+                }
+                if (dt.argBlockPos() != null) {
+                    visitor.accept(new StateLoc.BlockPath(dt.argBlockPos(),
+                            dt.argBlockPath() == null ? CompiledPath.ROOT : dt.argBlockPath()));
+                }
+            }
         }
     }
 
@@ -297,6 +310,9 @@ public final class IrTraversal {
             }
             case Callee.DynamicMacro dm -> {
                 if (dm.argEntityTarget() != null) visitor.accept(dm.argEntityTarget());
+            }
+            case Callee.DynamicTarget dt -> {
+                if (dt.argEntityTarget() != null) visitor.accept(dt.argEntityTarget());
             }
         }
     }
@@ -527,6 +543,11 @@ public final class IrTraversal {
                     : new Callee.DynamicMacro(dm.target(), dm.inlineArgNames(),
                             dm.argStorageNs(), dm.argStoragePath(),
                             renameEntityRef(dm.argEntityTarget(), fromId, toId), dm.argEntityPath());
+            case Callee.DynamicTarget dt -> dt.argEntityTarget() == null ? dt
+                    : new Callee.DynamicTarget(dt.targetTemplate(), dt.boundArgNames(),
+                            dt.argStorageNs(), dt.argStoragePath(),
+                            renameEntityRef(dt.argEntityTarget(), fromId, toId), dt.argEntityPath(),
+                            dt.argBlockPos(), dt.argBlockPath(), dt.rawFallbackTemplate());
         };
     }
 
@@ -705,6 +726,16 @@ public final class IrTraversal {
                                 dm.argStorageNs(), dm.argStoragePath(),
                                 nr, dm.argEntityPath());
             }
+            case Callee.DynamicTarget dt -> {
+                if (dt.argEntityTarget() == null) yield dt;
+                EntityRef nr = replaceEntityLocalWithSelfRef(dt.argEntityTarget(), elemLocal);
+                yield nr == dt.argEntityTarget() ? dt
+                        : new Callee.DynamicTarget(dt.targetTemplate(), dt.boundArgNames(),
+                                dt.argStorageNs(), dt.argStoragePath(),
+                                nr, dt.argEntityPath(),
+                                dt.argBlockPos(), dt.argBlockPath(),
+                                dt.rawFallbackTemplate());
+            }
         };
     }
 
@@ -857,6 +888,7 @@ public final class IrTraversal {
             case Callee.TagMacro tm -> {
                 for (ResourceId m : pack.tagTargets(tm.tagId())) enqueueFn(m, pack, visited, queue);
             }
+            case Callee.DynamicTarget ignored -> {}
         }
     }
 
@@ -1021,7 +1053,7 @@ public final class IrTraversal {
         if (slot.holder() instanceof ScoreHolder.Selected shs && shs.selector() != null) {
             recordSelectorScoreDummies(shs.selector(), pack, out);
         }
-        if (slot.objective() != null && slot.isDummy(pack)) {
+        if (slot.objective() != null && !slot.hasDynamicObjective() && slot.isDummy(pack)) {
             out.add(slot.objective());
         }
     }

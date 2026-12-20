@@ -343,9 +343,7 @@ public final class ServerJitManager implements AutoCloseable {
                 .constPoolLinker(entry -> {
                     Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
                     if (linked != entry) return linked;
-                    linked = SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry);
-                    if (linked != entry) return linked;
-                    return EntityRuntimeOps.linkConstPoolEntry(this.caches, entry);
+                    return SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry);
                 })
                 .build();
         CompilationListener listener = new CompilationListener() {
@@ -1450,6 +1448,7 @@ public final class ServerJitManager implements AutoCloseable {
                     case Callee.DynamicMacro dm -> direct.add(dm.target());
                     case Callee.Tag t -> tags.add(t.tagId());
                     case Callee.TagMacro tm -> tags.add(tm.tagId());
+                    case Callee.DynamicTarget ignored -> {}
                 }
             } else if (op instanceof IrOp.Intrinsic intr
                     && intr.desc() == OpRegistry.CALL_FUNCTION_PRED

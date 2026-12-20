@@ -7,27 +7,44 @@ import java.util.Objects;
  * is a {@code dummy} objective (promotable to a JVM local {@code int} between opaque barriers)
  * or a non-dummy {@code criterion} objective (never promoted).
  */
-public record ScoreSlot(ScoreHolder holder, String objective, boolean isDummy) {
+public record ScoreSlot(ScoreHolder holder, String objective, boolean isDummy, String objectiveParamName) {
+
+    public ScoreSlot(ScoreHolder holder, String objective, boolean isDummy) {
+        this(holder, objective, isDummy, null);
+    }
 
     public ScoreSlot {
         Objects.requireNonNull(holder, "holder");
         Objects.requireNonNull(objective, "objective");
+        if (objectiveParamName != null) {
+            isDummy = false; // Dynamic objective can NEVER be promoted as a dummy local!
+        }
     }
 
     public static ScoreSlot dummyNamed(String name, String objective) {
-        return new ScoreSlot(new ScoreHolder.Named(name), objective, true);
+        return new ScoreSlot(new ScoreHolder.Named(name), objective, true, null);
     }
 
     public static ScoreSlot criterionNamed(String name, String objective) {
-        return new ScoreSlot(new ScoreHolder.Named(name), objective, false);
+        return new ScoreSlot(new ScoreHolder.Named(name), objective, false, null);
     }
 
     public static ScoreSlot dummySelf(String objective) {
-        return new ScoreSlot(ScoreHolder.SELF, objective, true);
+        return new ScoreSlot(ScoreHolder.SELF, objective, true, null);
+    }
+
+    /** Scoreboard slot whose objective name comes from a macro parameter {@code $(objectiveParamName)}. */
+    public static ScoreSlot dynamicObjective(ScoreHolder holder, String objectiveParamName) {
+        Objects.requireNonNull(objectiveParamName, "objectiveParamName");
+        return new ScoreSlot(holder, "$(" + objectiveParamName + ")", false, objectiveParamName);
+    }
+
+    public boolean hasDynamicObjective() {
+        return objectiveParamName != null;
     }
 
     public boolean isPromotableNamedDummy() {
-        return isDummy && holder instanceof ScoreHolder.Named n && !n.isWildcard();
+        return isDummy && !hasDynamicObjective() && holder instanceof ScoreHolder.Named n && !n.isWildcard();
     }
 
     /**
@@ -41,6 +58,7 @@ public record ScoreSlot(ScoreHolder holder, String objective, boolean isDummy) {
      * {@link #isDummy}.
      */
     public boolean isDummy(IrPack pack) {
+        if (hasDynamicObjective()) return false;
         if (pack == null) return isDummy;
         ObjectiveKind kind = pack.objectiveKinds().get(objective);
         if (kind != null) {
@@ -61,6 +79,7 @@ public record ScoreSlot(ScoreHolder holder, String objective, boolean isDummy) {
     }
 
     public ScoreSlot withDummy(boolean dummy) {
-        return this.isDummy == dummy ? this : new ScoreSlot(holder, objective, dummy);
+        if (hasDynamicObjective()) return this;
+        return this.isDummy == dummy ? this : new ScoreSlot(holder, objective, dummy, null);
     }
 }

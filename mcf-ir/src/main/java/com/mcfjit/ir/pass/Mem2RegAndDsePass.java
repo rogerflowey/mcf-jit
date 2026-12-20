@@ -604,10 +604,14 @@ public final class Mem2RegAndDsePass implements IrPass {
 
     private static void invalidateAliasedScores(Map<StateLoc, Expr> known, ScoreSlot writtenSlot, IrPack pack) {
         known.remove(new StateLoc.Score(writtenSlot));
+        if (writtenSlot.hasDynamicObjective()) {
+            known.entrySet().removeIf(e -> e.getKey() instanceof StateLoc.Score);
+            return;
+        }
         if (!writtenSlot.isPromotableNamedDummy(pack)) {
             ScoreEffect.DummyKey writtenKey = ScoreEffect.DummyKey.fromSlot(writtenSlot);
             known.entrySet().removeIf(e -> e.getKey() instanceof StateLoc.Score ks
-                    && ScoreEffect.DummyKey.fromSlot(ks.slot()).aliases(writtenKey));
+                    && (ks.slot().hasDynamicObjective() || ScoreEffect.DummyKey.fromSlot(ks.slot()).aliases(writtenKey)));
         }
     }
 
@@ -1226,10 +1230,14 @@ public final class Mem2RegAndDsePass implements IrPass {
 
     private static void removeAliasedOverwritten(ScoreSlot readSlot, Set<ScoreSlot> overwritten) {
         if (overwritten.isEmpty()) return;
+        if (readSlot.hasDynamicObjective()) {
+            overwritten.clear();
+            return;
+        }
         overwritten.remove(readSlot);
         if (!(readSlot.holder() instanceof ScoreHolder.Named n && !n.isWildcard())) {
             ScoreEffect.DummyKey readKey = ScoreEffect.DummyKey.fromSlot(readSlot);
-            overwritten.removeIf(s -> ScoreEffect.DummyKey.fromSlot(s).aliases(readKey));
+            overwritten.removeIf(s -> s.hasDynamicObjective() || ScoreEffect.DummyKey.fromSlot(s).aliases(readKey));
         }
     }
 

@@ -6,6 +6,8 @@ import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.runtime.TieredCallSiteRuntime;
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
 import net.minecraft.SharedConstants;
 import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.CommandSourceStack;
@@ -94,8 +96,36 @@ class Wave2AFabricFix3Test {
         }
     }
 
+    private static final class StubCmdServer extends DedicatedServer {
+        Commands stubCommands;
+        net.minecraft.server.ServerFunctionManager stubFunctions;
+
+        StubCmdServer() {
+            //? if >=1.21.11 {
+            super(null, null, null, null, null, null, null);
+            //? } else {
+            //super(null, null, null, null, null, null, null, null);
+            //? }
+        }
+
+        @Override public Commands getCommands() { return stubCommands; }
+        @Override public net.minecraft.server.ServerFunctionManager getFunctions() { return stubFunctions; }
+    }
+
+    private static final class StubCommands extends Commands {
+        CommandDispatcher<CommandSourceStack> disp;
+        StubCommands() { super(null, null); }
+        @Override public CommandDispatcher<CommandSourceStack> getDispatcher() { return disp; }
+    }
+
+    private static final class StubFunctionManager extends net.minecraft.server.ServerFunctionManager {
+        CommandSourceStack gls;
+        StubFunctionManager() { super(null, null); }
+        @Override public CommandSourceStack getGameLoopSender() { return gls; }
+    }
+
     private MinecraftServer newStubServerWithScoreboard(ServerScoreboard[] outSb) {
-        DedicatedServer srv = alloc(DedicatedServer.class);
+        StubCmdServer srv = alloc(StubCmdServer.class);
         ServerScoreboard sb = new ServerScoreboard(srv) {
             @Override public void onPlayerRemoved(net.minecraft.world.scores.ScoreHolder holder) {}
             @Override public void onPlayerScoreRemoved(net.minecraft.world.scores.ScoreHolder holder, Objective obj) {}
@@ -202,6 +232,39 @@ class Wave2AFabricFix3Test {
         level.stubServer = srv;
         level.stubScoreboard = sb;
 
+        com.mojang.brigadier.arguments.ArgumentType<String> holderArg = reader -> {
+            int start = reader.getCursor();
+            while (reader.canRead() && reader.peek() != ' ') reader.skip();
+            return reader.getString().substring(start, reader.getCursor());
+        };
+        CommandDispatcher<CommandSourceStack> scoreDisp = new CommandDispatcher<>();
+        scoreDisp.register(Commands.literal("scoreboard")
+                .then(Commands.literal("players")
+                        .then(Commands.literal("set")
+                                .then(Commands.argument("h", holderArg)
+                                        .then(Commands.literal("qobj")
+                                                .then(Commands.argument("v", IntegerArgumentType.integer())
+                                                        .executes(ctx -> {
+                                                            String h = ctx.getArgument("h", String.class);
+                                                            int v = IntegerArgumentType.getInteger(ctx, "v");
+                                                            ScoreRuntimeOps.setNamedScore(level, h, "qobj", v);
+                                                            return v;
+                                                        })))))));
+        CommandSourceStack gls = new CommandSourceStack(
+                CommandSource.NULL, Vec3.ZERO, Vec2.ZERO, level,
+                //? if >=1.21.11 {
+                LevelBasedPermissionSet.GAMEMASTER,
+                //? } else {
+                //2,
+                //? }
+                "test", Component.literal("test"), srv, null);
+        StubCommands stubCmds = alloc(StubCommands.class);
+        stubCmds.disp = scoreDisp;
+        StubFunctionManager stubFns = alloc(StubFunctionManager.class);
+        stubFns.gls = gls;
+        ((StubCmdServer) srv).stubCommands = stubCmds;
+        ((StubCmdServer) srv).stubFunctions = stubFns;
+
         MacroTemplateSlot scoreSlot = new MacroTemplateSlot(
                 "scoreboard players set $(h) qobj $(v)", List.of("h", "v"));
 
@@ -209,6 +272,7 @@ class Wave2AFabricFix3Test {
         //    decremented 1 -> 0!): bridged command MUST execute and MUST NOT be dropped or go negative!
         JitExecState strictState = new JitExecState();
         strictState.reset(0, 100, true);
+        strictState.baseSource = gls;
         strictState.runtimeHost = mgr;
         CommandDispatchRuntimeOps.invokeMacroTemplateLine(
                 strictState, level, scoreSlot, List.of("h", "v"), new Object[]{"#strict1", 77}, List.of("h", "v"));
@@ -220,6 +284,7 @@ class Wave2AFabricFix3Test {
         // 2. strictQuota = false with remainingQuota = 1: bridge itself deducts 1 -> 0!
         JitExecState fastState = new JitExecState();
         fastState.reset(1, 100, false);
+        fastState.baseSource = gls;
         fastState.runtimeHost = mgr;
         CommandDispatchRuntimeOps.invokeMacroTemplateLine(
                 fastState, level, scoreSlot, List.of("h", "v"), new Object[]{"#fast1", 88}, List.of("h", "v"));

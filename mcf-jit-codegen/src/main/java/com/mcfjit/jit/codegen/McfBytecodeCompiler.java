@@ -1566,9 +1566,9 @@ public final class McfBytecodeCompiler {
             Set<Integer> nonPropLoopIds
     ) {
         List<IrOp> allOps = truncateAtTopLevelTerminator(fn.body().ops());
-        // Run whole-function Layer-1 Mem2Reg+DSE ONCE before splitting giant functions into chunks
-        // so cross-chunk score propagation & dead-store elimination still fire under structuralOnly().
-        if (allOps.size() > 64) {
+        // Run whole-function Layer-1 Mem2Reg+DSE uniformly ONCE before splitting any oversized function
+        // into chunks so cross-chunk score propagation & dead-store elimination fire before outlining barriers.
+        if (pack != null && !allOps.isEmpty()) {
             var preSplitAm = new com.mcfjit.ir.analysis.AnalysisManager()
                     .prepopulate(pack, effects, liveness);
             IrPack preSplitPack = new com.mcfjit.ir.pass.Mem2RegAndDsePass(lowerer.isStrictQuota())
@@ -2850,6 +2850,8 @@ public final class McfBytecodeCompiler {
         ExprBytecodeEmitter.emitConst(c, c.pool.add(sc.numericType()), "Ljava/lang/Object;");
         mv.visitLdcInsn(sc.scale());
         mv.visitVarInsn(ILOAD, valLocal);
+        ExprBytecodeEmitter.emitMacroArgsOrNull(c);
+        ExprBytecodeEmitter.emitParamNamesOrEmpty(c);
         RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.COMMIT_STORE_SINK);
     }
 
@@ -3059,6 +3061,19 @@ public final class McfBytecodeCompiler {
             ExprBytecodeEmitter.emitMacroArgsOrNull(c);
             ExprBytecodeEmitter.emitConst(c, c.paramNamesConstId, "Ljava/lang/Object;");
             RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.INVOKE_TAG_MACRO);
+        } else if (target instanceof Callee.DynamicTarget dt) {
+            List<String> callerParamNames = c.lf.params().stream().map(MacroParamSchema::name).toList();
+            int[] targetParamSlots = dt.targetTemplate().resolveParamSlots(callerParamNames);
+            SemanticToCfgLowerer.DynamicTargetCallDesc dynDesc = new SemanticToCfgLowerer.DynamicTargetCallDesc(
+                    dt.targetTemplate(), targetParamSlots, dt.boundArgNames(), ci.args(),
+                    dt.argStorageNs(), dt.argStoragePath(), dt.argEntityTarget(), dt.argEntityPath(),
+                    dt.argBlockPos(), dt.argBlockPath(), dt.rawFallbackTemplate());
+            mv.visitVarInsn(ALOAD, L_STATE);
+            mv.visitVarInsn(ALOAD, L_LEVEL);
+            ExprBytecodeEmitter.emitConst(c, c.pool.add(dynDesc), "Ljava/lang/Object;");
+            ExprBytecodeEmitter.emitMacroArgsOrNull(c);
+            ExprBytecodeEmitter.emitConst(c, c.paramNamesConstId, "Ljava/lang/Object;");
+            RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.INVOKE_DYNAMIC_FUNCTION_CALL);
         }
         if (!ci.captureResult()) emitClearStateReturn(c);
     }

@@ -123,6 +123,7 @@ final class CfgInstEffects {
                 yield acc;
             }
             case Callee.DynamicMacro ignored -> EffectSummary.OPAQUE_BARRIER;
+            case Callee.DynamicTarget ignored -> EffectSummary.OPAQUE_BARRIER;
         };
     }
 
@@ -310,6 +311,7 @@ final class CfgInstEffects {
                     }
                     case Callee.TagMacro ignored -> ContextLivenessAnalysis.BIT_ALL;
                     case Callee.DynamicMacro ignored -> ContextLivenessAnalysis.BIT_ALL;
+                    case Callee.DynamicTarget ignored -> ContextLivenessAnalysis.BIT_ALL;
                     case Callee.ParamMacro pm -> {
                         int m = liveness.fineLiveInMask(pm.target());
                         if (pm.argEntityTarget() != null) {

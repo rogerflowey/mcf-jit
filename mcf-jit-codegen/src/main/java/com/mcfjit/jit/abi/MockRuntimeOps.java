@@ -177,7 +177,12 @@ public final class MockRuntimeOps {
             state.lastResult = 0;
             return;
         }
-        String obj = dst.objective();
+        String obj = resolveSlotObjective(dst, macroArgs, paramNames);
+        if (obj == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
         boolean anySuccess = false;
         int lastVal = 0;
         for (String h : dstHolders) {
@@ -229,12 +234,13 @@ public final class MockRuntimeOps {
                 case SWAP -> {
                     if (rhs instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sr) {
                         List<String> shs = resolveScoreHolders(sr.slot().holder(), level, exec, x, y, z, macroArgs, paramNames);
-                        if (!shs.isEmpty()) {
+                        String srcObj = resolveSlotObjective(sr.slot(), macroArgs, paramNames);
+                        if (!shs.isEmpty() && srcObj != null) {
                             String sh = shs.get(0);
                             int a = level.getScore(h, obj);
-                            int b = level.getScore(sh, sr.slot().objective());
+                            int b = level.getScore(sh, srcObj);
                             level.setScore(h, obj, b);
-                            level.setScore(sh, sr.slot().objective(), a);
+                            level.setScore(sh, srcObj, a);
                             anySuccess = true; lastVal = b;
                         }
                     }
@@ -664,8 +670,23 @@ public final class MockRuntimeOps {
             Object targetRefObj,
             Object pathObj
     ) {
-        MockEntity e = resolveEntityRef((EntityRef) targetRefObj, level, exec, x, y, z);
-        return e != null && MockWorld.readPath(e.customData(), (CompiledPath) pathObj) != null;
+        return entityDataExists(level, exec, x, y, z, targetRefObj, pathObj, null, List.of());
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean entityDataExists(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object targetRefObj,
+            Object pathObj,
+            Object[] macroArgs,
+            Object paramNamesObj
+    ) {
+        List<String> params = paramNamesObj instanceof List<?> l ? (List<String>) l : List.of();
+        MockEntity e = resolveEntityRef((EntityRef) targetRefObj, level, exec, x, y, z, macroArgs, params);
+        CompiledPath path = resolveCompiledPath((CompiledPath) pathObj, macroArgs, params);
+        return e != null && path != null && MockWorld.readPath(e.customData(), path) != null;
     }
 
     public static int entityDataCount(
@@ -675,9 +696,25 @@ public final class MockRuntimeOps {
             Object entityRefObj,
             Object compiledPathObj
     ) {
-        if (level == null || !(entityRefObj instanceof EntityRef ref) || !(compiledPathObj instanceof CompiledPath path)) {
+        return entityDataCount(level, exec, x, y, z, entityRefObj, compiledPathObj, null, List.of());
+    }
+
+    @SuppressWarnings("unchecked")
+    public static int entityDataCount(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object entityRefObj,
+            Object compiledPathObj,
+            Object[] macroArgs,
+            Object paramNamesObj
+    ) {
+        if (level == null || !(entityRefObj instanceof EntityRef ref) || !(compiledPathObj instanceof CompiledPath rawPath)) {
             return 0;
         }
+        List<String> params = paramNamesObj instanceof List<?> l ? (List<String>) l : List.of();
+        CompiledPath path = resolveCompiledPath(rawPath, macroArgs, params);
+        if (path == null) return 0;
         MockEntity target;
         if (ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal) {
             target = exec;
@@ -685,7 +722,7 @@ public final class MockRuntimeOps {
             List<MockEntity> list = level.selectEntities(ss.selector(), exec, x, y, z, false);
             target = list.size() == 1 ? list.get(0) : null;
         } else {
-            target = resolveEntityRef(ref, level, exec, x, y, z);
+            target = resolveEntityRef(ref, level, exec, x, y, z, macroArgs, params);
         }
         return target == null ? 0 : target.countEntityPath(path);
     }
@@ -693,7 +730,17 @@ public final class MockRuntimeOps {
     // ---- Command Storage & CaptureResult Sink ----
 
     public static boolean storageExists(MockWorld level, Object nsObj, Object pathObj) {
-        return level.storagePathExists((ResourceId) nsObj, (CompiledPath) pathObj);
+        return storageExists(level, nsObj, pathObj, null, List.of());
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean storageExists(
+            MockWorld level, Object nsObj, Object pathObj, Object[] macroArgs, Object paramNamesObj
+    ) {
+        List<String> params = paramNamesObj instanceof List<?> l ? (List<String>) l : List.of();
+        ResourceId ns = resolveStorageId(nsObj, macroArgs, params);
+        CompiledPath path = resolveCompiledPath((CompiledPath) pathObj, macroArgs, params);
+        return ns != null && path != null && level.storagePathExists(ns, path);
     }
 
     public static Object readStorageObject(MockWorld level, Object nsObj, Object pathObj) {
@@ -718,9 +765,20 @@ public final class MockRuntimeOps {
     }
 
     public static int storageDataCount(MockWorld level, Object storageIdObj, Object compiledPathObj) {
-        if (level == null || !(storageIdObj instanceof ResourceId ns) || !(compiledPathObj instanceof CompiledPath path)) {
+        return storageDataCount(level, storageIdObj, compiledPathObj, null, List.of());
+    }
+
+    @SuppressWarnings("unchecked")
+    public static int storageDataCount(
+            MockWorld level, Object storageIdObj, Object compiledPathObj, Object[] macroArgs, Object paramNamesObj
+    ) {
+        if (level == null || !(compiledPathObj instanceof CompiledPath rawPath)) {
             return 0;
         }
+        List<String> params = paramNamesObj instanceof List<?> l ? (List<String>) l : List.of();
+        ResourceId ns = resolveStorageId(storageIdObj, macroArgs, params);
+        CompiledPath path = resolveCompiledPath(rawPath, macroArgs, params);
+        if (ns == null || path == null) return 0;
         return level.countStoragePath(ns, path);
     }
 
@@ -738,8 +796,14 @@ public final class MockRuntimeOps {
             Object[] macroArgs,
             Object paramNamesObj
     ) {
-        ResourceId ns = (ResourceId) nsObj;
-        CompiledPath path = (CompiledPath) pathObj;
+        List<String> paramNames = paramNamesObj instanceof List<?> l ? (List<String>) l : List.of();
+        ResourceId ns = resolveStorageId(nsObj, macroArgs, paramNames);
+        CompiledPath path = resolveCompiledPath((CompiledPath) pathObj, macroArgs, paramNames);
+        if (ns == null || path == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
         StorageOpKind op = StorageOpKind.values()[opOrdinal];
         if (op == StorageOpKind.GET) {
             NbtValue v = level.getStoragePath(ns, path);
@@ -758,7 +822,6 @@ public final class MockRuntimeOps {
             state.lastResult = ok ? 1 : 0;
             return;
         }
-        List<String> paramNames = (List<String>) paramNamesObj;
         NbtValue val = evalNbtExpr((NbtValueExpr) valueExprObj, level, exec, x, y, z, macroArgs, paramNames);
         if (val == null) {
             state.lastSuccess = false;
@@ -779,24 +842,46 @@ public final class MockRuntimeOps {
             double scale,
             int val
     ) {
+        commitStoreSink(level, exec, x, y, z, sinkLocObj, numTypeObj, scale, val, null, List.of());
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void commitStoreSink(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object sinkLocObj,
+            Object numTypeObj,
+            double scale,
+            int val,
+            Object[] macroArgs,
+            Object paramNamesObj
+    ) {
+        List<String> params = paramNamesObj instanceof List<?> l ? (List<String>) l : List.of();
         StateLoc sink = (StateLoc) sinkLocObj;
         NumericType numType = (NumericType) numTypeObj;
         if (sink instanceof StateLoc.Score st) {
-            for (String h : resolveScoreHolders(st.slot().holder(), level, exec, x, y, z, null, List.of())) {
-                level.setScore(h, st.slot().objective(), val);
+            String obj = resolveSlotObjective(st.slot(), macroArgs, params);
+            if (obj == null) return;
+            for (String h : resolveScoreHolders(st.slot().holder(), level, exec, x, y, z, macroArgs, params)) {
+                level.setScore(h, obj, val);
             }
         } else if (sink instanceof StateLoc.Storage st) {
-            level.setStoragePath(st.ns(), st.path(), numType.boxScaled(val, scale));
+            CompiledPath path = resolveCompiledPath(st.path(), macroArgs, params);
+            if (path != null) {
+                level.setStoragePath(st.ns(), path, numType.boxScaled(val, scale));
+            }
         } else if (sink instanceof StateLoc.EntityField ef) {
-            MockEntity e = resolveEntityRef(ef.entity(), level, exec, x, y, z);
+            MockEntity e = resolveEntityRef(ef.entity(), level, exec, x, y, z, macroArgs, params);
             if (e != null) {
                 e.writeFieldUnchecked(ef.field(), numType.boxScaled(val, scale));
                 e.markDirtySync();
             }
         } else if (sink instanceof StateLoc.EntityPath ep) {
-            MockEntity e = resolveEntityRef(ep.entity(), level, exec, x, y, z);
-            if (e != null) {
-                e.customData().put(ep.path().rawPath(), numType.boxScaled(val, scale));
+            MockEntity e = resolveEntityRef(ep.entity(), level, exec, x, y, z, macroArgs, params);
+            CompiledPath path = resolveCompiledPath(ep.path(), macroArgs, params);
+            if (e != null && path != null) {
+                MockWorld.writeCompoundPath(e.customData(), path, numType.boxScaled(val, scale), StorageOpKind.SET, 0);
                 e.markDirtySync();
             }
         } else if (sink instanceof StateLoc.BlockPath bp) {
@@ -829,16 +914,16 @@ public final class MockRuntimeOps {
 
         NbtValue.NbtCompound storageCmp = null;
         if (desc.argStorageNs() != null) {
-            NbtValue raw = level.getStoragePath(desc.argStorageNs(), desc.argStoragePath() == null ? CompiledPath.ROOT : desc.argStoragePath());
+            CompiledPath sp = resolveCompiledPath(desc.argStoragePath() == null ? CompiledPath.ROOT : desc.argStoragePath(), callerArgs, callerParams);
+            NbtValue raw = sp == null ? null : level.getStoragePath(desc.argStorageNs(), sp);
             if (raw instanceof NbtValue.NbtCompound cmp) storageCmp = cmp;
         }
         NbtValue.NbtCompound entityCmp = null;
         if (desc.argEntityTarget() != null) {
             MockEntity ent = resolveEntityRef(desc.argEntityTarget(), level, exec, x, y, z, callerArgs, callerParams);
             if (ent != null) {
-                NbtValue raw = (desc.argEntityPath() == null || desc.argEntityPath().isEmpty())
-                        ? ent.customData()
-                        : MockWorld.readPath(ent.customData(), desc.argEntityPath());
+                CompiledPath ep = resolveCompiledPath(desc.argEntityPath() == null ? CompiledPath.ROOT : desc.argEntityPath(), callerArgs, callerParams);
+                NbtValue raw = ep == null ? null : (ep.isEmpty() ? ent.customData() : MockWorld.readPath(ent.customData(), ep));
                 if (raw instanceof NbtValue.NbtCompound cmp) entityCmp = cmp;
             }
         }
@@ -946,6 +1031,11 @@ public final class MockRuntimeOps {
                     expanded = expanded.replace("$(" + pname + ")", str);
                 }
             }
+        }
+        if (expanded.indexOf('\n') >= 0 || expanded.indexOf('\r') >= 0) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
         }
 
         int shardIdx = Math.floorMod(expanded.hashCode(), CACHE_SHARDS);
@@ -1070,6 +1160,157 @@ public final class MockRuntimeOps {
         state.returnValue = res.returnValue();
     }
 
+    /**
+     * Layer-2 native indirect dynamic function/tag dispatch ({@link Callee.DynamicTarget}) for MockWorld tests.
+     */
+    @SuppressWarnings("unchecked")
+    public static void invokeDynamicFunctionCall(
+            JitExecState state,
+            MockWorld level,
+            Object descObj,
+            Object[] callerArgs,
+            Object callerParamNamesObj
+    ) {
+        if (!(state.runtimeHost instanceof TieredJitEngine engine)) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        SemanticToCfgLowerer.DynamicTargetCallDesc desc = (SemanticToCfgLowerer.DynamicTargetCallDesc) descObj;
+        List<String> callerParams = callerParamNamesObj instanceof List<?> l ? (List<String>) l : List.of();
+        MockEntity exec = (MockEntity) state.matExecutor;
+
+        ResourceIdTemplate.ResolvedTarget rt = desc.targetTemplate().resolveStrictTarget(
+                callerArgs, desc.targetParamSlots(), callerParams,
+                v -> (v instanceof NbtValue nv) ? nv.asString() : String.valueOf(v));
+        if (rt == null) {
+            // Injection guard tripped -> single-call fallback via rawFallbackTemplate if present
+            if (desc.rawFallbackTemplate() != null && !desc.rawFallbackTemplate().isEmpty()) {
+                invokeMacroTemplateLine(state, level, desc.rawFallbackTemplate(),
+                        desc.targetTemplate().uniqueVarNames(), callerArgs, callerParams);
+            } else {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+            }
+            return;
+        }
+
+        ResourceId targetId = ResourceId.parse(rt.resourceId());
+        Map<String, Object> argMap = null;
+        if (desc.hasMacroArgs()) {
+            argMap = new LinkedHashMap<>();
+            if (desc.argStorageNs() != null) {
+                CompiledPath sp = resolveCompiledPath(
+                        desc.argStoragePath() == null ? CompiledPath.ROOT : desc.argStoragePath(),
+                        callerArgs, callerParams);
+                NbtValue raw = sp == null ? null : level.getStoragePath(desc.argStorageNs(), sp);
+                if (!(raw instanceof NbtValue.NbtCompound cmp)) {
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return;
+                }
+                for (var e : cmp.entries().entrySet()) argMap.put(e.getKey(), nbtToJava(e.getValue()));
+            }
+            if (desc.argEntityTarget() != null) {
+                MockEntity ent = resolveEntityRef(desc.argEntityTarget(), level, exec,
+                        state.matX, state.matY, state.matZ, callerArgs, callerParams);
+                if (ent == null) {
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return;
+                }
+                CompiledPath ep = resolveCompiledPath(
+                        desc.argEntityPath() == null ? CompiledPath.ROOT : desc.argEntityPath(),
+                        callerArgs, callerParams);
+                NbtValue raw = ep == null ? null : (ep.isEmpty() ? ent.customData() : MockWorld.readPath(ent.customData(), ep));
+                if (!(raw instanceof NbtValue.NbtCompound cmp)) {
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return;
+                }
+                for (var e : cmp.entries().entrySet()) argMap.put(e.getKey(), nbtToJava(e.getValue()));
+            }
+            for (int i = 0; i < desc.boundArgNames().size() && i < desc.boundArgExprs().size(); i++) {
+                argMap.put(desc.boundArgNames().get(i),
+                        evalExpr(desc.boundArgExprs().get(i), level, exec,
+                                state.matX, state.matY, state.matZ, callerArgs, callerParams));
+            }
+        }
+
+        List<ResourceId> targets = rt.isTag() ? engine.currentPack().tagTargets(targetId) : List.of(targetId);
+        if (targets.isEmpty()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        boolean anyRet = false;
+        boolean lastRetSucc = false;
+        int lastRetVal = 0;
+        for (int i = 0; i < targets.size(); i++) {
+            ResourceId tid = targets.get(i);
+            IrFunction targetFn = engine.currentPack().function(tid);
+            if (targetFn == null) continue;
+            state.hasReturned = false;
+            state.returnSuccess = false;
+            state.returnValue = 0;
+            if (targetFn.kind() == FunctionKind.PLAIN) {
+                engine.execute(tid, state, level, exec,
+                        state.matX, state.matY, state.matZ,
+                        state.matYaw, state.matPitch, state.matAnchor);
+            } else {
+                Object[] targetArgs = new Object[targetFn.params().size()];
+                for (int p = 0; p < targetFn.params().size(); p++) {
+                    String pname = targetFn.params().get(p).name();
+                    targetArgs[p] = argMap != null ? argMap.get(pname) : null;
+                }
+                engine.executeMacro(tid, state, level, exec,
+                        state.matX, state.matY, state.matZ,
+                        state.matYaw, state.matPitch, state.matAnchor, targetArgs);
+            }
+            if (state.hasReturned) {
+                anyRet = true;
+                lastRetSucc = state.returnSuccess;
+                lastRetVal = state.returnValue;
+            }
+        }
+        state.hasReturned = anyRet;
+        state.returnSuccess = anyRet && lastRetSucc;
+        state.returnValue = anyRet ? lastRetVal : 0;
+        state.lastSuccess = anyRet && lastRetSucc;
+        state.lastResult = anyRet ? lastRetVal : 0;
+    }
+
+    private static CompiledPath resolveCompiledPath(CompiledPath path, Object[] macroArgs, List<String> paramNames) {
+        if (path == null) return CompiledPath.ROOT;
+        if (!path.hasDynamicSegments()) return path;
+        return path.resolveToStatic(macroArgs, paramNames,
+                v -> (v instanceof NbtValue nv) ? nv.asString() : String.valueOf(v));
+    }
+
+    private static ResourceId resolveStorageId(Object nsObj, Object[] macroArgs, List<String> paramNames) {
+        if (nsObj instanceof ResourceId rid) return rid;
+        if (nsObj instanceof ResourceIdTemplate tpl) {
+            String resolved = tpl.resolveStrictResourceId(macroArgs, paramNames,
+                    v -> (v instanceof NbtValue nv) ? nv.asString() : String.valueOf(v));
+            return resolved == null ? null : ResourceId.parse(resolved);
+        }
+        return null;
+    }
+
+    private static String resolveSlotObjective(ScoreSlot slot, Object[] macroArgs, List<String> paramNames) {
+        if (!slot.hasDynamicObjective()) return slot.objective();
+        if (macroArgs == null || paramNames == null) return null;
+        int idx = paramNames.indexOf(slot.objectiveParamName());
+        if (idx < 0 || idx >= macroArgs.length || macroArgs[idx] == null) return null;
+        Object raw = macroArgs[idx];
+        String s = (raw instanceof NbtValue nv) ? nv.asString() : String.valueOf(raw);
+        if (s.isEmpty()) return null;
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) <= ' ') return null;
+        }
+        return s;
+    }
+
     // ---- Internal helpers ----
 
     private static MockEntity resolveEntityRef(EntityRef ref, MockWorld level, MockEntity exec, double x, double y, double z) {
@@ -1152,8 +1393,23 @@ public final class MockRuntimeOps {
         }
         if (holder instanceof ScoreHolder.MacroHolder mh) {
             int idx = paramNames.indexOf(mh.paramName());
-            Object val = (macroArgs != null && idx >= 0 && idx < macroArgs.length) ? macroArgs[idx] : "";
-            return List.of(String.valueOf(val));
+            if (macroArgs == null || idx < 0 || idx >= macroArgs.length || macroArgs[idx] == null) return List.of();
+            Object val = macroArgs[idx];
+            String name = (val instanceof NbtValue nv) ? nv.asString() : String.valueOf(val);
+            if (name.isEmpty()) return List.of();
+            for (int i = 0; i < name.length(); i++) {
+                if (name.charAt(i) <= ' ') return List.of();
+            }
+            if ("@s".equals(name)) return exec == null ? List.of() : List.of(exec.name());
+            if (name.startsWith("@")) {
+                try {
+                    return level.selectEntities(SelectorPlan.parse(name), exec, x, y, z, true)
+                            .stream().map(MockEntity::name).toList();
+                } catch (RuntimeException ignored) {
+                    return List.of();
+                }
+            }
+            return List.of(name);
         }
         throw new IllegalStateException("Unhandled ScoreHolder: " + holder);
     }
@@ -1169,11 +1425,14 @@ public final class MockRuntimeOps {
         }
         if (expr instanceof Expr.Load ld) {
             if (ld.loc() instanceof StateLoc.Score sc) {
+                String obj = resolveSlotObjective(sc.slot(), macroArgs, paramNames);
+                if (obj == null) return 0;
                 List<String> hs = resolveScoreHolders(sc.slot().holder(), level, exec, x, y, z, macroArgs, paramNames);
-                return hs.isEmpty() ? 0 : level.getScore(hs.get(0), sc.slot().objective());
+                return hs.isEmpty() ? 0 : level.getScore(hs.get(0), obj);
             }
             if (ld.loc() instanceof StateLoc.Storage st) {
-                NbtValue nv = level.getStoragePath(st.ns(), st.path());
+                CompiledPath p = resolveCompiledPath(st.path(), macroArgs, paramNames);
+                NbtValue nv = p == null ? null : level.getStoragePath(st.ns(), p);
                 return nv == null ? null : nv.deepCopy();
             }
             return 0;
@@ -1195,13 +1454,15 @@ public final class MockRuntimeOps {
     ) {
         if (expr instanceof NbtValueExpr.Literal l) return l.value().deepCopy();
         if (expr instanceof NbtValueExpr.FromStorage fs) {
-            NbtValue v = level.getStoragePath(fs.ns(), fs.path());
+            CompiledPath p = resolveCompiledPath(fs.path(), macroArgs, paramNames);
+            NbtValue v = p == null ? null : level.getStoragePath(fs.ns(), p);
             return v == null ? null : v.deepCopy();
         }
         if (expr instanceof NbtValueExpr.FromEntity fe) {
             MockEntity e = resolveEntityRef(fe.target(), level, exec, x, y, z, macroArgs, paramNames);
-            if (e == null) return null;
-            NbtValue v = e.readEntityPath(fe.path());
+            CompiledPath p = resolveCompiledPath(fe.path(), macroArgs, paramNames);
+            if (e == null || p == null) return null;
+            NbtValue v = e.readEntityPath(p);
             return v == null ? null : v.deepCopy();
         }
         if (expr instanceof NbtValueExpr.FromBlock fb) {
@@ -1555,8 +1816,10 @@ public final class MockRuntimeOps {
             Object refObj, Object pathObj, boolean hasScale, double scale,
             Object[] macroArgs, Object paramNamesObj
     ) {
-        MockEntity e = resolveEntityRef((EntityRef) refObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
-        NbtValue nv = e == null ? null : e.readEntityPath((CompiledPath) pathObj);
+        List<String> params = paramNamesObj instanceof List<?> l ? (List<String>) l : List.of();
+        MockEntity e = resolveEntityRef((EntityRef) refObj, level, exec, x, y, z, macroArgs, params);
+        CompiledPath p = resolveCompiledPath((CompiledPath) pathObj, macroArgs, params);
+        NbtValue nv = (e == null || p == null) ? null : e.readEntityPath(p);
         if (nv != null) {
             state.lastSuccess = true;
             state.lastResult = hasScale ? (int) Math.floor(nv.asDouble() * scale) : nv.dataGetResult(1.0);
@@ -1572,11 +1835,12 @@ public final class MockRuntimeOps {
             Object refObj, Object pathObj, int opOrd, int insertIdx, Object valExprObj,
             Object[] macroArgs, Object paramNamesObj
     ) {
-        List<String> params = (List<String>) paramNamesObj;
+        List<String> params = paramNamesObj instanceof List<?> l ? (List<String>) l : List.of();
         MockEntity e = resolveEntityRef((EntityRef) refObj, level, exec, x, y, z, macroArgs, params);
         NbtValue nv = evalNbtExpr((NbtValueExpr) valExprObj, level, exec, x, y, z, macroArgs, params);
-        if (e != null && nv != null && !"minecraft:player".equals(e.type())) {
-            boolean ok = e.modifyEntityPath((CompiledPath) pathObj, nv, StorageOpKind.values()[opOrd], insertIdx);
+        CompiledPath p = resolveCompiledPath((CompiledPath) pathObj, macroArgs, params);
+        if (e != null && nv != null && p != null && !"minecraft:player".equals(e.type())) {
+            boolean ok = e.modifyEntityPath(p, nv, StorageOpKind.values()[opOrd], insertIdx);
             state.lastSuccess = ok;
             state.lastResult = ok ? 1 : 0;
         } else {
@@ -1590,9 +1854,11 @@ public final class MockRuntimeOps {
             JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z,
             Object refObj, Object pathObj, Object[] macroArgs, Object paramNamesObj
     ) {
-        MockEntity e = resolveEntityRef((EntityRef) refObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
-        if (e != null && !"minecraft:player".equals(e.type())) {
-            boolean ok = MockWorld.removeCompoundPath(e.customData(), (CompiledPath) pathObj);
+        List<String> params = paramNamesObj instanceof List<?> l ? (List<String>) l : List.of();
+        MockEntity e = resolveEntityRef((EntityRef) refObj, level, exec, x, y, z, macroArgs, params);
+        CompiledPath p = resolveCompiledPath((CompiledPath) pathObj, macroArgs, params);
+        if (e != null && p != null && !"minecraft:player".equals(e.type())) {
+            boolean ok = MockWorld.removeCompoundPath(e.customData(), p);
             if (ok) e.markDirtySync();
             state.lastSuccess = ok;
             state.lastResult = ok ? 1 : 0;

@@ -949,6 +949,16 @@ public final class FunctionInlinePass implements IrPass {
                                 dm.argStorageNs(), dm.argStoragePath(),
                                 nr, dm.argEntityPath());
             }
+            case Callee.DynamicTarget dt -> {
+                if (dt.argEntityTarget() == null) yield dt;
+                EntityRef nr = remapEntityRef(dt.argEntityTarget(), localOffset);
+                yield nr == dt.argEntityTarget() ? dt
+                        : new Callee.DynamicTarget(dt.targetTemplate(), dt.boundArgNames(),
+                                dt.argStorageNs(), dt.argStoragePath(),
+                                nr, dt.argEntityPath(),
+                                dt.argBlockPos(), dt.argBlockPath(),
+                                dt.rawFallbackTemplate());
+            }
         };
     }
 

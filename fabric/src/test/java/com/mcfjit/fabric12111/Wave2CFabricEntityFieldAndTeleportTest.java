@@ -8,7 +8,6 @@ import net.minecraft.nbt.ByteTag;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.DoubleTag;
 import net.minecraft.nbt.ListTag;
-import net.minecraft.resources.Identifier;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.dedicated.DedicatedServer;
@@ -42,20 +41,20 @@ final class Wave2CFabricEntityFieldAndTeleportTest {
     private final List<MinecraftServer> serversToClean = new ArrayList<>();
 
     static final class InMemoryCommandStorage extends CommandStorage {
-        Map<Identifier, CompoundTag> data;
+        Map<net.minecraft.resources.Identifier, CompoundTag> data;
 
         InMemoryCommandStorage() {
             super(null);
         }
 
         @Override
-        public CompoundTag get(Identifier id) {
+        public CompoundTag get(net.minecraft.resources.Identifier id) {
             CompoundTag found = data.get(id);
             return found != null ? found : new CompoundTag();
         }
 
         @Override
-        public void set(Identifier id, CompoundTag tag) {
+        public void set(net.minecraft.resources.Identifier id, CompoundTag tag) {
             data.put(id, tag);
         }
     }

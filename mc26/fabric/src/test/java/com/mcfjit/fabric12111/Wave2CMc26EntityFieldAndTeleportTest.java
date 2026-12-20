@@ -83,7 +83,11 @@ final class Wave2CMc26EntityFieldAndTeleportTest {
         List<Entity> entities;
 
         StubLevel() {
+            //? if >=26.4 {
             super(null, null, null, null, null, null, null, false);
+            //? } else {
+            //super(null, null, null, null, null, null, false, 0L, null, false);
+            //? }
         }
 
         @Override public MinecraftServer getServer() { return stubServer; }

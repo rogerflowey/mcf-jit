@@ -331,12 +331,18 @@ public final class OpRegistry {
             .countsQuota(true).producesResult(true)
             .effectFn((args, pack) -> {
                 ResourceId ns = constArg(args, 0, ResourceId.class);
+                ResourceIdTemplate nsTpl = constArg(args, 0, ResourceIdTemplate.class);
                 CompiledPath path = constArg(args, 1, CompiledPath.class);
                 Integer opOrd = constArg(args, 2, Integer.class);
                 NbtValueExpr val = constArg(args, 3, NbtValueExpr.class);
-                if (ns == null || path == null || opOrd == null) return EffectSummary.OPAQUE_BARRIER;
+                if ((ns == null && nsTpl == null) || path == null || opOrd == null) return EffectSummary.OPAQUE_BARRIER;
                 StorageOpKind kind = StorageOpKind.values()[opOrd];
-                StorageEffect ste = (kind == StorageOpKind.GET) ? StorageEffect.read(ns, path) : StorageEffect.write(ns, path);
+                StorageEffect ste;
+                if (nsTpl != null) {
+                    ste = (kind == StorageOpKind.GET) ? StorageEffect.READ_ALL : StorageEffect.ALL;
+                } else {
+                    ste = (kind == StorageOpKind.GET) ? StorageEffect.read(ns, path) : StorageEffect.write(ns, path);
+                }
                 EffectSummary acc = new EffectSummary(0, 0, ScoreEffect.NONE, ste, EntityEffect.NONE, false, false, false, false);
                 if (val != null) acc = acc.merge(EffectAnalyzer.analyzeNbtExpr(val));
                 return acc;
@@ -904,7 +910,7 @@ public final class OpRegistry {
             .category(OpCategory.QUERY)
             .returnType(ValueType.INT)
             .argKinds(ArgKind.CONST_OBJ, ArgKind.CONST_OBJ)
-            .needsLevel(true).countsQuota(false).queryCost(25)
+            .needsLevel(true).needsMacroContext(true).countsQuota(false).queryCost(25)
             .effectFn((args, pack) -> {
                 ResourceId ns = constArg(args, 0, ResourceId.class);
                 CompiledPath path = constArg(args, 1, CompiledPath.class);
@@ -921,7 +927,7 @@ public final class OpRegistry {
             .category(OpCategory.QUERY)
             .returnType(ValueType.INT)
             .argKinds(ArgKind.CONST_OBJ, ArgKind.CONST_OBJ)
-            .needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).queryCost(100)
+            .needsLevel(true).needsExecutor(true).needsPos(true).needsMacroContext(true).countsQuota(false).queryCost(100)
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
                 CompiledPath path = constArg(args, 1, CompiledPath.class);

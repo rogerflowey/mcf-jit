@@ -386,6 +386,35 @@ public final class VanillaReferenceInterpreter {
                         world, ctx, macroArgs);
                 invokeFunction(dm.target(), world, ctx, callArgs, frame);
                 clearFrameReturn(frame);
+            } else if (target instanceof Callee.DynamicTarget dt) {
+                List<String> callerParamNames = List.copyOf(macroArgs.keySet());
+                Object[] callerArgArr = new Object[callerParamNames.size()];
+                for (int i = 0; i < callerParamNames.size(); i++) {
+                    callerArgArr[i] = macroArgs.get(callerParamNames.get(i));
+                }
+                ResourceIdTemplate.ResolvedTarget rt = dt.targetTemplate().resolveStrictTarget(
+                        callerArgArr, null, callerParamNames, v -> v == null ? "" : String.valueOf(v));
+                if (rt != null) {
+                    ResourceId targetId = ResourceId.parse(rt.resourceId());
+                    Map<String, Object> callArgs = dt.hasMacroArgs()
+                            ? resolveMacroCallArgs(
+                                    dt.boundArgNames(), call.args(),
+                                    dt.argStorageNs(), dt.argStoragePath(),
+                                    dt.argEntityTarget(), dt.argEntityPath(),
+                                    dt.argBlockPos(), dt.argBlockPath(),
+                                    world, ctx, macroArgs)
+                            : Map.of();
+                    if (rt.isTag()) {
+                        for (ResourceId t : pack.tagTargets(targetId)) {
+                            if (frame.remainingQuota <= 0) break;
+                            invokeFunction(t, world, ctx, callArgs, frame);
+                            clearFrameReturn(frame);
+                        }
+                    } else {
+                        invokeFunction(targetId, world, ctx, callArgs, frame);
+                        clearFrameReturn(frame);
+                    }
+                }
             }
         } else if (op instanceof IrOp.Intrinsic intr) {
             if (intr.desc().countsQuota() && !consumeQuota(frame)) return;
