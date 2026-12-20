@@ -597,32 +597,12 @@ class Mc26AuditFixesRegressionTest {
         assertNull(execState.runtimeHost, "Outermost predicate exit MUST scrub runtimeHost");
     }
 
-    @SuppressWarnings("unchecked")
     private static void installCompiledSlotForTest(
             McfJitPredicateFastPathProvider provider,
             LootItemCondition keyCond,
             HiddenClassLoader.LoadedClass loaded
-    ) throws Exception {
-        Class<?> keyCls = Class.forName("com.mcfjit.fabric12111.McfJitPredicateFastPathProvider$IdentityKey");
-        Constructor<?> keyCtor = keyCls.getDeclaredConstructor(LootItemCondition.class);
-        keyCtor.setAccessible(true);
-        Object idKey = keyCtor.newInstance(keyCond);
-
-        Class<?> slotCls = Class.forName("com.mcfjit.fabric12111.McfJitPredicateFastPathProvider$ConditionSlot");
-        Constructor<?> slotCtor = slotCls.getDeclaredConstructor();
-        slotCtor.setAccessible(true);
-        Object slot = slotCtor.newInstance();
-
-        Class<?> enumCls = Class.forName("com.mcfjit.fabric12111.McfJitPredicateFastPathProvider$SlotState");
-        Object compiledState = Enum.valueOf((Class<Enum>) enumCls, "COMPILED");
-        setField(slot, slotCls, "state", compiledState);
-        setField(slot, slotCls, "loadedClass", loaded);
-        setField(slot, slotCls, "usesOrigin", false);
-        setField(slot, slotCls, "usesThisEntity", false);
-
-        Object cache = getField(provider, McfJitPredicateFastPathProvider.class, "cache");
-        Method put = cache.getClass().getMethod("put", Object.class, Object.class);
-        put.invoke(cache, idKey, slot);
+    ) {
+        provider.installCompiledForTest(keyCond, loaded);
     }
 
     private static LootItemCondition makeProxyCondition(Predicate<LootContext> fn) {

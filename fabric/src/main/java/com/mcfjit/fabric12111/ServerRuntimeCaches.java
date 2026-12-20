@@ -18,6 +18,7 @@ import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.commands.arguments.item.ItemInput;
 import net.minecraft.core.Holder;
+import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerScoreboard;
@@ -81,9 +82,10 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<String, Optional<TagKey<Biome>>> biomeTags = new BoundedReadCache<>(512);
     final BoundedReadCache<String, Optional<ResourceKey<Biome>>> biomeKeys = new BoundedReadCache<>(512);
 
-    // NBT Path caches
+    // NBT Path & Literal caches
     final BoundedReadCache<String, NbtPathArgument.NbtPath> nbtPaths = new BoundedReadCache<>(4096);
     final BoundedReadCache<String, CompiledPath> compiledPaths = new BoundedReadCache<>(4096);
+    final BoundedReadCache<NbtValue, Tag> literalNbtTags = new BoundedReadCache<>(2048);
 
     // Command Dispatch & Macro caches
     final BoundedReadCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> opaqueCommands = new BoundedReadCache<>(4096);
@@ -134,7 +136,8 @@ final class ServerRuntimeCaches {
         return HEADLESS_FALLBACK;
     }
 
-    static ServerRuntimeCaches forLevel(@Nullable ServerLevel level) {
+    @Nullable
+    static ServerRuntimeCaches forLevelOrNull(@Nullable ServerLevel level) {
         if (level != null) {
             MinecraftServer server = level.getServer();
             if (server != null) {
@@ -142,7 +145,12 @@ final class ServerRuntimeCaches {
                 if (mgr != null) return mgr.caches();
             }
         }
-        return HEADLESS_FALLBACK;
+        return null;
+    }
+
+    static ServerRuntimeCaches forLevel(@Nullable ServerLevel level) {
+        ServerRuntimeCaches caches = forLevelOrNull(level);
+        return caches != null ? caches : HEADLESS_FALLBACK;
     }
 
     static ServerRuntimeCaches forState(@Nullable JitExecState state, @Nullable ServerLevel level) {
@@ -218,6 +226,7 @@ final class ServerRuntimeCaches {
     }
 
     void clearPredicateCaches() {
+        reloadEpoch.incrementAndGet();
         namedPredicates.clear();
         predBiomeSets.clear();
         predBlockSets.clear();
@@ -238,6 +247,7 @@ final class ServerRuntimeCaches {
         uuidParse.clear();
         transformationsByIdentity.clear();
         transformations.clear();
+        literalNbtTags.clear();
     }
 
     static void clearHeadlessCaches() {

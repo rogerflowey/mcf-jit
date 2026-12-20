@@ -71,12 +71,100 @@ public final class BlockRuntimeOps {
     private static final int MAX_CUSTOM_DIM_CACHE = 256;
     private static final ConcurrentHashMap<ResourceKey<Level>, String> CUSTOM_DIM_IDS = new ConcurrentHashMap<>();
 
-    record ResolvedBlockMatcher(Block block, TagKey<Block> tag, Map<String, String> stateProps) {}
+    private record TagPropBinding(
+            Block block,
+            Property<?>[] props,
+            Object[] values,
+            boolean impossible
+    ) {}
+
+    static final class ResolvedBlockMatcher {
+        final Block block;
+        final TagKey<Block> tag;
+        final Property<?>[] preParsedProps;
+        final Object[] preParsedValues;
+        final boolean impossibleProps;
+        final String[] tagPropNames;
+        final String[] tagPropValues;
+        volatile TagPropBinding lastTagBinding;
+
+        ResolvedBlockMatcher(Block block, TagKey<Block> tag, Map<String, String> stateProps) {
+            this.block = block;
+            this.tag = tag;
+            if (stateProps == null || stateProps.isEmpty()) {
+                this.preParsedProps = null;
+                this.preParsedValues = null;
+                this.impossibleProps = false;
+                this.tagPropNames = null;
+                this.tagPropValues = null;
+            } else if (tag == null && block != null) {
+                int n = stateProps.size();
+                Property<?>[] props = new Property<?>[n];
+                Object[] vals = new Object[n];
+                boolean impossible = false;
+                int i = 0;
+                var stateDef = block.getStateDefinition();
+                for (Map.Entry<String, String> e : stateProps.entrySet()) {
+                    Property<?> prop = stateDef.getProperty(e.getKey());
+                    if (prop == null) {
+                        impossible = true;
+                        break;
+                    }
+                    Optional<?> parsed = prop.getValue(e.getValue());
+                    if (parsed.isEmpty()) {
+                        impossible = true;
+                        break;
+                    }
+                    props[i] = prop;
+                    vals[i] = parsed.get();
+                    i++;
+                }
+                this.preParsedProps = impossible ? null : props;
+                this.preParsedValues = impossible ? null : vals;
+                this.impossibleProps = impossible;
+                this.tagPropNames = null;
+                this.tagPropValues = null;
+            } else if (tag != null) {
+                int n = stateProps.size();
+                String[] names = new String[n];
+                String[] vals = new String[n];
+                int i = 0;
+                for (Map.Entry<String, String> e : stateProps.entrySet()) {
+                    names[i] = e.getKey();
+                    vals[i] = e.getValue();
+                    i++;
+                }
+                this.preParsedProps = null;
+                this.preParsedValues = null;
+                this.impossibleProps = false;
+                this.tagPropNames = names;
+                this.tagPropValues = vals;
+            } else {
+                this.preParsedProps = null;
+                this.preParsedValues = null;
+                this.impossibleProps = true;
+                this.tagPropNames = null;
+                this.tagPropValues = null;
+            }
+        }
+    }
 
     private BlockRuntimeOps() {}
 
     static void clearThreadLocals() {
         TL_MUTABLE_POS.remove();
+    }
+
+    /**
+     * Link-time {@link com.mcfjit.ir.model.ConstPool} mapper pre-resolving {@link BlockMatcher}
+     * descriptors into {@link ResolvedBlockMatcher} instances with pre-parsed {@link Property}
+     * value arrays (zero per-check map lookup, zero string parsing, zero {@link Optional}).
+     */
+    static Object linkConstPoolEntry(ServerRuntimeCaches caches, Object entry) {
+        if (entry instanceof BlockMatcher bm) {
+            return resolveBlockMatcher(caches, bm);
+        }
+        return entry;
     }
 
     static Identifier toIdentifier(ResourceId id) {
@@ -185,7 +273,7 @@ public final class BlockRuntimeOps {
         return sec.hasOnlyAir() ? Blocks.AIR.defaultBlockState() : sec.getBlockState(bx & 15, by & 15, bz & 15);
     }
 
-    private static ResolvedBlockMatcher resolveBlockMatcher(ServerRuntimeCaches caches, BlockMatcher bm) {
+    static ResolvedBlockMatcher resolveBlockMatcher(ServerRuntimeCaches caches, BlockMatcher bm) {
         ResolvedBlockMatcher cached = caches.blockMatchers.get(bm);
         if (cached != null) return cached;
         return caches.blockMatchers.computeIfAbsent(bm, m -> buildResolvedBlockMatcher(caches, m));
@@ -212,18 +300,37 @@ public final class BlockRuntimeOps {
         });
     }
 
-    private static boolean matchesResolvedBlock(BlockState blockState, ResolvedBlockMatcher rbm) {
+    static boolean matchesResolvedBlock(BlockState blockState, ResolvedBlockMatcher rbm) {
         if (rbm.tag != null) {
             if (!blockState.is(rbm.tag)) return false;
-        } else {
-            if (rbm.block == null || !blockState.is(rbm.block)) return false;
+            String[] names = rbm.tagPropNames;
+            if (names != null) {
+                Block blk = blockState.getBlock();
+                TagPropBinding binding = rbm.lastTagBinding;
+                if (binding == null || binding.block != blk) {
+                    binding = bindTagProperties(blk, names, rbm.tagPropValues);
+                    rbm.lastTagBinding = binding;
+                }
+                if (binding.impossible) return false;
+                Property<?>[] props = binding.props;
+                Object[] expected = binding.values;
+                for (int i = 0; i < props.length; i++) {
+                    Object actual = blockState.getValue(props[i]);
+                    if (actual != expected[i] && !expected[i].equals(actual)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
         }
-        if (!rbm.stateProps.isEmpty()) {
-            for (var e : rbm.stateProps.entrySet()) {
-                Property<?> prop = blockState.getBlock().getStateDefinition().getProperty(e.getKey());
-                if (prop == null) return false;
-                Optional<?> parsed = prop.getValue(e.getValue());
-                if (parsed.isEmpty() || !Objects.equals(blockState.getValue(prop), parsed.get())) {
+        if (rbm.block == null || !blockState.is(rbm.block)) return false;
+        if (rbm.impossibleProps) return false;
+        Property<?>[] props = rbm.preParsedProps;
+        if (props != null) {
+            Object[] expected = rbm.preParsedValues;
+            for (int i = 0; i < props.length; i++) {
+                Object actual = blockState.getValue(props[i]);
+                if (actual != expected[i] && !expected[i].equals(actual)) {
                     return false;
                 }
             }
@@ -231,13 +338,35 @@ public final class BlockRuntimeOps {
         return true;
     }
 
+    private static TagPropBinding bindTagProperties(Block block, String[] names, String[] valStrs) {
+        var stateDef = block.getStateDefinition();
+        int n = names.length;
+        Property<?>[] props = new Property<?>[n];
+        Object[] vals = new Object[n];
+        for (int i = 0; i < n; i++) {
+            Property<?> prop = stateDef.getProperty(names[i]);
+            if (prop == null) {
+                return new TagPropBinding(block, null, null, true);
+            }
+            Optional<?> parsed = prop.getValue(valStrs[i]);
+            if (parsed.isEmpty()) {
+                return new TagPropBinding(block, null, null, true);
+            }
+            props[i] = prop;
+            vals[i] = parsed.get();
+        }
+        return new TagPropBinding(block, props, vals, false);
+    }
+
     // ---- BridgeDomain.BLOCK Public Static ABI Methods ----
 
     public static boolean checkBlock(JitExecState state, ServerLevel level, double x, double y, double z, Object blockMatcherObj) {
         BlockState bs = getBlockStateCached(state, level, Mth.floor(x), Mth.floor(y), Mth.floor(z));
         if (bs == null) return false;
-        ServerRuntimeCaches caches = ServerRuntimeCaches.forState(state, level);
-        return matchesResolvedBlock(bs, resolveBlockMatcher(caches, (BlockMatcher) blockMatcherObj));
+        ResolvedBlockMatcher rbm = (blockMatcherObj instanceof ResolvedBlockMatcher linked)
+                ? linked
+                : resolveBlockMatcher(ServerRuntimeCaches.forState(state, level), (BlockMatcher) blockMatcherObj);
+        return matchesResolvedBlock(bs, rbm);
     }
 
     public static boolean checkBlockDynamic(JitExecState state, ServerLevel level, double x, double y, double z, String rawMatcher) {
@@ -259,7 +388,8 @@ public final class BlockRuntimeOps {
         Predicate<ItemStack> pred = EntityRuntimeOps.resolveItemPredicate(level, itemPredRaw);
         if (pred == null) return -1;
 
-        BlockPos pos = BlockPos.containing(bx, by, bz);
+        BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
+        pos.set(Mth.floor(bx), Mth.floor(by), Mth.floor(bz));
         if (!isPosLoaded(level, pos)) return -1;
         BlockEntity be = level.getBlockEntity(pos);
         if (!(be instanceof Container container)) return -1;
@@ -326,7 +456,8 @@ public final class BlockRuntimeOps {
     }
 
     public static boolean checkBiome(ServerLevel level, double x, double y, double z, Object biomeObj) {
-        BlockPos pos = BlockPos.containing(x, y, z);
+        BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
+        pos.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
         if (!level.isLoaded(pos)) return false;
         String spec = String.valueOf(biomeObj);
         Holder<Biome> holder = level.getBiome(pos);
@@ -380,35 +511,132 @@ public final class BlockRuntimeOps {
             return -1;
         }
 
+        var chunkSource = level.getChunkSource();
+        //? if <26.4 {
+        //boolean useSections = chunkSource != null && !level.isDebug();
+        //? } else {
+        boolean useSections = chunkSource != null;
+        //? }
         BlockPos.MutableBlockPos sPos = new BlockPos.MutableBlockPos();
         BlockPos.MutableBlockPos dPos = new BlockPos.MutableBlockPos();
         int matched = 0;
-        for (int z = 0; z < spanZ; z++) {
-            for (int y = 0; y < spanY; y++) {
-                for (int x = 0; x < spanX; x++) {
-                    sPos.set(minX + x, minY + y, minZ + z);
-                    dPos.set(ox + x, oy + y, oz + z);
-                    BlockState sState = level.getBlockState(sPos);
-                    if (masked && sState.isAir()) continue;
-                    BlockState dState = level.getBlockState(dPos);
-                    if (!sState.equals(dState)) return 0;
-                    BlockEntity sBe = level.getBlockEntity(sPos);
-                    BlockEntity dBe = level.getBlockEntity(dPos);
-                    if (sBe != null || dBe != null) {
-                        if (sBe == null || dBe == null) return 0;
-                        CompoundTag sTag = sBe.saveCustomOnly(level.registryAccess());
-                        CompoundTag dTag = dBe.saveCustomOnly(level.registryAccess());
-                        if (!sTag.equals(dTag)) return 0;
+        for (int z0 = 0; z0 < spanZ; ) {
+            int scz = (minZ + z0) >> 4;
+            int dcz = (oz + z0) >> 4;
+            int zEnd = Math.min(spanZ, Math.min(((scz + 1) << 4) - minZ, ((dcz + 1) << 4) - oz));
+            for (int x0 = 0; x0 < spanX; ) {
+                int scx = (minX + x0) >> 4;
+                int dcx = (ox + x0) >> 4;
+                int xEnd = Math.min(spanX, Math.min(((scx + 1) << 4) - minX, ((dcx + 1) << 4) - ox));
+                LevelChunk sChunk = useSections ? chunkSource.getChunkNow(scx, scz) : null;
+                LevelChunk dChunk = null;
+                boolean dChunkLoaded = false;
+                LevelChunkSection sSec = null, dSec = null;
+                int sSecY = Integer.MIN_VALUE, dSecY = Integer.MIN_VALUE;
+                for (int y = 0; y < spanY; y++) {
+                    int sy = minY + y;
+                    int dyCoord = oy + y;
+                    int ssy = sy >> 4;
+                    if (sChunk != null && ssy != sSecY) {
+                        int secIdx = sChunk.getSectionIndex(sy);
+                        LevelChunkSection[] sections = sChunk.getSections();
+                        sSec = (secIdx >= 0 && secIdx < sections.length) ? sections[secIdx] : null;
+                        sSecY = ssy;
                     }
-                    matched++;
+                    boolean sOnlyAir = sSec != null && sSec.hasOnlyAir();
+                    if (masked && sOnlyAir) {
+                        continue;
+                    }
+                    int dsy = dyCoord >> 4;
+                    if (dChunk != null && dsy != dSecY) {
+                        int secIdx = dChunk.getSectionIndex(dyCoord);
+                        LevelChunkSection[] sections = dChunk.getSections();
+                        dSec = (secIdx >= 0 && secIdx < sections.length) ? sections[secIdx] : null;
+                        dSecY = dsy;
+                    }
+                    if (!masked && sOnlyAir) {
+                        if (useSections && !dChunkLoaded) {
+                            dChunk = (dcx == scx && dcz == scz) ? sChunk : chunkSource.getChunkNow(dcx, dcz);
+                            dChunkLoaded = true;
+                            if (dChunk != null) {
+                                int secIdx = dChunk.getSectionIndex(dyCoord);
+                                LevelChunkSection[] sections = dChunk.getSections();
+                                dSec = (secIdx >= 0 && secIdx < sections.length) ? sections[secIdx] : null;
+                                dSecY = dsy;
+                            }
+                        }
+                        if (dSec != null && dSec.hasOnlyAir()) {
+                            matched += (zEnd - z0) * (xEnd - x0);
+                            continue;
+                        }
+                    }
+                    for (int z = z0; z < zEnd; z++) {
+                        int sz = minZ + z;
+                        int dzCoord = oz + z;
+                        for (int x = x0; x < xEnd; x++) {
+                            int sx = minX + x;
+                            int dxCoord = ox + x;
+                            BlockState sState;
+                            if (sSec != null) {
+                                sState = sOnlyAir
+                                        ? Blocks.AIR.defaultBlockState()
+                                        : sSec.getBlockState(sx & 15, sy & 15, sz & 15);
+                            } else {
+                                sPos.set(sx, sy, sz);
+                                sState = level.getBlockState(sPos);
+                            }
+                            if (masked && sState.isAir()) continue;
+                            BlockState dState;
+                            if (useSections) {
+                                if (!dChunkLoaded) {
+                                    dChunk = (dcx == scx && dcz == scz) ? sChunk : chunkSource.getChunkNow(dcx, dcz);
+                                    dChunkLoaded = true;
+                                    if (dChunk != null) {
+                                        int secIdx = dChunk.getSectionIndex(dyCoord);
+                                        LevelChunkSection[] sections = dChunk.getSections();
+                                        dSec = (secIdx >= 0 && secIdx < sections.length) ? sections[secIdx] : null;
+                                        dSecY = dsy;
+                                    }
+                                }
+                                if (dSec != null) {
+                                    dState = dSec.hasOnlyAir()
+                                            ? Blocks.AIR.defaultBlockState()
+                                            : dSec.getBlockState(dxCoord & 15, dyCoord & 15, dzCoord & 15);
+                                } else {
+                                    dPos.set(dxCoord, dyCoord, dzCoord);
+                                    dState = level.getBlockState(dPos);
+                                }
+                            } else {
+                                dPos.set(dxCoord, dyCoord, dzCoord);
+                                dState = level.getBlockState(dPos);
+                            }
+                            if (!sState.equals(dState)) return 0;
+                            if (sState.hasBlockEntity()) {
+                                sPos.set(sx, sy, sz);
+                                dPos.set(dxCoord, dyCoord, dzCoord);
+                                BlockEntity sBe = level.getBlockEntity(sPos);
+                                BlockEntity dBe = level.getBlockEntity(dPos);
+                                if (sBe != null || dBe != null) {
+                                    if (sBe == null || dBe == null) return 0;
+                                    CompoundTag sTag = sBe.saveCustomOnly(level.registryAccess());
+                                    CompoundTag dTag = dBe.saveCustomOnly(level.registryAccess());
+                                    if (!sTag.equals(dTag)) return 0;
+                                }
+                            }
+                            matched++;
+                        }
+                    }
                 }
+                x0 = xEnd;
             }
+            z0 = zEnd;
         }
         return matched;
     }
 
     public static int blockDataExists(ServerLevel level, double x, double y, double z, Object pathObj) {
-        BlockPos pos = BlockPos.containing(x, y, z);
+        BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
+        pos.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
         if (!isPosLoaded(level, pos)) return -1;
         BlockEntity be = level.getBlockEntity(pos);
         if (be == null) return -1;

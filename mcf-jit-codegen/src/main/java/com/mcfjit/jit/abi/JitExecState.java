@@ -180,4 +180,34 @@ public final class JitExecState {
         invalidateBlockCache();
         invalidateCssCache();
     }
+
+    /**
+     * Lightweight per-evaluation scrub for compiled predicate fast-paths: clears all per-entity
+     * and per-call object references ({@code lootContext}, {@code runtimeHost}, {@code baseSource},
+     * {@code executionContext}, materialized context, CSS cache) while intentionally preserving
+     * the 16&sup3; {@code LevelChunkSection} cache ({@code cachedChunkLevel}, {@code cachedSecX/Y/Z},
+     * {@code cachedChunkSection}) across consecutive entities within the same tick.
+     * <p>
+     * Callers MUST still invalidate the preserved block cache via {@link #invalidateBlockCache()}
+     * whenever the target level, server tick, or reload epoch changes, and on server stop / reload.
+     */
+    public void scrubPredicateKeepingBlockCache() {
+        this.lastResult = 0;
+        this.lastSuccess = false;
+        this.matX = 0;
+        this.matY = 0;
+        this.matZ = 0;
+        this.matYaw = 0;
+        this.matPitch = 0;
+        this.matExecutor = null;
+        this.matLevel = null;
+        this.matAnchor = AnchorKind.FEET.flagBit();
+        this.runtimeHost = null;
+        this.baseSource = null;
+        this.executionContext = null;
+        this.lootContext = null;
+        this.reusableResultCallback = null;
+        this.reusableFrameControl = null;
+        invalidateCssCache();
+    }
 }

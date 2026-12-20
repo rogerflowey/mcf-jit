@@ -7,6 +7,7 @@
     "AccessorBlockInput",
     "AccessorBuildContexts",
     "AccessorCommands",
+    "AccessorCustomData",
     "AccessorExecutionContext",
     "AccessorLocalCoordinates",
     "AccessorMacroEntry",

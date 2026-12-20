@@ -401,7 +401,13 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 .constPoolLinker(entry -> {
                     Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
                     if (linked != entry) return linked;
-                    return SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry);
+                    linked = SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry);
+                    if (linked != entry) return linked;
+                    linked = BlockRuntimeOps.linkConstPoolEntry(this.caches, entry);
+                    if (linked != entry) return linked;
+                    linked = PredicateRuntimeBridge.linkConstPoolEntry(this.caches, entry);
+                    if (linked != entry) return linked;
+                    return NbtRuntimeOps.linkConstPoolEntry(this.caches, entry);
                 })
                 .build();
 

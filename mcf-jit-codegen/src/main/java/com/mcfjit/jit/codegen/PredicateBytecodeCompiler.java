@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.function.UnaryOperator;
 
 import static org.objectweb.asm.Opcodes.*;
 
@@ -233,8 +234,18 @@ public final class PredicateBytecodeCompiler {
             Expr predicateExpr,
             Function<String, Object> residualLeafDecoder
     ) {
+        return compileAndLoad(debugName, predicateExpr, residualLeafDecoder, null);
+    }
+
+    public HiddenClassLoader.LoadedClass compileAndLoad(
+            String debugName,
+            Expr predicateExpr,
+            Function<String, Object> residualLeafDecoder,
+            UnaryOperator<Object> constPoolLinker
+    ) {
         CompiledPredicateArtifact art = compile(debugName, predicateExpr, residualLeafDecoder);
-        return HiddenClassLoader.defineHidden(art.bytecode(), art.constPool(), art.entryMethodName(), predicateMethodType());
+        ConstPool pool = (constPoolLinker != null) ? art.constPool().map(constPoolLinker) : art.constPool();
+        return HiddenClassLoader.defineHidden(art.bytecode(), pool, art.entryMethodName(), predicateMethodType());
     }
 
     static EmitTargetContext predicateEmitContext(

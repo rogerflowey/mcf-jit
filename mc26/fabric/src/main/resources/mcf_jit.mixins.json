@@ -8,6 +8,7 @@
     "AccessorBlockInput",
     "AccessorBuildContexts",
     "AccessorCommands",
+    "AccessorCustomData",
     "AccessorExecutionContext",
     "AccessorMacroFunction",
     "AccessorScoreHolderSelectorResult",
