@@ -318,6 +318,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     private final McfJitPredicateFastPathProvider predicateFastPathProvider;
     private final PredicateRuntimeBridge.ServerPredicateCaches predicateCaches =
             PredicateRuntimeBridge.createServerCaches();
+    private final SelectorRuntimeOps.ServerSelectorCaches selectorCaches =
+            SelectorRuntimeOps.createServerCaches();
     private final AtomicLong generationSeq = new AtomicLong(1);
     private volatile ServerGeneration activeGeneration;
 
@@ -340,6 +342,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         RuntimeConfig cfg = RuntimeConfig.builder(ABI)
                 .tier1Threshold(T1_THRESHOLD)
                 .asyncCompileOpThreshold(DEFAULT_ASYNC_COMPILE_OP_THRESHOLD)
+                .constPoolLinker(entry -> SelectorRuntimeOps.linkConstPoolEntry(this.selectorCaches, entry))
                 .build();
 
         CompilationListener listener = new CompilationListener() {
@@ -431,6 +434,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     public TieredCallSiteRuntime<ServerLevel, Entity> runtime() { return runtime; }
     public McfJitPredicateFastPathProvider predicateFastPathProvider() { return predicateFastPathProvider; }
     PredicateRuntimeBridge.ServerPredicateCaches predicateCaches() { return predicateCaches; }
+    SelectorRuntimeOps.ServerSelectorCaches selectorCaches() { return selectorCaches; }
 
     public boolean isEnabled() { return runtime.isEnabled(); }
     public boolean isClosed() { return runtime.isClosed(); }
@@ -498,6 +502,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         this.runtime.reload(new Mc26LazyFunctionProvider(this, newGen));
         this.predicateFastPathProvider.clearCaches();
         this.predicateCaches.clear();
+        this.selectorCaches.clear();
         Mc12111RuntimeOps.clearCaches();
     }
 
@@ -521,6 +526,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         this.compiledSlotKeys.clear();
         this.predicateFastPathProvider.clearCaches();
         this.predicateCaches.clear();
+        this.selectorCaches.clear();
         this.activeStack.get().clear();
         ServerGeneration gen = this.activeGeneration;
         if (gen != null) {

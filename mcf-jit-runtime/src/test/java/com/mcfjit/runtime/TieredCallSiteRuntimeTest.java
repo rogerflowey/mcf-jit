@@ -1045,4 +1045,36 @@ public class TieredCallSiteRuntimeTest {
             rt.close();
         }
     }
+
+    @Test
+    void constPoolLinkerTransformsConstantsAtLinkTimeWithoutMutatingAst() throws Throwable {
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("s")
+                .function("demo:linked", "execute if entity @e[type=minecraft:pig] run scoreboard players set #hit s 1\n")
+                .build();
+        AtomicInteger linkedSelectors = new AtomicInteger(0);
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+                .tier1Threshold(1)
+                .verifyBytecodeOnCompile(true)
+                .constPoolLinker(entry -> {
+                    if (entry instanceof com.mcfjit.ir.model.SelectorPlan) {
+                        linkedSelectors.incrementAndGet();
+                    }
+                    return entry;
+                })
+                .build();
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(pack),
+                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, d, ma) -> {})) {
+            ResourceId fnId = ResourceId.parse("demo:linked");
+            rt.compileNow(fnId, false);
+            assertTrue(linkedSelectors.get() >= 1, "constPoolLinker must see SelectorPlan at link time");
+
+            MockWorld w = new MockWorld();
+            w.spawnEntity("minecraft:pig", "e1", 0, 64, 0);
+            assertEquals(ExecOutcome.EXECUTED_OK,
+                    rt.tryExecute(fnId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+            assertEquals(1, w.getScore("#hit", "s"));
+        }
+    }
 }

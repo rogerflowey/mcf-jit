@@ -4,6 +4,7 @@ import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
 import com.mcfjit.ir.analysis.SelectorAliasAnalysis;
 import com.mcfjit.ir.lower.SemanticToCfgLowerer;
+import com.mcfjit.ir.model.ConstPool;
 import com.mcfjit.ir.model.FunctionKind;
 import com.mcfjit.ir.model.IrFunction;
 import com.mcfjit.ir.model.IrPack;
@@ -964,8 +965,9 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             }
 
             MethodType mt = artifact.isMacro() ? abi.macroMethodType() : abi.plainMethodType();
+            ConstPool linkedConstPool = artifact.constPool().map(config.constPoolLinker());
             HiddenClassLoader.LoadedClass loaded = HiddenClassLoader.defineHidden(
-                    artifact.bytecode(), artifact.constPool(), artifact.entryMethodName(), mt);
+                    artifact.bytecode(), linkedConstPool, artifact.entryMethodName(), mt);
             List<MacroParamSchema> paramsSnapshot = List.copyOf(optFn.params());
             MethodHandle erasedHandle = loaded.entryHandle()
                     .asType(artifact.isMacro() ? ERASED_MACRO_MT : ERASED_PLAIN_MT);

@@ -76,12 +76,22 @@ class RuntimeBridgeIntegrationTest {
                 "@e[x=10,y=64,z=-5,dx=3,dy=2,dz=-4]",
                 "@e[type=#minecraft:undead,tag=!checked]"
         };
+        SelectorRuntimeOps.ServerSelectorCaches serverCaches = SelectorRuntimeOps.createServerCaches();
         for (String raw : fastSelectors) {
             SelectorPlan plan = SelectorPlan.parse(raw);
             var cs1 = SelectorRuntimeOps.compileSelector(plan);
             assertTrue(cs1.fastPath, "Expected fastPath=true for selector: " + raw);
             assertSame(cs1, SelectorRuntimeOps.compileSelector(plan), "Expected bounded LRU cache hit for: " + raw);
+            var linked = SelectorRuntimeOps.linkConstPoolEntry(serverCaches, plan);
+            assertInstanceOf(SelectorRuntimeOps.CompiledSelector.class, linked);
+            assertSame(linked, SelectorRuntimeOps.linkConstPoolEntry(serverCaches, plan),
+                    "Server-scoped selector cache must deduplicate link-time compiled selectors");
         }
+        SelectorPlan linkedPlan = SelectorPlan.parse("@n[type=!marker]");
+        assertInstanceOf(SelectorRuntimeOps.LinkedSelectedScoreHolder.class,
+                SelectorRuntimeOps.linkConstPoolEntry(serverCaches, new com.mcfjit.ir.model.ScoreHolder.Selected(linkedPlan)));
+        assertInstanceOf(SelectorRuntimeOps.LinkedSingleSelectorRef.class,
+                SelectorRuntimeOps.linkConstPoolEntry(serverCaches, new com.mcfjit.ir.model.EntityRef.SingleSelector(linkedPlan)));
 
         SelectorPlan plan = SelectorPlan.parse("@e[tag=foo]");
         var before = SelectorRuntimeOps.compileSelector(plan);

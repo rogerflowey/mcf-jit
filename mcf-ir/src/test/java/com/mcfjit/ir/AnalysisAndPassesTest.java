@@ -132,11 +132,15 @@ class AnalysisAndPassesTest {
                             + ConditionCostReorderPass.exprCost(outer.cond()) + ")");
         }
 
-        // Verify SelectorPlan inline cache fields do not affect equals/hashCode/toString
+        // Verify SelectorPlan is a pure immutable value object (ADR-7: zero mutable cache fields)
         SelectorPlan p1 = SelectorPlan.parse("@e[tag=strength_60s,distance=..2]");
         SelectorPlan p2 = SelectorPlan.parse("@e[tag=strength_60s,distance=..2]");
-        p1.runtimeCache = new Object();
-        p1.runtimeCacheEpoch = 42L;
+        for (var f : SelectorPlan.class.getDeclaredFields()) {
+            if (!java.lang.reflect.Modifier.isStatic(f.getModifiers())) {
+                assertTrue(java.lang.reflect.Modifier.isFinal(f.getModifiers()),
+                        "SelectorPlan field must be final (pure immutable AST): " + f.getName());
+            }
+        }
         assertEquals(p1, p2);
         assertEquals(p1.hashCode(), p2.hashCode());
         assertEquals(p1.toString(), p2.toString());

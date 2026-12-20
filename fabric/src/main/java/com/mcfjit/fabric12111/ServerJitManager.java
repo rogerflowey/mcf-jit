@@ -313,6 +313,7 @@ public final class ServerJitManager implements AutoCloseable {
                 .splitBudgetBytes(McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES)
                 .tier1Threshold(T1_THRESHOLD)
                 .asyncCompileOpThreshold(DEFAULT_ASYNC_COMPILE_OP_THRESHOLD)
+                .constPoolLinker(entry -> SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry))
                 .build();
         CompilationListener listener = new CompilationListener() {
             @Override

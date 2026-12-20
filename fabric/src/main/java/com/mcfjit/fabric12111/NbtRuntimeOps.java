@@ -251,8 +251,8 @@ public final class NbtRuntimeOps {
             Object refObj, Object pathObj, boolean hasScale, double scale,
             Object[] macroArgs, Object paramNamesObj
     ) {
-        Entity e = SelectorRuntimeOps.resolveEntityRef(
-                (EntityRef) refObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        Entity e = SelectorRuntimeOps.resolveEntityRefObj(
+                refObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
         if (e == null) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -290,7 +290,7 @@ public final class NbtRuntimeOps {
             Object[] macroArgs, Object paramNamesObj
     ) {
         List<String> params = (List<String>) paramNamesObj;
-        Entity e = SelectorRuntimeOps.resolveEntityRef((EntityRef) refObj, level, exec, x, y, z, macroArgs, params);
+        Entity e = SelectorRuntimeOps.resolveEntityRefObj(refObj, level, exec, x, y, z, macroArgs, params);
         if (e == null || e instanceof Player) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -367,8 +367,8 @@ public final class NbtRuntimeOps {
             JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
             Object refObj, Object pathObj, Object[] macroArgs, Object paramNamesObj
     ) {
-        Entity e = SelectorRuntimeOps.resolveEntityRef(
-                (EntityRef) refObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        Entity e = SelectorRuntimeOps.resolveEntityRefObj(
+                refObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
         if (e == null || e instanceof Player) {
             state.lastSuccess = false;
             state.lastResult = 0;

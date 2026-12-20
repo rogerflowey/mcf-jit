@@ -7,8 +7,8 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.Collection;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Per-{@link net.minecraft.server.level.ServerLevel} live secondary entity index
@@ -71,13 +71,35 @@ public interface EntityIndexAccess {
     }
 
     /**
-     * Returns the live internal map of non-empty {@code EntityType -> Collection<Entity>} buckets,
-     * or {@code null} if inactive or unsupported (zero allocations; caller must NOT mutate).
-     * Enables O(distinct types) scanning for negated-type selectors such as {@code @e[type=!#tag]}.
+     * Visits live entities in all indexed type buckets not rejected by {@code typeExcluded},
+     * stopping early if {@code visitor} returns {@code false}.
+     * <p>
+     * When {@code requireSingleBucket} is {@code true} and two or more non-excluded type buckets
+     * are present, returns {@code false} without visiting any entities so callers can fall back
+     * to world-order iteration (preserving Vanilla {@code sort=arbitrary} cross-type ordering).
+     *
+     * @return {@code true} if handled by the index, {@code false} to fall back.
      */
-    @Nullable
-    default Map<EntityType<?>, ? extends Collection<Entity>> rawTypeBuckets() {
-        return null;
+    default boolean forEachEntityExcludingTypes(
+            Predicate<EntityType<?>> typeExcluded,
+            boolean requireSingleBucket,
+            Predicate<Entity> visitor
+    ) {
+        return false;
+    }
+
+    /**
+     * Counts live entities matching {@code matcher} across all indexed type buckets not rejected
+     * by {@code typeExcluded}, stopping early once {@code limit} matches are reached.
+     *
+     * @return {@code 0..limit} if handled by the index, or {@code -1} if inactive/unsupported.
+     */
+    default int countEntitiesExcludingTypes(
+            Predicate<EntityType<?>> typeExcluded,
+            Predicate<Entity> matcher,
+            int limit
+    ) {
+        return -1;
     }
 
     /**

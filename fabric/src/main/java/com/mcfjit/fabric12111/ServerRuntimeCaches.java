@@ -64,11 +64,6 @@ final class ServerRuntimeCaches {
     final BoundedLruCache<String, Optional<net.minecraft.resources.Identifier>> stringIds = new BoundedLruCache<>(4096);
 
     // Selector & Entity caches
-    private static final int FAST_SELECTOR_CAP = 512;
-    private static final int FAST_SELECTOR_MASK = FAST_SELECTOR_CAP - 1;
-    private record FastSelectorEntry(SelectorPlan plan, SelectorRuntimeOps.CompiledSelector compiled) {}
-    private final FastSelectorEntry[] fastSelectors = new FastSelectorEntry[FAST_SELECTOR_CAP];
-
     final BoundedLruCache<String, Optional<UUID>> uuidParse = new BoundedLruCache<>(2048);
     final BoundedLruCache<ResourceId, Optional<EntityType<?>>> entityTypes = new BoundedLruCache<>(512);
     final BoundedLruCache<SelectorPlan, SelectorRuntimeOps.CompiledSelector> selectors = new BoundedLruCache<>(4096);
@@ -174,24 +169,6 @@ final class ServerRuntimeCaches {
         return parsed == null ? null : parsed.orElse(null);
     }
 
-    SelectorRuntimeOps.CompiledSelector getOrCompileSelector(
-            SelectorPlan plan,
-            java.util.function.Function<SelectorPlan, SelectorRuntimeOps.CompiledSelector> compiler
-    ) {
-        int h = plan.hashCode();
-        int slot = (h ^ (h >>> 16)) & FAST_SELECTOR_MASK;
-        FastSelectorEntry entry = fastSelectors[slot];
-        if (entry != null && entry.plan == plan) {
-            return entry.compiled;
-        }
-        SelectorRuntimeOps.CompiledSelector cs = selectors.get(plan);
-        if (cs == null) {
-            cs = selectors.computeIfAbsent(plan, compiler);
-        }
-        fastSelectors[slot] = new FastSelectorEntry(plan, cs);
-        return cs;
-    }
-
     ScoreHolder holderForName(String name) {
         ScoreHolder h = scoreHolders.get(name);
         if (h != null) return h;
@@ -216,7 +193,6 @@ final class ServerRuntimeCaches {
     /** Clears all reload-sensitive caches on {@code /reload} while keeping bounded LRU instances alive. */
     void clearOnReload() {
         clearScoreCache();
-        Arrays.fill(fastSelectors, null);
         entityTypes.clear();
         selectors.clear();
         blockMatchers.clear();

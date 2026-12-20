@@ -6,6 +6,7 @@ import com.mcfjit.jit.codegen.McfBytecodeCompiler;
 import com.mcfjit.jit.codegen.TieredJitEngine;
 
 import java.util.Objects;
+import java.util.function.UnaryOperator;
 
 /**
  * Immutable configuration for {@link TieredCallSiteRuntime}.
@@ -20,7 +21,8 @@ public record RuntimeConfig(
         boolean verifyBytecodeOnCompile,
         int maxPendingAsyncQueue,
         int statePoolMaxSize,
-        boolean enableLayer2Opt
+        boolean enableLayer2Opt,
+        UnaryOperator<Object> constPoolLinker
 ) {
     public static final int DEFAULT_TIER1_THRESHOLD = 4;
     public static final int DEFAULT_MAX_PENDING_ASYNC_QUEUE = 1024;
@@ -38,12 +40,31 @@ public record RuntimeConfig(
             int statePoolMaxSize
     ) {
         this(abi, pipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
-                asyncCompileOpThreshold, verifyBytecodeOnCompile, maxPendingAsyncQueue, statePoolMaxSize, true);
+                asyncCompileOpThreshold, verifyBytecodeOnCompile, maxPendingAsyncQueue, statePoolMaxSize,
+                true, UnaryOperator.identity());
+    }
+
+    public RuntimeConfig(
+            RuntimeAbiSpec abi,
+            IrPassPipeline pipeline,
+            boolean enableSlotPromotion,
+            int splitBudgetBytes,
+            int tier1Threshold,
+            int asyncCompileOpThreshold,
+            boolean verifyBytecodeOnCompile,
+            int maxPendingAsyncQueue,
+            int statePoolMaxSize,
+            boolean enableLayer2Opt
+    ) {
+        this(abi, pipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
+                asyncCompileOpThreshold, verifyBytecodeOnCompile, maxPendingAsyncQueue, statePoolMaxSize,
+                enableLayer2Opt, UnaryOperator.identity());
     }
 
     public RuntimeConfig {
         Objects.requireNonNull(abi, "abi");
         Objects.requireNonNull(pipeline, "pipeline");
+        constPoolLinker = constPoolLinker == null ? UnaryOperator.identity() : constPoolLinker;
         splitBudgetBytes = Math.max(400, splitBudgetBytes);
         tier1Threshold = Math.max(1, tier1Threshold);
         asyncCompileOpThreshold = Math.max(0, asyncCompileOpThreshold);
@@ -70,6 +91,7 @@ public record RuntimeConfig(
         private int maxPendingAsyncQueue = DEFAULT_MAX_PENDING_ASYNC_QUEUE;
         private int statePoolMaxSize = DEFAULT_STATE_POOL_MAX_SIZE;
         private boolean enableLayer2Opt = true;
+        private UnaryOperator<Object> constPoolLinker = UnaryOperator.identity();
 
         private Builder(RuntimeAbiSpec abi) {
             this.abi = Objects.requireNonNull(abi, "abi");
@@ -84,12 +106,16 @@ public record RuntimeConfig(
         public Builder maxPendingAsyncQueue(int v) { this.maxPendingAsyncQueue = v; return this; }
         public Builder statePoolMaxSize(int v) { this.statePoolMaxSize = v; return this; }
         public Builder enableLayer2Opt(boolean v) { this.enableLayer2Opt = v; return this; }
+        public Builder constPoolLinker(UnaryOperator<Object> linker) {
+            this.constPoolLinker = Objects.requireNonNull(linker, "linker");
+            return this;
+        }
 
         public RuntimeConfig build() {
             return new RuntimeConfig(
                     abi, pipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
                     asyncCompileOpThreshold, verifyBytecodeOnCompile, maxPendingAsyncQueue, statePoolMaxSize,
-                    enableLayer2Opt);
+                    enableLayer2Opt, constPoolLinker);
         }
     }
 }

@@ -163,7 +163,11 @@ public final class ScoreRuntimeOps {
             Object selectorPlanObj,
             String objective
     ) {
-        if (level == null || objective == null || !(selectorPlanObj instanceof SelectorPlan)) return false;
+        if (level == null || objective == null
+                || !(selectorPlanObj instanceof SelectorRuntimeOps.CompiledSelector
+                    || selectorPlanObj instanceof SelectorPlan)) {
+            return false;
+        }
         List<Entity> entities = SelectorRuntimeOps.selectEntities(level, exec, x, y, z, selectorPlanObj, true);
         if (entities.size() != 1) return false;
         return hasEntityScore(level, entities.get(0), objective);
@@ -177,7 +181,11 @@ public final class ScoreRuntimeOps {
             Object selectorPlanObj,
             String objective
     ) {
-        if (level == null || objective == null || !(selectorPlanObj instanceof SelectorPlan)) return 0;
+        if (level == null || objective == null
+                || !(selectorPlanObj instanceof SelectorRuntimeOps.CompiledSelector
+                    || selectorPlanObj instanceof SelectorPlan)) {
+            return 0;
+        }
         List<Entity> entities = SelectorRuntimeOps.selectEntities(level, exec, x, y, z, selectorPlanObj, true);
         if (entities.size() != 1) return 0;
         return getEntityScore(level, entities.get(0), objective);
@@ -185,15 +193,19 @@ public final class ScoreRuntimeOps {
 
     private static ScoreHolder resolveSingleMcScoreHolder(
             ServerLevel level, Entity exec, double x, double y, double z,
-            com.mcfjit.ir.model.ScoreHolder holder
+            Object holderObj
     ) {
-        if (holder instanceof com.mcfjit.ir.model.ScoreHolder.Named n) {
+        if (holderObj instanceof SelectorRuntimeOps.LinkedSelectedScoreHolder linked) {
+            List<Entity> found = SelectorRuntimeOps.selectEntitiesCompiled(level, exec, x, y, z, linked.compiled(), false);
+            return found.size() == 1 ? found.get(0) : null;
+        }
+        if (holderObj instanceof com.mcfjit.ir.model.ScoreHolder.Named n) {
             return n.isWildcard() ? null : ServerRuntimeCaches.forLevel(level).holderForName(n.name());
         }
-        if (holder instanceof com.mcfjit.ir.model.ScoreHolder.SelfEntity) {
+        if (holderObj instanceof com.mcfjit.ir.model.ScoreHolder.SelfEntity) {
             return exec;
         }
-        if (holder instanceof com.mcfjit.ir.model.ScoreHolder.Selected sel) {
+        if (holderObj instanceof com.mcfjit.ir.model.ScoreHolder.Selected sel) {
             List<Entity> found = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, sel.selector(), false);
             return found.size() == 1 ? found.get(0) : null;
         }
@@ -208,11 +220,11 @@ public final class ScoreRuntimeOps {
             String objective,
             Object rangeObj
     ) {
-        if (level == null || !(holderObj instanceof com.mcfjit.ir.model.ScoreHolder holder)
+        if (level == null || holderObj == null
                 || objective == null || !(rangeObj instanceof ScoreRange range)) {
             return -1;
         }
-        ScoreHolder sh = resolveSingleMcScoreHolder(level, exec, x, y, z, holder);
+        ScoreHolder sh = resolveSingleMcScoreHolder(level, exec, x, y, z, holderObj);
         if (sh == null) return -1;
         ServerScoreboard sb = level.getScoreboard();
         Objective obj = getObjectiveCached(level, sb, objective);
@@ -233,17 +245,17 @@ public final class ScoreRuntimeOps {
             String rObjName
     ) {
         if (level == null
-                || !(lHolderObj instanceof com.mcfjit.ir.model.ScoreHolder lh) || lObjName == null
-                || !(rHolderObj instanceof com.mcfjit.ir.model.ScoreHolder rh) || rObjName == null
+                || lHolderObj == null || lObjName == null
+                || rHolderObj == null || rObjName == null
                 || cmpOrd < 0 || cmpOrd >= COMPARE_OP_VALUES.length) {
             return -1;
         }
-        ScoreHolder lSh = resolveSingleMcScoreHolder(level, exec, x, y, z, lh);
+        ScoreHolder lSh = resolveSingleMcScoreHolder(level, exec, x, y, z, lHolderObj);
         if (lSh == null) return -1;
         ServerScoreboard sb = level.getScoreboard();
         Objective lObj = getObjectiveCached(level, sb, lObjName);
         if (lObj == null) return -1;
-        ScoreHolder rSh = resolveSingleMcScoreHolder(level, exec, x, y, z, rh);
+        ScoreHolder rSh = resolveSingleMcScoreHolder(level, exec, x, y, z, rHolderObj);
         if (rSh == null) return -1;
         Objective rObj = getObjectiveCached(level, sb, rObjName);
         if (rObj == null) return -1;
@@ -547,12 +559,19 @@ public final class ScoreRuntimeOps {
             Object paramNamesObj
     ) {
         ServerScoreboard sb = level.getScoreboard();
-        com.mcfjit.ir.model.ScoreHolder irHolder = (com.mcfjit.ir.model.ScoreHolder) holderObj;
         Collection<ScoreHolder> targets;
-        if (irHolder instanceof com.mcfjit.ir.model.ScoreHolder.Named n && "*".equals(n.name())) {
-            targets = new ArrayList<>(sb.getTrackedPlayers());
+        if (holderObj instanceof SelectorRuntimeOps.LinkedSelectedScoreHolder linked) {
+            List<Entity> ents = SelectorRuntimeOps.selectEntitiesCompiled(level, exec, x, y, z, linked.compiled(), true);
+            List<ScoreHolder> out = new ArrayList<>(ents.size());
+            out.addAll(ents);
+            targets = out;
         } else {
-            targets = resolveScoreHolders(irHolder, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+            com.mcfjit.ir.model.ScoreHolder irHolder = (com.mcfjit.ir.model.ScoreHolder) holderObj;
+            if (irHolder instanceof com.mcfjit.ir.model.ScoreHolder.Named n && "*".equals(n.name())) {
+                targets = new ArrayList<>(sb.getTrackedPlayers());
+            } else {
+                targets = resolveScoreHolders(irHolder, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+            }
         }
         if (optObj != null && !optObj.isEmpty()) {
             Objective obj = getObjectiveCached(level, sb, optObj);

@@ -197,15 +197,30 @@ class EntityIndexTest {
         assertEquals(1, idx.rawTypeBucket(/*? if >=26.3 {*/ EntityTypes.PIG /*?} else {*/ /*EntityType.PIG*/ /*?}*/).size());
         assertNull(idx.rawTypeBucket(/*? if >=26.3 {*/ EntityTypes.ZOMBIE /*?} else {*/ /*EntityType.ZOMBIE*/ /*?}*/));
 
-        // rawTypeBuckets() exposes non-empty EntityType buckets for O(types) negated-type scans
-        var buckets = idx.rawTypeBuckets();
-        assertNotNull(buckets);
-        assertEquals(2, buckets.size());
-        assertEquals(11, buckets.get(/*? if >=26.3 {*/ EntityTypes.MARKER /*?} else {*/ /*EntityType.MARKER*/ /*?}*/).size());
-        assertEquals(1, buckets.get(/*? if >=26.3 {*/ EntityTypes.PIG /*?} else {*/ /*EntityType.PIG*/ /*?}*/).size());
+        // Encapsulated negated-type scans without exposing internal Map storage
+        List<Entity> nonMarkers = new ArrayList<>();
+        assertTrue(idx.forEachEntityExcludingTypes(
+                et -> et == /*? if >=26.3 {*/ EntityTypes.MARKER /*?} else {*/ /*EntityType.MARKER*/ /*?}*/,
+                true, e -> { nonMarkers.add(e); return true; }));
+        assertEquals(List.of(pig), nonMarkers);
+        // With 2 non-excluded types and requireSingleBucket=true -> returns false (fallback for arbitrary order)
+        assertFalse(idx.forEachEntityExcludingTypes(
+                et -> et == /*? if >=26.3 {*/ EntityTypes.ZOMBIE /*?} else {*/ /*EntityType.ZOMBIE*/ /*?}*/,
+                true, e -> true));
+        // With requireSingleBucket=false -> scans all non-excluded buckets
+        List<Entity> allNonZombies = new ArrayList<>();
+        assertTrue(idx.forEachEntityExcludingTypes(
+                et -> et == /*? if >=26.3 {*/ EntityTypes.ZOMBIE /*?} else {*/ /*EntityType.ZOMBIE*/ /*?}*/,
+                false, e -> { allNonZombies.add(e); return true; }));
+        assertEquals(12, allNonZombies.size());
+        // Count with early-exit cap
+        assertEquals(1, idx.countEntitiesExcludingTypes(
+                et -> et == /*? if >=26.3 {*/ EntityTypes.MARKER /*?} else {*/ /*EntityType.MARKER*/ /*?}*/, e -> true, 10));
+        assertEquals(3, idx.countEntitiesExcludingTypes(
+                et -> et == /*? if >=26.3 {*/ EntityTypes.ZOMBIE /*?} else {*/ /*EntityType.ZOMBIE*/ /*?}*/, e -> true, 3));
         idx.onEntityRemoved(pig);
-        assertEquals(1, idx.rawTypeBuckets().size());
-        assertFalse(idx.rawTypeBuckets().containsKey(/*? if >=26.3 {*/ EntityTypes.PIG /*?} else {*/ /*EntityType.PIG*/ /*?}*/));
+        assertEquals(0, idx.countEntitiesExcludingTypes(
+                et -> et == /*? if >=26.3 {*/ EntityTypes.MARKER /*?} else {*/ /*EntityType.MARKER*/ /*?}*/, e -> true, 10));
         idx.onEntityAdded(pig);
 
         // type=#tag lookup via smallestCandidateBucket(null, positiveTypeTags, requiredTags)

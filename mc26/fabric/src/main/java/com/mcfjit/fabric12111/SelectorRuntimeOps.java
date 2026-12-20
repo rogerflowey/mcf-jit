@@ -35,6 +35,7 @@ import net.minecraft.world.level.GameType;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.PlayerTeam;
 import net.minecraft.world.scores.ReadOnlyScoreInfo;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.*;
 import java.util.function.Predicate;
@@ -43,29 +44,54 @@ import java.util.function.Predicate;
  * Domain-partitioned {@link com.mcfjit.jit.abi.BridgeDomain#SELECTOR} runtime bridge for MC 26.x (ADR-4 &amp; ADR-7).
  * <p>
  * Owns compiled fast-path entity selectors, entity relation traversal, entity counting/presence checks,
- * and strictly bounded LRU selector/UUID caches (with ZERO mutable fields on {@link SelectorPlan} IR objects).
+ * link-time {@link com.mcfjit.ir.model.ConstPool} selector binding, and server-scoped bounded LRU
+ * selector/UUID caches (with ZERO mutable fields on {@link SelectorPlan} IR objects).
  */
 public final class SelectorRuntimeOps {
 
     private static final EntityType<?>[] EMPTY_ENTITY_TYPES = new EntityType<?>[0];
 
-    // Strictly bounded LRU caches + lock-free direct-mapped fast cache (ADR-7: zero unbounded maps, zero IR AST mutation!)
-    private static final int FAST_SELECTOR_CAP = 512;
-    private static final int FAST_SELECTOR_MASK = FAST_SELECTOR_CAP - 1;
-    private record FastSelectorEntry(SelectorPlan plan, CompiledSelector compiled) {}
-    private static final FastSelectorEntry[] FAST_SELECTORS = new FastSelectorEntry[FAST_SELECTOR_CAP];
+    /** Server-scoped bounded LRU caches owned by {@link ServerJitManager} (ADR-7). */
+    static final class ServerSelectorCaches {
+        final BoundedLruCache<SelectorPlan, CompiledSelector> selectors = new BoundedLruCache<>(4096);
+        final BoundedLruCache<String, Optional<UUID>> uuidParse = new BoundedLruCache<>(4096);
 
-    private static final BoundedLruCache<SelectorPlan, CompiledSelector> SELECTOR_CACHE = new BoundedLruCache<>(4096);
-    private static final BoundedLruCache<String, Optional<UUID>> UUID_PARSE_CACHE = new BoundedLruCache<>(4096);
+        void clear() {
+            selectors.clear();
+            uuidParse.clear();
+        }
+    }
+
+    /** Fallback caches used only in headless/null-server unit tests. */
+    private static final ServerSelectorCaches HEADLESS_FALLBACK = new ServerSelectorCaches();
+
+    static ServerSelectorCaches createServerCaches() {
+        return new ServerSelectorCaches();
+    }
+
+    static ServerSelectorCaches cachesFor(@Nullable ServerLevel level) {
+        if (level != null) {
+            net.minecraft.server.MinecraftServer server = level.getServer();
+            if (server != null) {
+                ServerJitManager mgr = ServerJitManager.getIfPresent(server);
+                if (mgr != null) return mgr.selectorCaches();
+            }
+        }
+        return HEADLESS_FALLBACK;
+    }
 
     private record FastNbtFilter(boolean negated, Predicate<Entity> predicate) {}
+
+    /** Link-time bound {@link com.mcfjit.ir.model.ScoreHolder.Selected} stored directly in hidden-class {@code classData}. */
+    record LinkedSelectedScoreHolder(CompiledSelector compiled) {}
+
+    /** Link-time bound {@link EntityRef.SingleSelector} stored directly in hidden-class {@code classData}. */
+    record LinkedSingleSelectorRef(CompiledSelector compiled) {}
 
     private SelectorRuntimeOps() {}
 
     public static void clearCaches() {
-        Arrays.fill(FAST_SELECTORS, null);
-        SELECTOR_CACHE.clear();
-        UUID_PARSE_CACHE.clear();
+        HEADLESS_FALLBACK.clear();
     }
 
     static final class CompiledSelector {
@@ -105,6 +131,7 @@ public final class SelectorRuntimeOps {
         final List<FastNbtFilter> nbtFilters;
         final List<PredicateRuntimeBridge.SelectorPredicateFilter> predicateFilters;
         final EntitySelector vanillaSelector;
+        final Predicate<EntityType<?>> typeExcludedPredicate = this::isTypeExcluded;
         private volatile EntityType<?>[] primaryTypeTagMembers;
 
         CompiledSelector(SelectorPlan plan, boolean fastPath, boolean worldLimited,
@@ -196,15 +223,39 @@ public final class SelectorRuntimeOps {
     }
 
     static CompiledSelector compileSelector(SelectorPlan plan) {
-        int h = plan.hashCode();
-        int slot = (h ^ (h >>> 16)) & FAST_SELECTOR_MASK;
-        FastSelectorEntry entry = FAST_SELECTORS[slot];
-        if (entry != null && entry.plan == plan) {
-            return entry.compiled;
+        return compileSelector(HEADLESS_FALLBACK, plan);
+    }
+
+    static CompiledSelector compileSelector(@Nullable ServerLevel level, SelectorPlan plan) {
+        return compileSelector(cachesFor(level), plan);
+    }
+
+    static CompiledSelector compileSelector(ServerSelectorCaches caches, SelectorPlan plan) {
+        CompiledSelector cached = caches.selectors.get(plan);
+        if (cached != null) return cached;
+        return caches.selectors.computeIfAbsent(plan, SelectorRuntimeOps::buildCompiledSelector);
+    }
+
+    /**
+     * Link-time {@link com.mcfjit.ir.model.ConstPool} mapper pre-compiling selector descriptors into
+     * immutable {@link CompiledSelector} instances embedded directly in hidden-class {@code classData}.
+     */
+    static Object linkConstPoolEntry(ServerSelectorCaches caches, Object entry) {
+        if (entry instanceof SelectorPlan plan) {
+            return compileSelector(caches, plan);
         }
-        CompiledSelector cs = SELECTOR_CACHE.computeIfAbsent(plan, SelectorRuntimeOps::buildCompiledSelector);
-        FAST_SELECTORS[slot] = new FastSelectorEntry(plan, cs);
-        return cs;
+        if (entry instanceof com.mcfjit.ir.model.ScoreHolder.Selected sel) {
+            return new LinkedSelectedScoreHolder(compileSelector(caches, sel.selector()));
+        }
+        if (entry instanceof EntityRef.SingleSelector ss) {
+            return new LinkedSingleSelectorRef(compileSelector(caches, ss.selector()));
+        }
+        return entry;
+    }
+
+    static CompiledSelector resolveCompiledSelector(ServerLevel level, Object selectorObj) {
+        if (selectorObj instanceof CompiledSelector cs) return cs;
+        return compileSelector(level, (SelectorPlan) selectorObj);
     }
 
     private static int gamemodeBitForName(String name) {
@@ -701,7 +752,7 @@ public final class SelectorRuntimeOps {
             Object selectorPlanObj,
             boolean snapshot
     ) {
-        return selectEntitiesTyped(level, exec, x, y, z, (SelectorPlan) selectorPlanObj, snapshot);
+        return selectEntitiesCompiled(level, exec, x, y, z, resolveCompiledSelector(level, selectorPlanObj), snapshot);
     }
 
     static List<Entity> selectEntitiesTyped(
@@ -711,7 +762,17 @@ public final class SelectorRuntimeOps {
             SelectorPlan plan,
             boolean snapshot
     ) {
-        CompiledSelector cs = compileSelector(plan);
+        return selectEntitiesCompiled(level, exec, x, y, z, compileSelector(level, plan), snapshot);
+    }
+
+    static List<Entity> selectEntitiesCompiled(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            CompiledSelector cs,
+            boolean snapshot
+    ) {
+        SelectorPlan plan = cs.plan;
         if (!cs.fastPath) {
             if (cs.vanillaSelector == null) return List.of();
             try {
@@ -832,43 +893,13 @@ public final class SelectorRuntimeOps {
                         }
                     }
                 } else if (!cs.excludedTypes.isEmpty() || !cs.excludedTypeTags.isEmpty()) {
-                    Map<EntityType<?>, ? extends Collection<Entity>> buckets = idx.rawTypeBuckets();
-                    if (buckets != null) {
-                        if (cs.plan.sort() != SelectorPlan.SelectorSort.ARBITRARY) {
-                            handledByIndex = true;
-                            for (var entry : buckets.entrySet()) {
-                                if (cs.isTypeExcluded(entry.getKey())) continue;
-                                for (Entity e : entry.getValue()) {
-                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
-                                        out.add(e);
-                                    }
-                                }
-                            }
-                        } else {
-                            Collection<Entity> singleBucket = null;
-                            int nonExcluded = 0;
-                            for (var entry : buckets.entrySet()) {
-                                if (!cs.isTypeExcluded(entry.getKey())) {
-                                    nonExcluded++;
-                                    if (nonExcluded == 1) {
-                                        singleBucket = entry.getValue();
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            }
-                            if (nonExcluded == 0) {
-                                handledByIndex = true;
-                            } else if (nonExcluded == 1) {
-                                handledByIndex = true;
-                                for (Entity e : singleBucket) {
-                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
-                                        out.add(e);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    handledByIndex = idx.forEachEntityExcludingTypes(
+                            cs.typeExcludedPredicate,
+                            cs.plan.sort() == SelectorPlan.SelectorSort.ARBITRARY,
+                            e -> {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) out.add(e);
+                                return true;
+                            });
                 }
             }
         }
@@ -956,17 +987,14 @@ public final class SelectorRuntimeOps {
                         }
                     }
                 } else if (!cs.excludedTypes.isEmpty() || !cs.excludedTypeTags.isEmpty()) {
-                    Map<EntityType<?>, ? extends Collection<Entity>> buckets = idx.rawTypeBuckets();
-                    if (buckets != null) {
+                    int counted = idx.countEntitiesExcludingTypes(
+                            cs.typeExcludedPredicate,
+                            e -> e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs),
+                            remainingCap);
+                    if (counted >= 0) {
                         handledByIndex = true;
-                        for (var entry : buckets.entrySet()) {
-                            if (cs.isTypeExcluded(entry.getKey())) continue;
-                            for (Entity e : entry.getValue()) {
-                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
-                                    if (++found >= remainingCap) return found;
-                                }
-                            }
-                        }
+                        found = counted;
+                        if (found >= remainingCap) return found;
                     }
                 }
             }
@@ -1133,10 +1161,10 @@ public final class SelectorRuntimeOps {
             double x, double y, double z,
             Object selectorPlanObj
     ) {
-        SelectorPlan plan = (SelectorPlan) selectorPlanObj;
-        CompiledSelector cs = compileSelector(plan);
+        CompiledSelector cs = resolveCompiledSelector(level, selectorPlanObj);
+        SelectorPlan plan = cs.plan;
         if (!cs.fastPath || !cs.predicateFilters.isEmpty()) {
-            return !selectEntitiesTyped(level, exec, x, y, z, plan, false).isEmpty();
+            return !selectEntitiesCompiled(level, exec, x, y, z, cs, false).isEmpty();
         }
         Integer limit = plan.limit();
         if (limit != null && limit <= 0) return false;
@@ -1178,10 +1206,10 @@ public final class SelectorRuntimeOps {
             double x, double y, double z,
             Object selectorPlanObj
     ) {
-        SelectorPlan plan = (SelectorPlan) selectorPlanObj;
-        CompiledSelector cs = compileSelector(plan);
+        CompiledSelector cs = resolveCompiledSelector(level, selectorPlanObj);
+        SelectorPlan plan = cs.plan;
         if (!cs.fastPath || !cs.predicateFilters.isEmpty()) {
-            return selectEntitiesTyped(level, exec, x, y, z, plan, false).size();
+            return selectEntitiesCompiled(level, exec, x, y, z, cs, false).size();
         }
         Integer limit = plan.limit();
         int cap = (limit != null) ? Math.max(0, limit) : Integer.MAX_VALUE;
@@ -1227,15 +1255,23 @@ public final class SelectorRuntimeOps {
             double x, double y, double z,
             Object selectorPlanObj
     ) {
-        SelectorPlan plan = (SelectorPlan) selectorPlanObj;
-        CompiledSelector cs = compileSelector(plan);
+        return selectSingleEntityCompiled(level, exec, x, y, z, resolveCompiledSelector(level, selectorPlanObj));
+    }
+
+    static Entity selectSingleEntityCompiled(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            CompiledSelector cs
+    ) {
+        SelectorPlan plan = cs.plan;
         if (cs.fastPath && plan.base() == SelectorPlan.SelectorBase.SELF) {
             double ox = cs.hasSelX ? cs.selX : x;
             double oy = cs.hasSelY ? cs.selY : y;
             double oz = cs.hasSelZ ? cs.selZ : z;
             return (exec != null && matchesFast(level, exec, ox, oy, oz, cs)) ? exec : null;
         }
-        List<Entity> list = selectEntitiesTyped(level, exec, x, y, z, plan, false);
+        List<Entity> list = selectEntitiesCompiled(level, exec, x, y, z, cs, false);
         return list.isEmpty() ? null : list.get(0);
     }
 
@@ -1248,7 +1284,41 @@ public final class SelectorRuntimeOps {
             Object[] macroArgs,
             Object paramNamesObj
     ) {
-        return resolveEntityRef((EntityRef) entityRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        return resolveEntityRefObj(entityRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+    }
+
+    static Entity resolveEntityRefObj(
+            Object entityRefObj,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object[] macroArgs,
+            List<String> paramNames
+    ) {
+        if (entityRefObj instanceof LinkedSingleSelectorRef linked) {
+            return selectSingleEntityCompiled(level, exec, x, y, z, linked.compiled());
+        }
+        if (entityRefObj instanceof EntityRef ref) {
+            return resolveEntityRef(ref, level, exec, x, y, z, macroArgs, paramNames);
+        }
+        return null;
+    }
+
+    static List<Entity> resolveEntitiesObj(
+            Object entityRefObj,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object[] macroArgs,
+            List<String> paramNames
+    ) {
+        if (entityRefObj instanceof LinkedSingleSelectorRef linked) {
+            return selectEntitiesCompiled(level, exec, x, y, z, linked.compiled(), true);
+        }
+        if (entityRefObj instanceof EntityRef ref) {
+            return resolveEntities(ref, level, exec, x, y, z, macroArgs, paramNames);
+        }
+        return List.of();
     }
 
     @SuppressWarnings("rawtypes")
@@ -1335,7 +1405,7 @@ public final class SelectorRuntimeOps {
     static Entity findByNameOrUuid(ServerLevel level, String nameOrUuid) {
         if (nameOrUuid == null || nameOrUuid.isEmpty()) return null;
         if (nameOrUuid.indexOf('-') > 0) {
-            Optional<UUID> optUuid = UUID_PARSE_CACHE.computeIfAbsent(nameOrUuid, s -> {
+            Optional<UUID> optUuid = cachesFor(level).uuidParse.computeIfAbsent(nameOrUuid, s -> {
                 try {
                     return Optional.of(UUID.fromString(s));
                 } catch (IllegalArgumentException e) {

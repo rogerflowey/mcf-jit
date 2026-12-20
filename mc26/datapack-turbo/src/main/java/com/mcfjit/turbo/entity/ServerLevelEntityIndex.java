@@ -298,9 +298,59 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
     }
 
     @Override
-    @Nullable
-    public Map<EntityType<?>, ? extends Collection<Entity>> rawTypeBuckets() {
-        return active ? byType : null;
+    public boolean forEachEntityExcludingTypes(
+            java.util.function.Predicate<EntityType<?>> typeExcluded,
+            boolean requireSingleBucket,
+            java.util.function.Predicate<Entity> visitor
+    ) {
+        if (!active) return false;
+        if (requireSingleBucket) {
+            LinkedHashSet<Entity> singleBucket = null;
+            int nonExcluded = 0;
+            for (var entry : byType.entrySet()) {
+                if (!typeExcluded.test(entry.getKey())) {
+                    nonExcluded++;
+                    if (nonExcluded == 1) {
+                        singleBucket = entry.getValue();
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            if (nonExcluded == 1) {
+                for (Entity e : singleBucket) {
+                    if (!visitor.test(e)) break;
+                }
+            }
+            return true;
+        }
+        for (var entry : byType.entrySet()) {
+            if (typeExcluded.test(entry.getKey())) continue;
+            for (Entity e : entry.getValue()) {
+                if (!visitor.test(e)) return true;
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public int countEntitiesExcludingTypes(
+            java.util.function.Predicate<EntityType<?>> typeExcluded,
+            java.util.function.Predicate<Entity> matcher,
+            int limit
+    ) {
+        if (!active) return -1;
+        if (limit <= 0) return 0;
+        int found = 0;
+        for (var entry : byType.entrySet()) {
+            if (typeExcluded.test(entry.getKey())) continue;
+            for (Entity e : entry.getValue()) {
+                if (matcher.test(e) && ++found >= limit) {
+                    return found;
+                }
+            }
+        }
+        return found;
     }
 
     @Override

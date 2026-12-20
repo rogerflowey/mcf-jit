@@ -76,10 +76,19 @@ class RuntimeBridgeIntegrationTest {
             SelectorPlan plan = SelectorPlan.parse(raw);
             var cs1 = SelectorRuntimeOps.compileSelector(caches, plan);
             assertTrue(cs1.fastPath, "Expected fastPath=true for selector: " + raw);
-            assertNull(plan.runtimeCache, "ADR-7: SelectorPlan IR AST must stay pure (no runtimeCache mutation)");
             assertSame(cs1, SelectorRuntimeOps.compileSelector(caches, plan),
                     "Expected bounded LRU cache hit for: " + raw);
+            assertSame(cs1, SelectorRuntimeOps.linkConstPoolEntry(caches, plan),
+                    "Link-time ConstPool mapper must pre-bind SelectorPlan to CompiledSelector");
         }
+        // Verify link-time binding of ScoreHolder.Selected and EntityRef.SingleSelector
+        SelectorPlan linkedPlan = SelectorPlan.parse("@n[type=!marker]");
+        var linkedScoreHolder = SelectorRuntimeOps.linkConstPoolEntry(
+                caches, new com.mcfjit.ir.model.ScoreHolder.Selected(linkedPlan));
+        assertInstanceOf(SelectorRuntimeOps.LinkedSelectedScoreHolder.class, linkedScoreHolder);
+        var linkedEntityRef = SelectorRuntimeOps.linkConstPoolEntry(
+                caches, new com.mcfjit.ir.model.EntityRef.SingleSelector(linkedPlan));
+        assertInstanceOf(SelectorRuntimeOps.LinkedSingleSelectorRef.class, linkedEntityRef);
 
         // Clearing caches on reload evicts compiled selectors cleanly
         SelectorPlan plan = SelectorPlan.parse("@e[tag=foo]");

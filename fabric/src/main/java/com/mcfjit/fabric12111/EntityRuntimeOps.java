@@ -100,8 +100,8 @@ public final class EntityRuntimeOps {
             Object[] macroArgs,
             Object paramNamesObj
     ) {
-        Entity target = SelectorRuntimeOps.resolveEntityRef(
-                (EntityRef) targetRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        Entity target = SelectorRuntimeOps.resolveEntityRefObj(
+                targetRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
         if (target == null) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -202,8 +202,8 @@ public final class EntityRuntimeOps {
             Object paramNamesObj
     ) {
         List<String> paramNames = (List<String>) paramNamesObj;
-        Entity target = SelectorRuntimeOps.resolveEntityRef(
-                (EntityRef) targetRefObj, level, exec, x, y, z, macroArgs, paramNames);
+        Entity target = SelectorRuntimeOps.resolveEntityRefObj(
+                targetRefObj, level, exec, x, y, z, macroArgs, paramNames);
         if (target == null) return;
         Object val = NbtRuntimeOps.evalExpr((Expr) exprObj, level, exec, x, y, z, macroArgs, paramNames);
         applyEntityFieldWrite(level, target, (EntityFieldId) fieldIdObj, val);
@@ -412,66 +412,16 @@ public final class EntityRuntimeOps {
     }
 
     static void applyPostTeleportState(Entity target) {
-        applyPostTeleportState(null, null, target);
-    }
-
-    static void applyPostTeleportState(JitExecState state, ServerLevel level, Entity target) {
         if (!(target instanceof LivingEntity le) || !le.isFallFlying()) {
             Vec3 dm = target.getDeltaMovement();
             if (dm.y != 0.0) {
                 target.setDeltaMovement(dm.x, 0.0, dm.z);
             }
-            if (!canSkipRedundantMarkerOnGround(state, level, target)) {
-                target.setOnGround(true);
-            }
+            target.setOnGround(true);
         }
         if (target instanceof PathfinderMob mob) {
             mob.getNavigation().stop();
         }
-    }
-
-    /**
-     * Exact fast-path for already-on-ground {@link net.minecraft.world.entity.Marker} entities whose
-     * zero-width bounding box cannot intersect any non-full VoxelShape ({@code Shapes.create} returns
-     * {@code Shapes.empty()}) and whose 1-2 candidate full-block positions are air (or lie on exact
-     * integer planes where strict {@code AABB.intersects} is false). Preserves {@code onGround},
-     * {@code mainSupportingBlockPos}, and {@code stepping_on} predicates 100% bit-identically to Vanilla
-     * while avoiding a 27-block {@code BlockCollisions} scan on every projectile tick.
-     */
-    private static boolean canSkipRedundantMarkerOnGround(JitExecState state, ServerLevel level, Entity target) {
-        if (!(target instanceof net.minecraft.world.entity.Marker)
-                || !target.onGround()
-                || target.mainSupportingBlockPos == null
-                || target.mainSupportingBlockPos.isPresent()
-                || level == null
-                || target.level() != level) {
-            return false;
-        }
-        net.minecraft.world.phys.AABB box = target.getBoundingBox();
-        if (box.getXsize() >= 1.0E-7 || box.getZsize() >= 1.0E-7) {
-            return false;
-        }
-        double px = box.minX;
-        double pz = box.minZ;
-        int bx = Mth.floor(px);
-        int bz = Mth.floor(pz);
-        if (px == bx || pz == bz) {
-            return true;
-        }
-        double py = box.minY;
-        int by1 = Mth.floor(py - 1.0E-6);
-        net.minecraft.world.level.block.state.BlockState bs1 =
-                BlockRuntimeOps.getBlockStateCached(state, level, bx, by1, bz);
-        if (bs1 == null || !bs1.isAir()) {
-            return false;
-        }
-        int by2 = Mth.floor(py);
-        if (by2 != by1 && py > by2) {
-            net.minecraft.world.level.block.state.BlockState bs2 =
-                    BlockRuntimeOps.getBlockStateCached(state, level, bx, by2, bz);
-            return bs2 != null && bs2.isAir();
-        }
-        return true;
     }
 
     public static void teleportEntity(
@@ -484,8 +434,8 @@ public final class EntityRuntimeOps {
             float tyaw, float tpitch,
             boolean hasRot
     ) {
-        Entity target = SelectorRuntimeOps.resolveEntityRef(
-                (EntityRef) targetRefObj, level, exec, x, y, z, null, List.of());
+        Entity target = SelectorRuntimeOps.resolveEntityRefObj(
+                targetRefObj, level, exec, x, y, z, null, List.of());
         if (target == null) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -520,7 +470,7 @@ public final class EntityRuntimeOps {
                 }
             }
         }
-        applyPostTeleportState(state, level, target);
+        applyPostTeleportState(target);
         state.lastSuccess = true;
         state.lastResult = 1;
     }
@@ -531,8 +481,8 @@ public final class EntityRuntimeOps {
             Object srcRefObj, Object dstRefObj, Object[] macroArgs, Object paramNamesObj
     ) {
         List<String> params = (List<String>) paramNamesObj;
-        List<Entity> srcs = resolveEntities((EntityRef) srcRefObj, level, exec, x, y, z, macroArgs, params);
-        Entity dst = SelectorRuntimeOps.resolveEntityRef((EntityRef) dstRefObj, level, exec, x, y, z, macroArgs, params);
+        List<Entity> srcs = SelectorRuntimeOps.resolveEntitiesObj(srcRefObj, level, exec, x, y, z, macroArgs, params);
+        Entity dst = SelectorRuntimeOps.resolveEntityRefObj(dstRefObj, level, exec, x, y, z, macroArgs, params);
         if (srcs.isEmpty() || dst == null || !(dst.level() instanceof ServerLevel dstLevel)) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -556,7 +506,7 @@ public final class EntityRuntimeOps {
                 s.setXRot(pitch);
                 s.setYHeadRot(yaw);
             }
-            applyPostTeleportState(state, dstLevel, s);
+            applyPostTeleportState(s);
         }
         state.lastSuccess = true;
         state.lastResult = srcs.size();
@@ -570,10 +520,10 @@ public final class EntityRuntimeOps {
             double fx, double fy, double fz, Object[] macroArgs, Object paramNamesObj
     ) {
         List<String> params = (List<String>) paramNamesObj;
-        List<Entity> srcs = resolveEntities((EntityRef) srcRefObj, level, exec, x, y, z, macroArgs, params);
+        List<Entity> srcs = SelectorRuntimeOps.resolveEntitiesObj(srcRefObj, level, exec, x, y, z, macroArgs, params);
         Entity faceEnt = null;
         if (isEnt) {
-            faceEnt = SelectorRuntimeOps.resolveEntityRef((EntityRef) faceRefObj, level, exec, x, y, z, macroArgs, params);
+            faceEnt = SelectorRuntimeOps.resolveEntityRefObj(faceRefObj, level, exec, x, y, z, macroArgs, params);
             if (faceEnt == null) {
                 state.lastSuccess = false;
                 state.lastResult = 0;
@@ -606,7 +556,7 @@ public final class EntityRuntimeOps {
             } else {
                 s.lookAt(srcAnchor, targetVec);
             }
-            applyPostTeleportState(state, level, s);
+            applyPostTeleportState(s);
         }
         state.lastSuccess = true;
         state.lastResult = srcs.size();
@@ -714,8 +664,8 @@ public final class EntityRuntimeOps {
             Object[] macroArgs,
             Object paramNamesObj
     ) {
-        Entity target = SelectorRuntimeOps.resolveEntityRef(
-                (EntityRef) targetRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        Entity target = SelectorRuntimeOps.resolveEntityRefObj(
+                targetRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
         if (target == null) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -769,10 +719,10 @@ public final class EntityRuntimeOps {
             double fx, double fy, double fz, Object[] macroArgs, Object paramNamesObj
     ) {
         List<String> params = (List<String>) paramNamesObj;
-        Entity target = SelectorRuntimeOps.resolveEntityRef((EntityRef) refObj, level, exec, x, y, z, macroArgs, params);
+        Entity target = SelectorRuntimeOps.resolveEntityRefObj(refObj, level, exec, x, y, z, macroArgs, params);
         Entity faceEnt = null;
         if (isEnt) {
-            faceEnt = SelectorRuntimeOps.resolveEntityRef((EntityRef) faceRefObj, level, exec, x, y, z, macroArgs, params);
+            faceEnt = SelectorRuntimeOps.resolveEntityRefObj(faceRefObj, level, exec, x, y, z, macroArgs, params);
             if (faceEnt == null) {
                 state.lastSuccess = false;
                 state.lastResult = 0;
@@ -808,8 +758,8 @@ public final class EntityRuntimeOps {
             Object[] macroArgs,
             Object paramNamesObj
     ) {
-        List<Entity> targets = resolveEntities(
-                (EntityRef) targetRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        List<Entity> targets = SelectorRuntimeOps.resolveEntitiesObj(
+                targetRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
         int count = targets.size();
         for (int i = 0; i < count; i++) {
             //? if >=1.21.2 {
@@ -831,7 +781,7 @@ public final class EntityRuntimeOps {
             String tag,
             boolean add
     ) {
-        List<Entity> targets = resolveEntities((EntityRef) targetRefObj, level, exec, x, y, z, null, List.of());
+        List<Entity> targets = SelectorRuntimeOps.resolveEntitiesObj(targetRefObj, level, exec, x, y, z, null, List.of());
         int changed = 0;
         for (int i = 0; i < targets.size(); i++) {
             Entity e = targets.get(i);
@@ -849,8 +799,8 @@ public final class EntityRuntimeOps {
             Object targetRefObj,
             Object pathObj
     ) {
-        Entity e = SelectorRuntimeOps.resolveEntityRef(
-                (EntityRef) targetRefObj, level, exec, x, y, z, null, List.of());
+        Entity e = SelectorRuntimeOps.resolveEntityRefObj(
+                targetRefObj, level, exec, x, y, z, null, List.of());
         if (e == null) return false;
         CompiledPath path = (CompiledPath) pathObj;
         Boolean fast = NbtRuntimeOps.tryFastEntityDataExists(e, path);
@@ -866,19 +816,27 @@ public final class EntityRuntimeOps {
             Object entityRefObj,
             Object compiledPathObj
     ) {
-        if (!(entityRefObj instanceof EntityRef ref) || !(compiledPathObj instanceof CompiledPath path)) {
+        if (!(compiledPathObj instanceof CompiledPath path)) {
             return -1;
         }
         Entity e;
-        if (ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal) {
-            e = exec;
-        } else if (ref instanceof EntityRef.SingleSelector ss) {
+        if (entityRefObj instanceof SelectorRuntimeOps.LinkedSingleSelectorRef linked) {
             if (level == null) return -1;
-            List<Entity> list = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, ss.selector(), false);
+            List<Entity> list = SelectorRuntimeOps.selectEntitiesCompiled(level, exec, x, y, z, linked.compiled(), false);
             e = list.size() == 1 ? list.get(0) : null;
+        } else if (entityRefObj instanceof EntityRef ref) {
+            if (ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal) {
+                e = exec;
+            } else if (ref instanceof EntityRef.SingleSelector ss) {
+                if (level == null) return -1;
+                List<Entity> list = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, ss.selector(), false);
+                e = list.size() == 1 ? list.get(0) : null;
+            } else {
+                if (level == null) return -1;
+                e = SelectorRuntimeOps.resolveEntityRef(ref, level, exec, x, y, z, null, List.of());
+            }
         } else {
-            if (level == null) return -1;
-            e = SelectorRuntimeOps.resolveEntityRef(ref, level, exec, x, y, z, null, List.of());
+            return -1;
         }
         if (e == null) return -1;
         Boolean fast = NbtRuntimeOps.tryFastEntityDataExists(e, path);
@@ -904,15 +862,20 @@ public final class EntityRuntimeOps {
         Predicate<ItemStack> pred = resolveItemPredicate(level, itemPredRaw);
         if (pred == null) return -1;
 
-        EntityRef ref = (EntityRef) targetRefObj;
         List<Entity> targets;
-        if (ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal) {
-            targets = exec == null ? List.of() : List.of(exec);
-        } else if (ref instanceof EntityRef.SingleSelector ss) {
-            targets = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, ss.selector(), false);
+        if (targetRefObj instanceof SelectorRuntimeOps.LinkedSingleSelectorRef linked) {
+            targets = SelectorRuntimeOps.selectEntitiesCompiled(level, exec, x, y, z, linked.compiled(), false);
+        } else if (targetRefObj instanceof EntityRef ref) {
+            if (ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal) {
+                targets = exec == null ? List.of() : List.of(exec);
+            } else if (ref instanceof EntityRef.SingleSelector ss) {
+                targets = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, ss.selector(), false);
+            } else {
+                Entity e = SelectorRuntimeOps.resolveEntityRef(ref, level, exec, x, y, z, null, List.of());
+                targets = e == null ? List.of() : List.of(e);
+            }
         } else {
-            Entity e = SelectorRuntimeOps.resolveEntityRef(ref, level, exec, x, y, z, null, List.of());
-            targets = e == null ? List.of() : List.of(e);
+            return -1;
         }
         if (targets.isEmpty()) return -1;
 
@@ -942,7 +905,7 @@ public final class EntityRuntimeOps {
             Optional<ItemInput> optItem = parseItemCached(level, itemSpec);
             if (slotRange != null && slotRange.size() == 1 && optItem.isPresent()) {
                 int slotId = slotRange.slots().getInt(0);
-                List<Entity> targets = resolveEntities((EntityRef) refObj, level, exec, x, y, z, null, List.of());
+                List<Entity> targets = SelectorRuntimeOps.resolveEntitiesObj(refObj, level, exec, x, y, z, null, List.of());
                 int changed = 0;
                 try {
                     for (int i = 0; i < targets.size(); i++) {
@@ -989,19 +952,5 @@ public final class EntityRuntimeOps {
             }
         });
         return opt != null ? opt : Optional.empty();
-    }
-
-    private static List<Entity> resolveEntities(
-            EntityRef ref, ServerLevel level, Entity exec,
-            double x, double y, double z, Object[] macroArgs, List<String> paramNames
-    ) {
-        if (ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal) {
-            return exec == null ? List.of() : List.of(exec);
-        }
-        if (ref instanceof EntityRef.SingleSelector ss) {
-            return SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, ss.selector(), true);
-        }
-        Entity e = SelectorRuntimeOps.resolveEntityRef(ref, level, exec, x, y, z, macroArgs, paramNames);
-        return e == null ? List.of() : List.of(e);
     }
 }

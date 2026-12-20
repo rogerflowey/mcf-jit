@@ -7,6 +7,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.UnaryOperator;
 
 /**
  * Per-function immutable constant pool table.
@@ -46,6 +47,27 @@ public final class ConstPool {
 
     public List<Object> asClassDataList() {
         return Collections.unmodifiableList(Arrays.asList(Arrays.copyOf(entries, entries.length)));
+    }
+
+    /**
+     * Returns a new {@link ConstPool} produced by applying {@code mapper} to each non-null entry
+     * (or {@code this} if no entry changed). Used at JIT link time to pre-bind generation-scoped
+     * runtime objects (e.g. compiled selectors) directly into hidden-class {@code classData}.
+     */
+    public ConstPool map(UnaryOperator<Object> mapper) {
+        Objects.requireNonNull(mapper, "mapper");
+        if (entries.length == 0) return this;
+        Object[] mapped = new Object[entries.length];
+        boolean changed = false;
+        for (int i = 0; i < entries.length; i++) {
+            Object orig = entries[i];
+            Object next = orig == null ? null : mapper.apply(orig);
+            mapped[i] = next;
+            if (next != orig) {
+                changed = true;
+            }
+        }
+        return changed ? new ConstPool(mapped) : this;
     }
 
     public Builder toBuilder() {
