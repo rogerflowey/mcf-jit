@@ -8,6 +8,7 @@ import com.mcfjit.ir.model.ScoreSlot;
 import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.ir.model.StateLoc;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.runtime.ScoreSlotTable;
 import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Mth;
@@ -26,7 +27,7 @@ import java.util.List;
 /**
  * {@link com.mcfjit.jit.abi.BridgeDomain#SCORE} static runtime bridge (ADR-4 &amp; ADR-7).
  * <p>
- * Backed by server-scoped {@link ServerRuntimeCaches.ScoreSlotCache} with O(1) generation-validated
+ * Backed by server-scoped {@link ScoreSlotTable} with O(1) generation-validated
  * direct {@link Score} handle access and full stale-reference cleanup on invalidation.
  */
 public final class ScoreRuntimeOps {
@@ -40,19 +41,19 @@ public final class ScoreRuntimeOps {
         ServerScoreboard sb = level.getScoreboard();
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
         if (sb instanceof CachedServerScoreboard csb) {
-            ServerRuntimeCaches.ScoreSlotCache cache = caches.scoreCache();
+            ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache = caches.scoreCache();
             cache.ensureValid(sb, csb.mcfjit$getGeneration());
             int idx = cache.findSlot(holder, objective);
             if (idx >= 0) {
-                return cache.scores[idx].value();
+                return cache.scoreAt(idx).value();
             }
-            Objective obj = cache.getObjectiveFast(sb, objective);
+            Objective obj = cache.getObjectiveFast(sb, objective, ServerScoreboard::getObjective);
             if (obj == null) return 0;
             ScoreHolder sh = caches.holderForName(holder);
             ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(sh, obj);
             if (info == null) return 0;
             if (info instanceof Score score) {
-                cache.put(holder, objective, sh, obj, score, csb.mcfjit$isTracked(obj));
+                cache.put(holder, objective, sh, obj, score, csb.mcfjit$isTracked(obj), obj.getCriteria().isReadOnly());
             }
             return info.value();
         }
@@ -66,18 +67,18 @@ public final class ScoreRuntimeOps {
         ServerScoreboard sb = level.getScoreboard();
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
         if (sb instanceof CachedServerScoreboard csb) {
-            ServerRuntimeCaches.ScoreSlotCache cache = caches.scoreCache();
+            ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache = caches.scoreCache();
             cache.ensureValid(sb, csb.mcfjit$getGeneration());
             if (cache.findSlot(holder, objective) >= 0) {
                 return true;
             }
-            Objective obj = cache.getObjectiveFast(sb, objective);
+            Objective obj = cache.getObjectiveFast(sb, objective, ServerScoreboard::getObjective);
             if (obj == null) return false;
             ScoreHolder sh = caches.holderForName(holder);
             ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(sh, obj);
             if (info == null) return false;
             if (info instanceof Score score) {
-                cache.put(holder, objective, sh, obj, score, csb.mcfjit$isTracked(obj));
+                cache.put(holder, objective, sh, obj, score, csb.mcfjit$isTracked(obj), obj.getCriteria().isReadOnly());
             }
             return true;
         }
@@ -99,29 +100,29 @@ public final class ScoreRuntimeOps {
         ServerScoreboard sb = level.getScoreboard();
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
         if (sb instanceof CachedServerScoreboard csb) {
-            ServerRuntimeCaches.ScoreSlotCache cache = caches.scoreCache();
+            ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache = caches.scoreCache();
             cache.ensureValid(sb, csb.mcfjit$getGeneration());
             int idx = cache.findSlot(holder, objective);
             if (idx >= 0) {
-                if (cache.readOnly[idx]) return false;
-                Score s = cache.scores[idx];
+                if (cache.isReadOnlyAt(idx)) return false;
+                Score s = cache.scoreAt(idx);
                 if (s.value() != value) {
                     s.value(value);
-                    if (cache.tracked[idx]) {
-                        csb.mcfjit$notifyScoreChanged(cache.holders[idx], cache.objectives[idx], s);
+                    if (cache.isTrackedAt(idx)) {
+                        csb.mcfjit$notifyScoreChanged(cache.holderAt(idx), cache.objectiveAt(idx), s);
                     } else {
                         csb.mcfjit$markDirty();
                     }
                 }
                 return true;
             }
-            Objective obj = cache.getObjectiveFast(sb, objective);
+            Objective obj = cache.getObjectiveFast(sb, objective, ServerScoreboard::getObjective);
             if (obj == null || obj.getCriteria().isReadOnly()) return false;
             ScoreHolder sh = caches.holderForName(holder);
             sb.getOrCreatePlayerScore(sh, obj).set(value);
             ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(sh, obj);
             if (info instanceof Score score) {
-                cache.put(holder, objective, sh, obj, score, csb.mcfjit$isTracked(obj));
+                cache.put(holder, objective, sh, obj, score, csb.mcfjit$isTracked(obj), false);
             }
             return true;
         }
@@ -324,9 +325,10 @@ public final class ScoreRuntimeOps {
 
     static Objective getObjectiveCached(ServerLevel level, ServerScoreboard sb, String objName) {
         if (sb instanceof CachedServerScoreboard csb) {
-            ServerRuntimeCaches.ScoreSlotCache cache = ServerRuntimeCaches.forLevel(level).scoreCache();
+            ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache =
+                    ServerRuntimeCaches.forLevel(level).scoreCache();
             cache.ensureValid(sb, csb.mcfjit$getGeneration());
-            return cache.getObjectiveFast(sb, objName);
+            return cache.getObjectiveFast(sb, objName, ServerScoreboard::getObjective);
         }
         return sb.getObjective(objName);
     }

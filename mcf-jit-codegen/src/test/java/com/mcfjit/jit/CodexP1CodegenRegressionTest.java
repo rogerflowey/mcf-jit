@@ -146,7 +146,7 @@ class CodexP1CodegenRegressionTest {
 
         MockWorld outWorld = new MockWorld();
         MockEntity outExec = setupDataCountWorld(outWorld, ns);
-        outlinedMh.invoke(new JitExecState(), outWorld, outExec, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld");
+        outlinedMh.invoke(new JitExecState(), outWorld, outExec, 0.0, 64.0, 0.0, 0f, 0f, 0);
         refWorld.assertEquivalentTo(outWorld);
 
         // Multi-entity selector on entityDataCount must return 0 (single-entity Vanilla rule)
@@ -311,7 +311,7 @@ class CodexP1CodegenRegressionTest {
 
         MockWorld outW = new MockWorld();
         MockEntity outExec = setupSelectedScoreWorld(outW, 0, 7, 99);
-        outMh.invoke(new JitExecState(), outW, outExec, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld");
+        outMh.invoke(new JitExecState(), outW, outExec, 0.0, 64.0, 0.0, 0f, 0f, 0);
         assertEquals(1, outW.getScore("#far_hit", "out"),
                 "Outlined region with positioned + @p score read must pass updated x/y/z/executor to hasSelectedScore/getSelectedScore");
 
@@ -457,7 +457,7 @@ class CodexP1CodegenRegressionTest {
             w.setScore("#zero", "s", 0);
             JitExecState st = new JitExecState();
             assertThrows(ArithmeticException.class,
-                    () -> mh.invoke(st, w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld"));
+                    () -> mh.invoke(st, w, null, 0.0, 64.0, 0.0, 0f, 0f, 0));
             assertFalse(st.hasReturned, "Throwing ReturnInst must not leave state.hasReturned=true");
         }
 
@@ -475,7 +475,7 @@ class CodexP1CodegenRegressionTest {
             w.setScore("#p", "s", 0);
             JitExecState st = new JitExecState();
             assertThrows(ArithmeticException.class,
-                    () -> mh.invoke(st, w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld"));
+                    () -> mh.invoke(st, w, null, 0.0, 64.0, 0.0, 0f, 0f, 0));
             assertFalse(st.hasReturned, "Throwing ReturnInst must not leave state.hasReturned=true");
         }
 
@@ -493,7 +493,7 @@ class CodexP1CodegenRegressionTest {
         mw.setScore("#zero", "s", 0);
         JitExecState mst = new JitExecState();
         assertThrows(ArithmeticException.class,
-                () -> multiMh.invoke(mst, mw, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld"));
+                () -> multiMh.invoke(mst, mw, null, 0.0, 64.0, 0.0, 0f, 0f, 0));
         assertFalse(mst.hasReturned, "Throwing outlined ReturnInst must not leave state.hasReturned=true");
     }
 
@@ -554,7 +554,7 @@ class CodexP1CodegenRegressionTest {
             w.setScore("#p", "s", 0);
             JitExecState st = new JitExecState();
             IllegalStateException ex = assertThrows(IllegalStateException.class,
-                    () -> mh.invoke(st, w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld"));
+                    () -> mh.invoke(st, w, null, 0.0, 64.0, 0.0, 0f, 0f, 0));
             assertEquals("return query boom", ex.getMessage());
             assertEquals(123, w.getScore("#p", "s"),
                     "Promoted score #p=123 MUST be flushed when ReturnInst query throws");

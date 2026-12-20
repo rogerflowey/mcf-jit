@@ -169,7 +169,7 @@ public final class BrigadierToIrLifter {
             views.add(StageView.ofPlain(st));
         }
         Map<String, MacroParamSchema.MacroParamType> ignoredParams = new LinkedHashMap<>();
-        LiftCtx<S> lctx = new LiftCtx<>(unpacker, opts, ignoredParams, false, originalUnboundAction, chain, raw, sourceLine);
+        LiftCtx<S> lctx = new LiftCtx<>(unpacker, opts, ignoredParams, false, originalUnboundAction, chain, raw, sourceLine, null);
         List<IrOp> lifted = liftStageSequence(views, 0, false, false, lctx);
         if (lifted == null) {
             return Region.of(makeWholeChainFallback(lctx, rawStages, null));
@@ -185,6 +185,17 @@ public final class BrigadierToIrLifter {
             LiftOptions options,
             Map<String, MacroParamSchema.MacroParamType> inferredParamTypes
     ) {
+        return liftTemplateCommandInternal(templateChain, sourceLine, unpacker, options, inferredParamTypes, null);
+    }
+
+    private <S> Region liftTemplateCommandInternal(
+            TemplateContextChain<S> templateChain,
+            int sourceLine,
+            McArgUnpacker unpacker,
+            LiftOptions options,
+            Map<String, MacroParamSchema.MacroParamType> inferredParamTypes,
+            boolean[] conflictFlag
+    ) {
         Objects.requireNonNull(templateChain, "templateChain");
         Objects.requireNonNull(unpacker, "unpacker");
         LiftOptions opts = options == null ? LiftOptions.DEFAULT : options;
@@ -197,21 +208,25 @@ public final class BrigadierToIrLifter {
         }
         views.add(StageView.ofTemplate(templateChain.executableStage(), templateChain.rawTemplate()));
 
-        LiftCtx<S> lctx = new LiftCtx<>(unpacker, opts, new LinkedHashMap<>(), true, null, templateChain, templateChain.rawTemplate(), sourceLine);
+        boolean[] localConflict = new boolean[1];
+        LiftCtx<S> lctx = new LiftCtx<>(unpacker, opts, new LinkedHashMap<>(), true, null,
+                templateChain, templateChain.rawTemplate(), sourceLine, localConflict);
         List<IrOp> lifted = liftStageSequence(views, 0, false, false, lctx);
         if (lifted == null) {
             for (String v : templateChain.referencedVariables()) {
-                params.put(v, MacroParamSchema.MacroParamType.ANY);
+                mergeParamType(params, v, MacroParamSchema.MacroParamType.ANY, conflictFlag);
             }
             return Region.of(makeWholeChainFallback(lctx, null, templateChain));
         }
+        if (localConflict[0] && conflictFlag != null) {
+            conflictFlag[0] = true;
+        }
         for (var e : lctx.paramTypes().entrySet()) {
-            params.merge(e.getKey(), e.getValue(),
-                    (prev, next) -> prev == next ? prev : MacroParamSchema.MacroParamType.ANY);
+            mergeParamType(params, e.getKey(), e.getValue(), conflictFlag);
         }
         for (String v : templateChain.referencedVariables()) {
             if (!lctx.paramTypes().containsKey(v)) {
-                params.put(v, MacroParamSchema.MacroParamType.ANY);
+                mergeParamType(params, v, MacroParamSchema.MacroParamType.ANY, conflictFlag);
             }
         }
         return new Region(lifted);
@@ -232,6 +247,7 @@ public final class BrigadierToIrLifter {
         boolean hasMacro = false;
         boolean hasDynamicOnlyLine = false;
         boolean hasStructuredOp = false;
+        boolean[] hasParamTypeConflict = new boolean[1];
         Map<String, MacroParamSchema.MacroParamType> paramTypes = new LinkedHashMap<>();
         List<String> rawLines = new ArrayList<>(entries.size());
         List<IrOp> allOps = new ArrayList<>();
@@ -246,7 +262,8 @@ public final class BrigadierToIrLifter {
             } else if (entry instanceof FunctionEntry.TemplateCommand<S> tc) {
                 hasMacro = true;
                 rawLines.add("$" + tc.rawText());
-                Region r = liftTemplateCommand(tc.templateChain(), tc.sourceLine(), unpacker, opts, paramTypes);
+                Region r = liftTemplateCommandInternal(
+                        tc.templateChain(), tc.sourceLine(), unpacker, opts, paramTypes, hasParamTypeConflict);
                 for (IrOp op : r.ops()) {
                     if (!(op instanceof IrOp.Intrinsic intr && intr.desc().equals(FrontendOps.TEMPLATE_ACTION))) {
                         hasStructuredOp = true;
@@ -260,7 +277,7 @@ public final class BrigadierToIrLifter {
                 }
                 rawLines.add(dl.rawText().startsWith("$") ? dl.rawText() : ("$" + dl.rawText()));
                 for (String v : dl.lineVars()) {
-                    paramTypes.put(v, MacroParamSchema.MacroParamType.ANY);
+                    mergeParamType(paramTypes, v, MacroParamSchema.MacroParamType.ANY, hasParamTypeConflict);
                 }
                 allOps.add(new IrOp.Intrinsic(
                         OpRegistry.MACRO_TEMPLATE_LINE,
@@ -272,7 +289,9 @@ public final class BrigadierToIrLifter {
 
         FunctionKind kind = !hasMacro
                 ? FunctionKind.PLAIN
-                : ((hasDynamicOnlyLine && !hasStructuredOp) ? FunctionKind.DYNAMIC_MACRO : FunctionKind.STRUCTURED_MACRO);
+                : ((hasParamTypeConflict[0] || (hasDynamicOnlyLine && !hasStructuredOp))
+                        ? FunctionKind.DYNAMIC_MACRO
+                        : FunctionKind.STRUCTURED_MACRO);
 
         List<MacroParamSchema> schemas = new ArrayList<>(paramTypes.size());
         for (var e : paramTypes.entrySet()) {
@@ -374,7 +393,8 @@ public final class BrigadierToIrLifter {
             Object originalUnboundAction,
             Object topChainOrTemplate,
             String rawCommand,
-            int line
+            int line,
+            boolean[] paramTypeConflict
     ) {}
 
     @FunctionalInterface
@@ -391,6 +411,17 @@ public final class BrigadierToIrLifter {
             boolean selfNonPlayer,
             LiftCtx<S> ctx
     ) {
+        return liftStageSequence(stages, startIdx, insideExecute, selfNonPlayer, false, ctx);
+    }
+
+    private <S> List<IrOp> liftStageSequence(
+            List<StageView<S>> stages,
+            int startIdx,
+            boolean insideExecute,
+            boolean selfNonPlayer,
+            boolean insideCaptureResult,
+            LiftCtx<S> ctx
+    ) {
         if (startIdx >= stages.size()) {
             return List.of();
         }
@@ -403,7 +434,7 @@ public final class BrigadierToIrLifter {
 
         // 1. `execute ...` chain (or redirected continuation stage inside `execute`)
         if ("execute".equals(head) || insideExecute) {
-            return liftExecuteChain(stages, startIdx, insideExecute, selfNonPlayer, ctx);
+            return liftExecuteChain(stages, startIdx, insideExecute, selfNonPlayer, insideCaptureResult, ctx);
         }
 
         // 2. `return run <subcommand>` (redirect modifier stage followed by inner command stages)
@@ -411,7 +442,7 @@ public final class BrigadierToIrLifter {
             if (startIdx + 1 >= stages.size()) {
                 return null;
             }
-            List<IrOp> inner = liftStageSequence(stages, startIdx + 1, false, selfNonPlayer, ctx);
+            List<IrOp> inner = liftStageSequence(stages, startIdx + 1, false, selfNonPlayer, true, ctx);
             if (inner == null) {
                 return null;
             }
@@ -428,7 +459,7 @@ public final class BrigadierToIrLifter {
         if (startIdx != stages.size() - 1) {
             return null;
         }
-        return liftLeafStage(first, head, selfNonPlayer, ctx);
+        return liftLeafStage(first, head, selfNonPlayer, insideCaptureResult, ctx);
     }
 
     private <S> List<IrOp> liftExecuteChain(
@@ -436,10 +467,12 @@ public final class BrigadierToIrLifter {
             int startIdx,
             boolean alreadyInsideExecute,
             boolean selfNonPlayer,
+            boolean insideCaptureResult,
             LiftCtx<S> ctx
     ) {
         List<FrameWrapper> frames = new ArrayList<>();
         boolean curSelfNonPlayer = selfNonPlayer;
+        boolean curInsideCapture = insideCaptureResult;
         int sIdx = startIdx;
         List<IrOp> leafOps = null;
 
@@ -460,7 +493,7 @@ public final class BrigadierToIrLifter {
             if ("run".equals(kw)) {
                 if (nIdx + 1 != nodes.size()) return null;
                 if (sIdx + 1 >= stages.size()) return null;
-                List<IrOp> sub = liftStageSequence(stages, sIdx + 1, false, curSelfNonPlayer, ctx);
+                List<IrOp> sub = liftStageSequence(stages, sIdx + 1, false, curSelfNonPlayer, curInsideCapture, ctx);
                 if (sub != null) {
                     leafOps = sub;
                 } else {
@@ -486,6 +519,9 @@ public final class BrigadierToIrLifter {
             }
             frames.add(clause.wrapper());
             curSelfNonPlayer = clause.nextSelfNonPlayer();
+            if ("store".equals(kw)) {
+                curInsideCapture = true;
+            }
             sIdx++;
         }
 
@@ -653,24 +689,32 @@ public final class BrigadierToIrLifter {
                 ResourceId dim = unpackStaticResourceId(st, nodes.get(nIdx + 1), ctx);
                 if (dim == null) yield null;
                 String dimStr = dim.toString();
+                int levelLocal = localSeq.getAndIncrement();
                 int scaleLocal = localSeq.getAndIncrement();
                 FrameWrapper w = body -> {
+                    StateLoc.Local lvlLoc = new StateLoc.Local(levelLocal, ValueType.LEVEL);
+                    StateLoc.Local scaleLoc = new StateLoc.Local(scaleLocal, ValueType.DOUBLE);
+                    Expr lvlLoad = new Expr.Load(lvlLoc, ValueType.LEVEL);
+                    Expr scaleLoad = new Expr.Load(scaleLoc, ValueType.DOUBLE);
+                    IrOp resolveLvl = new IrOp.WriteState(
+                            lvlLoc,
+                            new Expr.Query(OpRegistry.RESOLVE_LEVEL, List.of(Expr.Const.ofString(dimStr))),
+                            false, line);
                     Expr scaleExpr = new Expr.Query(OpRegistry.DIM_COORD_SCALE,
-                            List.of(new Expr.Load(StateLoc.CTX_DIM, ValueType.STRING), Expr.Const.ofString(dimStr)));
-                    IrOp computeScale = new IrOp.WriteState(
-                            new StateLoc.Local(scaleLocal, ValueType.DOUBLE), scaleExpr, false, line);
-                    Expr scaleLoad = new Expr.Load(new StateLoc.Local(scaleLocal, ValueType.DOUBLE), ValueType.DOUBLE);
+                            List.of(new Expr.Load(StateLoc.CTX_DIM, ValueType.LEVEL), lvlLoad));
+                    IrOp computeScale = new IrOp.WriteState(scaleLoc, scaleExpr, false, line);
                     Region wrapped = wrapCtxWrites(
                             List.of(StateLoc.CTX_DIM, StateLoc.CTX_X, StateLoc.CTX_Z),
                             List.of(
-                                    Expr.Const.ofString(dimStr),
+                                    lvlLoad,
                                     Expr.mul(new Expr.Load(StateLoc.CTX_X, ValueType.DOUBLE), scaleLoad, ValueType.DOUBLE),
                                     Expr.mul(new Expr.Load(StateLoc.CTX_Z, ValueType.DOUBLE), scaleLoad, ValueType.DOUBLE)
                             ), body, line);
-                    List<IrOp> all = new ArrayList<>(1 + wrapped.ops().size());
-                    all.add(computeScale);
-                    all.addAll(wrapped.ops());
-                    return new Region(all);
+                    List<IrOp> guarded = new ArrayList<>(1 + wrapped.ops().size());
+                    guarded.add(computeScale);
+                    guarded.addAll(wrapped.ops());
+                    Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL, lvlLoad, ValueType.BOOL);
+                    return Region.of(resolveLvl, new IrOp.If(notNull, new Region(guarded), Region.EMPTY, false, line));
                 };
                 yield new ExecuteClauseResult(w, curSelfNonPlayer);
             }
@@ -754,8 +798,9 @@ public final class BrigadierToIrLifter {
                             || (lh instanceof ScoreHolder.Named ln && ln.isWildcard())) {
                         return null;
                     }
-                    if (lh instanceof ScoreHolder.Selected sel
-                            && (negated || sel.selector().sort() == SelectorPlan.SelectorSort.RANDOM)) {
+                    if (negated
+                            || (lh instanceof ScoreHolder.Selected sel
+                                    && sel.selector().sort() == SelectorPlan.SelectorSort.RANDOM)) {
                         cond = new Expr.Query(OpRegistry.SCORE_MATCHES_CHECK,
                                 List.of(Expr.Const.ofObj(lh), Expr.Const.ofString(lo), Expr.Const.ofObj(range)));
                         triStateInt = true;
@@ -783,7 +828,7 @@ public final class BrigadierToIrLifter {
                     boolean rSel = rh instanceof ScoreHolder.Selected;
                     boolean anyRandom = (lSel && ((ScoreHolder.Selected) lh).selector().sort() == SelectorPlan.SelectorSort.RANDOM)
                             || (rSel && ((ScoreHolder.Selected) rh).selector().sort() == SelectorPlan.SelectorSort.RANDOM);
-                    if ((negated && (lSel || rSel)) || anyRandom) {
+                    if (negated || anyRandom) {
                         cond = new Expr.Query(OpRegistry.SCORE_COMPARE_CHECK,
                                 List.of(Expr.Const.ofObj(lh), Expr.Const.ofString(lo),
                                         Expr.Const.ofInt(cmp.ordinal()),
@@ -934,7 +979,8 @@ public final class BrigadierToIrLifter {
                 if (nodes.size() != cIdx + 2) return null;
                 ResourceId dim = unpackStaticResourceId(st, nodes.get(cIdx + 1), ctx);
                 if (dim == null) return null;
-                cond = Expr.eq(new Expr.Load(StateLoc.CTX_DIM, ValueType.STRING), Expr.Const.ofString(dim.toString()));
+                cond = new Expr.Query(OpRegistry.LEVEL_MATCHES_DIM,
+                        List.of(new Expr.Load(StateLoc.CTX_DIM, ValueType.LEVEL), Expr.Const.ofString(dim.toString())));
             }
             case "biome" -> {
                 if (nodes.size() != cIdx + 3) return null;
@@ -1130,6 +1176,7 @@ public final class BrigadierToIrLifter {
             StageView<S> st,
             String head,
             boolean selfNonPlayer,
+            boolean insideCaptureResult,
             LiftCtx<S> ctx
     ) {
         return switch (head) {
@@ -1138,7 +1185,7 @@ public final class BrigadierToIrLifter {
             case "kill" -> liftKill(st, ctx);
             case "tp", "teleport" -> liftTeleport(st, 1, ctx);
             case "rotate" -> liftRotate(st, ctx);
-            case "data" -> liftData(st, ctx);
+            case "data" -> liftData(st, insideCaptureResult, ctx);
             case "function" -> liftFunctionCall(st, ctx);
             case "return" -> liftReturn(st, ctx);
             case "time" -> liftTimeQuery(st, ctx);
@@ -1398,7 +1445,7 @@ public final class BrigadierToIrLifter {
         return null;
     }
 
-    private <S> List<IrOp> liftData(StageView<S> st, LiftCtx<S> ctx) {
+    private <S> List<IrOp> liftData(StageView<S> st, boolean insideCaptureResult, LiftCtx<S> ctx) {
         List<ParsedCommandNode<S>> nodes = st.nodes();
         if (nodes.size() < 4) return null;
         String action = literalAt(nodes, 1);
@@ -1408,7 +1455,7 @@ public final class BrigadierToIrLifter {
 
         return switch (targetKind) {
             case "storage" -> liftDataStorage(st, action, line, ctx);
-            case "entity" -> liftDataEntity(st, action, line, ctx);
+            case "entity" -> liftDataEntity(st, action, line, insideCaptureResult, ctx);
             case "block" -> liftDataBlock(st, action, line, ctx);
             default -> null;
         };
@@ -1462,7 +1509,7 @@ public final class BrigadierToIrLifter {
         };
     }
 
-    private <S> List<IrOp> liftDataEntity(StageView<S> st, String action, int line, LiftCtx<S> ctx) {
+    private <S> List<IrOp> liftDataEntity(StageView<S> st, String action, int line, boolean insideCaptureResult, LiftCtx<S> ctx) {
         List<ParsedCommandNode<S>> nodes = st.nodes();
         EntityRef ref = liftEntityRefArg(st, nodes.get(3), ctx);
         if (ref == null) return null;
@@ -1508,7 +1555,7 @@ public final class BrigadierToIrLifter {
                 if (nodes.size() != 5) yield null;
                 NbtValueExpr val = liftNbtValueArg(st, nodes.get(4), ctx);
                 if (val == null) yield null;
-                List<IrOp> directWrites = liftEntityMergeCompound(ref, val, ctx, line);
+                List<IrOp> directWrites = liftEntityMergeCompound(ref, val, ctx, line, insideCaptureResult);
                 if (directWrites != null && !directWrites.isEmpty()) yield directWrites;
                 yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_MODIFY,
                         List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(CompiledPath.ROOT),
@@ -1523,7 +1570,7 @@ public final class BrigadierToIrLifter {
                 if (mod == null) yield null;
                 // `data modify entity <target> {} merge value <compound>` === `data merge entity`!
                 if ("{}".equals(path.rawPath()) && mod.kind() == StorageOpKind.MERGE) {
-                    List<IrOp> directWrites = liftEntityMergeCompound(ref, mod.source(), ctx, line);
+                    List<IrOp> directWrites = liftEntityMergeCompound(ref, mod.source(), ctx, line, insideCaptureResult);
                     if (directWrites != null && !directWrites.isEmpty()) yield directWrites;
                 }
                 // Direct EntityFieldId fast-path for `set` (enables LoopFusionPass + EntityBatchingPass zero-NBT writes!)
@@ -1564,7 +1611,7 @@ public final class BrigadierToIrLifter {
         };
     }
 
-    private <S> List<IrOp> liftEntityMergeCompound(EntityRef ref, NbtValueExpr expr, LiftCtx<S> ctx, int line) {
+    private <S> List<IrOp> liftEntityMergeCompound(EntityRef ref, NbtValueExpr expr, LiftCtx<S> ctx, int line, boolean insideCaptureResult) {
         List<Map.Entry<EntityFieldId, Expr>> pairs = new ArrayList<>();
         if (expr instanceof NbtValueExpr.Literal lit && lit.value() instanceof NbtValue.NbtCompound cmp) {
             NbtValue.NbtCompound residual = new NbtValue.NbtCompound();
@@ -1609,6 +1656,16 @@ public final class BrigadierToIrLifter {
             return null;
         }
         if (pairs.isEmpty()) return null;
+        if (insideCaptureResult) {
+            // Inside `execute store` / `return run`, multi-field merge must stay a single ENTITY_DATA_MODIFY(MERGE)
+            // so exactly ONE StoreCommit fires with exact Vanilla "any field changed?" semantics!
+            if (pairs.size() > 1) return null;
+            var sole = pairs.get(0);
+            return List.of(
+                    new IrOp.WriteState(new StateLoc.EntityField(ref, sole.getKey()), sole.getValue(), true, line),
+                    new IrOp.Intrinsic(OpRegistry.ENTITY_SYNC, List.of(Expr.Const.ofObj(ref)), -1, line)
+            );
+        }
 
         if (!(ref instanceof EntityRef.Self)) {
             int eLocal = localSeq.getAndIncrement();
@@ -2070,22 +2127,26 @@ public final class BrigadierToIrLifter {
 
     private FrameWrapper buildAtWrapper(SelectorPlan sel, int line) {
         if (sel.isSelfOnly()) {
-            Expr selfDim = new Expr.Query(OpRegistry.ENTITY_DIMENSION_ID,
-                    List.of(new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY)));
-            return body -> wrapCtxWrites(
-                    List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z, StateLoc.CTX_YAW, StateLoc.CTX_PITCH, StateLoc.CTX_DIM),
-                    List.of(
-                            new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_X), ValueType.DOUBLE),
-                            new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Y), ValueType.DOUBLE),
-                            new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Z), ValueType.DOUBLE),
-                            new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.ROT_YAW), ValueType.FLOAT),
-                            new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.ROT_PITCH), ValueType.FLOAT),
-                            selfDim
-                    ), body, line);
+            Expr selfEnt = new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY);
+            Expr selfLvl = new Expr.Query(OpRegistry.ENTITY_LEVEL, List.of(selfEnt));
+            return body -> {
+                Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL, selfEnt, ValueType.BOOL);
+                Region wrapped = wrapCtxWrites(
+                        List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z, StateLoc.CTX_YAW, StateLoc.CTX_PITCH, StateLoc.CTX_DIM),
+                        List.of(
+                                new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_X), ValueType.DOUBLE),
+                                new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Y), ValueType.DOUBLE),
+                                new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Z), ValueType.DOUBLE),
+                                new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.ROT_YAW), ValueType.FLOAT),
+                                new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.ROT_PITCH), ValueType.FLOAT),
+                                selfLvl
+                        ), body, line);
+                return Region.of(new IrOp.If(notNull, wrapped, Region.EMPTY, false, line));
+            };
         }
         int eLocal = localSeq.getAndIncrement();
         EntityRef eRef = new EntityRef.EntityLocal(eLocal, false);
-        Expr entDim = new Expr.Query(OpRegistry.ENTITY_DIMENSION_ID,
+        Expr entLvl = new Expr.Query(OpRegistry.ENTITY_LEVEL,
                 List.of(new Expr.Load(new StateLoc.Local(eLocal, ValueType.ENTITY), ValueType.ENTITY)));
         if (sel.isSingleEntity()) {
             return body -> {
@@ -2097,7 +2158,7 @@ public final class BrigadierToIrLifter {
                                 new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Z), ValueType.DOUBLE),
                                 new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_YAW), ValueType.FLOAT),
                                 new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_PITCH), ValueType.FLOAT),
-                                entDim
+                                entLvl
                         ), body, line);
                 IrOp resolve = new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY,
                         List.of(Expr.Const.ofObj(new EntityRef.SingleSelector(sel))), eLocal, line);
@@ -2115,7 +2176,7 @@ public final class BrigadierToIrLifter {
                             new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Z), ValueType.DOUBLE),
                             new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_YAW), ValueType.FLOAT),
                             new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_PITCH), ValueType.FLOAT),
-                            entDim
+                            entLvl
                     ), body, line);
             return Region.of(new IrOp.ForEachEntity(sel, null, eLocal, iterBody, line));
         };
@@ -2123,13 +2184,18 @@ public final class BrigadierToIrLifter {
 
     private FrameWrapper buildPositionedAsWrapper(SelectorPlan sel, int line) {
         if (sel.isSelfOnly()) {
-            return body -> wrapCtxWrites(
-                    List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z),
-                    List.of(
-                            new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_X), ValueType.DOUBLE),
-                            new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Y), ValueType.DOUBLE),
-                            new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Z), ValueType.DOUBLE)
-                    ), body, line);
+            Expr selfEnt = new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY);
+            return body -> {
+                Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL, selfEnt, ValueType.BOOL);
+                Region wrapped = wrapCtxWrites(
+                        List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z),
+                        List.of(
+                                new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_X), ValueType.DOUBLE),
+                                new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Y), ValueType.DOUBLE),
+                                new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Z), ValueType.DOUBLE)
+                        ), body, line);
+                return Region.of(new IrOp.If(notNull, wrapped, Region.EMPTY, false, line));
+            };
         }
         int eLocal = localSeq.getAndIncrement();
         EntityRef eRef = new EntityRef.EntityLocal(eLocal, false);
@@ -2163,12 +2229,17 @@ public final class BrigadierToIrLifter {
 
     private FrameWrapper buildRotatedAsWrapper(SelectorPlan sel, int line) {
         if (sel.isSelfOnly()) {
-            return body -> wrapCtxWrites(
-                    List.of(StateLoc.CTX_YAW, StateLoc.CTX_PITCH),
-                    List.of(
-                            new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.ROT_YAW), ValueType.FLOAT),
-                            new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.ROT_PITCH), ValueType.FLOAT)
-                    ), body, line);
+            Expr selfEnt = new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY);
+            return body -> {
+                Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL, selfEnt, ValueType.BOOL);
+                Region wrapped = wrapCtxWrites(
+                        List.of(StateLoc.CTX_YAW, StateLoc.CTX_PITCH),
+                        List.of(
+                                new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.ROT_YAW), ValueType.FLOAT),
+                                new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.ROT_PITCH), ValueType.FLOAT)
+                        ), body, line);
+                return Region.of(new IrOp.If(notNull, wrapped, Region.EMPTY, false, line));
+            };
         }
         int eLocal = localSeq.getAndIncrement();
         EntityRef eRef = new EntityRef.EntityLocal(eLocal, false);
@@ -2341,13 +2412,60 @@ public final class BrigadierToIrLifter {
         return null;
     }
 
+    /**
+     * Computes the strict intersection (narrowest shared constraint) of two {@link MacroParamSchema.MacroParamType}
+     * requirements for the same macro parameter across commands, or returns {@code null} if the two types are
+     * genuinely incompatible (in which case {@link #liftFunction} demotes the function to {@link FunctionKind#DYNAMIC_MACRO}).
+     */
+    public static MacroParamSchema.MacroParamType intersectParamType(
+            MacroParamSchema.MacroParamType a,
+            MacroParamSchema.MacroParamType b
+    ) {
+        if (a == null) return b;
+        if (b == null) return a;
+        if (a == b) return a;
+        if (a == MacroParamSchema.MacroParamType.ANY) return b;
+        if (b == MacroParamSchema.MacroParamType.ANY) return a;
+        if (a == MacroParamSchema.MacroParamType.STRING) return b;
+        if (b == MacroParamSchema.MacroParamType.STRING) return a;
+        if (a == MacroParamSchema.MacroParamType.RESOURCE_ID || b == MacroParamSchema.MacroParamType.RESOURCE_ID) {
+            return null;
+        }
+        if (a == MacroParamSchema.MacroParamType.NBT) return b;
+        if (b == MacroParamSchema.MacroParamType.NBT) return a;
+        if (a == MacroParamSchema.MacroParamType.INT || b == MacroParamSchema.MacroParamType.INT) {
+            return MacroParamSchema.MacroParamType.INT;
+        }
+        return MacroParamSchema.MacroParamType.FLOAT;
+    }
+
+    private static void mergeParamType(
+            Map<String, MacroParamSchema.MacroParamType> target,
+            String varName,
+            MacroParamSchema.MacroParamType type,
+            boolean[] conflictFlag
+    ) {
+        if (varName == null || type == null) return;
+        MacroParamSchema.MacroParamType prev = target.get(varName);
+        if (prev == null) {
+            target.put(varName, type);
+            return;
+        }
+        MacroParamSchema.MacroParamType merged = intersectParamType(prev, type);
+        if (merged != null) {
+            target.put(varName, merged);
+        } else {
+            if (conflictFlag != null) conflictFlag[0] = true;
+            target.put(varName, MacroParamSchema.MacroParamType.ANY);
+        }
+    }
+
     private static <S> void recordParamType(
             LiftCtx<S> ctx,
             String varName,
             MacroParamSchema.MacroParamType type
     ) {
-        ctx.paramTypes().merge(varName, type,
-                (prev, next) -> prev == next ? prev : MacroParamSchema.MacroParamType.ANY);
+        mergeParamType(ctx.paramTypes(), varName, type, ctx.paramTypeConflict());
     }
 
     private static boolean isUnprefixedDynamic(ArgBinder.AxisSpec axis) {

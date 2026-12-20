@@ -1,14 +1,22 @@
 package com.mcfjit.turbo;
 
 import com.mcfjit.turbo.advancement.AdvancementIndexRegistry;
+import com.mcfjit.turbo.advancement.ConsumeItemTriggerIndex;
+import com.mcfjit.turbo.advancement.EntityEventTriggerIndex;
+import com.mcfjit.turbo.advancement.IndexedCriterionTrigger;
 import com.mcfjit.turbo.advancement.InventoryChangeTriggerIndex;
+import com.mcfjit.turbo.advancement.ItemUsedOnLocationTriggerIndex;
 import com.mcfjit.turbo.advancement.PlayerTriggerIndex;
+import com.mcfjit.turbo.advancement.RecipeCraftedTriggerIndex;
 import com.mcfjit.turbo.advancement.TriggerEntry;
+import com.mcfjit.turbo.advancement.TriggerEvalCache;
+import com.mcfjit.turbo.advancement.TriggerIndex;
 import com.mcfjit.turbo.api.PredicateFastPathSpi;
 import com.mcfjit.turbo.common.TurboServerContext;
 import com.mcfjit.turbo.entity.EntitySelectorFastPath;
 import com.mcfjit.turbo.entity.IndexedServerLevel;
 import com.mcfjit.turbo.entity.ServerLevelEntityIndex;
+import com.mcfjit.turbo.mixin.MixinServerPlayerFilterGuard;
 import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
 import net.minecraft.SharedConstants;
 import net.minecraft.advancements.Advancement;
@@ -17,15 +25,24 @@ import net.minecraft.advancements.predicates.ItemPredicate;
 import net.minecraft.advancements.predicates.MinMaxBounds;
 import net.minecraft.advancements.predicates.DataComponentMatchers;
 import net.minecraft.advancements.triggers.InventoryChangeTrigger;
+import net.minecraft.advancements.triggers.KilledTrigger;
 import net.minecraft.advancements.triggers.PlayerTrigger;
 import net.minecraft.advancements.triggers.SimpleCriterionTrigger;
-//? if <26.3 {
+//? if >=26.3 {
+import com.mcfjit.turbo.advancement.TriggerCompat;
+import net.minecraft.core.Holder;
+import net.minecraft.world.level.storage.loot.predicates.AllOfCondition;
+import net.minecraft.world.level.storage.loot.predicates.AnyOfCondition;
+import net.minecraft.world.level.storage.loot.predicates.InvertedLootItemCondition;
+//? } else {
 //import net.minecraft.advancements.CriterionTrigger;
 //? }
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.component.DataComponentMap;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
@@ -53,17 +70,22 @@ import net.minecraft.world.level.storage.ValueOutput;
 import net.minecraft.world.level.storage.loot.LootContext;
 import net.minecraft.world.level.storage.loot.LootParams;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
+import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
+import net.minecraft.world.level.storage.loot.predicates.WeatherCheck;
+import org.jetbrains.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import sun.misc.Unsafe;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -183,6 +205,8 @@ class CodexP1TurboRegressionTest {
     private static final class StubIndexedLevel extends ServerLevel implements IndexedServerLevel {
         MinecraftServer owner;
         ServerLevelEntityIndex entityIndex;
+        boolean stubRaining;
+        AtomicInteger rainingCalls;
 
         StubIndexedLevel() {
             //? if >=26.4 {
@@ -210,6 +234,14 @@ class CodexP1TurboRegressionTest {
         @Override
         public RegistryAccess registryAccess() {
             return RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
+        }
+
+        @Override
+        public boolean isRaining() {
+            if (rainingCalls != null) {
+                rainingCalls.incrementAndGet();
+            }
+            return stubRaining;
         }
     }
 
@@ -259,6 +291,8 @@ class CodexP1TurboRegressionTest {
         StubIndexedLevel level = alloc(StubIndexedLevel.class);
         level.owner = owner;
         level.entityIndex = new ServerLevelEntityIndex();
+        level.stubRaining = true;
+        level.rainingCalls = new AtomicInteger();
         return level;
     }
 
@@ -471,4 +505,298 @@ class CodexP1TurboRegressionTest {
         assertTrue(TurboConfig.isNbtFilterEnabled(serverA));
         assertTrue(TurboConfig.isEntityIndexEnabled(serverB));
     }
+
+    // =========================================================================
+    // P0-10 & P2-5: hasUnindexedVanillaListeners guard + serverOf(pa) fallback
+    // =========================================================================
+
+    private static final class FakeIndexedTrigger<T extends SimpleCriterionTrigger.SimpleInstance>
+            implements IndexedCriterionTrigger<T> {
+        private TriggerIndex<T> index;
+        int listenerCount;
+
+        FakeIndexedTrigger(TriggerIndex<T> index, int listenerCount) {
+            this.index = index;
+            this.listenerCount = listenerCount;
+        }
+
+        @Override public @Nullable TriggerIndex<T> dpturbo$getTriggerIndex() { return index; }
+        @Override public void dpturbo$setTriggerIndex(TriggerIndex<T> index) { this.index = index; }
+        @Override public int dpturbo$listenerCount(PlayerAdvancements playerAdvancements) { return listenerCount; }
+    }
+
+    @Test
+    void p0_10_allSixTriggerIndicesFailClosedWhenUnindexedVanillaListenersExist() {
+        StubServer server = makeServer();
+        StubIndexedLevel level = makeLevel(server);
+        StubServerPlayer player = makePlayer(server, level, true);
+
+        // 1. PlayerTriggerIndex
+        PlayerTriggerIndex playerIdx = new PlayerTriggerIndex("test_player_p0_10");
+        FakeIndexedTrigger<PlayerTrigger.TriggerInstance> playerTrig = new FakeIndexedTrigger<>(playerIdx, 1);
+        playerIdx.attachTrigger(playerTrig);
+        assertFalse(playerIdx.dispatch(player),
+                "PlayerTriggerIndex must fail closed to Vanilla when bucket is absent but Vanilla retains listeners");
+        playerTrig.listenerCount = 0;
+        assertTrue(playerIdx.dispatch(player));
+
+        // 2. ConsumeItemTriggerIndex
+        ConsumeItemTriggerIndex consumeIdx = new ConsumeItemTriggerIndex("test_consume_p0_10");
+        var consumeTrig = new FakeIndexedTrigger<>(consumeIdx, 1);
+        consumeIdx.attachTrigger(consumeTrig);
+        assertFalse(consumeIdx.dispatch(player, ItemStack.EMPTY),
+                "ConsumeItemTriggerIndex must fail closed when Vanilla retains unindexed listeners");
+        consumeTrig.listenerCount = 0;
+        assertTrue(consumeIdx.dispatch(player, ItemStack.EMPTY));
+
+        // 3. EntityEventTriggerIndex
+        EntityEventTriggerIndex<KilledTrigger.TriggerInstance> entityIdx =
+                new EntityEventTriggerIndex<>("test_entity_p0_10", inst -> EntityEventTriggerIndex.ExtractedConstraint.NONE);
+        var entityTrig = new FakeIndexedTrigger<>(entityIdx, 1);
+        entityIdx.attachTrigger(entityTrig);
+        assertFalse(entityIdx.dispatch(player, null, null, () -> inst -> true),
+                "EntityEventTriggerIndex must fail closed when Vanilla retains unindexed listeners");
+        entityTrig.listenerCount = 0;
+        assertTrue(entityIdx.dispatch(player, null, null, () -> inst -> true));
+
+        // 4. InventoryChangeTriggerIndex
+        InventoryChangeTriggerIndex invIdx = new InventoryChangeTriggerIndex("test_inv_p0_10");
+        var invTrig = new FakeIndexedTrigger<>(invIdx, 1);
+        invIdx.attachTrigger(invTrig);
+        assertFalse(invIdx.dispatch(player, null, ItemStack.EMPTY),
+                "InventoryChangeTriggerIndex must fail closed when Vanilla retains unindexed listeners");
+        invTrig.listenerCount = 0;
+        assertTrue(invIdx.dispatch(player, null, ItemStack.EMPTY));
+
+        // 5. ItemUsedOnLocationTriggerIndex
+        ItemUsedOnLocationTriggerIndex locItemIdx = new ItemUsedOnLocationTriggerIndex("test_loc_item_p0_10");
+        var locItemTrig = new FakeIndexedTrigger<>(locItemIdx, 1);
+        locItemIdx.attachTrigger(locItemTrig);
+        assertFalse(locItemIdx.dispatch(player, BlockPos.ZERO, ItemStack.EMPTY),
+                "ItemUsedOnLocationTriggerIndex must fail closed when Vanilla retains unindexed listeners");
+        locItemTrig.listenerCount = 0;
+        assertTrue(locItemIdx.dispatch(player, BlockPos.ZERO, ItemStack.EMPTY));
+
+        // 6. RecipeCraftedTriggerIndex
+        RecipeCraftedTriggerIndex recipeIdx = new RecipeCraftedTriggerIndex("test_recipe_p0_10");
+        var recipeTrig = new FakeIndexedTrigger<>(recipeIdx, 1);
+        recipeIdx.attachTrigger(recipeTrig);
+        var recipeKey = ResourceKey.create(Registries.RECIPE, Identifier.parse("test:p0_10_recipe"));
+        assertFalse(recipeIdx.dispatch(player, recipeKey, List.of()),
+                "RecipeCraftedTriggerIndex must fail closed when Vanilla retains unindexed listeners");
+        recipeTrig.listenerCount = 0;
+        assertTrue(recipeIdx.dispatch(player, recipeKey, List.of()));
+    }
+
+    @Test
+    void p2_5_serverOfPlayerFallsBackToPlayerAdvancementsWhenLevelIsNullAndRecipeBookIsLazy() throws Exception {
+        StubServer serverA = makeServer();
+        StubServer serverB = makeServer();
+        serverB.ctx.config().setAllEnabled(true);
+        TurboServerContext.bindActive(serverB.ctx);
+        serverA.ctx.config().setAdvancementIndexEnabled(false);
+
+        // Player with level == null but PlayerAdvancements belonging to disabled Server A
+        StubServerPlayer detachedPlayerA = makePlayer(serverA, null, false);
+        PlayerTriggerIndex playerIdx = new PlayerTriggerIndex("test_null_level_fallback");
+        assertFalse(playerIdx.dispatch(detachedPlayerA),
+                "McTriggerIndex.serverOf(player) must fall back to AdvancementIndexRegistry.serverOf(pa) when player.level() is null");
+
+        // MixinServerPlayerFilterGuard must lazily allocate its empty recipe book (no eager <clinit> field)
+        assertThrows(NoSuchFieldException.class,
+                () -> MixinServerPlayerFilterGuard.class.getDeclaredField("DPTURBO$EMPTY_RECIPE_BOOK"));
+        Field lazyField = MixinServerPlayerFilterGuard.class.getDeclaredField("dpturbo$emptyRecipeBook");
+        lazyField.setAccessible(true);
+        lazyField.set(null, null);
+        Method getter = MixinServerPlayerFilterGuard.class.getDeclaredMethod("dpturbo$getEmptyRecipeBook");
+        getter.setAccessible(true);
+        Object first = getter.invoke(null);
+        Object second = getter.invoke(null);
+        assertNotNull(first);
+        assertSame(first, second, "dpturbo$getEmptyRecipeBook() must cache the lazily created empty recipe book");
+    }
+
+    // =========================================================================
+    // P2-1: Server-scoped TurboStats isolation across coexisting servers
+    // =========================================================================
+
+    @Test
+    void p2_1_serverScopedTurboStatsIsolateCoexistingServers() {
+        StubServer serverA = makeServer();
+        StubServer serverB = makeServer();
+        StubIndexedLevel levelA = makeLevel(serverA);
+        StubIndexedLevel levelB = makeLevel(serverB);
+
+        serverA.ctx.config().setAllEnabled(true);
+        serverB.ctx.config().setAllEnabled(true);
+        // Bind Server B as active while performing work on Server A
+        TurboServerContext.bindActive(serverB.ctx);
+
+        // 1. EntitySelectorFastPath records stats onto Server A only
+        Entity markerA = makeMarker(levelA, "stat_tag");
+        levelA.entityIndex.onEntityAdded(markerA);
+        List<Entity> out = new ArrayList<>();
+        assertTrue(EntitySelectorFastPath.tryAddEntities(
+                out, levelA, null, e -> true, EntityTypeTest.forClass(Entity.class), "stat_tag", null, 10));
+        assertEquals(1, serverA.ctx.stats().entityLookups());
+        assertEquals(1, serverA.ctx.stats().entityIndexHits());
+        assertEquals(0, serverB.ctx.stats().entityLookups(),
+                "Server A entity selector stats must not leak into active Server B");
+
+        // 2. EntityNbtFilterBridge records stats onto Server A only
+        StubNbtEntity nbtA = makeNbtEntity(levelA);
+        EntityNbtFilterBridge.saveForTopKey(nbtA, "CustomName");
+        assertEquals(1, serverA.ctx.stats().nbtFilteredReads());
+        assertEquals(0, serverB.ctx.stats().nbtFilteredReads(),
+                "Server A NBT filter stats must not leak into active Server B");
+
+        // 3. TriggerEvalCache records cache hits onto Server A only
+        LootContext ctxA = makeEmptyLootContext(levelA);
+        LootItemCondition cond = WeatherCheck.weather().build();
+        TriggerEvalCache prev = TriggerEvalCache.open(levelA, ctxA);
+        try {
+            TriggerEvalCache cache = TriggerEvalCache.current();
+            assertNotNull(cache);
+            assertTrue(cache.evalDeterministicGate("gate_k", cond, ctxA));
+            assertTrue(cache.evalDeterministicGate("gate_k", cond, ctxA));
+        } finally {
+            TriggerEvalCache.close(prev);
+        }
+        assertEquals(1, serverA.ctx.stats().advEvalCacheHits());
+        assertEquals(0, serverB.ctx.stats().advEvalCacheHits(),
+                "Server A TriggerEvalCache hit stats must not leak into active Server B");
+
+        // 4. Direct server-scoped TurboStats.recordTriggerDispatch writes to Server A only
+        TurboStats.recordTriggerDispatch(serverA, "tick", 10, 2);
+        assertEquals(1, serverA.ctx.stats().advTriggerCalls());
+        assertEquals(0, serverB.ctx.stats().advTriggerCalls());
+    }
+
+    //? if >=26.3 {
+    // =========================================================================
+    // MC26-H1: AllOfCondition / AnyOfCondition / InvertedLootItemCondition
+    // recurse through TriggerCompat.testConditionHolder into TriggerEvalCache & SPI
+    // =========================================================================
+
+    @Test
+    void mc26_h1_compositeConditionsHitTriggerEvalCacheAndPerTermSpi() throws Exception {
+        StubServer server = makeServer();
+        StubIndexedLevel level = makeLevel(server);
+        LootContext ctx = makeEmptyLootContext(level);
+
+        Method bindValue = Holder.Reference.class.getDeclaredMethod("bindValue", Object.class);
+        bindValue.setAccessible(true);
+
+        ResourceKey<LootItemCondition> sharedKey = ResourceKey.create(Registries.PREDICATE, Identifier.parse("test:shared_gate"));
+        Holder.Reference<LootItemCondition> sharedGate = Holder.Reference.createStandAlone(null, sharedKey);
+        LootItemCondition rainCheck = new WeatherCheck(Optional.of(true), Optional.empty());
+        bindValue.invoke(sharedGate, rainCheck);
+
+        LootItemCondition leaf1 = WeatherCheck.weather().build();
+        LootItemCondition leaf2 = WeatherCheck.weather().build();
+
+        Holder<LootItemCondition> listener1 = Holder.direct(AllOfCondition.allOf(
+                HolderSet.direct(sharedGate, Holder.direct(leaf1))));
+        Holder<LootItemCondition> listener2 = Holder.direct(AllOfCondition.allOf(
+                HolderSet.direct(sharedGate, Holder.direct(leaf2))));
+        Holder<LootItemCondition> invertedShared = Holder.direct(new InvertedLootItemCondition(sharedGate));
+        Holder<LootItemCondition> anyOfShared = Holder.direct(
+                AnyOfCondition.anyOf().or(sharedGate).or(Holder.direct(leaf2)).build());
+
+        // 1. Standalone datapack-turbo (ZERO SPI evaluators): AllOf/AnyOf/Inverted MUST reuse TriggerEvalCache!
+        TriggerEvalCache prev = TriggerEvalCache.open(level, ctx);
+        try {
+            assertTrue(TriggerCompat.testConditionHolder(listener1, ctx));
+            assertEquals(1, level.rainingCalls.get(),
+                    "Shared Holder.Reference inside AllOfCondition should evaluate once on miss");
+
+            assertTrue(TriggerCompat.testConditionHolder(listener2, ctx));
+            assertEquals(1, level.rainingCalls.get(),
+                    "Second listener's AllOfCondition MUST hit TriggerEvalCache instead of re-evaluating shared Holder.Reference");
+
+            assertFalse(TriggerCompat.testConditionHolder(invertedShared, ctx));
+            assertEquals(1, level.rainingCalls.get(),
+                    "InvertedLootItemCondition wrapping shared Holder.Reference MUST hit TriggerEvalCache");
+
+            assertTrue(TriggerCompat.testConditionHolder(anyOfShared, ctx));
+            assertEquals(1, level.rainingCalls.get(),
+                    "AnyOfCondition wrapping shared Holder.Reference MUST hit TriggerEvalCache");
+
+            assertTrue(server.ctx.stats().advEvalCacheHits() >= 3,
+                    "Expected at least 3 TriggerEvalCache hits across AllOf, Inverted, and AnyOf");
+        } finally {
+            TriggerEvalCache.close(prev);
+        }
+
+        // 2. With PredicateFastPathSpi active: AllOfCondition MUST evaluate shared gate via TriggerEvalCache
+        //    and non-cached sibling terms via per-term PredicateFastPathSpi!
+        level.rainingCalls.set(0);
+        AtomicInteger leaf1SpiCalls = new AtomicInteger();
+        AtomicInteger leaf2SpiCalls = new AtomicInteger();
+        PredicateFastPathSpi.CompiledEvaluator spy = (cond, c) -> {
+            if (cond == leaf1) {
+                leaf1SpiCalls.incrementAndGet();
+                return Boolean.TRUE;
+            }
+            if (cond == leaf2) {
+                leaf2SpiCalls.incrementAndGet();
+                return Boolean.TRUE;
+            }
+            return null;
+        };
+        PredicateFastPathSpi.register(spy);
+        TriggerEvalCache prev2 = TriggerEvalCache.open(level, ctx);
+        try {
+            assertTrue(TriggerCompat.testConditionHolder(listener1, ctx));
+            assertTrue(TriggerCompat.testConditionHolder(listener2, ctx));
+            assertEquals(1, level.rainingCalls.get(),
+                    "Shared Holder.Reference must still hit TriggerEvalCache once when SPI is registered");
+            assertEquals(1, leaf1SpiCalls.get(), "Sibling leaf1 inside AllOfCondition must hit per-term SPI");
+            assertEquals(1, leaf2SpiCalls.get(), "Sibling leaf2 inside AllOfCondition must hit per-term SPI");
+        } finally {
+            TriggerEvalCache.close(prev2);
+            PredicateFastPathSpi.unregister(spy);
+        }
+
+        // 3. Short-circuiting: when shared gate evaluates false, sibling terms inside AllOfCondition are skipped
+        level.stubRaining = false;
+        level.rainingCalls.set(0);
+        AtomicInteger skippedLeafCalls = new AtomicInteger();
+        PredicateFastPathSpi.CompiledEvaluator shortCircuitSpy = (cond, c) -> {
+            if (cond == leaf2) {
+                skippedLeafCalls.incrementAndGet();
+                return Boolean.TRUE;
+            }
+            return null;
+        };
+        PredicateFastPathSpi.register(shortCircuitSpy);
+        TriggerEvalCache prev3 = TriggerEvalCache.open(level, ctx);
+        try {
+            assertFalse(TriggerCompat.testConditionHolder(listener2, ctx));
+            assertFalse(TriggerCompat.testConditionHolder(listener2, ctx));
+            assertEquals(1, level.rainingCalls.get(), "False shared gate must also be cached in TriggerEvalCache");
+            assertEquals(0, skippedLeafCalls.get(), "Short-circuited AllOfCondition must not evaluate later terms");
+        } finally {
+            TriggerEvalCache.close(prev3);
+            PredicateFastPathSpi.unregister(shortCircuitSpy);
+        }
+
+        // 4. Referenced AllOfCondition (outerRef -> AllOf(sharedGate, leaf1)) caches inner sharedGate on SPI miss
+        level.stubRaining = true;
+        level.rainingCalls.set(0);
+        ResourceKey<LootItemCondition> outerKey = ResourceKey.create(Registries.PREDICATE, Identifier.parse("test:outer_all_of"));
+        Holder.Reference<LootItemCondition> outerRef = Holder.Reference.createStandAlone(null, outerKey);
+        bindValue.invoke(outerRef, AllOfCondition.allOf(HolderSet.direct(sharedGate, Holder.direct(leaf1))));
+        TriggerEvalCache prev4 = TriggerEvalCache.open(level, ctx);
+        try {
+            assertTrue(TriggerCompat.testConditionHolder(outerRef, ctx));
+            assertEquals(1, level.rainingCalls.get());
+            assertTrue(TriggerCompat.testConditionHolder(listener2, ctx));
+            assertEquals(1, level.rainingCalls.get(),
+                    "Inner sharedGate evaluated via outerRef's AllOfCondition must be cached for subsequent listeners");
+        } finally {
+            TriggerEvalCache.close(prev4);
+        }
+    }
+    //? }
 }

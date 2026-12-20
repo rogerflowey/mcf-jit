@@ -578,6 +578,206 @@ public final class IrTraversal {
         };
     }
 
+    /**
+     * Rewrites all references to entity local {@code elemLocal} within {@code region} into
+     * {@link EntityRef#SELF} / {@link StateLoc#CTX_EXECUTOR} (used when eliminating redundant
+     * {@code ForEachEntity(@s, elemLocal, body)} scopes where {@code CTX_EXECUTOR} is invariant).
+     */
+    public static Region replaceEntityLocalWithSelf(Region region, int elemLocal) {
+        List<IrOp> out = new ArrayList<>(region.ops().size());
+        boolean changed = false;
+        for (IrOp op : region.ops()) {
+            IrOp updated = replaceEntityLocalWithSelfOp(op, elemLocal);
+            if (updated != op) changed = true;
+            out.add(updated);
+        }
+        return changed ? new Region(out) : region;
+    }
+
+    public static IrOp replaceEntityLocalWithSelfOp(IrOp op, int elemLocal) {
+        return switch (op) {
+            case IrOp.If g -> new IrOp.If(
+                    replaceEntityLocalWithSelfExpr(g.cond(), elemLocal),
+                    replaceEntityLocalWithSelf(g.thenBody(), elemLocal),
+                    replaceEntityLocalWithSelf(g.elseBody(), elemLocal),
+                    g.countsQuota(), g.sourceLine());
+            case IrOp.Switch sw -> new IrOp.Switch(
+                    replaceEntityLocalWithSelfExpr(sw.scrutinee(), elemLocal),
+                    sw.cases().stream()
+                            .map(c -> new IrOp.SwitchCase(c.key(), replaceEntityLocalWithSelf(c.body(), elemLocal)))
+                            .toList(),
+                    replaceEntityLocalWithSelf(sw.defaultBody(), elemLocal),
+                    sw.sourceLine());
+            case IrOp.Loop l -> new IrOp.Loop(
+                    replaceEntityLocalWithSelf(l.body(), elemLocal),
+                    l.quotaWeight(), l.propagateReturn(), l.sourceLine());
+            case IrOp.LoopControl lc -> lc;
+            case IrOp.Return r -> new IrOp.Return(
+                    r.value() != null ? replaceEntityLocalWithSelfExpr(r.value(), elemLocal) : null,
+                    r.isFail(), r.isRunWrapper(),
+                    r.isRunWrapper() ? replaceEntityLocalWithSelf(r.runBody(), elemLocal) : Region.EMPTY,
+                    r.sourceLine());
+            case IrOp.ForEachEntity f -> new IrOp.ForEachEntity(
+                    f.selector(), f.relation(), f.elemLocal(),
+                    f.elemLocal() == elemLocal ? f.body() : replaceEntityLocalWithSelf(f.body(), elemLocal),
+                    f.sourceLine());
+            case IrOp.CaptureResult cr -> new IrOp.CaptureResult(
+                    cr.mode(),
+                    replaceEntityLocalWithSelfLoc(cr.sink(), elemLocal),
+                    cr.numericType(), cr.scale(),
+                    replaceEntityLocalWithSelf(cr.body(), elemLocal),
+                    cr.sourceLine());
+            case IrOp.WriteState ws -> new IrOp.WriteState(
+                    replaceEntityLocalWithSelfLoc(ws.target(), elemLocal),
+                    replaceEntityLocalWithSelfExpr(ws.value(), elemLocal),
+                    ws.countsQuota(), ws.sourceLine());
+            case IrOp.Call c -> new IrOp.Call(
+                    replaceEntityLocalWithSelfCallee(c.target(), elemLocal),
+                    c.args().stream().map(a -> replaceEntityLocalWithSelfExpr(a, elemLocal)).toList(),
+                    c.callSiteId(), c.sourceLine());
+            case IrOp.Intrinsic intr -> new IrOp.Intrinsic(
+                    intr.desc(),
+                    intr.args().stream().map(a -> replaceEntityLocalWithSelfExpr(a, elemLocal)).toList(),
+                    intr.dstLocal(), intr.sourceLine());
+        };
+    }
+
+    public static StateLoc replaceEntityLocalWithSelfLoc(StateLoc loc, int elemLocal) {
+        return switch (loc) {
+            case StateLoc.EntityField ef -> {
+                EntityRef nr = replaceEntityLocalWithSelfRef(ef.entity(), elemLocal);
+                yield nr == ef.entity() ? ef : new StateLoc.EntityField(nr, ef.field());
+            }
+            case StateLoc.EntityTag et -> {
+                EntityRef nr = replaceEntityLocalWithSelfRef(et.entity(), elemLocal);
+                yield nr == et.entity() ? et : new StateLoc.EntityTag(nr, et.tag());
+            }
+            case StateLoc.EntityPath ep -> {
+                EntityRef nr = replaceEntityLocalWithSelfRef(ep.entity(), elemLocal);
+                yield nr == ep.entity() ? ep : new StateLoc.EntityPath(nr, ep.path());
+            }
+            case StateLoc.Local ignored -> loc;
+            case StateLoc.Ctx ignored -> loc;
+            case StateLoc.Score ignored -> loc;
+            case StateLoc.Storage ignored -> loc;
+            case StateLoc.Block ignored -> loc;
+            case StateLoc.BlockPath ignored -> loc;
+            case StateLoc.Bossbar ignored -> loc;
+        };
+    }
+
+    public static EntityRef replaceEntityLocalWithSelfRef(EntityRef ref, int elemLocal) {
+        if (ref == null) return null;
+        return switch (ref) {
+            case EntityRef.EntityLocal el -> el.localIndex() == elemLocal ? EntityRef.SELF : el;
+            case EntityRef.Self ignored -> ref;
+            case EntityRef.SingleSelector ignored -> ref;
+            case EntityRef.MacroEntity ignored -> ref;
+        };
+    }
+
+    public static Callee replaceEntityLocalWithSelfCallee(Callee callee, int elemLocal) {
+        return switch (callee) {
+            case Callee.Direct ignored -> callee;
+            case Callee.Tag ignored -> callee;
+            case Callee.TagMacro tm -> {
+                if (tm.argEntityTarget() == null) yield tm;
+                EntityRef nr = replaceEntityLocalWithSelfRef(tm.argEntityTarget(), elemLocal);
+                yield nr == tm.argEntityTarget() ? tm
+                        : new Callee.TagMacro(tm.tagId(), tm.boundArgNames(),
+                                tm.argStorageNs(), tm.argStoragePath(),
+                                nr, tm.argEntityPath(),
+                                tm.argBlockPos(), tm.argBlockPath());
+            }
+            case Callee.ParamMacro pm -> {
+                if (pm.argEntityTarget() == null) yield pm;
+                EntityRef nr = replaceEntityLocalWithSelfRef(pm.argEntityTarget(), elemLocal);
+                yield nr == pm.argEntityTarget() ? pm
+                        : new Callee.ParamMacro(pm.target(), pm.boundArgNames(),
+                                pm.argStorageNs(), pm.argStoragePath(),
+                                nr, pm.argEntityPath());
+            }
+            case Callee.DynamicMacro dm -> {
+                if (dm.argEntityTarget() == null) yield dm;
+                EntityRef nr = replaceEntityLocalWithSelfRef(dm.argEntityTarget(), elemLocal);
+                yield nr == dm.argEntityTarget() ? dm
+                        : new Callee.DynamicMacro(dm.target(), dm.inlineArgNames(),
+                                dm.argStorageNs(), dm.argStoragePath(),
+                                nr, dm.argEntityPath());
+            }
+        };
+    }
+
+    public static NbtValueExpr replaceEntityLocalWithSelfNbt(NbtValueExpr nbt, int elemLocal) {
+        if (nbt == null) return null;
+        return switch (nbt) {
+            case NbtValueExpr.Literal ignored -> nbt;
+            case NbtValueExpr.FromStorage ignored -> nbt;
+            case NbtValueExpr.FromBlock ignored -> nbt;
+            case NbtValueExpr.MacroParam ignored -> nbt;
+            case NbtValueExpr.None ignored -> nbt;
+            case NbtValueExpr.FromEntity fe -> {
+                EntityRef nr = replaceEntityLocalWithSelfRef(fe.target(), elemLocal);
+                yield nr == fe.target() ? fe : new NbtValueExpr.FromEntity(nr, fe.path());
+            }
+            case NbtValueExpr.StringSlice ss -> new NbtValueExpr.StringSlice(
+                    replaceEntityLocalWithSelfNbt(ss.source(), elemLocal),
+                    replaceEntityLocalWithSelfExpr(ss.start(), elemLocal),
+                    replaceEntityLocalWithSelfExpr(ss.end(), elemLocal));
+            case NbtValueExpr.MacroTemplateCompound c -> {
+                Map<String, NbtValueExpr> next = new LinkedHashMap<>();
+                for (var e : c.entries().entrySet()) {
+                    next.put(e.getKey(), replaceEntityLocalWithSelfNbt(e.getValue(), elemLocal));
+                }
+                yield new NbtValueExpr.MacroTemplateCompound(next);
+            }
+            case NbtValueExpr.MacroTemplateList l -> new NbtValueExpr.MacroTemplateList(
+                    l.elements().stream().map(e -> replaceEntityLocalWithSelfNbt(e, elemLocal)).toList());
+        };
+    }
+
+    public static Expr replaceEntityLocalWithSelfExpr(Expr expr, int elemLocal) {
+        if (expr == null) return null;
+        return switch (expr) {
+            case Expr.Load ld -> {
+                if (ld.loc() instanceof StateLoc.Local l && l.id() == elemLocal) {
+                    yield new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY);
+                }
+                StateLoc nl = replaceEntityLocalWithSelfLoc(ld.loc(), elemLocal);
+                yield nl == ld.loc() ? ld : new Expr.Load(nl, ld.type());
+            }
+            case Expr.HasState hs -> {
+                if (hs.loc() instanceof StateLoc.Local l && l.id() == elemLocal) {
+                    yield new Expr.Unary(Expr.UnaryOp.NOT_NULL,
+                            new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY), ValueType.BOOL);
+                }
+                StateLoc nl = replaceEntityLocalWithSelfLoc(hs.loc(), elemLocal);
+                yield nl == hs.loc() ? hs : new Expr.HasState(nl);
+            }
+            case Expr.Const c -> {
+                if (c.value() instanceof EntityRef ref) {
+                    EntityRef nr = replaceEntityLocalWithSelfRef(ref, elemLocal);
+                    yield nr == ref ? c : Expr.Const.ofObj(nr);
+                }
+                if (c.value() instanceof NbtValueExpr nbt) {
+                    yield Expr.Const.ofObj(replaceEntityLocalWithSelfNbt(nbt, elemLocal));
+                }
+                if (c.value() instanceof Expr embedded) {
+                    yield Expr.Const.ofObj(replaceEntityLocalWithSelfExpr(embedded, elemLocal));
+                }
+                yield c;
+            }
+            case Expr.NbtTemplate nt -> new Expr.NbtTemplate(replaceEntityLocalWithSelfNbt(nt.template(), elemLocal));
+            case Expr.MacroArg ignored -> expr;
+            case Expr.Unary ignored -> expr.mapChildren(child -> replaceEntityLocalWithSelfExpr(child, elemLocal));
+            case Expr.Binary ignored -> expr.mapChildren(child -> replaceEntityLocalWithSelfExpr(child, elemLocal));
+            case Expr.InRange ignored -> expr.mapChildren(child -> replaceEntityLocalWithSelfExpr(child, elemLocal));
+            case Expr.LocalDir ignored -> expr.mapChildren(child -> replaceEntityLocalWithSelfExpr(child, elemLocal));
+            case Expr.Vec3 ignored -> expr.mapChildren(child -> replaceEntityLocalWithSelfExpr(child, elemLocal));
+            case Expr.Query ignored -> expr.mapChildren(child -> replaceEntityLocalWithSelfExpr(child, elemLocal));
+        };
+    }
+
     /** Applies {@code fn} bottom-up to every nested {@link Region} within {@code region}. */
     public static Region transformRegionsBottomUp(Region region, UnaryOperator<Region> fn) {
         List<IrOp> ops = region.ops();
@@ -682,36 +882,11 @@ public final class IrTraversal {
     private static void collectAssumedDummyObjectivesInto(IrFunction fn, IrPack pack, Set<String> out) {
         if (fn == null || fn.body() == null) return;
         forEachOp(fn.body(), op -> {
-            forEachStateLocInOp(op, loc -> {
-                if (loc instanceof StateLoc.Score sc) {
-                    recordScoreSlotDummy(sc.slot(), pack, out);
-                }
-            });
+            forEachStateLocInOp(op, loc -> recordStateLocDummies(loc, pack, out));
             if (op instanceof IrOp.ForEachEntity fe && fe.selector() != null) {
                 recordSelectorScoreDummies(fe.selector(), pack, out);
             }
-            forEachExprInOp(op, expr -> {
-                if (expr instanceof Expr.Const con) {
-                    Object v = con.value();
-                    if (v instanceof ScoreSlot slot) {
-                        recordScoreSlotDummy(slot, pack, out);
-                    } else if (v instanceof SelectorPlan sel) {
-                        recordSelectorScoreDummies(sel, pack, out);
-                    } else if (v instanceof EntityRef.SingleSelector ss && ss.selector() != null) {
-                        recordSelectorScoreDummies(ss.selector(), pack, out);
-                    } else if (v instanceof ScoreHolder.Selected shs && shs.selector() != null) {
-                        recordSelectorScoreDummies(shs.selector(), pack, out);
-                    }
-                } else if (expr instanceof Expr.Query q) {
-                    OpDesc d = q.desc();
-                    if (d == OpRegistry.SCORE_MATCHES_CHECK) {
-                        recordStringArgObj(q.args(), 1, pack, out);
-                    } else if (d == OpRegistry.SCORE_COMPARE_CHECK) {
-                        recordStringArgObj(q.args(), 1, pack, out);
-                        recordStringArgObj(q.args(), 4, pack, out);
-                    }
-                }
-            });
+            forEachExprInOp(op, expr -> recordExprNodeDummies(expr, pack, out));
             if (op instanceof IrOp.Intrinsic intr) {
                 OpDesc d = intr.desc();
                 if (d == OpRegistry.SCORE_RESET_ALL) {
@@ -721,9 +896,132 @@ public final class IrTraversal {
         });
     }
 
+    private static void collectAssumedDummyObjectivesFromExpr(Expr expr, IrPack pack, Set<String> out) {
+        if (expr == null) return;
+        forEachExpr(expr, node -> {
+            if (node instanceof Expr.Load ld) {
+                recordStateLocDummies(ld.loc(), pack, out);
+            } else if (node instanceof Expr.HasState hs) {
+                recordStateLocDummies(hs.loc(), pack, out);
+            } else if (node instanceof Expr.NbtTemplate nt) {
+                recordNbtDummies(nt.template(), pack, out);
+            }
+            recordExprNodeDummies(node, pack, out);
+        });
+    }
+
+    private static void recordExprNodeDummies(Expr expr, IrPack pack, Set<String> out) {
+        if (expr instanceof Expr.Const con) {
+            recordConstObjDummies(con.value(), pack, out);
+        } else if (expr instanceof Expr.Query q) {
+            OpDesc d = q.desc();
+            if (d == OpRegistry.SCORE_MATCHES_CHECK) {
+                recordStringArgObj(q.args(), 1, pack, out);
+            } else if (d == OpRegistry.SCORE_COMPARE_CHECK) {
+                recordStringArgObj(q.args(), 1, pack, out);
+                recordStringArgObj(q.args(), 4, pack, out);
+            } else if (d == OpRegistry.PREDICATE_EVAL && pack != null && !q.args().isEmpty()
+                    && q.args().get(0) instanceof Expr.Const predCon
+                    && predCon.value() instanceof ResourceId predId) {
+                PredExpr pred = pack.predicate(predId);
+                if (pred != null) {
+                    recordPredExprDummies(pred, pack, out);
+                }
+            } else if (d == OpRegistry.PREDICATE_EVAL_INLINE && !q.args().isEmpty()
+                    && q.args().get(0) instanceof Expr.Const inlineCon) {
+                if (inlineCon.value() instanceof PredExpr pred) {
+                    recordPredExprDummies(pred, pack, out);
+                } else if (inlineCon.value() instanceof ScoreSlot slot) {
+                    recordScoreSlotDummy(slot, pack, out);
+                }
+            }
+        }
+    }
+
+    private static void recordStateLocDummies(StateLoc loc, IrPack pack, Set<String> out) {
+        if (loc == null) return;
+        switch (loc) {
+            case StateLoc.Score sc -> recordScoreSlotDummy(sc.slot(), pack, out);
+            case StateLoc.EntityField ef -> recordEntityRefScoreDummies(ef.entity(), pack, out);
+            case StateLoc.EntityTag et -> recordEntityRefScoreDummies(et.entity(), pack, out);
+            case StateLoc.EntityPath ep -> recordEntityRefScoreDummies(ep.entity(), pack, out);
+            case StateLoc.Local ignored -> {}
+            case StateLoc.Ctx ignored -> {}
+            case StateLoc.Storage ignored -> {}
+            case StateLoc.Block ignored -> {}
+            case StateLoc.BlockPath ignored -> {}
+            case StateLoc.Bossbar ignored -> {}
+        }
+    }
+
+    private static void recordConstObjDummies(Object v, IrPack pack, Set<String> out) {
+        if (v == null) return;
+        if (v instanceof ScoreSlot slot) {
+            recordScoreSlotDummy(slot, pack, out);
+        } else if (v instanceof SelectorPlan sel) {
+            recordSelectorScoreDummies(sel, pack, out);
+        } else if (v instanceof EntityRef ref) {
+            recordEntityRefScoreDummies(ref, pack, out);
+        } else if (v instanceof ScoreHolder.Selected shs && shs.selector() != null) {
+            recordSelectorScoreDummies(shs.selector(), pack, out);
+        } else if (v instanceof Expr embedded) {
+            collectAssumedDummyObjectivesFromExpr(embedded, pack, out);
+        } else if (v instanceof NbtValueExpr nbt) {
+            recordNbtDummies(nbt, pack, out);
+        } else if (v instanceof PredExpr pred) {
+            recordPredExprDummies(pred, pack, out);
+        } else if (v instanceof Callee callee) {
+            forEachStateLocInCallee(callee, loc -> recordStateLocDummies(loc, pack, out));
+        }
+    }
+
+    private static void recordNbtDummies(NbtValueExpr nbt, IrPack pack, Set<String> out) {
+        if (nbt == null) return;
+        forEachNbtExpr(nbt, node -> {
+            if (node instanceof NbtValueExpr.FromEntity fe) {
+                recordEntityRefScoreDummies(fe.target(), pack, out);
+            } else if (node instanceof NbtValueExpr.StringSlice ss) {
+                collectAssumedDummyObjectivesFromExpr(ss.start(), pack, out);
+                collectAssumedDummyObjectivesFromExpr(ss.end(), pack, out);
+            }
+        });
+    }
+
+    private static void recordPredExprDummies(PredExpr pred, IrPack pack, Set<String> out) {
+        if (pred == null) return;
+        switch (pred) {
+            case PredExpr.ValueCheck vc -> recordScoreSlotDummy(vc.slot(), pack, out);
+            case PredExpr.EntityProps ep -> {
+                for (String obj : ep.scores().keySet()) {
+                    if (obj != null && (pack == null || pack.isDummyObjective(obj))) {
+                        out.add(obj);
+                    }
+                }
+            }
+            case PredExpr.Inverted inv -> recordPredExprDummies(inv.term(), pack, out);
+            case PredExpr.AllOf a -> {
+                for (PredExpr t : a.terms()) recordPredExprDummies(t, pack, out);
+            }
+            case PredExpr.AnyOf a -> {
+                for (PredExpr t : a.terms()) recordPredExprDummies(t, pack, out);
+            }
+            case PredExpr.RandomChance ignored -> {}
+            case PredExpr.OpaquePredicate ignored -> {}
+        }
+    }
+
+    private static void recordEntityRefScoreDummies(EntityRef ref, IrPack pack, Set<String> out) {
+        if (ref instanceof EntityRef.SingleSelector ss && ss.selector() != null) {
+            recordSelectorScoreDummies(ss.selector(), pack, out);
+        }
+    }
+
     private static void recordScoreSlotDummy(ScoreSlot slot, IrPack pack, Set<String> out) {
-        if (slot == null || slot.objective() == null) return;
-        if (slot.isDummy() || (pack != null && pack.isDummyObjective(slot.objective()))) {
+        if (slot == null) return;
+        if (slot.holder() instanceof ScoreHolder.Selected shs && shs.selector() != null) {
+            recordSelectorScoreDummies(shs.selector(), pack, out);
+        }
+        if (slot.objective() != null && slot.isDummy(pack)) {
             out.add(slot.objective());
         }
     }

@@ -363,7 +363,7 @@ final class CfgMethodOutliner {
         MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, methodName, regionDesc, null, null);
         mv.visitCode();
 
-        int extraParamsStart = isMacro ? (McfBytecodeCompiler.L_MACRO + 1) : (McfBytecodeCompiler.L_DIM + 1);
+        int extraParamsStart = isMacro ? (McfBytecodeCompiler.L_MACRO + 1) : (McfBytecodeCompiler.L_FLAGS + 1);
         int spillLocal = spillCount > 0 ? extraParamsStart : -1;
         int entryBlockLocal = spillCount > 0 ? extraParamsStart + 1 : extraParamsStart;
         int layoutExtraSlots = spillCount > 0 ? 2 : 1;
@@ -506,7 +506,7 @@ final class CfgMethodOutliner {
         MethodVisitor mv = cw.visitMethod(ACC_PUBLIC | ACC_STATIC, entryName, entryDesc, null, null);
         mv.visitCode();
 
-        int nextLocal = isMacro ? (McfBytecodeCompiler.L_MACRO + 1) : (McfBytecodeCompiler.L_DIM + 1);
+        int nextLocal = isMacro ? (McfBytecodeCompiler.L_MACRO + 1) : (McfBytecodeCompiler.L_FLAGS + 1);
         int spillLocal = spillCount > 0 ? nextLocal++ : -1;
         int nextBlockLocal = nextLocal++;
 
@@ -612,7 +612,7 @@ final class CfgMethodOutliner {
     ) {
         MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, subName, regionDesc, null, null);
         mv.visitCode();
-        int extraStart = isMacro ? (McfBytecodeCompiler.L_MACRO + 1) : (McfBytecodeCompiler.L_DIM + 1);
+        int extraStart = isMacro ? (McfBytecodeCompiler.L_MACRO + 1) : (McfBytecodeCompiler.L_FLAGS + 1);
         int spillLocal = hasSpill ? extraStart : -1;
         int blockLocal = hasSpill ? extraStart + 1 : extraStart;
 
@@ -713,7 +713,7 @@ final class CfgMethodOutliner {
             case CTX_YAW -> { mv.visitVarInsn(FLOAD, McfBytecodeCompiler.L_YAW); boxFloat(mv); }
             case CTX_PITCH -> { mv.visitVarInsn(FLOAD, McfBytecodeCompiler.L_PITCH); boxFloat(mv); }
             case CTX_FLAGS -> { mv.visitVarInsn(ILOAD, McfBytecodeCompiler.L_FLAGS); boxInt(mv); }
-            case CTX_DIM -> mv.visitVarInsn(ALOAD, McfBytecodeCompiler.L_DIM);
+            case CTX_DIM -> mv.visitVarInsn(ALOAD, McfBytecodeCompiler.L_LEVEL);
             default -> {
                 switch (vd.jvmKind) {
                     case INT -> { mv.visitInsn(ICONST_0); boxInt(mv); }
@@ -794,7 +794,7 @@ final class CfgMethodOutliner {
             case CTX_YAW -> McfBytecodeCompiler.L_YAW;
             case CTX_PITCH -> McfBytecodeCompiler.L_PITCH;
             case CTX_FLAGS -> McfBytecodeCompiler.L_FLAGS;
-            case CTX_DIM -> McfBytecodeCompiler.L_DIM;
+            case CTX_DIM -> McfBytecodeCompiler.L_LEVEL;
             case LAST_SUCCESS -> layout.lastSuccess;
             case LAST_RESULT -> layout.lastResult;
             case DIRTY_MASK -> layout.dirtyMask;
@@ -839,12 +839,13 @@ final class CfgMethodOutliner {
         String refInternalName(RuntimeAbiSpec abi) {
             return switch (kind) {
                 case CTX_EXEC -> abi.entityInternalName();
-                case CTX_DIM -> "java/lang/String";
+                case CTX_DIM -> abi.levelInternalName();
                 case FORK_LIST -> "java/util/List";
                 case CTX_SAVE -> subOffset == 0 ? abi.entityInternalName()
-                        : (subOffset == 10 ? "java/lang/String" : "java/lang/Object");
+                        : (subOffset == 10 ? abi.levelInternalName() : "java/lang/Object");
                 case IR_LOCAL -> {
                     if (irType == ValueType.ENTITY) yield abi.entityInternalName();
+                    if (irType == ValueType.LEVEL) yield abi.levelInternalName();
                     if (irType == ValueType.STRING) yield "java/lang/String";
                     yield "java/lang/Object";
                 }
@@ -874,7 +875,7 @@ final class CfgMethodOutliner {
             vars.add(new VarDesc(VarKind.CTX_YAW, 0, 0, JvmKind.FLOAT, ValueType.FLOAT));
             vars.add(new VarDesc(VarKind.CTX_PITCH, 0, 0, JvmKind.FLOAT, ValueType.FLOAT));
             vars.add(new VarDesc(VarKind.CTX_FLAGS, 0, 0, JvmKind.INT, ValueType.INT));
-            vars.add(new VarDesc(VarKind.CTX_DIM, 0, 0, JvmKind.OBJECT, ValueType.STRING));
+            vars.add(new VarDesc(VarKind.CTX_DIM, 0, 0, JvmKind.OBJECT, ValueType.LEVEL));
             vars.add(new VarDesc(VarKind.LAST_SUCCESS, 0, 0, JvmKind.INT, ValueType.INT));
             vars.add(new VarDesc(VarKind.LAST_RESULT, 0, 0, JvmKind.INT, ValueType.INT));
             vars.add(new VarDesc(VarKind.DIRTY_MASK, 0, 0, JvmKind.LONG, ValueType.OBJECT));
@@ -904,7 +905,7 @@ final class CfgMethodOutliner {
                 vars.add(new VarDesc(VarKind.CTX_SAVE, s, 7, JvmKind.FLOAT, ValueType.FLOAT));
                 vars.add(new VarDesc(VarKind.CTX_SAVE, s, 8, JvmKind.FLOAT, ValueType.FLOAT));
                 vars.add(new VarDesc(VarKind.CTX_SAVE, s, 9, JvmKind.INT, ValueType.INT));
-                vars.add(new VarDesc(VarKind.CTX_SAVE, s, 10, JvmKind.OBJECT, ValueType.STRING));
+                vars.add(new VarDesc(VarKind.CTX_SAVE, s, 10, JvmKind.OBJECT, ValueType.LEVEL));
             }
             this.forkStart = vars.size();
             for (int f = 0; f < lf.forkLoopCount(); f++) {
@@ -1002,9 +1003,11 @@ final class CfgMethodOutliner {
             LoweredInst inst, int blockId, Map<Integer, int[]> nonPropMap, StateUniverse u, BitSet r, BitSet w
     ) {
         if (inst instanceof LoweredInst.SlotLoad sl) {
+            r.set(u.ctxDim);
             r.set(u.dirtyMaskVar); r.set(u.presentMaskVar);
             w.set(u.dirtyMaskVar); w.set(u.presentMaskVar); w.set(u.promotedVar(sl.promotedIdx()));
         } else if (inst instanceof LoweredInst.SlotFlush sf) {
+            r.set(u.ctxDim);
             r.set(u.dirtyMaskVar); r.set(u.promotedVar(sf.promotedIdx()));
             w.set(u.dirtyMaskVar);
         } else if (inst instanceof LoweredInst.CtxSave cs) {
@@ -1035,29 +1038,36 @@ final class CfgMethodOutliner {
                     r.set(u.presentMaskVar); r.set(u.dirtyMaskVar);
                     w.set(u.promotedVar(ws.targetPromotedIdx()));
                     w.set(u.presentMaskVar); w.set(u.dirtyMaskVar);
-                } else if (sc.slot().holder() instanceof ScoreHolder.SelfEntity) {
-                    r.set(u.ctxExec);
-                } else if (sc.slot().holder() instanceof ScoreHolder.Selected) {
-                    r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+                } else {
+                    r.set(u.ctxDim);
+                    if (sc.slot().holder() instanceof ScoreHolder.SelfEntity) {
+                        r.set(u.ctxExec);
+                    } else if (sc.slot().holder() instanceof ScoreHolder.Selected) {
+                        r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+                    }
                 }
             } else if (target instanceof StateLoc.EntityField ef) {
                 collectEntityRefReads(ef.entity(), u, r);
-                if (!(ef.entity() instanceof EntityRef.Self || ef.entity() instanceof EntityRef.EntityLocal)
-                        || !(ws.value() instanceof Expr.Const)) {
-                    r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+                if (!(ef.entity() instanceof EntityRef.Self || ef.entity() instanceof EntityRef.EntityLocal)) {
+                    r.set(u.ctxDim); r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+                } else {
+                    r.set(u.ctxDim);
                 }
             } else if (target instanceof StateLoc.EntityTag et) {
                 collectEntityRefReads(et.entity(), u, r);
-                r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+                r.set(u.ctxDim); r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+            } else {
+                r.set(u.ctxDim);
             }
             if (ws.captureResult()) {
                 w.set(u.lastSuccess); w.set(u.lastResult);
             }
         } else if (inst instanceof LoweredInst.IntrinsicInst ii) {
             OpDesc desc = ii.desc();
+            if (desc.needsLevel()) r.set(u.ctxDim);
             if (desc.needsExecutor()) r.set(u.ctxExec);
             if (desc.needsPos()) { r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ); }
-            if (desc == OpRegistry.PREDICATE_EVAL_INLINE || "pred.residual_condition".equals(desc.name())) {
+            if (desc == OpRegistry.PREDICATE_EVAL || desc == OpRegistry.PREDICATE_EVAL_INLINE || "pred.residual_condition".equals(desc.name())) {
                 r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ); r.set(u.ctxDim);
             }
             if (McfBytecodeCompiler.mayTriggerOpaqueReturn(desc)) {
@@ -1070,6 +1080,7 @@ final class CfgMethodOutliner {
             String name = desc.name();
             if (name.equals("score.get") || name.equals("score.reset") || name.equals("score.enable")
                     || name.equals("score.div") || name.equals("score.mod") || name.equals("score.swap")) {
+                r.set(u.ctxDim);
                 ScoreSlot slot = (ScoreSlot) ((Expr.Const) ii.args().get(0)).value();
                 int pIdx = u.lf.promotedIndexOf(slot);
                 if (slot.holder() instanceof ScoreHolder.SelfEntity) r.set(u.ctxExec);
@@ -1118,8 +1129,9 @@ final class CfgMethodOutliner {
                 int s = sc.boundCtxSaveSlot();
                 r.set(u.ctxSaveVar(s, 0)); r.set(u.ctxSaveVar(s, 1));
                 r.set(u.ctxSaveVar(s, 2)); r.set(u.ctxSaveVar(s, 3));
+                r.set(u.ctxSaveVar(s, 7));
             } else {
-                r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+                r.set(u.ctxDim); r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
             }
         } else if (inst instanceof LoweredInst.SetLastResult) {
             w.set(u.lastSuccess); w.set(u.lastResult);
@@ -1131,7 +1143,7 @@ final class CfgMethodOutliner {
         } else if (inst instanceof LoweredInst.SwitchInst sw) {
             collectExprReads(sw.scrutinee(), u, r);
         } else if (inst instanceof LoweredInst.ForkLoopBegin flb) {
-            r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+            r.set(u.ctxDim); r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
             w.set(u.forkListVar(flb.loopId()));
             w.set(u.forkIdxVar(flb.loopId()));
             w.set(u.forkSizeVar(flb.loopId()));
@@ -1194,7 +1206,7 @@ final class CfgMethodOutliner {
             int v = u.irLocalVar(el.localIndex());
             if (v >= 0) r.set(v);
         } else if (ref instanceof EntityRef.SingleSelector) {
-            r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+            r.set(u.ctxDim); r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
         }
     }
 
@@ -1217,11 +1229,15 @@ final class CfgMethodOutliner {
             collectExprReads(ld.lx(), u, r); collectExprReads(ld.ly(), u, r); collectExprReads(ld.lz(), u, r);
         } else if (expr instanceof Expr.Vec3 v) {
             collectExprReads(v.x(), u, r); collectExprReads(v.y(), u, r); collectExprReads(v.z(), u, r);
+        } else if (expr instanceof Expr.NbtTemplate nt) {
+            r.set(u.ctxDim); r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+            IrTraversal.forEachEntityRef(nt.template(), ref -> collectEntityRefReads(ref, u, r));
         } else if (expr instanceof Expr.Query q) {
             OpDesc d = q.desc();
+            if (d.needsLevel()) r.set(u.ctxDim);
             if (d.needsExecutor()) r.set(u.ctxExec);
             if (d.needsPos()) { r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ); }
-            if (d == OpRegistry.PREDICATE_EVAL_INLINE || "pred.residual_condition".equals(d.name())) {
+            if (d == OpRegistry.PREDICATE_EVAL || d == OpRegistry.PREDICATE_EVAL_INLINE || "pred.residual_condition".equals(d.name())) {
                 r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ); r.set(u.ctxDim);
             }
             for (Expr a : q.args()) collectExprReads(a, u, r);
@@ -1248,16 +1264,29 @@ final class CfgMethodOutliner {
             if (pIdx >= 0) {
                 if (isHasCheck) r.set(u.presentMaskVar);
                 else r.set(u.promotedVar(pIdx));
-            } else if (sc.slot().holder() instanceof ScoreHolder.SelfEntity) {
-                r.set(u.ctxExec);
-            } else if (sc.slot().holder() instanceof ScoreHolder.Selected) {
-                r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+            } else {
+                r.set(u.ctxDim);
+                if (sc.slot().holder() instanceof ScoreHolder.SelfEntity) {
+                    r.set(u.ctxExec);
+                } else if (sc.slot().holder() instanceof ScoreHolder.Selected) {
+                    r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+                }
             }
         } else if (loc instanceof StateLoc.EntityField ef) {
             collectEntityRefReads(ef.entity(), u, r);
+            if (ef.field() != EntityFieldId.POS_X && ef.field() != EntityFieldId.POS_Y
+                    && ef.field() != EntityFieldId.POS_Z && ef.field() != EntityFieldId.ROT_YAW
+                    && ef.field() != EntityFieldId.ROT_PITCH) {
+                r.set(u.ctxDim);
+            }
         } else if (loc instanceof StateLoc.EntityPath ep) {
             collectEntityRefReads(ep.entity(), u, r);
-            r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+            r.set(u.ctxDim); r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+        } else if (loc instanceof StateLoc.EntityTag et) {
+            collectEntityRefReads(et.entity(), u, r);
+            r.set(u.ctxDim); r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+        } else {
+            r.set(u.ctxDim);
         }
     }
 
@@ -1516,7 +1545,7 @@ final class CfgMethodOutliner {
         if (inst instanceof LoweredInst.SwitchInst sw) return 32 + sw.keys().length * 10 + estimateExprBytes(sw.scrutinee());
         if (inst instanceof LoweredInst.ForkLoopBegin) return 70;
         if (inst instanceof LoweredInst.ForkLoopNext) return 56;
-        if (inst instanceof LoweredInst.CallInst) return 110;
+        if (inst instanceof LoweredInst.CallInst ci) return 110 + ci.args().size() * 24;
         if (inst instanceof LoweredInst.ReturnInst ri) return 32 + estimateExprBytes(ri.value());
         return 16;
     }
@@ -1758,7 +1787,7 @@ final class CfgMethodOutliner {
         // Emit entry test(...)Z dispatcher loop (ZERO allocations!)
         MethodVisitor mv = cw.visitMethod(ACC_PUBLIC | ACC_STATIC, "test", predicateDesc, null, null);
         mv.visitCode();
-        final int blockLocal = 10;
+        final int blockLocal = 9;
         ExprBytecodeEmitter.pushInt(mv, entryBlockId);
         mv.visitVarInsn(ISTORE, blockLocal);
 
@@ -1817,8 +1846,8 @@ final class CfgMethodOutliner {
     ) {
         MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, methodName, regionDesc, null, null);
         mv.visitCode();
-        final int entryBlockLocal = 10;
-        final int scratchIntLocal = 11;
+        final int entryBlockLocal = 9;
+        final int scratchIntLocal = 10;
         mv.visitInsn(ICONST_0);
         mv.visitVarInsn(ISTORE, scratchIntLocal);
 
@@ -1880,7 +1909,7 @@ final class CfgMethodOutliner {
     ) {
         MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, subName, regionDesc, null, null);
         mv.visitCode();
-        final int blockLocal = 10;
+        final int blockLocal = 9;
         Label defLbl = new Label();
         int[] keys = new int[slice.size()];
         Label[] lbls = new Label[slice.size()];
@@ -1938,7 +1967,6 @@ final class CfgMethodOutliner {
         mv.visitVarInsn(DLOAD, 3);
         mv.visitVarInsn(DLOAD, 5);
         mv.visitVarInsn(DLOAD, 7);
-        mv.visitVarInsn(ALOAD, 9);
         mv.visitVarInsn(ILOAD, blockLocal);
     }
 }

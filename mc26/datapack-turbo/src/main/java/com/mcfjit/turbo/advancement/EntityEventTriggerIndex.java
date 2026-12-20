@@ -1,13 +1,13 @@
 package com.mcfjit.turbo.advancement;
 
 import com.mcfjit.turbo.TurboConfig;
-import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
 import com.mcfjit.turbo.common.AbstractTriggerIndex;
 import com.mcfjit.turbo.common.HolderSetBucket;
 import net.minecraft.advancements.predicates.entity.EntityPredicate;
 import net.minecraft.advancements.triggers.SimpleCriterionTrigger;
 import net.minecraft.core.HolderSet;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.PlayerAdvancements;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.EntityType;
@@ -61,18 +61,19 @@ public final class EntityEventTriggerIndex<T extends SimpleCriterionTrigger.Simp
             @Nullable Item item,
             Supplier<Predicate<T>> lazyMatcherFactory
     ) {
-        if (!TurboConfig.isAdvancementIndexEnabled(TurboServerAccess.serverOf(player))) {
+        MinecraftServer server = serverOf(player);
+        if (!TurboConfig.isAdvancementIndexEnabled(server)) {
             return false;
         }
         PlayerAdvancements pa = player.getAdvancements();
         PlayerBucket<T> bucket = getBucket(pa);
         if (bucket == null || bucket.isEmpty()) {
-            return true;
+            return !hasUnindexedVanillaListeners(pa);
         }
 
         bucket.tryResolvePendingTags();
         List<TriggerEntry<T>> candidates = bucket.collectCandidates(entityType, item);
-        TurboStats.recordTriggerDispatch(triggerName(), bucket.totalCount(), candidates.size());
+        TurboStats.recordTriggerDispatch(server, triggerName(), bucket.totalCount(), candidates.size());
 
         if (candidates.isEmpty()) {
             return true;

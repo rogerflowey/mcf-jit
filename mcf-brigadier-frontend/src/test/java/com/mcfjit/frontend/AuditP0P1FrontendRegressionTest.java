@@ -201,22 +201,22 @@ final class AuditP0P1FrontendRegressionTest {
         Region rPrefRot = lifter.liftTemplateCommand(prefRot, 3, fx.unpacker, LiftOptions.DEFAULT, new LinkedHashMap<>());
         assertEquals(OpRegistry.ENTITY_ROTATE, assertInstanceOf(IrOp.Intrinsic.class, rPrefRot.ops().get(0)).desc());
 
-        // 2. Conflicting macro parameter types across lines widen to MacroParamType.ANY!
+        // 2. Overlapping macro parameter types across lines narrow to their strict intersection (INT ∩ DOUBLE = INT)!
         TemplateContextChain<TestSource> line1 = templateParser
                 .parse(fx.dispatcher, "scoreboard players add #cnt obj $(v)", compileSource, fx.unpacker)
                 .orElseThrow();
         TemplateContextChain<TestSource> line2 = templateParser
                 .parse(fx.dispatcher, "teleport @s ~$(v) ~ ~", compileSource, fx.unpacker)
                 .orElseThrow();
-        IrFunction fn = lifter.liftFunction(ResourceId.of("audit", "widen"),
+        IrFunction fn = lifter.liftFunction(ResourceId.of("audit", "narrow"),
                 List.of(
                         new FunctionEntry.TemplateCommand<>(line1, line1.rawTemplate(), 1),
                         new FunctionEntry.TemplateCommand<>(line2, line2.rawTemplate(), 2)
                 ), fx.unpacker, LiftOptions.DEFAULT);
         assertEquals(1, fn.params().size());
         assertEquals("v", fn.params().get(0).name());
-        assertEquals(MacroParamSchema.MacroParamType.ANY, fn.params().get(0).type(),
-                "Conflicting INT + DOUBLE macro param usage MUST widen to ANY instead of clobbering!");
+        assertEquals(MacroParamSchema.MacroParamType.INT, fn.params().get(0).type(),
+                "INT + DOUBLE macro param usage MUST intersect to strictest required type INT!");
     }
 
     // =========================================================================

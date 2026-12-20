@@ -1,6 +1,7 @@
 package com.mcfjit.ir.analysis;
 
 import com.mcfjit.ir.model.EntityFieldId;
+import com.mcfjit.ir.model.IrPack;
 import com.mcfjit.ir.model.ScoreSlot;
 import com.mcfjit.ir.model.StateLoc;
 
@@ -258,12 +259,16 @@ public record EffectSummary(
      * {@code SlotFlush} before execution.
      */
     public boolean requiresScoreFlush(Set<ScoreSlot> promotedSlots) {
+        return requiresScoreFlush(promotedSlots, null);
+    }
+
+    public boolean requiresScoreFlush(Set<ScoreSlot> promotedSlots, IrPack pack) {
         if (promotedSlots == null || promotedSlots.isEmpty()) return false;
         if (this.opaqueWorldBarrier) return true;
         if (this.scores == ScoreEffect.NONE) return false;
         if (this.scores.dummyReadAll() || this.scores.dummyWriteAll()) return true;
         for (ScoreSlot slot : promotedSlots) {
-            if (slot.isDummy()) {
+            if (slot.isDummy(pack)) {
                 ScoreEffect.DummyKey key = ScoreEffect.DummyKey.fromSlot(slot);
                 for (ScoreEffect.DummyKey r : this.scores.dummyReads()) {
                     if (r.aliases(key)) return true;
@@ -288,12 +293,16 @@ public record EffectSummary(
      * {@code SlotLoad} after execution.
      */
     public boolean requiresScoreReload(Set<ScoreSlot> promotedSlots) {
+        return requiresScoreReload(promotedSlots, null);
+    }
+
+    public boolean requiresScoreReload(Set<ScoreSlot> promotedSlots, IrPack pack) {
         if (promotedSlots == null || promotedSlots.isEmpty()) return false;
         if (this.opaqueWorldBarrier) return true;
         if (this.scores == ScoreEffect.NONE) return false;
         if (this.scores.dummyWriteAll()) return true;
         for (ScoreSlot slot : promotedSlots) {
-            if (slot.isDummy()) {
+            if (slot.isDummy(pack)) {
                 ScoreEffect.DummyKey key = ScoreEffect.DummyKey.fromSlot(slot);
                 for (ScoreEffect.DummyKey w : this.scores.dummyWrites()) {
                     if (w.aliases(key)) return true;

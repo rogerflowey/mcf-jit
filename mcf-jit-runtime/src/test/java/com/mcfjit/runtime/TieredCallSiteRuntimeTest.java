@@ -58,7 +58,7 @@ public class TieredCallSiteRuntimeTest {
     }
 
     private static Tier0FallbackInvoker<MockWorld, MockEntity> mockFallback(AtomicReference<IrPack> packRef, AtomicInteger calls) {
-        return (fnId, isMacro, state, world, exec, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs) -> {
+        return (fnId, isMacro, state, world, exec, x, y, z, yaw, pitch, ctxFlags, macroArgs) -> {
             calls.incrementAndGet();
             IrPack pack = packRef.get();
             if (pack == null || pack.function(fnId) == null) return;
@@ -72,7 +72,7 @@ public class TieredCallSiteRuntimeTest {
                 named = m;
             }
             VanillaReferenceInterpreter.ExecResult res = new VanillaReferenceInterpreter(pack).execute(
-                    fnId, world, exec, x, y, z, yaw, pitch, dim, AnchorKind.fromFlagBit(ctxFlags), named,
+                    fnId, world, exec, x, y, z, yaw, pitch, AnchorKind.fromFlagBit(ctxFlags), named,
                     new VanillaReferenceInterpreter.ExecConfig(Math.max(0, state.remainingQuota), Math.max(0, state.remainingForks)));
             state.remainingQuota -= res.commandsExecuted();
             state.remainingForks -= res.forksConsumed();
@@ -136,9 +136,9 @@ public class TieredCallSiteRuntimeTest {
 
             // Calls 1 & 2 (< threshold=3) stay Tier-0 (PRE_EXEC_FALLBACK) with ZERO lazy IR loads!
             assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
-                    rt.executeOrFallback(callerId, new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+                    rt.executeOrFallback(callerId, new JitExecState(), w, p, 0, 64, 0, 0, 0, 0));
             assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
-                    rt.executeOrFallback(callerId, new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+                    rt.executeOrFallback(callerId, new JitExecState(), w, p, 0, 64, 0, 0, 0, 0));
             assertEquals(0, loadClosureCalls.get(), "Cold calls below threshold MUST NOT load IR!");
             assertEquals(2, fallbackCalls.get());
             assertEquals(10, w.getScore("#x", "s"));
@@ -146,7 +146,7 @@ public class TieredCallSiteRuntimeTest {
             // Call 3 promotes caller lazily to TIER_1_COMPILED and executes natively!
             w.setScore("#x", "s", 0);
             assertEquals(ExecOutcome.EXECUTED_OK,
-                    rt.executeOrFallback(callerId, new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+                    rt.executeOrFallback(callerId, new JitExecState(), w, p, 0, 64, 0, 0, 0, 0));
             assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(callerId));
             assertEquals(1, loadClosureCalls.get());
             assertEquals(10, w.getScore("#x", "s"));
@@ -164,7 +164,7 @@ public class TieredCallSiteRuntimeTest {
             assertEquals(1, rt.tier2HotSwapCount());
 
             w.setScore("#x", "s", 0);
-            callerInvoker.invoke(new JitExecState(), w, p, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld");
+            callerInvoker.invoke(new JitExecState(), w, p, 0.0, 64.0, 0.0, 0f, 0f, 0);
             assertEquals(42, w.getScore("#x", "s"));
         }
     }
@@ -223,13 +223,13 @@ public class TieredCallSiteRuntimeTest {
 
             // Submit task 0 and wait until the worker thread is paused inside task 0
             assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
-                    rt.executeOrFallback(ids.get(0), new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+                    rt.executeOrFallback(ids.get(0), new JitExecState(), w, p, 0, 64, 0, 0, 0, 0));
             assertTrue(task0Paused.await(5, TimeUnit.SECONDS));
 
             // Queue tasks 1..9 behind paused task 0
             for (int i = 1; i < 10; i++) {
                 assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
-                        rt.executeOrFallback(ids.get(i), new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+                        rt.executeOrFallback(ids.get(i), new JitExecState(), w, p, 0, 64, 0, 0, 0, 0));
             }
             assertEquals(9, rt.queuedAsyncCompiles(), "Tasks 1..9 must be queued behind paused task 0");
             assertEquals(10, rt.pendingAsyncCompiles());
@@ -252,14 +252,14 @@ public class TieredCallSiteRuntimeTest {
 
             // Now trigger Gen-2 compilation for mega_0 -> completes cleanly with packV2 (200)!
             w.setScore("#ver", "mega", 0);
-            rt.executeOrFallback(ids.get(0), new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld");
+            rt.executeOrFallback(ids.get(0), new JitExecState(), w, p, 0, 64, 0, 0, 0, 0);
             assertEquals(200, w.getScore("#ver", "mega"));
             assertTrue(rt.awaitPendingCompilations(10_000));
             assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(ids.get(0)));
 
             w.setScore("#ver", "mega", 0);
             assertEquals(ExecOutcome.EXECUTED_OK,
-                    rt.executeOrFallback(ids.get(0), new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+                    rt.executeOrFallback(ids.get(0), new JitExecState(), w, p, 0, 64, 0, 0, 0, 0));
             assertEquals(200, w.getScore("#ver", "mega"));
         }
     }
@@ -298,9 +298,9 @@ public class TieredCallSiteRuntimeTest {
                     MockWorld w = new MockWorld();
                     MockEntity p = w.spawnEntity("minecraft:player", "P", 0, 64, 0);
                     while (!stop.get()) {
-                        rt.executeOrFallback(sharedId, new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld");
-                        rt.executeOrFallback(onlyAId, new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld");
-                        rt.executeOrFallback(onlyBId, new JitExecState(), w, p, 0, 64, 0, 0, 0, 0, "minecraft:overworld");
+                        rt.executeOrFallback(sharedId, new JitExecState(), w, p, 0, 64, 0, 0, 0, 0);
+                        rt.executeOrFallback(onlyAId, new JitExecState(), w, p, 0, 64, 0, 0, 0, 0);
+                        rt.executeOrFallback(onlyBId, new JitExecState(), w, p, 0, 64, 0, 0, 0, 0);
                     }
                 }));
             }
@@ -332,7 +332,7 @@ public class TieredCallSiteRuntimeTest {
             MockWorld finalW = new MockWorld();
             MockEntity finalP = finalW.spawnEntity("minecraft:player", "P", 0, 64, 0);
             assertEquals(ExecOutcome.EXECUTED_OK,
-                    rt.executeOrFallback(sharedId, new JitExecState(), finalW, finalP, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+                    rt.executeOrFallback(sharedId, new JitExecState(), finalW, finalP, 0, 64, 0, 0, 0, 0));
             assertEquals(3, finalW.getScore("#x", "s"));
         }
     }
@@ -396,13 +396,13 @@ public class TieredCallSiteRuntimeTest {
         RuntimeConfig cfg = RuntimeConfig.builder(faultyAbi).tier1Threshold(1).verifyBytecodeOnCompile(true).build();
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
                 cfg, LazyFunctionProvider.fromStaticPack(pack),
-                (fnId, isMacro, st, lvl, ex, x, y, z, yaw, pitch, fl, dim, ma) -> fallbackCalls.incrementAndGet(),
+                (fnId, isMacro, st, lvl, ex, x, y, z, yaw, pitch, fl, ma) -> fallbackCalls.incrementAndGet(),
                 listener)) {
 
             MockWorld w = new MockWorld();
 
             // 1st call compiles boomId and executes it -> throws mid-exec -> MID_EXEC_FAILED, ZERO fallback!
-            ExecOutcome out1 = rt.executeOrFallback(boomId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld");
+            ExecOutcome out1 = rt.executeOrFallback(boomId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0);
             assertEquals(ExecOutcome.MID_EXEC_FAILED, out1);
             assertEquals(0, fallbackCalls.get(), "MID_EXEC_FAILED MUST NEVER double-execute in Tier-0!");
             assertEquals(1, w.getScore("#partial", "s"), "Partial side effect must have occurred exactly once");
@@ -412,13 +412,13 @@ public class TieredCallSiteRuntimeTest {
             assertEquals(1, listenerExecFailures.get());
 
             // 2nd call sees FAILED_FALLBACK -> returns PRE_EXEC_FALLBACK and safely delegates to Tier-0!
-            ExecOutcome out2 = rt.executeOrFallback(boomId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld");
+            ExecOutcome out2 = rt.executeOrFallback(boomId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0);
             assertEquals(ExecOutcome.PRE_EXEC_FALLBACK, out2);
             assertEquals(1, fallbackCalls.get());
 
             // OutOfMemoryError (VirtualMachineError) MUST propagate unswallowed!
             OutOfMemoryError oom = assertThrows(OutOfMemoryError.class,
-                    () -> rt.executeOrFallback(oomId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+                    () -> rt.executeOrFallback(oomId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0));
             assertEquals("synthetic-oom", oom.getMessage());
         }
     }
@@ -458,12 +458,12 @@ public class TieredCallSiteRuntimeTest {
 
         RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock()).tier1Threshold(1).verifyBytecodeOnCompile(true).build();
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
-                cfg, dynamicObjProvider, (id, m, s, l, e, x, y, z, yaw, p, fl, d, ma) -> {}, listener)) {
+                cfg, dynamicObjProvider, (id, m, s, l, e, x, y, z, yaw, p, fl, ma) -> {}, listener)) {
 
             // Gen 1: hp is DUMMY (promoted -> optimistic writes succeed)
             MockWorld w1 = new MockWorld();
             assertEquals(ExecOutcome.EXECUTED_OK,
-                    rt.executeOrFallback(fnId, new JitExecState(), w1, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+                    rt.executeOrFallback(fnId, new JitExecState(), w1, null, 0, 64, 0, 0, 0, 0));
             assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(fnId));
             assertEquals(20, w1.getScore("#x", "hp"));
             assertEquals(1, w1.getScore("#ok", "res"));
@@ -484,7 +484,7 @@ public class TieredCallSiteRuntimeTest {
             MockWorld w2 = new MockWorld();
             w2.markObjectiveReadOnly("hp");
             assertEquals(ExecOutcome.EXECUTED_OK,
-                    rt.executeOrFallback(fnId, new JitExecState(), w2, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+                    rt.executeOrFallback(fnId, new JitExecState(), w2, null, 0, 64, 0, 0, 0, 0));
             assertEquals(0, w2.getScore("#ok", "res"), "Deoptimized & recompiled function MUST respect read-only CRITERION!");
         }
     }
@@ -548,7 +548,7 @@ public class TieredCallSiteRuntimeTest {
             // Trigger async compile on rt1 only; rt2 must remain completely untouched (zero static state sharing!)
             ResourceId bigId = ResourceId.parse("demo:big");
             MockWorld w = new MockWorld();
-            rt1.executeOrFallback(bigId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld");
+            rt1.executeOrFallback(bigId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0);
             assertTrue(rt1.awaitPendingCompilations(10_000));
             assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt1.tierOf(bigId));
             assertEquals(TieredCallSiteRuntime.Tier.TIER_0_FALLBACK, rt2.tierOf(bigId),
@@ -597,20 +597,19 @@ public class TieredCallSiteRuntimeTest {
             // Valid macro arg compiles & runs natively
             assertEquals(ExecOutcome.EXECUTED_OK,
                     rt.executeMacroOrFallback(macroId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0,
-                            "minecraft:overworld", new Object[]{15}));
+                            new Object[]{15}));
             assertEquals(15, w.getScore("#sum", "m"));
             assertEquals(0, fallbackCalls.get());
 
             // Null/missing macro arg cleanly returns PRE_EXEC_FALLBACK (never NPE / MID_EXEC_FAILED!)
             assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
                     rt.tryExecuteMacro(macroId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0,
-                            "minecraft:overworld", new Object[]{null}));
+                            new Object[]{null}));
             assertEquals(0, rt.executionFailures());
 
             // Function tag call through compiled caller executes both tag members cleanly
             assertEquals(ExecOutcome.EXECUTED_OK,
-                    rt.executeOrFallback(runTagId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0,
-                            "minecraft:overworld"));
+                    rt.executeOrFallback(runTagId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0));
             assertEquals(7, w.getScore("#tag", "m"));
         }
     }
@@ -643,20 +642,20 @@ public class TieredCallSiteRuntimeTest {
             MockWorld w = new MockWorld();
 
             // 1. Short empty array (0 < expectedCount=2): MUST guard-fallback cleanly (NOT AIOOBE / invalidate!)
-            invoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld", new Object[0]);
+            invoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, new Object[0]);
             assertEquals(1, fallbackCalls.get(), "Empty macroArgs must hit fallback via checkMacroArgs guard");
             assertEquals(0, rt.executionFailures());
             assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(macroId, true));
 
             // 2. Short 1-element array (1 < expectedCount=2): MUST guard-fallback cleanly
-            invoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld", new Object[]{10});
+            invoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, new Object[]{10});
             assertEquals(2, fallbackCalls.get(), "Short macroArgs must hit fallback via checkMacroArgs guard");
             assertEquals(0, rt.executionFailures());
             assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(macroId, true));
 
             // 3. Valid 2 required args + extra trailing null (length=3 >= expectedCount=2): MUST run natively!
             w.setScore("#sum", "m", 0);
-            invoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld",
+            invoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0,
                     new Object[]{10, 20, null});
             assertEquals(2, fallbackCalls.get(), "Valid first 2 args with trailing null must execute natively in JIT");
             assertEquals(30, w.getScore("#sum", "m"));
@@ -697,7 +696,7 @@ public class TieredCallSiteRuntimeTest {
             // Trigger async compile and pause worker thread while slot is TIER_1_COMPILING
             MockWorld w = new MockWorld();
             assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
-                    rt.executeOrFallback(fnId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+                    rt.executeOrFallback(fnId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0));
             assertTrue(asyncPaused.await(5, TimeUnit.SECONDS));
             assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILING, rt.tierOf(fnId));
 
@@ -733,7 +732,7 @@ public class TieredCallSiteRuntimeTest {
         };
         RuntimeConfig cfg2 = RuntimeConfig.builder(RuntimeAbiSpec.forMock()).tier1Threshold(1).build();
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
-                cfg2, flakyProvider, (id, m, s, l, e, x, y, z, yaw, p, fl, d, ma) -> {})) {
+                cfg2, flakyProvider, (id, m, s, l, e, x, y, z, yaw, p, fl, ma) -> {})) {
             ResourceId fnId = ResourceId.parse("demo:snap_fail");
             IllegalStateException ex = assertThrows(IllegalStateException.class, () -> rt.compileNow(fnId));
             assertEquals("snapshot-transient-boom", ex.getMessage());
@@ -776,14 +775,14 @@ public class TieredCallSiteRuntimeTest {
             stWithHost.runtimeHost = externalHost;
             MockWorld w = new MockWorld();
             assertEquals(ExecOutcome.EXECUTED_OK,
-                    rt.tryExecute(keepId, stWithHost, w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+                    rt.tryExecute(keepId, stWithHost, w, null, 0, 64, 0, 0, 0, 0));
             assertSame(externalHost, stWithHost.runtimeHost,
                     "tryExecuteInternal MUST NOT overwrite caller-set state.runtimeHost!");
 
             JitExecState stNullHost = new JitExecState();
             assertNull(stNullHost.runtimeHost);
             assertEquals(ExecOutcome.EXECUTED_OK,
-                    rt.tryExecute(keepId, stNullHost, w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+                    rt.tryExecute(keepId, stNullHost, w, null, 0, 64, 0, 0, 0, 0));
             assertSame(rt, stNullHost.runtimeHost,
                     "tryExecuteInternal should populate state.runtimeHost when initially null");
 
@@ -798,8 +797,8 @@ public class TieredCallSiteRuntimeTest {
             assertEquals(1, rt.plainSlotCount(), "gone_plain must be pruned on reload");
             assertEquals(0, rt.macroSlotCount(), "gone_macro must be pruned on reload");
 
-            retainedPlain.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld");
-            retainedMacro.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld", new Object[]{5});
+            retainedPlain.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0);
+            retainedMacro.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, new Object[]{5});
             assertEquals(1, rt.plainSlotCount(), "plainTrampoline MUST NOT recreate zombie slot for deleted function!");
             assertEquals(0, rt.macroSlotCount(), "macroTrampoline MUST NOT recreate zombie slot for deleted macro!");
             assertEquals(2, fallbackCalls.get());
@@ -817,7 +816,7 @@ public class TieredCallSiteRuntimeTest {
                 .build();
         AtomicInteger fallbackCalls = new AtomicInteger(0);
         Tier0FallbackInvoker<MockWorld, MockEntity> recordingFallback =
-                (fnId, isMacro, st, w, e, x, y, z, yaw, p, fl, dim, ma) -> {
+                (fnId, isMacro, st, w, e, x, y, z, yaw, p, fl, ma) -> {
                     fallbackCalls.incrementAndGet();
                     w.setScore("#fallback", "s", w.getScore("#fallback", "s") + 1);
                 };
@@ -856,24 +855,24 @@ public class TieredCallSiteRuntimeTest {
 
             // 1. tryExecute / tryExecuteMacro MUST reject the stale Gen-1 CompiledSlotState and NEVER dispatch it
             assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
-                    rt.tryExecute(plainId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+                    rt.tryExecute(plainId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0));
             assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
                     rt.tryExecuteMacro(macroId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0,
-                            "minecraft:overworld", new Object[]{7}));
+                            new Object[]{7}));
             assertEquals(0, w.getScore("#stale_plain", "s"), "Stale Gen-1 plain artifact MUST NEVER execute!");
             assertEquals(0, w.getScore("#stale_macro", "s"), "Stale Gen-1 macro artifact MUST NEVER execute!");
 
             // 2. executeOrFallback MUST dispatch via Tier0FallbackInvoker instead of stale Gen-1 handle
             assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
-                    rt.executeOrFallback(plainId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+                    rt.executeOrFallback(plainId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0));
             assertEquals(0, w.getScore("#stale_plain", "s"));
             assertEquals(1, fallbackCalls.get());
 
             // 3. Trampolines (plainTrampoline & macroTrampoline) MUST also reject stale Gen-1 CompiledSlotState
             rt.dynamicInvoker(plainId, false).invoke(
-                    new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld");
+                    new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0);
             rt.dynamicInvoker(macroId, true).invoke(
-                    new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld", new Object[]{7});
+                    new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, new Object[]{7});
             assertEquals(0, w.getScore("#stale_plain", "s"), "plainTrampoline MUST NEVER execute stale Gen-1 handle!");
             assertEquals(0, w.getScore("#stale_macro", "s"), "macroTrampoline MUST NEVER execute stale Gen-1 handle!");
             assertEquals(3, fallbackCalls.get());
@@ -918,7 +917,7 @@ public class TieredCallSiteRuntimeTest {
 
         AtomicInteger fallbackCalls = new AtomicInteger(0);
         Tier0FallbackInvoker<MockWorld, MockEntity> markerFallback =
-                (fnId, isMacro, st, w, e, x, y, z, yaw, p, fl, dim, ma) -> {
+                (fnId, isMacro, st, w, e, x, y, z, yaw, p, fl, ma) -> {
                     fallbackCalls.incrementAndGet();
                     w.setScore("#fallback", "m", w.getScore("#fallback", "m") + 1);
                 };
@@ -940,7 +939,7 @@ public class TieredCallSiteRuntimeTest {
 
             // Negative integer (-1): warm callsite guard MUST reject via provider.validateMacroArgs -> Tier0FallbackInvoker!
             warmInvoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0,
-                    "minecraft:overworld", new Object[]{-1});
+                    new Object[]{-1});
             assertEquals(1, fallbackCalls.get(), "Warm macro callsite MUST fall back on rejected negative int (-1)!");
             assertEquals(1, w.getScore("#fallback", "m"));
             assertEquals(0, w.getScore("#sum", "m"), "JIT body MUST NOT run when validateMacroArgs rejects (-1)!");
@@ -949,13 +948,13 @@ public class TieredCallSiteRuntimeTest {
 
             // Null args array: MUST also fall back cleanly without NPE
             warmInvoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0,
-                    "minecraft:overworld", (Object[]) null);
+                    (Object[]) null);
             assertEquals(2, fallbackCalls.get());
             assertEquals(0, w.getScore("#sum", "m"));
 
             // Valid positive integer (42): warm callsite MUST execute natively in JIT (no fallback)!
             warmInvoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0,
-                    "minecraft:overworld", new Object[]{42});
+                    new Object[]{42});
             assertEquals(2, fallbackCalls.get(), "Valid arg (42) MUST execute in JIT without hitting fallback!");
             assertEquals(42, w.getScore("#sum", "m"));
             assertEquals(0, rt.executionFailures());
@@ -968,12 +967,12 @@ public class TieredCallSiteRuntimeTest {
             MethodHandle installedInvoker = rt.dynamicInvoker(installedMacroId, true);
 
             installedInvoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0,
-                    "minecraft:overworld", new Object[]{-5});
+                    new Object[]{-5});
             assertEquals(3, fallbackCalls.get(), "installCompiledSlotForTest macro callsite MUST enforce validateMacroArgs!");
             assertEquals(42, w.getScore("#sum", "m"));
 
             installedInvoker.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0,
-                    "minecraft:overworld", new Object[]{8});
+                    new Object[]{8});
             assertEquals(3, fallbackCalls.get());
             assertEquals(50, w.getScore("#sum", "m"));
         }
@@ -1002,7 +1001,7 @@ public class TieredCallSiteRuntimeTest {
                 .build();
         TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
                 cfg, LazyFunctionProvider.fromStaticPack(packV1),
-                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, d, ma) -> {});
+                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, ma) -> {});
         try {
             ResourceId plainId = ResourceId.parse("demo:plain_fn");
             ResourceId macroId = ResourceId.parse("demo:two_params");
@@ -1065,7 +1064,7 @@ public class TieredCallSiteRuntimeTest {
                 .build();
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
                 cfg, LazyFunctionProvider.fromStaticPack(pack),
-                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, d, ma) -> {})) {
+                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, ma) -> {})) {
             ResourceId fnId = ResourceId.parse("demo:linked");
             rt.compileNow(fnId, false);
             assertTrue(linkedSelectors.get() >= 1, "constPoolLinker must see SelectorPlan at link time");
@@ -1073,7 +1072,7 @@ public class TieredCallSiteRuntimeTest {
             MockWorld w = new MockWorld();
             w.spawnEntity("minecraft:pig", "e1", 0, 64, 0);
             assertEquals(ExecOutcome.EXECUTED_OK,
-                    rt.tryExecute(fnId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+                    rt.tryExecute(fnId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0));
             assertEquals(1, w.getScore("#hit", "s"));
         }
     }
@@ -1092,7 +1091,7 @@ public class TieredCallSiteRuntimeTest {
                 .build();
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
                 cfg, LazyFunctionProvider.fromStaticPack(pack),
-                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, d, ma) -> {})) {
+                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, ma) -> {})) {
             ResourceId fnA = ResourceId.parse("demo:fn_a");
             ResourceId fnB = ResourceId.parse("demo:fn_b");
             rt.compileNow(fnA, false);
@@ -1136,7 +1135,7 @@ public class TieredCallSiteRuntimeTest {
                 .build();
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
                 cfg, LazyFunctionProvider.fromStaticPack(pack),
-                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, d, ma) -> {})) {
+                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, ma) -> {})) {
             ResourceId fnId = ResourceId.parse("demo:async_req");
             assertTrue(rt.requestAsyncCompile(fnId, false));
             assertTrue(rt.awaitPendingCompilations(5000));
@@ -1145,7 +1144,7 @@ public class TieredCallSiteRuntimeTest {
 
             MockWorld w = new MockWorld();
             assertEquals(ExecOutcome.EXECUTED_OK,
-                    rt.tryExecute(fnId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+                    rt.tryExecute(fnId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0));
             assertEquals(7, w.getScore("#x", "s"));
         }
     }
@@ -1164,6 +1163,8 @@ public class TieredCallSiteRuntimeTest {
         assertEquals(0L, cache.rotations());
 
         // Inserting 3rd unique key rotates generation 0 -> previous; all 3 remain readable!
+        // Reading "a" from previous lazily promotes it into current (size 2 == genCapacity),
+        // while "b" stays in previous because current is now full.
         assertNull(cache.put("c", 3));
         assertEquals(1L, cache.rotations());
         assertEquals(1, cache.get("a"));
@@ -1171,11 +1172,12 @@ public class TieredCallSiteRuntimeTest {
         assertEquals(3, cache.get("c"));
         assertEquals(3, cache.size());
 
-        // Inserting 4th and 5th unique keys rotates again, dropping oldest generation (a, b)
+        // Inserting 4th and 5th unique keys rotates again, keeping promoted hot key "a" and evicting cold "b"
         assertEquals(4, cache.computeIfAbsent("d", k -> 4));
         assertEquals(5, cache.computeIfAbsent("e", k -> 5));
         assertTrue(cache.size() <= cache.maxCapacity(), "Total entries must stay bounded at <= maxCapacity");
-        assertNull(cache.get("a"), "Oldest generation must be evicted on rotation");
+        assertNull(cache.get("b"), "Unpromoted oldest-generation key must be evicted on rotation");
+        assertEquals(1, cache.get("a"), "Lazily promoted hot key must survive rotation");
         assertEquals(3, cache.get("c"));
         assertEquals(4, cache.get("d"));
         assertEquals(5, cache.get("e"));
@@ -1214,7 +1216,7 @@ public class TieredCallSiteRuntimeTest {
                 "Default enableLayer2Opt=true config MUST default to structuralOnly() Layer-1 pipeline");
         try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
                 cfg, LazyFunctionProvider.fromStaticPack(pack),
-                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, d, ma) -> {})) {
+                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, ma) -> {})) {
             ResourceId pingId = ResourceId.parse("demo:r_ping");
             ResourceId pongId = ResourceId.parse("demo:r_pong");
             rt.compileNow(pingId, false);
@@ -1223,11 +1225,11 @@ public class TieredCallSiteRuntimeTest {
             JitExecState st = new JitExecState();
             st.safeStackDepth = 3;
             st.callDepth = 1;
-            st.executionContext = (MockRuntimeOps.HeapQueueHandler) (s, t, l, e, x, y, z, yaw, pitch, fl, d, ma) -> {
+            st.executionContext = (MockRuntimeOps.HeapQueueHandler) (s, t, l, e, x, y, z, yaw, pitch, fl, ma) -> {
                 throw new IllegalStateException("forced_depth_boom");
             };
             MockWorld w = new MockWorld();
-            ExecOutcome outcome = rt.tryExecute(pingId, st, w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld");
+            ExecOutcome outcome = rt.tryExecute(pingId, st, w, null, 0, 64, 0, 0, 0, 0);
             assertEquals(ExecOutcome.MID_EXEC_FAILED, outcome);
             assertEquals(1, st.callDepth, "tryExecuteInternal finally block MUST restore saved callDepth on throw!");
         }

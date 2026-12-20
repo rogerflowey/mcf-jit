@@ -408,8 +408,8 @@ public final class EffectAnalyzer {
                         selEff.readsBossbar() || body.readsBossbar(), body.writesBossbar(),
                         selEff.observableIo() || body.observableIo());
             }
-            case IrOp.CaptureResult cr -> analyzeRegionStatic(cr.body(), fnMap, pack).merge(cr.sink().writeEffect());
-            case IrOp.WriteState ws -> analyzeExprStatic(ws.value(), pack).merge(ws.target().writeEffect());
+            case IrOp.CaptureResult cr -> analyzeRegionStatic(cr.body(), fnMap, pack).merge(cr.sink().writeEffect(pack));
+            case IrOp.WriteState ws -> analyzeExprStatic(ws.value(), pack).merge(ws.target().writeEffect(pack));
             case IrOp.Call call -> analyzeCall(call, fnMap, pack);
             case IrOp.Intrinsic intr -> {
                 EffectSummary acc = intr.desc().computeEffect(intr.args(), pack);
@@ -481,8 +481,8 @@ public final class EffectAnalyzer {
         return switch (expr) {
             case Expr.Const ignored -> EffectSummary.PURE;
             case Expr.MacroArg ignored -> EffectSummary.PURE;
-            case Expr.Load ld -> ld.loc().readEffect();
-            case Expr.HasState hs -> hs.loc().readEffect();
+            case Expr.Load ld -> ld.loc().readEffect(pack);
+            case Expr.HasState hs -> hs.loc().readEffect(pack);
             case Expr.Unary u -> analyzeExprStatic(u.operand(), pack);
             case Expr.Binary b -> analyzeExprStatic(b.lhs(), pack).merge(analyzeExprStatic(b.rhs(), pack));
             case Expr.InRange ir -> analyzeExprStatic(ir.value(), pack);
@@ -504,22 +504,26 @@ public final class EffectAnalyzer {
     }
 
     public static EffectSummary analyzePredicate(PredExpr pred) {
+        return analyzePredicate(pred, null);
+    }
+
+    public static EffectSummary analyzePredicate(PredExpr pred, IrPack pack) {
         return switch (pred) {
             case PredExpr.RandomChance ignored -> new EffectSummary(
                     0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     false, false, false, false, false, false, true);
-            case PredExpr.Inverted inv -> analyzePredicate(inv.term());
+            case PredExpr.Inverted inv -> analyzePredicate(inv.term(), pack);
             case PredExpr.AllOf a -> {
                 EffectSummary acc = EffectSummary.PURE;
-                for (PredExpr t : a.terms()) acc = acc.merge(analyzePredicate(t));
+                for (PredExpr t : a.terms()) acc = acc.merge(analyzePredicate(t, pack));
                 yield acc;
             }
             case PredExpr.AnyOf a -> {
                 EffectSummary acc = EffectSummary.PURE;
-                for (PredExpr t : a.terms()) acc = acc.merge(analyzePredicate(t));
+                for (PredExpr t : a.terms()) acc = acc.merge(analyzePredicate(t, pack));
                 yield acc;
             }
-            case PredExpr.ValueCheck vc -> new StateLoc.Score(vc.slot()).readEffect();
+            case PredExpr.ValueCheck vc -> new StateLoc.Score(vc.slot()).readEffect(pack);
             case PredExpr.EntityProps ep -> {
                 Set<String> tags = new LinkedHashSet<>(ep.requiredTags());
                 tags.addAll(ep.excludedTags());

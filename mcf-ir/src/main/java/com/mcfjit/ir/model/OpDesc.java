@@ -42,6 +42,7 @@ public final class OpDesc {
         BOOL,
         STRING,
         ENTITY,
+        LEVEL,
         /** Compile-time constant descriptor passed via {@code ConstantDynamic} as {@code Ljava/lang/Object;}. */
         CONST_OBJ
     }

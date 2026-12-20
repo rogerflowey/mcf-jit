@@ -191,7 +191,7 @@ class FabricAuditFixesRegressionTest {
                 MethodType.methodType(void.class, AtomicInteger.class,
                         JitExecState.class, ServerLevel.class, Entity.class,
                         double.class, double.class, double.class,
-                        float.class, float.class, int.class, String.class, Object[].class)
+                        float.class, float.class, int.class, Object[].class)
         ).bindTo(calls);
 
         installCompiledSlot(mgr, fnId, true, params, body);
@@ -204,7 +204,7 @@ class FabricAuditFixesRegressionTest {
         long snapsBefore = mgr.objectiveSnapshotCount();
         for (int i = 0; i < 500; i++) {
             ExecOutcome out = mgr.tryInvokeFromRuntime(
-                    fnId, state, null, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld",
+                    fnId, state, null, null, 0, 0, 0, 0, 0, 0,
                     args, null, null, false, false);
             assertEquals(ExecOutcome.EXECUTED_OK, out);
         }
@@ -217,7 +217,7 @@ class FabricAuditFixesRegressionTest {
     private static void macroNoOpBody(
             AtomicInteger counter,
             JitExecState state, ServerLevel level, Entity exec,
-            double x, double y, double z, float yaw, float pitch, int ctxFlags, String dim, Object[] args
+            double x, double y, double z, float yaw, float pitch, int ctxFlags, Object[] args
     ) {
         counter.incrementAndGet();
         state.hasReturned = true;
@@ -495,7 +495,7 @@ class FabricAuditFixesRegressionTest {
                 MethodType.methodType(void.class, AtomicInteger.class,
                         JitExecState.class, ServerLevel.class, Entity.class,
                         double.class, double.class, double.class,
-                        float.class, float.class, int.class, String.class)
+                        float.class, float.class, int.class)
         ).bindTo(sideEffects);
 
         TieredCallSiteRuntime.FunctionSlot slot = installCompiledSlot(mgr, fnId, false, List.of(), failingHandle);
@@ -504,7 +504,7 @@ class FabricAuditFixesRegressionTest {
         state.reset(1000, 1000, false);
 
         ExecOutcome outcome = mgr.tryInvokeFromRuntime(
-                fnId, state, null, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld",
+                fnId, state, null, null, 0, 0, 0, 0, 0, 0,
                 null, null, null, false, false);
 
         assertEquals(ExecOutcome.MID_EXEC_FAILED, outcome);
@@ -514,7 +514,7 @@ class FabricAuditFixesRegressionTest {
         assertNotSame(failingHandle, slot.callSite.getTarget());
 
         ExecOutcome second = mgr.tryInvokeFromRuntime(
-                fnId, state, null, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld",
+                fnId, state, null, null, 0, 0, 0, 0, 0, 0,
                 null, null, null, false, false);
         assertEquals(ExecOutcome.PRE_EXEC_FALLBACK, second);
         assertEquals(1, sideEffects.get());
@@ -524,7 +524,7 @@ class FabricAuditFixesRegressionTest {
     private static void plainFailingBody(
             AtomicInteger sideEffects,
             JitExecState state, ServerLevel level, Entity exec,
-            double x, double y, double z, float yaw, float pitch, int ctxFlags, String dim
+            double x, double y, double z, float yaw, float pitch, int ctxFlags
     ) {
         sideEffects.incrementAndGet();
         throw new IllegalStateException("simulated read-only objective write");
@@ -686,7 +686,7 @@ class FabricAuditFixesRegressionTest {
                 MethodType.methodType(void.class, AtomicInteger.class,
                         JitExecState.class, ServerLevel.class, Entity.class,
                         double.class, double.class, double.class,
-                        float.class, float.class, int.class, String.class, Object[].class)
+                        float.class, float.class, int.class, Object[].class)
         ).bindTo(invoked);
         installCompiledSlot(mgr, fnId, true, macroFn.params(), mh);
 
@@ -694,7 +694,7 @@ class FabricAuditFixesRegressionTest {
         state.reset(1000, 1000, false);
         assertEquals(
                 ExecOutcome.PRE_EXEC_FALLBACK,
-                mgr.tryInvokeFromRuntime(fnId, state, null, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld",
+                mgr.tryInvokeFromRuntime(fnId, state, null, null, 0, 0, 0, 0, 0, 0,
                         new CompoundTag(), null, null, false, false)
         );
         assertEquals(0, invoked.get());
@@ -728,7 +728,7 @@ class FabricAuditFixesRegressionTest {
                 MethodType.methodType(void.class, AtomicInteger.class, int.class,
                         JitExecState.class, ServerLevel.class, Entity.class,
                         double.class, double.class, double.class,
-                        float.class, float.class, int.class, String.class)
+                        float.class, float.class, int.class)
         );
         MethodHandle mhA = MethodHandles.insertArguments(baseRet, 0, runsA, 0);
         MethodHandle mhB = MethodHandles.insertArguments(baseRet, 0, runsB, 7);
@@ -739,7 +739,7 @@ class FabricAuditFixesRegressionTest {
         JitExecState state = new JitExecState();
         state.reset(1000, 1000, false);
         boolean predRes = mgr.evalFunctionPredicate(
-                new Callee.Tag(tagId), state, null, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld");
+                new Callee.Tag(tagId), state, null, null, 0, 0, 0, 0, 0, 0);
         assertFalse(predRes);
         assertEquals(1, runsA.get());
         assertEquals(0, runsB.get());
@@ -747,7 +747,7 @@ class FabricAuditFixesRegressionTest {
         runsA.set(0);
         runsB.set(0);
         state.reset(1000, 1000, false);
-        mgr.invokeTagWithMacroArgs(tagId, state, null, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld", new CompoundTag());
+        mgr.invokeTagWithMacroArgs(tagId, state, null, null, 0, 0, 0, 0, 0, 0, new CompoundTag());
         assertEquals(1, runsA.get());
         assertEquals(1, runsB.get());
         assertTrue(state.hasReturned);
@@ -760,7 +760,7 @@ class FabricAuditFixesRegressionTest {
     private static void plainReturningBody(
             AtomicInteger counter, int retVal,
             JitExecState state, ServerLevel level, Entity exec,
-            double x, double y, double z, float yaw, float pitch, int ctxFlags, String dim
+            double x, double y, double z, float yaw, float pitch, int ctxFlags
     ) {
         counter.incrementAndGet();
         state.hasReturned = true;
@@ -1082,7 +1082,7 @@ class FabricAuditFixesRegressionTest {
         setField(dummyLevel, net.minecraft.world.level.Level.class, "dimension", net.minecraft.world.level.Level.OVERWORLD);
         mgr.runVanillaSubFunction(
                 ResourceId.parse("demo:missing_arg_macro"),
-                state, dummyLevel, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld",
+                state, dummyLevel, null, 0, 0, 0, 0f, 0f, 0,
                 new CompoundTag());
         assertFalse(state.lastSuccess);
         assertEquals(0, state.lastResult);
@@ -1323,7 +1323,7 @@ class FabricAuditFixesRegressionTest {
         state.lastSuccess = true;
         state.lastResult = 77;
         mgr.runVanillaSubFunction(ResourceId.parse("demo:strict_macro"),
-                state, null, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld", onlyId);
+                state, null, null, 0, 0, 0, 0f, 0f, 0, onlyId);
         assertFalse(state.lastSuccess);
         assertEquals(0, state.lastResult);
         assertEquals(0, instantiateCalls.get());
@@ -1395,13 +1395,11 @@ class FabricAuditFixesRegressionTest {
         state.cachedCss = new Object();
         state.cachedCssLevel = level;
         state.cachedCssExec = new Object();
-        state.cachedCssDim = "minecraft:overworld";
         state.cachedCssCustomName = net.minecraft.network.chat.Component.literal("Custom");
         mgr.releaseState(state, null);
         assertNull(state.cachedCss);
         assertNull(state.cachedCssLevel);
         assertNull(state.cachedCssExec);
-        assertNull(state.cachedCssDim);
         assertNull(state.cachedCssCustomName);
 
         assertFalse(CommandDispatchRuntimeOps.isDirectLeafSafeRoot("advancement grant @s only demo:foo"));
@@ -1619,7 +1617,7 @@ class FabricAuditFixesRegressionTest {
                 MethodType.methodType(void.class, AtomicInteger.class, AtomicInteger.class,
                         JitExecState.class, ServerLevel.class, Entity.class,
                         double.class, double.class, double.class,
-                        float.class, float.class, int.class, String.class)
+                        float.class, float.class, int.class)
         ).bindTo(calls).bindTo(observedDepth);
         installCompiledSlot(mgr, fnId, false, List.of(), depthBody);
 
@@ -1629,7 +1627,7 @@ class FabricAuditFixesRegressionTest {
         st.callDepth = 3;
 
         assertEquals(ExecOutcome.EXECUTED_OK, mgr.tryInvokeFromRuntime(
-                fnId, st, null, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld",
+                fnId, st, null, null, 0, 0, 0, 0f, 0f, 0,
                 null, null, null, false, false));
         assertEquals(1, calls.get());
         assertEquals(4, observedDepth.get(), "tryInvokeFromRuntime MUST increment state.callDepth during execution");
@@ -1638,7 +1636,7 @@ class FabricAuditFixesRegressionTest {
         // At safeStackDepth cap -> must fail closed to PRE_EXEC_FALLBACK without invoking body
         st.callDepth = 6;
         assertEquals(ExecOutcome.PRE_EXEC_FALLBACK, mgr.tryInvokeFromRuntime(
-                fnId, st, null, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld",
+                fnId, st, null, null, 0, 0, 0, 0f, 0f, 0,
                 null, null, null, false, false));
         assertEquals(1, calls.get(), "Must NOT invoke compiled slot once callDepth >= safeStackDepth");
         assertEquals(6, st.callDepth);
@@ -1651,12 +1649,12 @@ class FabricAuditFixesRegressionTest {
                 MethodType.methodType(void.class, AtomicInteger.class,
                         JitExecState.class, ServerLevel.class, Entity.class,
                         double.class, double.class, double.class,
-                        float.class, float.class, int.class, String.class)
+                        float.class, float.class, int.class)
         ).bindTo(failCalls);
         installCompiledSlot(mgr, failId, false, List.of(), failBody);
         st.callDepth = 2;
         assertEquals(ExecOutcome.MID_EXEC_FAILED, mgr.tryInvokeFromRuntime(
-                failId, st, null, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld",
+                failId, st, null, null, 0, 0, 0, 0f, 0f, 0,
                 null, null, null, false, false));
         assertEquals(2, st.callDepth, "callDepth MUST restore even on mid-execution exception");
     }
@@ -1665,7 +1663,7 @@ class FabricAuditFixesRegressionTest {
     private static void recordCallDepthBody(
             AtomicInteger calls, AtomicInteger observedDepth,
             JitExecState state, ServerLevel level, Entity exec,
-            double x, double y, double z, float yaw, float pitch, int ctxFlags, String dim
+            double x, double y, double z, float yaw, float pitch, int ctxFlags
     ) {
         calls.incrementAndGet();
         observedDepth.set(state.callDepth);
@@ -1845,7 +1843,7 @@ class FabricAuditFixesRegressionTest {
                 FabricAuditFixesRegressionTest.class, "innerPredBody",
                 MethodType.methodType(boolean.class, AtomicReference.class, AtomicReference.class,
                         JitExecState.class, ServerLevel.class, Entity.class,
-                        double.class, double.class, double.class, String.class)
+                        double.class, double.class, double.class)
         ).bindTo(innerObservedCtx).bindTo(innerObservedHost);
 
         MethodHandle outerMh = MethodHandles.lookup().findStatic(
@@ -1854,7 +1852,7 @@ class FabricAuditFixesRegressionTest {
                         McfJitPredicateFastPathProvider.class, LootItemCondition.class, LootContext.class,
                         AtomicReference.class, AtomicReference.class, AtomicReference.class,
                         JitExecState.class, ServerLevel.class, Entity.class,
-                        double.class, double.class, double.class, String.class)
+                        double.class, double.class, double.class)
         ).bindTo(mgrB.predicateFastPath()).bindTo(innerCond).bindTo(innerCtx)
                 .bindTo(capturedState).bindTo(outerAfterInnerCtx).bindTo(outerAfterInnerHost);
 
@@ -1880,7 +1878,7 @@ class FabricAuditFixesRegressionTest {
     private static boolean innerPredBody(
             AtomicReference<Object> obsCtx, AtomicReference<Object> obsHost,
             JitExecState state, ServerLevel level, Entity entity,
-            double x, double y, double z, String dim
+            double x, double y, double z
     ) {
         obsCtx.set(state.lootContext);
         obsHost.set(state.runtimeHost);
@@ -1893,7 +1891,7 @@ class FabricAuditFixesRegressionTest {
             AtomicReference<JitExecState> capturedState,
             AtomicReference<Object> afterCtx, AtomicReference<Object> afterHost,
             JitExecState state, ServerLevel level, Entity entity,
-            double x, double y, double z, String dim
+            double x, double y, double z
     ) {
         capturedState.set(state);
         Boolean innerRes = innerProvider.tryEvaluate(innerCond, innerCtx);
@@ -1951,7 +1949,7 @@ class FabricAuditFixesRegressionTest {
                 MethodType.methodType(void.class, AtomicInteger.class,
                         JitExecState.class, ServerLevel.class, Entity.class,
                         double.class, double.class, double.class,
-                        float.class, float.class, int.class, String.class)
+                        float.class, float.class, int.class)
         ).bindTo(observedQuota);
         installCompiledSlot(mgr, fnId, false, List.of(), body);
 
@@ -1984,7 +1982,7 @@ class FabricAuditFixesRegressionTest {
     private static void captureQuotaBody(
             AtomicInteger observedQuota,
             JitExecState state, ServerLevel level, Entity exec,
-            double x, double y, double z, float yaw, float pitch, int ctxFlags, String dim
+            double x, double y, double z, float yaw, float pitch, int ctxFlags
     ) {
         observedQuota.set(state.remainingQuota);
     }

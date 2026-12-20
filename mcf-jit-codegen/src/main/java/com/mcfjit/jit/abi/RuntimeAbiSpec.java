@@ -164,18 +164,18 @@ public record RuntimeAbiSpec(
 
     /**
      * Compiled plain function signature:
-     * {@code (JitExecState state, Level level, Entity executor, double x, double y, double z, float yaw, float pitch, int ctxFlags, String dim) -> void}
+     * {@code (JitExecState state, Level level, Entity executor, double x, double y, double z, float yaw, float pitch, int ctxFlags) -> void}
      */
     public String plainMethodDesc() {
-        return "(" + execStateDesc() + levelDesc() + entityDesc() + "DDDFFILjava/lang/String;)V";
+        return "(" + execStateDesc() + levelDesc() + entityDesc() + "DDDFFI)V";
     }
 
     /**
      * Compiled structured macro function signature:
-     * {@code (JitExecState state, Level level, Entity executor, double x, double y, double z, float yaw, float pitch, int ctxFlags, String dim, Object[] macroArgs) -> void}
+     * {@code (JitExecState state, Level level, Entity executor, double x, double y, double z, float yaw, float pitch, int ctxFlags, Object[] macroArgs) -> void}
      */
     public String macroMethodDesc() {
-        return "(" + execStateDesc() + levelDesc() + entityDesc() + "DDDFFILjava/lang/String;[Ljava/lang/Object;)V";
+        return "(" + execStateDesc() + levelDesc() + entityDesc() + "DDDFFI[Ljava/lang/Object;)V";
     }
 
     public MethodType plainMethodType() {
@@ -186,8 +186,7 @@ public record RuntimeAbiSpec(
                 entityClass,
                 double.class, double.class, double.class,
                 float.class, float.class,
-                int.class,
-                String.class
+                int.class
         );
     }
 
@@ -200,7 +199,6 @@ public record RuntimeAbiSpec(
                 double.class, double.class, double.class,
                 float.class, float.class,
                 int.class,
-                String.class,
                 Object[].class
         );
     }

@@ -69,7 +69,7 @@ class PredicateFastPathIntegrationTest {
     @AfterEach
     void cleanup() {
         ServerJitManager.shutdown(null);
-        McfJitPredicateFastPathProvider.INSTANCE.setEnabled(true);
+        Mc12111RuntimeOps.clearCaches();
     }
 
     @SuppressWarnings("unchecked")
@@ -146,10 +146,15 @@ class PredicateFastPathIntegrationTest {
             PredicateFastPathSpi.unregister(provider);
         }
 
-        long singletonClearsBefore = McfJitPredicateFastPathProvider.INSTANCE.reloadClearCount();
-        Mc12111RuntimeOps.clearCaches();
-        assertEquals(singletonClearsBefore + 1, McfJitPredicateFastPathProvider.INSTANCE.reloadClearCount());
-        assertEquals(0, PredicateRuntimeBridge.compiledSelectorPredicateCount());
+        // Stateless SPI_DISPATCHER safely returns null for null args without touching any global state
+        assertNull(McfJitPredicateFastPathProvider.SPI_DISPATCHER.tryEvaluate(null, null));
+        MinecraftServer srv = alloc(DedicatedServer.class);
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+        long clearsBefore = mgr.predicateFastPathProvider().reloadClearCount();
+        mgr.onReload(null);
+        assertEquals(clearsBefore + 1, mgr.predicateFastPathProvider().reloadClearCount());
+        assertEquals(0, mgr.caches().selectorPredicates.size());
+        ServerJitManager.shutdown(srv);
     }
 
     @Test
@@ -242,7 +247,7 @@ class PredicateFastPathIntegrationTest {
         // 1. Not raining + no player -> short-circuits false on native WeatherCheck (promoted on hit 1!)
         levelA.raining = false;
         LootContext ctxNoPlayer = makeStubLootContext(levelA, false);
-        assertEquals(Boolean.FALSE, McfJitPredicateFastPathProvider.INSTANCE.tryEvaluate(mixed, ctxNoPlayer));
+        assertEquals(Boolean.FALSE, McfJitPredicateFastPathProvider.SPI_DISPATCHER.tryEvaluate(mixed, ctxNoPlayer));
         assertEquals(1, mgrA.predicateFastPathProvider().compiledCount(),
                 "Mixed partial-native predicate with pre-decoded residual leaf MUST compile cleanly");
         assertEquals(0, mgrB.predicateFastPathProvider().compiledCount(),
@@ -250,23 +255,23 @@ class PredicateFastPathIntegrationTest {
 
         // 2. Raining + no player -> native true, residual killed_by_player evaluates state.lootContext -> FALSE
         levelA.raining = true;
-        assertEquals(Boolean.FALSE, McfJitPredicateFastPathProvider.INSTANCE.tryEvaluate(mixed, ctxNoPlayer));
+        assertEquals(Boolean.FALSE, McfJitPredicateFastPathProvider.SPI_DISPATCHER.tryEvaluate(mixed, ctxNoPlayer));
 
         // 3. Raining + killed by player -> native true, residual killed_by_player sees LAST_DAMAGE_PLAYER -> TRUE!
         LootContext ctxWithPlayer = makeStubLootContext(levelA, true);
-        assertEquals(Boolean.TRUE, McfJitPredicateFastPathProvider.INSTANCE.tryEvaluate(mixed, ctxWithPlayer));
+        assertEquals(Boolean.TRUE, McfJitPredicateFastPathProvider.SPI_DISPATCHER.tryEvaluate(mixed, ctxWithPlayer));
 
         // 4. Standalone random_chance is NOT promoted (0 native leaves -> RNG safety + zero wrapper overhead)
         LootItemCondition standaloneRng = LootItemRandomChanceCondition.randomChance(0.5f).build();
-        assertNull(McfJitPredicateFastPathProvider.INSTANCE.tryEvaluate(standaloneRng, ctxWithPlayer));
+        assertNull(McfJitPredicateFastPathProvider.SPI_DISPATCHER.tryEvaluate(standaloneRng, ctxWithPlayer));
         assertEquals(1, mgrA.predicateFastPathProvider().unsupportedCount());
 
         // 5. Disabling Server A leaves Server B enabled and functional!
         mgrA.setEnabled(false);
-        assertNull(McfJitPredicateFastPathProvider.INSTANCE.tryEvaluate(mixed, ctxWithPlayer));
+        assertNull(McfJitPredicateFastPathProvider.SPI_DISPATCHER.tryEvaluate(mixed, ctxWithPlayer));
         levelB.raining = true;
         LootContext ctxB = makeStubLootContext(levelB, true);
-        assertEquals(Boolean.TRUE, McfJitPredicateFastPathProvider.INSTANCE.tryEvaluate(mixed, ctxB));
+        assertEquals(Boolean.TRUE, McfJitPredicateFastPathProvider.SPI_DISPATCHER.tryEvaluate(mixed, ctxB));
         assertEquals(1, mgrB.predicateFastPathProvider().compiledCount());
     }
 

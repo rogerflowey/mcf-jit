@@ -76,7 +76,7 @@ class RuntimeBridgeIntegrationTest {
                 "@e[x=10,y=64,z=-5,dx=3,dy=2,dz=-4]",
                 "@e[type=#minecraft:undead,tag=!checked]"
         };
-        SelectorRuntimeOps.ServerSelectorCaches serverCaches = SelectorRuntimeOps.createServerCaches();
+        ServerRuntimeCaches serverCaches = new ServerRuntimeCaches();
         for (String raw : fastSelectors) {
             SelectorPlan plan = SelectorPlan.parse(raw);
             var cs1 = SelectorRuntimeOps.compileSelector(plan);
@@ -103,7 +103,6 @@ class RuntimeBridgeIntegrationTest {
         st.cachedCss = new Object();
         st.cachedCssLevel = new Object();
         st.cachedCssExec = new Object();
-        st.cachedCssDim = "minecraft:the_nether";
         st.baseSource = new Object();
         st.executionContext = new Object();
         st.lootContext = new Object();
@@ -111,7 +110,6 @@ class RuntimeBridgeIntegrationTest {
         assertNull(st.cachedCss);
         assertNull(st.cachedCssLevel);
         assertNull(st.cachedCssExec);
-        assertNull(st.cachedCssDim);
         assertNull(st.baseSource);
         assertNull(st.executionContext);
         assertNull(st.lootContext);
@@ -163,7 +161,7 @@ class RuntimeBridgeIntegrationTest {
 
     @Test
     void constPoolLinkerPreLinksSelectedScoreSlotAndExprLoadAndTransformation() {
-        SelectorRuntimeOps.ServerSelectorCaches caches = new SelectorRuntimeOps.ServerSelectorCaches();
+        ServerRuntimeCaches caches = new ServerRuntimeCaches();
         SelectorPlan plan = SelectorPlan.parse("@e[type=minecraft:armor_stand,tag=bone]");
         com.mcfjit.ir.model.ScoreSlot selSlot = new com.mcfjit.ir.model.ScoreSlot(
                 new com.mcfjit.ir.model.ScoreHolder.Selected(plan), "hp", true);
@@ -193,7 +191,7 @@ class RuntimeBridgeIntegrationTest {
                 new com.mcfjit.ir.model.NbtValue.NbtFloat(0f), new com.mcfjit.ir.model.NbtValue.NbtFloat(0f),
                 new com.mcfjit.ir.model.NbtValue.NbtFloat(0f), new com.mcfjit.ir.model.NbtValue.NbtFloat(1f));
         com.mcfjit.ir.model.NbtValue.NbtList matVal = new com.mcfjit.ir.model.NbtValue.NbtList(mat);
-        Object linkedMat = EntityRuntimeOps.linkConstPoolEntry(matVal);
+        Object linkedMat = EntityRuntimeOps.linkConstPoolEntry(caches, matVal);
         EntityRuntimeOps.LinkedTransformation lt = assertInstanceOf(EntityRuntimeOps.LinkedTransformation.class, linkedMat);
         assertEquals(matVal, lt.raw());
         assertNotNull(lt.transformation());

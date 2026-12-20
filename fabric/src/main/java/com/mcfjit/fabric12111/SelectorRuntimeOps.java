@@ -694,11 +694,12 @@ public final class SelectorRuntimeOps {
             }
             case "Tags" -> {
                 if (!(expected instanceof ListTag lt) || lt.isEmpty()) yield null;
-                String[] reqTags = new String[lt.size()];
+                Set<String> reqSet = new LinkedHashSet<>(lt.size());
                 for (int i = 0; i < lt.size(); i++) {
                     if (!(lt.get(i) instanceof StringTag st)) yield null;
-                    reqTags[i] = NbtRuntimeOps.tagString(st);
+                    reqSet.add(NbtRuntimeOps.tagString(st));
                 }
+                String[] reqTags = reqSet.toArray(String[]::new);
                 yield e -> {
                     Set<String> tags = e.getTags();
                     if (tags.size() < reqTags.length) return false;
@@ -745,8 +746,7 @@ public final class SelectorRuntimeOps {
             if (cs.vanillaSelector == null) return List.of();
             try {
                 CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
-                        null, level, exec, x, y, z, 0f, 0f, 0,
-                        McIds.dimensionId(level), CommandResultCallback.EMPTY);
+                        null, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
                 List<? extends Entity> found = cs.vanillaSelector.findEntities(css);
                 if (found.isEmpty()) return List.of();
                 return snapshot ? new ArrayList<>(found) : Collections.unmodifiableList(found);
@@ -761,12 +761,12 @@ public final class SelectorRuntimeOps {
 
         switch (plan.base()) {
             case SELF -> {
-                if (exec == null) return List.of();
+                if (exec == null || (cs.worldLimited && exec.level() != level)) return List.of();
                 return matchesFast(level, exec, ox, oy, oz, cs) ? List.of(exec) : List.of();
             }
             case NAMED_ENTITY -> {
                 Entity target = findByNameOrUuid(level, plan.namedTarget());
-                if (target == null || !target.isAlive()) return List.of();
+                if (target == null) return List.of();
                 return List.of(target);
             }
             case ALL_PLAYERS, NEAREST_PLAYER, RANDOM_PLAYER -> {
@@ -1244,11 +1244,9 @@ public final class SelectorRuntimeOps {
         double oy = cs.hasSelY ? cs.selY : y;
         double oz = cs.hasSelZ ? cs.selZ : z;
         return switch (plan.base()) {
-            case SELF -> exec != null && matchesFast(level, exec, ox, oy, oz, cs);
-            case NAMED_ENTITY -> {
-                Entity target = findByNameOrUuid(level, plan.namedTarget());
-                yield target != null && target.isAlive();
-            }
+            case SELF -> exec != null && (!cs.worldLimited || exec.level() == level)
+                    && matchesFast(level, exec, ox, oy, oz, cs);
+            case NAMED_ENTITY -> findByNameOrUuid(level, plan.namedTarget()) != null;
             case ALL_PLAYERS, NEAREST_PLAYER, RANDOM_PLAYER -> {
                 List<ServerPlayer> players = (cs.worldLimited || level.getServer() == null)
                         ? level.players()
@@ -1290,11 +1288,9 @@ public final class SelectorRuntimeOps {
         double oy = cs.hasSelY ? cs.selY : y;
         double oz = cs.hasSelZ ? cs.selZ : z;
         return switch (plan.base()) {
-            case SELF -> (exec != null && matchesFast(level, exec, ox, oy, oz, cs)) ? 1 : 0;
-            case NAMED_ENTITY -> {
-                Entity target = findByNameOrUuid(level, plan.namedTarget());
-                yield (target != null && target.isAlive()) ? 1 : 0;
-            }
+            case SELF -> (exec != null && (!cs.worldLimited || exec.level() == level)
+                    && matchesFast(level, exec, ox, oy, oz, cs)) ? 1 : 0;
+            case NAMED_ENTITY -> findByNameOrUuid(level, plan.namedTarget()) != null ? 1 : 0;
             case ALL_PLAYERS, NEAREST_PLAYER, RANDOM_PLAYER -> {
                 List<ServerPlayer> players = (cs.worldLimited || level.getServer() == null)
                         ? level.players()
@@ -1338,10 +1334,11 @@ public final class SelectorRuntimeOps {
     ) {
         SelectorPlan plan = cs.plan;
         if (cs.fastPath && plan.base() == SelectorPlan.SelectorBase.SELF) {
+            if (exec == null || (cs.worldLimited && exec.level() != level)) return null;
             double ox = cs.hasSelX ? cs.selX : x;
             double oy = cs.hasSelY ? cs.selY : y;
             double oz = cs.hasSelZ ? cs.selZ : z;
-            return (exec != null && matchesFast(level, exec, ox, oy, oz, cs)) ? exec : null;
+            return matchesFast(level, exec, ox, oy, oz, cs) ? exec : null;
         }
         List<Entity> list = selectEntitiesCompiled(level, exec, x, y, z, cs, false);
         return list.isEmpty() ? null : list.get(0);
@@ -1405,12 +1402,8 @@ public final class SelectorRuntimeOps {
             case EntityRef.Self ignored -> exec;
             case EntityRef.EntityLocal ignored -> exec;
             case EntityRef.SingleSelector ss -> selectSingleEntity(level, exec, x, y, z, ss.selector());
-            case EntityRef.MacroEntity me -> {
-                int idx = paramNames.indexOf(me.paramName());
-                if (macroArgs == null || idx < 0 || idx >= macroArgs.length || macroArgs[idx] == null) yield null;
-                String targetName = NbtRuntimeOps.stringifyMacroArg(macroArgs[idx]);
-                yield findByNameOrUuid(level, targetName);
-            }
+            case EntityRef.MacroEntity me -> resolveMacroSingleEntity(
+                    level, exec, x, y, z, resolveMacroEntityTarget(me, macroArgs, paramNames));
         };
     }
 
@@ -1424,7 +1417,61 @@ public final class SelectorRuntimeOps {
         if (ref instanceof EntityRef.SingleSelector ss) {
             return selectEntitiesTyped(level, exec, x, y, z, ss.selector(), true);
         }
+        if (ref instanceof EntityRef.MacroEntity me) {
+            return resolveMacroEntities(level, exec, x, y, z, resolveMacroEntityTarget(me, macroArgs, paramNames));
+        }
         Entity e = resolveEntityRef(ref, level, exec, x, y, z, macroArgs, paramNames);
+        return e == null ? List.of() : List.of(e);
+    }
+
+    private static String resolveMacroEntityTarget(
+            EntityRef.MacroEntity me, Object[] macroArgs, List<String> paramNames
+    ) {
+        int idx = paramNames.indexOf(me.paramName());
+        if (macroArgs == null || idx < 0 || idx >= macroArgs.length || macroArgs[idx] == null) {
+            return null;
+        }
+        return NbtRuntimeOps.stringifyMacroArg(macroArgs[idx]);
+    }
+
+    private static Entity resolveMacroSingleEntity(
+            ServerLevel level, Entity exec, double x, double y, double z, String targetName
+    ) {
+        if (targetName == null || targetName.isEmpty()) return null;
+        if (targetName.startsWith("@")) {
+            try {
+                StringReader reader = new StringReader(targetName);
+                EntitySelector es = new EntitySelectorParser(reader, true).parse();
+                if (reader.canRead() || es.getMaxResults() > 1) return null;
+                CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
+                        null, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
+                List<? extends Entity> found = es.findEntities(css);
+                return found.size() == 1 ? found.get(0) : null;
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+        return findByNameOrUuid(level, targetName);
+    }
+
+    private static List<Entity> resolveMacroEntities(
+            ServerLevel level, Entity exec, double x, double y, double z, String targetName
+    ) {
+        if (targetName == null || targetName.isEmpty()) return List.of();
+        if (targetName.startsWith("@")) {
+            try {
+                StringReader reader = new StringReader(targetName);
+                EntitySelector es = new EntitySelectorParser(reader, true).parse();
+                if (reader.canRead()) return List.of();
+                CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
+                        null, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
+                List<? extends Entity> found = es.findEntities(css);
+                return found.isEmpty() ? List.of() : new ArrayList<>(found);
+            } catch (Exception ignored) {
+                return List.of();
+            }
+        }
+        Entity e = findByNameOrUuid(level, targetName);
         return e == null ? List.of() : List.of(e);
     }
 
@@ -1457,16 +1504,6 @@ public final class SelectorRuntimeOps {
         if (level.getServer() != null && level.getServer().getPlayerList() != null) {
             ServerPlayer player = level.getServer().getPlayerList().getPlayerByName(nameOrUuid);
             if (player != null) return player;
-        }
-        if (nameOrUuid.startsWith("@")) {
-            try {
-                EntitySelector es = new EntitySelectorParser(new StringReader(nameOrUuid), true).parse();
-                CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
-                        null, level, null, 0, 0, 0, 0, 0, 0,
-                        McIds.dimensionId(level), CommandResultCallback.EMPTY);
-                List<? extends Entity> found = es.findEntities(css);
-                return found.isEmpty() ? null : found.get(0);
-            } catch (Exception ignored) {}
         }
         return null;
     }

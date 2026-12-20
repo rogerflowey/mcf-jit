@@ -540,8 +540,10 @@ class CodexIrP0RegressionTest {
         MockEntity p1 = w1.spawnEntity("minecraft:player", "P", 0, 64, 0);
         new VanillaReferenceInterpreter(opt).execute(ResourceId.parse("t:scale"), w1, p1, 0, 64, 0, 0, 0,
                 VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
-        assertEquals("minecraft:stone", w1.getBlock(10, 64, 10),
-                "Overworld 80,64,80 -> Nether must scale X/Z to 10,64,10");
+        assertEquals("minecraft:stone", w1.inDimension("minecraft:the_nether").getBlock(10, 64, 10),
+                "Overworld 80,64,80 -> Nether must scale X/Z to 10,64,10 in Nether");
+        assertEquals("minecraft:air", w1.getBlock(10, 64, 10),
+                "Nether setblock must NOT mutate Overworld");
         assertEquals("minecraft:air", w1.getBlock(80, 64, 80));
 
         MockWorld w2 = new MockWorld();

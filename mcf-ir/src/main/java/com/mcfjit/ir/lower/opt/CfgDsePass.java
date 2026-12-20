@@ -236,8 +236,7 @@ public final class CfgDsePass {
                             overwrittenEntityMasks.clear();
                         }
                     } else if (ws.target() instanceof StateLoc.Score sc) {
-                        boolean dummyNamed = sc.slot().isPromotableNamedDummy()
-                                && (pack == null || pack.isDummyObjective(sc.slot().objective()));
+                        boolean dummyNamed = sc.slot().isPromotableNamedDummy(pack);
                         if (!ws.captureResult() && dummyNamed && pureVal && mustOverScores.contains(sc.slot())) {
                             drop[j] = true;
                             elimCounter[0]++;
@@ -363,8 +362,7 @@ public final class CfgDsePass {
         switch (inst) {
             case LoweredInst.WriteStateInst ws -> {
                 if (ws.target() instanceof StateLoc.Score sc) {
-                    boolean dummyNamed = sc.slot().isPromotableNamedDummy()
-                            && (pack == null || pack.isDummyObjective(sc.slot().objective()));
+                    boolean dummyNamed = sc.slot().isPromotableNamedDummy(pack);
                     if (!ws.captureResult() && dummyNamed) {
                         mustOverwritten.add(sc.slot());
                     } else if (ws.captureResult()) {
@@ -373,8 +371,8 @@ public final class CfgDsePass {
                 }
                 EffectSummary valEff = EffectAnalyzer.analyzeExprStatic(ws.value(), pack);
                 removeConflictingScores(valEff, mustOverwritten);
-                if (!(ws.target() instanceof StateLoc.Score sc && sc.slot().isPromotableNamedDummy())) {
-                    removeConflictingScores(ws.target().writeEffect(), mustOverwritten);
+                if (!(ws.target() instanceof StateLoc.Score sc && sc.slot().isPromotableNamedDummy(pack))) {
+                    removeConflictingScores(ws.target().writeEffect(pack), mustOverwritten);
                 }
             }
             case LoweredInst.SlotFlush sf -> mustOverwritten.remove(sf.slot());
@@ -416,13 +414,17 @@ public final class CfgDsePass {
 
     private static void removeConflictingScores(EffectSummary eff, Set<ScoreSlot> mustOverwritten) {
         if (mustOverwritten.isEmpty()) return;
-        if (eff.opaqueWorldBarrier() || eff.scores().dummyReadAll() || eff.scores().dummyWriteAll()) {
+        if (eff.opaqueWorldBarrier() || eff.scores().dummyReadAll() || eff.scores().dummyWriteAll()
+                || eff.scores().criterionReadAll() || eff.scores().criterionWriteAll()) {
             mustOverwritten.clear();
             return;
         }
         ScoreEffect se = eff.scores();
         if (se == ScoreEffect.NONE) return;
         mustOverwritten.removeIf(slot -> {
+            if (!se.criterionReads().isEmpty() && se.criterionReads().contains(slot.objective())) {
+                return true;
+            }
             ScoreEffect.DummyKey k = ScoreEffect.DummyKey.fromSlot(slot);
             for (ScoreEffect.DummyKey r : se.dummyReads()) {
                 if (r.aliases(k)) return true;

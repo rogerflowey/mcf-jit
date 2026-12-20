@@ -105,7 +105,7 @@ public final class OpRegistry {
             .category(OpCategory.ACTION)
             .returnType(ValueType.VOID)
             .argKinds(ArgKind.CONST_OBJ, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.FLOAT, ArgKind.FLOAT, ArgKind.BOOL)
-            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true).needsMacroContext(true)
             .countsQuota(true).producesResult(true)
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
@@ -167,7 +167,7 @@ public final class OpRegistry {
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
                 EffectSummary resEff = EffectAnalyzer.entityRefResolutionEffect(ref);
-                return resEff.merge(EffectSummary.callbackCapable(resEff.ctxReadMask()));
+                return resEff.merge(EffectSummary.callbackCapable(resEff.ctxReadMask() | StateLoc.CTX_DIM_MASK));
             })
             .build());
 
@@ -214,7 +214,7 @@ public final class OpRegistry {
             .countsQuota(true).producesResult(true)
             .effectFn((args, pack) -> {
                 ScoreSlot slot = constArg(args, 0, ScoreSlot.class);
-                return slot != null ? new StateLoc.Score(slot).readEffect() : EffectSummary.OPAQUE_BARRIER;
+                return slot != null ? new StateLoc.Score(slot).readEffect(pack) : EffectSummary.OPAQUE_BARRIER;
             })
             .build());
 
@@ -227,7 +227,7 @@ public final class OpRegistry {
             .countsQuota(true).producesResult(true)
             .effectFn((args, pack) -> {
                 ScoreSlot slot = constArg(args, 0, ScoreSlot.class);
-                return slot != null ? new StateLoc.Score(slot).writeEffect() : EffectSummary.OPAQUE_BARRIER;
+                return slot != null ? new StateLoc.Score(slot).writeEffect(pack) : EffectSummary.OPAQUE_BARRIER;
             })
             .build());
 
@@ -240,7 +240,7 @@ public final class OpRegistry {
             .countsQuota(true).producesResult(true)
             .effectFn((args, pack) -> {
                 ScoreSlot slot = constArg(args, 0, ScoreSlot.class);
-                return slot != null ? new StateLoc.Score(slot).writeEffect() : EffectSummary.OPAQUE_BARRIER;
+                return slot != null ? new StateLoc.Score(slot).writeEffect(pack) : EffectSummary.OPAQUE_BARRIER;
             })
             .build());
 
@@ -255,7 +255,7 @@ public final class OpRegistry {
                 ScoreSlot slot = constArg(args, 0, ScoreSlot.class);
                 if (slot == null) return EffectSummary.OPAQUE_BARRIER;
                 StateLoc loc = new StateLoc.Score(slot);
-                return loc.readEffect().merge(loc.writeEffect());
+                return loc.readEffect(pack).merge(loc.writeEffect(pack));
             })
             .build());
 
@@ -270,7 +270,7 @@ public final class OpRegistry {
                 ScoreSlot slot = constArg(args, 0, ScoreSlot.class);
                 if (slot == null) return EffectSummary.OPAQUE_BARRIER;
                 StateLoc loc = new StateLoc.Score(slot);
-                return loc.readEffect().merge(loc.writeEffect());
+                return loc.readEffect(pack).merge(loc.writeEffect(pack));
             })
             .build());
 
@@ -287,7 +287,7 @@ public final class OpRegistry {
                 if (a == null || b == null) return EffectSummary.OPAQUE_BARRIER;
                 StateLoc la = new StateLoc.Score(a);
                 StateLoc lb = new StateLoc.Score(b);
-                return la.readEffect().merge(la.writeEffect()).merge(lb.readEffect()).merge(lb.writeEffect());
+                return la.readEffect(pack).merge(la.writeEffect(pack)).merge(lb.readEffect(pack)).merge(lb.writeEffect(pack));
             })
             .build());
 
@@ -306,14 +306,14 @@ public final class OpRegistry {
                 ScoreArithKind kind = ScoreArithKind.values()[opOrd];
                 StateLoc dstLoc = new StateLoc.Score(dst);
                 EffectSummary eff = (kind == ScoreArithKind.GET)
-                        ? dstLoc.readEffect()
+                        ? dstLoc.readEffect(pack)
                         : ((kind == ScoreArithKind.SET || kind == ScoreArithKind.ASSIGN || kind == ScoreArithKind.RESET)
-                                ? dstLoc.writeEffect()
-                                : dstLoc.readEffect().merge(dstLoc.writeEffect()));
+                                ? dstLoc.writeEffect(pack)
+                                : dstLoc.readEffect(pack).merge(dstLoc.writeEffect(pack)));
                 if (rhsExpr != null) {
                     eff = eff.merge(EffectAnalyzer.analyzeExprStatic(rhsExpr, pack));
                     if (kind == ScoreArithKind.SWAP && rhsExpr instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sr) {
-                        eff = eff.merge(sr.writeEffect());
+                        eff = eff.merge(sr.writeEffect(pack));
                     }
                 }
                 return eff;
@@ -387,7 +387,7 @@ public final class OpRegistry {
                 ResourceId predId = constArg(args, 0, ResourceId.class);
                 if (predId == null || pack == null) return EffectSummary.OPAQUE_BARRIER;
                 PredExpr expr = pack.predicate(predId);
-                return expr != null ? EffectAnalyzer.analyzePredicate(expr) : EffectSummary.OPAQUE_BARRIER;
+                return expr != null ? EffectAnalyzer.analyzePredicate(expr, pack) : EffectSummary.OPAQUE_BARRIER;
             })
             .build());
 
@@ -429,6 +429,20 @@ public final class OpRegistry {
             .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE)
             .needsLevel(true).countsQuota(false).queryCost(10)
             .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    true, false, false, false))
+            .build());
+
+    /**
+     * Explicit-level chunk-loaded check used by {@code entity_properties.predicate.location} ({@code can_see_sky})
+     * so chunk loading is queried against {@code entity.level()} instead of caller's {@code L_LEVEL} (P1-11).
+     * {@code args = [level (LEVEL), x (DOUBLE), y (DOUBLE), z (DOUBLE)] -> BOOL}.
+     */
+    public static final OpDesc LEVEL_CHUNK_LOADED = register(OpDesc.builder("query.level_chunk_loaded", "isChunkLoaded")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.LEVEL, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE)
+            .needsLevel(false).countsQuota(false).queryCost(10)
+            .effect(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     true, false, false, false))
             .build());
 
@@ -1284,53 +1298,53 @@ public final class OpRegistry {
             .effect(EffectSummary.PURE)
             .build());
 
-    /** Location biome check ({@code biomes} list/id/#tag) with Vanilla {@code isLoaded} guard. */
+    /** Location biome check ({@code biomes} list/id/#tag) with Vanilla {@code isLoaded} guard on explicit level. */
     public static final OpDesc PRED_BIOME_MATCHES = register(OpDesc.builder("pred.biome_matches", "predBiomeMatches")
             .category(OpCategory.QUERY)
             .returnType(ValueType.BOOL)
-            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.CONST_OBJ)
-            .needsLevel(true).countsQuota(false).queryCost(18)
-            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+            .argKinds(ArgKind.LEVEL, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.CONST_OBJ)
+            .needsLevel(false).countsQuota(false).queryCost(18)
+            .effect(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     true, false, false, false))
             .build());
 
-    /** Location block-set check (list of block IDs / {@code #tags} + optional exact state props) using 16^3 chunk cache. */
+    /** Location block-set check (list of block IDs / {@code #tags} + optional exact state props) on explicit level. */
     public static final OpDesc PRED_BLOCK_MATCHES = register(OpDesc.builder("pred.block_matches", "predBlockMatches")
             .category(OpCategory.QUERY)
             .returnType(ValueType.BOOL)
-            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.CONST_OBJ)
-            .needsState(true).needsLevel(true).countsQuota(false).queryCost(15)
-            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+            .argKinds(ArgKind.LEVEL, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.CONST_OBJ)
+            .needsState(true).needsLevel(false).countsQuota(false).queryCost(15)
+            .effect(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     true, false, false, false))
             .build());
 
-    /** Location max local raw brightness ({@code 0..15}, or {@code -1} if unloaded) for {@code LightPredicate}. */
+    /** Location max local raw brightness ({@code 0..15}, or {@code -1} if unloaded) for {@code LightPredicate} on explicit level. */
     public static final OpDesc PRED_LIGHT_LEVEL = register(OpDesc.builder("pred.light_level", "predLightLevel")
             .category(OpCategory.QUERY)
             .returnType(ValueType.INT)
-            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE)
-            .needsLevel(true).countsQuota(false).queryCost(12)
-            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+            .argKinds(ArgKind.LEVEL, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE)
+            .needsLevel(false).countsQuota(false).queryCost(12)
+            .effect(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     true, false, false, false))
             .build());
 
-    /** Location sky visibility ({@code level.canSeeSky(pos)}) for {@code LocationPredicate.can_see_sky}. */
+    /** Location sky visibility ({@code level.canSeeSky(pos)}) for {@code LocationPredicate.can_see_sky} on explicit level. */
     public static final OpDesc PRED_CAN_SEE_SKY = register(OpDesc.builder("pred.can_see_sky", "predCanSeeSky")
             .category(OpCategory.QUERY)
             .returnType(ValueType.BOOL)
-            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE)
-            .needsLevel(true).countsQuota(false).queryCost(10)
-            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+            .argKinds(ArgKind.LEVEL, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE)
+            .needsLevel(false).countsQuota(false).queryCost(10)
+            .effect(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     true, false, false, false))
             .build());
 
-    /** Location smokey campfire check ({@code isLoaded && CampfireBlock.isSmokeyPos == expected}). */
+    /** Location smokey campfire check ({@code isLoaded && CampfireBlock.isSmokeyPos == expected}) on explicit level. */
     public static final OpDesc PRED_IS_SMOKEY = register(OpDesc.builder("pred.is_smokey", "predIsSmokey")
             .category(OpCategory.QUERY)
             .returnType(ValueType.BOOL)
-            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.BOOL)
-            .needsLevel(true).countsQuota(false).queryCost(15)
-            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+            .argKinds(ArgKind.LEVEL, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.BOOL)
+            .needsLevel(false).countsQuota(false).queryCost(15)
+            .effect(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     true, false, false, false))
             .build());
 
@@ -1435,30 +1449,57 @@ public final class OpRegistry {
     // ---- 10. Execution Dimension & Local-Coordinate Anchor Queries (Codex P0 #17 & #18) ----
 
     /**
+     * Resolves a dimension ID string (e.g. {@code "minecraft:the_nether"}) to its live {@code ServerLevel}/{@code MockWorld}
+     * on the same server, returning {@code null} if unknown or unloaded.
+     * {@code args = [dimId (STRING)] -> LEVEL} with {@code needsLevel = true}.
+     */
+    public static final OpDesc RESOLVE_LEVEL = register(OpDesc.builder("query.resolve_level", "resolveLevel")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.LEVEL)
+            .argKinds(ArgKind.STRING)
+            .needsLevel(true).countsQuota(false).queryCost(2)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    false, false, false, false))
+            .build());
+
+    /**
      * Dimension coordinate scale factor for {@code execute in <targetDim>}
-     * ({@code DimensionType.getTeleportationScale(fromDimType, toDimType)}).
-     * {@code args = [fromDim (STRING), toDim (STRING)] -> DOUBLE}.
+     * ({@code DimensionType.getTeleportationScale(fromLevel.dimensionType(), toLevel.dimensionType())}).
+     * {@code args = [fromLevel (LEVEL), toLevel (LEVEL)] -> DOUBLE}.
      */
     public static final OpDesc DIM_COORD_SCALE = register(OpDesc.builder("query.dim_coord_scale", "dimensionCoordScale")
             .category(OpCategory.PURE_FUNC)
             .returnType(ValueType.DOUBLE)
-            .argKinds(ArgKind.STRING, ArgKind.STRING)
-            .needsLevel(true).countsQuota(false).queryCost(2)
+            .argKinds(ArgKind.LEVEL, ArgKind.LEVEL)
+            .needsLevel(false).countsQuota(false).queryCost(2)
             .effect(EffectSummary.PURE)
             .build());
 
     /**
-     * Returns the target entity's current dimension ID string (e.g. {@code "minecraft:overworld"})
-     * for {@code execute at <target>}.
-     * {@code args = [Entity (ENTITY)] -> STRING}.
+     * Returns the target entity's live {@code ServerLevel}/{@code MockWorld} (or {@code null} if null/non-ServerLevel)
+     * for {@code execute at <target>} and {@code entity_properties.predicate.location}.
+     * {@code args = [Entity (ENTITY)] -> LEVEL} with {@code needsLevel = true}.
      */
-    public static final OpDesc ENTITY_DIMENSION_ID = register(OpDesc.builder("query.entity_dim", "entityDimensionId")
+    public static final OpDesc ENTITY_LEVEL = register(OpDesc.builder("query.entity_level", "entityLevel")
             .category(OpCategory.QUERY)
-            .returnType(ValueType.STRING)
+            .returnType(ValueType.LEVEL)
             .argKinds(ArgKind.ENTITY)
             .needsLevel(true).countsQuota(false).queryCost(1)
             .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
                     EntityEffect.readFields(-1L, EntityFieldId.ALL_POS_MASK, false), false, false, false, false))
+            .build());
+
+    /**
+     * Zero-allocation check whether {@code level} matches canonical dimension ID {@code expectedDim}
+     * (used by {@code execute if dimension} and predicate {@code location.dimension}).
+     * {@code args = [level (LEVEL), expectedDim (STRING)] -> BOOL}.
+     */
+    public static final OpDesc LEVEL_MATCHES_DIM = register(OpDesc.builder("query.level_matches_dim", "levelMatchesDim")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.LEVEL, ArgKind.STRING)
+            .needsLevel(false).countsQuota(false).queryCost(1)
+            .effect(EffectSummary.PURE)
             .build());
 
     /**
@@ -1476,10 +1517,19 @@ public final class OpRegistry {
             .build());
 
     private static EffectSummary scoreHolderCheckEffect(ScoreHolder holder, String obj, IrPack pack) {
-        boolean isDummy = obj != null && pack != null && pack.isDummyObjective(obj);
-        ScoreEffect se = (holder != null && obj != null)
-                ? ScoreEffect.readSlot(new ScoreSlot(holder, obj, isDummy))
-                : ScoreEffect.READ_ALL;
+        ScoreEffect se;
+        if (holder != null && obj != null) {
+            if (pack != null) {
+                se = ScoreEffect.readSlot(new ScoreSlot(holder, obj, pack.isDummyObjective(obj)));
+            } else {
+                ScoreEffect.DummyKey dk = ScoreEffect.DummyKey.fromSlot(new ScoreSlot(holder, obj, true));
+                se = new ScoreEffect(
+                        java.util.Set.of(dk), java.util.Set.of(), false, false,
+                        java.util.Set.of(obj), java.util.Set.of(), false, false);
+            }
+        } else {
+            se = ScoreEffect.READ_ALL;
+        }
         int ctxRead = (holder instanceof ScoreHolder.SelfEntity) ? StateLoc.CTX_EXECUTOR_MASK : 0;
         EffectSummary base = new EffectSummary(ctxRead, 0, se, StorageEffect.NONE, EntityEffect.NONE,
                 false, false, false, false);

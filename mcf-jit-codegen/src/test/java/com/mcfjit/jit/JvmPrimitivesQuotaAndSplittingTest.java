@@ -47,7 +47,8 @@ class JvmPrimitivesQuotaAndSplittingTest {
 
         ResourceId fnId = ResourceId.parse("demo:loop");
         TieredJitEngine jit = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
-                IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true);
+                IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true,
+                TieredJitEngine.DEFAULT_ASYNC_COMPILE_OP_THRESHOLD, true);
         jit.compileNow(fnId);
         HiddenClassLoader.verifyBytecode(jit.compiledArtifact(fnId).bytecode());
 
@@ -129,7 +130,7 @@ class JvmPrimitivesQuotaAndSplittingTest {
         assertSame(callerCls, engine.loadedClass(callerId).hiddenClass(), "Caller must NOT be recompiled on callee Tier-2 hot-swap!");
 
         state.reset(65536, 65536, false);
-        cachedCallerHandle.invoke(state, world, exec, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0, "minecraft:overworld");
+        cachedCallerHandle.invoke(state, world, exec, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0);
         assertEquals(25, world.getScore("#x", "v"), "Already-compiled caller must see Tier-2 hot-swapped callee immediately!");
 
         // /reload via SwitchPoint.invalidateAll
@@ -149,7 +150,7 @@ class JvmPrimitivesQuotaAndSplittingTest {
 
         // Invoking previously cached caller handle after /reload seamlessly executes packV2!
         state.reset(65536, 65536, false);
-        cachedCallerHandle.invoke(state, world, exec, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0, "minecraft:overworld");
+        cachedCallerHandle.invoke(state, world, exec, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0);
         assertEquals(99, world.getScore("#x", "v"));
 
         // Tag callsite also sees reloaded tag members

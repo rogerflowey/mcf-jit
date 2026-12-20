@@ -634,7 +634,7 @@ class ArchV2FabricIntegrationTest {
             CommandDispatchRuntimeOps.invokeHeapQueueFallback(
                     state,
                     new Callee.Direct(ResourceId.parse("demo:heap_target")),
-                    level, null, 10.0, 64.0, -5.0, 90.0f, 15.0f, 0, "minecraft:overworld", null);
+                    level, null, 10.0, 64.0, -5.0, 90.0f, 15.0f, 0, null);
 
             assertEquals(1, calleeRuns.get(), "Heap queue trampoline must execute target function via CallFunction");
             assertTrue(state.hasReturned, "Heap queue trampoline must propagate callee return");
@@ -687,7 +687,7 @@ class ArchV2FabricIntegrationTest {
 
         state.lootContext = sentinelCtx;
         assertTrue(PredicateRuntimeBridge.evalDecodedPredicate(
-                state, null, null, 0, 64, 0, "minecraft:overworld", spyCondition));
+                state, null, null, 0, 64, 0, spyCondition));
         assertSame(sentinelCtx, receivedCtx.get(), "evalDecodedPredicate MUST pass state.lootContext directly!");
 
         // 2. Command mode (state.lootContext == null): constructs command LootContext from level & evaluates WeatherCheck!
@@ -695,10 +695,10 @@ class ArchV2FabricIntegrationTest {
         WeatherCheck rainCheck = new WeatherCheck(Optional.of(true), Optional.empty());
         level.raining = false;
         assertFalse(PredicateRuntimeBridge.evalDecodedPredicate(
-                state, level, null, 0, 64, 0, "minecraft:overworld", rainCheck));
+                state, level, null, 0, 64, 0, rainCheck));
         level.raining = true;
         assertTrue(PredicateRuntimeBridge.evalDecodedPredicate(
-                state, level, null, 0, 64, 0, "minecraft:overworld", rainCheck));
+                state, level, null, 0, 64, 0, rainCheck));
     }
 
     // =========================================================================
@@ -804,31 +804,32 @@ class ArchV2FabricIntegrationTest {
         assertFalse(mgrB.isClosed(), "Shutting down Server A MUST NOT close Server B");
         assertSame(mgrB, ServerJitManager.getIfPresent(serverB));
 
-        // 4. ScoreSlotCache.ensureValid MUST scrub all 7 strong-ref arrays on generation change!
-        ScoreRuntimeOps.ScoreSlotCache cache = new ScoreRuntimeOps.ScoreSlotCache();
+        // 4. ScoreSlotTable.ensureValid MUST scrub all strong-ref arrays on scoreboard switch!
+        com.mcfjit.runtime.ScoreSlotTable<ServerScoreboard, net.minecraft.world.scores.ScoreHolder, Objective, Score> cache =
+                new com.mcfjit.runtime.ScoreSlotTable<>();
         ServerScoreboard sb1 = new ServerScoreboard(serverB);
         ServerScoreboard sb2 = new ServerScoreboard(serverB);
         Objective obj = sb1.addObjective("tmp", ObjectiveCriteria.DUMMY,
                 Component.literal("tmp"), ObjectiveCriteria.RenderType.INTEGER, false, null);
         Score sc = new Score();
         cache.ensureValid(sb1, 1L);
-        cache.holderStrs[0] = "#h";
-        cache.objStrs[0] = "tmp";
-        cache.holders[0] = net.minecraft.world.scores.ScoreHolder.forNameOnly("#h");
-        cache.objectives[0] = obj;
-        cache.scores[0] = sc;
-        cache.objCacheNames[0] = "tmp";
-        cache.objCacheVals[0] = obj;
+        cache.put("#h", "tmp", net.minecraft.world.scores.ScoreHolder.forNameOnly("#h"), obj, sc, false, false);
+        cache.putObjective("tmp", obj);
+        int slotIdx = cache.findSlot("#h", "tmp");
+        assertTrue(slotIdx >= 0);
+        assertSame(obj, cache.getCachedObjective("tmp"));
 
-        // Switching scoreboard/generation scrubs EVERY ref slot cleanly!
+        // Switching scoreboard scrubs EVERY ref slot cleanly!
         cache.ensureValid(sb2, 2L);
-        assertNull(cache.holderStrs[0]);
-        assertNull(cache.objStrs[0]);
-        assertNull(cache.holders[0]);
-        assertNull(cache.objectives[0]);
-        assertNull(cache.scores[0]);
-        assertNull(cache.objCacheNames[0]);
-        assertNull(cache.objCacheVals[0]);
+        assertEquals(-1, cache.findSlot("#h", "tmp"));
+        assertNull(cache.holderNameAt(slotIdx));
+        assertNull(cache.objectiveNameAt(slotIdx));
+        assertNull(cache.holderAt(slotIdx));
+        assertNull(cache.objectiveAt(slotIdx));
+        assertNull(cache.scoreAt(slotIdx));
+        assertNull(cache.getCachedObjective("tmp"));
+        cache.clearAll();
+        assertFalse(cache.hasAnyRetainedRef());
     }
 
     // =========================================================================
@@ -872,21 +873,22 @@ class ArchV2FabricIntegrationTest {
             assertTrue(leafCost <= ServerJitManager.DEFAULT_ASYNC_COMPILE_OP_THRESHOLD);
             assertTrue(callerCost > ServerJitManager.DEFAULT_ASYNC_COMPILE_OP_THRESHOLD);
 
-            // Fix 3: O(1) ScoreSlotCache gen bump without Arrays.fill, full scrub on scoreboard switch/clearCaches
-            ScoreRuntimeOps.ScoreSlotCache cache = new ScoreRuntimeOps.ScoreSlotCache();
+            // Fix 3: O(1) ScoreSlotTable gen bump without Arrays.fill, full scrub on scoreboard switch/clearAll
+            com.mcfjit.runtime.ScoreSlotTable<ServerScoreboard, net.minecraft.world.scores.ScoreHolder, Objective, Score> cache =
+                    new com.mcfjit.runtime.ScoreSlotTable<>();
             ServerScoreboard sb = new ServerScoreboard(srv);
             Objective obj = sb.addObjective("pts", ObjectiveCriteria.DUMMY, Component.literal("pts"),
                     ObjectiveCriteria.RenderType.INTEGER, false, null);
             Score sc = new Score();
             cache.ensureValid(sb, 1L);
-            cache.put("#p", "pts", net.minecraft.world.scores.ScoreHolder.forNameOnly("#p"), obj, sc, false);
+            cache.put("#p", "pts", net.minecraft.world.scores.ScoreHolder.forNameOnly("#p"), obj, sc, false, false);
             int idx = cache.findSlot("#p", "pts");
             assertTrue(idx >= 0);
             cache.ensureValid(sb, 2L);
             assertEquals(-1, cache.findSlot("#p", "pts"), "Stale slotGen MUST miss after gen bump");
-            assertNotNull(cache.scores[idx], "Same-scoreboard gen bump MUST be O(1) without full Arrays.fill");
+            assertNotNull(cache.scoreAt(idx), "Same-scoreboard gen bump MUST be O(1) without full Arrays.fill");
             cache.clearAll();
-            assertNull(cache.scores[idx]);
+            assertNull(cache.scoreAt(idx));
 
             // Fix 2: invokeTemplateAction per-site inline cache hits & records macroTemplateFastDispatches
             AtomicInteger fastCalls = new AtomicInteger(0);
@@ -939,7 +941,7 @@ class ArchV2FabricIntegrationTest {
                     });
             JitExecState st = new JitExecState();
             assertTrue(PredicateRuntimeBridge.evalDecodedPredicate(
-                    st, level, null, 0, 64, 0, "minecraft:overworld", spyLeaf));
+                    st, level, null, 0, 64, 0, spyLeaf));
             assertEquals(0, hashCalls.get(),
                     "evalDecodedPredicate MUST NOT invoke LootContext.pushVisitedElement / hashCode() on leaf conditions");
             assertTrue(PredicateRuntimeBridge.isNonRecursiveLeaf(new WeatherCheck(Optional.of(true), Optional.empty())));

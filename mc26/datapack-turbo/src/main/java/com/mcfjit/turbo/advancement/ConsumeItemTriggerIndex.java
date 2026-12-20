@@ -1,7 +1,6 @@
 package com.mcfjit.turbo.advancement;
 
 import com.mcfjit.turbo.TurboConfig;
-import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
 import com.mcfjit.turbo.common.AbstractTriggerIndex;
 import com.mcfjit.turbo.common.HolderSetBucket;
@@ -9,6 +8,7 @@ import net.minecraft.advancements.predicates.ItemPredicate;
 import net.minecraft.advancements.predicates.entity.EntityPredicate;
 import net.minecraft.advancements.triggers.ConsumeItemTrigger;
 import net.minecraft.core.HolderSet;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.PlayerAdvancements;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.item.Item;
@@ -36,19 +36,20 @@ public final class ConsumeItemTriggerIndex extends McTriggerIndex<ConsumeItemTri
     }
 
     public boolean dispatch(ServerPlayer player, ItemStack stack) {
-        if (!TurboConfig.isAdvancementIndexEnabled(TurboServerAccess.serverOf(player))) {
+        MinecraftServer server = serverOf(player);
+        if (!TurboConfig.isAdvancementIndexEnabled(server)) {
             return false;
         }
         PlayerAdvancements pa = player.getAdvancements();
         PlayerBucket bucket = getBucket(pa);
         if (bucket == null || bucket.isEmpty()) {
-            return true;
+            return !hasUnindexedVanillaListeners(pa);
         }
 
         bucket.tryResolvePendingTags();
         Item item = stack != null ? stack.getItem() : null;
         List<TriggerEntry<ConsumeItemTrigger.TriggerInstance>> candidates = bucket.collectCandidates(item);
-        TurboStats.recordTriggerDispatch(triggerName(), bucket.totalCount(), candidates.size());
+        TurboStats.recordTriggerDispatch(server, triggerName(), bucket.totalCount(), candidates.size());
 
         if (candidates.isEmpty()) {
             return true;

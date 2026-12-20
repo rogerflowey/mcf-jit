@@ -131,10 +131,7 @@ class Mc26AuditFixesRegressionTest {
     void cleanup() {
         ServerJitManager.shutdown(null);
         CommandDispatchRuntimeOps.setCurrentVanillaExecutionContext(null);
-        EntityRuntimeOps.clearCaches();
-        PredicateRuntimeBridge.clearCaches();
-        McfJitPredicateFastPathProvider.INSTANCE.clearCaches();
-        McfJitPredicateFastPathProvider.INSTANCE.setEnabled(true);
+        Mc12111RuntimeOps.clearCaches();
     }
 
     @SuppressWarnings("unchecked")
@@ -317,11 +314,15 @@ class Mc26AuditFixesRegressionTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    void p0_2_queueOverflowDiscardsSubFrameEntriesAndClearsNewTopAboveWatermark() {
+    void p0_2_queueOverflowDiscardsSubFrameEntriesAndClearsNewTopAboveWatermark() throws Exception {
         ExecutionContext<CommandSourceStack> ctx = new ExecutionContext<>(100, 100, InactiveProfiler.INSTANCE);
         AtomicBoolean outerSentinelRan = new AtomicBoolean(false);
         Frame outerFrame = new Frame(0, CommandResultCallback.EMPTY, () -> {});
         ctx.queueNext(new CommandQueueEntry<>(outerFrame, (c, f) -> outerSentinelRan.set(true)));
+        // Flush outerSentinel into commandQueue (below watermark = 1) as in a real running outer frame
+        Method pushNew = ExecutionContext.class.getDeclaredMethod("pushNewCommands");
+        pushNew.setAccessible(true);
+        pushNew.invoke(ctx);
 
         JitExecState state = new JitExecState();
         state.reset(100, 100, false);
@@ -491,7 +492,7 @@ class Mc26AuditFixesRegressionTest {
                 "resolveItemPredicate('minecraft:diamond') MUST reject Items.STICK");
 
         // Also test fallback when server has no reloadableRegistries/overworld
-        EntityRuntimeOps.clearCaches();
+        Mc12111RuntimeOps.clearCaches();
         StubLevel standaloneLevel = alloc(StubLevel.class);
         Predicate<ItemStack> ironPred = EntityRuntimeOps.resolveItemPredicate(standaloneLevel, "minecraft:iron_ingot");
         assertTrue(ironPred.test(new ItemStack(Items.IRON_INGOT)),
@@ -662,7 +663,7 @@ class Mc26AuditFixesRegressionTest {
                         frame.discard();
                     }));
             CommandDispatchRuntimeOps.executeFunctionOnSharedContext(
-                    failState, level, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld", returnFailFn);
+                    failState, level, null, 0, 0, 0, 0, 0, 0, returnFailFn);
             assertTrue(failState.hasReturned, "P0-13: /return fail MUST set state.hasReturned = true");
             assertFalse(failState.returnSuccess, "/return fail MUST set returnSuccess = false");
             assertEquals(0, failState.returnValue, "/return fail MUST set returnValue = 0");
@@ -681,7 +682,7 @@ class Mc26AuditFixesRegressionTest {
                         frame.discard();
                     }));
             CommandDispatchRuntimeOps.executeFunctionOnSharedContext(
-                    zeroState, level, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld", returnZeroFn);
+                    zeroState, level, null, 0, 0, 0, 0, 0, 0, returnZeroFn);
             assertTrue(zeroState.hasReturned, "/return 0 MUST set state.hasReturned = true");
             assertTrue(zeroState.returnSuccess);
             assertEquals(0, zeroState.returnValue);
@@ -695,7 +696,7 @@ class Mc26AuditFixesRegressionTest {
                     Identifier.fromNamespaceAndPath("demo", "no_ret"),
                     List.of((source, ctx, frame) -> source.callback().onSuccess(99)));
             CommandDispatchRuntimeOps.executeFunctionOnSharedContext(
-                    noRetState, level, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld", noRetFn);
+                    noRetState, level, null, 0, 0, 0, 0, 0, 0, noRetFn);
             assertFalse(noRetState.hasReturned,
                     "Function without /return MUST NOT set hasReturned=true from inner command callbacks!");
         }
@@ -709,7 +710,16 @@ class Mc26AuditFixesRegressionTest {
     @SuppressWarnings("unchecked")
     void p0_14_mixinFunctionCommandDoesNotCancelVanillaWhenMacroArgsAreNullOrMissing() throws Exception {
         MinecraftServer dummyServer = alloc(DedicatedServer.class);
-        ServerJitManager.getOrCreate(dummyServer);
+        ServerJitManager mgr = ServerJitManager.getOrCreate(dummyServer);
+        ResourceId rid = ResourceId.parse("demo:req_params");
+        var parser = new com.mcfjit.ir.parser.McFunctionParser();
+        com.mcfjit.ir.model.IrPack pack = com.mcfjit.ir.model.IrPack.builder()
+                .objectiveKind("obj", com.mcfjit.ir.model.ObjectiveKind.DUMMY)
+                .addFunction(parser.parseFunction(rid,
+                        "$scoreboard players set #a obj $(a)\n$scoreboard players set #b obj $(b)",
+                        Map.of("obj", com.mcfjit.ir.model.ObjectiveKind.DUMMY)))
+                .build();
+        mgr.runtime().reload(com.mcfjit.runtime.LazyFunctionProvider.fromStaticPack(pack));
 
         StubLevel level = alloc(StubLevel.class);
         level.stubServer = dummyServer;
@@ -750,14 +760,29 @@ class Mc26AuditFixesRegressionTest {
         assertFalse(ciMissing.isCancelled(), "P0-14: missing required macro param MUST NOT cancel Vanilla!");
         assertTrue(queued.isEmpty());
 
-        // 3. all required params present -> interception proceeds cleanly!
+        // 3. Complete args stay in Vanilla while cold (< t1Threshold), then intercept cleanly once warm!
         CompoundTag complete = new CompoundTag();
         complete.putInt("a", 1);
         complete.putInt("b", 2);
+        int threshold = ServerJitManager.T1_THRESHOLD;
+        for (int i = 1; i < threshold; i++) {
+            CallbackInfo ciCold = new CallbackInfo("instantiateAndQueueFunctions", true);
+            invokeMixinFunctionCommand(intercept, complete, control, css, mf, macroId, CommandResultCallback.EMPTY, false, ciCold);
+            assertFalse(ciCold.isCancelled(), "MC26-H3: cold macro call #" + i + " should stay in Vanilla");
+            assertTrue(queued.isEmpty());
+        }
         CallbackInfo ciComplete = new CallbackInfo("instantiateAndQueueFunctions", true);
         invokeMixinFunctionCommand(intercept, complete, control, css, mf, macroId, CommandResultCallback.EMPTY, false, ciComplete);
-        assertTrue(ciComplete.isCancelled(), "Complete macro arguments should be intercepted by JIT");
+        assertTrue(ciComplete.isCancelled(), "Warm complete macro arguments should be intercepted by JIT");
         assertEquals(1, queued.size());
+
+        // 4. Even after compiling to TIER_1, null / missing params MUST STILL NOT cancel Vanilla!
+        CallbackInfo ciNullWarm = new CallbackInfo("instantiateAndQueueFunctions", true);
+        invokeMixinFunctionCommand(intercept, null, control, css, mf, macroId, CommandResultCallback.EMPTY, false, ciNullWarm);
+        assertFalse(ciNullWarm.isCancelled(), "P0-14: null macro arguments MUST NOT cancel Vanilla even when compiled!");
+        CallbackInfo ciMissingWarm = new CallbackInfo("instantiateAndQueueFunctions", true);
+        invokeMixinFunctionCommand(intercept, partial, control, css, mf, macroId, CommandResultCallback.EMPTY, false, ciMissingWarm);
+        assertFalse(ciMissingWarm.isCancelled(), "P0-14: missing macro param MUST NOT cancel Vanilla even when compiled!");
     }
 
     private static void invokeMixinFunctionCommand(

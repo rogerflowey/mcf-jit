@@ -433,7 +433,6 @@ class ArchV2FabricIntegrationTest {
         state.matZ = -2.0;
         state.matYaw = 90.0f;
         state.matPitch = 15.0f;
-        state.matDimension = "minecraft:overworld";
 
         // 1. invokeVanillaAction runs via shared ExecutionContext watermark drain without touching outerEntry!
         CommandDispatchRuntimeOps.invokeVanillaAction(state, level, plainPayload, false);
@@ -511,7 +510,7 @@ class ArchV2FabricIntegrationTest {
                 .build();
         mgr.runtime().reload(
                 com.mcfjit.runtime.LazyFunctionProvider.fromStaticPack(pack),
-                (id, isMacro, st, lv, ex, x, y, z, yaw, pitch, flags, dim, args) -> {}
+                (id, isMacro, st, lv, ex, x, y, z, yaw, pitch, flags, args) -> {}
         );
         mgr.runtime().compileNow(fnId, false);
 
@@ -529,7 +528,7 @@ class ArchV2FabricIntegrationTest {
         ArrayDeque<ResourceId> heapQueue = new ArrayDeque<>();
         AtomicBoolean drainingHeap = new AtomicBoolean(false);
         CommandDispatchRuntimeOps.HeapQueueHandler iterativeHandler =
-                (st, targetObj, lv, ex, x, y, z, yaw, pitch, flags, dim, args) -> {
+                (st, targetObj, lv, ex, x, y, z, yaw, pitch, flags, args) -> {
                     heapTrampolineTrips.incrementAndGet();
                     maxObservedCallDepth.accumulateAndGet(st.callDepth, Math::max);
                     ResourceId target = targetObj instanceof Callee.Direct d ? d.target() : (ResourceId) targetObj;
@@ -540,7 +539,7 @@ class ArchV2FabricIntegrationTest {
                             st.callDepth = 0; // Reset JVM stack depth for iterative trampoline pump
                             while (!heapQueue.isEmpty() && st.remainingQuota > 0) {
                                 ResourceId next = heapQueue.pollFirst();
-                                mgr.runtime().tryExecute(next, st, lv, ex, x, y, z, yaw, pitch, flags, dim);
+                                mgr.runtime().tryExecute(next, st, lv, ex, x, y, z, yaw, pitch, flags);
                             }
                             st.callDepth = savedDepth;
                         } finally {
@@ -551,7 +550,7 @@ class ArchV2FabricIntegrationTest {
         state.executionContext = iterativeHandler;
 
         ExecOutcome outcome = mgr.runtime().tryExecute(
-                fnId, state, level, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld");
+                fnId, state, level, null, 0, 0, 0, 0f, 0f, 0);
         assertEquals(ExecOutcome.EXECUTED_OK, outcome);
         assertEquals(0, ScoreRuntimeOps.getNamedScore(level, "#n", "n"),
                 "All 500 recursive decrements must complete cleanly!");
@@ -591,10 +590,10 @@ class ArchV2FabricIntegrationTest {
 
         randomNextReturnsLow.set(true); // 0.1f < 0.5f -> true
         assertTrue(PredicateRuntimeBridge.evalDecodedPredicate(
-                st, level, null, 0, 0, 0, "minecraft:overworld", halfChance));
+                st, level, null, 0, 0, 0, halfChance));
         randomNextReturnsLow.set(false); // 0.9f < 0.5f -> false
         assertFalse(PredicateRuntimeBridge.evalDecodedPredicate(
-                st, level, null, 0, 0, 0, "minecraft:overworld", halfChance));
+                st, level, null, 0, 0, 0, halfChance));
 
         // 2. Mixed partial-native predicate via McfJitPredicateFastPathProvider:
         //    AllOf(WeatherCheck(raining=false), RandomChance(0.5))
@@ -649,7 +648,7 @@ class ArchV2FabricIntegrationTest {
                 .build();
         mgr.runtime().reload(
                 com.mcfjit.runtime.LazyFunctionProvider.fromStaticPack(pack),
-                (id, isMacro, st, lv, ex, x, y, z, yaw, pitch, flags, dim, args) -> {}
+                (id, isMacro, st, lv, ex, x, y, z, yaw, pitch, flags, args) -> {}
         );
         mgr.runtime().compileNow(fnId, false);
         assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, mgr.runtime().tierOf(fnId, false));
@@ -718,7 +717,7 @@ class ArchV2FabricIntegrationTest {
                 .build();
         mgr.runtime().reload(
                 com.mcfjit.runtime.LazyFunctionProvider.fromStaticPack(pack),
-                (id, isMacro, st, lv, ex, x, y, z, yaw, pitch, flags, dim, args) -> {}
+                (id, isMacro, st, lv, ex, x, y, z, yaw, pitch, flags, args) -> {}
         );
         mgr.runtime().compileNow(fnUsed, false);
         mgr.runtime().compileNow(fnOther, false);
@@ -779,7 +778,6 @@ class ArchV2FabricIntegrationTest {
         state.executionContext = sharedCtx;
         state.runtimeHost = mgr;
         state.matLevel = level;
-        state.matDimension = "minecraft:overworld";
 
         long fastBefore = mgr.macroTemplateFastDispatches();
         for (int i = 0; i < 5; i++) {
@@ -804,27 +802,28 @@ class ArchV2FabricIntegrationTest {
         net.minecraft.world.scores.Score sc = new net.minecraft.world.scores.Score();
         net.minecraft.world.scores.ScoreHolder holder = net.minecraft.world.scores.ScoreHolder.forNameOnly("#p");
 
-        ServerRuntimeCaches.ScoreSlotCache cache = mgr.caches().scoreCache();
+        com.mcfjit.runtime.ScoreSlotTable<ServerScoreboard, net.minecraft.world.scores.ScoreHolder, Objective, net.minecraft.world.scores.Score> cache =
+                mgr.caches().scoreCache();
         cache.ensureValid(sb, 1L);
-        cache.put("#p", "pts", holder, obj, sc, false);
+        cache.put("#p", "pts", holder, obj, sc, false, false);
         int slotIdx = cache.findSlot("#p", "pts");
         assertTrue(slotIdx >= 0);
-        assertSame(obj, cache.getObjectiveFast(sb, "pts"));
+        assertSame(obj, cache.getObjectiveFast(sb, "pts", ServerScoreboard::getObjective));
 
         // Same-scoreboard gen bump invalidates logical lookups in O(1) WITHOUT zeroing the backing array!
         cache.ensureValid(sb, 2L);
         assertEquals(-1, cache.findSlot("#p", "pts"), "Stale slotGen entry MUST miss after gen bump");
-        assertNotNull(cache.scores[slotIdx], "O(1) gen bump must NOT run full Arrays.fill on every entity death");
+        assertNotNull(cache.scoreAt(slotIdx), "O(1) gen bump must NOT run full Arrays.fill on every entity death");
 
         // Re-populating at gen=2 works cleanly
-        cache.put("#p", "pts", holder, obj, sc, false);
+        cache.put("#p", "pts", holder, obj, sc, false, false);
         assertEquals(slotIdx, cache.findSlot("#p", "pts"));
 
         // cacheEpoch bump (clearScoreCache / objective removal / reload) MUST scrub all strong refs!
         mgr.caches().clearScoreCache();
-        assertNull(cache.scores[slotIdx]);
-        assertNull(cache.holderStrs[slotIdx]);
-        assertNull(cache.objectives[slotIdx]);
+        assertNull(cache.scoreAt(slotIdx));
+        assertNull(cache.holderNameAt(slotIdx));
+        assertNull(cache.objectiveAt(slotIdx));
     }
 
     private static final class StubReloadableServer extends DedicatedServer {
@@ -870,7 +869,7 @@ class ArchV2FabricIntegrationTest {
 
         JitExecState st = new JitExecState();
         assertTrue(PredicateRuntimeBridge.evalDecodedPredicate(
-                st, level, null, 0, 64, 0, "minecraft:overworld", spyLeaf));
+                st, level, null, 0, 64, 0, spyLeaf));
         assertEquals(0, hashCodeCalls.get(),
                 "evalDecodedPredicate MUST NOT call LootContext.pushVisitedElement (which invokes expensive EntityPredicate.hashCode())");
 

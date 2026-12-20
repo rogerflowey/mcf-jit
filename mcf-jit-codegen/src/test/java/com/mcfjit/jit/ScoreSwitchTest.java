@@ -117,7 +117,7 @@ class ScoreSwitchTest {
 
             interp.execute(fnId, w1, e1, 0, 64, 0, 0, 0, VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
             st.reset(65536, 65536, false);
-            mh.invoke(st, w2, e2, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0, "minecraft:overworld");
+            mh.invoke(st, w2, e2, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0);
             w1.assertEquivalentTo(w2);
         }
 
@@ -131,7 +131,7 @@ class ScoreSwitchTest {
         for (int i = 0; i < 2000; i++) {
             interp.execute(fnId, bw1, be1, 0, 64, 0, 0, 0, VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
             st.reset(65536, 65536, false);
-            mh.invoke(st, bw2, be2, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0, "minecraft:overworld");
+            mh.invoke(st, bw2, be2, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0);
         }
         int iters = 10_000;
         long t0 = System.nanoTime();
@@ -143,7 +143,7 @@ class ScoreSwitchTest {
         long t1 = System.nanoTime();
         for (int i = 0; i < iters; i++) {
             st.reset(65536, 65536, false);
-            mh.invoke(st, bw2, be2, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0, "minecraft:overworld");
+            mh.invoke(st, bw2, be2, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0);
         }
         long jitNs = System.nanoTime() - t1;
         bw1.assertEquivalentTo(bw2);

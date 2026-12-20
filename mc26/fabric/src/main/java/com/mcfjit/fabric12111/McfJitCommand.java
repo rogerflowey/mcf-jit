@@ -64,9 +64,10 @@ public final class McfJitCommand {
         List<ServerJitManager.CompiledSlotSummary> top = mgr.topCompiledSlots(15);
         StringBuilder sb = new StringBuilder();
         sb.append(String.format(
-                "[mcf-jit stats] compiled=%d/%d | pendingAsync=%d | compileMs=%.2f | jitEntries=%d | opaque=%d | macroFast=%d",
+                "[mcf-jit stats] compiled=%d/%d | pendingAsync=%d | deopts=%d | compileMs=%.2f | jitEntries=%d | opaque=%d | macroFast=%d",
                 mgr.compiledCount(), mgr.rawSourceCount(),
                 mgr.pendingAsyncCompiles(),
+                mgr.assumptionInvalidationCount(),
                 mgr.totalCompileNanos() / 1_000_000.0,
                 mgr.jitEntryInvocations(),
                 mgr.opaqueFallbackCount(),

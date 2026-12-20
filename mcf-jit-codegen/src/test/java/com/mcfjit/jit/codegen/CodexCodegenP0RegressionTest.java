@@ -97,9 +97,9 @@ class CodexCodegenP0RegressionTest {
         MockWorld pw = new MockWorld();
         MockEntity pe = pw.spawnEntity("minecraft:player", "P", 0, 64, 0);
         pw.setDayTime(10L);
-        assertTrue((boolean) mh.invoke(new JitExecState(), pw, pe, 0.0, 64.0, 0.0, "minecraft:overworld"));
+        assertTrue((boolean) mh.invoke(new JitExecState(), pw, pe, 0.0, 64.0, 0.0));
         pw.setDayTime(2L);
-        assertFalse((boolean) mh.invoke(new JitExecState(), pw, pe, 0.0, 64.0, 0.0, "minecraft:overworld"));
+        assertFalse((boolean) mh.invoke(new JitExecState(), pw, pe, 0.0, 64.0, 0.0));
     }
 
     // ---- P0 #2: Oversized split switches evaluate scrutinee once, preserve default/gaps, and dispatch exclusively ----
@@ -145,7 +145,8 @@ class CodexCodegenP0RegressionTest {
 
         // Force tiny splitBudgetBytes=400 so BOTH solo and multi-op switches split across multiple buckets!
         try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
-                IrPassPipeline.allEnabled(), true, 400, 1, true)) {
+                IrPassPipeline.allEnabled(), true, 400, 1, true,
+                TieredJitEngine.DEFAULT_ASYNC_COMPILE_OP_THRESHOLD, true)) {
             for (ResourceId fnId : List.of(ResourceId.parse("t:solo_sw"), ResourceId.parse("t:multi_sw"))) {
                 engine.compileNow(fnId);
                 assertTrue(engine.compiledArtifact(fnId).methodCount() >= 3,
@@ -508,7 +509,7 @@ class CodexCodegenP0RegressionTest {
         HiddenClassLoader.verifyBytecode(art1.bytecode());
         MethodHandle mh1 = HiddenClassLoader.defineHidden(
                 art1.bytecode(), art1.constPool(), art1.entryMethodName(), predCompiler.predicateMethodType()).entryHandle();
-        assertFalse((boolean) mh1.invoke(new JitExecState(), w, p, 0.0, 64.0, 0.0, "minecraft:overworld"));
+        assertFalse((boolean) mh1.invoke(new JitExecState(), w, p, 0.0, 64.0, 0.0));
         assertEquals(1L, w.rngCallCount(), "all_of([random_chance, false]) MUST still call RNG once");
 
         w.setRngSeed(42L);
@@ -516,7 +517,7 @@ class CodexCodegenP0RegressionTest {
         HiddenClassLoader.verifyBytecode(art2.bytecode());
         MethodHandle mh2 = HiddenClassLoader.defineHidden(
                 art2.bytecode(), art2.constPool(), art2.entryMethodName(), predCompiler.predicateMethodType()).entryHandle();
-        assertTrue((boolean) mh2.invoke(new JitExecState(), w, p, 0.0, 64.0, 0.0, "minecraft:overworld"));
+        assertTrue((boolean) mh2.invoke(new JitExecState(), w, p, 0.0, 64.0, 0.0));
         assertEquals(1L, w.rngCallCount(), "any_of([random_chance, true]) MUST still call RNG once");
     }
 
@@ -588,7 +589,7 @@ class CodexCodegenP0RegressionTest {
             // Calling the externally retained gen-0 invoker must be a clean no-op without re-leaking into plainSlots!
             MockWorld w = new MockWorld();
             MockEntity p = w.spawnEntity("minecraft:player", "P", 0, 64, 0);
-            retainedOldInvoker.invoke(new JitExecState(), w, p, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0, "minecraft:overworld");
+            retainedOldInvoker.invoke(new JitExecState(), w, p, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0);
             assertEquals(1, engine.plainSlotCount(), "Invoking retired invoker must NOT re-insert leaked slot");
         }
     }

@@ -91,7 +91,7 @@ final class AuditP0P1IrRegressionTest {
                         new IrOp.WriteState(selfX, Expr.Const.ofDouble(2.0), true, 2) // emits strictOnly QuotaCheck before write!
                 ), ConstPool.EMPTY);
         IrPack p2 = IrPack.builder().addFunction(fnQuota).build();
-        LoweredFunction l2 = new SemanticToCfgLowerer(false).lower(fnQuota, p2);
+        LoweredFunction l2 = new SemanticToCfgLowerer(false).withStrictQuota(true).lower(fnQuota, p2);
         EffectAnalyzer ea2 = new EffectAnalyzer(p2);
         CfgDsePass.DseResult r2 = CfgDsePass.run(l2, p2, ea2, new ContextLivenessAnalysis(p2, ea2));
         assertEquals(2, countInsts(r2.function(), i -> i instanceof LoweredInst.WriteStateInst ws && ws.target().equals(selfX)),
@@ -141,7 +141,7 @@ final class AuditP0P1IrRegressionTest {
                         new IrOp.WriteState(new StateLoc.Score(slotA), Expr.Const.ofInt(2), true, 2) // strictOnly QuotaCheck!
                 ), ConstPool.EMPTY);
         IrPack p2 = IrPack.builder().dummyObjective("s").addFunction(fnStrictQuota).build();
-        LoweredFunction l2 = new SemanticToCfgLowerer(false).lower(fnStrictQuota, p2);
+        LoweredFunction l2 = new SemanticToCfgLowerer(false).withStrictQuota(true).lower(fnStrictQuota, p2);
         EffectAnalyzer ea2 = new EffectAnalyzer(p2);
         CfgDsePass.DseResult r2 = CfgDsePass.run(l2, p2, ea2, new ContextLivenessAnalysis(p2, ea2));
         assertEquals(2, countInsts(r2.function(), i -> i instanceof LoweredInst.WriteStateInst ws && ws.target().equals(new StateLoc.Score(slotA))),
@@ -333,23 +333,42 @@ final class AuditP0P1IrRegressionTest {
     }
 
     @Test
-    void cfgDsePreservesCtxDimWriteReadByStoreCommitWithBoundCtxSaveSlot() {
+    void cfgDsePreservesCtxDimWriteReadByBoundCtxSaveAndUnboundStoreCommit() {
         StateLoc.BlockPath blkSink = new StateLoc.BlockPath(new CoordExpr(CoordExpr.CoordComponent.absolute(0), CoordExpr.CoordComponent.absolute(64), CoordExpr.CoordComponent.absolute(0)), CompiledPath.parse("val"));
-        List<BasicBlock> blocks = List.of(
+        Expr netherLvl = new Expr.Query(OpRegistry.RESOLVE_LEVEL, List.of(Expr.Const.ofString("minecraft:the_nether")));
+
+        // 1. Bound StoreCommit binds CTX_DIM via CtxSave(CTX_DIM_MASK): CTX_DIM write BEFORE CtxSave stays live!
+        List<BasicBlock> boundBlocks = List.of(
                 new BasicBlock(0, List.of(
-                        new LoweredInst.CtxSave(0, StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK, 1),
-                        new LoweredInst.WriteStateInst(StateLoc.CTX_DIM, Expr.Const.ofString("minecraft:the_nether"), -1, false, 2),
+                        new LoweredInst.WriteStateInst(StateLoc.CTX_DIM, netherLvl, -1, false, 1),
+                        new LoweredInst.CtxSave(0, StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 2),
                         new LoweredInst.SetLastResult(true, 5, 3),
                         new LoweredInst.StoreCommit(StoreMode.RESULT, blkSink, NumericType.INT, 1.0, -1, 0, 4),
                         new LoweredInst.Jump(1, 5)
                 )),
                 new BasicBlock(1, List.of(new LoweredInst.ExitInst(5)))
         );
-        LoweredFunction fn = new LoweredFunction(ResourceId.parse("audit:store_dim_live"), FunctionKind.PLAIN,
-                List.of(), "", List.of(), Map.of(), 1, 0, 0, StateLoc.CTX_ALL_MASK, 1, blocks, List.of(), false);
-        CfgDsePass.DseResult res = CfgDsePass.run(fn, null, null, null);
-        long dimWrites = countInsts(res.function(), i -> i instanceof LoweredInst.WriteStateInst ws && ws.target().equals(StateLoc.CTX_DIM));
-        assertEquals(1, dimWrites, "StoreCommit with boundCtxSaveSlot must keep CTX_DIM live so DSE does not delete CTX_DIM write!");
+        LoweredFunction boundFn = new LoweredFunction(ResourceId.parse("audit:store_dim_bound"), FunctionKind.PLAIN,
+                List.of(), "", List.of(), Map.of(), 1, 0, 0, StateLoc.CTX_ALL_MASK, 1, boundBlocks, List.of(), false);
+        CfgDsePass.DseResult boundRes = CfgDsePass.run(boundFn, null, null, null);
+        long boundDimWrites = countInsts(boundRes.function(), i -> i instanceof LoweredInst.WriteStateInst ws && ws.target().equals(StateLoc.CTX_DIM));
+        assertEquals(1, boundDimWrites, "CtxSave(CTX_DIM_MASK) for bound StoreCommit must keep prior CTX_DIM write live!");
+
+        // 2. Unbound StoreCommit (boundCtxSaveSlot = -1) reads live CTX_DIM directly!
+        List<BasicBlock> unboundBlocks = List.of(
+                new BasicBlock(0, List.of(
+                        new LoweredInst.WriteStateInst(StateLoc.CTX_DIM, netherLvl, -1, false, 1),
+                        new LoweredInst.SetLastResult(true, 5, 2),
+                        new LoweredInst.StoreCommit(StoreMode.RESULT, blkSink, NumericType.INT, 1.0, -1, -1, 3),
+                        new LoweredInst.Jump(1, 4)
+                )),
+                new BasicBlock(1, List.of(new LoweredInst.ExitInst(4)))
+        );
+        LoweredFunction unboundFn = new LoweredFunction(ResourceId.parse("audit:store_dim_unbound"), FunctionKind.PLAIN,
+                List.of(), "", List.of(), Map.of(), 0, 0, 0, StateLoc.CTX_ALL_MASK, 1, unboundBlocks, List.of(), false);
+        CfgDsePass.DseResult unboundRes = CfgDsePass.run(unboundFn, null, null, null);
+        long unboundDimWrites = countInsts(unboundRes.function(), i -> i instanceof LoweredInst.WriteStateInst ws && ws.target().equals(StateLoc.CTX_DIM));
+        assertEquals(1, unboundDimWrites, "Unbound StoreCommit must keep CTX_DIM live so DSE does not delete CTX_DIM write!");
     }
 
     // =========================================================================
@@ -359,18 +378,20 @@ final class AuditP0P1IrRegressionTest {
     @Test
     void cfgLicmCase1HoistsPureIntrinsicIntoFreshLocalWithoutClobberingPreLoopDstLocal() {
         StateLoc.Local dst = new StateLoc.Local(0, ValueType.DOUBLE);
+        StateLoc.Local lvl = new StateLoc.Local(1, ValueType.LEVEL);
         ScoreSlot flag = ScoreSlot.dummyNamed("#flag", "s");
         ScoreSlot out = ScoreSlot.dummyNamed("#out", "s");
 
-        // Pre-loop defines Local(0) = 10.0; inside loop, conditional branch runs pure DIM_COORD_SCALE into Local(0);
+        // Pre-loop defines Local(0) = 10.0 and resolves Local(1) = Nether; inside loop, conditional branch runs pure DIM_COORD_SCALE into Local(0);
         // after loop, Local(0) is written to #out. If LICM clobbered Local(0) in preheader, flag=false would return wrong value!
         IrFunction fn = new IrFunction(ResourceId.parse("audit:licm_case1"), FunctionKind.PLAIN, List.of(),
                 Region.of(
                         new IrOp.WriteState(dst, Expr.Const.ofDouble(10.0), false, 1),
+                        new IrOp.WriteState(lvl, new Expr.Query(OpRegistry.RESOLVE_LEVEL, List.of(Expr.Const.ofString("minecraft:the_nether"))), false, 1),
                         new IrOp.Loop(Region.of(
                                 new IrOp.If(new Expr.HasState(new StateLoc.Score(flag)),
                                         Region.of(new IrOp.Intrinsic(OpRegistry.DIM_COORD_SCALE,
-                                                List.of(Expr.Const.ofString("minecraft:overworld"), Expr.Const.ofString("minecraft:the_nether")),
+                                                List.of(new Expr.Load(StateLoc.CTX_DIM, ValueType.LEVEL), new Expr.Load(lvl, ValueType.LEVEL)),
                                                 0, 2)),
                                         Region.EMPTY, false, 2),
                                 new IrOp.If(new Expr.HasState(new StateLoc.Score(flag)),
@@ -483,7 +504,7 @@ final class AuditP0P1IrRegressionTest {
                         new IrOp.Intrinsic(OpRegistry.ENTITY_SYNC, List.of(Expr.Const.ofObj(EntityRef.SELF)), -1, 4)
                 ), ConstPool.EMPTY);
         IrPack qPack = IrPack.builder().dummyObjective("s").addFunction(diamondWithQuota).build();
-        LoweredFunction qLow = new SemanticToCfgLowerer(false).lower(diamondWithQuota, qPack);
+        LoweredFunction qLow = new SemanticToCfgLowerer(false).withStrictQuota(true).lower(diamondWithQuota, qPack);
         CfgGraph qCfg = CfgGraph.build(qLow);
         assertEquals(0, CfgFenceElimPass.run(qLow, qPack, new EffectAnalyzer(qPack), qCfg,
                 DominatorTree.computePostDominators(qCfg)).eliminatedFences(),

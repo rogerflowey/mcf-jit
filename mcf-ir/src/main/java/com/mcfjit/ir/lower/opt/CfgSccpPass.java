@@ -419,13 +419,23 @@ public final class CfgSccpPass {
                     yield av instanceof LatticeVal.Top ? LatticeVal.TOP : LatticeVal.BOTTOM;
                 }
                 if (q.desc().equals(OpRegistry.DIM_COORD_SCALE) && q.args().size() == 2) {
-                    LatticeVal a0 = evalExpr(q.args().get(0), fn, reads, lattice);
-                    LatticeVal a1 = evalExpr(q.args().get(1), fn, reads, lattice);
-                    if (a0 instanceof LatticeVal.Const c0 && a1 instanceof LatticeVal.Const c1
-                            && String.valueOf(c0.value().value()).equals(String.valueOf(c1.value().value()))) {
+                    Expr arg0 = q.args().get(0);
+                    Expr arg1 = q.args().get(1);
+                    if (arg0.equals(arg1)) {
                         yield new LatticeVal.Const(Expr.Const.ofDouble(1.0));
                     }
-                    yield (a0 instanceof LatticeVal.Top || a1 instanceof LatticeVal.Top) ? LatticeVal.TOP : LatticeVal.BOTTOM;
+                    if (arg0 instanceof Expr.Load l0 && arg1 instanceof Expr.Load l1) {
+                        LocalSsaForm.SsaVar v0 = LocalSsaForm.varForStateLoc(l0.loc(), fn);
+                        LocalSsaForm.SsaVar v1 = LocalSsaForm.varForStateLoc(l1.loc(), fn);
+                        if (v0 != null && v1 != null) {
+                            LocalSsaForm.SsaValue sv0 = reads.get(v0);
+                            LocalSsaForm.SsaValue sv1 = reads.get(v1);
+                            if (sv0 != null && sv0.equals(sv1)) {
+                                yield new LatticeVal.Const(Expr.Const.ofDouble(1.0));
+                            }
+                        }
+                    }
+                    yield LatticeVal.BOTTOM;
                 }
                 yield LatticeVal.BOTTOM;
             }

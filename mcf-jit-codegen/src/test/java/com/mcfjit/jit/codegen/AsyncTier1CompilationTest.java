@@ -212,7 +212,7 @@ class AsyncTier1CompilationTest {
 
             // Execute gen-2 via previously cached dynamicInvoker -> runs gen-2 Tier-0 & submits gen-2 async compile
             world.setScore("#ver", "mega", 0);
-            cachedInvoker.invoke(new JitExecState(), world, exec, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0, "minecraft:overworld");
+            cachedInvoker.invoke(new JitExecState(), world, exec, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0);
             assertEquals(222, world.getScore("#ver", "mega"), "Gen-2 execution must observe packV2");
 
             assertTrue(engine.awaitPendingCompilations(10_000));
@@ -221,7 +221,7 @@ class AsyncTier1CompilationTest {
 
             // Verify compiled gen-2 Tier-1 executes packV2 (222), NOT stale packV1 (111)!
             world.setScore("#ver", "mega", 0);
-            cachedInvoker.invoke(new JitExecState(), world, exec, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0, "minecraft:overworld");
+            cachedInvoker.invoke(new JitExecState(), world, exec, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0);
             assertEquals(222, world.getScore("#ver", "mega"), "Gen-2 Tier-1 must execute packV2!");
         }
     }

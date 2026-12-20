@@ -1,5 +1,6 @@
 package com.mcfjit.turbo.advancement;
 
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.common.IndexCoverageSnapshot;
 import com.mcfjit.turbo.mixin.AccessorPlayerAdvancements;
 import net.minecraft.advancements.triggers.CriteriaTriggers;
@@ -7,7 +8,6 @@ import net.minecraft.advancements.triggers.SimpleCriterionTrigger;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.PlayerAdvancements;
-import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.players.PlayerList;
 import org.jetbrains.annotations.Nullable;
@@ -38,6 +38,9 @@ public final class AdvancementIndexRegistry {
         if (trigger instanceof IndexedCriterionTrigger<?> raw) {
             @SuppressWarnings("unchecked")
             IndexedCriterionTrigger<T> indexed = (IndexedCriterionTrigger<T>) raw;
+            if (index instanceof McTriggerIndex<T> mcIndex) {
+                mcIndex.attachTrigger(indexed);
+            }
             indexed.dpturbo$setTriggerIndex(index);
             if (!ALL_INDICES.contains(index)) {
                 ALL_INDICES.add(index);
@@ -113,20 +116,20 @@ public final class AdvancementIndexRegistry {
         if (pa == null || server == null) {
             return false;
         }
+        return serverOf(pa) == server;
+    }
+
+    @Nullable
+    static MinecraftServer serverOf(@Nullable PlayerAdvancements pa) {
+        if (pa == null) {
+            return null;
+        }
         PlayerList playerList = extractPlayerList(pa);
-        if (playerList != null && playerList.getServer() == server) {
-            return true;
+        if (playerList != null && playerList.getServer() != null) {
+            return playerList.getServer();
         }
         ServerPlayer player = extractPlayer(pa);
-        if (player != null) {
-            try {
-                if (player.level() instanceof ServerLevel sl && sl.getServer() == server) {
-                    return true;
-                }
-            } catch (NullPointerException ignored) {
-            }
-        }
-        return false;
+        return TurboServerAccess.serverOf(player);
     }
 
     @Nullable

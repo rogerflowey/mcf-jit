@@ -10,6 +10,7 @@ import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtUtils;
 import net.minecraft.nbt.TagParser;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.entity.Entity;
 //? if <26.3 {
@@ -135,7 +136,7 @@ public final class EntityNbtFilterBridge {
      * {@link net.minecraft.server.commands.data.EntityDataAccessor#getData()} bit-for-bit.
      */
     public static CompoundTag saveUnfiltered(Entity entity) {
-        TurboStats.recordNbtUnfilteredFallback();
+        TurboStats.recordNbtUnfilteredFallback(TurboServerAccess.serverOf(entity));
         TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, entity.registryAccess());
         entity.saveWithoutId(out);
         if (entity instanceof Player player) {
@@ -148,12 +149,13 @@ public final class EntityNbtFilterBridge {
     }
 
     /**
-     * Saves either the single {@code topKey} (when non-null and {@link TurboConfig#isNbtFilterEnabled()})
+     * Saves either the single {@code topKey} (when non-null and {@link TurboConfig#isNbtFilterEnabled(MinecraftServer)})
      * or falls back cleanly to {@link #saveUnfiltered(Entity)}.
      */
     public static CompoundTag saveForTopKey(Entity entity, @Nullable String topKey) {
-        if (topKey != null && TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
-            TurboStats.recordNbtFilteredRead();
+        MinecraftServer server = TurboServerAccess.serverOf(entity);
+        if (topKey != null && TurboConfig.isNbtFilterEnabled(server)) {
+            TurboStats.recordNbtFilteredRead(server);
             return saveFilteredSingle(entity, topKey);
         }
         return saveUnfiltered(entity);
@@ -173,10 +175,11 @@ public final class EntityNbtFilterBridge {
      * (used by {@code MixinExecuteCommand} to avoid re-inspecting {@code NbtPath}).
      */
     public static CompoundTag saveForMatchKeys(Entity entity, Set<String> keys) {
-        if (!TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
+        MinecraftServer server = TurboServerAccess.serverOf(entity);
+        if (!TurboConfig.isNbtFilterEnabled(server)) {
             return saveUnfiltered(entity);
         }
-        TurboStats.recordNbtFilteredRead();
+        TurboStats.recordNbtFilteredRead(server);
         if (keys.isEmpty()) {
             preserveEmptyFilterSideEffects(entity);
             return new CompoundTag();
@@ -204,14 +207,15 @@ public final class EntityNbtFilterBridge {
 
     /**
      * Saves a filtered subset of top-level keys for entity read operations (e.g. macro parameter binding)
-     * when {@link TurboConfig#isNbtFilterEnabled(net.minecraft.server.MinecraftServer)} is enabled,
+     * when {@link TurboConfig#isNbtFilterEnabled(MinecraftServer)} is enabled,
      * or falls back to {@link #saveUnfiltered(Entity)}.
      */
     public static CompoundTag saveFilteredForRead(Entity entity, Set<String> wantedKeys) {
-        if (!TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
+        MinecraftServer server = TurboServerAccess.serverOf(entity);
+        if (!TurboConfig.isNbtFilterEnabled(server)) {
             return saveUnfiltered(entity);
         }
-        TurboStats.recordNbtFilteredRead();
+        TurboStats.recordNbtFilteredRead(server);
         return saveFiltered(entity, wantedKeys);
     }
 
@@ -224,7 +228,7 @@ public final class EntityNbtFilterBridge {
      * side effects and recording telemetry.
      */
     public static boolean matchesEmptyNbtPredicate(Entity entity) {
-        TurboStats.recordNbtFilteredPredicate();
+        TurboStats.recordNbtFilteredPredicate(TurboServerAccess.serverOf(entity));
         preserveEmptyFilterSideEffects(entity);
         return true;
     }
@@ -251,10 +255,11 @@ public final class EntityNbtFilterBridge {
      * Hot single-key predicate matching overload avoiding repeated key-set iteration.
      */
     public static boolean matchesNbtPredicateSingle(Entity entity, CompoundTag expected, String singleKey) {
-        if (!TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
+        MinecraftServer server = TurboServerAccess.serverOf(entity);
+        if (!TurboConfig.isNbtFilterEnabled(server)) {
             return NbtUtils.compareNbt(expected, saveUnfiltered(entity), true);
         }
-        TurboStats.recordNbtFilteredPredicate();
+        TurboStats.recordNbtFilteredPredicate(server);
         CompoundTag partial = saveFilteredSingle(entity, singleKey);
         return NbtUtils.compareNbt(expected, partial, true);
     }
@@ -263,10 +268,11 @@ public final class EntityNbtFilterBridge {
      * Hot multi-key predicate matching overload using a pre-captured immutable wanted key set.
      */
     public static boolean matchesNbtPredicateMulti(Entity entity, CompoundTag expected, Set<String> wantedKeys) {
-        if (!TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
+        MinecraftServer server = TurboServerAccess.serverOf(entity);
+        if (!TurboConfig.isNbtFilterEnabled(server)) {
             return NbtUtils.compareNbt(expected, saveUnfiltered(entity), true);
         }
-        TurboStats.recordNbtFilteredPredicate();
+        TurboStats.recordNbtFilteredPredicate(server);
         CompoundTag partial = saveFiltered(entity, wantedKeys);
         return NbtUtils.compareNbt(expected, partial, true);
     }

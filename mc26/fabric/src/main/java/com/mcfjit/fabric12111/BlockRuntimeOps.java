@@ -5,7 +5,7 @@ import com.mcfjit.ir.model.CompiledPath;
 import com.mcfjit.ir.model.DoubleRange;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.jit.abi.JitExecState;
-import com.mcfjit.runtime.BoundedReadCache;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.blocks.BlockPredicateArgument;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -30,6 +30,7 @@ import net.minecraft.world.inventory.SlotRange;
 import net.minecraft.world.inventory.SlotRanges;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -46,13 +47,14 @@ import net.minecraft.world.level.levelgen.Heightmap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
 
 /**
  * Domain-partitioned {@link com.mcfjit.jit.abi.BridgeDomain#BLOCK} runtime bridge for MC 26.x (ADR-4 &amp; ADR-7).
  * <p>
  * Owns block/chunk/biome/heightmap queries, 16&sup3; {@link LevelChunkSection} caching, dimension coordinate
- * scaling, world random &amp; time queries, and strictly bounded LRU identifier/matcher caches.
+ * scaling, world random &amp; time queries — all backed by server-scoped {@link ServerRuntimeCaches}.
  */
 public final class BlockRuntimeOps {
 
@@ -66,48 +68,73 @@ public final class BlockRuntimeOps {
     private static final ThreadLocal<BlockPos.MutableBlockPos> TL_MUTABLE_POS =
             ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
 
-    // Strictly bounded LRU caches (ADR-7: zero unbounded ConcurrentHashMap!)
-    private static final BoundedReadCache<ResourceId, Identifier> IDENTIFIER_CACHE = new BoundedReadCache<>(4096);
-    private static final BoundedReadCache<String, Optional<Identifier>> STRING_ID_CACHE = new BoundedReadCache<>(4096);
-    private static final BoundedReadCache<BlockMatcher, ResolvedBlockMatcher> BLOCK_MATCHER_CACHE = new BoundedReadCache<>(1024);
-    private static final BoundedReadCache<String, ResolvedBlockMatcher> DYNAMIC_BLOCK_MATCHER_CACHE = new BoundedReadCache<>(1024);
-    private static final BoundedReadCache<String, Optional<TagKey<Biome>>> BIOME_TAG_CACHE = new BoundedReadCache<>(512);
-    private static final BoundedReadCache<String, Optional<ResourceKey<Biome>>> BIOME_KEY_CACHE = new BoundedReadCache<>(512);
+    private static final int MAX_CUSTOM_DIM_CACHE = 256;
+    private static final ConcurrentHashMap<ResourceKey<Level>, String> CUSTOM_DIM_IDS = new ConcurrentHashMap<>();
 
-    private record ResolvedBlockMatcher(Block block, TagKey<Block> tag, Map<String, String> stateProps) {}
+    record ResolvedBlockMatcher(Block block, TagKey<Block> tag, Map<String, String> stateProps) {}
 
     private BlockRuntimeOps() {}
 
-    public static void clearCaches() {
-        IDENTIFIER_CACHE.clear();
-        STRING_ID_CACHE.clear();
-        BLOCK_MATCHER_CACHE.clear();
-        DYNAMIC_BLOCK_MATCHER_CACHE.clear();
-        BIOME_TAG_CACHE.clear();
-        BIOME_KEY_CACHE.clear();
+    static void clearThreadLocals() {
         TL_MUTABLE_POS.remove();
     }
 
-    // ---- Shared Identifier & Level Resolution Helpers ----
-
     static Identifier toIdentifier(ResourceId id) {
-        return IDENTIFIER_CACHE.computeIfAbsent(id, k -> Identifier.fromNamespaceAndPath(k.namespace(), k.path()));
+        return Identifier.fromNamespaceAndPath(id.namespace(), id.path());
     }
 
-    static Identifier parseIdentifierCached(String raw) {
-        if (raw == null || raw.isEmpty()) return null;
-        return STRING_ID_CACHE.computeIfAbsent(raw, s -> Optional.ofNullable(Identifier.tryParse(s))).orElse(null);
+    /**
+     * Zero-allocation canonical dimension ID lookup for {@link Level}.
+     * Uses fast reference-identity checks for vanilla dimensions and a bounded cache for custom dimensions.
+     */
+    public static String dimensionId(Level level) {
+        if (level == null) {
+            return "minecraft:overworld";
+        }
+        return dimensionId(level.dimension());
     }
 
-    static ServerLevel resolveLevelForDim(ServerLevel fallback, String dim) {
-        if (fallback == null || dim == null || dim.isEmpty()) return fallback;
-        if (dim.equals(fallback.dimension().identifier().toString())) return fallback;
-        MinecraftServer server = fallback.getServer();
-        if (server == null) return fallback;
-        Identifier dimId = parseIdentifierCached(dim);
-        if (dimId == null) return fallback;
-        ServerLevel target = server.getLevel(ResourceKey.create(Registries.DIMENSION, dimId));
-        return target != null ? target : fallback;
+    /**
+     * Zero-allocation canonical dimension ID lookup for {@link ResourceKey}.
+     */
+    public static String dimensionId(ResourceKey<Level> key) {
+        if (key == null || key == Level.OVERWORLD) return "minecraft:overworld";
+        if (key == Level.NETHER) return "minecraft:the_nether";
+        if (key == Level.END) return "minecraft:the_end";
+        String cached = CUSTOM_DIM_IDS.get(key);
+        if (cached != null) return cached;
+        String computed = key.identifier().toString();
+        if (CUSTOM_DIM_IDS.size() < MAX_CUSTOM_DIM_CACHE) {
+            String prev = CUSTOM_DIM_IDS.putIfAbsent(key, computed);
+            return prev != null ? prev : computed;
+        }
+        return computed;
+    }
+
+    public static ServerLevel resolveLevel(ServerLevel currentLevel, String dimStr) {
+        if (currentLevel == null || dimStr == null || dimStr.isEmpty()) return null;
+        ResourceKey<Level> key;
+        switch (dimStr) {
+            case "minecraft:overworld", "overworld" -> key = Level.OVERWORLD;
+            case "minecraft:the_nether", "the_nether" -> key = Level.NETHER;
+            case "minecraft:the_end", "the_end" -> key = Level.END;
+            default -> {
+                Identifier dimId = ServerRuntimeCaches.forLevel(currentLevel).parseMcIdCached(dimStr);
+                if (dimId == null) return null;
+                key = ResourceKey.create(Registries.DIMENSION, dimId);
+            }
+        }
+        if (key == currentLevel.dimension() || key.equals(currentLevel.dimension())) {
+            return currentLevel;
+        }
+        MinecraftServer server = currentLevel.getServer();
+        if (server == null) return null;
+        return server.getLevel(key);
+    }
+
+    public static boolean levelMatchesDim(ServerLevel level, String expectedDim) {
+        if (level == null || expectedDim == null) return false;
+        return expectedDim.equals(dimensionId(level));
     }
 
     static boolean isPosLoaded(ServerLevel level, BlockPos pos) {
@@ -158,12 +185,14 @@ public final class BlockRuntimeOps {
         return sec.hasOnlyAir() ? Blocks.AIR.defaultBlockState() : sec.getBlockState(bx & 15, by & 15, bz & 15);
     }
 
-    private static ResolvedBlockMatcher resolveBlockMatcher(BlockMatcher bm) {
-        return BLOCK_MATCHER_CACHE.computeIfAbsent(bm, BlockRuntimeOps::buildResolvedBlockMatcher);
+    private static ResolvedBlockMatcher resolveBlockMatcher(ServerRuntimeCaches caches, BlockMatcher bm) {
+        ResolvedBlockMatcher cached = caches.blockMatchers.get(bm);
+        if (cached != null) return cached;
+        return caches.blockMatchers.computeIfAbsent(bm, m -> buildResolvedBlockMatcher(caches, m));
     }
 
-    private static ResolvedBlockMatcher buildResolvedBlockMatcher(BlockMatcher m) {
-        Identifier id = toIdentifier(m.blockId());
+    private static ResolvedBlockMatcher buildResolvedBlockMatcher(ServerRuntimeCaches caches, BlockMatcher m) {
+        Identifier id = caches.toMcId(m.blockId());
         if (m.isTag()) {
             return new ResolvedBlockMatcher(null, TagKey.create(Registries.BLOCK, id), m.stateProps());
         }
@@ -171,10 +200,12 @@ public final class BlockRuntimeOps {
         return new ResolvedBlockMatcher(b, null, m.stateProps());
     }
 
-    private static ResolvedBlockMatcher resolveDynamicBlockMatcher(String raw) {
-        return DYNAMIC_BLOCK_MATCHER_CACHE.computeIfAbsent(raw, s -> {
+    private static ResolvedBlockMatcher resolveDynamicBlockMatcher(ServerRuntimeCaches caches, String raw) {
+        ResolvedBlockMatcher cached = caches.dynamicBlockMatchers.get(raw);
+        if (cached != null) return cached;
+        return caches.dynamicBlockMatchers.computeIfAbsent(raw, s -> {
             try {
-                return buildResolvedBlockMatcher(BlockMatcher.parse(s.trim()));
+                return buildResolvedBlockMatcher(caches, BlockMatcher.parse(s.trim()));
             } catch (Exception e) {
                 return new ResolvedBlockMatcher(null, null, Map.of());
             }
@@ -205,14 +236,16 @@ public final class BlockRuntimeOps {
     public static boolean checkBlock(JitExecState state, ServerLevel level, double x, double y, double z, Object blockMatcherObj) {
         BlockState bs = getBlockStateCached(state, level, Mth.floor(x), Mth.floor(y), Mth.floor(z));
         if (bs == null) return false;
-        return matchesResolvedBlock(bs, resolveBlockMatcher((BlockMatcher) blockMatcherObj));
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forState(state, level);
+        return matchesResolvedBlock(bs, resolveBlockMatcher(caches, (BlockMatcher) blockMatcherObj));
     }
 
     public static boolean checkBlockDynamic(JitExecState state, ServerLevel level, double x, double y, double z, String rawMatcher) {
         if (rawMatcher == null || rawMatcher.isEmpty()) return false;
         BlockState bs = getBlockStateCached(state, level, Mth.floor(x), Mth.floor(y), Mth.floor(z));
         if (bs == null) return false;
-        return matchesResolvedBlock(bs, resolveDynamicBlockMatcher(rawMatcher));
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forState(state, level);
+        return matchesResolvedBlock(bs, resolveDynamicBlockMatcher(caches, rawMatcher));
     }
 
     public static int checkBlockItems(
@@ -246,6 +279,7 @@ public final class BlockRuntimeOps {
     }
 
     public static boolean isChunkLoaded(ServerLevel level, double x, double y, double z) {
+        if (level == null) return false;
         int cx = SectionPos.blockToSectionCoord(Mth.floor(x));
         int cz = SectionPos.blockToSectionCoord(Mth.floor(z));
         LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
@@ -255,6 +289,7 @@ public final class BlockRuntimeOps {
     }
 
     public static boolean isPosLoaded(ServerLevel level, double x, double y, double z) {
+        if (level == null) return false;
         BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
         pos.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
         return isPosLoaded(level, pos);
@@ -273,7 +308,7 @@ public final class BlockRuntimeOps {
         }
         MinecraftServer server = level.getServer();
         if (server == null) return -1;
-        Stopwatch sw = server.getStopwatches().get(toIdentifier(id));
+        Stopwatch sw = server.getStopwatches().get(ServerRuntimeCaches.forLevel(level).toMcId(id));
         if (sw == null) return -1;
         return range.matches(sw.elapsedSeconds(Stopwatches.currentTime())) ? 1 : 0;
     }
@@ -295,18 +330,25 @@ public final class BlockRuntimeOps {
         if (!level.isLoaded(pos)) return false;
         String spec = String.valueOf(biomeObj);
         Holder<Biome> holder = level.getBiome(pos);
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
         if (spec.startsWith("#")) {
-            TagKey<Biome> tag = BIOME_TAG_CACHE.computeIfAbsent(spec, s -> {
-                Identifier id = parseIdentifierCached(s.substring(1));
-                return id == null ? Optional.empty() : Optional.of(TagKey.create(Registries.BIOME, id));
-            }).orElse(null);
-            return tag != null && holder.is(tag);
+            Optional<TagKey<Biome>> tagOpt = caches.biomeTags.get(spec);
+            if (tagOpt == null) {
+                tagOpt = caches.biomeTags.computeIfAbsent(spec, s -> {
+                    Identifier id = caches.parseMcIdCached(s.substring(1));
+                    return id == null ? Optional.empty() : Optional.of(TagKey.create(Registries.BIOME, id));
+                });
+            }
+            return tagOpt != null && tagOpt.isPresent() && holder.is(tagOpt.get());
         }
-        ResourceKey<Biome> key = BIOME_KEY_CACHE.computeIfAbsent(spec, s -> {
-            Identifier id = parseIdentifierCached(s);
-            return id == null ? Optional.empty() : Optional.of(ResourceKey.create(Registries.BIOME, id));
-        }).orElse(null);
-        return key != null && holder.is(key);
+        Optional<ResourceKey<Biome>> keyOpt = caches.biomeKeys.get(spec);
+        if (keyOpt == null) {
+            keyOpt = caches.biomeKeys.computeIfAbsent(spec, s -> {
+                Identifier id = caches.parseMcIdCached(s);
+                return id == null ? Optional.empty() : Optional.of(ResourceKey.create(Registries.BIOME, id));
+            });
+        }
+        return keyOpt != null && keyOpt.isPresent() && holder.is(keyOpt.get());
     }
 
     public static int checkBlocksRegion(
@@ -330,12 +372,11 @@ public final class BlockRuntimeOps {
         BlockPos srcMin = new BlockPos(minX, minY, minZ);
         BlockPos srcMax = new BlockPos(maxX, maxY, maxZ);
         BlockPos dstMin = new BlockPos(ox, oy, oz);
+        BlockPos dstMax = new BlockPos(ox + spanX - 1, oy + spanY - 1, oz + spanZ - 1);
         if (!isPosLoaded(level, srcMin) || !isPosLoaded(level, srcMax)
-                || !isPosLoaded(level, dstMin)
-                || !level.hasChunksAt(srcMin, srcMax)) {
-            return -1;
-        }
-        if (!masked && !level.hasChunksAt(ox, oz, ox + spanX - 1, oz + spanZ - 1)) {
+                || !isPosLoaded(level, dstMin) || !isPosLoaded(level, dstMax)
+                || !level.hasChunksAt(srcMin, srcMax)
+                || !level.hasChunksAt(dstMin, dstMax)) {
             return -1;
         }
 
@@ -349,7 +390,6 @@ public final class BlockRuntimeOps {
                     dPos.set(ox + x, oy + y, oz + z);
                     BlockState sState = level.getBlockState(sPos);
                     if (masked && sState.isAir()) continue;
-                    if (masked && !level.hasChunkAt(dPos)) return -1;
                     BlockState dState = level.getBlockState(dPos);
                     if (!sState.equals(dState)) return 0;
                     BlockEntity sBe = level.getBlockEntity(sPos);
@@ -374,15 +414,10 @@ public final class BlockRuntimeOps {
         if (be == null) return -1;
         CompoundTag tag = be.saveWithFullMetadata(level.registryAccess());
         CompiledPath path = (CompiledPath) pathObj;
-        return (path == null || path.isEmpty()) ? 1 : NbtRuntimeOps.countMcTagPath(tag, path);
+        return (path == null || path.isEmpty()) ? 1 : NbtRuntimeOps.countMcTagPath(level, tag, path);
     }
 
-    public static double dimensionCoordScale(ServerLevel level, String fromDim, String toDim) {
-        if (fromDim == null || toDim == null || fromDim.equals(toDim) || level == null) {
-            return 1.0;
-        }
-        ServerLevel fromLevel = resolveLevelForDim(level, fromDim);
-        ServerLevel toLevel = resolveLevelForDim(level, toDim);
+    public static double dimensionCoordScale(ServerLevel fromLevel, ServerLevel toLevel) {
         if (fromLevel == null || toLevel == null || fromLevel == toLevel) {
             return 1.0;
         }
@@ -403,7 +438,7 @@ public final class BlockRuntimeOps {
         }
         RandomSource rng;
         if (seqId != null && !seqId.isEmpty()) {
-            Identifier id = parseIdentifierCached(seqId);
+            Identifier id = ServerRuntimeCaches.forState(state, level).parseMcIdCached(seqId);
             if (id == null) {
                 state.lastSuccess = false;
                 state.lastResult = 0;
@@ -415,7 +450,11 @@ public final class BlockRuntimeOps {
         }
         int rolled = Mth.randomBetweenInclusive(rng, lo, hi);
         if (isRoll) {
-            Component name = exec != null ? exec.getDisplayName() : Component.literal("Server");
+            Component name = exec != null
+                    ? exec.getDisplayName()
+                    : (state != null && state.baseSource instanceof CommandSourceStack css
+                            ? css.getDisplayName()
+                            : Component.literal("Server"));
             level.getServer().getPlayerList().broadcastSystemMessage(
                     Component.translatable("commands.random.roll", name, rolled, lo, hi), false);
         }

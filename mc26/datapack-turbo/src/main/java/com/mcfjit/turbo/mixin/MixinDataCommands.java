@@ -9,8 +9,10 @@ import com.mcfjit.turbo.TurboStats;
 import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
 import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.commands.data.DataAccessor;
 import net.minecraft.server.commands.data.DataCommands;
+import net.minecraft.world.entity.Entity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
@@ -36,13 +38,16 @@ public abstract class MixinDataCommands {
             Operation<CompoundTag> original,
             @Local(argsOnly = true) NbtPathArgument.NbtPath path
     ) {
-        if (instance instanceof AccessorEntityDataAccessor entityAcc
-                && TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entityAcc.dpturbo$getEntity()))) {
-            String topKey = EntityNbtFilterBridge.extractTopLevelKey(path);
-            if (topKey != null) {
-                return EntityNbtFilterBridge.saveForTopKey(entityAcc.dpturbo$getEntity(), topKey);
+        if (instance instanceof AccessorEntityDataAccessor entityAcc) {
+            Entity entity = entityAcc.dpturbo$getEntity();
+            MinecraftServer server = TurboServerAccess.serverOf(entity);
+            if (TurboConfig.isNbtFilterEnabled(server)) {
+                String topKey = EntityNbtFilterBridge.extractTopLevelKey(path);
+                if (topKey != null) {
+                    return EntityNbtFilterBridge.saveForTopKey(entity, topKey);
+                }
+                TurboStats.recordNbtUnfilteredFallback(server);
             }
-            TurboStats.recordNbtUnfilteredFallback();
         }
         return original.call(instance);
     }
@@ -63,13 +68,16 @@ public abstract class MixinDataCommands {
             Operation<CompoundTag> original,
             @Local NbtPathArgument.NbtPath path
     ) {
-        if (instance instanceof AccessorEntityDataAccessor entityAcc
-                && TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entityAcc.dpturbo$getEntity()))) {
-            String topKey = EntityNbtFilterBridge.extractTopLevelKey(path);
-            if (topKey != null) {
-                return EntityNbtFilterBridge.saveForTopKey(entityAcc.dpturbo$getEntity(), topKey);
+        if (instance instanceof AccessorEntityDataAccessor entityAcc) {
+            Entity entity = entityAcc.dpturbo$getEntity();
+            MinecraftServer server = TurboServerAccess.serverOf(entity);
+            if (TurboConfig.isNbtFilterEnabled(server)) {
+                String topKey = EntityNbtFilterBridge.extractTopLevelKey(path);
+                if (topKey != null) {
+                    return EntityNbtFilterBridge.saveForTopKey(entity, topKey);
+                }
+                TurboStats.recordNbtUnfilteredFallback(server);
             }
-            TurboStats.recordNbtUnfilteredFallback();
         }
         return original.call(instance);
     }

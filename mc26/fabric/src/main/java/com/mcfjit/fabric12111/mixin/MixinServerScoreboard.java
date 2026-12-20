@@ -82,10 +82,14 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
     @Inject(method = "onObjectiveAdded", at = @At("HEAD"))
     private void mcfjit$onObjectiveAdded(Objective objective, CallbackInfo ci) {
         this.mcfjit$generation++;
-        if (objective != null && objective.getCriteria() != ObjectiveCriteria.DUMMY && this.server != null) {
+        if (this.server != null) {
             ServerJitManager mgr = ServerJitManager.getIfPresent(this.server);
             if (mgr != null) {
-                mgr.invalidateScoreboardAssumptions(objective.getName(), "scoreboard_objective_changed");
+                if (objective != null && objective.getCriteria() != ObjectiveCriteria.DUMMY) {
+                    mgr.invalidateScoreboardAssumptions(objective.getName(), "scoreboard_objective_changed");
+                } else {
+                    mgr.invalidateObjectiveSnapshotCache();
+                }
             }
         }
     }
@@ -112,8 +116,14 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
         this.mcfjit$generation++;
     }
 
-    @Inject(method = "load", at = @At("HEAD"))
+    @Inject(method = "load", at = @At("RETURN"))
     private void mcfjit$onLoad(ScoreboardSaveData.Packed packed, CallbackInfo ci) {
         this.mcfjit$generation++;
+        if (this.server != null) {
+            ServerJitManager mgr = ServerJitManager.getIfPresent(this.server);
+            if (mgr != null) {
+                mgr.invalidateScoreboardAssumptions(null, "scoreboard_loaded");
+            }
+        }
     }
 }

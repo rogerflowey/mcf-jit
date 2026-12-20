@@ -1,0 +1,276 @@
+package com.mcfjit.fabric12111;
+
+import com.mcfjit.frontend.VanillaCommandPayload;
+import com.mcfjit.frontend.template.PolymorphicMacroCache;
+import com.mcfjit.ir.model.BlockMatcher;
+import com.mcfjit.ir.model.CommandCacheSlot;
+import com.mcfjit.ir.model.CompiledPath;
+import com.mcfjit.ir.model.MacroTemplateSlot;
+import com.mcfjit.ir.model.NbtValue;
+import com.mcfjit.ir.model.ResourceId;
+import com.mcfjit.ir.model.SelectorPlan;
+import com.mcfjit.ir.parser.PredicateLowerer;
+import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.runtime.BoundedReadCache;
+import com.mcfjit.runtime.MacroInlineCache;
+import com.mcfjit.runtime.ScoreSlotTable;
+import com.mcfjit.runtime.TieredCallSiteRuntime;
+import com.mojang.math.Transformation;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.arguments.NbtPathArgument;
+import net.minecraft.commands.arguments.item.ItemInput;
+import net.minecraft.core.Holder;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.ServerScoreboard;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.TagKey;
+import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
+import net.minecraft.world.scores.Objective;
+import net.minecraft.world.scores.Score;
+import net.minecraft.world.scores.ScoreHolder;
+import org.jetbrains.annotations.Nullable;
+
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
+
+/**
+ * Server-scoped container owning EVERY bounded runtime cache and direct {@link ScoreSlotTable}
+ * for one MC 26.x {@link MinecraftServer} instance (ADR-7, Lead F / P1-17).
+ * <p>
+ * Eliminates all global static caches and static server/thread/scoreboard leaks across
+ * coexisting servers and singleplayer world switches; every entry is bounded by
+ * {@link BoundedReadCache} and cleanly released on {@code /reload}, scoreboard assumption
+ * invalidation, and {@code SERVER_STOPPED}.
+ */
+final class ServerRuntimeCaches {
+
+    /**
+     * Fallback container used ONLY when running headless unit tests with {@code level == null}
+     * or {@code level.getServer() == null}. Uses the exact same bounded LRU capacities and is
+     * cleared cleanly on {@link #clearHeadlessCaches()}.
+     */
+    static final ServerRuntimeCaches HEADLESS_FALLBACK = new ServerRuntimeCaches();
+
+    final AtomicLong cacheEpoch = new AtomicLong(1L);
+    final AtomicLong reloadEpoch = new AtomicLong(1L);
+
+    // Score & Identifier caches
+    final BoundedReadCache<String, ScoreHolder> scoreHolders = new BoundedReadCache<>(4096);
+    final BoundedReadCache<ResourceId, Identifier> resourceIds = new BoundedReadCache<>(4096);
+    final BoundedReadCache<String, Optional<Identifier>> stringIds = new BoundedReadCache<>(4096);
+
+    // Selector & Entity caches
+    final BoundedReadCache<String, Optional<UUID>> uuidParse = new BoundedReadCache<>(2048);
+    final BoundedReadCache<ResourceId, Optional<EntityType<?>>> entityTypes = new BoundedReadCache<>(512);
+    final BoundedReadCache<SelectorPlan, SelectorRuntimeOps.CompiledSelector> selectors = new BoundedReadCache<>(4096);
+    final BoundedReadCache<NbtValue, Optional<Transformation>> transformations = new BoundedReadCache<>(2048);
+    final BoundedReadCache<String, Optional<ItemInput>> itemSpecs = new BoundedReadCache<>(2048);
+    final BoundedReadCache<String, Predicate<ItemStack>> itemPredicates = new BoundedReadCache<>(2048);
+
+    // Block & Biome caches
+    final BoundedReadCache<BlockMatcher, BlockRuntimeOps.ResolvedBlockMatcher> blockMatchers = new BoundedReadCache<>(2048);
+    final BoundedReadCache<String, BlockRuntimeOps.ResolvedBlockMatcher> dynamicBlockMatchers = new BoundedReadCache<>(2048);
+    final BoundedReadCache<String, Optional<TagKey<Biome>>> biomeTags = new BoundedReadCache<>(512);
+    final BoundedReadCache<String, Optional<ResourceKey<Biome>>> biomeKeys = new BoundedReadCache<>(512);
+
+    // NBT Path caches
+    final BoundedReadCache<String, NbtPathArgument.NbtPath> nbtPaths = new BoundedReadCache<>(4096);
+    final BoundedReadCache<String, CompiledPath> compiledPaths = new BoundedReadCache<>(4096);
+
+    // Command Dispatch & Macro caches
+    final BoundedReadCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> opaqueCommands = new BoundedReadCache<>(4096);
+    final BoundedReadCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> macroCommands = new BoundedReadCache<>(4096);
+    final BoundedReadCache<String, CommandDispatchRuntimeOps.ParsedDataGetEntity> dataGetEntity = new BoundedReadCache<>(2048);
+    final BoundedReadCache<String, Optional<PolymorphicMacroCache<?>>> polyMacroCaches = new BoundedReadCache<>(512);
+    final BoundedReadCache<MacroTemplateSlot, MacroInlineCache> macroSiteCaches = new BoundedReadCache<>(2048);
+    final BoundedReadCache<Object, CommandDispatchRuntimeOps.TemplateSiteCache> templateSiteCaches = new BoundedReadCache<>(2048);
+    final BoundedReadCache<VanillaCommandPayload, CommandDispatchRuntimeOps.LinkedVanillaAction> actionMetaCache = new BoundedReadCache<>(2048);
+    final BoundedReadCache<CommandCacheSlot, CommandDispatchRuntimeOps.CachedCommandEntry> cmdSlotCache = new BoundedReadCache<>(2048);
+
+    // Predicate caches
+    final BoundedReadCache<ResourceId, Optional<Holder.Reference<LootItemCondition>>> namedPredicates = new BoundedReadCache<>(2048);
+    final BoundedReadCache<List<String>, PredicateRuntimeBridge.ResolvedBiomeSet> predBiomeSets = new BoundedReadCache<>(512);
+    final BoundedReadCache<PredicateLowerer.BlockSetSpec, PredicateRuntimeBridge.ResolvedBlockSet> predBlockSets = new BoundedReadCache<>(1024);
+    final BoundedReadCache<PredicateLowerer.EntityTypeSpec, PredicateRuntimeBridge.ResolvedEntityTypeSet> predEntityTypeSets = new BoundedReadCache<>(512);
+    final BoundedReadCache<String, Predicate<Entity>> predEntityNbt = new BoundedReadCache<>(2048);
+    final BoundedReadCache<List<String>, Optional<List<Holder<MobEffect>>>> predEffectLists = new BoundedReadCache<>(512);
+    final BoundedReadCache<String, Optional<LootItemCondition>> predInlineConds = new BoundedReadCache<>(2048);
+    final BoundedReadCache<ResourceId, PredicateRuntimeBridge.CompiledNamedPredicate> selectorPredicates = new BoundedReadCache<>(2048);
+
+    // Server-scoped ScoreSlotTable (single-server-thread fast-path + ThreadLocal fallback, ZERO static strong refs!)
+    private final ThreadLocal<ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score>> tlScoreCache =
+            ThreadLocal.withInitial(() -> new ScoreSlotTable<>(cacheEpoch));
+    private volatile Thread fastScoreThread;
+    private ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> fastScoreCache;
+
+    ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> scoreCache() {
+        Thread cur = Thread.currentThread();
+        if (cur == fastScoreThread) {
+            ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> fast = fastScoreCache;
+            if (fast != null) return fast;
+        }
+        ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> c = tlScoreCache.get();
+        if (fastScoreThread == null) {
+            fastScoreCache = c;
+            fastScoreThread = cur;
+        }
+        return c;
+    }
+
+    boolean hasRetainedFastScoreCacheRefs() {
+        return fastScoreThread != null || fastScoreCache != null;
+    }
+
+    @Nullable
+    static ServerRuntimeCaches forServerOrNull(@Nullable MinecraftServer server) {
+        if (server != null) {
+            ServerJitManager mgr = ServerJitManager.getIfPresent(server);
+            if (mgr != null) return mgr.caches();
+        }
+        return null;
+    }
+
+    static ServerRuntimeCaches forServer(@Nullable MinecraftServer server) {
+        ServerRuntimeCaches caches = forServerOrNull(server);
+        return caches != null ? caches : HEADLESS_FALLBACK;
+    }
+
+    @Nullable
+    static ServerRuntimeCaches forLevelOrNull(@Nullable ServerLevel level) {
+        if (level != null) {
+            MinecraftServer server = level.getServer();
+            if (server != null) {
+                ServerJitManager mgr = ServerJitManager.getIfPresent(server);
+                if (mgr != null) return mgr.caches();
+            }
+        }
+        return null;
+    }
+
+    static ServerRuntimeCaches forLevel(@Nullable ServerLevel level) {
+        ServerRuntimeCaches caches = forLevelOrNull(level);
+        return caches != null ? caches : HEADLESS_FALLBACK;
+    }
+
+    @Nullable
+    static ServerRuntimeCaches forStateOrNull(@Nullable JitExecState state, @Nullable ServerLevel level) {
+        if (state != null) {
+            if (state.runtimeHost instanceof ServerJitManager mgr && !mgr.isClosed()) {
+                return mgr.caches();
+            }
+            if (state.runtimeHost instanceof TieredCallSiteRuntime<?, ?> rt) {
+                ServerJitManager mgr = ServerJitManager.forRuntime(rt);
+                if (mgr != null) return mgr.caches();
+            }
+            if (state.baseSource instanceof CommandSourceStack base && base.getServer() != null) {
+                ServerJitManager mgr = ServerJitManager.getIfPresent(base.getServer());
+                if (mgr != null) return mgr.caches();
+            }
+        }
+        return forLevelOrNull(level);
+    }
+
+    static ServerRuntimeCaches forState(@Nullable JitExecState state, @Nullable ServerLevel level) {
+        ServerRuntimeCaches caches = forStateOrNull(state, level);
+        return caches != null ? caches : HEADLESS_FALLBACK;
+    }
+
+    Identifier toMcId(ResourceId id) {
+        Identifier cached = resourceIds.get(id);
+        if (cached != null) return cached;
+        return resourceIds.computeIfAbsent(id, k -> Identifier.fromNamespaceAndPath(k.namespace(), k.path()));
+    }
+
+    @Nullable
+    Identifier parseMcIdCached(@Nullable String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        Optional<Identifier> cached = stringIds.get(raw);
+        if (cached != null) return cached.orElse(null);
+        Optional<Identifier> parsed =
+                stringIds.computeIfAbsent(raw, s -> Optional.ofNullable(Identifier.tryParse(s)));
+        return parsed == null ? null : parsed.orElse(null);
+    }
+
+    ScoreHolder holderForName(String name) {
+        ScoreHolder h = scoreHolders.get(name);
+        if (h != null) return h;
+        return scoreHolders.computeIfAbsent(name, ScoreHolder::forNameOnly);
+    }
+
+    /** Clears only the generation-tagged ScoreSlotTable while keeping immutable ScoreHolder name wrappers alive. */
+    void clearScoreCache() {
+        cacheEpoch.incrementAndGet();
+        fastScoreThread = null;
+        ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> fast = fastScoreCache;
+        fastScoreCache = null;
+        if (fast != null) {
+            fast.clearAll();
+        }
+        ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> tl = tlScoreCache.get();
+        if (tl != null) {
+            tl.clearAll();
+        }
+        tlScoreCache.remove();
+    }
+
+    /** Clears all reload-sensitive caches on {@code /reload} while preserving reload-invariant value caches. */
+    void clearOnReload() {
+        reloadEpoch.incrementAndGet();
+        clearScoreCache();
+        entityTypes.clear();
+        selectors.clear();
+        blockMatchers.clear();
+        dynamicBlockMatchers.clear();
+        biomeTags.clear();
+        biomeKeys.clear();
+        nbtPaths.clear();
+        compiledPaths.clear();
+        itemSpecs.clear();
+        itemPredicates.clear();
+        opaqueCommands.clear();
+        macroCommands.clear();
+        dataGetEntity.clear();
+        polyMacroCaches.clear();
+        macroSiteCaches.clear();
+        templateSiteCaches.clear();
+        actionMetaCache.clear();
+        cmdSlotCache.clear();
+        clearPredicateCaches();
+    }
+
+    void clearPredicateCaches() {
+        reloadEpoch.incrementAndGet();
+        namedPredicates.clear();
+        predBiomeSets.clear();
+        predBlockSets.clear();
+        predEntityTypeSets.clear();
+        predEntityNbt.clear();
+        predEffectLists.clear();
+        predInlineConds.clear();
+        selectorPredicates.clear();
+    }
+
+    /** Releases every cached reference cleanly on {@code SERVER_STOPPED} / {@link ServerJitManager#close()}. */
+    void clearAll() {
+        clearOnReload();
+        scoreHolders.clear();
+        resourceIds.clear();
+        stringIds.clear();
+        uuidParse.clear();
+        transformations.clear();
+    }
+
+    static void clearHeadlessCaches() {
+        HEADLESS_FALLBACK.clearAll();
+    }
+}

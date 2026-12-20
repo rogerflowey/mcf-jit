@@ -1,7 +1,6 @@
 package com.mcfjit.turbo.advancement;
 
 import com.mcfjit.turbo.TurboConfig;
-import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
 import com.mcfjit.turbo.common.AbstractTriggerIndex;
 import com.mcfjit.turbo.common.HolderSetBucket;
@@ -15,6 +14,7 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.PlayerAdvancements;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -79,22 +79,23 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
     }
 
     public boolean dispatch(ServerPlayer player) {
-        if (!TurboConfig.isAdvancementIndexEnabled(TurboServerAccess.serverOf(player))) {
+        MinecraftServer server = serverOf(player);
+        if (!TurboConfig.isAdvancementIndexEnabled(server)) {
             return false;
         }
         PlayerAdvancements pa = player.getAdvancements();
         PlayerBucket bucket = getBucket(pa);
         if (bucket == null || bucket.isEmpty()) {
-            return true;
+            return !hasUnindexedVanillaListeners(pa);
         }
 
         if (bucket.parkedCount > 0) {
-            TurboStats.recordParkedSkips(bucket.parkedCount);
+            TurboStats.recordParkedSkips(server, bucket.parkedCount);
         }
 
         // Fast short-circuit: all listeners are parked on incomplete advancements
         if (bucket.parkedCount == bucket.totalCount) {
-            TurboStats.recordTriggerDispatch(triggerName(), bucket.totalCount, 0);
+            TurboStats.recordTriggerDispatch(server, triggerName(), bucket.totalCount, 0);
             return true;
         }
 
@@ -124,7 +125,7 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
                 for (GateGroup group : bucket.gateGroups.values()) {
                     if (group.spatial.size == 0) continue;
                     if (!group.evaluateGate(playerContext, cache)) {
-                        TurboStats.recordGateSkips(group.spatial.size);
+                        TurboStats.recordGateSkips(server, group.spatial.size);
                         continue;
                     }
                     EvalAccumulator acc = new EvalAccumulator();
@@ -137,7 +138,7 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
             TriggerEvalCache.close(prevCache);
         }
 
-        TurboStats.recordTriggerDispatch(triggerName(), bucket.totalCount, evaluatedCount);
+        TurboStats.recordTriggerDispatch(server, triggerName(), bucket.totalCount, evaluatedCount);
         AbstractTriggerIndex.runMatches(matched, l -> l.run(pa));
         return true;
     }

@@ -3,6 +3,7 @@ package com.mcfjit.turbo;
 import com.mcfjit.turbo.advancement.AdvancementIndexRegistry;
 import com.mcfjit.turbo.common.IndexCoverageSnapshot;
 import com.mcfjit.turbo.common.TurboConfigState;
+import com.mcfjit.turbo.common.TurboStatsCollector;
 import com.mcfjit.turbo.mixin.AccessorPlayerAdvancements;
 import com.mojang.authlib.GameProfile;
 import io.netty.channel.ChannelFutureListener;
@@ -168,8 +169,10 @@ public final class AdvancementBenchmarkRunner {
                         iters, TRIALS, activeInv, activeLoc, activeRec, activeTick
                 ));
 
+                TurboStatsCollector stats = TurboStats.collectorFor(server);
+
                 // 1. INVENTORY_CHANGED
-                BenchResult invRes = benchTrigger(cfg, iters, () -> {
+                BenchResult invRes = benchTrigger(cfg, stats, iters, () -> {
                     for (int i = 0; i < iters; i++) {
                         ItemStack st = timingItems.get(i % timingItems.size());
                         CriteriaTriggers.INVENTORY_CHANGED.trigger(timingPlayer, timingPlayer.getInventory(), st);
@@ -177,14 +180,14 @@ public final class AdvancementBenchmarkRunner {
                 });
 
                 // 2. LOCATION
-                BenchResult locRes = benchTrigger(cfg, iters, () -> {
+                BenchResult locRes = benchTrigger(cfg, stats, iters, () -> {
                     for (int i = 0; i < iters; i++) {
                         CriteriaTriggers.LOCATION.trigger(timingPlayer);
                     }
                 });
 
                 // 3. RECIPE_CRAFTED
-                BenchResult recRes = benchTrigger(cfg, iters, () -> {
+                BenchResult recRes = benchTrigger(cfg, stats, iters, () -> {
                     List<ItemStack> emptyIng = List.of();
                     for (int i = 0; i < iters; i++) {
                         ResourceKey<Recipe<?>> rk = parityRecipes.get(i % parityRecipes.size());
@@ -193,7 +196,7 @@ public final class AdvancementBenchmarkRunner {
                 });
 
                 // 4. TICK
-                BenchResult tickRes = benchTrigger(cfg, iters, () -> {
+                BenchResult tickRes = benchTrigger(cfg, stats, iters, () -> {
                     for (int i = 0; i < iters; i++) {
                         CriteriaTriggers.TICK.trigger(timingPlayer);
                     }
@@ -241,7 +244,12 @@ public final class AdvancementBenchmarkRunner {
         }
     }
 
-    private static BenchResult benchTrigger(TurboConfigState cfg, int iterations, Runnable workload) {
+    private static BenchResult benchTrigger(
+            TurboConfigState cfg,
+            TurboStatsCollector stats,
+            int iterations,
+            Runnable workload
+    ) {
         double[] van = new double[TRIALS];
         double[] idx = new double[TRIALS];
 
@@ -264,7 +272,7 @@ public final class AdvancementBenchmarkRunner {
             long t1 = System.nanoTime();
             van[t] = (t1 - t0) / 1_000_000.0 * (1000.0 / iterations);
 
-            TurboStats.reset();
+            stats.reset();
             cfg.setEnabled(true);
             cfg.setAdvancementIndexEnabled(true);
             long t2 = System.nanoTime();
@@ -273,9 +281,9 @@ public final class AdvancementBenchmarkRunner {
             idx[t] = (t3 - t2) / 1_000_000.0 * (1000.0 / iterations);
 
             if (t == TRIALS - 1) {
-                totalSeen = TurboStats.advTotalListeners();
-                candSeen = TurboStats.advCandidateListeners();
-                cacheHits = TurboStats.advEvalCacheHits();
+                totalSeen = stats.advTotalListeners();
+                candSeen = stats.advCandidateListeners();
+                cacheHits = stats.advEvalCacheHits();
             }
         }
 

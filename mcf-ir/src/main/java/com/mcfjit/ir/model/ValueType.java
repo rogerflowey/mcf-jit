@@ -12,6 +12,7 @@ public enum ValueType {
     BOOL,
     STRING,
     ENTITY,
+    LEVEL,
     NBT,
     VEC3,
     VEC2,

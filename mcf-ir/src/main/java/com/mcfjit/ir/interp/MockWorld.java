@@ -37,61 +37,193 @@ public final class MockWorld {
         int[] execute(MockWorld world, OpaqueRecord record);
     }
 
-    private int nextEntityId = 1;
-    private final List<MockEntity> allEntities = new ArrayList<>();
-    private final Map<Integer, MockEntity> byId = new HashMap<>();
-    private final Map<String, List<MockEntity>> byType = new HashMap<>();
-    private final Map<String, List<MockEntity>> byTag = new HashMap<>();
-    private final Map<String, List<MockEntity>> byTypeAndTag = new HashMap<>();
+    private static final class SharedState {
+        int nextEntityId = 1;
+        final List<MockEntity> allEntities = new ArrayList<>();
+        final Map<Integer, MockEntity> byId = new HashMap<>();
+        final Map<String, List<MockEntity>> byType = new HashMap<>();
+        final Map<String, List<MockEntity>> byTag = new HashMap<>();
+        final Map<String, List<MockEntity>> byTypeAndTag = new HashMap<>();
 
+        final Map<String, Set<String>> blockTags = new HashMap<>();
+        final Map<String, Map<String, Integer>> scores = new LinkedHashMap<>();
+        final Set<String> criterionObjectives = new LinkedHashSet<>();
+        final Set<String> enabledTriggers = new LinkedHashSet<>();
+        final Set<String> readOnlyObjectives = new HashSet<>();
+        final Set<String> missingObjectives = new HashSet<>();
+
+        final Map<ResourceId, NbtValue.NbtCompound> storage = new LinkedHashMap<>();
+        final List<OpaqueRecord> opaqueLog = new ArrayList<>();
+        OpaqueHandler opaqueHandler;
+
+        final Map<String, Set<String>> biomeTags = new HashMap<>();
+        final Map<ResourceId, int[]> bossbars = new LinkedHashMap<>();
+        final Map<String, Set<String>> teams = new LinkedHashMap<>();
+        final Map<String, Long> scheduledFunctions = new LinkedHashMap<>();
+        long dayTime = 1000L;
+        long gameTime = 1000L;
+        long randomState = 0x5DEECE66DL;
+        final Map<String, Long> randomSeqStates = new LinkedHashMap<>();
+
+        long scoreMapAccessCount = 0;
+        long snapshotAllocCount = 0;
+
+        boolean raining = false;
+        boolean thundering = false;
+        final Map<String, Set<String>> entityTypeTags = new HashMap<>();
+        java.util.Random rng = new java.util.Random(42L);
+        long rngCallCount = 0L;
+        java.util.function.BiPredicate<String, MockEntity> inlinePredicateHandler;
+
+        final Map<String, MockWorld> dimensions = new LinkedHashMap<>();
+        final Map<String, Double> customCoordScales = new LinkedHashMap<>();
+    }
+
+    private final SharedState shared;
+    private final String dimensionId;
+
+    // Server-wide shared views (aliased to shared.*)
+    private final List<MockEntity> allEntities;
+    private final Map<Integer, MockEntity> byId;
+    private final Map<String, List<MockEntity>> byType;
+    private final Map<String, List<MockEntity>> byTag;
+    private final Map<String, List<MockEntity>> byTypeAndTag;
+
+    private final Map<String, Set<String>> blockTags;
+    private final Map<String, Map<String, Integer>> scores;
+    private final Set<String> criterionObjectives;
+    private final Set<String> enabledTriggers;
+    private final Set<String> readOnlyObjectives;
+    private final Set<String> missingObjectives;
+
+    private final Map<ResourceId, NbtValue.NbtCompound> storage;
+    private final List<OpaqueRecord> opaqueLog;
+    private final Map<String, Set<String>> biomeTags;
+    private final Map<ResourceId, int[]> bossbars;
+    private final Map<String, Set<String>> teams;
+    private final Map<String, Long> scheduledFunctions;
+    private final Map<String, Long> randomSeqStates;
+    private final Map<String, Set<String>> entityTypeTags;
+
+    // Per-dimension world state (distinct for each dimension subview!)
     private final Map<Long, String> blocks = new HashMap<>();
-    private final Map<String, Set<String>> blockTags = new HashMap<>();
     private final Map<Long, Map<String, String>> blockItemSlots = new HashMap<>();
     private final Set<Long> unloadedChunks = new HashSet<>();
-
-    // objective -> (holderName -> value)
-    private final Map<String, Map<String, Integer>> scores = new LinkedHashMap<>();
-    private final Set<String> criterionObjectives = new LinkedHashSet<>();
-    private final Set<String> enabledTriggers = new LinkedHashSet<>();
-
-    private final Map<ResourceId, NbtValue.NbtCompound> storage = new LinkedHashMap<>();
-    private final List<OpaqueRecord> opaqueLog = new ArrayList<>();
-    private OpaqueHandler opaqueHandler;
-
-    // === VANILLA COMMAND COVERAGE ===
     private final Map<Long, NbtValue.NbtCompound> blockData = new HashMap<>();
     private final Map<Long, String> biomes = new HashMap<>();
-    private final Map<String, Set<String>> biomeTags = new HashMap<>();
     private final Map<Long, Integer> heightmapOverrides = new HashMap<>();
-    private final Map<ResourceId, int[]> bossbars = new LinkedHashMap<>();
-    private final Map<String, Set<String>> teams = new LinkedHashMap<>();
-    private final Map<String, Long> scheduledFunctions = new LinkedHashMap<>();
-    private long dayTime = 1000L;
-    private long gameTime = 1000L;
-    private long randomState = 0x5DEECE66DL;
-    private final Map<String, Long> randomSeqStates = new LinkedHashMap<>();
-
-    // Performance counters (excluded from semantic world equality)
-    private long scoreMapAccessCount = 0;
-    private long snapshotAllocCount = 0;
-
-    // === PREDICATE IR V2 ===
-    private boolean raining = false;
-    private boolean thundering = false;
-    private final Map<String, Set<String>> entityTypeTags = new HashMap<>();
     private final Map<Long, Integer> lightLevels = new HashMap<>();
     private final Map<Long, Boolean> skyVisibility = new HashMap<>();
     private final Set<Long> smokeyPositions = new HashSet<>();
-    private java.util.Random rng = new java.util.Random(42L);
-    private long rngCallCount = 0L;
-    private java.util.function.BiPredicate<String, MockEntity> inlinePredicateHandler;
 
-    public long dayTime() { return dayTime; }
-    public void setDayTime(long dayTime) { this.dayTime = dayTime; }
-    public boolean isRaining() { return raining; }
-    public void setRaining(boolean raining) { this.raining = raining; }
-    public boolean isThundering() { return thundering; }
-    public void setThundering(boolean thundering) { this.thundering = thundering; }
+    public MockWorld() {
+        this(new SharedState(), "minecraft:overworld");
+    }
+
+    private MockWorld(SharedState shared, String dimensionId) {
+        this.shared = shared;
+        this.dimensionId = dimensionId;
+        this.allEntities = shared.allEntities;
+        this.byId = shared.byId;
+        this.byType = shared.byType;
+        this.byTag = shared.byTag;
+        this.byTypeAndTag = shared.byTypeAndTag;
+        this.blockTags = shared.blockTags;
+        this.scores = shared.scores;
+        this.criterionObjectives = shared.criterionObjectives;
+        this.enabledTriggers = shared.enabledTriggers;
+        this.readOnlyObjectives = shared.readOnlyObjectives;
+        this.missingObjectives = shared.missingObjectives;
+        this.storage = shared.storage;
+        this.opaqueLog = shared.opaqueLog;
+        this.biomeTags = shared.biomeTags;
+        this.bossbars = shared.bossbars;
+        this.teams = shared.teams;
+        this.scheduledFunctions = shared.scheduledFunctions;
+        this.randomSeqStates = shared.randomSeqStates;
+        this.entityTypeTags = shared.entityTypeTags;
+        shared.dimensions.put(dimensionId, this);
+    }
+
+    public String dimensionId() {
+        return dimensionId;
+    }
+
+    /**
+     * Returns (creating and registering if needed) the lightweight dimension subview for {@code dimId},
+     * sharing scores, storages, entities, bossbars, and command logs while scoping blocks, biomes,
+     * light, sky visibility, smokey positions, and loaded chunks per dimension.
+     */
+    public MockWorld inDimension(String dimId) {
+        String norm = ResourceId.parse(Objects.requireNonNull(dimId, "dimId")).toString();
+        if (norm.equals(this.dimensionId)) {
+            return this;
+        }
+        MockWorld existing = shared.dimensions.get(norm);
+        if (existing != null) {
+            return existing;
+        }
+        return new MockWorld(shared, norm);
+    }
+
+    /**
+     * Registers a custom dimension with an explicit coordinate scale (e.g. {@code 8.0} for Nether-like dims).
+     */
+    public MockWorld registerDimension(String dimId, double coordScale) {
+        MockWorld view = inDimension(dimId);
+        shared.customCoordScales.put(view.dimensionId, coordScale);
+        return view;
+    }
+
+    /**
+     * Resolves {@code dimId} to its {@link MockWorld} subview if registered or a standard vanilla
+     * dimension ({@code minecraft:overworld}, {@code minecraft:the_nether}, {@code minecraft:the_end}),
+     * returning {@code null} for unknown/unloaded dimensions.
+     */
+    public MockWorld resolveDimension(String dimId) {
+        if (dimId == null || dimId.isEmpty()) {
+            return null;
+        }
+        String norm;
+        try {
+            norm = ResourceId.parse(dimId).toString();
+        } catch (RuntimeException ex) {
+            return null;
+        }
+        if (norm.equals(this.dimensionId)) {
+            return this;
+        }
+        MockWorld existing = shared.dimensions.get(norm);
+        if (existing != null) {
+            return existing;
+        }
+        if ("minecraft:overworld".equals(norm)
+                || "minecraft:the_nether".equals(norm)
+                || "minecraft:the_end".equals(norm)) {
+            return new MockWorld(shared, norm);
+        }
+        return null;
+    }
+
+    public double coordScale() {
+        Double custom = shared.customCoordScales.get(dimensionId);
+        if (custom != null) return custom;
+        return "minecraft:the_nether".equals(dimensionId) ? 8.0 : 1.0;
+    }
+
+    public static double dimensionCoordScale(MockWorld from, MockWorld to) {
+        if (from == null || to == null || from == to) {
+            return 1.0;
+        }
+        return from.coordScale() / to.coordScale();
+    }
+
+    public long dayTime() { return shared.dayTime; }
+    public void setDayTime(long dayTime) { shared.dayTime = dayTime; }
+    public boolean isRaining() { return shared.raining; }
+    public void setRaining(boolean raining) { shared.raining = raining; }
+    public boolean isThundering() { return shared.thundering; }
+    public void setThundering(boolean thundering) { shared.thundering = thundering; }
     public void setBiome(int x, int y, int z, String biomeId) {
         biomes.put(packBlockPos(x, y, z), ResourceId.parse(biomeId).toString());
     }
@@ -169,19 +301,19 @@ public final class MockWorld {
         return smokeyPositions.contains(packBlockPos((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z))) == expected;
     }
     public void setRngSeed(long seed) {
-        this.rng = new java.util.Random(seed);
-        this.rngCallCount = 0L;
+        shared.rng = new java.util.Random(seed);
+        shared.rngCallCount = 0L;
     }
     public float nextRandomFloat() {
-        rngCallCount++;
-        return rng.nextFloat();
+        shared.rngCallCount++;
+        return shared.rng.nextFloat();
     }
-    public long rngCallCount() { return rngCallCount; }
+    public long rngCallCount() { return shared.rngCallCount; }
     public void setInlinePredicateHandler(java.util.function.BiPredicate<String, MockEntity> handler) {
-        this.inlinePredicateHandler = handler;
+        shared.inlinePredicateHandler = handler;
     }
     public boolean evalInlinePredicateFallback(String json, MockEntity exec) {
-        return inlinePredicateHandler != null && inlinePredicateHandler.test(json, exec);
+        return shared.inlinePredicateHandler != null && shared.inlinePredicateHandler.test(json, exec);
     }
     public static boolean matchesEntityFlags(MockEntity e, int reqMask, int expMask) {
         if (e == null) return false;
@@ -256,7 +388,8 @@ public final class MockWorld {
     // ---- Entity Management & Type+Tag Index ----
 
     public MockEntity spawnEntity(String type, String name, double x, double y, double z, String... initialTags) {
-        MockEntity e = new MockEntity(nextEntityId++, type, name, x, y, z);
+        MockEntity e = new MockEntity(shared.nextEntityId++, type, name, x, y, z);
+        e.setDimension(this.dimensionId);
         for (String tag : initialTags) {
             e.addTagInternal(tag);
         }
@@ -286,7 +419,7 @@ public final class MockWorld {
         if (relation == EntityRelation.PASSENGERS) {
             List<Integer> pids = exec.passengerIds();
             if (pids.isEmpty()) return List.of();
-            if (snapshot) snapshotAllocCount++;
+            if (snapshot) shared.snapshotAllocCount++;
             List<MockEntity> out = new ArrayList<>(pids.size());
             for (int pid : pids) {
                 MockEntity p = byId.get(pid);
@@ -368,7 +501,7 @@ public final class MockWorld {
             if (!snapshot) {
                 return bucket; // Zero-allocation direct bucket iteration!
             }
-            snapshotAllocCount++;
+            shared.snapshotAllocCount++;
             return new ArrayList<>(bucket);
         }
 
@@ -390,7 +523,7 @@ public final class MockWorld {
             candidates = allEntities;
         }
 
-        if (snapshot) snapshotAllocCount++;
+        if (snapshot) shared.snapshotAllocCount++;
         List<MockEntity> matched = new ArrayList<>();
         for (int i = 0; i < candidates.size(); i++) {
             MockEntity e = candidates.get(i);
@@ -518,15 +651,16 @@ public final class MockWorld {
         }
     }
 
-    private final Set<String> readOnlyObjectives = new HashSet<>();
-    private final Set<String> missingObjectives = new HashSet<>();
-
     public void markObjectiveReadOnly(String objective) {
         readOnlyObjectives.add(objective);
     }
 
     public void markObjectiveMissing(String objective) {
         missingObjectives.add(objective);
+    }
+
+    public boolean isObjectiveMissing(String objective) {
+        return missingObjectives.contains(objective);
     }
 
     public boolean isObjectiveWritable(String objective) {
@@ -580,13 +714,13 @@ public final class MockWorld {
     }
 
     public boolean hasScore(String holder, String objective) {
-        scoreMapAccessCount++;
+        shared.scoreMapAccessCount++;
         Map<String, Integer> objMap = scores.get(objective);
         return objMap != null && objMap.containsKey(holder);
     }
 
     public Integer getScoreRaw(String holder, String objective) {
-        scoreMapAccessCount++;
+        shared.scoreMapAccessCount++;
         Map<String, Integer> objMap = scores.get(objective);
         return objMap == null ? null : objMap.get(holder);
     }
@@ -597,23 +731,23 @@ public final class MockWorld {
     }
 
     public void setScore(String holder, String objective, int value) {
-        scoreMapAccessCount++;
+        shared.scoreMapAccessCount++;
         scores.computeIfAbsent(objective, k -> new LinkedHashMap<>()).put(holder, value);
     }
 
     public boolean resetScore(String holder, String objective) {
-        scoreMapAccessCount++;
+        shared.scoreMapAccessCount++;
         Map<String, Integer> objMap = scores.get(objective);
         return objMap != null && objMap.remove(holder) != null;
     }
 
-    public long scoreMapAccessCount() { return scoreMapAccessCount; }
+    public long scoreMapAccessCount() { return shared.scoreMapAccessCount; }
     public void resetPerfCounters() {
-        scoreMapAccessCount = 0;
-        snapshotAllocCount = 0;
+        shared.scoreMapAccessCount = 0;
+        shared.snapshotAllocCount = 0;
         for (MockEntity e : allEntities) e.resetDirtySyncCount();
     }
-    public long snapshotAllocCount() { return snapshotAllocCount; }
+    public long snapshotAllocCount() { return shared.snapshotAllocCount; }
 
     // ---- Command Storage (CompiledPath traversal) ----
 
@@ -986,7 +1120,7 @@ public final class MockWorld {
     }
 
     public int resetAllScores(String holderOrWildcard, String optObjective) {
-        scoreMapAccessCount++;
+        shared.scoreMapAccessCount++;
         boolean wildcard = "*".equals(holderOrWildcard);
         int removed = 0;
         if (optObjective != null && !optObjective.isEmpty()) {
@@ -1061,7 +1195,7 @@ public final class MockWorld {
     public long scheduleFunction(ResourceId id, boolean isTag, int delayTicks, boolean replace) {
         if (delayTicks <= 0) return -1L;
         String key = (isTag ? "#" : "") + id;
-        long trigger = gameTime + delayTicks;
+        long trigger = shared.gameTime + delayTicks;
         scheduledFunctions.put(key, trigger);
         return trigger;
     }
@@ -1073,13 +1207,13 @@ public final class MockWorld {
 
     public Map<String, Long> scheduledFunctions() { return scheduledFunctions; }
 
-    public void setGameTime(long t) { this.gameTime = t; }
+    public void setGameTime(long t) { shared.gameTime = t; }
 
     public int queryTime(int kind) {
         return switch (kind) {
-            case 0 -> (int) (dayTime % 24000L);
-            case 1 -> (int) (gameTime % 2147483647L);
-            case 2 -> (int) ((dayTime / 24000L) % 2147483647L);
+            case 0 -> (int) (shared.dayTime % 24000L);
+            case 1 -> (int) (shared.gameTime % 2147483647L);
+            case 2 -> (int) ((shared.dayTime / 24000L) % 2147483647L);
             default -> 0;
         };
     }
@@ -1109,8 +1243,8 @@ public final class MockWorld {
             s = (s * 6364136223846793005L) + 1442695040888963407L;
             randomSeqStates.put(k, s);
         } else {
-            randomState = (randomState * 6364136223846793005L) + 1442695040888963407L;
-            s = randomState;
+            shared.randomState = (shared.randomState * 6364136223846793005L) + 1442695040888963407L;
+            s = shared.randomState;
         }
         int bound = (int) (span + 1L);
         int r = Math.floorMod((int) (s >>> 33), bound);
@@ -1120,13 +1254,13 @@ public final class MockWorld {
     // ---- Opaque Action Log & Hook ----
 
     public void setOpaqueHandler(OpaqueHandler handler) {
-        this.opaqueHandler = handler;
+        shared.opaqueHandler = handler;
     }
 
     public int[] recordOpaque(OpaqueRecord rec) {
         opaqueLog.add(rec);
-        if (opaqueHandler != null) {
-            return opaqueHandler.execute(this, rec);
+        if (shared.opaqueHandler != null) {
+            return shared.opaqueHandler.execute(this, rec);
         }
         return new int[]{1, 1};
     }
@@ -1209,55 +1343,63 @@ public final class MockWorld {
     // ---- Deep Copy & Bit-Exact Semantic Equivalence Check ----
 
     public MockWorld deepCopy() {
-        MockWorld copy = new MockWorld();
-        copy.nextEntityId = this.nextEntityId;
+        MockWorld rootCopy = new MockWorld();
+        rootCopy.shared.nextEntityId = this.shared.nextEntityId;
         for (MockEntity e : this.allEntities) {
-            copy.registerEntity(e.deepCopy());
+            rootCopy.registerEntity(e.deepCopy());
         }
-        copy.blocks.putAll(this.blocks);
         for (var e : this.blockTags.entrySet()) {
-            copy.blockTags.put(e.getKey(), new LinkedHashSet<>(e.getValue()));
+            rootCopy.blockTags.put(e.getKey(), new LinkedHashSet<>(e.getValue()));
         }
-        for (var e : this.blockItemSlots.entrySet()) {
-            copy.blockItemSlots.put(e.getKey(), new LinkedHashMap<>(e.getValue()));
-        }
-        copy.unloadedChunks.addAll(this.unloadedChunks);
         for (var e : this.scores.entrySet()) {
-            copy.scores.put(e.getKey(), new LinkedHashMap<>(e.getValue()));
+            rootCopy.scores.put(e.getKey(), new LinkedHashMap<>(e.getValue()));
         }
-        copy.criterionObjectives.addAll(this.criterionObjectives);
-        copy.enabledTriggers.addAll(this.enabledTriggers);
+        rootCopy.criterionObjectives.addAll(this.criterionObjectives);
+        rootCopy.enabledTriggers.addAll(this.enabledTriggers);
+        rootCopy.readOnlyObjectives.addAll(this.readOnlyObjectives);
+        rootCopy.missingObjectives.addAll(this.missingObjectives);
         for (var e : this.storage.entrySet()) {
-            copy.storage.put(e.getKey(), e.getValue().deepCopy());
+            rootCopy.storage.put(e.getKey(), e.getValue().deepCopy());
         }
-        copy.opaqueLog.addAll(this.opaqueLog);
-        copy.opaqueHandler = this.opaqueHandler;
+        rootCopy.opaqueLog.addAll(this.opaqueLog);
+        rootCopy.shared.opaqueHandler = this.shared.opaqueHandler;
         // === PREDICATE IR V2 ===
-        copy.raining = this.raining;
-        copy.thundering = this.thundering;
-        for (var e : this.entityTypeTags.entrySet()) copy.entityTypeTags.put(e.getKey(), new LinkedHashSet<>(e.getValue()));
-        copy.lightLevels.putAll(this.lightLevels);
-        copy.skyVisibility.putAll(this.skyVisibility);
-        copy.smokeyPositions.addAll(this.smokeyPositions);
-        copy.inlinePredicateHandler = this.inlinePredicateHandler;
+        rootCopy.shared.raining = this.shared.raining;
+        rootCopy.shared.thundering = this.shared.thundering;
+        for (var e : this.entityTypeTags.entrySet()) rootCopy.entityTypeTags.put(e.getKey(), new LinkedHashSet<>(e.getValue()));
+        rootCopy.shared.inlinePredicateHandler = this.shared.inlinePredicateHandler;
         // === VANILLA COMMAND COVERAGE ===
-        for (var e : this.blockData.entrySet()) copy.blockData.put(e.getKey(), e.getValue().deepCopy());
-        copy.biomes.putAll(this.biomes);
-        for (var e : this.biomeTags.entrySet()) copy.biomeTags.put(e.getKey(), new LinkedHashSet<>(e.getValue()));
-        copy.heightmapOverrides.putAll(this.heightmapOverrides);
-        for (var e : this.bossbars.entrySet()) copy.bossbars.put(e.getKey(), Arrays.copyOf(e.getValue(), e.getValue().length));
-        for (var e : this.teams.entrySet()) copy.teams.put(e.getKey(), new LinkedHashSet<>(e.getValue()));
-        copy.scheduledFunctions.putAll(this.scheduledFunctions);
-        copy.dayTime = this.dayTime;
-        copy.gameTime = this.gameTime;
-        copy.randomState = this.randomState;
-        copy.randomSeqStates.putAll(this.randomSeqStates);
-        return copy;
+        for (var e : this.biomeTags.entrySet()) rootCopy.biomeTags.put(e.getKey(), new LinkedHashSet<>(e.getValue()));
+        for (var e : this.bossbars.entrySet()) rootCopy.bossbars.put(e.getKey(), Arrays.copyOf(e.getValue(), e.getValue().length));
+        for (var e : this.teams.entrySet()) rootCopy.teams.put(e.getKey(), new LinkedHashSet<>(e.getValue()));
+        rootCopy.scheduledFunctions.putAll(this.scheduledFunctions);
+        rootCopy.shared.dayTime = this.shared.dayTime;
+        rootCopy.shared.gameTime = this.shared.gameTime;
+        rootCopy.shared.randomState = this.shared.randomState;
+        rootCopy.randomSeqStates.putAll(this.randomSeqStates);
+        rootCopy.shared.customCoordScales.putAll(this.shared.customCoordScales);
+
+        for (var dimEntry : this.shared.dimensions.entrySet()) {
+            MockWorld srcDim = dimEntry.getValue();
+            MockWorld dstDim = rootCopy.inDimension(dimEntry.getKey());
+            dstDim.blocks.putAll(srcDim.blocks);
+            for (var e : srcDim.blockItemSlots.entrySet()) {
+                dstDim.blockItemSlots.put(e.getKey(), new LinkedHashMap<>(e.getValue()));
+            }
+            dstDim.unloadedChunks.addAll(srcDim.unloadedChunks);
+            dstDim.lightLevels.putAll(srcDim.lightLevels);
+            dstDim.skyVisibility.putAll(srcDim.skyVisibility);
+            dstDim.smokeyPositions.addAll(srcDim.smokeyPositions);
+            for (var e : srcDim.blockData.entrySet()) dstDim.blockData.put(e.getKey(), e.getValue().deepCopy());
+            dstDim.biomes.putAll(srcDim.biomes);
+            dstDim.heightmapOverrides.putAll(srcDim.heightmapOverrides);
+        }
+        return rootCopy.inDimension(this.dimensionId);
     }
 
     /**
      * Verifies bit-for-bit semantic equivalence between two worlds (scores, storage, entities,
-     * blocks, and opaque execution records — ignoring performance counters like {@code dirtySyncCount}).
+     * blocks across all dimensions, and opaque execution records — ignoring performance counters).
      */
     public void assertEquivalentTo(MockWorld other) {
         // 1. Scoreboards (strip empty objective maps)
@@ -1272,9 +1414,28 @@ public final class MockWorld {
             throw new AssertionError("Storage differs!\nExpected: " + this.storage + "\nActual:   " + other.storage);
         }
 
-        // 3. Blocks
-        if (!this.blocks.equals(other.blocks)) {
-            throw new AssertionError("Blocks differ!\nExpected: " + this.blocks + "\nActual:   " + other.blocks);
+        // 3. Per-dimension Blocks, Block Item Slots, and Block Data across all dimensions
+        Set<String> allDims = new LinkedHashSet<>();
+        allDims.addAll(this.shared.dimensions.keySet());
+        allDims.addAll(other.shared.dimensions.keySet());
+        for (String d : allDims) {
+            MockWorld w1 = this.shared.dimensions.get(d);
+            MockWorld w2 = other.shared.dimensions.get(d);
+            Map<Long, String> b1 = w1 != null ? w1.blocks : Map.of();
+            Map<Long, String> b2 = w2 != null ? w2.blocks : Map.of();
+            if (!b1.equals(b2)) {
+                throw new AssertionError("Blocks differ in " + d + "!\nExpected: " + b1 + "\nActual:   " + b2);
+            }
+            Map<Long, Map<String, String>> bis1 = w1 != null ? w1.blockItemSlots : Map.of();
+            Map<Long, Map<String, String>> bis2 = w2 != null ? w2.blockItemSlots : Map.of();
+            if (!bis1.equals(bis2)) {
+                throw new AssertionError("Block item slots differ in " + d + "!\nExpected: " + bis1 + "\nActual:   " + bis2);
+            }
+            Map<Long, NbtValue.NbtCompound> bd1 = w1 != null ? w1.blockData : Map.of();
+            Map<Long, NbtValue.NbtCompound> bd2 = w2 != null ? w2.blockData : Map.of();
+            if (!bd1.equals(bd2)) {
+                throw new AssertionError("Block data differs in " + d + "!\nExpected: " + bd1 + "\nActual:   " + bd2);
+            }
         }
 
         // 4. Entities
@@ -1290,18 +1451,12 @@ public final class MockWorld {
             }
         }
 
-        // 5. Opaque Log & Triggers & Block Slots
+        // 5. Opaque Log & Triggers
         if (!this.opaqueLog.equals(other.opaqueLog)) {
             throw new AssertionError("Opaque log differs!\nExpected: " + this.opaqueLog + "\nActual:   " + other.opaqueLog);
         }
         if (!this.enabledTriggers.equals(other.enabledTriggers)) {
             throw new AssertionError("Enabled triggers differ!\nExpected: " + this.enabledTriggers + "\nActual:   " + other.enabledTriggers);
-        }
-        if (!this.blockItemSlots.equals(other.blockItemSlots)) {
-            throw new AssertionError("Block item slots differ!\nExpected: " + this.blockItemSlots + "\nActual:   " + other.blockItemSlots);
-        }
-        if (!this.blockData.equals(other.blockData)) {
-            throw new AssertionError("Block data differs!\nExpected: " + this.blockData + "\nActual:   " + other.blockData);
         }
         if (this.bossbars.size() != other.bossbars.size()) {
             throw new AssertionError("Bossbars differ!");
@@ -1317,7 +1472,7 @@ public final class MockWorld {
         if (!this.scheduledFunctions.equals(other.scheduledFunctions)) {
             throw new AssertionError("Scheduled functions differ!\nExpected: " + this.scheduledFunctions + "\nActual:   " + other.scheduledFunctions);
         }
-        if (this.randomState != other.randomState || !this.randomSeqStates.equals(other.randomSeqStates)) {
+        if (this.shared.randomState != other.shared.randomState || !this.randomSeqStates.equals(other.randomSeqStates)) {
             throw new AssertionError("Random state differs!");
         }
     }

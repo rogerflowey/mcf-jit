@@ -153,7 +153,10 @@ public sealed interface Expr permits
 
         public boolean asBool() {
             if (value instanceof Boolean b) return b;
-            if (value instanceof Number n) return n.intValue() != 0;
+            if (value instanceof Double d) return d != 0.0;
+            if (value instanceof Float f) return f != 0.0f;
+            if (value instanceof Long l) return l > 0L;
+            if (value instanceof Number n) return n.intValue() > 0;
             return Boolean.parseBoolean(String.valueOf(value));
         }
 

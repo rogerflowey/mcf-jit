@@ -9,6 +9,7 @@ import com.llamalad7.mixinextras.sugar.ref.LocalRef;
 import com.mcfjit.turbo.TurboConfig;
 import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.advancement.IndexedCriterionTrigger;
+import com.mcfjit.turbo.advancement.McTriggerIndex;
 import com.mcfjit.turbo.advancement.TriggerEvalCache;
 import com.mcfjit.turbo.advancement.TriggerIndex;
 import net.minecraft.advancements.triggers.SimpleCriterionTrigger;
@@ -74,6 +75,9 @@ public abstract class MixinSimpleCriterionTrigger<T extends SimpleCriterionTrigg
     @Override
     public void dpturbo$setTriggerIndex(TriggerIndex<T> index) {
         this.dpturbo$triggerIndex = index;
+        if (index instanceof McTriggerIndex<T> mcIndex) {
+            mcIndex.attachTrigger(this);
+        }
         //? if <26.3 {
         //if (index != null && !this.players.isEmpty()) {
         //    for (Map.Entry<PlayerAdvancements, Set<CriterionTrigger.Listener<T>>> e : this.players.entrySet()) {
@@ -87,6 +91,9 @@ public abstract class MixinSimpleCriterionTrigger<T extends SimpleCriterionTrigg
 
     @Override
     public int dpturbo$listenerCount(PlayerAdvancements playerAdvancements) {
+        if (playerAdvancements == null) {
+            return 0;
+        }
         //? if >=26.3 {
         Map<?, ?> map = playerAdvancements.getTriggerMapForType((SimpleCriterionTrigger<?>) (Object) this);
         return map == null ? 0 : map.size();

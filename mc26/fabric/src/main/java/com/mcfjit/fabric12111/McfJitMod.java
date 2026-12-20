@@ -12,9 +12,9 @@ public final class McfJitMod implements ModInitializer {
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) ->
                 McfJitCommand.register(dispatcher));
         ServerLifecycleEvents.SERVER_STOPPED.register(ServerJitManager::shutdown);
-        // === PREDICATE IR V2 ===
-        PredicateFastPathSpi.register(McfJitPredicateFastPathProvider.INSTANCE);
-        ServerJitManager.LOGGER.info("MCF-JIT (Orthogonal IR v2) Fabric mod initialized (lazy tiering threshold={}, predicate SPI active)",
+        // ADR-7 & ADR-8: register stateless server-routing SPI dispatcher (zero cross-server state!)
+        PredicateFastPathSpi.register(McfJitPredicateFastPathProvider.SPI_DISPATCHER);
+        ServerJitManager.LOGGER.info("MCF-JIT (Orthogonal IR v2) Fabric mod initialized (lazy tiering threshold={}, server-scoped predicate SPI active)",
                 ServerJitManager.T1_THRESHOLD);
     }
 }

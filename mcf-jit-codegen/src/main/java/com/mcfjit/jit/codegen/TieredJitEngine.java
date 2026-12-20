@@ -106,17 +106,17 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
                     MethodType.methodType(void.class, ResourceId.class,
                             JitExecState.class, Object.class, Object.class,
                             double.class, double.class, double.class,
-                            float.class, float.class, int.class, String.class));
+                            float.class, float.class, int.class));
             MH_MACRO_TRAMPOLINE = l.findVirtual(TieredJitEngine.class, "macroTrampoline",
                     MethodType.methodType(void.class, ResourceId.class,
                             JitExecState.class, Object.class, Object.class,
                             double.class, double.class, double.class,
-                            float.class, float.class, int.class, String.class, Object[].class));
+                            float.class, float.class, int.class, Object[].class));
             MH_TAG_DISPATCH = l.findVirtual(TieredJitEngine.class, "tagDispatch",
                     MethodType.methodType(void.class, ResourceId.class,
                             JitExecState.class, Object.class, Object.class,
                             double.class, double.class, double.class,
-                            float.class, float.class, int.class, String.class));
+                            float.class, float.class, int.class));
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }
@@ -180,9 +180,26 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             boolean verifyBytecodeOnCompile,
             int asyncCompileOpThreshold
     ) {
+        this(pack, abi, pipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
+                verifyBytecodeOnCompile, asyncCompileOpThreshold, false);
+    }
+
+    public TieredJitEngine(
+            IrPack pack,
+            RuntimeAbiSpec abi,
+            IrPassPipeline pipeline,
+            boolean enableSlotPromotion,
+            int splitBudgetBytes,
+            int tier1Threshold,
+            boolean verifyBytecodeOnCompile,
+            int asyncCompileOpThreshold,
+            boolean strictQuota
+    ) {
         this.abi = Objects.requireNonNull(abi, "abi");
-        this.pipeline = Objects.requireNonNull(pipeline, "pipeline");
-        this.lowerer = new SemanticToCfgLowerer(enableSlotPromotion, pipeline.options().snapshotElimination());
+        Objects.requireNonNull(pipeline, "pipeline");
+        this.pipeline = strictQuota ? pipeline.withStrictQuota(true) : pipeline;
+        this.lowerer = new SemanticToCfgLowerer(
+                enableSlotPromotion, pipeline.options().snapshotElimination(), false, strictQuota);
         this.compiler = new McfBytecodeCompiler(abi, splitBudgetBytes);
         this.tier1Threshold = Math.max(1, tier1Threshold);
         this.verifyBytecodeOnCompile = verifyBytecodeOnCompile;
@@ -721,7 +738,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             double x, double y, double z,
             float yaw, float pitch
     ) {
-        execute(fnId, state, world, executor, x, y, z, yaw, pitch, AnchorKind.FEET.flagBit(), "minecraft:overworld");
+        execute(fnId, state, world, executor, x, y, z, yaw, pitch, AnchorKind.FEET.flagBit());
     }
 
     public void execute(
@@ -731,14 +748,13 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             MockEntity executor,
             double x, double y, double z,
             float yaw, float pitch,
-            int ctxFlags,
-            String dim
+            int ctxFlags
     ) {
         state.runtimeHost = this;
         int savedDepth = state.callDepth;
         try {
             MethodHandle mh = getOrCreateSlot(fnId, false).callSite.dynamicInvoker();
-            mh.invoke(state, world, executor, x, y, z, yaw, pitch, ctxFlags, dim);
+            mh.invoke(state, world, executor, x, y, z, yaw, pitch, ctxFlags);
         } catch (Throwable t) {
             throw new RuntimeException("JIT execution failed for " + fnId, t);
         } finally {
@@ -756,7 +772,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             Object[] macroArgs
     ) {
         executeMacro(fnId, state, world, executor, x, y, z, yaw, pitch,
-                AnchorKind.FEET.flagBit(), "minecraft:overworld", macroArgs);
+                AnchorKind.FEET.flagBit(), macroArgs);
     }
 
     public void executeMacro(
@@ -767,14 +783,13 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             Object[] macroArgs
     ) {
         state.runtimeHost = this;
         int savedDepth = state.callDepth;
         try {
             MethodHandle mh = getOrCreateSlot(fnId, true).callSite.dynamicInvoker();
-            mh.invoke(state, world, executor, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+            mh.invoke(state, world, executor, x, y, z, yaw, pitch, ctxFlags, macroArgs);
         } catch (Throwable t) {
             throw new RuntimeException("JIT macro execution failed for " + fnId, t);
         } finally {
@@ -801,8 +816,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             Object execObj,
             double x, double y, double z,
             float yaw, float pitch,
-            int ctxFlags,
-            String dim
+            int ctxFlags
     ) throws Throwable {
         for (int attempt = 0; attempt < 8; attempt++) {
             PackGeneration gen = this.activeGeneration;
@@ -821,7 +835,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
                 }
             }
             if (fastLoaded != null) {
-                fastLoaded.entryHandle().invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim);
+                fastLoaded.entryHandle().invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags);
                 return;
             }
 
@@ -837,19 +851,19 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
                         // Generation changed during sync compile: re-resolve against activeGeneration!
                         continue;
                     }
-                    loaded.entryHandle().invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim);
+                    loaded.entryHandle().invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags);
                     return;
                 }
             }
             if (this.activeGeneration.generationId() != gen.generationId()) {
                 continue;
             }
-            runTier0Interpreted(gen.rawPack(), fnId, state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim, Map.of());
+            runTier0Interpreted(gen.rawPack(), fnId, state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, Map.of());
             return;
         }
         PackGeneration gen = this.activeGeneration;
         if (gen.optimizedPack().function(fnId) != null) {
-            runTier0Interpreted(gen.rawPack(), fnId, state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim, Map.of());
+            runTier0Interpreted(gen.rawPack(), fnId, state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, Map.of());
         }
     }
 
@@ -861,7 +875,6 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             Object[] macroArgs
     ) throws Throwable {
         for (int attempt = 0; attempt < 8; attempt++) {
@@ -881,7 +894,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
                 }
             }
             if (fastLoaded != null) {
-                fastLoaded.entryHandle().invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+                fastLoaded.entryHandle().invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, macroArgs);
                 return;
             }
 
@@ -896,7 +909,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
                     if (loaded == null) {
                         continue;
                     }
-                    loaded.entryHandle().invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+                    loaded.entryHandle().invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, macroArgs);
                     return;
                 }
             }
@@ -907,7 +920,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             for (int i = 0; i < fn.params().size() && macroArgs != null && i < macroArgs.length; i++) {
                 named.put(fn.params().get(i).name(), macroArgs[i]);
             }
-            runTier0Interpreted(gen.rawPack(), fnId, state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim, named);
+            runTier0Interpreted(gen.rawPack(), fnId, state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, named);
             return;
         }
         PackGeneration gen = this.activeGeneration;
@@ -917,7 +930,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             for (int i = 0; i < fn.params().size() && macroArgs != null && i < macroArgs.length; i++) {
                 named.put(fn.params().get(i).name(), macroArgs[i]);
             }
-            runTier0Interpreted(gen.rawPack(), fnId, state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim, named);
+            runTier0Interpreted(gen.rawPack(), fnId, state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, named);
         }
     }
 
@@ -930,7 +943,6 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             Map<String, Object> macroArgs
     ) {
         if (!(levelObj instanceof MockWorld world)) {
@@ -940,7 +952,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
         AnchorKind anchor = AnchorKind.fromFlagBit(ctxFlags);
         VanillaReferenceInterpreter interp = new VanillaReferenceInterpreter(packForTier0);
         VanillaReferenceInterpreter.ExecResult res = interp.execute(
-                fnId, world, exec, x, y, z, yaw, pitch, dim, anchor, macroArgs,
+                fnId, world, exec, x, y, z, yaw, pitch, anchor, macroArgs,
                 new VanillaReferenceInterpreter.ExecConfig(Math.max(0, state.remainingQuota), Math.max(0, state.remainingForks))
         );
         state.remainingQuota -= res.commandsExecuted();
@@ -957,8 +969,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             Object execObj,
             double x, double y, double z,
             float yaw, float pitch,
-            int ctxFlags,
-            String dim
+            int ctxFlags
     ) throws Throwable {
         PackGeneration gen = this.activeGeneration;
         List<ResourceId> targets = gen.optimizedPack().tagTargets(tagId);
@@ -971,7 +982,7 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             if (gen.optimizedPack().function(targetId) == null) continue;
             state.hasReturned = false;
             MethodHandle targetMh = getOrCreateSlot(targetId, false).callSite.dynamicInvoker();
-            targetMh.invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, dim);
+            targetMh.invoke(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags);
             if (state.hasReturned) {
                 anyReturned = true;
                 lastRetSuccess = state.returnSuccess;

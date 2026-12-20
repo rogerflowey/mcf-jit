@@ -80,7 +80,7 @@ class FabricAuditFixesRegressionTest {
     @AfterEach
     void cleanup() {
         ServerJitManager.shutdown(null);
-        McfJitPredicateFastPathProvider.INSTANCE.setEnabled(true);
+        Mc12111RuntimeOps.clearCaches();
     }
 
     @SuppressWarnings("unchecked")
@@ -150,7 +150,7 @@ class FabricAuditFixesRegressionTest {
                 MethodType.methodType(void.class, AtomicInteger.class,
                         JitExecState.class, ServerLevel.class, Entity.class,
                         double.class, double.class, double.class,
-                        float.class, float.class, int.class, String.class, Object[].class)
+                        float.class, float.class, int.class, Object[].class)
         ).bindTo(calls);
 
         // Install compiled slot directly into TieredCallSiteRuntime's macroSlots (simulating post-warmup Tier-1)
@@ -167,7 +167,7 @@ class FabricAuditFixesRegressionTest {
         long snapsBefore = mgr.objectiveSnapshotCount();
         for (int i = 0; i < 500; i++) {
             ExecOutcome out = mgr.tryInvokeFromRuntime(
-                    fnId, state, null, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld",
+                    fnId, state, null, null, 0, 0, 0, 0, 0, 0,
                     args, null, null, false, false);
             assertEquals(ExecOutcome.EXECUTED_OK, out);
         }
@@ -180,7 +180,7 @@ class FabricAuditFixesRegressionTest {
     private static void macroNoOpBody(
             AtomicInteger counter,
             JitExecState state, ServerLevel level, Entity exec,
-            double x, double y, double z, float yaw, float pitch, int ctxFlags, String dim, Object[] args
+            double x, double y, double z, float yaw, float pitch, int ctxFlags, Object[] args
     ) {
         counter.incrementAndGet();
         state.hasReturned = true;
@@ -493,7 +493,7 @@ class FabricAuditFixesRegressionTest {
                 MethodType.methodType(void.class, AtomicInteger.class,
                         JitExecState.class, ServerLevel.class, Entity.class,
                         double.class, double.class, double.class,
-                        float.class, float.class, int.class, String.class)
+                        float.class, float.class, int.class)
         ).bindTo(sideEffects);
 
         TieredCallSiteRuntime.FunctionSlot slot = mgr.runtime().installCompiledSlotForTest(
@@ -504,7 +504,7 @@ class FabricAuditFixesRegressionTest {
 
         // Trigger mid-exec failure via tryInvokeFromRuntime
         ExecOutcome outcome = mgr.tryInvokeFromRuntime(
-                fnId, state, null, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld",
+                fnId, state, null, null, 0, 0, 0, 0, 0, 0,
                 null, null, null, false, false);
 
         assertEquals(ExecOutcome.MID_EXEC_FAILED, outcome,
@@ -517,7 +517,7 @@ class FabricAuditFixesRegressionTest {
 
         // Subsequent call must cleanly see FAILED_FALLBACK -> PRE_EXEC_FALLBACK (0 additional side effects)
         ExecOutcome second = mgr.tryInvokeFromRuntime(
-                fnId, state, null, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld",
+                fnId, state, null, null, 0, 0, 0, 0, 0, 0,
                 null, null, null, false, false);
         assertEquals(ExecOutcome.PRE_EXEC_FALLBACK, second);
         assertEquals(1, sideEffects.get());
@@ -527,7 +527,7 @@ class FabricAuditFixesRegressionTest {
     private static void plainFailingBody(
             AtomicInteger sideEffects,
             JitExecState state, ServerLevel level, Entity exec,
-            double x, double y, double z, float yaw, float pitch, int ctxFlags, String dim
+            double x, double y, double z, float yaw, float pitch, int ctxFlags
     ) {
         sideEffects.incrementAndGet();
         throw new IllegalStateException("simulated read-only objective write");
@@ -681,7 +681,7 @@ class FabricAuditFixesRegressionTest {
                 MethodType.methodType(void.class, AtomicInteger.class,
                         JitExecState.class, ServerLevel.class, Entity.class,
                         double.class, double.class, double.class,
-                        float.class, float.class, int.class, String.class, Object[].class)
+                        float.class, float.class, int.class, Object[].class)
         ).bindTo(invoked);
         mgr.runtime().installCompiledSlotForTest(fnId, true, fakeLoadedClass(mh), macroFn.params());
 
@@ -689,7 +689,7 @@ class FabricAuditFixesRegressionTest {
         state.reset(1000, 1000, false);
         assertEquals(
                 ExecOutcome.PRE_EXEC_FALLBACK,
-                mgr.tryInvokeFromRuntime(fnId, state, null, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld",
+                mgr.tryInvokeFromRuntime(fnId, state, null, null, 0, 0, 0, 0, 0, 0,
                         new CompoundTag(), null, null, false, false)
         );
         assertEquals(0, invoked.get(), "Compiled macro MUST NOT execute when required args are missing!");
@@ -722,7 +722,7 @@ class FabricAuditFixesRegressionTest {
                 MethodType.methodType(void.class, AtomicInteger.class, int.class,
                         JitExecState.class, ServerLevel.class, Entity.class,
                         double.class, double.class, double.class,
-                        float.class, float.class, int.class, String.class)
+                        float.class, float.class, int.class)
         );
         MethodHandle mhA = MethodHandles.insertArguments(baseRet, 0, runsA, 0);
         MethodHandle mhB = MethodHandles.insertArguments(baseRet, 0, runsB, 7);
@@ -734,7 +734,7 @@ class FabricAuditFixesRegressionTest {
         JitExecState state = new JitExecState();
         state.reset(1000, 1000, false);
         boolean predRes = mgr.evalFunctionPredicate(
-                new Callee.Tag(tagId), state, null, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld");
+                new Callee.Tag(tagId), state, null, null, 0, 0, 0, 0, 0, 0);
         assertFalse(predRes, "First member returned 0 -> predicate must be false");
         assertEquals(1, runsA.get());
         assertEquals(0, runsB.get(), "Function B MUST NOT execute after Function A explicitly returned!");
@@ -743,7 +743,7 @@ class FabricAuditFixesRegressionTest {
         runsA.set(0);
         runsB.set(0);
         state.reset(1000, 1000, false);
-        mgr.invokeTagWithMacroArgs(tagId, state, null, null, 0, 0, 0, 0, 0, 0, "minecraft:overworld", new CompoundTag());
+        mgr.invokeTagWithMacroArgs(tagId, state, null, null, 0, 0, 0, 0, 0, 0, new CompoundTag());
         assertEquals(1, runsA.get());
         assertEquals(1, runsB.get());
         assertTrue(state.hasReturned, "Compiled tag member return MUST be preserved in state.hasReturned");
@@ -756,7 +756,7 @@ class FabricAuditFixesRegressionTest {
     private static void plainReturningBody(
             AtomicInteger counter, int retVal,
             JitExecState state, ServerLevel level, Entity exec,
-            double x, double y, double z, float yaw, float pitch, int ctxFlags, String dim
+            double x, double y, double z, float yaw, float pitch, int ctxFlags
     ) {
         counter.incrementAndGet();
         state.hasReturned = true;
@@ -1054,8 +1054,8 @@ class FabricAuditFixesRegressionTest {
         setField(fakeCtx, LootContext.class, "params", fakeParams);
 
         mgr.setEnabled(false);
-        // Server-scoped disable MUST gate both the server's provider and INSTANCE routing!
-        assertNull(McfJitPredicateFastPathProvider.INSTANCE.tryEvaluate(cond, fakeCtx));
+        // Server-scoped disable MUST gate both the server's provider and SPI_DISPATCHER routing!
+        assertNull(McfJitPredicateFastPathProvider.SPI_DISPATCHER.tryEvaluate(cond, fakeCtx));
         assertNull(provider.tryEvaluate(cond, fakeCtx));
         assertEquals(0, provider.cacheSize(), "Disabled ServerJitManager must prevent SPI promotion/caching");
     }
@@ -1162,7 +1162,7 @@ class FabricAuditFixesRegressionTest {
         setField(dummyLevel, net.minecraft.world.level.Level.class, "dimension", net.minecraft.world.level.Level.OVERWORLD);
         mgr.runVanillaSubFunction(
                 ResourceId.parse("demo:missing_arg_macro"),
-                state, dummyLevel, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld",
+                state, dummyLevel, null, 0, 0, 0, 0f, 0f, 0,
                 new CompoundTag());
         assertFalse(state.lastSuccess, "FunctionInstantiationException must set lastSuccess=false");
         assertEquals(0, state.lastResult, "FunctionInstantiationException must set lastResult=0");
@@ -1450,7 +1450,7 @@ class FabricAuditFixesRegressionTest {
         state.lastSuccess = true;
         state.lastResult = 77;
         mgr.runVanillaSubFunction(ResourceId.parse("demo:strict_macro"),
-                state, null, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld", onlyId);
+                state, null, null, 0, 0, 0, 0f, 0f, 0, onlyId);
         assertFalse(state.lastSuccess, "Missing macro param must set lastSuccess=false");
         assertEquals(0, state.lastResult, "Missing macro param must set lastResult=0");
     }
@@ -1472,55 +1472,61 @@ class FabricAuditFixesRegressionTest {
 
     @Test
     void fix4_predicateEpochInlineCacheHitsInvalidatesOnReloadAndCachesNotFound() {
-        PredicateRuntimeBridge.clearCaches();
-        long epoch1 = PredicateRuntimeBridge.reloadEpoch();
+        MinecraftServer srv = alloc(RegistryStubServer.class);
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+        try {
+            UnloadedGuardServerLevel level = alloc(UnloadedGuardServerLevel.class);
+            level.stubServer = srv;
+            JitExecState state = new JitExecState();
+            state.runtimeHost = mgr;
 
-        UnloadedGuardServerLevel level = alloc(UnloadedGuardServerLevel.class);
-        level.stubServer = alloc(RegistryStubServer.class);
-        JitExecState state = new JitExecState();
+            // 1. Missing/unparseable inline leaf -> cached as Optional.empty() in server-scoped LRU (slot stays pure!)
+            PredicateCacheSlot badSlot = new PredicateCacheSlot("{\"condition\":\"nonexistent:missing_pred\"}");
+            assertFalse(PredicateRuntimeBridge.evalPredicateInline(state, level, null, 0, 64, 0, (Object) badSlot));
+            assertNull(badSlot.runtimeCache, "ADR-7: PredicateCacheSlot AST node must remain unmutated");
+            assertEquals(1, mgr.caches().predInlineConds.size());
 
-        // 1. Missing/unparseable inline leaf -> caches NOT_FOUND sentinel on PredicateCacheSlot
-        PredicateCacheSlot badSlot = new PredicateCacheSlot("{\"condition\":\"nonexistent:missing_pred\"}");
-        assertEquals(0L, badSlot.runtimeCacheEpoch);
-        assertFalse(PredicateRuntimeBridge.evalPredicateInline(state, level, null, 0, 64, 0, (Object) badSlot));
-        assertEquals(epoch1, badSlot.runtimeCacheEpoch);
-        assertSame(PredicateRuntimeBridge.NOT_FOUND, badSlot.runtimeCache);
+            // Second call hits server-scoped Optional.empty() sentinel directly
+            assertFalse(PredicateRuntimeBridge.evalPredicateInline(state, level, null, 0, 64, 0, (Object) badSlot));
+            assertEquals(1, mgr.caches().predInlineConds.size());
 
-        // Second call hits inline NOT_FOUND sentinel directly
-        assertFalse(PredicateRuntimeBridge.evalPredicateInline(state, level, null, 0, 64, 0, (Object) badSlot));
-        assertEquals(epoch1, badSlot.runtimeCacheEpoch);
+            // 2. Valid inline condition (WeatherCheck raining=true) -> cached cleanly in ServerRuntimeCaches
+            String rainJson = McfJitPredicateFastPathProvider.encodeConditionToJson(
+                    new WeatherCheck(Optional.of(true), Optional.empty()), com.mojang.serialization.JsonOps.INSTANCE);
+            assertNotNull(rainJson);
+            PredicateCacheSlot rainSlot = new PredicateCacheSlot(rainJson);
+            assertFalse(PredicateRuntimeBridge.evalPredicateInline(state, level, null, 0, 64, 0, (Object) rainSlot));
+            assertEquals(2, mgr.caches().predInlineConds.size());
+            var cachedOpt = mgr.caches().predInlineConds.get(rainSlot.predicateKey());
+            assertNotNull(cachedOpt);
+            assertTrue(cachedOpt.isPresent());
+            Object firstCond = cachedOpt.get();
 
-        // 2. Valid inline condition (WeatherCheck raining=true) -> caches LootItemCondition in slot
-        String rainJson = McfJitPredicateFastPathProvider.encodeConditionToJson(
-                new WeatherCheck(Optional.of(true), Optional.empty()), com.mojang.serialization.JsonOps.INSTANCE);
-        assertNotNull(rainJson);
-        PredicateCacheSlot rainSlot = new PredicateCacheSlot(rainJson);
-        assertFalse(PredicateRuntimeBridge.evalPredicateInline(state, level, null, 0, 64, 0, (Object) rainSlot));
-        assertEquals(epoch1, rainSlot.runtimeCacheEpoch);
-        assertInstanceOf(net.minecraft.world.level.storage.loot.predicates.LootItemCondition.class, rainSlot.runtimeCache);
-        Object firstCond = rainSlot.runtimeCache;
+            // Second call reuses exact same cached LootItemCondition instance without mutating slot
+            assertFalse(PredicateRuntimeBridge.evalPredicateInline(state, level, null, 0, 64, 0, (Object) rainSlot));
+            assertSame(firstCond, mgr.caches().predInlineConds.get(rainSlot.predicateKey()).orElse(null));
+            assertNull(rainSlot.runtimeCache);
 
-        // Second call reuses exact same inline cached LootItemCondition instance
-        assertFalse(PredicateRuntimeBridge.evalPredicateInline(state, level, null, 0, 64, 0, (Object) rainSlot));
-        assertSame(firstCond, rainSlot.runtimeCache);
+            // 3. Server-scoped clearPredicateCaches() evicts server-scoped cache
+            long epoch1 = mgr.caches().reloadEpoch.get();
+            mgr.caches().clearPredicateCaches();
+            assertEquals(0, mgr.caches().predInlineConds.size());
+            mgr.onReload(null);
+            long epoch2 = mgr.caches().reloadEpoch.get();
+            assertTrue(epoch2 > epoch1, "onReload() must advance server-scoped reloadEpoch");
 
-        // 3. clearCaches() bumps reloadEpoch and invalidates inline slots
-        PredicateRuntimeBridge.clearCaches();
-        long epoch2 = PredicateRuntimeBridge.reloadEpoch();
-        assertTrue(epoch2 > epoch1, "clearCaches() must advance reloadEpoch");
-        assertNotEquals(epoch2, rainSlot.runtimeCacheEpoch);
-        assertFalse(PredicateRuntimeBridge.evalPredicateInline(state, level, null, 0, 64, 0, (Object) rainSlot));
-        assertEquals(epoch2, rainSlot.runtimeCacheEpoch);
-
-        // 4. SelectorPredicateFilter preserves value equality while caching epoch-stamped entry
-        PredicateRuntimeBridge.SelectorPredicateFilter f1 = PredicateRuntimeBridge.tryParseSelectorPredicate("demo:test");
-        PredicateRuntimeBridge.SelectorPredicateFilter f2 = PredicateRuntimeBridge.tryParseSelectorPredicate("demo:test");
-        assertNotNull(f1);
-        assertEquals(f1, f2);
-        assertEquals(f1.hashCode(), f2.hashCode());
-        f1.cachedEpoch = epoch2;
-        f1.cachedEntry = new Object();
-        assertEquals(f1, f2, "Inline cache fields must not affect SelectorPredicateFilter equality");
+            // 4. SelectorPredicateFilter preserves value equality while caching epoch-stamped entry
+            PredicateRuntimeBridge.SelectorPredicateFilter f1 = PredicateRuntimeBridge.tryParseSelectorPredicate("demo:test");
+            PredicateRuntimeBridge.SelectorPredicateFilter f2 = PredicateRuntimeBridge.tryParseSelectorPredicate("demo:test");
+            assertNotNull(f1);
+            assertEquals(f1, f2);
+            assertEquals(f1.hashCode(), f2.hashCode());
+            f1.cachedEpoch = epoch2;
+            f1.cachedEntry = new Object();
+            assertEquals(f1, f2, "Inline cache fields must not affect SelectorPredicateFilter equality");
+        } finally {
+            ServerJitManager.shutdown(srv);
+        }
     }
 
     @Test
@@ -1533,13 +1539,11 @@ class FabricAuditFixesRegressionTest {
         state.cachedCss = new Object();
         state.cachedCssLevel = level;
         state.cachedCssExec = new Object();
-        state.cachedCssDim = "minecraft:overworld";
         state.cachedCssCustomName = net.minecraft.network.chat.Component.literal("Custom");
         mgr.releaseState(state, null);
         assertNull(state.cachedCss, "P0-1: releaseState() must invalidate cachedCss");
         assertNull(state.cachedCssLevel, "P0-1: releaseState() must invalidate cachedCssLevel");
         assertNull(state.cachedCssExec, "P0-1: releaseState() must invalidate cachedCssExec");
-        assertNull(state.cachedCssDim, "P0-1: releaseState() must invalidate cachedCssDim");
         assertNull(state.cachedCssCustomName, "P0-1: releaseState() must invalidate cachedCssCustomName");
         ServerJitManager.shutdown(dummyServer);
 

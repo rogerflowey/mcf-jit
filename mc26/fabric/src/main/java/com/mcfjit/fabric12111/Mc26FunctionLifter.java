@@ -275,10 +275,16 @@ public final class Mc26FunctionLifter {
                 return null;
             }
             String rawTemplate = reconstructRawTemplate(st);
+            //? if <26.4 {
+            //Object entryCtx = extractMacroEntryCompilationContext(rawEntry);
+            //Object effectiveCompileSource = entryCtx != null ? entryCtx : compileSource;
+            //? } else {
+            Object effectiveCompileSource = compileSource;
+            //? }
             Optional<TemplateContextChain<Object>> parsed = Optional.empty();
             if (dispatcher != null) {
                 parsed = ((TemplateCommandParser) TEMPLATE_PARSER).parse(
-                        (CommandDispatcher<Object>) dispatcher, rawTemplate, compileSource, unpacker);
+                        (CommandDispatcher<Object>) dispatcher, rawTemplate, effectiveCompileSource, unpacker);
             }
             if (parsed.isPresent()) {
                 TemplateContextChain<Object> tc = parsed.get();
@@ -288,7 +294,7 @@ public final class Mc26FunctionLifter {
                 // Structural / keyword macro: register bounded PolymorphicMacroCache if structural var exists
                 if (dispatcher != null && polyMacroRegistrar != null) {
                     Optional<PolymorphicMacroCache<Object>> poly = PolymorphicMacroCache.createAuto(
-                            (CommandDispatcher<Object>) dispatcher, rawTemplate, compileSource, unpacker);
+                            (CommandDispatcher<Object>) dispatcher, rawTemplate, effectiveCompileSource, unpacker);
                     poly.ifPresent(cache -> polyMacroRegistrar.accept(rawTemplate, cache));
                 }
                 entries.add(new BrigadierToIrLifter.FunctionEntry.DynamicMacroLine<>(rawTemplate, st.variables(), line));
@@ -388,7 +394,8 @@ public final class Mc26FunctionLifter {
             CommandSourceStack sender = server.getFunctions().getGameLoopSender();
             if (sender == null) return null;
             //? if >=26.4 {
-            return ParseContext.of(sender);
+            ServerJitManager mgr = ServerJitManager.getIfPresent(server);
+            return mgr != null ? mgr.cachedParseContext(sender) : ParseContext.of(sender);
             //? } else {
             //return sender;
             //? }
@@ -563,6 +570,27 @@ public final class Mc26FunctionLifter {
         return null;
     }
 
+    //? if <26.4 {
+    //@Nullable
+    //private static Object extractMacroEntryCompilationContext(Object entry) {
+    //    if (entry == null) return null;
+    //    if (entry.getClass().getName().endsWith("$MacroEntry")) {
+    //        try {
+    //            Field f = MACRO_ENTRY_COMP_CTX_FIELD;
+    //            if (f == null) {
+    //                f = entry.getClass().getDeclaredField("compilationContext");
+    //                f.setAccessible(true);
+    //                MACRO_ENTRY_COMP_CTX_FIELD = f;
+    //            }
+    //            return f.get(entry);
+    //        } catch (Throwable t) {
+    //            if (t instanceof VirtualMachineError vme) throw vme;
+    //        }
+    //    }
+    //    return null;
+    //}
+    //? }
+
     private static Field declaredField(Class<?> cls, String name) {
         try {
             Field f = cls.getDeclaredField(name);
@@ -578,6 +606,9 @@ public final class Mc26FunctionLifter {
     private static final Field MACRO_ENTRIES_FIELD = declaredField(MacroFunction.class, "entries");
     private static volatile Field PLAIN_ENTRY_ACTION_FIELD;
     private static volatile Field MACRO_ENTRY_TEMPLATE_FIELD;
+    //? if <26.4 {
+    //private static volatile Field MACRO_ENTRY_COMP_CTX_FIELD;
+    //? }
     //? if >=26.4 {
     private static final Field COMMAND_BOX_DISPATCHER_FIELD = declaredField(CommandBox.class, "dispatcher");
     //? }

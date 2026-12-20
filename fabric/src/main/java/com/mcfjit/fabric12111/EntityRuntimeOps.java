@@ -14,6 +14,7 @@ import net.minecraft.commands.arguments.item.ItemPredicateArgument;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.*;
+import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.Brightness;
@@ -77,11 +78,11 @@ public final class EntityRuntimeOps {
         return (anchorBit == 1 && executor != null) ? (double) executor.getEyeHeight() : 0.0;
     }
 
-    public static String entityDimensionId(ServerLevel level, Entity entity) {
-        if (entity != null && entity.level() != null) {
-            return McIds.dimensionId(entity.level());
+    public static ServerLevel entityLevel(ServerLevel currentLevel, Entity entity) {
+        if (entity != null && entity.level() instanceof ServerLevel sl) {
+            return sl;
         }
-        return level != null ? McIds.dimensionId(level) : "minecraft:overworld";
+        return currentLevel;
     }
 
     // =========================================================================
@@ -166,11 +167,10 @@ public final class EntityRuntimeOps {
         return res;
     }
 
+    private static final EntityFieldId[] ENTITY_FIELD_VALUES = EntityFieldId.values();
+
     /** Link-time pre-parsed Display {@link Transformation} stored directly in hidden-class {@code classData}. */
     record LinkedTransformation(NbtValue raw, Transformation transformation) {}
-
-    /** Link-time pre-parsed constant {@link Expr.Const} wrapping a Display {@link Transformation}. */
-    record LinkedConstTransformationExpr(Expr.Const expr, LinkedTransformation linked) {}
 
     /**
      * Link-time {@link com.mcfjit.ir.model.ConstPool} mapper pre-parsing constant Display
@@ -181,10 +181,6 @@ public final class EntityRuntimeOps {
         if (entry instanceof NbtValue nv) {
             LinkedTransformation lt = tryLinkTransformation(caches, nv);
             return lt != null ? lt : entry;
-        }
-        if (entry instanceof Expr.Const con && con.value() instanceof NbtValue nv) {
-            LinkedTransformation lt = tryLinkTransformation(caches, nv);
-            return lt != null ? new LinkedConstTransformationExpr(con, lt) : entry;
         }
         return entry;
     }
@@ -217,59 +213,249 @@ public final class EntityRuntimeOps {
         return false;
     }
 
-    public static void writeEntityLocalConstFieldNoSync(Entity target, Object fieldIdObj, Object constVal) {
-        if (target != null) {
-            ServerLevel level = (target.level() instanceof ServerLevel sl) ? sl : null;
-            applyEntityFieldWrite(level, target, (EntityFieldId) fieldIdObj, constVal);
-        }
+    public static boolean writeEntityLocalFieldDouble(Entity target, int fieldOrdinal, double val) {
+        if (target == null || target instanceof Player) return false;
+        return switch (ENTITY_FIELD_VALUES[fieldOrdinal]) {
+            case POS_X -> {
+                if (Double.compare(target.getX(), val) == 0) yield false;
+                target.setPos(val, target.getY(), target.getZ());
+                yield true;
+            }
+            case POS_Y -> {
+                if (Double.compare(target.getY(), val) == 0) yield false;
+                target.setPos(target.getX(), val, target.getZ());
+                yield true;
+            }
+            case POS_Z -> {
+                if (Double.compare(target.getZ(), val) == 0) yield false;
+                target.setPos(target.getX(), target.getY(), val);
+                yield true;
+            }
+            case MOTION_X -> {
+                Vec3 m = target.getDeltaMovement();
+                if (Double.compare(m.x, val) == 0) yield false;
+                target.setDeltaMovement(val, m.y, m.z);
+                yield true;
+            }
+            case MOTION_Y -> {
+                Vec3 m = target.getDeltaMovement();
+                if (Double.compare(m.y, val) == 0) yield false;
+                target.setDeltaMovement(m.x, val, m.z);
+                yield true;
+            }
+            case MOTION_Z -> {
+                Vec3 m = target.getDeltaMovement();
+                if (Double.compare(m.z, val) == 0) yield false;
+                target.setDeltaMovement(m.x, m.y, val);
+                yield true;
+            }
+            //? if >=1.21.5 {
+            case FALL_DISTANCE -> {
+                if (Double.compare(target.fallDistance, val) == 0) yield false;
+                target.fallDistance = val;
+                yield true;
+            }
+            //? } else {
+            //case FALL_DISTANCE -> {
+            //    float fv = (float) val;
+            //    if (Float.compare(target.fallDistance, fv) == 0) yield false;
+            //    target.fallDistance = fv;
+            //    yield true;
+            //}
+            //? }
+            default -> false;
+        };
+    }
+
+    public static boolean writeEntityLocalFieldFloat(Entity target, int fieldOrdinal, float val) {
+        if (target == null || target instanceof Player) return false;
+        return switch (ENTITY_FIELD_VALUES[fieldOrdinal]) {
+            case ROT_YAW -> {
+                if (Float.compare(target.getYRot(), val) == 0) yield false;
+                target.setYRot(val);
+                yield true;
+            }
+            case ROT_PITCH -> {
+                if (Float.compare(target.getXRot(), val) == 0) yield false;
+                target.setXRot(val);
+                yield true;
+            }
+            case HEALTH -> {
+                if (!(target instanceof LivingEntity le)) yield false;
+                if (Float.compare(le.getHealth(), val) == 0) yield false;
+                le.setHealth(val);
+                yield true;
+            }
+            case ABSORPTION -> {
+                if (!(target instanceof LivingEntity le)) yield false;
+                if (Float.compare(le.getAbsorptionAmount(), val) == 0) yield false;
+                le.setAbsorptionAmount(val);
+                yield true;
+            }
+            case DISPLAY_VIEW_RANGE -> {
+                if (!(target instanceof Display display)) yield false;
+                InvokerDisplay inv = (InvokerDisplay) display;
+                if (Float.compare(inv.mcfjit$getViewRange(), val) == 0) yield false;
+                inv.mcfjit$setViewRange(val);
+                yield true;
+            }
+            //? if >=1.21.5 {
+            case FALL_DISTANCE -> {
+                double dv = val;
+                if (Double.compare(target.fallDistance, dv) == 0) yield false;
+                target.fallDistance = dv;
+                yield true;
+            }
+            //? } else {
+            //case FALL_DISTANCE -> {
+            //    if (Float.compare(target.fallDistance, val) == 0) yield false;
+            //    target.fallDistance = val;
+            //    yield true;
+            //}
+            //? }
+            default -> false;
+        };
+    }
+
+    public static boolean writeEntityLocalFieldInt(Entity target, int fieldOrdinal, int val) {
+        if (target == null || target instanceof Player) return false;
+        return switch (ENTITY_FIELD_VALUES[fieldOrdinal]) {
+            case AIR -> {
+                if (target.getAirSupply() == val) yield false;
+                target.setAirSupply(val);
+                yield true;
+            }
+            case ON_FIRE -> {
+                if (target.getRemainingFireTicks() == val) yield false;
+                target.setRemainingFireTicks(val);
+                yield true;
+            }
+            case DISPLAY_INTERPOLATION -> {
+                if (!(target instanceof Display display)) yield false;
+                InvokerDisplay inv = (InvokerDisplay) display;
+                if (inv.mcfjit$getTransformationInterpolationDuration() == val) yield false;
+                inv.mcfjit$setTransformationInterpolationDuration(val);
+                yield true;
+            }
+            case DISPLAY_START_INTERPOLATION -> {
+                if (!(target instanceof Display display)) yield false;
+                InvokerDisplay inv = (InvokerDisplay) display;
+                if (inv.mcfjit$getTransformationInterpolationDelay() == val) yield false;
+                inv.mcfjit$setTransformationInterpolationDelay(val);
+                yield true;
+            }
+            case DISPLAY_BRIGHTNESS -> {
+                if (!(target instanceof Display display)) yield false;
+                InvokerDisplay inv = (InvokerDisplay) display;
+                Brightness next = Brightness.unpack(val);
+                if (Objects.equals(inv.mcfjit$getBrightnessOverride(), next)) yield false;
+                inv.mcfjit$setBrightnessOverride(next);
+                yield true;
+            }
+            default -> false;
+        };
+    }
+
+    public static boolean writeEntityLocalFieldBool(Entity target, int fieldOrdinal, boolean val) {
+        if (target == null || target instanceof Player) return false;
+        return switch (ENTITY_FIELD_VALUES[fieldOrdinal]) {
+            case NO_GRAVITY -> {
+                if (target.isNoGravity() == val) yield false;
+                target.setNoGravity(val);
+                yield true;
+            }
+            case INVULNERABLE -> {
+                if (target.isInvulnerable() == val) yield false;
+                target.setInvulnerable(val);
+                yield true;
+            }
+            case SILENT -> {
+                if (target.isSilent() == val) yield false;
+                target.setSilent(val);
+                yield true;
+            }
+            case GLOWING -> {
+                if (target.hasGlowingTag() == val) yield false;
+                target.setGlowingTag(val);
+                yield true;
+            }
+            case ON_GROUND -> {
+                if (target.onGround() == val) yield false;
+                target.setOnGround(val);
+                yield true;
+            }
+            case CUSTOM_NAME_VISIBLE -> {
+                if (target.isCustomNameVisible() == val) yield false;
+                target.setCustomNameVisible(val);
+                yield true;
+            }
+            case NO_AI -> {
+                if (!(target instanceof Mob m)) yield false;
+                if (m.isNoAi() == val) yield false;
+                m.setNoAi(val);
+                yield true;
+            }
+            default -> false;
+        };
+    }
+
+    public static boolean writeEntityLocalFieldObj(ServerLevel level, Entity target, int fieldOrdinal, Object val) {
+        return applyEntityFieldWrite(level, target, ENTITY_FIELD_VALUES[fieldOrdinal], val);
     }
 
     @SuppressWarnings("unchecked")
-    public static void writeEntityLocalFieldNoSync(
-            ServerLevel level,
-            Entity target,
-            Entity exec,
-            double x, double y, double z,
-            Object fieldIdObj,
-            Object exprObj,
-            Object[] macroArgs,
-            Object paramNamesObj
+    public static boolean writeEntityFieldDouble(
+            ServerLevel level, Entity exec, double x, double y, double z,
+            Object targetRefObj, int fieldOrdinal, double val,
+            Object[] macroArgs, Object paramNamesObj
     ) {
-        if (target == null) return;
-        Object val;
-        if (exprObj instanceof LinkedConstTransformationExpr lcte) {
-            val = lcte.linked();
-        } else {
-            Expr expr = (exprObj instanceof SelectorRuntimeOps.LinkedScoreLoad lsl) ? lsl.expr() : (Expr) exprObj;
-            val = NbtRuntimeOps.evalExpr(
-                    expr, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
-        }
-        applyEntityFieldWrite(level, target, (EntityFieldId) fieldIdObj, val);
-    }
-
-    @SuppressWarnings("unchecked")
-    public static void writeEntityFieldNoSync(
-            ServerLevel level,
-            Entity exec,
-            double x, double y, double z,
-            Object targetRefObj,
-            Object fieldIdObj,
-            Object exprObj,
-            Object[] macroArgs,
-            Object paramNamesObj
-    ) {
-        List<String> paramNames = (List<String>) paramNamesObj;
         Entity target = SelectorRuntimeOps.resolveEntityRefObj(
-                targetRefObj, level, exec, x, y, z, macroArgs, paramNames);
-        if (target == null) return;
-        Object val;
-        if (exprObj instanceof LinkedConstTransformationExpr lcte) {
-            val = lcte.linked();
-        } else {
-            Expr expr = (exprObj instanceof SelectorRuntimeOps.LinkedScoreLoad lsl) ? lsl.expr() : (Expr) exprObj;
-            val = NbtRuntimeOps.evalExpr(expr, level, exec, x, y, z, macroArgs, paramNames);
-        }
-        applyEntityFieldWrite(level, target, (EntityFieldId) fieldIdObj, val);
+                targetRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        return writeEntityLocalFieldDouble(target, fieldOrdinal, val);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean writeEntityFieldFloat(
+            ServerLevel level, Entity exec, double x, double y, double z,
+            Object targetRefObj, int fieldOrdinal, float val,
+            Object[] macroArgs, Object paramNamesObj
+    ) {
+        Entity target = SelectorRuntimeOps.resolveEntityRefObj(
+                targetRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        return writeEntityLocalFieldFloat(target, fieldOrdinal, val);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean writeEntityFieldInt(
+            ServerLevel level, Entity exec, double x, double y, double z,
+            Object targetRefObj, int fieldOrdinal, int val,
+            Object[] macroArgs, Object paramNamesObj
+    ) {
+        Entity target = SelectorRuntimeOps.resolveEntityRefObj(
+                targetRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        return writeEntityLocalFieldInt(target, fieldOrdinal, val);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean writeEntityFieldBool(
+            ServerLevel level, Entity exec, double x, double y, double z,
+            Object targetRefObj, int fieldOrdinal, boolean val,
+            Object[] macroArgs, Object paramNamesObj
+    ) {
+        Entity target = SelectorRuntimeOps.resolveEntityRefObj(
+                targetRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        return writeEntityLocalFieldBool(target, fieldOrdinal, val);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean writeEntityFieldObj(
+            ServerLevel level, Entity exec, double x, double y, double z,
+            Object targetRefObj, int fieldOrdinal, Object val,
+            Object[] macroArgs, Object paramNamesObj
+    ) {
+        Entity target = SelectorRuntimeOps.resolveEntityRefObj(
+                targetRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        return applyEntityFieldWrite(level, target, ENTITY_FIELD_VALUES[fieldOrdinal], val);
     }
 
     public static void syncEntity(
@@ -287,182 +473,189 @@ public final class EntityRuntimeOps {
         // Intentional no-op on MC 1.21.x.
     }
 
-    static void applyEntityFieldWrite(@Nullable ServerLevel level, Entity target, EntityFieldId field, Object val) {
-        // Exact Vanilla EntityDataAccessor.setData() parity: players cannot be modified via entity data!
-        if (target == null || target instanceof Player) {
-            return;
+    static boolean applyEntityFieldWrite(@Nullable ServerLevel level, Entity target, EntityFieldId field, Object val) {
+        // Exact Vanilla EntityDataAccessor.setData() parity: players cannot be modified via entity data,
+        // and missing (null) storage/entity sources fail without mutating the target!
+        if (target == null || target instanceof Player || val == null) {
+            return false;
         }
         if (field != EntityFieldId.DISPLAY_TRANSFORMATION && val instanceof LinkedTransformation lt) {
             val = lt.raw();
         }
-        switch (field) {
+        return switch (field) {
             case DISPLAY_TRANSFORMATION -> {
-                if (target instanceof Display display) {
-                    InvokerDisplay inv = (InvokerDisplay) display;
-                    if (val instanceof LinkedTransformation lt) {
-                        inv.mcfjit$setTransformation(lt.transformation());
-                    } else if (val instanceof NbtValue nv) {
-                        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
-                        Optional<Transformation> opt = caches.transformations.computeIfAbsent(nv, key -> {
-                            Tag mcTag = NbtRuntimeOps.irNbtToMcTag(key);
-                            return Transformation.EXTENDED_CODEC.parse(NbtOps.INSTANCE, mcTag).result();
-                        });
-                        if (opt != null && opt.isPresent()) {
-                            inv.mcfjit$setTransformation(opt.get());
-                        }
-                    } else if (val instanceof Tag mcTag) {
-                        Transformation.EXTENDED_CODEC.parse(NbtOps.INSTANCE, mcTag).result()
-                                .ifPresent(inv::mcfjit$setTransformation);
-                    }
+                if (!(target instanceof Display display)) yield false;
+                InvokerDisplay inv = (InvokerDisplay) display;
+                Transformation next = null;
+                if (val instanceof LinkedTransformation lt) {
+                    next = lt.transformation();
+                } else if (val instanceof NbtValue nv) {
+                    ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
+                    Optional<Transformation> opt = caches.transformations.computeIfAbsent(nv, key -> {
+                        Tag mcTag = NbtRuntimeOps.irNbtToMcTag(key);
+                        return Transformation.EXTENDED_CODEC.parse(NbtOps.INSTANCE, mcTag).result();
+                    });
+                    if (opt != null && opt.isPresent()) next = opt.get();
+                } else if (val instanceof Tag mcTag) {
+                    next = Transformation.EXTENDED_CODEC.parse(NbtOps.INSTANCE, mcTag).result().orElse(null);
                 }
-            }
-            case DISPLAY_INTERPOLATION -> {
-                if (target instanceof Display display) {
-                    ((InvokerDisplay) display).mcfjit$setTransformationInterpolationDuration(NbtRuntimeOps.toInt(val));
+                if (next == null) yield false;
+                Transformation prev = null;
+                try {
+                    SynchedEntityData ed = display.getEntityData();
+                    if (ed != null) prev = InvokerDisplay.mcfjit$createTransformation(ed);
+                } catch (AssertionError ignored) {
+                    // Non-Mixin unit test harness
                 }
+                if (prev != null && prev.equals(next)) yield false;
+                inv.mcfjit$setTransformation(next);
+                yield true;
             }
-            case DISPLAY_START_INTERPOLATION -> {
-                if (target instanceof Display display) {
-                    ((InvokerDisplay) display).mcfjit$setTransformationInterpolationDelay(NbtRuntimeOps.toInt(val));
-                }
-            }
-            case DISPLAY_VIEW_RANGE -> {
-                if (target instanceof Display display) {
-                    ((InvokerDisplay) display).mcfjit$setViewRange((float) NbtRuntimeOps.toDouble(val));
-                }
-            }
+            case DISPLAY_INTERPOLATION, DISPLAY_START_INTERPOLATION, AIR, ON_FIRE ->
+                    writeEntityLocalFieldInt(target, field.ordinal(), NbtRuntimeOps.toInt(val));
+            case DISPLAY_VIEW_RANGE, ROT_YAW, ROT_PITCH, HEALTH, ABSORPTION ->
+                    writeEntityLocalFieldFloat(target, field.ordinal(), (float) NbtRuntimeOps.toDouble(val));
+            case FALL_DISTANCE, POS_X, POS_Y, POS_Z, MOTION_X, MOTION_Y, MOTION_Z ->
+                    writeEntityLocalFieldDouble(target, field.ordinal(), NbtRuntimeOps.toDouble(val));
+            case NO_GRAVITY, INVULNERABLE, SILENT, GLOWING, CUSTOM_NAME_VISIBLE, ON_GROUND, NO_AI ->
+                    writeEntityLocalFieldBool(target, field.ordinal(), NbtRuntimeOps.toBool(val));
             case DISPLAY_BRIGHTNESS -> {
-                if (target instanceof Display display) {
-                    InvokerDisplay inv = (InvokerDisplay) display;
-                    if (val instanceof NbtValue.NbtCompound cmp) {
-                        int b = cmp.get("block") != null ? cmp.get("block").asInt() : 0;
-                        int s = cmp.get("sky") != null ? cmp.get("sky").asInt() : 0;
-                        inv.mcfjit$setBrightnessOverride(new Brightness(b, s));
-                    } else if (val instanceof CompoundTag cmp) {
-                        int b = NbtRuntimeOps.compoundIntOrZero(cmp, "block");
-                        int s = NbtRuntimeOps.compoundIntOrZero(cmp, "sky");
-                        inv.mcfjit$setBrightnessOverride(new Brightness(b, s));
-                    } else {
-                        inv.mcfjit$setBrightnessOverride(Brightness.unpack(NbtRuntimeOps.toInt(val)));
-                    }
+                if (!(target instanceof Display display)) yield false;
+                InvokerDisplay inv = (InvokerDisplay) display;
+                Brightness next;
+                if (val instanceof NbtValue.NbtCompound cmp) {
+                    int b = cmp.get("block") != null ? cmp.get("block").asInt() : 0;
+                    int s = cmp.get("sky") != null ? cmp.get("sky").asInt() : 0;
+                    next = new Brightness(b, s);
+                } else if (val instanceof CompoundTag cmp) {
+                    int b = NbtRuntimeOps.compoundIntOrZero(cmp, "block");
+                    int s = NbtRuntimeOps.compoundIntOrZero(cmp, "sky");
+                    next = new Brightness(b, s);
+                } else {
+                    next = Brightness.unpack(NbtRuntimeOps.toInt(val));
                 }
+                if (Objects.equals(inv.mcfjit$getBrightnessOverride(), next)) yield false;
+                inv.mcfjit$setBrightnessOverride(next);
+                yield true;
             }
             case POS_XYZ -> {
+                double nx, ny, nz;
                 if (val instanceof double[] d && d.length == 3) {
-                    target.setPos(d[0], d[1], d[2]);
+                    nx = d[0]; ny = d[1]; nz = d[2];
                 } else if (val instanceof ListTag lt && lt.size() == 3) {
-                    target.setPos(NbtRuntimeOps.toDouble(lt.get(0)), NbtRuntimeOps.toDouble(lt.get(1)), NbtRuntimeOps.toDouble(lt.get(2)));
+                    nx = NbtRuntimeOps.toDouble(lt.get(0));
+                    ny = NbtRuntimeOps.toDouble(lt.get(1));
+                    nz = NbtRuntimeOps.toDouble(lt.get(2));
                 } else if (val instanceof NbtValue.NbtList nl && nl.size() == 3) {
-                    target.setPos(nl.get(0).asDouble(), nl.get(1).asDouble(), nl.get(2).asDouble());
+                    nx = nl.get(0).asDouble();
+                    ny = nl.get(1).asDouble();
+                    nz = nl.get(2).asDouble();
+                } else {
+                    yield false;
                 }
+                if (Double.compare(target.getX(), nx) == 0
+                        && Double.compare(target.getY(), ny) == 0
+                        && Double.compare(target.getZ(), nz) == 0) {
+                    yield false;
+                }
+                target.setPos(nx, ny, nz);
+                yield true;
             }
-            case POS_X -> target.setPos(NbtRuntimeOps.toDouble(val), target.getY(), target.getZ());
-            case POS_Y -> target.setPos(target.getX(), NbtRuntimeOps.toDouble(val), target.getZ());
-            case POS_Z -> target.setPos(target.getX(), target.getY(), NbtRuntimeOps.toDouble(val));
             case ROT_YP -> {
+                float nyaw, npitch;
                 if (val instanceof double[] d && d.length == 2) {
-                    target.setYRot((float) d[0]);
-                    target.setXRot((float) d[1]);
+                    nyaw = (float) d[0]; npitch = (float) d[1];
                 } else if (val instanceof float[] f && f.length == 2) {
-                    target.setYRot(f[0]);
-                    target.setXRot(f[1]);
+                    nyaw = f[0]; npitch = f[1];
                 } else if (val instanceof ListTag lt && lt.size() == 2) {
-                    target.setYRot((float) NbtRuntimeOps.toDouble(lt.get(0)));
-                    target.setXRot((float) NbtRuntimeOps.toDouble(lt.get(1)));
+                    nyaw = (float) NbtRuntimeOps.toDouble(lt.get(0));
+                    npitch = (float) NbtRuntimeOps.toDouble(lt.get(1));
                 } else if (val instanceof NbtValue.NbtList nl && nl.size() == 2) {
-                    target.setYRot((float) nl.get(0).asDouble());
-                    target.setXRot((float) nl.get(1).asDouble());
+                    nyaw = (float) nl.get(0).asDouble();
+                    npitch = (float) nl.get(1).asDouble();
+                } else {
+                    yield false;
                 }
+                if (Float.compare(target.getYRot(), nyaw) == 0 && Float.compare(target.getXRot(), npitch) == 0) {
+                    yield false;
+                }
+                target.setYRot(nyaw);
+                target.setXRot(npitch);
+                yield true;
             }
-            case ROT_YAW -> target.setYRot((float) NbtRuntimeOps.toDouble(val));
-            case ROT_PITCH -> target.setXRot((float) NbtRuntimeOps.toDouble(val));
             case MOTION_XYZ -> {
+                double mx, my, mz;
                 if (val instanceof double[] d && d.length == 3) {
-                    target.setDeltaMovement(d[0], d[1], d[2]);
+                    mx = d[0]; my = d[1]; mz = d[2];
                 } else if (val instanceof ListTag lt && lt.size() == 3) {
-                    target.setDeltaMovement(NbtRuntimeOps.toDouble(lt.get(0)), NbtRuntimeOps.toDouble(lt.get(1)), NbtRuntimeOps.toDouble(lt.get(2)));
+                    mx = NbtRuntimeOps.toDouble(lt.get(0));
+                    my = NbtRuntimeOps.toDouble(lt.get(1));
+                    mz = NbtRuntimeOps.toDouble(lt.get(2));
                 } else if (val instanceof NbtValue.NbtList nl && nl.size() == 3) {
-                    target.setDeltaMovement(nl.get(0).asDouble(), nl.get(1).asDouble(), nl.get(2).asDouble());
+                    mx = nl.get(0).asDouble();
+                    my = nl.get(1).asDouble();
+                    mz = nl.get(2).asDouble();
+                } else {
+                    yield false;
                 }
-            }
-            case MOTION_X -> {
                 Vec3 m = target.getDeltaMovement();
-                target.setDeltaMovement(NbtRuntimeOps.toDouble(val), m.y, m.z);
-            }
-            case MOTION_Y -> {
-                Vec3 m = target.getDeltaMovement();
-                target.setDeltaMovement(m.x, NbtRuntimeOps.toDouble(val), m.z);
-            }
-            case MOTION_Z -> {
-                Vec3 m = target.getDeltaMovement();
-                target.setDeltaMovement(m.x, m.y, NbtRuntimeOps.toDouble(val));
-            }
-            case HEALTH -> {
-                if (target instanceof LivingEntity le) le.setHealth((float) NbtRuntimeOps.toDouble(val));
-            }
-            case ABSORPTION -> {
-                if (target instanceof LivingEntity le) le.setAbsorptionAmount((float) NbtRuntimeOps.toDouble(val));
-            }
-            case NO_GRAVITY -> target.setNoGravity(NbtRuntimeOps.toBool(val));
-            case INVULNERABLE -> target.setInvulnerable(NbtRuntimeOps.toBool(val));
-            case SILENT -> target.setSilent(NbtRuntimeOps.toBool(val));
-            case GLOWING -> target.setGlowingTag(NbtRuntimeOps.toBool(val));
-            case ON_FIRE -> target.setRemainingFireTicks(NbtRuntimeOps.toInt(val));
-            case CUSTOM_NAME_VISIBLE -> target.setCustomNameVisible(NbtRuntimeOps.toBool(val));
-            case ON_GROUND -> target.setOnGround(NbtRuntimeOps.toBool(val));
-            case AIR -> target.setAirSupply(NbtRuntimeOps.toInt(val));
-            //? if >=1.21.5 {
-            case FALL_DISTANCE -> target.fallDistance = NbtRuntimeOps.toDouble(val);
-            case SELECTED_ITEM_SLOT -> {
-                if (target instanceof Player p) p.getInventory().setSelectedSlot(NbtRuntimeOps.toInt(val));
-            }
-            //? } else {
-            //case FALL_DISTANCE -> target.fallDistance = (float) NbtRuntimeOps.toDouble(val);
-            //case SELECTED_ITEM_SLOT -> {
-            //    if (target instanceof Player p) p.getInventory().selected = NbtRuntimeOps.toInt(val);
-            //}
-            //? }
-            case NO_AI -> {
-                if (target instanceof Mob m) m.setNoAi(NbtRuntimeOps.toBool(val));
+                if (Double.compare(m.x, mx) == 0 && Double.compare(m.y, my) == 0 && Double.compare(m.z, mz) == 0) {
+                    yield false;
+                }
+                target.setDeltaMovement(mx, my, mz);
+                yield true;
             }
             case CUSTOM_MERGE -> {
                 if (val instanceof NbtValue.NbtCompound cmp) {
-                    mergeEntityNbt(target, (CompoundTag) NbtRuntimeOps.irNbtToMcTag(cmp));
+                    yield mergeEntityNbt(target, (CompoundTag) NbtRuntimeOps.irNbtToMcTag(cmp));
                 } else if (val instanceof CompoundTag mcCmp) {
-                    mergeEntityNbt(target, mcCmp);
+                    yield mergeEntityNbt(target, mcCmp);
                 }
+                yield false;
             }
             case TAGS -> {
+                Set<String> nextTags;
                 if (val instanceof NbtValue.NbtList list) {
-                    for (String old : new ArrayList<>(target.getTags())) target.removeTag(old);
-                    for (NbtValue el : list.elements()) target.addTag(el.asString());
+                    nextTags = new LinkedHashSet<>(list.size());
+                    for (NbtValue el : list.elements()) nextTags.add(el.asString());
                 } else if (val instanceof ListTag lt) {
-                    for (String old : new ArrayList<>(target.getTags())) target.removeTag(old);
+                    nextTags = new LinkedHashSet<>(lt.size());
                     for (Tag el : lt) {
-                        if (el instanceof StringTag st) target.addTag(NbtRuntimeOps.tagString(st));
+                        if (el instanceof StringTag st) nextTags.add(NbtRuntimeOps.tagString(st));
                     }
+                } else {
+                    yield false;
                 }
+                if (target.getTags().equals(nextTags)) yield false;
+                for (String old : new ArrayList<>(target.getTags())) target.removeTag(old);
+                for (String tag : nextTags) target.addTag(tag);
+                yield true;
             }
-            default -> {}
-        }
+            default -> false;
+        };
     }
 
-    private static void mergeEntityNbt(Entity entity, CompoundTag patch) {
-        if (entity instanceof Player) return;
+    private static boolean mergeEntityNbt(Entity entity, CompoundTag patch) {
+        if (entity instanceof Player || patch == null || patch.isEmpty()) return false;
         UUID savedUuid = entity.getUUID();
         //? if >=1.21.6 {
         TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, entity.registryAccess());
         entity.saveWithoutId(out);
         CompoundTag full = out.buildResult();
+        CompoundTag before = full.copy();
         full.merge(patch);
+        if (before.equals(full)) return false;
         ValueInput in = TagValueInput.create(ProblemReporter.DISCARDING, entity.registryAccess(), full);
         entity.load(in);
         //? } else {
         //CompoundTag full = entity.saveWithoutId(new CompoundTag());
+        //CompoundTag before = full.copy();
         //full.merge(patch);
+        //if (before.equals(full)) return false;
         //entity.load(full);
         //? }
         entity.setUUID(savedUuid);
+        return true;
     }
 
     // =========================================================================
@@ -492,6 +685,7 @@ public final class EntityRuntimeOps {
         }
     }
 
+    @SuppressWarnings("unchecked")
     public static void teleportEntity(
             JitExecState state,
             ServerLevel level,
@@ -500,11 +694,13 @@ public final class EntityRuntimeOps {
             Object targetRefObj,
             double tx, double ty, double tz,
             float tyaw, float tpitch,
-            boolean hasRot
+            boolean hasRot,
+            Object[] macroArgs,
+            Object paramNamesObj
     ) {
-        Entity target = SelectorRuntimeOps.resolveEntityRefObj(
-                targetRefObj, level, exec, x, y, z, null, List.of());
-        if (target == null) {
+        List<Entity> targets = SelectorRuntimeOps.resolveEntitiesObj(
+                targetRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        if (targets.isEmpty()) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return;
@@ -514,33 +710,29 @@ public final class EntityRuntimeOps {
             state.lastResult = 0;
             return;
         }
-        float yaw = Mth.wrapDegrees(hasRot ? tyaw : target.getYRot());
-        float pitch = Mth.wrapDegrees(hasRot ? tpitch : target.getXRot());
-        if (target instanceof ServerPlayer) {
-            if (!teleportEntityInternal(target, level, tx, ty, tz, yaw, pitch)) {
-                state.lastSuccess = false;
-                state.lastResult = 0;
-                return;
-            }
-        } else {
-            if (target.level() == level) {
+        int succeeded = 0;
+        for (int i = 0; i < targets.size(); i++) {
+            Entity target = targets.get(i);
+            float yaw = Mth.wrapDegrees(hasRot ? tyaw : target.getYRot());
+            float pitch = Math.clamp(Mth.wrapDegrees(hasRot ? tpitch : target.getXRot()), -90.0f, 90.0f);
+            if (target instanceof ServerPlayer || target.level() != level) {
+                if (!teleportEntityInternal(target, level, tx, ty, tz, yaw, pitch)) {
+                    continue;
+                }
+            } else {
+                target.stopRiding();
                 target.setPos(tx, ty, tz);
                 if (hasRot) {
                     target.setYRot(yaw);
                     target.setXRot(pitch);
                     target.setYHeadRot(yaw);
                 }
-            } else {
-                if (!teleportEntityInternal(target, level, tx, ty, tz, yaw, pitch)) {
-                    state.lastSuccess = false;
-                    state.lastResult = 0;
-                    return;
-                }
             }
+            applyPostTeleportState(target);
+            succeeded++;
         }
-        applyPostTeleportState(target);
-        state.lastSuccess = true;
-        state.lastResult = 1;
+        state.lastSuccess = succeeded > 0;
+        state.lastResult = succeeded;
     }
 
     @SuppressWarnings("unchecked")
@@ -563,21 +755,24 @@ public final class EntityRuntimeOps {
             return;
         }
         float yaw = Mth.wrapDegrees(dst.getYRot());
-        float pitch = Mth.wrapDegrees(dst.getXRot());
+        float pitch = Math.clamp(Mth.wrapDegrees(dst.getXRot()), -90.0f, 90.0f);
+        int succeeded = 0;
         for (int i = 0; i < srcs.size(); i++) {
             Entity s = srcs.get(i);
             if (s instanceof ServerPlayer || s.level() != dstLevel) {
                 if (!teleportEntityInternal(s, dstLevel, dx, dy, dz, yaw, pitch)) continue;
             } else {
+                s.stopRiding();
                 s.setPos(dx, dy, dz);
                 s.setYRot(yaw);
                 s.setXRot(pitch);
                 s.setYHeadRot(yaw);
             }
             applyPostTeleportState(s);
+            succeeded++;
         }
-        state.lastSuccess = true;
-        state.lastResult = srcs.size();
+        state.lastSuccess = succeeded > 0;
+        state.lastResult = succeeded;
     }
 
     @SuppressWarnings("unchecked")
@@ -609,14 +804,16 @@ public final class EntityRuntimeOps {
                 ? EntityAnchorArgument.Anchor.EYES : EntityAnchorArgument.Anchor.FEET;
         Vec3 targetVec = isEnt ? tgtAnchor.apply(faceEnt) : new Vec3(fx, fy, fz);
 
+        int succeeded = 0;
         for (int i = 0; i < srcs.size(); i++) {
             Entity s = srcs.get(i);
             if (s instanceof ServerPlayer || s.level() != level) {
                 if (!teleportEntityInternal(s, level, tx, ty, tz,
-                        Mth.wrapDegrees(s.getYRot()), Mth.wrapDegrees(s.getXRot()))) {
+                        Mth.wrapDegrees(s.getYRot()), Math.clamp(Mth.wrapDegrees(s.getXRot()), -90.0f, 90.0f))) {
                     continue;
                 }
             } else {
+                s.stopRiding();
                 s.setPos(tx, ty, tz);
             }
             if (isEnt && s instanceof ServerPlayer sp) {
@@ -625,9 +822,10 @@ public final class EntityRuntimeOps {
                 s.lookAt(srcAnchor, targetVec);
             }
             applyPostTeleportState(s);
+            succeeded++;
         }
-        state.lastSuccess = true;
-        state.lastResult = srcs.size();
+        state.lastSuccess = succeeded > 0;
+        state.lastResult = succeeded;
     }
 
     public static float computeFacingPosYaw(
@@ -830,10 +1028,11 @@ public final class EntityRuntimeOps {
                 targetRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
         int count = targets.size();
         for (int i = 0; i < count; i++) {
+            Entity target = targets.get(i);
             //? if >=1.21.2 {
-            targets.get(i).kill(level);
+            target.kill(target.level() instanceof ServerLevel tl ? tl : level);
             //? } else {
-            //targets.get(i).kill();
+            //target.kill();
             //? }
         }
         state.lastSuccess = count > 0;

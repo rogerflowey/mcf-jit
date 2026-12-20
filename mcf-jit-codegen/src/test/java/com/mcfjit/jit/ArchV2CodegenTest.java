@@ -124,8 +124,9 @@ public class ArchV2CodegenTest {
 
         public static boolean evalDecodedPredicate(
                 JitExecState state, MockWorld level, MockEntity exec,
-                double x, double y, double z, String dim, Object compiledCondition
+                double x, double y, double z, Object compiledCondition
         ) {
+            String dim = level != null ? level.dimensionId() : null;
             LAST_DIM.set(dim);
             return "minecraft:the_nether".equals(dim);
         }
@@ -134,7 +135,7 @@ public class ArchV2CodegenTest {
     /** Dummy callee method for BranchIfCalleeReturned regression tests. */
     public static void noopCallee(
             JitExecState s, MockWorld l, MockEntity e,
-            double x, double y, double z, float yaw, float pitch, int flags, String dim
+            double x, double y, double z, float yaw, float pitch, int flags
     ) {
         // Deliberately does NOT set state.hasReturned
     }
@@ -163,14 +164,12 @@ public class ArchV2CodegenTest {
         st.reusableFrameControl = new Object();
         st.matExecutor = new Object();
         st.matLevel = new Object();
-        st.matDimension = "minecraft:the_end";
         st.cachedChunkLevel = new Object();
         st.cachedChunkSection = new Object();
         st.cachedSecX = 5;
         st.cachedCss = new Object();
         st.cachedCssLevel = new Object();
         st.cachedCssExec = new Object();
-        st.cachedCssDim = "minecraft:the_nether";
         st.cachedCssCustomName = new Object();
 
         st.scrub();
@@ -188,7 +187,6 @@ public class ArchV2CodegenTest {
         assertNull(st.cachedCss);
         assertNull(st.cachedCssLevel);
         assertNull(st.cachedCssExec);
-        assertNull(st.cachedCssDim);
         assertNull(st.cachedCssCustomName);
         assertEquals(0, st.callDepth);
         assertEquals(JitExecState.DEFAULT_SAFE_STACK_DEPTH, st.safeStackDepth);
@@ -322,7 +320,7 @@ public class ArchV2CodegenTest {
         HiddenClassLoader.verifyBytecode(pArt.bytecode());
         MethodHandle pmh = HiddenClassLoader.defineHidden(
                 pArt.bytecode(), pArt.constPool(), pArt.entryMethodName(), predCompiler.predicateMethodType()).entryHandle();
-        assertTrue((boolean) pmh.invoke(new JitExecState(), new MockWorld(), null, 0.0, 64.0, 0.0, "minecraft:overworld"));
+        assertTrue((boolean) pmh.invoke(new JitExecState(), new MockWorld(), null, 0.0, 64.0, 0.0));
 
         // 3c. score.reset / score.enable with null executor MUST report lastSuccess=0 (NOT unconditional 1!)
         IrPack resetPack = new McFunctionParser.PackSourceBuilder()
@@ -477,15 +475,15 @@ public class ArchV2CodegenTest {
         w.setRaining(false);
         JitExecState st = new JitExecState();
         st.lootContext = "VALID_LOOT_CTX";
-        assertFalse((boolean) mh.invoke(st, w, null, 0.0, 64.0, 0.0, "minecraft:overworld"));
+        assertFalse((boolean) mh.invoke(st, w, null, 0.0, 64.0, 0.0));
         assertEquals(0, residualCalls.get(), "Native prefix raining=false must short-circuit before residual leaf!");
 
         w.setRaining(true);
-        assertTrue((boolean) mh.invoke(st, w, null, 0.0, 64.0, 0.0, "minecraft:overworld"));
+        assertTrue((boolean) mh.invoke(st, w, null, 0.0, 64.0, 0.0));
         assertEquals(1, residualCalls.get());
 
         st.lootContext = "WRONG_CTX";
-        assertFalse((boolean) mh.invoke(st, w, null, 0.0, 64.0, 0.0, "minecraft:overworld"));
+        assertFalse((boolean) mh.invoke(st, w, null, 0.0, 64.0, 0.0));
         assertEquals(2, residualCalls.get());
 
         // 4b. Whole-tree compileDecodedResidual
@@ -495,7 +493,7 @@ public class ArchV2CodegenTest {
         MethodHandle wholeMh = HiddenClassLoader.defineHidden(
                 wholeArt.bytecode(), wholeArt.constPool(), wholeArt.entryMethodName(), predCompiler.predicateMethodType()).entryHandle();
         st.lootContext = "VALID_LOOT_CTX";
-        assertTrue((boolean) wholeMh.invoke(st, w, null, 0.0, 64.0, 0.0, "minecraft:overworld"));
+        assertTrue((boolean) wholeMh.invoke(st, w, null, 0.0, 64.0, 0.0));
 
         // 4c. Giant 220-term AND predicate outlined below tiny splitBudgetBytes=900 with exact RNG short-circuiting!
         PredicateBytecodeCompiler smallBudgetCompiler = new PredicateBytecodeCompiler(abi, 900);
@@ -519,12 +517,12 @@ public class ArchV2CodegenTest {
                 bigArt.bytecode(), bigArt.constPool(), bigArt.entryMethodName(), smallBudgetCompiler.predicateMethodType()).entryHandle();
         MockWorld pw = new MockWorld();
         for (int i = 0; i < 220; i++) pw.setScore("#p" + i, "s", i);
-        assertTrue((boolean) bigMh.invoke(new JitExecState(), pw, null, 0.0, 64.0, 0.0, "minecraft:overworld"));
+        assertTrue((boolean) bigMh.invoke(new JitExecState(), pw, null, 0.0, 64.0, 0.0));
         assertEquals(1L, pw.rngCallCount(), "All 220 native terms passed -> trailing RNG evaluated once");
 
         // Break term #5 -> MUST short-circuit before term #220 RNG!
         pw.setScore("#p5", "s", -1);
-        assertFalse((boolean) bigMh.invoke(new JitExecState(), pw, null, 0.0, 64.0, 0.0, "minecraft:overworld"));
+        assertFalse((boolean) bigMh.invoke(new JitExecState(), pw, null, 0.0, 64.0, 0.0));
         assertEquals(1L, pw.rngCallCount(), "Outlined predicate MUST short-circuit before trailing RNG!");
     }
 
@@ -715,7 +713,7 @@ public class ArchV2CodegenTest {
             w.setScore("#a", "s", 0);
             w.setScore("#b", "s", 0);
             IllegalStateException ex = assertThrows(IllegalStateException.class,
-                    () -> mh.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld"));
+                    () -> mh.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0));
             assertEquals("injected mid-function boom", ex.getMessage());
             assertEquals(111, w.getScore("#a", "s"), "Normal-path SlotFlush MUST persist #a before observable external call!");
             assertEquals(222, w.getScore("#b", "s"), "Normal-path SlotFlush MUST persist #b before observable external call!");
@@ -782,7 +780,7 @@ public class ArchV2CodegenTest {
             MockEntity p = jitW.spawnEntity("minecraft:player", "P", 0, 64, 0);
             JitExecState st = new JitExecState();
             st.safeStackDepth = 6;
-            st.executionContext = (MockRuntimeOps.HeapQueueHandler) (s, target, lvl, exec, x, y, z, yaw, pitch, flags, dim, ma) -> {
+            st.executionContext = (MockRuntimeOps.HeapQueueHandler) (s, target, lvl, exec, x, y, z, yaw, pitch, flags, ma) -> {
                 trampolineHits.incrementAndGet();
                 maxObservedDepth.accumulateAndGet(s.callDepth, Math::max);
                 assertTrue(s.callDepth >= s.safeStackDepth, "Trampoline must trigger only at callDepth >= safeStackDepth");
@@ -790,7 +788,7 @@ public class ArchV2CodegenTest {
                 Object savedCtx = s.executionContext;
                 s.executionContext = null;
                 try {
-                    MockRuntimeOps.invokeHeapQueueFallback(s, target, lvl, exec, x, y, z, yaw, pitch, flags, dim, ma);
+                    MockRuntimeOps.invokeHeapQueueFallback(s, target, lvl, exec, x, y, z, yaw, pitch, flags, ma);
                 } finally {
                     s.executionContext = savedCtx;
                 }
@@ -808,7 +806,7 @@ public class ArchV2CodegenTest {
             // Also test exception unwind restores callDepth to 0!
             JitExecState errSt = new JitExecState();
             errSt.safeStackDepth = 4;
-            errSt.executionContext = (MockRuntimeOps.HeapQueueHandler) (s, t, l, e, x, y, z, yaw, pitch, fl, d, ma) -> {
+            errSt.executionContext = (MockRuntimeOps.HeapQueueHandler) (s, t, l, e, x, y, z, yaw, pitch, fl, ma) -> {
                 throw new IllegalStateException("trampoline_fail");
             };
             MockWorld errW = new MockWorld();
@@ -905,14 +903,14 @@ public class ArchV2CodegenTest {
         for (int k : new int[]{0, 14, 58, 118}) {
             MockWorld w = new MockWorld();
             w.setScore("#key", "s", k);
-            swMh.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld");
+            swMh.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0);
             assertEquals(k + 1000, w.getScore("#out", "s"),
                     "Split Switch with enableLayer2Opt=true MUST preserve matchedLoc and NOT fall into default for key=" + k);
         }
         for (int gap : new int[]{-1, 1, 59, 119, 500}) {
             MockWorld w = new MockWorld();
             w.setScore("#key", "s", gap);
-            swMh.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld");
+            swMh.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0);
             assertEquals(-77, w.getScore("#out", "s"), "Gap key " + gap + " must run default arm");
         }
 
@@ -959,7 +957,7 @@ public class ArchV2CodegenTest {
         MockWorld jitW = new MockWorld();
         new VanillaReferenceInterpreter(loopPack).execute(
                 loopFn.id(), refW, null, 5.0, 64.0, 0.0, 0f, 0f, VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
-        loopMh.invoke(new JitExecState(), jitW, null, 5.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld");
+        loopMh.invoke(new JitExecState(), jitW, null, 5.0, 64.0, 0.0, 0f, 0f, 0);
         assertEquals(4, jitW.getScore("#iter", "s"), "ctrlLoc continue/break must survive enableLayer2Opt=true");
         assertEquals(45, jitW.getScore("#x_final", "s"), "Trailing Ctx write (5 + 4*10 = 45) must survive materializeOnExit with enableLayer2Opt=true");
         refW.assertEquivalentTo(jitW);
@@ -1020,14 +1018,14 @@ public class ArchV2CodegenTest {
         MockWorld w1 = new MockWorld();
         MockEntity p1 = w1.spawnEntity("minecraft:player", "P", 0, 64, 0);
         w1.setScore("#flag", "s", 3);
-        mh.invoke(new JitExecState(), w1, p1, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld", new Object[]{true, 5});
+        mh.invoke(new JitExecState(), w1, p1, 0.0, 64.0, 0.0, 0f, 0f, 0, new Object[]{true, 5});
         assertEquals(1 + 2 + 4 + 8, w1.getScore("#hits", "s"));
         assertTrue(p1.hasTag("arith_true"));
 
         MockWorld w2 = new MockWorld();
         MockEntity p2 = w2.spawnEntity("minecraft:player", "P", 0, 64, 0);
         w2.setScore("#flag", "s", 0);
-        mh.invoke(new JitExecState(), w2, p2, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld", new Object[]{false, 0});
+        mh.invoke(new JitExecState(), w2, p2, 0.0, 64.0, 0.0, 0f, 0f, 0, new Object[]{false, 0});
         assertEquals(0, w2.getScore("#hits", "s"));
         assertTrue(p2.hasTag("arith_true"), "0 + 1 == 1 is truthy");
     }
@@ -1057,7 +1055,7 @@ public class ArchV2CodegenTest {
         MockWorld w = new MockWorld();
         w.setChunkLoaded(1000 >> 4, 1000 >> 4, false);
         for (int i = 0; i < 5; i++) w.spawnEntity("minecraft:armor_stand", "M" + i, i, 64, 0, "mob");
-        mh.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld");
+        mh.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0);
         assertEquals(5, w.getScore("#c1", "s"), "First entity count MUST be 5 (never clamped to 1)");
         assertEquals(5, w.getScore("#c2", "s"), "GVN/CSE-reused Local(INT) count MUST be 5 (never clamped to 1!)");
         assertEquals(0, w.getScore("#u_if", "s"), "GVN/CSE-reused unloaded tri-state -1 MUST abort execute if");
@@ -1127,7 +1125,7 @@ public class ArchV2CodegenTest {
         w.setScore("#a", "s", 0);
         w.setScore("#b", "s", 0);
         IllegalStateException ex = assertThrows(IllegalStateException.class,
-                () -> mh.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld"));
+                () -> mh.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0));
         assertEquals("injected mid-function boom", ex.getMessage());
         assertEquals(111, w.getScore("#a", "s"), "Dirty #a from Region 0 MUST be flushed via normal-path SlotFlush before observable call!");
         assertEquals(222, w.getScore("#b", "s"), "Dirty #b from Region 0 MUST be flushed via normal-path SlotFlush before observable call!");
@@ -1185,7 +1183,7 @@ public class ArchV2CodegenTest {
                 art1ViaFn.bytecode(), art1ViaFn.constPool(), art1ViaFn.entryMethodName(), abi.macroMethodType()).entryHandle();
         MockWorld w1 = new MockWorld();
         JitExecState st1 = new JitExecState();
-        mh1.invoke(st1, w1, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld", new Object[]{55});
+        mh1.invoke(st1, w1, null, 0.0, 64.0, 0.0, 0f, 0f, 0, new Object[]{55});
         assertFalse(st1.hasReturned, "Outlined non-prop loop MUST trap opaque return on iter >= 1 (loopIterFlag live-in!)");
         assertEquals(99, w1.getScore("#after", "s"), "Post-loop code MUST execute after trapped return");
 
@@ -1243,7 +1241,7 @@ public class ArchV2CodegenTest {
                 art2.bytecode(), art2.constPool(), art2.entryMethodName(), abi.macroMethodType()).entryHandle();
         MockWorld w2 = new MockWorld();
         JitExecState st2 = new JitExecState();
-        mh2.invoke(st2, w2, null, 0.0, 64.0, 0.0, 90f, 0f, 0, "minecraft:overworld", new Object[]{55});
+        mh2.invoke(st2, w2, null, 0.0, 64.0, 0.0, 90f, 0f, 0, new Object[]{55});
         assertFalse(st2.hasReturned, "Non-prop loop with LICM preheader MUST trap opaque return on iter >= 1");
         assertEquals(99, w2.getScore("#after", "s"), "Post-loop code MUST run after trapped opaque return with LICM preheader");
     }
@@ -1298,11 +1296,11 @@ public class ArchV2CodegenTest {
                 brArt.bytecode(), brArt.constPool(), brArt.entryMethodName(), abi.plainMethodType()).entryHandle();
 
         MockWorld w = new MockWorld();
-        brMh.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld");
+        brMh.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0);
         assertEquals(77, w.getScore("#res", "s"),
                 "BranchIfCalleeReturned noReturnBlockId MUST preserve prior lastResult=77 across outlined regions!");
 
-        // 14b. Outlined pred.residual_condition MUST mark ctxDim live-in so dim mutation in Region 0 reaches Region 1!
+        // 14b. Outlined pred.residual_condition MUST mark ctxDim live-in so L_LEVEL mutation in Region 0 reaches Region 1!
         RuntimeAbiSpec predSpyAbi = abi.withDomainOwnerClasses(Map.of(BridgeDomain.PREDICATE, DimCapturingPredBridge.class));
         OpDesc residualCondOp = OpDesc.builder("pred.residual_condition", "evalDecodedPredicate")
                 .category(OpDesc.OpCategory.QUERY)
@@ -1312,7 +1310,8 @@ public class ArchV2CodegenTest {
                 .effect(EffectSummary.PURE)
                 .build();
         List<IrOp> dimOps = new ArrayList<>();
-        dimOps.add(new IrOp.WriteState(StateLoc.CTX_DIM, Expr.Const.ofString("minecraft:the_nether"), false, 1));
+        dimOps.add(new IrOp.WriteState(StateLoc.CTX_DIM,
+                new Expr.Query(OpRegistry.RESOLVE_LEVEL, List.of(Expr.Const.ofString("minecraft:the_nether"))), false, 1));
         for (int i = 0; i < 35; i++) {
             dimOps.add(new IrOp.WriteState(
                     new StateLoc.Score(new ScoreSlot(new ScoreHolder.Named("#dpad" + i), "s", true)),
@@ -1334,7 +1333,7 @@ public class ArchV2CodegenTest {
 
         DimCapturingPredBridge.LAST_DIM.set(null);
         MockWorld dw = new MockWorld();
-        dimMh.invoke(new JitExecState(), dw, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld");
+        dimMh.invoke(new JitExecState(), dw, null, 0.0, 64.0, 0.0, 0f, 0f, 0);
         assertEquals("minecraft:the_nether", DimCapturingPredBridge.LAST_DIM.get(),
                 "Outlined pred.residual_condition MUST receive updated ctxDim from Region 0!");
         assertEquals(123, dw.getScore("#res", "s"));
@@ -1376,7 +1375,7 @@ public class ArchV2CodegenTest {
         MethodHandle mh = HiddenClassLoader.defineHidden(
                 art.bytecode(), art.constPool(), art.entryMethodName(), abi.plainMethodType()).entryHandle();
         MockWorld w = new MockWorld();
-        mh.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld");
+        mh.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0);
         assertEquals(30 * 8, w.getScore("#acc", "s"));
 
         // 15b. Oversized predicate with >20 regions exceeding tiny 450B budget!
@@ -1399,9 +1398,9 @@ public class ArchV2CodegenTest {
                 pArt.bytecode(), pArt.constPool(), pArt.entryMethodName(), predCompiler.predicateMethodType()).entryHandle();
         MockWorld pw = new MockWorld();
         for (int i = 0; i < 400; i++) pw.setScore("#q" + i, "s", i);
-        assertTrue((boolean) pmh.invoke(new JitExecState(), pw, null, 0.0, 64.0, 0.0, "minecraft:overworld"));
+        assertTrue((boolean) pmh.invoke(new JitExecState(), pw, null, 0.0, 64.0, 0.0));
         pw.setScore("#q399", "s", -1);
-        assertFalse((boolean) pmh.invoke(new JitExecState(), pw, null, 0.0, 64.0, 0.0, "minecraft:overworld"));
+        assertFalse((boolean) pmh.invoke(new JitExecState(), pw, null, 0.0, 64.0, 0.0));
     }
 
     // ---- 16. P1-2 & needsExceptionSlotFlush precision ----

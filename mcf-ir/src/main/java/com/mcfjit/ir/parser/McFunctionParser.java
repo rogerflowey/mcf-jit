@@ -476,7 +476,7 @@ public final class McFunctionParser {
             ConstPool.Builder pool,
             Map<String, MacroParamSchema.MacroParamType> paramTypes
     ) {
-        return parseCommandMulti(cmd, lineNum, isMacroLine, objKinds, pool, paramTypes, false);
+        return parseCommandMulti(cmd, lineNum, isMacroLine, objKinds, pool, paramTypes, false, false);
     }
 
     private List<IrOp> parseCommandMulti(
@@ -486,7 +486,8 @@ public final class McFunctionParser {
             Map<String, ObjectiveKind> objKinds,
             ConstPool.Builder pool,
             Map<String, MacroParamSchema.MacroParamType> paramTypes,
-            boolean selfGuaranteedNonPlayer
+            boolean selfGuaranteedNonPlayer,
+            boolean insideCaptureResult
     ) {
         String trimmed = cmd.trim();
         if (trimmed.startsWith("/")) trimmed = trimmed.substring(1).trim();
@@ -508,8 +509,8 @@ public final class McFunctionParser {
         try {
             return switch (head) {
                 case "scoreboard" -> parseScoreboard(tokens, trimmed, lineNum, isMacroLine, objKinds, paramTypes);
-                case "execute" -> parseExecute(tokens, trimmed, lineNum, isMacroLine, objKinds, pool, paramTypes, selfGuaranteedNonPlayer);
-                case "data" -> parseData(tokens, trimmed, lineNum, isMacroLine, paramTypes);
+                case "execute" -> parseExecute(tokens, trimmed, lineNum, isMacroLine, objKinds, pool, paramTypes, selfGuaranteedNonPlayer, insideCaptureResult);
+                case "data" -> parseData(tokens, trimmed, lineNum, isMacroLine, paramTypes, insideCaptureResult);
                 case "tp", "teleport" -> parseTeleport(tokens, trimmed, lineNum, isMacroLine, paramTypes);
                 case "rotate" -> parseRotate(tokens, trimmed, lineNum, isMacroLine, paramTypes);
                 case "kill" -> parseKill(tokens, trimmed, lineNum, isMacroLine, paramTypes);
@@ -705,12 +706,14 @@ public final class McFunctionParser {
             Map<String, ObjectiveKind> objKinds,
             ConstPool.Builder pool,
             Map<String, MacroParamSchema.MacroParamType> paramTypes,
-            boolean selfGuaranteedNonPlayer
+            boolean selfGuaranteedNonPlayer,
+            boolean insideCaptureResult
     ) {
         List<ExecuteFrame> frames = new ArrayList<>();
         int i = 1;
         List<IrOp> leafOps = null;
         boolean curSelfNonPlayer = selfGuaranteedNonPlayer;
+        boolean curInsideCapture = insideCaptureResult;
 
         while (i < t.size()) {
             String kw = t.get(i);
@@ -720,7 +723,7 @@ public final class McFunctionParser {
             switch (kw) {
                 case "run" -> {
                     String subCmd = joinTokens(t, i + 1);
-                    leafOps = parseCommandMulti(subCmd, line, isMacroLine, objKinds, pool, paramTypes, curSelfNonPlayer);
+                    leafOps = parseCommandMulti(subCmd, line, isMacroLine, objKinds, pool, paramTypes, curSelfNonPlayer, curInsideCapture);
                     i = t.size();
                 }
                 case "as" -> {
@@ -745,7 +748,7 @@ public final class McFunctionParser {
                     if (containsMacroVar(selRaw)) return List.of(makeFallback(raw, line, isMacroLine));
                     SelectorPlan sel = SelectorPlan.parse(selRaw);
                     if (sel.isSelfOnly()) {
-                        Expr selfDim = new Expr.Query(OpRegistry.ENTITY_DIMENSION_ID,
+                        Expr selfLvl = new Expr.Query(OpRegistry.ENTITY_LEVEL,
                                 List.of(new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY)));
                         frames.add(body -> wrapCtxWrites(
                                 List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z, StateLoc.CTX_YAW, StateLoc.CTX_PITCH, StateLoc.CTX_DIM),
@@ -755,12 +758,12 @@ public final class McFunctionParser {
                                         new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Z), ValueType.DOUBLE),
                                         new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.ROT_YAW), ValueType.FLOAT),
                                         new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.ROT_PITCH), ValueType.FLOAT),
-                                        selfDim
+                                        selfLvl
                                 ), body, line));
                     } else if (sel.isSingleEntity()) {
                         int eLocal = localSeq.getAndIncrement();
                         EntityRef eRef = new EntityRef.EntityLocal(eLocal, false);
-                        Expr entDim = new Expr.Query(OpRegistry.ENTITY_DIMENSION_ID,
+                        Expr entLvl = new Expr.Query(OpRegistry.ENTITY_LEVEL,
                                 List.of(new Expr.Load(new StateLoc.Local(eLocal, ValueType.ENTITY), ValueType.ENTITY)));
                         frames.add(body -> {
                             Region guardedBody = wrapCtxWrites(
@@ -771,7 +774,7 @@ public final class McFunctionParser {
                                             new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Z), ValueType.DOUBLE),
                                             new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_YAW), ValueType.FLOAT),
                                             new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_PITCH), ValueType.FLOAT),
-                                            entDim
+                                            entLvl
                                     ), body, line);
                             IrOp resolve = new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY,
                                     List.of(Expr.Const.ofObj(new EntityRef.SingleSelector(sel))), eLocal, line);
@@ -783,7 +786,7 @@ public final class McFunctionParser {
                     } else {
                         int elemLocal = localSeq.getAndIncrement();
                         EntityRef eRef = new EntityRef.EntityLocal(elemLocal, false);
-                        Expr entDim = new Expr.Query(OpRegistry.ENTITY_DIMENSION_ID,
+                        Expr entLvl = new Expr.Query(OpRegistry.ENTITY_LEVEL,
                                 List.of(new Expr.Load(new StateLoc.Local(elemLocal, ValueType.ENTITY), ValueType.ENTITY)));
                         frames.add(body -> {
                             Region iterBody = wrapCtxWrites(
@@ -794,7 +797,7 @@ public final class McFunctionParser {
                                             new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Z), ValueType.DOUBLE),
                                             new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_YAW), ValueType.FLOAT),
                                             new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_PITCH), ValueType.FLOAT),
-                                            entDim
+                                            entLvl
                                     ), body, line);
                             return Region.of(new IrOp.ForEachEntity(sel, null, elemLocal, iterBody, line));
                         });
@@ -1061,24 +1064,32 @@ public final class McFunctionParser {
                     if (containsMacroVar(dimRaw)) return List.of(makeFallback(raw, line, isMacroLine));
                     ResourceId dim = ResourceId.parse(dimRaw);
                     String targetDimStr = dim.toString();
+                    int levelLocal = localSeq.getAndIncrement();
                     int scaleLocal = localSeq.getAndIncrement();
                     frames.add(body -> {
+                        StateLoc.Local lvlLoc = new StateLoc.Local(levelLocal, ValueType.LEVEL);
+                        StateLoc.Local scaleLoc = new StateLoc.Local(scaleLocal, ValueType.DOUBLE);
+                        Expr lvlLoad = new Expr.Load(lvlLoc, ValueType.LEVEL);
+                        Expr scaleLoad = new Expr.Load(scaleLoc, ValueType.DOUBLE);
+                        IrOp resolveLvl = new IrOp.WriteState(
+                                lvlLoc,
+                                new Expr.Query(OpRegistry.RESOLVE_LEVEL, List.of(Expr.Const.ofString(targetDimStr))),
+                                false, line);
                         Expr scaleExpr = new Expr.Query(OpRegistry.DIM_COORD_SCALE,
-                                List.of(new Expr.Load(StateLoc.CTX_DIM, ValueType.STRING), Expr.Const.ofString(targetDimStr)));
-                        IrOp computeScale = new IrOp.WriteState(
-                                new StateLoc.Local(scaleLocal, ValueType.DOUBLE), scaleExpr, false, line);
-                        Expr scaleLoad = new Expr.Load(new StateLoc.Local(scaleLocal, ValueType.DOUBLE), ValueType.DOUBLE);
+                                List.of(new Expr.Load(StateLoc.CTX_DIM, ValueType.LEVEL), lvlLoad));
+                        IrOp computeScale = new IrOp.WriteState(scaleLoc, scaleExpr, false, line);
                         Region wrapped = wrapCtxWrites(
                                 List.of(StateLoc.CTX_DIM, StateLoc.CTX_X, StateLoc.CTX_Z),
                                 List.of(
-                                        Expr.Const.ofString(targetDimStr),
+                                        lvlLoad,
                                         Expr.mul(new Expr.Load(StateLoc.CTX_X, ValueType.DOUBLE), scaleLoad, ValueType.DOUBLE),
                                         Expr.mul(new Expr.Load(StateLoc.CTX_Z, ValueType.DOUBLE), scaleLoad, ValueType.DOUBLE)
                                 ), body, line);
-                        List<IrOp> all = new ArrayList<>(1 + wrapped.ops().size());
-                        all.add(computeScale);
-                        all.addAll(wrapped.ops());
-                        return new Region(all);
+                        List<IrOp> guarded = new ArrayList<>(1 + wrapped.ops().size());
+                        guarded.add(computeScale);
+                        guarded.addAll(wrapped.ops());
+                        Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL, lvlLoad, ValueType.BOOL);
+                        return Region.of(resolveLvl, new IrOp.If(notNull, new Region(guarded), Region.EMPTY, false, line));
                     });
                     i++;
                 }
@@ -1287,7 +1298,8 @@ public final class McFunctionParser {
                             String dimRaw = t.get(++i);
                             if (containsMacroVar(dimRaw)) return List.of(makeFallback(raw, line, isMacroLine));
                             ResourceId dim = ResourceId.parse(dimRaw);
-                            cond = Expr.eq(new Expr.Load(StateLoc.CTX_DIM, ValueType.STRING), Expr.Const.ofString(dim.toString()));
+                            cond = new Expr.Query(OpRegistry.LEVEL_MATCHES_DIM,
+                                    List.of(new Expr.Load(StateLoc.CTX_DIM, ValueType.LEVEL), Expr.Const.ofString(dim.toString())));
                             i++;
                         }
                         // === VANILLA COMMAND COVERAGE: execute if/unless biome & blocks ===
@@ -1427,6 +1439,7 @@ public final class McFunctionParser {
                     final StateLoc fSink = sink;
                     final NumericType fNum = numType;
                     final double fScale = scale;
+                    curInsideCapture = true;
                     frames.add(body -> Region.of(new IrOp.CaptureResult(mode, fSink, fNum, fScale, body, line)));
                 }
                 default -> {
@@ -1530,7 +1543,8 @@ public final class McFunctionParser {
             String raw,
             int line,
             boolean isMacroLine,
-            Map<String, MacroParamSchema.MacroParamType> paramTypes
+            Map<String, MacroParamSchema.MacroParamType> paramTypes,
+            boolean insideCaptureResult
     ) {
         if (t.size() < 4) return List.of(makeFallback(raw, line, isMacroLine));
         String action = t.get(1);
@@ -1611,7 +1625,7 @@ public final class McFunctionParser {
                     // Group 1 fix: `data modify entity <target> {} merge value <compound>` === `data merge entity`!
                     if (t.get(4).equals("{}") && t.get(5).equals("merge") && t.get(6).equals("value") && t.size() >= 8) {
                         NbtValueExpr parsed = parseNbtValueExpr(joinTokens(t, 7), isMacroLine, paramTypes);
-                        List<IrOp> writes = liftEntityMergeCompound(ref, parsed, line);
+                        List<IrOp> writes = liftEntityMergeCompound(ref, parsed, line, insideCaptureResult);
                         if (writes != null && !writes.isEmpty()) yield writes;
                         yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_MODIFY,
                                 List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(CompiledPath.ROOT),
@@ -1665,7 +1679,7 @@ public final class McFunctionParser {
                 case "merge" -> {
                     String snbt = joinTokens(t, 4);
                     NbtValueExpr parsed = parseNbtValueExpr(snbt, isMacroLine, paramTypes);
-                    List<IrOp> writes = liftEntityMergeCompound(ref, parsed, line);
+                    List<IrOp> writes = liftEntityMergeCompound(ref, parsed, line, insideCaptureResult);
                     if (writes != null && !writes.isEmpty()) yield writes;
                     yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_MODIFY,
                             List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(CompiledPath.ROOT),
@@ -1737,7 +1751,7 @@ public final class McFunctionParser {
                 -1, line);
     }
 
-    private List<IrOp> liftEntityMergeCompound(EntityRef ref, NbtValueExpr expr, int line) {
+    private List<IrOp> liftEntityMergeCompound(EntityRef ref, NbtValueExpr expr, int line, boolean insideCaptureResult) {
         List<Map.Entry<EntityFieldId, Expr>> pairs = new ArrayList<>();
         if (expr instanceof NbtValueExpr.Literal lit && lit.value() instanceof NbtValue.NbtCompound cmp) {
             NbtValue.NbtCompound residual = new NbtValue.NbtCompound();
@@ -1782,6 +1796,16 @@ public final class McFunctionParser {
             return null;
         }
         if (pairs.isEmpty()) return null;
+        if (insideCaptureResult) {
+            // Inside `execute store` / `return run`, multi-field merge must stay a single ENTITY_DATA_MODIFY(MERGE)
+            // so exactly ONE StoreCommit fires with exact Vanilla "any field changed?" semantics!
+            if (pairs.size() > 1) return null;
+            var sole = pairs.get(0);
+            return List.of(
+                    new IrOp.WriteState(new StateLoc.EntityField(ref, sole.getKey()), sole.getValue(), true, line),
+                    new IrOp.Intrinsic(OpRegistry.ENTITY_SYNC, List.of(Expr.Const.ofObj(ref)), -1, line)
+            );
+        }
 
         // If target is non-self (e.g. @n[type=shulker] or $(bone0)), resolve entity ONCE into a local!
         if (!(ref instanceof EntityRef.Self)) {
@@ -1940,12 +1964,12 @@ public final class McFunctionParser {
             ref = EntityRef.SELF;
             pos = parseCoord(t.get(1), t.get(2), t.get(3), paramTypes);
         } else if (t.size() == 5) {
-            if (containsMacroVar(t.get(1))) return List.of(makeFallback(raw, line, isMacroLine));
-            ref = EntityRef.fromSelector(SelectorPlan.parse(t.get(1)));
+            ref = parseEntityRefToken(t.get(1), paramTypes);
+            if (ref == null) return List.of(makeFallback(raw, line, isMacroLine));
             pos = parseCoord(t.get(2), t.get(3), t.get(4), paramTypes);
         } else if (t.size() == 7) {
-            if (containsMacroVar(t.get(1))) return List.of(makeFallback(raw, line, isMacroLine));
-            ref = EntityRef.fromSelector(SelectorPlan.parse(t.get(1)));
+            ref = parseEntityRefToken(t.get(1), paramTypes);
+            if (ref == null) return List.of(makeFallback(raw, line, isMacroLine));
             pos = parseCoord(t.get(2), t.get(3), t.get(4), paramTypes);
             rot = parseRot(t.get(5), t.get(6), paramTypes);
         } else {
@@ -2201,7 +2225,7 @@ public final class McFunctionParser {
         }
         if (arg.equals("run")) {
             String sub = joinTokens(t, 2);
-            List<IrOp> inner = parseCommandMulti(sub, line, isMacroLine, objKinds, pool, paramTypes);
+            List<IrOp> inner = parseCommandMulti(sub, line, isMacroLine, objKinds, pool, paramTypes, false, true);
             return List.of(new IrOp.Return(null, false, true, new Region(inner), line));
         }
         if (arg.startsWith("$(") && arg.endsWith(")")) {

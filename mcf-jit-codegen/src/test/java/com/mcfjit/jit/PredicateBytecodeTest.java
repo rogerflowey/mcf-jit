@@ -46,7 +46,8 @@ class PredicateBytecodeTest {
                 art.bytecode(), art.constPool(), art.entryMethodName(), compiler.predicateMethodType());
         MethodHandle mh = loaded.entryHandle();
         JitExecState st = new JitExecState();
-        return (boolean) mh.invoke(st, world, entity, x, y, z, dim);
+        MockWorld level = (dim == null || dim.equals(world.dimensionId())) ? world : world.inDimension(dim);
+        return (boolean) mh.invoke(st, level, entity, x, y, z);
     }
 
     @Test

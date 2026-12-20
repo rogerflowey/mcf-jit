@@ -5,7 +5,9 @@ import com.mcfjit.runtime.ExecOutcome;
 import net.minecraft.commands.CommandResultCallback;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.ExecutionCommandSource;
+import net.minecraft.commands.execution.ExecutionContext;
 import net.minecraft.commands.execution.ExecutionControl;
+import net.minecraft.commands.execution.Frame;
 import net.minecraft.commands.execution.tasks.CallFunction;
 import net.minecraft.commands.functions.CommandFunction;
 import net.minecraft.commands.functions.InstantiatedFunction;
@@ -39,39 +41,56 @@ public abstract class MixinFunctionCommand {
     ) {
         if (!(source instanceof CommandSourceStack css)) return;
         if (control.tracer() != null) return;
-        if (css.getServer() == null) return;
 
-        ServerJitManager mgr = ServerJitManager.getOrCreate(css.getServer());
+        ServerJitManager mgr = ServerJitManager.getIfPresent(css.getServer());
+        if (mgr == null || !mgr.isEnabled()) return;
+
         CommandFunction<CommandSourceStack> mcFn = (CommandFunction<CommandSourceStack>) function;
-        if (mcFn instanceof MacroFunction<?>
-                && (arguments == null || !ServerJitManager.hasAllRequiredMacroParams(mcFn, arguments))) {
-            return;
-        }
+        // Plain function invoked with macro args (`function demo:plain {a:1}`) is NOT a macro call!
         boolean isMacroCall = (arguments != null) && (mcFn instanceof MacroFunction<?>);
-        if (!mgr.canInterceptFunctionCommand(mcFn, isMacroCall)) {
-            return;
-        }
+
+        // Pre-validates macro args, filters cold 1-shot calls, & checks safe stack-depth BEFORE cancelling Vanilla
+        ServerJitManager.PreparedCall prepared = mgr.prepareFunctionCommandCall(mcFn, isMacroCall, arguments);
+        if (prepared == null) return;
 
         ExecutionControl<CommandSourceStack> cssControl = (ExecutionControl<CommandSourceStack>) control;
         cssControl.queueNext((execCtx, frame) -> {
-            ExecOutcome outcome = mgr.tryExecuteEntry(
-                    mcFn, css, isMacroCall ? arguments : null, returnValueConsumer, isReturn ? frame : null, execCtx);
-            if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
-                if (!ServerJitManager.hasAllRequiredMacroParams(mcFn, arguments)) {
-                    if (returnValueConsumer != null) returnValueConsumer.onFailure();
-                    return;
-                }
-                try {
-                    InstantiatedFunction<CommandSourceStack> inst = mcFn.instantiate(arguments);
-                    new CallFunction<>(inst, returnValueConsumer, isReturn).execute(css, execCtx, frame);
-                } catch (VirtualMachineError vme) {
-                    throw vme;
-                } catch (Throwable ignored) {
-                    if (returnValueConsumer != null) returnValueConsumer.onFailure();
-                }
+            if (execCtx.tracer() != null) {
+                fallbackVanillaCall(mcFn, arguments, css, execCtx, frame, returnValueConsumer, isReturn);
+                return;
             }
+            ExecOutcome outcome = mgr.executePreparedCall(
+                    prepared, css, arguments, returnValueConsumer,
+                    isReturn ? frame : null, execCtx, true);
+            if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
+                fallbackVanillaCall(mcFn, arguments, css, execCtx, frame, returnValueConsumer, isReturn);
+            }
+            // On MID_EXEC_FAILED: slot & callsite are already invalidated; NEVER re-execute in Vanilla!
         });
         ci.cancel();
+    }
+
+    private static void fallbackVanillaCall(
+            CommandFunction<CommandSourceStack> mcFn,
+            CompoundTag arguments,
+            CommandSourceStack css,
+            ExecutionContext<CommandSourceStack> execCtx,
+            Frame frame,
+            CommandResultCallback returnValueConsumer,
+            boolean isReturn
+    ) {
+        if (!ServerJitManager.hasAllRequiredMacroParams(mcFn, arguments)) {
+            if (returnValueConsumer != null) returnValueConsumer.onFailure();
+            return;
+        }
+        try {
+            InstantiatedFunction<CommandSourceStack> inst = mcFn.instantiate(arguments);
+            new CallFunction<>(inst, returnValueConsumer, isReturn).execute(css, execCtx, frame);
+        } catch (VirtualMachineError vme) {
+            throw vme;
+        } catch (Throwable ignored) {
+            if (returnValueConsumer != null) returnValueConsumer.onFailure();
+        }
     }
     //? } else {
     //@SuppressWarnings("unchecked")
@@ -89,40 +108,58 @@ public abstract class MixinFunctionCommand {
     //) {
     //    if (!(source instanceof CommandSourceStack css)) return;
     //    if (control.tracer() != null) return;
-    //    if (css.getServer() == null) return;
     //
-    //    ServerJitManager mgr = ServerJitManager.getOrCreate(css.getServer());
+    //    ServerJitManager mgr = ServerJitManager.getIfPresent(css.getServer());
+    //    if (mgr == null || !mgr.isEnabled()) return;
+    //
     //    CommandFunction<CommandSourceStack> mcFn = (CommandFunction<CommandSourceStack>) function;
-    //    if (mcFn instanceof MacroFunction<?>
-    //            && (arguments == null || !ServerJitManager.hasAllRequiredMacroParams(mcFn, arguments))) {
-    //        return;
-    //    }
+    //    // Plain function invoked with macro args (`function demo:plain {a:1}`) is NOT a macro call!
     //    boolean isMacroCall = (arguments != null) && (mcFn instanceof MacroFunction<?>);
-    //    if (!mgr.canInterceptFunctionCommand(mcFn, isMacroCall)) {
-    //        return;
-    //    }
+    //
+    //    // Pre-validates macro args, filters cold 1-shot calls, & checks safe stack-depth BEFORE cancelling Vanilla
+    //    ServerJitManager.PreparedCall prepared = mgr.prepareFunctionCommandCall(mcFn, isMacroCall, arguments);
+    //    if (prepared == null) return;
     //
     //    final CommandDispatcher<CommandSourceStack> cssDispatcher = (CommandDispatcher<CommandSourceStack>) dispatcher;
     //    ExecutionControl<CommandSourceStack> cssControl = (ExecutionControl<CommandSourceStack>) control;
     //    cssControl.queueNext((execCtx, frame) -> {
-    //        ExecOutcome outcome = mgr.tryExecuteEntry(
-    //                mcFn, css, isMacroCall ? arguments : null, returnValueConsumer, isReturn ? frame : null, execCtx);
-    //        if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
-    //            if (!ServerJitManager.hasAllRequiredMacroParams(mcFn, arguments)) {
-    //                if (returnValueConsumer != null) returnValueConsumer.onFailure();
-    //                return;
-    //            }
-    //            try {
-    //                InstantiatedFunction<CommandSourceStack> inst = mcFn.instantiate(arguments, cssDispatcher);
-    //                new CallFunction<>(inst, returnValueConsumer, isReturn).execute(css, execCtx, frame);
-    //            } catch (VirtualMachineError vme) {
-    //                throw vme;
-    //            } catch (Throwable ignored) {
-    //                if (returnValueConsumer != null) returnValueConsumer.onFailure();
-    //            }
+    //        if (execCtx.tracer() != null) {
+    //            fallbackVanillaCall(mcFn, arguments, css, cssDispatcher, execCtx, frame, returnValueConsumer, isReturn);
+    //            return;
     //        }
+    //        ExecOutcome outcome = mgr.executePreparedCall(
+    //                prepared, css, arguments, returnValueConsumer,
+    //                isReturn ? frame : null, execCtx, true);
+    //        if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
+    //            fallbackVanillaCall(mcFn, arguments, css, cssDispatcher, execCtx, frame, returnValueConsumer, isReturn);
+    //        }
+    //        // On MID_EXEC_FAILED: slot & callsite are already invalidated; NEVER re-execute in Vanilla!
     //    });
     //    ci.cancel();
+    //}
+    //
+    //private static void fallbackVanillaCall(
+    //        CommandFunction<CommandSourceStack> mcFn,
+    //        CompoundTag arguments,
+    //        CommandSourceStack css,
+    //        CommandDispatcher<CommandSourceStack> cssDispatcher,
+    //        ExecutionContext<CommandSourceStack> execCtx,
+    //        Frame frame,
+    //        CommandResultCallback returnValueConsumer,
+    //        boolean isReturn
+    //) {
+    //    if (!ServerJitManager.hasAllRequiredMacroParams(mcFn, arguments)) {
+    //        if (returnValueConsumer != null) returnValueConsumer.onFailure();
+    //        return;
+    //    }
+    //    try {
+    //        InstantiatedFunction<CommandSourceStack> inst = mcFn.instantiate(arguments, cssDispatcher);
+    //        new CallFunction<>(inst, returnValueConsumer, isReturn).execute(css, execCtx, frame);
+    //    } catch (VirtualMachineError vme) {
+    //        throw vme;
+    //    } catch (Throwable ignored) {
+    //        if (returnValueConsumer != null) returnValueConsumer.onFailure();
+    //    }
     //}
     //? }
 }

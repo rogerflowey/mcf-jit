@@ -19,6 +19,7 @@ import com.mcfjit.runtime.ExecOutcome;
 import com.mcfjit.runtime.LazyFunctionProvider;
 import com.mcfjit.runtime.RuntimeConfig;
 import com.mcfjit.runtime.TieredCallSiteRuntime;
+import com.mojang.brigadier.StringReader;
 import com.mojang.serialization.JsonOps;
 import net.minecraft.commands.CommandResultCallback;
 import net.minecraft.commands.CommandSourceStack;
@@ -56,6 +57,7 @@ import java.lang.invoke.MutableCallSite;
 import java.lang.reflect.Field;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -139,13 +141,19 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
 
     public record CompiledSlotSummary(ResourceId id, boolean isMacro, long invocations) {}
 
+    /** Lightweight pre-validated handle returned by {@link #prepareFunctionCommandCall} for {@code MixinFunctionCommand}. */
+    public record PreparedCall(
+            ResourceId fnId,
+            boolean isMacro,
+            @Nullable Object[] preparedMacroArgs
+    ) {}
+
     /** Immutable per-reload datapack generation snapshot (all caches strictly bounded LRU). */
     private record ServerGeneration(
             long generationId,
             @Nullable ServerFunctionLibrary library,
             Map<Identifier, List<String>> rawSources,
-            BoundedReadCache<ResourceId, IrFunction> rawIrCache,
-            ConcurrentHashMap<String, Set<ResourceId>> rawIrDummyDeps,
+            BoundedReadCache<ResourceId, Optional<IrFunction>> rawIrCache,
             BoundedReadCache<ResourceId, List<MacroParamSchema>> macroParamSchemas,
             BoundedReadCache<String, PolymorphicMacroCache<?>> polyMacroCaches,
             @Nullable HolderGetter.Provider reloadableRegistries,
@@ -160,7 +168,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     /**
      * Per-generation cache of MC 26.4+ immutable {@code ParseContext} instances, avoiding the
      * expensive {@code reloadableRegistries().lookup().filterFeatures(...)} registry rebuild on
-     * every {@code invokeTemplateAction} / {@code PolymorphicMacroCache} dispatch.
+     * every {@code invokeTemplateAction} / {@code PolymorphicMacroCache} / command / item-predicate parse.
      */
     private static final class ParseContextCache {
         private final BoundedReadCache<ParseContextKey, Object> map = new BoundedReadCache<>(64);
@@ -177,7 +185,10 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 return cached;
             }
             ParseContextKey key = new ParseContextKey(perms, features);
-            Object resolved = map.computeIfAbsent(key, k -> net.minecraft.commands.ParseContext.of(css));
+            Object resolved = map.get(key);
+            if (resolved == null) {
+                resolved = map.computeIfAbsent(key, k -> net.minecraft.commands.ParseContext.of(css));
+            }
             lastPerms = perms;
             lastFeatures = features;
             lastCtx = resolved;
@@ -255,6 +266,13 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     }
 
     @Nullable
+    static ServerJitManager forRuntime(@Nullable TieredCallSiteRuntime<?, ?> rt) {
+        if (rt == null) return null;
+        ServerJitManager mgr = BY_RUNTIME.get(rt);
+        return (mgr != null && !mgr.isClosed()) ? mgr : null;
+    }
+
+    @Nullable
     static ServerJitManager resolveFromState(@Nullable JitExecState state, @Nullable ServerLevel level) {
         if (state != null) {
             if (state.runtimeHost instanceof ServerJitManager mgr && !mgr.isClosed()) {
@@ -294,7 +312,11 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 mgr.close();
             }
             FunctionSourceCapture.clear();
-            Mc12111RuntimeOps.clearCaches();
+            ServerRuntimeCaches.clearHeadlessCaches();
+            PredicateRuntimeBridge.clearThreadLocals();
+            BlockRuntimeOps.clearThreadLocals();
+            EntityRuntimeOps.clearThreadLocals();
+            NbtRuntimeOps.clearThreadLocals();
             return;
         }
 
@@ -311,22 +333,25 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             detached.close();
         }
         FunctionSourceCapture.clear();
-        Mc12111RuntimeOps.clearCaches();
+        PredicateRuntimeBridge.clearThreadLocals();
+        BlockRuntimeOps.clearThreadLocals();
+        EntityRuntimeOps.clearThreadLocals();
+        NbtRuntimeOps.clearThreadLocals();
     }
 
     // ---- Instance Fields (100% Server-Scoped!) ----
 
     @Nullable
     private final MinecraftServer server;
+    private final ServerRuntimeCaches caches = new ServerRuntimeCaches();
     private final TieredCallSiteRuntime<ServerLevel, Entity> runtime;
     private final McfJitPredicateFastPathProvider predicateFastPathProvider;
-    private final PredicateRuntimeBridge.ServerPredicateCaches predicateCaches =
-            PredicateRuntimeBridge.createServerCaches();
-    private final SelectorRuntimeOps.ServerSelectorCaches selectorCaches =
-            SelectorRuntimeOps.createServerCaches();
     private final AtomicLong generationSeq = new AtomicLong(1);
     private volatile ServerGeneration activeGeneration;
 
+    // Bounded warmup trackers for MixinFunctionCommand cold 1-shot filtering (avoids creating slots for cold functions)
+    private final BoundedReadCache<ResourceId, AtomicInteger> plainCmdWarmup = new BoundedReadCache<>(4096);
+    private final BoundedReadCache<ResourceId, AtomicInteger> macroCmdWarmup = new BoundedReadCache<>(4096);
     private final Set<SlotKey> compiledSlotKeys = ConcurrentHashMap.newKeySet();
     private final ThreadLocal<ArrayDeque<ActiveFrame>> activeStack = ThreadLocal.withInitial(ArrayDeque::new);
 
@@ -337,6 +362,10 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     private final AtomicLong opaqueFallbackCount = new AtomicLong(0);
     private final AtomicLong macroTemplateFastDispatches = new AtomicLong(0);
     private final AtomicLong objectiveSnapshotCount = new AtomicLong(0);
+    private final AtomicLong objectiveSnapshotEpoch = new AtomicLong(0);
+    private volatile CachedObjectiveSnapshot cachedObjectiveSnapshot;
+
+    private record CachedObjectiveSnapshot(long epoch, Object scoreboard, int objectiveCount, Map<String, ObjectiveKind> kinds) {}
 
     private ServerJitManager(@Nullable MinecraftServer server) {
         this.server = server;
@@ -349,9 +378,9 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 .constPoolLinker(entry -> {
                     Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
                     if (linked != entry) return linked;
-                    linked = SelectorRuntimeOps.linkConstPoolEntry(this.selectorCaches, entry);
+                    linked = SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry);
                     if (linked != entry) return linked;
-                    return EntityRuntimeOps.linkConstPoolEntry(entry);
+                    return EntityRuntimeOps.linkConstPoolEntry(this.caches, entry);
                 })
                 .build();
 
@@ -429,7 +458,6 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         return new ServerGeneration(
                 genId, null, Map.of(),
                 new BoundedReadCache<>(2048),
-                new ConcurrentHashMap<>(),
                 new BoundedReadCache<>(1024),
                 new BoundedReadCache<>(512),
                 null, null,
@@ -443,9 +471,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     @Nullable public MinecraftServer server() { return server; }
     @Nullable public ServerFunctionLibrary library() { return activeGeneration.library(); }
     public TieredCallSiteRuntime<ServerLevel, Entity> runtime() { return runtime; }
+    ServerRuntimeCaches caches() { return caches; }
     public McfJitPredicateFastPathProvider predicateFastPathProvider() { return predicateFastPathProvider; }
-    PredicateRuntimeBridge.ServerPredicateCaches predicateCaches() { return predicateCaches; }
-    SelectorRuntimeOps.ServerSelectorCaches selectorCaches() { return selectorCaches; }
 
     public boolean isEnabled() { return runtime.isEnabled(); }
     public boolean isClosed() { return runtime.isClosed(); }
@@ -502,7 +529,6 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         ServerGeneration newGen = new ServerGeneration(
                 nextGenId, newLibrary, snappedSources,
                 new BoundedReadCache<>(2048),
-                new ConcurrentHashMap<>(),
                 new BoundedReadCache<>(1024),
                 new BoundedReadCache<>(512),
                 regLookup, predOps,
@@ -511,11 +537,12 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 new ParseContextCache());
 
         this.activeGeneration = newGen;
+        invalidateObjectiveSnapshotCache();
         this.runtime.reload(new Mc26LazyFunctionProvider(this, newGen));
+        this.plainCmdWarmup.clear();
+        this.macroCmdWarmup.clear();
+        this.caches.clearOnReload();
         this.predicateFastPathProvider.clearCaches();
-        this.predicateCaches.clear();
-        this.selectorCaches.clear();
-        Mc12111RuntimeOps.clearCaches();
     }
 
     /**
@@ -528,42 +555,53 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     /**
      * ADR-3 #6 fine-grained runtime assumption deoptimization triggered by {@code MixinServerScoreboard}
      * whenever an objective is removed or a non-dummy objective is added.
+     * {@code rawIrCache} is 100% scoreboard-independent (lifted with neutral {@code Map.of()}), so it
+     * never needs eviction on scoreboard mutations and can never be poisoned by in-flight lifts.
      * When {@code objectiveName != null}, invalidates ONLY functions that actually assumed
      * {@code objectiveName} was {@link ObjectiveKind#DUMMY}.
      */
     public void invalidateScoreboardAssumptions(@Nullable String objectiveName, String reason) {
         if (isClosed()) return;
-        ServerGeneration gen = this.activeGeneration;
-        ScoreRuntimeOps.clearCaches();
+        invalidateObjectiveSnapshotCache();
+        this.caches.clearScoreCache();
         if (objectiveName == null || objectiveName.isEmpty()) {
-            gen.rawIrCache().clear();
-            gen.rawIrDummyDeps().clear();
-            this.runtime.invalidateAssumption(reason);
+            this.caches.clearPredicateCaches();
             this.predicateFastPathProvider.clearCaches();
+            this.plainCmdWarmup.clear();
+            this.macroCmdWarmup.clear();
+            this.runtime.invalidateAssumption(reason);
             return;
         }
-        Set<ResourceId> affectedRaw = gen.rawIrDummyDeps().remove(objectiveName);
-        if (affectedRaw != null) {
-            for (ResourceId fnId : affectedRaw) {
-                gen.rawIrCache().remove(fnId);
-            }
-        }
         this.runtime.invalidateObjectiveAssumption(objectiveName, reason);
+    }
+
+    /**
+     * Invalidates ONLY the cached immutable {@code Map<String, ObjectiveKind>} snapshot
+     * (e.g. when a new {@code DUMMY} objective is added) without triggering any deopt!
+     */
+    public void invalidateObjectiveSnapshotCache() {
+        objectiveSnapshotEpoch.incrementAndGet();
+        cachedObjectiveSnapshot = null;
     }
 
     @Override
     public void close() {
         BY_RUNTIME.remove(this.runtime, this);
         this.runtime.close();
+        invalidateObjectiveSnapshotCache();
+        this.plainCmdWarmup.clear();
+        this.macroCmdWarmup.clear();
         this.compiledSlotKeys.clear();
+        this.caches.clearAll();
         this.predicateFastPathProvider.clearCaches();
-        this.predicateCaches.clear();
-        this.selectorCaches.clear();
-        this.activeStack.get().clear();
+        ArrayDeque<ActiveFrame> stack = this.activeStack.get();
+        if (stack != null) {
+            stack.clear();
+        }
+        this.activeStack.remove();
         ServerGeneration gen = this.activeGeneration;
         if (gen != null) {
             gen.rawIrCache().clear();
-            gen.rawIrDummyDeps().clear();
             gen.macroParamSchemas().clear();
             gen.polyMacroCaches().clear();
             gen.predicateCache().clear();
@@ -610,6 +648,10 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             @Nullable CommandSourceStack source
     ) {
         if (function == null || source == null) return false;
+        if (function instanceof MacroFunction<?>) {
+            // Vanilla ServerFunctionManager.execute calls instantiate(null) which throws for macros.
+            return false;
+        }
         MinecraftServer effectiveServer = server != null ? server : source.getServer();
         if (effectiveServer == null) return false;
 
@@ -634,7 +676,198 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     }
 
     /**
-     * Fast pre-check used by {@code MixinFunctionCommand} before wrapping a call into a queue action.
+     * Pre-cancellation gate invoked by {@code MixinFunctionCommand.instantiateAndQueueFunctions}
+     * (P0-11 &amp; MC26-H3).
+     * <p>
+     * Validates macro arguments strictly BEFORE cancelling Vanilla so missing/invalid args throw
+     * exact Vanilla {@code FunctionInstantiationException} / {@code CommandSyntaxException}, and
+     * filters cold 1-shot functions via bounded warmup counters so cold calls run directly in
+     * Vanilla without cancelling, allocating lambdas, or creating {@code MutableCallSite} slots!
+     */
+    @Nullable
+    public PreparedCall prepareFunctionCommandCall(
+            CommandFunction<CommandSourceStack> mcFn,
+            boolean isMacroCall,
+            @Nullable CompoundTag arguments
+    ) {
+        if (!isEnabled() || isClosed() || mcFn == null || isAtSafeStackDepthCap()) {
+            return null;
+        }
+        totalEntryInvocations.incrementAndGet();
+        ResourceId fnId = toResourceId(mcFn.id());
+
+        TieredCallSiteRuntime.Tier cur = runtime.tierOf(fnId, isMacroCall);
+        if (cur == TieredCallSiteRuntime.Tier.FAILED_FALLBACK
+                || cur == TieredCallSiteRuntime.Tier.TIER_1_COMPILING) {
+            tier0VanillaInvocations.incrementAndGet();
+            return null;
+        }
+
+        if (isMacroCall && !hasAllRequiredMacroParams(mcFn, arguments)) {
+            return null;
+        }
+
+        if (cur == TieredCallSiteRuntime.Tier.TIER_1_COMPILED
+                || cur == TieredCallSiteRuntime.Tier.TIER_2_SPECIALIZED) {
+            Object[] bound = null;
+            if (isMacroCall) {
+                List<MacroParamSchema> params = runtime.compiledMacroParams(fnId);
+                if (params == null) {
+                    tier0VanillaInvocations.incrementAndGet();
+                    return null;
+                }
+                bound = bindCompoundToMacroArgsStrict(params, arguments);
+                if (bound == null) {
+                    tier0VanillaInvocations.incrementAndGet();
+                    return null;
+                }
+            }
+            return new PreparedCall(fnId, isMacroCall, bound);
+        }
+
+        // Cold TIER_0_FALLBACK: filter 1-shot cold functions cleanly without creating MutableCallSite slots
+        BoundedReadCache<ResourceId, AtomicInteger> warmupCache = isMacroCall ? macroCmdWarmup : plainCmdWarmup;
+        AtomicInteger counter = warmupCache.get(fnId);
+        if (counter == null) {
+            counter = warmupCache.computeIfAbsent(fnId, k -> new AtomicInteger(0));
+        }
+        int count = counter.incrementAndGet();
+        if (count < T1_THRESHOLD) {
+            tier0VanillaInvocations.incrementAndGet();
+            return null;
+        }
+
+        int estOps = Mc26FunctionLifter.estimateClosureCompileCost(
+                mcFn, activeGeneration.rawSources().get(caches.toMcId(fnId)));
+        if (estOps < 0) {
+            tier0VanillaInvocations.incrementAndGet();
+            return null;
+        }
+
+        if (estOps > runtime.asyncCompileOpThreshold()) {
+            // Trigger non-blocking async compilation directly via TieredCallSiteRuntime without cancelling Vanilla!
+            runtime.requestAsyncCompile(fnId, isMacroCall);
+            tier0VanillaInvocations.incrementAndGet();
+            return null;
+        }
+
+        // Small hot function: compile synchronously via TieredCallSiteRuntime
+        try {
+            runtime.compileNow(fnId, isMacroCall);
+        } catch (IllegalStateException compileRejected) {
+            tier0VanillaInvocations.incrementAndGet();
+            return null;
+        }
+        Object[] bound = null;
+        if (isMacroCall) {
+            List<MacroParamSchema> params = runtime.compiledMacroParams(fnId);
+            if (params == null) {
+                tier0VanillaInvocations.incrementAndGet();
+                return null;
+            }
+            bound = bindCompoundToMacroArgsStrict(params, arguments);
+            if (bound == null) {
+                tier0VanillaInvocations.incrementAndGet();
+                return null;
+            }
+        }
+        return new PreparedCall(fnId, isMacroCall, bound);
+    }
+
+    /**
+     * Executes a {@link PreparedCall} queued by {@code MixinFunctionCommand}, aligning entry quota
+     * with Vanilla {@code CallFunction.execute}'s {@code incrementCost()} when {@code deductEntryQuota} is true.
+     */
+    public ExecOutcome executePreparedCall(
+            PreparedCall call,
+            CommandSourceStack source,
+            @Nullable CompoundTag macroArgsTag,
+            @Nullable CommandResultCallback callback,
+            @Nullable Frame returnParentFrame,
+            @Nullable ExecutionContext<?> enclosingContext,
+            boolean deductEntryQuota
+    ) {
+        if (!isEnabled() || isClosed() || call == null || source == null || isAtSafeStackDepthCap()) {
+            return ExecOutcome.PRE_EXEC_FALLBACK;
+        }
+        if (enclosingContext != null && enclosingContext.tracer() != null) {
+            return ExecOutcome.PRE_EXEC_FALLBACK;
+        }
+
+        ResourceId fnId = call.fnId();
+        boolean isMacro = call.isMacro();
+        ServerLevel level = source.getLevel();
+        Entity executor = source.getEntity();
+        Vec3 pos = source.getPosition();
+        Vec2 rot = source.getRotation();
+        int ctxFlags = source.getAnchor() == EntityAnchorArgument.Anchor.EYES
+                ? AnchorKind.EYES.flagBit()
+                : AnchorKind.FEET.flagBit();
+
+        ExecutionContext<?> effectiveCtx = enclosingContext != null
+                ? enclosingContext
+                : currentVanillaExecutionContext();
+        JitExecState state = borrowState(level, source, effectiveCtx);
+        boolean deducted = false;
+        try {
+            if (state.remainingQuota <= 0) {
+                return ExecOutcome.EXECUTED_OK;
+            }
+            if (deductEntryQuota) {
+                state.remainingQuota--;
+                deducted = true;
+            }
+            ExecOutcome outcome;
+            if (isMacro) {
+                Object[] args = call.preparedMacroArgs();
+                if (args == null) {
+                    List<MacroParamSchema> params = resolveMacroParamSchema(fnId, false);
+                    if (params != null) {
+                        args = bindCompoundToMacroArgsStrict(params, macroArgsTag);
+                        if (args == null) {
+                            if (deducted) state.remainingQuota++;
+                            tier0VanillaInvocations.incrementAndGet();
+                            return ExecOutcome.PRE_EXEC_FALLBACK;
+                        }
+                    } else if (runtime.tierOf(fnId, true) != TieredCallSiteRuntime.Tier.TIER_0_FALLBACK) {
+                        if (deducted) state.remainingQuota++;
+                        tier0VanillaInvocations.incrementAndGet();
+                        return ExecOutcome.PRE_EXEC_FALLBACK;
+                    }
+                }
+                outcome = args != null
+                        ? runtime.tryExecuteMacroPrevalidated(fnId, state, level, executor,
+                                pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, args)
+                        : runtime.tryExecuteMacro(fnId, state, level, executor,
+                                pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, null);
+            } else {
+                outcome = runtime.tryExecute(fnId, state, level, executor,
+                        pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags);
+            }
+
+            if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
+                if (deducted) state.remainingQuota++;
+                tier0VanillaInvocations.incrementAndGet();
+                return ExecOutcome.PRE_EXEC_FALLBACK;
+            }
+
+            jitEntryInvocations.incrementAndGet();
+            if (outcome == ExecOutcome.EXECUTED_OK && state.hasReturned) {
+                if (callback != null && callback != CommandResultCallback.EMPTY) {
+                    callback.onResult(state.returnSuccess, state.returnValue);
+                }
+                if (returnParentFrame != null) {
+                    returnParentFrame.discard();
+                }
+            }
+            return outcome;
+        } finally {
+            releaseState(state, effectiveCtx);
+        }
+    }
+
+    /**
+     * Fast pre-check retained for diagnostics/tests.
      * Returns {@code false} if JIT is disabled, stack depth cap is reached, or the slot is already
      * known to be {@code FAILED_FALLBACK} / {@code TIER_1_COMPILING}.
      */
@@ -713,7 +946,6 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         int ctxFlags = source.getAnchor() == EntityAnchorArgument.Anchor.EYES
                 ? AnchorKind.EYES.flagBit()
                 : AnchorKind.FEET.flagBit();
-        String dim = level != null ? level.dimension().identifier().toString() : "minecraft:overworld";
 
         ExecutionContext<?> effectiveCtx = enclosingContext != null
                 ? enclosingContext
@@ -729,11 +961,11 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             ExecOutcome outcome = isMacroCall
                     ? (boundArgs != null
                             ? runtime.tryExecuteMacroPrevalidated(fnId, state, level, executor,
-                                    pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, dim, boundArgs)
+                                    pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, boundArgs)
                             : runtime.tryExecuteMacro(fnId, state, level, executor,
-                                    pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, dim, null))
+                                    pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, null))
                     : runtime.tryExecute(fnId, state, level, executor,
-                            pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, dim);
+                            pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags);
 
             if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
                 // Restore entry quota so Vanilla CallFunction.execute charges it exactly once
@@ -767,10 +999,9 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             @Nullable CompoundTag macroArgsTag
     ) {
-        return tryInvokeFromRuntime(fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, macroArgsTag,
+        return tryInvokeFromRuntime(fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, macroArgsTag,
                 null, null, false, false);
     }
 
@@ -782,13 +1013,12 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             @Nullable CompoundTag macroArgsTag,
             @Nullable String storeHolder,
             @Nullable String storeObj,
             boolean storeSuccessMode
     ) {
-        return tryInvokeFromRuntime(fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, macroArgsTag,
+        return tryInvokeFromRuntime(fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, macroArgsTag,
                 storeHolder, storeObj, storeSuccessMode, false);
     }
 
@@ -800,7 +1030,6 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             @Nullable CompoundTag macroArgsTag,
             @Nullable String storeHolder,
             @Nullable String storeObj,
@@ -877,11 +1106,11 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             outcome = targetIsMacro
                     ? (boundArgs != null
                             ? runtime.tryExecuteMacroPrevalidated(fnId, state, level, executor,
-                                    x, y, z, yaw, pitch, ctxFlags, dim, boundArgs)
+                                    x, y, z, yaw, pitch, ctxFlags, boundArgs)
                             : runtime.tryExecuteMacro(fnId, state, level, executor,
-                                    x, y, z, yaw, pitch, ctxFlags, dim, null))
+                                    x, y, z, yaw, pitch, ctxFlags, null))
                     : runtime.tryExecute(fnId, state, level, executor,
-                            x, y, z, yaw, pitch, ctxFlags, dim);
+                            x, y, z, yaw, pitch, ctxFlags);
         } finally {
             state.callDepth--;
         }
@@ -939,32 +1168,59 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             @Nullable String storeHolder,
             @Nullable String storeObj,
             boolean storeSuccessMode
     ) {
-        if (!isEnabled() || isClosed()) return false;
+        if (!isEnabled() || isClosed() || state == null) return false;
+        if (state.callDepth >= state.safeStackDepth) return false;
         List<ResourceId> targets = resolveTagTargetIds(activeGeneration, tagId);
         if (targets.isEmpty()) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return true;
         }
+        // Vanilla FunctionCommand validates/instantiates all tag members upfront before running entry 0.
+        // If any member is a MacroFunction (called without args), fail before executing anything.
+        ServerFunctionLibrary lib = this.activeGeneration.library();
+        if (lib != null) {
+            for (int i = 0; i < targets.size(); i++) {
+                Optional<CommandFunction<CommandSourceStack>> opt = lib.getFunction(caches.toMcId(targets.get(i)));
+                if (opt.isPresent() && opt.get() instanceof MacroFunction<?>) {
+                    return false;
+                }
+            }
+        }
         boolean savedHasRet = state.hasReturned;
         boolean savedRetSucc = state.returnSuccess;
         int savedRetVal = state.returnValue;
+        boolean anyStarted = false;
         boolean anyRet = false;
         boolean lastSucc = false;
         int lastVal = 0;
         try {
             for (int i = 0; i < targets.size(); i++) {
                 if (state.remainingQuota <= 0) break;
+                ResourceId target = targets.get(i);
                 state.hasReturned = false;
                 state.returnSuccess = false;
                 state.returnValue = 0;
-                MethodHandle targetMh = runtime.dynamicInvoker(targets.get(i), false);
-                targetMh.invoke(state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim);
+                ExecOutcome outcome = tryInvokeFromRuntime(
+                        target, state, level, exec, x, y, z, yaw, pitch, ctxFlags,
+                        null, null, null, false, true);
+                if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
+                    if (!anyStarted) {
+                        return false;
+                    }
+                    state.callDepth++;
+                    try {
+                        CommandDispatchRuntimeOps.queueSingleFunctionOnHeap(
+                                this, target, null, state, level, exec, x, y, z, yaw, pitch, ctxFlags);
+                    } finally {
+                        state.callDepth--;
+                    }
+                }
+                anyStarted = true;
                 if (state.hasReturned) {
                     anyRet = true;
                     lastSucc = state.returnSuccess;
@@ -982,6 +1238,11 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             throw vme;
         } catch (Throwable t) {
             LOGGER.warn("JIT runtime tag-dispatch error in #{}: {}", tagId, t.toString());
+            if (anyStarted) {
+                state.lastSuccess = anyRet && lastSucc;
+                state.lastResult = anyRet ? lastVal : 0;
+                return true;
+            }
             return false;
         } finally {
             state.hasReturned = savedHasRet;
@@ -997,8 +1258,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             Entity exec,
             double x, double y, double z,
             float yaw, float pitch,
-            int ctxFlags,
-            String dim
+            int ctxFlags
     ) {
         ServerFunctionLibrary lib = this.activeGeneration.library();
         if (lib == null) return false;
@@ -1024,7 +1284,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 state.returnSuccess = false;
                 state.returnValue = 0;
                 MethodHandle targetMh = runtime.dynamicInvoker(targets.get(i), false);
-                targetMh.invoke(state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim);
+                targetMh.invoke(state, level, exec, x, y, z, yaw, pitch, ctxFlags);
                 if (state.hasReturned) {
                     matched = (state.returnValue != 0);
                     break;
@@ -1052,7 +1312,6 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             @Nullable CompoundTag macroArgs
     ) {
         List<ResourceId> targets = resolveTagTargetIds(activeGeneration, tagId);
@@ -1080,11 +1339,11 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             state.returnSuccess = false;
             state.returnValue = 0;
             ExecOutcome outcome = tryInvokeFromRuntime(
-                    target, state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim,
+                    target, state, level, exec, x, y, z, yaw, pitch, ctxFlags,
                     macroArgs, null, null, false, true);
             if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
                 boolean instantiated = CommandDispatchRuntimeOps.queueSingleFunctionOnHeap(
-                        this, target, macroArgs, state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim);
+                        this, target, macroArgs, state, level, exec, x, y, z, yaw, pitch, ctxFlags);
                 if (!instantiated) {
                     state.hasReturned = true;
                     state.returnSuccess = false;
@@ -1115,11 +1374,10 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             @Nullable CompoundTag macroArgs
     ) {
         CommandDispatchRuntimeOps.queueSingleFunctionOnHeap(
-                this, fnId, macroArgs, state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim);
+                this, fnId, macroArgs, state, level, exec, x, y, z, yaw, pitch, ctxFlags);
     }
 
     // ---- Tier-0 Fallback Invoker Wired into TieredCallSiteRuntime ----
@@ -1133,7 +1391,6 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             @Nullable Object[] macroArgs
     ) {
         CompoundTag tag = null;
@@ -1150,7 +1407,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 tag = new CompoundTag();
             }
         }
-        runVanillaSubFunction(fnId, state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim, tag);
+        runVanillaSubFunction(fnId, state, level, exec, x, y, z, yaw, pitch, ctxFlags, tag);
     }
 
     // ---- LazyFunctionProvider Wired into TieredCallSiteRuntime (ADR-1 + ADR-8) ----
@@ -1172,8 +1429,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             List<String> fallbackLines = gen.rawSources().get(mcId);
             int est = Mc26FunctionLifter.estimateClosureCompileCost(mcFn, fallbackLines);
             if (est >= 0) return est;
-            IrFunction cached = gen.rawIrCache().get(fnId);
-            return cached != null ? cached.totalOpCount() : -1;
+            Optional<IrFunction> cached = gen.rawIrCache().get(fnId);
+            return (cached != null && cached.isPresent()) ? cached.get().totalOpCount() : -1;
         }
 
         @Override
@@ -1201,7 +1458,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 boolean expectMacro,
                 Map<String, ObjectiveKind> objectiveKinds
         ) {
-            IrFunction rawRoot = mgr.getOrLiftRawIr(gen, rootId, objectiveKinds);
+            IrFunction rawRoot = mgr.getOrLiftRawIr(gen, rootId);
             if (rawRoot == null || rawRoot.kind() == FunctionKind.DYNAMIC_MACRO) {
                 return Optional.empty();
             }
@@ -1216,9 +1473,9 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     }
 
     @Nullable
-    private IrFunction getOrLiftRawIr(ServerGeneration gen, ResourceId fnId, Map<String, ObjectiveKind> objKinds) {
-        IrFunction cached = gen.rawIrCache().get(fnId);
-        if (cached != null) return cached;
+    private IrFunction getOrLiftRawIr(ServerGeneration gen, ResourceId fnId) {
+        Optional<IrFunction> cached = gen.rawIrCache().get(fnId);
+        if (cached != null) return cached.orElse(null);
         Identifier mcId = toIdentifier(fnId);
         CommandFunction<CommandSourceStack> mcFn = gen.library() != null
                 ? gen.library().getFunction(mcId).orElse(null) : null;
@@ -1230,18 +1487,14 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                         ? rid -> resolvePredicateElement(gen, rid)
                         : null;
 
+        // Lift strictly with neutral Map.of() so cached raw IR NEVER bakes transient ScoreSlot.isDummy assumptions!
+        // Authoritative objective kinds live exclusively on each compilation's IrPack snapshot.
         IrFunction lifted = Mc26FunctionLifter.liftCommandFunction(
-                fnId, mcFn, fallbackLines, server, gen.argUnpacker(), objKinds,
+                fnId, mcFn, fallbackLines, server, gen.argUnpacker(), Map.of(),
                 predResolver, gen.polyMacroCaches()::put);
-        if (lifted != null) {
-            gen.rawIrCache().put(fnId, lifted);
-            Set<String> dummyDeps = IrTraversal.collectAssumedDummyObjectives(lifted, null);
-            for (String obj : dummyDeps) {
-                gen.rawIrDummyDeps().computeIfAbsent(obj, k -> ConcurrentHashMap.newKeySet()).add(fnId);
-            }
-            if (lifted.kind() == FunctionKind.STRUCTURED_MACRO && !lifted.params().isEmpty()) {
-                gen.macroParamSchemas().put(fnId, lifted.params());
-            }
+        gen.rawIrCache().put(fnId, Optional.ofNullable(lifted));
+        if (lifted != null && lifted.kind() == FunctionKind.STRUCTURED_MACRO && !lifted.params().isEmpty()) {
+            gen.macroParamSchemas().put(fnId, lifted.params());
         }
         return lifted;
     }
@@ -1301,7 +1554,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                     if (est > 500) {
                         continue;
                     }
-                    IrFunction depIr = getOrLiftRawIr(gen, dep, objKinds);
+                    IrFunction depIr = getOrLiftRawIr(gen, dep);
                     if (depIr != null) {
                         queue.add(depIr);
                     }
@@ -1472,13 +1725,25 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         if (server == null || server.getScoreboard() == null) {
             return Map.of();
         }
-        Map<String, ObjectiveKind> map = new HashMap<>();
+        var sb = server.getScoreboard();
+        Collection<Objective> objs = sb.getObjectives();
+        long epoch = objectiveSnapshotEpoch.get();
+        int count = objs.size();
+        CachedObjectiveSnapshot snap = this.cachedObjectiveSnapshot;
+        if (snap != null && snap.epoch == epoch && snap.scoreboard == sb && snap.objectiveCount == count) {
+            return snap.kinds;
+        }
+        Map<String, ObjectiveKind> map = new HashMap<>(count + 2);
         map.put(IrPack.AUTHORITATIVE_SNAPSHOT_KEY, ObjectiveKind.CRITERION);
-        for (Objective obj : server.getScoreboard().getObjectives()) {
+        for (Objective obj : objs) {
             map.put(obj.getName(),
                     obj.getCriteria() == ObjectiveCriteria.DUMMY ? ObjectiveKind.DUMMY : ObjectiveKind.CRITERION);
         }
-        return Map.copyOf(map);
+        Map<String, ObjectiveKind> immutable = Map.copyOf(map);
+        if (objectiveSnapshotEpoch.get() == epoch) {
+            this.cachedObjectiveSnapshot = new CachedObjectiveSnapshot(epoch, sb, count, immutable);
+        }
+        return immutable;
     }
 
     // ---- Pooled JitExecState Lifecycle (ADR-2, ADR-3, ADR-7) ----
@@ -1506,26 +1771,32 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
 
         int quota;
         int forks;
+        int forkLimit;
         if (parent != null) {
             quota = Math.max(0, parent.remainingQuota);
             forks = Math.max(0, parent.remainingForks);
+            forkLimit = parent.forkLimit > 0 ? parent.forkLimit : forks;
         } else if (level != null && level.getGameRules() != null) {
             quota = level.getGameRules().get(GameRules.MAX_COMMAND_SEQUENCE_LENGTH);
             forks = level.getGameRules().get(GameRules.MAX_COMMAND_FORKS);
+            forkLimit = forks;
         } else {
             quota = 65536;
             forks = 65536;
+            forkLimit = 65536;
         }
         if (enclosingCtx != null) {
             int ecQuota = CommandDispatchRuntimeOps.ecGetCommandQuota(enclosingCtx);
             if (ecQuota >= 0) {
                 quota = Math.min(quota, ecQuota);
             }
-            forks = Math.min(forks, Math.max(0, enclosingCtx.forkLimit()));
+            int ctxForks = Math.max(0, enclosingCtx.forkLimit());
+            forks = Math.min(forks, ctxForks);
+            forkLimit = Math.min(forkLimit, ctxForks);
         }
 
         state.reset(quota, forks, false);
-        state.forkLimit = forks;
+        state.forkLimit = forkLimit;
         state.callDepth = parent != null ? (parent.callDepth + 1) : 0;
         state.baseSource = baseSource != null ? baseSource : (parent != null ? parent.baseSource : null);
         state.executionContext = enclosingCtx != null ? enclosingCtx : (parent != null ? parent.executionContext : null);
@@ -1655,6 +1926,15 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         return out;
     }
 
+    private static boolean isBrigadierNumberString(String s) {
+        int len = s.length();
+        if (len == 0) return false;
+        for (int i = 0; i < len; i++) {
+            if (!StringReader.isAllowedNumber(s.charAt(i))) return false;
+        }
+        return true;
+    }
+
     private static boolean isTagCompatibleWithParam(Tag t, MacroParamSchema.MacroParamType type) {
         return switch (type) {
             case INT -> {
@@ -1664,8 +1944,10 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                     yield v >= Integer.MIN_VALUE && v <= Integer.MAX_VALUE;
                 }
                 if (t instanceof StringTag st) {
+                    String s = st.value();
+                    if (!isBrigadierNumberString(s)) yield false;
                     try {
-                        Integer.parseInt(st.value());
+                        Integer.parseInt(s);
                         yield true;
                     } catch (NumberFormatException e) {
                         yield false;
@@ -1673,11 +1955,26 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 }
                 yield false;
             }
-            case DOUBLE, FLOAT -> {
+            case DOUBLE -> {
                 if (t instanceof NumericTag nt) yield Double.isFinite(nt.doubleValue());
                 if (t instanceof StringTag st) {
+                    String s = st.value();
+                    if (!isBrigadierNumberString(s)) yield false;
                     try {
-                        yield Double.isFinite(Double.parseDouble(st.value()));
+                        yield Double.isFinite(Double.parseDouble(s));
+                    } catch (NumberFormatException e) {
+                        yield false;
+                    }
+                }
+                yield false;
+            }
+            case FLOAT -> {
+                if (t instanceof NumericTag nt) yield Float.isFinite((float) nt.doubleValue());
+                if (t instanceof StringTag st) {
+                    String s = st.value();
+                    if (!isBrigadierNumberString(s)) yield false;
+                    try {
+                        yield Float.isFinite(Float.parseFloat(s));
                     } catch (NumberFormatException e) {
                         yield false;
                     }

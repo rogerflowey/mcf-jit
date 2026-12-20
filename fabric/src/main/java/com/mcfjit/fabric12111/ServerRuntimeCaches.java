@@ -11,6 +11,8 @@ import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.runtime.BoundedReadCache;
+import com.mcfjit.runtime.MacroInlineCache;
+import com.mcfjit.runtime.ScoreSlotTable;
 import com.mcfjit.runtime.TieredCallSiteRuntime;
 import com.mojang.math.Transformation;
 import net.minecraft.commands.CommandSourceStack;
@@ -33,7 +35,6 @@ import net.minecraft.world.scores.Score;
 import net.minecraft.world.scores.ScoreHolder;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -41,7 +42,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 
 /**
- * Server-scoped container owning EVERY bounded runtime cache and direct {@link ScoreSlotCache}
+ * Server-scoped container owning EVERY bounded runtime cache and direct {@link ScoreSlotTable}
  * for one {@link MinecraftServer} instance (ADR-7).
  * <p>
  * Eliminates all unbounded static {@code ConcurrentHashMap} caches and static server/thread
@@ -88,7 +89,7 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> macroCommands = new BoundedReadCache<>(4096);
     final BoundedReadCache<String, CommandDispatchRuntimeOps.ParsedDataGetEntity> dataGetEntity = new BoundedReadCache<>(2048);
     final BoundedReadCache<String, Optional<PolymorphicMacroCache<CommandSourceStack>>> polyMacroCaches = new BoundedReadCache<>(512);
-    final BoundedReadCache<MacroTemplateSlot, CommandDispatchRuntimeOps.MacroSiteCache> macroSiteCaches = new BoundedReadCache<>(2048);
+    final BoundedReadCache<MacroTemplateSlot, MacroInlineCache> macroSiteCaches = new BoundedReadCache<>(2048);
     final BoundedReadCache<Object, CommandDispatchRuntimeOps.TemplateSiteCache> templateSiteCaches = new BoundedReadCache<>(2048);
     final BoundedReadCache<VanillaCommandPayload, CommandDispatchRuntimeOps.LinkedVanillaAction> actionMetaCache = new BoundedReadCache<>(2048);
 
@@ -102,18 +103,19 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<String, Optional<LootItemCondition>> predInlineConds = new BoundedReadCache<>(2048);
     final BoundedReadCache<ResourceId, PredicateRuntimeBridge.CompiledNamedPredicate> selectorPredicates = new BoundedReadCache<>(2048);
 
-    // Server-scoped ScoreSlotCache (single-server-thread fast-path + ThreadLocal fallback, ZERO static strong refs!)
-    private final ThreadLocal<ScoreSlotCache> tlScoreCache = ThreadLocal.withInitial(() -> new ScoreSlotCache(this));
+    // Server-scoped ScoreSlotTable (single-server-thread fast-path + ThreadLocal fallback, ZERO static strong refs!)
+    private final ThreadLocal<ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score>> tlScoreCache =
+            ThreadLocal.withInitial(() -> new ScoreSlotTable<>(cacheEpoch));
     private volatile Thread fastScoreThread;
-    private ScoreSlotCache fastScoreCache;
+    private ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> fastScoreCache;
 
-    ScoreSlotCache scoreCache() {
+    ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> scoreCache() {
         Thread cur = Thread.currentThread();
         if (cur == fastScoreThread) {
-            ScoreSlotCache fast = fastScoreCache;
+            ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> fast = fastScoreCache;
             if (fast != null) return fast;
         }
-        ScoreSlotCache c = tlScoreCache.get();
+        ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> c = tlScoreCache.get();
         if (fastScoreThread == null) {
             fastScoreCache = c;
             fastScoreThread = cur;
@@ -182,12 +184,12 @@ final class ServerRuntimeCaches {
     void clearScoreCache() {
         cacheEpoch.incrementAndGet();
         fastScoreThread = null;
-        ScoreSlotCache fast = fastScoreCache;
+        ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> fast = fastScoreCache;
         fastScoreCache = null;
         if (fast != null) {
             fast.clearAll();
         }
-        ScoreSlotCache tl = tlScoreCache.get();
+        ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> tl = tlScoreCache.get();
         if (tl != null) {
             tl.clearAll();
         }
@@ -241,153 +243,5 @@ final class ServerRuntimeCaches {
 
     static void clearHeadlessCaches() {
         HEADLESS_FALLBACK.clearAll();
-    }
-
-    /**
-     * Open-addressed direct {@link Score} handle cache validated against
-     * {@link CachedServerScoreboard#mcfjit$getGeneration()} and {@link ServerRuntimeCaches#cacheEpoch}.
-     * <p>
-     * Fixes stale reference retention: {@link #ensureValid} zeroes ALL parallel arrays
-     * ({@code holderStrs}, {@code objStrs}, {@code holders}, {@code objectives}, {@code scores},
-     * {@code objCacheNames}, {@code objCacheVals}) so removed objectives/holders are never retained.
-     */
-    static final class ScoreSlotCache {
-        private static final int CAP = 16384;
-        private static final int MASK = CAP - 1;
-        private static final int MAX_PROBE = 4;
-
-        private static final int OBJ_CAP = 256;
-        private static final int OBJ_MASK = OBJ_CAP - 1;
-        private static final int GEN_BUMPS_BEFORE_SCRUB = 2048;
-
-        private final ServerRuntimeCaches owner;
-        long epoch = 0L;
-        ServerScoreboard lastSb;
-        long lastGen = Long.MIN_VALUE;
-        int genBumpsSinceScrub = 0;
-
-        final long[] slotGen = new long[CAP];
-        final String[] holderStrs = new String[CAP];
-        final String[] objStrs = new String[CAP];
-        final ScoreHolder[] holders = new ScoreHolder[CAP];
-        final Objective[] objectives = new Objective[CAP];
-        final Score[] scores = new Score[CAP];
-        final boolean[] tracked = new boolean[CAP];
-        final boolean[] readOnly = new boolean[CAP];
-
-        final long[] objSlotGen = new long[OBJ_CAP];
-        final String[] objCacheNames = new String[OBJ_CAP];
-        final Objective[] objCacheVals = new Objective[OBJ_CAP];
-
-        ScoreSlotCache(ServerRuntimeCaches owner) {
-            this.owner = owner;
-            Arrays.fill(slotGen, Long.MIN_VALUE);
-            Arrays.fill(objSlotGen, Long.MIN_VALUE);
-        }
-
-        void ensureValid(ServerScoreboard sb, long gen) {
-            long ep = owner.cacheEpoch.get();
-            if (this.epoch != ep || this.lastSb != sb) {
-                clearAll();
-                this.epoch = ep;
-                this.lastSb = sb;
-                this.lastGen = gen;
-                return;
-            }
-            if (this.lastGen != gen) {
-                // O(1) generation bump: slots tagged with older generations miss immediately without
-                // zeroing 330 KB of parallel arrays on every mob death / score reset! Periodic scrub
-                // every GEN_BUMPS_BEFORE_SCRUB bumps (plus clearScoreCache on objective removal/reload)
-                // prevents dead entity references from lingering long-term.
-                if (++this.genBumpsSinceScrub >= GEN_BUMPS_BEFORE_SCRUB || gen == Long.MIN_VALUE) {
-                    clearAll();
-                    this.epoch = ep;
-                    this.lastSb = sb;
-                }
-                this.lastGen = gen;
-            }
-        }
-
-        void clearAll() {
-            Arrays.fill(holderStrs, null);
-            Arrays.fill(objStrs, null);
-            Arrays.fill(holders, null);
-            Arrays.fill(objectives, null);
-            Arrays.fill(scores, null);
-            Arrays.fill(objCacheNames, null);
-            Arrays.fill(objCacheVals, null);
-            Arrays.fill(slotGen, Long.MIN_VALUE);
-            Arrays.fill(objSlotGen, Long.MIN_VALUE);
-            this.genBumpsSinceScrub = 0;
-            this.lastSb = null;
-            this.lastGen = Long.MIN_VALUE;
-            this.epoch = 0L;
-        }
-
-        Objective getObjectiveFast(ServerScoreboard sb, String objName) {
-            int idx = mix(objName.hashCode()) & OBJ_MASK;
-            long curGen = this.lastGen;
-            if (objSlotGen[idx] == curGen) {
-                Objective cached = objCacheVals[idx];
-                if (cached != null) {
-                    String k = objCacheNames[idx];
-                    if (k == objName || k.equals(objName)) return cached;
-                }
-            }
-            Objective obj = sb.getObjective(objName);
-            if (obj != null) {
-                objCacheNames[idx] = objName;
-                objCacheVals[idx] = obj;
-                objSlotGen[idx] = curGen;
-            }
-            return obj;
-        }
-
-        int findSlot(String holder, String obj) {
-            int base = mix(holder.hashCode() * 31 + obj.hashCode());
-            long curGen = this.lastGen;
-            for (int p = 0; p < MAX_PROBE; p++) {
-                int idx = (base + p) & MASK;
-                if (slotGen[idx] != curGen || scores[idx] == null) return -1;
-                String hs = holderStrs[idx];
-                String os = objStrs[idx];
-                if ((hs == holder || hs.equals(holder)) && (os == obj || os.equals(obj))) {
-                    return idx;
-                }
-            }
-            return -1;
-        }
-
-        void put(String holderStr, String objStr, ScoreHolder holder, Objective obj, Score score, boolean isTracked) {
-            int base = mix(holderStr.hashCode() * 31 + objStr.hashCode());
-            int target = base & MASK;
-            long curGen = this.lastGen;
-            for (int p = 0; p < MAX_PROBE; p++) {
-                int idx = (base + p) & MASK;
-                if (slotGen[idx] != curGen || scores[idx] == null) {
-                    target = idx;
-                    break;
-                }
-                String hs = holderStrs[idx];
-                String os = objStrs[idx];
-                if ((hs == holderStr || hs.equals(holderStr)) && (os == objStr || os.equals(objStr))) {
-                    target = idx;
-                    break;
-                }
-            }
-            holderStrs[target] = holderStr;
-            objStrs[target] = objStr;
-            holders[target] = holder;
-            objectives[target] = obj;
-            scores[target] = score;
-            tracked[target] = isTracked;
-            readOnly[target] = obj.getCriteria().isReadOnly();
-            slotGen[target] = curGen;
-        }
-
-        private static int mix(int h) {
-            h ^= (h >>> 16);
-            return h;
-        }
     }
 }

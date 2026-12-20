@@ -188,9 +188,8 @@ public final class PredicateRuntimeBridge {
             JitExecState st = TL_PRED_STATE.get();
             try {
                 MethodHandle mh = entry.loadedClass().entryHandle();
-                String dim = McIds.dimensionId(entityLevel);
                 boolean res = (boolean) mh.invoke(st, entityLevel, entity,
-                        entity.getX(), entity.getY(), entity.getZ(), dim);
+                        entity.getX(), entity.getY(), entity.getZ());
                 SELECTOR_COMPILED_HITS.incrementAndGet();
                 return filter.negated() != res;
             } catch (VirtualMachineError vme) {
@@ -336,6 +335,7 @@ public final class PredicateRuntimeBridge {
 
     @SuppressWarnings("unchecked")
     public static boolean predBiomeMatches(ServerLevel level, double x, double y, double z, Object biomeSpecsObj) {
+        if (level == null) return false;
         BlockPos.MutableBlockPos bp = TL_POS.get();
         bp.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
         TriggerEvalCache cache = TriggerEvalCache.current();
@@ -395,6 +395,7 @@ public final class PredicateRuntimeBridge {
     public static boolean predBlockMatches(
             JitExecState state, ServerLevel level, double x, double y, double z, Object specObj
     ) {
+        if (level == null) return false;
         BlockState bs = BlockRuntimeOps.getBlockStateCached(state, level, Mth.floor(x), Mth.floor(y), Mth.floor(z));
         if (bs == null) return false;
         ResolvedBlockSet rbs = resolveBlockSet(level, (PredicateLowerer.BlockSetSpec) specObj);
@@ -425,6 +426,7 @@ public final class PredicateRuntimeBridge {
     }
 
     public static int predLightLevel(ServerLevel level, double x, double y, double z) {
+        if (level == null) return -1;
         BlockPos.MutableBlockPos bp = TL_POS.get();
         bp.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
         TriggerEvalCache cache = TriggerEvalCache.current();
@@ -436,12 +438,14 @@ public final class PredicateRuntimeBridge {
     }
 
     public static boolean predCanSeeSky(ServerLevel level, double x, double y, double z) {
+        if (level == null) return false;
         BlockPos.MutableBlockPos bp = TL_POS.get();
         bp.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
         return level.canSeeSky(bp);
     }
 
     public static boolean predIsSmokey(ServerLevel level, double x, double y, double z, boolean expected) {
+        if (level == null) return false;
         BlockPos.MutableBlockPos bp = TL_POS.get();
         bp.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
         TriggerEvalCache cache = TriggerEvalCache.current();
@@ -624,7 +628,6 @@ public final class PredicateRuntimeBridge {
             ServerLevel level,
             Entity exec,
             double x, double y, double z,
-            String dim,
             Object compiledCondition
     ) {
         if (!(compiledCondition instanceof LootItemCondition cond)) {
@@ -633,8 +636,7 @@ public final class PredicateRuntimeBridge {
         if (state != null && state.lootContext instanceof LootContext lc) {
             return cond.test(lc);
         }
-        ServerLevel effectiveLevel = resolveDimensionLevel(level, dim);
-        return evalLootCondition(effectiveLevel, exec, x, y, z, cond, false);
+        return evalLootCondition(level, exec, x, y, z, cond, false);
     }
 
     public static boolean evalPredicateById(
@@ -757,18 +759,6 @@ public final class PredicateRuntimeBridge {
             ctx.pushVisitedElement(LootContext.createVisitedEntry(cond));
         }
         return cond.test(ctx);
-    }
-
-    private static ServerLevel resolveDimensionLevel(@Nullable ServerLevel fallback, @Nullable String dim) {
-        if (fallback == null || dim == null || dim.isEmpty() || dim.equals(McIds.dimensionId(fallback))) {
-            return fallback;
-        }
-        MinecraftServer server = fallback.getServer();
-        if (server == null) return fallback;
-        var dimId = ServerRuntimeCaches.forServer(server).parseMcIdCached(dim);
-        if (dimId == null) return fallback;
-        ServerLevel target = server.getLevel(ResourceKey.create(Registries.DIMENSION, dimId));
-        return target != null ? target : fallback;
     }
 
     private static Optional<LootItemCondition> parseInlineCondition(ServerLevel level, String raw) {

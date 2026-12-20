@@ -44,6 +44,7 @@ import net.minecraft.commands.arguments.item.FunctionArgument;
 import net.minecraft.commands.arguments.item.ItemArgument;
 import net.minecraft.commands.arguments.item.ItemPredicateArgument;
 import net.minecraft.commands.arguments.selector.EntitySelector;
+import net.minecraft.commands.arguments.selector.EntitySelectorParser;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
@@ -62,6 +63,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
+import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.scores.ScoreAccess;
 import org.jetbrains.annotations.Nullable;
 
@@ -69,6 +71,7 @@ import java.lang.reflect.Field;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
 import java.util.*;
+import java.util.function.Function;
 
 /**
  * Thin MC 1.21.1–1.21.11 {@link McArgUnpacker} SPI implementation bridging live Brigadier
@@ -107,8 +110,11 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     private static final Field F_ES_PREDS = findField(EntitySelector.class, "contextFreePredicates");
     private static final Field F_ES_RANGE = findField(EntitySelector.class, "range");
     private static final Field F_ES_AABB = findField(EntitySelector.class, "aabb");
+    private static final Field F_ES_POSITION = findField(EntitySelector.class, "position");
     private static final Field F_ES_TYPE = findField(EntitySelector.class, "type");
     private static final Field F_ES_ORDER = findField(EntitySelector.class, "order");
+    private static final Vec3 PROBE_POS_A = new Vec3(1.0, 2.0, 3.0);
+    private static final Vec3 PROBE_POS_B = new Vec3(4.0, 5.0, 6.0);
 
     private final DynamicOps<JsonElement> predicateJsonOps;
     @Nullable
@@ -464,7 +470,8 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     private static SelectorPlan reconstructSimpleSelector(EntitySelector es) {
         // Fail closed if reflective fields are unavailable (e.g. Intermediary without RawSelectorAccess/slice)
         if (F_ES_PLAYER_NAME == null || F_ES_ENTITY_UUID == null || F_ES_PREDS == null
-                || F_ES_RANGE == null || F_ES_AABB == null || F_ES_TYPE == null || F_ES_ORDER == null) {
+                || F_ES_RANGE == null || F_ES_AABB == null || F_ES_POSITION == null
+                || F_ES_TYPE == null || F_ES_ORDER == null) {
             return null;
         }
         String playerName = (String) readField(es, F_ES_PLAYER_NAME);
@@ -482,42 +489,91 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         boolean hasRange = range != null && !range.isAny();
         boolean hasPreds = preds != null && !preds.isEmpty();
         if (hasPreds || aabb != null) {
-            return null; // Opaque predicates without raw text -> fail closed!
+            return null; // Opaque predicates or bounding box without raw text -> fail closed!
+        }
+        Function<Vec3, Vec3> posFn = (Function<Vec3, Vec3>) readField(es, F_ES_POSITION);
+        if (posFn == null
+                || !PROBE_POS_A.equals(posFn.apply(PROBE_POS_A))
+                || !PROBE_POS_B.equals(posFn.apply(PROBE_POS_B))) {
+            return null; // Custom x/y/z coordinate filter cannot be reconstructed without raw text -> fail closed!
+        }
+        // Without aabb or custom x/y/z position, worldLimited is true if and only if a distance range is set.
+        if (es.isWorldLimited() != hasRange) {
+            return null;
         }
         if (es.isSelfSelector()) {
-            if (!hasRange && es.getMaxResults() == 1) {
+            if (!hasRange && !es.isWorldLimited() && es.getMaxResults() == 1
+                    && (typeTest == null || typeTest.getClass().getName().contains("EntitySelector$"))) {
                 return SelectorPlan.SELF;
             }
             return null;
         }
-        // Check if type filter is non-wildcard EntityType
+        // Check entity type constraint faithfully
         String typeClause = null;
-        if (typeTest instanceof net.minecraft.world.entity.EntityType<?> et) {
+        if (!es.includesEntities()) {
+            if (typeTest != net.minecraft.world.entity.EntityType.PLAYER) {
+                return null;
+            }
+        } else if (typeTest instanceof net.minecraft.world.entity.EntityType<?> et) {
             var id = BuiltInRegistries.ENTITY_TYPE.getKey(et);
             typeClause = "type=" + id;
         } else if (typeTest != null && !typeTest.getClass().getName().contains("EntitySelector$")) {
             return null;
         }
+        int limit = es.getMaxResults();
+        if (limit <= 0) {
+            return null;
+        }
+        Object order = readField(es, F_ES_ORDER);
         String base;
+        String sortClause = null;
         if (!es.includesEntities()) {
-            if (es.getMaxResults() == 1 && es.isWorldLimited()) {
-                Object order = readField(es, F_ES_ORDER);
-                base = (order == EntitySelector.ORDER_ARBITRARY) ? "@a" : "@p";
-            } else {
+            if (limit == 1 && order == EntitySelectorParser.ORDER_NEAREST) {
+                base = "@p";
+            } else if (limit == 1 && order == EntitySelectorParser.ORDER_RANDOM) {
+                base = "@r";
+            } else if (order == EntitySelector.ORDER_ARBITRARY) {
                 base = "@a";
+            } else if (order == EntitySelectorParser.ORDER_NEAREST) {
+                base = "@a";
+                sortClause = "sort=nearest";
+            } else if (order == EntitySelectorParser.ORDER_FURTHEST) {
+                base = "@a";
+                sortClause = "sort=furthest";
+            } else if (order == EntitySelectorParser.ORDER_RANDOM) {
+                base = "@a";
+                sortClause = "sort=random";
+            } else {
+                return null;
             }
         } else {
-            base = "@e";
+            if (limit == 1 && order == EntitySelectorParser.ORDER_NEAREST) {
+                base = "@n";
+            } else if (order == EntitySelector.ORDER_ARBITRARY) {
+                base = "@e";
+            } else if (order == EntitySelectorParser.ORDER_NEAREST) {
+                base = "@e";
+                sortClause = "sort=nearest";
+            } else if (order == EntitySelectorParser.ORDER_FURTHEST) {
+                base = "@e";
+                sortClause = "sort=furthest";
+            } else if (order == EntitySelectorParser.ORDER_RANDOM) {
+                base = "@e";
+                sortClause = "sort=random";
+            } else {
+                return null;
+            }
         }
-        List<String> args = new ArrayList<>(3);
+        List<String> args = new ArrayList<>(4);
         if (typeClause != null) args.add(typeClause);
+        if (sortClause != null) args.add(sortClause);
         if (hasRange) {
             String lo = range.min().map(Object::toString).orElse("");
             String hi = range.max().map(Object::toString).orElse("");
             args.add("distance=" + lo + ".." + hi);
         }
-        int limit = es.getMaxResults();
-        if (limit < EntitySelector.INFINITE && !(base.equals("@p") && limit == 1)) {
+        boolean implicitLimitOne = base.equals("@p") || base.equals("@r") || base.equals("@n");
+        if (limit < EntitySelector.INFINITE && !(implicitLimitOne && limit == 1)) {
             args.add("limit=" + limit);
         }
         String raw = args.isEmpty() ? base : (base + "[" + String.join(",", args) + "]");
@@ -1077,6 +1133,7 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         if (val instanceof ShortTag st) return Short.toString(NbtRuntimeOps.tagShort(st));
         if (val instanceof IntTag it) return Integer.toString(NbtRuntimeOps.tagInt(it));
         if (val instanceof LongTag lt) return Long.toString(NbtRuntimeOps.tagLong(lt));
+        if (val instanceof EntityRuntimeOps.LinkedTransformation lt) return lt.raw().asString();
         if (val instanceof NbtValue nv) return nv.asString();
         return String.valueOf(val);
     }

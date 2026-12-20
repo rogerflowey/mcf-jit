@@ -1,6 +1,7 @@
 package com.mcfjit.turbo.advancement;
 
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
 import com.mcfjit.turbo.api.PredicateFastPathSpi;
 import net.minecraft.core.BlockPos;
@@ -141,7 +142,7 @@ public final class TriggerEvalCache {
         }
         if (key == primaryPosLong) {
             if (primaryLoaded != -1) {
-                TurboStats.recordEvalCacheHit();
+                TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
                 return primaryLoaded == 1;
             }
             boolean loaded = original != null ? original.call(lvl, pos) : lvl.isLoaded(pos);
@@ -153,7 +154,7 @@ public final class TriggerEvalCache {
         }
         Boolean cached = extraLoaded.get(key);
         if (cached != null) {
-            TurboStats.recordEvalCacheHit();
+            TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
             return cached;
         }
         boolean loaded = original != null ? original.call(lvl, pos) : lvl.isLoaded(pos);
@@ -176,7 +177,7 @@ public final class TriggerEvalCache {
         }
         if (key == primaryPosLong) {
             if (primaryBiome != null) {
-                TurboStats.recordEvalCacheHit();
+                TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
                 return primaryBiome;
             }
             Holder<Biome> biome = original != null ? original.call(lvl, pos) : lvl.getBiome(pos);
@@ -188,7 +189,7 @@ public final class TriggerEvalCache {
         }
         Holder<Biome> cached = extraBiomes.get(key);
         if (cached != null) {
-            TurboStats.recordEvalCacheHit();
+            TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
             return cached;
         }
         Holder<Biome> biome = original != null ? original.call(lvl, pos) : lvl.getBiome(pos);
@@ -207,7 +208,7 @@ public final class TriggerEvalCache {
         }
         if (key == primaryPosLong) {
             if (primaryStructuresChecked) {
-                TurboStats.recordEvalCacheHit();
+                TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
                 return primaryHasAnyStructureRef;
             }
             primaryStructuresChecked = true;
@@ -219,7 +220,7 @@ public final class TriggerEvalCache {
         }
         Boolean cached = extraHasAnyStructureRef.get(key);
         if (cached != null) {
-            TurboStats.recordEvalCacheHit();
+            TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
             return cached;
         }
         boolean any = !lvl.structureManager().getAllStructuresAt(pos).isEmpty();
@@ -262,7 +263,7 @@ public final class TriggerEvalCache {
             }
             java.util.Optional<StructureStart> cached = primaryStructureResults.get(structures);
             if (cached != null) {
-                TurboStats.recordEvalCacheHit();
+                TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
                 return cached.orElse(null);
             }
             StructureStart computed = original != null
@@ -289,7 +290,7 @@ public final class TriggerEvalCache {
         if (refResults != null) {
             Boolean cached = refResults.get(key);
             if (cached != null) {
-                TurboStats.recordEvalCacheHit();
+                TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
                 return cached;
             }
         }
@@ -314,7 +315,9 @@ public final class TriggerEvalCache {
         boolean result;
         try {
             Boolean spiResult = PredicateFastPathSpi.tryEvaluateAdvancement(cond, ctx);
-            result = (spiResult != null) ? spiResult : cond.test(ctx);
+            result = (spiResult != null)
+                    ? spiResult
+                    : TriggerCompat.testConditionAfterSpiMiss(cond, ctx, this);
         } finally {
             this.activeRefKeys.remove(key);
         }
@@ -337,7 +340,7 @@ public final class TriggerEvalCache {
     //    if (refResults != null) {
     //        Boolean cached = refResults.get(key);
     //        if (cached != null) {
-    //            TurboStats.recordEvalCacheHit();
+    //            TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
     //            return cached;
     //        }
     //    }
@@ -377,7 +380,7 @@ public final class TriggerEvalCache {
         if (gateResults != null) {
             Boolean cached = gateResults.get(canonicalKey);
             if (cached != null) {
-                TurboStats.recordEvalCacheHit();
+                TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
                 return cached;
             }
         }
@@ -395,7 +398,7 @@ public final class TriggerEvalCache {
         if (gateResults == null) return null;
         Boolean cached = gateResults.get(canonicalKey);
         if (cached != null) {
-            TurboStats.recordEvalCacheHit();
+            TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
         }
         return cached;
     }

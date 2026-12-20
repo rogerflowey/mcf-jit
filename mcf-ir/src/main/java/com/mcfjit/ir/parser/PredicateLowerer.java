@@ -650,7 +650,8 @@ public final class PredicateLowerer {
         Expr lz = offsetCoord(StateLoc.CTX_Z, oz);
 
         Map<String, Object> residualLoc = new LinkedHashMap<>();
-        Expr nativeExpr = lowerLocationPredicate(predMap, lx, ly, lz, residualLoc, st);
+        Expr callerLevel = new Expr.Load(StateLoc.CTX_DIM, ValueType.LEVEL);
+        Expr nativeExpr = lowerLocationPredicate(predMap, callerLevel, true, lx, ly, lz, residualLoc, st);
 
         if (residualLoc.isEmpty()) {
             return nativeExpr;
@@ -676,6 +677,8 @@ public final class PredicateLowerer {
     @SuppressWarnings("unchecked")
     private static Expr lowerLocationPredicate(
             Map<String, Object> predMap,
+            Expr levelExpr,
+            boolean useCallerLevel,
             Expr lx, Expr ly, Expr lz,
             Map<String, Object> residualLoc,
             State st
@@ -697,7 +700,8 @@ public final class PredicateLowerer {
                 case "dimension" -> {
                     if (val instanceof String dimRaw && !dimRaw.isEmpty()) {
                         String normDim = normalizeId(dimRaw);
-                        acc = Expr.and(acc, Expr.eq(new Expr.Load(StateLoc.CTX_DIM, ValueType.STRING), Expr.Const.ofString(normDim)));
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.LEVEL_MATCHES_DIM,
+                                List.of(levelExpr, Expr.Const.ofString(normDim))));
                         st.nativeLeaves++;
                     } else {
                         residualLoc.put(key, val);
@@ -712,12 +716,12 @@ public final class PredicateLowerer {
                         st.nativeLeaves++;
                     } else {
                         acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_BIOME_MATCHES,
-                                List.of(lx, ly, lz, Expr.Const.ofObj(biomes))));
+                                List.of(levelExpr, lx, ly, lz, Expr.Const.ofObj(biomes))));
                         st.nativeLeaves++;
                     }
                 }
                 case "block" -> {
-                    Expr blkExpr = lowerBlockPredicate(val, lx, ly, lz);
+                    Expr blkExpr = lowerBlockPredicate(val, levelExpr, useCallerLevel, lx, ly, lz);
                     if (blkExpr == null) {
                         residualLoc.put(key, val);
                     } else {
@@ -726,7 +730,7 @@ public final class PredicateLowerer {
                     }
                 }
                 case "light" -> {
-                    Expr lightExpr = lowerLightPredicate(val, lx, ly, lz);
+                    Expr lightExpr = lowerLightPredicate(val, levelExpr, lx, ly, lz);
                     if (lightExpr == null) {
                         residualLoc.put(key, val);
                     } else {
@@ -739,8 +743,10 @@ public final class PredicateLowerer {
                     if (want == null) {
                         residualLoc.put(key, val);
                     } else {
-                        Expr loaded = new Expr.Query(OpRegistry.CHUNK_LOADED, List.of(lx, ly, lz));
-                        Expr q = new Expr.Query(OpRegistry.PRED_CAN_SEE_SKY, List.of(lx, ly, lz));
+                        Expr loaded = useCallerLevel
+                                ? new Expr.Query(OpRegistry.CHUNK_LOADED, List.of(lx, ly, lz))
+                                : new Expr.Query(OpRegistry.LEVEL_CHUNK_LOADED, List.of(levelExpr, lx, ly, lz));
+                        Expr q = new Expr.Query(OpRegistry.PRED_CAN_SEE_SKY, List.of(levelExpr, lx, ly, lz));
                         acc = Expr.and(acc, Expr.and(loaded, want ? q : Expr.not(q)));
                         st.nativeLeaves++;
                     }
@@ -751,7 +757,7 @@ public final class PredicateLowerer {
                         residualLoc.put(key, val);
                     } else {
                         acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_IS_SMOKEY,
-                                List.of(lx, ly, lz, Expr.Const.ofBool(want))));
+                                List.of(levelExpr, lx, ly, lz, Expr.Const.ofBool(want))));
                         st.nativeLeaves++;
                     }
                 }
@@ -785,7 +791,7 @@ public final class PredicateLowerer {
     }
 
     @SuppressWarnings("unchecked")
-    private static Expr lowerBlockPredicate(Object val, Expr lx, Expr ly, Expr lz) {
+    private static Expr lowerBlockPredicate(Object val, Expr levelExpr, boolean useCallerLevel, Expr lx, Expr ly, Expr lz) {
         if (!(val instanceof Map<?, ?> rawMap)) return null;
         Map<String, Object> m = (Map<String, Object>) rawMap;
         List<String> blockIds = new ArrayList<>();
@@ -836,22 +842,22 @@ public final class PredicateLowerer {
         if (explicitEmptyBlocks && blockIds.isEmpty() && blockTags.isEmpty()) {
             return Expr.FALSE;
         }
-        // Single block ID or single #tag -> reuse OpRegistry.BLOCK_MATCHES directly!
-        if (blockIds.size() == 1 && blockTags.isEmpty()) {
+        // Single block ID or single #tag on caller's level -> reuse OpRegistry.BLOCK_MATCHES directly!
+        if (useCallerLevel && blockIds.size() == 1 && blockTags.isEmpty()) {
             BlockMatcher bm = new BlockMatcher(ResourceId.parse(blockIds.get(0)), false, exactStateProps);
             return new Expr.Query(OpRegistry.BLOCK_MATCHES, List.of(lx, ly, lz, Expr.Const.ofObj(bm)));
         }
-        if (blockTags.size() == 1 && blockIds.isEmpty()) {
+        if (useCallerLevel && blockTags.size() == 1 && blockIds.isEmpty()) {
             BlockMatcher bm = new BlockMatcher(ResourceId.parse(blockTags.get(0)), true, exactStateProps);
             return new Expr.Query(OpRegistry.BLOCK_MATCHES, List.of(lx, ly, lz, Expr.Const.ofObj(bm)));
         }
-        // Multiple blocks/tags or state-only wildcard -> PRED_BLOCK_MATCHES (shares 16^3 chunk cache!)
+        // Explicit level or multiple blocks/tags or state-only wildcard -> PRED_BLOCK_MATCHES (shares 16^3 chunk cache!)
         BlockSetSpec spec = new BlockSetSpec(blockIds, blockTags, exactStateProps);
-        return new Expr.Query(OpRegistry.PRED_BLOCK_MATCHES, List.of(lx, ly, lz, Expr.Const.ofObj(spec)));
+        return new Expr.Query(OpRegistry.PRED_BLOCK_MATCHES, List.of(levelExpr, lx, ly, lz, Expr.Const.ofObj(spec)));
     }
 
     @SuppressWarnings("unchecked")
-    private static Expr lowerLightPredicate(Object val, Expr lx, Expr ly, Expr lz) {
+    private static Expr lowerLightPredicate(Object val, Expr levelExpr, Expr lx, Expr ly, Expr lz) {
         if (!(val instanceof Map<?, ?> rawMap)) return null;
         Map<String, Object> m = (Map<String, Object>) rawMap;
         for (String k : m.keySet()) {
@@ -866,7 +872,7 @@ public final class PredicateLowerer {
         }
         int effMin = (range.min() == null || range.min() < 0) ? 0 : range.min();
         ScoreRange effective = new ScoreRange(effMin, range.max());
-        Expr lightQuery = new Expr.Query(OpRegistry.PRED_LIGHT_LEVEL, List.of(lx, ly, lz));
+        Expr lightQuery = new Expr.Query(OpRegistry.PRED_LIGHT_LEVEL, List.of(levelExpr, lx, ly, lz));
         return new Expr.InRange(lightQuery, effective);
     }
 
@@ -997,8 +1003,10 @@ public final class PredicateLowerer {
                     Expr ex = new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_X), ValueType.DOUBLE);
                     Expr ey = new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Y), ValueType.DOUBLE);
                     Expr ez = new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Z), ValueType.DOUBLE);
+                    Expr entLevel = new Expr.Query(OpRegistry.ENTITY_LEVEL,
+                            List.of(new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY)));
                     Map<String, Object> residualLoc = new LinkedHashMap<>();
-                    Expr locExpr = lowerLocationPredicate(locMap, ex, ey, ez, residualLoc, st);
+                    Expr locExpr = lowerLocationPredicate(locMap, entLevel, false, ex, ey, ez, residualLoc, st);
                     acc = Expr.and(acc, locExpr);
                     if (!residualLoc.isEmpty()) {
                         residualPred.put(key, residualLoc);

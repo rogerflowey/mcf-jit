@@ -5,11 +5,14 @@ import com.mcfjit.turbo.TurboStats;
 import com.mojang.datafixers.util.Pair;
 import com.mojang.serialization.*;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.SharedConstants;
 import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.nbt.*;
+import net.minecraft.server.Bootstrap;
 import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.level.storage.TagValueOutput;
 import net.minecraft.world.level.storage.ValueOutput;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -25,6 +28,12 @@ import static org.junit.jupiter.api.Assertions.*;
  * and {@link EntityNbtFilterBridge}.
  */
 class FilteringValueOutputTest {
+
+    @BeforeAll
+    static void initBootstrap() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+    }
 
     // -------------------------------------------------------------------------
     // Helpers: Counting Codec wrapper & simulated entity writer
@@ -625,10 +634,10 @@ class FilteringValueOutputTest {
         // Verify MixinNbtPath, MixinLivingEntityFilterGuard, and MixinServerPlayerFilterGuard invariants
         assertTrue(NbtPathAccess.class.isAssignableFrom(com.mcfjit.turbo.mixin.MixinNbtPath.class));
         assertNotNull(com.mcfjit.turbo.mixin.MixinLivingEntityFilterGuard.class.getDeclaredField("activeEffects"));
-        var emptyBookField = com.mcfjit.turbo.mixin.MixinServerPlayerFilterGuard.class
-                .getDeclaredField("DPTURBO$EMPTY_RECIPE_BOOK");
-        emptyBookField.setAccessible(true);
-        var packed = (net.minecraft.stats.ServerRecipeBook.Packed) emptyBookField.get(null);
+        var emptyBookMethod = com.mcfjit.turbo.mixin.MixinServerPlayerFilterGuard.class
+                .getDeclaredMethod("dpturbo$getEmptyRecipeBook");
+        emptyBookMethod.setAccessible(true);
+        var packed = (net.minecraft.stats.ServerRecipeBook.Packed) emptyBookMethod.invoke(null);
         assertNotNull(packed, "ServerPlayerFilterGuard must use non-null immutable empty Packed");
         assertTrue(packed.known().isEmpty());
         assertTrue(packed.highlight().isEmpty());

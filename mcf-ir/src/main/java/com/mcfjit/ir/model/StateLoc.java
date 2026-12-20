@@ -48,7 +48,7 @@ public sealed interface StateLoc permits
         Z(CTX_POS_MASK, ValueType.DOUBLE),
         YAW(CTX_ROT_MASK, ValueType.FLOAT),
         PITCH(CTX_ROT_MASK, ValueType.FLOAT),
-        DIM(CTX_DIM_MASK, ValueType.STRING),
+        DIM(CTX_DIM_MASK, ValueType.LEVEL),
         ANCHOR(CTX_ANCHOR_MASK, ValueType.INT),
         FLAGS(CTX_ANCHOR_MASK, ValueType.INT);
 
@@ -155,12 +155,21 @@ public sealed interface StateLoc permits
      * automatically merging full operand-driven selector read effects for {@link EntityRef} and {@link ScoreHolder}.
      */
     default EffectSummary readEffect() {
+        return readEffect(null);
+    }
+
+    /**
+     * Computes the exact compositional {@link EffectSummary} of reading this state location under
+     * {@code pack}'s authoritative scoreboard objective kinds, automatically merging full
+     * operand-driven selector read effects for {@link EntityRef} and {@link ScoreHolder}.
+     */
+    default EffectSummary readEffect(IrPack pack) {
         return switch (this) {
             case Local ignored -> EffectSummary.PURE;
             case Ctx c -> new EffectSummary(c.slot().ctxMask(), 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     false, false, false, false);
             case Score s -> EffectAnalyzer.scoreHolderResolutionEffect(s.slot().holder())
-                    .merge(new EffectSummary(0, 0, ScoreEffect.readSlot(s.slot()), StorageEffect.NONE, EntityEffect.NONE,
+                    .merge(new EffectSummary(0, 0, ScoreEffect.readSlot(s.slot(), pack), StorageEffect.NONE, EntityEffect.NONE,
                             false, false, false, false));
             case Storage st -> new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.read(st.ns(), st.path()),
                     EntityEffect.NONE, false, false, false, false);
@@ -213,12 +222,21 @@ public sealed interface StateLoc permits
      * automatically merging full operand-driven selector read effects for {@link EntityRef} and {@link ScoreHolder}.
      */
     default EffectSummary writeEffect() {
+        return writeEffect(null);
+    }
+
+    /**
+     * Computes the exact compositional {@link EffectSummary} of writing this state location under
+     * {@code pack}'s authoritative scoreboard objective kinds, automatically merging full
+     * operand-driven selector read effects for {@link EntityRef} and {@link ScoreHolder}.
+     */
+    default EffectSummary writeEffect(IrPack pack) {
         return switch (this) {
             case Local ignored -> EffectSummary.PURE;
             case Ctx c -> new EffectSummary(0, c.slot().ctxMask(), ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     false, false, false, false);
             case Score s -> EffectAnalyzer.scoreHolderResolutionEffect(s.slot().holder())
-                    .merge(new EffectSummary(0, 0, ScoreEffect.writeSlot(s.slot()), StorageEffect.NONE, EntityEffect.NONE,
+                    .merge(new EffectSummary(0, 0, ScoreEffect.writeSlot(s.slot(), pack), StorageEffect.NONE, EntityEffect.NONE,
                             false, false, false, false));
             case Storage st -> new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.write(st.ns(), st.path()),
                     EntityEffect.NONE, false, false, false, false);

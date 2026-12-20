@@ -222,13 +222,30 @@ public final class LicmPass implements IrPass {
                 }
                 out.add(new IrOp.Call(call.target(), nargs, call.callSiteId(), call.sourceLine()));
             } else if (op instanceof IrOp.Intrinsic intr) {
-                // Hoist pure PURE_FUNC intrinsics with invariant args directly out of the loop!
-                if (intr.desc().isPure() && intr.dstLocal() >= 0
-                        && allArgsInvariant(intr.args(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)
-                        && countLocalDefs(loopBody, intr.dstLocal()) == 1) {
-                    preheader.add(intr);
-                    writtenLocals.remove(intr.dstLocal());
-                    continue;
+                // Hoist pure PURE_FUNC intrinsics with invariant args into a fresh preheader local,
+                // verifying guaranteedEntry, zero impure RNG, zero loop effect conflicts, and zero fineCtx hazards!
+                if (guaranteedEntry
+                        && intr.desc().isPure()
+                        && intr.dstLocal() >= 0
+                        && intr.desc().returnType() != ValueType.VOID
+                        && countLocalDefs(loopBody, intr.dstLocal()) == 1
+                        && !containsImpureRngArgs(intr.args())
+                        && allArgsInvariant(intr.args(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects)) {
+                    EffectSummary intrEff = effects.analyzeOp(intr);
+                    int intrFineCtx = fineCtxRead(intr, pack);
+                    if (intrEff.isSideEffectFree()
+                            && !loopEff.conflictsWith(intrEff)
+                            && (writtenFineCtx & intrFineCtx) == 0) {
+                        int freshId = nextLocal[0]++;
+                        ValueType retType = intr.desc().returnType();
+                        StateLoc.Local freshLoc = new StateLoc.Local(freshId, retType);
+                        preheader.add(new IrOp.Intrinsic(intr.desc(), intr.args(), freshId, intr.sourceLine()));
+                        out.add(new IrOp.WriteState(
+                                new StateLoc.Local(intr.dstLocal(), retType),
+                                new Expr.Load(freshLoc, retType),
+                                false, intr.sourceLine()));
+                        continue;
+                    }
                 }
                 List<Expr> nargs = new ArrayList<>(intr.args().size());
                 for (Expr a : intr.args()) {
@@ -343,12 +360,30 @@ public final class LicmPass implements IrPass {
                     && isInvariantAndSafe(v.z(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
             case Expr.NbtTemplate ignored -> false;
             case Expr.Query q -> {
-                if (!q.desc().isPure()) yield false;
+                if (!q.desc().isPure() || OpRegistry.containsImpureRng(q)) yield false;
                 EffectSummary qe = effects.analyzeExpr(q);
                 if (!qe.isSideEffectFree() || loopEff.conflictsWith(qe)) yield false;
+                int qFineCtx = ContextLivenessAnalysis.coarseToFineMask(qe.ctxReadMask());
+                if ((writtenFineCtx & qFineCtx) != 0) yield false;
                 yield allArgsInvariant(q.args(), guaranteedEntry, loopEff, writtenLocals, writtenFineCtx, pack, effects);
             }
         };
+    }
+
+    private static boolean containsImpureRngArgs(List<Expr> args) {
+        for (Expr a : args) {
+            if (OpRegistry.containsImpureRng(a)) return true;
+        }
+        return false;
+    }
+
+    private static int fineCtxRead(IrOp.Intrinsic intr, IrPack pack) {
+        int mask = ContextLivenessAnalysis.coarseToFineMask(
+                intr.desc().computeEffect(intr.args(), pack).ctxReadMask());
+        for (Expr a : intr.args()) {
+            mask |= ContextLivenessAnalysis.exprFineCtxReadStatic(a, pack);
+        }
+        return mask;
     }
 
     private static boolean isStateLocInvariant(
@@ -364,8 +399,8 @@ public final class LicmPass implements IrPass {
             case StateLoc.Ctx c -> (writtenFineCtx & ContextLivenessAnalysis.slotBit(c.slot())) == 0;
             case StateLoc.Score sc -> {
                 if (loopEff.opaqueWorldBarrier()) yield false;
-                if (!sc.slot().isPromotableNamedDummy() || !pack.isDummyObjective(sc.slot().objective())) yield false;
-                yield !loopEff.scores().conflictsWith(loc.readEffect().scores());
+                if (!sc.slot().isPromotableNamedDummy(pack)) yield false;
+                yield !loopEff.scores().conflictsWith(loc.readEffect(pack).scores());
             }
             case StateLoc.Storage st -> guaranteedEntry && !loopEff.opaqueWorldBarrier()
                     && !loopEff.storage().conflictsWith(st.readEffect().storage());

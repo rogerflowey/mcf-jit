@@ -432,13 +432,12 @@ public final class CfgLicmPass {
                 int pIdx = fn.promotedIndexOf(sc.slot());
                 if (pIdx >= 0) {
                     yield !writtenPromoted.contains(pIdx)
-                            && !loopEff.requiresScoreReload(Set.of(sc.slot()));
+                            && !loopEff.requiresScoreReload(Set.of(sc.slot()), pack);
                 }
-                if (!sc.slot().isPromotableNamedDummy()
-                        || (pack != null && !pack.isDummyObjective(sc.slot().objective()))) {
+                if (!sc.slot().isPromotableNamedDummy(pack)) {
                     yield false;
                 }
-                yield !loopEff.scores().conflictsWith(sc.readEffect().scores());
+                yield !loopEff.scores().conflictsWith(sc.readEffect(pack).scores());
             }
             case StateLoc.Storage st -> !loopEff.opaqueWorldBarrier()
                     && !loopEff.storage().conflictsWith(st.readEffect().storage());

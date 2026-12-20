@@ -30,6 +30,36 @@ public record ScoreSlot(ScoreHolder holder, String objective, boolean isDummy) {
         return isDummy && holder instanceof ScoreHolder.Named n && !n.isWildcard();
     }
 
+    /**
+     * Returns {@code true} iff this slot's objective is {@code dummy} under {@code pack}.
+     * <p>
+     * When {@code pack != null}, an explicit {@link ObjectiveKind} entry or an authoritative
+     * scoreboard snapshot ({@link IrPack#AUTHORITATIVE_SNAPSHOT_KEY}) in {@code pack} overrides
+     * the cached {@link #isDummy} bit (so raw IR lifted with neutral {@code Map.of()} never
+     * leaks stale dummy assumptions across scoreboard mutations). When {@code pack} has neither
+     * an explicit entry for {@link #objective} nor an authoritative snapshot, falls back to
+     * {@link #isDummy}.
+     */
+    public boolean isDummy(IrPack pack) {
+        if (pack == null) return isDummy;
+        ObjectiveKind kind = pack.objectiveKinds().get(objective);
+        if (kind != null) {
+            return kind == ObjectiveKind.DUMMY;
+        }
+        if (pack.objectiveKinds().containsKey(IrPack.AUTHORITATIVE_SNAPSHOT_KEY)) {
+            return false;
+        }
+        return isDummy;
+    }
+
+    /**
+     * Returns {@code true} iff this slot is a named non-wildcard {@code dummy} score eligible
+     * for register promotion, DSE, and LICM under {@code pack}.
+     */
+    public boolean isPromotableNamedDummy(IrPack pack) {
+        return isDummy(pack) && holder instanceof ScoreHolder.Named n && !n.isWildcard();
+    }
+
     public ScoreSlot withDummy(boolean dummy) {
         return this.isDummy == dummy ? this : new ScoreSlot(holder, objective, dummy);
     }

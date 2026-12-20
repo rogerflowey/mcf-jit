@@ -28,7 +28,7 @@ final class CfgInstEffects {
     static EffectSummary analyzeInst(LoweredInst inst, LoweredFunction fn, IrPack pack, EffectAnalyzer ea) {
         return switch (inst) {
             case LoweredInst.SlotLoad ignored -> EffectSummary.PURE;
-            case LoweredInst.SlotFlush sf -> new EffectSummary(0, 0, ScoreEffect.writeSlot(sf.slot()),
+            case LoweredInst.SlotFlush sf -> new EffectSummary(0, 0, ScoreEffect.writeSlot(sf.slot(), pack),
                     StorageEffect.NONE, EntityEffect.NONE, false, false, false, false);
             case LoweredInst.CtxSave cs -> new EffectSummary(cs.mask(), 0, ScoreEffect.NONE,
                     StorageEffect.NONE, EntityEffect.NONE, false, false, false, false);
@@ -38,13 +38,13 @@ final class CfgInstEffects {
                     ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE, false, false, false, false);
             case LoweredInst.QuotaCheck ignored -> EffectSummary.PURE;
             case LoweredInst.WriteStateInst ws -> EffectAnalyzer.analyzeExprStatic(ws.value(), pack)
-                    .merge(ws.target().writeEffect());
+                    .merge(ws.target().writeEffect(pack));
             case LoweredInst.IntrinsicInst ii -> {
                 EffectSummary acc = ii.desc().computeEffect(ii.args(), pack);
                 for (Expr a : ii.args()) acc = acc.merge(EffectAnalyzer.analyzeExprStatic(a, pack));
                 yield acc;
             }
-            case LoweredInst.StoreCommit sc -> sc.sink().writeEffect();
+            case LoweredInst.StoreCommit sc -> sc.sink().writeEffect(pack);
             case LoweredInst.SetLastResult ignored -> EffectSummary.PURE;
             case LoweredInst.CondBranch cb -> EffectAnalyzer.analyzeExprStatic(cb.cond(), pack);
             case LoweredInst.SwitchInst sw -> EffectAnalyzer.analyzeExprStatic(sw.scrutinee(), pack);
@@ -277,6 +277,7 @@ final class CfgInstEffects {
             }
             case LoweredInst.IntrinsicInst ii -> {
                 int m = ContextLivenessAnalysis.coarseToFineMask(ii.desc().computeEffect(ii.args(), pack).ctxReadMask());
+                if (ii.desc().needsLevel()) m |= ContextLivenessAnalysis.BIT_DIM;
                 for (Expr a : ii.args()) m |= ContextLivenessAnalysis.exprFineCtxReadStatic(a, pack);
                 yield m;
             }
@@ -285,10 +286,10 @@ final class CfgInstEffects {
             case LoweredInst.StoreCommit sc -> {
                 int sinkFine = ContextLivenessAnalysis.coarseToFineMask(sc.sink().writeEffect().ctxReadMask());
                 if (sc.boundCtxSaveSlot() >= 0) {
-                    // StoreCommit reads bound EXECUTOR & POS from boundCtxSaveSlot;
-                    // DIM / ROT / ANCHOR remain live reads if required by the sink!
+                    // StoreCommit reads bound EXECUTOR, POS, and DIM (level) from boundCtxSaveSlot;
+                    // ROT / ANCHOR remain live reads if required by the sink!
                     int boundMask = ContextLivenessAnalysis.coarseToFineMask(
-                            StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK);
+                            StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK);
                     yield sinkFine & ~boundMask;
                 }
                 yield sinkFine;

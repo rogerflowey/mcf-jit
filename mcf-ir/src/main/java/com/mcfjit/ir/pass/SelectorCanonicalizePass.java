@@ -4,9 +4,11 @@ import com.mcfjit.ir.analysis.AnalysisManager;
 import com.mcfjit.ir.model.*;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Canonicalizes Minecraft selector guards so generic downstream passes ({@link SwitchFormationPass},
@@ -34,7 +36,7 @@ public final class SelectorCanonicalizePass implements IrPass {
         if (targetId != null) {
             IrFunction fn = pack.function(targetId);
             if (fn == null || fn.kind() == FunctionKind.DYNAMIC_MACRO) return pack;
-            Region transformed = transformRegion(fn.body(), false, pack);
+            Region transformed = transformRegion(fn.body(), false, false, pack);
             if (transformed.equals(fn.body())) return pack;
             Map<ResourceId, IrFunction> out = new LinkedHashMap<>(pack.functions());
             out.put(targetId, fn.withBody(transformed));
@@ -48,7 +50,7 @@ public final class SelectorCanonicalizePass implements IrPass {
                 out.put(e.getKey(), fn);
                 continue;
             }
-            Region transformed = transformRegion(fn.body(), false, pack);
+            Region transformed = transformRegion(fn.body(), false, false, pack);
             if (!transformed.equals(fn.body())) {
                 anyChanged = true;
                 out.put(e.getKey(), fn.withBody(transformed));
@@ -59,27 +61,50 @@ public final class SelectorCanonicalizePass implements IrPass {
         return anyChanged ? pack.withFunctions(out) : pack;
     }
 
-    private static Region transformRegion(Region region, boolean executorKnownPresent, IrPack pack) {
+    private static Region transformRegion(
+            Region region,
+            boolean executorKnownPresent,
+            boolean insideCapture,
+            IrPack pack
+    ) {
         List<IrOp> out = new ArrayList<>(region.ops().size());
         for (IrOp op : region.ops()) {
-            transformOp(op, executorKnownPresent, pack, out);
+            transformOp(op, executorKnownPresent, insideCapture, pack, out);
         }
         return new Region(out);
     }
 
-    private static void transformOp(IrOp op, boolean executorKnownPresent, IrPack pack, List<IrOp> out) {
+    private static void transformOp(
+            IrOp op,
+            boolean executorKnownPresent,
+            boolean insideCapture,
+            IrPack pack,
+            List<IrOp> out
+    ) {
         if (op instanceof IrOp.ForEachEntity f) {
-            Region body = transformRegion(f.body(), true, pack);
-            // Redundant `as @s` inside a scope where executor is already guaranteed non-null
-            if (f.relation() == null && f.selector().isSelfOnly() && executorKnownPresent) {
+            Region body = transformRegion(f.body(), true, insideCapture, pack);
+            // Redundant `as @s` inside a scope where executor is already guaranteed non-null.
+            // Preserve Ctx isolation & entity identity: only eliminate when body writes no StateLoc.Ctx
+            // other than the self-assignment `CTX_EXECUTOR = Load(elemLocal)`, never redefines elemLocal,
+            // and never captures elemLocal inside a nested ForEachEntity.
+            if (f.relation() == null && f.selector().isSelfOnly() && executorKnownPresent
+                    && canInlineSelfForEach(body, f.elemLocal())) {
                 Region inlined = replaceLocalWithCtxExecutor(body, f.elemLocal());
                 out.addAll(inlined.ops());
                 return;
             }
             out.add(new IrOp.ForEachEntity(f.selector(), f.relation(), f.elemLocal(), body, f.sourceLine()));
+        } else if (op instanceof IrOp.CaptureResult cr) {
+            Region body = transformRegion(cr.body(), executorKnownPresent, true, pack);
+            out.add(new IrOp.CaptureResult(cr.mode(), cr.sink(), cr.numericType(), cr.scale(), body, cr.sourceLine()));
+        } else if (op instanceof IrOp.Return r) {
+            Region runR = r.isRunWrapper()
+                    ? transformRegion(r.runBody(), executorKnownPresent, true, pack)
+                    : Region.EMPTY;
+            out.add(new IrOp.Return(r.value(), r.isFail(), r.isRunWrapper(), runR, r.sourceLine()));
         } else if (op instanceof IrOp.If g) {
-            Region thenR = transformRegion(g.thenBody(), executorKnownPresent, pack);
-            Region elseR = transformRegion(g.elseBody(), executorKnownPresent, pack);
+            Region thenR = transformRegion(g.thenBody(), executorKnownPresent, insideCapture, pack);
+            Region elseR = transformRegion(g.elseBody(), executorKnownPresent, insideCapture, pack);
             Expr cond = g.cond();
             boolean negated = false;
             if (cond instanceof Expr.Unary u && u.op() == Expr.UnaryOp.NOT) {
@@ -121,7 +146,10 @@ public final class SelectorCanonicalizePass implements IrPass {
             out.add(new IrOp.If(g.cond(), thenR, elseR, g.countsQuota(), g.sourceLine()));
         } else if (op instanceof IrOp.Intrinsic intr) {
             // Lift `tp @s[scores={obj=N}] ...` -> `If(ScoreMatches(@s, obj, N), [tp @s ...])` for SwitchFormationPass!
-            if (intr.desc().equals(OpRegistry.ENTITY_TELEPORT)
+            // Skip inside CaptureResult / Return.runBody so execute store observes failure result (0), and set
+            // countsQuota=false on the outer synthetic If so inner ENTITY_TELEPORT does not double-count quota!
+            if (!insideCapture
+                    && intr.desc().equals(OpRegistry.ENTITY_TELEPORT)
                     && !intr.args().isEmpty()
                     && intr.args().get(0) instanceof Expr.Const c
                     && c.value() instanceof EntityRef.SingleSelector ss
@@ -132,25 +160,69 @@ public final class SelectorCanonicalizePass implements IrPass {
                 List<Expr> newArgs = new ArrayList<>(intr.args());
                 newArgs.set(0, Expr.Const.ofObj(EntityRef.SELF));
                 IrOp innerTp = new IrOp.Intrinsic(OpRegistry.ENTITY_TELEPORT, newArgs, intr.dstLocal(), intr.sourceLine());
-                out.add(new IrOp.If(Expr.scoreMatches(slot, entry.getValue()), Region.of(innerTp), Region.EMPTY, true, intr.sourceLine()));
+                out.add(new IrOp.If(Expr.scoreMatches(slot, entry.getValue()), Region.of(innerTp), Region.EMPTY, false, intr.sourceLine()));
                 return;
             }
             out.add(intr);
         } else {
-            out.add(op.mapRegions(r -> transformRegion(r, executorKnownPresent, pack)));
+            out.add(op.mapRegions(r -> transformRegion(r, executorKnownPresent, insideCapture, pack)));
         }
     }
 
+    private static boolean canInlineSelfForEach(Region body, int elemLocal) {
+        for (IrOp op : body.ops()) {
+            if (op instanceof IrOp.WriteState ws) {
+                if (ws.target() instanceof StateLoc.Ctx) {
+                    if (!isSelfExecutorCopy(ws, elemLocal)) {
+                        return false;
+                    }
+                } else if (ws.target() instanceof StateLoc.Local l && l.id() == elemLocal) {
+                    return false;
+                }
+            } else if (op instanceof IrOp.Intrinsic intr && intr.dstLocal() == elemLocal) {
+                return false;
+            } else if (op instanceof IrOp.ForEachEntity nested) {
+                if (nested.elemLocal() != elemLocal) {
+                    Set<Integer> nestedUsed = new HashSet<>();
+                    IrTraversal.collectUsedLocals(nested.body(), nestedUsed);
+                    if (nestedUsed.contains(elemLocal)) {
+                        return false;
+                    }
+                }
+            } else {
+                for (Region child : op.childRegions()) {
+                    if (!canInlineSelfForEach(child, elemLocal)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean isSelfExecutorCopy(IrOp.WriteState ws, int elemLocal) {
+        return ws.target().equals(StateLoc.CTX_EXECUTOR)
+                && ws.value() instanceof Expr.Load ld
+                && ld.loc() instanceof StateLoc.Local l
+                && l.id() == elemLocal;
+    }
+
     private static Region replaceLocalWithCtxExecutor(Region region, int elemLocal) {
+        Region stripped = stripSelfExecutorCopies(region, elemLocal);
+        return IrTraversal.replaceEntityLocalWithSelf(stripped, elemLocal);
+    }
+
+    private static Region stripSelfExecutorCopies(Region region, int elemLocal) {
         List<IrOp> out = new ArrayList<>(region.ops().size());
         for (IrOp op : region.ops()) {
-            if (op instanceof IrOp.WriteState ws
-                    && ws.target().equals(StateLoc.CTX_EXECUTOR)
-                    && ws.value() instanceof Expr.Load ld
-                    && ld.loc() instanceof StateLoc.Local l && l.id() == elemLocal) {
+            if (op instanceof IrOp.WriteState ws && isSelfExecutorCopy(ws, elemLocal)) {
                 continue; // self-assignment `Ctx.EXECUTOR = Ctx.EXECUTOR`
             }
-            out.add(op.mapRegions(r -> replaceLocalWithCtxExecutor(r, elemLocal)));
+            if (op instanceof IrOp.ForEachEntity f && f.elemLocal() == elemLocal) {
+                out.add(f);
+                continue;
+            }
+            out.add(op.mapRegions(r -> stripSelfExecutorCopies(r, elemLocal)));
         }
         return new Region(out);
     }

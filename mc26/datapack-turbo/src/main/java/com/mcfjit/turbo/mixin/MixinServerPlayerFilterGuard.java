@@ -28,8 +28,17 @@ import java.util.List;
 public abstract class MixinServerPlayerFilterGuard {
 
     @Unique
-    private static final ServerRecipeBook.Packed DPTURBO$EMPTY_RECIPE_BOOK =
-            new ServerRecipeBook.Packed(new RecipeBookSettings(), List.of(), List.of());
+    private static volatile ServerRecipeBook.Packed dpturbo$emptyRecipeBook;
+
+    @Unique
+    private static ServerRecipeBook.Packed dpturbo$getEmptyRecipeBook() {
+        ServerRecipeBook.Packed packed = dpturbo$emptyRecipeBook;
+        if (packed == null) {
+            packed = new ServerRecipeBook.Packed(new RecipeBookSettings(), List.of(), List.of());
+            dpturbo$emptyRecipeBook = packed;
+        }
+        return packed;
+    }
 
     @WrapOperation(
             method = "addAdditionalSaveData(Lnet/minecraft/world/level/storage/ValueOutput;)V",
@@ -44,7 +53,7 @@ public abstract class MixinServerPlayerFilterGuard {
             @Local(argsOnly = true) ValueOutput output
     ) {
         if (FilteringValueOutput.shouldSkipKey(output, "recipeBook")) {
-            return DPTURBO$EMPTY_RECIPE_BOOK;
+            return dpturbo$getEmptyRecipeBook();
         }
         return original.call(instance);
     }

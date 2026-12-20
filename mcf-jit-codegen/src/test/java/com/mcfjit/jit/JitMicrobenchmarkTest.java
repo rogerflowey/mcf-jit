@@ -79,7 +79,7 @@ class JitMicrobenchmarkTest {
             interp.execute(fnId, w1, e1, 0.5, 64.5, 0.5, 35.0f, -10.0f, VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
             w2.setScore("#steps", "ray", 0); w2.setScore("#hit", "ray", 0);
             st.reset(65536, 65536, false);
-            mh.invoke(st, w2, e2, 0.5, 64.5, 0.5, 35.0f, -10.0f, 0, "minecraft:overworld");
+            mh.invoke(st, w2, e2, 0.5, 64.5, 0.5, 35.0f, -10.0f, 0);
         }
         w1.assertEquivalentTo(w2);
 
@@ -95,7 +95,7 @@ class JitMicrobenchmarkTest {
         for (int i = 0; i < iters; i++) {
             w2.setScore("#steps", "ray", 0); w2.setScore("#hit", "ray", 0);
             st.reset(65536, 65536, false);
-            mh.invoke(st, w2, e2, 0.5, 64.5, 0.5, 35.0f, -10.0f, 0, "minecraft:overworld");
+            mh.invoke(st, w2, e2, 0.5, 64.5, 0.5, 35.0f, -10.0f, 0);
         }
         long jitNs = System.nanoTime() - t1;
         w1.assertEquivalentTo(w2);
@@ -135,7 +135,7 @@ class JitMicrobenchmarkTest {
                     Map.of("x", x, "y", y, "z", z, "val", v), VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
             args[0] = x; args[1] = y; args[2] = z; args[3] = v;
             st.reset(65536, 65536, false);
-            mh.invoke(st, w2, e2, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0, "minecraft:overworld", args);
+            mh.invoke(st, w2, e2, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0, args);
         }
         w1.assertEquivalentTo(w2);
 
@@ -155,7 +155,7 @@ class JitMicrobenchmarkTest {
             int v = i & 31;
             args[0] = x; args[1] = y; args[2] = z; args[3] = v;
             st.reset(65536, 65536, false);
-            mh.invoke(st, w2, e2, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0, "minecraft:overworld", args);
+            mh.invoke(st, w2, e2, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0, args);
         }
         long jitNs = System.nanoTime() - t1;
         w1.assertEquivalentTo(w2);
@@ -194,7 +194,7 @@ class JitMicrobenchmarkTest {
         for (int i = 0; i < 2000; i++) {
             interp.execute(fnId, w1, e1, 0, 64, 0, 0, 0, VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
             st.reset(65536, 65536, false);
-            mh.invoke(st, w2, e2, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0, "minecraft:overworld");
+            mh.invoke(st, w2, e2, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0);
         }
         w1.assertEquivalentTo(w2);
 
@@ -208,7 +208,7 @@ class JitMicrobenchmarkTest {
         long t1 = System.nanoTime();
         for (int i = 0; i < iters; i++) {
             st.reset(65536, 65536, false);
-            mh.invoke(st, w2, e2, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0, "minecraft:overworld");
+            mh.invoke(st, w2, e2, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0);
         }
         long jitNs = System.nanoTime() - t1;
         w1.assertEquivalentTo(w2);
@@ -252,7 +252,7 @@ class JitMicrobenchmarkTest {
         for (int i = 0; i < 10_000; i++) {
             interp.execute(fnId, w1, e1, 0, 64, 0, 0, 0, VanillaReferenceInterpreter.ExecConfig.VANILLA_DEFAULT);
             st.reset(65536, 65536, false);
-            mh.invoke(st, w2, e2, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0, "minecraft:overworld");
+            mh.invoke(st, w2, e2, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0);
         }
         w1.assertEquivalentTo(w2);
 
@@ -266,7 +266,7 @@ class JitMicrobenchmarkTest {
         long t1 = System.nanoTime();
         for (int i = 0; i < iters; i++) {
             st.reset(65536, 65536, false);
-            mh.invoke(st, w2, e2, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0, "minecraft:overworld");
+            mh.invoke(st, w2, e2, 0.0, 64.0, 0.0, 0.0f, 0.0f, 0);
         }
         long jitNs = System.nanoTime() - t1;
         w1.assertEquivalentTo(w2);

@@ -57,28 +57,28 @@ public final class VanillaReferenceInterpreter {
         MockEntity executor;
         double x, y, z;
         float yaw, pitch;
-        String dimension;
+        MockWorld level;
         AnchorKind anchor;
         ResultCallback callback;
         final Map<Integer, Object> locals;
 
         MutableCtx(MockEntity executor, double x, double y, double z, float yaw, float pitch,
-                   String dimension, AnchorKind anchor, ResultCallback callback, Map<Integer, Object> locals) {
+                   MockWorld level, AnchorKind anchor, ResultCallback callback, Map<Integer, Object> locals) {
             this.executor = executor;
             this.x = x; this.y = y; this.z = z;
             this.yaw = yaw; this.pitch = pitch;
-            this.dimension = dimension;
+            this.level = level;
             this.anchor = anchor;
             this.callback = callback;
             this.locals = locals;
         }
 
         MutableCtx copyWithNewLocals(ResultCallback cb) {
-            return new MutableCtx(executor, x, y, z, yaw, pitch, dimension, anchor, cb, new HashMap<>());
+            return new MutableCtx(executor, x, y, z, yaw, pitch, level, anchor, cb, new HashMap<>());
         }
 
         MutableCtx copySharingLocals(ResultCallback cb) {
-            return new MutableCtx(executor, x, y, z, yaw, pitch, dimension, anchor, cb, this.locals);
+            return new MutableCtx(executor, x, y, z, yaw, pitch, level, anchor, cb, this.locals);
         }
     }
 
@@ -97,7 +97,24 @@ public final class VanillaReferenceInterpreter {
             float yaw, float pitch,
             ExecConfig config
     ) {
-        return execute(fnId, world, executor, x, y, z, yaw, pitch, "minecraft:overworld", AnchorKind.FEET, Map.of(), config);
+        return execute(fnId, world, executor, x, y, z, yaw, pitch, AnchorKind.FEET, Map.of(), config);
+    }
+
+    public ExecResult execute(
+            ResourceId fnId,
+            MockWorld world,
+            MockEntity executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            AnchorKind anchor,
+            Map<String, Object> macroArgs,
+            ExecConfig config
+    ) {
+        ExecFrame frame = new ExecFrame(config.maxCommandChainLength(), config.maxCommandForkCount());
+        MutableCtx rootCtx = new MutableCtx(executor, x, y, z, yaw, pitch, world, anchor, null, new HashMap<>());
+        invokeFunction(fnId, world, rootCtx, macroArgs == null ? Map.of() : macroArgs, frame);
+        int forksConsumed = Math.max(0, config.maxCommandForkCount() - frame.remainingForks);
+        return new ExecResult(frame.hasReturned, frame.returnSuccess, frame.returnValue, frame.commandsExecuted, forksConsumed);
     }
 
     public ExecResult execute(
@@ -111,11 +128,9 @@ public final class VanillaReferenceInterpreter {
             Map<String, Object> macroArgs,
             ExecConfig config
     ) {
-        ExecFrame frame = new ExecFrame(config.maxCommandChainLength(), config.maxCommandForkCount());
-        MutableCtx rootCtx = new MutableCtx(executor, x, y, z, yaw, pitch, dimension, anchor, null, new HashMap<>());
-        invokeFunction(fnId, world, rootCtx, macroArgs == null ? Map.of() : macroArgs, frame);
-        int forksConsumed = Math.max(0, config.maxCommandForkCount() - frame.remainingForks);
-        return new ExecResult(frame.hasReturned, frame.returnSuccess, frame.returnValue, frame.commandsExecuted, forksConsumed);
+        MockWorld startLevel = (dimension == null || dimension.isEmpty() || dimension.equals(world.dimensionId()))
+                ? world : world.inDimension(dimension);
+        return execute(fnId, startLevel, executor, x, y, z, yaw, pitch, anchor, macroArgs, config);
     }
 
     private static void clearFrameReturn(ExecFrame frame) {
@@ -194,11 +209,12 @@ public final class VanillaReferenceInterpreter {
     private void execRegion(Region region, MockWorld world, MutableCtx ctx, Map<String, Object> macroArgs, ExecFrame frame) {
         for (IrOp op : region.ops()) {
             if (frame.hasReturned || frame.remainingQuota <= 0 || frame.loopSignal != LoopSignal.NONE) return;
-            execOp(op, world, ctx, macroArgs, frame);
+            execOp(op, ctx.level, ctx, macroArgs, frame);
         }
     }
 
     private void execOp(IrOp op, MockWorld world, MutableCtx ctx, Map<String, Object> macroArgs, ExecFrame frame) {
+        world = ctx.level;
         if (op instanceof IrOp.If g) {
             if (g.countsQuota() && !consumeQuota(frame)) return;
             int count = evalCondCount(g.cond(), world, ctx, macroArgs);
@@ -298,7 +314,7 @@ public final class VanillaReferenceInterpreter {
             MockEntity savedExec = ctx.executor;
             double sx = ctx.x, sy = ctx.y, sz = ctx.z;
             float syaw = ctx.yaw, spitch = ctx.pitch;
-            String sdim = ctx.dimension;
+            MockWorld slevel = ctx.level;
             AnchorKind sanch = ctx.anchor;
             for (MockEntity e : entities) {
                 if (frame.hasReturned || frame.remainingQuota <= 0 || frame.remainingForks <= 0) break;
@@ -306,24 +322,25 @@ public final class VanillaReferenceInterpreter {
                 ctx.executor = savedExec;
                 ctx.x = sx; ctx.y = sy; ctx.z = sz;
                 ctx.yaw = syaw; ctx.pitch = spitch;
-                ctx.dimension = sdim;
+                ctx.level = slevel;
                 ctx.anchor = sanch;
                 ctx.locals.put(f.elemLocal(), e);
-                execRegion(f.body(), world, ctx, macroArgs, frame);
+                execRegion(f.body(), ctx.level, ctx, macroArgs, frame);
             }
             ctx.executor = savedExec;
             ctx.x = sx; ctx.y = sy; ctx.z = sz;
             ctx.yaw = syaw; ctx.pitch = spitch;
-            ctx.dimension = sdim;
+            ctx.level = slevel;
             ctx.anchor = sanch;
         } else if (op instanceof IrOp.CaptureResult cr) {
             ResultCallback outer = ctx.callback;
+            MockWorld boundLevel = ctx.level;
             ResultCallback chained = (success, result) -> {
                 int valToStore = (cr.mode() == StoreMode.SUCCESS) ? (success ? 1 : 0) : result;
-                commitStoreSink(cr.sink(), cr.numericType(), cr.scale(), valToStore, world, ctx);
+                commitStoreSink(cr.sink(), cr.numericType(), cr.scale(), valToStore, boundLevel, ctx);
                 if (outer != null) outer.onResult(success, result);
             };
-            execRegion(cr.body(), world, ctx.copySharingLocals(chained), macroArgs, frame);
+            execRegion(cr.body(), ctx.level, ctx.copySharingLocals(chained), macroArgs, frame);
         } else if (op instanceof IrOp.WriteState ws) {
             if (ws.countsQuota() && !consumeQuota(frame)) return;
             execWriteState(ws, world, ctx, macroArgs);
@@ -380,6 +397,7 @@ public final class VanillaReferenceInterpreter {
     }
 
     private void execWriteState(IrOp.WriteState ws, MockWorld world, MutableCtx ctx, Map<String, Object> macroArgs) {
+        world = ctx.level;
         Object val = evalExpr(ws.value(), world, ctx, macroArgs);
         StateLoc target = ws.target();
         if (target instanceof StateLoc.Local l) {
@@ -392,7 +410,7 @@ public final class VanillaReferenceInterpreter {
                 case Z -> ctx.z = toDouble(val);
                 case YAW -> ctx.yaw = (float) toDouble(val);
                 case PITCH -> ctx.pitch = (float) toDouble(val);
-                case DIM -> ctx.dimension = String.valueOf(val);
+                case DIM -> ctx.level = (MockWorld) val;
                 case ANCHOR, FLAGS -> ctx.anchor = AnchorKind.fromFlagBit(toInt(val));
             }
         } else if (target instanceof StateLoc.Score s) {
@@ -412,12 +430,8 @@ public final class VanillaReferenceInterpreter {
             if (ctx.callback != null) ctx.callback.onResult(ok, ok ? 1 : 0);
         } else if (target instanceof StateLoc.EntityField ef) {
             MockEntity ent = resolveSingleEntity(ef.entity(), world, ctx, macroArgs);
-            if (ent != null) {
-                ent.writeFieldUnchecked(ef.field(), val);
-                if (ctx.callback != null) ctx.callback.onResult(true, 1);
-            } else if (ctx.callback != null) {
-                ctx.callback.onResult(false, 0);
-            }
+            boolean changed = ent != null && ent.writeFieldUnchecked(ef.field(), val);
+            if (ctx.callback != null) ctx.callback.onResult(changed, changed ? 1 : 0);
         } else if (target instanceof StateLoc.EntityTag et) {
             boolean add = toBool(val);
             List<MockEntity> targets = resolveEntitiesForRef(et.entity(), world, ctx);
@@ -460,6 +474,7 @@ public final class VanillaReferenceInterpreter {
             Map<String, Object> macroArgs,
             ExecFrame frame
     ) {
+        world = ctx.level;
         return switch (desc.name()) {
             case "entity.sync" -> {
                 EntityRef ref = (EntityRef) ((Expr.Const) args.get(0)).value();
@@ -484,12 +499,14 @@ public final class VanillaReferenceInterpreter {
                 float tyaw = (float) toDouble(evalExpr(args.get(4), world, ctx, macroArgs));
                 float tpitch = (float) toDouble(evalExpr(args.get(5), world, ctx, macroArgs));
                 boolean hasRot = toBool(evalExpr(args.get(6), world, ctx, macroArgs));
-                MockEntity target = resolveSingleEntity(ref, world, ctx, macroArgs);
-                if (target != null) {
-                    target.setPos(tx, ty, tz);
-                    if (hasRot) target.setRot(tyaw, tpitch);
-                    target.markDirtySync();
-                    if (ctx.callback != null) ctx.callback.onResult(true, 1);
+                List<MockEntity> targets = resolveEntitiesForRefWithMacro(ref, world, ctx, macroArgs);
+                if (!targets.isEmpty()) {
+                    for (MockEntity target : targets) {
+                        target.setPos(tx, ty, tz);
+                        if (hasRot) target.setRot(tyaw, tpitch);
+                        target.markDirtySync();
+                    }
+                    if (ctx.callback != null) ctx.callback.onResult(true, targets.size());
                 } else if (ctx.callback != null) {
                     ctx.callback.onResult(false, 0);
                 }
@@ -650,6 +667,40 @@ public final class VanillaReferenceInterpreter {
                 SelectorPlan sel = (SelectorPlan) ((Expr.Const) args.get(0)).value();
                 yield world.selectEntities(sel, ctx.executor, ctx.x, ctx.y, ctx.z, false).size();
             }
+            case "query.score_matches_check" -> {
+                ScoreHolder holder = (ScoreHolder) ((Expr.Const) args.get(0)).value();
+                String obj = String.valueOf(evalExpr(args.get(1), world, ctx, macroArgs));
+                ScoreRange range = (ScoreRange) ((Expr.Const) args.get(2)).value();
+                String key = resolveSingleScoreKey(holder, world, ctx);
+                if (key == null || world.isObjectiveMissing(obj)) yield -1;
+                Integer val = world.getScoreRaw(key, obj);
+                if (val == null) yield 0;
+                yield range.matches(val) ? 1 : 0;
+            }
+            case "query.score_compare_check" -> {
+                ScoreHolder lh = (ScoreHolder) ((Expr.Const) args.get(0)).value();
+                String lo = String.valueOf(evalExpr(args.get(1), world, ctx, macroArgs));
+                int cmpOrd = toInt(evalExpr(args.get(2), world, ctx, macroArgs));
+                ScoreHolder rh = (ScoreHolder) ((Expr.Const) args.get(3)).value();
+                String ro = String.valueOf(evalExpr(args.get(4), world, ctx, macroArgs));
+                String lk = resolveSingleScoreKey(lh, world, ctx);
+                if (lk == null || world.isObjectiveMissing(lo)) yield -1;
+                String rk = resolveSingleScoreKey(rh, world, ctx);
+                if (rk == null || world.isObjectiveMissing(ro)) yield -1;
+                Integer lv = world.getScoreRaw(lk, lo);
+                Integer rv = world.getScoreRaw(rk, ro);
+                if (lv == null || rv == null) yield 0;
+                CompareOp[] ops = CompareOp.values();
+                if (cmpOrd < 0 || cmpOrd >= ops.length) yield -1;
+                boolean ok = switch (ops[cmpOrd]) {
+                    case EQ -> lv.intValue() == rv.intValue();
+                    case LT -> lv < rv;
+                    case LE -> lv <= rv;
+                    case GT -> lv > rv;
+                    case GE -> lv >= rv;
+                };
+                yield ok ? 1 : 0;
+            }
             case "query.predicate_eval" -> {
                 ResourceId predId = (ResourceId) ((Expr.Const) args.get(0)).value();
                 PredExpr pred = pack.predicate(predId);
@@ -676,7 +727,20 @@ public final class VanillaReferenceInterpreter {
                 double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
                 double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
                 double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
-                yield world.isLoaded(bx, by, bz);
+                yield world != null && world.isLoaded(bx, by, bz);
+            }
+            case "query.level_chunk_loaded" -> {
+                MockWorld lvl = (MockWorld) evalExpr(args.get(0), world, ctx, macroArgs);
+                double bx = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(3), world, ctx, macroArgs));
+                yield lvl != null && lvl.isLoaded(bx, by, bz);
+            }
+            case "query.pos_loaded" -> {
+                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                yield world != null && world.isLoaded(bx, by, bz);
             }
             case "visual.particle", "visual.playsound", "visual.tellraw", "visual.title",
                  "visual.stopsound", "visual.say", "visual.me", "visual.msg", "visual.teammsg" -> {
@@ -874,8 +938,7 @@ public final class VanillaReferenceInterpreter {
                 MockEntity e = resolveSingleEntity(ref, world, ctx, macroArgs);
                 NbtValue nv = evalNbtExpr(valExpr, world, ctx, macroArgs);
                 if (e != null && nv != null && !"minecraft:player".equals(e.type())) {
-                    boolean ok = MockWorld.writeCompoundPath(e.customData(), path, nv.deepCopy(), kind, insertIdx);
-                    if (ok) e.markDirtySync();
+                    boolean ok = e.modifyEntityPath(path, nv, kind, insertIdx);
                     if (ctx.callback != null) ctx.callback.onResult(ok, ok ? 1 : 0);
                 } else if (ctx.callback != null) {
                     ctx.callback.onResult(false, 0);
@@ -989,7 +1052,7 @@ public final class VanillaReferenceInterpreter {
                 String rawText = String.valueOf(((Expr.Const) args.get(0)).value());
                 int[] res = world.executeAnnotatedCommand(
                         ctx.executor, ctx.x, ctx.y, ctx.z, ctx.yaw, ctx.pitch,
-                        ctx.dimension, ctx.anchor, rawText);
+                        world.dimensionId(), ctx.anchor, rawText);
                 if (ctx.callback != null) ctx.callback.onResult(res[0] != 0, res[1]);
                 yield null;
             }
@@ -1015,14 +1078,27 @@ public final class VanillaReferenceInterpreter {
                 float chance = (float) toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
                 yield world.nextRandomFloat() < chance;
             }
-            case "query.dim_coord_scale" -> {
-                String fromDim = String.valueOf(evalExpr(args.get(0), world, ctx, macroArgs));
-                String toDim = String.valueOf(evalExpr(args.get(1), world, ctx, macroArgs));
-                yield MockWorld.dimensionCoordScale(fromDim, toDim);
+            case "query.resolve_level" -> {
+                String dimStr = String.valueOf(evalExpr(args.get(0), world, ctx, macroArgs));
+                yield world != null ? world.resolveDimension(dimStr) : null;
             }
-            case "query.entity_dim" -> {
+            case "query.dim_coord_scale" -> {
+                MockWorld fromLvl = (MockWorld) evalExpr(args.get(0), world, ctx, macroArgs);
+                MockWorld toLvl = (MockWorld) evalExpr(args.get(1), world, ctx, macroArgs);
+                yield MockWorld.dimensionCoordScale(fromLvl, toLvl);
+            }
+            case "query.entity_level" -> {
                 MockEntity ent = (MockEntity) evalExpr(args.get(0), world, ctx, macroArgs);
-                yield ent != null ? ent.dimension() : ctx.dimension;
+                if (ent != null && world != null) {
+                    MockWorld resolved = world.resolveDimension(ent.dimension());
+                    yield resolved != null ? resolved : world;
+                }
+                yield world;
+            }
+            case "query.level_matches_dim" -> {
+                MockWorld lvl = (MockWorld) evalExpr(args.get(0), world, ctx, macroArgs);
+                String expectedDim = String.valueOf(evalExpr(args.get(1), world, ctx, macroArgs));
+                yield lvl != null && expectedDim.equals(lvl.dimensionId());
             }
             case "query.anchor_eye_offset" -> {
                 int anchorBit = toInt(evalExpr(args.get(0), world, ctx, macroArgs));
@@ -1034,37 +1110,42 @@ public final class VanillaReferenceInterpreter {
                 yield Math.round(v * s);
             }
             case "pred.biome_matches" -> {
-                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
-                double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
-                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
-                List<String> specs = (List<String>) ((Expr.Const) args.get(3)).value();
-                yield world.matchesBiomes(bx, by, bz, specs);
+                MockWorld lvl = (MockWorld) evalExpr(args.get(0), world, ctx, macroArgs);
+                double bx = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(3), world, ctx, macroArgs));
+                List<String> specs = (List<String>) ((Expr.Const) args.get(4)).value();
+                yield lvl != null && lvl.matchesBiomes(bx, by, bz, specs);
             }
             case "pred.block_matches" -> {
-                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
-                double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
-                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
-                var spec = (com.mcfjit.ir.parser.PredicateLowerer.BlockSetSpec) ((Expr.Const) args.get(3)).value();
-                yield world.matchesBlockSet(bx, by, bz, spec);
+                MockWorld lvl = (MockWorld) evalExpr(args.get(0), world, ctx, macroArgs);
+                double bx = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(3), world, ctx, macroArgs));
+                var spec = (com.mcfjit.ir.parser.PredicateLowerer.BlockSetSpec) ((Expr.Const) args.get(4)).value();
+                yield lvl != null && lvl.matchesBlockSet(bx, by, bz, spec);
             }
             case "pred.light_level" -> {
-                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
-                double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
-                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
-                yield world.getLightLevel(bx, by, bz);
+                MockWorld lvl = (MockWorld) evalExpr(args.get(0), world, ctx, macroArgs);
+                double bx = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(3), world, ctx, macroArgs));
+                yield lvl == null ? -1 : lvl.getLightLevel(bx, by, bz);
             }
             case "pred.can_see_sky" -> {
-                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
-                double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
-                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
-                yield world.canSeeSky(bx, by, bz);
+                MockWorld lvl = (MockWorld) evalExpr(args.get(0), world, ctx, macroArgs);
+                double bx = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(3), world, ctx, macroArgs));
+                yield lvl != null && lvl.canSeeSky(bx, by, bz);
             }
             case "pred.is_smokey" -> {
-                double bx = toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
-                double by = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
-                double bz = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
-                boolean exp = toBool(evalExpr(args.get(3), world, ctx, macroArgs));
-                yield world.isSmokey(bx, by, bz, exp);
+                MockWorld lvl = (MockWorld) evalExpr(args.get(0), world, ctx, macroArgs);
+                double bx = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(3), world, ctx, macroArgs));
+                boolean exp = toBool(evalExpr(args.get(4), world, ctx, macroArgs));
+                yield lvl != null && lvl.isSmokey(bx, by, bz, exp);
             }
             case "pred.entity_type" -> {
                 var spec = (com.mcfjit.ir.parser.PredicateLowerer.EntityTypeSpec) ((Expr.Const) args.get(0)).value();
@@ -1101,15 +1182,16 @@ public final class VanillaReferenceInterpreter {
     }
 
     private static int[] recordOpaque(String rawText, MockWorld world, MutableCtx ctx) {
+        MockWorld activeLevel = ctx.level != null ? ctx.level : world;
         MockWorld.OpaqueRecord rec = new MockWorld.OpaqueRecord(
                 rawText,
                 ctx.executor != null ? ctx.executor.name() : null,
                 ctx.x, ctx.y, ctx.z,
                 ctx.yaw, ctx.pitch,
-                ctx.dimension,
+                activeLevel.dimensionId(),
                 ctx.anchor
         );
-        return world.recordOpaque(rec);
+        return activeLevel.recordOpaque(rec);
     }
 
     private void execScoreComplex(
@@ -1298,6 +1380,12 @@ public final class VanillaReferenceInterpreter {
                         boolean eq = Objects.equals(String.valueOf(lv), String.valueOf(rv));
                         yield b.op() == Expr.BinaryOp.NE ? !eq : eq;
                     }
+                    if (b.lhs().type() == ValueType.LEVEL || b.rhs().type() == ValueType.LEVEL
+                            || b.lhs().type() == ValueType.ENTITY || b.rhs().type() == ValueType.ENTITY
+                            || b.lhs().type() == ValueType.OBJECT || b.rhs().type() == ValueType.OBJECT) {
+                        boolean eq = Objects.equals(lv, rv);
+                        yield b.op() == Expr.BinaryOp.NE ? !eq : eq;
+                    }
                     if (b.lhs().type() == ValueType.DOUBLE || b.rhs().type() == ValueType.DOUBLE) {
                         double dx = toDouble(lv), dy = toDouble(rv);
                         yield switch (b.op()) {
@@ -1383,6 +1471,7 @@ public final class VanillaReferenceInterpreter {
     }
 
     private Object evalLoad(StateLoc loc, MockWorld world, MutableCtx ctx, Map<String, Object> macroArgs) {
+        world = ctx.level;
         return switch (loc) {
             case StateLoc.Local l -> ctx.locals.get(l.id());
             case StateLoc.Ctx c -> switch (c.slot()) {
@@ -1392,7 +1481,7 @@ public final class VanillaReferenceInterpreter {
                 case Z -> ctx.z;
                 case YAW -> ctx.yaw;
                 case PITCH -> ctx.pitch;
-                case DIM -> ctx.dimension;
+                case DIM -> ctx.level;
                 case ANCHOR, FLAGS -> ctx.anchor.flagBit();
             };
             case StateLoc.Score s -> {
@@ -1437,6 +1526,7 @@ public final class VanillaReferenceInterpreter {
     }
 
     private boolean evalHasState(StateLoc loc, MockWorld world, MutableCtx ctx, Map<String, Object> macroArgs) {
+        world = ctx.level;
         if (loc instanceof StateLoc.Score s) {
             List<String> hs = resolveScoreHolders(s.slot().holder(), world, ctx, macroArgs);
             return !hs.isEmpty() && world.getScoreRaw(hs.get(0), s.slot().objective()) != null;
@@ -1540,7 +1630,18 @@ public final class VanillaReferenceInterpreter {
     }
 
     private List<MockEntity> resolveEntitiesForRefWithMacro(EntityRef ref, MockWorld world, MutableCtx ctx, Map<String, Object> macroArgs) {
-        if (ref instanceof EntityRef.MacroEntity) {
+        if (ref instanceof EntityRef.MacroEntity me) {
+            Object v = macroArgs.get(me.paramName());
+            if (v == null) return List.of();
+            String targetName = formatMacroArg(v);
+            if (targetName.startsWith("@")) {
+                try {
+                    SelectorPlan sp = SelectorPlan.parse(targetName);
+                    return world.selectEntities(sp, ctx.executor, ctx.x, ctx.y, ctx.z, true);
+                } catch (IllegalArgumentException ignored) {
+                    return List.of();
+                }
+            }
             MockEntity e = resolveSingleEntity(ref, world, ctx, macroArgs);
             return e == null ? List.of() : List.of(e);
         }
@@ -1598,6 +1699,16 @@ public final class VanillaReferenceInterpreter {
         return null;
     }
 
+    private String resolveSingleScoreKey(ScoreHolder holder, MockWorld world, MutableCtx ctx) {
+        if (holder instanceof ScoreHolder.Named n) return n.isWildcard() ? null : n.name();
+        if (holder instanceof ScoreHolder.SelfEntity) return ctx.executor != null ? ctx.executor.name() : null;
+        if (holder instanceof ScoreHolder.Selected sel) {
+            List<MockEntity> found = world.selectEntities(sel.selector(), ctx.executor, ctx.x, ctx.y, ctx.z, false);
+            return found.size() == 1 ? found.get(0).name() : null;
+        }
+        return null;
+    }
+
     private List<String> resolveScoreHolders(ScoreHolder holder, MockWorld world, MutableCtx ctx, Map<String, Object> macroArgs) {
         return switch (holder) {
             case ScoreHolder.Named n -> List.of(n.name());
@@ -1620,6 +1731,16 @@ public final class VanillaReferenceInterpreter {
                 Object v = macroArgs.get(me.paramName());
                 if (v == null) yield null;
                 String targetName = formatMacroArg(v);
+                if (targetName.startsWith("@")) {
+                    try {
+                        SelectorPlan sp = SelectorPlan.parse(targetName);
+                        if (!sp.isSingleEntity()) yield null;
+                        List<MockEntity> list = world.selectEntities(sp, ctx.executor, ctx.x, ctx.y, ctx.z, false);
+                        yield list.size() == 1 ? list.get(0) : null;
+                    } catch (IllegalArgumentException ignored) {
+                        yield null;
+                    }
+                }
                 for (MockEntity e : world.allEntities()) {
                     if (e.alive() && e.name().equals(targetName)) yield e;
                 }
@@ -1679,7 +1800,10 @@ public final class VanillaReferenceInterpreter {
     private static boolean toBool(Object v) {
         if (v == null) return false;
         if (v instanceof Boolean b) return b;
-        if (v instanceof Number n) return n.intValue() != 0;
+        if (v instanceof Double d) return d != 0.0;
+        if (v instanceof Float f) return f != 0.0f;
+        if (v instanceof Long l) return l > 0L;
+        if (v instanceof Number n) return n.intValue() > 0;
         return Boolean.parseBoolean(String.valueOf(v));
     }
 }

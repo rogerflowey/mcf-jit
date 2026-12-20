@@ -450,4 +450,60 @@ class EntityIndexTest {
         idx.clear();
         assertNull(idx.rawTypeBuckets());
     }
+
+    @Test
+    void testObservingTagSetRemovedMidBulkLoadCleansUpSnapshotTags() throws Exception {
+        ServerLevelEntityIndex idx = new ServerLevelEntityIndex();
+        EntityType<?> markerType = /*? if >=26.3 {*/ EntityTypes.MARKER /*?} else {*/ /*EntityType.MARKER*/ /*?}*/;
+        Entity e = stubEntity(markerType);
+        ObservingTagSet obs = new ObservingTagSet(e, Set.of("old_a", "old_b"));
+        ENTITY_TAGS_FIELD.set(e, obs);
+        idx.onEntityAdded(e);
+
+        assertEquals(List.of(e), new ArrayList<>(idx.entitiesByTag("old_a")));
+        assertEquals(List.of(e), new ArrayList<>(idx.entitiesByTag("old_b")));
+
+        // Simulate Entity.load mutating tags while bulkDepth > 0 and removing the entity before endBulkLoad()
+        obs.beginBulkLoad();
+        try {
+            obs.beginBulkLoad();
+            try {
+                obs.clear();
+                obs.add("new_c");
+                idx.onEntityRemoved(e);
+
+                assertEquals(0, idx.trackedCount());
+                assertEquals(0, idx.indexedTagCount(),
+                        "Removing an entity mid-bulk-load must evict all snapshot tags from byTag");
+                assertTrue(idx.entitiesByTag("old_a").isEmpty());
+                assertTrue(idx.entitiesByTag("old_b").isEmpty());
+                assertTrue(idx.entitiesByTag("new_c").isEmpty());
+                assertNull(obs.attachedIndex());
+            } finally {
+                obs.endBulkLoad();
+            }
+        } finally {
+            obs.endBulkLoad();
+        }
+
+        // Exiting bulk load after detachment must remain a clean no-op
+        assertEquals(0, idx.trackedCount());
+        assertEquals(0, idx.indexedTagCount());
+
+        // Entity added while bulkDepth > 0 must capture its initial snapshot and reconcile on endBulkLoad()
+        Entity e2 = stubEntity(markerType);
+        ObservingTagSet obs2 = new ObservingTagSet(e2, Set.of("pre_tag"));
+        ENTITY_TAGS_FIELD.set(e2, obs2);
+        obs2.beginBulkLoad();
+        try {
+            idx.onEntityAdded(e2);
+            obs2.clear();
+            obs2.add("post_tag");
+        } finally {
+            obs2.endBulkLoad();
+        }
+        assertTrue(idx.entitiesByTag("pre_tag").isEmpty(),
+                "Tags removed after onEntityAdded mid-bulk-load must be reconciled on endBulkLoad()");
+        assertEquals(List.of(e2), new ArrayList<>(idx.entitiesByTag("post_tag")));
+    }
 }

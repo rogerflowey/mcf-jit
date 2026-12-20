@@ -11,6 +11,7 @@ import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.runtime.ExecOutcome;
+import com.mcfjit.runtime.MacroInlineCache;
 import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
 import com.mojang.brigadier.Command;
 import com.mojang.brigadier.CommandDispatcher;
@@ -41,12 +42,14 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.*;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.ComponentUtils;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerFunctionLibrary;
 import net.minecraft.server.level.ServerLevel;
 //? if >=1.21.11 {
 import net.minecraft.server.permissions.LevelBasedPermissionSet;
+import net.minecraft.server.permissions.Permissions;
 //? }
 import net.minecraft.util.Mth;
 //? if >=1.21.2 {
@@ -84,8 +87,6 @@ import java.util.function.Consumer;
  */
 public final class CommandDispatchRuntimeOps {
 
-    private static final int MACRO_SITE_CACHE_SIZE = 32;
-    private static final int MACRO_SITE_CACHE_MASK = MACRO_SITE_CACHE_SIZE - 1;
     private static final TemplateCommandParser POLY_TEMPLATE_PARSER = new TemplateCommandParser();
     private static final Mc121ArgUnpacker DEFAULT_UNPACKER = new Mc121ArgUnpacker();
 
@@ -116,7 +117,6 @@ public final class CommandDispatchRuntimeOps {
                 double x, double y, double z,
                 float yaw, float pitch,
                 int ctxFlags,
-                String dim,
                 Object[] macroArgs
         );
     }
@@ -235,7 +235,7 @@ public final class CommandDispatchRuntimeOps {
     /** Pre-linked compile-time carrier for {@link MacroTemplateSlot} with epoch-validated inline cache. */
     static final class LinkedMacroSlot {
         final MacroTemplateSlot slot;
-        volatile MacroSiteCache siteCache;
+        volatile MacroInlineCache siteCache;
         volatile long siteEpoch;
 
         LinkedMacroSlot(MacroTemplateSlot slot) {
@@ -251,7 +251,7 @@ public final class CommandDispatchRuntimeOps {
         @Nullable final TemplateContextChain<CommandSourceStack> tc;
         final StringTemplateParser.ParsedTemplate parsedTemplate;
         final boolean hasStructuralKind;
-        final MacroSiteEntry[] table = new MacroSiteEntry[MACRO_SITE_CACHE_SIZE];
+        final MacroInlineCache cache = new MacroInlineCache();
 
         TemplateSiteCache(
                 long epoch,
@@ -311,38 +311,6 @@ public final class CommandDispatchRuntimeOps {
                 this.directTopCtx = null;
                 this.isDirectLeaf = false;
             }
-        }
-    }
-
-    static final class MacroSiteCache {
-        final MacroSiteEntry[] table = new MacroSiteEntry[MACRO_SITE_CACHE_SIZE];
-    }
-
-    private static final Object ZERO_ARG_KEY = new Object();
-
-    private static final class MacroSiteEntry {
-        final Object k0;
-        @Nullable final Object k1;
-        @Nullable final Object[] kMulti;
-        @Nullable final Object permsKey;
-        final Object payload;
-
-        MacroSiteEntry(Object k0, @Nullable Object k1, Object payload) {
-            this(k0, k1, null, null, payload);
-        }
-
-        MacroSiteEntry(
-                @Nullable Object k0,
-                @Nullable Object k1,
-                @Nullable Object[] kMulti,
-                @Nullable Object permsKey,
-                Object payload
-        ) {
-            this.k0 = k0;
-            this.k1 = k1;
-            this.kMulti = kMulti;
-            this.permsKey = permsKey;
-            this.payload = payload;
         }
     }
 
@@ -470,6 +438,7 @@ public final class CommandDispatchRuntimeOps {
             Entity exec,
             double x, double y, double z,
             Object descObj,
+            Object[] boundArgVals,
             Object[] callerArgs,
             Object callerParamNamesObj
     ) {
@@ -517,19 +486,12 @@ public final class CommandDispatchRuntimeOps {
         }
 
         List<String> boundNames = desc.boundArgNames();
-        List<Expr> boundExprs = desc.boundArgExprs();
 
         for (int i = 0; i < targetParams.size(); i++) {
             String name = targetParams.get(i);
-            Expr bound = null;
-            for (int b = 0; b < boundNames.size() && b < boundExprs.size(); b++) {
-                if (boundNames.get(b).equals(name)) {
-                    bound = boundExprs.get(b);
-                    break;
-                }
-            }
-            if (bound != null) {
-                out[i] = NbtRuntimeOps.evalExpr(bound, level, exec, x, y, z, callerArgs, callerParams);
+            int bIdx = boundNames.indexOf(name);
+            if (boundArgVals != null && bIdx >= 0 && bIdx < boundArgVals.length) {
+                out[i] = boundArgVals[bIdx];
             } else if (storageCmp != null) {
                 Tag t = storageCmp.get(name);
                 out[i] = t == null ? null : NbtRuntimeOps.mcTagToJava(t);
@@ -547,6 +509,7 @@ public final class CommandDispatchRuntimeOps {
         if (v instanceof Integer i) return i;
         if (v instanceof Number n) return n.intValue();
         if (v instanceof NumericTag nt) return NbtRuntimeOps.tagInt(nt);
+        if (v instanceof EntityRuntimeOps.LinkedTransformation lt) return lt.raw().asInt();
         if (v instanceof NbtValue nv) return nv.asInt();
         return Integer.parseInt(String.valueOf(v));
     }
@@ -557,6 +520,7 @@ public final class CommandDispatchRuntimeOps {
         if (v instanceof Double d) return d;
         if (v instanceof Number n) return n.doubleValue();
         if (v instanceof NumericTag nt) return NbtRuntimeOps.tagDouble(nt);
+        if (v instanceof EntityRuntimeOps.LinkedTransformation lt) return lt.raw().asDouble();
         if (v instanceof NbtValue nv) return nv.asDouble();
         return Double.parseDouble(String.valueOf(v));
     }
@@ -567,6 +531,7 @@ public final class CommandDispatchRuntimeOps {
         if (v instanceof Float f) return f;
         if (v instanceof Number n) return n.floatValue();
         if (v instanceof NumericTag nt) return NbtRuntimeOps.tagFloat(nt);
+        if (v instanceof EntityRuntimeOps.LinkedTransformation lt) return (float) lt.raw().asDouble();
         if (v instanceof NbtValue nv) return (float) nv.asDouble();
         return Float.parseFloat(String.valueOf(v));
     }
@@ -673,6 +638,28 @@ public final class CommandDispatchRuntimeOps {
         return null;
     }
 
+    private static boolean hasGamemasterPermission(@Nullable JitExecState state, @Nullable ServerLevel execLevel) {
+        if (state != null && state.baseSource instanceof CommandSourceStack base) {
+            return hasGamemasterPerm(base);
+        }
+        if (execLevel != null && execLevel.getServer() != null && execLevel.getServer().getFunctions() != null) {
+            CommandSourceStack gls = execLevel.getServer().getFunctions().getGameLoopSender();
+            if (gls != null) {
+                return hasGamemasterPerm(gls);
+            }
+        }
+        return true;
+    }
+
+    private static boolean hasGamemasterPerm(CommandSourceStack css) {
+        //? if >=1.21.11 {
+        var perms = css.permissions();
+        return perms != null && perms.hasPermission(Permissions.COMMANDS_GAMEMASTER);
+        //? } else {
+        //return css.hasPermission(2);
+        //? }
+    }
+
     /**
      * ADR-2 pre-parsed parameterized {@link TemplateContextChain} execution hook with a 32-entry
      * direct-mapped per-site inline cache and general structural fast-paths ({@link CachedMacroFnTarget},
@@ -729,22 +716,20 @@ public final class CommandDispatchRuntimeOps {
             MacroTemplateSlot slot = siteCache.slot;
             int pCount = slot.paramCount();
             if (slot.allParamsResolved() && macroArgs != null) {
+                Object curPerm = permissionKey(state);
                 if (pCount == 1) {
                     int s0 = slot.paramSlot(0);
                     if (s0 >= 0 && s0 < macroArgs.length) {
                         Object a0 = macroArgs[s0];
-                        if (isImmutableMacroCacheKey(a0)) {
-                            int bucket = mix32(a0.hashCode()) & MACRO_SITE_CACHE_MASK;
-                            MacroSiteEntry entry = siteCache.table[bucket];
-                            if (entry != null && entry.k1 == null && entry.kMulti == null && a0.equals(entry.k0)
-                                    && (entry.permsKey == null || Objects.equals(entry.permsKey, permissionKey(state)))) {
-                                executeTemplateCachedPayload(state, execLevel, entry.payload);
+                        if (MacroInlineCache.isImmutableMacroCacheKey(a0)) {
+                            Object hit = siteCache.cache.lookup1(a0, curPerm);
+                            if (hit != null) {
+                                executeTemplateCachedPayload(state, execLevel, hit);
                                 return;
                             }
-                            Object curPerm = permissionKey(state);
-                            Object resolved = resolveAndCacheTemplateMiss(
-                                    state, execLevel, siteCache, bucket, a0, null, null, curPerm, macroArgs, fnParams);
+                            Object resolved = resolveTemplateMiss(state, execLevel, siteCache, macroArgs, fnParams);
                             if (resolved != null) {
+                                siteCache.cache.put1(a0, curPerm, resolved);
                                 executeTemplateCachedPayload(state, execLevel, resolved);
                             }
                             return;
@@ -756,58 +741,42 @@ public final class CommandDispatchRuntimeOps {
                     if (s0 >= 0 && s0 < macroArgs.length && s1 >= 0 && s1 < macroArgs.length) {
                         Object a0 = macroArgs[s0];
                         Object a1 = macroArgs[s1];
-                        if (isImmutableMacroCacheKey(a0) && isImmutableMacroCacheKey(a1)) {
-                            int bucket = mix32(a0.hashCode() * 31 + a1.hashCode()) & MACRO_SITE_CACHE_MASK;
-                            MacroSiteEntry entry = siteCache.table[bucket];
-                            if (entry != null && entry.k1 != null && entry.kMulti == null
-                                    && a0.equals(entry.k0) && a1.equals(entry.k1)
-                                    && (entry.permsKey == null || Objects.equals(entry.permsKey, permissionKey(state)))) {
-                                executeTemplateCachedPayload(state, execLevel, entry.payload);
+                        if (MacroInlineCache.isImmutableMacroCacheKey(a0)
+                                && MacroInlineCache.isImmutableMacroCacheKey(a1)) {
+                            Object hit = siteCache.cache.lookup2(a0, a1, curPerm);
+                            if (hit != null) {
+                                executeTemplateCachedPayload(state, execLevel, hit);
                                 return;
                             }
-                            Object curPerm = permissionKey(state);
-                            Object resolved = resolveAndCacheTemplateMiss(
-                                    state, execLevel, siteCache, bucket, a0, a1, null, curPerm, macroArgs, fnParams);
+                            Object resolved = resolveTemplateMiss(state, execLevel, siteCache, macroArgs, fnParams);
                             if (resolved != null) {
+                                siteCache.cache.put2(a0, a1, curPerm, resolved);
                                 executeTemplateCachedPayload(state, execLevel, resolved);
                             }
                             return;
                         }
                     }
                 } else if (pCount == 0) {
-                    MacroSiteEntry entry = siteCache.table[0];
-                    if (entry != null && entry.k0 == ZERO_ARG_KEY
-                            && (entry.permsKey == null || Objects.equals(entry.permsKey, permissionKey(state)))) {
-                        executeTemplateCachedPayload(state, execLevel, entry.payload);
+                    Object hit = siteCache.cache.lookup0(curPerm);
+                    if (hit != null) {
+                        executeTemplateCachedPayload(state, execLevel, hit);
                         return;
                     }
-                    Object curPerm = permissionKey(state);
-                    Object resolved = resolveAndCacheTemplateMiss(
-                            state, execLevel, siteCache, 0, ZERO_ARG_KEY, null, null, curPerm, macroArgs, fnParams);
+                    Object resolved = resolveTemplateMiss(state, execLevel, siteCache, macroArgs, fnParams);
                     if (resolved != null) {
+                        siteCache.cache.put0(curPerm, resolved);
                         executeTemplateCachedPayload(state, execLevel, resolved);
                     }
                     return;
-                } else if (allTupleArgsImmutable(slot, macroArgs, pCount)) {
-                    int h = 1;
-                    for (int i = 0; i < pCount; i++) {
-                        h = 31 * h + macroArgs[slot.paramSlot(i)].hashCode();
-                    }
-                    int bucket = mix32(h) & MACRO_SITE_CACHE_MASK;
-                    MacroSiteEntry entry = siteCache.table[bucket];
-                    if (entry != null && entry.kMulti != null && tupleMatches(entry.kMulti, slot, macroArgs, pCount)
-                            && (entry.permsKey == null || Objects.equals(entry.permsKey, permissionKey(state)))) {
-                        executeTemplateCachedPayload(state, execLevel, entry.payload);
+                } else if (MacroInlineCache.allTupleArgsImmutable(slot, macroArgs)) {
+                    Object hit = siteCache.cache.lookupTuple(slot, macroArgs, curPerm);
+                    if (hit != null) {
+                        executeTemplateCachedPayload(state, execLevel, hit);
                         return;
                     }
-                    Object curPerm = permissionKey(state);
-                    Object[] keyTuple = new Object[pCount];
-                    for (int i = 0; i < pCount; i++) {
-                        keyTuple[i] = macroArgs[slot.paramSlot(i)];
-                    }
-                    Object resolved = resolveAndCacheTemplateMiss(
-                            state, execLevel, siteCache, bucket, null, null, keyTuple, curPerm, macroArgs, fnParams);
+                    Object resolved = resolveTemplateMiss(state, execLevel, siteCache, macroArgs, fnParams);
                     if (resolved != null) {
+                        siteCache.cache.putTuple(slot, macroArgs, curPerm, resolved);
                         executeTemplateCachedPayload(state, execLevel, resolved);
                     }
                     return;
@@ -821,24 +790,6 @@ public final class CommandDispatchRuntimeOps {
                 state.invalidateBlockCache();
             }
         }
-    }
-
-    private static boolean allTupleArgsImmutable(MacroTemplateSlot slot, Object[] macroArgs, int pCount) {
-        for (int i = 0; i < pCount; i++) {
-            int s = slot.paramSlot(i);
-            if (s < 0 || s >= macroArgs.length || !isImmutableMacroCacheKey(macroArgs[s])) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static boolean tupleMatches(Object[] cached, MacroTemplateSlot slot, Object[] macroArgs, int pCount) {
-        if (cached.length != pCount) return false;
-        for (int i = 0; i < pCount; i++) {
-            if (!cached[i].equals(macroArgs[slot.paramSlot(i)])) return false;
-        }
-        return true;
     }
 
     @SuppressWarnings("unchecked")
@@ -882,27 +833,22 @@ public final class CommandDispatchRuntimeOps {
     /**
      * Resolves a cache miss on {@link TemplateSiteCache}: tries structural fast-paths first
      * ({@code function}, {@code data storage}, {@code scoreboard players}, {@code data get entity}),
-     * then instantiates {@link TemplateContextChain} and caches the resulting {@link CachedCommandEntry}.
+     * then instantiates {@link TemplateContextChain} and returns the cacheable payload.
      * Returns {@code null} if the injection guard tripped and fallback already executed.
      */
     @Nullable
-    private static Object resolveAndCacheTemplateMiss(
+    private static Object resolveTemplateMiss(
             JitExecState state,
             ServerLevel execLevel,
             TemplateSiteCache siteCache,
-            int bucket,
-            @Nullable Object k0,
-            @Nullable Object k1,
-            @Nullable Object[] kMulti,
-            @Nullable Object curPerm,
             Object[] macroArgs,
             List<String> fnParams
     ) {
-        if (siteCache.hasStructuralKind && execLevel != null && execLevel.getServer() != null) {
+        if (siteCache.hasStructuralKind && execLevel != null && execLevel.getServer() != null
+                && hasGamemasterPermission(state, execLevel)) {
             String expanded = siteCache.slot.expand(macroArgs, NbtRuntimeOps::stringifyMacroArg);
             Object structural = tryResolveStructuralMacroPayload(execLevel, siteCache.slot.kind(), expanded);
             if (structural != null) {
-                siteCache.table[bucket] = new MacroSiteEntry(k0, k1, kMulti, null, structural);
                 return structural;
             }
         }
@@ -912,9 +858,7 @@ public final class CommandDispatchRuntimeOps {
             CommandSourceStack css = materializeSourceForStep(state, execLevel, step.cmdCallback);
             ContextChain<CommandSourceStack> chain = siteCache.tc.instantiate(css, argMap, DEFAULT_UNPACKER);
             if (chain != null) {
-                CachedCommandEntry cce = new CachedCommandEntry(siteCache.slot.trimmedTemplate(), chain);
-                siteCache.table[bucket] = new MacroSiteEntry(k0, k1, kMulti, curPerm, cce);
-                return cce;
+                return new CachedCommandEntry(siteCache.slot.trimmedTemplate(), chain);
             }
             // Injection guard tripped or out-of-range/invalid arg -> single-call Vanilla fallback (uncached!)
             executeStringTemplateFallback(state, execLevel, siteCache.parsedTemplate, argMap);
@@ -922,11 +866,9 @@ public final class CommandDispatchRuntimeOps {
         }
         String expanded = siteCache.slot.expand(macroArgs, NbtRuntimeOps::stringifyMacroArg);
         Object payload = (execLevel != null && execLevel.getServer() != null)
-                ? resolveMacroPayload(execLevel, siteCache.slot.kind(), expanded)
+                ? resolveMacroPayload(state, execLevel, siteCache.slot.kind(), expanded)
                 : null;
         if (payload != null) {
-            Object perm = (payload instanceof CachedCommandEntry) ? curPerm : null;
-            siteCache.table[bucket] = new MacroSiteEntry(k0, k1, kMulti, perm, payload);
             return payload;
         }
         state.lastSuccess = false;
@@ -1044,6 +986,18 @@ public final class CommandDispatchRuntimeOps {
             values.add(NbtRuntimeOps.stringifyMacroArg(raw));
         }
         String expanded = parsedTemplate.substitute(values);
+        if (state != null && state.baseSource instanceof CommandSourceStack base && !hasGamemasterPerm(base)) {
+            String cmd = trimOptionalPrefix(expanded.trim());
+            if (cmd.isEmpty() || execLevel == null || execLevel.getServer() == null) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            ContextChain<CommandSourceStack> chain = parseCommandChainForSource(
+                    execLevel.getServer().getCommands().getDispatcher(), base, cmd);
+            executeCachedEntry(state, execLevel, chain != null ? new CachedCommandEntry(cmd, chain) : null);
+            return;
+        }
         executeCachedCommand(state, execLevel, expanded, true);
     }
 
@@ -1060,7 +1014,6 @@ public final class CommandDispatchRuntimeOps {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             Object[] macroArgs
     ) {
         if (state == null || state.remainingQuota <= 0 || targetObj == null) {
@@ -1068,7 +1021,7 @@ public final class CommandDispatchRuntimeOps {
         }
         // 1. Optional test/custom heap-queue handler mounted in state.executionContext
         if (state.executionContext instanceof HeapQueueHandler customHandler) {
-            customHandler.enqueue(state, targetObj, level, exec, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+            customHandler.enqueue(state, targetObj, level, exec, x, y, z, yaw, pitch, ctxFlags, macroArgs);
             return;
         }
 
@@ -1085,7 +1038,7 @@ public final class CommandDispatchRuntimeOps {
             return;
         }
 
-        ServerLevel execLevel = resolveDimensionLevel(level, dim);
+        ServerLevel execLevel = level;
         ServerRuntimeCaches caches = mgr.caches();
 
         if (targetObj instanceof Callee.Tag tagCallee) {
@@ -1100,7 +1053,7 @@ public final class CommandDispatchRuntimeOps {
                 state.returnValue = 0;
                 executeVanillaFunctionOnSharedHeapQueue(
                         mgr, lib, caches, targets.get(i), null,
-                        state, execLevel, exec, x, y, z, yaw, pitch, ctxFlags, dim);
+                        state, execLevel, exec, x, y, z, yaw, pitch, ctxFlags);
                 if (state.hasReturned) {
                     anyRet = true;
                     lastRetSucc = state.returnSuccess;
@@ -1131,7 +1084,7 @@ public final class CommandDispatchRuntimeOps {
 
         executeVanillaFunctionOnSharedHeapQueue(
                 mgr, lib, caches, fnId, macroTag,
-                state, execLevel, exec, x, y, z, yaw, pitch, ctxFlags, dim);
+                state, execLevel, exec, x, y, z, yaw, pitch, ctxFlags);
     }
 
     private static CompoundTag packMacroArgsToCompound(List<MacroParamSchema> params, @Nullable Object[] macroArgs) {
@@ -1157,8 +1110,7 @@ public final class CommandDispatchRuntimeOps {
             Entity exec,
             double x, double y, double z,
             float yaw, float pitch,
-            int ctxFlags,
-            String dim
+            int ctxFlags
     ) {
         Optional<CommandFunction<CommandSourceStack>> opt = lib.getFunction(caches.toMcId(fnId));
         if (opt.isEmpty()) {
@@ -1196,7 +1148,7 @@ public final class CommandDispatchRuntimeOps {
             state.returnValue = value;
         };
         CommandSourceStack css = materializeSource(
-                state, execLevel, exec, x, y, z, yaw, pitch, ctxFlags, dim, CommandResultCallback.EMPTY);
+                state, execLevel, exec, x, y, z, yaw, pitch, ctxFlags, CommandResultCallback.EMPTY);
 
         // Execute iteratively on the shared ExecutionContext heap queue!
         // Because state.callDepth >= state.safeStackDepth, MixinFunctionCommand will NOT re-enter
@@ -1212,8 +1164,10 @@ public final class CommandDispatchRuntimeOps {
     // =========================================================================
 
     public static void invokeVisualAudio(JitExecState state, ServerLevel level, int kindOrdinal, Object rawTextObj) {
-        if (rawTextObj instanceof VanillaCommandPayload) {
+        if (rawTextObj instanceof LinkedVanillaAction || rawTextObj instanceof VanillaCommandPayload) {
             invokeVanillaAction(state, level, rawTextObj, false);
+        } else if (rawTextObj instanceof LinkedTemplateAction lta) {
+            invokeTemplateAction(state, level, lta, false, null, List.of());
         } else if (rawTextObj instanceof CommandCacheSlot slot) {
             executeCachedCommandSlot(state, level, slot);
         } else {
@@ -1227,8 +1181,12 @@ public final class CommandDispatchRuntimeOps {
             Object cmdSlotOrStr,
             boolean invalidatesBlockCache
     ) {
-        if (cmdSlotOrStr instanceof VanillaCommandPayload) {
+        if (cmdSlotOrStr instanceof LinkedVanillaAction || cmdSlotOrStr instanceof VanillaCommandPayload) {
             invokeVanillaAction(state, level, cmdSlotOrStr, invalidatesBlockCache);
+            return;
+        }
+        if (cmdSlotOrStr instanceof LinkedTemplateAction lta) {
+            invokeTemplateAction(state, level, lta, invalidatesBlockCache, null, List.of());
             return;
         }
         if (cmdSlotOrStr instanceof CommandCacheSlot slot) {
@@ -1254,10 +1212,16 @@ public final class CommandDispatchRuntimeOps {
     }
 
     public static void invokeOpaque(JitExecState state, ServerLevel level, Object rawTextObj) {
-        if (rawTextObj instanceof VanillaCommandPayload) {
+        if (rawTextObj instanceof LinkedVanillaAction || rawTextObj instanceof VanillaCommandPayload) {
             ServerJitManager mgr = ServerJitManager.resolve(state, level);
             if (mgr != null) mgr.recordOpaqueFallback();
             invokeVanillaAction(state, level, rawTextObj, true);
+            return;
+        }
+        if (rawTextObj instanceof LinkedTemplateAction lta) {
+            ServerJitManager mgr = ServerJitManager.resolve(state, level);
+            if (mgr != null) mgr.recordOpaqueFallback();
+            invokeTemplateAction(state, level, lta, true, null, List.of());
             return;
         }
         if (rawTextObj instanceof CommandCacheSlot slot) {
@@ -1294,7 +1258,7 @@ public final class CommandDispatchRuntimeOps {
                 (Callee) calleeObj, state, execLevel, exec,
                 state.matX, state.matY, state.matZ,
                 state.matYaw, state.matPitch,
-                state.matAnchor, state.matDimension);
+                state.matAnchor);
     }
 
     @SuppressWarnings("unchecked")
@@ -1302,6 +1266,7 @@ public final class CommandDispatchRuntimeOps {
             JitExecState state,
             ServerLevel level,
             Object descObj,
+            Object[] boundArgVals,
             Object[] callerArgs,
             Object callerParamNamesObj
     ) {
@@ -1353,13 +1318,13 @@ public final class CommandDispatchRuntimeOps {
                 if (raw instanceof CompoundTag cmp) argTag.merge(cmp);
             }
         }
-        List<String> boundNames = desc.boundArgNames();
-        List<Expr> boundExprs = desc.boundArgExprs();
-        for (int i = 0; i < boundNames.size() && i < boundExprs.size(); i++) {
-            Object v = NbtRuntimeOps.evalExpr(boundExprs.get(i), execLevel, exec,
-                    state.matX, state.matY, state.matZ, callerArgs, callerParams);
-            if (v != null) {
-                argTag.put(boundNames.get(i), NbtRuntimeOps.javaToMcTag(v));
+        if (boundArgVals != null) {
+            List<String> boundNames = desc.boundArgNames();
+            for (int i = 0; i < boundNames.size() && i < boundArgVals.length; i++) {
+                Object v = boundArgVals[i];
+                if (v != null) {
+                    argTag.put(boundNames.get(i), NbtRuntimeOps.javaToMcTag(v));
+                }
             }
         }
 
@@ -1368,11 +1333,11 @@ public final class CommandDispatchRuntimeOps {
         state.returnValue = 0;
         ExecOutcome outcome = mgr.tryInvokeFromRuntime(desc.target(), state, execLevel, exec,
                 state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
-                state.matAnchor, state.matDimension, argTag, null, null, false, true);
+                state.matAnchor, argTag, null, null, false, true);
         if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
             mgr.runVanillaSubFunction(desc.target(), state, execLevel, exec,
                     state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
-                    state.matAnchor, state.matDimension, argTag);
+                    state.matAnchor, argTag);
         }
         state.invalidateBlockCache();
     }
@@ -1382,6 +1347,7 @@ public final class CommandDispatchRuntimeOps {
             JitExecState state,
             ServerLevel level,
             Object descObj,
+            Object[] boundArgVals,
             Object[] callerArgs,
             Object callerParamNamesObj
     ) {
@@ -1429,35 +1395,24 @@ public final class CommandDispatchRuntimeOps {
                 if (raw instanceof CompoundTag cmp) argTag.merge(cmp);
             }
         }
-        List<String> boundNames = desc.boundArgNames();
-        List<Expr> boundExprs = desc.boundArgExprs();
-        for (int i = 0; i < boundNames.size() && i < boundExprs.size(); i++) {
-            Object v = NbtRuntimeOps.evalExpr(boundExprs.get(i), execLevel, exec,
-                    state.matX, state.matY, state.matZ, callerArgs, callerParams);
-            if (v != null) {
-                argTag.put(boundNames.get(i), NbtRuntimeOps.javaToMcTag(v));
+        if (boundArgVals != null) {
+            List<String> boundNames = desc.boundArgNames();
+            for (int i = 0; i < boundNames.size() && i < boundArgVals.length; i++) {
+                Object v = boundArgVals[i];
+                if (v != null) {
+                    argTag.put(boundNames.get(i), NbtRuntimeOps.javaToMcTag(v));
+                }
             }
         }
         mgr.invokeTagWithMacroArgs(desc.target(), state, execLevel, exec,
                 state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
-                state.matAnchor, state.matDimension, argTag);
+                state.matAnchor, argTag);
         state.invalidateBlockCache();
     }
 
     // =========================================================================
-    // 4. HYBRID MACRO TEMPLATE LINE (PolymorphicMacroCache + Server-Scoped LRU)
+    // 4. HYBRID MACRO TEMPLATE LINE (MacroInlineCache + PolymorphicMacroCache)
     // =========================================================================
-
-    private static boolean isImmutableMacroCacheKey(Object v) {
-        return v instanceof String || v instanceof Number || v instanceof Boolean;
-    }
-
-    private static int mix32(int h) {
-        h ^= (h >>> 16);
-        h *= 0x85ebca6b;
-        h ^= (h >>> 13);
-        return h;
-    }
 
     @SuppressWarnings("unchecked")
     public static void invokeMacroTemplateLine(
@@ -1473,9 +1428,9 @@ public final class CommandDispatchRuntimeOps {
         if (rawTemplateObj instanceof LinkedMacroSlot linked) {
             ServerRuntimeCaches caches = ServerRuntimeCaches.forState(state, execLevel);
             long ep = caches.reloadEpoch.get();
-            MacroSiteCache cache = linked.siteCache;
+            MacroInlineCache cache = linked.siteCache;
             if (cache == null || linked.siteEpoch != ep) {
-                cache = new MacroSiteCache();
+                cache = new MacroInlineCache();
                 linked.siteCache = cache;
                 linked.siteEpoch = ep;
             }
@@ -1500,7 +1455,7 @@ public final class CommandDispatchRuntimeOps {
                 expanded = expanded.replace("$(" + pname + ")", NbtRuntimeOps.stringifyMacroArg(macroArgs[idx]));
             }
         }
-        Object payload = resolveMacroPayload(execLevel, MacroTemplateSlot.TemplateKind.DYNAMIC_HEAD, expanded);
+        Object payload = resolveMacroPayload(state, execLevel, MacroTemplateSlot.TemplateKind.DYNAMIC_HEAD, expanded);
         executeMacroPayload(state, execLevel, payload);
     }
 
@@ -1513,9 +1468,9 @@ public final class CommandDispatchRuntimeOps {
     ) {
         ServerRuntimeCaches caches = ServerRuntimeCaches.forState(state, execLevel);
         // ADR-7: store per-site cache in server-scoped bounded LRU (NEVER mutate slot.runtimeCache!)
-        MacroSiteCache cache = caches.macroSiteCaches.get(slot);
+        MacroInlineCache cache = caches.macroSiteCaches.get(slot);
         if (cache == null) {
-            cache = new MacroSiteCache();
+            cache = new MacroInlineCache();
             caches.macroSiteCaches.put(slot, cache);
         }
         invokeMacroTemplateSlotWithCache(state, execLevel, slot, cache, macroArgs, fnParams);
@@ -1525,27 +1480,26 @@ public final class CommandDispatchRuntimeOps {
             JitExecState state,
             ServerLevel execLevel,
             MacroTemplateSlot slot,
-            MacroSiteCache cache,
+            MacroInlineCache cache,
             Object[] macroArgs,
             List<String> fnParams
     ) {
-
+        Object curPerm = permissionKey(state);
         int pCount = slot.paramCount();
         if (pCount == 1 && slot.allParamsResolved() && macroArgs != null) {
             int s0 = slot.paramSlot(0);
             if (s0 >= 0 && s0 < macroArgs.length) {
                 Object a0 = macroArgs[s0];
-                if (isImmutableMacroCacheKey(a0)) {
-                    int bucket = mix32(a0.hashCode()) & MACRO_SITE_CACHE_MASK;
-                    MacroSiteEntry entry = cache.table[bucket];
-                    if (entry != null && entry.k1 == null && a0.equals(entry.k0)) {
-                        executeMacroPayload(state, execLevel, entry.payload);
+                if (MacroInlineCache.isImmutableMacroCacheKey(a0)) {
+                    Object hit = cache.lookup1(a0, curPerm);
+                    if (hit != null) {
+                        executeMacroPayload(state, execLevel, hit);
                         return;
                     }
                     String expanded = slot.expand(macroArgs, NbtRuntimeOps::stringifyMacroArg);
-                    Object payload = resolveMacroPayload(execLevel, slot.kind(), expanded);
+                    Object payload = resolveMacroPayload(state, execLevel, slot.kind(), expanded);
                     if (payload != null) {
-                        cache.table[bucket] = new MacroSiteEntry(a0, null, payload);
+                        cache.put1(a0, curPerm, payload);
                     }
                     executeMacroPayload(state, execLevel, payload);
                     return;
@@ -1557,17 +1511,17 @@ public final class CommandDispatchRuntimeOps {
             if (s0 >= 0 && s0 < macroArgs.length && s1 >= 0 && s1 < macroArgs.length) {
                 Object a0 = macroArgs[s0];
                 Object a1 = macroArgs[s1];
-                if (isImmutableMacroCacheKey(a0) && isImmutableMacroCacheKey(a1)) {
-                    int bucket = mix32(a0.hashCode() * 31 + a1.hashCode()) & MACRO_SITE_CACHE_MASK;
-                    MacroSiteEntry entry = cache.table[bucket];
-                    if (entry != null && entry.k1 != null && a0.equals(entry.k0) && a1.equals(entry.k1)) {
-                        executeMacroPayload(state, execLevel, entry.payload);
+                if (MacroInlineCache.isImmutableMacroCacheKey(a0)
+                        && MacroInlineCache.isImmutableMacroCacheKey(a1)) {
+                    Object hit = cache.lookup2(a0, a1, curPerm);
+                    if (hit != null) {
+                        executeMacroPayload(state, execLevel, hit);
                         return;
                     }
                     String expanded = slot.expand(macroArgs, NbtRuntimeOps::stringifyMacroArg);
-                    Object payload = resolveMacroPayload(execLevel, slot.kind(), expanded);
+                    Object payload = resolveMacroPayload(state, execLevel, slot.kind(), expanded);
                     if (payload != null) {
-                        cache.table[bucket] = new MacroSiteEntry(a0, a1, payload);
+                        cache.put2(a0, a1, curPerm, payload);
                     }
                     executeMacroPayload(state, execLevel, payload);
                     return;
@@ -1584,15 +1538,14 @@ public final class CommandDispatchRuntimeOps {
         }
 
         String expanded = slot.expand(macroArgs, NbtRuntimeOps::stringifyMacroArg);
-        int bucket = mix32(expanded.hashCode()) & MACRO_SITE_CACHE_MASK;
-        MacroSiteEntry entry = cache.table[bucket];
-        if (entry != null && entry.k1 == null && expanded.equals(entry.k0)) {
-            executeMacroPayload(state, execLevel, entry.payload);
+        Object hit = cache.lookup1(expanded, curPerm);
+        if (hit != null) {
+            executeMacroPayload(state, execLevel, hit);
             return;
         }
-        Object payload = resolveMacroPayload(execLevel, slot.kind(), expanded);
+        Object payload = resolveMacroPayload(state, execLevel, slot.kind(), expanded);
         if (payload != null) {
-            cache.table[bucket] = new MacroSiteEntry(expanded, null, payload);
+            cache.put1(expanded, curPerm, payload);
         }
         executeMacroPayload(state, execLevel, payload);
     }
@@ -1646,6 +1599,7 @@ public final class CommandDispatchRuntimeOps {
     }
 
     private static Object resolveMacroPayload(
+            @Nullable JitExecState state,
             ServerLevel execLevel,
             MacroTemplateSlot.TemplateKind kind,
             String expanded
@@ -1654,7 +1608,7 @@ public final class CommandDispatchRuntimeOps {
         if (s.startsWith("/")) s = s.substring(1).trim();
         if (s.isEmpty()) return null;
 
-        if (!s.contains("$(")) {
+        if (!s.contains("$(") && hasGamemasterPermission(state, execLevel)) {
             switch (kind) {
                 case FUNCTION_CALL -> {
                     CachedMacroFnTarget fn = tryParseCachedMacroFnTarget(execLevel, s);
@@ -1684,6 +1638,13 @@ public final class CommandDispatchRuntimeOps {
                 }
                 case GENERAL_COMMAND -> {}
             }
+        }
+        if (state != null && state.baseSource instanceof CommandSourceStack base && !hasGamemasterPerm(base)) {
+            MinecraftServer server = execLevel.getServer();
+            if (server == null) return null;
+            ContextChain<CommandSourceStack> chain = parseCommandChainForSource(
+                    server.getCommands().getDispatcher(), base, s);
+            return chain != null ? new CachedCommandEntry(s, chain) : null;
         }
         return lookupOrParseCommand(execLevel.getServer(), s, true);
     }
@@ -1783,12 +1744,11 @@ public final class CommandDispatchRuntimeOps {
                 String nsTok = sp2 < 0 ? stSpec : stSpec.substring(0, sp2);
                 argStorageId = caches.parseMcIdCached(nsTok);
                 if (argStorageId == null) return null;
-                try {
-                    argStoragePath = sp2 < 0
-                            ? CompiledPath.ROOT
-                            : NbtRuntimeOps.parseCompiledPathCached(level, stSpec.substring(sp2 + 1).trim());
-                } catch (Exception e) {
-                    return null;
+                if (sp2 < 0) {
+                    argStoragePath = CompiledPath.ROOT;
+                } else {
+                    argStoragePath = parseStrictNbtPath(level, stSpec.substring(sp2 + 1).trim());
+                    if (argStoragePath == null) return null;
                 }
             } else if (tail.startsWith("{")) {
                 try {
@@ -1810,29 +1770,59 @@ public final class CommandDispatchRuntimeOps {
             ServerLevel execLevel,
             CachedMacroFnTarget fn
     ) {
+        boolean deducted = false;
+        if (!state.strictQuota) {
+            if (state.remainingQuota <= 0) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return true;
+            }
+            state.remainingQuota--;
+            deducted = true;
+        }
         Entity exec = (Entity) state.matExecutor;
         if (fn.isTag()) {
-            return mgr.tryInvokeTagFromRuntime(
+            boolean ok = mgr.tryInvokeTagFromRuntime(
                     fn.targetId(), state, execLevel, exec,
                     state.matX, state.matY, state.matZ,
                     state.matYaw, state.matPitch,
-                    state.matAnchor, state.matDimension,
+                    state.matAnchor,
                     fn.storeHolder(), fn.storeObj(), fn.storeSuccessMode());
+            if (!ok && deducted) state.remainingQuota++;
+            return ok;
         }
         CompoundTag argTag = fn.inlineArgTag();
         if (fn.argStorageId() != null) {
             CompoundTag root = execLevel.getServer().getCommandStorage().get(fn.argStorageId());
-            Tag raw = NbtRuntimeOps.readMcTagPath(execLevel, root, fn.argStoragePath());
-            if (!(raw instanceof CompoundTag cmp)) return false;
+            List<Tag> matches = NbtRuntimeOps.readAllMcTagPath(execLevel, root, fn.argStoragePath());
+            if (matches.size() != 1 || !(matches.get(0) instanceof CompoundTag cmp)) {
+                if (deducted) state.remainingQuota++;
+                return false;
+            }
             argTag = cmp;
         }
         ExecOutcome outcome = mgr.tryInvokeFromRuntime(
                 fn.targetId(), state, execLevel, exec,
                 state.matX, state.matY, state.matZ,
                 state.matYaw, state.matPitch,
-                state.matAnchor, state.matDimension,
+                state.matAnchor,
                 argTag, fn.storeHolder(), fn.storeObj(), fn.storeSuccessMode(), false);
-        return outcome != ExecOutcome.PRE_EXEC_FALLBACK;
+        boolean ok = outcome != ExecOutcome.PRE_EXEC_FALLBACK;
+        if (!ok && deducted) state.remainingQuota++;
+        return ok;
+    }
+
+    @Nullable
+    private static CompiledPath parseStrictNbtPath(ServerLevel level, String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        try {
+            StringReader reader = new StringReader(raw);
+            new NbtPathArgument().parse(reader);
+            if (reader.canRead()) return null;
+            return NbtRuntimeOps.parseCompiledPathCached(level, raw);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private static CachedStorageOp tryParseCachedStorageOp(ServerLevel level, String s) {
@@ -1866,26 +1856,18 @@ public final class CommandDispatchRuntimeOps {
             } else {
                 return null;
             }
-            CompiledPath dstPath;
-            try {
-                dstPath = NbtRuntimeOps.parseCompiledPathCached(level, dstPathRaw);
-            } catch (Exception e) {
-                return null;
-            }
+            CompiledPath dstPath = parseStrictNbtPath(level, dstPathRaw);
+            if (dstPath == null) return null;
             if (opKw.startsWith("from storage ")) {
                 String srcPart = opKw.substring("from storage ".length()).trim();
                 int spSrc = srcPart.indexOf(' ');
                 if (spSrc <= 0) return null;
                 var srcId = caches.parseMcIdCached(srcPart.substring(0, spSrc));
                 if (srcId == null) return null;
-                try {
-                    CompiledPath srcPath = NbtRuntimeOps.parseCompiledPathCached(level, srcPart.substring(spSrc + 1).trim());
-                    if (NbtRuntimeOps.hasComplexSegment(srcPath)) return null;
-                    return new CachedStorageOp(StorageMacroOpType.MODIFY_FROM_STORAGE,
-                            dstId, dstPath, modifyKind, srcId, srcPath, null, false, 1.0);
-                } catch (Exception e) {
-                    return null;
-                }
+                CompiledPath srcPath = parseStrictNbtPath(level, srcPart.substring(spSrc + 1).trim());
+                if (srcPath == null || NbtRuntimeOps.hasComplexSegment(srcPath)) return null;
+                return new CachedStorageOp(StorageMacroOpType.MODIFY_FROM_STORAGE,
+                        dstId, dstPath, modifyKind, srcId, srcPath, null, false, 1.0);
             } else if (opKw.startsWith("value ")) {
                 String snbt = opKw.substring(6).trim();
                 try {
@@ -1906,13 +1888,10 @@ public final class CommandDispatchRuntimeOps {
             if (sp <= 0) return null;
             var dstId = caches.parseMcIdCached(rest.substring(0, sp));
             if (dstId == null) return null;
-            try {
-                CompiledPath dstPath = NbtRuntimeOps.parseCompiledPathCached(level, rest.substring(sp + 1).trim());
-                return new CachedStorageOp(StorageMacroOpType.REMOVE,
-                        dstId, dstPath, StorageOpKind.SET, null, null, null, false, 1.0);
-            } catch (Exception e) {
-                return null;
-            }
+            CompiledPath dstPath = parseStrictNbtPath(level, rest.substring(sp + 1).trim());
+            if (dstPath == null) return null;
+            return new CachedStorageOp(StorageMacroOpType.REMOVE,
+                    dstId, dstPath, StorageOpKind.SET, null, null, null, false, 1.0);
         }
         if (s.startsWith("data merge storage ")) {
             String rest = s.substring("data merge storage ".length()).trim();
@@ -1988,52 +1967,64 @@ public final class CommandDispatchRuntimeOps {
     }
 
     private static void executeCachedStorageOp(JitExecState state, ServerLevel execLevel, CachedStorageOp op) {
-        if (state.remainingQuota <= 0) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
+        if (!state.strictQuota) {
+            if (state.remainingQuota <= 0) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            state.remainingQuota--;
         }
-        state.remainingQuota--;
         CommandStorage storage = execLevel.getServer().getCommandStorage();
         switch (op.opType()) {
             case MODIFY_FROM_STORAGE -> {
                 CompoundTag srcRoot = storage.get(op.srcId());
-                Tag srcVal = NbtRuntimeOps.readMcTagPath(execLevel, srcRoot, op.srcPath());
-                if (srcVal == null) {
+                List<Tag> srcVals = NbtRuntimeOps.readAllMcTagPath(execLevel, srcRoot, op.srcPath());
+                if (srcVals.isEmpty()) {
                     state.lastSuccess = false;
                     state.lastResult = 0;
                     return;
                 }
-                CompoundTag dstRoot = storage.get(op.dstId());
-                boolean ok = NbtRuntimeOps.modifyMcTagPath(execLevel, dstRoot, op.dstPath(), op.modifyKind(), srcVal, 0);
-                if (ok) storage.set(op.dstId(), dstRoot);
+                List<Tag> copies = new ArrayList<>(srcVals.size());
+                for (int i = 0; i < srcVals.size(); i++) {
+                    copies.add(srcVals.get(i).copy());
+                }
+                CompoundTag working = storage.get(op.dstId()).copy();
+                boolean ok = NbtRuntimeOps.modifyMcTagPathAll(execLevel, working, op.dstPath(), op.modifyKind(), copies, 0);
+                if (ok) storage.set(op.dstId(), working);
                 state.lastSuccess = ok;
                 state.lastResult = ok ? 1 : 0;
             }
             case MODIFY_VALUE -> {
-                CompoundTag dstRoot = storage.get(op.dstId());
-                boolean ok = NbtRuntimeOps.modifyMcTagPath(execLevel, dstRoot, op.dstPath(), op.modifyKind(), op.literalValue().copy(), 0);
-                if (ok) storage.set(op.dstId(), dstRoot);
+                CompoundTag working = storage.get(op.dstId()).copy();
+                boolean ok = NbtRuntimeOps.modifyMcTagPath(execLevel, working, op.dstPath(), op.modifyKind(), op.literalValue().copy(), 0);
+                if (ok) storage.set(op.dstId(), working);
                 state.lastSuccess = ok;
                 state.lastResult = ok ? 1 : 0;
             }
             case REMOVE -> {
-                CompoundTag dstRoot = storage.get(op.dstId());
-                boolean ok = NbtRuntimeOps.removeMcTagPath(execLevel, dstRoot, op.dstPath());
-                if (ok) storage.set(op.dstId(), dstRoot);
+                CompoundTag working = storage.get(op.dstId()).copy();
+                boolean ok = NbtRuntimeOps.removeMcTagPath(execLevel, working, op.dstPath());
+                if (ok) storage.set(op.dstId(), working);
                 state.lastSuccess = ok;
                 state.lastResult = ok ? 1 : 0;
             }
             case MERGE -> {
-                CompoundTag dstRoot = storage.get(op.dstId());
-                boolean ok = NbtRuntimeOps.modifyMcTagPath(execLevel, dstRoot, CompiledPath.ROOT, StorageOpKind.MERGE, op.literalValue().copy(), 0);
-                if (ok) storage.set(op.dstId(), dstRoot);
+                CompoundTag working = storage.get(op.dstId()).copy();
+                boolean ok = NbtRuntimeOps.modifyMcTagPath(execLevel, working, CompiledPath.ROOT, StorageOpKind.MERGE, op.literalValue().copy(), 0);
+                if (ok) storage.set(op.dstId(), working);
                 state.lastSuccess = ok;
                 state.lastResult = ok ? 1 : 0;
             }
             case GET -> {
                 CompoundTag root = storage.get(op.dstId());
-                Tag found = NbtRuntimeOps.readMcTagPath(execLevel, root, op.dstPath());
+                List<Tag> matches = NbtRuntimeOps.readAllMcTagPath(execLevel, root, op.dstPath());
+                if (matches.size() != 1) {
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return;
+                }
+                Tag found = matches.get(0);
                 if (found == null || found instanceof EndTag) {
                     state.lastSuccess = false;
                     state.lastResult = 0;
@@ -2069,6 +2060,7 @@ public final class CommandDispatchRuntimeOps {
             if ("reset".equals(sub)) return new CachedScoreOp(ScoreMacroOpType.RESET, holder, objective, 0);
             return null;
         }
+        if (parts[3].startsWith("+")) return null;
         int amount;
         try {
             amount = Integer.parseInt(parts[3]);
@@ -2082,12 +2074,14 @@ public final class CommandDispatchRuntimeOps {
     }
 
     private static void executeCachedScoreOp(JitExecState state, ServerLevel execLevel, CachedScoreOp op) {
-        if (state.remainingQuota <= 0) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
+        if (!state.strictQuota) {
+            if (state.remainingQuota <= 0) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            state.remainingQuota--;
         }
-        state.remainingQuota--;
         switch (op.opType()) {
             case SET -> {
                 boolean ok = ScoreRuntimeOps.setNamedScoreChecked(execLevel, op.holder(), op.objective(), op.amount());
@@ -2191,12 +2185,14 @@ public final class CommandDispatchRuntimeOps {
     private static void executeParsedDataGetEntity(
             JitExecState state, ServerLevel execLevel, ParsedDataGetEntity parsed
     ) {
-        if (state.remainingQuota <= 0) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
+        if (!state.strictQuota) {
+            if (state.remainingQuota <= 0) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            state.remainingQuota--;
         }
-        state.remainingQuota--;
         Entity exec = (Entity) state.matExecutor;
         Entity target;
         if (parsed.isPlainSelf()) {
@@ -2209,7 +2205,7 @@ public final class CommandDispatchRuntimeOps {
             try {
                 CommandSourceStack css = materializeSource(
                         state, execLevel, exec, state.matX, state.matY, state.matZ,
-                        state.matYaw, state.matPitch, state.matAnchor, state.matDimension,
+                        state.matYaw, state.matPitch, state.matAnchor,
                         CommandResultCallback.EMPTY);
                 target = parsed.vanillaSelector().findSingleEntity(css);
             } catch (Exception e) {
@@ -2350,12 +2346,14 @@ public final class CommandDispatchRuntimeOps {
             CommandContext<CommandSourceStack> topCtx,
             boolean mayMutateCss
     ) {
-        if (state.remainingQuota <= 0) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
+        if (!state.strictQuota) {
+            if (state.remainingQuota <= 0) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            state.remainingQuota--;
         }
-        state.remainingQuota--;
         Entity exec = (Entity) state.matExecutor;
         CommandSourceStack css = getOrMaterializeDirectCss(state, execLevel, exec);
         try {
@@ -2363,6 +2361,9 @@ public final class CommandDispatchRuntimeOps {
             state.lastSuccess = true;
             state.lastResult = result;
         } catch (CommandSyntaxException ex) {
+            if (!css.isSilent()) {
+                css.sendFailure(ComponentUtils.fromMessage(ex.getRawMessage()));
+            }
             state.lastSuccess = false;
             state.lastResult = 0;
         } finally {
@@ -2375,7 +2376,7 @@ public final class CommandDispatchRuntimeOps {
     private static void executeUnboundActionOnSharedCtx(
             JitExecState state, ServerLevel execLevel, UnboundEntryAction<CommandSourceStack> action
     ) {
-        if (state.remainingQuota <= 0) {
+        if (!state.strictQuota && state.remainingQuota <= 0) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return;
@@ -2388,7 +2389,7 @@ public final class CommandDispatchRuntimeOps {
     private static void executeContextChainOnSharedCtx(
             JitExecState state, ServerLevel execLevel, String cmdInput, ContextChain<CommandSourceStack> chain
     ) {
-        if (state.remainingQuota <= 0) {
+        if (!state.strictQuota && state.remainingQuota <= 0) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return;
@@ -2440,7 +2441,13 @@ public final class CommandDispatchRuntimeOps {
 
         try {
             if (shared instanceof AccessorExecutionContext acc) {
-                acc.mcfjit$setCommandQuota(Math.max(0, state.remainingQuota));
+                // Under strictQuota=true, the compiled QuotaCheck already deducted 1 quota for this top-level
+                // bridged command; supply remainingQuota + 1 so Vanilla's incrementCost() consumes that 1
+                // while nested/forked sub-commands draw from state.remainingQuota (exact 1x deduction!).
+                int initialQuota = state.strictQuota
+                        ? Math.max(1, state.remainingQuota + 1)
+                        : Math.max(0, state.remainingQuota);
+                acc.mcfjit$setCommandQuota(initialQuota);
 
                 Deque<CommandQueueEntry<CommandSourceStack>> queue = (Deque) acc.mcfjit$getCommandQueue();
                 List<CommandQueueEntry<CommandSourceStack>> newTop = (List) acc.mcfjit$getNewTopCommands();
@@ -2529,7 +2536,7 @@ public final class CommandDispatchRuntimeOps {
                 state, execLevel, (Entity) state.matExecutor,
                 state.matX, state.matY, state.matZ,
                 state.matYaw, state.matPitch,
-                state.matAnchor, state.matDimension, cb);
+                state.matAnchor, cb);
     }
 
     /**
@@ -2844,7 +2851,7 @@ public final class CommandDispatchRuntimeOps {
         int maxSeq;
         int maxForks;
         if (state != null) {
-            maxSeq = Math.max(1, state.remainingQuota);
+            maxSeq = Math.max(1, state.strictQuota ? state.remainingQuota + 1 : state.remainingQuota);
             maxForks = Math.max(0, state.forkLimit > 0 ? state.forkLimit : state.remainingForks);
         } else if (level != null) {
             //? if >=1.21.11 {
@@ -2871,7 +2878,20 @@ public final class CommandDispatchRuntimeOps {
             String cmd
     ) {
         try {
-            CommandSourceStack compSource = server.getFunctions().getGameLoopSender();
+            return parseCommandChainForSource(dispatcher, server.getFunctions().getGameLoopSender(), cmd);
+        } catch (VirtualMachineError vme) {
+            throw vme;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static ContextChain<CommandSourceStack> parseCommandChainForSource(
+            CommandDispatcher<CommandSourceStack> dispatcher,
+            CommandSourceStack compSource,
+            String cmd
+    ) {
+        try {
             ParseResults<CommandSourceStack> parsed = dispatcher.parse(cmd, compSource);
             if (Commands.getParseException(parsed) != null) return null;
             return ContextChain.tryFlatten(parsed.getContext().build(cmd)).orElse(null);
@@ -2899,7 +2919,6 @@ public final class CommandDispatchRuntimeOps {
                 && state.cachedCssYaw == state.matYaw
                 && state.cachedCssPitch == state.matPitch
                 && state.cachedCssAnchor == state.matAnchor
-                && Objects.equals(state.cachedCssDim, state.matDimension)
                 && Objects.equals(state.cachedCssCustomName, curCustomName)) {
             return cached;
         }
@@ -2907,7 +2926,7 @@ public final class CommandDispatchRuntimeOps {
                 state, execLevel, exec,
                 state.matX, state.matY, state.matZ,
                 state.matYaw, state.matPitch,
-                state.matAnchor, state.matDimension,
+                state.matAnchor,
                 CommandResultCallback.EMPTY);
         state.cachedCss = css;
         state.cachedCssLevel = execLevel;
@@ -2918,7 +2937,6 @@ public final class CommandDispatchRuntimeOps {
         state.cachedCssYaw = state.matYaw;
         state.cachedCssPitch = state.matPitch;
         state.cachedCssAnchor = state.matAnchor;
-        state.cachedCssDim = state.matDimension;
         state.cachedCssCustomName = curCustomName;
         return css;
     }
@@ -2935,10 +2953,9 @@ public final class CommandDispatchRuntimeOps {
             double x, double y, double z,
             float yaw, float pitch,
             int anchorFlags,
-            String dim,
             @Nullable CommandResultCallback callback
     ) {
-        ServerLevel actualLevel = resolveDimensionLevel(level, dim);
+        ServerLevel actualLevel = level;
         EntityAnchorArgument.Anchor wantAnchor = (anchorFlags & 1) == 1
                 ? EntityAnchorArgument.Anchor.EYES : EntityAnchorArgument.Anchor.FEET;
         CommandResultCallback wantCb = callback != null ? callback : CommandResultCallback.EMPTY;
@@ -3019,20 +3036,8 @@ public final class CommandDispatchRuntimeOps {
 
     static ServerLevel resolveMaterializedLevel(JitExecState state, ServerLevel fallback) {
         if (state != null && state.matLevel instanceof ServerLevel sl) {
-            fallback = sl;
+            return sl;
         }
-        return resolveDimensionLevel(fallback, state != null ? state.matDimension : null);
-    }
-
-    private static ServerLevel resolveDimensionLevel(@Nullable ServerLevel fallback, @Nullable String dim) {
-        if (fallback == null || dim == null || dim.isEmpty() || dim.equals(McIds.dimensionId(fallback))) {
-            return fallback;
-        }
-        MinecraftServer server = fallback.getServer();
-        if (server == null) return fallback;
-        var dimId = ServerRuntimeCaches.forServer(server).parseMcIdCached(dim);
-        if (dimId == null) return fallback;
-        ServerLevel target = server.getLevel(ResourceKey.create(Registries.DIMENSION, dimId));
-        return target != null ? target : fallback;
+        return fallback;
     }
 }

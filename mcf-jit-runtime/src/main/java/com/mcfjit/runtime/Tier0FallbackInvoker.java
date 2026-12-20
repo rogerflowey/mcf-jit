@@ -22,7 +22,6 @@ public interface Tier0FallbackInvoker<L, E> {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             Object[] macroArgs
     );
 }

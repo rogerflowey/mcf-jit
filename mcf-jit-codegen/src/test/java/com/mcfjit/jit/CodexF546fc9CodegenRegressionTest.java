@@ -169,7 +169,7 @@ class CodexF546fc9CodegenRegressionTest {
 
         MockWorld world = new MockWorld();
         JitExecState state = new JitExecState();
-        loaded.entryHandle().invoke(state, world, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld");
+        loaded.entryHandle().invoke(state, world, null, 0.0, 64.0, 0.0, 0f, 0f, 0);
         assertEquals(3 * 31 + 7, world.getScore("#out", "obj"),
                 "Custom VISUAL_AUDIO OpDesc must dispatch to its own abiMethodName(), not invokeVisualAudio");
     }

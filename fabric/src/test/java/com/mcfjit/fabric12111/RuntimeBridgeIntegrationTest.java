@@ -104,7 +104,6 @@ class RuntimeBridgeIntegrationTest {
         st.cachedCss = new Object();
         st.cachedCssLevel = new Object();
         st.cachedCssExec = new Object();
-        st.cachedCssDim = "minecraft:the_nether";
         st.baseSource = new Object();
         st.executionContext = new Object();
         st.lootContext = new Object();
@@ -114,7 +113,6 @@ class RuntimeBridgeIntegrationTest {
         assertNull(st.cachedCss);
         assertNull(st.cachedCssLevel);
         assertNull(st.cachedCssExec);
-        assertNull(st.cachedCssDim);
         assertNull(st.baseSource);
         assertNull(st.executionContext);
         assertNull(st.lootContext);

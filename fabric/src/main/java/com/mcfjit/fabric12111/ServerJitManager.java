@@ -20,6 +20,7 @@ import com.mcfjit.runtime.RuntimeConfig;
 import com.mcfjit.runtime.Tier0FallbackInvoker;
 import com.mcfjit.runtime.TieredCallSiteRuntime;
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.StringReader;
 import com.mojang.serialization.DynamicOps;
 import com.mojang.serialization.JsonOps;
 import net.minecraft.commands.CommandResultCallback;
@@ -145,7 +146,6 @@ public final class ServerJitManager implements AutoCloseable {
         final DynamicOps<JsonElement> predicateJsonOps;
         final BoundedReadCache<ResourceId, Optional<JsonPredicateLowerer.ResolvedPredicate>> predicateCache;
         final BoundedReadCache<ResourceId, Optional<IrFunction>> rawIrCache;
-        final ConcurrentHashMap<String, Set<ResourceId>> rawIrDummyDeps;
         final BoundedReadCache<ResourceId, List<MacroParamSchema>> macroParamSchemas;
 
         ServerGeneration(
@@ -164,7 +164,6 @@ public final class ServerJitManager implements AutoCloseable {
             this.predicateJsonOps = predicateJsonOps != null ? predicateJsonOps : JsonOps.INSTANCE;
             this.predicateCache = new BoundedReadCache<>(2048);
             this.rawIrCache = new BoundedReadCache<>(2048);
-            this.rawIrDummyDeps = new ConcurrentHashMap<>();
             this.macroParamSchemas = new BoundedReadCache<>(2048);
         }
     }
@@ -290,6 +289,17 @@ public final class ServerJitManager implements AutoCloseable {
         }
     }
 
+    /**
+     * Invalidates ONLY the cached immutable {@code Map<String, ObjectiveKind>} snapshot
+     * (e.g. when a new {@code DUMMY} objective is added) without triggering any deopt!
+     */
+    public static void invalidateObjectiveSnapshotCache(@Nullable MinecraftServer server) {
+        ServerJitManager mgr = get(server);
+        if (mgr != null) {
+            mgr.invalidateObjectiveSnapshotCache();
+        }
+    }
+
     // =========================================================================
     // 2. INSTANCE FIELDS & CONSTRUCTION
     // =========================================================================
@@ -316,8 +326,11 @@ public final class ServerJitManager implements AutoCloseable {
     private final AtomicLong opaqueFallbackCount = new AtomicLong(0);
     private final AtomicLong macroTemplateFastDispatches = new AtomicLong(0);
     private final AtomicLong objectiveSnapshotCount = new AtomicLong(0);
+    private final AtomicLong objectiveSnapshotEpoch = new AtomicLong(0);
+    private volatile CachedObjectiveSnapshot cachedObjectiveSnapshot;
 
     private record CompiledKey(ResourceId id, boolean isMacro) {}
+    private record CachedObjectiveSnapshot(long epoch, Object scoreboard, int objectiveCount, Map<String, ObjectiveKind> kinds) {}
 
     private ServerJitManager(MinecraftServer server) {
         this.server = server;
@@ -463,11 +476,12 @@ public final class ServerJitManager implements AutoCloseable {
         ServerGeneration newGen = new ServerGeneration(
                 newLibrary, disp, compSrc, snappedSources, regLookup, predOps);
         this.activeGeneration = newGen;
+        invalidateObjectiveSnapshotCache();
+        runtime.reload(new ServerLazyFunctionProvider(newGen), this::tier0FallbackInvoke);
         plainCmdWarmup.clear();
         macroCmdWarmup.clear();
         caches.clearOnReload();
         predicateFastPath.clearCaches();
-        runtime.reload(new ServerLazyFunctionProvider(newGen), this::tier0FallbackInvoke);
     }
 
     /**
@@ -480,20 +494,19 @@ public final class ServerJitManager implements AutoCloseable {
     /**
      * ADR-3 #6 fine-grained scoreboard assumption invalidation:
      * <ul>
+     *   <li>{@code rawIrCache} is 100% scoreboard-independent (lifted with neutral {@code Map.of()}),
+     *       so it NEVER needs eviction on scoreboard mutations and can never be poisoned by in-flight lifts.</li>
      *   <li>When {@code objectiveName == null}: performs global invalidation across all compiled slots.</li>
-     *   <li>When {@code objectiveName != null}: clears score cache, evicts ONLY {@code rawIrCache}
-     *       entries that assumed {@code objectiveName} was {@code DUMMY}, and selectively invalidates
-     *       ONLY compiled slots whose closure assumed {@code objectiveName} was {@code DUMMY}.
-     *       If no compiled function assumed {@code objectiveName} was {@code DUMMY}, triggers ZERO
-     *       deopts and leaves all unrelated compiled functions, warmup counters, and predicate caches intact!</li>
+     *   <li>When {@code objectiveName != null}: clears score cache, invalidates cached objective snapshot,
+     *       and selectively invalidates ONLY compiled slots whose closure assumed {@code objectiveName} was
+     *       {@code DUMMY}. If no compiled function assumed {@code objectiveName} was {@code DUMMY}, triggers
+     *       ZERO deopts and leaves all unrelated compiled functions, warmup counters, and predicate caches intact!</li>
      * </ul>
      */
     public void onScoreboardObjectiveAssumptionChanged(@Nullable String objectiveName) {
-        ServerGeneration gen = this.activeGeneration;
+        invalidateObjectiveSnapshotCache();
         caches.clearScoreCache();
         if (objectiveName == null || objectiveName.isEmpty()) {
-            gen.rawIrCache.clear();
-            gen.rawIrDummyDeps.clear();
             caches.clearPredicateCaches();
             predicateFastPath.clearCaches();
             plainCmdWarmup.clear();
@@ -501,19 +514,19 @@ public final class ServerJitManager implements AutoCloseable {
             runtime.invalidateAssumption("scoreboard_objective_changed");
             return;
         }
-        Set<ResourceId> affectedRaw = gen.rawIrDummyDeps.remove(objectiveName);
-        if (affectedRaw != null) {
-            for (ResourceId fnId : affectedRaw) {
-                gen.rawIrCache.remove(fnId);
-            }
-        }
         runtime.invalidateObjectiveAssumption(objectiveName, "scoreboard_objective:" + objectiveName);
+    }
+
+    public void invalidateObjectiveSnapshotCache() {
+        objectiveSnapshotEpoch.incrementAndGet();
+        cachedObjectiveSnapshot = null;
     }
 
     @Override
     public void close() {
         BY_RUNTIME.remove(this.runtime, this);
         runtime.close();
+        invalidateObjectiveSnapshotCache();
         activeGeneration = new ServerGeneration(null, null, null, Map.of(), null, JsonOps.INSTANCE);
         plainCmdWarmup.clear();
         macroCmdWarmup.clear();
@@ -705,9 +718,9 @@ public final class ServerJitManager implements AutoCloseable {
                 TieredCallSiteRuntime.Tier t = runtime.tierOf(fnId, isMacro);
                 if (t != TieredCallSiteRuntime.Tier.TIER_0_FALLBACK) break;
                 if (isMacro) {
-                    runtime.tryExecuteMacro(fnId, probe, null, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld", null);
+                    runtime.tryExecuteMacro(fnId, probe, null, null, 0, 0, 0, 0f, 0f, 0, null);
                 } else {
-                    runtime.tryExecute(fnId, probe, null, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld");
+                    runtime.tryExecute(fnId, probe, null, null, 0, 0, 0, 0f, 0f, 0);
                 }
             }
         } finally {
@@ -760,7 +773,6 @@ public final class ServerJitManager implements AutoCloseable {
         Vec2 rot = source.getRotation();
         int ctxFlags = source.getAnchor() == EntityAnchorArgument.Anchor.EYES
                 ? AnchorKind.EYES.flagBit() : AnchorKind.FEET.flagBit();
-        String dim = McIds.dimensionId(level);
 
         JitExecState state = borrowState(level, enclosingContext, source);
         boolean deducted = false;
@@ -792,12 +804,12 @@ public final class ServerJitManager implements AutoCloseable {
                 }
                 outcome = args != null
                         ? runtime.tryExecuteMacroPrevalidated(
-                                fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, dim, args)
+                                fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, args)
                         : runtime.tryExecuteMacro(
-                                fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, dim, null);
+                                fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, null);
             } else {
                 outcome = runtime.tryExecute(
-                        fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, dim);
+                        fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags);
             }
             if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
                 if (deducted) state.remainingQuota++;
@@ -829,7 +841,6 @@ public final class ServerJitManager implements AutoCloseable {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             @Nullable CompoundTag macroArgsTag,
             @Nullable String storeHolder,
             @Nullable String storeObj,
@@ -937,9 +948,9 @@ public final class ServerJitManager implements AutoCloseable {
             try {
                 outcome = boundArgs != null
                         ? runtime.tryExecuteMacroPrevalidated(
-                                fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, boundArgs)
+                                fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, boundArgs)
                         : runtime.tryExecuteMacro(
-                                fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, null);
+                                fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, null);
             } finally {
                 state.callDepth--;
             }
@@ -947,7 +958,7 @@ public final class ServerJitManager implements AutoCloseable {
             state.callDepth++;
             try {
                 outcome = runtime.tryExecute(
-                        fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim);
+                        fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags);
             } finally {
                 state.callDepth--;
             }
@@ -996,32 +1007,59 @@ public final class ServerJitManager implements AutoCloseable {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             @Nullable String storeHolder,
             @Nullable String storeObj,
             boolean storeSuccessMode
     ) {
-        if (!isEnabled() || isClosed()) return false;
+        if (!isEnabled() || isClosed() || state == null) return false;
+        if (state.callDepth >= state.safeStackDepth) return false;
         List<ResourceId> targets = resolveTagTargetIds(tagId);
         if (targets.isEmpty()) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return true;
         }
+        // Vanilla FunctionCommand validates/instantiates all tag members upfront before running entry 0.
+        // If any member is a MacroFunction (called without args), fail before executing anything.
+        ServerFunctionLibrary lib = this.activeGeneration.library;
+        if (lib != null) {
+            for (int i = 0; i < targets.size(); i++) {
+                Optional<CommandFunction<CommandSourceStack>> opt = lib.getFunction(caches.toMcId(targets.get(i)));
+                if (opt.isPresent() && opt.get() instanceof MacroFunction<?>) {
+                    return false;
+                }
+            }
+        }
         boolean savedHasRet = state.hasReturned;
         boolean savedRetSucc = state.returnSuccess;
         int savedRetVal = state.returnValue;
+        boolean anyStarted = false;
         boolean anyRet = false;
         boolean lastSucc = false;
         int lastVal = 0;
         try {
             for (int i = 0; i < targets.size(); i++) {
                 if (state.remainingQuota <= 0) break;
+                ResourceId target = targets.get(i);
                 state.hasReturned = false;
                 state.returnSuccess = false;
                 state.returnValue = 0;
-                MethodHandle targetMh = runtime.dynamicInvoker(targets.get(i), false);
-                targetMh.invoke(state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim);
+                ExecOutcome outcome = tryInvokeFromRuntime(
+                        target, state, level, exec, x, y, z, yaw, pitch, ctxFlags,
+                        null, null, null, false, true);
+                if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
+                    if (!anyStarted) {
+                        return false;
+                    }
+                    state.callDepth++;
+                    try {
+                        runVanillaSubFunctionChecked(
+                                target, state, level, exec, x, y, z, yaw, pitch, ctxFlags, null);
+                    } finally {
+                        state.callDepth--;
+                    }
+                }
+                anyStarted = true;
                 if (state.hasReturned) {
                     anyRet = true;
                     lastSucc = state.returnSuccess;
@@ -1039,6 +1077,11 @@ public final class ServerJitManager implements AutoCloseable {
             throw vme;
         } catch (Throwable t) {
             LOGGER.warn("JIT runtime tag-dispatch error in #{}: {}", tagId, t.toString());
+            if (anyStarted) {
+                state.lastSuccess = anyRet && lastSucc;
+                state.lastResult = anyRet ? lastVal : 0;
+                return true;
+            }
             return false;
         } finally {
             restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
@@ -1052,8 +1095,7 @@ public final class ServerJitManager implements AutoCloseable {
             Entity exec,
             double x, double y, double z,
             float yaw, float pitch,
-            int ctxFlags,
-            String dim
+            int ctxFlags
     ) {
         ServerFunctionLibrary lib = this.activeGeneration.library;
         if (lib == null) return false;
@@ -1079,7 +1121,7 @@ public final class ServerJitManager implements AutoCloseable {
                 state.returnSuccess = false;
                 state.returnValue = 0;
                 MethodHandle targetMh = runtime.dynamicInvoker(targets.get(i), false);
-                targetMh.invoke(state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim);
+                targetMh.invoke(state, level, exec, x, y, z, yaw, pitch, ctxFlags);
                 if (state.hasReturned) {
                     matched = (state.returnValue != 0);
                     break;
@@ -1105,7 +1147,6 @@ public final class ServerJitManager implements AutoCloseable {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             CompoundTag macroArgs
     ) {
         List<ResourceId> targets = resolveTagTargetIds(tagId);
@@ -1133,11 +1174,11 @@ public final class ServerJitManager implements AutoCloseable {
             state.returnSuccess = false;
             state.returnValue = 0;
             ExecOutcome outcome = tryInvokeFromRuntime(
-                    target, state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim,
+                    target, state, level, exec, x, y, z, yaw, pitch, ctxFlags,
                     macroArgs, null, null, false, true);
             if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
                 boolean instantiated = runVanillaSubFunctionChecked(
-                        target, state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+                        target, state, level, exec, x, y, z, yaw, pitch, ctxFlags, macroArgs);
                 if (!instantiated) {
                     state.hasReturned = true;
                     state.returnSuccess = false;
@@ -1169,7 +1210,6 @@ public final class ServerJitManager implements AutoCloseable {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             @Nullable Object[] macroArgs
     ) {
         CompoundTag tag = null;
@@ -1184,7 +1224,7 @@ public final class ServerJitManager implements AutoCloseable {
                 }
             }
         }
-        runVanillaSubFunction(fnId, state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim, tag);
+        runVanillaSubFunction(fnId, state, level, exec, x, y, z, yaw, pitch, ctxFlags, tag);
     }
 
     public void runVanillaSubFunction(
@@ -1195,10 +1235,9 @@ public final class ServerJitManager implements AutoCloseable {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             @Nullable CompoundTag macroArgs
     ) {
-        runVanillaSubFunctionChecked(fnId, state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+        runVanillaSubFunctionChecked(fnId, state, level, exec, x, y, z, yaw, pitch, ctxFlags, macroArgs);
     }
 
     private boolean runVanillaSubFunctionChecked(
@@ -1209,7 +1248,6 @@ public final class ServerJitManager implements AutoCloseable {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             @Nullable CompoundTag macroArgs
     ) {
         ServerFunctionLibrary lib = this.activeGeneration.library;
@@ -1233,7 +1271,7 @@ public final class ServerJitManager implements AutoCloseable {
         if (disp == null) return true;
 
         CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
-                state, level, exec, x, y, z, yaw, pitch, ctxFlags, dim,
+                state, level, exec, x, y, z, yaw, pitch, ctxFlags,
                 (success, value) -> {
                     state.hasReturned = true;
                     state.returnSuccess = success;
@@ -1303,7 +1341,7 @@ public final class ServerJitManager implements AutoCloseable {
         public Optional<IrPack> loadClosurePack(
                 ResourceId rootId, boolean expectMacro, Map<String, ObjectiveKind> objectiveKinds
         ) {
-            IrFunction rawRoot = getOrLiftRawIr(gen, rootId, objectiveKinds);
+            IrFunction rawRoot = getOrLiftRawIr(gen, rootId);
             if (rawRoot == null || rawRoot.kind() == FunctionKind.DYNAMIC_MACRO
                     || (rawRoot.kind() == FunctionKind.STRUCTURED_MACRO) != expectMacro) {
                 return Optional.empty();
@@ -1313,9 +1351,7 @@ public final class ServerJitManager implements AutoCloseable {
     }
 
     @Nullable
-    private IrFunction getOrLiftRawIr(
-            ServerGeneration gen, ResourceId fnId, Map<String, ObjectiveKind> objKinds
-    ) {
+    private IrFunction getOrLiftRawIr(ServerGeneration gen, ResourceId fnId) {
         Optional<IrFunction> cached = gen.rawIrCache.get(fnId);
         if (cached != null) return cached.orElse(null);
 
@@ -1330,18 +1366,14 @@ public final class ServerJitManager implements AutoCloseable {
         java.util.function.Function<ResourceId, JsonPredicateLowerer.ResolvedPredicate> predResolver =
                 (gen.reloadableRegistries != null) ? id -> resolvePredicate(gen, id) : null;
 
+        // Lift strictly with neutral Map.of() so cached raw IR NEVER bakes transient ScoreSlot.isDummy assumptions!
+        // Authoritative objective kinds live exclusively on each compilation's IrPack snapshot.
         IrFunction lifted = Mc121FunctionLifter.liftFunction(
                 fnId, mcFn, fallbackLines, gen.dispatcher, gen.compileSource,
-                gen.predicateJsonOps, objKinds, predResolver);
+                gen.predicateJsonOps, Map.of(), predResolver);
         gen.rawIrCache.put(fnId, Optional.ofNullable(lifted));
-        if (lifted != null) {
-            Set<String> dummyDeps = IrTraversal.collectAssumedDummyObjectives(lifted, null);
-            for (String obj : dummyDeps) {
-                gen.rawIrDummyDeps.computeIfAbsent(obj, k -> ConcurrentHashMap.newKeySet()).add(fnId);
-            }
-            if (!lifted.params().isEmpty()) {
-                gen.macroParamSchemas.put(fnId, lifted.params());
-            }
+        if (lifted != null && !lifted.params().isEmpty()) {
+            gen.macroParamSchemas.put(fnId, lifted.params());
         }
         return lifted;
     }
@@ -1399,7 +1431,7 @@ public final class ServerJitManager implements AutoCloseable {
                             gen.library != null ? gen.library.getFunction(depMcId).orElse(null) : null;
                     int est = Mc121FunctionLifter.estimateEntryCount(depMcFn, gen.rawSources.get(depMcId));
                     if (est > 500) continue;
-                    IrFunction depIr = getOrLiftRawIr(gen, dep, objKinds);
+                    IrFunction depIr = getOrLiftRawIr(gen, dep);
                     if (depIr != null) {
                         queue.add(depIr);
                     }
@@ -1485,7 +1517,7 @@ public final class ServerJitManager implements AutoCloseable {
                 }
             }
         }
-        IrFunction raw = getOrLiftRawIr(gen, fnId, snapshotObjectiveKinds());
+        IrFunction raw = getOrLiftRawIr(gen, fnId);
         return raw != null ? raw.params() : null;
     }
 
@@ -1545,13 +1577,25 @@ public final class ServerJitManager implements AutoCloseable {
         if (server == null || server.getScoreboard() == null) {
             return Map.of();
         }
-        Map<String, ObjectiveKind> map = new HashMap<>();
+        var sb = server.getScoreboard();
+        Collection<Objective> objs = sb.getObjectives();
+        long epoch = objectiveSnapshotEpoch.get();
+        int count = objs.size();
+        CachedObjectiveSnapshot snap = this.cachedObjectiveSnapshot;
+        if (snap != null && snap.epoch == epoch && snap.scoreboard == sb && snap.objectiveCount == count) {
+            return snap.kinds;
+        }
+        Map<String, ObjectiveKind> map = new HashMap<>(count + 2);
         map.put(IrPack.AUTHORITATIVE_SNAPSHOT_KEY, ObjectiveKind.CRITERION);
-        for (Objective obj : server.getScoreboard().getObjectives()) {
+        for (Objective obj : objs) {
             map.put(obj.getName(),
                     obj.getCriteria() == ObjectiveCriteria.DUMMY ? ObjectiveKind.DUMMY : ObjectiveKind.CRITERION);
         }
-        return Map.copyOf(map);
+        Map<String, ObjectiveKind> immutable = Map.copyOf(map);
+        if (objectiveSnapshotEpoch.get() == epoch) {
+            this.cachedObjectiveSnapshot = new CachedObjectiveSnapshot(epoch, sb, count, immutable);
+        }
+        return immutable;
     }
 
     public Map<String, ObjectiveKind> snapshotObjectiveKindsPublic() {
@@ -1746,6 +1790,15 @@ public final class ServerJitManager implements AutoCloseable {
         return fn == null ? null : bindCompoundToMacroArgsStrict(fn.params(), compound);
     }
 
+    private static boolean isBrigadierNumberString(String s) {
+        int len = s.length();
+        if (len == 0) return false;
+        for (int i = 0; i < len; i++) {
+            if (!StringReader.isAllowedNumber(s.charAt(i))) return false;
+        }
+        return true;
+    }
+
     private static boolean isTagCompatibleWithParam(Tag t, MacroParamSchema.MacroParamType type) {
         return switch (type) {
             case INT -> {
@@ -1755,8 +1808,10 @@ public final class ServerJitManager implements AutoCloseable {
                     yield v >= Integer.MIN_VALUE && v <= Integer.MAX_VALUE;
                 }
                 if (t instanceof StringTag st) {
+                    String s = NbtRuntimeOps.tagString(st);
+                    if (!isBrigadierNumberString(s)) yield false;
                     try {
-                        Integer.parseInt(NbtRuntimeOps.tagString(st));
+                        Integer.parseInt(s);
                         yield true;
                     } catch (NumberFormatException e) {
                         yield false;
@@ -1764,11 +1819,26 @@ public final class ServerJitManager implements AutoCloseable {
                 }
                 yield false;
             }
-            case DOUBLE, FLOAT -> {
+            case DOUBLE -> {
                 if (t instanceof NumericTag nt) yield Double.isFinite(NbtRuntimeOps.tagDouble(nt));
                 if (t instanceof StringTag st) {
+                    String s = NbtRuntimeOps.tagString(st);
+                    if (!isBrigadierNumberString(s)) yield false;
                     try {
-                        yield Double.isFinite(Double.parseDouble(NbtRuntimeOps.tagString(st)));
+                        yield Double.isFinite(Double.parseDouble(s));
+                    } catch (NumberFormatException e) {
+                        yield false;
+                    }
+                }
+                yield false;
+            }
+            case FLOAT -> {
+                if (t instanceof NumericTag nt) yield Float.isFinite((float) NbtRuntimeOps.tagDouble(nt));
+                if (t instanceof StringTag st) {
+                    String s = NbtRuntimeOps.tagString(st);
+                    if (!isBrigadierNumberString(s)) yield false;
+                    try {
+                        yield Float.isFinite(Float.parseFloat(s));
                     } catch (NumberFormatException e) {
                         yield false;
                     }

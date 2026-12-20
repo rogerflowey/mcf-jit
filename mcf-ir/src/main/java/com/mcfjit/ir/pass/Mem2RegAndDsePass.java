@@ -32,6 +32,20 @@ import java.util.Set;
  */
 public final class Mem2RegAndDsePass implements IrPass {
 
+    private final boolean strictQuota;
+
+    public Mem2RegAndDsePass() {
+        this(false);
+    }
+
+    public Mem2RegAndDsePass(boolean strictQuota) {
+        this.strictQuota = strictQuota;
+    }
+
+    public boolean isStrictQuota() {
+        return strictQuota;
+    }
+
     @Override
     public String name() {
         return "Mem2RegAndDse";
@@ -61,7 +75,7 @@ public final class Mem2RegAndDsePass implements IrPass {
                 Region pruned = pruneUnreachableRegion(fn.body(), changed);
                 Region fwd = forwardOptimizeRegion(pruned, current, effects, false, changed);
                 Set<Integer> liveOutLocals = new HashSet<>();
-                Region dse = backwardDseRegion(fwd, 0, liveOutLocals, 0, 0, Set.of(), Set.of(), current, effects, liveness, false, changed);
+                Region dse = backwardDseRegion(fwd, 0, liveOutLocals, 0, 0, Set.of(), Set.of(), current, effects, liveness, false, strictQuota, changed);
                 if (!changed[0]) break;
                 Map<ResourceId, IrFunction> out = new LinkedHashMap<>(current.functions());
                 out.put(targetId, fn.withBody(dse));
@@ -80,7 +94,7 @@ public final class Mem2RegAndDsePass implements IrPass {
                 Region pruned = pruneUnreachableRegion(fn.body(), changed);
                 Region fwd = forwardOptimizeRegion(pruned, current, effects, false, changed);
                 Set<Integer> liveOutLocals = new HashSet<>();
-                Region dse = backwardDseRegion(fwd, 0, liveOutLocals, 0, 0, Set.of(), Set.of(), current, effects, liveness, false, changed);
+                Region dse = backwardDseRegion(fwd, 0, liveOutLocals, 0, 0, Set.of(), Set.of(), current, effects, liveness, false, strictQuota, changed);
                 if (changed[0]) anyChanged = true;
                 out.put(e.getKey(), fn.withBody(dse));
             }
@@ -373,7 +387,7 @@ public final class Mem2RegAndDsePass implements IrPass {
                 || (slot.holder() instanceof ScoreHolder.Named n && n.isWildcard())) {
             allHolderAliasedObjectives.add(slot.objective());
             entityAliasedObjectives.add(slot.objective());
-        } else if (slot.isPromotableNamedDummy() && pack.isDummyObjective(slot.objective())) {
+        } else if (slot.isPromotableNamedDummy(pack)) {
             out.merge(slot, weight, Integer::sum);
         } else if (!(slot.holder() instanceof ScoreHolder.Named)) {
             entityAliasedObjectives.add(slot.objective());
@@ -440,9 +454,9 @@ public final class Mem2RegAndDsePass implements IrPass {
                     }
                     out.add(val == ws.value() ? ws : new IrOp.WriteState(dst, val, ws.countsQuota(), ws.sourceLine()));
                 } else if (dst instanceof StateLoc.Score sc) {
-                    boolean dummyNamed = sc.slot().isPromotableNamedDummy() && pack.isDummyObjective(sc.slot().objective());
+                    boolean dummyNamed = sc.slot().isPromotableNamedDummy(pack);
                     // Invalidate exact slot AND any player-nameable Named slot that may alias `@s`/selector/macro!
-                    invalidateAliasedScores(known, sc.slot());
+                    invalidateAliasedScores(known, sc.slot(), pack);
                     if (dummyNamed && val instanceof Expr.Const) {
                         known.put(dst, val);
                     }
@@ -463,7 +477,7 @@ public final class Mem2RegAndDsePass implements IrPass {
                         && foldedArgs.size() == 2
                         && foldedArgs.get(0) instanceof Expr.Const cSlot
                         && cSlot.value() instanceof ScoreSlot slot
-                        && slot.isPromotableNamedDummy() && pack.isDummyObjective(slot.objective())
+                        && slot.isPromotableNamedDummy(pack)
                         && foldedArgs.get(1) instanceof Expr.Const cRhs && cRhs.asInt() != 0) {
                     StateLoc.Score loc = new StateLoc.Score(slot);
                     Expr lhsKnown = known.get(loc);
@@ -487,12 +501,12 @@ public final class Mem2RegAndDsePass implements IrPass {
                 String dname = intr.desc().name();
                 if ((dname.equals("score.div") || dname.equals("score.mod") || dname.equals("score.reset"))
                         && !foldedArgs.isEmpty() && foldedArgs.get(0) instanceof Expr.Const cs && cs.value() instanceof ScoreSlot ss) {
-                    invalidateAliasedScores(known, ss);
+                    invalidateAliasedScores(known, ss, pack);
                 } else if (dname.equals("score.swap") && foldedArgs.size() >= 2
                         && foldedArgs.get(0) instanceof Expr.Const c0 && c0.value() instanceof ScoreSlot s0
                         && foldedArgs.get(1) instanceof Expr.Const c1 && c1.value() instanceof ScoreSlot s1) {
-                    invalidateAliasedScores(known, s0);
-                    invalidateAliasedScores(known, s1);
+                    invalidateAliasedScores(known, s0, pack);
+                    invalidateAliasedScores(known, s1, pack);
                 } else if (!dname.equals("score.get") && !dname.equals("score.enable") && !dname.equals("entity.sync") && !dname.equals("entity.local_sync")) {
                     EffectSummary eff = effects.analyzeOp(rebuilt);
                     invalidateConflicting(known, savedAliasLocal, eff, pack);
@@ -588,9 +602,9 @@ public final class Mem2RegAndDsePass implements IrPass {
         return true;
     }
 
-    private static void invalidateAliasedScores(Map<StateLoc, Expr> known, ScoreSlot writtenSlot) {
+    private static void invalidateAliasedScores(Map<StateLoc, Expr> known, ScoreSlot writtenSlot, IrPack pack) {
         known.remove(new StateLoc.Score(writtenSlot));
-        if (!writtenSlot.isPromotableNamedDummy()) {
+        if (!writtenSlot.isPromotableNamedDummy(pack)) {
             ScoreEffect.DummyKey writtenKey = ScoreEffect.DummyKey.fromSlot(writtenSlot);
             known.entrySet().removeIf(e -> e.getKey() instanceof StateLoc.Score ks
                     && ScoreEffect.DummyKey.fromSlot(ks.slot()).aliases(writtenKey));
@@ -636,7 +650,7 @@ public final class Mem2RegAndDsePass implements IrPass {
                     && (ContextLivenessAnalysis.slotBit(c.slot()) & fineCtxWrite) != 0);
         }
         known.entrySet().removeIf(e -> {
-            EffectSummary keyEff = e.getKey().readEffect();
+            EffectSummary keyEff = e.getKey().readEffect(pack);
             EffectSummary valEff = EffectAnalyzer.analyzeExprStatic(e.getValue(), pack);
             return eff.conflictsWith(keyEff) || eff.conflictsWith(valEff);
         });
@@ -654,7 +668,7 @@ public final class Mem2RegAndDsePass implements IrPass {
                 }
                 // Only substitute Score loads if dummy and known constant
                 if (ld.loc() instanceof StateLoc.Score sc) {
-                    if (sc.slot().isPromotableNamedDummy() && pack.isDummyObjective(sc.slot().objective())
+                    if (sc.slot().isPromotableNamedDummy(pack)
                             && rep instanceof Expr.Const) {
                         return rep;
                     }
@@ -711,9 +725,7 @@ public final class Mem2RegAndDsePass implements IrPass {
             }
             if (q.desc().equals(OpRegistry.DIM_COORD_SCALE)
                     && q.args().size() == 2
-                    && q.args().get(0) instanceof Expr.Const c0
-                    && q.args().get(1) instanceof Expr.Const c1
-                    && String.valueOf(c0.value()).equals(String.valueOf(c1.value()))) {
+                    && q.args().get(0).equals(q.args().get(1))) {
                 return Expr.Const.ofDouble(1.0);
             }
             return q;
@@ -877,6 +889,7 @@ public final class Mem2RegAndDsePass implements IrPass {
             EffectAnalyzer effects,
             ContextLivenessAnalysis liveness,
             boolean insideCapture,
+            boolean strictQuota,
             boolean[] changed
     ) {
         int liveCtx = liveOutCtx;
@@ -896,14 +909,18 @@ public final class Mem2RegAndDsePass implements IrPass {
                 // 1. Dead Ctx write!
                 if (dst instanceof StateLoc.Ctx c) {
                     int bit = ContextLivenessAnalysis.slotBit(c.slot());
-                    if ((liveCtx & bit) == 0 && pureVal) {
+                    if ((liveCtx & bit) == 0 && pureVal && (!strictQuota || !ws.countsQuota())) {
                         kept[i] = null;
                         changed[0] = true;
                         continue;
                     }
                     liveCtx = (liveCtx & ~bit) | liveness.fineExprCtxRead(ws.value());
                     collectExprUsedLocals(ws.value(), liveLocalsInOut);
-                    removeReadScores(ws.value(), overwrittenDummyScores);
+                    if (strictQuota && ws.countsQuota()) {
+                        overwrittenDummyScores.clear();
+                    } else {
+                        removeReadScores(ws.value(), valEff, effects, overwrittenDummyScores);
+                    }
                     overwrittenEntityFieldIdx.clear();
                     kept[i] = ws;
                     continue;
@@ -911,7 +928,7 @@ public final class Mem2RegAndDsePass implements IrPass {
 
                 // 2. Dead Local write!
                 if (dst instanceof StateLoc.Local l) {
-                    if (!liveLocalsInOut.contains(l.id()) && pureVal) {
+                    if (!liveLocalsInOut.contains(l.id()) && pureVal && (!strictQuota || !ws.countsQuota())) {
                         kept[i] = null;
                         changed[0] = true;
                         continue;
@@ -919,9 +936,14 @@ public final class Mem2RegAndDsePass implements IrPass {
                     liveLocalsInOut.remove(l.id());
                     liveCtx |= liveness.fineExprCtxRead(ws.value());
                     collectExprUsedLocals(ws.value(), liveLocalsInOut);
-                    removeReadScores(ws.value(), overwrittenDummyScores);
-                    if (valEff.entities().readFieldMask() != 0L || valEff.entities().readAllTags()) {
+                    if (strictQuota && ws.countsQuota()) {
+                        overwrittenDummyScores.clear();
                         overwrittenEntityFieldIdx.clear();
+                    } else {
+                        removeReadScores(ws.value(), valEff, effects, overwrittenDummyScores);
+                        if (valEff.opaqueWorldBarrier() || valEff.entities().readFieldMask() != 0L || valEff.entities().readAllTags()) {
+                            overwrittenEntityFieldIdx.clear();
+                        }
                     }
                     kept[i] = ws;
                     continue;
@@ -929,20 +951,31 @@ public final class Mem2RegAndDsePass implements IrPass {
 
                 // 3. Overwritten dead dummy Score write (outside CaptureResult)!
                 if (dst instanceof StateLoc.Score sc) {
-                    boolean dummyNamed = sc.slot().isPromotableNamedDummy() && pack.isDummyObjective(sc.slot().objective());
-                    if (!insideCapture && dummyNamed && pureVal && overwrittenDummyScores.contains(sc.slot())) {
+                    boolean dummyNamed = sc.slot().isPromotableNamedDummy(pack);
+                    if (!insideCapture && dummyNamed && pureVal && (!strictQuota || !ws.countsQuota())
+                            && overwrittenDummyScores.contains(sc.slot())) {
                         kept[i] = null;
                         changed[0] = true;
                         continue;
                     }
-                    if (!insideCapture && dummyNamed) {
-                        overwrittenDummyScores.add(sc.slot());
-                    }
-                    removeReadScores(ws.value(), overwrittenDummyScores);
-                    if (valEff.entities().readFieldMask() != 0L || valEff.entities().readAllTags()) {
+                    if (strictQuota && ws.countsQuota()) {
+                        overwrittenDummyScores.clear();
                         overwrittenEntityFieldIdx.clear();
+                    } else {
+                        if (!insideCapture && dummyNamed) {
+                            overwrittenDummyScores.add(sc.slot());
+                        }
+                        EffectSummary dstEff = dst.writeEffect(pack);
+                        removeReadScores(ws.value(), valEff, effects, overwrittenDummyScores);
+                        removeReadScoresFromEffect(dstEff, overwrittenDummyScores);
+                        if (valEff.opaqueWorldBarrier() || dstEff.opaqueWorldBarrier()
+                                || valEff.entities().readFieldMask() != 0L || valEff.entities().readAllTags()
+                                || dstEff.entities().readFieldMask() != 0L || dstEff.entities().readAllTags()) {
+                            overwrittenEntityFieldIdx.clear();
+                        }
                     }
                     liveCtx |= liveness.transferOpFine(ws, 0);
+                    collectLocUsedLocals(dst, liveLocalsInOut);
                     collectExprUsedLocals(ws.value(), liveLocalsInOut);
                     kept[i] = ws;
                     continue;
@@ -951,8 +984,10 @@ public final class Mem2RegAndDsePass implements IrPass {
                 // 4. Overwritten dead EntityField write before sync (outside CaptureResult)!
                 if (dst instanceof StateLoc.EntityField ef) {
                     boolean fullOverwriteField = !ef.field().isPartialMerge();
-                    Integer laterIdx = fullOverwriteField ? overwrittenEntityFieldIdx.get(ef) : null;
-                    if (!insideCapture && fullOverwriteField && pureVal && laterIdx != null) {
+                    boolean trackableEntity = ef.entity() instanceof EntityRef.Self || ef.entity() instanceof EntityRef.EntityLocal;
+                    Integer laterIdx = (fullOverwriteField && trackableEntity) ? overwrittenEntityFieldIdx.get(ef) : null;
+                    if (!insideCapture && fullOverwriteField && trackableEntity && pureVal
+                            && (!strictQuota || !ws.countsQuota()) && laterIdx != null) {
                         if (ws.countsQuota() && kept[laterIdx] instanceof IrOp.WriteState laterWs && !laterWs.countsQuota()) {
                             kept[laterIdx] = new IrOp.WriteState(laterWs.target(), laterWs.value(), true, laterWs.sourceLine());
                         }
@@ -960,13 +995,23 @@ public final class Mem2RegAndDsePass implements IrPass {
                         changed[0] = true;
                         continue;
                     }
-                    if (valEff.entities().readFieldMask() != 0L || valEff.entities().readAllTags()) {
+                    if (strictQuota && ws.countsQuota()) {
+                        overwrittenDummyScores.clear();
                         overwrittenEntityFieldIdx.clear();
+                    } else {
+                        EffectSummary dstEff = dst.writeEffect(pack);
+                        if (!insideCapture && fullOverwriteField && trackableEntity) {
+                            overwrittenEntityFieldIdx.put(ef, i);
+                        }
+                        if (!trackableEntity || !fullOverwriteField
+                                || valEff.opaqueWorldBarrier() || dstEff.opaqueWorldBarrier()
+                                || valEff.entities().readFieldMask() != 0L || valEff.entities().readAllTags()
+                                || dstEff.entities().readFieldMask() != 0L || dstEff.entities().readAllTags()) {
+                            overwrittenEntityFieldIdx.clear();
+                        }
+                        removeReadScores(ws.value(), valEff, effects, overwrittenDummyScores);
+                        removeReadScoresFromEffect(dstEff, overwrittenDummyScores);
                     }
-                    if (!insideCapture && fullOverwriteField) {
-                        overwrittenEntityFieldIdx.put(ef, i);
-                    }
-                    removeReadScores(ws.value(), overwrittenDummyScores);
                     liveCtx |= liveness.transferOpFine(ws, 0);
                     collectLocUsedLocals(dst, liveLocalsInOut);
                     collectExprUsedLocals(ws.value(), liveLocalsInOut);
@@ -975,7 +1020,12 @@ public final class Mem2RegAndDsePass implements IrPass {
                 }
 
                 overwrittenEntityFieldIdx.clear();
-                removeReadScores(ws.value(), overwrittenDummyScores);
+                if (strictQuota && ws.countsQuota()) {
+                    overwrittenDummyScores.clear();
+                } else {
+                    removeReadScores(ws.value(), valEff, effects, overwrittenDummyScores);
+                    removeReadScoresFromEffect(dst.writeEffect(pack), overwrittenDummyScores);
+                }
                 liveCtx |= liveness.transferOpFine(ws, 0);
                 collectLocUsedLocals(dst, liveLocalsInOut);
                 collectExprUsedLocals(ws.value(), liveLocalsInOut);
@@ -985,10 +1035,10 @@ public final class Mem2RegAndDsePass implements IrPass {
                 Set<Integer> elseLocals = new HashSet<>(liveLocalsInOut);
                 Region thenR = backwardDseRegion(g.thenBody(), liveCtx, thenLocals,
                         loopHeaderLiveCtx, loopExitLiveCtx, loopHeaderLiveLocals, loopExitLiveLocals,
-                        pack, effects, liveness, insideCapture, changed);
+                        pack, effects, liveness, insideCapture, strictQuota, changed);
                 Region elseR = backwardDseRegion(g.elseBody(), liveCtx, elseLocals,
                         loopHeaderLiveCtx, loopExitLiveCtx, loopHeaderLiveLocals, loopExitLiveLocals,
-                        pack, effects, liveness, insideCapture, changed);
+                        pack, effects, liveness, insideCapture, strictQuota, changed);
                 liveLocalsInOut.clear();
                 liveLocalsInOut.addAll(thenLocals);
                 liveLocalsInOut.addAll(elseLocals);
@@ -1006,13 +1056,13 @@ public final class Mem2RegAndDsePass implements IrPass {
                     cases.add(new IrOp.SwitchCase(sc.key(),
                             backwardDseRegion(sc.body(), liveCtx, branchLocals,
                                     loopHeaderLiveCtx, loopExitLiveCtx, loopHeaderLiveLocals, loopExitLiveLocals,
-                                    pack, effects, liveness, insideCapture, changed)));
+                                    pack, effects, liveness, insideCapture, strictQuota, changed)));
                     mergedLocals.addAll(branchLocals);
                 }
                 Set<Integer> defLocals = new HashSet<>(liveLocalsInOut);
                 Region defR = backwardDseRegion(sw.defaultBody(), liveCtx, defLocals,
                         loopHeaderLiveCtx, loopExitLiveCtx, loopHeaderLiveLocals, loopExitLiveLocals,
-                        pack, effects, liveness, insideCapture, changed);
+                        pack, effects, liveness, insideCapture, strictQuota, changed);
                 mergedLocals.addAll(defLocals);
                 liveLocalsInOut.clear();
                 liveLocalsInOut.addAll(mergedLocals);
@@ -1030,7 +1080,7 @@ public final class Mem2RegAndDsePass implements IrPass {
                 Set<Integer> bodyLocals = new HashSet<>(loopExitLocals);
                 Region body = backwardDseRegion(l.body(), liveCtx, bodyLocals,
                         loopHeaderCtx, liveCtx, loopHeaderLocals, loopExitLocals,
-                        pack, effects, liveness, false, changed);
+                        pack, effects, liveness, false, strictQuota, changed);
                 liveLocalsInOut.addAll(bodyLocals);
                 liveLocalsInOut.addAll(loopHeaderLocals);
                 liveCtx = liveness.transferOpFine(new IrOp.Loop(body, l.quotaWeight(), l.propagateReturn(), l.sourceLine()),
@@ -1042,7 +1092,7 @@ public final class Mem2RegAndDsePass implements IrPass {
                 Set<Integer> bodyLocals = new HashSet<>(liveLocalsInOut);
                 Region body = backwardDseRegion(f.body(), 0, bodyLocals,
                         loopHeaderLiveCtx, loopExitLiveCtx, loopHeaderLiveLocals, loopExitLiveLocals,
-                        pack, effects, liveness, insideCapture, changed);
+                        pack, effects, liveness, insideCapture, strictQuota, changed);
                 bodyLocals.remove(f.elemLocal());
                 liveLocalsInOut.addAll(bodyLocals);
                 IrOp.ForEachEntity rebuilt = new IrOp.ForEachEntity(f.selector(), f.relation(), f.elemLocal(), body, f.sourceLine());
@@ -1053,7 +1103,7 @@ public final class Mem2RegAndDsePass implements IrPass {
             } else if (op instanceof IrOp.CaptureResult cr) {
                 Region body = backwardDseRegion(cr.body(), liveCtx, liveLocalsInOut,
                         loopHeaderLiveCtx, loopExitLiveCtx, loopHeaderLiveLocals, loopExitLiveLocals,
-                        pack, effects, liveness, true, changed);
+                        pack, effects, liveness, true, strictQuota, changed);
                 collectLocUsedLocals(cr.sink(), liveLocalsInOut);
                 liveCtx = liveness.transferOpFine(
                         new IrOp.CaptureResult(cr.mode(), cr.sink(), cr.numericType(), cr.scale(), body, cr.sourceLine()),
@@ -1066,7 +1116,7 @@ public final class Mem2RegAndDsePass implements IrPass {
                 Region runR = r.isRunWrapper()
                         ? backwardDseRegion(r.runBody(), 0, liveLocalsInOut,
                                 loopHeaderLiveCtx, loopExitLiveCtx, loopHeaderLiveLocals, loopExitLiveLocals,
-                                pack, effects, liveness, true, changed)
+                                pack, effects, liveness, true, strictQuota, changed)
                         : Region.EMPTY;
                 if (r.value() != null) collectExprUsedLocals(r.value(), liveLocalsInOut);
                 IrOp.Return rebuilt = new IrOp.Return(r.value(), r.isFail(), r.isRunWrapper(), runR, r.sourceLine());
@@ -1088,7 +1138,8 @@ public final class Mem2RegAndDsePass implements IrPass {
                 overwrittenEntityFieldIdx.clear();
                 kept[i] = call;
             } else if (op instanceof IrOp.Intrinsic intr) {
-                if (intr.dstLocal() >= 0 && intr.desc().isPure() && !liveLocalsInOut.contains(intr.dstLocal())) {
+                if (intr.dstLocal() >= 0 && intr.desc().isPure() && !liveLocalsInOut.contains(intr.dstLocal())
+                        && (!strictQuota || !intr.desc().countsQuota())) {
                     kept[i] = null;
                     changed[0] = true;
                     continue;
@@ -1096,26 +1147,37 @@ public final class Mem2RegAndDsePass implements IrPass {
                 if (intr.dstLocal() >= 0) liveLocalsInOut.remove(intr.dstLocal());
                 for (Expr a : intr.args()) collectExprUsedLocals(a, liveLocalsInOut);
                 liveCtx = liveness.transferOpFine(intr, liveCtx);
-                // Preserve overwritten score tracking across non-score-reading intrinsics (like VISUAL_AUDIO)
-                // and handle direct SCORE_DIV/SCORE_MOD cleanly without wiping all 300 tracked slots!
-                String dname = intr.desc().name();
-                if ((dname.equals("score.div") || dname.equals("score.mod")) && intr.args().size() >= 2) {
-                    if (intr.args().get(0) instanceof Expr.Const c0 && c0.value() instanceof ScoreSlot ss) {
-                        removeAliasedOverwritten(ss, overwrittenDummyScores);
-                    }
-                    removeReadScores(intr.args().get(1), overwrittenDummyScores);
-                    overwrittenEntityFieldIdx.clear();
-                } else if (intr.desc().category() == OpDesc.OpCategory.VISUAL_AUDIO) {
-                    EffectSummary intrEff = effects.analyzeOp(intr);
-                    if (intrEff.opaqueWorldBarrier() || intrEff.scores().readsAnyScore() || intrEff.scores().writesAnyScore()) {
-                        overwrittenDummyScores.clear();
-                    }
-                    if (intrEff.opaqueWorldBarrier() || intrEff.entities().readFieldMask() != 0L || intrEff.entities().readAllTags()) {
-                        overwrittenEntityFieldIdx.clear();
-                    }
-                } else {
+                if (strictQuota && intr.desc().countsQuota()) {
                     overwrittenDummyScores.clear();
                     overwrittenEntityFieldIdx.clear();
+                } else {
+                    // Preserve overwritten score tracking across non-score-reading intrinsics (like VISUAL_AUDIO)
+                    // and handle direct SCORE_DIV/SCORE_MOD cleanly without wiping all 300 tracked slots!
+                    String dname = intr.desc().name();
+                    if ((dname.equals("score.div") || dname.equals("score.mod")) && intr.args().size() >= 2) {
+                        EffectSummary intrEff = effects.analyzeOp(intr);
+                        removeReadScoresFromEffect(intrEff, overwrittenDummyScores);
+                        for (Expr a : intr.args()) {
+                            removeReadScores(a, null, effects, overwrittenDummyScores);
+                        }
+                        overwrittenEntityFieldIdx.clear();
+                    } else if (intr.desc().category() == OpDesc.OpCategory.VISUAL_AUDIO) {
+                        EffectSummary intrEff = effects.analyzeOp(intr);
+                        if (intrEff.opaqueWorldBarrier() || intrEff.scores().writesAnyScore()) {
+                            overwrittenDummyScores.clear();
+                        } else {
+                            removeReadScoresFromEffect(intrEff, overwrittenDummyScores);
+                            for (Expr a : intr.args()) {
+                                removeReadScores(a, null, effects, overwrittenDummyScores);
+                            }
+                        }
+                        if (intrEff.opaqueWorldBarrier() || intrEff.entities().readFieldMask() != 0L || intrEff.entities().readAllTags()) {
+                            overwrittenEntityFieldIdx.clear();
+                        }
+                    } else {
+                        overwrittenDummyScores.clear();
+                        overwrittenEntityFieldIdx.clear();
+                    }
                 }
                 kept[i] = intr;
             }
@@ -1131,36 +1193,86 @@ public final class Mem2RegAndDsePass implements IrPass {
     private static void removeAliasedOverwritten(ScoreSlot readSlot, Set<ScoreSlot> overwritten) {
         if (overwritten.isEmpty()) return;
         overwritten.remove(readSlot);
-        if (!(readSlot.holder() instanceof ScoreHolder.Named)) {
+        if (!(readSlot.holder() instanceof ScoreHolder.Named n && !n.isWildcard())) {
             ScoreEffect.DummyKey readKey = ScoreEffect.DummyKey.fromSlot(readSlot);
             overwritten.removeIf(s -> ScoreEffect.DummyKey.fromSlot(s).aliases(readKey));
         }
     }
 
-    private static void removeReadScores(Expr expr, Set<ScoreSlot> overwritten) {
+    private static void removeReadScoresFromEffect(EffectSummary eff, Set<ScoreSlot> overwritten) {
+        if (eff == null || overwritten.isEmpty()) return;
+        if (eff.opaqueWorldBarrier() || eff.scores().dummyReadAll()) {
+            overwritten.clear();
+            return;
+        }
+        ScoreEffect se = eff.scores();
+        if (se == ScoreEffect.NONE) return;
+        if (!se.dummyReads().isEmpty()) {
+            overwritten.removeIf(slot -> {
+                ScoreEffect.DummyKey k = ScoreEffect.DummyKey.fromSlot(slot);
+                for (ScoreEffect.DummyKey r : se.dummyReads()) {
+                    if (r.aliases(k)) return true;
+                }
+                return false;
+            });
+        }
+        if (!se.criterionReads().isEmpty() && !overwritten.isEmpty()) {
+            overwritten.removeIf(slot -> se.criterionReads().contains(slot.objective()));
+        }
+    }
+
+    private static void removeReadScores(
+            Expr expr,
+            EffectSummary precomputedExprEff,
+            EffectAnalyzer effects,
+            Set<ScoreSlot> overwritten
+    ) {
         if (expr == null || overwritten.isEmpty()) return;
-        if (expr instanceof Expr.Load ld) {
-            if (ld.loc() instanceof StateLoc.Score sc) removeAliasedOverwritten(sc.slot(), overwritten);
-        } else if (expr instanceof Expr.HasState hs) {
-            if (hs.loc() instanceof StateLoc.Score sc) removeAliasedOverwritten(sc.slot(), overwritten);
-        } else if (expr instanceof Expr.Unary u) {
-            removeReadScores(u.operand(), overwritten);
-        } else if (expr instanceof Expr.Binary b) {
-            removeReadScores(b.lhs(), overwritten); removeReadScores(b.rhs(), overwritten);
-        } else if (expr instanceof Expr.InRange ir) {
-            removeReadScores(ir.value(), overwritten);
-        } else if (expr instanceof Expr.LocalDir ld) {
-            removeReadScores(ld.yaw(), overwritten); removeReadScores(ld.pitch(), overwritten);
-            removeReadScores(ld.lx(), overwritten); removeReadScores(ld.ly(), overwritten); removeReadScores(ld.lz(), overwritten);
-        } else if (expr instanceof Expr.Vec3 v) {
-            removeReadScores(v.x(), overwritten); removeReadScores(v.y(), overwritten); removeReadScores(v.z(), overwritten);
-        } else if (expr instanceof Expr.Query q) {
-            if (q.desc().equals(OpRegistry.PREDICATE_EVAL) || q.desc().equals(OpRegistry.PREDICATE_EVAL_INLINE)
-                    || q.desc().equals(OpRegistry.CALL_FUNCTION_PRED)) {
-                overwritten.clear();
-                return;
+        EffectSummary eff = precomputedExprEff != null ? precomputedExprEff : effects.analyzeExpr(expr);
+        removeReadScoresFromEffect(eff, overwritten);
+        if (overwritten.isEmpty()) return;
+        IrTraversal.forEachExpr(expr, e -> {
+            if (overwritten.isEmpty()) return;
+            if (e instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sc) {
+                removeAliasedOverwritten(sc.slot(), overwritten);
+            } else if (e instanceof Expr.HasState hs && hs.loc() instanceof StateLoc.Score sc) {
+                removeAliasedOverwritten(sc.slot(), overwritten);
+            } else if (e instanceof Expr.Const con) {
+                removeReadScoresFromConstObj(con.value(), effects, overwritten);
             }
-            for (Expr a : q.args()) removeReadScores(a, overwritten);
+        });
+    }
+
+    private static void removeReadScoresFromConstObj(Object v, EffectAnalyzer effects, Set<ScoreSlot> overwritten) {
+        if (v == null || overwritten.isEmpty()) return;
+        if (v instanceof ScoreSlot ss) {
+            removeAliasedOverwritten(ss, overwritten);
+        } else if (v instanceof SelectorPlan sel) {
+            removeReadScoresFromSelector(sel, overwritten);
+        } else if (v instanceof EntityRef.SingleSelector ss) {
+            removeReadScoresFromSelector(ss.selector(), overwritten);
+        } else if (v instanceof EntityRef.MacroEntity) {
+            overwritten.clear();
+        } else if (v instanceof ScoreHolder.Selected shs) {
+            removeReadScoresFromSelector(shs.selector(), overwritten);
+        } else if (v instanceof ScoreHolder.MacroHolder) {
+            overwritten.clear();
+        } else if (v instanceof Expr embedded) {
+            removeReadScores(embedded, null, effects, overwritten);
+        } else if (v instanceof NbtValueExpr nbt) {
+            removeReadScoresFromEffect(EffectAnalyzer.analyzeNbtExpr(nbt), overwritten);
+        }
+    }
+
+    private static void removeReadScoresFromSelector(SelectorPlan sel, Set<ScoreSlot> overwritten) {
+        if (sel == null || overwritten.isEmpty()) return;
+        if ((sel.extraFilterFlags() & (SelectorPlan.FILTER_PREDICATE | SelectorPlan.FILTER_OPAQUE)) != 0) {
+            overwritten.clear();
+            return;
+        }
+        if (!sel.scoreFilters().isEmpty()) {
+            Set<String> objs = sel.scoreFilters().keySet();
+            overwritten.removeIf(s -> objs.contains(s.objective()));
         }
     }
 

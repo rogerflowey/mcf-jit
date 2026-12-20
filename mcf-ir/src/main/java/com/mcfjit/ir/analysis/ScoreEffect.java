@@ -1,5 +1,6 @@
 package com.mcfjit.ir.analysis;
 
+import com.mcfjit.ir.model.IrPack;
 import com.mcfjit.ir.model.ScoreHolder;
 import com.mcfjit.ir.model.ScoreSlot;
 
@@ -132,14 +133,22 @@ public final class ScoreEffect {
     }
 
     public static ScoreEffect readSlot(ScoreSlot slot) {
-        if (slot.isDummy()) {
+        return readSlot(slot, null);
+    }
+
+    public static ScoreEffect readSlot(ScoreSlot slot, IrPack pack) {
+        if (slot.isDummy(pack)) {
             return new ScoreEffect(Set.of(DummyKey.fromSlot(slot)), Set.of(), false, false, Set.of(), Set.of(), false, false);
         }
         return new ScoreEffect(Set.of(), Set.of(), false, false, Set.of(slot.objective()), Set.of(), false, false);
     }
 
     public static ScoreEffect writeSlot(ScoreSlot slot) {
-        if (slot.isDummy()) {
+        return writeSlot(slot, null);
+    }
+
+    public static ScoreEffect writeSlot(ScoreSlot slot, IrPack pack) {
+        if (slot.isDummy(pack)) {
             return new ScoreEffect(Set.of(), Set.of(DummyKey.fromSlot(slot)), false, false, Set.of(), Set.of(), false, false);
         }
         return new ScoreEffect(Set.of(), Set.of(), false, false, Set.of(), Set.of(slot.objective()), false, false);

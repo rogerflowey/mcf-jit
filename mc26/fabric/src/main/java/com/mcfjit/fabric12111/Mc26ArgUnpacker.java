@@ -114,12 +114,15 @@ import net.minecraft.tags.TagKey;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
+import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.scores.ScoreAccess;
 import org.jetbrains.annotations.Nullable;
 
 import java.lang.reflect.Field;
 import java.util.*;
+import java.util.function.Function;
 
 /**
  * Thin MC 26.x implementation of {@link McArgUnpacker} bridging Vanilla Brigadier parsed
@@ -135,6 +138,8 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
 
     private static final Collection<net.minecraft.world.scores.ScoreHolder> WILDCARD_SENTINEL =
             List.of(net.minecraft.world.scores.ScoreHolder.forNameOnly("*__mcfjit_wildcard__*"));
+    private static final Vec3 PROBE_POS_A = new Vec3(1.0, 2.0, 3.0);
+    private static final Vec3 PROBE_POS_B = new Vec3(4.0, 5.0, 6.0);
 
     /**
      * Scoped fallback table mapping {@link EntitySelector} instances to their exact Brigadier
@@ -281,7 +286,8 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
         }
         if (unwrapped instanceof EntityArgument
                 || unwrapped instanceof GameProfileArgument
-                || unwrapped instanceof ScoreHolderArgument) {
+                || unwrapped instanceof ScoreHolderArgument
+                || unwrapped instanceof WaypointArgument) {
             return ArgSpanKind.ENTITY_SELECTOR;
         }
         if (unwrapped instanceof CompoundTagArgument || unwrapped instanceof NbtTagArgument) {
@@ -331,7 +337,6 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
                 || unwrapped instanceof ScoreboardSlotArgument
                 || unwrapped instanceof TemplateMirrorArgument
                 || unwrapped instanceof TemplateRotationArgument
-                || unwrapped instanceof WaypointArgument
                 || unwrapped instanceof StringRepresentableArgument<?>) {
             return ArgSpanKind.SCALAR_SINGLE_WORD;
         }
@@ -463,63 +468,133 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
 
     @SuppressWarnings("unchecked")
     private static SelectorPlan unpackEntitySelectorReflectiveFallback(EntitySelector es) {
-        try {
-            List<?> preds = (List<?>) ES_PREDICATES.get(es);
-            MinMaxBounds.Doubles range = (MinMaxBounds.Doubles) ES_RANGE.get(es);
-            Object aabb = ES_AABB.get(es);
-            String playerName = (String) ES_PLAYER_NAME.get(es);
-            UUID uuid = (UUID) ES_UUID.get(es);
-            Object order = ES_ORDER.get(es);
-            Object typeTest = ES_TYPE.get(es);
-
-            if (!es.usesSelector()) {
-                if (playerName != null && !playerName.isEmpty()) {
-                    return SelectorPlan.parse(playerName);
-                }
-                if (uuid != null) {
-                    return SelectorPlan.parse(uuid.toString());
-                }
-                return null;
-            }
-            if (preds != null && !preds.isEmpty()) {
-                return null; // Opaque predicate lambdas without captured raw selector -> fail closed
-            }
-            if (aabb != null) {
-                return null; // Volume bounds without captured raw selector -> fail closed
-            }
-            if (range != null && !range.isAny()) {
-                return null;
-            }
-            if (typeTest != null && typeTest instanceof net.minecraft.world.entity.EntityType<?>) {
-                return null;
-            }
-
-            if (es.isSelfSelector()) {
-                return SelectorPlan.SELF;
-            }
-            boolean includesEntities = es.includesEntities();
-            int maxRes = es.getMaxResults();
-            if (!includesEntities) {
-                if (maxRes == EntitySelector.INFINITE && order == EntitySelector.ORDER_ARBITRARY) {
-                    return SelectorPlan.parse("@a");
-                }
-                if (maxRes == 1 && order == EntitySelectorParser.ORDER_NEAREST) {
-                    return SelectorPlan.parse("@p");
-                }
-                if (maxRes == 1 && order == EntitySelectorParser.ORDER_RANDOM) {
-                    return SelectorPlan.parse("@r");
-                }
-                return null;
-            }
-            if (maxRes == EntitySelector.INFINITE && order == EntitySelector.ORDER_ARBITRARY) {
-                return SelectorPlan.parse("@e");
-            }
-            if (maxRes == 1 && order == EntitySelectorParser.ORDER_NEAREST) {
-                return SelectorPlan.parse("@n");
-            }
+        if (ES_PLAYER_NAME == null || ES_UUID == null || ES_PREDICATES == null
+                || ES_RANGE == null || ES_AABB == null || ES_POSITION == null
+                || ES_TYPE == null || ES_ORDER == null) {
             return null;
+        }
+        try {
+            String playerName = (String) ES_PLAYER_NAME.get(es);
+            if (playerName != null && !playerName.isEmpty()) {
+                return safeParseSelectorPlan(playerName);
+            }
+            UUID uuid = (UUID) ES_UUID.get(es);
+            if (uuid != null) {
+                return safeParseSelectorPlan(uuid.toString());
+            }
+            List<?> preds = (List<?>) ES_PREDICATES.get(es);
+            Object aabb = ES_AABB.get(es);
+            MinMaxBounds.Doubles range = (MinMaxBounds.Doubles) ES_RANGE.get(es);
+            Object typeTest = ES_TYPE.get(es);
+            boolean hasRange = range != null && !range.isAny();
+            boolean hasPreds = preds != null && !preds.isEmpty();
+            if (hasPreds || aabb != null) {
+                return null; // Opaque predicates or bounding box without raw text -> fail closed!
+            }
+            Function<Vec3, Vec3> posFn = (Function<Vec3, Vec3>) ES_POSITION.get(es);
+            if (posFn == null
+                    || !PROBE_POS_A.equals(posFn.apply(PROBE_POS_A))
+                    || !PROBE_POS_B.equals(posFn.apply(PROBE_POS_B))) {
+                return null; // Custom x/y/z coordinate filter cannot be reconstructed without raw text -> fail closed!
+            }
+            // Without aabb or custom x/y/z position, worldLimited is true if and only if a distance range is set.
+            if (es.isWorldLimited() != hasRange) {
+                return null;
+            }
+            if (es.isSelfSelector()) {
+                if (!hasRange && !es.isWorldLimited() && es.getMaxResults() == 1
+                        && (typeTest == null || typeTest.getClass().getName().contains("EntitySelector$"))) {
+                    return SelectorPlan.SELF;
+                }
+                return null;
+            }
+            String typeClause = null;
+            if (!es.includesEntities()) {
+                //? if >=26.3 {
+                if (typeTest != net.minecraft.world.entity.EntityTypes.PLAYER) {
+                    return null;
+                }
+                //? } else {
+                //if (typeTest != net.minecraft.world.entity.EntityType.PLAYER) {
+                //    return null;
+                //}
+                //? }
+            } else if (typeTest instanceof net.minecraft.world.entity.EntityType<?> et) {
+                Identifier id = BuiltInRegistries.ENTITY_TYPE.getKey(et);
+                typeClause = "type=" + id;
+            } else if (typeTest != null && !typeTest.getClass().getName().contains("EntitySelector$")) {
+                return null;
+            }
+            int limit = es.getMaxResults();
+            if (limit <= 0) {
+                return null;
+            }
+            Object order = ES_ORDER.get(es);
+            String base;
+            String sortClause = null;
+            if (!es.includesEntities()) {
+                if (limit == 1 && order == EntitySelectorParser.ORDER_NEAREST) {
+                    base = "@p";
+                } else if (limit == 1 && order == EntitySelectorParser.ORDER_RANDOM) {
+                    base = "@r";
+                } else if (order == EntitySelector.ORDER_ARBITRARY) {
+                    base = "@a";
+                } else if (order == EntitySelectorParser.ORDER_NEAREST) {
+                    base = "@a";
+                    sortClause = "sort=nearest";
+                } else if (order == EntitySelectorParser.ORDER_FURTHEST) {
+                    base = "@a";
+                    sortClause = "sort=furthest";
+                } else if (order == EntitySelectorParser.ORDER_RANDOM) {
+                    base = "@a";
+                    sortClause = "sort=random";
+                } else {
+                    return null;
+                }
+            } else {
+                if (limit == 1 && order == EntitySelectorParser.ORDER_NEAREST) {
+                    base = "@n";
+                } else if (order == EntitySelector.ORDER_ARBITRARY) {
+                    base = "@e";
+                } else if (order == EntitySelectorParser.ORDER_NEAREST) {
+                    base = "@e";
+                    sortClause = "sort=nearest";
+                } else if (order == EntitySelectorParser.ORDER_FURTHEST) {
+                    base = "@e";
+                    sortClause = "sort=furthest";
+                } else if (order == EntitySelectorParser.ORDER_RANDOM) {
+                    base = "@e";
+                    sortClause = "sort=random";
+                } else {
+                    return null;
+                }
+            }
+            List<String> args = new ArrayList<>(4);
+            if (typeClause != null) args.add(typeClause);
+            if (sortClause != null) args.add(sortClause);
+            if (hasRange) {
+                var bounds = range.bounds();
+                String lo = bounds.min().map(Object::toString).orElse("");
+                String hi = bounds.max().map(Object::toString).orElse("");
+                args.add("distance=" + lo + ".." + hi);
+            }
+            boolean implicitLimitOne = base.equals("@p") || base.equals("@r") || base.equals("@n");
+            if (limit < EntitySelector.INFINITE && !(implicitLimitOne && limit == 1)) {
+                args.add("limit=" + limit);
+            }
+            String raw = args.isEmpty() ? base : (base + "[" + String.join(",", args) + "]");
+            return safeParseSelectorPlan(raw);
         } catch (Throwable t) {
             if (t instanceof VirtualMachineError vme) throw vme;
+            return null;
+        }
+    }
+
+    @Nullable
+    private static SelectorPlan safeParseSelectorPlan(String raw) {
+        try {
+            return SelectorPlan.parse(raw);
+        } catch (RuntimeException ignored) {
             return null;
         }
     }
@@ -746,6 +821,7 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
 
     @Override
     public ResourceId unpackResourceId(Object argValue) {
+        if (argValue == null) return null;
         if (argValue instanceof ResourceId rid) return rid;
         if (argValue instanceof Identifier id) {
             return ResourceId.of(id.getNamespace(), id.getPath());
@@ -757,6 +833,15 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
         if (argValue instanceof Holder.Reference<?> hr) {
             Identifier id = hr.key().identifier();
             return ResourceId.of(id.getNamespace(), id.getPath());
+        }
+        if (argValue instanceof Holder<?> h) {
+            return h.unwrapKey()
+                    .map(rk -> ResourceId.of(rk.identifier().getNamespace(), rk.identifier().getPath()))
+                    .orElse(null);
+        }
+        if (argValue instanceof String s && !s.isBlank() && !s.startsWith("#")) {
+            Identifier parsed = Identifier.tryParse(s.trim());
+            return parsed != null ? ResourceId.of(parsed.getNamespace(), parsed.getPath()) : null;
         }
         return null;
     }
@@ -874,6 +959,7 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
     @Override
     public PredicatePayload unpackPredicateToJson(Object argValue) {
         if (argValue == null) return null;
+        if (argValue instanceof PredicatePayload pp) return pp;
         Object unwrapped = argValue;
         //? if >=26.4 {
         if (unwrapped instanceof ValidationWrapper<?> vw) {
@@ -895,7 +981,36 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
             JsonElement json = encodeConditionToJsonElement(cond);
             return PredicatePayload.inline(json, cond);
         }
+        if (unwrapped instanceof ResourceKey<?> rk) {
+            Identifier id = rk.identifier();
+            return PredicatePayload.named(ResourceId.of(id.getNamespace(), id.getPath()));
+        }
+        if (unwrapped instanceof Identifier id) {
+            return PredicatePayload.named(ResourceId.of(id.getNamespace(), id.getPath()));
+        }
         return null;
+    }
+
+    @Override
+    public AnchorKind unpackAnchor(Object argValue) {
+        if (argValue instanceof EntityAnchorArgument.Anchor a) {
+            return a == EntityAnchorArgument.Anchor.EYES ? AnchorKind.EYES : AnchorKind.FEET;
+        }
+        return McArgUnpacker.super.unpackAnchor(argValue);
+    }
+
+    @Override
+    public int unpackHeightmapOrdinal(Object argValue) {
+        if (argValue instanceof Heightmap.Types t) {
+            return switch (t) {
+                case WORLD_SURFACE -> 0;
+                case MOTION_BLOCKING -> 1;
+                case MOTION_BLOCKING_NO_LEAVES -> 2;
+                case OCEAN_FLOOR -> 3;
+                default -> -1;
+            };
+        }
+        return McArgUnpacker.super.unpackHeightmapOrdinal(argValue);
     }
 
     @Override
@@ -1028,7 +1143,7 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
             return perms;
         }
         if (perms instanceof LevelBasedPermissionSet lbs
-                && perms.getClass() == LevelBasedPermissionSet.ALL.getClass()) {
+                && perms == LevelBasedPermissionSet.forLevel(lbs.level())) {
             return lbs.level();
         }
         if (perms instanceof PermissionSetUnion union) {
@@ -1071,6 +1186,7 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
     private static final Field ES_PREDICATES = declaredField(EntitySelector.class, "contextFreePredicates");
     private static final Field ES_RANGE = declaredField(EntitySelector.class, "range");
     private static final Field ES_AABB = declaredField(EntitySelector.class, "aabb");
+    private static final Field ES_POSITION = declaredField(EntitySelector.class, "position");
     private static final Field ES_PLAYER_NAME = declaredField(EntitySelector.class, "playerName");
     private static final Field ES_UUID = declaredField(EntitySelector.class, "entityUUID");
     private static final Field ES_ORDER = declaredField(EntitySelector.class, "order");

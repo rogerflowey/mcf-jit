@@ -87,6 +87,8 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
         this.mcfjit$generation++;
         if (objective != null && objective.getCriteria() != ObjectiveCriteria.DUMMY) {
             ServerJitManager.invalidateScoreboardAssumptions(this.server, objective.getName());
+        } else {
+            ServerJitManager.invalidateObjectiveSnapshotCache(this.server);
         }
     }
 
@@ -107,9 +109,10 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
     }
 
     //? if >=1.21.9 {
-    @Inject(method = "load", at = @At("HEAD"))
+    @Inject(method = "load", at = @At("RETURN"))
     private void mcfjit$onLoad(ScoreboardSaveData.Packed packed, CallbackInfo ci) {
         this.mcfjit$generation++;
+        ServerJitManager.invalidateScoreboardAssumptions(this.server, null);
     }
     //? } else if >=1.21.5 {
     //@Inject(
@@ -121,6 +124,7 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
     //        CallbackInfoReturnable<ScoreboardSaveData> cir
     //) {
     //    this.mcfjit$generation++;
+    //    ServerJitManager.invalidateScoreboardAssumptions(this.server, null);
     //}
     //? } else {
     //@Inject(
@@ -133,6 +137,7 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
     //        CallbackInfoReturnable<ScoreboardSaveData> cir
     //) {
     //    this.mcfjit$generation++;
+    //    ServerJitManager.invalidateScoreboardAssumptions(this.server, null);
     //}
     //? }
 }

@@ -323,7 +323,8 @@ final class BuiltInConditionHandlers {
         Expr lz = offsetCoord(StateLoc.CTX_Z, oz);
 
         JsonObject residualLoc = new JsonObject();
-        Expr nativeExpr = lowerLocationPredicate(predObj, lx, ly, lz, residualLoc, ctx);
+        Expr callerLevel = new Expr.Load(StateLoc.CTX_DIM, ValueType.LEVEL);
+        Expr nativeExpr = lowerLocationPredicate(predObj, callerLevel, true, lx, ly, lz, residualLoc, ctx);
 
         if (residualLoc.isEmpty()) {
             return nativeExpr;
@@ -347,6 +348,8 @@ final class BuiltInConditionHandlers {
 
     private static Expr lowerLocationPredicate(
             JsonObject predObj,
+            Expr levelExpr,
+            boolean useCallerLevel,
             Expr lx, Expr ly, Expr lz,
             JsonObject residualLoc,
             LoweringContext ctx
@@ -369,8 +372,8 @@ final class BuiltInConditionHandlers {
                     String dimRaw = asStringOrNull(val);
                     if (dimRaw != null && !dimRaw.isEmpty()) {
                         String normDim = LoweringContext.normalizeId(dimRaw);
-                        acc = Expr.and(acc, Expr.eq(new Expr.Load(StateLoc.CTX_DIM, ValueType.STRING),
-                                Expr.Const.ofString(normDim)));
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.LEVEL_MATCHES_DIM,
+                                List.of(levelExpr, Expr.Const.ofString(normDim))));
                         ctx.markNativeLeaf();
                     } else {
                         residualLoc.add(key, val.deepCopy());
@@ -385,12 +388,12 @@ final class BuiltInConditionHandlers {
                         ctx.markNativeLeaf();
                     } else {
                         acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_BIOME_MATCHES,
-                                List.of(lx, ly, lz, Expr.Const.ofObj(biomes))));
+                                List.of(levelExpr, lx, ly, lz, Expr.Const.ofObj(biomes))));
                         ctx.markNativeLeaf();
                     }
                 }
                 case "block" -> {
-                    Expr blkExpr = lowerBlockPredicate(val, lx, ly, lz);
+                    Expr blkExpr = lowerBlockPredicate(val, levelExpr, useCallerLevel, lx, ly, lz);
                     if (blkExpr == null) {
                         residualLoc.add(key, val.deepCopy());
                     } else {
@@ -399,7 +402,7 @@ final class BuiltInConditionHandlers {
                     }
                 }
                 case "light" -> {
-                    Expr lightExpr = lowerLightPredicate(val, lx, ly, lz);
+                    Expr lightExpr = lowerLightPredicate(val, levelExpr, lx, ly, lz);
                     if (lightExpr == null) {
                         residualLoc.add(key, val.deepCopy());
                     } else {
@@ -412,8 +415,10 @@ final class BuiltInConditionHandlers {
                     if (want == null) {
                         residualLoc.add(key, val.deepCopy());
                     } else {
-                        Expr loaded = new Expr.Query(OpRegistry.CHUNK_LOADED, List.of(lx, ly, lz));
-                        Expr q = new Expr.Query(OpRegistry.PRED_CAN_SEE_SKY, List.of(lx, ly, lz));
+                        Expr loaded = useCallerLevel
+                                ? new Expr.Query(OpRegistry.CHUNK_LOADED, List.of(lx, ly, lz))
+                                : new Expr.Query(OpRegistry.LEVEL_CHUNK_LOADED, List.of(levelExpr, lx, ly, lz));
+                        Expr q = new Expr.Query(OpRegistry.PRED_CAN_SEE_SKY, List.of(levelExpr, lx, ly, lz));
                         acc = Expr.and(acc, Expr.and(loaded, want ? q : Expr.not(q)));
                         ctx.markNativeLeaf();
                     }
@@ -424,7 +429,7 @@ final class BuiltInConditionHandlers {
                         residualLoc.add(key, val.deepCopy());
                     } else {
                         acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_IS_SMOKEY,
-                                List.of(lx, ly, lz, Expr.Const.ofBool(want))));
+                                List.of(levelExpr, lx, ly, lz, Expr.Const.ofBool(want))));
                         ctx.markNativeLeaf();
                     }
                 }
@@ -453,7 +458,7 @@ final class BuiltInConditionHandlers {
         return acc;
     }
 
-    private static Expr lowerBlockPredicate(JsonElement val, Expr lx, Expr ly, Expr lz) {
+    private static Expr lowerBlockPredicate(JsonElement val, Expr levelExpr, boolean useCallerLevel, Expr lx, Expr ly, Expr lz) {
         if (val == null || !val.isJsonObject()) return null;
         JsonObject m = val.getAsJsonObject();
         List<String> blockIds = new ArrayList<>();
@@ -496,19 +501,19 @@ final class BuiltInConditionHandlers {
         if (explicitEmptyBlocks && blockIds.isEmpty() && blockTags.isEmpty()) {
             return Expr.FALSE;
         }
-        if (blockIds.size() == 1 && blockTags.isEmpty()) {
+        if (useCallerLevel && blockIds.size() == 1 && blockTags.isEmpty()) {
             BlockMatcher bm = new BlockMatcher(ResourceId.parse(blockIds.get(0)), false, exactStateProps);
             return new Expr.Query(OpRegistry.BLOCK_MATCHES, List.of(lx, ly, lz, Expr.Const.ofObj(bm)));
         }
-        if (blockTags.size() == 1 && blockIds.isEmpty()) {
+        if (useCallerLevel && blockTags.size() == 1 && blockIds.isEmpty()) {
             BlockMatcher bm = new BlockMatcher(ResourceId.parse(blockTags.get(0)), true, exactStateProps);
             return new Expr.Query(OpRegistry.BLOCK_MATCHES, List.of(lx, ly, lz, Expr.Const.ofObj(bm)));
         }
         PredicateLowerer.BlockSetSpec spec = new PredicateLowerer.BlockSetSpec(blockIds, blockTags, exactStateProps);
-        return new Expr.Query(OpRegistry.PRED_BLOCK_MATCHES, List.of(lx, ly, lz, Expr.Const.ofObj(spec)));
+        return new Expr.Query(OpRegistry.PRED_BLOCK_MATCHES, List.of(levelExpr, lx, ly, lz, Expr.Const.ofObj(spec)));
     }
 
-    private static Expr lowerLightPredicate(JsonElement val, Expr lx, Expr ly, Expr lz) {
+    private static Expr lowerLightPredicate(JsonElement val, Expr levelExpr, Expr lx, Expr ly, Expr lz) {
         if (val == null || !val.isJsonObject()) return null;
         JsonObject m = val.getAsJsonObject();
         for (String k : m.keySet()) {
@@ -521,7 +526,7 @@ final class BuiltInConditionHandlers {
         }
         int effMin = (range.min() == null || range.min() < 0) ? 0 : range.min();
         ScoreRange effective = new ScoreRange(effMin, range.max());
-        Expr lightQuery = new Expr.Query(OpRegistry.PRED_LIGHT_LEVEL, List.of(lx, ly, lz));
+        Expr lightQuery = new Expr.Query(OpRegistry.PRED_LIGHT_LEVEL, List.of(levelExpr, lx, ly, lz));
         return new Expr.InRange(lightQuery, effective);
     }
 
@@ -656,8 +661,10 @@ final class BuiltInConditionHandlers {
                     Expr ex = new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_X), ValueType.DOUBLE);
                     Expr ey = new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Y), ValueType.DOUBLE);
                     Expr ez = new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Z), ValueType.DOUBLE);
+                    Expr entLevel = new Expr.Query(OpRegistry.ENTITY_LEVEL,
+                            List.of(new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY)));
                     JsonObject residualLoc = new JsonObject();
-                    Expr locExpr = lowerLocationPredicate(locObj, ex, ey, ez, residualLoc, ctx);
+                    Expr locExpr = lowerLocationPredicate(locObj, entLevel, false, ex, ey, ez, residualLoc, ctx);
                     acc = Expr.and(acc, locExpr);
                     if (!residualLoc.isEmpty()) {
                         residualPred.add(key, residualLoc);

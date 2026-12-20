@@ -54,18 +54,41 @@ public final class ObservingTagSet extends HashSet<String> {
 
     /**
      * Attaches this tag set to the {@link ServerLevelEntityIndex} that currently tracks {@link #owner}.
+     * If a bulk load is already in progress, captures the current tags as the bulk snapshot so
+     * subsequent mutations before {@link #endBulkLoad()} or mid-load removal reconcile cleanly.
      */
     void attachIndex(ServerLevelEntityIndex index) {
         this.trackedIndex = index;
+        if (this.bulkDepth > 0) {
+            this.bulkSnapshot = super.isEmpty() ? EMPTY_SNAPSHOT : new ArrayList<>(this);
+        }
     }
 
     /**
-     * Detaches this tag set from {@code index} if it is still the attached owner.
+     * Detaches this tag set from {@code index} if it is still the attached owner, clearing any
+     * in-flight bulk-load snapshot for that index.
      */
     void detachIndex(ServerLevelEntityIndex index) {
         if (this.trackedIndex == index) {
             this.trackedIndex = null;
+            this.bulkSnapshot = null;
         }
+    }
+
+    /**
+     * Detaches this tag set from {@code index} if it is still the attached owner and returns any
+     * in-flight {@link #beginBulkLoad()} snapshot so {@link ServerLevelEntityIndex#onEntityRemoved}
+     * can evict tags that were removed from this set while {@code bulkDepth > 0}.
+     */
+    @Nullable
+    List<String> detachIndexAndTakeBulkSnapshot(ServerLevelEntityIndex index) {
+        if (this.trackedIndex == index) {
+            this.trackedIndex = null;
+            List<String> snapshot = this.bulkSnapshot;
+            this.bulkSnapshot = null;
+            return snapshot;
+        }
+        return null;
     }
 
     @Nullable

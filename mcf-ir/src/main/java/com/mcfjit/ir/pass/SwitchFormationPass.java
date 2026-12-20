@@ -101,7 +101,10 @@ public final class SwitchFormationPass implements IrPass {
         int i = 0;
         while (i < n) {
             ArmMatch first = extractDirectArm(factored.get(i), effects);
-            if (first == null || !isArmSafe(first.body(), first.scrutineeEff(), first.guardEff(), effects)) {
+            Set<Integer> condReadLocals = first != null
+                    ? collectReadLocals(first.scrutinee(), first.commonGuard(), null)
+                    : Set.of();
+            if (first == null || !isArmSafe(first.body(), first.scrutineeEff(), first.guardEff(), condReadLocals, effects)) {
                 out.add(factored.get(i));
                 i++;
                 continue;
@@ -119,7 +122,7 @@ public final class SwitchFormationPass implements IrPass {
                         || !next.scrutinee().equals(first.scrutinee())
                         || !Objects.equals(next.commonGuard(), first.commonGuard())
                         || seenKeys.contains(next.key())
-                        || !isArmSafe(next.body(), first.scrutineeEff(), first.guardEff(), effects)) {
+                        || !isArmSafe(next.body(), first.scrutineeEff(), first.guardEff(), condReadLocals, effects)) {
                     break;
                 }
                 seenKeys.add(next.key());
@@ -154,10 +157,13 @@ public final class SwitchFormationPass implements IrPass {
                     && g.thenBody().ops().size() == 1) {
                 ArmMatch inner0 = extractDirectArm(g.thenBody().ops().get(0), effects);
                 EffectSummary outerEff = effects.analyzeExpr(g.cond());
+                Set<Integer> condReadLocals = inner0 != null
+                        ? collectReadLocals(inner0.scrutinee(), inner0.commonGuard(), g.cond())
+                        : Set.of();
                 if (inner0 != null
                         && outerEff.isSideEffectFree()
                         && !OpRegistry.containsImpureRng(g.cond())
-                        && isArmSafe(inner0.body(), inner0.scrutineeEff().merge(outerEff), inner0.guardEff(), effects)) {
+                        && isArmSafe(inner0.body(), inner0.scrutineeEff().merge(outerEff), inner0.guardEff(), condReadLocals, effects)) {
                     List<IrOp.SwitchCase> cases = new ArrayList<>();
                     Set<Integer> seenKeys = new HashSet<>();
                     cases.add(new IrOp.SwitchCase(inner0.key(), inner0.body()));
@@ -176,7 +182,7 @@ public final class SwitchFormationPass implements IrPass {
                                 || !next.scrutinee().equals(inner0.scrutinee())
                                 || !Objects.equals(next.commonGuard(), inner0.commonGuard())
                                 || seenKeys.contains(next.key())
-                                || !isArmSafe(next.body(), inner0.scrutineeEff().merge(outerEff), inner0.guardEff(), effects)) {
+                                || !isArmSafe(next.body(), inner0.scrutineeEff().merge(outerEff), inner0.guardEff(), condReadLocals, effects)) {
                             break;
                         }
                         seenKeys.add(next.key());
@@ -259,8 +265,39 @@ public final class SwitchFormationPass implements IrPass {
         return new ArmMatch(guard, scrutinee, key, g.thenBody(), sEff, gEff, g.sourceLine());
     }
 
-    private static boolean isArmSafe(Region body, EffectSummary scrutineeEff, EffectSummary guardEff, EffectAnalyzer effects) {
+    private static Set<Integer> collectReadLocals(Expr scrutinee, Expr guard, Expr outerCond) {
+        Set<Integer> locals = new HashSet<>();
+        if (scrutinee != null) IrTraversal.collectUsedLocals(scrutinee, locals);
+        if (guard != null) IrTraversal.collectUsedLocals(guard, locals);
+        if (outerCond != null) IrTraversal.collectUsedLocals(outerCond, locals);
+        return locals;
+    }
+
+    private static boolean writesAnyLocal(Region region, Set<Integer> locals) {
+        if (locals == null || locals.isEmpty()) return false;
+        boolean[] writes = new boolean[1];
+        IrTraversal.forEachOp(region, op -> {
+            if (writes[0]) return;
+            if (op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Local l) {
+                if (locals.contains(l.id())) writes[0] = true;
+            } else if (op instanceof IrOp.Intrinsic intr && intr.dstLocal() >= 0) {
+                if (locals.contains(intr.dstLocal())) writes[0] = true;
+            } else if (op instanceof IrOp.ForEachEntity f) {
+                if (locals.contains(f.elemLocal())) writes[0] = true;
+            }
+        });
+        return writes[0];
+    }
+
+    private static boolean isArmSafe(
+            Region body,
+            EffectSummary scrutineeEff,
+            EffectSummary guardEff,
+            Set<Integer> condReadLocals,
+            EffectAnalyzer effects
+    ) {
         if (alwaysReturns(body)) return true;
+        if (writesAnyLocal(body, condReadLocals)) return false;
         EffectSummary eff = effects.analyzeRegion(body);
         if (eff.opaqueWorldBarrier()) return false;
         if (eff.conflictsWith(scrutineeEff)) return false;

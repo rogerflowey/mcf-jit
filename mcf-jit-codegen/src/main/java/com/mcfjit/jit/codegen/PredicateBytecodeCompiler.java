@@ -26,8 +26,7 @@ import static org.objectweb.asm.Opcodes.*;
  *       JitExecState state,
  *       Level level,
  *       Entity executor,
- *       double x, double y, double z,
- *       String dim
+ *       double x, double y, double z
  *   )
  * }</pre>
  * <p>
@@ -51,8 +50,7 @@ public final class PredicateBytecodeCompiler {
     private static final int L_X        = 3; // double (3, 4)
     private static final int L_Y        = 5; // double (5, 6)
     private static final int L_Z        = 7; // double (7, 8)
-    private static final int L_DIM      = 9; // String
-    private static final int L_SCRATCH0 = 10; // int
+    private static final int L_SCRATCH0 = 9; // int
 
     public record CompiledPredicateArtifact(
             String debugName,
@@ -106,7 +104,7 @@ public final class PredicateBytecodeCompiler {
     }
 
     public String predicateMethodDesc() {
-        return "(" + abi.execStateDesc() + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/String;)Z";
+        return "(" + abi.execStateDesc() + abi.levelDesc() + abi.entityDesc() + "DDD)Z";
     }
 
     public MethodType predicateMethodType() {
@@ -115,8 +113,7 @@ public final class PredicateBytecodeCompiler {
                 JitExecState.class,
                 abi.levelClass(),
                 abi.entityClass(),
-                double.class, double.class, double.class,
-                String.class
+                double.class, double.class, double.class
         );
     }
 
@@ -253,7 +250,6 @@ public final class PredicateBytecodeCompiler {
             @Override public int yawSlot() { return -1; }
             @Override public int pitchSlot() { return -1; }
             @Override public int flagsSlot() { return -1; }
-            @Override public int dimSlot() { return L_DIM; }
             @Override public int macroArgsSlot() { return -1; }
             @Override public int scratchIntSlot() { return scratchIntSlot; }
             @Override public int paramNamesConstId() { return -1; }

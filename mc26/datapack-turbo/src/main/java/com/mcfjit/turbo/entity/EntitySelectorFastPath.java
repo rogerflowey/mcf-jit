@@ -3,6 +3,7 @@ package com.mcfjit.turbo.entity;
 import com.mcfjit.turbo.TurboConfig;
 import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.Entity;
@@ -87,7 +88,8 @@ public final class EntitySelectorFastPath {
             @Nullable Set<String> positiveTags,
             int limit
     ) {
-        if (!TurboConfig.isEntityIndexEnabled(TurboServerAccess.serverOf(level))) {
+        MinecraftServer server = TurboServerAccess.serverOf(level);
+        if (!TurboConfig.isEntityIndexEnabled(server)) {
             return false;
         }
         if (!(level instanceof IndexedServerLevel indexedLevel)) {
@@ -116,7 +118,7 @@ public final class EntitySelectorFastPath {
                 //? } else {
                 //&& (positiveType == null || positiveType == EntityType.ENDER_DRAGON)) {
                 //? }
-            TurboStats.recordEntitySpatialFallback();
+            TurboStats.recordEntitySpatialFallback(server);
             return false;
         }
 
@@ -135,10 +137,10 @@ public final class EntitySelectorFastPath {
             return false;
         }
 
-        TurboStats.recordEntityLookup();
+        TurboStats.recordEntityLookup(server);
 
         if (bucket.isEmpty()) {
-            TurboStats.recordEntityEmptyShortCircuit();
+            TurboStats.recordEntityEmptyShortCircuit(server);
             return true;
         }
 
@@ -146,16 +148,16 @@ public final class EntitySelectorFastPath {
         if (aabb != null) {
             int size = bucket.size();
             if (!hasPositiveTags && size > TYPE_ONLY_SPATIAL_THRESHOLD) {
-                TurboStats.recordEntitySpatialFallback();
+                TurboStats.recordEntitySpatialFallback(server);
                 return false;
             }
             if (hasPositiveTags && size > TAG_SPATIAL_FALLBACK_THRESHOLD && isTinySpatialBox(aabb)) {
-                TurboStats.recordEntitySpatialFallback();
+                TurboStats.recordEntitySpatialFallback(server);
                 return false;
             }
         }
 
-        TurboStats.recordEntityIndexHit(bucket.size());
+        TurboStats.recordEntityIndexHit(server, bucket.size());
 
         boolean needTypeCheck = positiveType != null && hasPositiveTags;
         for (Entity entity : bucket) {

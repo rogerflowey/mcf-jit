@@ -24,6 +24,7 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.storage.loot.LootContext;
@@ -40,21 +41,20 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
 /**
- * Unified ADR-8 {@link PredicateFastPathSpi} provider registered by {@code :fabric} into
- * standalone {@code :datapack-turbo} (keeping {@code :datapack-turbo} strictly ZERO-JIT!).
+ * Unified server-scoped ADR-8 {@link PredicateFastPathSpi} provider registered by {@code :fabric}
+ * into standalone {@code :datapack-turbo} (keeping {@code :datapack-turbo} strictly ZERO-JIT!).
  * <p>
  * Architecture invariants:
  * <ul>
- *   <li><b>Server-scoped isolation (ADR-7)</b>: {@link #INSTANCE} routes calls directly to the
- *       calling server's {@link ServerJitManager#predicateFastPathProvider()}, giving each
- *       {@code MinecraftServer} its own {@code enabled} flag and strictly bounded
- *       {@link BoundedReadCache} — zero singleplayer world leakage!</li>
+ *   <li><b>Zero static leakage across singleplayer worlds (ADR-7, Lead F)</b>:
+ *       {@link #SPI_DISPATCHER} is completely stateless and routes every evaluation strictly to the
+ *       target {@link MinecraftServer}'s own {@link ServerJitManager#predicateFastPathProvider()}
+ *       (returning {@code null} when no live manager is attached).</li>
  *   <li><b>Zero JSON-string round-trip (ADR-8)</b>: encodes {@code LootItemCondition} directly
  *       to Gson {@link JsonElement} via {@code DIRECT_CODEC} and lowers with
  *       {@link JsonPredicateLowerer}.</li>
  *   <li><b>Mixed partial-native compilation with RNG safety (ADR-8)</b>: promotes both pure-native
- *       predicates and mixed partial-native composites (e.g. {@code all_of(weather_check, killed_by_player)}
- *       or {@code all_of(entity_flags, random_chance)}) by pre-decoding residual leaves once at
+ *       predicates and mixed partial-native composites by pre-decoding residual leaves once at
  *       compile time and passing {@link LootContext} through {@link JitExecState#lootContext},
  *       preserving custom seeded {@code LootContext.getRandom()} and non-{@code this} params!</li>
  * </ul>
@@ -64,8 +64,21 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     public static final int DEFAULT_HOT_THRESHOLD = 16;
     private static final int MAX_CACHE_ENTRIES = 4096;
 
-    /** Global SPI dispatcher registered with {@link PredicateFastPathSpi}; delegates per-server when available. */
-    public static final McfJitPredicateFastPathProvider INSTANCE = new McfJitPredicateFastPathProvider();
+    /**
+     * Stateless global SPI dispatcher registered once at mod init; routes EVERY evaluation strictly
+     * to the target {@link MinecraftServer}'s own server-scoped {@link McfJitPredicateFastPathProvider}
+     * (zero cross-server state or singleplayer leakage!).
+     */
+    public static final PredicateFastPathSpi.CompiledEvaluator SPI_DISPATCHER = (condition, context) -> {
+        if (condition == null || context == null) return null;
+        ServerLevel level = context.getLevel();
+        if (level == null) return null;
+        MinecraftServer server = level.getServer();
+        if (server == null) return null;
+        ServerJitManager mgr = ServerJitManager.getIfPresent(server);
+        if (mgr == null || !mgr.isEnabled()) return null;
+        return mgr.predicateFastPathProvider().tryEvaluate(condition, context);
+    };
 
     private static final class PredicateThreadState {
         final JitExecState execState = new JitExecState();
@@ -156,7 +169,16 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     public long reloadClearCount() { return reloadClearCount.get(); }
     public int cacheSize() { return cache.size(); }
 
-    /** Clears all cached compiled hidden classes and unsupported markers (called on {@code /reload} &amp; stop). */
+    /** Package-private test hook for installing a prebuilt compiled predicate handle. */
+    void installCompiledForTest(LootItemCondition condition, HiddenClassLoader.LoadedClass loaded) {
+        ConditionSlot slot = cache.computeIfAbsent(new IdentityKey(condition), k -> new ConditionSlot());
+        slot.usesOrigin = false;
+        slot.usesThisEntity = false;
+        slot.loadedClass = loaded;
+        slot.state = SlotState.COMPILED;
+    }
+
+    /** Clears all cached compiled hidden classes and unsupported markers (called on {@code /reload}, deopt, &amp; stop). */
     public void clearCaches() {
         cache.clear();
         TL_STATE.remove();
@@ -166,33 +188,21 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     @Override
     @Nullable
     public Boolean tryEvaluate(LootItemCondition condition, LootContext context) {
-        if (condition == null || context == null) {
+        if (!enabled || condition == null || context == null) {
             return null;
         }
-        ServerLevel level = context.getLevel();
-        ServerJitManager serverMgr = this.ownerManager;
-        if (serverMgr == null && level != null) {
-            serverMgr = ServerJitManager.getIfPresent(level.getServer());
-        }
-        if (this == INSTANCE && serverMgr != null) {
-            // Route to server-owned provider so each MinecraftServer has isolated cache & enabled state!
-            return serverMgr.predicateFastPathProvider().tryEvaluateLocal(condition, context, serverMgr);
-        }
-        return tryEvaluateLocal(condition, context, serverMgr);
-    }
-
-    @Nullable
-    private Boolean tryEvaluateLocal(
-            LootItemCondition condition, LootContext context, @Nullable ServerJitManager mgr
-    ) {
-        if (!enabled) {
-            return null;
-        }
+        ServerJitManager mgr = this.ownerManager;
         if (mgr != null && !mgr.isEnabled()) {
             return null;
         }
         IdentityKey key = new IdentityKey(condition);
-        ConditionSlot slot = cache.computeIfAbsent(key, k -> new ConditionSlot());
+        ConditionSlot slot = cache.get(key);
+        if (slot == null) {
+            slot = cache.computeIfAbsent(key, k -> new ConditionSlot());
+        }
+        if (slot == null) {
+            return null;
+        }
 
         SlotState st = slot.state;
         if (st == SlotState.UNSUPPORTED) {
@@ -246,17 +256,16 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
         if (level == null) {
             return null;
         }
-        String dim = level.dimension().identifier().toString();
         PredicateThreadState tls = TL_STATE.get();
         JitExecState execState = tls.execState;
         Object prevLootContext = execState.lootContext;
         Object prevRuntimeHost = execState.runtimeHost;
         tls.depth++;
         execState.lootContext = context;
-        execState.runtimeHost = (mgr != null) ? mgr : this.ownerManager;
+        execState.runtimeHost = mgr;
         try {
             MethodHandle mh = loaded.entryHandle();
-            boolean result = (boolean) mh.invoke(execState, level, thisEntity, ox, oy, oz, dim);
+            boolean result = (boolean) mh.invoke(execState, level, thisEntity, ox, oy, oz);
             fastPathHits.incrementAndGet();
             return result ? Boolean.TRUE : Boolean.FALSE;
         } catch (VirtualMachineError vme) {
@@ -298,9 +307,12 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
             }
 
             HolderGetter.Provider resolverProvider = context.getResolver();
+            ServerJitManager effectiveMgr = mgr != null
+                    ? mgr
+                    : (level != null ? ServerJitManager.getIfPresent(level.getServer()) : null);
             Function<ResourceId, JsonPredicateLowerer.ResolvedPredicate> refResolver =
-                    rid -> resolveRefElement(rid, mgr, resolverProvider, ops);
-            Map<String, ObjectiveKind> objKinds = (mgr != null) ? mgr.snapshotObjectiveKindsPublic() : Map.of();
+                    rid -> resolveRefElement(rid, effectiveMgr, resolverProvider, ops);
+            Map<String, ObjectiveKind> objKinds = (effectiveMgr != null) ? effectiveMgr.snapshotObjectiveKindsPublic() : Map.of();
 
             JsonPredicateLowerer.Options opts = new JsonPredicateLowerer.Options(
                     refResolver,
@@ -346,7 +358,7 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
      * or a compile-time pre-decoded {@link FrontendOps#PRED_RESIDUAL_COND} carrying a live
      * {@link LootItemCondition} (zero undecoded JSON/ref fallback leaves, zero native RNG op).
      */
-    static boolean hasOnlyNativeOrDecodedResidualLeaves(Expr expr) {
+    static boolean hasOnlyNativeOrDecodedResidualLeaves(@Nullable Expr expr) {
         if (expr == null) return false;
         return switch (expr) {
             case Expr.Const ignored -> true;
@@ -387,7 +399,7 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
      * Pre-decoded residual leaves evaluate directly against {@code state.lootContext} and therefore
      * do not force {@code ORIGIN} extraction.
      */
-    static boolean nativeExprRequiresOrigin(Expr expr) {
+    static boolean nativeExprRequiresOrigin(@Nullable Expr expr) {
         if (expr == null) return false;
         return switch (expr) {
             case Expr.Load ld -> ld.loc() instanceof StateLoc.Ctx ctx

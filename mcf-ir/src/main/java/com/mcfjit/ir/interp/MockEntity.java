@@ -489,85 +489,297 @@ public final class MockEntity {
         return MockWorld.countPathMatches(customData, path);
     }
 
-    public void writeFieldUnchecked(EntityFieldId field, Object value) {
-        switch (field) {
-            case POS_XYZ -> {
-                double[] v = toDoubleVec(value, 3);
-                this.x = v[0]; this.y = v[1]; this.z = v[2];
-            }
-            case POS_X -> this.x = toDouble(value);
-            case POS_Y -> this.y = toDouble(value);
-            case POS_Z -> this.z = toDouble(value);
-            case ROT_YP -> {
-                double[] v = toDoubleVec(value, 2);
-                this.yaw = (float) v[0]; this.pitch = (float) v[1];
-            }
-            case ROT_YAW -> this.yaw = (float) toDouble(value);
-            case ROT_PITCH -> this.pitch = (float) toDouble(value);
-            case MOTION_XYZ -> {
-                double[] v = toDoubleVec(value, 3);
-                this.mx = v[0]; this.my = v[1]; this.mz = v[2];
-            }
-            case MOTION_X -> this.mx = toDouble(value);
-            case MOTION_Y -> this.my = toDouble(value);
-            case MOTION_Z -> this.mz = toDouble(value);
-            case HEALTH -> this.health = (float) toDouble(value);
-            case ABSORPTION -> this.absorption = (float) toDouble(value);
-            case NO_GRAVITY -> this.noGravity = toBool(value);
-            case INVULNERABLE -> this.invulnerable = toBool(value);
-            case SILENT -> this.silent = toBool(value);
-            case GLOWING -> this.glowing = toBool(value);
-            case ON_FIRE -> this.onFire = toInt(value);
-            case ON_GROUND -> this.onGround = toBool(value);
-            case AIR -> this.air = toInt(value);
-            case FALL_DISTANCE -> this.fallDistance = (float) toDouble(value);
-            case SELECTED_ITEM_SLOT -> this.selectedItemSlot = toInt(value);
-            case NO_AI -> this.noAi = toBool(value);
-            case CUSTOM_NAME_VISIBLE -> this.customNameVisible = toBool(value);
-            case DISPLAY_INTERPOLATION -> this.displayInterpolation = toInt(value);
-            case DISPLAY_START_INTERPOLATION -> this.displayStartInterpolation = toInt(value);
-            case DISPLAY_BRIGHTNESS -> this.displayBrightness = toInt(value);
-            case DISPLAY_VIEW_RANGE -> this.displayViewRange = (float) toDouble(value);
-            case DISPLAY_TRANSFORMATION -> {
-                if (value instanceof double[] arr) {
-                    this.displayTransformation = Arrays.copyOf(arr, arr.length);
-                } else if (value instanceof NbtValue.NbtList l) {
-                    double[] arr = new double[l.size()];
-                    for (int i = 0; i < l.size(); i++) arr[i] = l.get(i).asDouble();
-                    this.displayTransformation = arr;
-                } else if (value instanceof NbtValue.NbtCompound cmp) {
-                    double[] arr = Arrays.copyOf(this.displayTransformation, 6);
-                    if (cmp.get("translation") instanceof NbtValue.NbtList tl && tl.size() >= 3) {
-                        arr[0] = tl.get(0).asDouble();
-                        arr[1] = tl.get(1).asDouble();
-                        arr[2] = tl.get(2).asDouble();
+    /**
+     * Applies Vanilla-faithful {@code data merge/modify entity} against both canonical
+     * {@link EntityFieldId} fields and residual {@link #customData}, returning {@code true}
+     * if and only if the entity actually changed (and always {@code false} for players or null values).
+     */
+    public boolean modifyEntityPath(
+            com.mcfjit.ir.model.CompiledPath path,
+            NbtValue value,
+            com.mcfjit.ir.model.StorageOpKind kind,
+            int insertIdx
+    ) {
+        if ("minecraft:player".equals(this.type) || value == null) {
+            return false;
+        }
+        if (path != null && path.isEmpty()
+                && kind == com.mcfjit.ir.model.StorageOpKind.MERGE
+                && value instanceof NbtValue.NbtCompound cmp) {
+            boolean anyChanged = false;
+            NbtValue.NbtCompound residual = null;
+            for (var entry : cmp.entries().entrySet()) {
+                EntityFieldId fid = EntityFieldId.fromNbtPath(entry.getKey());
+                if (fid != null && fid != EntityFieldId.CUSTOM_DATA && fid != EntityFieldId.CUSTOM_MERGE) {
+                    if (writeFieldUnchecked(fid, entry.getValue())) {
+                        anyChanged = true;
                     }
-                    if (cmp.get("scale") instanceof NbtValue.NbtList sl && sl.size() >= 3) {
-                        arr[3] = sl.get(0).asDouble();
-                        arr[4] = sl.get(1).asDouble();
-                        arr[5] = sl.get(2).asDouble();
-                    }
-                    this.displayTransformation = arr;
                 } else {
+                    if (residual == null) residual = new NbtValue.NbtCompound();
+                    residual.put(entry.getKey(), entry.getValue().deepCopy());
+                }
+            }
+            if (residual != null && !residual.entries().isEmpty()) {
+                NbtValue.NbtCompound before = this.customData.deepCopy();
+                this.customData.mergeFrom(residual);
+                if (!before.equals(this.customData)) {
+                    anyChanged = true;
+                }
+            }
+            if (anyChanged) markDirtySync();
+            return anyChanged;
+        }
+        boolean ok = MockWorld.writeCompoundPath(this.customData, path, value.deepCopy(), kind, insertIdx);
+        if (ok) markDirtySync();
+        return ok;
+    }
+
+    public boolean writeFieldUnchecked(EntityFieldId field, Object value) {
+        if ("minecraft:player".equals(this.type) || value == null) {
+            return false;
+        }
+        try {
+            return switch (field) {
+                case POS_XYZ -> {
                     double[] v = toDoubleVec(value, 3);
-                    double[] arr = Arrays.copyOf(this.displayTransformation, 6);
-                    arr[0] = v[0]; arr[1] = v[1]; arr[2] = v[2];
-                    this.displayTransformation = arr;
+                    if (v == null) yield false;
+                    if (Double.compare(this.x, v[0]) == 0 && Double.compare(this.y, v[1]) == 0 && Double.compare(this.z, v[2]) == 0) yield false;
+                    this.x = v[0]; this.y = v[1]; this.z = v[2];
+                    yield true;
                 }
-            }
-            case CUSTOM_DATA -> {
-                if (value instanceof NbtValue.NbtCompound c) {
-                    this.customData = c.deepCopy();
-                } else if (value instanceof NbtValue nv) {
-                    this.customData.put("value", nv.deepCopy());
+                case POS_X -> {
+                    double nv = toDouble(value);
+                    if (Double.compare(this.x, nv) == 0) yield false;
+                    this.x = nv;
+                    yield true;
                 }
-            }
-            case CUSTOM_MERGE -> {
-                if (value instanceof NbtValue.NbtCompound c) {
+                case POS_Y -> {
+                    double nv = toDouble(value);
+                    if (Double.compare(this.y, nv) == 0) yield false;
+                    this.y = nv;
+                    yield true;
+                }
+                case POS_Z -> {
+                    double nv = toDouble(value);
+                    if (Double.compare(this.z, nv) == 0) yield false;
+                    this.z = nv;
+                    yield true;
+                }
+                case ROT_YP -> {
+                    double[] v = toDoubleVec(value, 2);
+                    if (v == null) yield false;
+                    float ny = (float) v[0], np = (float) v[1];
+                    if (Float.compare(this.yaw, ny) == 0 && Float.compare(this.pitch, np) == 0) yield false;
+                    this.yaw = ny; this.pitch = np;
+                    yield true;
+                }
+                case ROT_YAW -> {
+                    float nv = (float) toDouble(value);
+                    if (Float.compare(this.yaw, nv) == 0) yield false;
+                    this.yaw = nv;
+                    yield true;
+                }
+                case ROT_PITCH -> {
+                    float nv = (float) toDouble(value);
+                    if (Float.compare(this.pitch, nv) == 0) yield false;
+                    this.pitch = nv;
+                    yield true;
+                }
+                case MOTION_XYZ -> {
+                    double[] v = toDoubleVec(value, 3);
+                    if (v == null) yield false;
+                    if (Double.compare(this.mx, v[0]) == 0 && Double.compare(this.my, v[1]) == 0 && Double.compare(this.mz, v[2]) == 0) yield false;
+                    this.mx = v[0]; this.my = v[1]; this.mz = v[2];
+                    yield true;
+                }
+                case MOTION_X -> {
+                    double nv = toDouble(value);
+                    if (Double.compare(this.mx, nv) == 0) yield false;
+                    this.mx = nv;
+                    yield true;
+                }
+                case MOTION_Y -> {
+                    double nv = toDouble(value);
+                    if (Double.compare(this.my, nv) == 0) yield false;
+                    this.my = nv;
+                    yield true;
+                }
+                case MOTION_Z -> {
+                    double nv = toDouble(value);
+                    if (Double.compare(this.mz, nv) == 0) yield false;
+                    this.mz = nv;
+                    yield true;
+                }
+                case HEALTH -> {
+                    float nv = (float) toDouble(value);
+                    if (Float.compare(this.health, nv) == 0) yield false;
+                    this.health = nv;
+                    yield true;
+                }
+                case ABSORPTION -> {
+                    float nv = (float) toDouble(value);
+                    if (Float.compare(this.absorption, nv) == 0) yield false;
+                    this.absorption = nv;
+                    yield true;
+                }
+                case NO_GRAVITY -> {
+                    boolean nv = toBool(value);
+                    if (this.noGravity == nv) yield false;
+                    this.noGravity = nv;
+                    yield true;
+                }
+                case INVULNERABLE -> {
+                    boolean nv = toBool(value);
+                    if (this.invulnerable == nv) yield false;
+                    this.invulnerable = nv;
+                    yield true;
+                }
+                case SILENT -> {
+                    boolean nv = toBool(value);
+                    if (this.silent == nv) yield false;
+                    this.silent = nv;
+                    yield true;
+                }
+                case GLOWING -> {
+                    boolean nv = toBool(value);
+                    if (this.glowing == nv) yield false;
+                    this.glowing = nv;
+                    yield true;
+                }
+                case ON_FIRE -> {
+                    int nv = toInt(value);
+                    if (this.onFire == nv) yield false;
+                    this.onFire = nv;
+                    yield true;
+                }
+                case ON_GROUND -> {
+                    boolean nv = toBool(value);
+                    if (this.onGround == nv) yield false;
+                    this.onGround = nv;
+                    yield true;
+                }
+                case AIR -> {
+                    int nv = toInt(value);
+                    if (this.air == nv) yield false;
+                    this.air = nv;
+                    yield true;
+                }
+                case FALL_DISTANCE -> {
+                    float nv = (float) toDouble(value);
+                    if (Float.compare(this.fallDistance, nv) == 0) yield false;
+                    this.fallDistance = nv;
+                    yield true;
+                }
+                case SELECTED_ITEM_SLOT -> {
+                    int nv = toInt(value);
+                    if (this.selectedItemSlot == nv) yield false;
+                    this.selectedItemSlot = nv;
+                    yield true;
+                }
+                case NO_AI -> {
+                    boolean nv = toBool(value);
+                    if (this.noAi == nv) yield false;
+                    this.noAi = nv;
+                    yield true;
+                }
+                case CUSTOM_NAME_VISIBLE -> {
+                    boolean nv = toBool(value);
+                    if (this.customNameVisible == nv) yield false;
+                    this.customNameVisible = nv;
+                    yield true;
+                }
+                case DISPLAY_INTERPOLATION -> {
+                    int nv = toInt(value);
+                    if (this.displayInterpolation == nv) yield false;
+                    this.displayInterpolation = nv;
+                    yield true;
+                }
+                case DISPLAY_START_INTERPOLATION -> {
+                    int nv = toInt(value);
+                    if (this.displayStartInterpolation == nv) yield false;
+                    this.displayStartInterpolation = nv;
+                    yield true;
+                }
+                case DISPLAY_BRIGHTNESS -> {
+                    int nv;
+                    if (value instanceof NbtValue.NbtCompound cmp) {
+                        int b = cmp.get("block") != null ? cmp.get("block").asInt() : 0;
+                        int s = cmp.get("sky") != null ? cmp.get("sky").asInt() : 0;
+                        nv = (b << 4) | (s << 20);
+                    } else {
+                        nv = toInt(value);
+                    }
+                    if (this.displayBrightness == nv) yield false;
+                    this.displayBrightness = nv;
+                    yield true;
+                }
+                case DISPLAY_VIEW_RANGE -> {
+                    float nv = (float) toDouble(value);
+                    if (Float.compare(this.displayViewRange, nv) == 0) yield false;
+                    this.displayViewRange = nv;
+                    yield true;
+                }
+                case DISPLAY_TRANSFORMATION -> {
+                    double[] next;
+                    if (value instanceof double[] arr) {
+                        next = Arrays.copyOf(arr, arr.length);
+                    } else if (value instanceof NbtValue.NbtList l) {
+                        next = new double[l.size()];
+                        for (int i = 0; i < l.size(); i++) next[i] = l.get(i).asDouble();
+                    } else if (value instanceof NbtValue.NbtCompound cmp) {
+                        next = Arrays.copyOf(this.displayTransformation, 6);
+                        if (cmp.get("translation") instanceof NbtValue.NbtList tl && tl.size() >= 3) {
+                            next[0] = tl.get(0).asDouble();
+                            next[1] = tl.get(1).asDouble();
+                            next[2] = tl.get(2).asDouble();
+                        }
+                        if (cmp.get("scale") instanceof NbtValue.NbtList sl && sl.size() >= 3) {
+                            next[3] = sl.get(0).asDouble();
+                            next[4] = sl.get(1).asDouble();
+                            next[5] = sl.get(2).asDouble();
+                        }
+                    } else {
+                        double[] v = toDoubleVec(value, 3);
+                        if (v == null) yield false;
+                        next = Arrays.copyOf(this.displayTransformation, 6);
+                        next[0] = v[0]; next[1] = v[1]; next[2] = v[2];
+                    }
+                    if (Arrays.equals(this.displayTransformation, next)) yield false;
+                    this.displayTransformation = next;
+                    yield true;
+                }
+                case CUSTOM_DATA -> {
+                    if (value instanceof NbtValue.NbtCompound c) {
+                        if (this.customData.equals(c)) yield false;
+                        this.customData = c.deepCopy();
+                        yield true;
+                    } else if (value instanceof NbtValue nv) {
+                        NbtValue old = this.customData.get("value");
+                        if (Objects.equals(old, nv)) yield false;
+                        this.customData.put("value", nv.deepCopy());
+                        yield true;
+                    }
+                    yield false;
+                }
+                case CUSTOM_MERGE -> {
+                    if (!(value instanceof NbtValue.NbtCompound c) || c.entries().isEmpty()) yield false;
+                    NbtValue.NbtCompound before = this.customData.deepCopy();
                     this.customData.mergeFrom(c);
+                    yield !before.equals(this.customData);
                 }
-            }
-            default -> {}
+                case TAGS -> {
+                    if (!(value instanceof NbtValue.NbtList list)) yield false;
+                    LinkedHashSet<String> next = new LinkedHashSet<>(list.size());
+                    for (NbtValue el : list.elements()) next.add(el.asString());
+                    if (this.tags.equals(next)) yield false;
+                    this.tags.clear();
+                    this.tags.addAll(next);
+                    yield true;
+                }
+                default -> false;
+            };
+        } catch (NumberFormatException ignored) {
+            return false;
         }
     }
 
@@ -593,18 +805,20 @@ public final class MockEntity {
     }
 
     private static double[] toDoubleVec(Object v, int len) {
-        if (v instanceof double[] arr) return arr;
+        if (v instanceof double[] arr) return arr.length >= len ? arr : null;
         if (v instanceof float[] arr) {
+            if (arr.length < len) return null;
             double[] out = new double[len];
-            for (int i = 0; i < Math.min(len, arr.length); i++) out[i] = arr[i];
+            for (int i = 0; i < len; i++) out[i] = arr[i];
             return out;
         }
         if (v instanceof NbtValue.NbtList l) {
+            if (l.size() < len) return null;
             double[] out = new double[len];
-            for (int i = 0; i < Math.min(len, l.size()); i++) out[i] = l.get(i).asDouble();
+            for (int i = 0; i < len; i++) out[i] = l.get(i).asDouble();
             return out;
         }
-        return new double[len];
+        return null;
     }
 
     public MockEntity deepCopy() {

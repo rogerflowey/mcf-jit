@@ -43,9 +43,6 @@ public interface EmitTargetContext {
     /** Returns {@code -1} when anchor/ctxFlags is absent in this target signature. */
     int flagsSlot();
 
-    /** Returns {@code -1} when dim is absent in this target signature. */
-    int dimSlot();
-
     /** Returns {@code -1} when macro args array is absent in this target signature. */
     int macroArgsSlot();
 

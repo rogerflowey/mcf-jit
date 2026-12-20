@@ -48,17 +48,23 @@ public final class IrPassPipeline {
     public record RunResult(IrPack pack, int licmHoistedExprs, int eliminatedSyncFences) {}
 
     private final Options options;
+    private final boolean strictQuota;
     private final List<IrPass> passes;
     private final IrPass postCleanupMem2RegPass;
 
     public IrPassPipeline(Options options) {
+        this(options, false);
+    }
+
+    public IrPassPipeline(Options options, boolean strictQuota) {
         this.options = options;
+        this.strictQuota = strictQuota;
         List<IrPass> list = new ArrayList<>();
         IrPass postMem2Reg = null;
 
         if (options.tagDevirtualize()) list.add(new TagDevirtualizePass());
         if (options.selectorCanonicalize()) list.add(new SelectorCanonicalizePass());
-        if (options.mem2RegAndDse()) list.add(new Mem2RegAndDsePass());
+        if (options.mem2RegAndDse()) list.add(new Mem2RegAndDsePass(strictQuota));
         if (options.conditionCostReorder()) list.add(new ConditionCostReorderPass());
         if (options.switchFormation()) list.add(new SwitchFormationPass());
         if (options.tailRecToLoop()) list.add(new TailRecToLoopPass());
@@ -67,13 +73,21 @@ public final class IrPassPipeline {
         // Post-fusion / post-fence-elim Mem2Reg+DSE cleans up duplicate Ctx writes & overwritten EntityFields
         // (skipped automatically in run() when TailRec/ForEachFusion/RedundantFenceElim made zero edits!)
         if (options.mem2RegAndDse() && (options.forEachFusion() || options.redundantFenceElim() || options.tailRecToLoop())) {
-            postMem2Reg = new Mem2RegAndDsePass();
+            postMem2Reg = new Mem2RegAndDsePass(strictQuota);
             list.add(postMem2Reg);
         }
         if (options.licm()) list.add(new LicmPass());
 
         this.postCleanupMem2RegPass = postMem2Reg;
         this.passes = List.copyOf(list);
+    }
+
+    public boolean isStrictQuota() {
+        return strictQuota;
+    }
+
+    public IrPassPipeline withStrictQuota(boolean strictQuota) {
+        return this.strictQuota == strictQuota ? this : new IrPassPipeline(this.options, strictQuota);
     }
 
     public static IrPassPipeline allEnabled() {

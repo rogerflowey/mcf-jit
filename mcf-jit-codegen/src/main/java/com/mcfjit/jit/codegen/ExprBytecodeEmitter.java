@@ -105,6 +105,16 @@ public final class ExprBytecodeEmitter {
                         "(Ljava/lang/Object;Ljava/lang/Object;)Z", false);
                 mv.visitJumpInsn(b.op() == Expr.BinaryOp.EQ ? IFNE : IFEQ, onTrue);
                 mv.visitJumpInsn(GOTO, onFalse);
+            } else if (b.lhs().type() == ValueType.LEVEL || b.rhs().type() == ValueType.LEVEL
+                    || b.lhs().type() == ValueType.ENTITY || b.rhs().type() == ValueType.ENTITY
+                    || b.lhs().type() == ValueType.OBJECT || b.rhs().type() == ValueType.OBJECT
+                    || b.lhs().type() == ValueType.NBT || b.rhs().type() == ValueType.NBT) {
+                emitExprAsObject(c, b.lhs());
+                emitExprAsObject(c, b.rhs());
+                mv.visitMethodInsn(INVOKESTATIC, "java/util/Objects", "equals",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)Z", false);
+                mv.visitJumpInsn(b.op() == Expr.BinaryOp.EQ ? IFNE : IFEQ, onTrue);
+                mv.visitJumpInsn(GOTO, onFalse);
             } else if (b.lhs().type() == ValueType.DOUBLE || b.rhs().type() == ValueType.DOUBLE) {
                 emitExprAsDouble(c, b.lhs());
                 emitExprAsDouble(c, b.rhs());
@@ -313,6 +323,7 @@ public final class ExprBytecodeEmitter {
                 case BOOL -> emitExprAsBool(c, arg);
                 case STRING -> emitExprAsString(c, arg);
                 case ENTITY -> emitExprToType(c, arg, ValueType.ENTITY);
+                case LEVEL -> emitExprAsLevel(c, arg);
                 case CONST_OBJ -> {
                     Object payload = (arg instanceof Expr.Const con) ? con.value() : arg;
                     if (payload == null) mv.visitInsn(ACONST_NULL);
@@ -343,11 +354,6 @@ public final class ExprBytecodeEmitter {
         mv.visitVarInsn(DLOAD, c.xSlot());
         mv.visitVarInsn(DLOAD, c.ySlot());
         mv.visitVarInsn(DLOAD, c.zSlot());
-        if (c.dimSlot() >= 0) {
-            mv.visitVarInsn(ALOAD, c.dimSlot());
-        } else {
-            mv.visitLdcInsn("minecraft:overworld");
-        }
         emitConstDynamic(mv, c.pool().addUnique(decodedCondition), "Ljava/lang/Object;");
         RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.EVAL_DECODED_PREDICATE);
     }
@@ -362,6 +368,7 @@ public final class ExprBytecodeEmitter {
             case BOOL -> emitExprAsBool(c, expr);
             case STRING -> emitExprAsString(c, expr);
             case ENTITY -> emitExprAsEntity(c, expr);
+            case LEVEL -> emitExprAsLevel(c, expr);
             default -> emitExprAsObject(c, expr);
         }
     }
@@ -693,8 +700,7 @@ public final class ExprBytecodeEmitter {
                         convertStackType(mv, ValueType.OBJECT, ValueType.BOOL);
                     }
                     case DIM -> {
-                        if (c.dimSlot() >= 0) mv.visitVarInsn(ALOAD, c.dimSlot());
-                        else mv.visitLdcInsn("minecraft:overworld");
+                        mv.visitVarInsn(ALOAD, c.levelSlot());
                         convertStackType(mv, ValueType.OBJECT, ValueType.BOOL);
                     }
                     case X, Y, Z -> { emitLoadAsDouble(c, ctx); convertStackType(mv, ValueType.DOUBLE, ValueType.BOOL); }
@@ -814,11 +820,6 @@ public final class ExprBytecodeEmitter {
             return;
         }
         if (expr instanceof Expr.Load ld) {
-            if (ld.loc().equals(StateLoc.CTX_DIM)) {
-                if (c.dimSlot() >= 0) mv.visitVarInsn(ALOAD, c.dimSlot());
-                else mv.visitLdcInsn("minecraft:overworld");
-                return;
-            }
             if (ld.loc() instanceof StateLoc.Local l) {
                 EmitTargetContext.LocalSlot info = c.irLocal(l.id());
                 if (info != null) {
@@ -833,6 +834,34 @@ public final class ExprBytecodeEmitter {
         }
         emitExprAsObject(c, expr);
         mv.visitMethodInsn(INVOKESTATIC, "java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;", false);
+    }
+
+    public static void emitExprAsLevel(EmitTargetContext c, Expr expr) {
+        MethodVisitor mv = c.mv();
+        if (expr instanceof Expr.Query q && q.type() == ValueType.LEVEL) {
+            emitGenericOpDescCall(c, q.desc(), q.args());
+            return;
+        }
+        if (expr instanceof Expr.Load ld) {
+            if (ld.loc().equals(StateLoc.CTX_DIM)) {
+                mv.visitVarInsn(ALOAD, c.levelSlot());
+                return;
+            }
+            if (ld.loc() instanceof StateLoc.Local l) {
+                EmitTargetContext.LocalSlot info = c.irLocal(l.id());
+                if (info != null) {
+                    mv.visitVarInsn(ALOAD, info.jvmSlot());
+                    if (!c.abi().levelInternalName().equals("java/lang/Object")) {
+                        mv.visitTypeInsn(CHECKCAST, c.abi().levelInternalName());
+                    }
+                    return;
+                }
+            }
+        }
+        emitExprAsObject(c, expr);
+        if (!c.abi().levelInternalName().equals("java/lang/Object")) {
+            mv.visitTypeInsn(CHECKCAST, c.abi().levelInternalName());
+        }
     }
 
     public static void emitExprAsEntity(EmitTargetContext c, Expr expr) {
@@ -875,14 +904,68 @@ public final class ExprBytecodeEmitter {
             }
             return;
         }
+        if (expr instanceof Expr.Vec3 v) {
+            mv.visitInsn(ICONST_3);
+            mv.visitIntInsn(NEWARRAY, T_DOUBLE);
+            mv.visitInsn(DUP);
+            mv.visitInsn(ICONST_0);
+            emitExprAsDouble(c, v.x());
+            mv.visitInsn(DASTORE);
+            mv.visitInsn(DUP);
+            mv.visitInsn(ICONST_1);
+            emitExprAsDouble(c, v.y());
+            mv.visitInsn(DASTORE);
+            mv.visitInsn(DUP);
+            mv.visitInsn(ICONST_2);
+            emitExprAsDouble(c, v.z());
+            mv.visitInsn(DASTORE);
+            return;
+        }
+        if (expr instanceof Expr.NbtTemplate nt) {
+            mv.visitVarInsn(ALOAD, c.levelSlot());
+            mv.visitVarInsn(ALOAD, c.executorSlot());
+            mv.visitVarInsn(DLOAD, c.xSlot());
+            mv.visitVarInsn(DLOAD, c.ySlot());
+            mv.visitVarInsn(DLOAD, c.zSlot());
+            emitConstDynamic(mv, c.pool().add(nt.template()), "Ljava/lang/Object;");
+            emitMacroArgsOrNull(c);
+            int pCid = c.paramNamesConstId();
+            if (pCid >= 0) {
+                emitConstDynamic(mv, pCid, "Ljava/lang/Object;");
+            } else {
+                emitConstDynamic(mv, c.pool().add(List.of()), "Ljava/lang/Object;");
+            }
+            RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.EVAL_NBT_TEMPLATE);
+            return;
+        }
+        if (expr instanceof Expr.HasState hs) {
+            emitHasStateOntoStack(c, hs.loc());
+            mv.visitMethodInsn(INVOKESTATIC, "java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;", false);
+            return;
+        }
         if (expr instanceof Expr.Load ld) {
-            if (ld.loc().equals(StateLoc.CTX_EXECUTOR)) { mv.visitVarInsn(ALOAD, c.executorSlot()); return; }
-            if (ld.loc().equals(StateLoc.CTX_DIM)) {
-                if (c.dimSlot() >= 0) mv.visitVarInsn(ALOAD, c.dimSlot());
-                else mv.visitLdcInsn("minecraft:overworld");
+            StateLoc loc = ld.loc();
+            if (loc.equals(StateLoc.CTX_EXECUTOR)) { mv.visitVarInsn(ALOAD, c.executorSlot()); return; }
+            if (loc.equals(StateLoc.CTX_DIM)) { mv.visitVarInsn(ALOAD, c.levelSlot()); return; }
+            if (loc instanceof StateLoc.Ctx ctx) {
+                switch (ctx.slot()) {
+                    case X, Y, Z -> {
+                        emitLoadAsDouble(c, ctx);
+                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Double", "valueOf", "(D)Ljava/lang/Double;", false);
+                    }
+                    case YAW, PITCH -> {
+                        emitLoadAsFloat(c, ctx);
+                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;", false);
+                    }
+                    case ANCHOR, FLAGS -> {
+                        emitLoadAsInt(c, ctx);
+                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", false);
+                    }
+                    default -> mv.visitInsn(ACONST_NULL);
+                }
                 return;
             }
-            if (ld.loc() instanceof StateLoc.Local l) {
+            if (loc instanceof StateLoc.Local l) {
                 EmitTargetContext.LocalSlot info = c.irLocal(l.id());
                 if (info == null) { mv.visitInsn(ACONST_NULL); return; }
                 switch (info.type()) {
@@ -906,6 +989,33 @@ public final class ExprBytecodeEmitter {
                 }
                 return;
             }
+            if (loc instanceof StateLoc.Score sc) {
+                emitLoadAsInt(c, sc);
+                mv.visitMethodInsn(INVOKESTATIC, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", false);
+                return;
+            }
+            if (loc instanceof StateLoc.Storage st) {
+                mv.visitVarInsn(ALOAD, c.levelSlot());
+                emitConstDynamic(mv, c.pool().add(st.ns()), "Ljava/lang/Object;");
+                emitConstDynamic(mv, c.pool().add(st.path()), "Ljava/lang/Object;");
+                RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.READ_STORAGE_OBJECT);
+                return;
+            }
+            if (loc instanceof StateLoc.EntityField ef) {
+                switch (ef.field()) {
+                    case POS_X, POS_Y, POS_Z -> {
+                        emitLoadAsDouble(c, ef);
+                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Double", "valueOf", "(D)Ljava/lang/Double;", false);
+                        return;
+                    }
+                    case ROT_YAW, ROT_PITCH -> {
+                        emitLoadAsFloat(c, ef);
+                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;", false);
+                        return;
+                    }
+                    default -> {}
+                }
+            }
         }
         if (expr instanceof Expr.Const con) {
             if (con.value() == null) mv.visitInsn(ACONST_NULL);
@@ -913,9 +1023,10 @@ public final class ExprBytecodeEmitter {
             return;
         }
         if (expr instanceof Expr.MacroArg ma) {
-            if (c.macroArgsSlot() >= 0) {
+            int pIdx = c.paramIndex(ma.paramName());
+            if (c.macroArgsSlot() >= 0 && pIdx >= 0) {
                 mv.visitVarInsn(ALOAD, c.macroArgsSlot());
-                pushInt(mv, c.paramIndex(ma.paramName()));
+                pushInt(mv, pIdx);
                 mv.visitInsn(AALOAD);
             } else {
                 mv.visitInsn(ACONST_NULL);
@@ -941,6 +1052,7 @@ public final class ExprBytecodeEmitter {
             }
             case STRING -> emitExprAsString(c, expr);
             case ENTITY -> emitExprAsEntity(c, expr);
+            case LEVEL -> emitExprAsLevel(c, expr);
             default -> mv.visitInsn(ACONST_NULL);
         }
     }

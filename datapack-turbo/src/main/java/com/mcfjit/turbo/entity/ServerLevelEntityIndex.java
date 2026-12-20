@@ -83,12 +83,18 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             }
         }
         Set<String> tags = entity.getTags();
+        List<String> preBulkTags = null;
         if (tags instanceof ObservingTagSet obs) {
-            obs.detachIndex(this);
+            preBulkTags = obs.detachIndexAndTakeBulkSnapshot(this);
         }
         if (!tags.isEmpty()) {
             for (String tag : tags) {
                 removeFromTagBucket(tag, entity);
+            }
+        }
+        if (preBulkTags != null && !preBulkTags.isEmpty()) {
+            for (int i = 0; i < preBulkTags.size(); i++) {
+                removeFromTagBucket(preBulkTags.get(i), entity);
             }
         }
     }

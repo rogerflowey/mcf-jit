@@ -238,7 +238,6 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
         if (level == null) {
             return null;
         }
-        String dim = McIds.dimensionId(level);
         ThreadSlot tlSlot = TL_STATE.get();
         JitExecState execState = tlSlot.state;
         Object prevLootContext = execState.lootContext;
@@ -248,7 +247,7 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
         execState.runtimeHost = owner;
         try {
             MethodHandle mh = loaded.entryHandle();
-            boolean result = (boolean) mh.invoke(execState, level, thisEntity, ox, oy, oz, dim);
+            boolean result = (boolean) mh.invoke(execState, level, thisEntity, ox, oy, oz);
             fastPathHits.incrementAndGet();
             return result ? Boolean.TRUE : Boolean.FALSE;
         } catch (VirtualMachineError vme) {
@@ -266,6 +265,7 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
             } else {
                 execState.lootContext = prevLootContext;
                 execState.runtimeHost = prevRuntimeHost;
+                execState.invalidateBlockCache();
             }
         }
     }
@@ -296,9 +296,11 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
                     refResolver, objKinds, PredicateLowerer.ContextMode.LOOT_CONTEXT, unpacker::decodeResidualPredicate);
             PredicateLowerer.LowerResult lr = JsonPredicateLowerer.DEFAULT.lower(encodedJson, condition, null, opts);
 
-            // Promote when fully native OR mixed partial-native (at least 1 native leaf short-circuiting residual leaves).
-            // Pure-residual predicates with 0 native leaves stay on Vanilla cond.test(ctx) with zero wrapper overhead!
-            if (!lr.fullyNative() && lr.nativeLeafCount() == 0) {
+            // Promote when fully native OR mixed partial-native (at least 1 native leaf short-circuiting residual leaves),
+            // AND require every residual leaf to be compile-time pre-decoded (FrontendOps.PRED_RESIDUAL_COND) with zero
+            // undecoded JSON/ref/native-RNG fallback leaves!
+            if ((!lr.fullyNative() && lr.nativeLeafCount() == 0)
+                    || !hasOnlyNativeOrDecodedResidualLeaves(lr.expr())) {
                 markUnsupported(slot);
                 return;
             }
@@ -321,6 +323,47 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
         slot.loadedClass = null;
         slot.state = SlotState.UNSUPPORTED;
         unsupportedCount.incrementAndGet();
+    }
+
+    /**
+     * Returns {@code true} iff every query leaf in {@code expr} is either a native predicate op
+     * or a compile-time pre-decoded {@link FrontendOps#PRED_RESIDUAL_COND} carrying a live
+     * {@link LootItemCondition} (zero undecoded JSON/ref fallback leaves, zero native RNG op).
+     */
+    static boolean hasOnlyNativeOrDecodedResidualLeaves(@Nullable Expr expr) {
+        if (expr == null) return false;
+        return switch (expr) {
+            case Expr.Const ignored -> true;
+            case Expr.Load ignored -> true;
+            case Expr.HasState ignored -> true;
+            case Expr.MacroArg ignored -> true;
+            case Expr.Unary u -> hasOnlyNativeOrDecodedResidualLeaves(u.operand());
+            case Expr.Binary b -> hasOnlyNativeOrDecodedResidualLeaves(b.lhs())
+                    && hasOnlyNativeOrDecodedResidualLeaves(b.rhs());
+            case Expr.InRange ir -> hasOnlyNativeOrDecodedResidualLeaves(ir.value());
+            case Expr.Vec3 v -> hasOnlyNativeOrDecodedResidualLeaves(v.x())
+                    && hasOnlyNativeOrDecodedResidualLeaves(v.y())
+                    && hasOnlyNativeOrDecodedResidualLeaves(v.z());
+            case Expr.Query q -> {
+                OpDesc desc = q.desc();
+                if (desc == OpRegistry.PREDICATE_EVAL_INLINE
+                        || desc == OpRegistry.PREDICATE_EVAL_REF
+                        || desc == OpRegistry.PREDICATE_EVAL
+                        || desc == OpRegistry.PRED_RANDOM_CHANCE) {
+                    yield false;
+                }
+                if (desc == FrontendOps.PRED_RESIDUAL_COND) {
+                    yield q.args().size() == 1
+                            && q.args().get(0) instanceof Expr.Const con
+                            && con.value() instanceof LootItemCondition;
+                }
+                for (Expr arg : q.args()) {
+                    if (!hasOnlyNativeOrDecodedResidualLeaves(arg)) yield false;
+                }
+                yield true;
+            }
+            default -> false;
+        };
     }
 
     /**

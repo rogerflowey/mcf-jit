@@ -22,7 +22,8 @@ public record RuntimeConfig(
         int maxPendingAsyncQueue,
         int statePoolMaxSize,
         boolean enableLayer2Opt,
-        UnaryOperator<Object> constPoolLinker
+        UnaryOperator<Object> constPoolLinker,
+        boolean strictQuota
 ) {
     public static final int DEFAULT_TIER1_THRESHOLD = 4;
     public static final int DEFAULT_MAX_PENDING_ASYNC_QUEUE = 1024;
@@ -41,7 +42,7 @@ public record RuntimeConfig(
     ) {
         this(abi, pipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
                 asyncCompileOpThreshold, verifyBytecodeOnCompile, maxPendingAsyncQueue, statePoolMaxSize,
-                true, UnaryOperator.identity());
+                true, UnaryOperator.identity(), false);
     }
 
     public RuntimeConfig(
@@ -58,7 +59,25 @@ public record RuntimeConfig(
     ) {
         this(abi, pipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
                 asyncCompileOpThreshold, verifyBytecodeOnCompile, maxPendingAsyncQueue, statePoolMaxSize,
-                enableLayer2Opt, UnaryOperator.identity());
+                enableLayer2Opt, UnaryOperator.identity(), false);
+    }
+
+    public RuntimeConfig(
+            RuntimeAbiSpec abi,
+            IrPassPipeline pipeline,
+            boolean enableSlotPromotion,
+            int splitBudgetBytes,
+            int tier1Threshold,
+            int asyncCompileOpThreshold,
+            boolean verifyBytecodeOnCompile,
+            int maxPendingAsyncQueue,
+            int statePoolMaxSize,
+            boolean enableLayer2Opt,
+            UnaryOperator<Object> constPoolLinker
+    ) {
+        this(abi, pipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
+                asyncCompileOpThreshold, verifyBytecodeOnCompile, maxPendingAsyncQueue, statePoolMaxSize,
+                enableLayer2Opt, constPoolLinker, false);
     }
 
     public RuntimeConfig {
@@ -92,6 +111,7 @@ public record RuntimeConfig(
         private int statePoolMaxSize = DEFAULT_STATE_POOL_MAX_SIZE;
         private boolean enableLayer2Opt = true;
         private UnaryOperator<Object> constPoolLinker = UnaryOperator.identity();
+        private boolean strictQuota = false;
 
         private Builder(RuntimeAbiSpec abi) {
             this.abi = Objects.requireNonNull(abi, "abi");
@@ -110,6 +130,7 @@ public record RuntimeConfig(
             this.constPoolLinker = Objects.requireNonNull(linker, "linker");
             return this;
         }
+        public Builder strictQuota(boolean v) { this.strictQuota = v; return this; }
 
         public RuntimeConfig build() {
             IrPassPipeline effectivePipeline = pipeline != null
@@ -118,7 +139,7 @@ public record RuntimeConfig(
             return new RuntimeConfig(
                     abi, effectivePipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
                     asyncCompileOpThreshold, verifyBytecodeOnCompile, maxPendingAsyncQueue, statePoolMaxSize,
-                    enableLayer2Opt, constPoolLinker);
+                    enableLayer2Opt, constPoolLinker, strictQuota);
         }
     }
 }

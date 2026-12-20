@@ -31,22 +31,22 @@ public final class Mc12111RuntimeOps {
 
     private Mc12111RuntimeOps() {}
 
-    /** Clears all bounded LRU runtime caches across all 7 bridge domains and predicate SPI. */
+    /**
+     * Clears ONLY the headless fallback caches and thread-local scratch state (ADR-7, Lead F).
+     * Never wipes live server-scoped {@link ServerRuntimeCaches} belonging to coexisting servers!
+     */
     public static void clearCaches() {
-        ScoreRuntimeOps.clearCaches();
-        SelectorRuntimeOps.clearCaches();
-        EntityRuntimeOps.clearCaches();
-        BlockRuntimeOps.clearCaches();
-        NbtRuntimeOps.clearCaches();
-        CommandDispatchRuntimeOps.clearCaches();
-        PredicateRuntimeBridge.clearCaches();
-        McfJitPredicateFastPathProvider.INSTANCE.clearCaches();
+        ServerRuntimeCaches.clearHeadlessCaches();
+        PredicateRuntimeBridge.clearThreadLocals();
+        BlockRuntimeOps.clearThreadLocals();
+        EntityRuntimeOps.clearThreadLocals();
+        NbtRuntimeOps.clearThreadLocals();
     }
 
     // ---- Thin Facade Helpers Retained for Existing Integration/Regression Tests ----
 
     static boolean hasRetainedFastScoreCacheRefs() {
-        return ScoreRuntimeOps.hasRetainedFastScoreCacheRefs();
+        return ServerRuntimeCaches.HEADLESS_FALLBACK.hasRetainedFastScoreCacheRefs();
     }
 
     public static long getFilteredEntityNbtReads() {

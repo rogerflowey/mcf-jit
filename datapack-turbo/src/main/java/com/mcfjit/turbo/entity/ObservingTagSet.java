@@ -65,7 +65,24 @@ public final class ObservingTagSet extends HashSet<String> {
     void detachIndex(ServerLevelEntityIndex index) {
         if (this.trackedIndex == index) {
             this.trackedIndex = null;
+            this.bulkSnapshot = null;
         }
+    }
+
+    /**
+     * Detaches this tag set from {@code index} and, if a bulk load is currently in progress
+     * ({@code bulkDepth > 0}), returns the pre-bulk tag snapshot so {@link ServerLevelEntityIndex}
+     * can evict any tags that were cleared from the backing set before removal.
+     */
+    @Nullable
+    List<String> detachIndexAndTakeBulkSnapshot(ServerLevelEntityIndex index) {
+        if (this.trackedIndex != index) {
+            return null;
+        }
+        this.trackedIndex = null;
+        List<String> snap = this.bulkDepth > 0 ? this.bulkSnapshot : null;
+        this.bulkSnapshot = null;
+        return snap;
     }
 
     @Nullable

@@ -22,7 +22,12 @@ import net.minecraft.advancements.predicates.entity.PassengerPredicate;
 import net.minecraft.advancements.predicates.entity.SteppingOnPredicate;
 import net.minecraft.advancements.predicates.entity.VehiclePredicate;
 import net.minecraft.core.Holder;
+import net.minecraft.core.HolderSet;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.level.storage.loot.predicates.AllOfCondition;
+import net.minecraft.world.level.storage.loot.predicates.AnyOfCondition;
 import net.minecraft.world.level.storage.loot.predicates.IntValueCheck;
+import net.minecraft.world.level.storage.loot.predicates.InvertedLootItemCondition;
 import java.lang.reflect.Field;
 import java.util.Map;
 //? } else {
@@ -67,15 +72,37 @@ public final class TriggerCompat {
     /**
      * Evaluates a {@link Holder}{@code <LootItemCondition>} following strict ADR-6/ADR-8 ordering:
      * {@code TriggerEvalCache -> PredicateFastPathSpi (fail-open) -> Vanilla}.
+     * <p>
+     * When {@link TriggerEvalCache} or {@link PredicateFastPathSpi} is active, recursively traverses
+     * {@link AllOfCondition} (and {@link AnyOfCondition}/{@link InvertedLootItemCondition} when
+     * caching or on SPI miss) so shared {@link Holder.Reference} gates and deterministic
+     * {@link IntValueCheck}s hit {@link TriggerEvalCache} and individual terms hit
+     * {@link PredicateFastPathSpi} instead of falling through to Vanilla's opaque
+     * {@code composedPredicate}.
      */
     public static boolean testConditionHolder(Holder<LootItemCondition> holder, LootContext ctx) {
-        if (!TurboConfig.isAdvancementIndexEnabled(TurboServerAccess.serverOf(ctx))) {
+        MinecraftServer server = TurboServerAccess.serverOf(ctx);
+        if (!TurboConfig.isAdvancementIndexEnabled(server)) {
             return holder.value().test(ctx);
         }
         TriggerEvalCache cache = TriggerEvalCache.current();
         boolean hasCache = cache != null && cache.matchesContext(ctx);
+        boolean hasSpi = PredicateFastPathSpi.hasEvaluators()
+                && TurboConfig.isPredicateFastPathEnabled(server);
+        if (!hasCache && !hasSpi) {
+            return holder.value().test(ctx);
+        }
+        return testConditionHolderInternal(holder, ctx, cache, hasCache, hasSpi);
+    }
 
-        // Layer 2: TriggerEvalCache FIRST (Holder.Reference or deterministic IntValueCheck)
+    private static boolean testConditionHolderInternal(
+            Holder<LootItemCondition> holder,
+            LootContext ctx,
+            @Nullable TriggerEvalCache cache,
+            boolean hasCache,
+            boolean hasSpi
+    ) {
+        // Layer 2: TriggerEvalCache FIRST (Holder.Reference)
         if (hasCache && holder instanceof Holder.Reference<LootItemCondition> ref
                 && !cache.isEvaluatingRef(ref.key())) {
             Boolean cached = cache.tryEvalHolderReference(ref, ctx);
@@ -85,6 +112,8 @@ public final class TriggerCompat {
         }
 
         LootItemCondition cond = holder.value();
+
+        // Layer 2: TriggerEvalCache FIRST (deterministic IntValueCheck)
         if (hasCache && cond instanceof IntValueCheck vc) {
             PredicateDeterminism.CanonicalValueCheckKey key = PredicateDeterminism.canonicalValueCheckKey(vc);
             if (key != null) {
@@ -92,14 +121,116 @@ public final class TriggerCompat {
             }
         }
 
+        // Recursively evaluate AllOfCondition terms so shared Holder.Reference gates and
+        // deterministic IntValueChecks hit TriggerEvalCache FIRST (parity with MC 1.21/26.1
+        // MixinContextAwarePredicate) and individual terms hit PredicateFastPathSpi.
+        if (cond instanceof AllOfCondition allOf) {
+            HolderSet<LootItemCondition> terms = PredicateDeterminism.getTerms(allOf);
+            if (terms != null && terms.isBound()) {
+                return evalAllOf(terms, ctx, cache, hasCache, hasSpi);
+            }
+        }
+
+        // When TriggerEvalCache is active, traverse AnyOfCondition and InvertedLootItemCondition
+        // so nested Holder.Reference / IntValueCheck terms also hit TriggerEvalCache.
+        if (hasCache) {
+            if (cond instanceof AnyOfCondition anyOf) {
+                HolderSet<LootItemCondition> terms = PredicateDeterminism.getTerms(anyOf);
+                if (terms != null && terms.isBound()) {
+                    return evalAnyOf(terms, ctx, cache, true, hasSpi);
+                }
+            } else if (cond instanceof InvertedLootItemCondition inv) {
+                Holder<LootItemCondition> term = inv.term();
+                if (term != null && term.isBound()) {
+                    return !testConditionHolderInternal(term, ctx, cache, true, hasSpi);
+                }
+            }
+        }
+
         // Layer 3: PredicateFastPathSpi SECOND (fail-open via PredicateFastPathGate)
-        Boolean spi = PredicateFastPathSpi.tryEvaluateAdvancement(cond, ctx);
-        if (spi != null) {
-            return spi;
+        if (hasSpi) {
+            Boolean spi = PredicateFastPathSpi.tryEvaluate(cond, ctx);
+            if (spi != null) {
+                return spi;
+            }
+            if (!hasCache) {
+                if (cond instanceof AnyOfCondition anyOf) {
+                    HolderSet<LootItemCondition> terms = PredicateDeterminism.getTerms(anyOf);
+                    if (terms != null && terms.isBound()) {
+                        return evalAnyOf(terms, ctx, null, false, true);
+                    }
+                } else if (cond instanceof InvertedLootItemCondition inv) {
+                    Holder<LootItemCondition> term = inv.term();
+                    if (term != null && term.isBound()) {
+                        return !testConditionHolderInternal(term, ctx, null, false, true);
+                    }
+                }
+            }
         }
 
         // Layer 4: Vanilla fallback LAST
         return cond.test(ctx);
+    }
+
+    /**
+     * Fallback called by {@link TriggerEvalCache#tryEvalHolderReference} after whole-condition SPI
+     * misses, preserving nested {@link Holder.Reference} / {@link IntValueCheck} caching inside
+     * composite/inverted referenced predicates without re-invoking SPI on {@code cond} itself.
+     */
+    static boolean testConditionAfterSpiMiss(LootItemCondition cond, LootContext ctx, TriggerEvalCache cache) {
+        if (cond instanceof AllOfCondition allOf) {
+            HolderSet<LootItemCondition> terms = PredicateDeterminism.getTerms(allOf);
+            if (terms != null && terms.isBound()) {
+                boolean hasSpi = PredicateFastPathSpi.hasEvaluators()
+                        && TurboConfig.isPredicateFastPathEnabled(TurboServerAccess.serverOf(ctx));
+                return evalAllOf(terms, ctx, cache, true, hasSpi);
+            }
+        } else if (cond instanceof AnyOfCondition anyOf) {
+            HolderSet<LootItemCondition> terms = PredicateDeterminism.getTerms(anyOf);
+            if (terms != null && terms.isBound()) {
+                boolean hasSpi = PredicateFastPathSpi.hasEvaluators()
+                        && TurboConfig.isPredicateFastPathEnabled(TurboServerAccess.serverOf(ctx));
+                return evalAnyOf(terms, ctx, cache, true, hasSpi);
+            }
+        } else if (cond instanceof InvertedLootItemCondition inv) {
+            Holder<LootItemCondition> term = inv.term();
+            if (term != null && term.isBound()) {
+                boolean hasSpi = PredicateFastPathSpi.hasEvaluators()
+                        && TurboConfig.isPredicateFastPathEnabled(TurboServerAccess.serverOf(ctx));
+                return !testConditionHolderInternal(term, ctx, cache, true, hasSpi);
+            }
+        }
+        return cond.test(ctx);
+    }
+
+    private static boolean evalAllOf(
+            HolderSet<LootItemCondition> terms,
+            LootContext ctx,
+            @Nullable TriggerEvalCache cache,
+            boolean hasCache,
+            boolean hasSpi
+    ) {
+        for (int i = 0, n = terms.size(); i < n; i++) {
+            if (!testConditionHolderInternal(terms.get(i), ctx, cache, hasCache, hasSpi)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean evalAnyOf(
+            HolderSet<LootItemCondition> terms,
+            LootContext ctx,
+            @Nullable TriggerEvalCache cache,
+            boolean hasCache,
+            boolean hasSpi
+    ) {
+        for (int i = 0, n = terms.size(); i < n; i++) {
+            if (testConditionHolderInternal(terms.get(i), ctx, cache, hasCache, hasSpi)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @SuppressWarnings("unchecked")

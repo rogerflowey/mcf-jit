@@ -5,6 +5,7 @@ import com.mcfjit.ir.model.CompiledPath;
 import com.mcfjit.ir.model.DoubleRange;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.jit.abi.JitExecState;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.blocks.BlockPredicateArgument;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -30,6 +31,7 @@ import net.minecraft.world.inventory.SlotRange;
 import net.minecraft.world.inventory.SlotRanges;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -206,6 +208,7 @@ public final class BlockRuntimeOps {
     }
 
     public static boolean isChunkLoaded(ServerLevel level, double x, double y, double z) {
+        if (level == null) return false;
         int cx = SectionPos.blockToSectionCoord(Mth.floor(x));
         int cz = SectionPos.blockToSectionCoord(Mth.floor(z));
         LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
@@ -299,12 +302,11 @@ public final class BlockRuntimeOps {
         BlockPos srcMin = new BlockPos(minX, minY, minZ);
         BlockPos srcMax = new BlockPos(maxX, maxY, maxZ);
         BlockPos dstMin = new BlockPos(ox, oy, oz);
+        BlockPos dstMax = new BlockPos(ox + spanX - 1, oy + spanY - 1, oz + spanZ - 1);
         if (!isPosLoaded(level, srcMin) || !isPosLoaded(level, srcMax)
-                || !isPosLoaded(level, dstMin)
-                || !level.hasChunksAt(srcMin, srcMax)) {
-            return -1;
-        }
-        if (!masked && !level.hasChunksAt(ox, oz, ox + spanX - 1, oz + spanZ - 1)) {
+                || !isPosLoaded(level, dstMin) || !isPosLoaded(level, dstMax)
+                || !level.hasChunksAt(srcMin, srcMax)
+                || !level.hasChunksAt(dstMin, dstMax)) {
             return -1;
         }
 
@@ -318,7 +320,6 @@ public final class BlockRuntimeOps {
                     dPos.set(ox + x, oy + y, oz + z);
                     BlockState sState = level.getBlockState(sPos);
                     if (masked && sState.isAir()) continue;
-                    if (masked && !level.hasChunkAt(dPos)) return -1;
                     BlockState dState = level.getBlockState(dPos);
                     if (!sState.equals(dState)) return 0;
                     BlockEntity sBe = level.getBlockEntity(sPos);
@@ -346,28 +347,41 @@ public final class BlockRuntimeOps {
         return (path == null || path.isEmpty()) ? 1 : NbtRuntimeOps.countMcTagPath(level, tag, path);
     }
 
-    public static double dimensionCoordScale(ServerLevel level, String fromDim, String toDim) {
-        if (fromDim == null || toDim == null || fromDim.equals(toDim) || level == null) {
-            return 1.0;
+    public static ServerLevel resolveLevel(ServerLevel currentLevel, String dimStr) {
+        if (currentLevel == null || dimStr == null || dimStr.isEmpty()) {
+            return null;
         }
-        MinecraftServer server = level.getServer();
-        ServerLevel fromLevel = resolveDimForScale(server, level, fromDim);
-        ServerLevel toLevel = resolveDimForScale(server, level, toDim);
+        ResourceKey<Level> key = switch (dimStr) {
+            case "minecraft:overworld", "overworld" -> Level.OVERWORLD;
+            case "minecraft:the_nether", "the_nether" -> Level.NETHER;
+            case "minecraft:the_end", "the_end" -> Level.END;
+            default -> {
+                var id = ServerRuntimeCaches.forLevel(currentLevel).parseMcIdCached(dimStr);
+                yield id != null ? ResourceKey.create(Registries.DIMENSION, id) : null;
+            }
+        };
+        if (key == null) {
+            return null;
+        }
+        if (key.equals(currentLevel.dimension())) {
+            return currentLevel;
+        }
+        MinecraftServer server = currentLevel.getServer();
+        return server != null ? server.getLevel(key) : null;
+    }
+
+    public static double dimensionCoordScale(ServerLevel fromLevel, ServerLevel toLevel) {
         if (fromLevel == null || toLevel == null || fromLevel == toLevel) {
             return 1.0;
         }
         return DimensionType.getTeleportationScale(fromLevel.dimensionType(), toLevel.dimensionType());
     }
 
-    private static ServerLevel resolveDimForScale(MinecraftServer server, ServerLevel fallback, String dimStr) {
-        if (fallback != null && McIds.dimensionId(fallback).equals(dimStr)) {
-            return fallback;
+    public static boolean levelMatchesDim(ServerLevel level, String expectedDim) {
+        if (level == null || expectedDim == null) {
+            return false;
         }
-        if (server == null) return fallback;
-        var id = ServerRuntimeCaches.forServer(server).parseMcIdCached(dimStr);
-        if (id == null) return fallback;
-        ServerLevel resolved = server.getLevel(ResourceKey.create(Registries.DIMENSION, id));
-        return resolved != null ? resolved : fallback;
+        return expectedDim.equals(McIds.dimensionId(level));
     }
 
     public static void worldRandom(
@@ -401,7 +415,11 @@ public final class BlockRuntimeOps {
         }
         int rolled = Mth.randomBetweenInclusive(rng, lo, hi);
         if (isRoll) {
-            Component name = exec != null ? exec.getDisplayName() : Component.literal("Server");
+            Component name = exec != null
+                    ? exec.getDisplayName()
+                    : (state != null && state.baseSource instanceof CommandSourceStack css
+                            ? css.getDisplayName()
+                            : Component.literal("Server"));
             level.getServer().getPlayerList().broadcastSystemMessage(
                     Component.translatable("commands.random.roll", name, rolled, lo, hi), false);
         }

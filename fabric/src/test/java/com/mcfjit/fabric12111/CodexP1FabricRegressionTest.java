@@ -179,7 +179,7 @@ class CodexP1FabricRegressionTest {
                 MethodType.methodType(void.class, AtomicInteger.class, AtomicReference.class,
                         JitExecState.class, ServerLevel.class, Entity.class,
                         double.class, double.class, double.class,
-                        float.class, float.class, int.class, String.class, Object[].class)
+                        float.class, float.class, int.class, Object[].class)
         ).bindTo(calls).bindTo(capturedArgs);
 
         mgr.registerMacroParams(fnId, params);
@@ -201,7 +201,7 @@ class CodexP1FabricRegressionTest {
         state.reset(1000, 1000, false);
 
         ExecOutcome outcome = mgr.tryInvokeFromRuntime(
-                fnId, state, null, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld",
+                fnId, state, null, null, 0, 0, 0, 0f, 0f, 0,
                 validArgs, null, null, false, false);
         assertEquals(ExecOutcome.EXECUTED_OK, outcome);
         assertEquals(1, calls.get());
@@ -221,7 +221,7 @@ class CodexP1FabricRegressionTest {
         badArgs.putString("count", "not_an_int");
         badArgs.putString("label", "ruby");
         assertEquals(ExecOutcome.PRE_EXEC_FALLBACK, mgr.tryInvokeFromRuntime(
-                fnId, state, null, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld",
+                fnId, state, null, null, 0, 0, 0, 0f, 0f, 0,
                 badArgs, null, null, false, false));
         assertNull(mgr.prepareFunctionCommandCall(stubMacroFn, true, badArgs));
         assertEquals(1, calls.get());
@@ -235,7 +235,7 @@ class CodexP1FabricRegressionTest {
                 "Compiled-tier slot with missing CompiledSlotState MUST return null schema (never fall back to LRU/empty)");
 
         assertEquals(ExecOutcome.PRE_EXEC_FALLBACK, mgr.tryInvokeFromRuntime(
-                fnId, state, null, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld",
+                fnId, state, null, null, 0, 0, 0, 0f, 0f, 0,
                 validArgs, null, null, false, false),
                 "tryInvokeFromRuntime MUST fail closed to PRE_EXEC_FALLBACK when compiled macro schema is missing");
         assertNull(mgr.prepareFunctionCommandCall(stubMacroFn, true, validArgs),
@@ -251,7 +251,7 @@ class CodexP1FabricRegressionTest {
             AtomicInteger calls,
             AtomicReference<Object[]> capturedArgs,
             JitExecState state, ServerLevel level, Entity exec,
-            double x, double y, double z, float yaw, float pitch, int ctxFlags, String dim, Object[] args
+            double x, double y, double z, float yaw, float pitch, int ctxFlags, Object[] args
     ) {
         calls.incrementAndGet();
         capturedArgs.set(args != null ? args.clone() : null);

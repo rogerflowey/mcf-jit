@@ -5,24 +5,35 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 
 /**
- * Lock-free, zero-write-barrier read-hot bounded cache (dual-generation {@link ConcurrentHashMap}).
+ * Lock-free, zero-write-barrier read-hot bounded cache (dual-generation {@link ConcurrentHashMap}
+ * with atomic {@link Snapshot} publication and seqlock-guarded lazy hot-key promotion).
  * <p>
  * Unlike {@link BoundedLruCache} (which acquires a {@code ReentrantLock} and mutates four Old-Gen
- * {@code LinkedHashMap} pointers on every {@code get()}), {@link #get(Object)} performs strictly
- * lock-free, write-free reads with ZERO G1 SATB or card-table write barriers.
+ * {@code LinkedHashMap} pointers on every {@code get()}), {@link #get(Object)} on the active
+ * generation performs strictly lock-free, write-free reads with ZERO G1 SATB or card-table write barriers.
  * <p>
- * Memory stays strictly bounded at {@code maxCapacity}: when the active generation reaches its
- * per-generation budget ({@code max(1, maxCapacity / 2)}), it atomically rotates into
- * {@code previous} and a fresh {@code current} table is allocated. Calling {@link #clear()}
- * releases both tables immediately for GC.
+ * Hits in the {@code previous} generation lazily promote into {@code current} ONLY when
+ * {@code current.size() < genCapacity} (never triggering rotation on {@code get()}), guarded by a
+ * monotonic seqlock ({@code removeSeq}) and snapshot identity check so concurrent {@link #remove},
+ * {@link #put}, or {@link #clear} can never suffer zombie resurrection.
+ * <p>
+ * Memory stays strictly bounded at {@code maxCapacity}: mutations synchronize on {@code rotationLock},
+ * ensuring atomic generation rotation, zero self-deletion races, and linearizable {@link #clear()}
+ * rejection of stale in-flight {@link #computeIfAbsent} computations.
  */
 public final class BoundedReadCache<K, V> {
+
+    private record Snapshot<K, V>(
+            ConcurrentHashMap<K, V> current,
+            ConcurrentHashMap<K, V> previous,
+            long epoch
+    ) {}
 
     private final int maxCapacity;
     private final int genCapacity;
     private final Object rotationLock = new Object();
-    private volatile ConcurrentHashMap<K, V> current;
-    private volatile ConcurrentHashMap<K, V> previous;
+    private volatile Snapshot<K, V> state;
+    private volatile long clearSeq;
     private volatile long rotations;
 
     public BoundedReadCache(int maxCapacity) {
@@ -31,8 +42,7 @@ public final class BoundedReadCache<K, V> {
         }
         this.maxCapacity = maxCapacity;
         this.genCapacity = Math.max(1, maxCapacity >>> 1);
-        this.current = new ConcurrentHashMap<>(Math.min(this.genCapacity, 64));
-        this.previous = null;
+        this.state = new Snapshot<>(new ConcurrentHashMap<>(Math.min(this.genCapacity, 64)), null, 0L);
     }
 
     public int maxCapacity() {
@@ -40,38 +50,61 @@ public final class BoundedReadCache<K, V> {
     }
 
     /**
-     * Lock-free, write-free lookup. Performs ZERO synchronization and ZERO field mutations.
+     * Lock-free active-generation lookup: performs ZERO synchronization and ZERO writes
+     * (ZERO G1 write barriers). Previous-generation hits lazily promote into {@code current}
+     * at most once per generation when {@code current.size() < genCapacity}, synchronized
+     * against {@code remove}/{@code clear}/{@code put} so a removed key can never reappear.
      */
     public V get(K key) {
-        V v = current.get(key);
+        Snapshot<K, V> snap = this.state;
+        V v = snap.current.get(key);
         if (v != null) {
             return v;
         }
-        ConcurrentHashMap<K, V> prev = previous;
-        return prev != null ? prev.get(key) : null;
+        ConcurrentHashMap<K, V> prev = snap.previous;
+        if (prev == null) {
+            return null;
+        }
+        v = prev.get(key);
+        if (v != null && snap.current.size() < genCapacity && this.state == snap) {
+            synchronized (rotationLock) {
+                Snapshot<K, V> locked = this.state;
+                if (locked == snap && locked.previous == prev && locked.current.size() < genCapacity) {
+                    V stillPresent = prev.get(key);
+                    if (stillPresent != null) {
+                        locked.current.putIfAbsent(key, stillPresent);
+                    }
+                }
+            }
+        }
+        return v;
     }
 
     public V put(K key, V value) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(value, "value");
-        ConcurrentHashMap<K, V> cur = current;
-        if (cur.size() >= genCapacity && !cur.containsKey(key)) {
-            cur = rotateIfNeeded();
-        }
-        V old = cur.put(key, value);
-        ConcurrentHashMap<K, V> prev = previous;
-        if (prev != null) {
-            V prevOld = prev.remove(key);
-            if (old == null) {
-                old = prevOld;
+        synchronized (rotationLock) {
+            Snapshot<K, V> snap = this.state;
+            ConcurrentHashMap<K, V> cur = snap.current;
+            ConcurrentHashMap<K, V> prev = snap.previous;
+            if (cur.size() >= genCapacity && !cur.containsKey(key)) {
+                ConcurrentHashMap<K, V> next = new ConcurrentHashMap<>(Math.min(genCapacity, 64));
+                next.put(key, value);
+                ConcurrentHashMap<K, V> newPrev = (maxCapacity == 1) ? null : cur;
+                this.state = new Snapshot<>(next, newPrev, snap.epoch + 1L);
+                rotations++;
+                return prev != null ? prev.remove(key) : null;
             }
+            V old = cur.put(key, value);
+            V prevOld = prev != null ? prev.remove(key) : null;
+            return old != null ? old : prevOld;
         }
-        return old;
     }
 
     /**
-     * Lock-free hit path; computes {@code mappingFunction} outside any lock on miss and bounds
-     * insertion by rotating generations when {@code current} reaches its per-generation budget.
+     * Lock-free hit path; computes {@code mappingFunction} outside any lock on miss and validates
+     * {@code clearSeq} under {@code rotationLock} before publishing so stale pre-clear computations
+     * never pollute a freshly cleared cache.
      */
     public V computeIfAbsent(K key, Function<? super K, ? extends V> mappingFunction) {
         Objects.requireNonNull(key, "key");
@@ -80,74 +113,91 @@ public final class BoundedReadCache<K, V> {
         if (existing != null) {
             return existing;
         }
+        long startClearSeq = this.clearSeq;
         V computed = mappingFunction.apply(key);
         if (computed == null) {
             return null;
         }
-        ConcurrentHashMap<K, V> cur = current;
-        if (cur.size() >= genCapacity && !cur.containsKey(key)) {
-            cur = rotateIfNeeded();
+        synchronized (rotationLock) {
+            if (this.clearSeq != startClearSeq) {
+                return computed;
+            }
+            Snapshot<K, V> snap = this.state;
+            ConcurrentHashMap<K, V> cur = snap.current;
+            V curVal = cur.get(key);
+            if (curVal != null) {
+                return curVal;
+            }
+            ConcurrentHashMap<K, V> prev = snap.previous;
+            if (prev != null) {
+                V prevVal = prev.get(key);
+                if (prevVal != null) {
+                    if (cur.size() < genCapacity) {
+                        cur.putIfAbsent(key, prevVal);
+                        prev.remove(key);
+                    }
+                    return prevVal;
+                }
+            }
+            if (cur.size() >= genCapacity) {
+                ConcurrentHashMap<K, V> next = new ConcurrentHashMap<>(Math.min(genCapacity, 64));
+                next.put(key, computed);
+                ConcurrentHashMap<K, V> newPrev = (maxCapacity == 1) ? null : cur;
+                this.state = new Snapshot<>(next, newPrev, snap.epoch + 1L);
+                rotations++;
+                return computed;
+            }
+            V raced = cur.putIfAbsent(key, computed);
+            return raced != null ? raced : computed;
         }
-        V raced = cur.putIfAbsent(key, computed);
-        if (raced != null) {
-            return raced;
-        }
-        ConcurrentHashMap<K, V> prev = previous;
-        if (prev != null) {
-            prev.remove(key);
-        }
-        return computed;
     }
 
     public V remove(K key) {
         Objects.requireNonNull(key, "key");
-        V removed = current.remove(key);
-        ConcurrentHashMap<K, V> prev = previous;
-        if (prev != null) {
-            V prevRemoved = prev.remove(key);
-            if (removed == null) {
-                removed = prevRemoved;
-            }
+        synchronized (rotationLock) {
+            Snapshot<K, V> snap = this.state;
+            V prevRemoved = snap.previous != null ? snap.previous.remove(key) : null;
+            V curRemoved = snap.current.remove(key);
+            return curRemoved != null ? curRemoved : prevRemoved;
         }
-        return removed;
     }
 
     public void clear() {
         synchronized (rotationLock) {
-            current = new ConcurrentHashMap<>(Math.min(genCapacity, 64));
-            previous = null;
+            clearSeq++;
+            Snapshot<K, V> snap = this.state;
+            this.state = new Snapshot<>(
+                    new ConcurrentHashMap<>(Math.min(genCapacity, 64)),
+                    null,
+                    snap.epoch + 1L);
         }
     }
 
     public int size() {
-        int s = current.size();
-        ConcurrentHashMap<K, V> prev = previous;
-        return prev != null ? s + prev.size() : s;
+        Snapshot<K, V> snap = this.state;
+        ConcurrentHashMap<K, V> cur = snap.current;
+        ConcurrentHashMap<K, V> prev = snap.previous;
+        int count = cur.size();
+        if (prev != null && !prev.isEmpty()) {
+            for (K k : prev.keySet()) {
+                if (!cur.containsKey(k)) {
+                    count++;
+                }
+            }
+        }
+        return count;
     }
 
     public boolean isEmpty() {
-        if (!current.isEmpty()) {
+        Snapshot<K, V> snap = this.state;
+        if (!snap.current.isEmpty()) {
             return false;
         }
-        ConcurrentHashMap<K, V> prev = previous;
+        ConcurrentHashMap<K, V> prev = snap.previous;
         return prev == null || prev.isEmpty();
     }
 
     public long rotations() {
         return rotations;
-    }
-
-    private ConcurrentHashMap<K, V> rotateIfNeeded() {
-        synchronized (rotationLock) {
-            ConcurrentHashMap<K, V> cur = current;
-            if (cur.size() < genCapacity) {
-                return cur;
-            }
-            ConcurrentHashMap<K, V> next = new ConcurrentHashMap<>(Math.min(genCapacity, 64));
-            previous = (maxCapacity == 1) ? null : cur;
-            current = next;
-            rotations++;
-            return next;
-        }
     }
 }

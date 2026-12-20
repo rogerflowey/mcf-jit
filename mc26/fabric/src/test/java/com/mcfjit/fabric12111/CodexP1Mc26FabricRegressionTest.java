@@ -115,11 +115,7 @@ class CodexP1Mc26FabricRegressionTest {
     @AfterEach
     void cleanup() {
         ServerJitManager.shutdown(null);
-        ScoreRuntimeOps.clearCaches();
-        SelectorRuntimeOps.clearCaches();
-        NbtRuntimeOps.clearCaches();
-        EntityRuntimeOps.clearCaches();
-        PredicateRuntimeBridge.clearCaches();
+        Mc12111RuntimeOps.clearCaches();
     }
 
     @SuppressWarnings("unchecked")
@@ -389,7 +385,6 @@ class CodexP1Mc26FabricRegressionTest {
             double x, double y, double z,
             float yaw, float pitch,
             int ctxFlags,
-            String dim,
             Object[] macroArgs
     ) {
         sink.set(macroArgs == null ? null : Arrays.copyOf(macroArgs, macroArgs.length));
@@ -423,7 +418,7 @@ class CodexP1Mc26FabricRegressionTest {
                 MethodType.methodType(void.class, AtomicReference.class,
                         JitExecState.class, ServerLevel.class, Entity.class,
                         double.class, double.class, double.class,
-                        float.class, float.class, int.class, String.class, Object[].class)
+                        float.class, float.class, int.class, Object[].class)
         ).bindTo(observedArgs);
 
         HiddenClassLoader.LoadedClass fakeLoaded = new HiddenClassLoader.LoadedClass(
@@ -460,7 +455,7 @@ class CodexP1Mc26FabricRegressionTest {
         JitExecState state = mgr.borrowState(level, css, null);
         try {
             ExecOutcome rtOut = mgr.tryInvokeFromRuntime(
-                    fnId, state, level, null, 0, 0, 0, 0f, 0f, 0, "minecraft:overworld", validArgs);
+                    fnId, state, level, null, 0, 0, 0, 0f, 0f, 0, validArgs);
             assertEquals(ExecOutcome.EXECUTED_OK, rtOut);
             assertNotNull(observedArgs.get());
             assertEquals(42, observedArgs.get()[0]);
@@ -472,7 +467,7 @@ class CodexP1Mc26FabricRegressionTest {
             missingLabel.putInt("count", 99);
             assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
                     mgr.tryInvokeFromRuntime(fnId, state, level, null, 0, 0, 0, 0f, 0f, 0,
-                            "minecraft:overworld", missingLabel));
+                            missingLabel));
             assertNull(observedArgs.get(), "Compiled macro must NEVER run with missing required param");
 
             // Type-incompatible parameter MUST fail closed without invoking compiled code
@@ -503,7 +498,7 @@ class CodexP1Mc26FabricRegressionTest {
             observedArgs.set(null);
             assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
                     mgr.tryInvokeFromRuntime(badSlotId, state, level, null, 0, 0, 0, 0f, 0f, 0,
-                            "minecraft:overworld", validArgs));
+                            validArgs));
             assertNull(observedArgs.get());
         } finally {
             mgr.releaseState(state, null);
@@ -581,9 +576,12 @@ class CodexP1Mc26FabricRegressionTest {
                 "ServerJitManager.onReload must invalidate Server A's selector predicate cache");
 
         // 4. Shutdown clears server caches cleanly
+        ServerJitManager mgrA = ServerJitManager.getIfPresent(serverA);
+        ServerJitManager mgrB = ServerJitManager.getIfPresent(serverB);
         ServerJitManager.shutdown(serverA);
         ServerJitManager.shutdown(serverB);
-        assertEquals(0, PredicateRuntimeBridge.compiledSelectorPredicateCount());
+        if (mgrA != null) assertEquals(0, mgrA.caches().selectorPredicates.size());
+        if (mgrB != null) assertEquals(0, mgrB.caches().selectorPredicates.size());
     }
 
     // =========================================================================

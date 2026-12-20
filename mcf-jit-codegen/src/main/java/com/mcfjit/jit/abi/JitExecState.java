@@ -42,7 +42,6 @@ public final class JitExecState {
     public Object matExecutor;
     public Object matLevel;
     public int matAnchor;
-    public String matDimension;
 
     /** Optional host reference (e.g. TieredCallSiteRuntime / TieredJitEngine) for predicates and dynamic macros. */
     public Object runtimeHost;
@@ -76,7 +75,6 @@ public final class JitExecState {
     public float cachedCssYaw;
     public float cachedCssPitch;
     public int cachedCssAnchor;
-    public String cachedCssDim;
     public Object cachedCssCustomName;
 
     public JitExecState() {
@@ -95,7 +93,6 @@ public final class JitExecState {
         this.cachedCss = null;
         this.cachedCssLevel = null;
         this.cachedCssExec = null;
-        this.cachedCssDim = null;
         this.cachedCssCustomName = null;
     }
 
@@ -121,7 +118,6 @@ public final class JitExecState {
         this.matExecutor = null;
         this.matLevel = null;
         this.matAnchor = AnchorKind.FEET.flagBit();
-        this.matDimension = "minecraft:overworld";
         invalidateBlockCache();
         invalidateCssCache();
     }
@@ -151,7 +147,6 @@ public final class JitExecState {
         this.matExecutor = null;
         this.matLevel = null;
         this.matAnchor = AnchorKind.FEET.flagBit();
-        this.matDimension = "minecraft:overworld";
         this.runtimeHost = null;
         this.baseSource = null;
         this.executionContext = null;

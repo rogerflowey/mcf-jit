@@ -1,6 +1,7 @@
 package com.mcfjit.fabric12111.mixin;
 
 import com.mojang.math.Transformation;
+import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.util.Brightness;
 import net.minecraft.world.entity.Display;
 import org.jetbrains.annotations.Nullable;
@@ -13,6 +14,11 @@ import org.spongepowered.asm.mixin.gen.Invoker;
  */
 @Mixin(Display.class)
 public interface InvokerDisplay {
+
+    @Invoker("createTransformation")
+    static Transformation mcfjit$createTransformation(SynchedEntityData entityData) {
+        throw new AssertionError();
+    }
 
     @Invoker("setTransformation")
     void mcfjit$setTransformation(Transformation transformation);

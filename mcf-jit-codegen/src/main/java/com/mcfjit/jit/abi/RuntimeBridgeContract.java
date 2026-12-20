@@ -121,17 +121,42 @@ public final class RuntimeBridgeContract {
     public static final MethodSpec GET_ENTITY_PITCH = register(BridgeDomain.ENTITY, "getEntityPitch",
             abi -> "(" + abi.entityDesc() + ")F");
 
-    public static final MethodSpec WRITE_ENTITY_LOCAL_CONST_FIELD_NO_SYNC = register(
-            BridgeDomain.ENTITY, "writeEntityLocalConstFieldNoSync",
-            abi -> "(" + abi.entityDesc() + "Ljava/lang/Object;Ljava/lang/Object;)V");
-    public static final MethodSpec WRITE_ENTITY_LOCAL_FIELD_NO_SYNC = register(
-            BridgeDomain.ENTITY, "writeEntityLocalFieldNoSync",
-            abi -> "(" + abi.levelDesc() + abi.entityDesc() + abi.entityDesc()
-                    + "DDDLjava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V");
-    public static final MethodSpec WRITE_ENTITY_FIELD_NO_SYNC = register(
-            BridgeDomain.ENTITY, "writeEntityFieldNoSync",
+    public static final MethodSpec WRITE_ENTITY_LOCAL_FIELD_DOUBLE = register(
+            BridgeDomain.ENTITY, "writeEntityLocalFieldDouble",
+            abi -> "(" + abi.entityDesc() + "ID)Z");
+    public static final MethodSpec WRITE_ENTITY_LOCAL_FIELD_FLOAT = register(
+            BridgeDomain.ENTITY, "writeEntityLocalFieldFloat",
+            abi -> "(" + abi.entityDesc() + "IF)Z");
+    public static final MethodSpec WRITE_ENTITY_LOCAL_FIELD_INT = register(
+            BridgeDomain.ENTITY, "writeEntityLocalFieldInt",
+            abi -> "(" + abi.entityDesc() + "II)Z");
+    public static final MethodSpec WRITE_ENTITY_LOCAL_FIELD_BOOL = register(
+            BridgeDomain.ENTITY, "writeEntityLocalFieldBool",
+            abi -> "(" + abi.entityDesc() + "IZ)Z");
+    public static final MethodSpec WRITE_ENTITY_LOCAL_FIELD_OBJ = register(
+            BridgeDomain.ENTITY, "writeEntityLocalFieldObj",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "ILjava/lang/Object;)Z");
+
+    public static final MethodSpec WRITE_ENTITY_FIELD_DOUBLE = register(
+            BridgeDomain.ENTITY, "writeEntityFieldDouble",
             abi -> "(" + abi.levelDesc() + abi.entityDesc()
-                    + "DDDLjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V");
+                    + "DDDLjava/lang/Object;ID[Ljava/lang/Object;Ljava/lang/Object;)Z");
+    public static final MethodSpec WRITE_ENTITY_FIELD_FLOAT = register(
+            BridgeDomain.ENTITY, "writeEntityFieldFloat",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc()
+                    + "DDDLjava/lang/Object;IF[Ljava/lang/Object;Ljava/lang/Object;)Z");
+    public static final MethodSpec WRITE_ENTITY_FIELD_INT = register(
+            BridgeDomain.ENTITY, "writeEntityFieldInt",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc()
+                    + "DDDLjava/lang/Object;II[Ljava/lang/Object;Ljava/lang/Object;)Z");
+    public static final MethodSpec WRITE_ENTITY_FIELD_BOOL = register(
+            BridgeDomain.ENTITY, "writeEntityFieldBool",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc()
+                    + "DDDLjava/lang/Object;IZ[Ljava/lang/Object;Ljava/lang/Object;)Z");
+    public static final MethodSpec WRITE_ENTITY_FIELD_OBJ = register(
+            BridgeDomain.ENTITY, "writeEntityFieldObj",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc()
+                    + "DDDLjava/lang/Object;ILjava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)Z");
     public static final MethodSpec SYNC_ENTITY_LOCAL = register(BridgeDomain.ENTITY, "syncEntityLocal",
             abi -> "(" + abi.entityDesc() + ")V");
     public static final MethodSpec MODIFY_TAG = register(BridgeDomain.ENTITY, "modifyTag",
@@ -144,6 +169,11 @@ public final class RuntimeBridgeContract {
 
     public static final MethodSpec STORAGE_EXISTS = register(BridgeDomain.NBT, "storageExists",
             abi -> "(" + abi.levelDesc() + "Ljava/lang/Object;Ljava/lang/Object;)Z");
+    public static final MethodSpec READ_STORAGE_OBJECT = register(BridgeDomain.NBT, "readStorageObject",
+            abi -> "(" + abi.levelDesc() + "Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+    public static final MethodSpec EVAL_NBT_TEMPLATE = register(BridgeDomain.NBT, "evalNbtTemplate",
+            abi -> "(" + abi.levelDesc() + abi.entityDesc()
+                    + "DDDLjava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
     public static final MethodSpec COMMIT_STORE_SINK = register(BridgeDomain.NBT, "commitStoreSink",
             abi -> "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;Ljava/lang/Object;DI)V");
 
@@ -151,7 +181,7 @@ public final class RuntimeBridgeContract {
 
     public static final MethodSpec EXTRACT_MACRO_ARGS = register(BridgeDomain.COMMAND, "extractMacroArgs",
             abi -> "(" + abi.levelDesc() + abi.entityDesc()
-                    + "DDDLjava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)[Ljava/lang/Object;");
+                    + "DDDLjava/lang/Object;[Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)[Ljava/lang/Object;");
     public static final MethodSpec MACRO_ARG_AS_INT = register(BridgeDomain.COMMAND, "macroArgAsInt",
             abi -> "([Ljava/lang/Object;I)I");
     public static final MethodSpec MACRO_ARG_AS_DOUBLE = register(BridgeDomain.COMMAND, "macroArgAsDouble",
@@ -163,10 +193,10 @@ public final class RuntimeBridgeContract {
 
     public static final MethodSpec INVOKE_DYNAMIC_MACRO = register(BridgeDomain.COMMAND, "invokeDynamicMacro",
             abi -> "(" + abi.execStateDesc() + abi.levelDesc()
-                    + "Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V");
+                    + "Ljava/lang/Object;[Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V");
     public static final MethodSpec INVOKE_TAG_MACRO = register(BridgeDomain.COMMAND, "invokeTagMacro",
             abi -> "(" + abi.execStateDesc() + abi.levelDesc()
-                    + "Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V");
+                    + "Ljava/lang/Object;[Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V");
     public static final MethodSpec INVOKE_ANNOTATED_COMMAND_SLOT = register(BridgeDomain.COMMAND, "invokeAnnotatedCommand",
             abi -> "(" + abi.execStateDesc() + abi.levelDesc() + "Ljava/lang/Object;Z)V");
     public static final MethodSpec INVOKE_OPAQUE = register(BridgeDomain.COMMAND, "invokeOpaque",
@@ -180,11 +210,11 @@ public final class RuntimeBridgeContract {
     /**
      * ADR-3 stack-depth trampoline fallback invoked when {@code state.callDepth >= state.safeStackDepth}:
      * {@code (JitExecState state, Object targetId, Level level, Entity executor, double x, double y, double z,
-     * float yaw, float pitch, int ctxFlags, String dim, Object[] macroArgs) -> void}.
+     * float yaw, float pitch, int ctxFlags, Object[] macroArgs) -> void}.
      */
     public static final MethodSpec INVOKE_HEAP_QUEUE_FALLBACK = register(BridgeDomain.COMMAND, "invokeHeapQueueFallback",
             abi -> "(" + abi.execStateDesc() + "Ljava/lang/Object;" + abi.levelDesc() + abi.entityDesc()
-                    + "DDDFFILjava/lang/String;[Ljava/lang/Object;)V");
+                    + "DDDFFI[Ljava/lang/Object;)V");
 
     /**
      * ADR-2 pre-parsed Vanilla {@code UnboundEntryAction} / {@code ContextChain} execution hook:
@@ -210,11 +240,11 @@ public final class RuntimeBridgeContract {
 
     /**
      * ADR-8 compile-time decoded residual {@code LootItemCondition} evaluation hook (zero re-parsing at runtime):
-     * {@code (JitExecState state, Level level, Entity executor, double x, double y, double z, String dim, Object compiledCondition) -> boolean}.
+     * {@code (JitExecState state, Level level, Entity executor, double x, double y, double z, Object compiledCondition) -> boolean}.
      */
     public static final MethodSpec EVAL_DECODED_PREDICATE = register(BridgeDomain.PREDICATE, "evalDecodedPredicate",
             abi -> "(" + abi.execStateDesc() + abi.levelDesc() + abi.entityDesc()
-                    + "DDDLjava/lang/String;Ljava/lang/Object;)Z");
+                    + "DDDLjava/lang/Object;)Z");
 
     private static final List<MethodSpec> CORE_METHODS = Collections.unmodifiableList(CORE_METHODS_MUTABLE);
 
@@ -257,7 +287,7 @@ public final class RuntimeBridgeContract {
         m.put("entity.rotate_facing", BridgeDomain.ENTITY);
         m.put("item.entity_op", BridgeDomain.ENTITY);
         m.put("entity.data_count", BridgeDomain.ENTITY);
-        m.put("query.entity_dim", BridgeDomain.ENTITY);
+        m.put("query.entity_level", BridgeDomain.ENTITY);
         m.put("query.anchor_eye_offset", BridgeDomain.ENTITY);
 
         // BLOCK
@@ -266,6 +296,7 @@ public final class RuntimeBridgeContract {
         m.put("query.block_predicate_eval", BridgeDomain.BLOCK);
         m.put("query.items_match_block", BridgeDomain.BLOCK);
         m.put("query.chunk_loaded", BridgeDomain.BLOCK);
+        m.put("query.level_chunk_loaded", BridgeDomain.BLOCK);
         m.put("query.pos_loaded", BridgeDomain.BLOCK);
         m.put("query.stopwatch_check", BridgeDomain.BLOCK);
         m.put("query.has_chunk", BridgeDomain.BLOCK);
@@ -273,7 +304,9 @@ public final class RuntimeBridgeContract {
         m.put("query.biome_matches", BridgeDomain.BLOCK);
         m.put("query.blocks_match", BridgeDomain.BLOCK);
         m.put("query.block_data_exists", BridgeDomain.BLOCK);
+        m.put("query.resolve_level", BridgeDomain.BLOCK);
         m.put("query.dim_coord_scale", BridgeDomain.BLOCK);
+        m.put("query.level_matches_dim", BridgeDomain.BLOCK);
         m.put("world.random", BridgeDomain.BLOCK);
         m.put("world.time_query", BridgeDomain.BLOCK);
 
@@ -358,6 +391,7 @@ public final class RuntimeBridgeContract {
             case BOOL -> "Z";
             case STRING -> "Ljava/lang/String;";
             case ENTITY -> abi.entityDesc();
+            case LEVEL -> abi.levelDesc();
             case NBT -> abi.nbtDesc();
             case VEC3, VEC2, OBJECT -> "Ljava/lang/Object;";
         };
@@ -380,6 +414,7 @@ public final class RuntimeBridgeContract {
                 case BOOL -> "Z";
                 case STRING -> "Ljava/lang/String;";
                 case ENTITY -> abi.entityDesc();
+                case LEVEL -> abi.levelDesc();
                 case CONST_OBJ -> "Ljava/lang/Object;";
             });
         }
