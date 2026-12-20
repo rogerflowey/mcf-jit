@@ -261,6 +261,7 @@ public final class TemplateContextChain<S> {
     private final String rawTemplate;
     private final StringTemplateParser.ParsedTemplate parsedTemplate;
     private final List<String> referencedVariables;
+    private final boolean hasSubTemplateBinders;
 
     public TemplateContextChain(
             List<TemplateStage<S>> modifierStages,
@@ -277,15 +278,23 @@ public final class TemplateContextChain<S> {
         this.parsedTemplate = Objects.requireNonNull(parsedTemplate, "parsedTemplate");
 
         Set<String> vars = new LinkedHashSet<>();
+        boolean anySubTemplate = false;
         for (TemplateStage<S> st : this.modifierStages) {
             for (ArgBinder<S> b : st.dynamicBinders()) {
                 vars.addAll(b.referencedVars());
+                if (b instanceof ArgBinder.SubTemplateArgBinder<?>) {
+                    anySubTemplate = true;
+                }
             }
         }
         for (ArgBinder<S> b : this.executableStage.dynamicBinders()) {
             vars.addAll(b.referencedVars());
+            if (b instanceof ArgBinder.SubTemplateArgBinder<?>) {
+                anySubTemplate = true;
+            }
         }
         this.referencedVariables = List.copyOf(vars);
+        this.hasSubTemplateBinders = anySubTemplate;
     }
 
     public List<TemplateStage<S>> modifierStages() { return modifierStages; }
@@ -293,6 +302,15 @@ public final class TemplateContextChain<S> {
     public String rawTemplate() { return rawTemplate; }
     public StringTemplateParser.ParsedTemplate parsedTemplate() { return parsedTemplate; }
     public List<String> referencedVariables() { return referencedVariables; }
+
+    /** Returns {@code true} if any dynamic argument uses a Class 2 {@link ArgBinder.SubTemplateArgBinder}. */
+    public boolean hasSubTemplateBinders() { return hasSubTemplateBinders; }
+
+    /**
+     * Returns {@code true} if every dynamic argument in this template uses a zero-parse Class 1
+     * binder (or static Class 0 args), requiring zero per-binder caching and zero string parsing.
+     */
+    public boolean isPureZeroParse() { return !hasSubTemplateBinders; }
 
     public int totalStageCount() {
         return modifierStages.size() + 1;

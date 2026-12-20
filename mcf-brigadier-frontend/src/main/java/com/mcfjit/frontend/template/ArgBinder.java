@@ -791,19 +791,108 @@ public sealed interface ArgBinder<S> permits
         }
     }
 
-    // ---- Localized Single-Argument Sub-Template Binder (Fallback for Partial Tokens / Selectors / Paths) ----
+    // ---- Localized Single-Argument Sub-Template Binder (Stage 2 Per-Binder Adaptive Cache) ----
 
-    record SubTemplateArgBinder<S>(
-            String argName,
-            int rangeStart,
-            int rangeEnd,
-            ArgumentType<?> argumentType,
-            StringTemplateParser.ParsedTemplate subTemplate,
-            boolean disallowSpacesInValues
-    ) implements ArgBinder<S> {
+    /**
+     * Localized single-argument sub-template binder (Class 2) for selectors
+     * ({@code @e[tag=$(t)]}), NBT paths ({@code arr[$(i)].x}), block states
+     * ({@code stone[facing=$(f)]}), item predicates, and partial SNBT.
+     * <p>
+     * Owns a lightweight per-binder adaptive cache keyed <b>exclusively</b> by this binder's own
+     * {@link #referencedVars()} plus {@link McArgUnpacker#permissionCacheKey(Object)} so unrelated
+     * high-cardinality Class 1 variables (e.g. {@code ~$(dx) ~$(dy) ~$(dz)}) NEVER thrash this binder.
+     * Works seamlessly across both {@link #bind} and {@link #bindIndexed}:
+     * <ul>
+     *   <li>{@link #STATE_MONO}: 1-slot volatile fast path (zero array/hash allocation on hit).</li>
+     *   <li>{@link #STATE_POLY}: 2-way set-associative 32-slot cache (16 sets × 2 ways, MRU-in-way-0).</li>
+     *   <li>{@link #STATE_MEGAMORPHIC}: bypasses cache once {@code misses >= 64 && misses * 2 > hits + misses}.</li>
+     * </ul>
+     * Mutable parsed values (e.g. Minecraft {@code Tag}/{@code CompoundTag}) are defensively copied
+     * via {@link McArgUnpacker#safeCachedArgValue(Object)} on store and on every cache hit.
+     */
+    final class SubTemplateArgBinder<S> implements ArgBinder<S> {
+
+        public static final int STATE_MONO = 0;
+        public static final int STATE_POLY = 1;
+        public static final int STATE_MEGAMORPHIC = 2;
+
+        static final int POLY_SETS = 16;
+        static final int POLY_WAYS = 2;
+        static final int POLY_CAPACITY = POLY_SETS * POLY_WAYS;
+        static final int POLY_SET_MASK = POLY_SETS - 1;
+        static final long MEGAMORPHIC_MISS_THRESHOLD = 64L;
+
+        private static final class BinderEntry {
+            final Object permKey;
+            final Object k0;
+            final Object[] kMulti;
+            final Object parsedValue;
+
+            BinderEntry(Object permKey, Object k0, Object[] kMulti, Object parsedValue) {
+                this.permKey = permKey;
+                this.k0 = k0;
+                this.kMulti = kMulti;
+                this.parsedValue = parsedValue;
+            }
+        }
+
+        private final String argName;
+        private final int rangeStart;
+        private final int rangeEnd;
+        private final ArgumentType<?> argumentType;
+        private final StringTemplateParser.ParsedTemplate subTemplate;
+        private final boolean disallowSpacesInValues;
+        private final List<String> uniqueVarList;
+        private final String[] uniqueVars;
+        private final int[] uniqueVarFirstOccIdx;
+
+        // Per-binder adaptive cache state (mutated on miss, lock-free reads on hit)
+        private volatile int cacheState = STATE_MONO;
+        private volatile BinderEntry monoEntry;
+        private volatile BinderEntry[] polyTable;
+        private long cacheHits;
+        private long cacheMisses;
+
+        public SubTemplateArgBinder(
+                String argName,
+                int rangeStart,
+                int rangeEnd,
+                ArgumentType<?> argumentType,
+                StringTemplateParser.ParsedTemplate subTemplate,
+                boolean disallowSpacesInValues
+        ) {
+            this.argName = argName;
+            this.rangeStart = rangeStart;
+            this.rangeEnd = rangeEnd;
+            this.argumentType = argumentType;
+            this.subTemplate = subTemplate;
+            this.disallowSpacesInValues = disallowSpacesInValues;
+            this.uniqueVarList = subTemplate.uniqueVariables();
+            int uLen = this.uniqueVarList.size();
+            this.uniqueVars = this.uniqueVarList.toArray(new String[0]);
+            this.uniqueVarFirstOccIdx = new int[uLen];
+            List<String> allVars = subTemplate.variables();
+            for (int u = 0; u < uLen; u++) {
+                this.uniqueVarFirstOccIdx[u] = allVars.indexOf(this.uniqueVars[u]);
+            }
+        }
+
+        @Override public String argName() { return argName; }
+        @Override public int rangeStart() { return rangeStart; }
+        @Override public int rangeEnd() { return rangeEnd; }
+        public ArgumentType<?> argumentType() { return argumentType; }
+        public StringTemplateParser.ParsedTemplate subTemplate() { return subTemplate; }
+        public boolean disallowSpacesInValues() { return disallowSpacesInValues; }
         @Override public String rawTemplateSlice() { return subTemplate.rawTemplate(); }
-        @Override public List<String> referencedVars() { return subTemplate.uniqueVariables(); }
-        @Override public ArgBinder<S> shiftRange(int delta) {
+        @Override public List<String> referencedVars() { return uniqueVarList; }
+
+        public int cacheState() { return cacheState; }
+        public boolean isMegamorphic() { return cacheState == STATE_MEGAMORPHIC; }
+        public long cacheHits() { return cacheHits; }
+        public long cacheMisses() { return cacheMisses; }
+
+        @Override
+        public ArgBinder<S> shiftRange(int delta) {
             return delta == 0 ? this : new SubTemplateArgBinder<>(
                     argName, rangeStart + delta, rangeEnd + delta, argumentType, subTemplate, disallowSpacesInValues);
         }
@@ -815,6 +904,111 @@ public sealed interface ArgBinder<S> permits
 
         @Override
         public Object bindIndexed(S source, Object[] macroArgs, int[] paramSlots, McArgUnpacker unpacker) {
+            int varCount = uniqueVars.length;
+            if (cacheState == STATE_MEGAMORPHIC || varCount == 0 || macroArgs == null || paramSlots == null) {
+                return parseDirectIndexed(source, macroArgs, paramSlots, unpacker);
+            }
+
+            Object permKey = unpacker.permissionCacheKey(source);
+
+            if (varCount == 1) {
+                Object raw0 = readIndexed(macroArgs, paramSlots, uniqueVarFirstOccIdx[0]);
+                if (raw0 == null) return null;
+                Object key0 = extractCacheKey(raw0, unpacker);
+                if (key0 == null) {
+                    return parseDirectIndexed(source, macroArgs, paramSlots, unpacker);
+                }
+
+                // 1. Lock-free hit probe
+                Object hit = lookupSingle(permKey, key0);
+                if (hit != null) {
+                    cacheHits++;
+                    return unpacker.safeCachedArgValue(hit);
+                }
+
+                // 2. Miss: expand & parse strictly
+                Object parsed = parseDirectIndexed(source, macroArgs, paramSlots, unpacker);
+                if (parsed == null) {
+                    return null;
+                }
+                recordMissAndStoreSingle(permKey, key0, parsed, unpacker);
+                return parsed;
+            }
+
+            // Multi-variable binder: probe cache without allocating key array on hit!
+            Object hit = lookupMultiIndexed(permKey, macroArgs, paramSlots, unpacker);
+            if (hit != null) {
+                cacheHits++;
+                return unpacker.safeCachedArgValue(hit);
+            }
+
+            Object[] keys = extractMultiKeysIndexed(macroArgs, paramSlots, unpacker);
+            if (keys == null) {
+                return parseDirectIndexed(source, macroArgs, paramSlots, unpacker);
+            }
+
+            Object parsed = parseDirectIndexed(source, macroArgs, paramSlots, unpacker);
+            if (parsed == null) {
+                return null;
+            }
+            recordMissAndStoreMulti(permKey, keys, parsed, unpacker);
+            return parsed;
+        }
+
+        @Override
+        public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
+            int varCount = uniqueVars.length;
+            if (cacheState == STATE_MEGAMORPHIC || varCount == 0 || macroArgs == null) {
+                return parseDirect(source, macroArgs, unpacker);
+            }
+
+            Object permKey = unpacker.permissionCacheKey(source);
+
+            if (varCount == 1) {
+                Object raw0 = macroArgs.get(uniqueVars[0]);
+                if (raw0 == null) return null;
+                Object key0 = extractCacheKey(raw0, unpacker);
+                if (key0 == null) {
+                    return parseDirect(source, macroArgs, unpacker);
+                }
+
+                // 1. Lock-free hit probe
+                Object hit = lookupSingle(permKey, key0);
+                if (hit != null) {
+                    cacheHits++;
+                    return unpacker.safeCachedArgValue(hit);
+                }
+
+                // 2. Miss: expand & parse strictly
+                Object parsed = parseDirect(source, macroArgs, unpacker);
+                if (parsed == null) {
+                    return null;
+                }
+                recordMissAndStoreSingle(permKey, key0, parsed, unpacker);
+                return parsed;
+            }
+
+            // Multi-variable binder: probe cache without allocating key array on hit!
+            Object hit = lookupMultiMap(permKey, macroArgs, unpacker);
+            if (hit != null) {
+                cacheHits++;
+                return unpacker.safeCachedArgValue(hit);
+            }
+
+            Object[] keys = extractMultiKeysMap(macroArgs, unpacker);
+            if (keys == null) {
+                return parseDirect(source, macroArgs, unpacker);
+            }
+
+            Object parsed = parseDirect(source, macroArgs, unpacker);
+            if (parsed == null) {
+                return null;
+            }
+            recordMissAndStoreMulti(permKey, keys, parsed, unpacker);
+            return parsed;
+        }
+
+        private Object parseDirectIndexed(S source, Object[] macroArgs, int[] paramSlots, McArgUnpacker unpacker) {
             String expanded = expandSubTemplateIndexed(subTemplate, macroArgs, paramSlots, unpacker, disallowSpacesInValues);
             if (expanded == null) {
                 return null;
@@ -822,13 +1016,293 @@ public sealed interface ArgBinder<S> permits
             return parseSingleArgumentStrict(argumentType, expanded, source);
         }
 
-        @Override
-        public Object bind(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
+        private Object parseDirect(S source, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
             String expanded = expandSubTemplate(subTemplate, macroArgs, unpacker, disallowSpacesInValues);
             if (expanded == null) {
                 return null;
             }
             return parseSingleArgumentStrict(argumentType, expanded, source);
+        }
+
+        private static Object extractCacheKey(Object raw, McArgUnpacker unpacker) {
+            if (raw instanceof String || raw instanceof Number || raw instanceof Boolean) {
+                return raw;
+            }
+            Number n = unpacker.unwrapNumericTag(raw);
+            if (n != null) {
+                return n;
+            }
+            return unpacker.unwrapStringTag(raw);
+        }
+
+        private Object lookupSingle(Object permKey, Object key0) {
+            int st = cacheState;
+            if (st == STATE_MONO) {
+                BinderEntry e = monoEntry;
+                if (e != null && e.kMulti == null && key0.equals(e.k0) && Objects.equals(e.permKey, permKey)) {
+                    return e.parsedValue;
+                }
+                return null;
+            }
+            if (st == STATE_POLY) {
+                BinderEntry[] tbl = polyTable;
+                if (tbl == null) return null;
+                int base = mixSet(key0.hashCode()) << 1;
+                BinderEntry w0 = tbl[base];
+                if (w0 != null && w0.kMulti == null && key0.equals(w0.k0) && Objects.equals(w0.permKey, permKey)) {
+                    return w0.parsedValue;
+                }
+                BinderEntry w1 = tbl[base + 1];
+                if (w1 != null && w1.kMulti == null && key0.equals(w1.k0) && Objects.equals(w1.permKey, permKey)) {
+                    return w1.parsedValue;
+                }
+            }
+            return null;
+        }
+
+        private Object lookupMultiIndexed(Object permKey, Object[] macroArgs, int[] paramSlots, McArgUnpacker unpacker) {
+            int st = cacheState;
+            if (st == STATE_MONO) {
+                BinderEntry e = monoEntry;
+                if (e != null && e.kMulti != null && Objects.equals(e.permKey, permKey)
+                        && multiMatchesIndexed(e.kMulti, macroArgs, paramSlots, unpacker)) {
+                    return e.parsedValue;
+                }
+                return null;
+            }
+            if (st == STATE_POLY) {
+                BinderEntry[] tbl = polyTable;
+                if (tbl == null) return null;
+                int h = 1;
+                for (int i = 0; i < uniqueVars.length; i++) {
+                    Object raw = readIndexed(macroArgs, paramSlots, uniqueVarFirstOccIdx[i]);
+                    if (raw == null) return null;
+                    Object k = extractCacheKey(raw, unpacker);
+                    if (k == null) return null;
+                    h = 31 * h + k.hashCode();
+                }
+                int base = mixSet(h) << 1;
+                BinderEntry w0 = tbl[base];
+                if (w0 != null && w0.kMulti != null && Objects.equals(w0.permKey, permKey)
+                        && multiMatchesIndexed(w0.kMulti, macroArgs, paramSlots, unpacker)) {
+                    return w0.parsedValue;
+                }
+                BinderEntry w1 = tbl[base + 1];
+                if (w1 != null && w1.kMulti != null && Objects.equals(w1.permKey, permKey)
+                        && multiMatchesIndexed(w1.kMulti, macroArgs, paramSlots, unpacker)) {
+                    return w1.parsedValue;
+                }
+            }
+            return null;
+        }
+
+        private Object lookupMultiMap(Object permKey, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
+            int st = cacheState;
+            if (st == STATE_MONO) {
+                BinderEntry e = monoEntry;
+                if (e != null && e.kMulti != null && Objects.equals(e.permKey, permKey)
+                        && multiMatchesMap(e.kMulti, macroArgs, unpacker)) {
+                    return e.parsedValue;
+                }
+                return null;
+            }
+            if (st == STATE_POLY) {
+                BinderEntry[] tbl = polyTable;
+                if (tbl == null) return null;
+                int h = 1;
+                for (int i = 0; i < uniqueVars.length; i++) {
+                    Object raw = macroArgs.get(uniqueVars[i]);
+                    if (raw == null) return null;
+                    Object k = extractCacheKey(raw, unpacker);
+                    if (k == null) return null;
+                    h = 31 * h + k.hashCode();
+                }
+                int base = mixSet(h) << 1;
+                BinderEntry w0 = tbl[base];
+                if (w0 != null && w0.kMulti != null && Objects.equals(w0.permKey, permKey)
+                        && multiMatchesMap(w0.kMulti, macroArgs, unpacker)) {
+                    return w0.parsedValue;
+                }
+                BinderEntry w1 = tbl[base + 1];
+                if (w1 != null && w1.kMulti != null && Objects.equals(w1.permKey, permKey)
+                        && multiMatchesMap(w1.kMulti, macroArgs, unpacker)) {
+                    return w1.parsedValue;
+                }
+            }
+            return null;
+        }
+
+        private boolean multiMatchesIndexed(Object[] cached, Object[] macroArgs, int[] paramSlots, McArgUnpacker unpacker) {
+            if (cached.length != uniqueVars.length) return false;
+            for (int i = 0; i < cached.length; i++) {
+                Object raw = readIndexed(macroArgs, paramSlots, uniqueVarFirstOccIdx[i]);
+                if (raw == null) return false;
+                Object k = extractCacheKey(raw, unpacker);
+                if (k == null || !cached[i].equals(k)) return false;
+            }
+            return true;
+        }
+
+        private boolean multiMatchesMap(Object[] cached, Map<String, Object> macroArgs, McArgUnpacker unpacker) {
+            if (cached.length != uniqueVars.length) return false;
+            for (int i = 0; i < cached.length; i++) {
+                Object raw = macroArgs.get(uniqueVars[i]);
+                if (raw == null) return false;
+                Object k = extractCacheKey(raw, unpacker);
+                if (k == null || !cached[i].equals(k)) return false;
+            }
+            return true;
+        }
+
+        private Object[] extractMultiKeysIndexed(Object[] macroArgs, int[] paramSlots, McArgUnpacker unpacker) {
+            int n = uniqueVars.length;
+            Object[] keys = new Object[n];
+            for (int i = 0; i < n; i++) {
+                Object raw = readIndexed(macroArgs, paramSlots, uniqueVarFirstOccIdx[i]);
+                if (raw == null) return null;
+                Object k = extractCacheKey(raw, unpacker);
+                if (k == null) return null;
+                keys[i] = k;
+            }
+            return keys;
+        }
+
+        private Object[] extractMultiKeysMap(Map<String, Object> macroArgs, McArgUnpacker unpacker) {
+            int n = uniqueVars.length;
+            Object[] keys = new Object[n];
+            for (int i = 0; i < n; i++) {
+                Object raw = macroArgs.get(uniqueVars[i]);
+                if (raw == null) return null;
+                Object k = extractCacheKey(raw, unpacker);
+                if (k == null) return null;
+                keys[i] = k;
+            }
+            return keys;
+        }
+
+        private void recordMissAndStoreSingle(Object permKey, Object key0, Object parsed, McArgUnpacker unpacker) {
+            Object storable = unpacker.safeCachedArgValue(parsed);
+            if (storable == null) {
+                return; // Non-cacheable mutable object
+            }
+            long m = ++cacheMisses;
+            if (checkMegamorphic(m)) {
+                return;
+            }
+            BinderEntry fresh = new BinderEntry(permKey, key0, null, storable);
+            storeEntry(fresh, key0.hashCode());
+        }
+
+        private void recordMissAndStoreMulti(Object permKey, Object[] keys, Object parsed, McArgUnpacker unpacker) {
+            Object storable = unpacker.safeCachedArgValue(parsed);
+            if (storable == null) {
+                return;
+            }
+            long m = ++cacheMisses;
+            if (checkMegamorphic(m)) {
+                return;
+            }
+            int h = 1;
+            for (int i = 0; i < keys.length; i++) {
+                h = 31 * h + keys[i].hashCode();
+            }
+            BinderEntry fresh = new BinderEntry(permKey, null, keys, storable);
+            storeEntry(fresh, h);
+        }
+
+        private boolean checkMegamorphic(long missesNow) {
+            if (missesNow >= MEGAMORPHIC_MISS_THRESHOLD && missesNow * 2L > (cacheHits + missesNow)) {
+                cacheState = STATE_MEGAMORPHIC;
+                monoEntry = null;
+                polyTable = null;
+                return true;
+            }
+            return false;
+        }
+
+        private synchronized void storeEntry(BinderEntry fresh, int rawHash) {
+            if (cacheState == STATE_MEGAMORPHIC) return;
+            if (cacheState == STATE_MONO) {
+                BinderEntry cur = monoEntry;
+                if (cur == null) {
+                    monoEntry = fresh;
+                    return;
+                }
+                // Promote mono -> 2-way set-associative poly table (32 slots)
+                BinderEntry[] tbl = new BinderEntry[POLY_CAPACITY];
+                int prevHash = cur.kMulti == null ? cur.k0.hashCode() : hashArray(cur.kMulti);
+                insertPoly(tbl, prevHash, cur);
+                insertPoly(tbl, rawHash, fresh);
+                polyTable = tbl;
+                monoEntry = null;
+                cacheState = STATE_POLY;
+                return;
+            }
+            BinderEntry[] tbl = polyTable;
+            if (tbl != null) {
+                insertPoly(tbl, rawHash, fresh);
+            }
+        }
+
+        private static void insertPoly(BinderEntry[] tbl, int rawHash, BinderEntry entry) {
+            int base = mixSet(rawHash) << 1;
+            BinderEntry w0 = tbl[base];
+            if (w0 == null || sameKey(w0, entry)) {
+                tbl[base] = entry;
+                return;
+            }
+            tbl[base + 1] = w0;
+            tbl[base] = entry;
+        }
+
+        private static boolean sameKey(BinderEntry a, BinderEntry b) {
+            if (!Objects.equals(a.permKey, b.permKey)) return false;
+            if (a.kMulti == null && b.kMulti == null) {
+                return Objects.equals(a.k0, b.k0);
+            }
+            return a.kMulti != null && b.kMulti != null && java.util.Arrays.equals(a.kMulti, b.kMulti);
+        }
+
+        private static int hashArray(Object[] keys) {
+            int h = 1;
+            for (int i = 0; i < keys.length; i++) {
+                h = 31 * h + keys[i].hashCode();
+            }
+            return h;
+        }
+
+        private static int mixSet(int h) {
+            h ^= (h >>> 16);
+            h *= 0x85ebca6b;
+            h ^= (h >>> 13);
+            return h & POLY_SET_MASK;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof SubTemplateArgBinder<?> that)) return false;
+            return rangeStart == that.rangeStart
+                    && rangeEnd == that.rangeEnd
+                    && disallowSpacesInValues == that.disallowSpacesInValues
+                    && Objects.equals(argName, that.argName)
+                    && Objects.equals(argumentType, that.argumentType)
+                    && Objects.equals(subTemplate, that.subTemplate);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(argName, rangeStart, rangeEnd, argumentType, subTemplate, disallowSpacesInValues);
+        }
+
+        @Override
+        public String toString() {
+            return "SubTemplateArgBinder[argName=" + argName
+                    + ", rangeStart=" + rangeStart
+                    + ", rangeEnd=" + rangeEnd
+                    + ", argumentType=" + argumentType
+                    + ", subTemplate=" + subTemplate
+                    + ", disallowSpacesInValues=" + disallowSpacesInValues + "]";
         }
     }
 

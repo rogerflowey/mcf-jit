@@ -1116,6 +1116,14 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
     }
 
     @Override
+    public Object safeCachedArgValue(Object parsed) {
+        if (parsed instanceof Tag t) {
+            return t.copy();
+        }
+        return parsed;
+    }
+
+    @Override
     public String stringifyVanillaTag(Object nbtTag) {
         return NbtRuntimeOps.stringifyMacroArg(nbtTag);
     }
