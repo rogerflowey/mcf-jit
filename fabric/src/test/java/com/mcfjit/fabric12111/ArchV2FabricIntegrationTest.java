@@ -695,4 +695,193 @@ class ArchV2FabricIntegrationTest {
         assertFalse(mgrB.isClosed());
         assertTrue(mgrB.isEnabled());
     }
+
+    // =========================================================================
+    // 7. v0.4.0-alpha.2 Perf Regression Fixes (Fix 1A, 1B, 2, 3, 5A)
+    // =========================================================================
+
+    @Test
+    void fineGrainedScoreboardDeoptSkipsUnusedObjectivesAndSelectivelyInvalidatesAffectedSlot() {
+        MinecraftServer srv = newStubServer();
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+
+        ResourceId fnUsed = ResourceId.parse("demo:uses_alpha");
+        ResourceId fnOther = ResourceId.parse("demo:uses_beta");
+        var parser = new com.mcfjit.ir.parser.McFunctionParser();
+        IrPack pack = IrPack.builder()
+                .objectiveKind("alpha", ObjectiveKind.DUMMY)
+                .objectiveKind("beta", ObjectiveKind.DUMMY)
+                .addFunction(parser.parseFunction(fnUsed, "scoreboard players set #a alpha 1",
+                        Map.of("alpha", ObjectiveKind.DUMMY, "beta", ObjectiveKind.DUMMY)))
+                .addFunction(parser.parseFunction(fnOther, "scoreboard players set #b beta 2",
+                        Map.of("alpha", ObjectiveKind.DUMMY, "beta", ObjectiveKind.DUMMY)))
+                .build();
+        mgr.runtime().reload(
+                com.mcfjit.runtime.LazyFunctionProvider.fromStaticPack(pack),
+                (id, isMacro, st, lv, ex, x, y, z, yaw, pitch, flags, dim, args) -> {}
+        );
+        mgr.runtime().compileNow(fnUsed, false);
+        mgr.runtime().compileNow(fnOther, false);
+
+        // Removing/adding an unused objective MUST cause 0 deopts!
+        ServerJitManager.invalidateScoreboardAssumptions(srv, "completely_unused_obj");
+        assertEquals(0, mgr.assumptionInvalidationCount());
+        assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, mgr.runtime().tierOf(fnUsed, false));
+        assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, mgr.runtime().tierOf(fnOther, false));
+
+        // Removing 'alpha' MUST selectively deopt ONLY fnUsed while leaving fnOther compiled!
+        ServerJitManager.invalidateScoreboardAssumptions(srv, "alpha");
+        assertEquals(1, mgr.assumptionInvalidationCount());
+        assertEquals(TieredCallSiteRuntime.Tier.TIER_0_FALLBACK, mgr.runtime().tierOf(fnUsed, false));
+        assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, mgr.runtime().tierOf(fnOther, false));
+    }
+
+    @Test
+    void closureCompileCostRoutesFunctionsWithSubCallsToAsyncCompilation() {
+        List<String> tinyLeaf = List.of("scoreboard players set #a x 1");
+        List<String> tinyCaller = List.of("execute as @a run function demo:player_tick");
+
+        int leafCost = Mc121FunctionLifter.estimateClosureCompileCost(null, tinyLeaf);
+        int callerCost = Mc121FunctionLifter.estimateClosureCompileCost(null, tinyCaller);
+
+        assertEquals(1, leafCost);
+        assertTrue(leafCost <= ServerJitManager.DEFAULT_ASYNC_COMPILE_OP_THRESHOLD);
+        assertTrue(callerCost > ServerJitManager.DEFAULT_ASYNC_COMPILE_OP_THRESHOLD,
+                "Functions calling sub-functions MUST exceed async compile threshold so closure lifting runs off Server thread");
+    }
+
+    @Test
+    void invokeTemplateActionPerSiteInlineCacheHitsAndRecordsMacroFastDispatches() {
+        MinecraftServer srv = newStubServer();
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+
+        AtomicReference<String> lastArg = new AtomicReference<>();
+        AtomicInteger customCalls = new AtomicInteger();
+        AtomicReference<CommandSourceStack> capturedSrc = new AtomicReference<>();
+        CommandDispatcher<CommandSourceStack> dispatcher = buildMiniCommandDispatcher(lastArg, customCalls, capturedSrc);
+
+        FabricAuditFixesRegressionTest.UnloadedGuardServerLevel level =
+                alloc(FabricAuditFixesRegressionTest.UnloadedGuardServerLevel.class);
+        level.stubServer = srv;
+        CommandSourceStack baseSrc = makeSource(level, srv, CommandSource.NULL, true);
+
+        TemplateContextChain<CommandSourceStack> tplChain = new TemplateCommandParser()
+                .parse(dispatcher, "mymod_ping $(val) $(lbl)", baseSrc, new Mc121ArgUnpacker())
+                .orElseThrow();
+        VanillaCommandPayload tplPayload = VanillaCommandPayload.forTemplate(tplChain, "mymod_ping $(val) $(lbl)");
+        Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(tplPayload);
+
+        FabricAuditFixesRegressionTest.TestExecutionContext sharedCtx =
+                new FabricAuditFixesRegressionTest.TestExecutionContext(500, 100);
+        JitExecState state = new JitExecState();
+        state.reset(500, 100, false);
+        state.baseSource = baseSrc;
+        state.executionContext = sharedCtx;
+        state.runtimeHost = mgr;
+        state.matLevel = level;
+        state.matDimension = "minecraft:overworld";
+
+        long fastBefore = mgr.macroTemplateFastDispatches();
+        for (int i = 0; i < 5; i++) {
+            CommandDispatchRuntimeOps.invokeTemplateAction(
+                    state, level, linked, false, new Object[]{42, "hit"}, List.of("val", "lbl"));
+            assertTrue(state.lastSuccess);
+            assertEquals(42, state.lastResult);
+            assertEquals("42:hit", lastArg.get());
+        }
+        assertEquals(5, customCalls.get());
+        assertEquals(fastBefore + 5, mgr.macroTemplateFastDispatches(),
+                "Cached per-site template dispatches MUST increment macroTemplateFastDispatches()");
+    }
+
+    @Test
+    void scoreSlotCacheUsesO1SlotGenTaggingAndScrubsRefsOnEpochBump() {
+        MinecraftServer srv = newStubServer();
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+        ServerScoreboard sb = new ServerScoreboard(srv);
+        Objective obj = sb.addObjective("pts", ObjectiveCriteria.DUMMY, Component.literal("pts"),
+                ObjectiveCriteria.RenderType.INTEGER, false, null);
+        net.minecraft.world.scores.Score sc = new net.minecraft.world.scores.Score();
+        net.minecraft.world.scores.ScoreHolder holder = net.minecraft.world.scores.ScoreHolder.forNameOnly("#p");
+
+        ServerRuntimeCaches.ScoreSlotCache cache = mgr.caches().scoreCache();
+        cache.ensureValid(sb, 1L);
+        cache.put("#p", "pts", holder, obj, sc, false);
+        int slotIdx = cache.findSlot("#p", "pts");
+        assertTrue(slotIdx >= 0);
+        assertSame(obj, cache.getObjectiveFast(sb, "pts"));
+
+        // Same-scoreboard gen bump invalidates logical lookups in O(1) WITHOUT zeroing the backing array!
+        cache.ensureValid(sb, 2L);
+        assertEquals(-1, cache.findSlot("#p", "pts"), "Stale slotGen entry MUST miss after gen bump");
+        assertNotNull(cache.scores[slotIdx], "O(1) gen bump must NOT run full Arrays.fill on every entity death");
+
+        // Re-populating at gen=2 works cleanly
+        cache.put("#p", "pts", holder, obj, sc, false);
+        assertEquals(slotIdx, cache.findSlot("#p", "pts"));
+
+        // cacheEpoch bump (clearScoreCache / objective removal / reload) MUST scrub all strong refs!
+        mgr.caches().clearScoreCache();
+        assertNull(cache.scores[slotIdx]);
+        assertNull(cache.holderStrs[slotIdx]);
+        assertNull(cache.objectives[slotIdx]);
+    }
+
+    private static final class StubReloadableServer extends DedicatedServer {
+        StubReloadableServer() {
+            //? if >=1.21.9 {
+            super(null, null, null, null, null, null, null);
+            //? } else {
+            //super(null, null, null, null, null, null, null, null);
+            //? }
+        }
+        @Override
+        public net.minecraft.server.ReloadableServerRegistries.Holder reloadableRegistries() {
+            return new net.minecraft.server.ReloadableServerRegistries.Holder(
+                    net.minecraft.core.RegistryAccess.EMPTY);
+        }
+    }
+
+    @Test
+    void evalDecodedPredicateSkipsPushVisitedElementHashCodeForLeafWhileCyclicNamedPredicateStillTracksVisited() {
+        MinecraftServer regServer = alloc(StubReloadableServer.class);
+        serversToClean.add(regServer);
+        FabricAuditFixesRegressionTest.UnloadedGuardServerLevel level =
+                alloc(FabricAuditFixesRegressionTest.UnloadedGuardServerLevel.class);
+        level.stubServer = regServer;
+
+        AtomicInteger hashCodeCalls = new AtomicInteger(0);
+        LootItemCondition spyLeaf = (LootItemCondition) java.lang.reflect.Proxy.newProxyInstance(
+                LootItemCondition.class.getClassLoader(),
+                new Class<?>[]{LootItemCondition.class},
+                (proxy, method, args) -> {
+                    if ("hashCode".equals(method.getName())) {
+                        hashCodeCalls.incrementAndGet();
+                        return 12345;
+                    }
+                    if ("test".equals(method.getName())) {
+                        return Boolean.TRUE;
+                    }
+                    if ("equals".equals(method.getName())) {
+                        return proxy == args[0];
+                    }
+                    return null;
+                });
+
+        JitExecState st = new JitExecState();
+        assertTrue(PredicateRuntimeBridge.evalDecodedPredicate(
+                st, level, null, 0, 64, 0, "minecraft:overworld", spyLeaf));
+        assertEquals(0, hashCodeCalls.get(),
+                "evalDecodedPredicate MUST NOT call LootContext.pushVisitedElement (which invokes expensive EntityPredicate.hashCode())");
+
+        // Standard Vanilla leaves are classified non-recursive, while composites / custom conditions stay tracked!
+        assertTrue(PredicateRuntimeBridge.isNonRecursiveLeaf(new WeatherCheck(Optional.of(true), Optional.empty())));
+        assertTrue(PredicateRuntimeBridge.isNonRecursiveLeaf(LootItemRandomChanceCondition.randomChance(0.5f).build()));
+        LootItemCondition composite = AllOfCondition.allOf(
+                () -> new WeatherCheck(Optional.of(true), Optional.empty())).build();
+        assertFalse(PredicateRuntimeBridge.isNonRecursiveLeaf(composite),
+                "Composite conditions may contain ConditionReference and MUST remain visited-tracked in evalPredicateById");
+        assertFalse(PredicateRuntimeBridge.isNonRecursiveLeaf(spyLeaf),
+                "Unknown/custom LootItemCondition subclasses must conservatively remain visited-tracked in evalPredicateById");
+    }
 }

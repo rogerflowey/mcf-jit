@@ -255,7 +255,9 @@ public final class BrigadierToIrLifter {
                 allOps.addAll(r.ops());
             } else if (entry instanceof FunctionEntry.DynamicMacroLine<S> dl) {
                 hasMacro = true;
-                hasDynamicOnlyLine = true;
+                if (isTopLevelDynamicControlFlow(dl.rawText())) {
+                    hasDynamicOnlyLine = true;
+                }
                 rawLines.add(dl.rawText().startsWith("$") ? dl.rawText() : ("$" + dl.rawText()));
                 for (String v : dl.lineVars()) {
                     paramTypes.put(v, MacroParamSchema.MacroParamType.ANY);
@@ -286,6 +288,31 @@ public final class BrigadierToIrLifter {
                 "data/" + id.namespace() + "/function/" + id.path() + ".mcfunction",
                 hasMacro ? rawLines : List.of()
         );
+    }
+
+    /**
+     * Matches {@code McFunctionParser#isTopLevelDynamicControlFlow}: only dynamic command heads
+     * ({@code $(cmd) ...}) or dynamic {@code execute $(...) ...} subcommands without structured ops
+     * classify as {@link FunctionKind#DYNAMIC_MACRO}. Normal parameterized commands (e.g.
+     * {@code $item ...}, {@code $function ...}, {@code $data ...}) compile as {@link FunctionKind#STRUCTURED_MACRO}
+     * and benefit from the 32-entry per-site {@code MacroSiteCache}.
+     */
+    private static boolean isTopLevelDynamicControlFlow(String rawLine) {
+        if (rawLine == null) return true;
+        String s = rawLine.trim();
+        if (s.startsWith("$")) s = s.substring(1).trim();
+        if (s.startsWith("/")) s = s.substring(1).trim();
+        if (s.isEmpty()) return true;
+        int sp1 = s.indexOf(' ');
+        String head = sp1 < 0 ? s : s.substring(0, sp1);
+        if (head.contains("$(")) return true;
+        if ("execute".equals(head) && sp1 >= 0) {
+            String rest = s.substring(sp1 + 1).trim();
+            int sp2 = rest.indexOf(' ');
+            String second = sp2 < 0 ? rest : rest.substring(0, sp2);
+            return second.contains("$(");
+        }
+        return false;
     }
 
     // ---- Uniform Stage View (Unifies Plain CommandContext & Macro TemplateStage) ----

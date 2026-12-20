@@ -60,11 +60,14 @@ public final class ScoreRuntimeOps {
 
         private static final int OBJ_CAP = 256;
         private static final int OBJ_MASK = OBJ_CAP - 1;
+        private static final int GEN_BUMPS_BEFORE_SCRUB = 2048;
 
         long epoch = 0L;
         ServerScoreboard lastSb;
-        long lastGen = -1L;
+        long lastGen = Long.MIN_VALUE;
+        int genBumpsSinceScrub = 0;
 
+        final long[] slotGen = new long[CAP];
         final String[] holderStrs = new String[CAP];
         final String[] objStrs = new String[CAP];
         final ScoreHolder[] holders = new ScoreHolder[CAP];
@@ -73,16 +76,32 @@ public final class ScoreRuntimeOps {
         final boolean[] tracked = new boolean[CAP];
         final boolean[] readOnly = new boolean[CAP];
 
+        final long[] objSlotGen = new long[OBJ_CAP];
         final String[] objCacheNames = new String[OBJ_CAP];
         final Objective[] objCacheVals = new Objective[OBJ_CAP];
 
+        ScoreSlotCache() {
+            Arrays.fill(slotGen, Long.MIN_VALUE);
+            Arrays.fill(objSlotGen, Long.MIN_VALUE);
+        }
+
         void ensureValid(ServerScoreboard sb, long gen) {
             long ep = CACHE_EPOCH;
-            if (this.epoch != ep || this.lastSb != sb || this.lastGen != gen) {
-                // Scrub ALL reference arrays (not only scores/objCacheVals!) to prevent stale ref retention
+            if (this.epoch != ep || this.lastSb != sb) {
+                // Scrub ALL reference arrays when switching scoreboard or cache epoch (reload / objective removal)
                 clearAll();
                 this.epoch = ep;
                 this.lastSb = sb;
+                this.lastGen = gen;
+                return;
+            }
+            if (this.lastGen != gen) {
+                // O(1) generation bump: avoids zeroing 330 KB of arrays on every entity death / score reset!
+                if (++this.genBumpsSinceScrub >= GEN_BUMPS_BEFORE_SCRUB || gen == Long.MIN_VALUE) {
+                    clearAll();
+                    this.epoch = ep;
+                    this.lastSb = sb;
+                }
                 this.lastGen = gen;
             }
         }
@@ -95,31 +114,39 @@ public final class ScoreRuntimeOps {
             Arrays.fill(scores, null);
             Arrays.fill(objCacheNames, null);
             Arrays.fill(objCacheVals, null);
+            Arrays.fill(slotGen, Long.MIN_VALUE);
+            Arrays.fill(objSlotGen, Long.MIN_VALUE);
+            this.genBumpsSinceScrub = 0;
             this.lastSb = null;
-            this.lastGen = -1L;
+            this.lastGen = Long.MIN_VALUE;
             this.epoch = 0L;
         }
 
         Objective getObjectiveFast(ServerScoreboard sb, String objName) {
             int idx = mix(objName.hashCode()) & OBJ_MASK;
-            Objective cached = objCacheVals[idx];
-            if (cached != null) {
-                String k = objCacheNames[idx];
-                if (k == objName || k.equals(objName)) return cached;
+            long curGen = this.lastGen;
+            if (objSlotGen[idx] == curGen) {
+                Objective cached = objCacheVals[idx];
+                if (cached != null) {
+                    String k = objCacheNames[idx];
+                    if (k == objName || k.equals(objName)) return cached;
+                }
             }
             Objective obj = sb.getObjective(objName);
             if (obj != null) {
                 objCacheNames[idx] = objName;
                 objCacheVals[idx] = obj;
+                objSlotGen[idx] = curGen;
             }
             return obj;
         }
 
         int findSlot(String holder, String obj) {
             int base = mix(holder.hashCode() * 31 + obj.hashCode());
+            long curGen = this.lastGen;
             for (int p = 0; p < MAX_PROBE; p++) {
                 int idx = (base + p) & MASK;
-                if (scores[idx] == null) return -1;
+                if (slotGen[idx] != curGen || scores[idx] == null) return -1;
                 String hs = holderStrs[idx];
                 String os = objStrs[idx];
                 if ((hs == holder || hs.equals(holder)) && (os == obj || os.equals(obj))) {
@@ -132,10 +159,10 @@ public final class ScoreRuntimeOps {
         void put(String holderStr, String objStr, ScoreHolder holder, Objective obj, Score score, boolean isTracked) {
             int base = mix(holderStr.hashCode() * 31 + objStr.hashCode());
             int target = base & MASK;
+            long curGen = this.lastGen;
             for (int p = 0; p < MAX_PROBE; p++) {
                 int idx = (base + p) & MASK;
-                Score existing = scores[idx];
-                if (existing == null) {
+                if (slotGen[idx] != curGen || scores[idx] == null) {
                     target = idx;
                     break;
                 }
@@ -153,6 +180,7 @@ public final class ScoreRuntimeOps {
             scores[target] = score;
             tracked[target] = isTracked;
             readOnly[target] = obj.getCriteria().isReadOnly();
+            slotGen[target] = curGen;
         }
 
         private static int mix(int h) {

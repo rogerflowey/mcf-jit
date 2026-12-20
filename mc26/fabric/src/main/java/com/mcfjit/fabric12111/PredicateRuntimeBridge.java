@@ -41,7 +41,24 @@ import net.minecraft.world.level.storage.loot.LootContext;
 import net.minecraft.world.level.storage.loot.LootParams;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParams;
+import net.minecraft.world.level.storage.loot.predicates.DamageSourceCondition;
+import net.minecraft.world.level.storage.loot.predicates.EnchantmentActiveCheck;
+import net.minecraft.world.level.storage.loot.predicates.EntityHasScoreCondition;
+import net.minecraft.world.level.storage.loot.predicates.LocationCheck;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
+import net.minecraft.world.level.storage.loot.predicates.LootItemEntityPropertyCondition;
+import net.minecraft.world.level.storage.loot.predicates.LootItemKilledByPlayerCondition;
+import net.minecraft.world.level.storage.loot.predicates.LootItemRandomChanceCondition;
+import net.minecraft.world.level.storage.loot.predicates.MatchTool;
+import net.minecraft.world.level.storage.loot.predicates.TimeCheck;
+import net.minecraft.world.level.storage.loot.predicates.WeatherCheck;
+//? if >=26.3 {
+import net.minecraft.world.level.storage.loot.predicates.IntValueCheck;
+import net.minecraft.world.level.storage.loot.predicates.MatchBlock;
+//? } else {
+//import net.minecraft.world.level.storage.loot.predicates.LootItemBlockStatePropertyCondition;
+//import net.minecraft.world.level.storage.loot.predicates.ValueCheckCondition;
+//? }
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
@@ -274,7 +291,9 @@ public final class PredicateRuntimeBridge {
                 .withParameter(LootContextParams.ORIGIN, entity.position())
                 .create(LootContextParamSets.SELECTOR);
         LootContext ctx = new LootContext.Builder(params).create(Optional.empty());
-        ctx.pushVisitedElement(LootContext.createVisitedEntry(cond));
+        if (!isNonRecursiveLeaf(cond)) {
+            ctx.pushVisitedElement(LootContext.createVisitedEntry(cond));
+        }
         return filter.negated() != cond.test(ctx);
     }
 
@@ -678,7 +697,7 @@ public final class PredicateRuntimeBridge {
             return false;
         }
         ServerLevel actualLevel = BlockRuntimeOps.resolveLevelForDim(level, dim);
-        return evalLootCondition(actualLevel, exec, x, y, z, cond);
+        return evalLootCondition(actualLevel, exec, x, y, z, cond, false);
     }
 
     public static boolean evalPredicateById(
@@ -703,7 +722,11 @@ public final class PredicateRuntimeBridge {
                 caches.namedPredCache.computeIfAbsent(predId, id -> lookupNamedPredicate(level, id));
         if (opt.isEmpty()) return false;
         LootItemCondition cond = opt.get().value();
+        boolean trackVisited = !isNonRecursiveLeaf(cond);
         if (state != null && state.lootContext instanceof LootContext passthrough) {
+            if (!trackVisited) {
+                return cond.test(passthrough);
+            }
             LootContext.VisitedEntry<?> entry = LootContext.createVisitedEntry(cond);
             if (passthrough.pushVisitedElement(entry)) {
                 try {
@@ -714,7 +737,7 @@ public final class PredicateRuntimeBridge {
             }
             return false;
         }
-        return evalLootCondition(level, exec, x, y, z, cond);
+        return evalLootCondition(level, exec, x, y, z, cond, trackVisited);
     }
 
     private static Optional<Holder.Reference<LootItemCondition>> lookupNamedPredicate(ServerLevel level, ResourceId id) {
@@ -766,7 +789,7 @@ public final class PredicateRuntimeBridge {
             if (state != null && state.lootContext instanceof LootContext passthrough) {
                 return cond.test(passthrough);
             }
-            return evalLootCondition(level, exec, x, y, z, cond);
+            return evalLootCondition(level, exec, x, y, z, cond, false);
         }
         return (predRefOrStr instanceof String leafJson)
                 && evalPredicateInline(state, level, exec, x, y, z, leafJson);
@@ -785,11 +808,32 @@ public final class PredicateRuntimeBridge {
         if (state != null && state.lootContext instanceof LootContext passthrough) {
             return opt.get().test(passthrough);
         }
-        return evalLootCondition(level, exec, x, y, z, opt.get());
+        return evalLootCondition(level, exec, x, y, z, opt.get(), false);
+    }
+
+    static boolean isNonRecursiveLeaf(LootItemCondition cond) {
+        return cond instanceof LootItemEntityPropertyCondition
+                || cond instanceof LocationCheck
+                || cond instanceof WeatherCheck
+                || cond instanceof TimeCheck
+                || cond instanceof LootItemRandomChanceCondition
+                || cond instanceof EntityHasScoreCondition
+                || cond instanceof DamageSourceCondition
+                || cond instanceof MatchTool
+                || cond instanceof LootItemKilledByPlayerCondition
+                || cond instanceof EnchantmentActiveCheck
+                //? if >=26.3 {
+                || cond instanceof MatchBlock
+                || cond instanceof IntValueCheck;
+                //? } else {
+                //|| cond instanceof LootItemBlockStatePropertyCondition
+                //|| cond instanceof ValueCheckCondition;
+                //? }
     }
 
     private static boolean evalLootCondition(
-            ServerLevel level, Entity exec, double x, double y, double z, LootItemCondition cond
+            ServerLevel level, Entity exec, double x, double y, double z,
+            LootItemCondition cond, boolean trackVisited
     ) {
         LootParams params = new LootParams.Builder(level)
                 .withParameter(LootContextParams.ORIGIN, new Vec3(x, y, z))
@@ -800,7 +844,9 @@ public final class PredicateRuntimeBridge {
                 //.create(LootContextParamSets.COMMAND);
                 //? }
         LootContext ctx = new LootContext.Builder(params).create(Optional.empty());
-        ctx.pushVisitedElement(LootContext.createVisitedEntry(cond));
+        if (trackVisited) {
+            ctx.pushVisitedElement(LootContext.createVisitedEntry(cond));
+        }
         return cond.test(ctx);
     }
 

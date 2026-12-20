@@ -86,14 +86,14 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
     private void mcfjit$onObjectiveAdded(Objective objective, CallbackInfo ci) {
         this.mcfjit$generation++;
         if (objective != null && objective.getCriteria() != ObjectiveCriteria.DUMMY) {
-            ServerJitManager.invalidateScoreboardAssumptions(this.server);
+            ServerJitManager.invalidateScoreboardAssumptions(this.server, objective.getName());
         }
     }
 
     @Inject(method = "onObjectiveRemoved", at = @At("HEAD"))
     private void mcfjit$onObjectiveRemoved(Objective objective, CallbackInfo ci) {
         this.mcfjit$generation++;
-        ServerJitManager.invalidateScoreboardAssumptions(this.server);
+        ServerJitManager.invalidateScoreboardAssumptions(this.server, objective != null ? objective.getName() : null);
     }
 
     @Inject(method = "startTrackingObjective", at = @At("HEAD"))

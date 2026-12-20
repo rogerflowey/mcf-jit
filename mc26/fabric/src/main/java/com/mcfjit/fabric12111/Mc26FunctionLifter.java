@@ -410,6 +410,9 @@ public final class Mc26FunctionLifter {
         }
     }
 
+    /** Penalty added to estimated op count when a function invokes sub-functions (triggering closure lifting). */
+    static final int CLOSURE_CALL_COST_PENALTY = 256;
+
     /** Estimates entry/line count without parsing for {@code LazyFunctionProvider.estimateOpCount}. */
     public static int estimateEntryCount(@Nullable CommandFunction<?> fn, @Nullable List<String> fallbackLines) {
         if (fn instanceof PlainTextFunction<?> ptf) {
@@ -420,6 +423,70 @@ public final class Mc26FunctionLifter {
             if (entries != null) return entries.size();
         }
         return fallbackLines != null ? fallbackLines.size() : -1;
+    }
+
+    /**
+     * Estimates compilation cost including closure expansion so root functions invoking sub-functions
+     * compile asynchronously off {@code Server thread}.
+     */
+    public static int estimateClosureCompileCost(@Nullable CommandFunction<?> fn, @Nullable List<String> fallbackLines) {
+        int entries = estimateEntryCount(fn, fallbackLines);
+        if (entries <= 0) {
+            return entries;
+        }
+        if (hasSubFunctionCall(fn, fallbackLines)) {
+            return entries + CLOSURE_CALL_COST_PENALTY;
+        }
+        return entries;
+    }
+
+    private static boolean hasSubFunctionCall(@Nullable CommandFunction<?> fn, @Nullable List<String> fallbackLines) {
+        if (fn instanceof PlainTextFunction<?> ptf) {
+            List<?> list = ptf.entries();
+            int lim = Math.min(list.size(), 32);
+            for (int i = 0; i < lim; i++) {
+                String input = extractCommandInput(list.get(i));
+                if (lineContainsFunctionCall(input)) return true;
+            }
+            return false;
+        }
+        if (fn instanceof MacroFunction<?> mf) {
+            List<?> list = extractMacroEntries(mf);
+            if (list != null) {
+                int lim = Math.min(list.size(), 32);
+                for (int i = 0; i < lim; i++) {
+                    Object entry = list.get(i);
+                    UnboundEntryAction<?> plain = extractPlainEntryAction(entry);
+                    if (plain != null) {
+                        if (lineContainsFunctionCall(extractCommandInput(plain))) return true;
+                    } else {
+                        StringTemplate st = extractMacroEntryTemplate(entry);
+                        if (st != null) {
+                            for (String seg : st.segments()) {
+                                if (lineContainsFunctionCall(seg)) return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+        if (fallbackLines != null) {
+            int lim = Math.min(fallbackLines.size(), 32);
+            for (int i = 0; i < lim; i++) {
+                if (lineContainsFunctionCall(fallbackLines.get(i))) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean lineContainsFunctionCall(@Nullable String line) {
+        if (line == null || line.isEmpty()) return false;
+        return line.startsWith("function ")
+                || line.startsWith("/function ")
+                || line.startsWith("$function ")
+                || line.contains(" function ")
+                || line.contains(" run function ");
     }
 
     // ---- BuildContexts & MacroFunction Entry Extractors (Mixin + Headless Test Fallback) ----

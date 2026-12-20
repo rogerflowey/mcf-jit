@@ -1,6 +1,7 @@
 package com.mcfjit.ir.model;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -595,5 +596,154 @@ public final class IrTraversal {
             }
         }
         return fn.apply(mapped == null ? region : new Region(mapped));
+    }
+
+    // ---- Fine-Grained Scoreboard Dummy-Objective Assumption Collector ----
+
+    /**
+     * Collects every scoreboard objective name that {@code pack} may rely upon as
+     * {@link ObjectiveKind#DUMMY} during lifting, optimization, or codegen (fine-grained deopt).
+     */
+    public static Set<String> collectAssumedDummyObjectives(IrPack pack) {
+        if (pack == null) return Set.of();
+        Set<String> out = new HashSet<>();
+        for (IrFunction fn : pack.functions().values()) {
+            collectAssumedDummyObjectivesInto(fn, pack, out);
+        }
+        return out.isEmpty() ? Set.of() : Set.copyOf(out);
+    }
+
+    /**
+     * Collects every scoreboard objective name assumed to be {@link ObjectiveKind#DUMMY} by
+     * {@code rootFnId} and its statically reachable call-graph closure inside {@code pack}.
+     */
+    public static Set<String> collectAssumedDummyObjectives(IrPack pack, ResourceId rootFnId) {
+        if (pack == null || rootFnId == null) return Set.of();
+        IrFunction root = pack.function(rootFnId);
+        if (root == null) return Set.of();
+        Set<String> out = new HashSet<>();
+        Set<ResourceId> visited = new HashSet<>();
+        java.util.ArrayDeque<IrFunction> queue = new java.util.ArrayDeque<>();
+        visited.add(rootFnId);
+        queue.add(root);
+        while (!queue.isEmpty()) {
+            IrFunction fn = queue.poll();
+            collectAssumedDummyObjectivesInto(fn, pack, out);
+            forEachOp(fn.body(), op -> {
+                if (op instanceof IrOp.Call call) {
+                    enqueueCallee(call.target(), pack, visited, queue);
+                } else if (op instanceof IrOp.Intrinsic intr
+                        && intr.desc() == OpRegistry.CALL_FUNCTION_PRED
+                        && !intr.args().isEmpty()
+                        && intr.args().get(0) instanceof Expr.Const con
+                        && con.value() instanceof Callee callee) {
+                    enqueueCallee(callee, pack, visited, queue);
+                }
+            });
+        }
+        return out.isEmpty() ? Set.of() : Set.copyOf(out);
+    }
+
+    private static void enqueueCallee(
+            Callee callee, IrPack pack, Set<ResourceId> visited, java.util.ArrayDeque<IrFunction> queue
+    ) {
+        switch (callee) {
+            case Callee.Direct d -> enqueueFn(d.target(), pack, visited, queue);
+            case Callee.ParamMacro pm -> enqueueFn(pm.target(), pack, visited, queue);
+            case Callee.DynamicMacro dm -> enqueueFn(dm.target(), pack, visited, queue);
+            case Callee.Tag t -> {
+                for (ResourceId m : pack.tagTargets(t.tagId())) enqueueFn(m, pack, visited, queue);
+            }
+            case Callee.TagMacro tm -> {
+                for (ResourceId m : pack.tagTargets(tm.tagId())) enqueueFn(m, pack, visited, queue);
+            }
+        }
+    }
+
+    private static void enqueueFn(
+            ResourceId id, IrPack pack, Set<ResourceId> visited, java.util.ArrayDeque<IrFunction> queue
+    ) {
+        if (id != null && visited.add(id)) {
+            IrFunction dep = pack.function(id);
+            if (dep != null) queue.add(dep);
+        }
+    }
+
+    /**
+     * Collects every scoreboard objective name that {@code fn} assumes to be {@link ObjectiveKind#DUMMY}.
+     */
+    public static Set<String> collectAssumedDummyObjectives(IrFunction fn, IrPack packOrNull) {
+        if (fn == null) return Set.of();
+        Set<String> out = new HashSet<>();
+        collectAssumedDummyObjectivesInto(fn, packOrNull, out);
+        return out.isEmpty() ? Set.of() : Set.copyOf(out);
+    }
+
+    private static void collectAssumedDummyObjectivesInto(IrFunction fn, IrPack pack, Set<String> out) {
+        if (fn == null || fn.body() == null) return;
+        forEachOp(fn.body(), op -> {
+            forEachStateLocInOp(op, loc -> {
+                if (loc instanceof StateLoc.Score sc) {
+                    recordScoreSlotDummy(sc.slot(), pack, out);
+                }
+            });
+            if (op instanceof IrOp.ForEachEntity fe && fe.selector() != null) {
+                recordSelectorScoreDummies(fe.selector(), pack, out);
+            }
+            forEachExprInOp(op, expr -> {
+                if (expr instanceof Expr.Const con) {
+                    Object v = con.value();
+                    if (v instanceof ScoreSlot slot) {
+                        recordScoreSlotDummy(slot, pack, out);
+                    } else if (v instanceof SelectorPlan sel) {
+                        recordSelectorScoreDummies(sel, pack, out);
+                    } else if (v instanceof EntityRef.SingleSelector ss && ss.selector() != null) {
+                        recordSelectorScoreDummies(ss.selector(), pack, out);
+                    } else if (v instanceof ScoreHolder.Selected shs && shs.selector() != null) {
+                        recordSelectorScoreDummies(shs.selector(), pack, out);
+                    }
+                } else if (expr instanceof Expr.Query q) {
+                    OpDesc d = q.desc();
+                    if (d == OpRegistry.SCORE_MATCHES_CHECK) {
+                        recordStringArgObj(q.args(), 1, pack, out);
+                    } else if (d == OpRegistry.SCORE_COMPARE_CHECK) {
+                        recordStringArgObj(q.args(), 1, pack, out);
+                        recordStringArgObj(q.args(), 4, pack, out);
+                    }
+                }
+            });
+            if (op instanceof IrOp.Intrinsic intr) {
+                OpDesc d = intr.desc();
+                if (d == OpRegistry.SCORE_RESET_ALL) {
+                    recordStringArgObj(intr.args(), 1, pack, out);
+                }
+            }
+        });
+    }
+
+    private static void recordScoreSlotDummy(ScoreSlot slot, IrPack pack, Set<String> out) {
+        if (slot == null || slot.objective() == null) return;
+        if (slot.isDummy() || (pack != null && pack.isDummyObjective(slot.objective()))) {
+            out.add(slot.objective());
+        }
+    }
+
+    private static void recordSelectorScoreDummies(SelectorPlan sel, IrPack pack, Set<String> out) {
+        if (sel == null || sel.scoreFilters().isEmpty()) return;
+        for (String obj : sel.scoreFilters().keySet()) {
+            if (obj != null && (pack == null || pack.isDummyObjective(obj))) {
+                out.add(obj);
+            }
+        }
+    }
+
+    private static void recordStringArgObj(List<Expr> args, int argIdx, IrPack pack, Set<String> out) {
+        if (argIdx < args.size()
+                && args.get(argIdx) instanceof Expr.Const con
+                && con.value() instanceof String obj
+                && !obj.isEmpty()
+                && (pack == null || pack.isDummyObjective(obj))) {
+            out.add(obj);
+        }
     }
 }

@@ -83,8 +83,11 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     /** Invocations before a function promotes from Vanilla Tier-0 to JIT Tier-1 bytecode. */
     public static final int T1_THRESHOLD = RuntimeConfig.DEFAULT_TIER1_THRESHOLD;
 
-    /** Functions larger than this op/entry threshold compile asynchronously on the daemon compiler thread. */
-    public static final int DEFAULT_ASYNC_COMPILE_OP_THRESHOLD = 250;
+    /**
+     * Functions larger than this op/entry threshold (or any function invoking sub-functions, which adds
+     * {@link Mc26FunctionLifter#CLOSURE_CALL_COST_PENALTY}) compile asynchronously on the daemon compiler thread.
+     */
+    public static final int DEFAULT_ASYNC_COMPILE_OP_THRESHOLD = 16;
 
     /** Maximum static call-graph closure lifted lazily per compilation unit. */
     private static final int CLOSURE_MAX_FNS = 96;
@@ -142,6 +145,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             @Nullable ServerFunctionLibrary library,
             Map<Identifier, List<String>> rawSources,
             BoundedLruCache<ResourceId, IrFunction> rawIrCache,
+            ConcurrentHashMap<String, Set<ResourceId>> rawIrDummyDeps,
             BoundedLruCache<ResourceId, List<MacroParamSchema>> macroParamSchemas,
             BoundedLruCache<String, PolymorphicMacroCache<?>> polyMacroCaches,
             @Nullable HolderGetter.Provider reloadableRegistries,
@@ -342,7 +346,10 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         RuntimeConfig cfg = RuntimeConfig.builder(ABI)
                 .tier1Threshold(T1_THRESHOLD)
                 .asyncCompileOpThreshold(DEFAULT_ASYNC_COMPILE_OP_THRESHOLD)
-                .constPoolLinker(entry -> SelectorRuntimeOps.linkConstPoolEntry(this.selectorCaches, entry))
+                .constPoolLinker(entry -> {
+                    Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
+                    return linked != entry ? linked : SelectorRuntimeOps.linkConstPoolEntry(this.selectorCaches, entry);
+                })
                 .build();
 
         CompilationListener listener = new CompilationListener() {
@@ -419,6 +426,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         return new ServerGeneration(
                 genId, null, Map.of(),
                 new BoundedLruCache<>(2048),
+                new ConcurrentHashMap<>(),
                 new BoundedLruCache<>(1024),
                 new BoundedLruCache<>(512),
                 null, null,
@@ -491,6 +499,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         ServerGeneration newGen = new ServerGeneration(
                 nextGenId, newLibrary, snappedSources,
                 new BoundedLruCache<>(2048),
+                new ConcurrentHashMap<>(),
                 new BoundedLruCache<>(1024),
                 new BoundedLruCache<>(512),
                 regLookup, predOps,
@@ -507,16 +516,36 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     }
 
     /**
-     * ADR-3 #6 runtime assumption deoptimization triggered by {@code MixinServerScoreboard}
-     * whenever an objective is removed or a non-dummy objective is added.
+     * ADR-3 #6 global runtime assumption deoptimization (backwards-compatible 1-arg overload).
      */
     public void invalidateScoreboardAssumptions(String reason) {
+        invalidateScoreboardAssumptions(null, reason);
+    }
+
+    /**
+     * ADR-3 #6 fine-grained runtime assumption deoptimization triggered by {@code MixinServerScoreboard}
+     * whenever an objective is removed or a non-dummy objective is added.
+     * When {@code objectiveName != null}, invalidates ONLY functions that actually assumed
+     * {@code objectiveName} was {@link ObjectiveKind#DUMMY}.
+     */
+    public void invalidateScoreboardAssumptions(@Nullable String objectiveName, String reason) {
         if (isClosed()) return;
         ServerGeneration gen = this.activeGeneration;
-        gen.rawIrCache().clear();
-        this.runtime.invalidateAssumption(reason);
-        this.predicateFastPathProvider.clearCaches();
         ScoreRuntimeOps.clearCaches();
+        if (objectiveName == null || objectiveName.isEmpty()) {
+            gen.rawIrCache().clear();
+            gen.rawIrDummyDeps().clear();
+            this.runtime.invalidateAssumption(reason);
+            this.predicateFastPathProvider.clearCaches();
+            return;
+        }
+        Set<ResourceId> affectedRaw = gen.rawIrDummyDeps().remove(objectiveName);
+        if (affectedRaw != null) {
+            for (ResourceId fnId : affectedRaw) {
+                gen.rawIrCache().remove(fnId);
+            }
+        }
+        this.runtime.invalidateObjectiveAssumption(objectiveName, reason);
     }
 
     @Override
@@ -531,6 +560,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         ServerGeneration gen = this.activeGeneration;
         if (gen != null) {
             gen.rawIrCache().clear();
+            gen.rawIrDummyDeps().clear();
             gen.macroParamSchemas().clear();
             gen.polyMacroCaches().clear();
             gen.predicateCache().clear();
@@ -1127,13 +1157,14 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
 
         @Override
         public int estimateOpCount(ResourceId fnId) {
-            IrFunction cached = gen.rawIrCache().get(fnId);
-            if (cached != null) return cached.totalOpCount();
             Identifier mcId = toIdentifier(fnId);
             CommandFunction<CommandSourceStack> mcFn = gen.library() != null
                     ? gen.library().getFunction(mcId).orElse(null) : null;
             List<String> fallbackLines = gen.rawSources().get(mcId);
-            return Mc26FunctionLifter.estimateEntryCount(mcFn, fallbackLines);
+            int est = Mc26FunctionLifter.estimateClosureCompileCost(mcFn, fallbackLines);
+            if (est >= 0) return est;
+            IrFunction cached = gen.rawIrCache().get(fnId);
+            return cached != null ? cached.totalOpCount() : -1;
         }
 
         @Override
@@ -1195,6 +1226,10 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 predResolver, gen.polyMacroCaches()::put);
         if (lifted != null) {
             gen.rawIrCache().put(fnId, lifted);
+            Set<String> dummyDeps = IrTraversal.collectAssumedDummyObjectives(lifted, null);
+            for (String obj : dummyDeps) {
+                gen.rawIrDummyDeps().computeIfAbsent(obj, k -> ConcurrentHashMap.newKeySet()).add(fnId);
+            }
             if (lifted.kind() == FunctionKind.STRUCTURED_MACRO && !lifted.params().isEmpty()) {
                 gen.macroParamSchemas().put(fnId, lifted.params());
             }

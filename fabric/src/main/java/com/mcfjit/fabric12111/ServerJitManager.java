@@ -74,8 +74,11 @@ public final class ServerJitManager implements AutoCloseable {
     /** Invocations before a function promotes from Vanilla Tier-0 to JIT Tier-1 bytecode. */
     public static final int T1_THRESHOLD = RuntimeConfig.DEFAULT_TIER1_THRESHOLD;
 
-    /** Functions larger than this entry/op threshold compile asynchronously on the background daemon thread. */
-    public static final int DEFAULT_ASYNC_COMPILE_OP_THRESHOLD = TieredJitEngine.DEFAULT_ASYNC_COMPILE_OP_THRESHOLD;
+    /**
+     * Functions larger than this entry/op threshold (or any function with sub-function calls, which adds
+     * {@link Mc121FunctionLifter#CLOSURE_CALL_COST_PENALTY}) compile asynchronously off {@code Server thread}.
+     */
+    public static final int DEFAULT_ASYNC_COMPILE_OP_THRESHOLD = 16;
 
     /** Maximum static call-graph closure lifted lazily per compilation unit. */
     private static final int CLOSURE_MAX_FNS = 96;
@@ -142,6 +145,7 @@ public final class ServerJitManager implements AutoCloseable {
         final DynamicOps<JsonElement> predicateJsonOps;
         final BoundedLruCache<ResourceId, Optional<JsonPredicateLowerer.ResolvedPredicate>> predicateCache;
         final BoundedLruCache<ResourceId, Optional<IrFunction>> rawIrCache;
+        final ConcurrentHashMap<String, Set<ResourceId>> rawIrDummyDeps;
         final BoundedLruCache<ResourceId, List<MacroParamSchema>> macroParamSchemas;
 
         ServerGeneration(
@@ -160,6 +164,7 @@ public final class ServerJitManager implements AutoCloseable {
             this.predicateJsonOps = predicateJsonOps != null ? predicateJsonOps : JsonOps.INSTANCE;
             this.predicateCache = new BoundedLruCache<>(2048);
             this.rawIrCache = new BoundedLruCache<>(2048);
+            this.rawIrDummyDeps = new ConcurrentHashMap<>();
             this.macroParamSchemas = new BoundedLruCache<>(2048);
         }
     }
@@ -266,13 +271,22 @@ public final class ServerJitManager implements AutoCloseable {
     }
 
     /**
-     * ADR-3 #6 runtime assumption deoptimization hook invoked by {@code MixinServerScoreboard}
-     * whenever an objective is removed or a non-dummy objective is added.
+     * ADR-3 #6 global runtime assumption deoptimization hook (backwards-compatible 0-objective overload).
      */
     public static void invalidateScoreboardAssumptions(@Nullable MinecraftServer server) {
+        invalidateScoreboardAssumptions(server, null);
+    }
+
+    /**
+     * ADR-3 #6 fine-grained runtime assumption deoptimization hook invoked by {@code MixinServerScoreboard}
+     * whenever an objective is removed or a non-dummy objective is added.
+     * When {@code objectiveName != null}, invalidates ONLY functions that actually assumed
+     * {@code objectiveName} was {@link ObjectiveKind#DUMMY} (zero global deopt storms!).
+     */
+    public static void invalidateScoreboardAssumptions(@Nullable MinecraftServer server, @Nullable String objectiveName) {
         ServerJitManager mgr = get(server);
         if (mgr != null) {
-            mgr.onScoreboardObjectiveAssumptionChanged();
+            mgr.onScoreboardObjectiveAssumptionChanged(objectiveName);
         }
     }
 
@@ -313,7 +327,10 @@ public final class ServerJitManager implements AutoCloseable {
                 .splitBudgetBytes(McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES)
                 .tier1Threshold(T1_THRESHOLD)
                 .asyncCompileOpThreshold(DEFAULT_ASYNC_COMPILE_OP_THRESHOLD)
-                .constPoolLinker(entry -> SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry))
+                .constPoolLinker(entry -> {
+                    Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
+                    return linked != entry ? linked : SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry);
+                })
                 .build();
         CompilationListener listener = new CompilationListener() {
             @Override
@@ -451,19 +468,43 @@ public final class ServerJitManager implements AutoCloseable {
     }
 
     /**
-     * ADR-3 #6: Deoptimizes all compiled functions when a scoreboard objective is removed or a
-     * non-dummy objective is added, ensuring stale {@link ObjectiveKind#DUMMY} assumptions are
-     * immediately invalidated via {@link java.lang.invoke.SwitchPoint#invalidateAll}.
+     * ADR-3 #6: Global deoptimization of all compiled functions (backwards-compatible overload).
      */
     public void onScoreboardObjectiveAssumptionChanged() {
+        onScoreboardObjectiveAssumptionChanged(null);
+    }
+
+    /**
+     * ADR-3 #6 fine-grained scoreboard assumption invalidation:
+     * <ul>
+     *   <li>When {@code objectiveName == null}: performs global invalidation across all compiled slots.</li>
+     *   <li>When {@code objectiveName != null}: clears score cache, evicts ONLY {@code rawIrCache}
+     *       entries that assumed {@code objectiveName} was {@code DUMMY}, and selectively invalidates
+     *       ONLY compiled slots whose closure assumed {@code objectiveName} was {@code DUMMY}.
+     *       If no compiled function assumed {@code objectiveName} was {@code DUMMY}, triggers ZERO
+     *       deopts and leaves all unrelated compiled functions, warmup counters, and predicate caches intact!</li>
+     * </ul>
+     */
+    public void onScoreboardObjectiveAssumptionChanged(@Nullable String objectiveName) {
         ServerGeneration gen = this.activeGeneration;
-        gen.rawIrCache.clear();
         caches.clearScoreCache();
-        caches.clearPredicateCaches();
-        predicateFastPath.clearCaches();
-        plainCmdWarmup.clear();
-        macroCmdWarmup.clear();
-        runtime.invalidateAssumption("scoreboard_objective_changed");
+        if (objectiveName == null || objectiveName.isEmpty()) {
+            gen.rawIrCache.clear();
+            gen.rawIrDummyDeps.clear();
+            caches.clearPredicateCaches();
+            predicateFastPath.clearCaches();
+            plainCmdWarmup.clear();
+            macroCmdWarmup.clear();
+            runtime.invalidateAssumption("scoreboard_objective_changed");
+            return;
+        }
+        Set<ResourceId> affectedRaw = gen.rawIrDummyDeps.remove(objectiveName);
+        if (affectedRaw != null) {
+            for (ResourceId fnId : affectedRaw) {
+                gen.rawIrCache.remove(fnId);
+            }
+        }
+        runtime.invalidateObjectiveAssumption(objectiveName, "scoreboard_objective:" + objectiveName);
     }
 
     @Override
@@ -610,7 +651,7 @@ public final class ServerJitManager implements AutoCloseable {
             return null;
         }
 
-        int estOps = Mc121FunctionLifter.estimateEntryCount(
+        int estOps = Mc121FunctionLifter.estimateClosureCompileCost(
                 mcFn, activeGeneration.rawSources.get(caches.toMcId(fnId)));
         if (estOps < 0) {
             tier0VanillaInvocations.incrementAndGet();
@@ -618,8 +659,8 @@ public final class ServerJitManager implements AutoCloseable {
         }
 
         if (estOps > runtime.asyncCompileOpThreshold()) {
-            // Trigger non-blocking async compilation via TieredCallSiteRuntime without executing!
-            triggerAsyncCompilation(fnId, isMacroCall);
+            // Trigger non-blocking async compilation directly via TieredCallSiteRuntime without executing!
+            runtime.requestAsyncCompile(fnId, isMacroCall);
             tier0VanillaInvocations.incrementAndGet();
             return null;
         }
@@ -856,6 +897,16 @@ public final class ServerJitManager implements AutoCloseable {
             if (tier == TieredCallSiteRuntime.Tier.TIER_0_FALLBACK) {
                 var counter = macroCmdWarmup.computeIfAbsent(fnId, k -> new AtomicInteger(0));
                 if (counter.incrementAndGet() < T1_THRESHOLD) {
+                    restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
+                    return ExecOutcome.PRE_EXEC_FALLBACK;
+                }
+                ServerGeneration gen = this.activeGeneration;
+                var mcId = caches.toMcId(fnId);
+                CommandFunction<CommandSourceStack> mcFn =
+                        gen.library != null ? gen.library.getFunction(mcId).orElse(null) : null;
+                int estOps = Mc121FunctionLifter.estimateClosureCompileCost(mcFn, gen.rawSources.get(mcId));
+                if (estOps > runtime.asyncCompileOpThreshold()) {
+                    runtime.requestAsyncCompile(fnId, true);
                     restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
                     return ExecOutcome.PRE_EXEC_FALLBACK;
                 }
@@ -1219,7 +1270,7 @@ public final class ServerJitManager implements AutoCloseable {
             CommandFunction<CommandSourceStack> mcFn =
                     gen.library != null ? gen.library.getFunction(mcId).orElse(null) : null;
             List<String> rawLines = gen.rawSources.get(mcId);
-            return Mc121FunctionLifter.estimateEntryCount(mcFn, rawLines);
+            return Mc121FunctionLifter.estimateClosureCompileCost(mcFn, rawLines);
         }
 
         @Override
@@ -1274,8 +1325,14 @@ public final class ServerJitManager implements AutoCloseable {
                 fnId, mcFn, fallbackLines, gen.dispatcher, gen.compileSource,
                 gen.predicateJsonOps, objKinds, predResolver);
         gen.rawIrCache.put(fnId, Optional.ofNullable(lifted));
-        if (lifted != null && !lifted.params().isEmpty()) {
-            gen.macroParamSchemas.put(fnId, lifted.params());
+        if (lifted != null) {
+            Set<String> dummyDeps = IrTraversal.collectAssumedDummyObjectives(lifted, null);
+            for (String obj : dummyDeps) {
+                gen.rawIrDummyDeps.computeIfAbsent(obj, k -> ConcurrentHashMap.newKeySet()).add(fnId);
+            }
+            if (!lifted.params().isEmpty()) {
+                gen.macroParamSchemas.put(fnId, lifted.params());
+            }
         }
         return lifted;
     }

@@ -1077,4 +1077,76 @@ public class TieredCallSiteRuntimeTest {
             assertEquals(1, w.getScore("#hit", "s"));
         }
     }
+
+    @Test
+    void fineGrainedObjectiveAssumptionInvalidationSkipsUnrelatedAndSelectivelyDeoptsAffectedSlots() {
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("obj_a")
+                .dummyObjective("obj_b")
+                .function("demo:fn_a", "scoreboard players set #x obj_a 10\n")
+                .function("demo:fn_b", "scoreboard players set #y obj_b 20\n")
+                .build();
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+                .tier1Threshold(1)
+                .verifyBytecodeOnCompile(true)
+                .build();
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(pack),
+                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, d, ma) -> {})) {
+            ResourceId fnA = ResourceId.parse("demo:fn_a");
+            ResourceId fnB = ResourceId.parse("demo:fn_b");
+            rt.compileNow(fnA, false);
+            rt.compileNow(fnB, false);
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(fnA, false));
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(fnB, false));
+            assertTrue(rt.hasAssumedDummyObjective("obj_a"));
+            assertTrue(rt.hasAssumedDummyObjective("obj_b"));
+            assertFalse(rt.hasAssumedDummyObjective("unrelated_obj"));
+
+            SwitchPoint sp = rt.currentSwitchPoint();
+            // Adding/removing an unused objective MUST cause ZERO deopts!
+            int zeroDeopts = rt.invalidateObjectiveAssumption("unrelated_obj", "unused_objective");
+            assertEquals(0, zeroDeopts);
+            assertEquals(0, rt.assumptionInvalidationCount());
+            assertFalse(sp.hasBeenInvalidated(), "Unrelated objective change must NOT invalidate global SwitchPoint");
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(fnA, false));
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(fnB, false));
+
+            // Removing obj_a MUST selectively invalidate ONLY fn_a while leaving fn_b compiled!
+            int deopted = rt.invalidateObjectiveAssumption("obj_a", "obj_a_removed");
+            assertEquals(1, deopted);
+            assertEquals(1, rt.assumptionInvalidationCount());
+            assertFalse(sp.hasBeenInvalidated(), "Selective objective deopt must preserve unrelated callsites' SwitchPoint");
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_0_FALLBACK, rt.tierOf(fnA, false));
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(fnB, false));
+            assertFalse(rt.hasAssumedDummyObjective("obj_a"));
+            assertTrue(rt.hasAssumedDummyObjective("obj_b"));
+        }
+    }
+
+    @Test
+    void requestAsyncCompileSubmitsNonBlockingBackgroundCompilation() throws Exception {
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("s")
+                .function("demo:async_req", "scoreboard players set #x s 7\n")
+                .build();
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+                .tier1Threshold(4)
+                .verifyBytecodeOnCompile(true)
+                .build();
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(pack),
+                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, d, ma) -> {})) {
+            ResourceId fnId = ResourceId.parse("demo:async_req");
+            assertTrue(rt.requestAsyncCompile(fnId, false));
+            assertTrue(rt.awaitPendingCompilations(5000));
+            assertEquals(1L, rt.asyncCompilesCompleted());
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, rt.tierOf(fnId, false));
+
+            MockWorld w = new MockWorld();
+            assertEquals(ExecOutcome.EXECUTED_OK,
+                    rt.tryExecute(fnId, new JitExecState(), w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld"));
+            assertEquals(7, w.getScore("#x", "s"));
+        }
+    }
 }

@@ -85,7 +85,7 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
         if (objective != null && objective.getCriteria() != ObjectiveCriteria.DUMMY && this.server != null) {
             ServerJitManager mgr = ServerJitManager.getIfPresent(this.server);
             if (mgr != null) {
-                mgr.invalidateScoreboardAssumptions("scoreboard_objective_changed");
+                mgr.invalidateScoreboardAssumptions(objective.getName(), "scoreboard_objective_changed");
             }
         }
     }
@@ -96,7 +96,8 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
         if (this.server != null) {
             ServerJitManager mgr = ServerJitManager.getIfPresent(this.server);
             if (mgr != null) {
-                mgr.invalidateScoreboardAssumptions("scoreboard_objective_changed");
+                mgr.invalidateScoreboardAssumptions(
+                        objective != null ? objective.getName() : null, "scoreboard_objective_changed");
             }
         }
     }

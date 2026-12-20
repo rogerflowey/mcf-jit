@@ -225,6 +225,9 @@ public final class Mc121FunctionLifter {
         return sb.toString();
     }
 
+    /** Penalty added to estimated op count when a function invokes sub-functions (triggering closure lifting). */
+    static final int CLOSURE_CALL_COST_PENALTY = 256;
+
     /** Fast O(1) entry count estimate without parsing or lifting. */
     static int estimateEntryCount(@Nullable CommandFunction<CommandSourceStack> mcFn, @Nullable List<String> rawLines) {
         if (mcFn instanceof PlainTextFunction<CommandSourceStack> ptf) {
@@ -235,6 +238,80 @@ public final class Mc121FunctionLifter {
             if (entries != null) return entries.size();
         }
         return rawLines != null ? rawLines.size() : -1;
+    }
+
+    /**
+     * Estimates compilation cost including closure expansion: adds {@link #CLOSURE_CALL_COST_PENALTY}
+     * whenever the function contains any sub-function call so root dispatchers (e.g. 5-line {@code #tick})
+     * compile asynchronously off {@code Server thread} instead of stalling a tick on transitive closure lifting.
+     */
+    static int estimateClosureCompileCost(
+            @Nullable CommandFunction<CommandSourceStack> mcFn,
+            @Nullable List<String> rawLines
+    ) {
+        int entries = estimateEntryCount(mcFn, rawLines);
+        if (entries <= 0) {
+            return entries;
+        }
+        if (hasSubFunctionCall(mcFn, rawLines)) {
+            return entries + CLOSURE_CALL_COST_PENALTY;
+        }
+        return entries;
+    }
+
+    private static boolean hasSubFunctionCall(
+            @Nullable CommandFunction<CommandSourceStack> mcFn,
+            @Nullable List<String> rawLines
+    ) {
+        if (mcFn instanceof PlainTextFunction<CommandSourceStack> ptf) {
+            List<UnboundEntryAction<CommandSourceStack>> list = ptf.entries();
+            int lim = Math.min(list.size(), 32);
+            for (int i = 0; i < lim; i++) {
+                BuildContextsExtract ex = extractBuildContexts(list.get(i));
+                if (ex != null && lineContainsFunctionCall(ex.commandInput())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (mcFn instanceof MacroFunction<CommandSourceStack> mf) {
+            List<?> list = getMacroEntries(mf);
+            if (list != null) {
+                int lim = Math.min(list.size(), 32);
+                for (int i = 0; i < lim; i++) {
+                    Object entry = list.get(i);
+                    UnboundEntryAction<CommandSourceStack> plain = extractPlainTextEntryAction(entry);
+                    if (plain != null) {
+                        BuildContextsExtract ex = extractBuildContexts(plain);
+                        if (ex != null && lineContainsFunctionCall(ex.commandInput())) return true;
+                    } else {
+                        MacroEntryExtract me = extractMacroEntry(entry);
+                        if (me != null) {
+                            for (String seg : me.template().segments()) {
+                                if (lineContainsFunctionCall(seg)) return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+        if (rawLines != null) {
+            int lim = Math.min(rawLines.size(), 32);
+            for (int i = 0; i < lim; i++) {
+                if (lineContainsFunctionCall(rawLines.get(i))) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean lineContainsFunctionCall(@Nullable String line) {
+        if (line == null || line.isEmpty()) return false;
+        return line.startsWith("function ")
+                || line.startsWith("/function ")
+                || line.startsWith("$function ")
+                || line.contains(" function ")
+                || line.contains(" run function ");
     }
 
     @SuppressWarnings("unchecked")

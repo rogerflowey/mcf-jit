@@ -8,6 +8,7 @@ import com.mcfjit.ir.model.ConstPool;
 import com.mcfjit.ir.model.FunctionKind;
 import com.mcfjit.ir.model.IrFunction;
 import com.mcfjit.ir.model.IrPack;
+import com.mcfjit.ir.model.IrTraversal;
 import com.mcfjit.ir.model.MacroParamSchema;
 import com.mcfjit.ir.model.ObjectiveKind;
 import com.mcfjit.ir.model.ResourceId;
@@ -29,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -81,7 +83,8 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             long generationId,
             HiddenClassLoader.LoadedClass loadedClass,
             List<MacroParamSchema> macroParams,
-            MethodHandle erasedEntryHandle
+            MethodHandle erasedEntryHandle,
+            Set<String> assumedDummyObjectives
     ) {}
 
     /**
@@ -204,6 +207,8 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     private final BlockingQueue<Runnable> compileQueue;
 
     private final AtomicLong generationSeq = new AtomicLong(0);
+    private final AtomicLong objectiveChangeSeq = new AtomicLong(0);
+    private final ConcurrentHashMap<String, Long> objectiveChangeStamp = new ConcurrentHashMap<>();
     private volatile CompilationGeneration<L, E> activeGeneration;
     private volatile ThreadPoolExecutor compilerExecutor;
     private volatile boolean enabled = true;
@@ -382,7 +387,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         MethodHandle adapted = loaded.entryHandle().asType(slot.callSite.type());
         synchronized (installLock) {
             CompilationGeneration<L, E> gen = this.activeGeneration;
-            slot.compiledState = new CompiledSlotState(gen.generationId(), loaded, paramsSnapshot, erased);
+            slot.compiledState = new CompiledSlotState(gen.generationId(), loaded, paramsSnapshot, erased, Set.of());
             slot.tier.set(Tier.TIER_1_COMPILED);
             MethodHandle fallback = isMacro ? boundMacroTrampoline(fnId) : boundPlainTrampoline(fnId);
             MethodHandle targetHandle = isMacro
@@ -703,6 +708,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             }
             // Snapshot objective kinds BEFORE transitioning tier to TIER_1_COMPILING so any exception
             // thrown by snapshotObjectiveKinds() can NEVER wedge slot.tier in TIER_1_COMPILING!
+            long objSnapStamp = objectiveChangeSeq.get();
             Map<String, ObjectiveKind> objKinds = gen.provider().snapshotObjectiveKinds();
             synchronized (installLock) {
                 if (this.activeGeneration.generationId() != gen.generationId()
@@ -726,7 +732,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 // synchronously and let installLock deduplicate installation cleanly!
             }
             CompiledSlotState installed = compileAndInstall(
-                    slot, gen, objKinds, Tier.TIER_1_COMPILED, false);
+                    slot, gen, objKinds, objSnapStamp, Tier.TIER_1_COMPILED, false);
             if (installed != null) {
                 return installed.loadedClass();
             }
@@ -750,13 +756,14 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         boolean isMacro = specializedFn.kind() == FunctionKind.STRUCTURED_MACRO;
         CompilationGeneration<L, E> gen = this.activeGeneration;
         FunctionSlot slot = getOrCreateSlot(fnId, isMacro);
+        long objSnapStamp = objectiveChangeSeq.get();
         Map<String, ObjectiveKind> objKinds = gen.provider().snapshotObjectiveKinds();
         IrPack basePack = gen.provider().loadClosurePack(fnId, isMacro, objKinds)
                 .orElseGet(() -> IrPack.builder().build());
         IrPack merged = basePack.toBuilder().addFunction(specializedFn).build();
 
         CompiledSlotState installed = compilePackAndInstall(
-                slot, gen, merged, Tier.TIER_2_SPECIALIZED, false);
+                slot, gen, merged, objSnapStamp, Tier.TIER_2_SPECIALIZED, false);
         if (installed != null) {
             tier2HotSwapCount.incrementAndGet();
             return installed.loadedClass();
@@ -765,6 +772,43 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     }
 
     // ---- Lazy Promotion (Sync vs Non-Blocking Async on Drainable Queue) ----
+
+    /**
+     * Submits a non-blocking background compilation for {@code fnId} without invoking or blocking
+     * the calling thread. Used by server entrypoints when a hot function exceeds the synchronous
+     * compile budget.
+     *
+     * @return {@code true} if an async compile task was submitted, {@code false} if already
+     *         compiled/compiling/failed/missing/disabled.
+     */
+    public boolean requestAsyncCompile(ResourceId fnId, boolean isMacro) {
+        if (!enabled || closed || fnId == null) {
+            return false;
+        }
+        CompilationGeneration<L, E> gen = this.activeGeneration;
+        if (gen.switchPoint().hasBeenInvalidated()) {
+            return false;
+        }
+        FunctionSlot slot = getOrCreateSlotForGeneration(fnId, isMacro, gen);
+        if (slot == null || slot.failedGeneration == gen.generationId()
+                || slot.tier.get() != Tier.TIER_0_FALLBACK) {
+            return false;
+        }
+        int estOps = gen.provider().estimateOpCount(slot.id);
+        if (estOps < 0) {
+            synchronized (installLock) {
+                if (activeGeneration.generationId() == gen.generationId()) {
+                    slot.failedGeneration = gen.generationId();
+                    slot.tier.compareAndSet(Tier.TIER_0_FALLBACK, Tier.FAILED_FALLBACK);
+                }
+            }
+            return false;
+        }
+        long objSnapStamp = objectiveChangeSeq.get();
+        Map<String, ObjectiveKind> objKinds = gen.provider().snapshotObjectiveKinds();
+        submitAsyncCompile(slot, gen, objKinds, objSnapStamp);
+        return true;
+    }
 
     private CompiledSlotState promoteLazy(FunctionSlot slot, CompilationGeneration<L, E> gen) {
         if (closed || slot.failedGeneration == gen.generationId()) {
@@ -782,10 +826,11 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         }
 
         // Snapshot objective kinds STRICTLY on the calling/server thread!
+        long objSnapStamp = objectiveChangeSeq.get();
         Map<String, ObjectiveKind> objKinds = gen.provider().snapshotObjectiveKinds();
 
         if (estOps > asyncCompileOpThreshold && !closed) {
-            submitAsyncCompile(slot, gen, objKinds);
+            submitAsyncCompile(slot, gen, objKinds, objSnapStamp);
             return null;
         }
 
@@ -807,13 +852,14 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             }
             slot.compilingGeneration = gen.generationId();
         }
-        return compileAndInstall(slot, gen, objKinds, Tier.TIER_1_COMPILED, false);
+        return compileAndInstall(slot, gen, objKinds, objSnapStamp, Tier.TIER_1_COMPILED, false);
     }
 
     private void submitAsyncCompile(
             FunctionSlot slot,
             CompilationGeneration<L, E> submittedGen,
-            Map<String, ObjectiveKind> objKinds
+            Map<String, ObjectiveKind> objKinds,
+            long objSnapStamp
     ) {
         Runnable hook = this.beforeAsyncSubmitTestHook;
         if (hook != null) hook.run();
@@ -848,7 +894,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                         listener.onCompileDiscarded(slot.id, submittedGen.generationId(), "superseded_before_start");
                         return;
                     }
-                    compileAndInstall(slot, submittedGen, objKinds, Tier.TIER_1_COMPILED, true);
+                    compileAndInstall(slot, submittedGen, objKinds, objSnapStamp, Tier.TIER_1_COMPILED, true);
                 } finally {
                     finishPendingAsync();
                 }
@@ -871,6 +917,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             FunctionSlot slot,
             CompilationGeneration<L, E> gen,
             Map<String, ObjectiveKind> objKinds,
+            long objSnapStamp,
             Tier targetTier,
             boolean isAsync
     ) {
@@ -898,7 +945,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 }
                 return null;
             }
-            return compilePackAndInstall(slot, gen, rawPackOpt.get(), targetTier, isAsync);
+            return compilePackAndInstall(slot, gen, rawPackOpt.get(), objSnapStamp, targetTier, isAsync);
         } catch (VirtualMachineError vme) {
             revertCompilingSlot(slot, gen.generationId());
             throw vme;
@@ -912,12 +959,14 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             FunctionSlot slot,
             CompilationGeneration<L, E> gen,
             IrPack rawPack,
+            long objSnapStamp,
             Tier targetTier,
             boolean isAsync
     ) {
         long t0 = System.nanoTime();
         listener.onCompileStarted(slot.id, gen.generationId(), isAsync);
         try {
+            Set<String> assumedDummies = IrTraversal.collectAssumedDummyObjectives(rawPack, slot.id);
             IrPack optPack = pipeline.run(rawPack);
             IrFunction optFn = optPack.function(slot.id);
             if (optFn == null || optFn.kind() == FunctionKind.DYNAMIC_MACRO
@@ -972,7 +1021,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             MethodHandle erasedHandle = loaded.entryHandle()
                     .asType(artifact.isMacro() ? ERASED_MACRO_MT : ERASED_PLAIN_MT);
             CompiledSlotState newState = new CompiledSlotState(
-                    gen.generationId(), loaded, paramsSnapshot, erasedHandle);
+                    gen.generationId(), loaded, paramsSnapshot, erasedHandle, assumedDummies);
 
             if (isAsync) {
                 Runnable hook = this.asyncCompileTestHook;
@@ -990,6 +1039,16 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                     if (isAsync) {
                         asyncCompilesDiscarded.incrementAndGet();
                         listener.onCompileDiscarded(slot.id, gen.generationId(), "superseded_before_install");
+                    }
+                    return null;
+                }
+                if (hasObjectiveChangedSince(assumedDummies, objSnapStamp)) {
+                    if (slot.compilingGeneration == gen.generationId()) {
+                        slot.tier.compareAndSet(Tier.TIER_1_COMPILING, Tier.TIER_0_FALLBACK);
+                    }
+                    if (isAsync) {
+                        asyncCompilesDiscarded.incrementAndGet();
+                        listener.onCompileDiscarded(slot.id, gen.generationId(), "objective_changed_during_compile");
                     }
                     return null;
                 }
@@ -1114,11 +1173,106 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             compileFailures.set(0);
 
             resetSlotsUnderLock(newProvider, newSp, true);
+            objectiveChangeStamp.clear();
             this.activeGeneration = newGen;
             drainStaleQueuedTasks(newGenId, "reload");
         }
         statePool.remove();
         listener.onReload(oldGenId, newGenId);
+    }
+
+    /**
+     * Fine-grained ADR-3 #6 scoreboard objective assumption invalidation:
+     * invalidates ONLY compiled function slots whose IR/closure actually assumed
+     * {@code objectiveName} was {@link ObjectiveKind#DUMMY}, leaving all unrelated compiled
+     * functions and the active {@link SwitchPoint} untouched (zero global deopt storms!).
+     * <p>
+     * Also stamps {@code objectiveChangeStamp} so any in-flight background compilation that
+     * snapshotted {@code objectiveName} as {@code DUMMY} before this change is discarded cleanly.
+     *
+     * @return number of compiled slots selectively invalidated ({@code 0} if no compiled slot
+     *         assumed {@code objectiveName} was {@code DUMMY}), or {@code -1} if {@code objectiveName}
+     *         was {@code null}/empty and global {@link #invalidateAssumption(String)} ran instead.
+     */
+    public int invalidateObjectiveAssumption(String objectiveName, String reason) {
+        if (objectiveName == null || objectiveName.isEmpty()) {
+            invalidateAssumption(reason);
+            return -1;
+        }
+        String effectiveReason = (reason == null || reason.isEmpty())
+                ? ("scoreboard_objective:" + objectiveName) : reason;
+        List<MutableCallSite> toSync = null;
+        int invalidated = 0;
+        synchronized (installLock) {
+            long changeStamp = objectiveChangeSeq.incrementAndGet();
+            objectiveChangeStamp.put(objectiveName, changeStamp);
+            SwitchPoint sp = activeGeneration.switchPoint();
+
+            for (FunctionSlot slot : plainSlots.values()) {
+                CompiledSlotState cs = slot.compiledState;
+                if (cs != null && cs.assumedDummyObjectives().contains(objectiveName)) {
+                    slot.compiledState = null;
+                    slot.failedGeneration = -1L;
+                    slot.compilingGeneration = -1L;
+                    slot.tier.set(Tier.TIER_0_FALLBACK);
+                    slot.invocations.set(0);
+                    MethodHandle tramp = boundPlainTrampoline(slot.id);
+                    slot.callSite.setTarget(sp.guardWithTest(tramp, tramp));
+                    if (toSync == null) toSync = new ArrayList<>();
+                    toSync.add(slot.callSite);
+                    invalidated++;
+                }
+            }
+            for (FunctionSlot slot : macroSlots.values()) {
+                CompiledSlotState cs = slot.compiledState;
+                if (cs != null && cs.assumedDummyObjectives().contains(objectiveName)) {
+                    slot.compiledState = null;
+                    slot.failedGeneration = -1L;
+                    slot.compilingGeneration = -1L;
+                    slot.tier.set(Tier.TIER_0_FALLBACK);
+                    slot.invocations.set(0);
+                    MethodHandle tramp = boundMacroTrampoline(slot.id);
+                    slot.callSite.setTarget(sp.guardWithTest(tramp, tramp));
+                    if (toSync == null) toSync = new ArrayList<>();
+                    toSync.add(slot.callSite);
+                    invalidated++;
+                }
+            }
+            if (invalidated > 0) {
+                final int dec = invalidated;
+                compiledCount.updateAndGet(c -> Math.max(0, c - dec));
+                assumptionInvalidationCount.incrementAndGet();
+                MutableCallSite.syncAll(toSync.toArray(new MutableCallSite[0]));
+            }
+        }
+        return invalidated;
+    }
+
+    /** Returns {@code true} iff any currently compiled slot assumed {@code objectiveName} was {@code DUMMY}. */
+    public boolean hasAssumedDummyObjective(String objectiveName) {
+        if (objectiveName == null || objectiveName.isEmpty()) return false;
+        for (FunctionSlot slot : plainSlots.values()) {
+            CompiledSlotState cs = slot.compiledState;
+            if (cs != null && cs.assumedDummyObjectives().contains(objectiveName)) return true;
+        }
+        for (FunctionSlot slot : macroSlots.values()) {
+            CompiledSlotState cs = slot.compiledState;
+            if (cs != null && cs.assumedDummyObjectives().contains(objectiveName)) return true;
+        }
+        return false;
+    }
+
+    private boolean hasObjectiveChangedSince(Set<String> assumedDummies, long snapStamp) {
+        if (assumedDummies == null || assumedDummies.isEmpty() || objectiveChangeStamp.isEmpty()) {
+            return false;
+        }
+        for (String obj : assumedDummies) {
+            Long changedAt = objectiveChangeStamp.get(obj);
+            if (changedAt != null && changedAt > snapStamp) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1145,6 +1299,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             compiledCount.set(0);
 
             resetSlotsUnderLock(oldGen.provider(), newSp, false);
+            objectiveChangeStamp.clear();
             this.activeGeneration = new CompilationGeneration<>(
                     newGenId, newSp, oldGen.provider(), oldGen.fallbackInvoker());
             drainStaleQueuedTasks(newGenId, "assumption:" + effectiveReason);
@@ -1317,6 +1472,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             plainSlots.clear();
             macroSlots.clear();
             tagCallSites.clear();
+            objectiveChangeStamp.clear();
         }
         statePool.remove();
     }

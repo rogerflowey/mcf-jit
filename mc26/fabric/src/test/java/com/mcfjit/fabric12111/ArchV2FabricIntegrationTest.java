@@ -830,4 +830,122 @@ class ArchV2FabricIntegrationTest {
         assertNull(cache.objCacheNames[0]);
         assertNull(cache.objCacheVals[0]);
     }
+
+    // =========================================================================
+    // 8. v0.4.0-alpha.2 Perf Regression Fixes (Fix 1A, 1B, 2, 3, 5A)
+    // =========================================================================
+
+    @Test
+    void fineGrainedScoreboardDeoptAndClosureAsyncCostAndO1ScoreSlotCacheAndLeafPredicate() {
+        // Fix 1A: fine-grained scoreboard deopt
+        MinecraftServer srv = alloc(DedicatedServer.class);
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+        try {
+            ResourceId fnA = ResourceId.parse("demo:uses_a");
+            ResourceId fnB = ResourceId.parse("demo:uses_b");
+            var parser = new com.mcfjit.ir.parser.McFunctionParser();
+            IrPack pack = IrPack.builder()
+                    .objectiveKind("a", ObjectiveKind.DUMMY)
+                    .objectiveKind("b", ObjectiveKind.DUMMY)
+                    .addFunction(parser.parseFunction(fnA, "scoreboard players set #x a 1",
+                            Map.of("a", ObjectiveKind.DUMMY, "b", ObjectiveKind.DUMMY)))
+                    .addFunction(parser.parseFunction(fnB, "scoreboard players set #y b 2",
+                            Map.of("a", ObjectiveKind.DUMMY, "b", ObjectiveKind.DUMMY)))
+                    .build();
+            mgr.runtime().reload(com.mcfjit.runtime.LazyFunctionProvider.fromStaticPack(pack));
+            mgr.runtime().compileNow(fnA, false);
+            mgr.runtime().compileNow(fnB, false);
+
+            mgr.invalidateScoreboardAssumptions("unused_obj", "test_unused");
+            assertEquals(0, mgr.assumptionInvalidationCount());
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, mgr.runtime().tierOf(fnA, false));
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, mgr.runtime().tierOf(fnB, false));
+
+            mgr.invalidateScoreboardAssumptions("a", "test_a");
+            assertEquals(1, mgr.assumptionInvalidationCount());
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_0_FALLBACK, mgr.runtime().tierOf(fnA, false));
+            assertEquals(TieredCallSiteRuntime.Tier.TIER_1_COMPILED, mgr.runtime().tierOf(fnB, false));
+
+            // Fix 1B: closure compile cost routes functions with sub-calls above async threshold
+            int leafCost = Mc26FunctionLifter.estimateClosureCompileCost(null, List.of("scoreboard players set #x a 1"));
+            int callerCost = Mc26FunctionLifter.estimateClosureCompileCost(null, List.of("execute as @a run function demo:sub"));
+            assertTrue(leafCost <= ServerJitManager.DEFAULT_ASYNC_COMPILE_OP_THRESHOLD);
+            assertTrue(callerCost > ServerJitManager.DEFAULT_ASYNC_COMPILE_OP_THRESHOLD);
+
+            // Fix 3: O(1) ScoreSlotCache gen bump without Arrays.fill, full scrub on scoreboard switch/clearCaches
+            ScoreRuntimeOps.ScoreSlotCache cache = new ScoreRuntimeOps.ScoreSlotCache();
+            ServerScoreboard sb = new ServerScoreboard(srv);
+            Objective obj = sb.addObjective("pts", ObjectiveCriteria.DUMMY, Component.literal("pts"),
+                    ObjectiveCriteria.RenderType.INTEGER, false, null);
+            Score sc = new Score();
+            cache.ensureValid(sb, 1L);
+            cache.put("#p", "pts", net.minecraft.world.scores.ScoreHolder.forNameOnly("#p"), obj, sc, false);
+            int idx = cache.findSlot("#p", "pts");
+            assertTrue(idx >= 0);
+            cache.ensureValid(sb, 2L);
+            assertEquals(-1, cache.findSlot("#p", "pts"), "Stale slotGen MUST miss after gen bump");
+            assertNotNull(cache.scores[idx], "Same-scoreboard gen bump MUST be O(1) without full Arrays.fill");
+            cache.clearAll();
+            assertNull(cache.scores[idx]);
+
+            // Fix 2: invokeTemplateAction per-site inline cache hits & records macroTemplateFastDispatches
+            AtomicInteger fastCalls = new AtomicInteger(0);
+            CommandDispatcher<CommandSourceStack> fastDisp = new CommandDispatcher<>();
+            fastDisp.register(com.mojang.brigadier.builder.LiteralArgumentBuilder.<CommandSourceStack>literal("mymod_fast")
+                    .then(com.mojang.brigadier.builder.RequiredArgumentBuilder.<CommandSourceStack, Integer>argument("amt", IntegerArgumentType.integer(0, 1000))
+                            .executes(ctx -> {
+                                fastCalls.incrementAndGet();
+                                return IntegerArgumentType.getInteger(ctx, "amt");
+                            })));
+            CommandSourceStack baseSrc = makeBaseSource(
+                    null, null, CommandSource.NULL, LevelBasedPermissionSet.OWNER, true, "FastTest");
+            TemplateContextChain<CommandSourceStack> tplChain = new TemplateCommandParser()
+                    .parse(fastDisp, "mymod_fast $(amt)", baseSrc, Mc26ArgUnpacker.DEFAULT)
+                    .orElseThrow();
+            Object linkedTpl = CommandDispatchRuntimeOps.linkConstPoolEntry(
+                    VanillaCommandPayload.forTemplate(tplChain, "mymod_fast $(amt)"));
+            ExecutionContext<CommandSourceStack> fastCtx = new ExecutionContext<>(100, 100, InactiveProfiler.INSTANCE);
+            JitExecState fastState = new JitExecState();
+            fastState.reset(100, 100, false);
+            fastState.baseSource = baseSrc;
+            fastState.executionContext = fastCtx;
+            fastState.runtimeHost = mgr;
+            long fastBefore = mgr.macroTemplateFastDispatches();
+            for (int i = 0; i < 4; i++) {
+                CommandDispatchRuntimeOps.invokeTemplateAction(
+                        fastState, null, linkedTpl, false, new Object[]{77}, List.of("amt"));
+                assertTrue(fastState.lastSuccess);
+                assertEquals(77, fastState.lastResult);
+            }
+            assertEquals(4, fastCalls.get());
+            assertEquals(fastBefore + 4, mgr.macroTemplateFastDispatches());
+            fastCtx.close();
+
+            // Fix 5A: evalDecodedPredicate skips pushVisitedElement hashCode on leaf conditions
+            StubLevel level = alloc(StubLevel.class);
+            level.stubServer = alloc(RegistryStubServer.class);
+            AtomicInteger hashCalls = new AtomicInteger(0);
+            LootItemCondition spyLeaf = (LootItemCondition) java.lang.reflect.Proxy.newProxyInstance(
+                    LootItemCondition.class.getClassLoader(),
+                    new Class<?>[]{LootItemCondition.class},
+                    (proxy, method, args) -> {
+                        if ("hashCode".equals(method.getName())) {
+                            hashCalls.incrementAndGet();
+                            return 999;
+                        }
+                        if ("test".equals(method.getName())) return Boolean.TRUE;
+                        if ("equals".equals(method.getName())) return proxy == args[0];
+                        return null;
+                    });
+            JitExecState st = new JitExecState();
+            assertTrue(PredicateRuntimeBridge.evalDecodedPredicate(
+                    st, level, null, 0, 64, 0, "minecraft:overworld", spyLeaf));
+            assertEquals(0, hashCalls.get(),
+                    "evalDecodedPredicate MUST NOT invoke LootContext.pushVisitedElement / hashCode() on leaf conditions");
+            assertTrue(PredicateRuntimeBridge.isNonRecursiveLeaf(new WeatherCheck(Optional.of(true), Optional.empty())));
+            assertFalse(PredicateRuntimeBridge.isNonRecursiveLeaf(spyLeaf));
+        } finally {
+            ServerJitManager.shutdown(srv);
+        }
+    }
 }
