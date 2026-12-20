@@ -160,4 +160,42 @@ class RuntimeBridgeIntegrationTest {
 
         assertDoesNotThrow(() -> abi.verifyImplementation(ServerJitManager.DOMAIN_CLASSES));
     }
+
+    @Test
+    void constPoolLinkerPreLinksSelectedScoreSlotAndExprLoadAndTransformation() {
+        SelectorRuntimeOps.ServerSelectorCaches caches = new SelectorRuntimeOps.ServerSelectorCaches();
+        SelectorPlan plan = SelectorPlan.parse("@e[type=minecraft:armor_stand,tag=bone]");
+        com.mcfjit.ir.model.ScoreSlot selSlot = new com.mcfjit.ir.model.ScoreSlot(
+                new com.mcfjit.ir.model.ScoreHolder.Selected(plan), "hp", true);
+        Object linkedSlot = SelectorRuntimeOps.linkConstPoolEntry(caches, selSlot);
+        SelectorRuntimeOps.LinkedScoreSlot lss = assertInstanceOf(SelectorRuntimeOps.LinkedScoreSlot.class, linkedSlot);
+        assertEquals(selSlot, lss.slot());
+        assertNotNull(lss.compiled());
+
+        com.mcfjit.ir.model.Expr.Load scoreLoad = new com.mcfjit.ir.model.Expr.Load(
+                new com.mcfjit.ir.model.StateLoc.Score(selSlot), com.mcfjit.ir.model.ValueType.INT);
+        Object linkedLoad = SelectorRuntimeOps.linkConstPoolEntry(caches, scoreLoad);
+        SelectorRuntimeOps.LinkedScoreLoad lsl = assertInstanceOf(SelectorRuntimeOps.LinkedScoreLoad.class, linkedLoad);
+        assertEquals(selSlot, lsl.slot());
+        assertSame(lss.compiled(), lsl.compiled());
+
+        com.mcfjit.ir.model.ScoreSlot namedSlot = new com.mcfjit.ir.model.ScoreSlot(
+                new com.mcfjit.ir.model.ScoreHolder.Named("#x"), "hp", true);
+        assertSame(namedSlot, SelectorRuntimeOps.linkConstPoolEntry(caches, namedSlot));
+
+        List<com.mcfjit.ir.model.NbtValue> mat = List.of(
+                new com.mcfjit.ir.model.NbtValue.NbtFloat(1f), new com.mcfjit.ir.model.NbtValue.NbtFloat(0f),
+                new com.mcfjit.ir.model.NbtValue.NbtFloat(0f), new com.mcfjit.ir.model.NbtValue.NbtFloat(0f),
+                new com.mcfjit.ir.model.NbtValue.NbtFloat(0f), new com.mcfjit.ir.model.NbtValue.NbtFloat(1f),
+                new com.mcfjit.ir.model.NbtValue.NbtFloat(0f), new com.mcfjit.ir.model.NbtValue.NbtFloat(0f),
+                new com.mcfjit.ir.model.NbtValue.NbtFloat(0f), new com.mcfjit.ir.model.NbtValue.NbtFloat(0f),
+                new com.mcfjit.ir.model.NbtValue.NbtFloat(1f), new com.mcfjit.ir.model.NbtValue.NbtFloat(0f),
+                new com.mcfjit.ir.model.NbtValue.NbtFloat(0f), new com.mcfjit.ir.model.NbtValue.NbtFloat(0f),
+                new com.mcfjit.ir.model.NbtValue.NbtFloat(0f), new com.mcfjit.ir.model.NbtValue.NbtFloat(1f));
+        com.mcfjit.ir.model.NbtValue.NbtList matVal = new com.mcfjit.ir.model.NbtValue.NbtList(mat);
+        Object linkedMat = EntityRuntimeOps.linkConstPoolEntry(matVal);
+        EntityRuntimeOps.LinkedTransformation lt = assertInstanceOf(EntityRuntimeOps.LinkedTransformation.class, linkedMat);
+        assertEquals(matVal, lt.raw());
+        assertNotNull(lt.transformation());
+    }
 }

@@ -9,7 +9,7 @@ import com.mcfjit.frontend.template.TemplateContextChain;
 import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
-import com.mcfjit.runtime.BoundedLruCache;
+import com.mcfjit.runtime.BoundedReadCache;
 import com.mcfjit.runtime.ExecOutcome;
 import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
 import com.mojang.brigadier.Command;
@@ -101,13 +101,13 @@ public final class CommandDispatchRuntimeOps {
     private static final Object ZERO_ARG_KEY = new Object();
 
     // Strictly bounded LRU caches (ADR-7: zero unbounded static maps, zero deprecated IR field mutation)
-    private static final BoundedLruCache<String, CachedCommandEntry> OPAQUE_CMD_CACHE = new BoundedLruCache<>(4096);
-    private static final BoundedLruCache<String, CachedCommandEntry> MACRO_CMD_CACHE = new BoundedLruCache<>(4096);
-    private static final BoundedLruCache<String, ParsedDataGetEntity> DATA_GET_ENTITY_CACHE = new BoundedLruCache<>(2048);
-    private static final BoundedLruCache<MacroTemplateSlot, MacroSiteCache> MACRO_SITE_CACHE = new BoundedLruCache<>(1024);
-    private static final BoundedLruCache<Object, TemplateSiteCache> TEMPLATE_SITE_CACHE = new BoundedLruCache<>(2048);
-    private static final BoundedLruCache<CommandCacheSlot, CachedCommandEntry> CMD_SLOT_CACHE = new BoundedLruCache<>(2048);
-    private static final BoundedLruCache<Object, LinkedVanillaAction> ACTION_META_CACHE = new BoundedLruCache<>(2048);
+    private static final BoundedReadCache<String, CachedCommandEntry> OPAQUE_CMD_CACHE = new BoundedReadCache<>(4096);
+    private static final BoundedReadCache<String, CachedCommandEntry> MACRO_CMD_CACHE = new BoundedReadCache<>(4096);
+    private static final BoundedReadCache<String, ParsedDataGetEntity> DATA_GET_ENTITY_CACHE = new BoundedReadCache<>(2048);
+    private static final BoundedReadCache<MacroTemplateSlot, MacroSiteCache> MACRO_SITE_CACHE = new BoundedReadCache<>(1024);
+    private static final BoundedReadCache<Object, TemplateSiteCache> TEMPLATE_SITE_CACHE = new BoundedReadCache<>(2048);
+    private static final BoundedReadCache<CommandCacheSlot, CachedCommandEntry> CMD_SLOT_CACHE = new BoundedReadCache<>(2048);
+    private static final BoundedReadCache<Object, LinkedVanillaAction> ACTION_META_CACHE = new BoundedReadCache<>(2048);
 
     private CommandDispatchRuntimeOps() {}
 
@@ -673,12 +673,12 @@ public final class CommandDispatchRuntimeOps {
                         if (isImmutableMacroCacheKey(a0)) {
                             int bucket = mix32(a0.hashCode()) & MACRO_SITE_CACHE_MASK;
                             MacroSiteEntry entry = siteCache.table[bucket];
-                            Object curPerm = permissionKey(state);
                             if (entry != null && entry.k1 == null && entry.kMulti == null && a0.equals(entry.k0)
-                                    && (entry.permsKey == null || Objects.equals(entry.permsKey, curPerm))) {
+                                    && (entry.permsKey == null || Objects.equals(entry.permsKey, permissionKey(state)))) {
                                 executeTemplateCachedPayload(state, execLevel, entry.payload);
                                 return;
                             }
+                            Object curPerm = permissionKey(state);
                             Object resolved = resolveAndCacheTemplateMiss(
                                     state, execLevel, siteCache, bucket, a0, null, null, curPerm, macroArgs, fnParams);
                             if (resolved != null) {
@@ -696,13 +696,13 @@ public final class CommandDispatchRuntimeOps {
                         if (isImmutableMacroCacheKey(a0) && isImmutableMacroCacheKey(a1)) {
                             int bucket = mix32(a0.hashCode() * 31 + a1.hashCode()) & MACRO_SITE_CACHE_MASK;
                             MacroSiteEntry entry = siteCache.table[bucket];
-                            Object curPerm = permissionKey(state);
                             if (entry != null && entry.k1 != null && entry.kMulti == null
                                     && a0.equals(entry.k0) && a1.equals(entry.k1)
-                                    && (entry.permsKey == null || Objects.equals(entry.permsKey, curPerm))) {
+                                    && (entry.permsKey == null || Objects.equals(entry.permsKey, permissionKey(state)))) {
                                 executeTemplateCachedPayload(state, execLevel, entry.payload);
                                 return;
                             }
+                            Object curPerm = permissionKey(state);
                             Object resolved = resolveAndCacheTemplateMiss(
                                     state, execLevel, siteCache, bucket, a0, a1, null, curPerm, macroArgs, fnParams);
                             if (resolved != null) {
@@ -713,12 +713,12 @@ public final class CommandDispatchRuntimeOps {
                     }
                 } else if (pCount == 0) {
                     MacroSiteEntry entry = siteCache.table[0];
-                    Object curPerm = permissionKey(state);
                     if (entry != null && entry.k0 == ZERO_ARG_KEY
-                            && (entry.permsKey == null || Objects.equals(entry.permsKey, curPerm))) {
+                            && (entry.permsKey == null || Objects.equals(entry.permsKey, permissionKey(state)))) {
                         executeTemplateCachedPayload(state, execLevel, entry.payload);
                         return;
                     }
+                    Object curPerm = permissionKey(state);
                     Object resolved = resolveAndCacheTemplateMiss(
                             state, execLevel, siteCache, 0, ZERO_ARG_KEY, null, null, curPerm, macroArgs, fnParams);
                     if (resolved != null) {
@@ -732,12 +732,12 @@ public final class CommandDispatchRuntimeOps {
                     }
                     int bucket = mix32(h) & MACRO_SITE_CACHE_MASK;
                     MacroSiteEntry entry = siteCache.table[bucket];
-                    Object curPerm = permissionKey(state);
                     if (entry != null && entry.kMulti != null && tupleMatches(entry.kMulti, slot, macroArgs, pCount)
-                            && (entry.permsKey == null || Objects.equals(entry.permsKey, curPerm))) {
+                            && (entry.permsKey == null || Objects.equals(entry.permsKey, permissionKey(state)))) {
                         executeTemplateCachedPayload(state, execLevel, entry.payload);
                         return;
                     }
+                    Object curPerm = permissionKey(state);
                     Object[] keyTuple = new Object[pCount];
                     for (int i = 0; i < pCount; i++) {
                         keyTuple[i] = macroArgs[slot.paramSlot(i)];
@@ -2275,7 +2275,7 @@ public final class CommandDispatchRuntimeOps {
             @Nullable CommandSourceStack fallbackBase
     ) {
         if (server == null) return null;
-        BoundedLruCache<String, CachedCommandEntry> map = useMacroCache ? MACRO_CMD_CACHE : OPAQUE_CMD_CACHE;
+        BoundedReadCache<String, CachedCommandEntry> map = useMacroCache ? MACRO_CMD_CACHE : OPAQUE_CMD_CACHE;
         CachedCommandEntry entry = map.get(cmd);
         if (entry != null) return entry;
         ContextChain<CommandSourceStack> chain = parseCommandChain(server, cmd, fallbackBase);

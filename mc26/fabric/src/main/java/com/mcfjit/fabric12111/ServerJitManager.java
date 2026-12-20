@@ -13,7 +13,7 @@ import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.CallSiteResolver;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
-import com.mcfjit.runtime.BoundedLruCache;
+import com.mcfjit.runtime.BoundedReadCache;
 import com.mcfjit.runtime.CompilationListener;
 import com.mcfjit.runtime.ExecOutcome;
 import com.mcfjit.runtime.LazyFunctionProvider;
@@ -73,7 +73,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *       {@link TieredCallSiteRuntime}.</li>
  *   <li><b>Multi-owner domain-partitioned ABI</b>: {@link #ABI} routes every bridge call directly
  *       to the 7 specialized domain bridge classes in {@link #DOMAIN_CLASSES}.</li>
- *   <li><b>Zero unbounded caches</b>: all per-generation and global caches use {@link BoundedLruCache}.</li>
+ *   <li><b>Zero unbounded caches</b>: all per-generation and global caches use {@link BoundedReadCache}.</li>
  * </ul>
  */
 public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
@@ -144,13 +144,13 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             long generationId,
             @Nullable ServerFunctionLibrary library,
             Map<Identifier, List<String>> rawSources,
-            BoundedLruCache<ResourceId, IrFunction> rawIrCache,
+            BoundedReadCache<ResourceId, IrFunction> rawIrCache,
             ConcurrentHashMap<String, Set<ResourceId>> rawIrDummyDeps,
-            BoundedLruCache<ResourceId, List<MacroParamSchema>> macroParamSchemas,
-            BoundedLruCache<String, PolymorphicMacroCache<?>> polyMacroCaches,
+            BoundedReadCache<ResourceId, List<MacroParamSchema>> macroParamSchemas,
+            BoundedReadCache<String, PolymorphicMacroCache<?>> polyMacroCaches,
             @Nullable HolderGetter.Provider reloadableRegistries,
             @Nullable RegistryOps<JsonElement> predicateJsonOps,
-            BoundedLruCache<ResourceId, Optional<JsonPredicateLowerer.ResolvedPredicate>> predicateCache,
+            BoundedReadCache<ResourceId, Optional<JsonPredicateLowerer.ResolvedPredicate>> predicateCache,
             Mc26ArgUnpacker argUnpacker,
             ParseContextCache parseContextCache
     ) {}
@@ -163,7 +163,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
      * every {@code invokeTemplateAction} / {@code PolymorphicMacroCache} dispatch.
      */
     private static final class ParseContextCache {
-        private final BoundedLruCache<ParseContextKey, Object> map = new BoundedLruCache<>(64);
+        private final BoundedReadCache<ParseContextKey, Object> map = new BoundedReadCache<>(64);
         private volatile Object lastPerms;
         private volatile Object lastFeatures;
         private volatile Object lastCtx;
@@ -348,7 +348,10 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 .asyncCompileOpThreshold(DEFAULT_ASYNC_COMPILE_OP_THRESHOLD)
                 .constPoolLinker(entry -> {
                     Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
-                    return linked != entry ? linked : SelectorRuntimeOps.linkConstPoolEntry(this.selectorCaches, entry);
+                    if (linked != entry) return linked;
+                    linked = SelectorRuntimeOps.linkConstPoolEntry(this.selectorCaches, entry);
+                    if (linked != entry) return linked;
+                    return EntityRuntimeOps.linkConstPoolEntry(entry);
                 })
                 .build();
 
@@ -425,12 +428,12 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 : Mc26ArgUnpacker.DEFAULT;
         return new ServerGeneration(
                 genId, null, Map.of(),
-                new BoundedLruCache<>(2048),
+                new BoundedReadCache<>(2048),
                 new ConcurrentHashMap<>(),
-                new BoundedLruCache<>(1024),
-                new BoundedLruCache<>(512),
+                new BoundedReadCache<>(1024),
+                new BoundedReadCache<>(512),
                 null, null,
-                new BoundedLruCache<>(1024),
+                new BoundedReadCache<>(1024),
                 unpacker,
                 new ParseContextCache());
     }
@@ -498,12 +501,12 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         long nextGenId = generationSeq.incrementAndGet();
         ServerGeneration newGen = new ServerGeneration(
                 nextGenId, newLibrary, snappedSources,
-                new BoundedLruCache<>(2048),
+                new BoundedReadCache<>(2048),
                 new ConcurrentHashMap<>(),
-                new BoundedLruCache<>(1024),
-                new BoundedLruCache<>(512),
+                new BoundedReadCache<>(1024),
+                new BoundedReadCache<>(512),
                 regLookup, predOps,
-                new BoundedLruCache<>(1024),
+                new BoundedReadCache<>(1024),
                 unpacker,
                 new ParseContextCache());
 
@@ -724,8 +727,11 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             state.remainingQuota--;
 
             ExecOutcome outcome = isMacroCall
-                    ? runtime.tryExecuteMacro(fnId, state, level, executor,
-                            pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, dim, boundArgs)
+                    ? (boundArgs != null
+                            ? runtime.tryExecuteMacroPrevalidated(fnId, state, level, executor,
+                                    pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, dim, boundArgs)
+                            : runtime.tryExecuteMacro(fnId, state, level, executor,
+                                    pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, dim, null))
                     : runtime.tryExecute(fnId, state, level, executor,
                             pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, dim);
 
@@ -869,8 +875,11 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         ExecOutcome outcome;
         try {
             outcome = targetIsMacro
-                    ? runtime.tryExecuteMacro(fnId, state, level, executor,
-                            x, y, z, yaw, pitch, ctxFlags, dim, boundArgs)
+                    ? (boundArgs != null
+                            ? runtime.tryExecuteMacroPrevalidated(fnId, state, level, executor,
+                                    x, y, z, yaw, pitch, ctxFlags, dim, boundArgs)
+                            : runtime.tryExecuteMacro(fnId, state, level, executor,
+                                    x, y, z, yaw, pitch, ctxFlags, dim, null))
                     : runtime.tryExecute(fnId, state, level, executor,
                             x, y, z, yaw, pitch, ctxFlags, dim);
         } finally {

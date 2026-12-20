@@ -44,11 +44,30 @@ public final class Mem2RegAndDsePass implements IrPass {
 
     @Override
     public IrPack run(IrPack pack, AnalysisManager analyses) {
+        return runOnFunction(pack, null, analyses);
+    }
+
+    @Override
+    public IrPack runOnFunction(IrPack pack, ResourceId targetId, AnalysisManager analyses) {
         IrPack current = pack;
         // Two clean iterations: pass 1 folds algebra + kills dead writes; pass 2 kills newly redundant restores & dead save locals!
         for (int iter = 0; iter < 2; iter++) {
             EffectAnalyzer effects = analyses != null ? analyses.effects(current) : new EffectAnalyzer(current);
             ContextLivenessAnalysis liveness = analyses != null ? analyses.contextLiveness(current) : new ContextLivenessAnalysis(current, effects);
+            if (targetId != null) {
+                IrFunction fn = current.function(targetId);
+                if (fn == null || fn.kind() == FunctionKind.DYNAMIC_MACRO) break;
+                boolean[] changed = new boolean[1];
+                Region pruned = pruneUnreachableRegion(fn.body(), changed);
+                Region fwd = forwardOptimizeRegion(pruned, current, effects, false, changed);
+                Set<Integer> liveOutLocals = new HashSet<>();
+                Region dse = backwardDseRegion(fwd, 0, liveOutLocals, 0, 0, Set.of(), Set.of(), current, effects, liveness, false, changed);
+                if (!changed[0]) break;
+                Map<ResourceId, IrFunction> out = new LinkedHashMap<>(current.functions());
+                out.put(targetId, fn.withBody(dse));
+                current = current.withFunctions(out);
+                continue;
+            }
             Map<ResourceId, IrFunction> out = new LinkedHashMap<>();
             boolean anyChanged = false;
             for (var e : current.functions().entrySet()) {

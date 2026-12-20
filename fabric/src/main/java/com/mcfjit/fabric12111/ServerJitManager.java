@@ -12,7 +12,7 @@ import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
 import com.mcfjit.jit.codegen.TieredJitEngine;
-import com.mcfjit.runtime.BoundedLruCache;
+import com.mcfjit.runtime.BoundedReadCache;
 import com.mcfjit.runtime.CompilationListener;
 import com.mcfjit.runtime.ExecOutcome;
 import com.mcfjit.runtime.LazyFunctionProvider;
@@ -143,10 +143,10 @@ public final class ServerJitManager implements AutoCloseable {
         final Map<net.minecraft.resources.Identifier, List<String>> rawSources;
         final HolderGetter.Provider reloadableRegistries;
         final DynamicOps<JsonElement> predicateJsonOps;
-        final BoundedLruCache<ResourceId, Optional<JsonPredicateLowerer.ResolvedPredicate>> predicateCache;
-        final BoundedLruCache<ResourceId, Optional<IrFunction>> rawIrCache;
+        final BoundedReadCache<ResourceId, Optional<JsonPredicateLowerer.ResolvedPredicate>> predicateCache;
+        final BoundedReadCache<ResourceId, Optional<IrFunction>> rawIrCache;
         final ConcurrentHashMap<String, Set<ResourceId>> rawIrDummyDeps;
-        final BoundedLruCache<ResourceId, List<MacroParamSchema>> macroParamSchemas;
+        final BoundedReadCache<ResourceId, List<MacroParamSchema>> macroParamSchemas;
 
         ServerGeneration(
                 @Nullable ServerFunctionLibrary library,
@@ -162,10 +162,10 @@ public final class ServerJitManager implements AutoCloseable {
             this.rawSources = rawSources;
             this.reloadableRegistries = reloadableRegistries;
             this.predicateJsonOps = predicateJsonOps != null ? predicateJsonOps : JsonOps.INSTANCE;
-            this.predicateCache = new BoundedLruCache<>(2048);
-            this.rawIrCache = new BoundedLruCache<>(2048);
+            this.predicateCache = new BoundedReadCache<>(2048);
+            this.rawIrCache = new BoundedReadCache<>(2048);
             this.rawIrDummyDeps = new ConcurrentHashMap<>();
-            this.macroParamSchemas = new BoundedLruCache<>(2048);
+            this.macroParamSchemas = new BoundedReadCache<>(2048);
         }
     }
 
@@ -303,8 +303,8 @@ public final class ServerJitManager implements AutoCloseable {
             new ServerGeneration(null, null, null, Map.of(), null, JsonOps.INSTANCE);
 
     // Bounded warmup trackers for MixinFunctionCommand cold 1-shot filtering (avoids creating slots for 5,000+ cold rewards)
-    private final BoundedLruCache<ResourceId, AtomicInteger> plainCmdWarmup = new BoundedLruCache<>(4096);
-    private final BoundedLruCache<ResourceId, AtomicInteger> macroCmdWarmup = new BoundedLruCache<>(4096);
+    private final BoundedReadCache<ResourceId, AtomicInteger> plainCmdWarmup = new BoundedReadCache<>(4096);
+    private final BoundedReadCache<ResourceId, AtomicInteger> macroCmdWarmup = new BoundedReadCache<>(4096);
     private final Set<CompiledKey> compiledSlotKeys = ConcurrentHashMap.newKeySet();
 
     private final ThreadLocal<ArrayDeque<ActiveFrame>> activeStack = ThreadLocal.withInitial(ArrayDeque::new);
@@ -322,14 +322,17 @@ public final class ServerJitManager implements AutoCloseable {
     private ServerJitManager(MinecraftServer server) {
         this.server = server;
         RuntimeConfig config = RuntimeConfig.builder(ABI)
-                .pipeline(IrPassPipeline.allEnabled())
+                .pipeline(IrPassPipeline.structuralOnly())
                 .enableSlotPromotion(true)
                 .splitBudgetBytes(McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES)
                 .tier1Threshold(T1_THRESHOLD)
                 .asyncCompileOpThreshold(DEFAULT_ASYNC_COMPILE_OP_THRESHOLD)
                 .constPoolLinker(entry -> {
                     Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
-                    return linked != entry ? linked : SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry);
+                    if (linked != entry) return linked;
+                    linked = SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry);
+                    if (linked != entry) return linked;
+                    return EntityRuntimeOps.linkConstPoolEntry(this.caches, entry);
                 })
                 .build();
         CompilationListener listener = new CompilationListener() {
@@ -787,8 +790,11 @@ public final class ServerJitManager implements AutoCloseable {
                         return ExecOutcome.PRE_EXEC_FALLBACK;
                     }
                 }
-                outcome = runtime.tryExecuteMacro(
-                        fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, dim, args);
+                outcome = args != null
+                        ? runtime.tryExecuteMacroPrevalidated(
+                                fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, dim, args)
+                        : runtime.tryExecuteMacro(
+                                fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, dim, null);
             } else {
                 outcome = runtime.tryExecute(
                         fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, dim);
@@ -929,8 +935,11 @@ public final class ServerJitManager implements AutoCloseable {
             }
             state.callDepth++;
             try {
-                outcome = runtime.tryExecuteMacro(
-                        fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, boundArgs);
+                outcome = boundArgs != null
+                        ? runtime.tryExecuteMacroPrevalidated(
+                                fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, boundArgs)
+                        : runtime.tryExecuteMacro(
+                                fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, null);
             } finally {
                 state.callDepth--;
             }

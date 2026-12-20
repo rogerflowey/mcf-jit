@@ -5,7 +5,7 @@ import com.mcfjit.ir.model.CompiledPath;
 import com.mcfjit.ir.model.DoubleRange;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.jit.abi.JitExecState;
-import com.mcfjit.runtime.BoundedLruCache;
+import com.mcfjit.runtime.BoundedReadCache;
 import net.minecraft.commands.arguments.blocks.BlockPredicateArgument;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -67,12 +67,12 @@ public final class BlockRuntimeOps {
             ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
 
     // Strictly bounded LRU caches (ADR-7: zero unbounded ConcurrentHashMap!)
-    private static final BoundedLruCache<ResourceId, Identifier> IDENTIFIER_CACHE = new BoundedLruCache<>(4096);
-    private static final BoundedLruCache<String, Optional<Identifier>> STRING_ID_CACHE = new BoundedLruCache<>(4096);
-    private static final BoundedLruCache<BlockMatcher, ResolvedBlockMatcher> BLOCK_MATCHER_CACHE = new BoundedLruCache<>(1024);
-    private static final BoundedLruCache<String, ResolvedBlockMatcher> DYNAMIC_BLOCK_MATCHER_CACHE = new BoundedLruCache<>(1024);
-    private static final BoundedLruCache<String, Optional<TagKey<Biome>>> BIOME_TAG_CACHE = new BoundedLruCache<>(512);
-    private static final BoundedLruCache<String, Optional<ResourceKey<Biome>>> BIOME_KEY_CACHE = new BoundedLruCache<>(512);
+    private static final BoundedReadCache<ResourceId, Identifier> IDENTIFIER_CACHE = new BoundedReadCache<>(4096);
+    private static final BoundedReadCache<String, Optional<Identifier>> STRING_ID_CACHE = new BoundedReadCache<>(4096);
+    private static final BoundedReadCache<BlockMatcher, ResolvedBlockMatcher> BLOCK_MATCHER_CACHE = new BoundedReadCache<>(1024);
+    private static final BoundedReadCache<String, ResolvedBlockMatcher> DYNAMIC_BLOCK_MATCHER_CACHE = new BoundedReadCache<>(1024);
+    private static final BoundedReadCache<String, Optional<TagKey<Biome>>> BIOME_TAG_CACHE = new BoundedReadCache<>(512);
+    private static final BoundedReadCache<String, Optional<ResourceKey<Biome>>> BIOME_KEY_CACHE = new BoundedReadCache<>(512);
 
     private record ResolvedBlockMatcher(Block block, TagKey<Block> tag, Map<String, String> stateProps) {}
 

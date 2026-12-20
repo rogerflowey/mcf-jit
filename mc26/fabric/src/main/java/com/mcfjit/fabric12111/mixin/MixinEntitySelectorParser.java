@@ -27,6 +27,7 @@ public abstract class MixinEntitySelectorParser {
 
     @Inject(method = "parse", at = @At("RETURN"))
     private void mcfjit$captureRawSelector(CallbackInfoReturnable<EntitySelector> cir) {
+        if (!RawSelectorAccess.isCaptureEnabled()) return;
         EntitySelector es = cir.getReturnValue();
         if (es instanceof RawSelectorAccess access && this.reader != null) {
             int end = this.reader.getCursor();

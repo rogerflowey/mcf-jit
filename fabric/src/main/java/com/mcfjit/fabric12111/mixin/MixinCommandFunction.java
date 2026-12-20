@@ -4,6 +4,8 @@ import com.mcfjit.fabric12111.FunctionSourceCapture;
 import com.mojang.brigadier.CommandDispatcher;
 import net.minecraft.commands.ExecutionCommandSource;
 import net.minecraft.commands.functions.CommandFunction;
+import net.minecraft.commands.functions.MacroFunction;
+import net.minecraft.commands.functions.PlainTextFunction;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -22,8 +24,12 @@ public interface MixinCommandFunction {
             List<String> lines,
             CallbackInfoReturnable<CommandFunction<T>> cir
     ) {
-        // Retained only as fallback for custom modded CommandFunction implementations;
-        // Vanilla PlainTextFunction and MacroFunction lift directly from pre-parsed entries (ADR-1).
+        // Vanilla PlainTextFunction and MacroFunction lift directly from pre-parsed Brigadier entries (ADR-1);
+        // skip capturing raw lines for them to avoid lock contention, List.copyOf churn, and Old-Gen retention.
+        CommandFunction<T> fn = cir.getReturnValue();
+        if (fn instanceof PlainTextFunction<?> || fn instanceof MacroFunction<?>) {
+            return;
+        }
         FunctionSourceCapture.record(id, lines);
     }
 }

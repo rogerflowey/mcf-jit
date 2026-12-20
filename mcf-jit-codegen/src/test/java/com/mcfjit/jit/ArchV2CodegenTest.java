@@ -638,17 +638,17 @@ public class ArchV2CodegenTest {
         }
     }
 
-    // ---- 6. ADR-3 Zero-Cost JVM Exception Table SlotFlush (Single Method & Outlined CFG!) ----
+    // ---- 6. Normal-Path SlotFlush Before Observable External Calls & Zero Exception-Table Bloat ----
 
     @Test
-    void zeroCostExceptionTableSlotFlushPersistsPromotedSlotsOnThrownException() throws Throwable {
-        OpDesc throwingOp = OpDesc.builder("test.always_throw_op", "alwaysThrow")
+    void promotedSlotsFlushBeforeObservableCallWithZeroTryCatchBloat() throws Throwable {
+        OpDesc observableOp = OpDesc.builder("test.always_throw_observable_op", "alwaysThrow")
                 .category(OpDesc.OpCategory.ACTION)
                 .returnType(ValueType.VOID)
                 .needsState(true).needsLevel(true)
                 .countsQuota(false).producesResult(false)
-                // Deliberately declare score-independent effect so compiler keeps promoted slots dirty across the call!
-                .effect(EffectSummary.AUDIO_VISUAL_ONLY)
+                // Observable external action triggers normal-path SlotFlush prior to invocation (no try/catch wrapper!).
+                .effect(EffectSummary.OPAQUE_BARRIER)
                 .build();
 
         RuntimeAbiSpec throwAbi = new RuntimeAbiSpec(
@@ -680,7 +680,7 @@ public class ArchV2CodegenTest {
                         new IrOp.WriteState(aLoc, new Expr.Binary(Expr.BinaryOp.ADD, new Expr.Load(aLoc, ValueType.INT), Expr.Const.ofInt(11), ValueType.INT), false, 2),
                         new IrOp.WriteState(bLoc, Expr.Const.ofInt(200), false, 3),
                         new IrOp.WriteState(bLoc, new Expr.Binary(Expr.BinaryOp.ADD, new Expr.Load(bLoc, ValueType.INT), Expr.Const.ofInt(22), ValueType.INT), false, 4),
-                        new IrOp.Intrinsic(throwingOp, List.of(), -1, 5),
+                        new IrOp.Intrinsic(observableOp, List.of(), -1, 5),
                         new IrOp.WriteState(aLoc, Expr.Const.ofInt(999), false, 6),
                         new IrOp.WriteState(bLoc, Expr.Const.ofInt(999), false, 7)),
                 ConstPool.EMPTY);
@@ -694,6 +694,20 @@ public class ArchV2CodegenTest {
                 compiler.compileLowered(lowered, null),
                 compiler.compileOutlined(lowered, null))) {
             HiddenClassLoader.verifyBytecode(art.bytecode());
+            int[] tcCount = new int[1];
+            new ClassReader(art.bytecode()).accept(new ClassVisitor(Opcodes.ASM9) {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                    return new MethodVisitor(Opcodes.ASM9) {
+                        @Override
+                        public void visitTryCatchBlock(Label start, Label end, Label handler, String type) {
+                            tcCount[0]++;
+                        }
+                    };
+                }
+            }, 0);
+            assertEquals(0, tcCount[0], "Compiled bytecode MUST emit zero method-wide try/catch handlers!");
+
             MethodHandle mh = HiddenClassLoader.defineHidden(
                     art.bytecode(), art.constPool(), art.entryMethodName(), throwAbi.plainMethodType()).entryHandle();
 
@@ -703,8 +717,8 @@ public class ArchV2CodegenTest {
             IllegalStateException ex = assertThrows(IllegalStateException.class,
                     () -> mh.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld"));
             assertEquals("injected mid-function boom", ex.getMessage());
-            assertEquals(111, w.getScore("#a", "s"), "Dirty promoted slot #a MUST be flushed on exception unwind!");
-            assertEquals(222, w.getScore("#b", "s"), "Dirty promoted slot #b MUST be flushed on exception unwind!");
+            assertEquals(111, w.getScore("#a", "s"), "Normal-path SlotFlush MUST persist #a before observable external call!");
+            assertEquals(222, w.getScore("#b", "s"), "Normal-path SlotFlush MUST persist #b before observable external call!");
         }
     }
 
@@ -743,6 +757,23 @@ public class ArchV2CodegenTest {
             engine.compileNow(pongId);
             HiddenClassLoader.verifyBytecode(engine.compiledArtifact(pingId).bytecode());
             HiddenClassLoader.verifyBytecode(engine.compiledArtifact(pongId).bytecode());
+
+            // Verify ZERO per-callsite try/catch handlers are emitted in ping/pong!
+            for (ResourceId rid : List.of(pingId, pongId)) {
+                int[] callSiteTryCatch = new int[1];
+                new ClassReader(engine.compiledArtifact(rid).bytecode()).accept(new ClassVisitor(Opcodes.ASM9) {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                        return new MethodVisitor(Opcodes.ASM9) {
+                            @Override
+                            public void visitTryCatchBlock(Label start, Label end, Label handler, String type) {
+                                callSiteTryCatch[0]++;
+                            }
+                        };
+                    }
+                }, 0);
+                assertEquals(0, callSiteTryCatch[0], rid + " MUST NOT emit per-callsite try/catch handlers!");
+            }
 
             // Configure safeStackDepth = 6 and observe exact trampoline invocation via executionContext hook!
             AtomicInteger trampolineHits = new AtomicInteger(0);
@@ -1042,7 +1073,7 @@ public class ArchV2CodegenTest {
                 .returnType(ValueType.VOID)
                 .needsState(true).needsLevel(true)
                 .countsQuota(false).producesResult(false)
-                .effect(EffectSummary.AUDIO_VISUAL_ONLY)
+                .effect(EffectSummary.OPAQUE_BARRIER)
                 .build();
 
         RuntimeAbiSpec throwAbi = new RuntimeAbiSpec(
@@ -1098,8 +1129,8 @@ public class ArchV2CodegenTest {
         IllegalStateException ex = assertThrows(IllegalStateException.class,
                 () -> mh.invoke(new JitExecState(), w, null, 0.0, 64.0, 0.0, 0f, 0f, 0, "minecraft:overworld"));
         assertEquals("injected mid-function boom", ex.getMessage());
-        assertEquals(111, w.getScore("#a", "s"), "Dirty #a from Region 0 MUST NOT be clobbered to 0 by Region 1 catchLbl!");
-        assertEquals(222, w.getScore("#b", "s"), "Dirty #b from Region 0 MUST be preserved and flushed on unwind!");
+        assertEquals(111, w.getScore("#a", "s"), "Dirty #a from Region 0 MUST be flushed via normal-path SlotFlush before observable call!");
+        assertEquals(222, w.getScore("#b", "s"), "Dirty #b from Region 0 MUST be flushed via normal-path SlotFlush before observable call!");
     }
 
     // ---- 13. P0-4 & P0-8 (Auditor 3): Outlined non-prop loop opaque return + LICM preheader ----
@@ -1457,7 +1488,7 @@ public class ArchV2CodegenTest {
                 .returnType(ValueType.VOID)
                 .needsState(true).needsLevel(true)
                 .countsQuota(false).producesResult(false)
-                .effect(EffectSummary.AUDIO_VISUAL_ONLY)
+                .effect(EffectSummary.OPAQUE_BARRIER)
                 .build();
         StateLoc.Score loopScore = new StateLoc.Score(new ScoreSlot(new ScoreHolder.Named("#ls"), "s", true));
         IrFunction loopThrowFn = new IrFunction(
@@ -1492,6 +1523,6 @@ public class ArchV2CodegenTest {
                 };
             }
         }, 0);
-        assertTrue(loopTryCatch[0] > 0, "Loop carrying dirty promoted slot across backedge into external action MUST emit try/catch!");
+        assertEquals(0, loopTryCatch[0], "Loop carrying dirty promoted slot MUST NOT emit method-wide try/catch bloat!");
     }
 }

@@ -1135,6 +1135,7 @@ public final class BrigadierToIrLifter {
         return switch (head) {
             case "scoreboard" -> liftScoreboard(st, ctx);
             case "tag" -> liftTag(st, ctx);
+            case "kill" -> liftKill(st, ctx);
             case "tp", "teleport" -> liftTeleport(st, 1, ctx);
             case "rotate" -> liftRotate(st, ctx);
             case "data" -> liftData(st, ctx);
@@ -1260,6 +1261,20 @@ public final class BrigadierToIrLifter {
                 new StateLoc.EntityTag(EntityRef.fromSelector(sel), tag),
                 Expr.Const.ofBool("add".equals(action)),
                 true, ctx.line()));
+    }
+
+    private <S> List<IrOp> liftKill(StageView<S> st, LiftCtx<S> ctx) {
+        List<ParsedCommandNode<S>> nodes = st.nodes();
+        EntityRef ref;
+        if (nodes.size() == 1) {
+            ref = EntityRef.SELF;
+        } else if (nodes.size() == 2) {
+            ref = liftEntityRefArg(st, nodes.get(1), ctx);
+            if (ref == null) return null;
+        } else {
+            return null;
+        }
+        return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_KILL, List.of(Expr.Const.ofObj(ref)), -1, ctx.line()));
     }
 
     private <S> List<IrOp> liftTeleport(StageView<S> st, int baseIdx, LiftCtx<S> ctx) {

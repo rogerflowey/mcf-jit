@@ -28,15 +28,16 @@ public abstract class MixinEntitySelectorParserRaw {
 
     @Inject(method = "parse", at = @At("HEAD"))
     private void mcfjit$captureStart(CallbackInfoReturnable<EntitySelector> cir) {
-        this.mcfjit$parseStartCursor = this.reader.getCursor();
+        this.mcfjit$parseStartCursor = RawSelectorAccess.isCaptureEnabled() ? this.reader.getCursor() : -1;
     }
 
     @Inject(method = "parse", at = @At("RETURN"))
     private void mcfjit$attachRawSelector(CallbackInfoReturnable<EntitySelector> cir) {
-        EntitySelector sel = cir.getReturnValue();
         int start = this.mcfjit$parseStartCursor;
+        if (start < 0) return;
+        EntitySelector sel = cir.getReturnValue();
         int end = this.reader.getCursor();
-        if (sel instanceof RawSelectorAccess access && start >= 0 && end > start) {
+        if (sel instanceof RawSelectorAccess access && end > start) {
             String src = this.reader.getString();
             if (end <= src.length()) {
                 access.mcfjit$setRawSelector(src.substring(start, end));

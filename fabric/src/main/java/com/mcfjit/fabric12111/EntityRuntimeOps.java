@@ -166,6 +166,57 @@ public final class EntityRuntimeOps {
         return res;
     }
 
+    /** Link-time pre-parsed Display {@link Transformation} stored directly in hidden-class {@code classData}. */
+    record LinkedTransformation(NbtValue raw, Transformation transformation) {}
+
+    /** Link-time pre-parsed constant {@link Expr.Const} wrapping a Display {@link Transformation}. */
+    record LinkedConstTransformationExpr(Expr.Const expr, LinkedTransformation linked) {}
+
+    /**
+     * Link-time {@link com.mcfjit.ir.model.ConstPool} mapper pre-parsing constant Display
+     * {@code transformation} {@link NbtValue}s once at compile time so per-tick bone updates
+     * skip 16-float {@code NbtList.equals()} hashing and cache lookup completely.
+     */
+    static Object linkConstPoolEntry(ServerRuntimeCaches caches, Object entry) {
+        if (entry instanceof NbtValue nv) {
+            LinkedTransformation lt = tryLinkTransformation(caches, nv);
+            return lt != null ? lt : entry;
+        }
+        if (entry instanceof Expr.Const con && con.value() instanceof NbtValue nv) {
+            LinkedTransformation lt = tryLinkTransformation(caches, nv);
+            return lt != null ? new LinkedConstTransformationExpr(con, lt) : entry;
+        }
+        return entry;
+    }
+
+    private static LinkedTransformation tryLinkTransformation(ServerRuntimeCaches caches, NbtValue nv) {
+        if (!looksLikeTransformation(nv)) return null;
+        try {
+            Optional<Transformation> opt = caches.transformations.computeIfAbsent(nv, key -> {
+                Tag mcTag = NbtRuntimeOps.irNbtToMcTag(key);
+                return Transformation.EXTENDED_CODEC.parse(NbtOps.INSTANCE, mcTag).result();
+            });
+            return (opt != null && opt.isPresent()) ? new LinkedTransformation(nv, opt.get()) : null;
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static boolean looksLikeTransformation(NbtValue nv) {
+        if (nv instanceof NbtValue.NbtList list) {
+            return list.size() == 16;
+        }
+        if (nv instanceof NbtValue.NbtCompound cmp) {
+            Map<String, NbtValue> m = cmp.entries();
+            return m.size() == 4
+                    && m.containsKey("translation")
+                    && m.containsKey("scale")
+                    && m.containsKey("left_rotation")
+                    && m.containsKey("right_rotation");
+        }
+        return false;
+    }
+
     public static void writeEntityLocalConstFieldNoSync(Entity target, Object fieldIdObj, Object constVal) {
         if (target != null) {
             ServerLevel level = (target.level() instanceof ServerLevel sl) ? sl : null;
@@ -185,8 +236,14 @@ public final class EntityRuntimeOps {
             Object paramNamesObj
     ) {
         if (target == null) return;
-        Object val = NbtRuntimeOps.evalExpr(
-                (Expr) exprObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        Object val;
+        if (exprObj instanceof LinkedConstTransformationExpr lcte) {
+            val = lcte.linked();
+        } else {
+            Expr expr = (exprObj instanceof SelectorRuntimeOps.LinkedScoreLoad lsl) ? lsl.expr() : (Expr) exprObj;
+            val = NbtRuntimeOps.evalExpr(
+                    expr, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        }
         applyEntityFieldWrite(level, target, (EntityFieldId) fieldIdObj, val);
     }
 
@@ -205,7 +262,13 @@ public final class EntityRuntimeOps {
         Entity target = SelectorRuntimeOps.resolveEntityRefObj(
                 targetRefObj, level, exec, x, y, z, macroArgs, paramNames);
         if (target == null) return;
-        Object val = NbtRuntimeOps.evalExpr((Expr) exprObj, level, exec, x, y, z, macroArgs, paramNames);
+        Object val;
+        if (exprObj instanceof LinkedConstTransformationExpr lcte) {
+            val = lcte.linked();
+        } else {
+            Expr expr = (exprObj instanceof SelectorRuntimeOps.LinkedScoreLoad lsl) ? lsl.expr() : (Expr) exprObj;
+            val = NbtRuntimeOps.evalExpr(expr, level, exec, x, y, z, macroArgs, paramNames);
+        }
         applyEntityFieldWrite(level, target, (EntityFieldId) fieldIdObj, val);
     }
 
@@ -229,11 +292,16 @@ public final class EntityRuntimeOps {
         if (target == null || target instanceof Player) {
             return;
         }
+        if (field != EntityFieldId.DISPLAY_TRANSFORMATION && val instanceof LinkedTransformation lt) {
+            val = lt.raw();
+        }
         switch (field) {
             case DISPLAY_TRANSFORMATION -> {
                 if (target instanceof Display display) {
                     InvokerDisplay inv = (InvokerDisplay) display;
-                    if (val instanceof NbtValue nv) {
+                    if (val instanceof LinkedTransformation lt) {
+                        inv.mcfjit$setTransformation(lt.transformation());
+                    } else if (val instanceof NbtValue nv) {
                         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
                         Optional<Transformation> opt = caches.transformations.computeIfAbsent(nv, key -> {
                             Tag mcTag = NbtRuntimeOps.irNbtToMcTag(key);

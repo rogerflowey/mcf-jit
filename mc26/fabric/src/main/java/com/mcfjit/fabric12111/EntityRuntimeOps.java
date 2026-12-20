@@ -3,7 +3,7 @@ package com.mcfjit.fabric12111;
 import com.mcfjit.fabric12111.mixin.InvokerDisplay;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
-import com.mcfjit.runtime.BoundedLruCache;
+import com.mcfjit.runtime.BoundedReadCache;
 import com.mojang.brigadier.StringReader;
 import com.mojang.math.Transformation;
 //? if >=26.4 {
@@ -63,10 +63,10 @@ public final class EntityRuntimeOps {
             ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
 
     // Strictly bounded LRU caches (ADR-7)
-    private static final BoundedLruCache<ResourceId, Optional<EntityType<?>>> ENTITY_TYPE_CACHE = new BoundedLruCache<>(512);
-    private static final BoundedLruCache<NbtValue, Optional<Transformation>> TRANSFORMATION_CACHE = new BoundedLruCache<>(1024);
-    private static final BoundedLruCache<String, Predicate<ItemStack>> ITEM_PRED_CACHE = new BoundedLruCache<>(1024);
-    private static final BoundedLruCache<String, Optional<ItemInput>> ITEM_SPEC_CACHE = new BoundedLruCache<>(1024);
+    private static final BoundedReadCache<ResourceId, Optional<EntityType<?>>> ENTITY_TYPE_CACHE = new BoundedReadCache<>(512);
+    private static final BoundedReadCache<NbtValue, Optional<Transformation>> TRANSFORMATION_CACHE = new BoundedReadCache<>(1024);
+    private static final BoundedReadCache<String, Predicate<ItemStack>> ITEM_PRED_CACHE = new BoundedReadCache<>(1024);
+    private static final BoundedReadCache<String, Optional<ItemInput>> ITEM_SPEC_CACHE = new BoundedReadCache<>(1024);
 
     private EntityRuntimeOps() {}
 
@@ -173,6 +173,57 @@ public final class EntityRuntimeOps {
         return res;
     }
 
+    /** Link-time pre-parsed Display {@link Transformation} stored directly in hidden-class {@code classData}. */
+    record LinkedTransformation(NbtValue raw, Transformation transformation) {}
+
+    /** Link-time pre-parsed constant {@link Expr.Const} wrapping a Display {@link Transformation}. */
+    record LinkedConstTransformationExpr(Expr.Const expr, LinkedTransformation linked) {}
+
+    /**
+     * Link-time {@link com.mcfjit.ir.model.ConstPool} mapper pre-parsing constant Display
+     * {@code transformation} {@link NbtValue}s once at compile time so per-tick bone updates
+     * skip 16-float {@code NbtList.equals()} hashing and cache lookup completely.
+     */
+    static Object linkConstPoolEntry(Object entry) {
+        if (entry instanceof NbtValue nv) {
+            LinkedTransformation lt = tryLinkTransformation(nv);
+            return lt != null ? lt : entry;
+        }
+        if (entry instanceof Expr.Const con && con.value() instanceof NbtValue nv) {
+            LinkedTransformation lt = tryLinkTransformation(nv);
+            return lt != null ? new LinkedConstTransformationExpr(con, lt) : entry;
+        }
+        return entry;
+    }
+
+    private static LinkedTransformation tryLinkTransformation(NbtValue nv) {
+        if (!looksLikeTransformation(nv)) return null;
+        try {
+            Optional<Transformation> opt = TRANSFORMATION_CACHE.computeIfAbsent(nv, key -> {
+                Tag mcTag = NbtRuntimeOps.irNbtToMcTag(key);
+                return Transformation.EXTENDED_CODEC.parse(NbtOps.INSTANCE, mcTag).result();
+            });
+            return (opt != null && opt.isPresent()) ? new LinkedTransformation(nv, opt.get()) : null;
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static boolean looksLikeTransformation(NbtValue nv) {
+        if (nv instanceof NbtValue.NbtList list) {
+            return list.size() == 16;
+        }
+        if (nv instanceof NbtValue.NbtCompound cmp) {
+            Map<String, NbtValue> m = cmp.entries();
+            return m.size() == 4
+                    && m.containsKey("translation")
+                    && m.containsKey("scale")
+                    && m.containsKey("left_rotation")
+                    && m.containsKey("right_rotation");
+        }
+        return false;
+    }
+
     public static void writeEntityLocalConstFieldNoSync(Entity target, Object fieldIdObj, Object constVal) {
         if (target != null) {
             applyEntityFieldWrite(target, (EntityFieldId) fieldIdObj, constVal);
@@ -191,7 +242,13 @@ public final class EntityRuntimeOps {
             Object paramNamesObj
     ) {
         if (target == null) return;
-        Object val = NbtRuntimeOps.evalExpr((Expr) exprObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        Object val;
+        if (exprObj instanceof LinkedConstTransformationExpr lcte) {
+            val = lcte.linked();
+        } else {
+            Expr expr = (exprObj instanceof SelectorRuntimeOps.LinkedScoreLoad lsl) ? lsl.expr() : (Expr) exprObj;
+            val = NbtRuntimeOps.evalExpr(expr, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
+        }
         applyEntityFieldWrite(target, (EntityFieldId) fieldIdObj, val);
     }
 
@@ -209,7 +266,13 @@ public final class EntityRuntimeOps {
         List<String> paramNames = (List<String>) paramNamesObj;
         Entity target = SelectorRuntimeOps.resolveEntityRefObj(targetRefObj, level, exec, x, y, z, macroArgs, paramNames);
         if (target == null) return;
-        Object val = NbtRuntimeOps.evalExpr((Expr) exprObj, level, exec, x, y, z, macroArgs, paramNames);
+        Object val;
+        if (exprObj instanceof LinkedConstTransformationExpr lcte) {
+            val = lcte.linked();
+        } else {
+            Expr expr = (exprObj instanceof SelectorRuntimeOps.LinkedScoreLoad lsl) ? lsl.expr() : (Expr) exprObj;
+            val = NbtRuntimeOps.evalExpr(expr, level, exec, x, y, z, macroArgs, paramNames);
+        }
         applyEntityFieldWrite(target, (EntityFieldId) fieldIdObj, val);
     }
 
@@ -231,11 +294,16 @@ public final class EntityRuntimeOps {
     static void applyEntityFieldWrite(Entity target, EntityFieldId field, Object val) {
         // Exact Vanilla EntityDataAccessor.setData() parity: players cannot be modified via entity data!
         if (target == null || target instanceof Player) return;
+        if (field != EntityFieldId.DISPLAY_TRANSFORMATION && val instanceof LinkedTransformation lt) {
+            val = lt.raw();
+        }
         switch (field) {
             case DISPLAY_TRANSFORMATION -> {
                 if (target instanceof Display display) {
                     InvokerDisplay inv = (InvokerDisplay) display;
-                    if (val instanceof NbtValue nv) {
+                    if (val instanceof LinkedTransformation lt) {
+                        inv.mcfjit$setTransformation(lt.transformation());
+                    } else if (val instanceof NbtValue nv) {
                         Optional<Transformation> t = TRANSFORMATION_CACHE.computeIfAbsent(nv, key -> {
                             Tag mcTag = NbtRuntimeOps.irNbtToMcTag(key);
                             return Transformation.EXTENDED_CODEC.parse(NbtOps.INSTANCE, mcTag).result();

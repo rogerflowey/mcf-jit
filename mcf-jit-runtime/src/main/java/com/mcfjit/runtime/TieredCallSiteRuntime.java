@@ -1,5 +1,6 @@
 package com.mcfjit.runtime;
 
+import com.mcfjit.ir.analysis.AnalysisManager;
 import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
 import com.mcfjit.ir.analysis.SelectorAliasAnalysis;
@@ -518,7 +519,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             int ctxFlags,
             String dim
     ) {
-        return tryExecuteInternal(fnId, false, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, null);
+        return tryExecuteInternal(fnId, false, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, null, false);
     }
 
     public ExecOutcome tryExecuteMacro(
@@ -532,7 +533,26 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             String dim,
             Object[] macroArgs
     ) {
-        return tryExecuteInternal(fnId, true, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
+        return tryExecuteInternal(fnId, true, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs, false);
+    }
+
+    /**
+     * Executes structured macro {@code fnId} when the caller has already strictly validated and bound
+     * {@code macroArgs} against the function's {@link MacroParamSchema} (skipping redundant per-call
+     * {@code validateMacroArgs} when array length matches the compiled slot's parameter schema).
+     */
+    public ExecOutcome tryExecuteMacroPrevalidated(
+            ResourceId fnId,
+            JitExecState state,
+            L level,
+            E executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            String dim,
+            Object[] macroArgs
+    ) {
+        return tryExecuteInternal(fnId, true, state, level, executor, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs, true);
     }
 
     /**
@@ -590,7 +610,8 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             float yaw, float pitch,
             int ctxFlags,
             String dim,
-            Object[] macroArgs
+            Object[] macroArgs,
+            boolean argsPrevalidated
     ) {
         if (!enabled || closed || fnId == null || state == null) {
             return ExecOutcome.PRE_EXEC_FALLBACK;
@@ -646,7 +667,11 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             }
 
             if (isMacro) {
-                if (macroArgs == null || !gen.provider().validateMacroArgs(compiled.macroParams(), macroArgs)) {
+                if (macroArgs == null) {
+                    return ExecOutcome.PRE_EXEC_FALLBACK;
+                }
+                if (!(argsPrevalidated && macroArgs.length == compiled.macroParams().size())
+                        && !gen.provider().validateMacroArgs(compiled.macroParams(), macroArgs)) {
                     return ExecOutcome.PRE_EXEC_FALLBACK;
                 }
             }
@@ -657,6 +682,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             if (state.runtimeHost == null) {
                 state.runtimeHost = this;
             }
+            int savedDepth = state.callDepth;
             try {
                 if (isMacro) {
                     compiled.erasedEntryHandle().invokeExact(
@@ -673,6 +699,8 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 invalidateFailedSlot(slot, gen.generationId());
                 listener.onExecutionFailed(fnId, gen.generationId(), t);
                 return ExecOutcome.MID_EXEC_FAILED;
+            } finally {
+                state.callDepth = savedDepth;
             }
         }
         return ExecOutcome.PRE_EXEC_FALLBACK;
@@ -967,7 +995,8 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         listener.onCompileStarted(slot.id, gen.generationId(), isAsync);
         try {
             Set<String> assumedDummies = IrTraversal.collectAssumedDummyObjectives(rawPack, slot.id);
-            IrPack optPack = pipeline.run(rawPack);
+            AnalysisManager analyses = new AnalysisManager();
+            IrPack optPack = pipeline.runForFunction(rawPack, slot.id, analyses);
             IrFunction optFn = optPack.function(slot.id);
             if (optFn == null || optFn.kind() == FunctionKind.DYNAMIC_MACRO
                     || (optFn.kind() == FunctionKind.STRUCTURED_MACRO) != slot.isMacro) {
@@ -993,8 +1022,8 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 return null;
             }
 
-            EffectAnalyzer effects = new EffectAnalyzer(optPack);
-            ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(optPack, effects);
+            EffectAnalyzer effects = analyses.effects(optPack);
+            ContextLivenessAnalysis liveness = analyses.contextLiveness(optPack);
             SelectorAliasAnalysis.SnapshotAnalysis snapshots =
                     SelectorAliasAnalysis.analyzeFunctionSnapshots(optFn, effects);
             McfBytecodeCompiler.CompiledArtifact artifact = compiler.compileFunction(

@@ -37,7 +37,29 @@ public final class RedundantFenceElimPass implements IrPass {
         return runWithStats(pack, analyses).pack();
     }
 
+    @Override
+    public IrPack runOnFunction(IrPack pack, ResourceId targetId, AnalysisManager analyses) {
+        return runWithStats(pack, targetId, analyses).pack();
+    }
+
     public FenceElimResult runWithStats(IrPack pack, AnalysisManager analyses) {
+        return runWithStats(pack, null, analyses);
+    }
+
+    public FenceElimResult runWithStats(IrPack pack, ResourceId targetId, AnalysisManager analyses) {
+        if (targetId != null) {
+            IrFunction fn = pack.function(targetId);
+            if (fn == null || fn.kind() == FunctionKind.DYNAMIC_MACRO || !containsSyncFence(fn.body())) {
+                return new FenceElimResult(pack, 0);
+            }
+            EffectAnalyzer effects = analyses != null ? analyses.effects(pack) : new EffectAnalyzer(pack);
+            int[] counter = new int[1];
+            Region opt = elimRegion(fn.body(), effects, counter);
+            if (counter[0] <= 0) return new FenceElimResult(pack, 0);
+            Map<ResourceId, IrFunction> out = new LinkedHashMap<>(pack.functions());
+            out.put(targetId, fn.withBody(opt));
+            return new FenceElimResult(pack.withFunctions(out), counter[0]);
+        }
         EffectAnalyzer effects = null;
         int eliminated = 0;
         Map<ResourceId, IrFunction> out = new LinkedHashMap<>();

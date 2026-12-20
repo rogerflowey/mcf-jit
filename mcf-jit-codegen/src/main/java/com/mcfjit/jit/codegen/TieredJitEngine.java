@@ -735,11 +735,14 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             String dim
     ) {
         state.runtimeHost = this;
+        int savedDepth = state.callDepth;
         try {
             MethodHandle mh = getOrCreateSlot(fnId, false).callSite.dynamicInvoker();
             mh.invoke(state, world, executor, x, y, z, yaw, pitch, ctxFlags, dim);
         } catch (Throwable t) {
             throw new RuntimeException("JIT execution failed for " + fnId, t);
+        } finally {
+            state.callDepth = savedDepth;
         }
     }
 
@@ -768,11 +771,14 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
             Object[] macroArgs
     ) {
         state.runtimeHost = this;
+        int savedDepth = state.callDepth;
         try {
             MethodHandle mh = getOrCreateSlot(fnId, true).callSite.dynamicInvoker();
             mh.invoke(state, world, executor, x, y, z, yaw, pitch, ctxFlags, dim, macroArgs);
         } catch (Throwable t) {
             throw new RuntimeException("JIT macro execution failed for " + fnId, t);
+        } finally {
+            state.callDepth = savedDepth;
         }
     }
 

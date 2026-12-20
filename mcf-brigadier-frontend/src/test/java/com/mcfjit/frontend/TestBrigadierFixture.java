@@ -656,6 +656,11 @@ public final class TestBrigadierFixture {
                         .then(literal("remove").then(argument("name", StringArgumentType.word()).executes(noop)))
                         .then(literal("list").executes(noop))));
 
+        // 2b. kill [<targets>]
+        dispatcher.register(literal("kill")
+                .executes(noop)
+                .then(argument("targets", new TestEntityArg()).executes(noop)));
+
         // 3. teleport / tp
         LiteralCommandNode<TestSource> tpNode = dispatcher.register(literal("teleport")
                 .then(argument("location", coordsArg).executes(ctx -> {

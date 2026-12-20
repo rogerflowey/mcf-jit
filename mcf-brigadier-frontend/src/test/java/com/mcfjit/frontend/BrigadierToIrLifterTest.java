@@ -324,6 +324,33 @@ final class BrigadierToIrLifterTest {
         assertTrue(termIf.thenBody().isEmpty() && termIf.elseBody().isEmpty());
     }
 
+    @Test
+    void liftsKillNativelyToEntityKillIntrinsic() throws Exception {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        BrigadierToIrLifter lifter = new BrigadierToIrLifter();
+
+        // 1. `kill` (no args -> EntityRef.SELF)
+        Region rSelf = lifter.liftPlainCommand(fx.parsePlain("kill"), null, "kill", 1, fx.unpacker, LiftOptions.DEFAULT);
+        IrOp.Intrinsic selfKill = findIntrinsic(rSelf, OpRegistry.ENTITY_KILL);
+        assertNotNull(selfKill, "`kill` must lower natively to OpRegistry.ENTITY_KILL");
+        assertEquals(EntityRef.SELF, ((Expr.Const) selfKill.args().get(0)).value());
+
+        // 2. `kill @e[type=minecraft:zombie,tag=foo]` -> EntityRef.SingleSelector
+        String selCmd = "kill @e[type=minecraft:zombie,tag=foo]";
+        Region rSel = lifter.liftPlainCommand(fx.parsePlain(selCmd), null, selCmd, 2, fx.unpacker, LiftOptions.DEFAULT);
+        IrOp.Intrinsic selKill = findIntrinsic(rSel, OpRegistry.ENTITY_KILL);
+        assertNotNull(selKill, "`kill <selector>` must lower natively to OpRegistry.ENTITY_KILL");
+        EntityRef ref = (EntityRef) ((Expr.Const) selKill.args().get(0)).value();
+        assertInstanceOf(EntityRef.SingleSelector.class, ref);
+        assertEquals("@e[type=minecraft:zombie,tag=foo]", ((EntityRef.SingleSelector) ref).selector().rawSelector());
+
+        // 3. `execute as @e[tag=victim] run kill @s`
+        String execKill = "execute as @e[tag=victim] run kill @s";
+        Region rExec = lifter.liftPlainCommand(fx.parsePlain(execKill), null, execKill, 3, fx.unpacker, LiftOptions.DEFAULT);
+        assertTrue(containsOp(rExec, IrOp.ForEachEntity.class));
+        assertTrue(containsIntrinsic(rExec, OpRegistry.ENTITY_KILL));
+    }
+
     // ---- Helpers ----
 
     private static boolean containsOp(Region r, Class<? extends IrOp> cls) {

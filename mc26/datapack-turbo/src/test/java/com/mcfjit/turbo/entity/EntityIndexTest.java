@@ -1,6 +1,7 @@
 package com.mcfjit.turbo.entity;
 
 import com.mcfjit.turbo.TurboConfig;
+import com.mcfjit.turbo.api.EntityIndexAccess;
 import com.mcfjit.turbo.api.PredicateFastPathSpi;
 import com.mcfjit.turbo.common.TurboServerContext;
 import net.minecraft.SharedConstants;
@@ -405,5 +406,48 @@ class EntityIndexTest {
         } finally {
             PredicateFastPathSpi.unregister(fatal);
         }
+    }
+
+    @Test
+    void testObservingTagSetExtendsHashSetDirectlyAndRawTypeBucketsCacheStaysFresh() throws Exception {
+        ServerLevelEntityIndex idx = new ServerLevelEntityIndex();
+        assertNull(idx.rawTypeBuckets(), "Inactive index must return null rawTypeBuckets");
+
+        EntityType<?> armorStandType = /*? if >=26.3 {*/ EntityTypes.ARMOR_STAND /*?} else {*/ /*EntityType.ARMOR_STAND*/ /*?}*/;
+        EntityType<?> zombieType = /*? if >=26.3 {*/ EntityTypes.ZOMBIE /*?} else {*/ /*EntityType.ZOMBIE*/ /*?}*/;
+
+        Entity e1 = stubEntity(armorStandType);
+        ObservingTagSet obs = new ObservingTagSet(e1, Set.of("alpha", "beta"));
+        assertInstanceOf(java.util.HashSet.class, obs, "ObservingTagSet MUST directly extend HashSet<String>");
+        ENTITY_TAGS_FIELD.set(e1, obs);
+        idx.onEntityAdded(e1);
+
+        assertTrue(obs.contains("alpha"));
+        assertTrue(obs.contains("beta"));
+        assertFalse(obs.contains("gamma"));
+        assertEquals(2, obs.size());
+
+        EntityIndexAccess.TypeBucket[] snap1 = idx.rawTypeBuckets();
+        assertNotNull(snap1);
+        assertEquals(1, snap1.length);
+        assertSame(armorStandType, snap1[0].type());
+        assertEquals(1, snap1[0].entities().size());
+        assertSame(snap1, idx.rawTypeBuckets(), "Repeated rawTypeBuckets() must return cached array");
+
+        Entity e2 = stubEntity(zombieType);
+        ENTITY_TAGS_FIELD.set(e2, new ObservingTagSet(e2, Set.of()));
+        idx.onEntityAdded(e2);
+        EntityIndexAccess.TypeBucket[] snap2 = idx.rawTypeBuckets();
+        assertNotNull(snap2);
+        assertEquals(2, snap2.length);
+
+        idx.onEntityRemoved(e2);
+        EntityIndexAccess.TypeBucket[] snap3 = idx.rawTypeBuckets();
+        assertNotNull(snap3);
+        assertEquals(1, snap3.length);
+        assertSame(armorStandType, snap3[0].type());
+
+        idx.clear();
+        assertNull(idx.rawTypeBuckets());
     }
 }

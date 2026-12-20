@@ -8,7 +8,7 @@ import com.mcfjit.ir.model.ScoreSlot;
 import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.ir.model.StateLoc;
 import com.mcfjit.jit.abi.JitExecState;
-import com.mcfjit.runtime.BoundedLruCache;
+import com.mcfjit.runtime.BoundedReadCache;
 import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Mth;
@@ -39,7 +39,7 @@ public final class ScoreRuntimeOps {
     private static volatile long CACHE_EPOCH = 1L;
 
     // Strictly bounded LRU cache for fake-player ScoreHolder wrappers (ADR-7)
-    private static final BoundedLruCache<String, ScoreHolder> SCORE_HOLDER_CACHE = new BoundedLruCache<>(4096);
+    private static final BoundedReadCache<String, ScoreHolder> SCORE_HOLDER_CACHE = new BoundedReadCache<>(4096);
 
     private static final ThreadLocal<ScoreSlotCache> TL_SCORE_CACHE = ThreadLocal.withInitial(ScoreSlotCache::new);
     // Single-server-thread fast-path avoids ThreadLocalMap probe on every score op (~3 ns saved per op)
@@ -565,6 +565,19 @@ public final class ScoreRuntimeOps {
         return ok ? 1 : 0;
     }
 
+    private static List<ScoreHolder> resolveCompiledScoreHolders(
+            SelectorRuntimeOps.CompiledSelector cs,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z
+    ) {
+        List<Entity> ents = SelectorRuntimeOps.selectEntitiesCompiled(level, exec, x, y, z, cs, true);
+        if (ents.isEmpty()) return List.of();
+        List<ScoreHolder> out = new ArrayList<>(ents.size());
+        out.addAll(ents);
+        return out;
+    }
+
     @SuppressWarnings("unchecked")
     public static void scoreOpComplex(
             JitExecState state,
@@ -577,9 +590,28 @@ public final class ScoreRuntimeOps {
             Object[] macroArgs,
             Object paramNamesObj
     ) {
-        ScoreSlot dst = (ScoreSlot) dstSlotObj;
+        final ScoreSlot dst;
+        final SelectorRuntimeOps.CompiledSelector dstCompiled;
+        if (dstSlotObj instanceof SelectorRuntimeOps.LinkedScoreSlot linked) {
+            dst = linked.slot();
+            dstCompiled = linked.compiled();
+        } else {
+            dst = (ScoreSlot) dstSlotObj;
+            dstCompiled = null;
+        }
         ScoreArithKind kind = SCORE_ARITH_VALUES[opOrdinal];
-        Expr rhs = (Expr) rhsExprObj;
+        final Expr rhs;
+        final ScoreSlot rhsScoreSlot;
+        final SelectorRuntimeOps.CompiledSelector rhsCompiled;
+        if (rhsExprObj instanceof SelectorRuntimeOps.LinkedScoreLoad lsl) {
+            rhs = lsl.expr();
+            rhsScoreSlot = lsl.slot();
+            rhsCompiled = lsl.compiled();
+        } else {
+            rhs = (Expr) rhsExprObj;
+            rhsScoreSlot = (rhs instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sr) ? sr.slot() : null;
+            rhsCompiled = null;
+        }
         List<String> paramNames = (List<String>) paramNamesObj;
         ServerScoreboard sb = level.getScoreboard();
         Objective obj = getObjectiveCached(sb, dst.objective());
@@ -588,14 +620,16 @@ public final class ScoreRuntimeOps {
             state.lastResult = 0;
             return;
         }
-        List<ScoreHolder> dstHolders = resolveScoreHolders(dst.holder(), level, exec, x, y, z, macroArgs, paramNames);
+        List<ScoreHolder> dstHolders = dstCompiled != null
+                ? resolveCompiledScoreHolders(dstCompiled, level, exec, x, y, z)
+                : resolveScoreHolders(dst.holder(), level, exec, x, y, z, macroArgs, paramNames);
         if (dstHolders.isEmpty()) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return;
         }
 
-        if (rhs instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sr
+        if (rhsScoreSlot != null
                 && (kind == ScoreArithKind.ASSIGN || kind == ScoreArithKind.ADD || kind == ScoreArithKind.SUB
                 || kind == ScoreArithKind.MUL || kind == ScoreArithKind.DIV || kind == ScoreArithKind.MOD
                 || kind == ScoreArithKind.MIN || kind == ScoreArithKind.MAX || kind == ScoreArithKind.SWAP)) {
@@ -604,13 +638,15 @@ public final class ScoreRuntimeOps {
                 state.lastResult = 0;
                 return;
             }
-            Objective rhsObj = getObjectiveCached(sb, sr.slot().objective());
+            Objective rhsObj = getObjectiveCached(sb, rhsScoreSlot.objective());
             if (rhsObj == null || (kind == ScoreArithKind.SWAP && rhsObj.getCriteria().isReadOnly())) {
                 state.lastSuccess = false;
                 state.lastResult = 0;
                 return;
             }
-            List<ScoreHolder> srcHolders = resolveScoreHolders(sr.slot().holder(), level, exec, x, y, z, macroArgs, paramNames);
+            List<ScoreHolder> srcHolders = rhsCompiled != null
+                    ? resolveCompiledScoreHolders(rhsCompiled, level, exec, x, y, z)
+                    : resolveScoreHolders(rhsScoreSlot.holder(), level, exec, x, y, z, macroArgs, paramNames);
             if (srcHolders.isEmpty()) {
                 state.lastSuccess = false;
                 state.lastResult = 0;

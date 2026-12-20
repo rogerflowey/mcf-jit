@@ -10,7 +10,7 @@ import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.jit.abi.JitExecState;
-import com.mcfjit.runtime.BoundedLruCache;
+import com.mcfjit.runtime.BoundedReadCache;
 import com.mcfjit.runtime.TieredCallSiteRuntime;
 import com.mojang.math.Transformation;
 import net.minecraft.commands.CommandSourceStack;
@@ -45,7 +45,7 @@ import java.util.function.Predicate;
  * for one {@link MinecraftServer} instance (ADR-7).
  * <p>
  * Eliminates all unbounded static {@code ConcurrentHashMap} caches and static server/thread
- * leaks across singleplayer world switches; every entry is bounded by {@link BoundedLruCache}
+ * leaks across singleplayer world switches; every entry is bounded by {@link BoundedReadCache}
  * and cleanly released on {@code /reload}, scoreboard assumption invalidation, and server stop.
  */
 final class ServerRuntimeCaches {
@@ -61,46 +61,46 @@ final class ServerRuntimeCaches {
     final AtomicLong reloadEpoch = new AtomicLong(1L);
 
     // Score & Identifier caches
-    final BoundedLruCache<String, ScoreHolder> scoreHolders = new BoundedLruCache<>(4096);
-    final BoundedLruCache<ResourceId, net.minecraft.resources.Identifier> resourceIds = new BoundedLruCache<>(4096);
-    final BoundedLruCache<String, Optional<net.minecraft.resources.Identifier>> stringIds = new BoundedLruCache<>(4096);
+    final BoundedReadCache<String, ScoreHolder> scoreHolders = new BoundedReadCache<>(4096);
+    final BoundedReadCache<ResourceId, net.minecraft.resources.Identifier> resourceIds = new BoundedReadCache<>(4096);
+    final BoundedReadCache<String, Optional<net.minecraft.resources.Identifier>> stringIds = new BoundedReadCache<>(4096);
 
     // Selector & Entity caches
-    final BoundedLruCache<String, Optional<UUID>> uuidParse = new BoundedLruCache<>(2048);
-    final BoundedLruCache<ResourceId, Optional<EntityType<?>>> entityTypes = new BoundedLruCache<>(512);
-    final BoundedLruCache<SelectorPlan, SelectorRuntimeOps.CompiledSelector> selectors = new BoundedLruCache<>(4096);
-    final BoundedLruCache<NbtValue, Optional<Transformation>> transformations = new BoundedLruCache<>(2048);
-    final BoundedLruCache<String, Optional<ItemInput>> itemSpecs = new BoundedLruCache<>(2048);
-    final BoundedLruCache<String, Predicate<ItemStack>> itemPredicates = new BoundedLruCache<>(2048);
+    final BoundedReadCache<String, Optional<UUID>> uuidParse = new BoundedReadCache<>(2048);
+    final BoundedReadCache<ResourceId, Optional<EntityType<?>>> entityTypes = new BoundedReadCache<>(512);
+    final BoundedReadCache<SelectorPlan, SelectorRuntimeOps.CompiledSelector> selectors = new BoundedReadCache<>(4096);
+    final BoundedReadCache<NbtValue, Optional<Transformation>> transformations = new BoundedReadCache<>(2048);
+    final BoundedReadCache<String, Optional<ItemInput>> itemSpecs = new BoundedReadCache<>(2048);
+    final BoundedReadCache<String, Predicate<ItemStack>> itemPredicates = new BoundedReadCache<>(2048);
 
     // Block & Biome caches
-    final BoundedLruCache<BlockMatcher, BlockRuntimeOps.ResolvedBlockMatcher> blockMatchers = new BoundedLruCache<>(2048);
-    final BoundedLruCache<String, BlockRuntimeOps.ResolvedBlockMatcher> dynamicBlockMatchers = new BoundedLruCache<>(2048);
-    final BoundedLruCache<String, Optional<TagKey<Biome>>> biomeTags = new BoundedLruCache<>(512);
-    final BoundedLruCache<String, Optional<ResourceKey<Biome>>> biomeKeys = new BoundedLruCache<>(512);
+    final BoundedReadCache<BlockMatcher, BlockRuntimeOps.ResolvedBlockMatcher> blockMatchers = new BoundedReadCache<>(2048);
+    final BoundedReadCache<String, BlockRuntimeOps.ResolvedBlockMatcher> dynamicBlockMatchers = new BoundedReadCache<>(2048);
+    final BoundedReadCache<String, Optional<TagKey<Biome>>> biomeTags = new BoundedReadCache<>(512);
+    final BoundedReadCache<String, Optional<ResourceKey<Biome>>> biomeKeys = new BoundedReadCache<>(512);
 
     // NBT Path caches
-    final BoundedLruCache<String, NbtPathArgument.NbtPath> nbtPaths = new BoundedLruCache<>(4096);
-    final BoundedLruCache<String, CompiledPath> compiledPaths = new BoundedLruCache<>(4096);
+    final BoundedReadCache<String, NbtPathArgument.NbtPath> nbtPaths = new BoundedReadCache<>(4096);
+    final BoundedReadCache<String, CompiledPath> compiledPaths = new BoundedReadCache<>(4096);
 
     // Command Dispatch & Macro caches
-    final BoundedLruCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> opaqueCommands = new BoundedLruCache<>(4096);
-    final BoundedLruCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> macroCommands = new BoundedLruCache<>(4096);
-    final BoundedLruCache<String, CommandDispatchRuntimeOps.ParsedDataGetEntity> dataGetEntity = new BoundedLruCache<>(2048);
-    final BoundedLruCache<String, Optional<PolymorphicMacroCache<CommandSourceStack>>> polyMacroCaches = new BoundedLruCache<>(512);
-    final BoundedLruCache<MacroTemplateSlot, CommandDispatchRuntimeOps.MacroSiteCache> macroSiteCaches = new BoundedLruCache<>(2048);
-    final BoundedLruCache<Object, CommandDispatchRuntimeOps.TemplateSiteCache> templateSiteCaches = new BoundedLruCache<>(2048);
-    final BoundedLruCache<VanillaCommandPayload, CommandDispatchRuntimeOps.LinkedVanillaAction> actionMetaCache = new BoundedLruCache<>(2048);
+    final BoundedReadCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> opaqueCommands = new BoundedReadCache<>(4096);
+    final BoundedReadCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> macroCommands = new BoundedReadCache<>(4096);
+    final BoundedReadCache<String, CommandDispatchRuntimeOps.ParsedDataGetEntity> dataGetEntity = new BoundedReadCache<>(2048);
+    final BoundedReadCache<String, Optional<PolymorphicMacroCache<CommandSourceStack>>> polyMacroCaches = new BoundedReadCache<>(512);
+    final BoundedReadCache<MacroTemplateSlot, CommandDispatchRuntimeOps.MacroSiteCache> macroSiteCaches = new BoundedReadCache<>(2048);
+    final BoundedReadCache<Object, CommandDispatchRuntimeOps.TemplateSiteCache> templateSiteCaches = new BoundedReadCache<>(2048);
+    final BoundedReadCache<VanillaCommandPayload, CommandDispatchRuntimeOps.LinkedVanillaAction> actionMetaCache = new BoundedReadCache<>(2048);
 
     // Predicate caches
-    final BoundedLruCache<ResourceId, Optional<Holder.Reference<LootItemCondition>>> namedPredicates = new BoundedLruCache<>(2048);
-    final BoundedLruCache<List<String>, PredicateRuntimeBridge.ResolvedBiomeSet> predBiomeSets = new BoundedLruCache<>(512);
-    final BoundedLruCache<PredicateLowerer.BlockSetSpec, PredicateRuntimeBridge.ResolvedBlockSet> predBlockSets = new BoundedLruCache<>(1024);
-    final BoundedLruCache<PredicateLowerer.EntityTypeSpec, PredicateRuntimeBridge.ResolvedEntityTypeSet> predEntityTypeSets = new BoundedLruCache<>(512);
-    final BoundedLruCache<String, Predicate<Entity>> predEntityNbt = new BoundedLruCache<>(2048);
-    final BoundedLruCache<List<String>, Optional<List<Holder<MobEffect>>>> predEffectLists = new BoundedLruCache<>(512);
-    final BoundedLruCache<String, Optional<LootItemCondition>> predInlineConds = new BoundedLruCache<>(2048);
-    final BoundedLruCache<ResourceId, PredicateRuntimeBridge.CompiledNamedPredicate> selectorPredicates = new BoundedLruCache<>(2048);
+    final BoundedReadCache<ResourceId, Optional<Holder.Reference<LootItemCondition>>> namedPredicates = new BoundedReadCache<>(2048);
+    final BoundedReadCache<List<String>, PredicateRuntimeBridge.ResolvedBiomeSet> predBiomeSets = new BoundedReadCache<>(512);
+    final BoundedReadCache<PredicateLowerer.BlockSetSpec, PredicateRuntimeBridge.ResolvedBlockSet> predBlockSets = new BoundedReadCache<>(1024);
+    final BoundedReadCache<PredicateLowerer.EntityTypeSpec, PredicateRuntimeBridge.ResolvedEntityTypeSet> predEntityTypeSets = new BoundedReadCache<>(512);
+    final BoundedReadCache<String, Predicate<Entity>> predEntityNbt = new BoundedReadCache<>(2048);
+    final BoundedReadCache<List<String>, Optional<List<Holder<MobEffect>>>> predEffectLists = new BoundedReadCache<>(512);
+    final BoundedReadCache<String, Optional<LootItemCondition>> predInlineConds = new BoundedReadCache<>(2048);
+    final BoundedReadCache<ResourceId, PredicateRuntimeBridge.CompiledNamedPredicate> selectorPredicates = new BoundedReadCache<>(2048);
 
     // Server-scoped ScoreSlotCache (single-server-thread fast-path + ThreadLocal fallback, ZERO static strong refs!)
     private final ThreadLocal<ScoreSlotCache> tlScoreCache = ThreadLocal.withInitial(() -> new ScoreSlotCache(this));

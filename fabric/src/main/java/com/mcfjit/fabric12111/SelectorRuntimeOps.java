@@ -52,6 +52,12 @@ public final class SelectorRuntimeOps {
     /** Link-time bound {@link EntityRef.SingleSelector} stored directly in hidden-class {@code classData}. */
     record LinkedSingleSelectorRef(CompiledSelector compiled) {}
 
+    /** Link-time bound {@link com.mcfjit.ir.model.ScoreSlot} with {@link com.mcfjit.ir.model.ScoreHolder.Selected}. */
+    record LinkedScoreSlot(com.mcfjit.ir.model.ScoreSlot slot, CompiledSelector compiled) {}
+
+    /** Link-time bound {@link com.mcfjit.ir.model.Expr.Load} of a selected {@link com.mcfjit.ir.model.StateLoc.Score}. */
+    record LinkedScoreLoad(com.mcfjit.ir.model.Expr.Load expr, com.mcfjit.ir.model.ScoreSlot slot, CompiledSelector compiled) {}
+
     static final class CompiledSelector {
         final SelectorPlan plan;
         final boolean fastPath;
@@ -209,6 +215,15 @@ public final class SelectorRuntimeOps {
         }
         if (entry instanceof EntityRef.SingleSelector ss) {
             return new LinkedSingleSelectorRef(compileSelector(caches, ss.selector()));
+        }
+        if (entry instanceof com.mcfjit.ir.model.ScoreSlot slot
+                && slot.holder() instanceof com.mcfjit.ir.model.ScoreHolder.Selected sel) {
+            return new LinkedScoreSlot(slot, compileSelector(caches, sel.selector()));
+        }
+        if (entry instanceof com.mcfjit.ir.model.Expr.Load ld
+                && ld.loc() instanceof com.mcfjit.ir.model.StateLoc.Score sc
+                && sc.slot().holder() instanceof com.mcfjit.ir.model.ScoreHolder.Selected sel) {
+            return new LinkedScoreLoad(ld, sc.slot(), compileSelector(caches, sel.selector()));
         }
         return entry;
     }
@@ -839,13 +854,46 @@ public final class SelectorRuntimeOps {
                         }
                     }
                 } else if (!cs.excludedTypes.isEmpty() || !cs.excludedTypeTags.isEmpty()) {
-                    handledByIndex = idx.forEachEntityExcludingTypes(
-                            cs.typeExcludedPredicate,
-                            cs.plan.sort() == SelectorPlan.SelectorSort.ARBITRARY,
-                            e -> {
-                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) out.add(e);
-                                return true;
-                            });
+                    EntityIndexAccess.TypeBucket[] buckets = idx.rawTypeBuckets();
+                    if (buckets != null) {
+                        if (cs.plan.sort() == SelectorPlan.SelectorSort.ARBITRARY) {
+                            Collection<Entity> singleBucket = null;
+                            int nonExcluded = 0;
+                            for (int i = 0; i < buckets.length; i++) {
+                                if (!cs.isTypeExcluded(buckets[i].type())) {
+                                    if (++nonExcluded == 1) {
+                                        singleBucket = buckets[i].entities();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            if (nonExcluded <= 1) {
+                                handledByIndex = true;
+                                if (singleBucket != null) {
+                                    for (Entity e : singleBucket) {
+                                        if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) out.add(e);
+                                    }
+                                }
+                            }
+                        } else {
+                            handledByIndex = true;
+                            for (int i = 0; i < buckets.length; i++) {
+                                if (cs.isTypeExcluded(buckets[i].type())) continue;
+                                for (Entity e : buckets[i].entities()) {
+                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) out.add(e);
+                                }
+                            }
+                        }
+                    } else {
+                        handledByIndex = idx.forEachEntityExcludingTypes(
+                                cs.typeExcludedPredicate,
+                                cs.plan.sort() == SelectorPlan.SelectorSort.ARBITRARY,
+                                e -> {
+                                    if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) out.add(e);
+                                    return true;
+                                });
+                    }
                 }
             }
         }
@@ -998,14 +1046,27 @@ public final class SelectorRuntimeOps {
                         }
                     }
                 } else if (!cs.excludedTypes.isEmpty() || !cs.excludedTypeTags.isEmpty()) {
-                    int counted = idx.countEntitiesExcludingTypes(
-                            cs.typeExcludedPredicate,
-                            e -> e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs),
-                            remainingCap);
-                    if (counted >= 0) {
+                    EntityIndexAccess.TypeBucket[] buckets = idx.rawTypeBuckets();
+                    if (buckets != null) {
                         handledByIndex = true;
-                        found = counted;
-                        if (found >= remainingCap) return found;
+                        for (int i = 0; i < buckets.length; i++) {
+                            if (cs.isTypeExcluded(buckets[i].type())) continue;
+                            for (Entity e : buckets[i].entities()) {
+                                if (e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs)) {
+                                    if (++found >= remainingCap) return found;
+                                }
+                            }
+                        }
+                    } else {
+                        int counted = idx.countEntitiesExcludingTypes(
+                                cs.typeExcludedPredicate,
+                                e -> e.isAlive() && matchesFast(searchLevel, e, x, y, z, cs),
+                                remainingCap);
+                        if (counted >= 0) {
+                            handledByIndex = true;
+                            found = counted;
+                            if (found >= remainingCap) return found;
+                        }
                     }
                 }
             }

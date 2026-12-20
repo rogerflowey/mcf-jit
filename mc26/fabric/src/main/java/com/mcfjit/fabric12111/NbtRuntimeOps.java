@@ -3,7 +3,7 @@ package com.mcfjit.fabric12111;
 import com.mcfjit.fabric12111.mixin.InvokerDisplay;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
-import com.mcfjit.runtime.BoundedLruCache;
+import com.mcfjit.runtime.BoundedReadCache;
 import com.mcfjit.turbo.TurboConfig;
 import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
 import net.minecraft.commands.arguments.NbtPathArgument;
@@ -52,8 +52,8 @@ public final class NbtRuntimeOps {
     private static final TagParser<Tag> NBT_TAG_PARSER = TagParser.create(NbtOps.INSTANCE);
 
     // Strictly bounded LRU caches (ADR-7)
-    private static final BoundedLruCache<String, NbtPathArgument.NbtPath> NBT_PATH_CACHE = new BoundedLruCache<>(2048);
-    private static final BoundedLruCache<String, CompiledPath> COMPILED_PATH_CACHE = new BoundedLruCache<>(4096);
+    private static final BoundedReadCache<String, NbtPathArgument.NbtPath> NBT_PATH_CACHE = new BoundedReadCache<>(2048);
+    private static final BoundedReadCache<String, CompiledPath> COMPILED_PATH_CACHE = new BoundedReadCache<>(4096);
 
     private static final ThreadLocal<DecimalFormat> TL_DECIMAL_FORMAT = ThreadLocal.withInitial(() -> {
         DecimalFormat df = new DecimalFormat("#", DecimalFormatSymbols.getInstance(Locale.ROOT));
@@ -1209,6 +1209,7 @@ public final class NbtRuntimeOps {
     public static Tag javaToMcTag(Object v) {
         if (v == null) return StringTag.valueOf("");
         if (v instanceof Tag t) return t.copy();
+        if (v instanceof EntityRuntimeOps.LinkedTransformation lt) return irNbtToMcTag(lt.raw());
         if (v instanceof NbtValue nv) return irNbtToMcTag(nv);
         if (v instanceof Integer i) return IntTag.valueOf(i);
         if (v instanceof Long l) return LongTag.valueOf(l);
@@ -1236,6 +1237,7 @@ public final class NbtRuntimeOps {
         if (val instanceof ShortTag st) return Integer.toString(st.shortValue());
         if (val instanceof LongTag lt) return Long.toString(lt.longValue());
         if (val instanceof IntTag it) return Integer.toString(it.intValue());
+        if (val instanceof EntityRuntimeOps.LinkedTransformation lt) return lt.raw().asString();
         if (val instanceof NbtValue nv) return nv.asString();
         return String.valueOf(val);
     }

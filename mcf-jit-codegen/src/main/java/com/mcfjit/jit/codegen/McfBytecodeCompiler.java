@@ -1515,6 +1515,24 @@ public final class McfBytecodeCompiler {
             Set<Integer> nonPropLoopIds
     ) {
         List<IrOp> allOps = truncateAtTopLevelTerminator(fn.body().ops());
+        // Run whole-function Layer-1 Mem2Reg+DSE ONCE before splitting giant functions into chunks
+        // so cross-chunk score propagation & dead-store elimination still fire under structuralOnly().
+        if (allOps.size() > 64) {
+            var preSplitAm = new com.mcfjit.ir.analysis.AnalysisManager()
+                    .prepopulate(pack, effects, liveness);
+            IrPack preSplitPack = new com.mcfjit.ir.pass.Mem2RegAndDsePass()
+                    .runOnFunction(pack, fn.id(), preSplitAm);
+            IrFunction preSplitFn = preSplitPack.function(fn.id());
+            if (preSplitFn != null && preSplitFn != fn) {
+                fn = preSplitFn;
+                pack = preSplitPack;
+                allOps = truncateAtTopLevelTerminator(fn.body().ops());
+                effects = preSplitAm.effects(pack);
+                liveness = preSplitAm.contextLiveness(pack);
+                snapshots = preSplitAm.snapshots(pack);
+                fullLowered = null;
+            }
+        }
         SplitPlan plan = buildReplayableSplitPlan(allOps, liveness);
         List<int[]> units = plan.unitRanges();
 
@@ -1842,63 +1860,16 @@ public final class McfBytecodeCompiler {
         MethodEmitCtx ctx = new MethodEmitCtx(mv, abi, lf, layout, pool, resolver, blockLabels, isMacro,
                 paramNamesConstId, returnIntIrLocal, materializeCtxOnExit, nonPropLoopByBlock);
 
-        // ADR-3: Zero-cost JVM Exception Table SlotFlush for promoted scoreboard slots!
-        // Only emit when a potentially throwing external call/action can execute AFTER (or in a loop with)
-        // dirtying a promoted slot — avoiding unnecessary try/catch wrappers on leaf functions so C2 fully inlines them.
-        boolean needsExceptionSlotFlush = needsExceptionSlotFlush(lf, nonPropLoopByBlock);
-        List<Label[]> tryRanges = needsExceptionSlotFlush ? new ArrayList<>() : null;
-        Label currentTryStart = null;
-        boolean emittedInCurrentTry = false;
-
+        // Emit clean basic blocks with ZERO method-wide try/catch wrappers so HotSpot C2
+        // register allocation (PhaseChaitin) never sees artificial whole-method exception edges;
+        // normal-path SlotFlush before observable calls/actions is already guaranteed by lowering/Mem2Reg.
         int[] lastEmittedLine = new int[]{-1};
         List<BasicBlock> blocks = lf.blocks();
-        int exitId = lf.exitBlockId();
         for (int bi = 0; bi < blocks.size(); bi++) {
             BasicBlock block = blocks.get(bi);
             int nextBlockId = (bi + 1 < blocks.size()) ? blocks.get(bi + 1).id() : -1;
-
-            if (needsExceptionSlotFlush) {
-                if (block.id() == exitId) {
-                    if (currentTryStart != null && emittedInCurrentTry) {
-                        Label end = new Label();
-                        mv.visitLabel(end);
-                        tryRanges.add(new Label[]{currentTryStart, end});
-                    }
-                    currentTryStart = null;
-                    emittedInCurrentTry = false;
-                } else if (currentTryStart == null) {
-                    currentTryStart = new Label();
-                    mv.visitLabel(currentTryStart);
-                    emittedInCurrentTry = false;
-                }
-            }
-
             mv.visitLabel(blockLabels[block.id()]);
-            boolean emittedAny = emitBlockInstructions(ctx, block, nextBlockId, lastEmittedLine);
-            if (currentTryStart != null && emittedAny) {
-                emittedInCurrentTry = true;
-            }
-        }
-
-        if (needsExceptionSlotFlush && currentTryStart != null && emittedInCurrentTry) {
-            Label end = new Label();
-            mv.visitLabel(end);
-            tryRanges.add(new Label[]{currentTryStart, end});
-        }
-
-        if (needsExceptionSlotFlush && !tryRanges.isEmpty()) {
-            Label flushCatchLbl = new Label();
-            // Register outer SlotFlush ranges AFTER inner CallInst handlers so callDepth restores first!
-            for (Label[] range : tryRanges) {
-                mv.visitTryCatchBlock(range[0], range[1], flushCatchLbl, null);
-            }
-            mv.visitLabel(flushCatchLbl);
-            mv.visitVarInsn(ASTORE, layout.scratchRef0);
-            for (int i = 0; i < lf.promotedSlots().size(); i++) {
-                emitSlotFlush(ctx, i);
-            }
-            mv.visitVarInsn(ALOAD, layout.scratchRef0);
-            mv.visitInsn(ATHROW);
+            emitBlockInstructions(ctx, block, nextBlockId, lastEmittedLine);
         }
 
         mv.visitMaxs(0, 0);
@@ -1986,136 +1957,6 @@ public final class McfBytecodeCompiler {
             mv.visitFieldInsn(GETFIELD, st, "hasReturned", "Z");
             mv.visitJumpInsn(IFNE, c.blockLabels[c.lf.exitBlockId()]);
         }
-    }
-
-    /**
-     * Exact forward dataflow analysis over the 64-bit promoted-slot {@code dirtyMask}:
-     * returns {@code true} iff there exists a reachable CFG path where a potentially throwing
-     * external call/action/query can execute while at least one promoted slot is dirty.
-     */
-    private static boolean needsExceptionSlotFlush(LoweredFunction lf, Map<Integer, int[]> nonPropLoopByBlock) {
-        if (lf.promotedSlots().isEmpty()) return false;
-        int n = lf.blocks().size();
-        if (n == 0) return false;
-        int exitId = lf.exitBlockId();
-
-        long[] dirtyIn = new long[n];
-        boolean[] visited = new boolean[n];
-        boolean[] inQueue = new boolean[n];
-        Deque<Integer> worklist = new ArrayDeque<>();
-        visited[0] = true;
-        inQueue[0] = true;
-        worklist.add(0);
-
-        List<Integer> succBuf = new ArrayList<>(4);
-        while (!worklist.isEmpty()) {
-            int b = worklist.poll();
-            inQueue[b] = false;
-            if (b == exitId) continue;
-
-            long dirty = dirtyIn[b];
-            succBuf.clear();
-            for (LoweredInst inst : lf.blocks().get(b).instructions()) {
-                if (inst instanceof LoweredInst.SlotLoad sl) {
-                    // emitSlotLoad clears sl.promotedIdx() in dirtyMask before calling HAS/GET_NAMED_SCORE
-                    dirty &= ~(1L << sl.promotedIdx());
-                    if (dirty != 0L) return true;
-                } else if (inst instanceof LoweredInst.SlotFlush sf) {
-                    if ((dirty & ~(1L << sf.promotedIdx())) != 0L) return true;
-                    dirty &= ~(1L << sf.promotedIdx());
-                } else if (inst instanceof LoweredInst.WriteStateInst ws) {
-                    if (dirty != 0L && exprMayThrowOrCall(ws.value(), lf)) return true;
-                    if (ws.targetPromotedIdx() >= 0) {
-                        dirty |= (1L << ws.targetPromotedIdx());
-                    } else if (!(ws.target() instanceof StateLoc.Local || ws.target() instanceof StateLoc.Ctx)) {
-                        if (dirty != 0L) return true;
-                    }
-                } else if (inst instanceof LoweredInst.StoreCommit sc) {
-                    if (sc.promotedIdx() >= 0) {
-                        dirty |= (1L << sc.promotedIdx());
-                    } else if (dirty != 0L) {
-                        return true;
-                    }
-                } else if (inst instanceof LoweredInst.IntrinsicInst ii) {
-                    String name = ii.desc().name();
-                    if (name.equals("score.get")) {
-                        ScoreSlot slot = (ScoreSlot) ((Expr.Const) ii.args().get(0)).value();
-                        if (lf.promotedIndexOf(slot) < 0 && dirty != 0L) return true;
-                    } else if (name.equals("score.reset")) {
-                        ScoreSlot slot = (ScoreSlot) ((Expr.Const) ii.args().get(0)).value();
-                        int p = lf.promotedIndexOf(slot);
-                        if (p >= 0) dirty &= ~(1L << p);
-                        if (dirty != 0L) return true;
-                    } else if (name.equals("score.div") || name.equals("score.mod")) {
-                        ScoreSlot slot = (ScoreSlot) ((Expr.Const) ii.args().get(0)).value();
-                        int p = lf.promotedIndexOf(slot);
-                        if (dirty != 0L && (p < 0 || exprMayThrowOrCall(ii.args().get(1), lf))) return true;
-                        if (p >= 0) dirty |= (1L << p);
-                    } else if (name.equals("score.swap")) {
-                        ScoreSlot slotA = (ScoreSlot) ((Expr.Const) ii.args().get(0)).value();
-                        ScoreSlot slotB = (ScoreSlot) ((Expr.Const) ii.args().get(1)).value();
-                        int pA = lf.promotedIndexOf(slotA);
-                        int pB = lf.promotedIndexOf(slotB);
-                        if (dirty != 0L && (pA < 0 || pB < 0)) return true;
-                        if (pA >= 0) dirty |= (1L << pA);
-                        if (pB >= 0) dirty |= (1L << pB);
-                    } else {
-                        if (dirty != 0L) return true;
-                    }
-                    if (mayTriggerOpaqueReturn(ii.desc()) && nonPropLoopByBlock != null) {
-                        int[] np = nonPropLoopByBlock.get(b);
-                        if (np != null && np[1] >= 0 && np[1] < n) succBuf.add(np[1]);
-                    }
-                } else if (inst instanceof LoweredInst.CallInst) {
-                    if (dirty != 0L) return true;
-                } else if (inst instanceof LoweredInst.ForkLoopBegin flb) {
-                    if (dirty != 0L) return true;
-                    succBuf.add(flb.bodyBlockId());
-                    succBuf.add(flb.emptyBlockId());
-                    succBuf.add(flb.exitBlockId());
-                } else if (inst instanceof LoweredInst.ForkLoopNext fln) {
-                    if (dirty != 0L) return true;
-                    succBuf.add(fln.bodyBlockId());
-                    succBuf.add(fln.exitBlockId());
-                } else if (inst instanceof LoweredInst.CondBranch cb) {
-                    if (dirty != 0L && exprMayThrowOrCall(cb.cond(), lf)) return true;
-                    succBuf.add(cb.trueBlockId());
-                    succBuf.add(cb.falseBlockId());
-                } else if (inst instanceof LoweredInst.SwitchInst sw) {
-                    if (dirty != 0L && exprMayThrowOrCall(sw.scrutinee(), lf)) return true;
-                    succBuf.add(sw.defaultBlockId());
-                    for (int t : sw.targetBlockIds()) succBuf.add(t);
-                } else if (inst instanceof LoweredInst.Jump j) {
-                    succBuf.add(j.targetBlockId());
-                } else if (inst instanceof LoweredInst.BranchIfCalleeReturned br) {
-                    succBuf.add(br.returnedBlockId());
-                    succBuf.add(br.noReturnBlockId());
-                } else if (inst instanceof LoweredInst.ReturnInst ri) {
-                    if (dirty != 0L && !ri.fromLastResult() && !ri.isFail() && ri.value() != null
-                            && exprMayThrowOrCall(ri.value(), lf)) {
-                        return true;
-                    }
-                    succBuf.add(ri.exitBlockId());
-                    if (ri.nonPropLoopId() >= 0) succBuf.add(ri.nonPropLoopExitBlockId());
-                } else if (inst instanceof LoweredInst.QuotaCheck qc) {
-                    succBuf.add(qc.bailoutBlockId());
-                }
-            }
-
-            for (int s : succBuf) {
-                if (s < 0 || s >= n || s == exitId) continue;
-                long merged = dirtyIn[s] | dirty;
-                if (!visited[s] || merged != dirtyIn[s]) {
-                    visited[s] = true;
-                    dirtyIn[s] = merged;
-                    if (!inQueue[s]) {
-                        inQueue[s] = true;
-                        worklist.add(s);
-                    }
-                }
-            }
-        }
-        return false;
     }
 
     static boolean blockHasExternalCallOrAction(BasicBlock b) {
@@ -3036,9 +2877,6 @@ public final class McfBytecodeCompiler {
     ) {
         Label fallbackLbl = new Label();
         Label afterCallLbl = new Label();
-        Label tryStart = new Label();
-        Label tryEnd = new Label();
-        Label catchLbl = new Label();
 
         // If state.callDepth >= state.safeStackDepth -> trampoline onto heap queue!
         mv.visitVarInsn(ALOAD, L_STATE);
@@ -3047,7 +2885,8 @@ public final class McfBytecodeCompiler {
         mv.visitFieldInsn(GETFIELD, st, "safeStackDepth", "I");
         mv.visitJumpInsn(IF_ICMPGE, fallbackLbl);
 
-        // state.callDepth++
+        // Normal-path callDepth++ / callDepth-- with ZERO per-callsite exception table;
+        // exception unwind restores state.callDepth once at the outer runtime entrypoint.
         mv.visitVarInsn(ALOAD, L_STATE);
         mv.visitInsn(DUP);
         mv.visitFieldInsn(GETFIELD, st, "callDepth", "I");
@@ -3055,12 +2894,8 @@ public final class McfBytecodeCompiler {
         mv.visitInsn(IADD);
         mv.visitFieldInsn(PUTFIELD, st, "callDepth", "I");
 
-        mv.visitTryCatchBlock(tryStart, tryEnd, catchLbl, null);
-        mv.visitLabel(tryStart);
         emitIndy.run();
-        mv.visitLabel(tryEnd);
 
-        // state.callDepth--
         mv.visitVarInsn(ALOAD, L_STATE);
         mv.visitInsn(DUP);
         mv.visitFieldInsn(GETFIELD, st, "callDepth", "I");
@@ -3068,16 +2903,6 @@ public final class McfBytecodeCompiler {
         mv.visitInsn(ISUB);
         mv.visitFieldInsn(PUTFIELD, st, "callDepth", "I");
         mv.visitJumpInsn(GOTO, afterCallLbl);
-
-        // Exception path: restore state.callDepth-- and rethrow!
-        mv.visitLabel(catchLbl);
-        mv.visitVarInsn(ALOAD, L_STATE);
-        mv.visitInsn(DUP);
-        mv.visitFieldInsn(GETFIELD, st, "callDepth", "I");
-        mv.visitInsn(ICONST_1);
-        mv.visitInsn(ISUB);
-        mv.visitFieldInsn(PUTFIELD, st, "callDepth", "I");
-        mv.visitInsn(ATHROW);
 
         // Heap-queue trampoline fallback when stack depth cap reached!
         mv.visitLabel(fallbackLbl);

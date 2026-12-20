@@ -82,7 +82,7 @@ public record RuntimeConfig(
 
     public static final class Builder {
         private final RuntimeAbiSpec abi;
-        private IrPassPipeline pipeline = IrPassPipeline.allEnabled();
+        private IrPassPipeline pipeline = null;
         private boolean enableSlotPromotion = true;
         private int splitBudgetBytes = McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES;
         private int tier1Threshold = DEFAULT_TIER1_THRESHOLD;
@@ -112,8 +112,11 @@ public record RuntimeConfig(
         }
 
         public RuntimeConfig build() {
+            IrPassPipeline effectivePipeline = pipeline != null
+                    ? pipeline
+                    : (enableLayer2Opt ? IrPassPipeline.structuralOnly() : IrPassPipeline.allEnabled());
             return new RuntimeConfig(
-                    abi, pipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
+                    abi, effectivePipeline, enableSlotPromotion, splitBudgetBytes, tier1Threshold,
                     asyncCompileOpThreshold, verifyBytecodeOnCompile, maxPendingAsyncQueue, statePoolMaxSize,
                     enableLayer2Opt, constPoolLinker);
         }

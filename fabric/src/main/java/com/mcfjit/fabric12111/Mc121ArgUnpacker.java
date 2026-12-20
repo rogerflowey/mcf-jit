@@ -528,17 +528,17 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     public ScoreHolder unpackScoreHolders(Object argValue) {
         if (argValue instanceof ScoreHolder sh) return sh;
         if (argValue instanceof ScoreHolderArgument.SelectorResult sr) {
-            EntitySelector sel = null;
-            if (sr instanceof AccessorScoreHolderSelectorResult acc) {
-                sel = acc.mcfjit$getSelector();
-            } else if (F_SELECTOR_RESULT_SELECTOR != null) {
-                sel = (EntitySelector) readField(sr, F_SELECTOR_RESULT_SELECTOR);
-            }
-            SelectorPlan plan = sel != null ? unpackEntitySelector(sel) : null;
+            String slice = rawSliceOf(sr);
+            SelectorPlan plan = (slice != null && !slice.isEmpty()) ? safeParseSelectorPlan(slice) : null;
             if (plan == null) {
-                String slice = rawSliceOf(sr);
-                if (slice != null && !slice.isEmpty()) {
-                    plan = safeParseSelectorPlan(slice);
+                EntitySelector sel = null;
+                if (sr instanceof AccessorScoreHolderSelectorResult acc) {
+                    sel = acc.mcfjit$getSelector();
+                } else if (F_SELECTOR_RESULT_SELECTOR != null) {
+                    sel = (EntitySelector) readField(sr, F_SELECTOR_RESULT_SELECTOR);
+                }
+                if (sel != null) {
+                    plan = unpackEntitySelector(sel);
                 }
             }
             if (plan == null) return null;

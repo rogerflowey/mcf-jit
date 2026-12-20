@@ -13,7 +13,7 @@ import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.PredicateBytecodeCompiler;
-import com.mcfjit.runtime.BoundedLruCache;
+import com.mcfjit.runtime.BoundedReadCache;
 import com.mcfjit.turbo.api.PredicateFastPathSpi;
 import com.mojang.serialization.DataResult;
 import com.mojang.serialization.DynamicOps;
@@ -48,7 +48,7 @@ import java.util.function.Function;
  *   <li><b>Server-scoped isolation (ADR-7)</b>: {@link #INSTANCE} routes calls directly to the
  *       calling server's {@link ServerJitManager#predicateFastPathProvider()}, giving each
  *       {@code MinecraftServer} its own {@code enabled} flag and strictly bounded
- *       {@link BoundedLruCache} — zero singleplayer world leakage!</li>
+ *       {@link BoundedReadCache} — zero singleplayer world leakage!</li>
  *   <li><b>Zero JSON-string round-trip (ADR-8)</b>: encodes {@code LootItemCondition} directly
  *       to Gson {@link JsonElement} via {@code DIRECT_CODEC} and lowers with
  *       {@link JsonPredicateLowerer}.</li>
@@ -113,7 +113,7 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     @Nullable
     private final ServerJitManager ownerManager;
     private final PredicateBytecodeCompiler compiler;
-    private final BoundedLruCache<IdentityKey, ConditionSlot> cache = new BoundedLruCache<>(MAX_CACHE_ENTRIES);
+    private final BoundedReadCache<IdentityKey, ConditionSlot> cache = new BoundedReadCache<>(MAX_CACHE_ENTRIES);
 
     private volatile boolean enabled = true;
     private volatile int hotThreshold = DEFAULT_HOT_THRESHOLD;

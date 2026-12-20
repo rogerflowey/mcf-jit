@@ -71,6 +71,21 @@ public interface EntityIndexAccess {
     }
 
     /**
+     * Read-only pair pairing an indexed {@link EntityType} with its live entity bucket for
+     * zero-allocation, monomorphic iteration without capturing lambdas.
+     */
+    record TypeBucket(EntityType<?> type, Collection<Entity> entities) {}
+
+    /**
+     * Returns a cached snapshot array of all non-empty indexed type buckets, or {@code null} if
+     * the index is inactive or unsupported. Callers MUST NOT mutate the returned array or buckets.
+     */
+    @Nullable
+    default TypeBucket[] rawTypeBuckets() {
+        return null;
+    }
+
+    /**
      * Visits live entities in all indexed type buckets not rejected by {@code typeExcluded},
      * stopping early if {@code visitor} returns {@code false}.
      * <p>

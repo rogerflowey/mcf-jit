@@ -177,6 +177,21 @@ public final class SemanticToCfgLowerer {
         return CfgSsaOptimizer.optimize(raw, pack, am, CfgSsaOptimizer.Options.allEnabled()).function();
     }
 
+    /**
+     * Lowers {@code fn} to a Layer-2 CFG with full slot promotion and snapshot elimination,
+     * skipping {@link CfgSsaOptimizer} (used for already-partitioned split chunks so compilation
+     * does not re-run 5 SSA passes per chunk).
+     */
+    public LoweredFunction lowerWithoutLayer2Opt(
+            IrFunction fn,
+            IrPack pack,
+            EffectAnalyzer effects,
+            ContextLivenessAnalysis liveness,
+            SelectorAliasAnalysis.SnapshotAnalysis snapshots
+    ) {
+        return lowerRaw(fn, pack, effects, liveness, snapshots);
+    }
+
     private LoweredFunction lowerRaw(
             IrFunction fn,
             IrPack pack,

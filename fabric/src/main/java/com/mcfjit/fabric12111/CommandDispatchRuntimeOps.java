@@ -736,12 +736,12 @@ public final class CommandDispatchRuntimeOps {
                         if (isImmutableMacroCacheKey(a0)) {
                             int bucket = mix32(a0.hashCode()) & MACRO_SITE_CACHE_MASK;
                             MacroSiteEntry entry = siteCache.table[bucket];
-                            Object curPerm = permissionKey(state);
                             if (entry != null && entry.k1 == null && entry.kMulti == null && a0.equals(entry.k0)
-                                    && (entry.permsKey == null || Objects.equals(entry.permsKey, curPerm))) {
+                                    && (entry.permsKey == null || Objects.equals(entry.permsKey, permissionKey(state)))) {
                                 executeTemplateCachedPayload(state, execLevel, entry.payload);
                                 return;
                             }
+                            Object curPerm = permissionKey(state);
                             Object resolved = resolveAndCacheTemplateMiss(
                                     state, execLevel, siteCache, bucket, a0, null, null, curPerm, macroArgs, fnParams);
                             if (resolved != null) {
@@ -759,13 +759,13 @@ public final class CommandDispatchRuntimeOps {
                         if (isImmutableMacroCacheKey(a0) && isImmutableMacroCacheKey(a1)) {
                             int bucket = mix32(a0.hashCode() * 31 + a1.hashCode()) & MACRO_SITE_CACHE_MASK;
                             MacroSiteEntry entry = siteCache.table[bucket];
-                            Object curPerm = permissionKey(state);
                             if (entry != null && entry.k1 != null && entry.kMulti == null
                                     && a0.equals(entry.k0) && a1.equals(entry.k1)
-                                    && (entry.permsKey == null || Objects.equals(entry.permsKey, curPerm))) {
+                                    && (entry.permsKey == null || Objects.equals(entry.permsKey, permissionKey(state)))) {
                                 executeTemplateCachedPayload(state, execLevel, entry.payload);
                                 return;
                             }
+                            Object curPerm = permissionKey(state);
                             Object resolved = resolveAndCacheTemplateMiss(
                                     state, execLevel, siteCache, bucket, a0, a1, null, curPerm, macroArgs, fnParams);
                             if (resolved != null) {
@@ -776,12 +776,12 @@ public final class CommandDispatchRuntimeOps {
                     }
                 } else if (pCount == 0) {
                     MacroSiteEntry entry = siteCache.table[0];
-                    Object curPerm = permissionKey(state);
                     if (entry != null && entry.k0 == ZERO_ARG_KEY
-                            && (entry.permsKey == null || Objects.equals(entry.permsKey, curPerm))) {
+                            && (entry.permsKey == null || Objects.equals(entry.permsKey, permissionKey(state)))) {
                         executeTemplateCachedPayload(state, execLevel, entry.payload);
                         return;
                     }
+                    Object curPerm = permissionKey(state);
                     Object resolved = resolveAndCacheTemplateMiss(
                             state, execLevel, siteCache, 0, ZERO_ARG_KEY, null, null, curPerm, macroArgs, fnParams);
                     if (resolved != null) {
@@ -795,12 +795,12 @@ public final class CommandDispatchRuntimeOps {
                     }
                     int bucket = mix32(h) & MACRO_SITE_CACHE_MASK;
                     MacroSiteEntry entry = siteCache.table[bucket];
-                    Object curPerm = permissionKey(state);
                     if (entry != null && entry.kMulti != null && tupleMatches(entry.kMulti, slot, macroArgs, pCount)
-                            && (entry.permsKey == null || Objects.equals(entry.permsKey, curPerm))) {
+                            && (entry.permsKey == null || Objects.equals(entry.permsKey, permissionKey(state)))) {
                         executeTemplateCachedPayload(state, execLevel, entry.payload);
                         return;
                     }
+                    Object curPerm = permissionKey(state);
                     Object[] keyTuple = new Object[pCount];
                     for (int i = 0; i < pCount; i++) {
                         keyTuple[i] = macroArgs[slot.paramSlot(i)];

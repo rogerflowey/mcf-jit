@@ -2,6 +2,7 @@ package com.mcfjit.ir.pass;
 
 import com.mcfjit.ir.analysis.AnalysisManager;
 import com.mcfjit.ir.model.IrPack;
+import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.verify.IrVerifier;
 
 import java.util.ArrayList;
@@ -36,7 +37,7 @@ public final class IrPassPipeline {
          * plus lightweight {@code SelectorCanonicalize}, delegating dataflow/LICM/fence-elim/DSE to Layer-2 CFG/SSA!
          */
         public static Options structuralOnly() {
-            return new Options(true, true, false, false, true, true, true, false, false, true);
+            return new Options(true, true, false, true, true, true, true, false, false, true);
         }
 
         public static Options none() {
@@ -91,27 +92,41 @@ public final class IrPassPipeline {
     public List<IrPass> passes() { return passes; }
 
     public IrPack run(IrPack pack) {
-        return runWithStats(pack, new AnalysisManager(), false).pack();
+        return runWithStats(pack, null, new AnalysisManager(), false).pack();
     }
 
     public IrPack run(IrPack pack, AnalysisManager analyses) {
-        return runWithStats(pack, analyses, false).pack();
+        return runWithStats(pack, null, analyses, false).pack();
+    }
+
+    /**
+     * Runs this pipeline targeting ONLY {@code targetId} (leaving closure callees untouched
+     * for inter-procedural {@code EffectAnalyzer}/{@code ContextLivenessAnalysis}).
+     */
+    public IrPack runForFunction(IrPack pack, ResourceId targetId, AnalysisManager analyses) {
+        return runWithStats(pack, targetId, analyses, false).pack();
     }
 
     /** Runs the pipeline and asserts {@link IrVerifier#assertValid(IrPack)} after every single pass! */
     public RunResult runVerified(IrPack pack) {
-        return runWithStats(pack, new AnalysisManager(), true);
+        return runWithStats(pack, null, new AnalysisManager(), true);
     }
 
     public RunResult runWithStats(IrPack pack) {
-        return runWithStats(pack, new AnalysisManager(), false);
+        return runWithStats(pack, null, new AnalysisManager(), false);
     }
 
     public RunResult runWithStats(IrPack pack, AnalysisManager analyses) {
-        return runWithStats(pack, analyses, false);
+        return runWithStats(pack, null, analyses, false);
     }
 
     public RunResult runWithStats(IrPack pack, AnalysisManager analyses, boolean verifyAfterEachPass) {
+        return runWithStats(pack, null, analyses, verifyAfterEachPass);
+    }
+
+    public RunResult runWithStats(
+            IrPack pack, ResourceId targetId, AnalysisManager analyses, boolean verifyAfterEachPass
+    ) {
         AnalysisManager am = analyses != null ? analyses : new AnalysisManager();
         IrPack current = pack;
         if (verifyAfterEachPass) IrVerifier.assertValid(current);
@@ -123,21 +138,25 @@ public final class IrPassPipeline {
         for (IrPass pass : passes) {
             if (pass == postCleanupMem2RegPass) {
                 if (!stage2Changed) continue;
-                current = pass.run(current, am);
+                current = targetId != null
+                        ? pass.runOnFunction(current, targetId, am)
+                        : pass.run(current, am);
                 if (verifyAfterEachPass) IrVerifier.assertValid(current);
                 continue;
             }
             IrPack next;
             if (pass instanceof RedundantFenceElimPass fencePass) {
-                RedundantFenceElimPass.FenceElimResult fr = fencePass.runWithStats(current, am);
+                RedundantFenceElimPass.FenceElimResult fr = fencePass.runWithStats(current, targetId, am);
                 next = fr.pack();
                 elimSync += fr.eliminatedSyncs();
             } else if (pass instanceof LicmPass licmPass) {
-                LicmPass.LicmResult lr = licmPass.runWithStats(current, am);
+                LicmPass.LicmResult lr = licmPass.runWithStats(current, targetId, am);
                 next = lr.pack();
                 hoisted += lr.hoistedExprs();
             } else {
-                next = pass.run(current, am);
+                next = targetId != null
+                        ? pass.runOnFunction(current, targetId, am)
+                        : pass.run(current, am);
             }
             if (pass instanceof TailRecToLoopPass || pass instanceof ForEachFusionPass || pass instanceof RedundantFenceElimPass) {
                 if (next != current) stage2Changed = true;

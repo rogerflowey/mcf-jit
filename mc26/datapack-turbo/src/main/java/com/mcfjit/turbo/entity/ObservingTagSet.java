@@ -3,7 +3,6 @@ package com.mcfjit.turbo.entity;
 import net.minecraft.world.entity.Entity;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -12,14 +11,15 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
-import java.util.Spliterator;
 import java.util.function.Predicate;
 
 /**
- * Intrinsic notifying {@link Set} implementation replacing {@link Entity#tags} at construction
+ * Intrinsic notifying {@link HashSet} implementation replacing {@link Entity#tags} at construction
  * time (ADR-6).
  * <p>
- * Guarantees that EVERY mutation — whether via {@link Entity#addTag}, {@link Entity#removeTag},
+ * Directly extends {@link HashSet} so read-hot queries ({@code contains}, {@code size},
+ * {@code isEmpty}) execute directly on {@link HashSet} with ZERO wrapper/interface delegation
+ * overhead, while EVERY mutation — whether via {@link Entity#addTag}, {@link Entity#removeTag},
  * {@link Entity#load}, or a third-party mod mutating {@code entity.entityTags()} directly
  * ({@code add}, {@code remove}, {@code clear}, {@code removeAll}, {@code retainAll},
  * {@code removeIf}, or {@code iterator().remove()}) — stays 100% synchronized with the owning
@@ -28,12 +28,11 @@ import java.util.function.Predicate;
  * Supports reentrant {@link #beginBulkLoad()} / {@link #endBulkLoad()} batching for
  * {@link Entity#load} so unchanged {@code Tags} incur zero index churn.
  */
-public final class ObservingTagSet extends AbstractSet<String> {
+public final class ObservingTagSet extends HashSet<String> {
 
     private static final List<String> EMPTY_SNAPSHOT = Collections.emptyList();
 
     private final Entity owner;
-    private final Set<String> delegate;
     @Nullable
     private ServerLevelEntityIndex trackedIndex;
 
@@ -42,13 +41,14 @@ public final class ObservingTagSet extends AbstractSet<String> {
     private List<String> bulkSnapshot;
 
     public ObservingTagSet(Entity owner, @Nullable Set<String> initialTags) {
+        super(initialTags == null || initialTags.isEmpty()
+                ? 4
+                : Math.max(4, (int) (initialTags.size() / 0.75f) + 1));
         this.owner = Objects.requireNonNull(owner, "owner");
-        if (initialTags instanceof HashSet<String> && !(initialTags instanceof ObservingTagSet)) {
-            this.delegate = initialTags;
-        } else {
-            this.delegate = (initialTags == null || initialTags.isEmpty())
-                    ? new HashSet<>()
-                    : new HashSet<>(initialTags);
+        if (initialTags != null && !initialTags.isEmpty()) {
+            for (String tag : initialTags) {
+                super.add(tag);
+            }
         }
     }
 
@@ -81,7 +81,7 @@ public final class ObservingTagSet extends AbstractSet<String> {
     public void beginBulkLoad() {
         if (bulkDepth == 0) {
             if (trackedIndex != null) {
-                bulkSnapshot = delegate.isEmpty() ? EMPTY_SNAPSHOT : new ArrayList<>(delegate);
+                bulkSnapshot = super.isEmpty() ? EMPTY_SNAPSHOT : new ArrayList<>(this);
             } else {
                 bulkSnapshot = null;
             }
@@ -108,7 +108,7 @@ public final class ObservingTagSet extends AbstractSet<String> {
         if (prev == null || idx == null) {
             return;
         }
-        if (tagsUnchanged(prev, delegate)) {
+        if (tagsUnchanged(prev, this)) {
             return;
         }
         idx.onEntityTagsReloaded(owner, prev);
@@ -146,43 +146,8 @@ public final class ObservingTagSet extends AbstractSet<String> {
     }
 
     @Override
-    public int size() {
-        return delegate.size();
-    }
-
-    @Override
-    public boolean isEmpty() {
-        return delegate.isEmpty();
-    }
-
-    @Override
-    public boolean contains(Object o) {
-        return delegate.contains(o);
-    }
-
-    @Override
-    public boolean containsAll(Collection<?> c) {
-        return delegate.containsAll(c);
-    }
-
-    @Override
-    public Object[] toArray() {
-        return delegate.toArray();
-    }
-
-    @Override
-    public <T> T[] toArray(T[] a) {
-        return delegate.toArray(a);
-    }
-
-    @Override
-    public Spliterator<String> spliterator() {
-        return delegate.spliterator();
-    }
-
-    @Override
     public boolean add(String tag) {
-        if (delegate.add(tag)) {
+        if (super.add(tag)) {
             notifyAdded(tag);
             return true;
         }
@@ -192,7 +157,13 @@ public final class ObservingTagSet extends AbstractSet<String> {
     @Override
     public boolean addAll(Collection<? extends String> c) {
         if (bulkDepth > 0 || trackedIndex == null) {
-            return delegate.addAll(c);
+            boolean modified = false;
+            for (String tag : c) {
+                if (super.add(tag)) {
+                    modified = true;
+                }
+            }
+            return modified;
         }
         boolean modified = false;
         for (String tag : c) {
@@ -205,7 +176,7 @@ public final class ObservingTagSet extends AbstractSet<String> {
 
     @Override
     public boolean remove(Object o) {
-        if (delegate.remove(o)) {
+        if (super.remove(o)) {
             if (o instanceof String tag) {
                 notifyRemoved(tag);
             }
@@ -216,15 +187,15 @@ public final class ObservingTagSet extends AbstractSet<String> {
 
     @Override
     public void clear() {
-        if (delegate.isEmpty()) {
+        if (super.isEmpty()) {
             return;
         }
         if (bulkDepth > 0 || trackedIndex == null) {
-            delegate.clear();
+            super.clear();
             return;
         }
-        String[] removed = delegate.toArray(new String[0]);
-        delegate.clear();
+        String[] removed = super.toArray(new String[0]);
+        super.clear();
         ServerLevelEntityIndex idx = this.trackedIndex;
         if (idx != null) {
             for (String tag : removed) {
@@ -238,21 +209,35 @@ public final class ObservingTagSet extends AbstractSet<String> {
     @Override
     public boolean removeAll(Collection<?> c) {
         Objects.requireNonNull(c);
-        if (delegate.isEmpty() || c.isEmpty()) {
+        if (super.isEmpty() || c.isEmpty()) {
             return false;
         }
         if (bulkDepth > 0 || trackedIndex == null) {
-            return delegate.removeAll(c);
+            boolean modified = false;
+            if (super.size() > c.size()) {
+                for (Object o : c) {
+                    modified |= super.remove(o);
+                }
+            } else {
+                Iterator<String> it = super.iterator();
+                while (it.hasNext()) {
+                    if (c.contains(it.next())) {
+                        it.remove();
+                        modified = true;
+                    }
+                }
+            }
+            return modified;
         }
         boolean modified = false;
-        if (delegate.size() > c.size()) {
+        if (super.size() > c.size()) {
             for (Object o : c) {
                 if (remove(o)) {
                     modified = true;
                 }
             }
         } else {
-            Iterator<String> it = delegate.iterator();
+            Iterator<String> it = super.iterator();
             while (it.hasNext()) {
                 String tag = it.next();
                 if (c.contains(tag)) {
@@ -268,14 +253,22 @@ public final class ObservingTagSet extends AbstractSet<String> {
     @Override
     public boolean retainAll(Collection<?> c) {
         Objects.requireNonNull(c);
-        if (delegate.isEmpty()) {
+        if (super.isEmpty()) {
             return false;
         }
         if (bulkDepth > 0 || trackedIndex == null) {
-            return delegate.retainAll(c);
+            boolean modified = false;
+            Iterator<String> it = super.iterator();
+            while (it.hasNext()) {
+                if (!c.contains(it.next())) {
+                    it.remove();
+                    modified = true;
+                }
+            }
+            return modified;
         }
         boolean modified = false;
-        Iterator<String> it = delegate.iterator();
+        Iterator<String> it = super.iterator();
         while (it.hasNext()) {
             String tag = it.next();
             if (!c.contains(tag)) {
@@ -290,14 +283,14 @@ public final class ObservingTagSet extends AbstractSet<String> {
     @Override
     public boolean removeIf(Predicate<? super String> filter) {
         Objects.requireNonNull(filter);
-        if (delegate.isEmpty()) {
+        if (super.isEmpty()) {
             return false;
         }
         if (bulkDepth > 0 || trackedIndex == null) {
-            return delegate.removeIf(filter);
+            return super.removeIf(filter);
         }
         boolean modified = false;
-        Iterator<String> it = delegate.iterator();
+        Iterator<String> it = super.iterator();
         while (it.hasNext()) {
             String tag = it.next();
             if (filter.test(tag)) {
@@ -311,7 +304,7 @@ public final class ObservingTagSet extends AbstractSet<String> {
 
     @Override
     public Iterator<String> iterator() {
-        Iterator<String> backing = delegate.iterator();
+        Iterator<String> backing = super.iterator();
         return new Iterator<>() {
             @Nullable
             private String lastReturned;

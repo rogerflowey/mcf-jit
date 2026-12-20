@@ -175,14 +175,8 @@ public final class Mc26FunctionLifter {
                 if (es == null) continue;
                 String slice = pn.getRange().get(input);
                 if (slice == null || slice.isEmpty()) continue;
-                if (es instanceof RawSelectorAccess rsa) {
-                    if (rsa.mcfjit$getRawSelector() == null) {
-                        rsa.mcfjit$setRawSelector(slice);
-                    }
-                } else {
-                    if (out == null) out = new IdentityHashMap<>();
-                    out.put(es, slice);
-                }
+                if (out == null) out = new IdentityHashMap<>();
+                out.put(es, slice);
             }
         }
         return out;
@@ -223,14 +217,8 @@ public final class Mc26FunctionLifter {
             }
             String slice = range.get(raw);
             if (slice == null || slice.isEmpty()) continue;
-            if (es instanceof RawSelectorAccess rsa) {
-                if (rsa.mcfjit$getRawSelector() == null) {
-                    rsa.mcfjit$setRawSelector(slice);
-                }
-            } else {
-                if (out == null) out = new IdentityHashMap<>();
-                out.put(es, slice);
-            }
+            if (out == null) out = new IdentityHashMap<>();
+            out.put(es, slice);
         }
         return out;
     }

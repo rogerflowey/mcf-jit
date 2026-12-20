@@ -33,6 +33,24 @@ public final class ForEachFusionPass implements IrPass {
 
     @Override
     public IrPack run(IrPack pack, AnalysisManager analyses) {
+        return runOnFunction(pack, null, analyses);
+    }
+
+    @Override
+    public IrPack runOnFunction(IrPack pack, ResourceId targetId, AnalysisManager analyses) {
+        if (targetId != null) {
+            IrFunction fn = pack.function(targetId);
+            if (fn == null || fn.kind() == FunctionKind.DYNAMIC_MACRO || !containsForEach(fn.body())) {
+                return pack;
+            }
+            EffectAnalyzer effects = analyses != null ? analyses.effects(pack) : new EffectAnalyzer(pack);
+            boolean[] fnChanged = new boolean[1];
+            Region fused = fuseRegion(fn.body(), effects, fnChanged);
+            if (!fnChanged[0]) return pack;
+            Map<ResourceId, IrFunction> out = new LinkedHashMap<>(pack.functions());
+            out.put(targetId, fn.withBody(fused));
+            return pack.withFunctions(out);
+        }
         EffectAnalyzer effects = null;
         Map<ResourceId, IrFunction> out = new LinkedHashMap<>();
         boolean anyChanged = false;

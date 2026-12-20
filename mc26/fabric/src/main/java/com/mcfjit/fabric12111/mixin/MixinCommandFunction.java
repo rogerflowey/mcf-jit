@@ -3,6 +3,8 @@ package com.mcfjit.fabric12111.mixin;
 import com.mcfjit.fabric12111.FunctionSourceCapture;
 import net.minecraft.commands.ExecutionCommandSource;
 import net.minecraft.commands.functions.CommandFunction;
+import net.minecraft.commands.functions.MacroFunction;
+import net.minecraft.commands.functions.PlainTextFunction;
 import net.minecraft.resources.Identifier;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -27,6 +29,10 @@ public interface MixinCommandFunction {
             List<String> lines,
             CallbackInfoReturnable<CommandFunction<Runtime>> cir
     ) {
+        CommandFunction<Runtime> fn = cir.getReturnValue();
+        if (fn instanceof PlainTextFunction<?> || fn instanceof MacroFunction<?>) {
+            return;
+        }
         FunctionSourceCapture.record(id, lines);
     }
     //? } else {
@@ -38,6 +44,10 @@ public interface MixinCommandFunction {
     //        List<String> lines,
     //        CallbackInfoReturnable<CommandFunction<T>> cir
     //) {
+    //    CommandFunction<T> fn = cir.getReturnValue();
+    //    if (fn instanceof PlainTextFunction<?> || fn instanceof MacroFunction<?>) {
+    //        return;
+    //    }
     //    FunctionSourceCapture.record(id, lines);
     //}
     //? }

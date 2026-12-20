@@ -1,5 +1,6 @@
 package com.mcfjit.ir.pass;
 
+import com.mcfjit.ir.analysis.AnalysisManager;
 import com.mcfjit.ir.model.*;
 
 import java.util.ArrayList;
@@ -25,16 +26,37 @@ public final class SelectorCanonicalizePass implements IrPass {
 
     @Override
     public IrPack run(IrPack pack) {
+        return runOnFunction(pack, null, null);
+    }
+
+    @Override
+    public IrPack runOnFunction(IrPack pack, ResourceId targetId, AnalysisManager analyses) {
+        if (targetId != null) {
+            IrFunction fn = pack.function(targetId);
+            if (fn == null || fn.kind() == FunctionKind.DYNAMIC_MACRO) return pack;
+            Region transformed = transformRegion(fn.body(), false, pack);
+            if (transformed.equals(fn.body())) return pack;
+            Map<ResourceId, IrFunction> out = new LinkedHashMap<>(pack.functions());
+            out.put(targetId, fn.withBody(transformed));
+            return pack.withFunctions(out);
+        }
         Map<ResourceId, IrFunction> out = new LinkedHashMap<>();
+        boolean anyChanged = false;
         for (var e : pack.functions().entrySet()) {
             IrFunction fn = e.getValue();
             if (fn.kind() == FunctionKind.DYNAMIC_MACRO) {
                 out.put(e.getKey(), fn);
                 continue;
             }
-            out.put(e.getKey(), fn.withBody(transformRegion(fn.body(), false, pack)));
+            Region transformed = transformRegion(fn.body(), false, pack);
+            if (!transformed.equals(fn.body())) {
+                anyChanged = true;
+                out.put(e.getKey(), fn.withBody(transformed));
+            } else {
+                out.put(e.getKey(), fn);
+            }
         }
-        return pack.withFunctions(out);
+        return anyChanged ? pack.withFunctions(out) : pack;
     }
 
     private static Region transformRegion(Region region, boolean executorKnownPresent, IrPack pack) {

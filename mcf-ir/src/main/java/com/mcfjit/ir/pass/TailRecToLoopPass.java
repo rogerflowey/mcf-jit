@@ -1,5 +1,6 @@
 package com.mcfjit.ir.pass;
 
+import com.mcfjit.ir.analysis.AnalysisManager;
 import com.mcfjit.ir.model.*;
 
 import java.util.ArrayList;
@@ -32,6 +33,20 @@ public final class TailRecToLoopPass implements IrPass {
 
     @Override
     public IrPack run(IrPack pack) {
+        return runOnFunction(pack, null, null);
+    }
+
+    @Override
+    public IrPack runOnFunction(IrPack pack, ResourceId targetId, AnalysisManager analyses) {
+        if (targetId != null) {
+            IrFunction fn = pack.function(targetId);
+            if (fn == null || fn.kind() != FunctionKind.PLAIN) return pack;
+            IrFunction converted = tryConvert(fn);
+            if (converted == fn) return pack;
+            Map<ResourceId, IrFunction> out = new LinkedHashMap<>(pack.functions());
+            out.put(targetId, converted);
+            return pack.withFunctions(out);
+        }
         Map<ResourceId, IrFunction> out = new LinkedHashMap<>();
         boolean anyChanged = false;
         for (var e : pack.functions().entrySet()) {

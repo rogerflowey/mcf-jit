@@ -31,6 +31,23 @@ public final class ConditionCostReorderPass implements IrPass {
 
     @Override
     public IrPack run(IrPack pack, AnalysisManager analyses) {
+        return runOnFunction(pack, null, analyses);
+    }
+
+    @Override
+    public IrPack runOnFunction(IrPack pack, ResourceId targetId, AnalysisManager analyses) {
+        if (targetId != null) {
+            IrFunction fn = pack.function(targetId);
+            if (fn == null || fn.kind() == FunctionKind.DYNAMIC_MACRO || !containsIf(fn.body())) {
+                return pack;
+            }
+            EffectAnalyzer effects = analyses != null ? analyses.effects(pack) : new EffectAnalyzer(pack);
+            Region transformed = transformRegion(fn.body(), effects);
+            if (transformed.equals(fn.body())) return pack;
+            Map<ResourceId, IrFunction> out = new LinkedHashMap<>(pack.functions());
+            out.put(targetId, fn.withBody(transformed));
+            return pack.withFunctions(out);
+        }
         EffectAnalyzer effects = null;
         Map<ResourceId, IrFunction> out = new LinkedHashMap<>();
         boolean anyCandidate = false;
@@ -43,8 +60,13 @@ public final class ConditionCostReorderPass implements IrPass {
             if (effects == null) {
                 effects = analyses != null ? analyses.effects(pack) : new EffectAnalyzer(pack);
             }
-            anyCandidate = true;
-            out.put(e.getKey(), fn.withBody(transformRegion(fn.body(), effects)));
+            Region transformed = transformRegion(fn.body(), effects);
+            if (!transformed.equals(fn.body())) {
+                anyCandidate = true;
+                out.put(e.getKey(), fn.withBody(transformed));
+            } else {
+                out.put(e.getKey(), fn);
+            }
         }
         return anyCandidate ? pack.withFunctions(out) : pack;
     }

@@ -394,19 +394,7 @@ final class CfgMethodOutliner {
         for (int b : regionBlocks) blockLabels[b] = new Label();
         for (int ext : externalTargets) blockLabels[ext] = new Label();
 
-        // Check if this region writes promoted slots & can throw -> pack dirty promoted slots back to spill on throw!
-        boolean needsPromotedCatch = spillCount > 0 && !lf.promotedSlots().isEmpty()
-                && regionMayDef.get(u.dirtyMaskVar)
-                && regionHasExternalCallOrAction(lf, regionBlocks);
-        Label tryStart = needsPromotedCatch ? new Label() : null;
-        Label tryEnd = needsPromotedCatch ? new Label() : null;
-        Label catchLbl = needsPromotedCatch ? new Label() : null;
-
-        if (needsPromotedCatch) {
-            mv.visitLabel(tryStart);
-        }
-
-        // Entry dispatch to the right block in this region
+        // Entry dispatch to the right block in this region (ZERO try/catch wrappers for C2 register-alloc cleanliness)
         if (entryBlocks.size() == 1) {
             int onlyEntry = entryBlocks.get(0);
             if (onlyEntry != regionBlocks.get(0)) {
@@ -435,10 +423,6 @@ final class CfgMethodOutliner {
             compiler.emitBlockInstructions(emitCtx, lf.blocks().get(blockId), nextBlockId, lastEmittedLine);
         }
 
-        if (needsPromotedCatch) {
-            mv.visitLabel(tryEnd);
-        }
-
         // Emit per-external-target exit stubs: pack modified live-out vars into spill, then IRETURN targetBlockId!
         for (int ext : externalTargets) {
             mv.visitLabel(blockLabels[ext]);
@@ -460,25 +444,6 @@ final class CfgMethodOutliner {
             }
             ExprBytecodeEmitter.pushInt(mv, ext);
             mv.visitInsn(IRETURN);
-        }
-
-        // Zero-cost exception handler: pack updated dirtyMask & modified promoted slots back into spill, then ATHROW!
-        if (needsPromotedCatch) {
-            // Register AFTER inner CallInst handlers so callDepth restores before promoted-slot packing!
-            mv.visitTryCatchBlock(tryStart, tryEnd, catchLbl, null);
-            mv.visitLabel(catchLbl);
-            mv.visitVarInsn(ASTORE, layout.scratchRef0);
-            if (varToSpillIdx[u.dirtyMaskVar] >= 0) {
-                emitPackVar(mv, u, layout, spillLocal, u.dirtyMaskVar, varToSpillIdx[u.dirtyMaskVar]);
-            }
-            for (int p = 0; p < lf.promotedSlots().size(); p++) {
-                int pv = u.promotedVar(p);
-                if (regionMayDef.get(pv) && varToSpillIdx[pv] >= 0) {
-                    emitPackVar(mv, u, layout, spillLocal, pv, varToSpillIdx[pv]);
-                }
-            }
-            mv.visitVarInsn(ALOAD, layout.scratchRef0);
-            mv.visitInsn(ATHROW);
         }
 
         mv.visitMaxs(0, 0);
@@ -515,10 +480,10 @@ final class CfgMethodOutliner {
         }
         dispatchPairs.sort((a, b) -> Integer.compare(a[0], b[0]));
 
-        boolean needsCatchFlush = !lf.promotedSlots().isEmpty() && spillCount > 0
+        boolean needsExitFlush = !lf.promotedSlots().isEmpty() && spillCount > 0
                 && varToSpillIdx[u.dirtyMaskVar] >= 0;
         String flushHelperDesc = "(" + abi.levelDesc() + "[Ljava/lang/Object;)V";
-        if (needsCatchFlush) {
+        if (needsExitFlush) {
             emitPromotedFlushHelper(cw, abi, lf, pool, u, flushHelperDesc, varToSpillIdx);
         }
 
@@ -544,7 +509,6 @@ final class CfgMethodOutliner {
         int nextLocal = isMacro ? (McfBytecodeCompiler.L_MACRO + 1) : (McfBytecodeCompiler.L_DIM + 1);
         int spillLocal = spillCount > 0 ? nextLocal++ : -1;
         int nextBlockLocal = nextLocal++;
-        int exLocal = nextLocal++;
 
         // Initialize spill array (entry Ctx values + zero-boxed primitives)
         if (spillCount > 0) {
@@ -561,15 +525,8 @@ final class CfgMethodOutliner {
         mv.visitInsn(ICONST_0);
         mv.visitVarInsn(ISTORE, nextBlockLocal);
 
-        Label tryStart = new Label();
-        Label tryEnd = new Label();
-        Label catchLbl = new Label();
         Label loopHead = new Label();
         Label exitLbl = new Label();
-
-        if (needsCatchFlush) {
-            mv.visitLabel(tryStart);
-        }
 
         mv.visitLabel(loopHead);
         mv.visitVarInsn(ILOAD, nextBlockLocal);
@@ -584,30 +541,14 @@ final class CfgMethodOutliner {
         }
         mv.visitJumpInsn(GOTO, loopHead);
 
-        if (needsCatchFlush) {
-            mv.visitLabel(tryEnd);
-        }
-
         // Normal exit: flush all dirty promoted slots from spill via shared helper!
         mv.visitLabel(exitLbl);
-        if (needsCatchFlush) {
+        if (needsExitFlush) {
             mv.visitVarInsn(ALOAD, McfBytecodeCompiler.L_LEVEL);
             mv.visitVarInsn(ALOAD, spillLocal);
             mv.visitMethodInsn(INVOKESTATIC, className, "flush$promoted", flushHelperDesc, false);
         }
         mv.visitInsn(RETURN);
-
-        // Zero-cost exception handler: flush all dirty promoted slots from spill before rethrowing!
-        if (needsCatchFlush) {
-            mv.visitTryCatchBlock(tryStart, tryEnd, catchLbl, null);
-            mv.visitLabel(catchLbl);
-            mv.visitVarInsn(ASTORE, exLocal);
-            mv.visitVarInsn(ALOAD, McfBytecodeCompiler.L_LEVEL);
-            mv.visitVarInsn(ALOAD, spillLocal);
-            mv.visitMethodInsn(INVOKESTATIC, className, "flush$promoted", flushHelperDesc, false);
-            mv.visitVarInsn(ALOAD, exLocal);
-            mv.visitInsn(ATHROW);
-        }
 
         mv.visitMaxs(0, 0);
         mv.visitEnd();

@@ -30,9 +30,13 @@ import java.util.Set;
  */
 public final class ServerLevelEntityIndex implements EntityIndexAccess {
 
+    private static final TypeBucket[] EMPTY_TYPE_BUCKETS = new TypeBucket[0];
+
     private final Map<String, LinkedHashSet<Entity>> byTag = new HashMap<>();
     private final Map<EntityType<?>, LinkedHashSet<Entity>> byType = new IdentityHashMap<>();
     private final Set<Entity> tracked = Collections.newSetFromMap(new IdentityHashMap<>());
+    @Nullable
+    private TypeBucket[] typeBucketsCache = null;
     private volatile boolean active = false;
 
     @Override
@@ -49,7 +53,13 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         active = true;
         if (!tracked.add(entity)) return;
         EntityType<?> type = entity.getType();
-        byType.computeIfAbsent(type, k -> new LinkedHashSet<>()).add(entity);
+        LinkedHashSet<Entity> typeSet = byType.get(type);
+        if (typeSet == null) {
+            typeSet = new LinkedHashSet<>();
+            byType.put(type, typeSet);
+            typeBucketsCache = null;
+        }
+        typeSet.add(entity);
         Set<String> tags = entity.entityTags();
         if (tags instanceof ObservingTagSet obs) {
             obs.attachIndex(this);
@@ -72,6 +82,7 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             typeSet.remove(entity);
             if (typeSet.isEmpty()) {
                 byType.remove(type);
+                typeBucketsCache = null;
             }
         }
         Set<String> tags = entity.entityTags();
@@ -298,6 +309,25 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
     }
 
     @Override
+    @Nullable
+    public TypeBucket[] rawTypeBuckets() {
+        if (!active) return null;
+        TypeBucket[] cached = this.typeBucketsCache;
+        if (cached != null) return cached;
+        if (byType.isEmpty()) {
+            this.typeBucketsCache = EMPTY_TYPE_BUCKETS;
+            return EMPTY_TYPE_BUCKETS;
+        }
+        TypeBucket[] arr = new TypeBucket[byType.size()];
+        int i = 0;
+        for (var entry : byType.entrySet()) {
+            arr[i++] = new TypeBucket(entry.getKey(), entry.getValue());
+        }
+        this.typeBucketsCache = arr;
+        return arr;
+    }
+
+    @Override
     public boolean forEachEntityExcludingTypes(
             java.util.function.Predicate<EntityType<?>> typeExcluded,
             boolean requireSingleBucket,
@@ -402,6 +432,7 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         byTag.clear();
         byType.clear();
         tracked.clear();
+        typeBucketsCache = null;
         active = false;
     }
 }

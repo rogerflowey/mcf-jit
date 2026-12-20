@@ -45,7 +45,30 @@ public final class LicmPass implements IrPass {
         return runWithStats(pack, analyses).pack();
     }
 
+    @Override
+    public IrPack runOnFunction(IrPack pack, ResourceId targetId, AnalysisManager analyses) {
+        return runWithStats(pack, targetId, analyses).pack();
+    }
+
     public LicmResult runWithStats(IrPack pack, AnalysisManager analyses) {
+        return runWithStats(pack, null, analyses);
+    }
+
+    public LicmResult runWithStats(IrPack pack, ResourceId targetId, AnalysisManager analyses) {
+        if (targetId != null) {
+            IrFunction fn = pack.function(targetId);
+            if (fn == null || fn.kind() == FunctionKind.DYNAMIC_MACRO || !containsLoop(fn.body())) {
+                return new LicmResult(pack, 0);
+            }
+            EffectAnalyzer effects = analyses != null ? analyses.effects(pack) : new EffectAnalyzer(pack);
+            int[] nextLocal = new int[]{Math.max(0, IrTraversal.maxLocalId(fn.body())) + 1};
+            int[] hoistCount = new int[1];
+            Region opt = transformRegion(fn.body(), pack, effects, nextLocal, hoistCount);
+            if (hoistCount[0] <= 0) return new LicmResult(pack, 0);
+            Map<ResourceId, IrFunction> out = new LinkedHashMap<>(pack.functions());
+            out.put(targetId, fn.withBody(opt));
+            return new LicmResult(pack.withFunctions(out), hoistCount[0]);
+        }
         EffectAnalyzer effects = null;
         int totalHoisted = 0;
         Map<ResourceId, IrFunction> out = new LinkedHashMap<>();

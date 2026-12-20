@@ -1149,4 +1149,87 @@ public class TieredCallSiteRuntimeTest {
             assertEquals(7, w.getScore("#x", "s"));
         }
     }
+
+    @Test
+    void boundedReadCacheLockFreeReadsRotationAndClearWorkCleanly() {
+        BoundedReadCache<String, Integer> cache = new BoundedReadCache<>(4);
+        assertTrue(cache.isEmpty());
+        assertEquals(4, cache.maxCapacity());
+
+        // Fill generation 0 (genCapacity = 2)
+        assertNull(cache.put("a", 1));
+        assertNull(cache.put("b", 2));
+        assertEquals(1, cache.get("a"));
+        assertEquals(2, cache.get("b"));
+        assertEquals(0L, cache.rotations());
+
+        // Inserting 3rd unique key rotates generation 0 -> previous; all 3 remain readable!
+        assertNull(cache.put("c", 3));
+        assertEquals(1L, cache.rotations());
+        assertEquals(1, cache.get("a"));
+        assertEquals(2, cache.get("b"));
+        assertEquals(3, cache.get("c"));
+        assertEquals(3, cache.size());
+
+        // Inserting 4th and 5th unique keys rotates again, dropping oldest generation (a, b)
+        assertEquals(4, cache.computeIfAbsent("d", k -> 4));
+        assertEquals(5, cache.computeIfAbsent("e", k -> 5));
+        assertTrue(cache.size() <= cache.maxCapacity(), "Total entries must stay bounded at <= maxCapacity");
+        assertNull(cache.get("a"), "Oldest generation must be evicted on rotation");
+        assertEquals(3, cache.get("c"));
+        assertEquals(4, cache.get("d"));
+        assertEquals(5, cache.get("e"));
+
+        // Overwriting a key in previous generation updates cleanly without duplicate size
+        assertEquals(3, cache.put("c", 30));
+        assertEquals(30, cache.get("c"));
+        assertEquals(30, cache.remove("c"));
+        assertNull(cache.get("c"));
+
+        // clear() releases both generations completely
+        cache.clear();
+        assertTrue(cache.isEmpty());
+        assertEquals(0, cache.size());
+        assertNull(cache.get("e"));
+    }
+
+    @Test
+    void runtimeEntryRestoresCallDepthOnExceptionWithZeroPerCallSiteTryCatch() {
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("d")
+                .function("demo:r_ping", """
+                        scoreboard players add #depth d 1
+                        execute if score #depth d matches ..16 run function demo:r_pong
+                        """)
+                .function("demo:r_pong", """
+                        scoreboard players add #depth d 1
+                        execute if score #depth d matches ..16 run function demo:r_ping
+                        """)
+                .build();
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+                .tier1Threshold(1)
+                .verifyBytecodeOnCompile(true)
+                .build();
+        assertFalse(cfg.pipeline().options().mem2RegAndDse(),
+                "Default enableLayer2Opt=true config MUST default to structuralOnly() Layer-1 pipeline");
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(pack),
+                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, d, ma) -> {})) {
+            ResourceId pingId = ResourceId.parse("demo:r_ping");
+            ResourceId pongId = ResourceId.parse("demo:r_pong");
+            rt.compileNow(pingId, false);
+            rt.compileNow(pongId, false);
+
+            JitExecState st = new JitExecState();
+            st.safeStackDepth = 3;
+            st.callDepth = 1;
+            st.executionContext = (MockRuntimeOps.HeapQueueHandler) (s, t, l, e, x, y, z, yaw, pitch, fl, d, ma) -> {
+                throw new IllegalStateException("forced_depth_boom");
+            };
+            MockWorld w = new MockWorld();
+            ExecOutcome outcome = rt.tryExecute(pingId, st, w, null, 0, 64, 0, 0, 0, 0, "minecraft:overworld");
+            assertEquals(ExecOutcome.MID_EXEC_FAILED, outcome);
+            assertEquals(1, st.callDepth, "tryExecuteInternal finally block MUST restore saved callDepth on throw!");
+        }
+    }
 }

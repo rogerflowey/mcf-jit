@@ -1236,6 +1236,7 @@ public final class NbtRuntimeOps {
     public static Tag javaToMcTag(Object v) {
         if (v == null) return StringTag.valueOf("");
         if (v instanceof Tag t) return t.copy();
+        if (v instanceof EntityRuntimeOps.LinkedTransformation lt) return irNbtToMcTag(lt.raw());
         if (v instanceof NbtValue nv) return irNbtToMcTag(nv);
         if (v instanceof Integer i) return IntTag.valueOf(i);
         if (v instanceof Long l) return LongTag.valueOf(l);
@@ -1259,6 +1260,7 @@ public final class NbtRuntimeOps {
         if (val instanceof ShortTag st) return Integer.toString(tagShort(st));
         if (val instanceof LongTag lt) return Long.toString(tagLong(lt));
         if (val instanceof IntTag it) return Integer.toString(tagInt(it));
+        if (val instanceof EntityRuntimeOps.LinkedTransformation lt) return lt.raw().asString();
         if (val instanceof NbtValue nv) return nv.asString();
         return String.valueOf(val);
     }

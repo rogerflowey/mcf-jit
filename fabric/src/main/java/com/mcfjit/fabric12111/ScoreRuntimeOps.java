@@ -369,6 +369,19 @@ public final class ScoreRuntimeOps {
         };
     }
 
+    private static List<ScoreHolder> resolveCompiledScoreHolders(
+            SelectorRuntimeOps.CompiledSelector cs,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z
+    ) {
+        List<Entity> ents = SelectorRuntimeOps.selectEntitiesCompiled(level, exec, x, y, z, cs, true);
+        if (ents.isEmpty()) return List.of();
+        List<ScoreHolder> out = new ArrayList<>(ents.size());
+        out.addAll(ents);
+        return out;
+    }
+
     @SuppressWarnings("unchecked")
     public static void scoreOpComplex(
             JitExecState state,
@@ -381,9 +394,28 @@ public final class ScoreRuntimeOps {
             Object[] macroArgs,
             Object paramNamesObj
     ) {
-        ScoreSlot dst = (ScoreSlot) dstSlotObj;
+        final ScoreSlot dst;
+        final SelectorRuntimeOps.CompiledSelector dstCompiled;
+        if (dstSlotObj instanceof SelectorRuntimeOps.LinkedScoreSlot linked) {
+            dst = linked.slot();
+            dstCompiled = linked.compiled();
+        } else {
+            dst = (ScoreSlot) dstSlotObj;
+            dstCompiled = null;
+        }
         ScoreArithKind kind = SCORE_ARITH_VALUES[opOrdinal];
-        Expr rhs = (Expr) rhsExprObj;
+        final Expr rhs;
+        final ScoreSlot rhsScoreSlot;
+        final SelectorRuntimeOps.CompiledSelector rhsCompiled;
+        if (rhsExprObj instanceof SelectorRuntimeOps.LinkedScoreLoad lsl) {
+            rhs = lsl.expr();
+            rhsScoreSlot = lsl.slot();
+            rhsCompiled = lsl.compiled();
+        } else {
+            rhs = (Expr) rhsExprObj;
+            rhsScoreSlot = (rhs instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sr) ? sr.slot() : null;
+            rhsCompiled = null;
+        }
         List<String> paramNames = (List<String>) paramNamesObj;
         ServerScoreboard sb = level.getScoreboard();
         Objective obj = getObjectiveCached(level, sb, dst.objective());
@@ -392,7 +424,9 @@ public final class ScoreRuntimeOps {
             state.lastResult = 0;
             return;
         }
-        List<ScoreHolder> dstHolders = resolveScoreHolders(dst.holder(), level, exec, x, y, z, macroArgs, paramNames);
+        List<ScoreHolder> dstHolders = dstCompiled != null
+                ? resolveCompiledScoreHolders(dstCompiled, level, exec, x, y, z)
+                : resolveScoreHolders(dst.holder(), level, exec, x, y, z, macroArgs, paramNames);
         if (dstHolders.isEmpty()) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -400,7 +434,7 @@ public final class ScoreRuntimeOps {
         }
 
         // Exact Vanilla ScoreboardCommand.performOperation nested (dst x src) loop whenever RHS is a Score!
-        if (rhs instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sr
+        if (rhsScoreSlot != null
                 && (kind == ScoreArithKind.ASSIGN || kind == ScoreArithKind.ADD || kind == ScoreArithKind.SUB
                 || kind == ScoreArithKind.MUL || kind == ScoreArithKind.DIV || kind == ScoreArithKind.MOD
                 || kind == ScoreArithKind.MIN || kind == ScoreArithKind.MAX || kind == ScoreArithKind.SWAP)) {
@@ -409,13 +443,15 @@ public final class ScoreRuntimeOps {
                 state.lastResult = 0;
                 return;
             }
-            Objective rhsObj = getObjectiveCached(level, sb, sr.slot().objective());
+            Objective rhsObj = getObjectiveCached(level, sb, rhsScoreSlot.objective());
             if (rhsObj == null || (kind == ScoreArithKind.SWAP && rhsObj.getCriteria().isReadOnly())) {
                 state.lastSuccess = false;
                 state.lastResult = 0;
                 return;
             }
-            List<ScoreHolder> srcHolders = resolveScoreHolders(sr.slot().holder(), level, exec, x, y, z, macroArgs, paramNames);
+            List<ScoreHolder> srcHolders = rhsCompiled != null
+                    ? resolveCompiledScoreHolders(rhsCompiled, level, exec, x, y, z)
+                    : resolveScoreHolders(rhsScoreSlot.holder(), level, exec, x, y, z, macroArgs, paramNames);
             if (srcHolders.isEmpty()) {
                 state.lastSuccess = false;
                 state.lastResult = 0;

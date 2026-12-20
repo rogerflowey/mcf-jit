@@ -1,6 +1,6 @@
 package com.mcfjit.fabric12111;
 
-import com.mcfjit.runtime.BoundedLruCache;
+import com.mcfjit.runtime.BoundedReadCache;
 import net.minecraft.resources.Identifier;
 
 import java.util.HashMap;
@@ -19,8 +19,8 @@ import java.util.Set;
 public final class FunctionSourceCapture {
 
     private static final int MAX_CAPTURED_FUNCTIONS = 16384;
-    private static final BoundedLruCache<Identifier, List<String>> CAPTURED =
-            new BoundedLruCache<>(MAX_CAPTURED_FUNCTIONS);
+    private static final BoundedReadCache<Identifier, List<String>> CAPTURED =
+            new BoundedReadCache<>(MAX_CAPTURED_FUNCTIONS);
 
     private FunctionSourceCapture() {}
 
@@ -31,7 +31,7 @@ public final class FunctionSourceCapture {
     }
 
     public static Map<Identifier, List<String>> snapshotAndPrune(Set<Identifier> activeIds) {
-        if (activeIds == null || activeIds.isEmpty()) {
+        if (CAPTURED.isEmpty() || activeIds == null || activeIds.isEmpty()) {
             CAPTURED.clear();
             return Map.of();
         }

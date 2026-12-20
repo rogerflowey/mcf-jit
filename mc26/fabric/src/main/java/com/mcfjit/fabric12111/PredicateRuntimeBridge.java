@@ -10,7 +10,7 @@ import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.PredicateBytecodeCompiler;
-import com.mcfjit.runtime.BoundedLruCache;
+import com.mcfjit.runtime.BoundedReadCache;
 import com.mcfjit.turbo.advancement.TriggerEvalCache;
 import com.mojang.serialization.DataResult;
 import com.mojang.serialization.JsonOps;
@@ -87,22 +87,22 @@ public final class PredicateRuntimeBridge {
             ThreadLocal.withInitial(JitExecState::new);
 
     // Strictly bounded LRU per-reload caches (ADR-7)
-    private static final BoundedLruCache<List<String>, ResolvedBiomeSet> BIOME_SET_CACHE = new BoundedLruCache<>(512);
-    private static final BoundedLruCache<PredicateLowerer.BlockSetSpec, ResolvedBlockSet> BLOCK_SET_CACHE = new BoundedLruCache<>(512);
-    private static final BoundedLruCache<PredicateLowerer.EntityTypeSpec, ResolvedEntityTypeSet> ENTITY_TYPE_SET_CACHE = new BoundedLruCache<>(512);
-    private static final BoundedLruCache<String, Predicate<Entity>> ENTITY_NBT_CACHE = new BoundedLruCache<>(1024);
-    private static final BoundedLruCache<List<String>, Optional<List<Holder<MobEffect>>>> EFFECT_LIST_CACHE = new BoundedLruCache<>(512);
-    private static final BoundedLruCache<String, Optional<LootItemCondition>> INLINE_COND_CACHE = new BoundedLruCache<>(1024);
+    private static final BoundedReadCache<List<String>, ResolvedBiomeSet> BIOME_SET_CACHE = new BoundedReadCache<>(512);
+    private static final BoundedReadCache<PredicateLowerer.BlockSetSpec, ResolvedBlockSet> BLOCK_SET_CACHE = new BoundedReadCache<>(512);
+    private static final BoundedReadCache<PredicateLowerer.EntityTypeSpec, ResolvedEntityTypeSet> ENTITY_TYPE_SET_CACHE = new BoundedReadCache<>(512);
+    private static final BoundedReadCache<String, Predicate<Entity>> ENTITY_NBT_CACHE = new BoundedReadCache<>(1024);
+    private static final BoundedReadCache<List<String>, Optional<List<Holder<MobEffect>>>> EFFECT_LIST_CACHE = new BoundedReadCache<>(512);
+    private static final BoundedReadCache<String, Optional<LootItemCondition>> INLINE_COND_CACHE = new BoundedReadCache<>(1024);
 
     /**
      * Server-scoped named &amp; selector predicate caches owned by {@link ServerJitManager} (B-P1-03).
      * Never shared across coexisting {@link MinecraftServer} instances in the same JVM!
      */
     static final class ServerPredicateCaches {
-        final BoundedLruCache<ResourceId, Optional<Holder.Reference<LootItemCondition>>> namedPredCache =
-                new BoundedLruCache<>(2048);
-        final BoundedLruCache<ResourceId, CompiledNamedPredicate> selectorPredCache =
-                new BoundedLruCache<>(1024);
+        final BoundedReadCache<ResourceId, Optional<Holder.Reference<LootItemCondition>>> namedPredCache =
+                new BoundedReadCache<>(2048);
+        final BoundedReadCache<ResourceId, CompiledNamedPredicate> selectorPredCache =
+                new BoundedReadCache<>(1024);
         final AtomicLong epoch = new AtomicLong(1L);
 
         void clear() {
