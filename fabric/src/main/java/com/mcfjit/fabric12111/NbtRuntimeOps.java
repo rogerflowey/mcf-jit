@@ -534,9 +534,9 @@ public final class NbtRuntimeOps {
         TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, e.registryAccess());
         e.saveWithoutId(out);
         CompoundTag full = out.buildResult();
-        boolean ok = singleLiteral != null
-                ? modifyMcTagPath(level, full, path, op, singleLiteral, insertIdx, singleOwned, macroArgs, params)
-                : modifyMcTagPathAll(level, full, path, op, vals, insertIdx, true, macroArgs, params);
+        boolean ok = singleLiteral != null ?
+                modifyMcTagPath(level, full, path, op, singleLiteral, insertIdx, singleOwned, macroArgs, params) :
+                modifyMcTagPathAll(level, full, path, op, vals, insertIdx, true, macroArgs, params);
         if (ok) {
             ValueInput in = TagValueInput.create(ProblemReporter.DISCARDING, e.registryAccess(), full);
             e.load(in);
@@ -545,9 +545,9 @@ public final class NbtRuntimeOps {
         }
         //? } else {
         //CompoundTag full = e.saveWithoutId(new CompoundTag());
-        //boolean ok = singleLiteral != null
-        //        ? modifyMcTagPath(level, full, path, op, singleLiteral, insertIdx, singleOwned, macroArgs, params)
-        //        : modifyMcTagPathAll(level, full, path, op, vals, insertIdx, true, macroArgs, params);
+        //boolean ok = singleLiteral != null ?
+        //        modifyMcTagPath(level, full, path, op, singleLiteral, insertIdx, singleOwned, macroArgs, params) :
+        //        modifyMcTagPathAll(level, full, path, op, vals, insertIdx, true, macroArgs, params);
         //if (ok) {
         //    e.load(full);
         //    e.setUUID(savedUuid);
