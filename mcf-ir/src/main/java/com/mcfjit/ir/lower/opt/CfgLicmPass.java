@@ -89,7 +89,7 @@ public final class CfgLicmPass {
             }
 
             // Collect loop-wide effects and mutations across all blocks in loop.bodyBlocks()
-            EffectSummary loopEff = EffectSummary.PURE;
+            EffectAnalyzer.MutableEffectAcc loopEffAcc = new EffectAnalyzer.MutableEffectAcc();
             Set<Integer> writtenLocals = new HashSet<>();
             int writtenFineCtx = 0;
             Set<Integer> writtenPromoted = new HashSet<>();
@@ -99,9 +99,11 @@ public final class CfgLicmPass {
                 writtenLocals.add(loop.forkElemLocal());
             }
 
+            List<Integer> loopBodyRpo = new ArrayList<>(loop.bodyBlocks().size());
             for (int b : loop.bodyBlocks()) {
+                loopBodyRpo.add(b);
                 for (LoweredInst inst : mutableBlocks.get(b)) {
-                    loopEff = loopEff.merge(CfgInstEffects.analyzeInst(inst, fn, pack, ea));
+                    loopEffAcc.merge(CfgInstEffects.analyzeInst(inst, fn, pack, ea));
                     switch (inst) {
                         case LoweredInst.WriteStateInst ws -> {
                             if (ws.target() instanceof StateLoc.Local l) {
@@ -162,12 +164,14 @@ public final class CfgLicmPass {
 
             List<LoweredInst> preheaderInsts = new ArrayList<>();
             Map<Expr, StateLoc.Local> hoistedExprs = new LinkedHashMap<>();
-            final EffectSummary finalLoopEff = loopEff;
+            final EffectSummary finalLoopEff = loopEffAcc.build();
             final int finalWrittenFineCtx = writtenFineCtx;
 
-            // Scan loop blocks in RPO order
-            for (int b : cfg.rpoOrder()) {
-                if (!loop.contains(b)) continue;
+            // Scan ONLY loop.bodyBlocks() in RPO order (O(|loop| log |loop|) instead of scanning all cfg.rpoOrder()!)
+            if (loopBodyRpo.size() > 1) {
+                loopBodyRpo.sort((a, b2) -> Integer.compare(cfg.rpoIndex(a), cfg.rpoIndex(b2)));
+            }
+            for (int b : loopBodyRpo) {
                 List<LoweredInst> blockInsts = mutableBlocks.get(b);
                 List<LoweredInst> newInsts = new ArrayList<>(blockInsts.size());
                 boolean blockChanged = false;

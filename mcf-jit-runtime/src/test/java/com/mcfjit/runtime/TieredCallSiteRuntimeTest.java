@@ -6,6 +6,7 @@ import com.mcfjit.ir.interp.MockWorld;
 import com.mcfjit.ir.interp.VanillaReferenceInterpreter;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.parser.McFunctionParser;
+import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.BridgeDomain;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.abi.MockRuntimeOps;
@@ -120,6 +121,7 @@ public class TieredCallSiteRuntimeTest {
 
         RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
                 .tier1Threshold(3)
+                .pipeline(new IrPassPipeline(IrPassPipeline.Options.structuralOnly().withFunctionInline(false)))
                 .verifyBytecodeOnCompile(true)
                 .build();
 

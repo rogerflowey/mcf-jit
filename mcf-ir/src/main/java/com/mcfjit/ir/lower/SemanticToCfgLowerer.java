@@ -16,7 +16,6 @@ import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Lowers an optimized Orthogonal IR v2 {@link IrFunction} into a Layer-2 {@link LoweredFunction} CFG:
@@ -242,7 +241,7 @@ public final class SemanticToCfgLowerer {
         ctx.setCurrent(entryId);
         // Must-def-before-use SlotLoad elimination: skip hasNamedScore + getNamedScore at entry for
         // any promoted slot whose first access in the straight-line prefix is an unconditional WriteState!
-        long mustDefMask = computeMustDefBeforeUseMask(fn.body(), promotedMap, pack, effects);
+        long mustDefMask = computeMustDefBeforeUseMask(fn.body(), promoted, promotedMap, pack, effects);
         for (PromotedSlot p : promoted) {
             if ((mustDefMask & (1L << p.promotedIdx())) == 0L) {
                 ctx.emit(new LoweredInst.SlotLoad(p.promotedIdx(), p.slot(), 0));
@@ -273,8 +272,8 @@ public final class SemanticToCfgLowerer {
                 fn.sourceFile(),
                 promoted,
                 ctx.localTypes,
-                ctx.nextCtxSaveSlot,
-                ctx.nextForkLoopId,
+                ctx.maxCtxSaveSlotCount,
+                ctx.maxForkLoopCount,
                 ctx.nextLoopId,
                 liveness.liveInMask(fn.id()),
                 exitId,
@@ -293,14 +292,14 @@ public final class SemanticToCfgLowerer {
      * Sound even under {@code strictQuota} bailouts because {@code dirtyMask} starts at {@code 0L}.
      */
     private static long computeMustDefBeforeUseMask(
-            Region body, Map<ScoreSlot, Integer> promotedMap, IrPack pack, EffectAnalyzer effects
+            Region body, List<PromotedSlot> promoted, Map<ScoreSlot, Integer> promotedMap, IrPack pack, EffectAnalyzer effects
     ) {
         if (promotedMap.isEmpty()) return 0L;
         long seenRead = 0L;
         long mustDef = 0L;
         for (IrOp op : body.ops()) {
             if (op instanceof IrOp.WriteState ws) {
-                seenRead |= collectExprScoreReadsMask(ws.value(), promotedMap, pack);
+                seenRead |= collectExprScoreReadsMask(ws.value(), promoted, promotedMap, pack);
                 if (ws.target() instanceof StateLoc.Score sc) {
                     Integer idx = promotedMap.get(sc.slot());
                     if (idx != null) {
@@ -319,7 +318,7 @@ public final class SemanticToCfgLowerer {
                             Integer idx = promotedMap.get(ss);
                             if (idx != null) seenRead |= (1L << idx);
                         } else {
-                            seenRead |= collectExprScoreReadsMask(a, promotedMap, pack);
+                            seenRead |= collectExprScoreReadsMask(a, promoted, promotedMap, pack);
                         }
                     }
                 } else if (intr.desc().category() == OpDesc.OpCategory.FENCE) {
@@ -340,81 +339,73 @@ public final class SemanticToCfgLowerer {
         return mustDef;
     }
 
-    private static long collectExprScoreReadsMask(Expr expr, Map<ScoreSlot, Integer> promotedMap, IrPack pack) {
+    private static long collectExprScoreReadsMask(
+            Expr expr, List<PromotedSlot> promoted, Map<ScoreSlot, Integer> promotedMap, IrPack pack
+    ) {
         if (expr == null) return 0L;
         return switch (expr) {
             case Expr.Const ignored -> 0L;
             case Expr.MacroArg ignored -> 0L;
-            case Expr.NbtTemplate nt -> collectNbtScoreReadsMask(nt.template(), promotedMap, pack);
+            case Expr.NbtTemplate nt -> collectNbtScoreReadsMask(nt.template(), promoted, promotedMap, pack);
             case Expr.Load ld -> {
                 if (ld.loc() instanceof StateLoc.Score sc) {
                     Integer idx = promotedMap.get(sc.slot());
                     if (idx != null) yield (1L << idx);
                 }
-                yield effectScoreReadMask(ld.loc().readEffect(pack), promotedMap, pack);
+                yield ld.loc().readEffect(pack).scoreFlushMask(promoted, pack);
             }
             case Expr.HasState hs -> {
                 if (hs.loc() instanceof StateLoc.Score sc) {
                     Integer idx = promotedMap.get(sc.slot());
                     if (idx != null) yield (1L << idx);
                 }
-                yield effectScoreReadMask(hs.loc().readEffect(pack), promotedMap, pack);
+                yield hs.loc().readEffect(pack).scoreFlushMask(promoted, pack);
             }
-            case Expr.Unary u -> collectExprScoreReadsMask(u.operand(), promotedMap, pack);
-            case Expr.Binary b -> collectExprScoreReadsMask(b.lhs(), promotedMap, pack)
-                    | collectExprScoreReadsMask(b.rhs(), promotedMap, pack);
-            case Expr.InRange ir -> collectExprScoreReadsMask(ir.value(), promotedMap, pack);
-            case Expr.LocalDir ld -> collectExprScoreReadsMask(ld.yaw(), promotedMap, pack)
-                    | collectExprScoreReadsMask(ld.pitch(), promotedMap, pack)
-                    | collectExprScoreReadsMask(ld.lx(), promotedMap, pack)
-                    | collectExprScoreReadsMask(ld.ly(), promotedMap, pack)
-                    | collectExprScoreReadsMask(ld.lz(), promotedMap, pack);
-            case Expr.Vec3 v -> collectExprScoreReadsMask(v.x(), promotedMap, pack)
-                    | collectExprScoreReadsMask(v.y(), promotedMap, pack)
-                    | collectExprScoreReadsMask(v.z(), promotedMap, pack);
+            case Expr.Unary u -> collectExprScoreReadsMask(u.operand(), promoted, promotedMap, pack);
+            case Expr.Binary b -> collectExprScoreReadsMask(b.lhs(), promoted, promotedMap, pack)
+                    | collectExprScoreReadsMask(b.rhs(), promoted, promotedMap, pack);
+            case Expr.InRange ir -> collectExprScoreReadsMask(ir.value(), promoted, promotedMap, pack);
+            case Expr.LocalDir ld -> collectExprScoreReadsMask(ld.yaw(), promoted, promotedMap, pack)
+                    | collectExprScoreReadsMask(ld.pitch(), promoted, promotedMap, pack)
+                    | collectExprScoreReadsMask(ld.lx(), promoted, promotedMap, pack)
+                    | collectExprScoreReadsMask(ld.ly(), promoted, promotedMap, pack)
+                    | collectExprScoreReadsMask(ld.lz(), promoted, promotedMap, pack);
+            case Expr.Vec3 v -> collectExprScoreReadsMask(v.x(), promoted, promotedMap, pack)
+                    | collectExprScoreReadsMask(v.y(), promoted, promotedMap, pack)
+                    | collectExprScoreReadsMask(v.z(), promoted, promotedMap, pack);
             case Expr.Query q -> {
-                long m = effectScoreReadMask(q.desc().computeEffect(q.args(), pack), promotedMap, pack);
-                for (Expr a : q.args()) m |= collectExprScoreReadsMask(a, promotedMap, pack);
+                long m = q.desc().computeEffect(q.args(), pack).scoreFlushMask(promoted, pack);
+                for (Expr a : q.args()) m |= collectExprScoreReadsMask(a, promoted, promotedMap, pack);
                 yield m;
             }
         };
     }
 
-    private static long collectNbtScoreReadsMask(NbtValueExpr nbt, Map<ScoreSlot, Integer> promotedMap, IrPack pack) {
+    private static long collectNbtScoreReadsMask(
+            NbtValueExpr nbt, List<PromotedSlot> promoted, Map<ScoreSlot, Integer> promotedMap, IrPack pack
+    ) {
         if (nbt == null) return 0L;
         return switch (nbt) {
-            case NbtValueExpr.StringSlice ss -> collectNbtScoreReadsMask(ss.source(), promotedMap, pack)
-                    | collectExprScoreReadsMask(ss.start(), promotedMap, pack)
-                    | collectExprScoreReadsMask(ss.end(), promotedMap, pack);
+            case NbtValueExpr.StringSlice ss -> collectNbtScoreReadsMask(ss.source(), promoted, promotedMap, pack)
+                    | collectExprScoreReadsMask(ss.start(), promoted, promotedMap, pack)
+                    | collectExprScoreReadsMask(ss.end(), promoted, promotedMap, pack);
             case NbtValueExpr.MacroTemplateCompound c -> {
                 long m = 0L;
-                for (NbtValueExpr v : c.entries().values()) m |= collectNbtScoreReadsMask(v, promotedMap, pack);
+                for (NbtValueExpr v : c.entries().values()) m |= collectNbtScoreReadsMask(v, promoted, promotedMap, pack);
                 yield m;
             }
             case NbtValueExpr.MacroTemplateList l -> {
                 long m = 0L;
-                for (NbtValueExpr v : l.elements()) m |= collectNbtScoreReadsMask(v, promotedMap, pack);
+                for (NbtValueExpr v : l.elements()) m |= collectNbtScoreReadsMask(v, promoted, promotedMap, pack);
                 yield m;
             }
-            case NbtValueExpr.FromEntity fe -> effectScoreReadMask(
-                    EffectAnalyzer.entityRefResolutionEffect(fe.target()), promotedMap, pack);
+            case NbtValueExpr.FromEntity fe -> EffectAnalyzer.entityRefResolutionEffect(fe.target()).scoreFlushMask(promoted, pack);
             case NbtValueExpr.Literal ignored -> 0L;
             case NbtValueExpr.FromStorage ignored -> 0L;
             case NbtValueExpr.FromBlock ignored -> 0L;
             case NbtValueExpr.MacroParam ignored -> 0L;
             case NbtValueExpr.None ignored -> 0L;
         };
-    }
-
-    private static long effectScoreReadMask(EffectSummary eff, Map<ScoreSlot, Integer> promotedMap, IrPack pack) {
-        if (eff == null || !eff.requiresScoreFlush(promotedMap.keySet(), pack)) return 0L;
-        long m = 0L;
-        for (var e : promotedMap.entrySet()) {
-            if (eff.requiresScoreFlush(Set.of(e.getKey()), pack)) {
-                m |= (1L << e.getValue());
-            }
-        }
-        return m;
     }
 
     private static final class Builder {
@@ -433,12 +424,33 @@ public final class SemanticToCfgLowerer {
         final Deque<LoopTarget> loopStack = new ArrayDeque<>();
         final Map<Integer, ValueType> localTypes = new LinkedHashMap<>();
 
+        // Lexical scope-stack recycling for ctxSaveSlots and forkLoopIds (Cliff 2):
+        // sequential sibling scopes reuse slots, keeping JVM local frame counts O(nestingDepth) instead of O(N)!
+        final Deque<Integer> freeCtxSaveSlots = new ArrayDeque<>();
+        final Deque<Integer> freeForkLoopIds = new ArrayDeque<>();
+        int maxCtxSaveSlotCount = 0;
+        int maxForkLoopCount = 0;
+
         int currentBlock = -1;
         int exitBlockId = -1;
-        int nextCtxSaveSlot = 0;
-        int nextForkLoopId = 0;
         int nextLoopId = 0;
         boolean containsOpaqueBarrier = false;
+
+        int acquireCtxSaveSlot() {
+            return freeCtxSaveSlots.isEmpty() ? maxCtxSaveSlotCount++ : freeCtxSaveSlots.pop();
+        }
+
+        void releaseCtxSaveSlot(int slot) {
+            if (slot >= 0) freeCtxSaveSlots.push(slot);
+        }
+
+        int acquireForkLoopId() {
+            return freeForkLoopIds.isEmpty() ? maxForkLoopCount++ : freeForkLoopIds.pop();
+        }
+
+        void releaseForkLoopId(int loopId) {
+            if (loopId >= 0) freeForkLoopIds.push(loopId);
+        }
 
         Builder(
                 IrFunction fn,
@@ -515,12 +527,38 @@ public final class SemanticToCfgLowerer {
 
         int promotedIdx(ScoreSlot slot) { return promotedMap.getOrDefault(slot, -1); }
 
+        long allPromotedMask() {
+            int n = promoted.size();
+            if (n <= 0) return 0L;
+            return n >= 64 ? -1L : ((1L << n) - 1L);
+        }
+
+        void emitFlushMask(long mask, int line) {
+            if (mask == 0L || promoted.isEmpty()) return;
+            for (PromotedSlot p : promoted) {
+                int idx = p.promotedIdx();
+                if (idx >= 64 || (mask & (1L << idx)) != 0L) {
+                    emit(new LoweredInst.SlotFlush(idx, p.slot(), line));
+                }
+            }
+        }
+
+        void emitLoadMask(long mask, int line) {
+            if (mask == 0L || promoted.isEmpty()) return;
+            for (PromotedSlot p : promoted) {
+                int idx = p.promotedIdx();
+                if (idx >= 64 || (mask & (1L << idx)) != 0L) {
+                    emit(new LoweredInst.SlotLoad(idx, p.slot(), line));
+                }
+            }
+        }
+
         void emitFlushAll(int line) {
-            for (PromotedSlot p : promoted) emit(new LoweredInst.SlotFlush(p.promotedIdx(), p.slot(), line));
+            emitFlushMask(allPromotedMask(), line);
         }
 
         void emitLoadAll(int line) {
-            for (PromotedSlot p : promoted) emit(new LoweredInst.SlotLoad(p.promotedIdx(), p.slot(), line));
+            emitLoadMask(allPromotedMask(), line);
         }
 
         void emitStoreCommits(int line) {
@@ -553,13 +591,12 @@ public final class SemanticToCfgLowerer {
         void lowerOp(IrOp op, boolean insideReturnRun) {
             boolean needResult = !activeStores.isEmpty() || insideReturnRun;
             int line = op.sourceLine();
-            Set<ScoreSlot> promotedSet = promotedMap.keySet();
 
             switch (op) {
                 case IrOp.If g -> {
                     recordExprLocals(g.cond());
-                    if (!promotedSet.isEmpty() && exprNeedsScoreFlush(g.cond(), promotedSet)) {
-                        emitFlushAll(line);
+                    if (!promoted.isEmpty()) {
+                        emitFlushMask(exprScoreFlushMask(g.cond()), line);
                     }
                     if (strictQuota && g.countsQuota()) {
                         emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
@@ -596,8 +633,8 @@ public final class SemanticToCfgLowerer {
                 }
                 case IrOp.Switch sw -> {
                     recordExprLocals(sw.scrutinee());
-                    if (!promotedSet.isEmpty() && exprNeedsScoreFlush(sw.scrutinee(), promotedSet)) {
-                        emitFlushAll(line);
+                    if (!promoted.isEmpty()) {
+                        emitFlushMask(exprScoreFlushMask(sw.scrutinee()), line);
                     }
                     if (strictQuota) {
                         emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
@@ -666,8 +703,8 @@ public final class SemanticToCfgLowerer {
                 }
                 case IrOp.Return r -> {
                     recordExprLocals(r.value());
-                    if (!promotedSet.isEmpty() && r.value() != null && exprNeedsScoreFlush(r.value(), promotedSet)) {
-                        emitFlushAll(line);
+                    if (!promoted.isEmpty() && r.value() != null) {
+                        emitFlushMask(exprScoreFlushMask(r.value()), line);
                     }
                     if (strictQuota) {
                         emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
@@ -695,14 +732,14 @@ public final class SemanticToCfgLowerer {
                 }
                 case IrOp.ForEachEntity f -> {
                     recordLocal(f.elemLocal(), ValueType.ENTITY);
-                    if (f.relation() == null && !promotedSet.isEmpty()
-                            && EffectAnalyzer.selectorReadEffect(f.selector()).requiresScoreFlush(promotedSet, pack)) {
-                        emitFlushAll(line);
+                    if (f.relation() == null && !promoted.isEmpty()) {
+                        long selFlushMask = EffectAnalyzer.selectorReadEffect(f.selector()).scoreFlushMask(promoted, pack);
+                        emitFlushMask(selFlushMask, line);
                     }
-                    int loopId = nextForkLoopId++;
-                    int saveSlot = nextCtxSaveSlot++;
+                    int loopId = acquireForkLoopId();
                     EffectSummary bodyEff = effects.analyzeRegion(f.body());
                     int saveMask = bodyEff.ctxWriteMask();
+                    int saveSlot = saveMask != 0 ? acquireCtxSaveSlot() : -1;
                     int bodyLiveIn = liveness.liveInRegion(f.body());
                     // Restore per-iteration ONLY Ctx slots that the body BOTH reads before writing AND writes
                     int restorePerIterMask = saveMask & bodyLiveIn;
@@ -734,7 +771,9 @@ public final class SemanticToCfgLowerer {
                     setCurrent(exitBlock);
                     if (saveMask != 0) {
                         emit(new LoweredInst.CtxRestore(saveSlot, saveMask, line));
+                        releaseCtxSaveSlot(saveSlot);
                     }
+                    releaseForkLoopId(loopId);
                 }
                 case IrOp.CaptureResult cr -> {
                     int pIdx = (cr.sink() instanceof StateLoc.Score sc) ? promotedIdx(sc.slot()) : -1;
@@ -744,25 +783,28 @@ public final class SemanticToCfgLowerer {
                         if (sinkCtxMask != 0) {
                             int saveMask = sinkCtxMask
                                     | StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK;
-                            boundSlot = nextCtxSaveSlot++;
+                            boundSlot = acquireCtxSaveSlot();
                             emit(new LoweredInst.CtxSave(boundSlot, saveMask, line));
                         }
                     }
                     activeStores.push(new ActiveStore(cr.mode(), cr.sink(), cr.numericType(), cr.scale(), pIdx, boundSlot, line));
                     lowerRegion(cr.body(), insideReturnRun);
                     activeStores.pop();
+                    if (boundSlot >= 0) {
+                        releaseCtxSaveSlot(boundSlot);
+                    }
                 }
                 case IrOp.WriteState ws -> {
                     recordExprLocals(ws.value());
-                    if (!promotedSet.isEmpty() && exprNeedsScoreFlush(ws.value(), promotedSet)) {
-                        emitFlushAll(line);
-                    }
+                    long valFlushMask = promoted.isEmpty() ? 0L : exprScoreFlushMask(ws.value());
                     if (ws.target() instanceof StateLoc.Local l) {
+                        emitFlushMask(valFlushMask, line);
                         recordLocal(l.id(), l.type());
                         emit(new LoweredInst.WriteStateInst(ws.target(), ws.value(), -1, false, line));
                         return;
                     }
                     if (ws.target() instanceof StateLoc.Ctx) {
+                        emitFlushMask(valFlushMask, line);
                         emit(new LoweredInst.WriteStateInst(ws.target(), ws.value(), -1, false, line));
                         return;
                     }
@@ -770,18 +812,16 @@ public final class SemanticToCfgLowerer {
                         emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
                     }
                     int dstProm = (ws.target() instanceof StateLoc.Score sc) ? promotedIdx(sc.slot()) : -1;
-                    boolean targetNeedsReload = false;
-                    if (dstProm < 0 && !promotedSet.isEmpty()) {
+                    long targetFlushMask = 0L;
+                    long targetReloadMask = 0L;
+                    if (dstProm < 0 && !promoted.isEmpty()) {
                         EffectSummary targetEff = ws.target().writeEffect(pack);
-                        if (targetEff.requiresScoreFlush(promotedSet, pack)) {
-                            emitFlushAll(line);
-                        }
-                        targetNeedsReload = targetEff.requiresScoreReload(promotedSet, pack);
+                        targetFlushMask = targetEff.scoreFlushMask(promoted, pack);
+                        targetReloadMask = targetEff.scoreReloadMask(promoted, pack);
                     }
+                    emitFlushMask(valFlushMask | targetFlushMask, line);
                     emit(new LoweredInst.WriteStateInst(ws.target(), ws.value(), dstProm, needResult, line));
-                    if (targetNeedsReload) {
-                        emitLoadAll(line);
-                    }
+                    emitLoadMask(targetReloadMask, line);
                     if (needResult) {
                         emitStoreCommits(line);
                     }
@@ -789,7 +829,22 @@ public final class SemanticToCfgLowerer {
                 case IrOp.Call call -> {
                     for (Expr a : call.args()) recordExprLocals(a);
                     emit(new LoweredInst.QuotaCheck(1, exitBlockId, false, true, line));
-                    emitFlushAll(line);
+                    long flushMask = 0L;
+                    long reloadMask = 0L;
+                    if (!promoted.isEmpty()) {
+                        if (effects == null || call.target() instanceof Callee.DynamicMacro) {
+                            flushMask = allPromotedMask();
+                            reloadMask = allPromotedMask();
+                        } else {
+                            EffectSummary callEff = effects.analyzeOp(call);
+                            flushMask = callEff.scoreFlushMask(promoted, pack);
+                            reloadMask = callEff.scoreReloadMask(promoted, pack);
+                            for (Expr a : call.args()) {
+                                flushMask |= exprScoreFlushMask(a);
+                            }
+                        }
+                    }
+                    emitFlushMask(flushMask, line);
 
                     MacroCallDesc desc = null;
                     Object[] prepacked = null;
@@ -823,7 +878,7 @@ public final class SemanticToCfgLowerer {
 
                     emit(new LoweredInst.CallInst(call.target(), call.args(), call.callSiteId(),
                             desc, prepacked, needResult, exitBlockId, line));
-                    emitLoadAll(line);
+                    emitLoadMask(reloadMask, line);
                     if (needResult) emitCalleeReturnCommit(line);
                 }
                 case IrOp.Intrinsic intr -> {
@@ -837,33 +892,30 @@ public final class SemanticToCfgLowerer {
 
                     EffectSummary eff = effects.analyzeOp(intr);
                     boolean isPromotedScoreIntr = isDirectPromotedScoreIntrinsic(intr);
-                    boolean needsFlush = false;
-                    boolean needsReload = false;
+                    long flushMask = 0L;
+                    long reloadMask = 0L;
 
                     if (eff.opaqueWorldBarrier()) {
                         containsOpaqueBarrier = true;
-                        needsFlush = !promotedSet.isEmpty();
-                        needsReload = !promotedSet.isEmpty();
-                    } else if (!isPromotedScoreIntr && !promotedSet.isEmpty()) {
-                        needsFlush = eff.requiresScoreFlush(promotedSet, pack);
-                        needsReload = eff.requiresScoreReload(promotedSet, pack);
+                        flushMask = allPromotedMask();
+                        reloadMask = allPromotedMask();
+                    } else if (!isPromotedScoreIntr && !promoted.isEmpty()) {
+                        flushMask = eff.scoreFlushMask(promoted, pack);
+                        reloadMask = eff.scoreReloadMask(promoted, pack);
                     }
-                    if (!needsFlush && !promotedSet.isEmpty()) {
+                    if (!promoted.isEmpty() && flushMask != allPromotedMask()) {
                         for (Expr arg : intr.args()) {
-                            if (exprNeedsScoreFlush(arg, promotedSet)) {
-                                needsFlush = true;
-                                break;
-                            }
+                            flushMask |= exprScoreFlushMask(arg);
                         }
                     }
 
-                    if (needsFlush) emitFlushAll(line);
+                    emitFlushMask(flushMask, line);
                     if (desc.materializeCtx()) emit(new LoweredInst.CtxMaterialize(line));
 
                     boolean cap = needResult && desc.producesResult();
                     emit(new LoweredInst.IntrinsicInst(desc, intr.args(), intr.dstLocal(), cap, line));
 
-                    if (needsReload) emitLoadAll(line);
+                    emitLoadMask(reloadMask, line);
                     if (cap) emitStoreCommits(line);
                 }
             }
@@ -904,45 +956,46 @@ public final class SemanticToCfgLowerer {
             setCurrent(mergeBlock);
         }
 
-        private boolean exprNeedsScoreFlush(Expr expr, Set<ScoreSlot> promotedSet) {
-            if (expr == null) return false;
+        private long exprScoreFlushMask(Expr expr) {
+            if (expr == null || promoted.isEmpty()) return 0L;
             return switch (expr) {
-                case Expr.Const ignored -> false;
-                case Expr.MacroArg ignored -> false;
-                case Expr.Load ld -> (ld.loc() instanceof StateLoc.Score sc && promotedSet.contains(sc.slot()))
-                        ? false
-                        : ld.loc().readEffect(pack).requiresScoreFlush(promotedSet, pack);
-                case Expr.HasState hs -> (hs.loc() instanceof StateLoc.Score sc && promotedSet.contains(sc.slot()))
-                        ? false
-                        : hs.loc().readEffect(pack).requiresScoreFlush(promotedSet, pack);
-                case Expr.NbtTemplate nt -> EffectAnalyzer.analyzeNbtExpr(nt.template()).requiresScoreFlush(promotedSet, pack);
-                case Expr.Unary u -> exprNeedsScoreFlush(u.operand(), promotedSet);
-                case Expr.Binary b -> ((b.op() == Expr.BinaryOp.FLOOR_DIV || b.op() == Expr.BinaryOp.FLOOR_MOD)
-                                && !(b.rhs() instanceof Expr.Const c && c.asInt() != 0))
-                        || exprNeedsScoreFlush(b.lhs(), promotedSet)
-                        || exprNeedsScoreFlush(b.rhs(), promotedSet);
-                case Expr.InRange ir -> exprNeedsScoreFlush(ir.value(), promotedSet);
-                case Expr.LocalDir ld -> exprNeedsScoreFlush(ld.yaw(), promotedSet)
-                        || exprNeedsScoreFlush(ld.pitch(), promotedSet)
-                        || exprNeedsScoreFlush(ld.lx(), promotedSet)
-                        || exprNeedsScoreFlush(ld.ly(), promotedSet)
-                        || exprNeedsScoreFlush(ld.lz(), promotedSet);
-                case Expr.Vec3 v -> exprNeedsScoreFlush(v.x(), promotedSet)
-                        || exprNeedsScoreFlush(v.y(), promotedSet)
-                        || exprNeedsScoreFlush(v.z(), promotedSet);
+                case Expr.Const ignored -> 0L;
+                case Expr.MacroArg ignored -> 0L;
+                case Expr.Load ld -> (ld.loc() instanceof StateLoc.Score sc && promotedMap.containsKey(sc.slot()))
+                        ? 0L
+                        : ld.loc().readEffect(pack).scoreFlushMask(promoted, pack);
+                case Expr.HasState hs -> (hs.loc() instanceof StateLoc.Score sc && promotedMap.containsKey(sc.slot()))
+                        ? 0L
+                        : hs.loc().readEffect(pack).scoreFlushMask(promoted, pack);
+                case Expr.NbtTemplate nt -> EffectAnalyzer.analyzeNbtExpr(nt.template(), pack).scoreFlushMask(promoted, pack);
+                case Expr.Unary u -> exprScoreFlushMask(u.operand());
+                case Expr.Binary b -> {
+                    if ((b.op() == Expr.BinaryOp.FLOOR_DIV || b.op() == Expr.BinaryOp.FLOOR_MOD)
+                            && !(b.rhs() instanceof Expr.Const c && c.asInt() != 0)) {
+                        yield allPromotedMask();
+                    }
+                    yield exprScoreFlushMask(b.lhs()) | exprScoreFlushMask(b.rhs());
+                }
+                case Expr.InRange ir -> exprScoreFlushMask(ir.value());
+                case Expr.LocalDir ld -> exprScoreFlushMask(ld.yaw())
+                        | exprScoreFlushMask(ld.pitch())
+                        | exprScoreFlushMask(ld.lx())
+                        | exprScoreFlushMask(ld.ly())
+                        | exprScoreFlushMask(ld.lz());
+                case Expr.Vec3 v -> exprScoreFlushMask(v.x())
+                        | exprScoreFlushMask(v.y())
+                        | exprScoreFlushMask(v.z());
                 case Expr.Query q -> {
                     if (q.desc().equals(OpRegistry.PREDICATE_EVAL)
                             || q.desc().equals(OpRegistry.PREDICATE_EVAL_INLINE)
                             || q.desc().equals(OpRegistry.CALL_FUNCTION_PRED)) {
-                        yield true;
+                        yield allPromotedMask();
                     }
-                    if (q.desc().computeEffect(q.args(), pack).requiresScoreFlush(promotedSet, pack)) {
-                        yield true;
-                    }
+                    long m = q.desc().computeEffect(q.args(), pack).scoreFlushMask(promoted, pack);
                     for (Expr a : q.args()) {
-                        if (exprNeedsScoreFlush(a, promotedSet)) yield true;
+                        m |= exprScoreFlushMask(a);
                     }
-                    yield false;
+                    yield m;
                 }
             };
         }

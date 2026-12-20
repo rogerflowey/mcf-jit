@@ -10,28 +10,35 @@ import com.mcfjit.ir.lower.LoweredFunction;
 import com.mcfjit.ir.lower.LoweredInst;
 import com.mcfjit.ir.model.*;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 /**
- * Layer-2 Fixed-Point Backward Dead Store Elimination ({@code CfgDsePass}) built on the closed
- * {@link EffectSummary} lattice.
+ * Layer-2 Worklist-Driven Fixed-Point Dead Store Elimination ({@code CfgDsePass}) built on the closed
+ * {@link EffectSummary} lattice and compact per-block BitSet / 64-bit mask summaries.
  * <p>
- * Iterates backward liveness &amp; must-overwrite dataflow fixed points over the full CFG:
+ * Eliminates:
  * <ul>
  *   <li>Dead {@link StateLoc.Local} writes and dead pure {@link LoweredInst.IntrinsicInst}s</li>
  *   <li>Dead fine-grained 8-bit 5D {@link StateLoc.Ctx} writes, dead {@link LoweredInst.CtxRestore}s,
- *       and orphaned {@link LoweredInst.CtxSave}s</li>
+ *       and dead/orphaned {@link LoweredInst.CtxSave}s (exact per-slot liveness, fully compatible with recycled slots!)</li>
  *   <li>Must-overwritten dead dummy {@link StateLoc.Score} writes (respecting {@link EffectSummary#conflictsWith},
- *       {@link LoweredInst.SlotFlush}, {@link LoweredInst.CallInst}, {@link LoweredInst.StoreCommit}, and {@code captureResult})</li>
+ *       {@link LoweredInst.SlotFlush}, {@link LoweredInst.CallInst}, {@link LoweredInst.StoreCommit},
+ *       {@link LoweredInst.QuotaCheck}, and {@code captureResult})</li>
+ *   <li>Redundant clean {@link LoweredInst.SlotFlush}es proven unmodified on ALL paths (including loops/joins/bailouts)</li>
+ *   <li>Dead {@link LoweredInst.SlotLoad}s proven unread before overwrite/exit AND clean prior to load</li>
  *   <li>Must-overwritten dead non-partial {@link StateLoc.EntityField} writes before sync (respecting composite
  *       {@link EntityFieldId#bitMask()} and {@link EffectSummary#blocksFence})</li>
  * </ul>
- * Strictly preserves {@code observableIo} (chat/title/sound/particle), {@code writesBossbar}, {@code usesRng},
+ * Strictly preserves {@code strictQuota} barriers, {@code observableIo}, {@code writesBossbar}, {@code usesRng},
  * {@code writesBlocks}, {@code writesWorldGlobals}, and partial-merge entity writes.
  */
 public final class CfgDsePass {
@@ -62,6 +69,8 @@ public final class CfgDsePass {
         return new DseResult(current, totalEliminated);
     }
 
+    private record BailoutSummary(int targetBlockId, long keepMask, long setMask) {}
+
     private static LoweredFunction runSingleIteration(
             LoweredFunction fn,
             IrPack pack,
@@ -72,154 +81,467 @@ public final class CfgDsePass {
     ) {
         int n = fn.blocks().size();
         if (n == 0) return fn;
-
-        // 1. Fixed-point backward liveness for JVM locals & fine-grained 8-bit Ctx slots across full CFG
-        @SuppressWarnings("unchecked")
-        Set<Integer>[] liveLocalsIn = new Set[n];
-        @SuppressWarnings("unchecked")
-        Set<Integer>[] liveLocalsOut = new Set[n];
-        int[] liveCtxIn = new int[n];
-        int[] liveCtxOut = new int[n];
-
-        for (int i = 0; i < n; i++) {
-            liveLocalsIn[i] = new HashSet<>();
-            liveLocalsOut[i] = new HashSet<>();
-        }
-
-        boolean changed = true;
-        int guard = 0;
         int[] rpo = cfg.rpoOrder();
-        while (changed && guard++ < Math.max(64, n * 4)) {
-            changed = false;
-            for (int r = rpo.length - 1; r >= 0; r--) {
-                int b = rpo[r];
-                Set<Integer> outLoc = new HashSet<>();
-                int outCtx = 0;
-                for (int succ : cfg.normalSuccessors(b)) {
-                    outLoc.addAll(liveLocalsIn[succ]);
-                    outCtx |= liveCtxIn[succ];
-                }
-                liveLocalsOut[b] = outLoc;
-                liveCtxOut[b] = outCtx;
+        if (rpo.length == 0) return fn;
 
-                Set<Integer> curLoc = new HashSet<>(outLoc);
-                int curCtx = outCtx;
-                List<LoweredInst> insts = fn.blocks().get(b).instructions();
-                for (int j = insts.size() - 1; j >= 0; j--) {
-                    LoweredInst inst = insts.get(j);
-                    // Kill defined locals/ctx
-                    if (inst instanceof LoweredInst.WriteStateInst ws) {
-                        if (ws.target() instanceof StateLoc.Local l) curLoc.remove(l.id());
-                        else if (ws.target() instanceof StateLoc.Ctx c) curCtx &= ~ContextLivenessAnalysis.slotBit(c.slot());
-                    } else if (inst instanceof LoweredInst.IntrinsicInst ii && ii.dstLocal() >= 0) {
-                        curLoc.remove(ii.dstLocal());
-                    } else if (inst instanceof LoweredInst.CtxRestore cr) {
-                        curCtx &= ~ContextLivenessAnalysis.coarseToFineMask(cr.mask());
-                    } else if (inst instanceof LoweredInst.ForkLoopBegin flb) {
-                        curLoc.remove(flb.elemLocal());
-                    } else if (inst instanceof LoweredInst.ForkLoopNext fln) {
-                        curLoc.remove(fln.elemLocal());
-                    }
-                    // Gen used locals/ctx
-                    CfgInstEffects.collectUsedLocals(inst, curLoc);
-                    curCtx |= CfgInstEffects.fineCtxReads(inst, pack, ctxLiveness);
-                }
+        int promCount = fn.promotedSlots().size();
+        boolean hasPromoted = promCount > 0 && promCount <= 64;
+        int saveSlotCount = Math.max(0, fn.ctxSaveSlotCount());
 
-                if (curCtx != liveCtxIn[b] || !curLoc.equals(liveLocalsIn[b])) {
-                    liveCtxIn[b] = curCtx;
-                    liveLocalsIn[b] = curLoc;
-                    changed = true;
-                }
-            }
-        }
-        if (changed) return fn; // Unconverged liveness fixed point -> fail closed!
-
-        // 2. Fixed-point backward MUST-OVERWRITE analysis for dummy Score slots across CFG
-        @SuppressWarnings("unchecked")
-        Set<ScoreSlot>[] mustOverwriteScoreIn = new Set[n];
-        @SuppressWarnings("unchecked")
-        Set<ScoreSlot>[] mustOverwriteScoreOut = new Set[n];
-        boolean[] initializedScoreIn = new boolean[n];
-        for (int i = 0; i < n; i++) {
-            mustOverwriteScoreIn[i] = new HashSet<>();
-            mustOverwriteScoreOut[i] = new HashSet<>();
-        }
-
+        // 0. Precompute per-instruction closed EffectSummaries, dense local bit map, and tracked dummy score table
         EffectSummary[][] instEffs = new EffectSummary[n][];
-        for (int b = 0; b < n; b++) {
+        Map<Integer, Integer> localToBit = new HashMap<>();
+        for (Integer lid : fn.localTypes().keySet()) {
+            localToBit.putIfAbsent(lid, localToBit.size());
+        }
+        Map<ScoreSlot, Integer> trackedScoreToId = new LinkedHashMap<>();
+        Set<Integer> nonPropLoopExits = null;
+        Set<Integer> tmpLocals = new HashSet<>(8);
+
+        for (int b : rpo) {
             List<LoweredInst> insts = fn.blocks().get(b).instructions();
-            instEffs[b] = new EffectSummary[insts.size()];
-            for (int j = 0; j < insts.size(); j++) {
-                instEffs[b][j] = CfgInstEffects.analyzeInst(insts.get(j), fn, pack, ea);
-            }
-        }
-
-        changed = true;
-        guard = 0;
-        while (changed && guard++ < Math.max(32, n * 2)) {
-            changed = false;
-            for (int r = rpo.length - 1; r >= 0; r--) {
-                int b = rpo[r];
-                int[] succs = cfg.normalSuccessors(b);
-                Set<ScoreSlot> outScores;
-                if (succs.length == 0) {
-                    outScores = new HashSet<>();
-                } else {
-                    outScores = null;
-                    for (int s : succs) {
-                        if (!initializedScoreIn[s]) continue;
-                        if (outScores == null) outScores = new HashSet<>(mustOverwriteScoreIn[s]);
-                        else outScores.retainAll(mustOverwriteScoreIn[s]);
-                    }
-                    if (outScores == null) outScores = new HashSet<>();
-                }
-                mustOverwriteScoreOut[b] = outScores;
-
-                Set<ScoreSlot> cur = new HashSet<>(outScores);
-                List<LoweredInst> insts = fn.blocks().get(b).instructions();
-                for (int j = insts.size() - 1; j >= 0; j--) {
-                    transferMustOverwriteScores(insts.get(j), instEffs[b][j], pack, cur);
-                }
-
-                if (!initializedScoreIn[b] || !cur.equals(mustOverwriteScoreIn[b])) {
-                    initializedScoreIn[b] = true;
-                    mustOverwriteScoreIn[b] = cur;
-                    changed = true;
-                }
-            }
-        }
-        if (changed) return fn; // Unconverged must-overwrite fixed point -> fail closed!
-
-        // 3. Sweep each reachable block backwards eliminating dead instructions!
-        List<List<LoweredInst>> rebuiltBlocks = new ArrayList<>(n);
-        for (int b = 0; b < n; b++) {
-            List<LoweredInst> orig = fn.blocks().get(b).instructions();
-            if (!cfg.isReachable(b)) {
-                rebuiltBlocks.add(new ArrayList<>(orig));
-                continue;
-            }
-            Set<Integer> liveLoc = new HashSet<>(liveLocalsOut[b]);
-            int liveCtx = liveCtxOut[b];
-            Set<ScoreSlot> mustOverScores = new HashSet<>(mustOverwriteScoreOut[b]);
-            // Track intra-block overwritten EntityFields (map from EntityRef -> written full-overwrite field bitmask)
-            Map<EntityRef, Long> overwrittenEntityMasks = new HashMap<>();
-
-            boolean[] drop = new boolean[orig.size()];
-            for (int j = orig.size() - 1; j >= 0; j--) {
-                LoweredInst inst = orig.get(j);
-                EffectSummary eff = instEffs[b][j];
+            int len = insts.size();
+            EffectSummary[] effArr = new EffectSummary[len];
+            instEffs[b] = effArr;
+            for (int j = 0; j < len; j++) {
+                LoweredInst inst = insts.get(j);
+                effArr[j] = CfgInstEffects.analyzeInst(inst, fn, pack, ea);
 
                 if (inst instanceof LoweredInst.WriteStateInst ws) {
+                    if (ws.target() instanceof StateLoc.Local l) {
+                        localToBit.putIfAbsent(l.id(), localToBit.size());
+                    } else if (ws.target() instanceof StateLoc.Score sc
+                            && !ws.captureResult()
+                            && sc.slot().isPromotableNamedDummy(pack)) {
+                        trackedScoreToId.putIfAbsent(sc.slot(), trackedScoreToId.size());
+                    }
+                } else if (inst instanceof LoweredInst.IntrinsicInst ii && ii.dstLocal() >= 0) {
+                    localToBit.putIfAbsent(ii.dstLocal(), localToBit.size());
+                } else if (inst instanceof LoweredInst.ForkLoopBegin flb) {
+                    localToBit.putIfAbsent(flb.elemLocal(), localToBit.size());
+                } else if (inst instanceof LoweredInst.ForkLoopNext fln) {
+                    localToBit.putIfAbsent(fln.elemLocal(), localToBit.size());
+                } else if (inst instanceof LoweredInst.ReturnInst ri && ri.nonPropLoopId() >= 0) {
+                    if (nonPropLoopExits == null) nonPropLoopExits = new HashSet<>(2);
+                    nonPropLoopExits.add(ri.nonPropLoopExitBlockId());
+                }
+                tmpLocals.clear();
+                CfgInstEffects.collectUsedLocals(inst, tmpLocals);
+                for (Integer lid : tmpLocals) {
+                    localToBit.putIfAbsent(lid, localToBit.size());
+                }
+            }
+        }
+        int numLocals = localToBit.size();
+        int scoreCount = trackedScoreToId.size();
+        ScoreSlot[] trackedScores = new ScoreSlot[scoreCount];
+        ScoreEffect.DummyKey[] trackedKeys = new ScoreEffect.DummyKey[scoreCount];
+        for (var e : trackedScoreToId.entrySet()) {
+            trackedScores[e.getValue()] = e.getKey();
+            trackedKeys[e.getValue()] = ScoreEffect.DummyKey.fromSlot(e.getKey());
+        }
+
+        // 1. Forward may-be-dirty dataflow for promoted slots (exact 64-bit long bitmask, bailout-inclusive!)
+        long[][] dirtyBeforeInst = null;
+        if (hasPromoted) {
+            dirtyBeforeInst = computeMayDirtyBeforeInst(fn, cfg, rpo, instEffs, nonPropLoopExits);
+            if (dirtyBeforeInst == null) return fn; // Unconverged -> fail closed
+        }
+
+        // 2. Build compact per-block backward summaries & run unified backward worklist:
+        //    (JVM locals BitSet + 8-bit fine Ctx mask + 64-bit promoted liveness + CtxSave per-slot liveness)
+        BitSet[] locUse = new BitSet[n];
+        BitSet[] locKill = new BitSet[n];
+        int[] ctxUse = new int[n];
+        int[] ctxKill = new int[n];
+        long[] promUse = hasPromoted ? new long[n] : null;
+        long[] promKill = hasPromoted ? new long[n] : null;
+        int[][] saveUse = saveSlotCount > 0 ? new int[n][] : null;
+        int[][] saveKill = saveSlotCount > 0 ? new int[n][] : null;
+
+        for (int b : rpo) {
+            List<LoweredInst> insts = fn.blocks().get(b).instructions();
+            BitSet lu = new BitSet(numLocals);
+            BitSet lk = new BitSet(numLocals);
+            int cu = 0, ck = 0;
+            long pu = 0L, pk = 0L;
+            int[] su = saveSlotCount > 0 ? new int[saveSlotCount] : null;
+            int[] sk = saveSlotCount > 0 ? new int[saveSlotCount] : null;
+
+            for (int j = insts.size() - 1; j >= 0; j--) {
+                LoweredInst inst = insts.get(j);
+                // Clean SlotFlush is a proven runtime no-op (will be dropped in step 4) -> must NOT keep promoted slot live!
+                if (hasPromoted && inst instanceof LoweredInst.SlotFlush sf
+                        && (dirtyBeforeInst[b][j] & (1L << sf.promotedIdx())) == 0L) {
+                    continue;
+                }
+
+                // Backward KILL first, then GEN
+                if (inst instanceof LoweredInst.WriteStateInst ws) {
+                    if (ws.target() instanceof StateLoc.Local l) {
+                        int bit = localToBit.get(l.id());
+                        lk.set(bit);
+                        lu.clear(bit);
+                    } else if (ws.target() instanceof StateLoc.Ctx c) {
+                        int bit = ContextLivenessAnalysis.slotBit(c.slot());
+                        ck |= bit;
+                        cu &= ~bit;
+                    }
+                    if (hasPromoted && ws.targetPromotedIdx() >= 0) {
+                        long pbit = 1L << ws.targetPromotedIdx();
+                        pk |= pbit;
+                        pu &= ~pbit;
+                    }
+                } else if (inst instanceof LoweredInst.IntrinsicInst ii) {
+                    if (ii.dstLocal() >= 0) {
+                        int bit = localToBit.get(ii.dstLocal());
+                        lk.set(bit);
+                        lu.clear(bit);
+                    }
+                    if (hasPromoted && "score.reset".equals(ii.desc().name())
+                            && !ii.args().isEmpty()
+                            && ii.args().get(0) instanceof Expr.Const c && c.value() instanceof ScoreSlot ss) {
+                        int pIdx = fn.promotedIndexOf(ss);
+                        if (pIdx >= 0) {
+                            long pbit = 1L << pIdx;
+                            pk |= pbit;
+                            pu &= ~pbit;
+                        }
+                    }
+                } else if (inst instanceof LoweredInst.CtxRestore cr) {
+                    int fine = ContextLivenessAnalysis.coarseToFineMask(cr.mask());
+                    ck |= fine;
+                    cu &= ~fine;
+                    if (su != null && cr.saveSlot() >= 0 && cr.saveSlot() < saveSlotCount) {
+                        su[cr.saveSlot()] |= (cr.mask() & StateLoc.CTX_ALL_MASK);
+                    }
+                } else if (inst instanceof LoweredInst.CtxSave cs) {
+                    if (sk != null && cs.saveSlot() >= 0 && cs.saveSlot() < saveSlotCount) {
+                        int m = cs.mask() & StateLoc.CTX_ALL_MASK;
+                        sk[cs.saveSlot()] |= m;
+                        su[cs.saveSlot()] &= ~m;
+                    }
+                } else if (inst instanceof LoweredInst.StoreCommit sc) {
+                    if (hasPromoted && sc.promotedIdx() >= 0) {
+                        long pbit = 1L << sc.promotedIdx();
+                        pk |= pbit;
+                        pu &= ~pbit;
+                    }
+                    if (su != null && sc.boundCtxSaveSlot() >= 0 && sc.boundCtxSaveSlot() < saveSlotCount) {
+                        su[sc.boundCtxSaveSlot()] |= StateLoc.CTX_ALL_MASK;
+                    }
+                } else if (inst instanceof LoweredInst.SlotLoad sl) {
+                    if (hasPromoted) {
+                        long pbit = 1L << sl.promotedIdx();
+                        pk |= pbit;
+                        pu &= ~pbit;
+                    }
+                } else if (inst instanceof LoweredInst.SlotFlush sf) {
+                    if (hasPromoted) {
+                        pu |= (1L << sf.promotedIdx());
+                    }
+                } else if (inst instanceof LoweredInst.ForkLoopBegin flb) {
+                    int bit = localToBit.get(flb.elemLocal());
+                    lk.set(bit);
+                    lu.clear(bit);
+                } else if (inst instanceof LoweredInst.ForkLoopNext fln) {
+                    int bit = localToBit.get(fln.elemLocal());
+                    lk.set(bit);
+                    lu.clear(bit);
+                }
+
+                // GEN uses
+                tmpLocals.clear();
+                CfgInstEffects.collectUsedLocals(inst, tmpLocals);
+                for (Integer lid : tmpLocals) {
+                    lu.set(localToBit.get(lid));
+                }
+                cu |= CfgInstEffects.fineCtxReads(inst, pack, ctxLiveness);
+                if (hasPromoted) {
+                    pu |= collectInstPromotedReads(inst, fn);
+                }
+            }
+
+            locUse[b] = lu;
+            locKill[b] = lk;
+            ctxUse[b] = cu;
+            ctxKill[b] = ck;
+            if (hasPromoted) {
+                promUse[b] = pu;
+                promKill[b] = pk;
+            }
+            if (saveSlotCount > 0) {
+                saveUse[b] = su;
+                saveKill[b] = sk;
+            }
+        }
+
+        BitSet[] liveLocIn = new BitSet[n];
+        int[] liveCtxIn = new int[n];
+        long[] livePromIn = hasPromoted ? new long[n] : null;
+        int[][] liveSaveIn = saveSlotCount > 0 ? new int[n][] : null;
+        for (int b : rpo) {
+            liveLocIn[b] = new BitSet(numLocals);
+            if (saveSlotCount > 0) liveSaveIn[b] = new int[saveSlotCount];
+        }
+
+        Deque<Integer> worklist = new ArrayDeque<>(rpo.length);
+        boolean[] inQueue = new boolean[n];
+        for (int r = rpo.length - 1; r >= 0; r--) {
+            int b = rpo[r];
+            worklist.addLast(b);
+            inQueue[b] = true;
+        }
+
+        BitSet scratchLoc = new BitSet(numLocals);
+        int[] scratchSave = saveSlotCount > 0 ? new int[saveSlotCount] : null;
+        int maxPops = Math.max(512, n * 32);
+        int pops = 0;
+        while (!worklist.isEmpty()) {
+            if (pops++ >= maxPops) return fn; // Unconverged -> fail closed!
+            int b = worklist.removeFirst();
+            inQueue[b] = false;
+
+            scratchLoc.clear();
+            int outCtx = 0;
+            long outProm = 0L;
+            if (saveSlotCount > 0) java.util.Arrays.fill(scratchSave, 0);
+
+            for (int succ : cfg.normalSuccessors(b)) {
+                if (!cfg.isReachable(succ)) continue;
+                scratchLoc.or(liveLocIn[succ]);
+                outCtx |= liveCtxIn[succ];
+                if (hasPromoted) outProm |= livePromIn[succ];
+                if (saveSlotCount > 0) {
+                    int[] sIn = liveSaveIn[succ];
+                    for (int k = 0; k < saveSlotCount; k++) scratchSave[k] |= sIn[k];
+                }
+            }
+
+            scratchLoc.andNot(locKill[b]);
+            scratchLoc.or(locUse[b]);
+            int newCtxIn = (outCtx & ~ctxKill[b]) | ctxUse[b];
+            long newPromIn = hasPromoted ? ((outProm & ~promKill[b]) | promUse[b]) : 0L;
+
+            boolean blockChanged = false;
+            if (newCtxIn != liveCtxIn[b]) {
+                liveCtxIn[b] = newCtxIn;
+                blockChanged = true;
+            }
+            if (hasPromoted && newPromIn != livePromIn[b]) {
+                livePromIn[b] = newPromIn;
+                blockChanged = true;
+            }
+            if (!scratchLoc.equals(liveLocIn[b])) {
+                liveLocIn[b].clear();
+                liveLocIn[b].or(scratchLoc);
+                blockChanged = true;
+            }
+            if (saveSlotCount > 0) {
+                int[] curSIn = liveSaveIn[b];
+                int[] su = saveUse[b];
+                int[] sk = saveKill[b];
+                for (int k = 0; k < saveSlotCount; k++) {
+                    int ns = (scratchSave[k] & ~sk[k]) | su[k];
+                    if (ns != curSIn[k]) {
+                        curSIn[k] = ns;
+                        blockChanged = true;
+                    }
+                }
+            }
+
+            if (blockChanged) {
+                for (int pred : cfg.normalPredecessors(b)) {
+                    if (cfg.isReachable(pred) && !inQueue[pred]) {
+                        inQueue[pred] = true;
+                        worklist.addLast(pred);
+                    }
+                }
+            }
+        }
+
+        // 3. Worklist backward MUST-OVERWRITE analysis for dummy Score slots (BitSet summary, skipped if scoreCount == 0!)
+        BitSet[] mustOverScoreIn = null;
+        if (scoreCount > 0) {
+            BitSet[] scoreGen = new BitSet[n];
+            BitSet[] scoreKill = new BitSet[n];
+            for (int b : rpo) {
+                BitSet sg = new BitSet(scoreCount);
+                BitSet sk = new BitSet(scoreCount);
+                List<LoweredInst> insts = fn.blocks().get(b).instructions();
+                EffectSummary[] effArr = instEffs[b];
+                for (int j = insts.size() - 1; j >= 0; j--) {
+                    summarizeMustOverwriteScores(insts.get(j), effArr[j], pack,
+                            trackedScoreToId, trackedScores, trackedKeys, sk, sg);
+                }
+                scoreGen[b] = sg;
+                scoreKill[b] = sk;
+            }
+
+            mustOverScoreIn = new BitSet[n];
+            boolean[] initScore = new boolean[n];
+            for (int r = rpo.length - 1; r >= 0; r--) {
+                int b = rpo[r];
+                mustOverScoreIn[b] = new BitSet(scoreCount);
+                worklist.addLast(b);
+                inQueue[b] = true;
+            }
+
+            BitSet scratchScore = new BitSet(scoreCount);
+            int maxScorePops = Math.max(512, n * 16);
+            int scorePops = 0;
+            while (!worklist.isEmpty()) {
+                if (scorePops++ >= maxScorePops) return fn; // Unconverged -> fail closed!
+                int b = worklist.removeFirst();
+                inQueue[b] = false;
+
+                int[] succs = cfg.normalSuccessors(b);
+                scratchScore.clear();
+                boolean hasInitSucc = false;
+                for (int s : succs) {
+                    if (!cfg.isReachable(s) || !initScore[s]) continue;
+                    if (!hasInitSucc) {
+                        scratchScore.or(mustOverScoreIn[s]);
+                        hasInitSucc = true;
+                    } else {
+                        scratchScore.and(mustOverScoreIn[s]);
+                    }
+                }
+
+                scratchScore.andNot(scoreKill[b]);
+                scratchScore.or(scoreGen[b]);
+
+                if (!initScore[b] || !scratchScore.equals(mustOverScoreIn[b])) {
+                    initScore[b] = true;
+                    mustOverScoreIn[b].clear();
+                    mustOverScoreIn[b].or(scratchScore);
+                    for (int pred : cfg.normalPredecessors(b)) {
+                        if (cfg.isReachable(pred) && !inQueue[pred]) {
+                            inQueue[pred] = true;
+                            worklist.addLast(pred);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Single backward sweep + single compaction pass per modified block (ZERO ArrayList.remove shifts!)
+        List<BasicBlock> rebuiltBlocks = new ArrayList<>(n);
+        BitSet liveLoc = new BitSet(numLocals);
+        BitSet mustOverScores = scoreCount > 0 ? new BitSet(scoreCount) : null;
+        int[] liveSave = saveSlotCount > 0 ? new int[saveSlotCount] : null;
+        Map<EntityRef, Long> overwrittenEntityMasks = new HashMap<>();
+
+        for (int b = 0; b < n; b++) {
+            BasicBlock origBlock = fn.blocks().get(b);
+            if (!cfg.isReachable(b)) {
+                rebuiltBlocks.add(origBlock);
+                continue;
+            }
+
+            List<LoweredInst> orig = origBlock.instructions();
+            int len = orig.size();
+            EffectSummary[] effArr = instEffs[b];
+
+            // Compute block-out states directly from converged successor in-states
+            liveLoc.clear();
+            int liveCtx = 0;
+            long liveProm = 0L;
+            if (saveSlotCount > 0) java.util.Arrays.fill(liveSave, 0);
+            if (scoreCount > 0) mustOverScores.clear();
+
+            int[] succs = cfg.normalSuccessors(b);
+            boolean hasScoreSucc = false;
+            for (int succ : succs) {
+                if (!cfg.isReachable(succ)) continue;
+                liveLoc.or(liveLocIn[succ]);
+                liveCtx |= liveCtxIn[succ];
+                if (hasPromoted) liveProm |= livePromIn[succ];
+                if (saveSlotCount > 0) {
+                    int[] sIn = liveSaveIn[succ];
+                    for (int k = 0; k < saveSlotCount; k++) liveSave[k] |= sIn[k];
+                }
+                if (scoreCount > 0) {
+                    if (!hasScoreSucc) {
+                        mustOverScores.or(mustOverScoreIn[succ]);
+                        hasScoreSucc = true;
+                    } else {
+                        mustOverScores.and(mustOverScoreIn[succ]);
+                    }
+                }
+            }
+            overwrittenEntityMasks.clear();
+
+            boolean[] drop = new boolean[len];
+            int blockDropped = 0;
+
+            for (int j = len - 1; j >= 0; j--) {
+                LoweredInst inst = orig.get(j);
+                EffectSummary eff = effArr[j];
+
+                if (inst instanceof LoweredInst.SlotFlush sf) {
+                    if (hasPromoted && (dirtyBeforeInst[b][j] & (1L << sf.promotedIdx())) == 0L) {
+                        drop[j] = true;
+                        blockDropped++;
+                        continue;
+                    }
+                    if (hasPromoted) liveProm |= (1L << sf.promotedIdx());
+                    if (scoreCount > 0) {
+                        Integer sid = trackedScoreToId.get(sf.slot());
+                        if (sid != null) mustOverScores.clear(sid);
+                    }
+                    continue;
+                } else if (inst instanceof LoweredInst.SlotLoad sl) {
+                    if (hasPromoted) {
+                        long pbit = 1L << sl.promotedIdx();
+                        if ((liveProm & pbit) == 0L && (dirtyBeforeInst[b][j] & pbit) == 0L) {
+                            drop[j] = true;
+                            blockDropped++;
+                            continue;
+                        }
+                        liveProm &= ~pbit;
+                    }
+                    continue;
+                } else if (inst instanceof LoweredInst.CtxSave cs) {
+                    int s = cs.saveSlot();
+                    int m = cs.mask() & StateLoc.CTX_ALL_MASK;
+                    if (s >= 0 && s < saveSlotCount && (liveSave[s] & m) == 0) {
+                        drop[j] = true;
+                        blockDropped++;
+                        continue;
+                    }
+                    if (s >= 0 && s < saveSlotCount) {
+                        liveSave[s] &= ~m;
+                    }
+                    liveCtx |= ContextLivenessAnalysis.coarseToFineMask(cs.mask());
+                    continue;
+                } else if (inst instanceof LoweredInst.CtxRestore cr) {
+                    int fine = ContextLivenessAnalysis.coarseToFineMask(cr.mask());
+                    if ((liveCtx & fine) == 0) {
+                        drop[j] = true;
+                        blockDropped++;
+                        continue;
+                    }
+                    liveCtx &= ~fine;
+                    if (cr.saveSlot() >= 0 && cr.saveSlot() < saveSlotCount) {
+                        liveSave[cr.saveSlot()] |= (cr.mask() & StateLoc.CTX_ALL_MASK);
+                    }
+                    if ((cr.mask() & StateLoc.CTX_EXECUTOR_MASK) != 0) {
+                        overwrittenEntityMasks.clear();
+                    }
+                    continue;
+                } else if (inst instanceof LoweredInst.WriteStateInst ws) {
                     EffectSummary valEff = EffectAnalyzer.analyzeExprStatic(ws.value(), pack);
                     boolean pureVal = valEff.isSideEffectFree() && !OpRegistry.containsImpureRng(ws.value());
 
                     if (ws.target() instanceof StateLoc.Local l) {
-                        if (!liveLoc.contains(l.id()) && pureVal) {
+                        int lbit = localToBit.get(l.id());
+                        if (!liveLoc.get(lbit) && pureVal) {
                             drop[j] = true;
-                            elimCounter[0]++;
+                            blockDropped++;
                             continue;
                         }
-                        liveLoc.remove(l.id());
+                        liveLoc.clear(lbit);
                         removeTrackedEntityLocal(overwrittenEntityMasks, l.id());
                         if (eff.blocksFence(ALL_ENTITY_DIRTY)) {
                             overwrittenEntityMasks.clear();
@@ -228,7 +550,7 @@ public final class CfgDsePass {
                         int bit = ContextLivenessAnalysis.slotBit(c.slot());
                         if ((liveCtx & bit) == 0 && pureVal) {
                             drop[j] = true;
-                            elimCounter[0]++;
+                            blockDropped++;
                             continue;
                         }
                         liveCtx &= ~bit;
@@ -236,11 +558,14 @@ public final class CfgDsePass {
                             overwrittenEntityMasks.clear();
                         }
                     } else if (ws.target() instanceof StateLoc.Score sc) {
-                        boolean dummyNamed = sc.slot().isPromotableNamedDummy(pack);
-                        if (!ws.captureResult() && dummyNamed && pureVal && mustOverScores.contains(sc.slot())) {
+                        Integer sid = scoreCount > 0 ? trackedScoreToId.get(sc.slot()) : null;
+                        if (!ws.captureResult() && sid != null && pureVal && mustOverScores.get(sid)) {
                             drop[j] = true;
-                            elimCounter[0]++;
+                            blockDropped++;
                             continue;
+                        }
+                        if (hasPromoted && ws.targetPromotedIdx() >= 0) {
+                            liveProm &= ~(1L << ws.targetPromotedIdx());
                         }
                         if (eff.blocksFence(ALL_ENTITY_DIRTY)) {
                             overwrittenEntityMasks.clear();
@@ -253,10 +578,9 @@ public final class CfgDsePass {
                         if (trackable && !ws.captureResult() && fullOverwrite && pureVal
                                 && laterMask != null && (laterMask & fieldBits) == fieldBits) {
                             drop[j] = true;
-                            elimCounter[0]++;
+                            blockDropped++;
                             continue;
                         }
-                        // Backward transfer order: apply write GEN first, THEN apply value/target read KILL!
                         if (trackable && !ws.captureResult() && fullOverwrite) {
                             overwrittenEntityMasks.merge(ef.entity(), fieldBits, (a, c2) -> a | c2);
                         }
@@ -269,126 +593,464 @@ public final class CfgDsePass {
                         overwrittenEntityMasks.clear();
                     }
                 } else if (inst instanceof LoweredInst.IntrinsicInst ii) {
-                    if (ii.dstLocal() >= 0 && ii.desc().isPure() && !ii.captureResult()
-                            && !liveLoc.contains(ii.dstLocal()) && eff.isSideEffectFree()) {
+                    int dstBit = ii.dstLocal() >= 0 ? localToBit.get(ii.dstLocal()) : -1;
+                    if (dstBit >= 0 && ii.desc().isPure() && !ii.captureResult()
+                            && !liveLoc.get(dstBit) && eff.isSideEffectFree()) {
                         drop[j] = true;
-                        elimCounter[0]++;
+                        blockDropped++;
                         continue;
                     }
-                    if (ii.dstLocal() >= 0) {
-                        liveLoc.remove(ii.dstLocal());
+                    if (dstBit >= 0) {
+                        liveLoc.clear(dstBit);
                         removeTrackedEntityLocal(overwrittenEntityMasks, ii.dstLocal());
+                    }
+                    if (hasPromoted && "score.reset".equals(ii.desc().name())
+                            && !ii.args().isEmpty()
+                            && ii.args().get(0) instanceof Expr.Const c && c.value() instanceof ScoreSlot ss) {
+                        int pIdx = fn.promotedIndexOf(ss);
+                        if (pIdx >= 0) liveProm &= ~(1L << pIdx);
                     }
                     if (ii.desc().isFence() || eff.blocksFence(ALL_ENTITY_DIRTY)) {
                         overwrittenEntityMasks.clear();
                     }
-                } else if (inst instanceof LoweredInst.CtxRestore cr) {
-                    int fine = ContextLivenessAnalysis.coarseToFineMask(cr.mask());
-                    if ((liveCtx & fine) == 0) {
-                        drop[j] = true;
-                        elimCounter[0]++;
-                        continue;
+                } else if (inst instanceof LoweredInst.StoreCommit sc) {
+                    if (hasPromoted && sc.promotedIdx() >= 0) {
+                        liveProm &= ~(1L << sc.promotedIdx());
                     }
-                    liveCtx &= ~fine;
-                    if ((cr.mask() & StateLoc.CTX_EXECUTOR_MASK) != 0) {
-                        overwrittenEntityMasks.clear();
+                    if (sc.boundCtxSaveSlot() >= 0 && sc.boundCtxSaveSlot() < saveSlotCount) {
+                        liveSave[sc.boundCtxSaveSlot()] |= StateLoc.CTX_ALL_MASK;
                     }
+                    overwrittenEntityMasks.clear();
                 } else if (inst instanceof LoweredInst.ForkLoopBegin flb) {
-                    liveLoc.remove(flb.elemLocal());
+                    liveLoc.clear(localToBit.get(flb.elemLocal()));
                     overwrittenEntityMasks.clear();
                 } else if (inst instanceof LoweredInst.ForkLoopNext fln) {
-                    liveLoc.remove(fln.elemLocal());
+                    liveLoc.clear(localToBit.get(fln.elemLocal()));
                     overwrittenEntityMasks.clear();
                 } else if (inst instanceof LoweredInst.CallInst || inst instanceof LoweredInst.ReturnInst
-                        || inst instanceof LoweredInst.ExitInst || inst instanceof LoweredInst.StoreCommit
-                        || inst instanceof LoweredInst.QuotaCheck || inst instanceof LoweredInst.BranchIfCalleeReturned) {
+                        || inst instanceof LoweredInst.ExitInst || inst instanceof LoweredInst.QuotaCheck
+                        || inst instanceof LoweredInst.BranchIfCalleeReturned) {
                     overwrittenEntityMasks.clear();
                 } else if (eff.blocksFence(ALL_ENTITY_DIRTY)) {
                     overwrittenEntityMasks.clear();
                 }
 
-                // Kept instruction: update backward state
-                CfgInstEffects.collectUsedLocals(inst, liveLoc);
+                // Kept instruction: apply backward GEN updates
+                tmpLocals.clear();
+                CfgInstEffects.collectUsedLocals(inst, tmpLocals);
+                for (Integer lid : tmpLocals) {
+                    liveLoc.set(localToBit.get(lid));
+                }
                 liveCtx |= CfgInstEffects.fineCtxReads(inst, pack, ctxLiveness);
-                transferMustOverwriteScores(inst, eff, pack, mustOverScores);
-            }
-
-            List<LoweredInst> kept = new ArrayList<>(orig.size());
-            for (int j = 0; j < orig.size(); j++) {
-                if (!drop[j]) kept.add(orig.get(j));
-            }
-            rebuiltBlocks.add(kept);
-        }
-
-        // 4. Prune orphaned CtxSave instructions whose saveSlot is no longer referenced by any CtxRestore or StoreCommit!
-        Set<Integer> usedCtxSaveSlots = new HashSet<>();
-        for (List<LoweredInst> list : rebuiltBlocks) {
-            for (LoweredInst inst : list) {
-                if (inst instanceof LoweredInst.CtxRestore cr) usedCtxSaveSlots.add(cr.saveSlot());
-                else if (inst instanceof LoweredInst.StoreCommit sc && sc.boundCtxSaveSlot() >= 0) {
-                    usedCtxSaveSlots.add(sc.boundCtxSaveSlot());
+                if (hasPromoted) {
+                    liveProm |= collectInstPromotedReads(inst, fn);
+                }
+                if (scoreCount > 0) {
+                    transferMustOverwriteScoresBitSet(inst, eff, pack,
+                            trackedScoreToId, trackedScores, trackedKeys, mustOverScores);
                 }
             }
-        }
-        for (List<LoweredInst> list : rebuiltBlocks) {
-            for (int j = list.size() - 1; j >= 0; j--) {
-                if (list.get(j) instanceof LoweredInst.CtxSave cs && !usedCtxSaveSlots.contains(cs.saveSlot())) {
-                    list.remove(j);
-                    elimCounter[0]++;
+
+            if (blockDropped == 0) {
+                rebuiltBlocks.add(origBlock);
+            } else {
+                List<LoweredInst> kept = new ArrayList<>(len - blockDropped);
+                for (int j = 0; j < len; j++) {
+                    if (!drop[j]) kept.add(orig.get(j));
                 }
+                rebuiltBlocks.add(new BasicBlock(b, kept));
+                elimCounter[0] += blockDropped;
             }
         }
 
         if (elimCounter[0] == 0) return fn;
 
-        List<BasicBlock> built = new ArrayList<>(n);
-        for (int i = 0; i < n; i++) {
-            built.add(new BasicBlock(i, rebuiltBlocks.get(i)));
-        }
         return new LoweredFunction(
                 fn.id(), fn.kind(), fn.params(), fn.sourceFile(),
                 fn.promotedSlots(), fn.localTypes(),
                 fn.ctxSaveSlotCount(), fn.forkLoopCount(), fn.loopCount(),
                 fn.liveInCtxMask(), fn.exitBlockId(),
-                built, fn.rawTemplateLines(), fn.containsOpaqueBarrier());
+                rebuiltBlocks, fn.rawTemplateLines(), fn.containsOpaqueBarrier());
     }
 
-    private static void transferMustOverwriteScores(
+    // ---- Forward May-Be-Dirty Analysis for Promoted Slots ----
+
+    private static long[][] computeMayDirtyBeforeInst(
+            LoweredFunction fn,
+            CfgGraph cfg,
+            int[] rpo,
+            EffectSummary[][] instEffs,
+            Set<Integer> nonPropLoopExits
+    ) {
+        int n = fn.blocks().size();
+        int exitId = fn.exitBlockId();
+        long[] blockClear = new long[n];
+        long[] blockSet = new long[n];
+        BailoutSummary[][] blockBailouts = new BailoutSummary[n][];
+
+        for (int b : rpo) {
+            List<LoweredInst> insts = fn.blocks().get(b).instructions();
+            EffectSummary[] effArr = instEffs[b];
+            long clearMask = 0L;
+            long setMask = 0L;
+            Map<Integer, long[]> bailMap = null; // target -> [keepMask, setMask]
+
+            for (int j = 0; j < insts.size(); j++) {
+                LoweredInst inst = insts.get(j);
+                // Record bailout edges BEFORE inst modifies dirtyMask
+                if (inst instanceof LoweredInst.QuotaCheck qc) {
+                    bailMap = addBailout(bailMap, qc.bailoutBlockId(), ~clearMask, setMask);
+                } else if (inst instanceof LoweredInst.CallInst ci) {
+                    bailMap = addBailout(bailMap, ci.bailoutBlockId(), ~clearMask, setMask);
+                } else if (inst instanceof LoweredInst.IntrinsicInst ii
+                        && (effArr[j].opaqueWorldBarrier() || mayTriggerOpaqueReturn(ii.desc()))) {
+                    bailMap = addBailout(bailMap, exitId, ~clearMask, setMask);
+                    if (nonPropLoopExits != null) {
+                        for (int npExit : nonPropLoopExits) {
+                            bailMap = addBailout(bailMap, npExit, ~clearMask, setMask);
+                        }
+                    }
+                }
+
+                // Update block dirty summary
+                if (inst instanceof LoweredInst.WriteStateInst ws && ws.targetPromotedIdx() >= 0) {
+                    long bit = 1L << ws.targetPromotedIdx();
+                    setMask |= bit;
+                    clearMask &= ~bit;
+                } else if (inst instanceof LoweredInst.StoreCommit sc && sc.promotedIdx() >= 0) {
+                    long bit = 1L << sc.promotedIdx();
+                    setMask |= bit;
+                    clearMask &= ~bit;
+                } else if (inst instanceof LoweredInst.SlotLoad sl) {
+                    long bit = 1L << sl.promotedIdx();
+                    clearMask |= bit;
+                    setMask &= ~bit;
+                } else if (inst instanceof LoweredInst.SlotFlush sf) {
+                    long bit = 1L << sf.promotedIdx();
+                    clearMask |= bit;
+                    setMask &= ~bit;
+                } else if (inst instanceof LoweredInst.IntrinsicInst ii) {
+                    String dname = ii.desc().name();
+                    if (dname.equals("score.reset")) {
+                        if (!ii.args().isEmpty() && ii.args().get(0) instanceof Expr.Const c && c.value() instanceof ScoreSlot ss) {
+                            int pIdx = fn.promotedIndexOf(ss);
+                            if (pIdx >= 0) {
+                                long bit = 1L << pIdx;
+                                clearMask |= bit;
+                                setMask &= ~bit;
+                            }
+                        }
+                    } else if (dname.equals("score.div") || dname.equals("score.mod") || dname.equals("score.swap")) {
+                        for (Expr a : ii.args()) {
+                            if (a instanceof Expr.Const c && c.value() instanceof ScoreSlot ss) {
+                                int pIdx = fn.promotedIndexOf(ss);
+                                if (pIdx >= 0) {
+                                    long bit = 1L << pIdx;
+                                    setMask |= bit;
+                                    clearMask &= ~bit;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            blockClear[b] = clearMask;
+            blockSet[b] = setMask;
+            if (bailMap != null) {
+                BailoutSummary[] arr = new BailoutSummary[bailMap.size()];
+                int k = 0;
+                for (var e : bailMap.entrySet()) {
+                    arr[k++] = new BailoutSummary(e.getKey(), e.getValue()[0], e.getValue()[1]);
+                }
+                blockBailouts[b] = arr;
+            }
+        }
+
+        long[] mayDirtyIn = new long[n];
+        boolean[] visited = new boolean[n];
+        boolean[] inQueue = new boolean[n];
+        Deque<Integer> queue = new ArrayDeque<>(rpo.length);
+
+        visited[0] = true;
+        inQueue[0] = true;
+        queue.addLast(0);
+
+        int maxPops = Math.max(512, n * 68);
+        int pops = 0;
+        while (!queue.isEmpty()) {
+            if (pops++ >= maxPops) return null;
+            int b = queue.removeFirst();
+            inQueue[b] = false;
+
+            long in = mayDirtyIn[b];
+            long out = (in & ~blockClear[b]) | blockSet[b];
+            for (int s : cfg.normalSuccessors(b)) {
+                if (s < 0 || s >= n) continue;
+                long next = mayDirtyIn[s] | out;
+                if (!visited[s] || next != mayDirtyIn[s]) {
+                    visited[s] = true;
+                    mayDirtyIn[s] = next;
+                    if (!inQueue[s]) {
+                        inQueue[s] = true;
+                        queue.addLast(s);
+                    }
+                }
+            }
+            BailoutSummary[] bails = blockBailouts[b];
+            if (bails != null) {
+                for (BailoutSummary bs : bails) {
+                    int t = bs.targetBlockId();
+                    if (t < 0 || t >= n) continue;
+                    long bDirty = (in & bs.keepMask()) | bs.setMask();
+                    long next = mayDirtyIn[t] | bDirty;
+                    if (!visited[t] || next != mayDirtyIn[t]) {
+                        visited[t] = true;
+                        mayDirtyIn[t] = next;
+                        if (!inQueue[t]) {
+                            inQueue[t] = true;
+                            queue.addLast(t);
+                        }
+                    }
+                }
+            }
+        }
+
+        long[][] beforeInst = new long[n][];
+        for (int b : rpo) {
+            List<LoweredInst> insts = fn.blocks().get(b).instructions();
+            int len = insts.size();
+            long[] arr = new long[len];
+            long cur = mayDirtyIn[b];
+            for (int j = 0; j < len; j++) {
+                arr[j] = cur;
+                cur = stepMayDirty(insts.get(j), fn, cur);
+            }
+            beforeInst[b] = arr;
+        }
+        return beforeInst;
+    }
+
+    private static Map<Integer, long[]> addBailout(
+            Map<Integer, long[]> map, int target, long keepMask, long setMask
+    ) {
+        if (target < 0) return map;
+        if (map == null) map = new HashMap<>(2);
+        long[] cur = map.get(target);
+        if (cur == null) {
+            map.put(target, new long[]{keepMask, setMask});
+        } else {
+            cur[0] |= keepMask;
+            cur[1] |= setMask;
+        }
+        return map;
+    }
+
+    private static boolean mayTriggerOpaqueReturn(OpDesc desc) {
+        return desc == OpRegistry.OPAQUE_ACTION
+                || desc == OpRegistry.MACRO_TEMPLATE_LINE
+                || desc == OpRegistry.VANILLA_ACTION_CMD
+                || desc == OpRegistry.TEMPLATE_ACTION_CMD;
+    }
+
+    private static long stepMayDirty(LoweredInst inst, LoweredFunction fn, long cur) {
+        if (inst instanceof LoweredInst.WriteStateInst ws && ws.targetPromotedIdx() >= 0) {
+            return cur | (1L << ws.targetPromotedIdx());
+        }
+        if (inst instanceof LoweredInst.StoreCommit sc && sc.promotedIdx() >= 0) {
+            return cur | (1L << sc.promotedIdx());
+        }
+        if (inst instanceof LoweredInst.SlotLoad sl) {
+            return cur & ~(1L << sl.promotedIdx());
+        }
+        if (inst instanceof LoweredInst.SlotFlush sf) {
+            return cur & ~(1L << sf.promotedIdx());
+        }
+        if (inst instanceof LoweredInst.IntrinsicInst ii) {
+            String dname = ii.desc().name();
+            if (dname.equals("score.reset")) {
+                if (!ii.args().isEmpty() && ii.args().get(0) instanceof Expr.Const c && c.value() instanceof ScoreSlot ss) {
+                    int pIdx = fn.promotedIndexOf(ss);
+                    if (pIdx >= 0) return cur & ~(1L << pIdx);
+                }
+            } else if (dname.equals("score.div") || dname.equals("score.mod") || dname.equals("score.swap")) {
+                for (Expr a : ii.args()) {
+                    if (a instanceof Expr.Const c && c.value() instanceof ScoreSlot ss) {
+                        int pIdx = fn.promotedIndexOf(ss);
+                        if (pIdx >= 0) cur |= (1L << pIdx);
+                    }
+                }
+            }
+        }
+        return cur;
+    }
+
+    // ---- Promoted Score Register Read Collector ----
+
+    private static long collectInstPromotedReads(LoweredInst inst, LoweredFunction fn) {
+        return switch (inst) {
+            case LoweredInst.WriteStateInst ws -> collectExprPromotedReads(ws.value(), fn);
+            case LoweredInst.IntrinsicInst ii -> {
+                long m = 0L;
+                String dname = ii.desc().name();
+                boolean readsSlotConst = dname.equals("score.get") || dname.equals("score.div")
+                        || dname.equals("score.mod") || dname.equals("score.swap")
+                        || dname.equals("score.op_complex");
+                for (Expr a : ii.args()) {
+                    if (readsSlotConst && a instanceof Expr.Const c && c.value() instanceof ScoreSlot ss) {
+                        int pIdx = fn.promotedIndexOf(ss);
+                        if (pIdx >= 0) m |= (1L << pIdx);
+                    } else {
+                        m |= collectExprPromotedReads(a, fn);
+                    }
+                }
+                yield m;
+            }
+            case LoweredInst.CondBranch cb -> collectExprPromotedReads(cb.cond(), fn);
+            case LoweredInst.SwitchInst sw -> collectExprPromotedReads(sw.scrutinee(), fn);
+            case LoweredInst.CallInst ci -> {
+                long m = 0L;
+                for (Expr a : ci.args()) m |= collectExprPromotedReads(a, fn);
+                yield m;
+            }
+            case LoweredInst.ReturnInst ri -> collectExprPromotedReads(ri.value(), fn);
+            case LoweredInst.SlotFlush ignored -> 0L; // handled explicitly based on dirtyBeforeInst
+            case LoweredInst.SlotLoad ignored -> 0L;
+            case LoweredInst.CtxSave ignored -> 0L;
+            case LoweredInst.CtxRestore ignored -> 0L;
+            case LoweredInst.CtxMaterialize ignored -> 0L;
+            case LoweredInst.QuotaCheck ignored -> 0L;
+            case LoweredInst.StoreCommit ignored -> 0L;
+            case LoweredInst.SetLastResult ignored -> 0L;
+            case LoweredInst.Jump ignored -> 0L;
+            case LoweredInst.ForkLoopBegin ignored -> 0L;
+            case LoweredInst.ForkLoopNext ignored -> 0L;
+            case LoweredInst.LoopMarkIter ignored -> 0L;
+            case LoweredInst.BranchIfCalleeReturned ignored -> 0L;
+            case LoweredInst.ExitInst ignored -> 0L;
+        };
+    }
+
+    private static long collectExprPromotedReads(Expr expr, LoweredFunction fn) {
+        if (expr == null) return 0L;
+        return switch (expr) {
+            case Expr.Load ld -> {
+                if (ld.loc() instanceof StateLoc.Score sc) {
+                    int pIdx = fn.promotedIndexOf(sc.slot());
+                    if (pIdx >= 0) yield (1L << pIdx);
+                }
+                yield 0L;
+            }
+            case Expr.HasState hs -> {
+                if (hs.loc() instanceof StateLoc.Score sc) {
+                    int pIdx = fn.promotedIndexOf(sc.slot());
+                    if (pIdx >= 0) yield (1L << pIdx);
+                }
+                yield 0L;
+            }
+            case Expr.Const c -> {
+                if (c.value() instanceof Expr embedded) yield collectExprPromotedReads(embedded, fn);
+                if (c.value() instanceof NbtValueExpr nbt) yield collectNbtPromotedReads(nbt, fn);
+                yield 0L;
+            }
+            case Expr.NbtTemplate nt -> collectNbtPromotedReads(nt.template(), fn);
+            case Expr.Unary u -> collectExprPromotedReads(u.operand(), fn);
+            case Expr.Binary b -> collectExprPromotedReads(b.lhs(), fn) | collectExprPromotedReads(b.rhs(), fn);
+            case Expr.InRange ir -> collectExprPromotedReads(ir.value(), fn);
+            case Expr.LocalDir ld -> collectExprPromotedReads(ld.yaw(), fn)
+                    | collectExprPromotedReads(ld.pitch(), fn)
+                    | collectExprPromotedReads(ld.lx(), fn)
+                    | collectExprPromotedReads(ld.ly(), fn)
+                    | collectExprPromotedReads(ld.lz(), fn);
+            case Expr.Vec3 v -> collectExprPromotedReads(v.x(), fn)
+                    | collectExprPromotedReads(v.y(), fn)
+                    | collectExprPromotedReads(v.z(), fn);
+            case Expr.Query q -> {
+                long m = 0L;
+                for (Expr a : q.args()) m |= collectExprPromotedReads(a, fn);
+                yield m;
+            }
+            case Expr.MacroArg ignored -> 0L;
+        };
+    }
+
+    private static long collectNbtPromotedReads(NbtValueExpr nbt, LoweredFunction fn) {
+        if (nbt == null) return 0L;
+        return switch (nbt) {
+            case NbtValueExpr.StringSlice ss -> collectNbtPromotedReads(ss.source(), fn)
+                    | collectExprPromotedReads(ss.start(), fn)
+                    | collectExprPromotedReads(ss.end(), fn);
+            case NbtValueExpr.MacroTemplateCompound c -> {
+                long m = 0L;
+                for (NbtValueExpr v : c.entries().values()) m |= collectNbtPromotedReads(v, fn);
+                yield m;
+            }
+            case NbtValueExpr.MacroTemplateList l -> {
+                long m = 0L;
+                for (NbtValueExpr v : l.elements()) m |= collectNbtPromotedReads(v, fn);
+                yield m;
+            }
+            case NbtValueExpr.Literal ignored -> 0L;
+            case NbtValueExpr.FromStorage ignored -> 0L;
+            case NbtValueExpr.FromEntity ignored -> 0L;
+            case NbtValueExpr.FromBlock ignored -> 0L;
+            case NbtValueExpr.MacroParam ignored -> 0L;
+            case NbtValueExpr.None ignored -> 0L;
+        };
+    }
+
+    // ---- Must-Overwrite Dummy Score Summary & Transfer (BitSet) ----
+
+    private static void summarizeMustOverwriteScores(
             LoweredInst inst,
             EffectSummary eff,
             IrPack pack,
-            Set<ScoreSlot> mustOverwritten
+            Map<ScoreSlot, Integer> trackedScoreToId,
+            ScoreSlot[] trackedScores,
+            ScoreEffect.DummyKey[] trackedKeys,
+            BitSet kill,
+            BitSet gen
     ) {
         switch (inst) {
             case LoweredInst.WriteStateInst ws -> {
                 if (ws.target() instanceof StateLoc.Score sc) {
-                    boolean dummyNamed = sc.slot().isPromotableNamedDummy(pack);
-                    if (!ws.captureResult() && dummyNamed) {
-                        mustOverwritten.add(sc.slot());
-                    } else if (ws.captureResult()) {
-                        mustOverwritten.remove(sc.slot());
+                    Integer sid = trackedScoreToId.get(sc.slot());
+                    if (sid != null) {
+                        if (!ws.captureResult()) {
+                            gen.set(sid);
+                            kill.set(sid);
+                        } else {
+                            kill.set(sid);
+                            gen.clear(sid);
+                        }
                     }
                 }
                 EffectSummary valEff = EffectAnalyzer.analyzeExprStatic(ws.value(), pack);
-                removeConflictingScores(valEff, mustOverwritten);
+                killConflictingInSummary(valEff, trackedScores, trackedKeys, kill, gen, false);
                 if (!(ws.target() instanceof StateLoc.Score sc && sc.slot().isPromotableNamedDummy(pack))) {
-                    removeConflictingScores(ws.target().writeEffect(pack), mustOverwritten);
+                    killConflictingInSummary(ws.target().writeEffect(pack), trackedScores, trackedKeys, kill, gen, false);
                 }
             }
-            case LoweredInst.SlotFlush sf -> mustOverwritten.remove(sf.slot());
-            case LoweredInst.CallInst ignored -> mustOverwritten.clear();
-            case LoweredInst.StoreCommit ignored -> mustOverwritten.clear();
-            case LoweredInst.ReturnInst ignored -> mustOverwritten.clear();
-            case LoweredInst.ExitInst ignored -> mustOverwritten.clear();
-            case LoweredInst.QuotaCheck ignored -> mustOverwritten.clear();
+            case LoweredInst.SlotFlush sf -> {
+                Integer sid = trackedScoreToId.get(sf.slot());
+                if (sid != null) {
+                    kill.set(sid);
+                    gen.clear(sid);
+                }
+            }
+            case LoweredInst.CallInst ignored -> { kill.set(0, trackedScores.length); gen.clear(); }
+            case LoweredInst.StoreCommit ignored -> { kill.set(0, trackedScores.length); gen.clear(); }
+            case LoweredInst.ReturnInst ignored -> { kill.set(0, trackedScores.length); gen.clear(); }
+            case LoweredInst.ExitInst ignored -> { kill.set(0, trackedScores.length); gen.clear(); }
+            case LoweredInst.QuotaCheck ignored -> { kill.set(0, trackedScores.length); gen.clear(); }
             case LoweredInst.IntrinsicInst ii -> {
                 if (eff.opaqueWorldBarrier() || eff.scores().readsAnyScore() || eff.scores().writesAnyScore()) {
-                    removeConflictingScores(eff, mustOverwritten);
+                    killConflictingInSummary(eff, trackedScores, trackedKeys, kill, gen, ii.captureResult());
                 }
             }
-            case LoweredInst.CondBranch ignored -> removeConflictingScores(eff, mustOverwritten);
-            case LoweredInst.SwitchInst ignored -> removeConflictingScores(eff, mustOverwritten);
-            case LoweredInst.ForkLoopBegin ignored -> removeConflictingScores(eff, mustOverwritten);
+            case LoweredInst.CondBranch ignored -> killConflictingInSummary(eff, trackedScores, trackedKeys, kill, gen, false);
+            case LoweredInst.SwitchInst ignored -> killConflictingInSummary(eff, trackedScores, trackedKeys, kill, gen, false);
+            case LoweredInst.ForkLoopBegin ignored -> killConflictingInSummary(eff, trackedScores, trackedKeys, kill, gen, false);
             case LoweredInst.SlotLoad ignored -> {}
             case LoweredInst.CtxSave ignored -> {}
             case LoweredInst.CtxRestore ignored -> {}
@@ -401,6 +1063,138 @@ public final class CfgDsePass {
         }
     }
 
+    private static void killConflictingInSummary(
+            EffectSummary eff,
+            ScoreSlot[] trackedScores,
+            ScoreEffect.DummyKey[] trackedKeys,
+            BitSet kill,
+            BitSet gen,
+            boolean includeWrites
+    ) {
+        if (eff == null) return;
+        ScoreEffect se = eff.scores();
+        if (eff.opaqueWorldBarrier() || se.dummyReadAll() || se.dummyWriteAll()
+                || se.criterionReadAll() || se.criterionWriteAll()) {
+            kill.set(0, trackedScores.length);
+            gen.clear();
+            return;
+        }
+        if (se == ScoreEffect.NONE) return;
+        boolean checkReads = !se.dummyReads().isEmpty() || !se.criterionReads().isEmpty();
+        boolean checkWrites = includeWrites && (!se.dummyWrites().isEmpty() || !se.criterionWrites().isEmpty());
+        if (!checkReads && !checkWrites) return;
+        for (int id = 0; id < trackedScores.length; id++) {
+            if (scoreConflicts(se, trackedScores[id], trackedKeys[id], checkReads, checkWrites)) {
+                kill.set(id);
+                gen.clear(id);
+            }
+        }
+    }
+
+    private static void transferMustOverwriteScoresBitSet(
+            LoweredInst inst,
+            EffectSummary eff,
+            IrPack pack,
+            Map<ScoreSlot, Integer> trackedScoreToId,
+            ScoreSlot[] trackedScores,
+            ScoreEffect.DummyKey[] trackedKeys,
+            BitSet mustOverwritten
+    ) {
+        switch (inst) {
+            case LoweredInst.WriteStateInst ws -> {
+                if (ws.target() instanceof StateLoc.Score sc) {
+                    Integer sid = trackedScoreToId.get(sc.slot());
+                    if (sid != null) {
+                        if (!ws.captureResult()) mustOverwritten.set(sid);
+                        else mustOverwritten.clear(sid);
+                    }
+                }
+                EffectSummary valEff = EffectAnalyzer.analyzeExprStatic(ws.value(), pack);
+                removeConflictingScoresBitSet(valEff, trackedScores, trackedKeys, mustOverwritten, false);
+                if (!(ws.target() instanceof StateLoc.Score sc && sc.slot().isPromotableNamedDummy(pack))) {
+                    removeConflictingScoresBitSet(ws.target().writeEffect(pack), trackedScores, trackedKeys, mustOverwritten, false);
+                }
+            }
+            case LoweredInst.SlotFlush sf -> {
+                Integer sid = trackedScoreToId.get(sf.slot());
+                if (sid != null) mustOverwritten.clear(sid);
+            }
+            case LoweredInst.CallInst ignored -> mustOverwritten.clear();
+            case LoweredInst.StoreCommit ignored -> mustOverwritten.clear();
+            case LoweredInst.ReturnInst ignored -> mustOverwritten.clear();
+            case LoweredInst.ExitInst ignored -> mustOverwritten.clear();
+            case LoweredInst.QuotaCheck ignored -> mustOverwritten.clear();
+            case LoweredInst.IntrinsicInst ii -> {
+                if (eff.opaqueWorldBarrier() || eff.scores().readsAnyScore() || eff.scores().writesAnyScore()) {
+                    removeConflictingScoresBitSet(eff, trackedScores, trackedKeys, mustOverwritten, ii.captureResult());
+                }
+            }
+            case LoweredInst.CondBranch ignored -> removeConflictingScoresBitSet(eff, trackedScores, trackedKeys, mustOverwritten, false);
+            case LoweredInst.SwitchInst ignored -> removeConflictingScoresBitSet(eff, trackedScores, trackedKeys, mustOverwritten, false);
+            case LoweredInst.ForkLoopBegin ignored -> removeConflictingScoresBitSet(eff, trackedScores, trackedKeys, mustOverwritten, false);
+            case LoweredInst.SlotLoad ignored -> {}
+            case LoweredInst.CtxSave ignored -> {}
+            case LoweredInst.CtxRestore ignored -> {}
+            case LoweredInst.CtxMaterialize ignored -> {}
+            case LoweredInst.SetLastResult ignored -> {}
+            case LoweredInst.Jump ignored -> {}
+            case LoweredInst.ForkLoopNext ignored -> {}
+            case LoweredInst.LoopMarkIter ignored -> {}
+            case LoweredInst.BranchIfCalleeReturned ignored -> {}
+        }
+    }
+
+    private static void removeConflictingScoresBitSet(
+            EffectSummary eff,
+            ScoreSlot[] trackedScores,
+            ScoreEffect.DummyKey[] trackedKeys,
+            BitSet mustOverwritten,
+            boolean includeWrites
+    ) {
+        if (mustOverwritten.isEmpty() || eff == null) return;
+        ScoreEffect se = eff.scores();
+        if (eff.opaqueWorldBarrier() || se.dummyReadAll() || se.dummyWriteAll()
+                || se.criterionReadAll() || se.criterionWriteAll()) {
+            mustOverwritten.clear();
+            return;
+        }
+        if (se == ScoreEffect.NONE) return;
+        boolean checkReads = !se.dummyReads().isEmpty() || !se.criterionReads().isEmpty();
+        boolean checkWrites = includeWrites && (!se.dummyWrites().isEmpty() || !se.criterionWrites().isEmpty());
+        if (!checkReads && !checkWrites) return;
+        for (int id = mustOverwritten.nextSetBit(0); id >= 0; id = mustOverwritten.nextSetBit(id + 1)) {
+            if (scoreConflicts(se, trackedScores[id], trackedKeys[id], checkReads, checkWrites)) {
+                mustOverwritten.clear(id);
+            }
+        }
+    }
+
+    private static boolean scoreConflicts(
+            ScoreEffect se,
+            ScoreSlot slot,
+            ScoreEffect.DummyKey key,
+            boolean checkReads,
+            boolean checkWrites
+    ) {
+        if (checkReads) {
+            if (!se.criterionReads().isEmpty() && se.criterionReads().contains(slot.objective())) {
+                return true;
+            }
+            if (!se.dummyReads().isEmpty() && se.aliasesDummyRead(key)) {
+                return true;
+            }
+        }
+        if (checkWrites) {
+            if (!se.criterionWrites().isEmpty() && se.criterionWrites().contains(slot.objective())) {
+                return true;
+            }
+            if (!se.dummyWrites().isEmpty() && se.aliasesDummyWrite(key)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean isTrackableEntityRef(EntityRef ref) {
         return ref instanceof EntityRef.Self || ref instanceof EntityRef.EntityLocal;
     }
@@ -410,26 +1204,5 @@ public final class CfgDsePass {
             overwrittenEntityMasks.keySet().removeIf(
                     ref -> ref instanceof EntityRef.EntityLocal el && el.localIndex() == localId);
         }
-    }
-
-    private static void removeConflictingScores(EffectSummary eff, Set<ScoreSlot> mustOverwritten) {
-        if (mustOverwritten.isEmpty()) return;
-        if (eff.opaqueWorldBarrier() || eff.scores().dummyReadAll() || eff.scores().dummyWriteAll()
-                || eff.scores().criterionReadAll() || eff.scores().criterionWriteAll()) {
-            mustOverwritten.clear();
-            return;
-        }
-        ScoreEffect se = eff.scores();
-        if (se == ScoreEffect.NONE) return;
-        mustOverwritten.removeIf(slot -> {
-            if (!se.criterionReads().isEmpty() && se.criterionReads().contains(slot.objective())) {
-                return true;
-            }
-            ScoreEffect.DummyKey k = ScoreEffect.DummyKey.fromSlot(slot);
-            for (ScoreEffect.DummyKey r : se.dummyReads()) {
-                if (r.aliases(k)) return true;
-            }
-            return false;
-        });
     }
 }

@@ -78,12 +78,12 @@ public final class CfgGvnCsePass {
         for (int b = 0; b < n; b++) {
             List<LoweredInst> insts = fn.blocks().get(b).instructions();
             instEffs[b] = new EffectSummary[insts.size()];
-            EffectSummary bAcc = EffectSummary.PURE;
+            EffectAnalyzer.MutableEffectAcc bAcc = new EffectAnalyzer.MutableEffectAcc();
             for (int j = 0; j < insts.size(); j++) {
                 LoweredInst inst = insts.get(j);
                 EffectSummary e = CfgInstEffects.analyzeInst(inst, fn, pack, ea);
                 instEffs[b][j] = e;
-                bAcc = bAcc.merge(e);
+                bAcc.merge(e);
                 if (inst instanceof LoweredInst.WriteStateInst ws && ws.target() instanceof StateLoc.Local l) {
                     localDefCounts.merge(l.id(), 1, Integer::sum);
                 } else if (inst instanceof LoweredInst.IntrinsicInst ii && ii.dstLocal() >= 0) {
@@ -94,7 +94,7 @@ public final class CfgGvnCsePass {
                     localDefCounts.merge(fln.elemLocal(), 1, Integer::sum);
                 }
             }
-            blockEffs[b] = bAcc;
+            blockEffs[b] = bAcc.build();
         }
 
         // Mutable working copy of block instructions + localTypes

@@ -753,12 +753,17 @@ public final class Mem2RegAndDsePass implements IrPass {
         if (b.op() == Expr.BinaryOp.ADD || b.op() == Expr.BinaryOp.SUB) {
             if (r instanceof Expr.Const cr && isZeroConst(cr)) return l;
             if (b.op() == Expr.BinaryOp.ADD && l instanceof Expr.Const cl && isZeroConst(cl)) return r;
-            // Reassociate `(x + c1) + c2 -> x + (c1 + c2)` (composes nested `positioned ~1 ~ ~` + `positioned ~2 ~ ~`!)
-            if (b.op() == Expr.BinaryOp.ADD && r instanceof Expr.Const c2
-                    && l instanceof Expr.Binary inner && inner.op() == Expr.BinaryOp.ADD
+            // Reassociate `(x +/- c1) +/- c2 -> x + combined` (composes nested `positioned ~1 ~ ~` + `positioned ~2 ~ ~`!)
+            // Guarded for finite IEEE-754 float/double offsets to prevent NaN/Infinity miscompilation;
+            // 32-bit INT two's-complement arithmetic is unconditionally associative.
+            if (r instanceof Expr.Const c2
+                    && l instanceof Expr.Binary inner
+                    && (inner.op() == Expr.BinaryOp.ADD || inner.op() == Expr.BinaryOp.SUB)
                     && inner.rhs() instanceof Expr.Const c1 && b.type() == inner.type()) {
-                Expr sum = foldBinary(new Expr.Binary(Expr.BinaryOp.ADD, c1, c2, b.type()));
-                return foldBinary(new Expr.Binary(Expr.BinaryOp.ADD, inner.lhs(), sum, b.type()));
+                Expr.Const combined = combineAffineConsts(inner.op(), c1, b.op(), c2, b.type());
+                if (combined != null) {
+                    return foldBinary(new Expr.Binary(Expr.BinaryOp.ADD, inner.lhs(), combined, b.type()));
+                }
             }
         }
         if (b.op() == Expr.BinaryOp.MUL) {
@@ -847,6 +852,35 @@ public final class Mem2RegAndDsePass implements IrPass {
             };
         }
         return b;
+    }
+
+    public static Expr.Const combineAffineConsts(
+            Expr.BinaryOp innerOp, Expr.Const c1, Expr.BinaryOp outerOp, Expr.Const c2, ValueType type
+    ) {
+        if (type == ValueType.INT) {
+            int o1 = innerOp == Expr.BinaryOp.ADD ? c1.asInt() : -c1.asInt();
+            int o2 = outerOp == Expr.BinaryOp.ADD ? c2.asInt() : -c2.asInt();
+            return Expr.Const.ofInt(o1 + o2);
+        }
+        if (type == ValueType.DOUBLE) {
+            double d1 = innerOp == Expr.BinaryOp.ADD ? c1.asDouble() : -c1.asDouble();
+            double d2 = outerOp == Expr.BinaryOp.ADD ? c2.asDouble() : -c2.asDouble();
+            double sum = d1 + d2;
+            if (Double.isFinite(d1) && Double.isFinite(d2) && Double.isFinite(sum)) {
+                return Expr.Const.ofDouble(sum);
+            }
+            return null;
+        }
+        if (type == ValueType.FLOAT) {
+            float f1 = innerOp == Expr.BinaryOp.ADD ? c1.asFloat() : -c1.asFloat();
+            float f2 = outerOp == Expr.BinaryOp.ADD ? c2.asFloat() : -c2.asFloat();
+            float sum = f1 + f2;
+            if (Float.isFinite(f1) && Float.isFinite(f2) && Float.isFinite(sum)) {
+                return Expr.Const.ofFloat(sum);
+            }
+            return null;
+        }
+        return null;
     }
 
     private static boolean isZeroConst(Expr.Const c) {

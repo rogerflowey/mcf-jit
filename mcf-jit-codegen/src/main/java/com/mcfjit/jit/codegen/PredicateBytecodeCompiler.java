@@ -142,39 +142,46 @@ public final class PredicateBytecodeCompiler {
                 + "McfPred$" + sanitize(name) + "$" + PRED_CLASS_SEQ.getAndIncrement();
 
         try {
-            ConstPool.Builder pool = ConstPool.builder();
-            ClassWriter cw = new SafeClassWriter();
-            cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
-            cw.visitSource("predicate/" + name, null);
+            for (boolean indexed : new boolean[]{false, true}) {
+                ConstPool.Builder pool = ConstPool.builder();
+                ClassEmitState classState = new ClassEmitState(className, indexed);
+                ClassWriter cw = new SafeClassWriter();
+                cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+                cw.visitSource("predicate/" + name, null);
 
-            MethodVisitor mv = cw.visitMethod(ACC_PUBLIC | ACC_STATIC, "test", predicateMethodDesc(), null, null);
-            mv.visitCode();
+                MethodVisitor mv = cw.visitMethod(ACC_PUBLIC | ACC_STATIC, "test", predicateMethodDesc(), null, null);
+                mv.visitCode();
 
-            if (folded instanceof Expr.Const con) {
-                mv.visitInsn(con.asBool() ? ICONST_1 : ICONST_0);
-                mv.visitInsn(IRETURN);
-            } else {
-                mv.visitInsn(ICONST_0);
-                mv.visitVarInsn(ISTORE, L_SCRATCH0);
-                Label onTrue = new Label();
-                Label onFalse = new Label();
-                EmitTargetContext ctx = predicateEmitContext(mv, abi, pool, L_SCRATCH0, residualLeafDecoder);
-                ExprBytecodeEmitter.emitBranchOnExpr(ctx, folded, onTrue, onFalse);
-                mv.visitLabel(onTrue);
-                mv.visitInsn(ICONST_1);
-                mv.visitInsn(IRETURN);
-                mv.visitLabel(onFalse);
-                mv.visitInsn(ICONST_0);
-                mv.visitInsn(IRETURN);
-            }
+                if (folded instanceof Expr.Const con) {
+                    mv.visitInsn(con.asBool() ? ICONST_1 : ICONST_0);
+                    mv.visitInsn(IRETURN);
+                } else {
+                    mv.visitInsn(ICONST_0);
+                    mv.visitVarInsn(ISTORE, L_SCRATCH0);
+                    Label onTrue = new Label();
+                    Label onFalse = new Label();
+                    EmitTargetContext ctx = predicateEmitContext(mv, abi, pool, L_SCRATCH0, residualLeafDecoder, classState);
+                    ExprBytecodeEmitter.emitBranchOnExpr(ctx, folded, onTrue, onFalse);
+                    mv.visitLabel(onTrue);
+                    mv.visitInsn(ICONST_1);
+                    mv.visitInsn(IRETURN);
+                    mv.visitLabel(onFalse);
+                    mv.visitInsn(ICONST_0);
+                    mv.visitInsn(IRETURN);
+                }
 
-            mv.visitMaxs(0, 0);
-            mv.visitEnd();
-            cw.visitEnd();
+                mv.visitMaxs(0, 0);
+                mv.visitEnd();
+                cw.visitEnd();
 
-            byte[] bytes = cw.toByteArray();
-            Map<String, Integer> sizes = HiddenClassLoader.measureMethodBytecodeSizes(bytes);
-            if (sizes.getOrDefault("test", 0) <= splitBudgetBytes) {
+                byte[] bytes = cw.toByteArray();
+                Map<String, Integer> sizes = HiddenClassLoader.measureMethodBytecodeSizes(bytes);
+                if (sizes.getOrDefault("test", 0) > splitBudgetBytes) {
+                    break;
+                }
+                if (!indexed && pool.size() > ExprBytecodeEmitter.INDEXED_CONST_POOL_THRESHOLD) {
+                    continue;
+                }
                 return new CompiledPredicateArtifact(name, className, "test", bytes, pool.build(), sizes);
             }
         } catch (MethodTooLargeException ignored) {
@@ -205,7 +212,7 @@ public final class PredicateBytecodeCompiler {
 
         MethodVisitor mv = cw.visitMethod(ACC_PUBLIC | ACC_STATIC, "test", predicateMethodDesc(), null, null);
         mv.visitCode();
-        EmitTargetContext ctx = predicateEmitContext(mv, abi, pool, L_SCRATCH0, null);
+        EmitTargetContext ctx = predicateEmitContext(mv, abi, pool, L_SCRATCH0, null, new ClassEmitState(className, false));
         ExprBytecodeEmitter.emitEvalDecodedPredicateCall(ctx, compiledCondition);
         mv.visitInsn(IRETURN);
         mv.visitMaxs(0, 0);
@@ -235,7 +242,8 @@ public final class PredicateBytecodeCompiler {
             RuntimeAbiSpec abi,
             ConstPool.Builder pool,
             int scratchIntSlot,
-            Function<String, Object> residualLeafDecoder
+            Function<String, Object> residualLeafDecoder,
+            ClassEmitState classState
     ) {
         return new EmitTargetContext() {
             @Override public MethodVisitor mv() { return mv; }
@@ -259,6 +267,8 @@ public final class PredicateBytecodeCompiler {
             @Override public int presentMaskSlot() { return -1; }
             @Override public LocalSlot irLocal(int irLocalId) { return null; }
             @Override public Function<String, Object> residualPredicateDecoder() { return residualLeafDecoder; }
+            @Override public boolean useIndexedConstPool() { return classState != null && classState.useIndexedConstPool; }
+            @Override public boolean allowDirectLdcString(String s) { return classState == null || classState.allowDirectLdcString(s); }
         };
     }
 

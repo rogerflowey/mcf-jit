@@ -67,6 +67,7 @@ public class ArchV2CodegenTest {
 
         public static boolean hasNamedScore(MockWorld level, String h, String o) { return MockRuntimeOps.hasNamedScore(level, h, o); }
         public static int getNamedScore(MockWorld level, String h, String o) { return MockRuntimeOps.getNamedScore(level, h, o); }
+        public static long getNamedScorePacked(MockWorld level, String h, String o) { return MockRuntimeOps.getNamedScorePacked(level, h, o); }
         public static void setNamedScore(MockWorld level, String h, String o, int v) {
             SET_NAMED_CALLS.incrementAndGet();
             MockRuntimeOps.setNamedScore(level, h, o, v);

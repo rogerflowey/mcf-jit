@@ -1,154 +1,290 @@
 package com.mcfjit.turbo.common;
 
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Per-server low-overhead observability counter collector for entity selector indices,
- * advancement trigger indices, and selective entity NBT serialization (ADR-7).
+ * Per-server zero-CAS observability counter collector for entity selector indices,
+ * advancement trigger indices, and selective entity NBT serialization (ADR-7, TURBO-H3).
  * <p>
  * Owned by a {@link TurboServerContext} so stats never leak across server/world lifecycles.
+ * Counters use plain {@code long} fields (single-writer on the server tick thread — zero
+ * {@code LOCK CMPXCHG} atomic barriers on hot paths) and per-trigger dispatch telemetry uses
+ * a compact ordinal-indexed flat {@code long[]} array (zero {@code ConcurrentHashMap.get}
+ * lookups per tick).
  */
 public final class TurboStatsCollector {
 
     private static final int MAX_TRACKED_TRIGGERS = 256;
+    private static final int MAX_GLOBAL_SLOTS = 512;
+    private static final int STRIDE = 3; // [calls, totalListeners, candidateListeners]
 
-    // Entity selector metrics
-    private final LongAdder entityLookups = new LongAdder();
-    private final LongAdder entityIndexHits = new LongAdder();
-    private final LongAdder entityEmptyShortCircuits = new LongAdder();
-    private final LongAdder entitySpatialFallbacks = new LongAdder();
-    private final LongAdder entityCandidatesScanned = new LongAdder();
+    private static final ConcurrentHashMap<String, Integer> NAME_TO_SLOT = new ConcurrentHashMap<>(32);
+    private static final String[] SLOT_NAMES = new String[MAX_GLOBAL_SLOTS];
+    private static final AtomicInteger NEXT_SLOT = new AtomicInteger(0);
+
+    // Entity selector metrics (plain long: single-writer on server tick thread, zero CAS)
+    private long entityLookups;
+    private long entityIndexHits;
+    private long entityEmptyShortCircuits;
+    private long entitySpatialFallbacks;
+    private long entityCandidatesScanned;
 
     // Advancement trigger metrics
-    private final LongAdder advTriggerCalls = new LongAdder();
-    private final LongAdder advTotalListeners = new LongAdder();
-    private final LongAdder advCandidateListeners = new LongAdder();
-    private final LongAdder advParkedSkips = new LongAdder();
-    private final LongAdder advGateSkips = new LongAdder();
-    private final LongAdder advEvalCacheHits = new LongAdder();
+    private long advTriggerCalls;
+    private long advTotalListeners;
+    private long advCandidateListeners;
+    private long advParkedSkips;
+    private long advGateSkips;
+    private long advEvalCacheHits;
 
     // Selective entity NBT serialization metrics
-    private final LongAdder nbtFilteredReads = new LongAdder();
-    private final LongAdder nbtFilteredPredicates = new LongAdder();
-    private final LongAdder nbtUnfilteredFallbacks = new LongAdder();
+    private long nbtFilteredReads;
+    private long nbtFilteredPredicates;
+    private long nbtUnfilteredFallbacks;
 
-    private final ConcurrentHashMap<String, TriggerStat> perTrigger = new ConcurrentHashMap<>();
+    // Ordinal-indexed flat [calls, totalListeners, candidateListeners] table for zero-map hot-path recording
+    private long[] slotStats = new long[32 * STRIDE];
+    private int maxWrittenSlot = -1;
+
+    // Overflow fallback only if >MAX_GLOBAL_SLOTS distinct trigger names are created in one JVM
+    private ConcurrentHashMap<String, TriggerStat> overflowPerTrigger;
 
     public static final class TriggerStat {
-        public final LongAdder calls = new LongAdder();
-        public final LongAdder totalListeners = new LongAdder();
-        public final LongAdder candidateListeners = new LongAdder();
+        public long calls;
+        public long totalListeners;
+        public long candidateListeners;
+    }
+
+    /**
+     * Registers (or retrieves) a dense ordinal slot for {@code triggerName} so trigger indices
+     * can record per-trigger dispatch counts in {@code O(1)} via a flat array without hashing
+     * or map lookups on the tick thread.
+     *
+     * @return dense slot ordinal in {@code [0, 512)}, or {@code -1} if the global slot table is full
+     */
+    public static int registerTriggerSlot(String triggerName) {
+        if (triggerName == null) {
+            return -1;
+        }
+        Integer existing = NAME_TO_SLOT.get(triggerName);
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (SLOT_NAMES) {
+            existing = NAME_TO_SLOT.get(triggerName);
+            if (existing != null) {
+                return existing;
+            }
+            int slot = NEXT_SLOT.get();
+            if (slot >= MAX_GLOBAL_SLOTS) {
+                return -1;
+            }
+            SLOT_NAMES[slot] = triggerName;
+            NEXT_SLOT.set(slot + 1);
+            NAME_TO_SLOT.put(triggerName, slot);
+            return slot;
+        }
     }
 
     public void recordEntityLookup() {
-        entityLookups.increment();
+        entityLookups++;
     }
 
     public void recordEntityIndexHit(int candidatesScanned) {
-        entityIndexHits.increment();
-        entityCandidatesScanned.add(candidatesScanned);
+        entityIndexHits++;
+        entityCandidatesScanned += candidatesScanned;
     }
 
     public void recordEntityEmptyShortCircuit() {
-        entityEmptyShortCircuits.increment();
+        entityEmptyShortCircuits++;
     }
 
     public void recordEntitySpatialFallback() {
-        entitySpatialFallbacks.increment();
+        entitySpatialFallbacks++;
+    }
+
+    /**
+     * Zero-lookup ordinal fast path for per-trigger dispatch telemetry.
+     */
+    public void recordTriggerDispatch(int triggerSlot, int totalListeners, int candidateListeners) {
+        advTriggerCalls++;
+        advTotalListeners += totalListeners;
+        advCandidateListeners += candidateListeners;
+        if (triggerSlot >= 0) {
+            recordSlot(triggerSlot, totalListeners, candidateListeners);
+        }
+    }
+
+    /**
+     * Zero-lookup ordinal fast path with automatic fallback to {@code triggerName} if {@code triggerSlot < 0}.
+     */
+    public void recordTriggerDispatch(int triggerSlot, String triggerName, int totalListeners, int candidateListeners) {
+        advTriggerCalls++;
+        advTotalListeners += totalListeners;
+        advCandidateListeners += candidateListeners;
+        if (triggerSlot >= 0) {
+            recordSlot(triggerSlot, totalListeners, candidateListeners);
+        } else if (triggerName != null) {
+            recordOverflow(triggerName, totalListeners, candidateListeners);
+        }
     }
 
     public void recordTriggerDispatch(String triggerName, int totalListeners, int candidateListeners) {
-        advTriggerCalls.increment();
-        advTotalListeners.add(totalListeners);
-        advCandidateListeners.add(candidateListeners);
+        advTriggerCalls++;
+        advTotalListeners += totalListeners;
+        advCandidateListeners += candidateListeners;
         if (triggerName != null) {
-            TriggerStat stat = perTrigger.get(triggerName);
-            if (stat == null && perTrigger.size() < MAX_TRACKED_TRIGGERS) {
-                stat = perTrigger.computeIfAbsent(triggerName, k -> new TriggerStat());
-            }
-            if (stat != null) {
-                stat.calls.increment();
-                stat.totalListeners.add(totalListeners);
-                stat.candidateListeners.add(candidateListeners);
+            int slot = registerTriggerSlot(triggerName);
+            if (slot >= 0) {
+                recordSlot(slot, totalListeners, candidateListeners);
+            } else {
+                recordOverflow(triggerName, totalListeners, candidateListeners);
             }
         }
     }
 
+    private void recordSlot(int slot, int totalListeners, int candidateListeners) {
+        int base = slot * STRIDE;
+        long[] arr = this.slotStats;
+        if (base + 2 >= arr.length) {
+            arr = growSlotStats(base + STRIDE);
+        }
+        arr[base]++;
+        arr[base + 1] += totalListeners;
+        arr[base + 2] += candidateListeners;
+        if (slot > this.maxWrittenSlot) {
+            this.maxWrittenSlot = slot;
+        }
+    }
+
+    private long[] growSlotStats(int minLength) {
+        int newLen = this.slotStats.length;
+        while (newLen < minLength) {
+            newLen <<= 1;
+        }
+        long[] grown = Arrays.copyOf(this.slotStats, newLen);
+        this.slotStats = grown;
+        return grown;
+    }
+
+    private void recordOverflow(String triggerName, int totalListeners, int candidateListeners) {
+        ConcurrentHashMap<String, TriggerStat> map = this.overflowPerTrigger;
+        if (map == null) {
+            map = new ConcurrentHashMap<>();
+            this.overflowPerTrigger = map;
+        }
+        TriggerStat stat = map.get(triggerName);
+        if (stat == null && map.size() < MAX_TRACKED_TRIGGERS) {
+            stat = map.computeIfAbsent(triggerName, k -> new TriggerStat());
+        }
+        if (stat != null) {
+            stat.calls++;
+            stat.totalListeners += totalListeners;
+            stat.candidateListeners += candidateListeners;
+        }
+    }
+
     public void recordParkedSkips(int count) {
-        if (count > 0) advParkedSkips.add(count);
+        if (count > 0) advParkedSkips += count;
     }
 
     public void recordGateSkips(int count) {
-        if (count > 0) advGateSkips.add(count);
+        if (count > 0) advGateSkips += count;
     }
 
     public void recordEvalCacheHit() {
-        advEvalCacheHits.increment();
+        advEvalCacheHits++;
     }
 
     public void recordNbtFilteredRead() {
-        nbtFilteredReads.increment();
+        nbtFilteredReads++;
     }
 
     public void recordNbtFilteredPredicate() {
-        nbtFilteredPredicates.increment();
+        nbtFilteredPredicates++;
     }
 
     public void recordNbtUnfilteredFallback() {
-        nbtUnfilteredFallbacks.increment();
+        nbtUnfilteredFallbacks++;
     }
 
-    public long entityLookups() { return entityLookups.sum(); }
-    public long entityIndexHits() { return entityIndexHits.sum(); }
-    public long entityEmptyShortCircuits() { return entityEmptyShortCircuits.sum(); }
-    public long entitySpatialFallbacks() { return entitySpatialFallbacks.sum(); }
-    public long entityCandidatesScanned() { return entityCandidatesScanned.sum(); }
+    public long entityLookups() { return entityLookups; }
+    public long entityIndexHits() { return entityIndexHits; }
+    public long entityEmptyShortCircuits() { return entityEmptyShortCircuits; }
+    public long entitySpatialFallbacks() { return entitySpatialFallbacks; }
+    public long entityCandidatesScanned() { return entityCandidatesScanned; }
 
-    public long advTriggerCalls() { return advTriggerCalls.sum(); }
-    public long advTotalListeners() { return advTotalListeners.sum(); }
-    public long advCandidateListeners() { return advCandidateListeners.sum(); }
-    public long advParkedSkips() { return advParkedSkips.sum(); }
-    public long advGateSkips() { return advGateSkips.sum(); }
-    public long advEvalCacheHits() { return advEvalCacheHits.sum(); }
+    public long advTriggerCalls() { return advTriggerCalls; }
+    public long advTotalListeners() { return advTotalListeners; }
+    public long advCandidateListeners() { return advCandidateListeners; }
+    public long advParkedSkips() { return advParkedSkips; }
+    public long advGateSkips() { return advGateSkips; }
+    public long advEvalCacheHits() { return advEvalCacheHits; }
 
-    public long nbtFilteredReads() { return nbtFilteredReads.sum(); }
-    public long nbtFilteredPredicates() { return nbtFilteredPredicates.sum(); }
-    public long nbtUnfilteredFallbacks() { return nbtUnfilteredFallbacks.sum(); }
+    public long nbtFilteredReads() { return nbtFilteredReads; }
+    public long nbtFilteredPredicates() { return nbtFilteredPredicates; }
+    public long nbtUnfilteredFallbacks() { return nbtUnfilteredFallbacks; }
 
     public Map<String, long[]> perTriggerSnapshot() {
-        Map<String, long[]> out = new LinkedHashMap<>();
-        perTrigger.entrySet().stream()
-                .sorted(Map.Entry.comparingByKey())
-                .forEach(e -> out.put(e.getKey(), new long[]{
-                        e.getValue().calls.sum(),
-                        e.getValue().totalListeners.sum(),
-                        e.getValue().candidateListeners.sum()
-                }));
-        return out;
+        TreeMap<String, long[]> sorted = new TreeMap<>();
+        long[] arr = this.slotStats;
+        int limit = Math.min(this.maxWrittenSlot, (arr.length / STRIDE) - 1);
+        for (int slot = 0; slot <= limit; slot++) {
+            int base = slot * STRIDE;
+            long calls = arr[base];
+            if (calls > 0) {
+                String name = SLOT_NAMES[slot];
+                if (name != null) {
+                    sorted.put(name, new long[]{calls, arr[base + 1], arr[base + 2]});
+                }
+            }
+        }
+        ConcurrentHashMap<String, TriggerStat> overflow = this.overflowPerTrigger;
+        if (overflow != null && !overflow.isEmpty()) {
+            for (Map.Entry<String, TriggerStat> e : overflow.entrySet()) {
+                TriggerStat s = e.getValue();
+                if (s != null && s.calls > 0) {
+                    sorted.put(e.getKey(), new long[]{s.calls, s.totalListeners, s.candidateListeners});
+                }
+            }
+        }
+        return new LinkedHashMap<>(sorted);
     }
 
     public void resetNbt() {
-        nbtFilteredReads.reset();
-        nbtFilteredPredicates.reset();
-        nbtUnfilteredFallbacks.reset();
+        nbtFilteredReads = 0L;
+        nbtFilteredPredicates = 0L;
+        nbtUnfilteredFallbacks = 0L;
     }
 
     public void reset() {
-        entityLookups.reset();
-        entityIndexHits.reset();
-        entityEmptyShortCircuits.reset();
-        entitySpatialFallbacks.reset();
-        entityCandidatesScanned.reset();
-        advTriggerCalls.reset();
-        advTotalListeners.reset();
-        advCandidateListeners.reset();
-        advParkedSkips.reset();
-        advGateSkips.reset();
-        advEvalCacheHits.reset();
+        entityLookups = 0L;
+        entityIndexHits = 0L;
+        entityEmptyShortCircuits = 0L;
+        entitySpatialFallbacks = 0L;
+        entityCandidatesScanned = 0L;
+        advTriggerCalls = 0L;
+        advTotalListeners = 0L;
+        advCandidateListeners = 0L;
+        advParkedSkips = 0L;
+        advGateSkips = 0L;
+        advEvalCacheHits = 0L;
         resetNbt();
-        perTrigger.clear();
+        int limit = this.maxWrittenSlot;
+        if (limit >= 0) {
+            long[] arr = this.slotStats;
+            int end = Math.min((limit + 1) * STRIDE, arr.length);
+            Arrays.fill(arr, 0, end, 0L);
+            this.maxWrittenSlot = -1;
+        }
+        ConcurrentHashMap<String, TriggerStat> overflow = this.overflowPerTrigger;
+        if (overflow != null) {
+            overflow.clear();
+        }
     }
 }

@@ -3,6 +3,9 @@ package com.mcfjit.jit.codegen;
 import com.mcfjit.ir.lower.BasicBlock;
 import com.mcfjit.ir.lower.LoweredFunction;
 import com.mcfjit.ir.lower.LoweredInst;
+import com.mcfjit.ir.lower.opt.CfgGraph;
+import com.mcfjit.ir.lower.opt.DominatorTree;
+import com.mcfjit.ir.lower.opt.NaturalLoops;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.abi.RuntimeBridgeContract;
@@ -37,15 +40,16 @@ import static org.objectweb.asm.Opcodes.*;
  * below {@code splitBudgetBytes} (&ll; HotSpot C2 {@code HugeMethodLimit = 8 KB} &ll; JVM 64 KB):
  * <ol>
  *   <li>Chunks oversized individual {@link BasicBlock}s into chained blocks while preserving atomic groups</li>
+ *   <li>Computes {@link NaturalLoops} via {@link CfgGraph} &amp; {@link DominatorTree} so fitting natural loops
+ *       stay atomic inside a single region and oversized loops cut at minimum nesting depth</li>
  *   <li>Runs exact backward CFG liveness analysis over all mutable state variables (5D Ctx,
  *       promoted scoreboard registers + masks, IR locals, ctx-save slots, fork-loop iterators,
  *       loop iteration flags, and lastResult/lastSuccess)</li>
- *   <li>Partitions RPO-ordered basic blocks into connected regions with adaptive bisection until
- *       every emitted method's exact bytecode length is {@code <= splitBudgetBytes}</li>
- *   <li>Passes unmodified parameters directly on the JVM stack (zero spill for read-only regions
- *       and standalone predicates!) and spills ONLY mutated cross-region live variables through
- *       a single compact {@code Object[]} carrier</li>
- *   <li>Preserves ADR-3 zero-cost JVM exception-table {@code SlotFlush} across outlined regions</li>
+ *   <li>Compacts each region's {@code LocalLayout} to ONLY variables read or written in that region,
+ *       eliminating {@code O(R * V_total)} zero-init prologue explosion</li>
+ *   <li>Uses a zero-boxing {@code long[] primSpill} + {@code Object[] refSpill} carrier pair (allocating
+ *       each array only when non-empty) and probes bisection sizes with {@code ClassWriter(0)} before
+ *       running {@code COMPUTE_FRAMES} once on the accepted final classfile</li>
  * </ol>
  */
 final class CfgMethodOutliner {
@@ -82,7 +86,7 @@ final class CfgMethodOutliner {
             int blockCount = lf.blocks().size();
             int exitId = lf.exitBlockId();
 
-            // Step 2: Build CFG edges & RPO ordering of reachable non-exit blocks
+            // Step 2: Build CFG edges, RPO ordering of reachable non-exit blocks, and NaturalLoops
             int[][] succs = buildSuccessors(lf, nonPropMap);
             List<Integer> rpoNonExit = computeRpoNonExit(blockCount, exitId, succs);
 
@@ -91,33 +95,45 @@ final class CfgMethodOutliner {
                 return emitSingleFallback(compiler, lf, resolver, className, entryName, entryDesc, isMacro, nonPropMap);
             }
 
-            // Step 3: Exact backward CFG liveness analysis
+            CfgGraph cfg = CfgGraph.build(lf);
+            DominatorTree dom = DominatorTree.compute(cfg);
+            NaturalLoops naturalLoops = NaturalLoops.compute(cfg, dom);
+
+            // Step 3: Exact backward CFG liveness analysis (no dead exception-handler penalties)
             StateUniverse universe = new StateUniverse(lf);
             LivenessResult liveness = analyzeLiveness(lf, universe, succs, nonPropMap);
 
-            // Step 4: Initial greedy region partitioning (or refine existing regions on retry)
-            int targetRegionEst = Math.max(250, (int) (splitBudgetBytes * 0.50));
-            List<List<Integer>> regions = partitionRpoBlocks(rpoNonExit, lf, targetRegionEst);
+            // Step 4: Loop-aware initial region partitioning
+            List<List<Integer>> regions = partitionRpoBlocksLoopAware(rpoNonExit, lf, naturalLoops, splitBudgetBytes);
 
-            // Inner refinement loop: bisect ALL oversized regions in parallel per pass (O(log maxRegion) passes)
+            // Inner refinement loop: probe sizes cheaply with ClassWriter(0), bisect oversized regions
+            // with loop-aware cut points, and run SafeClassWriter(COMPUTE_FRAMES) ONCE on the accepted final class!
             List<Integer> blocksToSplit = new ArrayList<>();
+            boolean useIndexedConstPool = false;
 
             for (int refine = 0; refine < 64; refine++) {
                 try {
-                    EmitResult res = tryEmitOutlinedClass(
+                    EmitResult probe = tryEmitOutlinedClass(
                             compiler, lf, nonPropMap, resolver, className, entryName, entryDesc,
-                            isMacro, succs, universe, liveness, regions, splitBudgetBytes);
+                            isMacro, succs, universe, liveness, regions, splitBudgetBytes,
+                            /* computeFrames */ false, useIndexedConstPool);
+
+                    if (!useIndexedConstPool
+                            && probe.pool.size() > ExprBytecodeEmitter.INDEXED_CONST_POOL_THRESHOLD) {
+                        useIndexedConstPool = true;
+                        continue;
+                    }
 
                     boolean bisectedAny = false;
                     blocksToSplit.clear();
                     for (int r = regions.size() - 1; r >= 0; r--) {
-                        int sz = res.sizes.getOrDefault("region$" + r, 0);
+                        int sz = probe.sizes.getOrDefault("region$" + r, 0);
                         if (sz <= splitBudgetBytes) continue;
                         List<Integer> bigReg = regions.get(r);
                         if (bigReg.size() > 1) {
-                            int mid = bigReg.size() >>> 1;
-                            regions.set(r, new ArrayList<>(bigReg.subList(0, mid)));
-                            regions.add(r + 1, new ArrayList<>(bigReg.subList(mid, bigReg.size())));
+                            int splitIdx = chooseLoopAwareSplitIndex(bigReg, naturalLoops);
+                            regions.set(r, new ArrayList<>(bigReg.subList(0, splitIdx)));
+                            regions.add(r + 1, new ArrayList<>(bigReg.subList(splitIdx, bigReg.size())));
                             bisectedAny = true;
                         } else {
                             int soleBlock = bigReg.get(0);
@@ -134,21 +150,40 @@ final class CfgMethodOutliner {
                     if (!blocksToSplit.isEmpty()) {
                         break;
                     }
+
+                    EmitResult finalRes = tryEmitOutlinedClass(
+                            compiler, lf, nonPropMap, resolver, className, entryName, entryDesc,
+                            isMacro, succs, universe, liveness, regions, splitBudgetBytes,
+                            /* computeFrames */ true, useIndexedConstPool);
                     return new McfBytecodeCompiler.CompiledArtifact(
                             originalLf.id(), className, entryName, isMacro,
-                            res.bytes, res.pool, originalLf, res.sizes.size(), res.sizes);
+                            finalRes.bytes, finalRes.pool, originalLf, finalRes.sizes.size(), finalRes.sizes);
                 } catch (MethodTooLargeException tooLarge) {
                     boolean bisectedAny = false;
                     blocksToSplit.clear();
-                    for (int r = regions.size() - 1; r >= 0; r--) {
-                        List<Integer> reg = regions.get(r);
+                    int targetRegion = parseRegionIndex(tooLarge.getMethodName(), regions.size());
+                    if (targetRegion >= 0) {
+                        List<Integer> reg = regions.get(targetRegion);
                         if (reg.size() > 1) {
-                            int mid = reg.size() >>> 1;
-                            regions.set(r, new ArrayList<>(reg.subList(0, mid)));
-                            regions.add(r + 1, new ArrayList<>(reg.subList(mid, reg.size())));
+                            int splitIdx = chooseLoopAwareSplitIndex(reg, naturalLoops);
+                            regions.set(targetRegion, new ArrayList<>(reg.subList(0, splitIdx)));
+                            regions.add(targetRegion + 1, new ArrayList<>(reg.subList(splitIdx, reg.size())));
                             bisectedAny = true;
                         } else if (canSplitBlock(lf.blocks().get(reg.get(0)))) {
                             blocksToSplit.add(reg.get(0));
+                        }
+                    }
+                    if (!bisectedAny && blocksToSplit.isEmpty()) {
+                        for (int r = regions.size() - 1; r >= 0; r--) {
+                            List<Integer> reg = regions.get(r);
+                            if (reg.size() > 1) {
+                                int splitIdx = chooseLoopAwareSplitIndex(reg, naturalLoops);
+                                regions.set(r, new ArrayList<>(reg.subList(0, splitIdx)));
+                                regions.add(r + 1, new ArrayList<>(reg.subList(splitIdx, reg.size())));
+                                bisectedAny = true;
+                            } else if (canSplitBlock(lf.blocks().get(reg.get(0)))) {
+                                blocksToSplit.add(reg.get(0));
+                            }
                         }
                     }
                     if (bisectedAny) continue;
@@ -167,6 +202,16 @@ final class CfgMethodOutliner {
                 + " within split budget " + splitBudgetBytes);
     }
 
+    private static int parseRegionIndex(String methodName, int regionCount) {
+        if (methodName == null || !methodName.startsWith("region$")) return -1;
+        try {
+            int idx = Integer.parseInt(methodName.substring("region$".length()));
+            return (idx >= 0 && idx < regionCount) ? idx : -1;
+        } catch (NumberFormatException ignored) {
+            return -1;
+        }
+    }
+
     private record EmitResult(byte[] bytes, ConstPool pool, Map<String, Integer> sizes) {}
 
     private static McfBytecodeCompiler.CompiledArtifact emitSingleFallback(
@@ -180,11 +225,13 @@ final class CfgMethodOutliner {
             Map<Integer, int[]> nonPropMap
     ) {
         ConstPool.Builder pool = ConstPool.builder();
+        ClassEmitState classState = new ClassEmitState(className, false);
         ClassWriter cw = new SafeClassWriter();
         cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
         cw.visitSource(lf.sourceFile(), null);
         compiler.emitLoweredMethod(cw, ACC_PUBLIC | ACC_STATIC, entryName, entryDesc, isMacro,
-                lf, pool, resolver, -1, -1, false, nonPropMap);
+                lf, pool, resolver, -1, -1, false, nonPropMap, classState);
+        compiler.emitPendingClassHelpers(cw, classState);
         cw.visitEnd();
         byte[] bytes = cw.toByteArray();
         Map<String, Integer> sizes = HiddenClassLoader.measureMethodBytecodeSizes(bytes);
@@ -205,11 +252,12 @@ final class CfgMethodOutliner {
             StateUniverse u,
             LivenessResult liveness,
             List<List<Integer>> regions,
-            int splitBudgetBytes
+            int splitBudgetBytes,
+            boolean computeFrames,
+            boolean useIndexedConstPool
     ) {
         RuntimeAbiSpec abi = compiler.abi();
         int blockCount = lf.blocks().size();
-        int exitId = lf.exitBlockId();
 
         int[] blockToRegion = new int[blockCount];
         Arrays.fill(blockToRegion, -1);
@@ -219,23 +267,28 @@ final class CfgMethodOutliner {
             }
         }
 
-        // Compute external entry blocks per region and inter-region spill variables
+        // Compute per-region reads, mayDefs, exact used-var set, external entry blocks, and spill set
         List<List<Integer>> regionEntries = new ArrayList<>(regions.size());
         List<BitSet> regionMayDefs = new ArrayList<>(regions.size());
+        List<BitSet> regionUsedVarsList = new ArrayList<>(regions.size());
         List<BitSet> regionLiveIns = new ArrayList<>(regions.size());
         BitSet allMayDef = new BitSet(u.numVars);
         for (int r = 0; r < regions.size(); r++) {
             BitSet md = new BitSet(u.numVars);
+            BitSet used = new BitSet(u.numVars);
             for (int b : regions.get(r)) {
                 md.or(liveness.mayDef[b]);
+                used.or(liveness.allReads[b]);
+                used.or(liveness.mayDef[b]);
             }
             regionMayDefs.add(md);
+            regionUsedVarsList.add(used);
             allMayDef.or(md);
             regionEntries.add(new ArrayList<>());
             regionLiveIns.add(new BitSet(u.numVars));
         }
 
-        // Collect all external entry blocks for each region
+        // Collect all external entry blocks for each region and cross-region live mutated variables
         List<Set<Integer>> entrySets = new ArrayList<>(regions.size());
         for (int r = 0; r < regions.size(); r++) entrySets.add(new LinkedHashSet<>());
         if (blockToRegion[0] >= 0) {
@@ -258,14 +311,14 @@ final class CfgMethodOutliner {
                 }
             }
         }
-        // If promoted slots exist and any region modifies dirtyMask/promoted, ensure dirtyMask + promoted are in spillSet
-        // so exitBlock and exception-table SlotFlush always see consistent state!
+        // Guarantee dirtyMask + every mutated promoted slot lives in primSpill so exitBlock flushes cleanly
         boolean hasPromoted = !lf.promotedSlots().isEmpty();
         if (hasPromoted && allMayDef.get(u.dirtyMaskVar)) {
             spillSet.set(u.dirtyMaskVar);
-            spillSet.set(u.presentMaskVar);
             for (int p = 0; p < lf.promotedSlots().size(); p++) {
-                spillSet.set(u.promotedVar(p));
+                if (allMayDef.get(u.promotedVar(p))) {
+                    spillSet.set(u.promotedVar(p));
+                }
             }
         }
 
@@ -277,64 +330,114 @@ final class CfgMethodOutliner {
             for (int e : entries) {
                 li.or(liveness.liveIn[e]);
             }
-            // Whenever emitRegionMethod installs a promoted-slot exception handler, unpack dirtyMask
-            // AND every promoted slot this region may def BEFORE tryStart so catchLbl never overwrites
-            // prior live dirty spill slots with zero-initialized locals on an early exception!
-            if (hasPromoted && regionMayDefs.get(r).get(u.dirtyMaskVar)
-                    && regionHasExternalCallOrAction(lf, regions.get(r))) {
-                li.set(u.dirtyMaskVar);
-                for (int p = 0; p < lf.promotedSlots().size(); p++) {
-                    int pv = u.promotedVar(p);
-                    if (regionMayDefs.get(r).get(pv)) {
-                        li.set(pv);
-                    }
-                }
-            }
+            // Only unpack live-in spilled variables actually read or written in region$r;
+            // pass-through live variables remain untouched in primSpill/refSpill without local slots!
             li.and(spillSet);
+            li.and(regionUsedVarsList.get(r));
             regionLiveIns.set(r, li);
         }
 
-        // Assign dense spill indices 0..spillCount-1
-        int[] varToSpillIdx = new int[u.numVars];
-        Arrays.fill(varToSpillIdx, -1);
-        List<Integer> spillVarList = new ArrayList<>();
+        // Partition spilled variables into zero-boxing long[] primSpill and Object[] refSpill
+        int[] varToPrimSpillIdx = new int[u.numVars];
+        int[] varToRefSpillIdx = new int[u.numVars];
+        Arrays.fill(varToPrimSpillIdx, -1);
+        Arrays.fill(varToRefSpillIdx, -1);
+        List<Integer> primSpillVars = new ArrayList<>();
+        List<Integer> refSpillVars = new ArrayList<>();
         for (int v = spillSet.nextSetBit(0); v >= 0; v = spillSet.nextSetBit(v + 1)) {
-            varToSpillIdx[v] = spillVarList.size();
-            spillVarList.add(v);
+            if (u.vars.get(v).jvmKind == JvmKind.OBJECT) {
+                varToRefSpillIdx[v] = refSpillVars.size();
+                refSpillVars.add(v);
+            } else {
+                varToPrimSpillIdx[v] = primSpillVars.size();
+                primSpillVars.add(v);
+            }
         }
-        int spillCount = spillVarList.size();
+        int primSpillCount = primSpillVars.size();
+        int refSpillCount = refSpillVars.size();
 
-        // Region helper descriptor: (standard params..., [Object[] spill,] int entryBlock) -> int nextBlockId
+        // Region helper descriptor: (standard params..., [long[] primSpill,] [Object[] refSpill,] int entryBlock) -> int
         String paramPrefix = entryDesc.substring(0, entryDesc.length() - 2); // strip ")V"
-        String regionDesc = spillCount > 0
-                ? paramPrefix + "[Ljava/lang/Object;I)I"
-                : paramPrefix + "I)I";
+        StringBuilder descSb = new StringBuilder(paramPrefix);
+        if (primSpillCount > 0) descSb.append("[J");
+        if (refSpillCount > 0) descSb.append("[Ljava/lang/Object;");
+        descSb.append("I)I");
+        String regionDesc = descSb.toString();
 
         ConstPool.Builder pool = ConstPool.builder();
         int paramNamesConstId = pool.add(lf.params().stream().map(MacroParamSchema::name).toList());
+        ClassEmitState classState = new ClassEmitState(className, useIndexedConstPool);
 
-        ClassWriter cw = new SafeClassWriter();
+        ClassWriter cw = computeFrames ? new SafeClassWriter() : new SafeClassWriter(0);
         cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
         cw.visitSource(lf.sourceFile(), null);
 
-        // Emit each region helper method
+        // Emit each region helper method with compacted region-local LocalLayout
         for (int r = 0; r < regions.size(); r++) {
             emitRegionMethod(
-                    cw, compiler, lf, nonPropMap, resolver, pool, paramNamesConstId,
+                    cw, compiler, lf, nonPropMap, resolver, pool, paramNamesConstId, classState,
                     "region$" + r, regionDesc, isMacro,
-                    regions.get(r), regionEntries.get(r), regionLiveIns.get(r), regionMayDefs.get(r),
-                    succs, blockToRegion, r, u, liveness, varToSpillIdx, spillCount);
+                    regions.get(r), regionEntries.get(r), regionLiveIns.get(r),
+                    regionMayDefs.get(r), regionUsedVarsList.get(r),
+                    succs, blockToRegion, r, u, liveness,
+                    varToPrimSpillIdx, varToRefSpillIdx, primSpillCount, refSpillCount);
         }
 
-        // Emit entry dispatcher (with hierarchical sub-dispatchers & dedicated promoted-slot flush helper)
+        // Emit entry dispatcher (with hierarchical sub-dispatchers & zero-boxing promoted-slot flush helper)
         emitOutlinedDispatcher(
-                cw, compiler, lf, pool, className, entryName, entryDesc, regionDesc, isMacro,
-                regions, regionEntries, u, varToSpillIdx, spillVarList, spillCount, splitBudgetBytes);
+                cw, compiler, lf, pool, classState, className, entryName, entryDesc, regionDesc, isMacro,
+                regions, regionEntries, u, varToPrimSpillIdx, varToRefSpillIdx,
+                primSpillVars, refSpillVars, splitBudgetBytes);
 
+        compiler.emitPendingClassHelpers(cw, classState);
         cw.visitEnd();
         byte[] bytes = cw.toByteArray();
         Map<String, Integer> sizes = HiddenClassLoader.measureMethodBytecodeSizes(bytes);
         return new EmitResult(bytes, pool.build(), sizes);
+    }
+
+    private static McfBytecodeCompiler.LocalLayout buildRegionLocalLayout(
+            boolean isMacro, LoweredFunction lf, int layoutExtraSlots, StateUniverse u, BitSet regionUsedVars
+    ) {
+        boolean needLastSuccess = regionUsedVars.get(u.lastSuccess);
+        boolean needLastResult = regionUsedVars.get(u.lastResult);
+        boolean needDirtyMask = regionUsedVars.get(u.dirtyMaskVar);
+        boolean needPresentMask = regionUsedVars.get(u.presentMaskVar);
+        boolean[] needPromoted = new boolean[lf.promotedSlots().size()];
+        for (int p = 0; p < needPromoted.length; p++) {
+            needPromoted[p] = regionUsedVars.get(u.promotedVar(p));
+        }
+        Set<Integer> needIrLocals = new HashSet<>();
+        for (var e : u.irLocalToVar.entrySet()) {
+            if (regionUsedVars.get(e.getValue())) {
+                needIrLocals.add(e.getKey());
+            }
+        }
+        boolean[] needCtxSave = new boolean[lf.ctxSaveSlotCount()];
+        for (int s = 0; s < needCtxSave.length; s++) {
+            for (int f = 0; f < 8; f++) {
+                if (regionUsedVars.get(u.ctxSaveVar(s, f))) {
+                    needCtxSave[s] = true;
+                    break;
+                }
+            }
+        }
+        boolean[] needFork = new boolean[lf.forkLoopCount()];
+        for (int f = 0; f < needFork.length; f++) {
+            if (regionUsedVars.get(u.forkListVar(f))
+                    || regionUsedVars.get(u.forkIdxVar(f))
+                    || regionUsedVars.get(u.forkSizeVar(f))) {
+                needFork[f] = true;
+            }
+        }
+        boolean[] needLoopFlag = new boolean[lf.loopCount()];
+        for (int l = 0; l < needLoopFlag.length; l++) {
+            needLoopFlag[l] = regionUsedVars.get(u.loopFlagVar(l));
+        }
+        return McfBytecodeCompiler.LocalLayout.compactedForRegion(
+                isMacro, lf, layoutExtraSlots,
+                needLastSuccess, needLastResult, needDirtyMask, needPresentMask,
+                needPromoted, needIrLocals, needCtxSave, needFork, needLoopFlag);
     }
 
     private static void emitRegionMethod(
@@ -345,6 +448,7 @@ final class CfgMethodOutliner {
             CallSiteResolver resolver,
             ConstPool.Builder pool,
             int paramNamesConstId,
+            ClassEmitState classState,
             String methodName,
             String regionDesc,
             boolean isMacro,
@@ -352,31 +456,36 @@ final class CfgMethodOutliner {
             List<Integer> entryBlocks,
             BitSet liveInSpilled,
             BitSet regionMayDef,
+            BitSet regionUsedVars,
             int[][] succs,
             int[] blockToRegion,
             int regionIdx,
             StateUniverse u,
             LivenessResult liveness,
-            int[] varToSpillIdx,
-            int spillCount
+            int[] varToPrimSpillIdx,
+            int[] varToRefSpillIdx,
+            int primSpillCount,
+            int refSpillCount
     ) {
         MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, methodName, regionDesc, null, null);
         mv.visitCode();
 
-        int extraParamsStart = isMacro ? (McfBytecodeCompiler.L_MACRO + 1) : (McfBytecodeCompiler.L_FLAGS + 1);
-        int spillLocal = spillCount > 0 ? extraParamsStart : -1;
-        int entryBlockLocal = spillCount > 0 ? extraParamsStart + 1 : extraParamsStart;
-        int layoutExtraSlots = spillCount > 0 ? 2 : 1;
+        int extraSlot = isMacro ? (McfBytecodeCompiler.L_MACRO + 1) : (McfBytecodeCompiler.L_FLAGS + 1);
+        int primSpillLocal = primSpillCount > 0 ? extraSlot++ : -1;
+        int refSpillLocal = refSpillCount > 0 ? extraSlot++ : -1;
+        int entryBlockLocal = extraSlot++;
+        int layoutExtraSlots = (primSpillCount > 0 ? 1 : 0) + (refSpillCount > 0 ? 1 : 0) + 1;
 
-        McfBytecodeCompiler.LocalLayout layout = new McfBytecodeCompiler.LocalLayout(isMacro, lf, -1, layoutExtraSlots);
+        McfBytecodeCompiler.LocalLayout layout = buildRegionLocalLayout(isMacro, lf, layoutExtraSlots, u, regionUsedVars);
 
-        // Pre-initialize all non-parameter local slots for deterministic COMPUTE_FRAMES stackmaps
+        // Zero-initialize ONLY the compacted region-local slots for deterministic COMPUTE_FRAMES stackmaps
         compiler.emitLocalZeroInits(mv, lf, layout, -1);
 
-        // Unpack live-in spilled variables into native unboxed JVM local registers
-        if (spillCount > 0) {
+        // Unpack live-in spilled variables actually used in this region into native unboxed JVM local registers
+        if (primSpillCount > 0 || refSpillCount > 0) {
             for (int v = liveInSpilled.nextSetBit(0); v >= 0; v = liveInSpilled.nextSetBit(v + 1)) {
-                emitUnpackVar(mv, compiler.abi(), u, layout, spillLocal, v, varToSpillIdx[v]);
+                emitUnpackVar(mv, compiler.abi(), u, layout, primSpillLocal, refSpillLocal,
+                        v, varToPrimSpillIdx[v], varToRefSpillIdx[v]);
             }
         }
 
@@ -413,7 +522,7 @@ final class CfgMethodOutliner {
 
         McfBytecodeCompiler.MethodEmitCtx emitCtx = new McfBytecodeCompiler.MethodEmitCtx(
                 mv, compiler.abi(), lf, layout, pool, resolver, blockLabels, isMacro,
-                paramNamesConstId, -1, false, nonPropMap);
+                paramNamesConstId, -1, false, nonPropMap, classState);
 
         int[] lastEmittedLine = new int[]{-1};
         for (int bi = 0; bi < regionBlocks.size(); bi++) {
@@ -423,10 +532,10 @@ final class CfgMethodOutliner {
             compiler.emitBlockInstructions(emitCtx, lf.blocks().get(blockId), nextBlockId, lastEmittedLine);
         }
 
-        // Emit per-external-target exit stubs: pack modified live-out vars into spill, then IRETURN targetBlockId!
+        // Emit per-external-target exit stubs: pack modified live-out vars into primSpill/refSpill, then IRETURN targetBlockId!
         for (int ext : externalTargets) {
             mv.visitLabel(blockLabels[ext]);
-            if (spillCount > 0) {
+            if (primSpillCount > 0 || refSpillCount > 0) {
                 BitSet toPack = (BitSet) liveness.liveIn[ext].clone();
                 if (ext == lf.exitBlockId() && !lf.promotedSlots().isEmpty()) {
                     toPack.set(u.dirtyMaskVar);
@@ -436,9 +545,10 @@ final class CfgMethodOutliner {
                 }
                 toPack.and(regionMayDef);
                 for (int v = toPack.nextSetBit(0); v >= 0; v = toPack.nextSetBit(v + 1)) {
-                    int sIdx = varToSpillIdx[v];
-                    if (sIdx >= 0) {
-                        emitPackVar(mv, u, layout, spillLocal, v, sIdx);
+                    int pIdx = varToPrimSpillIdx[v];
+                    int rIdx = varToRefSpillIdx[v];
+                    if (pIdx >= 0 || rIdx >= 0) {
+                        emitPackVar(mv, u, layout, primSpillLocal, refSpillLocal, v, pIdx, rIdx);
                     }
                 }
             }
@@ -455,6 +565,7 @@ final class CfgMethodOutliner {
             McfBytecodeCompiler compiler,
             LoweredFunction lf,
             ConstPool.Builder pool,
+            ClassEmitState classState,
             String className,
             String entryName,
             String entryDesc,
@@ -463,13 +574,16 @@ final class CfgMethodOutliner {
             List<List<Integer>> regions,
             List<List<Integer>> regionEntries,
             StateUniverse u,
-            int[] varToSpillIdx,
-            List<Integer> spillVarList,
-            int spillCount,
+            int[] varToPrimSpillIdx,
+            int[] varToRefSpillIdx,
+            List<Integer> primSpillVars,
+            List<Integer> refSpillVars,
             int splitBudgetBytes
     ) {
         RuntimeAbiSpec abi = compiler.abi();
         int exitId = lf.exitBlockId();
+        int primSpillCount = primSpillVars.size();
+        int refSpillCount = refSpillVars.size();
 
         // Flatten sorted (entryBlockId -> regionIdx) dispatch table
         List<int[]> dispatchPairs = new ArrayList<>();
@@ -480,15 +594,15 @@ final class CfgMethodOutliner {
         }
         dispatchPairs.sort((a, b) -> Integer.compare(a[0], b[0]));
 
-        boolean needsExitFlush = !lf.promotedSlots().isEmpty() && spillCount > 0
-                && varToSpillIdx[u.dirtyMaskVar] >= 0;
-        String flushHelperDesc = "(" + abi.levelDesc() + "[Ljava/lang/Object;)V";
+        boolean needsExitFlush = !lf.promotedSlots().isEmpty() && primSpillCount > 0
+                && varToPrimSpillIdx[u.dirtyMaskVar] >= 0;
+        String flushHelperDesc = "(" + abi.levelDesc() + "[J)V";
         if (needsExitFlush) {
-            emitPromotedFlushHelper(cw, abi, lf, pool, u, flushHelperDesc, varToSpillIdx);
+            emitPromotedFlushHelper(cw, abi, lf, pool, classState, u, flushHelperDesc, varToPrimSpillIdx);
         }
 
         // Dynamically scale max inline switch cases to splitBudgetBytes so even the dispatcher stays <= splitBudgetBytes!
-        int maxCasesPerDispatcher = Math.max(8, Math.min(80, (splitBudgetBytes - 300 - spillCount * 14) / 36));
+        int maxCasesPerDispatcher = Math.max(8, Math.min(80, (splitBudgetBytes - 260) / 38));
         List<int[]> subRanges = new ArrayList<>();
         List<String> subNames = new ArrayList<>();
         if (dispatchPairs.size() > maxCasesPerDispatcher) {
@@ -497,7 +611,8 @@ final class CfgMethodOutliner {
                 int end = Math.min(dispatchPairs.size(), i + maxCasesPerDispatcher);
                 List<int[]> slice = dispatchPairs.subList(i, end);
                 String subName = "disp$" + (subIdx++);
-                emitSubDispatcher(cw, className, subName, regionDesc, isMacro, spillCount > 0, exitId, slice);
+                emitSubDispatcher(cw, className, subName, regionDesc, isMacro,
+                        primSpillCount > 0, refSpillCount > 0, exitId, slice);
                 subNames.add(subName);
                 subRanges.add(new int[]{slice.get(0)[0], slice.get(slice.size() - 1)[0]});
             }
@@ -507,18 +622,26 @@ final class CfgMethodOutliner {
         mv.visitCode();
 
         int nextLocal = isMacro ? (McfBytecodeCompiler.L_MACRO + 1) : (McfBytecodeCompiler.L_FLAGS + 1);
-        int spillLocal = spillCount > 0 ? nextLocal++ : -1;
+        int primSpillLocal = primSpillCount > 0 ? nextLocal++ : -1;
+        int refSpillLocal = refSpillCount > 0 ? nextLocal++ : -1;
         int nextBlockLocal = nextLocal++;
 
-        // Initialize spill array (entry Ctx values + zero-boxed primitives)
-        if (spillCount > 0) {
-            ExprBytecodeEmitter.pushInt(mv, spillCount);
+        // Allocate zero-boxing spill arrays ONLY if non-empty; initialize ONLY spilled entry Ctx slots!
+        // (Non-Ctx primitives default to 0L == 0/0L/0.0f/0.0d and non-Ctx refs default to null.)
+        if (primSpillCount > 0) {
+            ExprBytecodeEmitter.pushInt(mv, primSpillCount);
+            mv.visitIntInsn(NEWARRAY, T_LONG);
+            mv.visitVarInsn(ASTORE, primSpillLocal);
+            for (int idx = 0; idx < primSpillVars.size(); idx++) {
+                emitInitEntryCtxPrimSpill(mv, u, primSpillLocal, primSpillVars.get(idx), idx);
+            }
+        }
+        if (refSpillCount > 0) {
+            ExprBytecodeEmitter.pushInt(mv, refSpillCount);
             mv.visitTypeInsn(ANEWARRAY, "java/lang/Object");
-            mv.visitVarInsn(ASTORE, spillLocal);
-
-            for (int idx = 0; idx < spillVarList.size(); idx++) {
-                int v = spillVarList.get(idx);
-                emitInitSpillSlot(mv, u, spillLocal, v, idx);
+            mv.visitVarInsn(ASTORE, refSpillLocal);
+            for (int idx = 0; idx < refSpillVars.size(); idx++) {
+                emitInitEntryCtxRefSpill(mv, u, refSpillLocal, refSpillVars.get(idx), idx);
             }
         }
 
@@ -534,18 +657,20 @@ final class CfgMethodOutliner {
         mv.visitJumpInsn(IF_ICMPEQ, exitLbl);
 
         if (subNames.isEmpty()) {
-            emitInlineDispatchSwitch(mv, className, regionDesc, isMacro, spillLocal, nextBlockLocal, exitLbl, dispatchPairs);
+            emitInlineDispatchSwitch(mv, className, regionDesc, isMacro,
+                    primSpillLocal, refSpillLocal, nextBlockLocal, exitLbl, dispatchPairs);
         } else {
-            emitBinarySubDispatch(mv, className, regionDesc, isMacro, spillLocal, nextBlockLocal,
+            emitBinarySubDispatch(mv, className, regionDesc, isMacro,
+                    primSpillLocal, refSpillLocal, nextBlockLocal,
                     subNames, subRanges, 0, subNames.size() - 1, exitLbl);
         }
         mv.visitJumpInsn(GOTO, loopHead);
 
-        // Normal exit: flush all dirty promoted slots from spill via shared helper!
+        // Normal exit: flush all dirty promoted slots from primSpill via shared helper!
         mv.visitLabel(exitLbl);
         if (needsExitFlush) {
             mv.visitVarInsn(ALOAD, McfBytecodeCompiler.L_LEVEL);
-            mv.visitVarInsn(ALOAD, spillLocal);
+            mv.visitVarInsn(ALOAD, primSpillLocal);
             mv.visitMethodInsn(INVOKESTATIC, className, "flush$promoted", flushHelperDesc, false);
         }
         mv.visitInsn(RETURN);
@@ -556,17 +681,15 @@ final class CfgMethodOutliner {
 
     private static void emitPromotedFlushHelper(
             ClassWriter cw, RuntimeAbiSpec abi, LoweredFunction lf, ConstPool.Builder pool,
-            StateUniverse u, String flushHelperDesc, int[] varToSpillIdx
+            ClassEmitState classState, StateUniverse u, String flushHelperDesc, int[] varToPrimSpillIdx
     ) {
         MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, "flush$promoted", flushHelperDesc, null, null);
         mv.visitCode();
-        // local 0 = Level, local 1 = Object[] spill, local 2..3 = long dirtyMask
-        int dmIdx = varToSpillIdx[u.dirtyMaskVar];
+        // local 0 = Level, local 1 = long[] primSpill, local 2..3 = long dirtyMask
+        int dmIdx = varToPrimSpillIdx[u.dirtyMaskVar];
         mv.visitVarInsn(ALOAD, 1);
         ExprBytecodeEmitter.pushInt(mv, dmIdx);
-        mv.visitInsn(AALOAD);
-        mv.visitTypeInsn(CHECKCAST, "java/lang/Long");
-        mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Long", "longValue", "()J", false);
+        mv.visitInsn(LALOAD);
         mv.visitVarInsn(LSTORE, 2);
 
         Label allClean = new Label();
@@ -576,7 +699,7 @@ final class CfgMethodOutliner {
         mv.visitJumpInsn(IFEQ, allClean);
 
         for (int p = 0; p < lf.promotedSlots().size(); p++) {
-            int pIdx = varToSpillIdx[u.promotedVar(p)];
+            int pIdx = varToPrimSpillIdx[u.promotedVar(p)];
             if (pIdx < 0) continue;
             var ps = lf.promotedSlots().get(p);
             long bit = 1L << p;
@@ -589,13 +712,12 @@ final class CfgMethodOutliner {
             mv.visitJumpInsn(IFEQ, skip);
 
             mv.visitVarInsn(ALOAD, 0);
-            ExprBytecodeEmitter.emitConstDynamic(mv, pool.add(ps.holderName()), "Ljava/lang/String;");
-            ExprBytecodeEmitter.emitConstDynamic(mv, pool.add(ps.objective()), "Ljava/lang/String;");
+            ExprBytecodeEmitter.emitStringConst(mv, pool, classState, ps.holderName());
+            ExprBytecodeEmitter.emitStringConst(mv, pool, classState, ps.objective());
             mv.visitVarInsn(ALOAD, 1);
             ExprBytecodeEmitter.pushInt(mv, pIdx);
-            mv.visitInsn(AALOAD);
-            mv.visitTypeInsn(CHECKCAST, "java/lang/Integer");
-            mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Integer", "intValue", "()I", false);
+            mv.visitInsn(LALOAD);
+            mv.visitInsn(L2I);
             RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.SET_NAMED_SCORE);
 
             mv.visitLabel(skip);
@@ -608,13 +730,14 @@ final class CfgMethodOutliner {
 
     private static void emitSubDispatcher(
             ClassWriter cw, String className, String subName, String regionDesc,
-            boolean isMacro, boolean hasSpill, int exitId, List<int[]> slice
+            boolean isMacro, boolean hasPrimSpill, boolean hasRefSpill, int exitId, List<int[]> slice
     ) {
         MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, subName, regionDesc, null, null);
         mv.visitCode();
-        int extraStart = isMacro ? (McfBytecodeCompiler.L_MACRO + 1) : (McfBytecodeCompiler.L_FLAGS + 1);
-        int spillLocal = hasSpill ? extraStart : -1;
-        int blockLocal = hasSpill ? extraStart + 1 : extraStart;
+        int extraSlot = isMacro ? (McfBytecodeCompiler.L_MACRO + 1) : (McfBytecodeCompiler.L_FLAGS + 1);
+        int primSpillLocal = hasPrimSpill ? extraSlot++ : -1;
+        int refSpillLocal = hasRefSpill ? extraSlot++ : -1;
+        int blockLocal = extraSlot;
 
         Label defLbl = new Label();
         int[] keys = new int[slice.size()];
@@ -627,7 +750,7 @@ final class CfgMethodOutliner {
         mv.visitLookupSwitchInsn(defLbl, keys, lbls);
         for (int i = 0; i < slice.size(); i++) {
             mv.visitLabel(lbls[i]);
-            pushRegionArgs(mv, isMacro, spillLocal, blockLocal);
+            pushRegionArgs(mv, isMacro, primSpillLocal, refSpillLocal, blockLocal);
             mv.visitMethodInsn(INVOKESTATIC, className, "region$" + slice.get(i)[1], regionDesc, false);
             mv.visitInsn(IRETURN);
         }
@@ -640,7 +763,7 @@ final class CfgMethodOutliner {
 
     private static void emitInlineDispatchSwitch(
             MethodVisitor mv, String className, String regionDesc, boolean isMacro,
-            int spillLocal, int nextBlockLocal, Label exitLbl, List<int[]> dispatchPairs
+            int primSpillLocal, int refSpillLocal, int nextBlockLocal, Label exitLbl, List<int[]> dispatchPairs
     ) {
         int[] keys = new int[dispatchPairs.size()];
         Label[] lbls = new Label[dispatchPairs.size()];
@@ -653,7 +776,7 @@ final class CfgMethodOutliner {
         mv.visitLookupSwitchInsn(exitLbl, keys, lbls);
         for (int i = 0; i < dispatchPairs.size(); i++) {
             mv.visitLabel(lbls[i]);
-            pushRegionArgs(mv, isMacro, spillLocal, nextBlockLocal);
+            pushRegionArgs(mv, isMacro, primSpillLocal, refSpillLocal, nextBlockLocal);
             mv.visitMethodInsn(INVOKESTATIC, className, "region$" + dispatchPairs.get(i)[1], regionDesc, false);
             mv.visitVarInsn(ISTORE, nextBlockLocal);
             mv.visitJumpInsn(GOTO, afterSwitch);
@@ -663,7 +786,7 @@ final class CfgMethodOutliner {
 
     private static void emitBinarySubDispatch(
             MethodVisitor mv, String className, String regionDesc, boolean isMacro,
-            int spillLocal, int nextBlockLocal,
+            int primSpillLocal, int refSpillLocal, int nextBlockLocal,
             List<String> subNames, List<int[]> subRanges,
             int lo, int hi, Label exitLbl
     ) {
@@ -672,7 +795,7 @@ final class CfgMethodOutliner {
             return;
         }
         if (lo == hi) {
-            pushRegionArgs(mv, isMacro, spillLocal, nextBlockLocal);
+            pushRegionArgs(mv, isMacro, primSpillLocal, refSpillLocal, nextBlockLocal);
             mv.visitMethodInsn(INVOKESTATIC, className, subNames.get(lo), regionDesc, false);
             mv.visitVarInsn(ISTORE, nextBlockLocal);
             return;
@@ -684,104 +807,163 @@ final class CfgMethodOutliner {
         mv.visitVarInsn(ILOAD, nextBlockLocal);
         ExprBytecodeEmitter.pushInt(mv, splitKey);
         mv.visitJumpInsn(IF_ICMPGT, rightLbl);
-        emitBinarySubDispatch(mv, className, regionDesc, isMacro, spillLocal, nextBlockLocal,
+        emitBinarySubDispatch(mv, className, regionDesc, isMacro, primSpillLocal, refSpillLocal, nextBlockLocal,
                 subNames, subRanges, lo, mid, exitLbl);
         mv.visitJumpInsn(GOTO, doneLbl);
         mv.visitLabel(rightLbl);
-        emitBinarySubDispatch(mv, className, regionDesc, isMacro, spillLocal, nextBlockLocal,
+        emitBinarySubDispatch(mv, className, regionDesc, isMacro, primSpillLocal, refSpillLocal, nextBlockLocal,
                 subNames, subRanges, mid + 1, hi, exitLbl);
         mv.visitLabel(doneLbl);
     }
 
-    private static void pushRegionArgs(MethodVisitor mv, boolean isMacro, int spillLocal, int blockLocal) {
+    private static void pushRegionArgs(
+            MethodVisitor mv, boolean isMacro, int primSpillLocal, int refSpillLocal, int blockLocal
+    ) {
         McfBytecodeCompiler.pushMethodParams(mv, isMacro);
-        if (spillLocal >= 0) mv.visitVarInsn(ALOAD, spillLocal);
+        if (primSpillLocal >= 0) mv.visitVarInsn(ALOAD, primSpillLocal);
+        if (refSpillLocal >= 0) mv.visitVarInsn(ALOAD, refSpillLocal);
         mv.visitVarInsn(ILOAD, blockLocal);
     }
 
-    // ---- Spill Slot Init / Pack / Unpack ----
+    // ---- Zero-Boxing Spill Slot Init / Pack / Unpack ----
 
-    private static void emitInitSpillSlot(MethodVisitor mv, StateUniverse u, int spillLocal, int v, int sIdx) {
+    private static void emitInitEntryCtxPrimSpill(
+            MethodVisitor mv, StateUniverse u, int primSpillLocal, int v, int pIdx
+    ) {
         VarDesc vd = u.vars.get(v);
-        mv.visitVarInsn(ALOAD, spillLocal);
-        ExprBytecodeEmitter.pushInt(mv, sIdx);
         switch (vd.kind) {
-            case CTX_EXEC -> mv.visitVarInsn(ALOAD, McfBytecodeCompiler.L_EXECUTOR);
-            case CTX_X -> { mv.visitVarInsn(DLOAD, McfBytecodeCompiler.L_X); boxDouble(mv); }
-            case CTX_Y -> { mv.visitVarInsn(DLOAD, McfBytecodeCompiler.L_Y); boxDouble(mv); }
-            case CTX_Z -> { mv.visitVarInsn(DLOAD, McfBytecodeCompiler.L_Z); boxDouble(mv); }
-            case CTX_YAW -> { mv.visitVarInsn(FLOAD, McfBytecodeCompiler.L_YAW); boxFloat(mv); }
-            case CTX_PITCH -> { mv.visitVarInsn(FLOAD, McfBytecodeCompiler.L_PITCH); boxFloat(mv); }
-            case CTX_FLAGS -> { mv.visitVarInsn(ILOAD, McfBytecodeCompiler.L_FLAGS); boxInt(mv); }
-            case CTX_DIM -> mv.visitVarInsn(ALOAD, McfBytecodeCompiler.L_LEVEL);
+            case CTX_X -> {
+                mv.visitVarInsn(ALOAD, primSpillLocal);
+                ExprBytecodeEmitter.pushInt(mv, pIdx);
+                mv.visitVarInsn(DLOAD, McfBytecodeCompiler.L_X);
+                mv.visitMethodInsn(INVOKESTATIC, "java/lang/Double", "doubleToRawLongBits", "(D)J", false);
+                mv.visitInsn(LASTORE);
+            }
+            case CTX_Y -> {
+                mv.visitVarInsn(ALOAD, primSpillLocal);
+                ExprBytecodeEmitter.pushInt(mv, pIdx);
+                mv.visitVarInsn(DLOAD, McfBytecodeCompiler.L_Y);
+                mv.visitMethodInsn(INVOKESTATIC, "java/lang/Double", "doubleToRawLongBits", "(D)J", false);
+                mv.visitInsn(LASTORE);
+            }
+            case CTX_Z -> {
+                mv.visitVarInsn(ALOAD, primSpillLocal);
+                ExprBytecodeEmitter.pushInt(mv, pIdx);
+                mv.visitVarInsn(DLOAD, McfBytecodeCompiler.L_Z);
+                mv.visitMethodInsn(INVOKESTATIC, "java/lang/Double", "doubleToRawLongBits", "(D)J", false);
+                mv.visitInsn(LASTORE);
+            }
+            case CTX_YAW -> {
+                mv.visitVarInsn(ALOAD, primSpillLocal);
+                ExprBytecodeEmitter.pushInt(mv, pIdx);
+                mv.visitVarInsn(FLOAD, McfBytecodeCompiler.L_YAW);
+                mv.visitMethodInsn(INVOKESTATIC, "java/lang/Float", "floatToRawIntBits", "(F)I", false);
+                mv.visitInsn(I2L);
+                mv.visitInsn(LASTORE);
+            }
+            case CTX_PITCH -> {
+                mv.visitVarInsn(ALOAD, primSpillLocal);
+                ExprBytecodeEmitter.pushInt(mv, pIdx);
+                mv.visitVarInsn(FLOAD, McfBytecodeCompiler.L_PITCH);
+                mv.visitMethodInsn(INVOKESTATIC, "java/lang/Float", "floatToRawIntBits", "(F)I", false);
+                mv.visitInsn(I2L);
+                mv.visitInsn(LASTORE);
+            }
+            case CTX_FLAGS -> {
+                mv.visitVarInsn(ALOAD, primSpillLocal);
+                ExprBytecodeEmitter.pushInt(mv, pIdx);
+                mv.visitVarInsn(ILOAD, McfBytecodeCompiler.L_FLAGS);
+                mv.visitInsn(I2L);
+                mv.visitInsn(LASTORE);
+            }
             default -> {
-                switch (vd.jvmKind) {
-                    case INT -> { mv.visitInsn(ICONST_0); boxInt(mv); }
-                    case LONG -> { mv.visitInsn(LCONST_0); boxLong(mv); }
-                    case DOUBLE -> { mv.visitInsn(DCONST_0); boxDouble(mv); }
-                    case FLOAT -> { mv.visitInsn(FCONST_0); boxFloat(mv); }
-                    case OBJECT -> mv.visitInsn(ACONST_NULL);
-                }
+                // Non-Ctx primitive spill slots are already zero-initialized to 0L (0 / 0L / 0.0f / 0.0d)
             }
         }
-        mv.visitInsn(AASTORE);
+    }
+
+    private static void emitInitEntryCtxRefSpill(
+            MethodVisitor mv, StateUniverse u, int refSpillLocal, int v, int rIdx
+    ) {
+        VarDesc vd = u.vars.get(v);
+        if (vd.kind == VarKind.CTX_EXEC) {
+            mv.visitVarInsn(ALOAD, refSpillLocal);
+            ExprBytecodeEmitter.pushInt(mv, rIdx);
+            mv.visitVarInsn(ALOAD, McfBytecodeCompiler.L_EXECUTOR);
+            mv.visitInsn(AASTORE);
+        } else if (vd.kind == VarKind.CTX_DIM) {
+            mv.visitVarInsn(ALOAD, refSpillLocal);
+            ExprBytecodeEmitter.pushInt(mv, rIdx);
+            mv.visitVarInsn(ALOAD, McfBytecodeCompiler.L_LEVEL);
+            mv.visitInsn(AASTORE);
+        }
     }
 
     private static void emitPackVar(
             MethodVisitor mv, StateUniverse u, McfBytecodeCompiler.LocalLayout layout,
-            int spillLocal, int v, int sIdx
+            int primSpillLocal, int refSpillLocal, int v, int primIdx, int refIdx
     ) {
         VarDesc vd = u.vars.get(v);
         int jvmSlot = resolveJvmSlot(u, layout, vd);
-        mv.visitVarInsn(ALOAD, spillLocal);
-        ExprBytecodeEmitter.pushInt(mv, sIdx);
-        switch (vd.jvmKind) {
-            case INT -> { mv.visitVarInsn(ILOAD, jvmSlot); boxInt(mv); }
-            case LONG -> { mv.visitVarInsn(LLOAD, jvmSlot); boxLong(mv); }
-            case DOUBLE -> { mv.visitVarInsn(DLOAD, jvmSlot); boxDouble(mv); }
-            case FLOAT -> { mv.visitVarInsn(FLOAD, jvmSlot); boxFloat(mv); }
-            case OBJECT -> mv.visitVarInsn(ALOAD, jvmSlot);
+        if (vd.jvmKind == JvmKind.OBJECT) {
+            mv.visitVarInsn(ALOAD, refSpillLocal);
+            ExprBytecodeEmitter.pushInt(mv, refIdx);
+            mv.visitVarInsn(ALOAD, jvmSlot);
+            mv.visitInsn(AASTORE);
+            return;
         }
-        mv.visitInsn(AASTORE);
+        mv.visitVarInsn(ALOAD, primSpillLocal);
+        ExprBytecodeEmitter.pushInt(mv, primIdx);
+        switch (vd.jvmKind) {
+            case INT -> { mv.visitVarInsn(ILOAD, jvmSlot); mv.visitInsn(I2L); }
+            case LONG -> mv.visitVarInsn(LLOAD, jvmSlot);
+            case DOUBLE -> {
+                mv.visitVarInsn(DLOAD, jvmSlot);
+                mv.visitMethodInsn(INVOKESTATIC, "java/lang/Double", "doubleToRawLongBits", "(D)J", false);
+            }
+            case FLOAT -> {
+                mv.visitVarInsn(FLOAD, jvmSlot);
+                mv.visitMethodInsn(INVOKESTATIC, "java/lang/Float", "floatToRawIntBits", "(F)I", false);
+                mv.visitInsn(I2L);
+            }
+            default -> throw new AssertionError("Unexpected JvmKind: " + vd.jvmKind);
+        }
+        mv.visitInsn(LASTORE);
     }
 
     private static void emitUnpackVar(
             MethodVisitor mv, RuntimeAbiSpec abi, StateUniverse u, McfBytecodeCompiler.LocalLayout layout,
-            int spillLocal, int v, int sIdx
+            int primSpillLocal, int refSpillLocal, int v, int primIdx, int refIdx
     ) {
         VarDesc vd = u.vars.get(v);
         int jvmSlot = resolveJvmSlot(u, layout, vd);
-        mv.visitVarInsn(ALOAD, spillLocal);
-        ExprBytecodeEmitter.pushInt(mv, sIdx);
-        mv.visitInsn(AALOAD);
+        if (vd.jvmKind == JvmKind.OBJECT) {
+            mv.visitVarInsn(ALOAD, refSpillLocal);
+            ExprBytecodeEmitter.pushInt(mv, refIdx);
+            mv.visitInsn(AALOAD);
+            String cast = vd.refInternalName(abi);
+            if (cast != null && !"java/lang/Object".equals(cast)) {
+                mv.visitTypeInsn(CHECKCAST, cast);
+            }
+            mv.visitVarInsn(ASTORE, jvmSlot);
+            return;
+        }
+        mv.visitVarInsn(ALOAD, primSpillLocal);
+        ExprBytecodeEmitter.pushInt(mv, primIdx);
+        mv.visitInsn(LALOAD);
         switch (vd.jvmKind) {
-            case INT -> {
-                mv.visitTypeInsn(CHECKCAST, "java/lang/Integer");
-                mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Integer", "intValue", "()I", false);
-                mv.visitVarInsn(ISTORE, jvmSlot);
-            }
-            case LONG -> {
-                mv.visitTypeInsn(CHECKCAST, "java/lang/Long");
-                mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Long", "longValue", "()J", false);
-                mv.visitVarInsn(LSTORE, jvmSlot);
-            }
+            case INT -> { mv.visitInsn(L2I); mv.visitVarInsn(ISTORE, jvmSlot); }
+            case LONG -> mv.visitVarInsn(LSTORE, jvmSlot);
             case DOUBLE -> {
-                mv.visitTypeInsn(CHECKCAST, "java/lang/Double");
-                mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Double", "doubleValue", "()D", false);
+                mv.visitMethodInsn(INVOKESTATIC, "java/lang/Double", "longBitsToDouble", "(J)D", false);
                 mv.visitVarInsn(DSTORE, jvmSlot);
             }
             case FLOAT -> {
-                mv.visitTypeInsn(CHECKCAST, "java/lang/Float");
-                mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Float", "floatValue", "()F", false);
+                mv.visitInsn(L2I);
+                mv.visitMethodInsn(INVOKESTATIC, "java/lang/Float", "intBitsToFloat", "(I)F", false);
                 mv.visitVarInsn(FSTORE, jvmSlot);
             }
-            case OBJECT -> {
-                String cast = vd.refInternalName(abi);
-                if (cast != null && !"java/lang/Object".equals(cast)) {
-                    mv.visitTypeInsn(CHECKCAST, cast);
-                }
-                mv.visitVarInsn(ASTORE, jvmSlot);
-            }
+            default -> throw new AssertionError("Unexpected JvmKind: " + vd.jvmKind);
         }
     }
 
@@ -807,22 +989,6 @@ final class CfgMethodOutliner {
             case FORK_SIZE -> layout.forkLoopBase(vd.index) + 2;
             case LOOP_FLAG -> layout.loopIterFlag(vd.index);
         };
-    }
-
-    private static void boxInt(MethodVisitor mv) {
-        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", false);
-    }
-
-    private static void boxLong(MethodVisitor mv) {
-        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Long", "valueOf", "(J)Ljava/lang/Long;", false);
-    }
-
-    private static void boxDouble(MethodVisitor mv) {
-        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Double", "valueOf", "(D)Ljava/lang/Double;", false);
-    }
-
-    private static void boxFloat(MethodVisitor mv) {
-        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;", false);
     }
 
     // ---- State Variable Universe & Exact Backward Liveness ----
@@ -929,38 +1095,34 @@ final class CfgMethodOutliner {
         int irLocalVar(int irLocalId) { return irLocalToVar.getOrDefault(irLocalId, -1); }
     }
 
-    private record LivenessResult(BitSet[] liveIn, BitSet[] mayDef) {}
+    private record LivenessResult(BitSet[] liveIn, BitSet[] allReads, BitSet[] mayDef) {}
 
     private static LivenessResult analyzeLiveness(
             LoweredFunction lf, StateUniverse u, int[][] succs, Map<Integer, int[]> nonPropMap
     ) {
         int n = lf.blocks().size();
         BitSet[] use = new BitSet[n];
+        BitSet[] allReads = new BitSet[n];
         BitSet[] mustDef = new BitSet[n];
         BitSet[] mayDef = new BitSet[n];
         BitSet[] liveIn = new BitSet[n];
+        boolean hasPromoted = !lf.promotedSlots().isEmpty();
+        int exitId = lf.exitBlockId();
 
         for (int b = 0; b < n; b++) {
             use[b] = new BitSet(u.numVars);
+            allReads[b] = new BitSet(u.numVars);
             mustDef[b] = new BitSet(u.numVars);
             mayDef[b] = new BitSet(u.numVars);
             liveIn[b] = new BitSet(u.numVars);
 
             boolean seenEarlyExit = false;
-            boolean hasPromoted = !lf.promotedSlots().isEmpty();
             for (LoweredInst inst : lf.blocks().get(b).instructions()) {
                 BitSet r = new BitSet(u.numVars);
                 BitSet w = new BitSet(u.numVars);
                 collectInstReadWrite(inst, b, nonPropMap, u, r, w);
-                // Any potentially throwing external call/action unwinds directly to flush$promoted,
-                // which reads dirtyMask and every promoted slot — expose them as live-in across prior regions!
-                boolean mayThrow = hasPromoted && McfBytecodeCompiler.instHasExternalCallOrAction(inst);
-                if (mayThrow) {
-                    r.set(u.dirtyMaskVar);
-                    for (int p = 0; p < lf.promotedSlots().size(); p++) {
-                        r.set(u.promotedVar(p));
-                    }
-                }
+
+                allReads[b].or(r);
 
                 // Upward-exposed uses: any read not killed by an earlier guaranteed def in this block
                 r.andNot(mustDef[b]);
@@ -970,11 +1132,19 @@ final class CfgMethodOutliner {
                 if (!seenEarlyExit) {
                     mustDef[b].or(w);
                 }
-                if (mayThrow
-                        || inst instanceof LoweredInst.QuotaCheck
+                if (inst instanceof LoweredInst.QuotaCheck
                         || (inst instanceof LoweredInst.IntrinsicInst ii
                         && McfBytecodeCompiler.mayTriggerOpaqueReturn(ii.desc()))) {
                     seenEarlyExit = true;
+                }
+            }
+
+            // Guarantee dirtyMask and promoted slots stay live across all normal, return, and quota-bail
+            // paths reaching exitId so flush$promoted always flushes the exact latest dirty values.
+            if (b == exitId && hasPromoted) {
+                use[b].set(u.dirtyMaskVar);
+                for (int p = 0; p < lf.promotedSlots().size(); p++) {
+                    use[b].set(u.promotedVar(p));
                 }
             }
         }
@@ -996,7 +1166,7 @@ final class CfgMethodOutliner {
                 }
             }
         }
-        return new LivenessResult(liveIn, mayDef);
+        return new LivenessResult(liveIn, allReads, mayDef);
     }
 
     private static void collectInstReadWrite(
@@ -1069,6 +1239,13 @@ final class CfgMethodOutliner {
             if (desc.needsPos()) { r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ); }
             if (desc == OpRegistry.PREDICATE_EVAL || desc == OpRegistry.PREDICATE_EVAL_INLINE || "pred.residual_condition".equals(desc.name())) {
                 r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ); r.set(u.ctxDim);
+            }
+            if (desc == OpRegistry.ANNOTATED_OPAQUE_CMD
+                    || desc == OpRegistry.OPAQUE_ACTION
+                    || desc == OpRegistry.MACRO_TEMPLATE_LINE
+                    || (desc.category() == OpDesc.OpCategory.VISUAL_AUDIO
+                    && "invokeVisualAudio".equals(desc.abiMethodName()))) {
+                r.set(u.ctxDim);
             }
             if (McfBytecodeCompiler.mayTriggerOpaqueReturn(desc)) {
                 int[] np = nonPropMap != null ? nonPropMap.get(blockId) : null;
@@ -1491,33 +1668,200 @@ final class CfgMethodOutliner {
         return postOrder;
     }
 
-    private static List<List<Integer>> partitionRpoBlocks(
-            List<Integer> rpoNonExit, LoweredFunction lf, int targetRegionEst
+    private record PartitionUnit(List<Integer> blocks, int est, int outerDepth, boolean isAtomicLoop) {}
+
+    /**
+     * Loop-aware RPO region partitioning:
+     * <ul>
+     *   <li>Keeps any natural loop whose estimated bytecode size is {@code <= 0.85 * splitBudgetBytes}
+     *       atomic inside a single region (eliminating cross-region dispatcher hops on hot back-edges)</li>
+     *   <li>When an oversized outer loop exceeds budget, keeps fitting inner loops atomic and prefers
+     *       cutting at minimum loop nesting depth</li>
+     * </ul>
+     */
+    private static List<List<Integer>> partitionRpoBlocksLoopAware(
+            List<Integer> rpoNonExit,
+            LoweredFunction lf,
+            NaturalLoops naturalLoops,
+            int splitBudgetBytes
     ) {
-        List<List<Integer>> regions = new ArrayList<>();
-        List<Integer> cur = new ArrayList<>();
-        int curEst = 0;
+        int targetRegionEst = Math.max(250, (int) (splitBudgetBytes * 0.50));
+        int atomicLoopMaxEst = Math.max(250, (int) (splitBudgetBytes * 0.85));
+        int blockCount = lf.blocks().size();
+        int exitId = lf.exitBlockId();
+
+        int[] blockEst = new int[blockCount];
         for (int b : rpoNonExit) {
-            int est = estimateBlockBytes(lf.blocks().get(b));
-            if (!cur.isEmpty() && curEst + est > targetRegionEst) {
-                regions.add(cur);
-                cur = new ArrayList<>();
+            blockEst[b] = estimateBlockBytes(lf.blocks().get(b));
+        }
+
+        // Precompute each natural loop's estimated size and map every block to its outermost fitting atomic loop
+        NaturalLoops.NaturalLoop[] atomicLoopOf = new NaturalLoops.NaturalLoop[blockCount];
+        if (!naturalLoops.isEmpty()) {
+            Map<NaturalLoops.NaturalLoop, Integer> loopEst = new HashMap<>(naturalLoops.loops().size() * 2);
+            for (NaturalLoops.NaturalLoop loop : naturalLoops.loops()) {
+                int sum = 0;
+                for (int b : loop.bodyBlocks()) {
+                    if (b != exitId && b >= 0 && b < blockCount) {
+                        sum += blockEst[b];
+                    }
+                }
+                loopEst.put(loop, sum);
+            }
+            for (int b : rpoNonExit) {
+                NaturalLoops.NaturalLoop cur = naturalLoops.innermostLoopOf(b);
+                NaturalLoops.NaturalLoop bestAtomic = null;
+                while (cur != null) {
+                    if (loopEst.getOrDefault(cur, Integer.MAX_VALUE) <= atomicLoopMaxEst) {
+                        bestAtomic = cur;
+                    }
+                    cur = cur.parent();
+                }
+                atomicLoopOf[b] = bestAtomic;
+            }
+        }
+
+        // Pre-group blocks of each atomic loop in RPO order in O(N)
+        Map<NaturalLoops.NaturalLoop, List<Integer>> atomicLoopBlocks = new HashMap<>();
+        for (int b : rpoNonExit) {
+            NaturalLoops.NaturalLoop al = atomicLoopOf[b];
+            if (al != null) {
+                atomicLoopBlocks.computeIfAbsent(al, k -> new ArrayList<>()).add(b);
+            }
+        }
+
+        // Build linear sequence of atomic PartitionUnits preserving RPO order
+        List<PartitionUnit> units = new ArrayList<>(rpoNonExit.size());
+        Set<NaturalLoops.NaturalLoop> emittedLoops = new HashSet<>();
+        for (int b : rpoNonExit) {
+            NaturalLoops.NaturalLoop al = atomicLoopOf[b];
+            if (al != null) {
+                if (emittedLoops.add(al)) {
+                    List<Integer> lbs = atomicLoopBlocks.get(al);
+                    int sum = 0;
+                    for (int x : lbs) sum += blockEst[x];
+                    int outerDepth = Math.max(0, al.depth() - 1);
+                    units.add(new PartitionUnit(lbs, sum, outerDepth, true));
+                }
+            } else {
+                units.add(new PartitionUnit(List.of(b), blockEst[b], naturalLoops.loopDepthOf(b), false));
+            }
+        }
+
+        // Pack PartitionUnits greedily into regions, respecting atomic loops & minimum-depth cut boundaries
+        List<List<Integer>> regions = new ArrayList<>();
+        List<PartitionUnit> curUnits = new ArrayList<>();
+        int curEst = 0;
+        for (PartitionUnit unit : units) {
+            if (!curUnits.isEmpty() && curEst + unit.est > targetRegionEst) {
+                if (unit.isAtomicLoop) {
+                    // Flush prior blocks so the atomic loop starts fresh with full headroom below splitBudgetBytes
+                    regions.add(flattenUnits(curUnits, 0, curUnits.size()));
+                    curUnits.clear();
+                    curEst = 0;
+                } else if (unit.outerDepth > 0) {
+                    // Inside an oversized loop: prefer cutting at minimum loop nesting depth in the second half of curUnits
+                    int halfEst = curEst >>> 1;
+                    int accEst = 0;
+                    int bestCut = curUnits.size();
+                    int bestDepth = unit.outerDepth;
+                    for (int i = 0; i < curUnits.size(); i++) {
+                        accEst += curUnits.get(i).est;
+                        if (accEst >= halfEst && i + 1 < curUnits.size()) {
+                            int boundaryDepth = Math.min(curUnits.get(i).outerDepth, curUnits.get(i + 1).outerDepth);
+                            if (boundaryDepth < bestDepth) {
+                                bestDepth = boundaryDepth;
+                                bestCut = i + 1;
+                            }
+                        }
+                    }
+                    regions.add(flattenUnits(curUnits, 0, bestCut));
+                    if (bestCut < curUnits.size()) {
+                        List<PartitionUnit> tail = new ArrayList<>(curUnits.subList(bestCut, curUnits.size()));
+                        curUnits = tail;
+                        curEst = 0;
+                        for (PartitionUnit tu : curUnits) curEst += tu.est;
+                    } else {
+                        curUnits.clear();
+                        curEst = 0;
+                    }
+                } else {
+                    regions.add(flattenUnits(curUnits, 0, curUnits.size()));
+                    curUnits.clear();
+                    curEst = 0;
+                }
+            }
+            curUnits.add(unit);
+            curEst += unit.est;
+            if (unit.isAtomicLoop && curEst >= targetRegionEst) {
+                regions.add(flattenUnits(curUnits, 0, curUnits.size()));
+                curUnits.clear();
                 curEst = 0;
             }
-            cur.add(b);
-            curEst += est;
         }
-        if (!cur.isEmpty()) regions.add(cur);
+        if (!curUnits.isEmpty()) {
+            regions.add(flattenUnits(curUnits, 0, curUnits.size()));
+        }
         return regions;
     }
 
-    private static boolean regionHasExternalCallOrAction(LoweredFunction lf, List<Integer> regionBlocks) {
-        for (int b : regionBlocks) {
-            if (McfBytecodeCompiler.blockHasExternalCallOrAction(lf.blocks().get(b))) {
-                return true;
+    private static List<Integer> flattenUnits(List<PartitionUnit> units, int from, int to) {
+        int total = 0;
+        for (int i = from; i < to; i++) total += units.get(i).blocks.size();
+        List<Integer> out = new ArrayList<>(total);
+        for (int i = from; i < to; i++) out.addAll(units.get(i).blocks);
+        return out;
+    }
+
+    /**
+     * Chooses a bisection split index {@code cut} in {@code [1, region.size() - 1]} that minimizes
+     * the maximum nesting depth of any natural loop split across the cut (0 = cuts outside all loops,
+     * never splitting a hot inner loop when an outer or non-loop boundary is available), breaking ties
+     * by proximity to the midpoint.
+     */
+    private static int chooseLoopAwareSplitIndex(List<Integer> region, NaturalLoops naturalLoops) {
+        int m = region.size();
+        int mid = m >>> 1;
+        if (m <= 2 || naturalLoops.isEmpty()) {
+            return mid;
+        }
+        int[] spanDepth = new int[m]; // spanDepth[cut] = max loop depth spanning across cut (1..m-1)
+        Map<Integer, Integer> posInReg = new HashMap<>(m * 2);
+        for (int i = 0; i < m; i++) {
+            posInReg.put(region.get(i), i);
+        }
+        for (NaturalLoops.NaturalLoop loop : naturalLoops.loops()) {
+            int first = Integer.MAX_VALUE;
+            int last = -1;
+            for (int b : loop.bodyBlocks()) {
+                Integer p = posInReg.get(b);
+                if (p != null) {
+                    if (p < first) first = p;
+                    if (p > last) last = p;
+                }
+            }
+            if (first < last) {
+                int d = loop.depth();
+                for (int cut = first + 1; cut <= last; cut++) {
+                    if (d > spanDepth[cut]) {
+                        spanDepth[cut] = d;
+                    }
+                }
             }
         }
-        return false;
+        int bestCut = mid;
+        int bestDepth = spanDepth[mid];
+        int bestDist = 0;
+        for (int cut = 1; cut < m; cut++) {
+            int d = spanDepth[cut];
+            int dist = Math.abs(cut - mid);
+            if (d < bestDepth || (d == bestDepth && dist < bestDist)) {
+                bestDepth = d;
+                bestDist = dist;
+                bestCut = cut;
+            }
+        }
+        return bestCut;
     }
 
     private static int estimateBlockBytes(BasicBlock blk) {
@@ -1529,11 +1873,11 @@ final class CfgMethodOutliner {
     }
 
     private static int estimateInstBytes(LoweredInst inst) {
-        if (inst instanceof LoweredInst.SlotLoad) return 44;
-        if (inst instanceof LoweredInst.SlotFlush) return 36;
+        if (inst instanceof LoweredInst.SlotLoad) return 32;
+        if (inst instanceof LoweredInst.SlotFlush) return 32;
         if (inst instanceof LoweredInst.CtxSave || inst instanceof LoweredInst.CtxRestore) return 32;
         if (inst instanceof LoweredInst.CtxMaterialize) return 54;
-        if (inst instanceof LoweredInst.QuotaCheck) return 30;
+        if (inst instanceof LoweredInst.QuotaCheck) return 24;
         if (inst instanceof LoweredInst.WriteStateInst ws) return 34 + estimateExprBytes(ws.value());
         if (inst instanceof LoweredInst.IntrinsicInst ii) {
             int argBytes = 0;
@@ -1545,7 +1889,7 @@ final class CfgMethodOutliner {
         if (inst instanceof LoweredInst.SwitchInst sw) return 32 + sw.keys().length * 10 + estimateExprBytes(sw.scrutinee());
         if (inst instanceof LoweredInst.ForkLoopBegin) return 70;
         if (inst instanceof LoweredInst.ForkLoopNext) return 56;
-        if (inst instanceof LoweredInst.CallInst ci) return 110 + ci.args().size() * 24;
+        if (inst instanceof LoweredInst.CallInst ci) return 60 + ci.args().size() * 24;
         if (inst instanceof LoweredInst.ReturnInst ri) return 32 + estimateExprBytes(ri.value());
         return 16;
     }
@@ -1628,16 +1972,24 @@ final class CfgMethodOutliner {
         if (!cur.isEmpty()) regions.add(cur);
 
         String regionDesc = predicateDesc.substring(0, predicateDesc.length() - 2) + "I)I";
+        boolean useIndexedConstPool = false;
 
         for (int refine = 0; refine < 64; refine++) {
             try {
-                EmitResult res = emitOutlinedPredicateClass(
+                EmitResult probe = emitOutlinedPredicateClass(
                         abi, debugName, className, predicateDesc, regionDesc,
-                        blocks, entryBlockId, regions, residualLeafDecoder, splitBudgetBytes);
+                        blocks, entryBlockId, regions, residualLeafDecoder, splitBudgetBytes,
+                        /* computeFrames */ false, useIndexedConstPool);
+
+                if (!useIndexedConstPool
+                        && probe.pool.size() > ExprBytecodeEmitter.INDEXED_CONST_POOL_THRESHOLD) {
+                    useIndexedConstPool = true;
+                    continue;
+                }
 
                 boolean bisectedAny = false;
                 for (int r = regions.size() - 1; r >= 0; r--) {
-                    int sz = res.sizes.getOrDefault("pred$r" + r, 0);
+                    int sz = probe.sizes.getOrDefault("pred$r" + r, 0);
                     List<Integer> reg = regions.get(r);
                     if (sz > splitBudgetBytes && reg.size() > 1) {
                         int mid = reg.size() >>> 1;
@@ -1647,8 +1999,12 @@ final class CfgMethodOutliner {
                     }
                 }
                 if (!bisectedAny) {
+                    EmitResult finalRes = emitOutlinedPredicateClass(
+                            abi, debugName, className, predicateDesc, regionDesc,
+                            blocks, entryBlockId, regions, residualLeafDecoder, splitBudgetBytes,
+                            /* computeFrames */ true, useIndexedConstPool);
                     return new PredicateBytecodeCompiler.CompiledPredicateArtifact(
-                            debugName, className, "test", res.bytes, res.pool, res.sizes);
+                            debugName, className, "test", finalRes.bytes, finalRes.pool, finalRes.sizes);
                 }
             } catch (MethodTooLargeException tooLarge) {
                 boolean bisected = false;
@@ -1729,7 +2085,9 @@ final class CfgMethodOutliner {
             int entryBlockId,
             List<List<Integer>> regions,
             Function<String, Object> residualLeafDecoder,
-            int splitBudgetBytes
+            int splitBudgetBytes,
+            boolean computeFrames,
+            boolean useIndexedConstPool
     ) {
         int[] blockToRegion = new int[blocks.size()];
         Arrays.fill(blockToRegion, -1);
@@ -1753,7 +2111,8 @@ final class CfgMethodOutliner {
         }
 
         ConstPool.Builder pool = ConstPool.builder();
-        ClassWriter cw = new SafeClassWriter();
+        ClassEmitState classState = new ClassEmitState(className, useIndexedConstPool);
+        ClassWriter cw = computeFrames ? new SafeClassWriter() : new SafeClassWriter(0);
         cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
         cw.visitSource("predicate/" + debugName, null);
 
@@ -1763,7 +2122,7 @@ final class CfgMethodOutliner {
             Collections.sort(entries);
             for (int e : entries) dispatchPairs.add(new int[]{e, r});
 
-            emitPredicateRegionHelper(cw, abi, pool, "pred$r" + r, regionDesc,
+            emitPredicateRegionHelper(cw, abi, pool, classState, "pred$r" + r, regionDesc,
                     blocks, regions.get(r), entries, blockToRegion, r, residualLeafDecoder);
         }
         dispatchPairs.sort((a, b) -> Integer.compare(a[0], b[0]));
@@ -1839,7 +2198,7 @@ final class CfgMethodOutliner {
     }
 
     private static void emitPredicateRegionHelper(
-            ClassWriter cw, RuntimeAbiSpec abi, ConstPool.Builder pool,
+            ClassWriter cw, RuntimeAbiSpec abi, ConstPool.Builder pool, ClassEmitState classState,
             String methodName, String regionDesc,
             List<PredBlock> blocks, List<Integer> regionBlocks, List<Integer> entries,
             int[] blockToRegion, int regionIdx, Function<String, Object> residualLeafDecoder
@@ -1880,7 +2239,7 @@ final class CfgMethodOutliner {
         }
 
         EmitTargetContext ctx = PredicateBytecodeCompiler.predicateEmitContext(
-                mv, abi, pool, scratchIntLocal, residualLeafDecoder);
+                mv, abi, pool, scratchIntLocal, residualLeafDecoder, classState);
 
         for (int b : regionBlocks) {
             PredBlock pb = blocks.get(b);

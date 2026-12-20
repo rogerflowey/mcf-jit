@@ -2,8 +2,10 @@ package com.mcfjit.turbo.advancement;
 
 import com.mcfjit.turbo.TurboConfig;
 import com.mcfjit.turbo.TurboStats;
-import com.mcfjit.turbo.common.AbstractTriggerIndex;
+import com.mcfjit.turbo.common.DenseIdList;
 import com.mcfjit.turbo.common.HolderSetBucket;
+import com.mcfjit.turbo.common.SharedCriterionRegistry;
+import com.mcfjit.turbo.common.SharedHolderSetIndex;
 import com.mcfjit.turbo.mixin.InvokerRecipeCraftedInstance;
 import net.minecraft.advancements.predicates.entity.EntityPredicate;
 import net.minecraft.advancements.triggers.RecipeCraftedTrigger;
@@ -17,16 +19,20 @@ import net.minecraft.world.level.storage.loot.LootContext;
 //? if >=26.3 {
 import net.minecraft.core.HolderSet;
 //? }
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.List;
 
 /**
- * O(1) inverted index for {@link RecipeCraftedTrigger} ({@code RECIPE_CRAFTED} and
- * {@code CRAFTER_RECIPE_CRAFTED}) keyed by {@link ResourceKey}{@code <Recipe<?>>},
- * backed by {@link McTriggerIndex} and {@link HolderSetBucket} (ADR-6 &amp; ADR-7).
+ * O(1) server-shared inverted index for {@link RecipeCraftedTrigger} ({@code RECIPE_CRAFTED} and
+ * {@code CRAFTER_RECIPE_CRAFTED}) keyed by {@link ResourceKey}{@code <Recipe<?>>}
+ * (Battle D1 &amp; Battle D3).
  */
 public final class RecipeCraftedTriggerIndex extends McTriggerIndex<RecipeCraftedTrigger.TriggerInstance> {
+
+    private final SharedState shared = new SharedState();
 
     public RecipeCraftedTriggerIndex(String name) {
         super(name);
@@ -36,7 +42,21 @@ public final class RecipeCraftedTriggerIndex extends McTriggerIndex<RecipeCrafte
     protected PlayerBucketBase<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> createBucket(
             PlayerAdvancements player
     ) {
-        return new PlayerBucket();
+        return new PlayerBucket(shared);
+    }
+
+    @Override
+    public void clear() {
+        super.clear();
+        shared.clear();
+    }
+
+    int staticAnalysisCount() {
+        return shared.registry.staticAnalysisCount();
+    }
+
+    int sharedActiveEntryCount() {
+        return shared.registry.activeEntryCount();
     }
 
     public boolean dispatch(
@@ -54,40 +74,68 @@ public final class RecipeCraftedTriggerIndex extends McTriggerIndex<RecipeCrafte
             return !hasUnindexedVanillaListeners(pa);
         }
 
-        bucket.tryResolvePendingTags();
-        List<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> candidates = bucket.collectCandidates(recipeId);
-        TurboStats.recordTriggerDispatch(server, triggerName(), bucket.totalCount(), candidates.size());
-
-        if (candidates.isEmpty()) {
-            return true;
+        if (shared.byRecipe.hasPending()) {
+            shared.tryResolvePendingTags();
         }
+        DenseIdList recipeBucket = shared.byRecipe.rawBucket(recipeId);
+        DenseIdList pending = shared.byRecipe.rawPending();
+        DenseIdList wild = shared.wildcardIds;
 
-        LootContext[] playerCtxHolder = new LootContext[1];
-        TriggerEvalCache[] prevCacheHolder = new TriggerEvalCache[1];
-        List<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> matched;
+        BitSet active = bucket.activeCriteria;
+        Object[] metas = shared.registry.rawMetadata();
+        int candidateCount = 0;
+        LootContext playerCtx = null;
+        TriggerEvalCache prevCache = null;
+        List<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> matched = null;
 
         try {
-            matched = AbstractTriggerIndex.collectMatches(candidates, listener -> {
-                RecipeCraftedTrigger.TriggerInstance inst = listener.trigger();
-                if (!((InvokerRecipeCraftedInstance) (Object) inst).dpturbo$matches(recipeId, ingredients)) {
-                    return false;
-                }
-                if (TriggerCompat.hasPlayerPredicate(inst)) {
-                    if (playerCtxHolder[0] == null) {
-                        playerCtxHolder[0] = EntityPredicate.createContext(player, player);
-                        prevCacheHolder[0] = TriggerEvalCache.open(player.level(), playerCtxHolder[0]);
+            for (int pass = 0; pass < 3; pass++) {
+                DenseIdList list = switch (pass) {
+                    case 0 -> recipeBucket;
+                    case 1 -> pending;
+                    case 2 -> wild;
+                    default -> null;
+                };
+                if (list == null || list.isEmpty()) continue;
+                int[] ids = list.rawArray();
+                int n = Math.min(list.size(), ids.length);
+                for (int i = 0; i < n; i++) {
+                    int id = ids[i];
+                    if (!active.get(id)) continue;
+                    StaticCriterion sc = (id < metas.length) ? (StaticCriterion) metas[id] : null;
+                    if (sc == null) continue;
+                    candidateCount++;
+                    RecipeCraftedTrigger.TriggerInstance inst = sc.listener.trigger();
+                    if (!((InvokerRecipeCraftedInstance) (Object) inst).dpturbo$matches(recipeId, ingredients)) {
+                        continue;
                     }
-                    return TriggerCompat.matchesPlayerPredicate(inst, playerCtxHolder[0]);
+                    if (sc.hasPlayerPredicate) {
+                        if (playerCtx == null) {
+                            playerCtx = EntityPredicate.createContext(player, player);
+                            prevCache = TriggerEvalCache.open(player.level(), playerCtx);
+                        }
+                        if (!TriggerCompat.matchesPlayerPredicate(inst, playerCtx)) {
+                            continue;
+                        }
+                    }
+                    if (matched == null) {
+                        matched = new ArrayList<>(2);
+                    }
+                    matched.add(sc.listener);
                 }
-                return true;
-            });
+            }
         } finally {
-            if (playerCtxHolder[0] != null) {
-                TriggerEvalCache.close(prevCacheHolder[0]);
+            if (playerCtx != null) {
+                TriggerEvalCache.close(prevCache);
             }
         }
 
-        AbstractTriggerIndex.runMatches(matched, l -> l.run(pa));
+        TurboStats.recordTriggerDispatch(server, statsSlot(), triggerName(), bucket.totalCount, candidateCount);
+        if (matched != null) {
+            for (int i = 0, n = matched.size(); i < n; i++) {
+                matched.get(i).run(pa);
+            }
+        }
         return true;
     }
 
@@ -96,63 +144,206 @@ public final class RecipeCraftedTriggerIndex extends McTriggerIndex<RecipeCrafte
             ResourceKey<Recipe<?>> recipeId
     ) {
         PlayerBucket bucket = getBucket(pa);
-        if (bucket == null) return List.of();
-        bucket.tryResolvePendingTags();
-        return bucket.collectCandidates(recipeId);
+        if (bucket == null || bucket.isEmpty()) return List.of();
+        if (shared.byRecipe.hasPending()) {
+            shared.tryResolvePendingTags();
+        }
+        BitSet active = bucket.activeCriteria;
+        Object[] listeners = shared.registry.rawListeners();
+        List<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> out = new ArrayList<>();
+        collectActive(shared.byRecipe.rawBucket(recipeId), active, listeners, out);
+        collectActive(shared.byRecipe.rawPending(), active, listeners, out);
+        collectActive(shared.wildcardIds, active, listeners, out);
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void collectActive(
+            @Nullable DenseIdList list,
+            BitSet active,
+            Object[] listeners,
+            List<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> out
+    ) {
+        if (list == null || list.isEmpty()) return;
+        int[] ids = list.rawArray();
+        int n = Math.min(list.size(), ids.length);
+        for (int i = 0; i < n; i++) {
+            int id = ids[i];
+            if (active.get(id) && id < listeners.length && listeners[id] != null) {
+                out.add((TriggerEntry<RecipeCraftedTrigger.TriggerInstance>) listeners[id]);
+            }
+        }
+    }
+
+    private static final class StaticCriterion {
+        final TriggerEntry<RecipeCraftedTrigger.TriggerInstance> listener;
+        final boolean hasPlayerPredicate;
+        boolean inByRecipe;
+
+        StaticCriterion(TriggerEntry<RecipeCraftedTrigger.TriggerInstance> listener) {
+            this.listener = listener;
+            this.hasPlayerPredicate = TriggerCompat.hasPlayerPredicate(listener.trigger());
+        }
+    }
+
+    private static final class SharedState {
+        final SharedCriterionRegistry<
+                CriterionKey<RecipeCraftedTrigger.TriggerInstance>,
+                TriggerEntry<RecipeCraftedTrigger.TriggerInstance>,
+                StaticCriterion> registry = new SharedCriterionRegistry<>();
+        final SharedHolderSetIndex<ResourceKey<Recipe<?>>> byRecipe = SharedHolderSetIndex.equalityKeyed();
+        final DenseIdList wildcardIds = new DenseIdList();
+
+        synchronized int lookupId(CriterionKey<RecipeCraftedTrigger.TriggerInstance> key) {
+            return registry.lookupId(key);
+        }
+
+        synchronized int acquire(
+                CriterionKey<RecipeCraftedTrigger.TriggerInstance> key,
+                TriggerEntry<RecipeCraftedTrigger.TriggerInstance> listener
+        ) {
+            return registry.acquire(key, listener, StaticCriterion::new, this::indexStatic);
+        }
+
+        synchronized void release(int id) {
+            registry.release(id, this::evictStatic, this::resetEmpty);
+        }
+
+        synchronized void tryResolvePendingTags() {
+            if (!byRecipe.hasPending()) return;
+            byRecipe.tryResolvePending(id -> {
+                StaticCriterion sc = registry.metadata(id);
+                if (sc != null) {
+                    sc.inByRecipe = false;
+                    wildcardIds.addUnchecked(id);
+                }
+            });
+        }
+
+        synchronized void clear() {
+            registry.clear();
+            resetEmpty();
+        }
+
+        @Nullable
+        StaticCriterion meta(int id) {
+            return registry.metadata(id);
+        }
+
+        private void indexStatic(int id) {
+            StaticCriterion sc = registry.metadata(id);
+            if (sc == null) return;
+            //? if >=26.3 {
+            HolderSet<Recipe<?>> recipes = sc.listener.trigger().recipes();
+            if (recipes != null) {
+                var res = byRecipe.add(id, recipeHolderSetKeys(recipes));
+                if (res != HolderSetBucket.AddResult.FALLBACK_WILDCARD) {
+                    sc.inByRecipe = true;
+                    return;
+                }
+            }
+            sc.inByRecipe = false;
+            wildcardIds.addUnchecked(id);
+            //? } else {
+            //ResourceKey<Recipe<?>> key = sc.listener.trigger().recipeId();
+            //if (key != null && byRecipe.addDirectKey(id, key) == HolderSetBucket.AddResult.BOUND) {
+            //    sc.inByRecipe = true;
+            //} else {
+            //    sc.inByRecipe = false;
+            //    wildcardIds.addUnchecked(id);
+            //}
+            //? }
+        }
+
+        private void evictStatic(int id) {
+            StaticCriterion sc = registry.metadata(id);
+            if (sc == null) return;
+            if (sc.inByRecipe) {
+                byRecipe.remove(id);
+            } else {
+                wildcardIds.remove(id);
+            }
+        }
+
+        private void resetEmpty() {
+            byRecipe.clear();
+            wildcardIds.clear();
+        }
     }
 
     private static final class PlayerBucket
             extends PlayerBucketBase<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> {
 
-        final HolderSetBucket<ResourceKey<Recipe<?>>, TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> byRecipe =
-                HolderSetBucket.equalityKeyed();
+        private final SharedState shared;
+        final BitSet activeCriteria = new BitSet();
+        int totalCount;
+
+        PlayerBucket(SharedState shared) {
+            this.shared = shared;
+        }
 
         @Override
         public boolean add(TriggerEntry<RecipeCraftedTrigger.TriggerInstance> listener) {
-            if (byRecipe.contains(listener) || wildcardListeners.contains(listener)) {
+            CriterionKey<RecipeCraftedTrigger.TriggerInstance> key = new CriterionKey<>(listener);
+            int existingId = shared.lookupId(key);
+            if (existingId >= 0 && activeCriteria.get(existingId)) {
                 return false;
             }
-            //? if >=26.3 {
-            HolderSet<Recipe<?>> recipes = listener.trigger().recipes();
-            if (recipes != null) {
-                var res = byRecipe.add(listener, recipeHolderSetKeys(recipes));
-                if (res == HolderSetBucket.AddResult.FALLBACK_WILDCARD) {
-                    wildcardListeners.add(listener);
-                }
-                return res != HolderSetBucket.AddResult.ALREADY_PRESENT;
-            }
-            return wildcardListeners.add(listener);
-            //? } else {
-            //ResourceKey<Recipe<?>> key = listener.trigger().recipeId();
-            //return byRecipe.addDirectKey(listener, key) == HolderSetBucket.AddResult.BOUND;
-            //? }
-        }
-
-        void tryResolvePendingTags() {
-            byRecipe.tryResolvePending(wildcardListeners::add);
+            int id = shared.acquire(key, listener);
+            activeCriteria.set(id);
+            totalCount++;
+            return true;
         }
 
         @Override
         public boolean remove(TriggerEntry<RecipeCraftedTrigger.TriggerInstance> listener) {
-            return byRecipe.remove(listener) || wildcardListeners.remove(listener);
+            int id = shared.lookupId(new CriterionKey<>(listener));
+            if (id < 0 || !activeCriteria.get(id)) {
+                return false;
+            }
+            activeCriteria.clear(id);
+            totalCount--;
+            shared.release(id);
+            return true;
         }
 
-        List<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> collectCandidates(ResourceKey<Recipe<?>> recipeId) {
-            int cap = byRecipe.candidateCount(recipeId) + wildcardListeners.size();
-            if (cap == 0) return List.of();
-            List<TriggerEntry<RecipeCraftedTrigger.TriggerInstance>> out = new ArrayList<>(cap);
-            byRecipe.collectInto(recipeId, out);
-            if (!wildcardListeners.isEmpty()) out.addAll(wildcardListeners);
-            return out;
+        @Override public int totalCount() { return totalCount; }
+
+        @Override
+        public int indexedCount() {
+            int c = 0;
+            for (int id = activeCriteria.nextSetBit(0); id >= 0; id = activeCriteria.nextSetBit(id + 1)) {
+                if (shared.byRecipe.isBound(id)) c++;
+            }
+            return c;
         }
 
-        @Override public int totalCount() { return byRecipe.totalCount() + wildcardListeners.size(); }
-        @Override public int indexedCount() { return byRecipe.indexedCount(); }
-        @Override public int pendingTagCount() { return byRecipe.pendingCount(); }
+        @Override
+        public int wildcardCount() {
+            int c = 0;
+            for (int id = activeCriteria.nextSetBit(0); id >= 0; id = activeCriteria.nextSetBit(id + 1)) {
+                StaticCriterion sc = shared.meta(id);
+                if (sc != null && !sc.inByRecipe) c++;
+            }
+            return c;
+        }
+
+        @Override
+        public int pendingTagCount() {
+            int c = 0;
+            for (int id = activeCriteria.nextSetBit(0); id >= 0; id = activeCriteria.nextSetBit(id + 1)) {
+                if (shared.byRecipe.isPending(id)) c++;
+            }
+            return c;
+        }
 
         @Override
         public void clear() {
-            byRecipe.clear();
+            for (int id = activeCriteria.nextSetBit(0); id >= 0; id = activeCriteria.nextSetBit(id + 1)) {
+                shared.release(id);
+            }
+            activeCriteria.clear();
+            totalCount = 0;
             super.clear();
         }
     }

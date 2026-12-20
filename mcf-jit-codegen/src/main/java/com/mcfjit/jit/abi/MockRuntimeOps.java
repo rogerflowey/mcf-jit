@@ -68,6 +68,11 @@ public final class MockRuntimeOps {
         return level.hasScore(holder, objective);
     }
 
+    public static long getNamedScorePacked(MockWorld level, String holder, String objective) {
+        Integer v = level.getScoreRaw(holder, objective);
+        return v == null ? 0L : ((1L << 32) | (v.intValue() & 0xFFFFFFFFL));
+    }
+
     public static void setNamedScore(MockWorld level, String holder, String objective, int value) {
         level.setScoreChecked(holder, objective, value);
     }

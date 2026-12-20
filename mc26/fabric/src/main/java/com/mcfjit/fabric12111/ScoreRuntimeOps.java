@@ -136,6 +136,32 @@ public final class ScoreRuntimeOps {
         return obj != null && sb.getPlayerScoreInfo(caches.holderForName(holder), obj) != null;
     }
 
+    public static long getNamedScorePacked(ServerLevel level, String holder, String objective) {
+        ServerScoreboard sb = level.getScoreboard();
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
+        if (sb instanceof CachedServerScoreboard csb) {
+            ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache = caches.scoreCache();
+            cache.ensureValid(sb, csb.mcfjit$getGeneration());
+            int idx = cache.findSlot(holder, objective);
+            if (idx >= 0) {
+                return (1L << 32) | (cache.scoreAt(idx).value() & 0xFFFFFFFFL);
+            }
+            Objective obj = cache.getObjectiveFast(sb, objective, ServerScoreboard::getObjective);
+            if (obj == null) return 0L;
+            ScoreHolder sh = caches.holderForName(holder);
+            ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(sh, obj);
+            if (info == null) return 0L;
+            if (info instanceof Score score) {
+                cache.put(holder, objective, sh, obj, score, csb.mcfjit$isTracked(obj), obj.getCriteria().isReadOnly());
+            }
+            return (1L << 32) | (info.value() & 0xFFFFFFFFL);
+        }
+        Objective obj = sb.getObjective(objective);
+        if (obj == null) return 0L;
+        ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(caches.holderForName(holder), obj);
+        return info == null ? 0L : ((1L << 32) | (info.value() & 0xFFFFFFFFL));
+    }
+
     public static boolean isObjectiveWritable(ServerLevel level, String objective) {
         ServerScoreboard sb = level.getScoreboard();
         Objective obj = getObjectiveCached(level, sb, objective);

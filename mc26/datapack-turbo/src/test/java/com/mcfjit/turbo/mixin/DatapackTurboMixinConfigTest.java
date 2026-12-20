@@ -7,6 +7,7 @@ import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 
 import java.io.InputStream;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -83,5 +84,18 @@ class DatapackTurboMixinConfigTest {
             assertNotNull(cl.getResource(resourcePath),
                     "Mixin class resource MUST exist on classpath: " + resourcePath);
         }
+
+        assertTrue(staticMixins.contains("MixinPlayerValueOutputFilterGuard"),
+                "mc26 datapack_turbo.mixins.json must register MixinPlayerValueOutputFilterGuard");
+        assertNotNull(MixinEntityFilterGuard.class.getDeclaredField("tags"));
+        assertNotNull(MixinNbtPredicate.class.getDeclaredField("dpturbo$cachedKeys"));
+
+        Method emptyAbilitiesGetter = MixinPlayerValueOutputFilterGuard.class
+                .getDeclaredMethod("dpturbo$getEmptyAbilities");
+        emptyAbilitiesGetter.setAccessible(true);
+        Object firstAbilities = emptyAbilitiesGetter.invoke(null);
+        Object secondAbilities = emptyAbilitiesGetter.invoke(null);
+        assertNotNull(firstAbilities);
+        assertSame(firstAbilities, secondAbilities, "Empty Abilities.Packed sentinel must be lazily cached");
     }
 }

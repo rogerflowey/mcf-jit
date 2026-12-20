@@ -1,11 +1,13 @@
 package com.mcfjit.ir.analysis;
 
+import com.mcfjit.ir.lower.PromotedSlot;
 import com.mcfjit.ir.model.EntityFieldId;
 import com.mcfjit.ir.model.IrPack;
 import com.mcfjit.ir.model.ScoreSlot;
 import com.mcfjit.ir.model.StateLoc;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
@@ -268,21 +270,7 @@ public record EffectSummary(
         if (this.scores == ScoreEffect.NONE) return false;
         if (this.scores.dummyReadAll() || this.scores.dummyWriteAll()) return true;
         for (ScoreSlot slot : promotedSlots) {
-            if (slot.isDummy(pack)) {
-                ScoreEffect.DummyKey key = ScoreEffect.DummyKey.fromSlot(slot);
-                for (ScoreEffect.DummyKey r : this.scores.dummyReads()) {
-                    if (r.aliases(key)) return true;
-                }
-                for (ScoreEffect.DummyKey w : this.scores.dummyWrites()) {
-                    if (w.aliases(key)) return true;
-                }
-            } else {
-                if (this.scores.criterionReadAll() || this.scores.criterionWriteAll()
-                        || this.scores.criterionReads().contains(slot.objective())
-                        || this.scores.criterionWrites().contains(slot.objective())) {
-                    return true;
-                }
-            }
+            if (slotRequiresFlush(slot, pack)) return true;
         }
         return false;
     }
@@ -302,19 +290,108 @@ public record EffectSummary(
         if (this.scores == ScoreEffect.NONE) return false;
         if (this.scores.dummyWriteAll()) return true;
         for (ScoreSlot slot : promotedSlots) {
-            if (slot.isDummy(pack)) {
-                ScoreEffect.DummyKey key = ScoreEffect.DummyKey.fromSlot(slot);
-                for (ScoreEffect.DummyKey w : this.scores.dummyWrites()) {
-                    if (w.aliases(key)) return true;
-                }
-            } else {
-                if (this.scores.criterionWriteAll()
-                        || this.scores.criterionWrites().contains(slot.objective())) {
-                    return true;
-                }
-            }
+            if (slotRequiresReload(slot, pack)) return true;
         }
         return false;
+    }
+
+    /**
+     * Returns a 64-bit bitmask of promoted slots in {@code promoted} that MUST be flushed via
+     * {@code SlotFlush} before executing an operation with {@code this} effect.
+     * Bit {@code (1L << p.promotedIdx())} is set iff slot {@code p} may be read or written.
+     * If {@code promoted.size() > 64} and any slot conflicts (or on full-clobber), conservatively returns {@code -1L}.
+     */
+    public long scoreFlushMask(List<PromotedSlot> promoted) {
+        return scoreFlushMask(promoted, null);
+    }
+
+    public long scoreFlushMask(List<PromotedSlot> promoted, IrPack pack) {
+        if (promoted == null || promoted.isEmpty()) return 0L;
+        if (this.opaqueWorldBarrier) return allPromotedMask(promoted);
+        if (this.scores == ScoreEffect.NONE) return 0L;
+        if (this.scores.dummyReadAll() || this.scores.dummyWriteAll()) return allPromotedMask(promoted);
+        int n = promoted.size();
+        if (n > 64) {
+            for (int i = 0; i < n; i++) {
+                if (slotRequiresFlush(promoted.get(i).slot(), pack)) return -1L;
+            }
+            return 0L;
+        }
+        long mask = 0L;
+        for (int i = 0; i < n; i++) {
+            PromotedSlot p = promoted.get(i);
+            if (slotRequiresFlush(p.slot(), pack)) {
+                int idx = p.promotedIdx();
+                if (idx < 0 || idx >= 64) return -1L;
+                mask |= (1L << idx);
+            }
+        }
+        return mask;
+    }
+
+    /**
+     * Returns a 64-bit bitmask of promoted slots in {@code promoted} that MUST be reloaded via
+     * {@code SlotLoad} after executing an operation with {@code this} effect.
+     * Bit {@code (1L << p.promotedIdx())} is set iff slot {@code p} may be mutated.
+     * If {@code promoted.size() > 64} and any slot conflicts (or on full-clobber), conservatively returns {@code -1L}.
+     */
+    public long scoreReloadMask(List<PromotedSlot> promoted) {
+        return scoreReloadMask(promoted, null);
+    }
+
+    public long scoreReloadMask(List<PromotedSlot> promoted, IrPack pack) {
+        if (promoted == null || promoted.isEmpty()) return 0L;
+        if (this.opaqueWorldBarrier) return allPromotedMask(promoted);
+        if (this.scores == ScoreEffect.NONE) return 0L;
+        if (this.scores.dummyWriteAll()) return allPromotedMask(promoted);
+        int n = promoted.size();
+        if (n > 64) {
+            for (int i = 0; i < n; i++) {
+                if (slotRequiresReload(promoted.get(i).slot(), pack)) return -1L;
+            }
+            return 0L;
+        }
+        long mask = 0L;
+        for (int i = 0; i < n; i++) {
+            PromotedSlot p = promoted.get(i);
+            if (slotRequiresReload(p.slot(), pack)) {
+                int idx = p.promotedIdx();
+                if (idx < 0 || idx >= 64) return -1L;
+                mask |= (1L << idx);
+            }
+        }
+        return mask;
+    }
+
+    private boolean slotRequiresFlush(ScoreSlot slot, IrPack pack) {
+        if (slot.isDummy(pack)) {
+            ScoreEffect.DummyKey key = ScoreEffect.DummyKey.fromSlot(slot);
+            return this.scores.aliasesDummyRead(key) || this.scores.aliasesDummyWrite(key);
+        }
+        return this.scores.criterionReadAll() || this.scores.criterionWriteAll()
+                || this.scores.criterionReads().contains(slot.objective())
+                || this.scores.criterionWrites().contains(slot.objective());
+    }
+
+    private boolean slotRequiresReload(ScoreSlot slot, IrPack pack) {
+        if (slot.isDummy(pack)) {
+            ScoreEffect.DummyKey key = ScoreEffect.DummyKey.fromSlot(slot);
+            return this.scores.aliasesDummyWrite(key);
+        }
+        return this.scores.criterionWriteAll()
+                || this.scores.criterionWrites().contains(slot.objective());
+    }
+
+    private static long allPromotedMask(List<PromotedSlot> promoted) {
+        int n = promoted.size();
+        if (n >= 64) return -1L;
+        long mask = 0L;
+        for (int i = 0; i < n; i++) {
+            int idx = promoted.get(i).promotedIdx();
+            if (idx < 0 || idx >= 64) return -1L;
+            mask |= (1L << idx);
+        }
+        return mask;
     }
 
     /**

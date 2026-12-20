@@ -7,43 +7,114 @@ import com.mojang.brigadier.StringReader;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import net.minecraft.advancements.criterion.NbtPredicate;
 import net.minecraft.commands.arguments.NbtPathArgument;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.UUIDUtil;
+import net.minecraft.nbt.ByteTag;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.DoubleTag;
+import net.minecraft.nbt.FloatTag;
+import net.minecraft.nbt.IntArrayTag;
+import net.minecraft.nbt.IntTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.NbtUtils;
+import net.minecraft.nbt.ShortTag;
+import net.minecraft.nbt.StringTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.nbt.TagParser;
+import net.minecraft.resources.RegistryOps;
 import net.minecraft.server.MinecraftServer;
 //? if >=1.21.6 {
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.DynamicOps;
 import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.level.storage.TagValueOutput;
-//? } else {
-//import net.minecraft.nbt.Tag;
+import net.minecraft.world.level.storage.ValueOutput;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.reflect.Constructor;
 //? }
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 //? if >=1.21.11 {
 import net.minecraft.world.entity.npc.villager.AbstractVillager;
 //? } else {
 //import net.minecraft.world.entity.npc.AbstractVillager;
 //? }
+import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
+import java.lang.ref.SoftReference;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.WeakHashMap;
 
 /**
  * General, zero-special-case Entity NBT filtering bridge backed by
- * {@code FilteringValueOutput} (MC &gt;=1.21.6) and {@code FilteringCompoundTag} (MC &lt;1.21.6) (ADR-6).
+ * {@code FilteringValueOutput} (MC &gt;=1.21.6) and {@code FilteringCompoundTag} (MC &lt;1.21.6) (ADR-6),
+ * augmented with:
+ * <ul>
+ *   <li>Cached {@link RegistryOps}{@code <Tag>} lookup avoiding per-query {@code HolderLookupAdapter}
+ *       + {@code ConcurrentHashMap} churn during {@code TagValueOutput} creation.</li>
+ *   <li>Direct Vanilla-faithful base-entity field fast paths (zero {@code TagValueOutput} /
+ *       {@code saveWithoutId} invocation) for common base {@link Entity}, {@link LivingEntity},
+ *       and {@link Player} keys, automatically bypassed for any subclass that overrides
+ *       {@code Entity.saveWithoutId}.</li>
+ *   <li>Cached {@link NbtPredicate} key extraction and single-lookup server/config guards.</li>
+ * </ul>
  * <p>
  * Completely standalone (zero {@code mcf-ir} / {@code mcf-jit} dependencies) and shared by both
  * Vanilla hooks in {@code datapack_turbo} and compiled runtime calls in {@code mcf_jit}.
  * All high-level entry points are gated by {@link TurboConfig#isNbtFilterEnabled()}.
- * <p>
- * Extracts top-level keys directly from Vanilla's already-parsed {@link NbtPathArgument.NbtPath}
- * node array ({@code nodes[0]} / {@code nodes[1]}) and caches results on the {@code NbtPath}
- * instance via {@link NbtPathAccess}, eliminating hand-rolled SNBT rescanning completely.
  */
 public final class EntityNbtFilterBridge {
+
+    private static final String SELECTED_ITEM_KEY = "SelectedItem";
+    private static final int MAX_DIRECT_MULTI_KEYS = 16;
+    //? if >=1.21.6 {
+    private static final int MAX_ENTITY_TAG_COUNT = 1024;
+    //? }
+
+    private static final Object EMPTY_PREDICATE_KEYS = new Object();
+
+    private record CachedRegistryOps(HolderLookup.Provider provider, RegistryOps<Tag> ops) {}
+
+    private static volatile @Nullable CachedRegistryOps lastRegistryOps;
+    private static final Map<HolderLookup.Provider, SoftReference<CachedRegistryOps>> REGISTRY_OPS_CACHE =
+            new WeakHashMap<>();
+
+    //? if >=1.21.6 {
+    private static final @Nullable MethodHandle TAG_VALUE_OUTPUT_CTOR = resolveTagValueOutputCtor();
+    //? }
+
+    private static final @Nullable String SAVE_WITHOUT_ID_METHOD_NAME = resolveSaveWithoutIdMethodName();
+
+    private static final ClassValue<Boolean> USES_VANILLA_SAVE_WITHOUT_ID = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            if (SAVE_WITHOUT_ID_METHOD_NAME == null) {
+                return Boolean.FALSE;
+            }
+            try {
+                //? if >=1.21.6 {
+                return type.getMethod(SAVE_WITHOUT_ID_METHOD_NAME, ValueOutput.class).getDeclaringClass() == Entity.class;
+                //? } else {
+                //return type.getMethod(SAVE_WITHOUT_ID_METHOD_NAME, CompoundTag.class).getDeclaringClass() == Entity.class;
+                //? }
+            } catch (NoSuchMethodException e) {
+                return Boolean.FALSE;
+            }
+        }
+    };
 
     private static volatile @Nullable Field nbtPathNodesField;
     private static volatile @Nullable Field compoundChildNameField;
@@ -67,61 +138,616 @@ public final class EntityNbtFilterBridge {
         TurboStats.resetNbt();
     }
 
+    // =========================================================================
+    // 0. CACHED RegistryOps<Tag> & TagValueOutput CONSTRUCTION
+    // =========================================================================
+
+    /**
+     * Returns a cached {@link RegistryOps}{@code <Tag>} for {@code registries}, eliminating
+     * per-call {@code HolderLookupAdapter} and {@code ConcurrentHashMap} allocations.
+     * <p>
+     * Uses a lock-free volatile last-entry identity check on the common single-server hot path
+     * and falls back to a {@link SoftReference}-valued {@link WeakHashMap} (identity-verified)
+     * so coexisting servers share zero contention while stopped servers are cleanly reclaimed by GC.
+     */
+    public static RegistryOps<Tag> getOrCreateRegistryOps(HolderLookup.Provider registries) {
+        CachedRegistryOps cached = lastRegistryOps;
+        if (cached != null && cached.provider == registries) {
+            return cached.ops;
+        }
+        synchronized (REGISTRY_OPS_CACHE) {
+            SoftReference<CachedRegistryOps> ref = REGISTRY_OPS_CACHE.get(registries);
+            CachedRegistryOps entry = (ref != null) ? ref.get() : null;
+            if (entry != null && entry.provider == registries) {
+                lastRegistryOps = entry;
+                return entry.ops;
+            }
+            RegistryOps<Tag> created = registries.createSerializationContext(NbtOps.INSTANCE);
+            CachedRegistryOps newEntry = new CachedRegistryOps(registries, created);
+            REGISTRY_OPS_CACHE.put(registries, new SoftReference<>(newEntry));
+            lastRegistryOps = newEntry;
+            return created;
+        }
+    }
+
+    //? if >=1.21.6 {
+    @Nullable
+    private static MethodHandle resolveTagValueOutputCtor() {
+        try {
+            Constructor<TagValueOutput> ctor = TagValueOutput.class.getDeclaredConstructor(
+                    ProblemReporter.class,
+                    DynamicOps.class,
+                    CompoundTag.class
+            );
+            ctor.setAccessible(true);
+            return MethodHandles.lookup()
+                    .unreflectConstructor(ctor)
+                    .asType(MethodType.methodType(
+                            TagValueOutput.class,
+                            ProblemReporter.class,
+                            DynamicOps.class,
+                            CompoundTag.class
+                    ));
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Creates a {@link TagValueOutput} backed by {@link ProblemReporter#DISCARDING} and the
+     * cached {@link RegistryOps}{@code <Tag>} for {@code registries}, falling back cleanly to
+     * {@link TagValueOutput#createWithContext(ProblemReporter, HolderLookup.Provider)}.
+     */
+    static TagValueOutput createTagValueOutput(HolderLookup.Provider registries) {
+        MethodHandle ctor = TAG_VALUE_OUTPUT_CTOR;
+        if (ctor != null && registries != null) {
+            try {
+                DynamicOps<Tag> ops = getOrCreateRegistryOps(registries);
+                return (TagValueOutput) ctor.invokeExact(ProblemReporter.DISCARDING, ops, new CompoundTag());
+            } catch (Throwable ignored) {
+                /* Fall through cleanly to Vanilla factory */
+            }
+        }
+        return TagValueOutput.createWithContext(ProblemReporter.DISCARDING, registries);
+    }
+    //? }
+
+    @Nullable
+    private static String resolveSaveWithoutIdMethodName() {
+        String intermediaryMatch = null;
+        int intermediaryCount = 0;
+        String anyMatch = null;
+        int anyCount = 0;
+        for (Method m : Entity.class.getDeclaredMethods()) {
+            int mods = m.getModifiers();
+            if (!Modifier.isPublic(mods) || Modifier.isStatic(mods) || m.isSynthetic() || m.isBridge()) {
+                continue;
+            }
+            if (m.getParameterCount() != 1) {
+                continue;
+            }
+            //? if >=1.21.6 {
+            if (m.getReturnType() != void.class || m.getParameterTypes()[0] != ValueOutput.class) {
+                continue;
+            }
+            //? } else {
+            //if (m.getReturnType() != CompoundTag.class || m.getParameterTypes()[0] != CompoundTag.class) {
+            //    continue;
+            //}
+            //? }
+            String name = m.getName();
+            if ("saveWithoutId".equals(name)) {
+                return name;
+            }
+            if (name.startsWith("method_")) {
+                intermediaryMatch = name;
+                intermediaryCount++;
+            }
+            anyMatch = name;
+            anyCount++;
+        }
+        if (intermediaryCount == 1) {
+            return intermediaryMatch;
+        }
+        return anyCount == 1 ? anyMatch : null;
+    }
+
+    static boolean usesVanillaSaveWithoutId(Entity entity) {
+        return USES_VANILLA_SAVE_WITHOUT_ID.get(entity.getClass());
+    }
+
     /**
      * Preserves Vanilla's {@code AbstractVillager.addAdditionalSaveData} side effect (lazily
      * initializing merchant offers via {@link AbstractVillager#getOffers()}) whenever an empty-key
-     * filter or {@code SelectedItem}-only filter short-circuits {@code Entity.saveWithoutId}.
+     * filter, {@code SelectedItem}-only filter, or direct base-field fast path short-circuits
+     * {@code Entity.saveWithoutId}.
      */
     private static void preserveEmptyFilterSideEffects(Entity entity) {
-        if (entity instanceof AbstractVillager villager && !villager.level().isClientSide()) {
+        if (entity instanceof AbstractVillager villager && villager.level() != null && !villager.level().isClientSide()) {
             villager.getOffers();
         }
     }
 
     // =========================================================================
-    // 1. FILTERED ENTITY NBT EXTRACTION
+    // 1. DIRECT BASE-ENTITY FIELD FAST PATHS (100% VANILLA PARITY)
+    // =========================================================================
+
+    private static boolean canWriteDirectBaseKey(Entity entity, String key) {
+        return switch (key) {
+            case "OnGround", "Invulnerable", "NoGravity", "Silent", "Glowing",
+                 "Fire", "Air", "PortalCooldown", "UUID", "Pos", "Motion",
+                 "Rotation", "Tags" -> true;
+            case "Health" -> entity instanceof LivingEntity;
+            case "SelectedItemSlot" -> entity instanceof Player;
+            default -> false;
+        };
+    }
+
+    private static boolean writeDirectBaseKey(Entity entity, String key, CompoundTag out) {
+        switch (key) {
+            case "OnGround" -> {
+                out.putBoolean("OnGround", entity.onGround());
+                return true;
+            }
+            case "Invulnerable" -> {
+                out.putBoolean("Invulnerable", entity.isInvulnerable());
+                return true;
+            }
+            case "NoGravity" -> {
+                if (entity.isNoGravity()) {
+                    out.putBoolean("NoGravity", true);
+                }
+                return true;
+            }
+            case "Silent" -> {
+                if (entity.isSilent()) {
+                    out.putBoolean("Silent", true);
+                }
+                return true;
+            }
+            case "Glowing" -> {
+                if (entity.hasGlowingTag()) {
+                    out.putBoolean("Glowing", true);
+                }
+                return true;
+            }
+            case "Fire" -> {
+                out.putShort("Fire", (short) entity.getRemainingFireTicks());
+                return true;
+            }
+            case "Air" -> {
+                out.putShort("Air", (short) entity.getAirSupply());
+                return true;
+            }
+            case "PortalCooldown" -> {
+                out.putInt("PortalCooldown", entity.getPortalCooldown());
+                return true;
+            }
+            case "UUID" -> {
+                UUID uuid = entity.getUUID();
+                if (uuid == null) {
+                    return false;
+                }
+                out.putIntArray("UUID", UUIDUtil.uuidToIntArray(uuid));
+                return true;
+            }
+            case "Pos" -> {
+                Entity vehicle = entity.getVehicle();
+                double x;
+                double y;
+                double z;
+                if (vehicle != null) {
+                    if (vehicle.position() == null || entity.position() == null) {
+                        return false;
+                    }
+                    x = vehicle.getX();
+                    y = entity.getY();
+                    z = vehicle.getZ();
+                } else {
+                    Vec3 pos = entity.position();
+                    if (pos == null) {
+                        return false;
+                    }
+                    x = pos.x;
+                    y = pos.y;
+                    z = pos.z;
+                }
+                ListTag list = new ListTag();
+                list.add(DoubleTag.valueOf(x));
+                list.add(DoubleTag.valueOf(y));
+                list.add(DoubleTag.valueOf(z));
+                out.put("Pos", list);
+                return true;
+            }
+            case "Motion" -> {
+                Vec3 mot = entity.getDeltaMovement();
+                if (mot == null) {
+                    return false;
+                }
+                ListTag list = new ListTag();
+                list.add(DoubleTag.valueOf(mot.x));
+                list.add(DoubleTag.valueOf(mot.y));
+                list.add(DoubleTag.valueOf(mot.z));
+                out.put("Motion", list);
+                return true;
+            }
+            case "Rotation" -> {
+                ListTag list = new ListTag();
+                list.add(FloatTag.valueOf(entity.getYRot()));
+                list.add(FloatTag.valueOf(entity.getXRot()));
+                out.put("Rotation", list);
+                return true;
+            }
+            case "Tags" -> {
+                Set<String> tags = entity.getTags();
+                if (tags == null) {
+                    return false;
+                }
+                //? if >=1.21.6 {
+                if (tags.size() > MAX_ENTITY_TAG_COUNT) {
+                    return false;
+                }
+                //? }
+                if (!tags.isEmpty()) {
+                    ListTag list = new ListTag();
+                    for (String tag : tags) {
+                        list.add(StringTag.valueOf(tag));
+                    }
+                    out.put("Tags", list);
+                }
+                return true;
+            }
+            case "Health" -> {
+                if (!(entity instanceof LivingEntity living)) {
+                    return false;
+                }
+                out.putFloat("Health", living.getHealth());
+                return true;
+            }
+            case "SelectedItemSlot" -> {
+                if (!(entity instanceof Player player)) {
+                    return false;
+                }
+                Inventory inv = player.getInventory();
+                if (inv == null) {
+                    return false;
+                }
+                //? if >=1.21.6 {
+                out.putInt("SelectedItemSlot", inv.getSelectedSlot());
+                //? } else {
+                //out.putInt("SelectedItemSlot", inv.selected);
+                //? }
+                return true;
+            }
+            default -> {
+                return false;
+            }
+        }
+    }
+
+    private static void writeSelectedItem(Entity entity, CompoundTag out) {
+        if (entity instanceof Player player) {
+            Inventory inv = player.getInventory();
+            if (inv != null) {
+                //? if >=1.21.6 {
+                ItemStack selected = inv.getSelectedItem();
+                if (!selected.isEmpty()) {
+                    DataResult<Tag> encoded = ItemStack.CODEC.encodeStart(
+                            getOrCreateRegistryOps(entity.registryAccess()),
+                            selected
+                    );
+                    encoded.result().ifPresent(tag -> out.put(SELECTED_ITEM_KEY, tag));
+                }
+                //? } else {
+                //ItemStack selected = inv.getSelected();
+                //if (!selected.isEmpty()) {
+                //    out.put(SELECTED_ITEM_KEY, selected.save(entity.registryAccess()));
+                //}
+                //? }
+            }
+        }
+    }
+
+    @Nullable
+    private static CompoundTag trySaveDirectSingle(Entity entity, String wantedKey) {
+        if (!canWriteDirectBaseKey(entity, wantedKey) || !usesVanillaSaveWithoutId(entity)) {
+            return null;
+        }
+        CompoundTag out = new CompoundTag();
+        if (!writeDirectBaseKey(entity, wantedKey, out)) {
+            return null;
+        }
+        preserveEmptyFilterSideEffects(entity);
+        return out;
+    }
+
+    @Nullable
+    private static CompoundTag trySaveDirectMulti(Entity entity, Set<String> wantedTopLevelKeys) {
+        if (wantedTopLevelKeys.size() > MAX_DIRECT_MULTI_KEYS || !usesVanillaSaveWithoutId(entity)) {
+            return null;
+        }
+        boolean wantsSelectedItem = false;
+        for (String key : wantedTopLevelKeys) {
+            if (SELECTED_ITEM_KEY.equals(key)) {
+                wantsSelectedItem = true;
+            } else if (!canWriteDirectBaseKey(entity, key)) {
+                return null;
+            }
+        }
+        CompoundTag out = new CompoundTag();
+        for (String key : wantedTopLevelKeys) {
+            if (SELECTED_ITEM_KEY.equals(key)) {
+                continue;
+            }
+            if (!writeDirectBaseKey(entity, key, out)) {
+                return null;
+            }
+        }
+        if (wantsSelectedItem) {
+            writeSelectedItem(entity, out);
+        }
+        preserveEmptyFilterSideEffects(entity);
+        return out;
+    }
+
+    /**
+     * Zero-allocation direct key match with 100% parity to {@link NbtUtils#compareNbt(Tag, Tag, boolean)}.
+     *
+     * @return {@code 1} if matched, {@code 0} if definitively not matched, or {@code -1} if this key
+     *         cannot be handled by the direct fast path and must fall back to filtered serialization.
+     */
+    private static int tryMatchDirectKey(Entity entity, String key, @Nullable Tag expectedTag) {
+        if (expectedTag == null) {
+            return -1;
+        }
+        return switch (key) {
+            case "OnGround" -> matchByteTag(expectedTag, entity.onGround() ? (byte) 1 : (byte) 0) ? 1 : 0;
+            case "Invulnerable" -> matchByteTag(expectedTag, entity.isInvulnerable() ? (byte) 1 : (byte) 0) ? 1 : 0;
+            case "NoGravity" -> (entity.isNoGravity() && matchByteTag(expectedTag, (byte) 1)) ? 1 : 0;
+            case "Silent" -> (entity.isSilent() && matchByteTag(expectedTag, (byte) 1)) ? 1 : 0;
+            case "Glowing" -> (entity.hasGlowingTag() && matchByteTag(expectedTag, (byte) 1)) ? 1 : 0;
+            case "Fire" -> matchShortTag(expectedTag, (short) entity.getRemainingFireTicks()) ? 1 : 0;
+            case "Air" -> matchShortTag(expectedTag, (short) entity.getAirSupply()) ? 1 : 0;
+            case "PortalCooldown" -> matchIntTag(expectedTag, entity.getPortalCooldown()) ? 1 : 0;
+            case "UUID" -> {
+                UUID uuid = entity.getUUID();
+                if (uuid == null) {
+                    yield -1;
+                }
+                if (expectedTag.getClass() != IntArrayTag.class) {
+                    yield 0;
+                }
+                int[] arr = ((IntArrayTag) expectedTag).getAsIntArray();
+                if (arr.length != 4) {
+                    yield 0;
+                }
+                long msb = uuid.getMostSignificantBits();
+                long lsb = uuid.getLeastSignificantBits();
+                yield (arr[0] == (int) (msb >> 32)
+                        && arr[1] == (int) msb
+                        && arr[2] == (int) (lsb >> 32)
+                        && arr[3] == (int) lsb) ? 1 : 0;
+            }
+            case "Pos" -> {
+                Entity vehicle = entity.getVehicle();
+                double x;
+                double y;
+                double z;
+                if (vehicle != null) {
+                    if (vehicle.position() == null || entity.position() == null) {
+                        yield -1;
+                    }
+                    x = vehicle.getX();
+                    y = entity.getY();
+                    z = vehicle.getZ();
+                } else {
+                    Vec3 pos = entity.position();
+                    if (pos == null) {
+                        yield -1;
+                    }
+                    x = pos.x;
+                    y = pos.y;
+                    z = pos.z;
+                }
+                yield matchDouble3List(expectedTag, x, y, z) ? 1 : 0;
+            }
+            case "Motion" -> {
+                Vec3 mot = entity.getDeltaMovement();
+                if (mot == null) {
+                    yield -1;
+                }
+                yield matchDouble3List(expectedTag, mot.x, mot.y, mot.z) ? 1 : 0;
+            }
+            case "Rotation" -> matchFloat2List(expectedTag, entity.getYRot(), entity.getXRot()) ? 1 : 0;
+            case "Tags" -> {
+                Set<String> tags = entity.getTags();
+                if (tags == null) {
+                    yield -1;
+                }
+                //? if >=1.21.6 {
+                if (tags.size() > MAX_ENTITY_TAG_COUNT) {
+                    yield -1;
+                }
+                //? }
+                if (tags.isEmpty() || expectedTag.getClass() != ListTag.class) {
+                    yield 0;
+                }
+                ListTag expectedList = (ListTag) expectedTag;
+                int expectedSize = expectedList.size();
+                if (expectedSize == 0 || expectedSize > tags.size()) {
+                    yield 0;
+                }
+                for (int i = 0; i < expectedSize; i++) {
+                    Tag elem = expectedList.get(i);
+                    if (elem.getClass() != StringTag.class) {
+                        yield 0;
+                    }
+                    //? if >=1.21.5 {
+                    if (!tags.contains(((StringTag) elem).value())) {
+                        yield 0;
+                    }
+                    //? } else {
+                    //if (!tags.contains(((StringTag) elem).getAsString())) {
+                    //    yield 0;
+                    //}
+                    //? }
+                }
+                yield 1;
+            }
+            case "Health" -> {
+                if (!(entity instanceof LivingEntity living)) {
+                    yield -1;
+                }
+                yield matchFloatTag(expectedTag, living.getHealth()) ? 1 : 0;
+            }
+            case "SelectedItemSlot" -> {
+                if (!(entity instanceof Player player)) {
+                    yield -1;
+                }
+                Inventory inv = player.getInventory();
+                if (inv == null) {
+                    yield -1;
+                }
+                //? if >=1.21.6 {
+                yield matchIntTag(expectedTag, inv.getSelectedSlot()) ? 1 : 0;
+                //? } else {
+                //yield matchIntTag(expectedTag, inv.selected) ? 1 : 0;
+                //? }
+            }
+            default -> -1;
+        };
+    }
+
+    private static boolean matchByteTag(Tag expectedTag, byte actual) {
+        if (expectedTag.getClass() != ByteTag.class) {
+            return false;
+        }
+        //? if >=1.21.5 {
+        return ((ByteTag) expectedTag).value() == actual;
+        //? } else {
+        //return ((ByteTag) expectedTag).getAsByte() == actual;
+        //? }
+    }
+
+    private static boolean matchShortTag(Tag expectedTag, short actual) {
+        if (expectedTag.getClass() != ShortTag.class) {
+            return false;
+        }
+        //? if >=1.21.5 {
+        return ((ShortTag) expectedTag).value() == actual;
+        //? } else {
+        //return ((ShortTag) expectedTag).getAsShort() == actual;
+        //? }
+    }
+
+    private static boolean matchIntTag(Tag expectedTag, int actual) {
+        if (expectedTag.getClass() != IntTag.class) {
+            return false;
+        }
+        //? if >=1.21.5 {
+        return ((IntTag) expectedTag).value() == actual;
+        //? } else {
+        //return ((IntTag) expectedTag).getAsInt() == actual;
+        //? }
+    }
+
+    private static boolean matchFloatTag(Tag expectedTag, float actual) {
+        if (expectedTag.getClass() != FloatTag.class) {
+            return false;
+        }
+        //? if >=1.21.5 {
+        return Float.compare(((FloatTag) expectedTag).value(), actual) == 0;
+        //? } else {
+        //return ((FloatTag) expectedTag).getAsFloat() == actual;
+        //? }
+    }
+
+    private static boolean matchDouble3List(Tag expectedTag, double x, double y, double z) {
+        if (expectedTag.getClass() != ListTag.class) {
+            return false;
+        }
+        ListTag expectedList = (ListTag) expectedTag;
+        int size = expectedList.size();
+        if (size == 0 || size > 3) {
+            return false;
+        }
+        for (int i = 0; i < size; i++) {
+            Tag elem = expectedList.get(i);
+            if (elem.getClass() != DoubleTag.class) {
+                return false;
+            }
+            //? if >=1.21.5 {
+            double v = ((DoubleTag) elem).value();
+            if (Double.compare(v, x) != 0 && Double.compare(v, y) != 0 && Double.compare(v, z) != 0) {
+                return false;
+            }
+            //? } else {
+            //double v = ((DoubleTag) elem).getAsDouble();
+            //if (v != x && v != y && v != z) {
+            //    return false;
+            //}
+            //? }
+        }
+        return true;
+    }
+
+    private static boolean matchFloat2List(Tag expectedTag, float yRot, float xRot) {
+        if (expectedTag.getClass() != ListTag.class) {
+            return false;
+        }
+        ListTag expectedList = (ListTag) expectedTag;
+        int size = expectedList.size();
+        if (size == 0 || size > 2) {
+            return false;
+        }
+        for (int i = 0; i < size; i++) {
+            Tag elem = expectedList.get(i);
+            if (elem.getClass() != FloatTag.class) {
+                return false;
+            }
+            //? if >=1.21.5 {
+            float v = ((FloatTag) elem).value();
+            if (Float.compare(v, yRot) != 0 && Float.compare(v, xRot) != 0) {
+                return false;
+            }
+            //? } else {
+            //float v = ((FloatTag) elem).getAsFloat();
+            //if (v != yRot && v != xRot) {
+            //    return false;
+            //}
+            //? }
+        }
+        return true;
+    }
+
+    // =========================================================================
+    // 2. FILTERED ENTITY NBT EXTRACTION
     // =========================================================================
 
     /**
      * Saves only a single top-level key from {@code entity} into a {@link CompoundTag},
      * matching {@link NbtPredicate#getEntityTagToCompare(Entity)} bit-for-bit on that key.
      * <p>
-     * If {@code wantedKey} is {@code "SelectedItem"}, {@code Entity.saveWithoutId} is skipped
-     * completely ({@code SelectedItem} is synthesized solely for {@link Player} by
-     * {@code NbtPredicate.getEntityTagToCompare}; no entity writes it inside {@code saveWithoutId}).
+     * Uses direct base-entity field construction for verified base keys and skips
+     * {@code Entity.saveWithoutId} completely for {@code "SelectedItem"}.
      */
     public static CompoundTag saveFilteredSingle(Entity entity, String wantedKey) {
-        //? if >=1.21.6 {
-        if (NbtPredicate.SELECTED_ITEM_TAG.equals(wantedKey)) {
-            if (entity instanceof Player player) {
-                ItemStack selected = player.getInventory().getSelectedItem();
-                if (!selected.isEmpty()) {
-                    TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, entity.registryAccess());
-                    out.store(NbtPredicate.SELECTED_ITEM_TAG, ItemStack.CODEC, selected);
-                    return out.buildResult();
-                }
-            }
+        if (SELECTED_ITEM_KEY.equals(wantedKey)) {
+            CompoundTag out = new CompoundTag();
+            writeSelectedItem(entity, out);
             preserveEmptyFilterSideEffects(entity);
-            return new CompoundTag();
+            return out;
         }
-        TagValueOutput delegate = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, entity.registryAccess());
+        CompoundTag direct = trySaveDirectSingle(entity, wantedKey);
+        if (direct != null) {
+            return direct;
+        }
+        //? if >=1.21.6 {
+        TagValueOutput delegate = createTagValueOutput(entity.registryAccess());
         FilteringValueOutput filtered = FilteringValueOutput.forSingleKey(delegate, wantedKey);
         entity.saveWithoutId(filtered);
         return delegate.buildResult();
         //? } else {
-        //if ("SelectedItem".equals(wantedKey)) {
-        //    CompoundTag out = new CompoundTag();
-        //    if (entity instanceof Player player) {
-        //        ItemStack selected = player.getInventory().getSelected();
-        //        if (!selected.isEmpty()) {
-        //            Tag saved = selected.save(entity.registryAccess());
-        //            out.put("SelectedItem", saved);
-        //        }
-        //    } else {
-        //        preserveEmptyFilterSideEffects(entity);
-        //    }
-        //    return out;
-        //}
         //FilteringCompoundTag filtered = FilteringCompoundTag.forSingleKey(wantedKey);
         //entity.saveWithoutId(filtered);
         //return filtered.toPlainCompoundTag();
@@ -141,26 +767,25 @@ public final class EntityNbtFilterBridge {
         if (size == 1) {
             return saveFilteredSingle(entity, wantedTopLevelKeys.iterator().next());
         }
+        CompoundTag direct = trySaveDirectMulti(entity, wantedTopLevelKeys);
+        if (direct != null) {
+            return direct;
+        }
         //? if >=1.21.6 {
-        TagValueOutput delegate = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, entity.registryAccess());
+        TagValueOutput delegate = createTagValueOutput(entity.registryAccess());
         FilteringValueOutput filtered = FilteringValueOutput.forKeys(delegate, wantedTopLevelKeys);
         entity.saveWithoutId(filtered);
-        if (wantedTopLevelKeys.contains(NbtPredicate.SELECTED_ITEM_TAG) && entity instanceof Player player) {
-            ItemStack selected = player.getInventory().getSelectedItem();
-            if (!selected.isEmpty()) {
-                delegate.store(NbtPredicate.SELECTED_ITEM_TAG, ItemStack.CODEC, selected);
-            }
+        CompoundTag result = delegate.buildResult();
+        if (wantedTopLevelKeys.contains(SELECTED_ITEM_KEY)) {
+            writeSelectedItem(entity, result);
         }
-        return delegate.buildResult();
+        return result;
         //? } else {
         //FilteringCompoundTag filtered = FilteringCompoundTag.forKeys(wantedTopLevelKeys);
         //entity.saveWithoutId(filtered);
         //CompoundTag result = filtered.toPlainCompoundTag();
-        //if (wantedTopLevelKeys.contains("SelectedItem") && entity instanceof Player player) {
-        //    ItemStack selected = player.getInventory().getSelected();
-        //    if (!selected.isEmpty()) {
-        //        result.put("SelectedItem", selected.save(entity.registryAccess()));
-        //    }
+        //if (wantedTopLevelKeys.contains(SELECTED_ITEM_KEY)) {
+        //    writeSelectedItem(entity, result);
         //}
         //return result;
         //? }
@@ -171,17 +796,17 @@ public final class EntityNbtFilterBridge {
      * {@link net.minecraft.server.commands.data.EntityDataAccessor#getData()} bit-for-bit.
      */
     public static CompoundTag saveUnfiltered(Entity entity) {
-        TurboStats.recordNbtUnfilteredFallback(TurboServerAccess.serverOf(entity));
+        return saveUnfilteredWithServer(entity, TurboServerAccess.serverOf(entity));
+    }
+
+    private static CompoundTag saveUnfilteredWithServer(Entity entity, @Nullable MinecraftServer server) {
+        TurboStats.recordNbtUnfilteredFallback(server);
         //? if >=1.21.6 {
-        TagValueOutput out = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, entity.registryAccess());
+        TagValueOutput out = createTagValueOutput(entity.registryAccess());
         entity.saveWithoutId(out);
-        if (entity instanceof Player player) {
-            ItemStack selected = player.getInventory().getSelectedItem();
-            if (!selected.isEmpty()) {
-                out.store(NbtPredicate.SELECTED_ITEM_TAG, ItemStack.CODEC, selected);
-            }
-        }
-        return out.buildResult();
+        CompoundTag result = out.buildResult();
+        writeSelectedItem(entity, result);
+        return result;
         //? } else {
         //return NbtPredicate.getEntityTagToCompare(entity);
         //? }
@@ -197,7 +822,7 @@ public final class EntityNbtFilterBridge {
             TurboStats.recordNbtFilteredRead(server);
             return saveFilteredSingle(entity, topKey);
         }
-        return saveUnfiltered(entity);
+        return saveUnfilteredWithServer(entity, server);
     }
 
     /**
@@ -216,8 +841,16 @@ public final class EntityNbtFilterBridge {
     public static CompoundTag saveForMatchKeys(Entity entity, Set<String> keys) {
         MinecraftServer server = TurboServerAccess.serverOf(entity);
         if (!TurboConfig.isNbtFilterEnabled(server)) {
-            return saveUnfiltered(entity);
+            return saveUnfilteredWithServer(entity, server);
         }
+        return saveForMatchKeysChecked(entity, keys, server);
+    }
+
+    private static CompoundTag saveForMatchKeysChecked(
+            Entity entity,
+            Set<String> keys,
+            @Nullable MinecraftServer server
+    ) {
         TurboStats.recordNbtFilteredRead(server);
         if (keys.isEmpty()) {
             preserveEmptyFilterSideEffects(entity);
@@ -234,14 +867,15 @@ public final class EntityNbtFilterBridge {
      * for {@code execute if/unless data entity} existence/matching checks.
      */
     public static CompoundTag saveForMatchPath(Entity entity, @Nullable NbtPathArgument.NbtPath path) {
-        if (!TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
-            return saveUnfiltered(entity);
+        MinecraftServer server = TurboServerAccess.serverOf(entity);
+        if (!TurboConfig.isNbtFilterEnabled(server)) {
+            return saveUnfilteredWithServer(entity, server);
         }
         Set<String> keys = extractTopLevelKeysForMatch(path);
         if (keys == null) {
-            return saveUnfiltered(entity);
+            return saveUnfilteredWithServer(entity, server);
         }
-        return saveForMatchKeys(entity, keys);
+        return saveForMatchKeysChecked(entity, keys, server);
     }
 
     /**
@@ -251,22 +885,74 @@ public final class EntityNbtFilterBridge {
     public static CompoundTag saveFilteredForRead(Entity entity, Set<String> wantedKeys) {
         MinecraftServer server = TurboServerAccess.serverOf(entity);
         if (!TurboConfig.isNbtFilterEnabled(server)) {
-            return saveUnfiltered(entity);
+            return saveUnfilteredWithServer(entity, server);
         }
         TurboStats.recordNbtFilteredRead(server);
         return saveFiltered(entity, wantedKeys);
     }
 
     // =========================================================================
-    // 2. NBT PREDICATE MATCHING (@e[nbt={...}] / @e[nbt=!{...}] / NbtPredicate)
+    // 3. NBT PREDICATE MATCHING (@e[nbt={...}] / @e[nbt=!{...}] / NbtPredicate)
     // =========================================================================
+
+    /**
+     * Extracts a compact, deeply-immutable cached key representation for {@link NbtPredicate}:
+     * sentinel for empty tags, {@link String} for single-key tags, or immutable {@link Set}{@code <String>}
+     * for multi-key tags. Safe for benign racy publication via a plain {@code @Unique} field.
+     */
+    public static Object extractPredicateKeyCache(@Nullable CompoundTag expected) {
+        if (expected == null || expected.isEmpty()) {
+            return EMPTY_PREDICATE_KEYS;
+        }
+        int size = expected.size();
+        if (size == 1) {
+            //? if >=1.21.5 {
+            return expected.keySet().iterator().next();
+            //? } else {
+            //return expected.getAllKeys().iterator().next();
+            //? }
+        }
+        //? if >=1.21.5 {
+        return Set.copyOf(expected.keySet());
+        //? } else {
+        //return Set.copyOf(expected.getAllKeys());
+        //? }
+    }
+
+    /**
+     * Matches {@code entity} against {@code expected} using pre-extracted {@code cachedKeys}
+     * (from {@link #extractPredicateKeyCache(CompoundTag)}) and an already-validated {@code server}
+     * where {@link TurboConfig#isNbtFilterEnabled(MinecraftServer)} is known to be {@code true}.
+     */
+    @SuppressWarnings("unchecked")
+    public static boolean matchesNbtPredicateCached(
+            Entity entity,
+            CompoundTag expected,
+            Object cachedKeys,
+            @Nullable MinecraftServer server
+    ) {
+        if (cachedKeys == EMPTY_PREDICATE_KEYS) {
+            return matchesEmptyNbtPredicateChecked(entity, server);
+        }
+        if (cachedKeys instanceof String singleKey) {
+            return matchesNbtPredicateSingleChecked(entity, expected, singleKey, server);
+        }
+        return matchesNbtPredicateMultiChecked(entity, expected, (Set<String>) cachedKeys, server);
+    }
 
     /**
      * Handles an empty {@code {}} NBT predicate match while preserving any version-specific
      * side effects and recording telemetry.
      */
     public static boolean matchesEmptyNbtPredicate(Entity entity) {
-        TurboStats.recordNbtFilteredPredicate(TurboServerAccess.serverOf(entity));
+        return matchesEmptyNbtPredicateChecked(entity, TurboServerAccess.serverOf(entity));
+    }
+
+    /**
+     * Pre-checked empty predicate fast path avoiding redundant {@code serverOf} / config lookups.
+     */
+    public static boolean matchesEmptyNbtPredicateChecked(Entity entity, @Nullable MinecraftServer server) {
+        TurboStats.recordNbtFilteredPredicate(server);
         preserveEmptyFilterSideEffects(entity);
         return true;
     }
@@ -276,24 +962,25 @@ public final class EntityNbtFilterBridge {
      * {@link NbtPredicate#matches(Entity)} while only serializing top-level keys present in {@code expected}.
      */
     public static boolean matchesNbtPredicate(Entity entity, CompoundTag expected) {
-        if (!TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
-            return NbtUtils.compareNbt(expected, saveUnfiltered(entity), true);
+        MinecraftServer server = TurboServerAccess.serverOf(entity);
+        if (!TurboConfig.isNbtFilterEnabled(server)) {
+            return NbtUtils.compareNbt(expected, saveUnfilteredWithServer(entity, server), true);
         }
         int size = expected.size();
         if (size == 0) {
-            return matchesEmptyNbtPredicate(entity);
+            return matchesEmptyNbtPredicateChecked(entity, server);
         }
         if (size == 1) {
             //? if >=1.21.5 {
-            return matchesNbtPredicateSingle(entity, expected, expected.keySet().iterator().next());
+            return matchesNbtPredicateSingleChecked(entity, expected, expected.keySet().iterator().next(), server);
             //? } else {
-            //return matchesNbtPredicateSingle(entity, expected, expected.getAllKeys().iterator().next());
+            //return matchesNbtPredicateSingleChecked(entity, expected, expected.getAllKeys().iterator().next(), server);
             //? }
         }
         //? if >=1.21.5 {
-        return matchesNbtPredicateMulti(entity, expected, expected.keySet());
+        return matchesNbtPredicateMultiChecked(entity, expected, expected.keySet(), server);
         //? } else {
-        //return matchesNbtPredicateMulti(entity, expected, expected.getAllKeys());
+        //return matchesNbtPredicateMultiChecked(entity, expected, expected.getAllKeys(), server);
         //? }
     }
 
@@ -303,9 +990,28 @@ public final class EntityNbtFilterBridge {
     public static boolean matchesNbtPredicateSingle(Entity entity, CompoundTag expected, String singleKey) {
         MinecraftServer server = TurboServerAccess.serverOf(entity);
         if (!TurboConfig.isNbtFilterEnabled(server)) {
-            return NbtUtils.compareNbt(expected, saveUnfiltered(entity), true);
+            return NbtUtils.compareNbt(expected, saveUnfilteredWithServer(entity, server), true);
         }
+        return matchesNbtPredicateSingleChecked(entity, expected, singleKey, server);
+    }
+
+    /**
+     * Pre-checked single-key predicate fast path (caller already verified {@link TurboConfig#isNbtFilterEnabled}).
+     */
+    public static boolean matchesNbtPredicateSingleChecked(
+            Entity entity,
+            CompoundTag expected,
+            String singleKey,
+            @Nullable MinecraftServer server
+    ) {
         TurboStats.recordNbtFilteredPredicate(server);
+        if (expected.size() == 1 && usesVanillaSaveWithoutId(entity)) {
+            int direct = tryMatchDirectKey(entity, singleKey, expected.get(singleKey));
+            if (direct >= 0) {
+                preserveEmptyFilterSideEffects(entity);
+                return direct == 1;
+            }
+        }
         CompoundTag partial = saveFilteredSingle(entity, singleKey);
         return NbtUtils.compareNbt(expected, partial, true);
     }
@@ -316,15 +1022,44 @@ public final class EntityNbtFilterBridge {
     public static boolean matchesNbtPredicateMulti(Entity entity, CompoundTag expected, Set<String> wantedKeys) {
         MinecraftServer server = TurboServerAccess.serverOf(entity);
         if (!TurboConfig.isNbtFilterEnabled(server)) {
-            return NbtUtils.compareNbt(expected, saveUnfiltered(entity), true);
+            return NbtUtils.compareNbt(expected, saveUnfilteredWithServer(entity, server), true);
         }
+        return matchesNbtPredicateMultiChecked(entity, expected, wantedKeys, server);
+    }
+
+    /**
+     * Pre-checked multi-key predicate fast path (caller already verified {@link TurboConfig#isNbtFilterEnabled}).
+     */
+    public static boolean matchesNbtPredicateMultiChecked(
+            Entity entity,
+            CompoundTag expected,
+            Set<String> wantedKeys,
+            @Nullable MinecraftServer server
+    ) {
         TurboStats.recordNbtFilteredPredicate(server);
+        if (usesVanillaSaveWithoutId(entity)) {
+            boolean allDirect = true;
+            for (String key : wantedKeys) {
+                int direct = tryMatchDirectKey(entity, key, expected.get(key));
+                if (direct == 0) {
+                    preserveEmptyFilterSideEffects(entity);
+                    return false;
+                }
+                if (direct < 0) {
+                    allDirect = false;
+                }
+            }
+            if (allDirect && wantedKeys.size() == expected.size()) {
+                preserveEmptyFilterSideEffects(entity);
+                return true;
+            }
+        }
         CompoundTag partial = saveFiltered(entity, wantedKeys);
         return NbtUtils.compareNbt(expected, partial, true);
     }
 
     // =========================================================================
-    // 3. TOP-LEVEL ROOT KEY EXTRACTION DIRECTLY FROM NbtPath.nodes[0] (CACHED!)
+    // 4. TOP-LEVEL ROOT KEY EXTRACTION DIRECTLY FROM NbtPath.nodes[0] (CACHED!)
     // =========================================================================
 
     /**

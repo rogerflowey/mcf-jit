@@ -14,6 +14,10 @@ final class SafeClassWriter extends ClassWriter {
         super(ClassWriter.COMPUTE_FRAMES);
     }
 
+    SafeClassWriter(int flags) {
+        super(flags);
+    }
+
     @Override
     protected String getCommonSuperClass(String type1, String type2) {
         if (type1.equals(type2)) {

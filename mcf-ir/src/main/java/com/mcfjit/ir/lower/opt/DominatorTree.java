@@ -21,6 +21,8 @@ public final class DominatorTree {
     private final int rootBlockId;
     private final int blockCount;
     private final int[] idom;
+    private final int[] tin;
+    private final int[] tout;
     private final List<List<Integer>> children;
     private final List<Set<Integer>> dominanceFrontiers;
     private final boolean[] reachable;
@@ -30,6 +32,8 @@ public final class DominatorTree {
             int rootBlockId,
             int blockCount,
             int[] idom,
+            int[] tin,
+            int[] tout,
             List<List<Integer>> children,
             List<Set<Integer>> dominanceFrontiers,
             boolean[] reachable,
@@ -38,6 +42,8 @@ public final class DominatorTree {
         this.rootBlockId = rootBlockId;
         this.blockCount = blockCount;
         this.idom = idom;
+        this.tin = tin;
+        this.tout = tout;
         this.children = children;
         this.dominanceFrontiers = dominanceFrontiers;
         this.reachable = reachable;
@@ -53,7 +59,7 @@ public final class DominatorTree {
     public static DominatorTree compute(CfgGraph cfg) {
         int n = cfg.blockCount();
         if (n == 0) {
-            return new DominatorTree(0, 0, new int[0], List.of(), List.of(), new boolean[0], false);
+            return new DominatorTree(0, 0, new int[0], new int[0], new int[0], List.of(), List.of(), new boolean[0], false);
         }
         int[][] preds = new int[n][];
         for (int i = 0; i < n; i++) preds[i] = cfg.normalPredecessors(i);
@@ -70,7 +76,8 @@ public final class DominatorTree {
         int n = cfg.blockCount();
         int exitId = cfg.function().exitBlockId();
         if (n == 0 || exitId < 0 || exitId >= n) {
-            return new DominatorTree(exitId, n, filledNeg1(n), emptyLists(n), emptySets(n), new boolean[n], true);
+            return new DominatorTree(exitId, n, filledNeg1(n), filledNeg1(n), filledNeg1(n),
+                    emptyLists(n), emptySets(n), new boolean[n], true);
         }
 
         // Iterative reverse DFS postorder starting from exitId along normalPredecessors
@@ -215,7 +222,37 @@ public final class DominatorTree {
             dfImm.add(Collections.unmodifiableSet(dfMut.get(i)));
         }
 
-        return new DominatorTree(root, n, publicIdom, Collections.unmodifiableList(childImm),
+        // Precompute Euler-tour entry/exit timestamps iteratively so dominates(a, b) is O(1)!
+        int[] tin = filledNeg1(n);
+        int[] tout = filledNeg1(n);
+        if (root >= 0 && root < n && reach[root]) {
+            int timer = 0;
+            int[] stackNode = new int[n];
+            int[] stackIdx = new int[n];
+            int sp = 0;
+            stackNode[sp] = root;
+            stackIdx[sp] = 0;
+            tin[root] = timer++;
+            sp++;
+            while (sp > 0) {
+                int u = stackNode[sp - 1];
+                int idx = stackIdx[sp - 1];
+                List<Integer> kids = childImm.get(u);
+                if (idx < kids.size()) {
+                    stackIdx[sp - 1] = idx + 1;
+                    int v = kids.get(idx);
+                    tin[v] = timer++;
+                    stackNode[sp] = v;
+                    stackIdx[sp] = 0;
+                    sp++;
+                } else {
+                    tout[u] = timer - 1;
+                    sp--;
+                }
+            }
+        }
+
+        return new DominatorTree(root, n, publicIdom, tin, tout, Collections.unmodifiableList(childImm),
                 Collections.unmodifiableList(dfImm), reach, postDom);
     }
 
@@ -246,15 +283,12 @@ public final class DominatorTree {
         return (blockId >= 0 && blockId < blockCount) ? idom[blockId] : -1;
     }
 
-    /** Returns {@code true} iff {@code a} dominates (or post-dominates) {@code b} (reflexive for reachable blocks). */
+    /** Returns {@code true} iff {@code a} dominates (or post-dominates) {@code b} (reflexive for reachable blocks) in O(1). */
     public boolean dominates(int a, int b) {
         if (!isReachable(a) || !isReachable(b)) return false;
-        int cur = b;
-        while (cur != -1) {
-            if (cur == a) return true;
-            cur = idom[cur];
-        }
-        return false;
+        int ta = tin[a];
+        int tb = tin[b];
+        return ta >= 0 && ta <= tb && tout[b] <= tout[a];
     }
 
     /** Returns {@code true} iff {@code a} strictly dominates (or post-dominates) {@code b}. */

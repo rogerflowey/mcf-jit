@@ -1,8 +1,6 @@
 package com.mcfjit.turbo.entity;
 
 import com.mcfjit.turbo.api.EntityIndexAccess;
-import net.minecraft.core.Holder;
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
@@ -11,14 +9,16 @@ import net.minecraft.world.entity.EntityTypes;
 //? }
 import org.jetbrains.annotations.Nullable;
 
-import java.util.ArrayList;
+import java.util.AbstractCollection;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Set;
 
 /**
@@ -120,21 +120,39 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
     /**
      * Reconciles tag buckets when {@link Entity#load} overwrites {@code entity.entityTags()} directly
      * (e.g., via {@code /data merge entity ... {Tags:[...]}} or NBT reload on an already-tracked entity).
+     * <p>
+     * Strictly O(|previousTags| + |currentTags|) with zero temporary allocations: {@code currentTags}
+     * is an O(1) {@link Set}, and {@link LinkedHashSet#add} is O(1) idempotent while preserving
+     * existing insertion order for unchanged tags.
      */
     public void onEntityTagsReloaded(@Nullable Entity entity, @Nullable Collection<String> previousTags) {
         if (entity == null || !tracked.contains(entity)) return;
         Set<String> currentTags = entity.entityTags();
         if (previousTags != null && !previousTags.isEmpty()) {
-            for (String oldTag : previousTags) {
-                if (!currentTags.contains(oldTag)) {
-                    removeFromTagBucket(oldTag, entity);
+            if (previousTags instanceof List<String> prevList) {
+                for (int i = 0, n = prevList.size(); i < n; i++) {
+                    String oldTag = prevList.get(i);
+                    if (oldTag != null && !currentTags.contains(oldTag)) {
+                        removeFromTagBucket(oldTag, entity);
+                    }
+                }
+            } else {
+                for (String oldTag : previousTags) {
+                    if (oldTag != null && !currentTags.contains(oldTag)) {
+                        removeFromTagBucket(oldTag, entity);
+                    }
                 }
             }
         }
         if (!currentTags.isEmpty()) {
             for (String newTag : currentTags) {
-                if (previousTags == null || !previousTags.contains(newTag)) {
-                    byTag.computeIfAbsent(newTag, k -> new LinkedHashSet<>()).add(entity);
+                if (newTag != null) {
+                    LinkedHashSet<Entity> bucket = byTag.get(newTag);
+                    if (bucket == null) {
+                        bucket = new LinkedHashSet<>();
+                        byTag.put(newTag, bucket);
+                    }
+                    bucket.add(entity);
                 }
             }
         }
@@ -220,6 +238,40 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         return best;
     }
 
+    /**
+     * Zero-allocation check testing whether {@code entityType} belongs to every tag in {@code typeTags}.
+     */
+    static boolean matchesAllTypeTags(EntityType<?> entityType, List<TagKey<EntityType<?>>> typeTags) {
+        var holder = entityType.builtInRegistryHolder();
+        if (holder == null) return false;
+        for (int i = 0, n = typeTags.size(); i < n; i++) {
+            if (!holder.is(typeTags.get(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Zero-allocation fast overload returning the smallest tag bucket for either a single required tag
+     * or a required tag set (without allocating {@code Set.of(singleRequiredTag)}).
+     */
+    @Nullable
+    public Collection<Entity> smallestTagBucket(
+            @Nullable String singleRequiredTag,
+            @Nullable Set<String> requiredTags
+    ) {
+        if (!active) return null;
+        if (requiredTags != null && !requiredTags.isEmpty()) {
+            return smallestTagBucket(requiredTags);
+        }
+        if (singleRequiredTag == null) {
+            return null;
+        }
+        LinkedHashSet<Entity> s = byTag.get(singleRequiredTag);
+        return (s == null || s.isEmpty()) ? Collections.emptyList() : s;
+    }
+
     @Override
     @Nullable
     public Collection<Entity> smallestCandidateBucket(
@@ -227,69 +279,144 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             @Nullable List<TagKey<EntityType<?>>> positiveTypeTags,
             @Nullable Set<String> requiredTags
     ) {
+        return smallestCandidateBucket(positiveType, positiveTypeTags, null, requiredTags);
+    }
+
+    /**
+     * Extended zero-copy candidate lookup supporting {@code type=#tag} constraints alongside an optional
+     * {@code singleRequiredTag} (avoiding {@code Set.of(...)} allocation) or {@code requiredTags} set.
+     * <p>
+     * Because every {@link Entity} has exactly one {@link EntityType}, the live {@code byType} buckets
+     * in {@link #rawTypeBuckets()} are strictly disjoint: zero {@code IdentityHashMap} deduplication and
+     * zero {@code ArrayList} entity copying are needed.
+     */
+    @Nullable
+    @SuppressWarnings("unchecked")
+    public Collection<Entity> smallestCandidateBucket(
+            @Nullable EntityType<?> positiveType,
+            @Nullable List<TagKey<EntityType<?>>> positiveTypeTags,
+            @Nullable String singleRequiredTag,
+            @Nullable Set<String> requiredTags
+    ) {
         if (!active) return null;
         if (positiveType != null || positiveTypeTags == null || positiveTypeTags.isEmpty()) {
-            return smallestCandidateBucket(positiveType, requiredTags);
+            if (requiredTags != null && !requiredTags.isEmpty()) {
+                return smallestCandidateBucket(positiveType, requiredTags);
+            }
+            return smallestCandidateBucketSingleTag(positiveType, singleRequiredTag);
         }
-        Collection<Entity> tagBest = smallestTagBucket(requiredTags);
+        Collection<Entity> tagBest = smallestTagBucket(singleRequiredTag, requiredTags);
         if (tagBest != null && tagBest.isEmpty()) {
             return Collections.emptyList();
         }
         int tagBestSize = tagBest != null ? tagBest.size() : Integer.MAX_VALUE;
 
-        TagKey<EntityType<?>> bestTag = null;
-        int bestGroupTotal = Integer.MAX_VALUE;
-        LinkedHashSet<Entity> bestSingleNonEmpty = null;
-        int bestNonEmptyCount = 0;
+        TypeBucket[] allBuckets = rawTypeBuckets();
+        if (allBuckets == null || allBuckets.length == 0) {
+            return Collections.emptyList();
+        }
 
-        for (int i = 0, n = positiveTypeTags.size(); i < n; i++) {
-            TagKey<EntityType<?>> typeTag = positiveTypeTags.get(i);
-            int groupTotal = 0;
-            LinkedHashSet<Entity> singleNonEmpty = null;
-            int nonEmptyCount = 0;
-            Set<EntityType<?>> seen = Collections.newSetFromMap(new IdentityHashMap<>(8));
-            for (Holder<EntityType<?>> holder : BuiltInRegistries.ENTITY_TYPE.getTagOrEmpty(typeTag)) {
-                if (!holder.isBound()) continue;
-                EntityType<?> et = holder.value();
-                if (!seen.add(et)) continue;
-                LinkedHashSet<Entity> bucket = byType.get(et);
-                if (bucket != null && !bucket.isEmpty()) {
-                    groupTotal += bucket.size();
-                    nonEmptyCount++;
+        int groupTotal = 0;
+        int matchingCount = 0;
+        Collection<Entity> singleNonEmpty = null;
+        for (int i = 0; i < allBuckets.length; i++) {
+            TypeBucket tb = allBuckets[i];
+            if (matchesAllTypeTags(tb.type(), positiveTypeTags)) {
+                Collection<Entity> bucket = tb.entities();
+                int sz = bucket.size();
+                if (sz > 0) {
+                    groupTotal += sz;
+                    matchingCount++;
                     singleNonEmpty = bucket;
                 }
             }
-            if (groupTotal == 0) {
-                return Collections.emptyList();
-            }
-            if (groupTotal < bestGroupTotal) {
-                bestGroupTotal = groupTotal;
-                bestTag = typeTag;
-                bestSingleNonEmpty = singleNonEmpty;
-                bestNonEmptyCount = nonEmptyCount;
-            }
         }
-        if (bestTag == null) {
+        if (groupTotal == 0) {
+            return Collections.emptyList();
+        }
+        if (tagBest != null && tagBestSize <= groupTotal) {
             return tagBest;
         }
-        if (tagBest != null && tagBestSize <= bestGroupTotal) {
-            return tagBest;
+        if (matchingCount == 1) {
+            return singleNonEmpty;
         }
-        if (bestNonEmptyCount == 1) {
-            return bestSingleNonEmpty;
-        }
-        ArrayList<Entity> merged = new ArrayList<>(bestGroupTotal);
-        Set<EntityType<?>> seen = Collections.newSetFromMap(new IdentityHashMap<>(8));
-        for (Holder<EntityType<?>> holder : BuiltInRegistries.ENTITY_TYPE.getTagOrEmpty(bestTag)) {
-            if (!holder.isBound()) continue;
-            EntityType<?> et = holder.value();
-            if (!seen.add(et)) continue;
-            LinkedHashSet<Entity> bucket = byType.get(et);
-            if (bucket != null && !bucket.isEmpty()) {
-                merged.addAll(bucket);
+
+        Collection<Entity>[] matched = (Collection<Entity>[]) new Collection<?>[matchingCount];
+        int outIdx = 0;
+        for (int i = 0; i < allBuckets.length && outIdx < matchingCount; i++) {
+            TypeBucket tb = allBuckets[i];
+            if (matchesAllTypeTags(tb.type(), positiveTypeTags)) {
+                Collection<Entity> bucket = tb.entities();
+                if (!bucket.isEmpty()) {
+                    matched[outIdx++] = bucket;
+                }
             }
         }
-        return merged;
+        return new CompositeBucketView(matched, outIdx, groupTotal);
+    }
+
+    /**
+     * Zero-copy composite {@link Collection} view over strictly disjoint per-{@link EntityType} buckets.
+     */
+    private static final class CompositeBucketView extends AbstractCollection<Entity> {
+        private final Collection<Entity>[] buckets;
+        private final int bucketCount;
+        private final int totalSize;
+
+        CompositeBucketView(Collection<Entity>[] buckets, int bucketCount, int totalSize) {
+            this.buckets = buckets;
+            this.bucketCount = bucketCount;
+            this.totalSize = totalSize;
+        }
+
+        @Override
+        public int size() {
+            return totalSize;
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return totalSize == 0;
+        }
+
+        @Override
+        public boolean contains(Object o) {
+            for (int i = 0; i < bucketCount; i++) {
+                if (buckets[i].contains(o)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public Iterator<Entity> iterator() {
+            return new Iterator<>() {
+                private int bucketIdx = 0;
+                private Iterator<Entity> current = bucketCount > 0
+                        ? buckets[0].iterator()
+                        : Collections.emptyIterator();
+
+                @Override
+                public boolean hasNext() {
+                    while (!current.hasNext()) {
+                        if (++bucketIdx >= bucketCount) {
+                            return false;
+                        }
+                        current = buckets[bucketIdx].iterator();
+                    }
+                    return true;
+                }
+
+                @Override
+                public Entity next() {
+                    if (!hasNext()) {
+                        throw new NoSuchElementException();
+                    }
+                    return current.next();
+                }
+            };
+        }
     }
 
     @Override

@@ -6,6 +6,8 @@ import net.minecraft.advancements.predicates.entity.EntityPredicate;
 import net.minecraft.advancements.triggers.PlayerInteractTrigger;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.storage.loot.LootContext;
 import org.spongepowered.asm.mixin.Mixin;
@@ -32,15 +34,15 @@ public abstract class MixinPlayerInteractTrigger {
                 && indexed.dpturbo$getTriggerIndex() instanceof EntityEventTriggerIndex<?> rawIdx) {
             EntityEventTriggerIndex<PlayerInteractTrigger.TriggerInstance> idx =
                     (EntityEventTriggerIndex<PlayerInteractTrigger.TriggerInstance>) rawIdx;
-            if (idx.dispatch(
-                    player,
-                    entity != null ? entity.getType() : null,
-                    item != null ? item.getItem() : null,
-                    () -> {
-                        LootContext entityCtx = EntityPredicate.createContext(player, entity);
-                        return inst -> inst.matches(item, entityCtx);
-                    }
-            )) {
+            EntityType<?> entityType = entity != null ? entity.getType() : null;
+            Item itemKey = item != null ? item.getItem() : null;
+            int check = idx.checkDispatch(player, entityType, itemKey);
+            if (check == 0) {
+                ci.cancel();
+            } else if (check > 0) {
+                LootContext entityCtx = EntityPredicate.createContext(player, entity);
+                idx.dispatchChecked(player, entityType, itemKey,
+                        inst -> inst.matches(item, entityCtx));
                 ci.cancel();
             }
         }

@@ -81,14 +81,17 @@ public final class TriggerCompat {
      * {@code composedPredicate}.
      */
     public static boolean testConditionHolder(Holder<LootItemCondition> holder, LootContext ctx) {
+        TriggerEvalCache cache = TriggerEvalCache.current();
+        boolean hasCache = cache != null && cache.matchesContext(ctx);
+        boolean hasSpi = PredicateFastPathSpi.hasEvaluators();
+        if (!hasCache && !hasSpi) {
+            return holder.value().test(ctx);
+        }
         MinecraftServer server = TurboServerAccess.serverOf(ctx);
         if (!TurboConfig.isAdvancementIndexEnabled(server)) {
             return holder.value().test(ctx);
         }
-        TriggerEvalCache cache = TriggerEvalCache.current();
-        boolean hasCache = cache != null && cache.matchesContext(ctx);
-        boolean hasSpi = PredicateFastPathSpi.hasEvaluators()
-                && TurboConfig.isPredicateFastPathEnabled(server);
+        hasSpi = hasSpi && TurboConfig.isPredicateFastPathEnabled(server);
         if (!hasCache && !hasSpi) {
             return holder.value().test(ctx);
         }
@@ -115,7 +118,7 @@ public final class TriggerCompat {
 
         // Layer 2: TriggerEvalCache FIRST (deterministic IntValueCheck)
         if (hasCache && cond instanceof IntValueCheck vc) {
-            PredicateDeterminism.CanonicalValueCheckKey key = PredicateDeterminism.canonicalValueCheckKey(vc);
+            PredicateDeterminism.CanonicalValueCheckKey key = PredicateDeterminism.cachedCanonicalValueCheckKey(vc);
             if (key != null) {
                 return cache.evalDeterministicGate(key, vc, ctx);
             }

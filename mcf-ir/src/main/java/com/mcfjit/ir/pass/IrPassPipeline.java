@@ -25,23 +25,51 @@ public final class IrPassPipeline {
             boolean forEachFusion,
             boolean redundantFenceElim,
             boolean licm,
-            boolean snapshotElimination
+            boolean snapshotElimination,
+            boolean functionInline
     ) {
+        /** Backwards-compatible 10-argument constructor (defaults {@code functionInline = false}). */
+        public Options(
+                boolean tagDevirtualize,
+                boolean selectorCanonicalize,
+                boolean mem2RegAndDse,
+                boolean conditionCostReorder,
+                boolean switchFormation,
+                boolean tailRecToLoop,
+                boolean forEachFusion,
+                boolean redundantFenceElim,
+                boolean licm,
+                boolean snapshotElimination
+        ) {
+            this(tagDevirtualize, selectorCanonicalize, mem2RegAndDse, conditionCostReorder,
+                    switchFormation, tailRecToLoop, forEachFusion, redundantFenceElim,
+                    licm, snapshotElimination, false);
+        }
+
+        public Options withFunctionInline(boolean enabled) {
+            return this.functionInline == enabled
+                    ? this
+                    : new Options(tagDevirtualize, selectorCanonicalize, mem2RegAndDse, conditionCostReorder,
+                            switchFormation, tailRecToLoop, forEachFusion, redundantFenceElim,
+                            licm, snapshotElimination, enabled);
+        }
+
         public static Options allEnabled() {
-            return new Options(true, true, true, true, true, true, true, true, true, true);
+            return new Options(true, true, true, true, true, true, true, true, true, true, true);
         }
 
         /**
-         * ADR-5 Layer-1 structural-only preset: runs the 4 high-level structural passes
-         * ({@code TagDevirtualize}, {@code SwitchFormation}, {@code TailRecToLoop}, {@code ForEachFusion})
-         * plus lightweight {@code SelectorCanonicalize}, delegating dataflow/LICM/fence-elim/DSE to Layer-2 CFG/SSA!
+         * ADR-5 Layer-1 structural-only preset: runs high-level structural passes
+         * ({@code TagDevirtualize}, {@code FunctionInline}, {@code SwitchFormation},
+         * {@code TailRecToLoop}, {@code ForEachFusion}) plus lightweight {@code SelectorCanonicalize}
+         * and {@code ConditionCostReorder}, delegating dataflow/LICM/fence-elim/DSE to Layer-2 CFG/SSA!
          */
         public static Options structuralOnly() {
-            return new Options(true, true, false, true, true, true, true, false, false, true);
+            return new Options(true, true, false, true, true, true, true, false, false, true, true);
         }
 
         public static Options none() {
-            return new Options(false, false, false, false, false, false, false, false, false, false);
+            return new Options(false, false, false, false, false, false, false, false, false, false, false);
         }
     }
 
@@ -63,6 +91,7 @@ public final class IrPassPipeline {
         IrPass postMem2Reg = null;
 
         if (options.tagDevirtualize()) list.add(new TagDevirtualizePass());
+        if (options.functionInline()) list.add(new FunctionInlinePass(strictQuota));
         if (options.selectorCanonicalize()) list.add(new SelectorCanonicalizePass());
         if (options.mem2RegAndDse()) list.add(new Mem2RegAndDsePass(strictQuota));
         if (options.conditionCostReorder()) list.add(new ConditionCostReorderPass());

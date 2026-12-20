@@ -469,4 +469,211 @@ class TurboCommonTest {
             TurboServerContext.resetActiveForTests();
         }
     }
+
+    @Test
+    void turboStatsCollectorPlainLongAndOrdinalFastPathAccuracyAndReset() {
+        TurboStatsCollector stats = new TurboStatsCollector();
+        int locSlot = TurboStatsCollector.registerTriggerSlot("location_ordinal_test");
+        int invSlot = TurboStatsCollector.registerTriggerSlot("inventory_ordinal_test");
+        assertTrue(locSlot >= 0);
+        assertTrue(invSlot >= 0);
+        assertNotEquals(locSlot, invSlot);
+        // Re-registering returns identical ordinal
+        assertEquals(locSlot, TurboStatsCollector.registerTriggerSlot("location_ordinal_test"));
+
+        stats.recordEntityLookup();
+        stats.recordEntityIndexHit(7);
+        stats.recordEntityEmptyShortCircuit();
+        stats.recordEntitySpatialFallback();
+        stats.recordParkedSkips(42);
+        stats.recordGateSkips(13);
+        stats.recordEvalCacheHit();
+        stats.recordEvalCacheHit();
+        stats.recordNbtFilteredRead();
+        stats.recordNbtFilteredPredicate();
+        stats.recordNbtUnfilteredFallback();
+
+        // Mix ordinal fast path AND legacy string-keyed path on the same trigger name
+        stats.recordTriggerDispatch(locSlot, 1000, 12);
+        stats.recordTriggerDispatch(locSlot, "location_ordinal_test", 1000, 8);
+        stats.recordTriggerDispatch("location_ordinal_test", 500, 5);
+        stats.recordTriggerDispatch(invSlot, 200, 3);
+
+        assertEquals(1, stats.entityLookups());
+        assertEquals(1, stats.entityIndexHits());
+        assertEquals(7, stats.entityCandidatesScanned());
+        assertEquals(1, stats.entityEmptyShortCircuits());
+        assertEquals(1, stats.entitySpatialFallbacks());
+        assertEquals(4, stats.advTriggerCalls());
+        assertEquals(2700, stats.advTotalListeners());
+        assertEquals(28, stats.advCandidateListeners());
+        assertEquals(42, stats.advParkedSkips());
+        assertEquals(13, stats.advGateSkips());
+        assertEquals(2, stats.advEvalCacheHits());
+        assertEquals(1, stats.nbtFilteredReads());
+        assertEquals(1, stats.nbtFilteredPredicates());
+        assertEquals(1, stats.nbtUnfilteredFallbacks());
+
+        Map<String, long[]> snap = stats.perTriggerSnapshot();
+        assertArrayEquals(new long[]{3, 2500, 25}, snap.get("location_ordinal_test"));
+        assertArrayEquals(new long[]{1, 200, 3}, snap.get("inventory_ordinal_test"));
+        // Verify sorted map order
+        List<String> keys = new ArrayList<>(snap.keySet());
+        assertEquals(List.of("inventory_ordinal_test", "location_ordinal_test"), keys);
+
+        stats.resetNbt();
+        assertEquals(0, stats.nbtFilteredReads());
+        assertEquals(0, stats.nbtFilteredPredicates());
+        assertEquals(0, stats.nbtUnfilteredFallbacks());
+        assertEquals(4, stats.advTriggerCalls(), "resetNbt must not touch advancement counters");
+
+        stats.reset();
+        assertEquals(0, stats.entityLookups());
+        assertEquals(0, stats.advTriggerCalls());
+        assertEquals(0, stats.advTotalListeners());
+        assertEquals(0, stats.advCandidateListeners());
+        assertEquals(0, stats.advParkedSkips());
+        assertEquals(0, stats.advGateSkips());
+        assertEquals(0, stats.advEvalCacheHits());
+        assertTrue(stats.perTriggerSnapshot().isEmpty(), "reset() must empty perTriggerSnapshot");
+    }
+
+    @Test
+    void identityLookupCacheUsesPointerIdentityAndBoundsMemory() {
+        IdentityLookupCache<String, String> cache = new IdentityLookupCache<>(16, 32);
+        String k1 = new String("same");
+        String k2 = new String("same");
+        assertEquals(k1, k2);
+        assertNotSame(k1, k2);
+
+        cache.put(k1, "v1");
+        assertEquals("v1", cache.get(k1));
+        assertNull(cache.get(k2), "IdentityLookupCache must compare keys by ==, not equals()");
+
+        cache.put(k2, "v2");
+        assertEquals("v1", cache.get(k1));
+        assertEquals("v2", cache.get(k2));
+
+        // Fill past maxEntries to verify bounded reset without crash
+        for (int i = 0; i < 64; i++) {
+            cache.put(new String("k" + i), "v" + i);
+        }
+        assertTrue(cache.size() <= 32, "Cache must stay bounded at maxEntries");
+
+        cache.clear();
+        assertEquals(0, cache.size());
+        assertNull(cache.get(k1));
+    }
+
+    @Test
+    void denseIdListAndSharedHolderSetIndexSupportLazyBindingAndOrder() {
+        DenseIdList list = new DenseIdList();
+        assertTrue(list.add(10));
+        assertFalse(list.add(10));
+        assertTrue(list.add(20));
+        assertTrue(list.add(30));
+        assertEquals(3, list.size());
+        assertTrue(list.remove(20));
+        assertFalse(list.remove(99));
+        assertEquals(2, list.size());
+        assertEquals(10, list.get(0));
+        assertEquals(30, list.get(1));
+
+        SharedHolderSetIndex<String> idx = SharedHolderSetIndex.equalityKeyed();
+        AtomicBoolean bound = new AtomicBoolean(false);
+        HolderSetBucket.KeySource<String> lazy = new HolderSetBucket.KeySource<>() {
+            @Override public boolean isBound() { return bound.get(); }
+            @Override public boolean extractKeys(java.util.function.Consumer<String> sink) {
+                sink.accept("diamond");
+                sink.accept("diamond");
+                sink.accept("emerald");
+                return true;
+            }
+        };
+
+        assertEquals(HolderSetBucket.AddResult.PENDING, idx.add(5, lazy));
+        assertTrue(idx.hasPending());
+        assertTrue(idx.isPending(5));
+        assertFalse(idx.isBound(5));
+
+        bound.set(true);
+        AtomicInteger boundCount = new AtomicInteger();
+        idx.tryResolvePending(id -> {
+            assertEquals(5, id);
+            boundCount.incrementAndGet();
+        }, id -> fail("unexpected fallback"));
+        assertEquals(1, boundCount.get());
+        assertFalse(idx.hasPending());
+        assertTrue(idx.isBound(5));
+        assertEquals(1, idx.rawBucket("diamond").size());
+        assertEquals(5, idx.rawBucket("diamond").get(0));
+        assertEquals(1, idx.rawBucket("emerald").size());
+
+        assertTrue(idx.remove(5));
+        assertNull(idx.rawBucket("diamond"));
+        assertNull(idx.rawBucket("emerald"));
+        assertTrue(idx.isEmpty());
+    }
+
+    @Test
+    void sharedCriterionRegistryDeduplicatesAcross200PlayersAndCompactsOnReload() {
+        SharedCriterionRegistry<String, String, String> reg = new SharedCriterionRegistry<>();
+        AtomicInteger analyses = new AtomicInteger();
+        AtomicInteger indexedEvents = new AtomicInteger();
+        AtomicInteger evictedEvents = new AtomicInteger();
+        AtomicInteger allEmptyEvents = new AtomicInteger();
+
+        int numCriteria = 50;
+        int numPlayers = 200;
+        int[][] playerIds = new int[numPlayers][numCriteria];
+
+        for (int p = 0; p < numPlayers; p++) {
+            for (int c = 0; c < numCriteria; c++) {
+                String key = "adv:crit_" + c;
+                playerIds[p][c] = reg.acquire(
+                        key,
+                        "listener_" + c,
+                        l -> {
+                            analyses.incrementAndGet();
+                            return "meta_" + l;
+                        },
+                        id -> indexedEvents.incrementAndGet()
+                );
+            }
+        }
+
+        // Static analysis MUST have executed EXACTLY ONCE per unique criterion (50), NOT 200 * 50 = 10,000!
+        assertEquals(numCriteria, analyses.get());
+        assertEquals(numCriteria, reg.staticAnalysisCount());
+        assertEquals(numCriteria, indexedEvents.get());
+        assertEquals(numCriteria, reg.activeEntryCount());
+        assertEquals(numCriteria, reg.highWaterMark());
+
+        // All 200 players share the exact same dense criterionId per criterion
+        for (int c = 0; c < numCriteria; c++) {
+            int expectedId = playerIds[0][c];
+            assertEquals(numPlayers, reg.refCount(expectedId));
+            for (int p = 1; p < numPlayers; p++) {
+                assertEquals(expectedId, playerIds[p][c]);
+            }
+        }
+
+        // Release first 199 players -> zero static evictions yet
+        for (int p = 0; p < numPlayers - 1; p++) {
+            for (int c = 0; c < numCriteria; c++) {
+                reg.release(playerIds[p][c], id -> evictedEvents.incrementAndGet(), allEmptyEvents::incrementAndGet);
+            }
+        }
+        assertEquals(0, evictedEvents.get());
+        assertEquals(numCriteria, reg.activeEntryCount());
+
+        // Release final player (simulating /reload stopListening) -> all evicted and compacted to 0!
+        for (int c = 0; c < numCriteria; c++) {
+            reg.release(playerIds[numPlayers - 1][c], id -> evictedEvents.incrementAndGet(), allEmptyEvents::incrementAndGet);
+        }
+        assertEquals(numCriteria, evictedEvents.get());
+        assertEquals(1, allEmptyEvents.get());
+        assertEquals(0, reg.activeEntryCount());
+        assertEquals(0, reg.highWaterMark(), "Dense IDs must compact back to 0 when all players detach");
+    }
 }

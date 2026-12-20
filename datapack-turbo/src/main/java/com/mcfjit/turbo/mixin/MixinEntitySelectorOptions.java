@@ -13,6 +13,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtUtils;
 import net.minecraft.nbt.TagParser;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.tags.TagKey;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -128,16 +129,19 @@ public abstract class MixinEntitySelectorOptions {
                     //Set<String> wantedKeys = (size > 1) ? Set.copyOf(expected.getAllKeys()) : null;
                     //? }
                     parser.addPredicate(entity -> {
-                        if (entity != null && TurboConfig.isNbtFilterEnabled(TurboServerAccess.serverOf(entity))) {
-                            boolean matched;
-                            if (size == 0) {
-                                matched = EntityNbtFilterBridge.matchesEmptyNbtPredicate(entity);
-                            } else if (size == 1) {
-                                matched = EntityNbtFilterBridge.matchesNbtPredicateSingle(entity, expected, singleKey);
-                            } else {
-                                matched = EntityNbtFilterBridge.matchesNbtPredicateMulti(entity, expected, wantedKeys);
+                        if (entity != null) {
+                            MinecraftServer server = TurboServerAccess.serverOf(entity);
+                            if (TurboConfig.isNbtFilterEnabled(server)) {
+                                boolean matched;
+                                if (size == 0) {
+                                    matched = EntityNbtFilterBridge.matchesEmptyNbtPredicateChecked(entity, server);
+                                } else if (size == 1) {
+                                    matched = EntityNbtFilterBridge.matchesNbtPredicateSingleChecked(entity, expected, singleKey, server);
+                                } else {
+                                    matched = EntityNbtFilterBridge.matchesNbtPredicateMultiChecked(entity, expected, wantedKeys, server);
+                                }
+                                return matched != invert;
                             }
-                            return matched != invert;
                         }
                         return NbtUtils.compareNbt(expected, NbtPredicate.getEntityTagToCompare(entity), true) != invert;
                     });

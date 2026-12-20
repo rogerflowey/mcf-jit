@@ -34,13 +34,13 @@ public abstract class MixinContextAwarePredicate {
 
     @Inject(method = "matches(Lnet/minecraft/world/level/storage/loot/LootContext;)Z", at = @At("HEAD"), cancellable = true)
     private void dpturbo$fastMatches(LootContext context, CallbackInfoReturnable<Boolean> cir) {
-        if (!TurboConfig.isAdvancementIndexEnabled(TurboServerAccess.serverOf(context))) {
-            return;
-        }
-        boolean hasSpi = PredicateFastPathSpi.hasEvaluators();
         TriggerEvalCache cache = TriggerEvalCache.current();
         boolean hasCache = cache != null && cache.matchesContext(context);
+        boolean hasSpi = PredicateFastPathSpi.hasEvaluators();
         if (!hasSpi && !hasCache) {
+            return;
+        }
+        if (!TurboConfig.isAdvancementIndexEnabled(TurboServerAccess.serverOf(context))) {
             return;
         }
         List<LootItemCondition> list = this.conditions;
@@ -59,7 +59,7 @@ public abstract class MixinContextAwarePredicate {
                 }
             }
             if (hasCache && cond instanceof ValueCheckCondition vc) {
-                PredicateDeterminism.CanonicalValueCheckKey key = PredicateDeterminism.canonicalValueCheckKey(vc);
+                PredicateDeterminism.CanonicalValueCheckKey key = PredicateDeterminism.cachedCanonicalValueCheckKey(vc);
                 if (key != null) {
                     if (!cache.evalDeterministicGate(key, vc, context)) {
                         cir.setReturnValue(false);

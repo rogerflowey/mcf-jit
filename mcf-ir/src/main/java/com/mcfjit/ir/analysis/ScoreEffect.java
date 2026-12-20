@@ -5,7 +5,9 @@ import com.mcfjit.ir.model.ScoreHolder;
 import com.mcfjit.ir.model.ScoreSlot;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -77,6 +79,11 @@ public final class ScoreEffect {
     public static final ScoreEffect ALL = new ScoreEffect(
             Set.of(), Set.of(), true, true, Set.of(), Set.of(), true, true);
 
+    static final int OBJ_FLAG_ANY          = 1 << 0;
+    static final int OBJ_FLAG_SELF         = 1 << 1;
+    static final int OBJ_FLAG_ENTITY_NAMED = 1 << 2;
+    static final int OBJ_FLAG_PRESENT      = 1 << 3;
+
     private final Set<DummyKey> dummyReads;
     private final Set<DummyKey> dummyWrites;
     private final boolean dummyReadAll;
@@ -85,6 +92,10 @@ public final class ScoreEffect {
     private final Set<String> criterionWrites;
     private final boolean criterionReadAll;
     private final boolean criterionWriteAll;
+
+    // Lazily populated per-objective aliasing summary maps for O(1) per-key / O(min(|A|, |B|)) conflict queries.
+    private volatile Map<String, Integer> dummyReadObjFlags;
+    private volatile Map<String, Integer> dummyWriteObjFlags;
 
     public ScoreEffect(
             Set<DummyKey> dummyReads,
@@ -126,10 +137,106 @@ public final class ScoreEffect {
     public boolean writesObjective(String objective) {
         if (dummyWriteAll || criterionWriteAll) return true;
         if (criterionWrites.contains(objective)) return true;
-        for (DummyKey k : dummyWrites) {
-            if (k.objective().equals(objective)) return true;
+        if (dummyWrites.isEmpty()) return false;
+        if (dummyWrites.size() <= 4) {
+            for (DummyKey k : dummyWrites) {
+                if (k.objective().equals(objective)) return true;
+            }
+            return false;
         }
-        return false;
+        return dummyWriteObjFlags().containsKey(objective);
+    }
+
+    /**
+     * Returns {@code true} iff {@link #dummyReadAll()} is set or any key in {@link #dummyReads()}
+     * aliases {@code key}. Runs in O(1) amortized time via cached per-objective flag summaries.
+     */
+    public boolean aliasesDummyRead(DummyKey key) {
+        if (dummyReadAll) return true;
+        if (dummyReads.isEmpty()) return false;
+        if (dummyReads.size() <= 4) {
+            for (DummyKey r : dummyReads) {
+                if (r.aliases(key)) return true;
+            }
+            return false;
+        }
+        return indexedSetAliasesKey(dummyReads, dummyReadObjFlags(), key, false);
+    }
+
+    /**
+     * Returns {@code true} iff {@link #dummyWriteAll()} is set or any key in {@link #dummyWrites()}
+     * aliases {@code key}. Runs in O(1) amortized time via cached per-objective flag summaries.
+     */
+    public boolean aliasesDummyWrite(DummyKey key) {
+        if (dummyWriteAll) return true;
+        if (dummyWrites.isEmpty()) return false;
+        if (dummyWrites.size() <= 4) {
+            for (DummyKey w : dummyWrites) {
+                if (w.aliases(key)) return true;
+            }
+            return false;
+        }
+        return indexedSetAliasesKey(dummyWrites, dummyWriteObjFlags(), key, false);
+    }
+
+    private Map<String, Integer> dummyReadObjFlags() {
+        Map<String, Integer> m = dummyReadObjFlags;
+        if (m == null) {
+            m = buildObjFlags(dummyReads);
+            dummyReadObjFlags = m;
+        }
+        return m;
+    }
+
+    private Map<String, Integer> dummyWriteObjFlags() {
+        Map<String, Integer> m = dummyWriteObjFlags;
+        if (m == null) {
+            m = buildObjFlags(dummyWrites);
+            dummyWriteObjFlags = m;
+        }
+        return m;
+    }
+
+    static int dummyKeyFlag(DummyKey key) {
+        String tag = key.holderTag();
+        if (DummyKey.ANY_HOLDER.equals(tag)) return OBJ_FLAG_PRESENT | OBJ_FLAG_ANY;
+        if (DummyKey.SELF_MARKER.equals(tag)) return OBJ_FLAG_PRESENT | OBJ_FLAG_SELF;
+        if (tag.startsWith("N:") && ScoreHolder.mayAliasEntity(tag.substring(2))) {
+            return OBJ_FLAG_PRESENT | OBJ_FLAG_ENTITY_NAMED;
+        }
+        return OBJ_FLAG_PRESENT;
+    }
+
+    static Map<String, Integer> buildObjFlags(Set<DummyKey> keys) {
+        if (keys.isEmpty()) return Map.of();
+        Map<String, Integer> map = new HashMap<>(Math.max(4, keys.size()));
+        for (DummyKey k : keys) {
+            int f = dummyKeyFlag(k);
+            map.merge(k.objective(), f, (a, b) -> a | b);
+        }
+        return map;
+    }
+
+    static boolean indexedSetAliasesKey(
+            Set<DummyKey> set,
+            Map<String, Integer> objFlags,
+            DummyKey key,
+            boolean crossEntity
+    ) {
+        if (set == null || set.isEmpty() || objFlags == null) return false;
+        Integer fObj = objFlags.get(key.objective());
+        if (fObj == null) return false;
+        int flags = fObj;
+        String tag = key.holderTag();
+        if ((flags & OBJ_FLAG_ANY) != 0 || DummyKey.ANY_HOLDER.equals(tag)) return true;
+        if (DummyKey.SELF_MARKER.equals(tag)) {
+            if (!crossEntity && (flags & OBJ_FLAG_SELF) != 0) return true;
+            return (flags & OBJ_FLAG_ENTITY_NAMED) != 0;
+        }
+        if (set.contains(key)) return true;
+        return (flags & OBJ_FLAG_SELF) != 0
+                && tag.startsWith("N:")
+                && ScoreHolder.mayAliasEntity(tag.substring(2));
     }
 
     public static ScoreEffect readSlot(ScoreSlot slot) {
@@ -197,9 +304,9 @@ public final class ScoreEffect {
                 || (other.dummyWriteAll && (this.dummyReadAll || this.dummyWriteAll || !this.dummyReads.isEmpty() || !this.dummyWrites.isEmpty()))) {
             return true;
         }
-        if (anyDummyAlias(this.dummyWrites, other.dummyReads, crossEntity)
-                || anyDummyAlias(this.dummyWrites, other.dummyWrites, crossEntity)
-                || anyDummyAlias(other.dummyWrites, this.dummyReads, crossEntity)) {
+        if (anyDummyAlias(this.dummyWrites, this, true, other.dummyReads, other, false, crossEntity)
+                || anyDummyAlias(this.dummyWrites, this, true, other.dummyWrites, other, true, crossEntity)
+                || anyDummyAlias(other.dummyWrites, other, true, this.dummyReads, this, false, crossEntity)) {
             return true;
         }
         // Criterion domain
@@ -212,12 +319,42 @@ public final class ScoreEffect {
                 || !Collections.disjoint(other.criterionWrites, this.criterionReads);
     }
 
-    private static boolean anyDummyAlias(Set<DummyKey> a, Set<DummyKey> b, boolean crossEntity) {
-        for (DummyKey ka : a) {
-            for (DummyKey kb : b) {
-                if (crossEntity ? ka.aliasesCrossEntity(kb) : ka.aliases(kb)) {
-                    return true;
+    private static boolean anyDummyAlias(
+            Set<DummyKey> a, ScoreEffect ownerA, boolean aIsWrite,
+            Set<DummyKey> b, ScoreEffect ownerB, boolean bIsWrite,
+            boolean crossEntity
+    ) {
+        int sizeA = a.size();
+        int sizeB = b.size();
+        if (sizeA == 0 || sizeB == 0) return false;
+        // Fast path for tiny sets: avoid map creation overhead
+        if ((long) sizeA * sizeB <= 16L) {
+            for (DummyKey ka : a) {
+                for (DummyKey kb : b) {
+                    if (crossEntity ? ka.aliasesCrossEntity(kb) : ka.aliases(kb)) {
+                        return true;
+                    }
                 }
+            }
+            return false;
+        }
+        // O(min(|A|, |B|)): iterate smaller set, probe cached per-objective flag index on larger set!
+        // Both aliases() and aliasesCrossEntity() are symmetric.
+        Set<DummyKey> small;
+        Set<DummyKey> large;
+        Map<String, Integer> largeObjFlags;
+        if (sizeA <= sizeB) {
+            small = a;
+            large = b;
+            largeObjFlags = bIsWrite ? ownerB.dummyWriteObjFlags() : ownerB.dummyReadObjFlags();
+        } else {
+            small = b;
+            large = a;
+            largeObjFlags = aIsWrite ? ownerA.dummyWriteObjFlags() : ownerA.dummyReadObjFlags();
+        }
+        for (DummyKey ks : small) {
+            if (indexedSetAliasesKey(large, largeObjFlags, ks, crossEntity)) {
+                return true;
             }
         }
         return false;

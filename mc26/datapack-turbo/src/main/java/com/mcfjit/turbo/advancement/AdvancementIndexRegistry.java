@@ -94,6 +94,7 @@ public final class AdvancementIndexRegistry {
      * players and buckets 100% intact. When {@code server == null}, performs a full global reset.
      */
     public static void onServerStopped(@Nullable MinecraftServer server) {
+        PredicateDeterminism.clearCaches();
         if (server == null) {
             for (TriggerIndex<?> index : ALL_INDICES) {
                 index.clear();

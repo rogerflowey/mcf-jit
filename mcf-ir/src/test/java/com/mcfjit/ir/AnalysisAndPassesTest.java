@@ -50,15 +50,20 @@ class AnalysisAndPassesTest {
                 .functionTag("demo:single", "demo:target")
                 .build();
 
+        // Without inlining: #demo:single devirtualized to Call(Direct) AND dead `rotated 45 0 positioned ~0 ~0 ~0` eliminated!
+        IrPack optNoInline = new IrPassPipeline(IrPassPipeline.Options.allEnabled().withFunctionInline(false)).run(pack);
+        IrFunction callerNoInline = optNoInline.function(ResourceId.parse("demo:caller"));
+        IrOp.Call firstCall = assertInstanceOf(IrOp.Call.class, callerNoInline.body().ops().get(0));
+        Callee.Direct direct = assertInstanceOf(Callee.Direct.class, firstCall.target());
+        assertEquals(ResourceId.parse("demo:target"), direct.target());
+
+        // With allEnabled() (including FunctionInlinePass): #demo:single devirtualizes AND inlines demo:target directly!
         IrPack opt = IrPassPipeline.allEnabled().run(pack);
         EffectAnalyzer effects = new EffectAnalyzer(opt);
         SelectorAliasAnalysis.SnapshotAnalysis snapshots = SelectorAliasAnalysis.analyzeSnapshots(opt, effects);
         IrFunction caller = opt.function(ResourceId.parse("demo:caller"));
-
-        // #demo:single devirtualized to Call(Direct) AND dead `rotated 45 0 positioned ~0 ~0 ~0` eliminated by generic Mem2Reg+DSE!
-        IrOp.Call firstCall = assertInstanceOf(IrOp.Call.class, caller.body().ops().get(0));
-        Callee.Direct direct = assertInstanceOf(Callee.Direct.class, firstCall.target());
-        assertEquals(ResourceId.parse("demo:target"), direct.target());
+        IrOp.WriteState inlinedScore = assertInstanceOf(IrOp.WriteState.class, caller.body().ops().get(0));
+        assertInstanceOf(StateLoc.Score.class, inlinedScore.target());
 
         // Line 2: body reads POS (`~ ~-1 ~`), so WriteState(Ctx.X/Y/Z) stays live while dead YAW/PITCH are pruned!
         IrOp.ForEachEntity liveAtFork = assertInstanceOf(IrOp.ForEachEntity.class, caller.body().ops().get(1));

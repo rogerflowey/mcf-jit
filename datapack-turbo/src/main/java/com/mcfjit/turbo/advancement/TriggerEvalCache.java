@@ -4,6 +4,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
 import com.mcfjit.turbo.api.PredicateFastPathSpi;
+import com.mcfjit.turbo.common.TurboStatsCollector;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
@@ -18,26 +19,42 @@ import net.minecraft.world.level.storage.loot.predicates.ConditionReference;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 /**
  * Per-trigger read-only evaluation cache active strictly during Phase 1 (predicate evaluation)
  * of a single {@code SimpleCriterionTrigger.trigger(...)} invocation, before any matched
- * advancement rewards or functions run.
+ * advancement rewards or functions run (TURBO-H1).
  * <p>
- * Tracks an active-key set for in-flight predicate references so nested references
- * ({@code A -> B}) cache cleanly at every level while preserving cycle protection.
+ * Pools a single reusable depth-0 instance per thread in {@link #SLOT} (eliminating
+ * {@code new TriggerEvalCache()} and {@code ThreadLocal.remove()} 20x/sec per player), allocating
+ * a fresh nested frame ONLY on reentrant triggers ({@code inUse == true}). Uses a 1-slot
+ * {@code activeRefKey0} fast path that spills lazily to a {@link HashSet} only at recursion
+ * depth &ge; 2, and delegates predicate determinism to reload-scoped
+ * {@link PredicateDeterminism#cachedIsDeterministic}.
  */
 public final class TriggerEvalCache {
 
-    private static final ThreadLocal<TriggerEvalCache> CURRENT = new ThreadLocal<>();
+    private static final int MAX_RETAINED_MAP_ENTRIES = 64;
+    private static final ThreadLocal<TriggerEvalCache> SLOT = new ThreadLocal<>();
 
+    private boolean pooled;
+    private boolean inUse;
+    @Nullable
+    private TriggerEvalCache parent;
+
+    @Nullable
     private ServerLevel level;
+    @Nullable
     private LootContext lootContext;
+    @Nullable
+    private TurboStatsCollector stats;
 
     // Fast single-slot cache for the hot player block position (avoids HashMap allocation for 99% of calls)
     private boolean hasPrimaryPos;
@@ -61,49 +78,179 @@ public final class TriggerEvalCache {
     // Deterministic ConditionReference results keyed by ResourceKey
     @Nullable
     private Map<ResourceKey<LootItemCondition>, Boolean> refResults;
-    // ResourceKeys discovered to be deterministic/non-deterministic
-    @Nullable
-    private Map<ResourceKey<LootItemCondition>, Boolean> refDeterminism;
 
     // Generic deterministic condition results keyed by canonical key (e.g. ValueCheckCondition)
     @Nullable
     private Map<Object, Boolean> gateResults;
 
     /**
-     * Per-key active recursion guard replacing single-boolean {@code evaluatingRef}:
-     * allows nested {@code A -> B} references to be memoized while preventing cycles.
+     * 1-slot recursion guard fast path; spills lazily to {@link #activeRefKeys} only when
+     * recursion depth reaches &ge; 2 (nested {@code A -> B} references).
      */
     @Nullable
+    private ResourceKey<LootItemCondition> activeRefKey0;
+    @Nullable
     private Set<ResourceKey<LootItemCondition>> activeRefKeys;
+
+    // Reusable per-dispatch scratch accumulator (avoids allocating EvalAccumulator per gate group)
+    int scratchEvaluated;
+    @Nullable
+    private ArrayList<Object> scratchMatched;
 
     private TriggerEvalCache() {
     }
 
     @Nullable
     public static TriggerEvalCache current() {
-        return CURRENT.get();
+        TriggerEvalCache c = SLOT.get();
+        return (c != null && c.inUse) ? c : null;
     }
 
     /**
      * Opens a scoped {@link TriggerEvalCache} on the current thread. Callers MUST restore
      * the returned previous cache in a {@code finally} block before executing listener rewards.
+     * <p>
+     * Depth-0 invocations reuse the thread-local pooled instance with zero heap allocations
+     * and zero {@code ThreadLocal.set/remove} mutations. {@code lootContext} may be {@code null}
+     * and bound lazily via {@link #setLootContext(LootContext)}.
      */
     @Nullable
-    public static TriggerEvalCache open(ServerLevel level, LootContext lootContext) {
-        TriggerEvalCache prev = CURRENT.get();
-        TriggerEvalCache cache = new TriggerEvalCache();
-        cache.level = level;
-        cache.lootContext = lootContext;
-        CURRENT.set(cache);
-        return prev;
+    public static TriggerEvalCache open(@Nullable ServerLevel level, @Nullable LootContext lootContext) {
+        TriggerEvalCache existing = SLOT.get();
+        if (existing == null) {
+            TriggerEvalCache pooledCache = new TriggerEvalCache();
+            pooledCache.pooled = true;
+            pooledCache.activate(level, lootContext);
+            SLOT.set(pooledCache);
+            return null;
+        }
+        if (!existing.inUse) {
+            existing.activate(level, lootContext);
+            return null;
+        }
+        TriggerEvalCache nested = new TriggerEvalCache();
+        nested.parent = existing;
+        nested.activate(level, lootContext);
+        SLOT.set(nested);
+        return existing;
     }
 
     public static void close(@Nullable TriggerEvalCache previous) {
-        if (previous == null) {
-            CURRENT.remove();
-        } else {
-            CURRENT.set(previous);
+        TriggerEvalCache cur = SLOT.get();
+        if (cur == previous) {
+            return;
         }
+        TriggerEvalCache pooledFrame = null;
+        while (cur != null && cur != previous) {
+            if (cur.pooled) {
+                pooledFrame = cur;
+            }
+            TriggerEvalCache next = cur.parent;
+            cur.deactivate();
+            cur = next;
+        }
+        if (previous != null) {
+            SLOT.set(previous);
+        } else if (pooledFrame != null) {
+            if (SLOT.get() != pooledFrame) {
+                SLOT.set(pooledFrame);
+            }
+        } else {
+            SLOT.remove();
+        }
+    }
+
+    private void activate(@Nullable ServerLevel level, @Nullable LootContext lootContext) {
+        this.inUse = true;
+        this.level = level;
+        this.lootContext = lootContext;
+        this.stats = TurboStats.collectorFor(TurboServerAccess.serverOf(level));
+        this.hasPrimaryPos = false;
+        this.primaryPosLong = 0L;
+        this.primaryLoaded = -1;
+        this.primaryBiome = null;
+        this.primaryStructuresChecked = false;
+        this.primaryHasAnyStructureRef = false;
+        this.activeRefKey0 = null;
+        this.scratchEvaluated = 0;
+        this.scratchMatched = null;
+    }
+
+    private void deactivate() {
+        this.inUse = false;
+        this.parent = null;
+        this.level = null;
+        this.lootContext = null;
+        this.stats = null;
+        this.hasPrimaryPos = false;
+        this.primaryPosLong = 0L;
+        this.primaryLoaded = -1;
+        this.primaryBiome = null;
+        this.primaryStructuresChecked = false;
+        this.primaryHasAnyStructureRef = false;
+        this.primaryStructureResults = clearOrDrop(this.primaryStructureResults);
+        this.extraLoaded = clearOrDrop(this.extraLoaded);
+        this.extraBiomes = clearOrDrop(this.extraBiomes);
+        this.extraHasAnyStructureRef = clearOrDrop(this.extraHasAnyStructureRef);
+        this.refResults = clearOrDrop(this.refResults);
+        this.gateResults = clearOrDrop(this.gateResults);
+        this.activeRefKey0 = null;
+        if (this.activeRefKeys != null) {
+            if (this.activeRefKeys.size() > MAX_RETAINED_MAP_ENTRIES) {
+                this.activeRefKeys = null;
+            } else if (!this.activeRefKeys.isEmpty()) {
+                this.activeRefKeys.clear();
+            }
+        }
+        this.scratchEvaluated = 0;
+        this.scratchMatched = null;
+    }
+
+    @Nullable
+    private static <K, V> Map<K, V> clearOrDrop(@Nullable Map<K, V> map) {
+        if (map == null) {
+            return null;
+        }
+        if (map.size() > MAX_RETAINED_MAP_ENTRIES) {
+            return null;
+        }
+        if (!map.isEmpty()) {
+            map.clear();
+        }
+        return map;
+    }
+
+    private void recordHit() {
+        TurboStatsCollector s = this.stats;
+        if (s != null) {
+            s.recordEvalCacheHit();
+        } else {
+            TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
+        }
+    }
+
+    @Nullable
+    public LootContext lootContext() {
+        return this.lootContext;
+    }
+
+    public void setLootContext(@Nullable LootContext lootContext) {
+        this.lootContext = lootContext;
+    }
+
+    void addScratchMatch(Object listener) {
+        if (this.scratchMatched == null) {
+            this.scratchMatched = new ArrayList<>(2);
+        }
+        this.scratchMatched.add(listener);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Nullable
+    <L> List<L> takeScratchMatched() {
+        ArrayList<Object> m = this.scratchMatched;
+        this.scratchMatched = null;
+        return (List<L>) m;
     }
 
     public boolean matchesLevel(ServerLevel lvl) {
@@ -111,14 +258,18 @@ public final class TriggerEvalCache {
     }
 
     public boolean matchesContext(LootContext ctx) {
-        return this.lootContext == ctx;
+        return ctx != null && this.lootContext == ctx;
     }
 
     public boolean isEvaluatingRef() {
-        return this.activeRefKeys != null && !this.activeRefKeys.isEmpty();
+        return this.activeRefKey0 != null || (this.activeRefKeys != null && !this.activeRefKeys.isEmpty());
     }
 
     public boolean isEvaluatingRef(ResourceKey<LootItemCondition> key) {
+        ResourceKey<LootItemCondition> k0 = this.activeRefKey0;
+        if (k0 != null && (k0 == key || k0.equals(key))) {
+            return true;
+        }
         return this.activeRefKeys != null && this.activeRefKeys.contains(key);
     }
 
@@ -154,7 +305,7 @@ public final class TriggerEvalCache {
         }
         if (key == primaryPosLong) {
             if (primaryLoaded != -1) {
-                TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
+                recordHit();
                 return primaryLoaded == 1;
             }
             boolean loaded = original != null ? original.call(lvl, pos) : lvl.isLoaded(pos);
@@ -166,7 +317,7 @@ public final class TriggerEvalCache {
         }
         Boolean cached = extraLoaded.get(key);
         if (cached != null) {
-            TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
+            recordHit();
             return cached;
         }
         boolean loaded = original != null ? original.call(lvl, pos) : lvl.isLoaded(pos);
@@ -189,7 +340,7 @@ public final class TriggerEvalCache {
         }
         if (key == primaryPosLong) {
             if (primaryBiome != null) {
-                TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
+                recordHit();
                 return primaryBiome;
             }
             Holder<Biome> biome = original != null ? original.call(lvl, pos) : lvl.getBiome(pos);
@@ -201,7 +352,7 @@ public final class TriggerEvalCache {
         }
         Holder<Biome> cached = extraBiomes.get(key);
         if (cached != null) {
-            TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
+            recordHit();
             return cached;
         }
         Holder<Biome> biome = original != null ? original.call(lvl, pos) : lvl.getBiome(pos);
@@ -220,7 +371,7 @@ public final class TriggerEvalCache {
         }
         if (key == primaryPosLong) {
             if (primaryStructuresChecked) {
-                TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
+                recordHit();
                 return primaryHasAnyStructureRef;
             }
             primaryStructuresChecked = true;
@@ -232,7 +383,7 @@ public final class TriggerEvalCache {
         }
         Boolean cached = extraHasAnyStructureRef.get(key);
         if (cached != null) {
-            TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
+            recordHit();
             return cached;
         }
         boolean any = !lvl.structureManager().getAllStructuresAt(pos).isEmpty();
@@ -269,7 +420,7 @@ public final class TriggerEvalCache {
             }
             StructureStart cached = primaryStructureResults.get(structures);
             if (cached != null) {
-                TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
+                recordHit();
                 return cached;
             }
             StructureStart computed = original != null
@@ -289,43 +440,46 @@ public final class TriggerEvalCache {
      */
     @Nullable
     public Boolean tryEvalConditionReference(ConditionReference ref, LootContext ctx) {
-        if (ctx != this.lootContext) {
+        if (ctx == null || ctx != this.lootContext) {
             return null;
         }
         ResourceKey<LootItemCondition> key = ref.name();
-        if (this.activeRefKeys != null && this.activeRefKeys.contains(key)) {
+        if (isEvaluatingRef(key)) {
             return null;
         }
         if (refResults != null) {
             Boolean cached = refResults.get(key);
             if (cached != null) {
-                TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
+                recordHit();
                 return cached;
             }
         }
-        Boolean det = (refDeterminism != null) ? refDeterminism.get(key) : null;
-        if (det == null) {
-            boolean isDet = PredicateDeterminism.isDeterministic(ref, ctx.getResolver());
-            if (refDeterminism == null) {
-                refDeterminism = new IdentityHashMap<>(8);
-            }
-            refDeterminism.put(key, isDet);
-            det = isDet;
-        }
-        if (!det) {
+        if (!PredicateDeterminism.cachedIsDeterministic(ref, ctx.getResolver())) {
             return null;
         }
 
-        if (this.activeRefKeys == null) {
-            this.activeRefKeys = new HashSet<>(4);
+        boolean storedInSlot0;
+        if (this.activeRefKey0 == null) {
+            this.activeRefKey0 = key;
+            storedInSlot0 = true;
+        } else {
+            if (this.activeRefKeys == null) {
+                this.activeRefKeys = new HashSet<>(4);
+            }
+            this.activeRefKeys.add(key);
+            storedInSlot0 = false;
         }
-        this.activeRefKeys.add(key);
+
         boolean result;
         try {
             Boolean spiResult = PredicateFastPathSpi.tryEvaluateAdvancement(ref, ctx);
             result = (spiResult != null) ? spiResult : ref.test(ctx);
         } finally {
-            this.activeRefKeys.remove(key);
+            if (storedInSlot0) {
+                this.activeRefKey0 = null;
+            } else {
+                this.activeRefKeys.remove(key);
+            }
         }
         if (refResults == null) {
             refResults = new IdentityHashMap<>(8);
@@ -341,7 +495,7 @@ public final class TriggerEvalCache {
         if (gateResults != null) {
             Boolean cached = gateResults.get(canonicalKey);
             if (cached != null) {
-                TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
+                recordHit();
                 return cached;
             }
         }
@@ -359,7 +513,7 @@ public final class TriggerEvalCache {
         if (gateResults == null) return null;
         Boolean cached = gateResults.get(canonicalKey);
         if (cached != null) {
-            TurboStats.recordEvalCacheHit(TurboServerAccess.serverOf(this.level));
+            recordHit();
         }
         return cached;
     }

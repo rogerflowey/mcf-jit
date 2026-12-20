@@ -1,5 +1,6 @@
 package com.mcfjit.turbo.advancement;
 
+import com.mcfjit.turbo.common.IdentityLookupCache;
 import com.mcfjit.turbo.mixin.AccessorCompositeLootItemCondition;
 import com.mcfjit.turbo.mixin.AccessorContextAwarePredicate;
 import com.mcfjit.turbo.mixin.AccessorIntRange;
@@ -63,6 +64,17 @@ import java.util.Set;
 public final class PredicateDeterminism {
 
     private static final int MAX_PROVIDER_DEPTH = 16;
+    private static final Object NON_KEYABLE_SENTINEL = new Object();
+
+    /**
+     * Reload-scoped identity caches avoiding repeated AST walks and key allocations per tick.
+     * Cleared automatically on server stop and naturally partitioned per {@link HolderGetter.Provider}
+     * instance across datapack reloads and coexisting servers.
+     */
+    private static final IdentityLookupCache<ValueCheckCondition, Object> VALUE_CHECK_KEY_CACHE =
+            new IdentityLookupCache<>(256, 4096);
+    private static final IdentityLookupCache<HolderGetter.Provider, IdentityLookupCache<ResourceKey<LootItemCondition>, Boolean>> REF_DETERMINISM_BY_RESOLVER =
+            new IdentityLookupCache<>(16, 64);
 
     private static volatile @Nullable Field capConditionsField;
     private static volatile @Nullable Field compositeTermsField;
@@ -339,6 +351,67 @@ public final class PredicateDeterminism {
         Object min = canonicalizeNumber(getRangeMin(vc.range()));
         Object max = canonicalizeNumber(getRangeMax(vc.range()));
         return new CanonicalValueCheckKey(val, min, max);
+    }
+
+    public static @Nullable CanonicalValueCheckKey cachedCanonicalValueCheckKey(@Nullable ValueCheckCondition vc) {
+        if (vc == null) {
+            return null;
+        }
+        Object cached = VALUE_CHECK_KEY_CACHE.get(vc);
+        if (cached != null) {
+            return cached == NON_KEYABLE_SENTINEL ? null : (CanonicalValueCheckKey) cached;
+        }
+        CanonicalValueCheckKey key = canonicalValueCheckKey(vc);
+        VALUE_CHECK_KEY_CACHE.put(vc, key != null ? key : NON_KEYABLE_SENTINEL);
+        return key;
+    }
+
+    /**
+     * Reload-scoped cached determinism lookup for {@link ConditionReference}, partitioned by
+     * {@link HolderGetter.Provider} identity so datapack reloads and coexisting servers never alias.
+     */
+    public static boolean cachedIsDeterministic(
+            @Nullable ConditionReference ref,
+            @Nullable HolderGetter.Provider resolver
+    ) {
+        if (ref == null || resolver == null) {
+            return false;
+        }
+        IdentityLookupCache<ResourceKey<LootItemCondition>, Boolean> perResolver = resolverCache(resolver);
+        ResourceKey<LootItemCondition> key = ref.name();
+        Boolean cached = perResolver.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        boolean det = isDeterministic(ref, resolver);
+        perResolver.put(key, det);
+        return det;
+    }
+
+    private static IdentityLookupCache<ResourceKey<LootItemCondition>, Boolean> resolverCache(
+            HolderGetter.Provider resolver
+    ) {
+        IdentityLookupCache<ResourceKey<LootItemCondition>, Boolean> cache =
+                REF_DETERMINISM_BY_RESOLVER.get(resolver);
+        if (cache != null) {
+            return cache;
+        }
+        synchronized (REF_DETERMINISM_BY_RESOLVER) {
+            cache = REF_DETERMINISM_BY_RESOLVER.get(resolver);
+            if (cache == null) {
+                cache = new IdentityLookupCache<>(64, 4096);
+                REF_DETERMINISM_BY_RESOLVER.put(resolver, cache);
+            }
+            return cache;
+        }
+    }
+
+    /**
+     * Clears all reload-scoped predicate determinism and canonical-key caches.
+     */
+    public static void clearCaches() {
+        VALUE_CHECK_KEY_CACHE.clear();
+        REF_DETERMINISM_BY_RESOLVER.clear();
     }
 
     public record CanonicalStorageKey(net.minecraft.resources.Identifier storage, String path) {

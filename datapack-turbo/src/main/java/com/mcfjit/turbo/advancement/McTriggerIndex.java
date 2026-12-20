@@ -3,6 +3,7 @@ package com.mcfjit.turbo.advancement;
 import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.common.AbstractTriggerIndex;
 import com.mcfjit.turbo.common.HolderSetBucket;
+import net.minecraft.advancements.AdvancementHolder;
 import net.minecraft.advancements.CriterionTrigger;
 import net.minecraft.advancements.criterion.SimpleCriterionTrigger;
 import net.minecraft.core.Holder;
@@ -13,6 +14,7 @@ import net.minecraft.server.level.ServerPlayer;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Consumer;
 
 /**
@@ -62,6 +64,47 @@ public abstract class McTriggerIndex<T extends SimpleCriterionTrigger.SimpleInst
     };
 
     private volatile @Nullable IndexedCriterionTrigger<T> attachedTrigger;
+
+    /**
+     * Canonical static criterion deduplication key shared across all players on the same server
+     * and reload epoch (Battle D3).
+     * <p>
+     * Compares {@link AdvancementHolder} by object identity ({@code ==}) so two coexisting servers
+     * or pre/post-{@code /reload} epochs with distinct {@code AdvancementRewards} never alias, while
+     * all players sharing a server's loaded {@code AdvancementHolder} deduplicate to a single
+     * static criterion ID. Compares {@code criterion} and {@code trigger} by value equality so
+     * value-equal listener removal works seamlessly.
+     */
+    public static final class CriterionKey<T extends SimpleCriterionTrigger.SimpleInstance> {
+        private final AdvancementHolder advancement;
+        private final String criterion;
+        private final T trigger;
+        private final int hash;
+
+        public CriterionKey(CriterionTrigger.Listener<T> listener) {
+            this.advancement = listener.advancement();
+            this.criterion = listener.criterion();
+            this.trigger = listener.trigger();
+            int h = System.identityHashCode(this.advancement);
+            h = 31 * h + Objects.hashCode(this.criterion);
+            h = 31 * h + Objects.hashCode(this.trigger);
+            this.hash = h;
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof CriterionKey<?> other)) return false;
+            return this.advancement == other.advancement
+                    && Objects.equals(this.criterion, other.criterion)
+                    && Objects.equals(this.trigger, other.trigger);
+        }
+    }
 
     protected McTriggerIndex(String triggerName) {
         super(triggerName, PLAYER_STORE);

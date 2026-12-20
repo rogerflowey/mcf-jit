@@ -100,6 +100,7 @@ public final class AdvancementIndexRegistry {
      * {@code server == null} (explicit global reset in tests), clears all tracked buckets.
      */
     public static void onServerStopped(@Nullable MinecraftServer server) {
+        PredicateDeterminism.clearCaches();
         if (server == null) {
             for (TriggerIndex<?> index : ALL_INDICES) {
                 index.clear();

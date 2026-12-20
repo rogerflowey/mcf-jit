@@ -3,6 +3,7 @@ package com.mcfjit.turbo.entity;
 import com.mcfjit.turbo.TurboConfig;
 import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.TurboStats;
+import com.mcfjit.turbo.api.EntityIndexAccess;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.TagKey;
@@ -88,6 +89,15 @@ public final class EntitySelectorFastPath {
             @Nullable Set<String> positiveTags,
             int limit
     ) {
+        // Unconstrained selectors (@e, @e[distance=..10], @n, etc.) have no positive type/tag/typeTag
+        // bucket — exit immediately before touching TurboConfig or the level index.
+        EntityType<?> positiveType = (typeTest instanceof EntityType<?> et) ? et : null;
+        boolean hasPositiveTags = singlePositiveTag != null || (positiveTags != null && !positiveTags.isEmpty());
+        boolean hasPositiveTypeTags = positiveTypeTags != null && !positiveTypeTags.isEmpty();
+        if (!hasPositiveTags && positiveType == null && !hasPositiveTypeTags) {
+            return false;
+        }
+
         MinecraftServer server = TurboServerAccess.serverOf(level);
         if (!TurboConfig.isEntityIndexEnabled(server)) {
             return false;
@@ -97,13 +107,6 @@ public final class EntitySelectorFastPath {
         }
         ServerLevelEntityIndex index = indexedLevel.dpturbo$getEntityIndex();
         if (!index.isActive()) {
-            return false;
-        }
-
-        EntityType<?> positiveType = (typeTest instanceof EntityType<?> et) ? et : null;
-        boolean hasPositiveTags = singlePositiveTag != null || (positiveTags != null && !positiveTags.isEmpty());
-        boolean hasPositiveTypeTags = positiveTypeTags != null && !positiveTypeTags.isEmpty();
-        if (!hasPositiveTags && positiveType == null && !hasPositiveTypeTags) {
             return false;
         }
 
@@ -122,13 +125,78 @@ public final class EntitySelectorFastPath {
             return false;
         }
 
-        Collection<Entity> bucket;
+        // Zero-allocation type=#tag multi-bucket path: iterate disjoint per-type buckets directly
+        // without allocating Set.of(singlePositiveTag), IdentityHashMap, or an ArrayList copy.
         if (hasPositiveTypeTags && positiveType == null) {
-            Set<String> tagsSet = (positiveTags != null && !positiveTags.isEmpty())
-                    ? positiveTags
-                    : (singlePositiveTag != null ? Set.of(singlePositiveTag) : null);
-            bucket = index.smallestCandidateBucket(null, positiveTypeTags, tagsSet);
-        } else if (positiveTags != null && !positiveTags.isEmpty()) {
+            Collection<Entity> tagBucket = index.smallestTagBucket(singlePositiveTag, positiveTags);
+            if (tagBucket != null && tagBucket.isEmpty()) {
+                TurboStats.recordEntityLookup(server);
+                TurboStats.recordEntityEmptyShortCircuit(server);
+                return true;
+            }
+            int tagSize = tagBucket != null ? tagBucket.size() : Integer.MAX_VALUE;
+
+            EntityIndexAccess.TypeBucket[] allTypeBuckets = index.rawTypeBuckets();
+            if (allTypeBuckets == null || allTypeBuckets.length == 0) {
+                TurboStats.recordEntityLookup(server);
+                TurboStats.recordEntityEmptyShortCircuit(server);
+                return true;
+            }
+
+            int typeGroupTotal = 0;
+            int matchingBucketCount = 0;
+            Collection<Entity> singleTypeBucket = null;
+            for (int i = 0; i < allTypeBuckets.length; i++) {
+                EntityIndexAccess.TypeBucket tb = allTypeBuckets[i];
+                if (ServerLevelEntityIndex.matchesAllTypeTags(tb.type(), positiveTypeTags)) {
+                    int sz = tb.entities().size();
+                    if (sz > 0) {
+                        typeGroupTotal += sz;
+                        matchingBucketCount++;
+                        singleTypeBucket = tb.entities();
+                    }
+                }
+            }
+            if (typeGroupTotal == 0) {
+                TurboStats.recordEntityLookup(server);
+                TurboStats.recordEntityEmptyShortCircuit(server);
+                return true;
+            }
+
+            Collection<Entity> chosenSingle = (tagBucket != null && tagSize <= typeGroupTotal)
+                    ? tagBucket
+                    : (matchingBucketCount == 1 ? singleTypeBucket : null);
+
+            if (chosenSingle != null) {
+                return scanSingleBucket(result, server, aabb, predicate, null, hasPositiveTags, chosenSingle, limit);
+            }
+
+            TurboStats.recordEntityLookup(server);
+            if (shouldFallbackToSpatial(aabb, hasPositiveTags, typeGroupTotal)) {
+                TurboStats.recordEntitySpatialFallback(server);
+                return false;
+            }
+
+            TurboStats.recordEntityIndexHit(server, typeGroupTotal);
+            for (int i = 0; i < allTypeBuckets.length; i++) {
+                EntityIndexAccess.TypeBucket tb = allTypeBuckets[i];
+                if (!ServerLevelEntityIndex.matchesAllTypeTags(tb.type(), positiveTypeTags)) {
+                    continue;
+                }
+                for (Entity entity : tb.entities()) {
+                    if (predicate.test(entity)) {
+                        result.add(entity);
+                        if (result.size() >= limit) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        Collection<Entity> bucket;
+        if (positiveTags != null && !positiveTags.isEmpty()) {
             bucket = index.smallestCandidateBucket(positiveType, positiveTags);
         } else {
             bucket = index.smallestCandidateBucketSingleTag(positiveType, singlePositiveTag);
@@ -136,7 +204,19 @@ public final class EntitySelectorFastPath {
         if (bucket == null) {
             return false;
         }
+        return scanSingleBucket(result, server, aabb, predicate, positiveType, hasPositiveTags, bucket, limit);
+    }
 
+    private static boolean scanSingleBucket(
+            List<Entity> result,
+            @Nullable MinecraftServer server,
+            @Nullable AABB aabb,
+            Predicate<Entity> predicate,
+            @Nullable EntityType<?> positiveType,
+            boolean hasPositiveTags,
+            Collection<Entity> bucket,
+            int limit
+    ) {
         TurboStats.recordEntityLookup(server);
 
         if (bucket.isEmpty()) {
@@ -144,20 +224,13 @@ public final class EntitySelectorFastPath {
             return true;
         }
 
-        // Smart spatial vs secondary-index heuristic
-        if (aabb != null) {
-            int size = bucket.size();
-            if (!hasPositiveTags && size > TYPE_ONLY_SPATIAL_THRESHOLD) {
-                TurboStats.recordEntitySpatialFallback(server);
-                return false;
-            }
-            if (hasPositiveTags && size > TAG_SPATIAL_FALLBACK_THRESHOLD && isTinySpatialBox(aabb)) {
-                TurboStats.recordEntitySpatialFallback(server);
-                return false;
-            }
+        int size = bucket.size();
+        if (shouldFallbackToSpatial(aabb, hasPositiveTags, size)) {
+            TurboStats.recordEntitySpatialFallback(server);
+            return false;
         }
 
-        TurboStats.recordEntityIndexHit(server, bucket.size());
+        TurboStats.recordEntityIndexHit(server, size);
 
         boolean needTypeCheck = positiveType != null && hasPositiveTags;
         for (Entity entity : bucket) {
@@ -172,6 +245,16 @@ public final class EntitySelectorFastPath {
             }
         }
         return true;
+    }
+
+    private static boolean shouldFallbackToSpatial(@Nullable AABB aabb, boolean hasPositiveTags, int candidateSize) {
+        if (aabb == null) {
+            return false;
+        }
+        if (!hasPositiveTags && candidateSize > TYPE_ONLY_SPATIAL_THRESHOLD) {
+            return true;
+        }
+        return hasPositiveTags && candidateSize > TAG_SPATIAL_FALLBACK_THRESHOLD && isTinySpatialBox(aabb);
     }
 
     private static boolean isTinySpatialBox(AABB aabb) {

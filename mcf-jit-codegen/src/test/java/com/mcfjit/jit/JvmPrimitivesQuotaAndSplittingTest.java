@@ -87,9 +87,10 @@ class JvmPrimitivesQuotaAndSplittingTest {
         ResourceId calleeId = ResourceId.parse("demo:callee");
         ResourceId callTagId = ResourceId.parse("demo:call_tag");
 
-        // Configure Tier-1 threshold = 3 to test Tier-0 -> Tier-1 lazy promotion
+        // Configure Tier-1 threshold = 3 to test Tier-0 -> Tier-1 lazy promotion & MutableCallSite hot-swap
         TieredJitEngine engine = new TieredJitEngine(packV1, RuntimeAbiSpec.forMock(),
-                IrPassPipeline.allEnabled(), true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 3, true);
+                new IrPassPipeline(IrPassPipeline.Options.allEnabled().withFunctionInline(false)),
+                true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 3, true);
 
         MockWorld world = new MockWorld();
         MockEntity exec = world.spawnEntity("minecraft:player", "P", 0, 64, 0);

@@ -1,5 +1,6 @@
 package com.mcfjit.turbo.advancement;
 
+import com.mcfjit.turbo.common.IdentityLookupCache;
 import com.mcfjit.turbo.mixin.AccessorCompositeLootItemCondition;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderGetter;
@@ -74,12 +75,21 @@ import java.util.Set;
 public final class PredicateDeterminism {
 
     private static final int MAX_PROVIDER_DEPTH = 16;
+    private static final Object NON_KEYABLE_SENTINEL = new Object();
 
     private static volatile @Nullable Field compositeTermsField;
     //? if >=26.3 {
+    private static final IdentityLookupCache<IntValueCheck, Object> VALUE_CHECK_KEY_CACHE =
+            new IdentityLookupCache<>(256, 4096);
+    private static final IdentityLookupCache<Holder.Reference<LootItemCondition>, Boolean> HOLDER_REF_DETERMINISM_CACHE =
+            new IdentityLookupCache<>(256, 4096);
     private static volatile @Nullable Field intRangeMinField;
     private static volatile @Nullable Field intRangeMaxField;
     //? } else {
+    //private static final IdentityLookupCache<ValueCheckCondition, Object> VALUE_CHECK_KEY_CACHE =
+    //        new IdentityLookupCache<>(256, 4096);
+    //private static final IdentityLookupCache<HolderGetter.Provider, IdentityLookupCache<ResourceKey<LootItemCondition>, Boolean>> REF_DETERMINISM_BY_RESOLVER =
+    //        new IdentityLookupCache<>(16, 64);
     //private static volatile @Nullable Field capConditionsField;
     //private static volatile @Nullable Field intRangeMinField;
     //private static volatile @Nullable Field intRangeMaxField;
@@ -361,6 +371,49 @@ public final class PredicateDeterminism {
         return null;
     }
 
+    @Nullable
+    public static CanonicalValueCheckKey cachedCanonicalValueCheckKey(@Nullable IntValueCheck vc) {
+        if (vc == null) {
+            return null;
+        }
+        Object cached = VALUE_CHECK_KEY_CACHE.get(vc);
+        if (cached != null) {
+            return cached == NON_KEYABLE_SENTINEL ? null : (CanonicalValueCheckKey) cached;
+        }
+        CanonicalValueCheckKey key = canonicalValueCheckKey(vc);
+        if (key != null) {
+            VALUE_CHECK_KEY_CACHE.put(vc, key);
+        } else if (vc.value() != null && vc.value().isBound()) {
+            VALUE_CHECK_KEY_CACHE.put(vc, NON_KEYABLE_SENTINEL);
+        }
+        return key;
+    }
+
+    /**
+     * Reload-scoped cached determinism lookup for bound {@link Holder.Reference} predicates.
+     * Unbound references fail closed without caching so late binding is observed accurately.
+     */
+    public static boolean cachedIsDeterministic(
+            @Nullable Holder.Reference<LootItemCondition> ref,
+            @Nullable HolderGetter.Provider resolver
+    ) {
+        if (ref == null || !ref.isBound()) {
+            return false;
+        }
+        Boolean cached = HOLDER_REF_DETERMINISM_CACHE.get(ref);
+        if (cached != null) {
+            return cached;
+        }
+        boolean det = isDeterministic(ref, resolver);
+        HOLDER_REF_DETERMINISM_CACHE.put(ref, det);
+        return det;
+    }
+
+    public static void clearCaches() {
+        VALUE_CHECK_KEY_CACHE.clear();
+        HOLDER_REF_DETERMINISM_CACHE.clear();
+    }
+
     public record CanonicalStorageKey(Identifier storage, String path, Object fallback) {
     }
 
@@ -614,6 +667,61 @@ public final class PredicateDeterminism {
     //    Object min = canonicalizeNumber(getRangeMin(vc.range()));
     //    Object max = canonicalizeNumber(getRangeMax(vc.range()));
     //    return new CanonicalValueCheckKey(val, min, max);
+    //}
+    //
+    //@Nullable
+    //public static CanonicalValueCheckKey cachedCanonicalValueCheckKey(@Nullable ValueCheckCondition vc) {
+    //    if (vc == null) {
+    //        return null;
+    //    }
+    //    Object cached = VALUE_CHECK_KEY_CACHE.get(vc);
+    //    if (cached != null) {
+    //        return cached == NON_KEYABLE_SENTINEL ? null : (CanonicalValueCheckKey) cached;
+    //    }
+    //    CanonicalValueCheckKey key = canonicalValueCheckKey(vc);
+    //    VALUE_CHECK_KEY_CACHE.put(vc, key != null ? key : NON_KEYABLE_SENTINEL);
+    //    return key;
+    //}
+    //
+    //public static boolean cachedIsDeterministic(
+    //        @Nullable ConditionReference ref,
+    //        @Nullable HolderGetter.Provider resolver
+    //) {
+    //    if (ref == null || resolver == null) {
+    //        return false;
+    //    }
+    //    IdentityLookupCache<ResourceKey<LootItemCondition>, Boolean> perResolver = resolverCache(resolver);
+    //    ResourceKey<LootItemCondition> key = ref.name();
+    //    Boolean cached = perResolver.get(key);
+    //    if (cached != null) {
+    //        return cached;
+    //    }
+    //    boolean det = isDeterministic(ref, resolver);
+    //    perResolver.put(key, det);
+    //    return det;
+    //}
+    //
+    //private static IdentityLookupCache<ResourceKey<LootItemCondition>, Boolean> resolverCache(
+    //        HolderGetter.Provider resolver
+    //) {
+    //    IdentityLookupCache<ResourceKey<LootItemCondition>, Boolean> cache =
+    //            REF_DETERMINISM_BY_RESOLVER.get(resolver);
+    //    if (cache != null) {
+    //        return cache;
+    //    }
+    //    synchronized (REF_DETERMINISM_BY_RESOLVER) {
+    //        cache = REF_DETERMINISM_BY_RESOLVER.get(resolver);
+    //        if (cache == null) {
+    //            cache = new IdentityLookupCache<>(64, 4096);
+    //            REF_DETERMINISM_BY_RESOLVER.put(resolver, cache);
+    //        }
+    //        return cache;
+    //    }
+    //}
+    //
+    //public static void clearCaches() {
+    //    VALUE_CHECK_KEY_CACHE.clear();
+    //    REF_DETERMINISM_BY_RESOLVER.clear();
     //}
     //
     //public record CanonicalStorageKey(Identifier storage, String path) {

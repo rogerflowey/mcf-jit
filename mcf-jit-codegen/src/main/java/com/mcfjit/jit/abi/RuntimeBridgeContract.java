@@ -71,6 +71,8 @@ public final class RuntimeBridgeContract {
             abi -> "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;)Z");
     public static final MethodSpec GET_NAMED_SCORE = register(BridgeDomain.SCORE, "getNamedScore",
             abi -> "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;)I");
+    public static final MethodSpec GET_NAMED_SCORE_PACKED = register(BridgeDomain.SCORE, "getNamedScorePacked",
+            abi -> "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;)J");
     public static final MethodSpec SET_NAMED_SCORE = register(BridgeDomain.SCORE, "setNamedScore",
             abi -> "(" + abi.levelDesc() + "Ljava/lang/String;Ljava/lang/String;I)V");
     public static final MethodSpec SET_NAMED_SCORE_CHECKED = register(BridgeDomain.SCORE, "setNamedScoreChecked",

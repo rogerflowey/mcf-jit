@@ -2,8 +2,10 @@ package com.mcfjit.turbo.advancement;
 
 import com.mcfjit.turbo.TurboConfig;
 import com.mcfjit.turbo.TurboStats;
-import com.mcfjit.turbo.common.AbstractTriggerIndex;
+import com.mcfjit.turbo.common.DenseIdList;
 import com.mcfjit.turbo.common.HolderSetBucket;
+import com.mcfjit.turbo.common.SharedCriterionRegistry;
+import com.mcfjit.turbo.common.SharedHolderSetIndex;
 import net.minecraft.advancements.CriterionTrigger;
 import net.minecraft.advancements.criterion.ContextAwarePredicate;
 import net.minecraft.advancements.criterion.EntityPredicate;
@@ -25,16 +27,22 @@ import net.minecraft.world.level.storage.loot.parameters.LootContextParams;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.List;
 import java.util.Optional;
 
 /**
- * Inverted index for {@link ItemUsedOnLocationTrigger} ({@code ITEM_USED_ON_BLOCK},
- * {@code PLACED_BLOCK}, {@code ALLAY_DROP_ITEM_ON_BLOCK}), backed by {@link McTriggerIndex}
- * and {@link HolderSetBucket} (ADR-6 &amp; ADR-7).
+ * Server-shared inverted index for {@link ItemUsedOnLocationTrigger} ({@code ITEM_USED_ON_BLOCK},
+ * {@code PLACED_BLOCK}, {@code ALLAY_DROP_ITEM_ON_BLOCK}) (Battle D1 &amp; Battle D3).
  */
 public final class ItemUsedOnLocationTriggerIndex
         extends McTriggerIndex<ItemUsedOnLocationTrigger.TriggerInstance> {
+
+    private static final byte KIND_BLOCK = 1;
+    private static final byte KIND_TOOL = 2;
+    private static final byte KIND_WILDCARD = 3;
+
+    private final SharedState shared = new SharedState();
 
     public ItemUsedOnLocationTriggerIndex(String name) {
         super(name);
@@ -44,7 +52,21 @@ public final class ItemUsedOnLocationTriggerIndex
     protected PlayerBucketBase<CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> createBucket(
             PlayerAdvancements player
     ) {
-        return new PlayerBucket();
+        return new PlayerBucket(shared);
+    }
+
+    @Override
+    public void clear() {
+        super.clear();
+        shared.clear();
+    }
+
+    int staticAnalysisCount() {
+        return shared.registry.staticAnalysisCount();
+    }
+
+    int sharedActiveEntryCount() {
+        return shared.registry.activeEntryCount();
     }
 
     public boolean dispatch(ServerPlayer player, BlockPos pos, ItemStack stack) {
@@ -58,7 +80,9 @@ public final class ItemUsedOnLocationTriggerIndex
             return !hasUnindexedVanillaListeners(pa);
         }
 
-        bucket.tryResolvePendingTags();
+        if (shared.hasPending()) {
+            shared.tryResolvePendingTags();
+        }
         //? if >=1.21.5 {
         ServerLevel level = player.level();
         //? } else {
@@ -68,11 +92,19 @@ public final class ItemUsedOnLocationTriggerIndex
         Block block = state.getBlock();
         Item toolItem = stack != null ? stack.getItem() : null;
 
-        List<CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> candidates =
-                bucket.collectCandidates(block, toolItem);
-        TurboStats.recordTriggerDispatch(server, triggerName(), bucket.totalCount(), candidates.size());
+        DenseIdList blockBucket = shared.byBlock.rawBucket(block);
+        DenseIdList blockPending = shared.byBlock.rawPending();
+        DenseIdList toolBucket = shared.byToolItem.rawBucket(toolItem);
+        DenseIdList toolPending = shared.byToolItem.rawPending();
+        DenseIdList wild = shared.wildcardIds;
 
-        if (candidates.isEmpty()) {
+        BitSet active = bucket.activeCriteria;
+        if (!hasAnyActive(blockBucket, active)
+                && !hasAnyActive(blockPending, active)
+                && !hasAnyActive(toolBucket, active)
+                && !hasAnyActive(toolPending, active)
+                && !hasAnyActive(wild, active)) {
+            TurboStats.recordTriggerDispatch(server, statsSlot(), triggerName(), bucket.totalCount, 0);
             return true;
         }
 
@@ -84,30 +116,60 @@ public final class ItemUsedOnLocationTriggerIndex
                 .create(LootContextParamSets.ADVANCEMENT_LOCATION);
         LootContext locContext = new LootContext.Builder(params).create(Optional.empty());
 
-        LootContext[] playerCtxHolder = new LootContext[1];
+        Object[] metas = shared.registry.rawMetadata();
+        int candidateCount = 0;
+        LootContext playerCtx = null;
         TriggerEvalCache prevCache = TriggerEvalCache.open(level, locContext);
-        List<CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> matched;
+        List<CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> matched = null;
 
         try {
-            matched = AbstractTriggerIndex.collectMatches(candidates, listener -> {
-                ItemUsedOnLocationTrigger.TriggerInstance inst = listener.trigger();
-                if (!inst.matches(locContext)) {
-                    return false;
-                }
-                Optional<ContextAwarePredicate> playerPred = inst.player();
-                if (playerPred.isPresent()) {
-                    if (playerCtxHolder[0] == null) {
-                        playerCtxHolder[0] = EntityPredicate.createContext(player, player);
+            for (int pass = 0; pass < 5; pass++) {
+                DenseIdList list = switch (pass) {
+                    case 0 -> blockBucket;
+                    case 1 -> blockPending;
+                    case 2 -> toolBucket;
+                    case 3 -> toolPending;
+                    case 4 -> wild;
+                    default -> null;
+                };
+                if (list == null || list.isEmpty()) continue;
+                int[] ids = list.rawArray();
+                int n = Math.min(list.size(), ids.length);
+                for (int i = 0; i < n; i++) {
+                    int id = ids[i];
+                    if (!active.get(id)) continue;
+                    StaticCriterion sc = (id < metas.length) ? (StaticCriterion) metas[id] : null;
+                    if (sc == null) continue;
+                    candidateCount++;
+                    ItemUsedOnLocationTrigger.TriggerInstance inst = sc.listener.trigger();
+                    if (!inst.matches(locContext)) {
+                        continue;
                     }
-                    return playerPred.get().matches(playerCtxHolder[0]);
+                    if (sc.hasPlayerPredicate) {
+                        if (playerCtx == null) {
+                            playerCtx = EntityPredicate.createContext(player, player);
+                        }
+                        Optional<ContextAwarePredicate> playerPred = inst.player();
+                        if (playerPred.isPresent() && !playerPred.get().matches(playerCtx)) {
+                            continue;
+                        }
+                    }
+                    if (matched == null) {
+                        matched = new ArrayList<>(2);
+                    }
+                    matched.add(sc.listener);
                 }
-                return true;
-            });
+            }
         } finally {
             TriggerEvalCache.close(prevCache);
         }
 
-        AbstractTriggerIndex.runMatches(matched, l -> l.run(pa));
+        TurboStats.recordTriggerDispatch(server, statsSlot(), triggerName(), bucket.totalCount, candidateCount);
+        if (matched != null) {
+            for (int i = 0, n = matched.size(); i < n; i++) {
+                matched.get(i).run(pa);
+            }
+        }
         return true;
     }
 
@@ -120,78 +182,245 @@ public final class ItemUsedOnLocationTriggerIndex
             @Nullable ItemStack stack
     ) {
         PlayerBucket bucket = getBucket(pa);
-        if (bucket == null) return List.of();
-        bucket.tryResolvePendingTags();
+        if (bucket == null || bucket.isEmpty()) return List.of();
+        if (shared.hasPending()) {
+            shared.tryResolvePendingTags();
+        }
         Item toolItem = stack != null ? stack.getItem() : null;
-        return bucket.collectCandidates(block, toolItem);
+        BitSet active = bucket.activeCriteria;
+        Object[] listeners = shared.registry.rawListeners();
+        List<CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> out = new ArrayList<>();
+        collectActive(shared.byBlock.rawBucket(block), active, listeners, out);
+        collectActive(shared.byBlock.rawPending(), active, listeners, out);
+        collectActive(shared.byToolItem.rawBucket(toolItem), active, listeners, out);
+        collectActive(shared.byToolItem.rawPending(), active, listeners, out);
+        collectActive(shared.wildcardIds, active, listeners, out);
+        return out;
+    }
+
+    private static boolean hasAnyActive(@Nullable DenseIdList list, BitSet active) {
+        if (list == null || list.isEmpty()) return false;
+        int[] ids = list.rawArray();
+        int n = Math.min(list.size(), ids.length);
+        for (int i = 0; i < n; i++) {
+            if (active.get(ids[i])) return true;
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void collectActive(
+            @Nullable DenseIdList list,
+            BitSet active,
+            Object[] listeners,
+            List<CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> out
+    ) {
+        if (list == null || list.isEmpty()) return;
+        int[] ids = list.rawArray();
+        int n = Math.min(list.size(), ids.length);
+        for (int i = 0; i < n; i++) {
+            int id = ids[i];
+            if (active.get(id) && id < listeners.length && listeners[id] != null) {
+                out.add((CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>) listeners[id]);
+            }
+        }
+    }
+
+    private static final class StaticCriterion {
+        final CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance> listener;
+        final boolean hasPlayerPredicate;
+        final @Nullable HolderSet<Block> blocks;
+        final @Nullable HolderSet<Item> toolItems;
+        byte kind;
+
+        StaticCriterion(CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance> listener) {
+            this.listener = listener;
+            this.hasPlayerPredicate = listener.trigger().player().isPresent();
+            ContextAwarePredicate loc = listener.trigger().location().orElse(null);
+            HolderSet<Block> b = PredicateConstraintExtractor.extractRequiredBlocks(loc);
+            if (b != null) {
+                this.blocks = b;
+                this.toolItems = null;
+                this.kind = KIND_BLOCK;
+            } else {
+                HolderSet<Item> t = PredicateConstraintExtractor.extractRequiredToolItems(loc);
+                this.blocks = null;
+                this.toolItems = t;
+                this.kind = (t != null) ? KIND_TOOL : KIND_WILDCARD;
+            }
+        }
+    }
+
+    private static final class SharedState {
+        final SharedCriterionRegistry<
+                CriterionKey<ItemUsedOnLocationTrigger.TriggerInstance>,
+                CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>,
+                StaticCriterion> registry = new SharedCriterionRegistry<>();
+        final SharedHolderSetIndex<Block> byBlock = SharedHolderSetIndex.identityKeyed();
+        final SharedHolderSetIndex<Item> byToolItem = SharedHolderSetIndex.identityKeyed();
+        final DenseIdList wildcardIds = new DenseIdList();
+
+        boolean hasPending() {
+            return byBlock.hasPending() || byToolItem.hasPending();
+        }
+
+        synchronized int lookupId(CriterionKey<ItemUsedOnLocationTrigger.TriggerInstance> key) {
+            return registry.lookupId(key);
+        }
+
+        synchronized int acquire(
+                CriterionKey<ItemUsedOnLocationTrigger.TriggerInstance> key,
+                CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance> listener
+        ) {
+            return registry.acquire(key, listener, StaticCriterion::new, this::indexStatic);
+        }
+
+        synchronized void release(int id) {
+            registry.release(id, this::evictStatic, this::resetEmpty);
+        }
+
+        synchronized void tryResolvePendingTags() {
+            if (byBlock.hasPending()) {
+                byBlock.tryResolvePending(id -> {
+                    StaticCriterion sc = registry.metadata(id);
+                    if (sc != null) {
+                        sc.kind = KIND_WILDCARD;
+                        wildcardIds.addUnchecked(id);
+                    }
+                });
+            }
+            if (byToolItem.hasPending()) {
+                byToolItem.tryResolvePending(id -> {
+                    StaticCriterion sc = registry.metadata(id);
+                    if (sc != null) {
+                        sc.kind = KIND_WILDCARD;
+                        wildcardIds.addUnchecked(id);
+                    }
+                });
+            }
+        }
+
+        synchronized void clear() {
+            registry.clear();
+            resetEmpty();
+        }
+
+        @Nullable
+        StaticCriterion meta(int id) {
+            return registry.metadata(id);
+        }
+
+        private void indexStatic(int id) {
+            StaticCriterion sc = registry.metadata(id);
+            if (sc == null) return;
+            if (sc.kind == KIND_BLOCK && sc.blocks != null) {
+                var res = byBlock.add(id, holderSetValues(sc.blocks));
+                if (res == HolderSetBucket.AddResult.FALLBACK_WILDCARD) {
+                    sc.kind = KIND_WILDCARD;
+                    wildcardIds.addUnchecked(id);
+                }
+            } else if (sc.kind == KIND_TOOL && sc.toolItems != null) {
+                var res = byToolItem.add(id, holderSetValues(sc.toolItems));
+                if (res == HolderSetBucket.AddResult.FALLBACK_WILDCARD) {
+                    sc.kind = KIND_WILDCARD;
+                    wildcardIds.addUnchecked(id);
+                }
+            } else {
+                sc.kind = KIND_WILDCARD;
+                wildcardIds.addUnchecked(id);
+            }
+        }
+
+        private void evictStatic(int id) {
+            StaticCriterion sc = registry.metadata(id);
+            if (sc == null) return;
+            switch (sc.kind) {
+                case KIND_BLOCK -> byBlock.remove(id);
+                case KIND_TOOL -> byToolItem.remove(id);
+                case KIND_WILDCARD -> wildcardIds.remove(id);
+            }
+        }
+
+        private void resetEmpty() {
+            byBlock.clear();
+            byToolItem.clear();
+            wildcardIds.clear();
+        }
     }
 
     private static final class PlayerBucket
             extends PlayerBucketBase<CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> {
 
-        final HolderSetBucket<Block, CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> byBlock =
-                HolderSetBucket.identityKeyed();
-        final HolderSetBucket<Item, CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> byToolItem =
-                HolderSetBucket.identityKeyed();
+        private final SharedState shared;
+        final BitSet activeCriteria = new BitSet();
+        int totalCount;
+
+        PlayerBucket(SharedState shared) {
+            this.shared = shared;
+        }
 
         @Override
         public boolean add(CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance> listener) {
-            if (byBlock.contains(listener) || byToolItem.contains(listener) || wildcardListeners.contains(listener)) {
+            CriterionKey<ItemUsedOnLocationTrigger.TriggerInstance> key = new CriterionKey<>(listener);
+            int existingId = shared.lookupId(key);
+            if (existingId >= 0 && activeCriteria.get(existingId)) {
                 return false;
             }
-            ContextAwarePredicate loc = listener.trigger().location().orElse(null);
-            HolderSet<Block> blocks = PredicateConstraintExtractor.extractRequiredBlocks(loc);
-            if (blocks != null) {
-                var res = byBlock.add(listener, holderSetValues(blocks));
-                if (res == HolderSetBucket.AddResult.FALLBACK_WILDCARD) {
-                    wildcardListeners.add(listener);
-                }
-                return res != HolderSetBucket.AddResult.ALREADY_PRESENT;
-            }
-            HolderSet<Item> toolItems = PredicateConstraintExtractor.extractRequiredToolItems(loc);
-            if (toolItems != null) {
-                var res = byToolItem.add(listener, holderSetValues(toolItems));
-                if (res == HolderSetBucket.AddResult.FALLBACK_WILDCARD) {
-                    wildcardListeners.add(listener);
-                }
-                return res != HolderSetBucket.AddResult.ALREADY_PRESENT;
-            }
-            return wildcardListeners.add(listener);
-        }
-
-        void tryResolvePendingTags() {
-            byBlock.tryResolvePending(wildcardListeners::add);
-            byToolItem.tryResolvePending(wildcardListeners::add);
+            int id = shared.acquire(key, listener);
+            activeCriteria.set(id);
+            totalCount++;
+            return true;
         }
 
         @Override
         public boolean remove(CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance> listener) {
-            return byBlock.remove(listener) || byToolItem.remove(listener) || wildcardListeners.remove(listener);
+            int id = shared.lookupId(new CriterionKey<>(listener));
+            if (id < 0 || !activeCriteria.get(id)) {
+                return false;
+            }
+            activeCriteria.clear(id);
+            totalCount--;
+            shared.release(id);
+            return true;
         }
 
-        List<CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> collectCandidates(
-                Block block,
-                @Nullable Item toolItem
-        ) {
-            int cap = byBlock.candidateCount(block)
-                    + byToolItem.candidateCount(toolItem)
-                    + wildcardListeners.size();
-            if (cap == 0) return List.of();
-            List<CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> out = new ArrayList<>(cap);
-            byBlock.collectInto(block, out);
-            byToolItem.collectInto(toolItem, out);
-            if (!wildcardListeners.isEmpty()) out.addAll(wildcardListeners);
-            return out;
+        @Override public int totalCount() { return totalCount; }
+
+        @Override
+        public int indexedCount() {
+            int c = 0;
+            for (int id = activeCriteria.nextSetBit(0); id >= 0; id = activeCriteria.nextSetBit(id + 1)) {
+                if (shared.byBlock.isBound(id) || shared.byToolItem.isBound(id)) c++;
+            }
+            return c;
         }
 
-        @Override public int totalCount() { return byBlock.totalCount() + byToolItem.totalCount() + wildcardListeners.size(); }
-        @Override public int indexedCount() { return byBlock.indexedCount() + byToolItem.indexedCount(); }
-        @Override public int pendingTagCount() { return byBlock.pendingCount() + byToolItem.pendingCount(); }
+        @Override
+        public int wildcardCount() {
+            int c = 0;
+            for (int id = activeCriteria.nextSetBit(0); id >= 0; id = activeCriteria.nextSetBit(id + 1)) {
+                StaticCriterion sc = shared.meta(id);
+                if (sc != null && sc.kind == KIND_WILDCARD) c++;
+            }
+            return c;
+        }
+
+        @Override
+        public int pendingTagCount() {
+            int c = 0;
+            for (int id = activeCriteria.nextSetBit(0); id >= 0; id = activeCriteria.nextSetBit(id + 1)) {
+                if (shared.byBlock.isPending(id) || shared.byToolItem.isPending(id)) c++;
+            }
+            return c;
+        }
 
         @Override
         public void clear() {
-            byBlock.clear();
-            byToolItem.clear();
+            for (int id = activeCriteria.nextSetBit(0); id >= 0; id = activeCriteria.nextSetBit(id + 1)) {
+                shared.release(id);
+            }
+            activeCriteria.clear();
+            totalCount = 0;
             super.clear();
         }
     }

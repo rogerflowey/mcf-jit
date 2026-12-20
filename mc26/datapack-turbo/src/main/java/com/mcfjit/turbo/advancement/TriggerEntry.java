@@ -1,5 +1,6 @@
 package com.mcfjit.turbo.advancement;
 
+import net.minecraft.advancements.AdvancementHolder;
 import net.minecraft.advancements.triggers.SimpleCriterionTrigger;
 import net.minecraft.server.PlayerAdvancements;
 //? if <26.3 {
@@ -9,8 +10,9 @@ import net.minecraft.server.PlayerAdvancements;
 import java.util.Objects;
 
 /**
- * Unified listener entry across MC 26.1.x ({@code CriterionTrigger.Listener<T>})
- * and MC 26.3+ ({@code (T trigger, PlayerAdvancements.TriggerInstanceKey key)}).
+ * Unified immutable, player-independent listener entry across MC 26.1.x
+ * ({@code CriterionTrigger.Listener<T>}) and MC 26.3+
+ * ({@code (T trigger, PlayerAdvancements.TriggerInstanceKey key)}).
  */
 public final class TriggerEntry<T extends SimpleCriterionTrigger.SimpleInstance> {
 
@@ -29,6 +31,14 @@ public final class TriggerEntry<T extends SimpleCriterionTrigger.SimpleInstance>
 
     public PlayerAdvancements.TriggerInstanceKey key() {
         return key;
+    }
+
+    public AdvancementHolder advancement() {
+        return key.advancement();
+    }
+
+    public String criterion() {
+        return key.criterion();
     }
 
     public void run(PlayerAdvancements playerAdvancements) {
@@ -59,6 +69,14 @@ public final class TriggerEntry<T extends SimpleCriterionTrigger.SimpleInstance>
     //
     //public CriterionTrigger.Listener<T> delegate() {
     //    return delegate;
+    //}
+    //
+    //public AdvancementHolder advancement() {
+    //    return delegate.advancement();
+    //}
+    //
+    //public String criterion() {
+    //    return delegate.criterion();
     //}
     //
     //public void run(PlayerAdvancements playerAdvancements) {

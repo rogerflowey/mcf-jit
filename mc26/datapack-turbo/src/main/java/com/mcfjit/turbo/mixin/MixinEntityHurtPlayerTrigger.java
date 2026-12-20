@@ -6,6 +6,7 @@ import net.minecraft.advancements.triggers.EntityHurtPlayerTrigger;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -33,12 +34,13 @@ public abstract class MixinEntityHurtPlayerTrigger {
             EntityEventTriggerIndex<EntityHurtPlayerTrigger.TriggerInstance> idx =
                     (EntityEventTriggerIndex<EntityHurtPlayerTrigger.TriggerInstance>) rawIdx;
             Entity srcEntity = (source != null) ? source.getEntity() : null;
-            if (idx.dispatch(
-                    player,
-                    srcEntity != null ? srcEntity.getType() : null,
-                    null,
-                    () -> inst -> inst.matches(player, source, dealt, taken, blocked)
-            )) {
+            EntityType<?> entityType = srcEntity != null ? srcEntity.getType() : null;
+            int check = idx.checkDispatch(player, entityType, null);
+            if (check == 0) {
+                ci.cancel();
+            } else if (check > 0) {
+                idx.dispatchChecked(player, entityType, null,
+                        inst -> inst.matches(player, source, dealt, taken, blocked));
                 ci.cancel();
             }
         }

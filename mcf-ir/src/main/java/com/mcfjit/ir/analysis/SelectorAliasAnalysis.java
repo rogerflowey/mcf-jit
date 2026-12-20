@@ -227,4 +227,105 @@ public final class SelectorAliasAnalysis {
 
         return true;
     }
+
+    /**
+     * O(|secondEffects|) variant of {@link #canFuseForEach} operating directly against a mutable
+     * {@link EffectAnalyzer.MutableEffectAcc} for the accumulated fused prefix (eliminates O(K^2)
+     * region re-analysis and immutable set copies in {@code ForEachFusionPass}).
+     */
+    public static boolean canFuseForEachAcc(
+            IrOp.ForEachEntity first,
+            EffectAnalyzer.MutableEffectAcc firstAcc,
+            IrOp.ForEachEntity second,
+            EffectSummary secondEffects
+    ) {
+        if (!Objects.equals(first.relation(), second.relation())) return false;
+        if (!first.selector().equals(second.selector())) return false;
+
+        if (first.relation() == null
+                && (first.selector().isRandom()
+                        || first.selector().hasPredicateFilter()
+                        || first.selector().hasOpaqueFilter())) {
+            return false;
+        }
+
+        if (firstAcc.conflictsCrossEntity(secondEffects)) return false;
+
+        if (first.relation() != null) {
+            if (mutatesRelationMembershipAcc(first.relation(), firstAcc)
+                    || mutatesRelationMembership(first.relation(), secondEffects)) {
+                return false;
+            }
+        } else {
+            if (requiresSnapshotAcc(first.selector(), firstAcc)) return false;
+            if (requiresSnapshot(second.selector(), null, secondEffects)) return false;
+        }
+
+        int firstNonExecCtxWrite = firstAcc.ctxWriteMask & ~StateLoc.CTX_EXECUTOR_MASK;
+        if ((firstNonExecCtxWrite & secondEffects.ctxReadMask()) != 0) {
+            return false;
+        }
+
+        long firstWriteFields = firstAcc.entityAll ? -1L : firstAcc.entWriteFieldMask;
+        boolean firstWritesPos = (firstWriteFields & EntityFieldId.ALL_POS_MASK) != 0;
+        boolean firstWritesRot = (firstWriteFields & EntityFieldId.ALL_ROT_MASK) != 0;
+        if (firstWritesPos && (secondEffects.ctxReadMask() & StateLoc.CTX_POS_MASK) != 0) return false;
+        if (firstWritesRot && (secondEffects.ctxReadMask() & StateLoc.CTX_ROT_MASK) != 0) return false;
+
+        return true;
+    }
+
+    private static boolean mutatesRelationMembershipAcc(EntityRelation relation, EffectAnalyzer.MutableEffectAcc acc) {
+        if (acc.opaqueWorldBarrier || acc.entityAll || acc.entSpawns || acc.entKills) return true;
+        if (relation == EntityRelation.PASSENGERS
+                || relation == EntityRelation.VEHICLE
+                || relation == EntityRelation.CONTROLLER) {
+            return (acc.entWriteFieldMask & EntityFieldId.PASSENGERS.bitMask()) != 0L;
+        }
+        return acc.entWriteFieldMask != 0L;
+    }
+
+    private static boolean requiresSnapshotAcc(SelectorPlan selector, EffectAnalyzer.MutableEffectAcc acc) {
+        if (selector.isSelfOnly()) return false;
+        if (acc.opaqueWorldBarrier || acc.entityAll || acc.entKills) return true;
+        if (acc.entSpawns && (acc.entWriteTypeMask & selector.entityTypeMask()) != 0L) return true;
+
+        int flags = selector.extraFilterFlags();
+        if ((flags & (SelectorPlan.FILTER_PREDICATE | SelectorPlan.FILTER_ADVANCEMENTS | SelectorPlan.FILTER_OPAQUE)) != 0) {
+            if (acc.mutatesState()) return true;
+        }
+        if ((flags & SelectorPlan.FILTER_NBT) != 0) {
+            if (acc.entWriteFieldMask != 0L || acc.entWriteAllTags
+                    || (acc.entWrittenTags != null && !acc.entWrittenTags.isEmpty())) {
+                return true;
+            }
+        }
+        if (selector.readsTags()) {
+            if (acc.entWriteAllTags) return true;
+            if (acc.entWrittenTags != null && !acc.entWrittenTags.isEmpty()) {
+                if ((flags & SelectorPlan.FILTER_ANY_TAG) != 0) return true;
+                for (String tag : selector.requiredTags()) {
+                    if (acc.entWrittenTags.contains(tag)) return true;
+                }
+                for (String tag : selector.excludedTags()) {
+                    if (acc.entWrittenTags.contains(tag)) return true;
+                }
+            }
+        }
+        if (selector.usesPosition() && (acc.entWriteFieldMask & EntityFieldId.ALL_POS_MASK) != 0L) return true;
+        if ((flags & SelectorPlan.FILTER_ROTATION) != 0 && (acc.entWriteFieldMask & EntityFieldId.ALL_ROT_MASK) != 0L) return true;
+        if ((flags & SelectorPlan.FILTER_GAMEMODE) != 0 && (acc.entWriteFieldMask & EntityFieldId.GAMEMODE.bitMask()) != 0L) return true;
+        if ((flags & SelectorPlan.FILTER_TEAM) != 0 && (acc.entWriteFieldMask & EntityFieldId.TEAM.bitMask()) != 0L) return true;
+        if ((flags & SelectorPlan.FILTER_LEVEL) != 0 && (acc.entWriteFieldMask & EntityFieldId.XP.bitMask()) != 0L) return true;
+        if (selector.namedTarget() != null && selector.base() != SelectorPlan.SelectorBase.NAMED_ENTITY
+                && (acc.entWriteFieldMask & EntityFieldId.CUSTOM_MERGE.singleBit()) != 0L) {
+            return true;
+        }
+        if (selector.readsScores()) {
+            for (String obj : selector.scoreFilters().keySet()) {
+                if (acc.writesObjective(obj)) return true;
+            }
+        }
+        return false;
+    }
 }

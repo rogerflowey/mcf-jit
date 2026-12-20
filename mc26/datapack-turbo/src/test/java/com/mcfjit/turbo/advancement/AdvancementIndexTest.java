@@ -1164,4 +1164,232 @@ class AdvancementIndexTest {
             }
         }
     }
+
+    @Test
+    void testSharedStaticIndexAcross200PlayersDeduplicatesAnalysisIsolatesGrantRevokeAndCompactsOnReload() {
+        final int numPlayers = 200;
+        PlayerAdvancements[] players = new PlayerAdvancements[numPlayers];
+        for (int p = 0; p < numPlayers; p++) {
+            players[p] = stubPA();
+        }
+
+        // 1. PlayerTriggerIndex: 3 criteria (parked, gated, spatial) across 200 players
+        Map<PlayerAdvancements, Set<Identifier>> completedByPlayer = new java.util.IdentityHashMap<>();
+        PlayerTriggerIndex playerIdx = new PlayerTriggerIndex("location_200p", (pa, advId) -> {
+            Set<Identifier> s = completedByPlayer.get(pa);
+            return s != null && s.contains(advId);
+        });
+        Identifier prereq = Identifier.parse("test:prereq_200p");
+        ResourceKey<LootItemCondition> refKey = ResourceKey.create(Registries.PREDICATE, Identifier.parse("test:gate_200"));
+        //? if >=26.3 {
+        EntityPredicate epAdv = EntityPredicate.Builder.entity()
+                .player(PlayerPredicate.Builder.player().checkAdvancementDone(prereq, true).build())
+                .build();
+        var lParked = listener(new PlayerTrigger.TriggerInstance(Optional.of(EntityPredicate.wrap(epAdv))), "parked_200");
+        Holder.Reference<LootItemCondition> refHolder = Holder.Reference.createStandAlone(null, refKey);
+        var lGated = listener(new PlayerTrigger.TriggerInstance(Optional.of(refHolder)), "gated_200");
+        //? } else {
+        //EntityPredicate epAdv = EntityPredicate.Builder.entity()
+        //        .subPredicate(PlayerPredicate.Builder.player().checkAdvancementDone(prereq, true).build())
+        //        .build();
+        //var lParked = listener(new PlayerTrigger.TriggerInstance(Optional.of(EntityPredicate.wrap(epAdv))), "parked_200");
+        //var lGated = listener(new PlayerTrigger.TriggerInstance(Optional.of(
+        //        ContextAwarePredicate.create(ConditionReference.conditionReference(refKey).build()))), "gated_200");
+        //? }
+        var lNether = listener(new PlayerTrigger.TriggerInstance(Optional.of(EntityPredicate.wrap(
+                EntityPredicate.Builder.entity().located(LocationPredicate.Builder.inDimension(Level.NETHER)).build()))), "nether_200");
+
+        // 2. InventoryChangeTriggerIndex: 2 criteria (single-item + multi-item) across 200 players
+        InventoryChangeTriggerIndex invIdx = new InventoryChangeTriggerIndex("inv_200p");
+        var lDiamond = listener(new InventoryChangeTrigger.TriggerInstance(
+                Optional.empty(), InventoryChangeTrigger.TriggerInstance.Slots.ANY, List.of(itemPred(Items.DIAMOND))
+        ), "diamond_200");
+        var lMulti = listener(new InventoryChangeTrigger.TriggerInstance(
+                Optional.empty(), InventoryChangeTrigger.TriggerInstance.Slots.ANY,
+                List.of(itemPred(Items.IRON_INGOT), itemPred(Items.GOLD_INGOT))
+        ), "multi_200");
+
+        // 3. ConsumeItemTriggerIndex, EntityEventTriggerIndex, ItemUsedOnLocationTriggerIndex, RecipeCraftedTriggerIndex
+        ConsumeItemTriggerIndex consumeIdx = new ConsumeItemTriggerIndex("consume_200p");
+        var lApple = listener(new ConsumeItemTrigger.TriggerInstance(Optional.empty(), Optional.of(itemPred(Items.APPLE))), "apple_200");
+
+        EntityType<?> zombieType = /*? if >=26.3 {*/ EntityTypes.ZOMBIE /*?} else {*/ /*EntityType.ZOMBIE*/ /*?}*/;
+        EntityEventTriggerIndex<KilledTrigger.TriggerInstance> killIdx = new EntityEventTriggerIndex<>(
+                "kill_200p",
+                inst -> new EntityEventTriggerIndex.ExtractedConstraint(
+                        PredicateConstraintExtractor.extractRequiredEntityTypes(inst.entity().orElse(null)), null)
+        );
+        var lZombie = listener(new KilledTrigger.TriggerInstance(
+                Optional.empty(),
+                Optional.of(EntityPredicate.wrap(EntityPredicate.Builder.entity()
+                        .entityType(EntityTypePredicate.of(BuiltInRegistries.ENTITY_TYPE, zombieType)).build())),
+                Optional.empty()
+        ), "zombie_200");
+
+        ItemUsedOnLocationTriggerIndex locBlockIdx = new ItemUsedOnLocationTriggerIndex("placed_200p");
+        //? if >=26.3 {
+        var lBarrel = listener(new ItemUsedOnLocationTrigger.TriggerInstance(
+                Optional.empty(),
+                Optional.of(Holder.direct(MatchBlock.blockMatches(BuiltInRegistries.BLOCK, Blocks.BARREL).build()))
+        ), "barrel_200");
+        //? } else {
+        //var lBarrel = listener(new ItemUsedOnLocationTrigger.TriggerInstance(
+        //        Optional.empty(),
+        //        Optional.of(ContextAwarePredicate.create(
+        //                LootItemBlockStatePropertyCondition.hasBlockStateProperties(Blocks.BARREL).build()))
+        //), "barrel_200");
+        //? }
+
+        RecipeCraftedTriggerIndex recipeIdx = new RecipeCraftedTriggerIndex("recipe_200p");
+        ResourceKey<Recipe<?>> rTorch = ResourceKey.create(Registries.RECIPE, Identifier.parse("minecraft:torch"));
+        //? if >=26.3 {
+        var lTorch = listener(new RecipeCraftedTrigger.TriggerInstance(
+                Optional.empty(), HolderSet.direct(Holder.Reference.createStandAlone(null, rTorch)), List.of()), "torch_200");
+        //? } else {
+        //var lTorch = listener(new RecipeCraftedTrigger.TriggerInstance(Optional.empty(), rTorch, List.of()), "torch_200");
+        //? }
+
+        for (int p = 0; p < numPlayers; p++) {
+            PlayerAdvancements pa = players[p];
+            playerIdx.addListener(pa, listener(lParked.trigger(), "parked_200"));
+            playerIdx.addListener(pa, listener(lGated.trigger(), "gated_200"));
+            playerIdx.addListener(pa, listener(lNether.trigger(), "nether_200"));
+            invIdx.addListener(pa, listener(lDiamond.trigger(), "diamond_200"));
+            invIdx.addListener(pa, listener(lMulti.trigger(), "multi_200"));
+            consumeIdx.addListener(pa, listener(lApple.trigger(), "apple_200"));
+            killIdx.addListener(pa, listener(lZombie.trigger(), "zombie_200"));
+            locBlockIdx.addListener(pa, listener(lBarrel.trigger(), "barrel_200"));
+            recipeIdx.addListener(pa, listener(lTorch.trigger(), "torch_200"));
+        }
+
+        // Static analysis MUST have executed ONCE per unique criterion, NOT 200x!
+        assertEquals(3, playerIdx.staticAnalysisCount());
+        assertEquals(3, playerIdx.sharedActiveEntryCount());
+        assertEquals(2, invIdx.staticAnalysisCount());
+        assertEquals(2, invIdx.sharedActiveEntryCount());
+        assertEquals(1, consumeIdx.staticAnalysisCount());
+        assertEquals(1, killIdx.staticAnalysisCount());
+        assertEquals(1, locBlockIdx.staticAnalysisCount());
+        assertEquals(1, recipeIdx.staticAnalysisCount());
+
+        IndexCoverageSnapshot pCov = playerIdx.coverageSnapshot();
+        assertEquals(numPlayers, pCov.playerCount());
+        assertEquals(numPlayers * 3, pCov.totalListeners());
+        assertEquals(numPlayers, pCov.parkedListeners());
+        assertEquals(numPlayers, pCov.gatedListeners());
+        assertEquals(numPlayers, pCov.indexedListeners());
+
+        // Per-player isolation: wake prereq ONLY for player 0, grant diamond ONLY for player 0
+        completedByPlayer.computeIfAbsent(players[0], k -> new HashSet<>()).add(prereq);
+        playerIdx.onAdvancementCompleted(players[0], prereq);
+        assertEquals(numPlayers - 1, playerIdx.coverageSnapshot().parkedListeners(),
+                "Waking prerequisite for player 0 must leave the other 199 players parked");
+
+        invIdx.removeListener(players[0], listener(lDiamond.trigger(), "diamond_200"));
+        assertFalse(invIdx.candidateListenersFor(players[0], new ItemStack(Items.DIAMOND)).contains(lDiamond));
+        assertTrue(invIdx.candidateListenersFor(players[1], new ItemStack(Items.DIAMOND)).contains(lDiamond),
+                "Removing listener for player 0 must not affect player 1's active BitSet");
+
+        // Distinct AdvancementHolder instances with same ID must NOT alias!
+        Advancement reloadedAdv = Advancement.Builder.advancement().build(Identifier.parse("test:dummy")).value();
+        AdvancementHolder reloadedHolder = new AdvancementHolder(Identifier.parse("test:dummy"), reloadedAdv);
+        assertEquals(DUMMY_ADV, reloadedHolder);
+        assertNotSame(DUMMY_ADV, reloadedHolder);
+        //? if >=26.3 {
+        var lReloadedApple = new TriggerEntry<>(lApple.trigger(), new PlayerAdvancements.TriggerInstanceKey(reloadedHolder, "apple_200"));
+        //? } else {
+        //var lReloadedApple = new TriggerEntry<>(new CriterionTrigger.Listener<>(lApple.trigger(), reloadedHolder, "apple_200"));
+        //? }
+        consumeIdx.addListener(players[0], lReloadedApple);
+        assertEquals(2, consumeIdx.sharedActiveEntryCount(),
+                "Distinct AdvancementHolder instances (e.g. reload or coexisting servers) must not alias");
+
+        // Reload cleanup: removing all listeners from all 200 players evicts shared static state cleanly
+        for (int p = 0; p < numPlayers; p++) {
+            playerIdx.removeAllListeners(players[p]);
+            invIdx.removeAllListeners(players[p]);
+            consumeIdx.removeAllListeners(players[p]);
+            killIdx.removeAllListeners(players[p]);
+            locBlockIdx.removeAllListeners(players[p]);
+            recipeIdx.removeAllListeners(players[p]);
+        }
+        assertEquals(0, playerIdx.sharedActiveEntryCount());
+        assertEquals(0, invIdx.sharedActiveEntryCount());
+        assertEquals(0, consumeIdx.sharedActiveEntryCount());
+        assertEquals(0, killIdx.sharedActiveEntryCount());
+        assertEquals(0, locBlockIdx.sharedActiveEntryCount());
+        assertEquals(0, recipeIdx.sharedActiveEntryCount());
+    }
+
+    @Test
+    void testTriggerEvalCachePoolingReentrantSafetyAndLazyLootContext() throws Exception {
+        LootContext ctx1 = (LootContext) UNSAFE.allocateInstance(LootContext.class);
+        LootContext ctx2 = (LootContext) UNSAFE.allocateInstance(LootContext.class);
+
+        TriggerEvalCache first;
+        TriggerEvalCache prev1 = TriggerEvalCache.open(null, null);
+        assertNull(prev1);
+        try {
+            first = TriggerEvalCache.current();
+            assertNotNull(first);
+            assertNull(first.lootContext());
+            assertFalse(first.matchesContext(ctx1));
+            first.setLootContext(ctx1);
+            assertTrue(first.matchesContext(ctx1));
+        } finally {
+            TriggerEvalCache.close(prev1);
+        }
+        assertNull(TriggerEvalCache.current(), "Closed pooled cache must report current() == null");
+
+        TriggerEvalCache second;
+        TriggerEvalCache prev2 = TriggerEvalCache.open(null, ctx1);
+        assertNull(prev2);
+        try {
+            second = TriggerEvalCache.current();
+            assertSame(first, second, "Depth-0 TriggerEvalCache must be pooled and reused across ticks");
+            assertTrue(second.matchesContext(ctx1));
+
+            TriggerEvalCache outerPrev = TriggerEvalCache.open(null, ctx2);
+            assertSame(second, outerPrev);
+            try {
+                TriggerEvalCache nested = TriggerEvalCache.current();
+                assertNotNull(nested);
+                assertNotSame(second, nested, "Reentrant depth-1 open must allocate a distinct nested cache");
+                assertTrue(nested.matchesContext(ctx2));
+                assertFalse(nested.matchesContext(ctx1));
+            } finally {
+                TriggerEvalCache.close(outerPrev);
+            }
+            assertSame(second, TriggerEvalCache.current(), "Nested close must restore outer pooled cache");
+            assertTrue(second.matchesContext(ctx1), "Outer cache context must remain intact after nested close");
+        } finally {
+            TriggerEvalCache.close(prev2);
+        }
+        assertNull(TriggerEvalCache.current());
+
+        // Reload-scoped PredicateDeterminism canonical key cache hits & clears cleanly
+        //? if >=26.3 {
+        IntValueCheck vc = (IntValueCheck) IntValueCheck.hasValue(
+                Holder.direct(new ScoreboardValue(
+                        ContextScoreboardNameProvider.forTarget(LootContext.EntityTarget.THIS),
+                        "cache_score",
+                        Holder.direct(new ConstantValue(0))
+                )),
+                IntRangePredicate.exact(7)
+        ).build();
+        //? } else {
+        //ValueCheckCondition vc = (ValueCheckCondition) ValueCheckCondition.hasValue(
+        //        ScoreboardValue.fromScoreboard(LootContext.EntityTarget.THIS, "cache_score"),
+        //        IntRange.exact(7)
+        //).build();
+        //? }
+        var k1 = PredicateDeterminism.cachedCanonicalValueCheckKey(vc);
+        var k2 = PredicateDeterminism.cachedCanonicalValueCheckKey(vc);
+        assertNotNull(k1);
+        assertSame(k1, k2, "cachedCanonicalValueCheckKey must return the same cached instance on hit");
+        PredicateDeterminism.clearCaches();
+        var k3 = PredicateDeterminism.cachedCanonicalValueCheckKey(vc);
+        assertEquals(k1, k3);
+        assertNotSame(k1, k3, "clearCaches() must evict cached canonical keys cleanly");
+    }
 }

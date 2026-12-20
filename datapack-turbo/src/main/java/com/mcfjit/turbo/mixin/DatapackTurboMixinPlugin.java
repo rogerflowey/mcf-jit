@@ -13,21 +13,27 @@ import java.util.Set;
  * <p>
  * Gates {@code MixinPlayerFilterGuard} strictly on MC {@code < 1.21.6} (where
  * {@code net/minecraft/world/level/storage/ValueOutput.class} is absent and
- * {@code MixinPlayerFilterGuard.class} is packaged from {@code src/pre1216}).
+ * {@code MixinPlayerFilterGuard.class} is packaged from {@code src/pre1216}) and
+ * {@code MixinPlayerValueOutputFilterGuard} strictly on MC {@code >= 1.21.6} (where
+ * {@code ValueOutput.class} is present).
  */
 public final class DatapackTurboMixinPlugin implements IMixinConfigPlugin {
 
     private static final String MIXIN_PREFIX = "com.mcfjit.turbo.mixin.";
     private static final String PRE_1216_SIMPLE_NAME = "MixinPlayerFilterGuard";
     private static final String PRE_1216_FULL_NAME = MIXIN_PREFIX + PRE_1216_SIMPLE_NAME;
+    private static final String POST_1216_SIMPLE_NAME = "MixinPlayerValueOutputFilterGuard";
+    private static final String POST_1216_FULL_NAME = MIXIN_PREFIX + POST_1216_SIMPLE_NAME;
     private static final String VALUE_OUTPUT_RESOURCE = "net/minecraft/world/level/storage/ValueOutput.class";
 
     private boolean isPre1216;
+    private boolean isPost1216;
 
     @Override
     public void onLoad(String mixinPackage) {
-        this.isPre1216 = !hasResource(VALUE_OUTPUT_RESOURCE)
-                && hasClassResource(PRE_1216_FULL_NAME);
+        boolean hasValueOutput = hasResource(VALUE_OUTPUT_RESOURCE);
+        this.isPre1216 = !hasValueOutput && hasClassResource(PRE_1216_FULL_NAME);
+        this.isPost1216 = hasValueOutput && hasClassResource(POST_1216_FULL_NAME);
     }
 
     @Override
@@ -40,6 +46,9 @@ public final class DatapackTurboMixinPlugin implements IMixinConfigPlugin {
         if (PRE_1216_FULL_NAME.equals(mixinClassName)) {
             return this.isPre1216 && hasClassResource(mixinClassName);
         }
+        if (POST_1216_FULL_NAME.equals(mixinClassName)) {
+            return this.isPost1216 && hasClassResource(mixinClassName);
+        }
         return true;
     }
 
@@ -51,6 +60,9 @@ public final class DatapackTurboMixinPlugin implements IMixinConfigPlugin {
     public List<String> getMixins() {
         if (this.isPre1216) {
             return List.of(PRE_1216_SIMPLE_NAME);
+        }
+        if (this.isPost1216) {
+            return List.of(POST_1216_SIMPLE_NAME);
         }
         return null;
     }
@@ -65,6 +77,10 @@ public final class DatapackTurboMixinPlugin implements IMixinConfigPlugin {
 
     public boolean isPre1216() {
         return this.isPre1216;
+    }
+
+    public boolean isPost1216() {
+        return this.isPost1216;
     }
 
     private static boolean hasClassResource(String className) {

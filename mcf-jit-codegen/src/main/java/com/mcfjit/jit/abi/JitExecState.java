@@ -81,6 +81,24 @@ public final class JitExecState {
         reset(65536, 65536, false);
     }
 
+    /**
+     * Checks {@code callDepth < safeStackDepth} and increments {@code callDepth} if allowed.
+     * Kept tiny so HotSpot C2 inlines it unconditionally while minimizing call-site bytecode size.
+     */
+    public boolean enterCall() {
+        int d = this.callDepth;
+        if (d >= this.safeStackDepth) {
+            return false;
+        }
+        this.callDepth = d + 1;
+        return true;
+    }
+
+    /** Decrements {@code callDepth} after a normal-path inter-function call returns. */
+    public void exitCall() {
+        this.callDepth--;
+    }
+
     public void invalidateBlockCache() {
         this.cachedChunkSection = null;
         this.cachedChunkLevel = null;

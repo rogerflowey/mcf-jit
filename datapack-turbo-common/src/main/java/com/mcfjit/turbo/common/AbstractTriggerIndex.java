@@ -122,6 +122,7 @@ public abstract class AbstractTriggerIndex<T, P, L> {
     }
 
     private final String triggerName;
+    private final int statsSlot;
     private final PlayerBucketStore<P> store;
     /**
      * Strictly weak player set used solely for {@link #coverageSnapshot()} and {@link #clear()}.
@@ -131,6 +132,7 @@ public abstract class AbstractTriggerIndex<T, P, L> {
 
     protected AbstractTriggerIndex(String triggerName, PlayerBucketStore<P> store) {
         this.triggerName = Objects.requireNonNull(triggerName, "triggerName");
+        this.statsSlot = TurboStatsCollector.registerTriggerSlot(this.triggerName);
         this.store = Objects.requireNonNull(store, "store");
     }
 
@@ -140,6 +142,34 @@ public abstract class AbstractTriggerIndex<T, P, L> {
 
     public final String triggerName() {
         return triggerName;
+    }
+
+    /**
+     * Pre-registered dense ordinal slot in {@link TurboStatsCollector} for zero-map dispatch stats.
+     */
+    public final int statsSlot() {
+        return statsSlot;
+    }
+
+    /**
+     * Iterates all currently tracked non-empty player buckets (rare slow-path helper for
+     * shared pending-tag binding notifications).
+     */
+    @SuppressWarnings("unchecked")
+    protected final <B extends PlayerBucketBase<L>> void forEachTrackedBucket(Consumer<B> action) {
+        List<P> snapshot;
+        synchronized (trackedPlayers) {
+            if (trackedPlayers.isEmpty()) return;
+            snapshot = new ArrayList<>(trackedPlayers);
+        }
+        for (int i = 0, n = snapshot.size(); i < n; i++) {
+            P player = snapshot.get(i);
+            if (player == null) continue;
+            B bucket = (B) getBucket(player);
+            if (bucket != null && !bucket.isEmpty()) {
+                action.accept(bucket);
+            }
+        }
     }
 
     /**

@@ -74,4 +74,20 @@ public interface EmitTargetContext {
     default Function<String, Object> residualPredicateDecoder() {
         return null;
     }
+
+    /**
+     * When {@code true}, non-String {@link ConstPool} loads use a single shared {@code ConstantDynamic}
+     * {@code Object[]} + {@code AALOAD} (1 {@code BootstrapMethods} entry for unlimited constants).
+     */
+    default boolean useIndexedConstPool() {
+        return false;
+    }
+
+    /**
+     * Returns {@code true} if plain {@code String} literal {@code s} may be emitted directly via
+     * standard {@code LDC} without risking JVM {@code u2} constant-pool exhaustion.
+     */
+    default boolean allowDirectLdcString(String s) {
+        return true;
+    }
 }

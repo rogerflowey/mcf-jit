@@ -80,33 +80,84 @@ public final class ForEachFusionPass implements IrPass {
     }
 
     private static Region fuseRegion(Region region, EffectAnalyzer effects, boolean[] changed) {
-        List<IrOp> recursed = new ArrayList<>(region.ops().size());
-        for (IrOp op : region.ops()) {
+        List<IrOp> origOps = region.ops();
+        if (origOps.isEmpty()) return region;
+
+        List<IrOp> recursed = new ArrayList<>(origOps.size());
+        for (IrOp op : origOps) {
             recursed.add(op.mapRegions(r -> fuseRegion(r, effects, changed)));
         }
 
+        // O(N) single-pass run accumulation: avoids O(K^2) copying & re-analyzing of growing fused bodies!
         List<IrOp> out = new ArrayList<>(recursed.size());
+        IrOp.ForEachEntity runHead = null;
+        List<IrOp> runOps = null;
+        EffectAnalyzer.MutableEffectAcc runEffAcc = null;
+        EffectSummary runHeadEff = null;
+
         for (IrOp op : recursed) {
-            if (!out.isEmpty()
-                    && out.get(out.size() - 1) instanceof IrOp.ForEachEntity prev
-                    && op instanceof IrOp.ForEachEntity next) {
-                EffectSummary prevEff = effects.analyzeRegion(prev.body());
-                EffectSummary nextEff = effects.analyzeRegion(next.body());
-                if (SelectorAliasAnalysis.canFuseForEach(prev, prevEff, next, nextEff)) {
-                    Region renamedNext = IrTraversal.renameLocal(next.body(), next.elemLocal(), prev.elemLocal());
-                    List<IrOp> mergedOps = new ArrayList<>(prev.body().ops().size() + renamedNext.ops().size());
-                    mergedOps.addAll(prev.body().ops());
-                    mergedOps.addAll(renamedNext.ops());
-                    IrOp.ForEachEntity fused = new IrOp.ForEachEntity(
-                            prev.selector(), prev.relation(), prev.elemLocal(),
-                            new Region(mergedOps), prev.sourceLine());
-                    out.set(out.size() - 1, fused);
-                    changed[0] = true;
-                    continue;
+            if (op instanceof IrOp.ForEachEntity next) {
+                if (runHead != null) {
+                    // Quick selector/relation match before analyzing effects!
+                    if (java.util.Objects.equals(runHead.relation(), next.relation())
+                            && runHead.selector().equals(next.selector())) {
+                        if (runEffAcc == null) {
+                            runEffAcc = new EffectAnalyzer.MutableEffectAcc();
+                            if (runHeadEff == null) runHeadEff = effects.analyzeRegion(runHead.body());
+                            runEffAcc.merge(runHeadEff);
+                        }
+                        EffectSummary nextEff = effects.analyzeRegion(next.body());
+                        if (SelectorAliasAnalysis.canFuseForEachAcc(runHead, runEffAcc, next, nextEff)) {
+                            if (runOps == null) {
+                                runOps = new ArrayList<>(runHead.body().ops().size() + next.body().ops().size());
+                                runOps.addAll(runHead.body().ops());
+                            }
+                            Region renamedNext = next.elemLocal() == runHead.elemLocal()
+                                    ? next.body()
+                                    : IrTraversal.renameLocal(next.body(), next.elemLocal(), runHead.elemLocal());
+                            runOps.addAll(renamedNext.ops());
+                            runEffAcc.merge(nextEff);
+                            changed[0] = true;
+                            continue;
+                        }
+                        // Cannot fuse with runHead: flush current run, start new run with `next` (reusing nextEff!)
+                        flushRun(out, runHead, runOps);
+                        runHead = next;
+                        runOps = null;
+                        runEffAcc = null;
+                        runHeadEff = nextEff;
+                        continue;
+                    }
+                    flushRun(out, runHead, runOps);
                 }
+                runHead = next;
+                runOps = null;
+                runEffAcc = null;
+                runHeadEff = null;
+                continue;
+            }
+            if (runHead != null) {
+                flushRun(out, runHead, runOps);
+                runHead = null;
+                runOps = null;
+                runEffAcc = null;
+                runHeadEff = null;
             }
             out.add(op);
         }
+        if (runHead != null) {
+            flushRun(out, runHead, runOps);
+        }
         return new Region(out);
+    }
+
+    private static void flushRun(List<IrOp> out, IrOp.ForEachEntity runHead, List<IrOp> runOps) {
+        if (runOps == null) {
+            out.add(runHead);
+        } else {
+            out.add(new IrOp.ForEachEntity(
+                    runHead.selector(), runHead.relation(), runHead.elemLocal(),
+                    new Region(runOps), runHead.sourceLine()));
+        }
     }
 }

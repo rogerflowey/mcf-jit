@@ -72,6 +72,25 @@ public final class TurboStats {
         collectorFor(server).recordTriggerDispatch(triggerName, totalListeners, candidateListeners);
     }
 
+    public static void recordTriggerDispatch(
+            int triggerSlot,
+            String triggerName,
+            int totalListeners,
+            int candidateListeners
+    ) {
+        activeCollector().recordTriggerDispatch(triggerSlot, triggerName, totalListeners, candidateListeners);
+    }
+
+    public static void recordTriggerDispatch(
+            @Nullable MinecraftServer server,
+            int triggerSlot,
+            String triggerName,
+            int totalListeners,
+            int candidateListeners
+    ) {
+        collectorFor(server).recordTriggerDispatch(triggerSlot, triggerName, totalListeners, candidateListeners);
+    }
+
     public static void recordParkedSkips(int count) {
         activeCollector().recordParkedSkips(count);
     }

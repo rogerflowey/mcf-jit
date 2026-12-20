@@ -146,9 +146,11 @@ public final class EffectAnalyzer {
 
     /**
      * O(N) mutable effect accumulator replacing O(N * K) repeated immutable Set.copyOf merges
-     * inside large regions (e.g., 6,108-op neural-network scoreboard layers touching 300+ holders!).
+     * inside large regions, loops, and fusion runs (e.g., 6,108-op scoreboard layers or 1,000-op
+     * {@code ForEachFusionPass} runs).
      */
-    private static final class MutableEffectAcc {
+    public static final class MutableEffectAcc {
+        int ctxReadMask;
         int ctxWriteMask;
         boolean readsBlocks, writesBlocks, opaqueWorldBarrier, mayReturn;
         boolean readsWorldGlobals, writesWorldGlobals, usesRng;
@@ -158,18 +160,25 @@ public final class EffectAnalyzer {
         boolean dummyReadAll, dummyWriteAll, criterionReadAll, criterionWriteAll;
         Set<ScoreEffect.DummyKey> dummyReads, dummyWrites;
         Set<String> criterionReads, criterionWrites;
+        // Lazily initialized per-objective aliasing maps (updated incrementally once initialized)
+        Map<String, Integer> dummyReadObjFlags, dummyWriteObjFlags;
 
         boolean storageAll;
         boolean stReadAll, stWriteAll;
         Set<StorageEffect.StorageKey> stReads, stWrites;
+        // Lazily initialized per-namespace storage aliasing sets (updated incrementally once initialized)
+        Set<ResourceId> stReadNs, stReadWildNs, stWriteNs, stWriteWildNs;
 
         boolean entityAll;
         long entReadTypeMask, entWriteTypeMask, entReadFieldMask, entWriteFieldMask;
         boolean entReadAllTags, entWriteAllTags, entSpawns, entKills, entNonSelf;
         Set<String> entReadTags, entWrittenTags;
 
-        void merge(EffectSummary e) {
-            if (e == EffectSummary.PURE) return;
+        public MutableEffectAcc() {}
+
+        public void merge(EffectSummary e) {
+            if (e == null || e == EffectSummary.PURE) return;
+            ctxReadMask |= e.ctxReadMask();
             ctxWriteMask |= e.ctxWriteMask();
             readsBlocks |= e.readsBlocks();
             writesBlocks |= e.writesBlocks();
@@ -193,11 +202,21 @@ public final class EffectAnalyzer {
                     criterionWriteAll |= se.criterionWriteAll();
                     if (!dummyReadAll && !se.dummyReads().isEmpty()) {
                         if (dummyReads == null) dummyReads = new HashSet<>();
-                        dummyReads.addAll(se.dummyReads());
+                        for (ScoreEffect.DummyKey k : se.dummyReads()) {
+                            if (dummyReads.add(k) && dummyReadObjFlags != null) {
+                                int f = ScoreEffect.dummyKeyFlag(k);
+                                dummyReadObjFlags.merge(k.objective(), f, (a, b) -> a | b);
+                            }
+                        }
                     }
                     if (!dummyWriteAll && !se.dummyWrites().isEmpty()) {
                         if (dummyWrites == null) dummyWrites = new HashSet<>();
-                        dummyWrites.addAll(se.dummyWrites());
+                        for (ScoreEffect.DummyKey k : se.dummyWrites()) {
+                            if (dummyWrites.add(k) && dummyWriteObjFlags != null) {
+                                int f = ScoreEffect.dummyKeyFlag(k);
+                                dummyWriteObjFlags.merge(k.objective(), f, (a, b) -> a | b);
+                            }
+                        }
                     }
                     if (!criterionReadAll && !se.criterionReads().isEmpty()) {
                         if (criterionReads == null) criterionReads = new HashSet<>();
@@ -219,11 +238,21 @@ public final class EffectAnalyzer {
                     stWriteAll |= st.writeAll();
                     if (!stReadAll && !st.reads().isEmpty()) {
                         if (stReads == null) stReads = new HashSet<>();
-                        stReads.addAll(st.reads());
+                        for (StorageEffect.StorageKey k : st.reads()) {
+                            if (stReads.add(k) && stReadNs != null) {
+                                stReadNs.add(k.namespace());
+                                if ("*".equals(k.topKey())) stReadWildNs.add(k.namespace());
+                            }
+                        }
                     }
                     if (!stWriteAll && !st.writes().isEmpty()) {
                         if (stWrites == null) stWrites = new HashSet<>();
-                        stWrites.addAll(st.writes());
+                        for (StorageEffect.StorageKey k : st.writes()) {
+                            if (stWrites.add(k) && stWriteNs != null) {
+                                stWriteNs.add(k.namespace());
+                                if ("*".equals(k.topKey())) stWriteWildNs.add(k.namespace());
+                            }
+                        }
                     }
                 }
             }
@@ -254,7 +283,11 @@ public final class EffectAnalyzer {
             }
         }
 
-        EffectSummary build(int ctxReadMask) {
+        public EffectSummary build() {
+            return build(this.ctxReadMask);
+        }
+
+        public EffectSummary build(int ctxReadMask) {
             ScoreEffect se;
             if (scoreAll) {
                 se = ScoreEffect.ALL;
@@ -310,6 +343,191 @@ public final class EffectAnalyzer {
                     readsBlocks, writesBlocks, opaqueWorldBarrier, mayReturn,
                     readsWorldGlobals, writesWorldGlobals, usesRng,
                     readsBossbar, writesBossbar, observableIo);
+        }
+
+        private Map<String, Integer> ensureDummyReadObjFlags() {
+            if (dummyReadObjFlags == null) {
+                dummyReadObjFlags = dummyReads == null ? new HashMap<>(4) : new HashMap<>(ScoreEffect.buildObjFlags(dummyReads));
+            }
+            return dummyReadObjFlags;
+        }
+
+        private Map<String, Integer> ensureDummyWriteObjFlags() {
+            if (dummyWriteObjFlags == null) {
+                dummyWriteObjFlags = dummyWrites == null ? new HashMap<>(4) : new HashMap<>(ScoreEffect.buildObjFlags(dummyWrites));
+            }
+            return dummyWriteObjFlags;
+        }
+
+        private void ensureStReadNs() {
+            if (stReadNs == null) {
+                stReadNs = new HashSet<>();
+                stReadWildNs = new HashSet<>();
+                if (stReads != null) {
+                    for (StorageEffect.StorageKey k : stReads) {
+                        stReadNs.add(k.namespace());
+                        if ("*".equals(k.topKey())) stReadWildNs.add(k.namespace());
+                    }
+                }
+            }
+        }
+
+        private void ensureStWriteNs() {
+            if (stWriteNs == null) {
+                stWriteNs = new HashSet<>();
+                stWriteWildNs = new HashSet<>();
+                if (stWrites != null) {
+                    for (StorageEffect.StorageKey k : stWrites) {
+                        stWriteNs.add(k.namespace());
+                        if ("*".equals(k.topKey())) stWriteWildNs.add(k.namespace());
+                    }
+                }
+            }
+        }
+
+        boolean writesObjective(String objective) {
+            if (scoreAll || dummyWriteAll || criterionWriteAll) return true;
+            if (criterionWrites != null && criterionWrites.contains(objective)) return true;
+            if (dummyWrites == null || dummyWrites.isEmpty()) return false;
+            return ensureDummyWriteObjFlags().containsKey(objective);
+        }
+
+        boolean mutatesState() {
+            return opaqueWorldBarrier || mayReturn || writesBlocks || writesWorldGlobals || writesBossbar || usesRng
+                    || ctxWriteMask != 0
+                    || scoreAll || dummyWriteAll || criterionWriteAll
+                    || (dummyWrites != null && !dummyWrites.isEmpty())
+                    || (criterionWrites != null && !criterionWrites.isEmpty())
+                    || storageAll || stWriteAll || (stWrites != null && !stWrites.isEmpty())
+                    || entityAll || entWriteFieldMask != 0L || entWriteAllTags
+                    || (entWrittenTags != null && !entWrittenTags.isEmpty()) || entSpawns || entKills;
+        }
+
+        /**
+         * O(|other|) cross-entity conflict query against this mutable accumulator without materializing
+         * an immutable {@link EffectSummary} snapshot (eliminates O(K^2) {@code Set.copyOf} in {@code ForEachFusionPass}).
+         */
+        public boolean conflictsCrossEntity(EffectSummary other) {
+            if (other == null || other == EffectSummary.PURE) return false;
+            if (this.opaqueWorldBarrier || other.opaqueWorldBarrier()) return true;
+            if (this.mayReturn || other.mayReturn()) return true;
+            if (this.usesRng && other.usesRng()) return true;
+            if (this.observableIo && other.observableIo()) return true;
+            if ((this.writesBlocks && (other.readsBlocks() || other.writesBlocks()))
+                    || (other.writesBlocks() && this.readsBlocks)) {
+                return true;
+            }
+            if ((this.writesWorldGlobals && (other.readsWorldGlobals() || other.writesWorldGlobals()))
+                    || (other.writesWorldGlobals() && this.readsWorldGlobals)) {
+                return true;
+            }
+            if ((this.writesBossbar && (other.readsBossbar() || other.writesBossbar()))
+                    || (other.writesBossbar() && this.readsBossbar)) {
+                return true;
+            }
+            if (scoresConflictCrossEntity(other.scores())) return true;
+            if (storageConflictsWith(other.storage())) return true;
+            EntityEffect oe = other.entities();
+            if (this.entityAll || this.entNonSelf || this.entSpawns || this.entKills
+                    || oe.touchesNonSelfEntities() || oe.spawnsEntities() || oe.killsEntities()) {
+                return true;
+            }
+            return false;
+        }
+
+        private boolean scoresConflictCrossEntity(ScoreEffect o) {
+            if (o == ScoreEffect.NONE) return false;
+            boolean thisDwAll = scoreAll || dummyWriteAll;
+            boolean thisDrAll = scoreAll || dummyReadAll;
+            boolean thisHasDummyReads = thisDrAll || (dummyReads != null && !dummyReads.isEmpty());
+            boolean thisHasDummyWrites = thisDwAll || (dummyWrites != null && !dummyWrites.isEmpty());
+            boolean otherHasDummy = o.dummyReadAll() || o.dummyWriteAll()
+                    || !o.dummyReads().isEmpty() || !o.dummyWrites().isEmpty();
+            if ((thisDwAll && otherHasDummy) || (o.dummyWriteAll() && (thisHasDummyReads || thisHasDummyWrites))) {
+                return true;
+            }
+            if (dummyWrites != null && !dummyWrites.isEmpty()) {
+                if (!o.dummyReads().isEmpty()) {
+                    Map<String, Integer> wf = ensureDummyWriteObjFlags();
+                    for (ScoreEffect.DummyKey kr : o.dummyReads()) {
+                        if (ScoreEffect.indexedSetAliasesKey(dummyWrites, wf, kr, true)) return true;
+                    }
+                }
+                if (!o.dummyWrites().isEmpty()) {
+                    Map<String, Integer> wf = ensureDummyWriteObjFlags();
+                    for (ScoreEffect.DummyKey kw : o.dummyWrites()) {
+                        if (ScoreEffect.indexedSetAliasesKey(dummyWrites, wf, kw, true)) return true;
+                    }
+                }
+            }
+            if (dummyReads != null && !dummyReads.isEmpty() && !o.dummyWrites().isEmpty()) {
+                Map<String, Integer> rf = ensureDummyReadObjFlags();
+                for (ScoreEffect.DummyKey kw : o.dummyWrites()) {
+                    if (ScoreEffect.indexedSetAliasesKey(dummyReads, rf, kw, true)) return true;
+                }
+            }
+
+            boolean thisCwAll = scoreAll || criterionWriteAll;
+            boolean thisCrAll = scoreAll || criterionReadAll;
+            boolean thisHasCrit = thisCrAll || thisCwAll
+                    || (criterionReads != null && !criterionReads.isEmpty())
+                    || (criterionWrites != null && !criterionWrites.isEmpty());
+            boolean otherHasCrit = o.criterionReadAll() || o.criterionWriteAll()
+                    || !o.criterionReads().isEmpty() || !o.criterionWrites().isEmpty();
+            if ((thisCwAll && otherHasCrit) || (o.criterionWriteAll() && thisHasCrit)) {
+                return true;
+            }
+            if (criterionWrites != null && !criterionWrites.isEmpty()) {
+                for (String c : o.criterionReads()) if (criterionWrites.contains(c)) return true;
+                for (String c : o.criterionWrites()) if (criterionWrites.contains(c)) return true;
+            }
+            if (criterionReads != null && !criterionReads.isEmpty()) {
+                for (String c : o.criterionWrites()) if (criterionReads.contains(c)) return true;
+            }
+            return false;
+        }
+
+        private boolean storageConflictsWith(StorageEffect os) {
+            if (os == StorageEffect.NONE) return false;
+            boolean thisWAll = storageAll || stWriteAll;
+            boolean thisRAll = storageAll || stReadAll;
+            boolean thisHas = thisRAll || thisWAll
+                    || (stReads != null && !stReads.isEmpty())
+                    || (stWrites != null && !stWrites.isEmpty());
+            boolean otherHas = os.readAll() || os.writeAll()
+                    || !os.reads().isEmpty() || !os.writes().isEmpty();
+            if ((thisWAll && otherHas) || (os.writeAll() && thisHas)) {
+                return true;
+            }
+            if (stWrites != null && !stWrites.isEmpty()) {
+                if (!os.reads().isEmpty() || !os.writes().isEmpty()) {
+                    ensureStWriteNs();
+                    for (StorageEffect.StorageKey k : os.reads()) {
+                        if (storageSetAliasesKey(stWrites, stWriteNs, stWriteWildNs, k)) return true;
+                    }
+                    for (StorageEffect.StorageKey k : os.writes()) {
+                        if (storageSetAliasesKey(stWrites, stWriteNs, stWriteWildNs, k)) return true;
+                    }
+                }
+            }
+            if (stReads != null && !stReads.isEmpty() && !os.writes().isEmpty()) {
+                ensureStReadNs();
+                for (StorageEffect.StorageKey k : os.writes()) {
+                    if (storageSetAliasesKey(stReads, stReadNs, stReadWildNs, k)) return true;
+                }
+            }
+            return false;
+        }
+
+        private static boolean storageSetAliasesKey(
+                Set<StorageEffect.StorageKey> set,
+                Set<ResourceId> nsSet,
+                Set<ResourceId> wildNsSet,
+                StorageEffect.StorageKey key
+        ) {
+            if (!nsSet.contains(key.namespace())) return false;
+            if ("*".equals(key.topKey()) || wildNsSet.contains(key.namespace())) return true;
+            return set.contains(key);
         }
     }
 
@@ -494,7 +712,7 @@ public final class EffectAnalyzer {
             case Expr.Vec3 v -> analyzeExprStatic(v.x(), pack)
                     .merge(analyzeExprStatic(v.y(), pack))
                     .merge(analyzeExprStatic(v.z(), pack));
-            case Expr.NbtTemplate nt -> analyzeNbtExpr(nt.template());
+            case Expr.NbtTemplate nt -> analyzeNbtExpr(nt.template(), pack);
             case Expr.Query q -> {
                 EffectSummary acc = q.desc().computeEffect(q.args(), pack);
                 for (Expr a : q.args()) acc = acc.merge(analyzeExprStatic(a, pack));
@@ -590,25 +808,29 @@ public final class EffectAnalyzer {
     }
 
     public static EffectSummary analyzeNbtExpr(NbtValueExpr expr) {
+        return analyzeNbtExpr(expr, null);
+    }
+
+    public static EffectSummary analyzeNbtExpr(NbtValueExpr expr, IrPack pack) {
         if (expr == null) return EffectSummary.PURE;
         return switch (expr) {
             case NbtValueExpr.Literal ignored -> EffectSummary.PURE;
             case NbtValueExpr.MacroParam ignored -> EffectSummary.PURE;
             case NbtValueExpr.None ignored -> EffectSummary.PURE;
-            case NbtValueExpr.FromStorage fs -> new StateLoc.Storage(fs.ns(), fs.path()).readEffect();
-            case NbtValueExpr.FromEntity fe -> new StateLoc.EntityPath(fe.target(), fe.path()).readEffect();
-            case NbtValueExpr.FromBlock fb -> new StateLoc.BlockPath(fb.pos(), fb.path()).readEffect();
-            case NbtValueExpr.StringSlice ss -> analyzeNbtExpr(ss.source())
-                    .merge(analyzeExprStatic(ss.start(), null))
-                    .merge(analyzeExprStatic(ss.end(), null));
+            case NbtValueExpr.FromStorage fs -> new StateLoc.Storage(fs.ns(), fs.path()).readEffect(pack);
+            case NbtValueExpr.FromEntity fe -> new StateLoc.EntityPath(fe.target(), fe.path()).readEffect(pack);
+            case NbtValueExpr.FromBlock fb -> new StateLoc.BlockPath(fb.pos(), fb.path()).readEffect(pack);
+            case NbtValueExpr.StringSlice ss -> analyzeNbtExpr(ss.source(), pack)
+                    .merge(analyzeExprStatic(ss.start(), pack))
+                    .merge(analyzeExprStatic(ss.end(), pack));
             case NbtValueExpr.MacroTemplateCompound c -> {
                 EffectSummary acc = EffectSummary.PURE;
-                for (NbtValueExpr v : c.entries().values()) acc = acc.merge(analyzeNbtExpr(v));
+                for (NbtValueExpr v : c.entries().values()) acc = acc.merge(analyzeNbtExpr(v, pack));
                 yield acc;
             }
             case NbtValueExpr.MacroTemplateList l -> {
                 EffectSummary acc = EffectSummary.PURE;
-                for (NbtValueExpr v : l.elements()) acc = acc.merge(analyzeNbtExpr(v));
+                for (NbtValueExpr v : l.elements()) acc = acc.merge(analyzeNbtExpr(v, pack));
                 yield acc;
             }
         };

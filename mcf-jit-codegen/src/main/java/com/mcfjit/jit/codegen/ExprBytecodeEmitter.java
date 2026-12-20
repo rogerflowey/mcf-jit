@@ -31,12 +31,32 @@ import static org.objectweb.asm.Opcodes.*;
  */
 public final class ExprBytecodeEmitter {
 
+    /**
+     * Maximum number of per-entry {@code MethodHandles.classDataAt} {@code ConstantDynamic} entries
+     * before automatically switching to single-BSM indexed {@code Object[]} ({@code AALOAD}) access.
+     */
+    public static final int INDEXED_CONST_POOL_THRESHOLD = 2048;
+
     static final Handle CLASS_DATA_AT_BSM = new Handle(
             H_INVOKESTATIC,
             "java/lang/invoke/MethodHandles",
             "classDataAt",
             "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;I)Ljava/lang/Object;",
             false
+    );
+
+    static final Handle CLASS_DATA_ARRAY_BSM = new Handle(
+            H_INVOKESTATIC,
+            Type.getInternalName(CallSiteBootstrap.class),
+            "classDataArray",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;)[Ljava/lang/Object;",
+            false
+    );
+
+    static final ConstantDynamic CLASS_DATA_ARRAY_CONDY = new ConstantDynamic(
+            "_",
+            "[Ljava/lang/Object;",
+            CLASS_DATA_ARRAY_BSM
     );
 
     private ExprBytecodeEmitter() {}
@@ -198,7 +218,7 @@ public final class ExprBytecodeEmitter {
                 mv.visitVarInsn(DLOAD, c.zSlot());
                 Expr arg0 = q.args().get(0);
                 Object payload = (arg0 instanceof Expr.Const con) ? con.value() : arg0;
-                emitConstDynamic(mv, c.pool().add(payload), "Ljava/lang/Object;");
+                emitConst(c, c.pool().add(payload), "Ljava/lang/Object;");
                 RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.HAS_ANY_ENTITY);
                 mv.visitJumpInsn(IFNE, onTrue);
                 mv.visitJumpInsn(GOTO, onFalse);
@@ -272,7 +292,7 @@ public final class ExprBytecodeEmitter {
                 mv.visitVarInsn(DLOAD, c.xSlot());
                 mv.visitVarInsn(DLOAD, c.ySlot());
                 mv.visitVarInsn(DLOAD, c.zSlot());
-                emitConstDynamic(mv, c.pool().add(new PredicateCacheSlot(leafJson)), "Ljava/lang/Object;");
+                emitConst(c, c.pool().add(new PredicateCacheSlot(leafJson)), "Ljava/lang/Object;");
                 RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.EVAL_PREDICATE_INLINE_SLOT);
                 return;
             } else if (val != null && !(val instanceof PredicateCacheSlot)) {
@@ -299,7 +319,7 @@ public final class ExprBytecodeEmitter {
             mv.visitVarInsn(DLOAD, c.xSlot());
             mv.visitVarInsn(DLOAD, c.ySlot());
             mv.visitVarInsn(DLOAD, c.zSlot());
-            emitConstDynamic(mv, c.pool().add(new PredicateCacheSlot(predId)), "Ljava/lang/Object;");
+            emitConst(c, c.pool().add(new PredicateCacheSlot(predId)), "Ljava/lang/Object;");
             RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.EVAL_PREDICATE_BY_ID_SLOT);
             return;
         }
@@ -327,7 +347,8 @@ public final class ExprBytecodeEmitter {
                 case CONST_OBJ -> {
                     Object payload = (arg instanceof Expr.Const con) ? con.value() : arg;
                     if (payload == null) mv.visitInsn(ACONST_NULL);
-                    else emitConstDynamic(mv, c.pool().add(payload), "Ljava/lang/Object;");
+                    else if (payload instanceof String s) emitStringConst(c, s);
+                    else emitConst(c, c.pool().add(payload), "Ljava/lang/Object;");
                 }
             }
         }
@@ -336,9 +357,9 @@ public final class ExprBytecodeEmitter {
             emitMacroArgsOrNull(c);
             int pCid = c.paramNamesConstId();
             if (pCid >= 0) {
-                emitConstDynamic(mv, pCid, "Ljava/lang/Object;");
+                emitConst(c, pCid, "Ljava/lang/Object;");
             } else {
-                emitConstDynamic(mv, c.pool().add(List.of()), "Ljava/lang/Object;");
+                emitConst(c, c.pool().add(List.of()), "Ljava/lang/Object;");
             }
         }
 
@@ -354,7 +375,7 @@ public final class ExprBytecodeEmitter {
         mv.visitVarInsn(DLOAD, c.xSlot());
         mv.visitVarInsn(DLOAD, c.ySlot());
         mv.visitVarInsn(DLOAD, c.zSlot());
-        emitConstDynamic(mv, c.pool().addUnique(decodedCondition), "Ljava/lang/Object;");
+        emitConst(c, c.pool().addUnique(decodedCondition), "Ljava/lang/Object;");
         RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.EVAL_DECODED_PREDICATE);
     }
 
@@ -806,7 +827,7 @@ public final class ExprBytecodeEmitter {
         MethodVisitor mv = c.mv();
         if (expr == null) { mv.visitLdcInsn(""); return; }
         if (expr instanceof Expr.Const con) {
-            emitConstDynamic(mv, c.pool().add(String.valueOf(con.value())), "Ljava/lang/String;");
+            emitStringConst(c, String.valueOf(con.value()));
             return;
         }
         if (expr instanceof Expr.MacroArg ma) {
@@ -927,13 +948,13 @@ public final class ExprBytecodeEmitter {
             mv.visitVarInsn(DLOAD, c.xSlot());
             mv.visitVarInsn(DLOAD, c.ySlot());
             mv.visitVarInsn(DLOAD, c.zSlot());
-            emitConstDynamic(mv, c.pool().add(nt.template()), "Ljava/lang/Object;");
+            emitConst(c, c.pool().add(nt.template()), "Ljava/lang/Object;");
             emitMacroArgsOrNull(c);
             int pCid = c.paramNamesConstId();
             if (pCid >= 0) {
-                emitConstDynamic(mv, pCid, "Ljava/lang/Object;");
+                emitConst(c, pCid, "Ljava/lang/Object;");
             } else {
-                emitConstDynamic(mv, c.pool().add(List.of()), "Ljava/lang/Object;");
+                emitConst(c, c.pool().add(List.of()), "Ljava/lang/Object;");
             }
             RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.EVAL_NBT_TEMPLATE);
             return;
@@ -996,8 +1017,8 @@ public final class ExprBytecodeEmitter {
             }
             if (loc instanceof StateLoc.Storage st) {
                 mv.visitVarInsn(ALOAD, c.levelSlot());
-                emitConstDynamic(mv, c.pool().add(st.ns()), "Ljava/lang/Object;");
-                emitConstDynamic(mv, c.pool().add(st.path()), "Ljava/lang/Object;");
+                emitConst(c, c.pool().add(st.ns()), "Ljava/lang/Object;");
+                emitConst(c, c.pool().add(st.path()), "Ljava/lang/Object;");
                 RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.READ_STORAGE_OBJECT);
                 return;
             }
@@ -1019,7 +1040,8 @@ public final class ExprBytecodeEmitter {
         }
         if (expr instanceof Expr.Const con) {
             if (con.value() == null) mv.visitInsn(ACONST_NULL);
-            else emitConstDynamic(mv, c.pool().add(con.value()), "Ljava/lang/Object;");
+            else if (con.value() instanceof String s) emitStringConst(c, s);
+            else emitConst(c, c.pool().add(con.value()), "Ljava/lang/Object;");
             return;
         }
         if (expr instanceof Expr.MacroArg ma) {
@@ -1271,8 +1293,8 @@ public final class ExprBytecodeEmitter {
             }
         } else if (loc instanceof StateLoc.Storage st) {
             mv.visitVarInsn(ALOAD, c.levelSlot());
-            emitConstDynamic(mv, c.pool().add(st.ns()), "Ljava/lang/Object;");
-            emitConstDynamic(mv, c.pool().add(st.path()), "Ljava/lang/Object;");
+            emitConst(c, c.pool().add(st.ns()), "Ljava/lang/Object;");
+            emitConst(c, c.pool().add(st.path()), "Ljava/lang/Object;");
             RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.STORAGE_EXISTS);
         } else if (loc instanceof StateLoc.EntityPath ep) {
             mv.visitVarInsn(ALOAD, c.levelSlot());
@@ -1280,8 +1302,8 @@ public final class ExprBytecodeEmitter {
             mv.visitVarInsn(DLOAD, c.xSlot());
             mv.visitVarInsn(DLOAD, c.ySlot());
             mv.visitVarInsn(DLOAD, c.zSlot());
-            emitConstDynamic(mv, c.pool().add(ep.entity()), "Ljava/lang/Object;");
-            emitConstDynamic(mv, c.pool().add(ep.path()), "Ljava/lang/Object;");
+            emitConst(c, c.pool().add(ep.entity()), "Ljava/lang/Object;");
+            emitConst(c, c.pool().add(ep.path()), "Ljava/lang/Object;");
             RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.ENTITY_DATA_EXISTS);
         } else {
             mv.visitInsn(ICONST_1);
@@ -1293,14 +1315,14 @@ public final class ExprBytecodeEmitter {
         switch (slot.holder()) {
             case ScoreHolder.Named n -> {
                 mv.visitVarInsn(ALOAD, c.levelSlot());
-                emitConstDynamic(mv, c.pool().add(n.name()), "Ljava/lang/String;");
-                emitConstDynamic(mv, c.pool().add(slot.objective()), "Ljava/lang/String;");
+                emitStringConst(c, n.name());
+                emitStringConst(c, slot.objective());
                 RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.HAS_NAMED_SCORE);
             }
             case ScoreHolder.SelfEntity ignored -> {
                 mv.visitVarInsn(ALOAD, c.levelSlot());
                 mv.visitVarInsn(ALOAD, c.executorSlot());
-                emitConstDynamic(mv, c.pool().add(slot.objective()), "Ljava/lang/String;");
+                emitStringConst(c, slot.objective());
                 RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.HAS_ENTITY_SCORE);
             }
             case ScoreHolder.Selected sel -> {
@@ -1309,8 +1331,8 @@ public final class ExprBytecodeEmitter {
                 mv.visitVarInsn(DLOAD, c.xSlot());
                 mv.visitVarInsn(DLOAD, c.ySlot());
                 mv.visitVarInsn(DLOAD, c.zSlot());
-                emitConstDynamic(mv, c.pool().add(sel.selector()), "Ljava/lang/Object;");
-                emitConstDynamic(mv, c.pool().add(slot.objective()), "Ljava/lang/String;");
+                emitConst(c, c.pool().add(sel.selector()), "Ljava/lang/Object;");
+                emitStringConst(c, slot.objective());
                 RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.HAS_SELECTED_SCORE);
             }
             case ScoreHolder.MacroHolder mh ->
@@ -1323,14 +1345,14 @@ public final class ExprBytecodeEmitter {
         switch (slot.holder()) {
             case ScoreHolder.Named n -> {
                 mv.visitVarInsn(ALOAD, c.levelSlot());
-                emitConstDynamic(mv, c.pool().add(n.name()), "Ljava/lang/String;");
-                emitConstDynamic(mv, c.pool().add(slot.objective()), "Ljava/lang/String;");
+                emitStringConst(c, n.name());
+                emitStringConst(c, slot.objective());
                 RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.GET_NAMED_SCORE);
             }
             case ScoreHolder.SelfEntity ignored -> {
                 mv.visitVarInsn(ALOAD, c.levelSlot());
                 mv.visitVarInsn(ALOAD, c.executorSlot());
-                emitConstDynamic(mv, c.pool().add(slot.objective()), "Ljava/lang/String;");
+                emitStringConst(c, slot.objective());
                 RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.GET_ENTITY_SCORE);
             }
             case ScoreHolder.Selected sel -> {
@@ -1339,8 +1361,8 @@ public final class ExprBytecodeEmitter {
                 mv.visitVarInsn(DLOAD, c.xSlot());
                 mv.visitVarInsn(DLOAD, c.ySlot());
                 mv.visitVarInsn(DLOAD, c.zSlot());
-                emitConstDynamic(mv, c.pool().add(sel.selector()), "Ljava/lang/Object;");
-                emitConstDynamic(mv, c.pool().add(slot.objective()), "Ljava/lang/String;");
+                emitConst(c, c.pool().add(sel.selector()), "Ljava/lang/Object;");
+                emitStringConst(c, slot.objective());
                 RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.GET_SELECTED_SCORE);
             }
             case ScoreHolder.MacroHolder mh ->
@@ -1372,8 +1394,78 @@ public final class ExprBytecodeEmitter {
         else c.mv().visitInsn(ACONST_NULL);
     }
 
+    /**
+     * Emits a plain {@link String} constant directly via JVM {@code LDC} whenever its modified-UTF-8
+     * encoding fits within {@code 65,534} bytes and the class is below {@link ClassEmitState#MAX_DIRECT_LDC_STRINGS},
+     * saving both {@code ConstPool} and {@code BootstrapMethods} entries. Falls back cleanly to indexed
+     * {@code ConstPool} storage for oversized or extreme-cardinality strings.
+     */
+    public static void emitStringConst(EmitTargetContext c, String str) {
+        MethodVisitor mv = c.mv();
+        if (str == null) {
+            mv.visitInsn(ACONST_NULL);
+            return;
+        }
+        if (fitsJvmUtf8(str) && c.allowDirectLdcString(str)) {
+            mv.visitLdcInsn(str);
+            return;
+        }
+        emitConst(c, c.pool().add(str), "Ljava/lang/String;");
+    }
+
+    static void emitStringConst(MethodVisitor mv, ConstPool.Builder pool, ClassEmitState classState, String str) {
+        if (str == null) {
+            mv.visitInsn(ACONST_NULL);
+            return;
+        }
+        if (fitsJvmUtf8(str) && (classState == null || classState.allowDirectLdcString(str))) {
+            mv.visitLdcInsn(str);
+            return;
+        }
+        emitConstDynamic(mv, pool.add(str), "Ljava/lang/String;", classState != null && classState.useIndexedConstPool);
+    }
+
+    /**
+     * Emits a {@link ConstPool} entry load using the target context's indexed-pool setting.
+     */
+    public static void emitConst(EmitTargetContext c, int constId, String descriptor) {
+        emitConstDynamic(c.mv(), constId, descriptor, c.useIndexedConstPool());
+    }
+
     public static void emitConstDynamic(MethodVisitor mv, int constId, String descriptor) {
-        mv.visitLdcInsn(new ConstantDynamic("_", descriptor, CLASS_DATA_AT_BSM, constId));
+        emitConstDynamic(mv, constId, descriptor, false);
+    }
+
+    public static void emitConstDynamic(MethodVisitor mv, int constId, String descriptor, boolean forceIndexed) {
+        if (!forceIndexed && constId < INDEXED_CONST_POOL_THRESHOLD) {
+            mv.visitLdcInsn(new ConstantDynamic("_", descriptor, CLASS_DATA_AT_BSM, constId));
+            return;
+        }
+        mv.visitLdcInsn(CLASS_DATA_ARRAY_CONDY);
+        pushInt(mv, constId);
+        mv.visitInsn(AALOAD);
+        if (!"Ljava/lang/Object;".equals(descriptor)) {
+            mv.visitTypeInsn(CHECKCAST, Type.getType(descriptor).getInternalName());
+        }
+    }
+
+    static boolean fitsJvmUtf8(String s) {
+        int len = s.length();
+        if (len <= 21844) return true; // 21844 * 3 = 65532 < 65535
+        if (len > 65534) return false;
+        int bytes = 0;
+        for (int i = 0; i < len; i++) {
+            char ch = s.charAt(i);
+            if (ch >= 0x0001 && ch <= 0x007F) {
+                bytes += 1;
+            } else if (ch <= 0x07FF) {
+                bytes += 2;
+            } else {
+                bytes += 3;
+            }
+            if (bytes >= 65535) return false;
+        }
+        return true;
     }
 
     public static void pushInt(MethodVisitor mv, int v) {
