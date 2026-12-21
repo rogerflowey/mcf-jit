@@ -676,4 +676,254 @@ class TurboCommonTest {
         assertEquals(0, reg.activeEntryCount());
         assertEquals(0, reg.highWaterMark(), "Dense IDs must compact back to 0 when all players detach");
     }
+
+    @Test
+    void m20_denseIdListGetEnforcesBoundsAndPublishesImmutableSnapshots() {
+        DenseIdList list = new DenseIdList();
+        assertThrows(IndexOutOfBoundsException.class, () -> list.get(0));
+        assertThrows(IndexOutOfBoundsException.class, () -> list.get(-1));
+
+        list.add(10);
+        list.add(20);
+        list.add(30);
+        int[] snapBeforeRemove = list.rawArray();
+        assertEquals(3, snapBeforeRemove.length);
+
+        assertTrue(list.remove(20));
+        // M20: index == size (2) MUST throw instead of returning stale 30
+        assertEquals(2, list.size());
+        assertEquals(10, list.get(0));
+        assertEquals(30, list.get(1));
+        assertThrows(IndexOutOfBoundsException.class, () -> list.get(2));
+        assertThrows(IndexOutOfBoundsException.class, () -> list.get(-1));
+
+        // P0-14: previously captured snapshot MUST remain untouched (no in-place shifting)
+        assertArrayEquals(new int[]{10, 20, 30}, snapBeforeRemove);
+
+        list.clear();
+        assertEquals(0, list.size());
+        assertThrows(IndexOutOfBoundsException.class, () -> list.get(0));
+        assertArrayEquals(new int[]{10, 20, 30}, snapBeforeRemove);
+    }
+
+    @Test
+    void p0_14_denseIdListAndSharedHolderSetIndexAreLockFreeReaderSafeUnderConcurrentWrites() throws Exception {
+        DenseIdList list = new DenseIdList();
+        list.add(100); // always-live sentinel ID
+        SharedHolderSetIndex<Object> idIdx = SharedHolderSetIndex.identityKeyed();
+        SharedHolderSetIndex<String> eqIdx = SharedHolderSetIndex.equalityKeyed();
+
+        Object hotIdentityKey = new Object();
+        String hotEqualityKey = "hot_key";
+        idIdx.addDirectKey(100, hotIdentityKey);
+        eqIdx.addDirectKey(100, hotEqualityKey);
+
+        AtomicBoolean stop = new AtomicBoolean(false);
+        AtomicReference<Throwable> readerError = new AtomicReference<>();
+
+        Thread reader = new Thread(() -> {
+            try {
+                while (!stop.get()) {
+                    int[] arr = list.rawArray();
+                    boolean sawSentinel = false;
+                    for (int i = 0; i < arr.length; i++) {
+                        if (arr[i] == 100) {
+                            assertFalse(sawSentinel, "Duplicate sentinel observed in snapshot");
+                            sawSentinel = true;
+                        }
+                    }
+                    assertTrue(sawSentinel, "Live sentinel ID 100 was skipped during concurrent remove/add");
+
+                    DenseIdList idBucket = idIdx.rawBucket(hotIdentityKey);
+                    assertNotNull(idBucket);
+                    assertTrue(idBucket.contains(100));
+                    assertTrue(idIdx.isBound(100));
+
+                    DenseIdList eqBucket = eqIdx.rawBucket(hotEqualityKey);
+                    assertNotNull(eqBucket);
+                    assertTrue(eqBucket.contains(100));
+                    assertTrue(eqIdx.isBound(100));
+                }
+            } catch (Throwable t) {
+                readerError.set(t);
+            }
+        });
+        reader.start();
+
+        try {
+            Object[] tempKeys = new Object[32];
+            for (int i = 0; i < tempKeys.length; i++) tempKeys[i] = new Object();
+            for (int round = 0; round < 500; round++) {
+                int id = 1 + (round % 31);
+                list.add(id);
+                idIdx.addDirectKey(id, (round % 2 == 0) ? hotIdentityKey : tempKeys[id]);
+                eqIdx.addDirectKey(id, (round % 2 == 0) ? hotEqualityKey : ("k_" + id));
+                if (round > 8) {
+                    int rem = 1 + ((round - 8) % 31);
+                    list.remove(rem);
+                    idIdx.remove(rem);
+                    eqIdx.remove(rem);
+                }
+            }
+        } finally {
+            stop.set(true);
+            reader.join(5000);
+        }
+        assertNull(readerError.get(), "Concurrent lock-free reader failed: " + readerError.get());
+    }
+
+    @Test
+    void p1_29_tryResolvePendingIsExceptionAndReentrancySafeInHolderSetBucketAndSharedHolderSetIndex() {
+        // 1. SharedHolderSetIndex exception safety: throwing extractKeys leaves entry pending & consistent
+        SharedHolderSetIndex<String> shared = SharedHolderSetIndex.equalityKeyed();
+        AtomicBoolean bound = new AtomicBoolean(false);
+        AtomicBoolean shouldThrow = new AtomicBoolean(true);
+        HolderSetBucket.KeySource<String> flaky = new HolderSetBucket.KeySource<>() {
+            @Override public boolean isBound() { return bound.get(); }
+            @Override public boolean extractKeys(java.util.function.Consumer<String> sink) {
+                if (shouldThrow.get()) {
+                    throw new IllegalStateException("transient tag error");
+                }
+                sink.accept("diamond");
+                return true;
+            }
+        };
+        assertEquals(HolderSetBucket.AddResult.PENDING, shared.add(0, flaky));
+        bound.set(true);
+        assertThrows(IllegalStateException.class, () -> shared.tryResolvePending(id -> {}, id -> {}));
+        assertTrue(shared.isPending(0), "Throwing extractKeys must leave ID cleanly pending");
+        assertTrue(shared.hasPending());
+        assertEquals(1, shared.pendingCount());
+
+        // Retry after transient failure succeeds cleanly
+        shouldThrow.set(false);
+        // Also test re-entrancy: onBound adds a new direct key and removes another pending entry
+        shared.add(1, new HolderSetBucket.KeySource<>() {
+            @Override public boolean isBound() { return false; }
+            @Override public boolean extractKeys(java.util.function.Consumer<String> sink) { return true; }
+        });
+        AtomicInteger boundCalls = new AtomicInteger();
+        shared.tryResolvePending(id -> {
+            boundCalls.incrementAndGet();
+            shared.remove(1);
+            shared.addDirectKey(2, "emerald");
+        }, id -> fail("unexpected fallback"));
+        assertEquals(1, boundCalls.get());
+        assertTrue(shared.isBound(0));
+        assertFalse(shared.contains(1));
+        assertTrue(shared.isBound(2));
+        assertFalse(shared.hasPending());
+        assertEquals(0, shared.pendingCount());
+
+        // 2. HolderSetBucket exception & re-entrancy safety
+        HolderSetBucket<String, String> bucket = HolderSetBucket.equalityKeyed();
+        AtomicBoolean bBound = new AtomicBoolean(false);
+        AtomicBoolean bThrow = new AtomicBoolean(true);
+        assertEquals(HolderSetBucket.AddResult.PENDING, bucket.add("L0", new HolderSetBucket.KeySource<>() {
+            @Override public boolean isBound() { return bBound.get(); }
+            @Override public boolean extractKeys(java.util.function.Consumer<String> sink) {
+                if (bThrow.get()) throw new IllegalStateException("boom");
+                sink.accept("gold");
+                return true;
+            }
+        }));
+        assertEquals(HolderSetBucket.AddResult.PENDING, bucket.add("L1", new HolderSetBucket.KeySource<>() {
+            @Override public boolean isBound() { return false; }
+            @Override public boolean extractKeys(java.util.function.Consumer<String> sink) { return true; }
+        }));
+        bBound.set(true);
+        assertThrows(IllegalStateException.class, () -> bucket.tryResolvePending(l -> {}, l -> {}));
+        assertTrue(bucket.isPending("L0"), "Throwing extractKeys must not orphan listener out of pending");
+        assertEquals(2, bucket.pendingCount());
+        assertEquals(2, bucket.totalCount());
+
+        bThrow.set(false);
+        assertDoesNotThrow(() -> bucket.tryResolvePending(l -> {
+            // Re-entrant mutation of pending during callback must NOT throw ConcurrentModificationException
+            bucket.remove("L1");
+            bucket.addDirectKey("L2", "iron");
+        }, l -> fail("unexpected fallback")));
+        assertEquals(0, bucket.pendingCount());
+        assertEquals(2, bucket.indexedCount());
+        assertEquals(2, bucket.totalCount());
+    }
+
+    @Test
+    void p1_29_sharedCriterionRegistryIsExceptionAndReentrancySafeOnAcquireAndRelease() {
+        SharedCriterionRegistry<String, String, String> reg = new SharedCriterionRegistry<>();
+
+        // 1. Exception in onNewCriterion rolls back slot completely
+        assertThrows(IllegalStateException.class, () ->
+                reg.acquire("k_fail", "L_fail", l -> "meta", id -> {
+                    throw new IllegalStateException("index failed");
+                })
+        );
+        assertEquals(-1, reg.lookupId("k_fail"));
+        assertEquals(0, reg.activeEntryCount());
+        assertEquals(0, reg.highWaterMark());
+
+        // 2. Exception in onEvicted still unlinks key, clears listener/meta, decrements activeEntryCount, runs onAllEmpty
+        int id0 = reg.acquire("k0", "L0", l -> "M0", null);
+        AtomicInteger allEmptyCount = new AtomicInteger();
+        assertThrows(IllegalStateException.class, () ->
+                reg.release(id0, id -> {
+                    assertEquals("M0", reg.metadata(id));
+                    throw new IllegalStateException("evict failed");
+                }, allEmptyCount::incrementAndGet)
+        );
+        assertEquals(-1, reg.lookupId("k0"));
+        assertNull(reg.listener(id0));
+        assertNull(reg.metadata(id0));
+        assertEquals(0, reg.activeEntryCount());
+        assertEquals(0, reg.highWaterMark());
+        assertEquals(1, allEmptyCount.get());
+
+        // 3. Re-entrant acquire(sameKey) inside onEvicted allocates distinct slot without corruption
+        int firstId = reg.acquire("k_reent", "L1", l -> "M1", null);
+        AtomicInteger reentrantId = new AtomicInteger(-1);
+        reg.release(firstId, id -> {
+            int nid = reg.acquire("k_reent", "L2", l -> "M2", null);
+            reentrantId.set(nid);
+        }, () -> fail("onAllEmpty must not fire when onEvicted re-entrantly acquired an entry"));
+        assertNotEquals(firstId, reentrantId.get());
+        assertEquals(reentrantId.get(), reg.lookupId("k_reent"));
+        assertEquals("L2", reg.listener(reentrantId.get()));
+        assertEquals("M2", reg.metadata(reentrantId.get()));
+        assertEquals(1, reg.activeEntryCount());
+
+        // 4. Re-entrant clear() inside onEvicted must not underflow activeEntryCount
+        reg.release(reentrantId.get(), id -> reg.clear(), () -> fail("onAllEmpty must not fire after re-entrant clear"));
+        assertEquals(0, reg.activeEntryCount());
+    }
+
+    @Test
+    void p1_29_turboStatsCollectorGuardsOutOfRangeTriggerSlotsAndTurboServerContextClearsTriggerStates() {
+        TurboStatsCollector stats = new TurboStatsCollector();
+        // Out-of-range triggerSlot >= 512 MUST NOT throw AIOOBE during record or snapshot!
+        assertDoesNotThrow(() -> stats.recordTriggerDispatch(512, 10, 2));
+        assertDoesNotThrow(() -> stats.recordTriggerDispatch(1000, "overflow_slot_trigger", 20, 3));
+        assertDoesNotThrow(() -> stats.recordTriggerDispatch(-5, "neg_slot_trigger", 30, 4));
+
+        Map<String, long[]> snap = assertDoesNotThrow(stats::perTriggerSnapshot);
+        assertArrayEquals(new long[]{1, 20, 3}, snap.get("overflow_slot_trigger"));
+        assertArrayEquals(new long[]{1, 30, 4}, snap.get("neg_slot_trigger"));
+        assertEquals(3, stats.advTriggerCalls());
+        assertEquals(60, stats.advTotalListeners());
+        assertEquals(9, stats.advCandidateListeners());
+
+        // TurboServerContext per-server trigger state isolation & cleanup on close()
+        TurboServerContext ctxA = new TurboServerContext();
+        TurboServerContext ctxB = new TurboServerContext();
+        Object indexKey = new Object();
+        Object stateA = ctxA.getOrCreateTriggerState(indexKey, Object::new);
+        Object stateB = ctxB.getOrCreateTriggerState(indexKey, Object::new);
+        assertNotSame(stateA, stateB);
+        assertSame(stateA, ctxA.getTriggerState(indexKey));
+        assertSame(stateB, ctxB.getTriggerState(indexKey));
+
+        ctxA.close();
+        assertNull(ctxA.getTriggerState(indexKey), "Closing context must release trigger shared states");
+        assertSame(stateB, ctxB.getTriggerState(indexKey), "Closing ctxA must not affect ctxB");
+        ctxB.close();
+    }
 }

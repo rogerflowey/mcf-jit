@@ -1141,6 +1141,7 @@ public final class McFunctionParser {
                     }
                     Expr cond;
                     boolean triStateInt = false;
+                    boolean blocksTriState = false;
                     Expr loadedGuard = null;
                     switch (condKind) {
                         case "score" -> {
@@ -1200,7 +1201,7 @@ public final class McFunctionParser {
                                         List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(matcher)));
                             }
                             if (negated) {
-                                loadedGuard = new Expr.Query(OpRegistry.CHUNK_LOADED, List.of(xyz[0], xyz[1], xyz[2]));
+                                loadedGuard = new Expr.Query(OpRegistry.POS_LOADED_IN_BOUNDS, List.of(xyz[0], xyz[1], xyz[2]));
                             }
                             i += 5;
                         }
@@ -1311,7 +1312,7 @@ public final class McFunctionParser {
                             cond = new Expr.Query(OpRegistry.BIOME_MATCHES,
                                     List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(biomeRaw)));
                             if (negated) {
-                                loadedGuard = new Expr.Query(OpRegistry.CHUNK_LOADED, List.of(xyz[0], xyz[1], xyz[2]));
+                                loadedGuard = new Expr.Query(OpRegistry.POS_LOADED_IN_BOUNDS, List.of(xyz[0], xyz[1], xyz[2]));
                             }
                             i += 5;
                         }
@@ -1329,23 +1330,33 @@ public final class McFunctionParser {
                             cond = new Expr.Query(OpRegistry.BLOCKS_MATCH, List.of(
                                     s[0], s[1], s[2], e[0], e[1], e[2], d[0], d[1], d[2],
                                     Expr.Const.ofBool(scanMode.equals("masked"))));
-                            triStateInt = true;
+                            blocksTriState = true;
                             i += 11;
                         }
                         default -> {
                             return List.of(makeFallback(raw, line, isMacroLine));
                         }
                     }
-                    final Expr finalCond;
-                    if (triStateInt) {
-                        // Tri-state int query: < 0 signals unloaded/out-of-bounds/invalid error and aborts BOTH if and unless!
-                        finalCond = negated ? Expr.eq(cond, Expr.Const.ofInt(0)) : cond;
-                    } else if (negated && loadedGuard != null) {
-                        finalCond = Expr.and(loadedGuard, Expr.not(cond));
+                    if (blocksTriState) {
+                        if (negated) {
+                            Expr eqMismatch = Expr.eq(cond, Expr.Const.ofInt(-1));
+                            frames.add(body -> Region.of(new IrOp.If(eqMismatch, body, Region.EMPTY, true, line)));
+                        } else {
+                            Expr geZero = new Expr.Binary(Expr.BinaryOp.GE, cond, Expr.Const.ofInt(0), ValueType.BOOL);
+                            frames.add(body -> Region.of(new IrOp.If(body.isEmpty() ? cond : geZero, body, Region.EMPTY, true, line)));
+                        }
                     } else {
-                        finalCond = negated ? Expr.not(cond) : cond;
+                        final Expr finalCond;
+                        if (triStateInt) {
+                            // Tri-state int query: < 0 signals unloaded/out-of-bounds/invalid error and aborts BOTH if and unless!
+                            finalCond = negated ? Expr.eq(cond, Expr.Const.ofInt(0)) : cond;
+                        } else if (negated && loadedGuard != null) {
+                            finalCond = Expr.and(loadedGuard, Expr.not(cond));
+                        } else {
+                            finalCond = negated ? Expr.not(cond) : cond;
+                        }
+                        frames.add(body -> Region.of(new IrOp.If(finalCond, body, Region.EMPTY, true, line)));
                     }
-                    frames.add(body -> Region.of(new IrOp.If(finalCond, body, Region.EMPTY, true, line)));
                 }
                 case "store" -> {
                     String modeTok = t.get(++i);
@@ -2380,34 +2391,98 @@ public final class McFunctionParser {
         if (!cond.contains(":")) cond = "minecraft:" + cond;
         return switch (cond) {
             case "minecraft:random_chance" -> {
-                Object chance = map.get("chance");
-                double p = chance instanceof Number n ? n.doubleValue() : 0.0;
-                yield new PredExpr.RandomChance(p);
-            }
-            case "minecraft:inverted" -> new PredExpr.Inverted(liftPredicateJson(id, map.get("term")));
-            case "minecraft:all_of" -> {
-                List<PredExpr> terms = new ArrayList<>();
-                if (map.get("terms") instanceof List<?> list) {
-                    for (Object item : list) terms.add(liftPredicateJson(id, item));
+                for (Object k : map.keySet()) {
+                    if (!"condition".equals(k) && !"chance".equals(k)) {
+                        yield new PredExpr.OpaquePredicate(id, -1);
+                    }
                 }
+                Object chance = map.get("chance");
+                if (!(chance instanceof Number n) || !Double.isFinite(n.doubleValue())) {
+                    // Dynamic NumberProvider (e.g. score/uniform/binomial) -> fail closed to conservative OpaquePredicate!
+                    yield new PredExpr.OpaquePredicate(id, -1);
+                }
+                yield new PredExpr.RandomChance(n.doubleValue());
+            }
+            case "minecraft:inverted" -> {
+                for (Object k : map.keySet()) {
+                    if (!"condition".equals(k) && !"term".equals(k)) {
+                        yield new PredExpr.OpaquePredicate(id, -1);
+                    }
+                }
+                yield new PredExpr.Inverted(liftPredicateJson(id, map.get("term")));
+            }
+            case "minecraft:all_of" -> {
+                for (Object k : map.keySet()) {
+                    if (!"condition".equals(k) && !"terms".equals(k)) {
+                        yield new PredExpr.OpaquePredicate(id, -1);
+                    }
+                }
+                if (!(map.get("terms") instanceof List<?> list)) {
+                    yield new PredExpr.OpaquePredicate(id, -1);
+                }
+                List<PredExpr> terms = new ArrayList<>(list.size());
+                for (Object item : list) terms.add(liftPredicateJson(id, item));
                 yield new PredExpr.AllOf(terms);
             }
             case "minecraft:any_of" -> {
-                List<PredExpr> terms = new ArrayList<>();
-                if (map.get("terms") instanceof List<?> list) {
-                    for (Object item : list) terms.add(liftPredicateJson(id, item));
+                for (Object k : map.keySet()) {
+                    if (!"condition".equals(k) && !"terms".equals(k)) {
+                        yield new PredExpr.OpaquePredicate(id, -1);
+                    }
                 }
+                if (!(map.get("terms") instanceof List<?> list)) {
+                    yield new PredExpr.OpaquePredicate(id, -1);
+                }
+                List<PredExpr> terms = new ArrayList<>(list.size());
+                for (Object item : list) terms.add(liftPredicateJson(id, item));
                 yield new PredExpr.AnyOf(terms);
             }
             case "minecraft:entity_properties" -> {
+                for (Object k : map.keySet()) {
+                    if (!"condition".equals(k) && !"entity".equals(k) && !"predicate".equals(k)) {
+                        yield new PredExpr.OpaquePredicate(id, -1);
+                    }
+                }
+                Object entityTarget = map.get("entity");
+                if (!"this".equals(entityTarget)) {
+                    yield new PredExpr.OpaquePredicate(id, -1);
+                }
                 String entityType = null;
                 Boolean onGround = null;
                 Boolean sneaking = null;
-                if (map.get("predicate") instanceof Map<?, ?> pred) {
-                    if (pred.get("type") instanceof String t) entityType = SelectorPlan.normalizeEntityType(t);
-                    if (pred.get("flags") instanceof Map<?, ?> flags) {
-                        if (flags.get("is_sneaking") instanceof Boolean b) sneaking = b;
-                        if (flags.get("is_on_ground") instanceof Boolean b) onGround = b;
+                Object predObj = map.get("predicate");
+                if (predObj != null) {
+                    if (!(predObj instanceof Map<?, ?> pred)) {
+                        yield new PredExpr.OpaquePredicate(id, -1);
+                    }
+                    // Fail closed if ANY unsupported field is present (location, distance, nbt, effects,
+                    // equipment, slots, team, type_specific, etc.) so PREDICATE_EVAL keeps full conservative effects!
+                    for (var entry : pred.entrySet()) {
+                        Object pk = entry.getKey();
+                        Object pv = entry.getValue();
+                        if ("type".equals(pk)) {
+                            if (!(pv instanceof String t) || t.isEmpty() || t.startsWith("#")) {
+                                yield new PredExpr.OpaquePredicate(id, -1);
+                            }
+                            entityType = SelectorPlan.normalizeEntityType(t);
+                        } else if ("flags".equals(pk)) {
+                            if (!(pv instanceof Map<?, ?> flags)) {
+                                yield new PredExpr.OpaquePredicate(id, -1);
+                            }
+                            for (var fe : flags.entrySet()) {
+                                Object fk = fe.getKey();
+                                Object fv = fe.getValue();
+                                if ("is_sneaking".equals(fk) && fv instanceof Boolean b) {
+                                    sneaking = b;
+                                } else if ("is_on_ground".equals(fk) && fv instanceof Boolean b) {
+                                    onGround = b;
+                                } else {
+                                    yield new PredExpr.OpaquePredicate(id, -1);
+                                }
+                            }
+                        } else {
+                            yield new PredExpr.OpaquePredicate(id, -1);
+                        }
                     }
                 }
                 yield new PredExpr.EntityProps(entityType, Set.of(), Set.of(), Map.of(), onGround, sneaking);
@@ -2889,17 +2964,25 @@ public final class McFunctionParser {
             int ctx = EffectAnalyzer.entityRefCtxRead(ref) | StateLoc.CTX_EXECUTOR_MASK;
             boolean canKill = effectId.contains("instant_damage") || effectId.contains("instant_health");
             EffectSummary eff;
+            boolean invalidatesBlocks;
             if (canKill || (!nonPlayer && EffectAnalyzer.canBePlayer(ref))) {
                 eff = EffectSummary.callbackCapable(ctx);
+                invalidatesBlocks = true;
             } else {
                 ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
+                long effectWriteFields = EntityFieldId.ACTIVE_EFFECTS.bitMask()
+                        | EntityFieldId.ATTRIBUTES.bitMask()
+                        | EntityFieldId.HEALTH.bitMask()
+                        | EntityFieldId.ABSORPTION.bitMask()
+                        | EntityFieldId.GLOWING.bitMask();
                 EntityEffect ee = EntityEffect.writeFields(
                         EffectAnalyzer.entityRefTypeMask(ref),
-                        EntityFieldId.ACTIVE_EFFECTS.bitMask(),
+                        effectWriteFields,
                         EffectAnalyzer.isNonSelf(ref));
                 eff = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+                invalidatesBlocks = false;
             }
-            return annotatedCmd(raw, eff, false, line);
+            return annotatedCmd(raw, eff, invalidatesBlocks, line);
         }
         if (action.equals("clear")) {
             if (t.size() > 4) return List.of(makeFallback(raw, line, isMacroLine));
@@ -2908,17 +2991,25 @@ public final class McFunctionParser {
             boolean nonPlayer = !canEntityRefBePlayer(ref, selfGuaranteedNonPlayer);
             int ctx = EffectAnalyzer.entityRefCtxRead(ref);
             EffectSummary eff;
+            boolean invalidatesBlocks;
             if (!nonPlayer && EffectAnalyzer.canBePlayer(ref)) {
                 eff = EffectSummary.callbackCapable(ctx);
+                invalidatesBlocks = true;
             } else {
                 ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
+                long effectWriteFields = EntityFieldId.ACTIVE_EFFECTS.bitMask()
+                        | EntityFieldId.ATTRIBUTES.bitMask()
+                        | EntityFieldId.HEALTH.bitMask()
+                        | EntityFieldId.ABSORPTION.bitMask()
+                        | EntityFieldId.GLOWING.bitMask();
                 EntityEffect ee = EntityEffect.writeFields(
                         EffectAnalyzer.entityRefTypeMask(ref),
-                        EntityFieldId.ACTIVE_EFFECTS.bitMask(),
+                        effectWriteFields,
                         EffectAnalyzer.isNonSelf(ref));
                 eff = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+                invalidatesBlocks = false;
             }
-            return annotatedCmd(raw, eff, false, line);
+            return annotatedCmd(raw, eff, invalidatesBlocks, line);
         }
         return List.of(makeFallback(raw, line, isMacroLine));
     }
@@ -2962,9 +3053,12 @@ public final class McFunctionParser {
         ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
         long tMask = EffectAnalyzer.entityRefTypeMask(ref);
         boolean nonSelf = EffectAnalyzer.isNonSelf(ref);
+        long attrWriteFields = EntityFieldId.ATTRIBUTES.bitMask()
+                | EntityFieldId.HEALTH.bitMask()
+                | EntityFieldId.ABSORPTION.bitMask();
         EntityEffect ee = readOnly
                 ? EntityEffect.readFields(tMask, EntityFieldId.ATTRIBUTES.bitMask(), nonSelf)
-                : EntityEffect.writeFields(tMask, EntityFieldId.ATTRIBUTES.bitMask(), nonSelf);
+                : EntityEffect.writeFields(tMask, attrWriteFields, nonSelf);
         EffectSummary eff = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
         return annotatedCmd(raw, eff, false, line);
     }
@@ -3083,15 +3177,28 @@ public final class McFunctionParser {
             return List.of(makeFallback(raw, line, isMacroLine));
         }
         ResourceId typeId = ResourceId.parse(t.get(1));
+        String typeStr = typeId.toString();
         String nbtStr = t.size() >= 6 ? joinTokens(t, 5) : "";
-        boolean hasPassengers = !nbtStr.isEmpty() && nbtStr.contains("Passengers");
-        EntityEffect ee = !hasPassengers
-                ? EntityEffect.spawnType(SelectorPlan.typeBit(typeId.toString()))
+        // Without explicit NBT, Vanilla runs Mob.finalizeSpawn() on Mobs (RNG + block/world reads + possible riders!)
+        boolean hasExplicitNbt = !nbtStr.isEmpty();
+        boolean knownNonRider = typeStr.equals("minecraft:marker")
+                || typeStr.equals("minecraft:item_display")
+                || typeStr.equals("minecraft:block_display")
+                || typeStr.equals("minecraft:text_display")
+                || typeStr.equals("minecraft:interaction")
+                || typeStr.equals("minecraft:armor_stand")
+                || typeStr.equals("minecraft:area_effect_cloud");
+        boolean hasPassengers = hasExplicitNbt && nbtStr.contains("Passengers");
+        EntityEffect ee = ((hasExplicitNbt || knownNonRider) && !hasPassengers)
+                ? EntityEffect.spawnType(SelectorPlan.typeBit(typeStr))
                 : EntityEffect.SPAWN;
         int posCtx = StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK
                 | (raw.contains("^") ? (StateLoc.CTX_ROT_MASK | StateLoc.CTX_ANCHOR_MASK | StateLoc.CTX_EXECUTOR_MASK) : 0);
+        boolean mayFinalizeSpawn = !hasExplicitNbt && !knownNonRider;
         EffectSummary eff = new EffectSummary(posCtx, 0,
-                ScoreEffect.NONE, StorageEffect.NONE, ee, false, false, false, false);
+                ScoreEffect.NONE, StorageEffect.NONE, ee,
+                mayFinalizeSpawn, false, false, false,
+                mayFinalizeSpawn, false, true);
         return annotatedCmd(raw, eff, false, line);
     }
 
@@ -3134,15 +3241,18 @@ public final class McFunctionParser {
         }
         int ctx = EffectAnalyzer.entityRefCtxRead(ref);
         EffectSummary eff;
+        boolean invalidatesBlocks;
         if (maxCount == 0) {
             ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
             EntityEffect ee = EntityEffect.readFields(
                     ANNOTATED_PLAYER_MASK, EntityFieldId.EQUIPMENT.bitMask(), EffectAnalyzer.isNonSelf(ref));
             eff = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+            invalidatesBlocks = false;
         } else {
             eff = EffectSummary.callbackCapable(ctx);
+            invalidatesBlocks = true;
         }
-        return annotatedCmd(raw, eff, false, line);
+        return annotatedCmd(raw, eff, invalidatesBlocks, line);
     }
 
     private List<IrOp> parseGive(List<String> t, String raw, int line, boolean isMacroLine) {
@@ -3153,7 +3263,7 @@ public final class McFunctionParser {
         int count = t.size() == 4 ? Integer.parseInt(t.get(3)) : 1;
         if (count < 1) return List.of(makeFallback(raw, line, isMacroLine));
         int ctx = EffectAnalyzer.entityRefCtxRead(ref);
-        return annotatedCmd(raw, EffectSummary.callbackCapable(ctx), false, line);
+        return annotatedCmd(raw, EffectSummary.callbackCapable(ctx), true, line);
     }
 
     private List<IrOp> parseDamage(
@@ -3170,7 +3280,7 @@ public final class McFunctionParser {
         float amt = Float.parseFloat(t.get(2));
         if (amt < 0.0f) return List.of(makeFallback(raw, line, isMacroLine));
         int ctx = EffectAnalyzer.entityRefCtxRead(ref) | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK;
-        return annotatedCmd(raw, EffectSummary.callbackCapable(ctx), false, line);
+        return annotatedCmd(raw, EffectSummary.callbackCapable(ctx), true, line);
     }
 
     private List<IrOp> parseExperience(
@@ -3257,15 +3367,23 @@ public final class McFunctionParser {
         }
         int ctx = EffectAnalyzer.entityRefCtxRead(target) | (veh != null ? EffectAnalyzer.entityRefCtxRead(veh) : 0);
         EffectSummary eff;
+        boolean invalidatesBlocks;
         if (isMount && !nonPlayer && EffectAnalyzer.canBePlayer(target)) {
             eff = EffectSummary.callbackCapable(ctx);
+            invalidatesBlocks = true;
         } else {
             ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(target)
                     .merge(veh != null ? EffectAnalyzer.entityRefScoreEffect(veh) : ScoreEffect.NONE);
-            EntityEffect ee = EntityEffect.writeFields(-1L, EntityFieldId.PASSENGERS.bitMask(), true);
+            long rideWriteFields = EntityFieldId.PASSENGERS.bitMask()
+                    | EntityFieldId.ALL_POS_MASK
+                    | EntityFieldId.ALL_ROT_MASK
+                    | EntityFieldId.ALL_MOTION_MASK
+                    | EntityFieldId.ON_GROUND.bitMask();
+            EntityEffect ee = EntityEffect.writeFields(-1L, rideWriteFields, true);
             eff = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+            invalidatesBlocks = false;
         }
-        return annotatedCmd(raw, eff, false, line);
+        return annotatedCmd(raw, eff, invalidatesBlocks, line);
     }
 
     private List<IrOp> parseBossbar(
@@ -3283,11 +3401,19 @@ public final class McFunctionParser {
                 || action.equals("remove") || action.equals("list")) {
             boolean reads = action.equals("get") || action.equals("list") || action.equals("set");
             boolean writes = action.equals("set") || action.equals("add") || action.equals("remove");
+            boolean mayReadTextComponents = action.equals("add")
+                    || (action.equals("set") && t.size() >= 4 && t.get(3).equals("name"));
+            ScoreEffect se = mayReadTextComponents ? ScoreEffect.READ_ALL : ScoreEffect.NONE;
+            StorageEffect ste = mayReadTextComponents ? StorageEffect.READ_ALL : StorageEffect.NONE;
+            EntityEffect ee = mayReadTextComponents ? EntityEffect.READ_ALL : EntityEffect.NONE;
             EffectSummary eff = new EffectSummary(
                     StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK | StateLoc.CTX_EXECUTOR_MASK, 0,
-                    ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
-                    false, false, false, false, false, false, false,
+                    se, ste, ee,
+                    mayReadTextComponents, false, false, false, false, false, false,
                     reads, writes, false);
+            if (action.equals("set") && t.size() >= 5 && t.get(3).equals("players")) {
+                eff = eff.merge(EffectAnalyzer.selectorReadEffect(SelectorPlan.parse(t.get(4))));
+            }
             return annotatedCmd(raw, eff, false, line);
         }
         return List.of(makeFallback(raw, line, isMacroLine));
@@ -3309,11 +3435,12 @@ public final class McFunctionParser {
         }
         int ctx = (holder != null ? EffectAnalyzer.scoreHolderCtxRead(holder) : 0)
                 | StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK;
-        ScoreEffect se = holder instanceof ScoreHolder.Selected sel
-                ? EffectAnalyzer.selectorReadEffect(sel.selector()).scores() : ScoreEffect.NONE;
         EntityEffect ee = EntityEffect.writeFields(-1L, EntityFieldId.TEAM.bitMask(), true);
         if (holder != null) ee = ee.merge(EffectAnalyzer.scoreHolderEntityEffect(holder));
-        EffectSummary eff = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, false, false, false, false);
+        EffectSummary eff = new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, ee, false, false, false, false);
+        if (holder instanceof ScoreHolder.Selected sel) {
+            eff = eff.merge(EffectAnalyzer.selectorReadEffect(sel.selector()));
+        }
         return annotatedCmd(raw, eff, false, line);
     }
 

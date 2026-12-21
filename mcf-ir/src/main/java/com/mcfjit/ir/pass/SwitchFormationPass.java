@@ -28,6 +28,16 @@ public final class SwitchFormationPass implements IrPass {
 
     public static final int MIN_SWITCH_ARMS = 3;
 
+    private final boolean strictQuota;
+
+    public SwitchFormationPass() {
+        this(false);
+    }
+
+    public SwitchFormationPass(boolean strictQuota) {
+        this.strictQuota = strictQuota;
+    }
+
     @Override
     public String name() {
         return "SwitchFormation";
@@ -45,13 +55,16 @@ public final class SwitchFormationPass implements IrPass {
 
     @Override
     public IrPack runOnFunction(IrPack pack, ResourceId targetId, AnalysisManager analyses) {
+        if (strictQuota) {
+            return pack;
+        }
         if (targetId != null) {
             IrFunction fn = pack.function(targetId);
             if (fn == null || fn.kind() == FunctionKind.DYNAMIC_MACRO || !containsIf(fn.body())) {
                 return pack;
             }
             EffectAnalyzer effects = analyses != null ? analyses.effects(pack) : new EffectAnalyzer(pack);
-            Region transformed = transformRegion(fn.body(), effects);
+            Region transformed = transformRegion(fn.body(), false, effects);
             if (transformed.equals(fn.body())) return pack;
             Map<ResourceId, IrFunction> out = new LinkedHashMap<>(pack.functions());
             out.put(targetId, fn.withBody(transformed));
@@ -69,7 +82,7 @@ public final class SwitchFormationPass implements IrPass {
             if (effects == null) {
                 effects = analyses != null ? analyses.effects(pack) : new EffectAnalyzer(pack);
             }
-            Region transformed = transformRegion(fn.body(), effects);
+            Region transformed = transformRegion(fn.body(), false, effects);
             if (!transformed.equals(fn.body())) {
                 anyCandidate = true;
                 out.put(e.getKey(), fn.withBody(transformed));
@@ -88,10 +101,18 @@ public final class SwitchFormationPass implements IrPass {
         return false;
     }
 
-    private static Region transformRegion(Region region, EffectAnalyzer effects) {
+    private static Region transformRegion(Region region, boolean insideCapture, EffectAnalyzer effects) {
         List<IrOp> recursed = new ArrayList<>(region.ops().size());
         for (IrOp op : region.ops()) {
-            recursed.add(op.mapRegions(r -> transformRegion(r, effects)));
+            boolean childCapture = insideCapture
+                    || op instanceof IrOp.CaptureResult
+                    || (op instanceof IrOp.Return r && r.isRunWrapper());
+            recursed.add(op.mapRegions(r -> transformRegion(r, childCapture, effects)));
+        }
+        // Inside CaptureResult or Return.runBody, each failed If commits (false, 0) to active stores;
+        // collapsing consecutive Ifs into a Switch would skip per-arm failure store commits!
+        if (insideCapture) {
+            return new Region(recursed);
         }
 
         List<IrOp> factored = factorOuterGuards(recursed, effects);

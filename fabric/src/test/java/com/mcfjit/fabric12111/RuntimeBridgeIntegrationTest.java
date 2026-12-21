@@ -174,29 +174,28 @@ class RuntimeBridgeIntegrationTest {
     }
 
     @Test
-    void constPoolLinkerPreLinksSelectedScoreSlotAndExprLoadAndTransformation() {
+    void constPoolLinkerDoesNotPolluteScoreSlotOrExprLoadOrNbtValue() {
         ServerRuntimeCaches caches = ServerRuntimeCaches.HEADLESS_FALLBACK;
         SelectorPlan plan = SelectorPlan.parse("@e[type=minecraft:armor_stand,tag=bone]");
+
+        // SelectorPlan -> CompiledSelector still links cleanly where ABI expects a selector
+        assertInstanceOf(SelectorRuntimeOps.CompiledSelector.class,
+                SelectorRuntimeOps.linkConstPoolEntry(caches, plan));
+
+        // Cleanup #4b: ScoreSlot and Expr.Load must NEVER be wrapped in ConstPool
         com.mcfjit.ir.model.ScoreSlot selSlot = new com.mcfjit.ir.model.ScoreSlot(
                 new com.mcfjit.ir.model.ScoreHolder.Selected(plan), "hp", true);
-        Object linkedSlot = SelectorRuntimeOps.linkConstPoolEntry(caches, selSlot);
-        SelectorRuntimeOps.LinkedScoreSlot lss = assertInstanceOf(SelectorRuntimeOps.LinkedScoreSlot.class, linkedSlot);
-        assertEquals(selSlot, lss.slot());
-        assertNotNull(lss.compiled());
+        assertSame(selSlot, SelectorRuntimeOps.linkConstPoolEntry(caches, selSlot));
 
         com.mcfjit.ir.model.Expr.Load scoreLoad = new com.mcfjit.ir.model.Expr.Load(
                 new com.mcfjit.ir.model.StateLoc.Score(selSlot), com.mcfjit.ir.model.ValueType.INT);
-        Object linkedLoad = SelectorRuntimeOps.linkConstPoolEntry(caches, scoreLoad);
-        SelectorRuntimeOps.LinkedScoreLoad lsl = assertInstanceOf(SelectorRuntimeOps.LinkedScoreLoad.class, linkedLoad);
-        assertEquals(selSlot, lsl.slot());
-        assertSame(lss.compiled(), lsl.compiled());
+        assertSame(scoreLoad, SelectorRuntimeOps.linkConstPoolEntry(caches, scoreLoad));
 
-        // Named ScoreSlot must remain untouched (zero extra wrapping)
         com.mcfjit.ir.model.ScoreSlot namedSlot = new com.mcfjit.ir.model.ScoreSlot(
                 new com.mcfjit.ir.model.ScoreHolder.Named("#x"), "hp", true);
         assertSame(namedSlot, SelectorRuntimeOps.linkConstPoolEntry(caches, namedSlot));
 
-        // Constant 16-float identity Transformation NbtValue pre-links once at ConstPool link time
+        // Cleanup #1: Transformation NbtValue is resolved via lock-free caches.transformations, never wrapped in ConstPool
         List<com.mcfjit.ir.model.NbtValue> mat = List.of(
                 new com.mcfjit.ir.model.NbtValue.NbtFloat(1f), new com.mcfjit.ir.model.NbtValue.NbtFloat(0f),
                 new com.mcfjit.ir.model.NbtValue.NbtFloat(0f), new com.mcfjit.ir.model.NbtValue.NbtFloat(0f),
@@ -207,9 +206,7 @@ class RuntimeBridgeIntegrationTest {
                 new com.mcfjit.ir.model.NbtValue.NbtFloat(0f), new com.mcfjit.ir.model.NbtValue.NbtFloat(0f),
                 new com.mcfjit.ir.model.NbtValue.NbtFloat(0f), new com.mcfjit.ir.model.NbtValue.NbtFloat(1f));
         com.mcfjit.ir.model.NbtValue.NbtList matVal = new com.mcfjit.ir.model.NbtValue.NbtList(mat);
-        Object linkedMat = EntityRuntimeOps.linkConstPoolEntry(caches, matVal);
-        EntityRuntimeOps.LinkedTransformation lt = assertInstanceOf(EntityRuntimeOps.LinkedTransformation.class, linkedMat);
-        assertEquals(matVal, lt.raw());
-        assertNotNull(lt.transformation());
+        assertSame(matVal, SelectorRuntimeOps.linkConstPoolEntry(caches, matVal));
+        assertSame(matVal, CommandDispatchRuntimeOps.linkConstPoolEntry(matVal));
     }
 }

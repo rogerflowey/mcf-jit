@@ -125,9 +125,10 @@ public record CoordExpr(CoordComponent x, CoordComponent y, CoordComponent z) {
         double upY = k;
         double upZ = g * j;
 
-        double leftX = fwdY * upZ - fwdZ * upY;
-        double leftY = fwdZ * upX - fwdX * upZ;
-        double leftZ = fwdX * upY - fwdY * upX;
+        // Vanilla LocalCoordinates.getPosition: left = fwd.cross(up).scale(-1.0D) = up x fwd
+        double leftX = fwdZ * upY - fwdY * upZ;
+        double leftY = fwdX * upZ - fwdZ * upX;
+        double leftZ = fwdY * upX - fwdX * upY;
 
         double dx = fwdX * lz + upX * ly + leftX * lx;
         double dy = fwdY * lz + upY * ly + leftY * lx;

@@ -5,7 +5,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
-import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -133,7 +132,7 @@ public final class HolderSetBucket<K, L> {
         return AddResult.BOUND;
     }
 
-    private boolean bindIntoMap(L listener, Entry<K> entry, KeySource<K> source) {
+    private List<K> extractResolvedKeys(KeySource<K> source) {
         List<K> resolved = new ArrayList<>(4);
         Set<K> dedup = identityKeys
                 ? Collections.newSetFromMap(new IdentityHashMap<>(4))
@@ -143,9 +142,19 @@ public final class HolderSetBucket<K, L> {
                 resolved.add(key);
             }
         });
-        if (!ok) {
+        return ok ? resolved : null;
+    }
+
+    private boolean bindIntoMap(L listener, Entry<K> entry, KeySource<K> source) {
+        List<K> resolved = extractResolvedKeys(source);
+        if (resolved == null) {
             return false;
         }
+        commitBoundKeys(listener, entry, resolved);
+        return true;
+    }
+
+    private void commitBoundKeys(L listener, Entry<K> entry, List<K> resolved) {
         entry.bound = true;
         entry.pendingSource = null;
         entry.boundKeys = resolved;
@@ -153,11 +162,13 @@ public final class HolderSetBucket<K, L> {
             byKey.computeIfAbsent(resolved.get(i), k -> new LinkedHashSet<>()).add(listener);
         }
         indexedCount++;
-        return true;
     }
 
     /**
      * Attempts to resolve any pending unbound entries whose {@link KeySource#isBound()} is now {@code true}.
+     * <p>
+     * Exception- and re-entrancy-safe: iterates a snapshot of pending listeners, resolves keys before
+     * mutating internal state, and invokes callbacks only after internal invariants are updated.
      *
      * @param onBound    optional callback invoked for each listener newly bound into {@code byKey}
      * @param onFallback optional callback invoked for each listener whose source resolved to unindexable
@@ -167,26 +178,40 @@ public final class HolderSetBucket<K, L> {
         if (pending.isEmpty()) {
             return;
         }
-        Iterator<L> it = pending.iterator();
-        while (it.hasNext()) {
-            L listener = it.next();
+        List<L> snapshot = new ArrayList<>(pending);
+        for (int i = 0, n = snapshot.size(); i < n; i++) {
+            L listener = snapshot.get(i);
             Entry<K> entry = entries.get(listener);
-            if (entry == null || entry.pendingSource == null) {
-                it.remove();
+            if (entry == null || entry.bound) {
+                pending.remove(listener);
                 continue;
             }
-            if (entry.pendingSource.isBound()) {
-                it.remove();
-                KeySource<K> src = entry.pendingSource;
-                if (bindIntoMap(listener, entry, src)) {
-                    if (onBound != null) {
-                        onBound.accept(listener);
-                    }
-                } else {
-                    entries.remove(listener);
-                    if (onFallback != null) {
-                        onFallback.accept(listener);
-                    }
+            KeySource<K> src = entry.pendingSource;
+            if (src == null) {
+                pending.remove(listener);
+                entries.remove(listener);
+                continue;
+            }
+            if (!src.isBound()) {
+                continue;
+            }
+            // Extract keys BEFORE mutating pending/entries so exceptions leave state intact
+            List<K> resolved = extractResolvedKeys(src);
+            // Re-check in case extractKeys re-entrantly mutated this bucket
+            Entry<K> currentEntry = entries.get(listener);
+            if (currentEntry != entry || currentEntry.bound) {
+                continue;
+            }
+            pending.remove(listener);
+            if (resolved != null) {
+                commitBoundKeys(listener, currentEntry, resolved);
+                if (onBound != null) {
+                    onBound.accept(listener);
+                }
+            } else {
+                entries.remove(listener);
+                if (onFallback != null) {
+                    onFallback.accept(listener);
                 }
             }
         }

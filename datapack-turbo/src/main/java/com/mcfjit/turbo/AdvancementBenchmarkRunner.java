@@ -3,6 +3,7 @@ package com.mcfjit.turbo;
 import com.mcfjit.turbo.advancement.AdvancementIndexRegistry;
 import com.mcfjit.turbo.common.IndexCoverageSnapshot;
 import com.mcfjit.turbo.mixin.AccessorPlayerAdvancements;
+import com.mcfjit.turbo.mixin.AccessorPlayerList;
 import com.mojang.authlib.GameProfile;
 //? if >=1.21.6 {
 import io.netty.channel.ChannelFutureListener;
@@ -57,8 +58,13 @@ import net.minecraft.world.item.equipment.trim.TrimPatterns;
 //import net.minecraft.world.item.armortrim.TrimPatterns;
 //? }
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.storage.LevelResource;
+import net.minecraft.server.players.PlayerList;
 import org.jetbrains.annotations.Nullable;
 
+import java.lang.reflect.Field;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -67,6 +73,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Deterministic in-server advancement trigger benchmark and parity harness executed by
@@ -81,8 +88,17 @@ import java.util.UUID;
 public final class AdvancementBenchmarkRunner {
 
     private static final int TRIALS = 5;
+    private static final Set<PlayerAdvancements> ISOLATED_BENCH_ADVANCEMENTS = ConcurrentHashMap.newKeySet();
 
     private AdvancementBenchmarkRunner() {
+    }
+
+    /**
+     * Returns {@code true} iff {@code pa} belongs to a temporary benchmark {@link ServerPlayer}
+     * whose advancement rewards and chat broadcasts must be suppressed.
+     */
+    public static boolean isIsolatedBenchPlayer(@Nullable PlayerAdvancements pa) {
+        return pa != null && !ISOLATED_BENCH_ADVANCEMENTS.isEmpty() && ISOLATED_BENCH_ADVANCEMENTS.contains(pa);
     }
 
     public static String run(MinecraftServer server, int iterations) {
@@ -103,12 +119,14 @@ public final class AdvancementBenchmarkRunner {
             // =====================================================================
             // Phase 1: 100% Bit-Exact Granted Advancement / Criteria Parity Check
             // =====================================================================
-            ServerPlayer vanillaPlayer = createBenchPlayer(server, overworld, "dp_parity_van");
-            ServerPlayer indexedPlayer = createBenchPlayer(server, overworld, "dp_parity_idx");
+            ServerPlayer vanillaPlayer = null;
+            ServerPlayer indexedPlayer = null;
             Set<String> vanillaGrants;
             Set<String> indexedGrants;
             String coverageSummary;
             try {
+                vanillaPlayer = createBenchPlayer(server, overworld, "dp_parity_van");
+                indexedPlayer = createBenchPlayer(server, overworld, "dp_parity_idx");
                 // Capture coverage snapshot right after loading a fresh player's advancements!
                 coverageSummary = formatCoverageSummary();
 
@@ -120,8 +138,8 @@ public final class AdvancementBenchmarkRunner {
                 runParityScenario(server, indexedPlayer, parityItems, parityRecipes);
                 indexedGrants = snapshotGrantedCriteria(indexedPlayer.getAdvancements());
             } finally {
-                vanillaPlayer.getAdvancements().stopListening();
-                indexedPlayer.getAdvancements().stopListening();
+                cleanupBenchPlayer(server, vanillaPlayer);
+                cleanupBenchPlayer(server, indexedPlayer);
             }
 
             Set<String> missing = new TreeSet<>(vanillaGrants);
@@ -152,21 +170,23 @@ public final class AdvancementBenchmarkRunner {
             // =====================================================================
             // Phase 2: 5-Trial Steady-State Timing Benchmark (ms per 1,000 triggers)
             // =====================================================================
-            ServerPlayer timingPlayer = createBenchPlayer(server, overworld, "dp_timing_ply");
+            ServerPlayer timingPlayer = null;
             try {
-                timingPlayer.setPos(0.5, 70.0, 0.5);
+                timingPlayer = createBenchPlayer(server, overworld, "dp_timing_ply");
+                final ServerPlayer tp = timingPlayer;
+                tp.setPos(0.5, 70.0, 0.5);
                 for (int i = 0; i < Math.min(timingItems.size(), 27); i++) {
-                    timingPlayer.getInventory().setItem(i, timingItems.get(i).copy());
+                    tp.getInventory().setItem(i, timingItems.get(i).copy());
                 }
                 TurboConfig.setAdvancementIndexEnabled(server, true);
-                runWarmup(timingPlayer, timingItems, parityRecipes, Math.min(200, iters));
+                runWarmup(tp, timingItems, parityRecipes, Math.min(200, iters));
                 TurboConfig.setAdvancementIndexEnabled(server, false);
-                runWarmup(timingPlayer, timingItems, parityRecipes, Math.min(200, iters));
+                runWarmup(tp, timingItems, parityRecipes, Math.min(200, iters));
 
-                int activeInv = countTriggerListeners(CriteriaTriggers.INVENTORY_CHANGED, timingPlayer);
-                int activeLoc = countTriggerListeners(CriteriaTriggers.LOCATION, timingPlayer);
-                int activeRec = countTriggerListeners(CriteriaTriggers.RECIPE_CRAFTED, timingPlayer);
-                int activeTick = countTriggerListeners(CriteriaTriggers.TICK, timingPlayer);
+                int activeInv = countTriggerListeners(CriteriaTriggers.INVENTORY_CHANGED, tp);
+                int activeLoc = countTriggerListeners(CriteriaTriggers.LOCATION, tp);
+                int activeRec = countTriggerListeners(CriteriaTriggers.RECIPE_CRAFTED, tp);
+                int activeTick = countTriggerListeners(CriteriaTriggers.TICK, tp);
 
                 report.append(String.format(
                         "TIMING_SETUP: iterations=%d | trials=%d | active_listeners(inv=%d, loc=%d, rec=%d, tick=%d)\n",
@@ -177,14 +197,14 @@ public final class AdvancementBenchmarkRunner {
                 BenchResult invRes = benchTrigger(server, iters, () -> {
                     for (int i = 0; i < iters; i++) {
                         ItemStack st = timingItems.get(i % timingItems.size());
-                        CriteriaTriggers.INVENTORY_CHANGED.trigger(timingPlayer, timingPlayer.getInventory(), st);
+                        CriteriaTriggers.INVENTORY_CHANGED.trigger(tp, tp.getInventory(), st);
                     }
                 });
 
                 // 2. LOCATION
                 BenchResult locRes = benchTrigger(server, iters, () -> {
                     for (int i = 0; i < iters; i++) {
-                        CriteriaTriggers.LOCATION.trigger(timingPlayer);
+                        CriteriaTriggers.LOCATION.trigger(tp);
                     }
                 });
 
@@ -197,28 +217,28 @@ public final class AdvancementBenchmarkRunner {
                         //? } else {
                         //net.minecraft.resources.Identifier rk = parityRecipes.get(i % parityRecipes.size());
                         //? }
-                        CriteriaTriggers.RECIPE_CRAFTED.trigger(timingPlayer, rk, emptyIng);
+                        CriteriaTriggers.RECIPE_CRAFTED.trigger(tp, rk, emptyIng);
                     }
                 });
 
                 // 4. TICK
                 BenchResult tickRes = benchTrigger(server, iters, () -> {
                     for (int i = 0; i < iters; i++) {
-                        CriteriaTriggers.TICK.trigger(timingPlayer);
+                        CriteriaTriggers.TICK.trigger(tp);
                     }
                 });
 
-                int afterInv = countTriggerListeners(CriteriaTriggers.INVENTORY_CHANGED, timingPlayer);
-                int afterLoc = countTriggerListeners(CriteriaTriggers.LOCATION, timingPlayer);
-                int afterRec = countTriggerListeners(CriteriaTriggers.RECIPE_CRAFTED, timingPlayer);
-                int afterTick = countTriggerListeners(CriteriaTriggers.TICK, timingPlayer);
+                int afterInv = countTriggerListeners(CriteriaTriggers.INVENTORY_CHANGED, tp);
+                int afterLoc = countTriggerListeners(CriteriaTriggers.LOCATION, tp);
+                int afterRec = countTriggerListeners(CriteriaTriggers.RECIPE_CRAFTED, tp);
+                int afterTick = countTriggerListeners(CriteriaTriggers.TICK, tp);
 
                 report.append(formatBenchLine("INVENTORY_CHANGED", invRes, activeInv, afterInv));
                 report.append(formatBenchLine("LOCATION", locRes, activeLoc, afterLoc));
                 report.append(formatBenchLine("RECIPE_CRAFTED", recRes, activeRec, afterRec));
                 report.append(formatBenchLine("TICK", tickRes, activeTick, afterTick));
             } finally {
-                timingPlayer.getAdvancements().stopListening();
+                cleanupBenchPlayer(server, timingPlayer);
             }
         } finally {
             TurboConfig.setAdvancementIndexEnabled(server, prevAdvEnabled);
@@ -418,7 +438,112 @@ public final class AdvancementBenchmarkRunner {
             //}
             //? }
         };
+        PlayerAdvancements pa = player.getAdvancements();
+        if (pa != null) {
+            ISOLATED_BENCH_ADVANCEMENTS.add(pa);
+        }
         return player;
+    }
+
+    /**
+     * Thoroughly removes a temporary benchmark {@link ServerPlayer} from {@link PlayerList}
+     * ({@code players}, {@code playersByUUID}, {@code advancements}, {@code stats}), unregisters
+     * all trigger listeners, clears reward/broadcast isolation, and deletes any temporary
+     * advancement, stats, or playerdata files on disk.
+     */
+    static void cleanupBenchPlayer(@Nullable MinecraftServer server, @Nullable ServerPlayer player) {
+        if (player == null) {
+            return;
+        }
+        PlayerAdvancements pa = null;
+        try {
+            pa = player.getAdvancements();
+            if (pa != null) {
+                pa.stopListening();
+            }
+        } catch (RuntimeException ignored) {
+        } finally {
+            if (pa != null) {
+                ISOLATED_BENCH_ADVANCEMENTS.remove(pa);
+            }
+        }
+
+        UUID uuid = player.getUUID();
+        PlayerList playerList = server != null ? server.getPlayerList() : null;
+        if (playerList != null) {
+            removeFromPlayerList(playerList, player, uuid);
+        }
+
+        if (pa instanceof AccessorPlayerAdvancements acc) {
+            deleteQuietly(acc.dpturbo$getPlayerSavePath());
+        }
+        if (server != null && uuid != null) {
+            String uuidStr = uuid.toString();
+            try {
+                deleteQuietly(server.getWorldPath(LevelResource.PLAYER_ADVANCEMENTS_DIR).resolve(uuidStr + ".json"));
+            } catch (RuntimeException ignored) {
+            }
+            try {
+                deleteQuietly(server.getWorldPath(LevelResource.PLAYER_STATS_DIR).resolve(uuidStr + ".json"));
+            } catch (RuntimeException ignored) {
+            }
+            try {
+                Path playerDataDir = server.getWorldPath(LevelResource.PLAYER_DATA_DIR);
+                deleteQuietly(playerDataDir.resolve(uuidStr + ".dat"));
+                deleteQuietly(playerDataDir.resolve(uuidStr + ".dat_old"));
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void removeFromPlayerList(PlayerList playerList, ServerPlayer player, @Nullable UUID uuid) {
+        if (playerList instanceof AccessorPlayerList acc) {
+            List<ServerPlayer> players = acc.dpturbo$getPlayers();
+            if (players != null) players.removeIf(p -> p == player);
+            if (uuid != null) {
+                Map<UUID, ServerPlayer> byUuid = acc.dpturbo$getPlayersByUUID();
+                if (byUuid != null) byUuid.remove(uuid);
+                Map<UUID, PlayerAdvancements> advs = acc.dpturbo$getAdvancements();
+                if (advs != null) advs.remove(uuid);
+                Map<UUID, ?> stats = acc.dpturbo$getStats();
+                if (stats != null) stats.remove(uuid);
+            }
+            return;
+        }
+        // Reflection fallback for non-Mixin unit test environments
+        try {
+            Field fPlayers = PlayerList.class.getDeclaredField("players");
+            fPlayers.setAccessible(true);
+            List<ServerPlayer> players = (List<ServerPlayer>) fPlayers.get(playerList);
+            if (players != null) players.removeIf(p -> p == player);
+        } catch (ReflectiveOperationException ignored) {
+        }
+        if (uuid != null) {
+            removeUuidFromField(playerList, "playersByUUID", uuid);
+            removeUuidFromField(playerList, "advancements", uuid);
+            removeUuidFromField(playerList, "stats", uuid);
+        }
+    }
+
+    private static void removeUuidFromField(PlayerList playerList, String fieldName, UUID uuid) {
+        try {
+            Field f = PlayerList.class.getDeclaredField(fieldName);
+            f.setAccessible(true);
+            Object val = f.get(playerList);
+            if (val instanceof Map<?, ?> map) {
+                map.remove(uuid);
+            }
+        } catch (ReflectiveOperationException ignored) {
+        }
+    }
+
+    private static void deleteQuietly(@Nullable Path path) {
+        if (path == null) return;
+        try {
+            Files.deleteIfExists(path);
+        } catch (Exception ignored) {
+        }
     }
 
     private static Set<String> snapshotGrantedCriteria(PlayerAdvancements pa) {

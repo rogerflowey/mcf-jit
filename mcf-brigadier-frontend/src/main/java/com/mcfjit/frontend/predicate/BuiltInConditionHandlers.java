@@ -307,7 +307,7 @@ final class BuiltInConditionHandlers {
         JsonElement predEl = obj.get("predicate");
         if (predEl == null || predEl.isJsonNull()) {
             ctx.markNativeLeaf();
-            return Expr.TRUE;
+            return ctx.mode() == PredicateLowerer.ContextMode.LOOT_CONTEXT ? lootOriginGuard() : Expr.TRUE;
         }
         if (!predEl.isJsonObject()) {
             return ctx.fallbackCondition(obj);
@@ -315,7 +315,7 @@ final class BuiltInConditionHandlers {
         JsonObject predObj = predEl.getAsJsonObject();
         if (predObj.isEmpty()) {
             ctx.markNativeLeaf();
-            return Expr.TRUE;
+            return ctx.mode() == PredicateLowerer.ContextMode.LOOT_CONTEXT ? lootOriginGuard() : Expr.TRUE;
         }
 
         Expr lx = offsetCoord(StateLoc.CTX_X, ox);
@@ -327,6 +327,11 @@ final class BuiltInConditionHandlers {
         Expr nativeExpr = lowerLocationPredicate(predObj, callerLevel, true, lx, ly, lz, residualLoc, ctx);
 
         if (residualLoc.isEmpty()) {
+            if (ctx.mode() == PredicateLowerer.ContextMode.LOOT_CONTEXT
+                    && !nativeExpr.equals(Expr.FALSE)
+                    && !exprReferencesOrigin(nativeExpr)) {
+                return Expr.and(lootOriginGuard(), nativeExpr);
+            }
             return nativeExpr;
         }
         if (residualLoc.size() == predObj.size()) {
@@ -344,6 +349,41 @@ final class BuiltInConditionHandlers {
     private static Expr offsetCoord(StateLoc.Ctx ctxSlot, int offset) {
         Expr base = new Expr.Load(ctxSlot, ValueType.DOUBLE);
         return offset == 0 ? base : Expr.add(base, Expr.Const.ofDouble(offset), ValueType.DOUBLE);
+    }
+
+    /**
+     * Always-true guard referencing {@link StateLoc#CTX_X} so {@code LOOT_CONTEXT} predicates with
+     * empty {@code location_check} / {@code position} / unbounded {@code distance} preserve Vanilla's
+     * mandatory {@code LootContextParams.ORIGIN != null} requirement in {@code exprNeedsOriginNatively}.
+     */
+    private static Expr lootOriginGuard() {
+        Expr x = new Expr.Load(StateLoc.CTX_X, ValueType.DOUBLE);
+        return new Expr.Binary(Expr.BinaryOp.OR,
+                new Expr.Binary(Expr.BinaryOp.EQ, x, x, ValueType.BOOL),
+                Expr.TRUE, ValueType.BOOL);
+    }
+
+    private static boolean exprReferencesOrigin(Expr expr) {
+        if (expr == null) return false;
+        if (expr instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Ctx c) {
+            return c.slot() == StateLoc.CtxSlot.X
+                    || c.slot() == StateLoc.CtxSlot.Y
+                    || c.slot() == StateLoc.CtxSlot.Z;
+        }
+        if (expr instanceof Expr.Query q) {
+            if (q.desc().needsPos()) return true;
+            for (Expr a : q.args()) {
+                if (exprReferencesOrigin(a)) return true;
+            }
+            return false;
+        }
+        if (expr instanceof Expr.Unary u) return exprReferencesOrigin(u.operand());
+        if (expr instanceof Expr.Binary b) return exprReferencesOrigin(b.lhs()) || exprReferencesOrigin(b.rhs());
+        if (expr instanceof Expr.InRange ir) return exprReferencesOrigin(ir.value());
+        if (expr instanceof Expr.Vec3 v) {
+            return exprReferencesOrigin(v.x()) || exprReferencesOrigin(v.y()) || exprReferencesOrigin(v.z());
+        }
+        return false;
     }
 
     private static Expr lowerLocationPredicate(
@@ -416,7 +456,7 @@ final class BuiltInConditionHandlers {
                         residualLoc.add(key, val.deepCopy());
                     } else {
                         Expr loaded = useCallerLevel
-                                ? new Expr.Query(OpRegistry.CHUNK_LOADED, List.of(lx, ly, lz))
+                                ? new Expr.Query(OpRegistry.POS_LOADED_IN_BOUNDS, List.of(lx, ly, lz))
                                 : new Expr.Query(OpRegistry.LEVEL_CHUNK_LOADED, List.of(levelExpr, lx, ly, lz));
                         Expr q = new Expr.Query(OpRegistry.PRED_CAN_SEE_SKY, List.of(levelExpr, lx, ly, lz));
                         acc = Expr.and(acc, Expr.and(loaded, want ? q : Expr.not(q)));
@@ -641,6 +681,9 @@ final class BuiltInConditionHandlers {
                         acc = Expr.FALSE;
                         ctx.markNativeLeaf();
                     } else if (dpr.alwaysTrue) {
+                        if (ctx.mode() == PredicateLowerer.ContextMode.LOOT_CONTEXT) {
+                            acc = Expr.and(acc, lootOriginGuard());
+                        }
                         ctx.markNativeLeaf();
                     } else {
                         acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_DISTANCE,

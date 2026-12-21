@@ -7,6 +7,7 @@ import com.mcfjit.ir.analysis.EntityEffect;
 import com.mcfjit.ir.model.*;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -100,33 +101,90 @@ public final class RedundantFenceElimPass implements IrPass {
             ops.add(op.mapRegions(r -> elimRegion(r, effects, counter)));
         }
 
-        // Track dirty field bitmask written to each target prior to each sync fence
+        // Track per-target dirty field bitmasks prior to each sync fence (aligned with CfgFenceElimPass)
         boolean[] drop = new boolean[ops.size()];
-        long pendingFieldMask = 0L;
-        Object pendingTarget = null;
+        Map<Object, Long> dirtyMasks = new HashMap<>();
+        long wildcardDirtyMask = 0L;
+        boolean anyUnsyncedWrite = false;
+        // Track which unmodified Local (if any) currently aliases CTX_EXECUTOR, so redundant
+        // `WriteState(CTX_EXECUTOR, Load(elemLocal))` left by ForEachFusion still allows coalescing
+        // while true CTX_EXECUTOR rebindings to a different/mutated local strictly block elimination!
+        Integer currentSelfLocal = null;
 
         for (int i = 0; i < ops.size(); i++) {
             IrOp op = ops.get(i);
-            if (op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.EntityField ef) {
-                Object key = entityKeyOfRef(ef.entity());
-                if (!Objects.equals(key, pendingTarget)) {
-                    pendingTarget = key;
-                    pendingFieldMask = 0L;
+            if (op instanceof IrOp.WriteState ws) {
+                if (ws.target() instanceof StateLoc.EntityField ef) {
+                    Object key = entityKeyOfRef(ef.entity());
+                    long bits = ef.field().bitMask();
+                    anyUnsyncedWrite = true;
+                    if (key != null) {
+                        dirtyMasks.put(key, dirtyMasks.getOrDefault(key, wildcardDirtyMask) | bits);
+                    } else {
+                        wildcardDirtyMask |= bits;
+                        dirtyMasks.replaceAll((k, v) -> v | bits);
+                    }
+                    continue;
+                } else if (ws.target() instanceof StateLoc.EntityPath ep) {
+                    Object key = entityKeyOfRef(ep.entity());
+                    anyUnsyncedWrite = true;
+                    if (key != null) {
+                        dirtyMasks.put(key, -1L);
+                    } else {
+                        wildcardDirtyMask = -1L;
+                        dirtyMasks.replaceAll((k, v) -> -1L);
+                    }
+                    continue;
+                } else if (ws.target() instanceof StateLoc.EntityTag et) {
+                    Object key = entityKeyOfRef(et.entity());
+                    long bits = EntityFieldId.TAGS.bitMask();
+                    anyUnsyncedWrite = true;
+                    if (key != null) {
+                        dirtyMasks.put(key, dirtyMasks.getOrDefault(key, wildcardDirtyMask) | bits);
+                    } else {
+                        wildcardDirtyMask |= bits;
+                        dirtyMasks.replaceAll((k, v) -> v | bits);
+                    }
+                    continue;
+                } else if (ws.target().equals(StateLoc.CTX_EXECUTOR)) {
+                    Integer nextSelfLocal = (ws.value() instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Local l)
+                            ? Integer.valueOf(l.id()) : null;
+                    boolean sameSelf = (ws.value() instanceof Expr.Load ld && ld.loc().equals(StateLoc.CTX_EXECUTOR))
+                            || (nextSelfLocal != null && nextSelfLocal.equals(currentSelfLocal));
+                    if (!sameSelf) {
+                        dirtyMasks.put(EntityRef.SELF, anyUnsyncedWrite ? -1L : wildcardDirtyMask);
+                        currentSelfLocal = nextSelfLocal;
+                    }
+                    continue;
+                } else if (ws.target() instanceof StateLoc.Local l) {
+                    dirtyMasks.put(Integer.valueOf(l.id()), anyUnsyncedWrite ? -1L : wildcardDirtyMask);
+                    if (currentSelfLocal != null && currentSelfLocal.intValue() == l.id()) {
+                        currentSelfLocal = null;
+                    }
+                    continue;
                 }
-                pendingFieldMask |= ef.field().bitMask();
-                continue;
+            } else if (op instanceof IrOp.Intrinsic intr && intr.dstLocal() >= 0) {
+                dirtyMasks.put(Integer.valueOf(intr.dstLocal()), anyUnsyncedWrite ? -1L : wildcardDirtyMask);
+                if (currentSelfLocal != null && currentSelfLocal.intValue() == intr.dstLocal()) {
+                    currentSelfLocal = null;
+                }
+            } else if (!(op instanceof IrOp.Intrinsic)) {
+                // Control-flow / calls / loops may mutate arbitrary entity fields without an inline sync
+                anyUnsyncedWrite = true;
+                wildcardDirtyMask = -1L;
+                dirtyMasks.replaceAll((k, v) -> -1L);
+                currentSelfLocal = null;
             }
 
             Object syncTarget = extractSyncTarget(op);
             if (syncTarget != null) {
-                long dirtyMask = Objects.equals(syncTarget, pendingTarget) ? pendingFieldMask : -1L;
+                long dirtyMask = dirtyMasks.containsKey(syncTarget) ? dirtyMasks.get(syncTarget) : -1L;
                 EntityEffect dirty = EntityEffect.writeFields(-1L, dirtyMask, !EntityRef.SELF.equals(syncTarget));
-                if (isRedundantSync(ops, i, syncTarget, dirty, effects)) {
+                if (isRedundantSync(ops, i, syncTarget, dirty, currentSelfLocal, effects)) {
                     drop[i] = true;
                     counter[0]++;
                 } else {
-                    pendingTarget = null;
-                    pendingFieldMask = 0L;
+                    dirtyMasks.put(syncTarget, 0L);
                 }
             }
         }
@@ -143,9 +201,11 @@ public final class RedundantFenceElimPass implements IrPass {
             int syncIdx,
             Object syncTarget,
             EntityEffect initialDirty,
+            Integer initialSelfLocal,
             EffectAnalyzer effects
     ) {
         EntityEffect accumDirty = initialDirty;
+        Integer curSelfLocal = initialSelfLocal;
         for (int j = syncIdx + 1; j < ops.size(); j++) {
             IrOp next = ops.get(j);
 
@@ -169,28 +229,44 @@ public final class RedundantFenceElimPass implements IrPass {
                 case IrOp.Call ignored -> { return false; }
                 case IrOp.WriteState ws -> {
                     if (ws.target() instanceof StateLoc.EntityField ef) {
-                        EffectSummary valEff = effects.analyzeExpr(ws.value());
-                        if (valEff.blocksFence(accumDirty)) return false;
-                        if (Objects.equals(entityKeyOfRef(ef.entity()), syncTarget)) {
+                        // Check BOTH value AND target resolution effects (aligned with CfgFenceElimPass)
+                        if (effects.analyzeOp(ws).blocksFence(accumDirty)) return false;
+                        Object key = entityKeyOfRef(ef.entity());
+                        if (key == null || Objects.equals(key, syncTarget)) {
                             accumDirty = accumDirty.merge(EntityEffect.writeFields(
                                     -1L, ef.field().bitMask(), !EntityRef.SELF.equals(syncTarget)));
                         }
                         break;
                     }
                     if (ws.target().equals(StateLoc.CTX_EXECUTOR) && syncTarget.equals(EntityRef.SELF)) {
-                        // After ForEachFusion, `WriteState(CTX_EXECUTOR, Load(elemLocal))` rewrites the exact same entity.
-                        if (ws.value() instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Local) {
+                        // Rebinding CTX_EXECUTOR changes @s unless it is a pure no-op self-copy or
+                        // rewrites the EXACT same unmodified local that CTX_EXECUTOR already holds!
+                        if (ws.value() instanceof Expr.Load ld && ld.loc().equals(StateLoc.CTX_EXECUTOR)) {
+                            break;
+                        }
+                        if (ws.value() instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Local l
+                                && curSelfLocal != null && curSelfLocal.intValue() == l.id()) {
                             break;
                         }
                         return false;
                     }
-                    if (ws.target() instanceof StateLoc.Local l && Integer.valueOf(l.id()).equals(syncTarget)) {
-                        return false;
+                    if (ws.target() instanceof StateLoc.Local l) {
+                        if (Integer.valueOf(l.id()).equals(syncTarget)) {
+                            return false;
+                        }
+                        if (curSelfLocal != null && curSelfLocal.intValue() == l.id()) {
+                            curSelfLocal = null;
+                        }
                     }
                     if (effects.analyzeOp(ws).blocksFence(accumDirty)) return false;
                 }
                 case IrOp.Intrinsic intr -> {
-                    if (intr.dstLocal() >= 0 && Integer.valueOf(intr.dstLocal()).equals(syncTarget)) return false;
+                    if (intr.dstLocal() >= 0) {
+                        if (Integer.valueOf(intr.dstLocal()).equals(syncTarget)) return false;
+                        if (curSelfLocal != null && curSelfLocal.intValue() == intr.dstLocal()) {
+                            curSelfLocal = null;
+                        }
+                    }
                     EffectSummary eff = effects.analyzeOp(intr);
                     if (eff.blocksFence(accumDirty)) return false;
                     if (intr.desc().category() == OpDesc.OpCategory.MACRO_TEMPLATE

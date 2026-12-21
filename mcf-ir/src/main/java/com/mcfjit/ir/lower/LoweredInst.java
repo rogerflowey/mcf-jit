@@ -128,7 +128,17 @@ public sealed interface LoweredInst permits
     ) implements LoweredInst {}
 
     /** Marks entry ({@code isFirstIter=true}) vs backedge ({@code isFirstIter=false}) for MC 1.20.3+ return propagation. */
-    record LoopMarkIter(int loopId, boolean isFirstIter, int sourceLine) implements LoweredInst {}
+    record LoopMarkIter(
+            int loopId,
+            boolean isFirstIter,
+            boolean propagateReturn,
+            int loopExitBlockId,
+            int sourceLine
+    ) implements LoweredInst {
+        public LoopMarkIter(int loopId, boolean isFirstIter, int sourceLine) {
+            this(loopId, isFirstIter, true, -1, sourceLine);
+        }
+    }
 
     /** Unified function call ({@link Callee.Direct}, {@link Callee.Tag}, {@link Callee.ParamMacro}, {@link Callee.DynamicMacro}). */
     record CallInst(

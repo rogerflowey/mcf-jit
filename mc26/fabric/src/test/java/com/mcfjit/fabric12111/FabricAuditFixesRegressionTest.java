@@ -196,7 +196,7 @@ class FabricAuditFixesRegressionTest {
     void annotatedGiveAndGameplayCommandsPreserveExactEffectsAndBlockCache() {
         McFunctionParser parser = new McFunctionParser();
 
-        // /give MUST lift to ANNOTATED_OPAQUE_CMD (callback-capable, does NOT invalidate block cache)
+        // /give MUST lift to ANNOTATED_OPAQUE_CMD (callback-capable -> invalidates block cache per P1-07)
         IrFunction giveFn = parser.parseFunction(
                 ResourceId.parse("demo:annotated_give"),
                 "give @s minecraft:diamond[max_stack_size=1] 101");
@@ -204,8 +204,8 @@ class FabricAuditFixesRegressionTest {
         assertSame(OpRegistry.ANNOTATED_OPAQUE_CMD, giveOp.desc());
         assertEquals("give @s minecraft:diamond[max_stack_size=1] 101",
                 ((Expr.Const) giveOp.args().get(0)).value());
-        assertEquals(Boolean.FALSE, ((Expr.Const) giveOp.args().get(1)).value(),
-                "/give must not invalidate the 16^3 block section cache");
+        assertEquals(Boolean.TRUE, ((Expr.Const) giveOp.args().get(1)).value(),
+                "Callback-capable /give must invalidate the 16^3 block section cache");
         EffectSummary giveEff = assertInstanceOf(EffectSummary.class, ((Expr.Const) giveOp.args().get(2)).value());
         assertFalse(giveEff.opaqueWorldBarrier());
         assertSame(ScoreEffect.ALL, giveEff.scores(), "Callback-capable /give must flush/reload scores");
@@ -1586,27 +1586,34 @@ class FabricAuditFixesRegressionTest {
         assertEquals(1, Mc12111RuntimeOps.countEntities(level, deadExec, 0, 64, 0, selfPlan));
         assertSame(deadExec, Mc12111RuntimeOps.selectSingleEntity(level, deadExec, 0, 64, 0, selfPlan));
 
-        // Part C: MacroTemplateSlot score fast-path + bounded LRU per-callsite cache hit + COMPILED_PATH_CACHE
-        MacroTemplateSlot scoreSlot = new MacroTemplateSlot(
-                "scoreboard players set $(holder) rw_tmp $(val)", List.of("holder", "val"));
+        // Part C: Layer-1 parametric scoreboard ops replace old 32-entry MacroSiteCache string parser + COMPILED_PATH_CACHE
         JitExecState mState = new JitExecState();
         mState.reset(100, 100, false);
-        Mc12111RuntimeOps.invokeMacroTemplateLine(mState, level, scoreSlot, List.of("holder", "val"), new Object[]{"#m1", 42}, List.of("holder", "val"));
+        ScoreSlot rwMacroSlot = new ScoreSlot(new ScoreHolder.MacroHolder("holder"), "rw_tmp", true);
+        Mc12111RuntimeOps.scoreOpComplex(
+                mState, level, null, 0, 0, 0,
+                rwMacroSlot, ScoreArithKind.ASSIGN.ordinal(), new Expr.MacroArg("val", ValueType.INT),
+                new Object[]{"#m1", 42}, List.of("holder", "val"));
         assertTrue(mState.lastSuccess);
         assertEquals(42, mState.lastResult);
         assertEquals(42, Mc12111RuntimeOps.getNamedScore(level, "#m1", "rw_tmp"));
-        assertEquals(99, mState.remainingQuota);
 
-        Mc12111RuntimeOps.invokeMacroTemplateLine(mState, level, scoreSlot, List.of("holder", "val"), new Object[]{"#m1", 42}, List.of("holder", "val"));
+        ScoreSlot dynObjSlot = ScoreSlot.dynamicObjective(new ScoreHolder.MacroHolder("holder"), "obj");
+        Mc12111RuntimeOps.scoreOpComplex(
+                mState, level, null, 0, 0, 0,
+                dynObjSlot, ScoreArithKind.ASSIGN.ordinal(), new Expr.Const(99, ValueType.INT),
+                new Object[]{"#m2", "rw_tmp"}, List.of("holder", "obj"));
         assertTrue(mState.lastSuccess);
-        assertEquals(42, mState.lastResult);
-        assertEquals(98, mState.remainingQuota);
+        assertEquals(99, mState.lastResult);
+        assertEquals(99, Mc12111RuntimeOps.getNamedScore(level, "#m2", "rw_tmp"));
 
-        MacroTemplateSlot roScoreSlot = new MacroTemplateSlot(
-                "scoreboard players set $(holder) ro_hp $(val)", List.of("holder", "val"));
-        Mc12111RuntimeOps.invokeMacroTemplateLine(mState, level, roScoreSlot, List.of("holder", "val"), new Object[]{"#m1", 10}, List.of("holder", "val"));
+        Mc12111RuntimeOps.scoreOpComplex(
+                mState, level, null, 0, 0, 0,
+                dynObjSlot, ScoreArithKind.ASSIGN.ordinal(), new Expr.Const(10, ValueType.INT),
+                new Object[]{"#m2", "ro_hp"}, List.of("holder", "obj"));
         assertFalse(mState.lastSuccess);
         assertEquals(0, mState.lastResult);
+        assertFalse(Mc12111RuntimeOps.hasNamedScore(level, "#m2", "ro_hp"));
 
         CompiledPath p1 = Mc12111RuntimeOps.parseCompiledPathCached("arr[0].val");
         CompiledPath p2 = Mc12111RuntimeOps.parseCompiledPathCached("arr[0].val");

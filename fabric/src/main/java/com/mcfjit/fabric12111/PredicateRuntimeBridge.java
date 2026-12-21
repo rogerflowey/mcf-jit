@@ -57,6 +57,7 @@ import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodType;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
@@ -71,12 +72,27 @@ import java.util.function.Predicate;
  */
 public final class PredicateRuntimeBridge {
 
+    static final MethodType EXACT_PREDICATE_TYPE = MethodType.methodType(
+            boolean.class,
+            JitExecState.class,
+            ServerLevel.class,
+            Entity.class,
+            double.class, double.class, double.class
+    );
+
     private static final PredicateBytecodeCompiler PRED_COMPILER = new PredicateBytecodeCompiler(ServerJitManager.ABI);
+
+    private static final class SelectorPredThreadSlot {
+        final JitExecState state = new JitExecState();
+        int depth;
+        int lastTick = Integer.MIN_VALUE;
+        long lastReloadEpoch = Long.MIN_VALUE;
+    }
 
     private static final ThreadLocal<BlockPos.MutableBlockPos> TL_POS =
             ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
-    private static final ThreadLocal<JitExecState> TL_PRED_STATE =
-            ThreadLocal.withInitial(JitExecState::new);
+    private static final ThreadLocal<SelectorPredThreadSlot> TL_PRED_STATE =
+            ThreadLocal.withInitial(SelectorPredThreadSlot::new);
 
     private static final AtomicLong SELECTOR_COMPILED_HITS = new AtomicLong(0);
     private static final AtomicLong SELECTOR_VANILLA_FALLBACKS = new AtomicLong(0);
@@ -86,6 +102,34 @@ public final class PredicateRuntimeBridge {
     public static void clearThreadLocals() {
         TL_PRED_STATE.remove();
         TL_POS.remove();
+    }
+
+    /**
+     * Link-time {@link com.mcfjit.ir.model.ConstPool} mapper pre-resolving predicate block/entity-type
+     * descriptors once into immutable resolved objects embedded directly in hidden-class {@code classData}.
+     */
+    static Object linkConstPoolEntry(ServerRuntimeCaches caches, Object entry) {
+        if (entry instanceof PredicateLowerer.BlockSetSpec spec) {
+            return resolveBlockSet(caches, spec);
+        }
+        if (entry instanceof PredicateLowerer.EntityTypeSpec spec) {
+            return resolveEntityTypeSet(caches, spec);
+        }
+        return entry;
+    }
+
+    /**
+     * Combined link-time {@code ConstPool} mapper used when compiling standalone predicates
+     * ({@link McfJitPredicateFastPathProvider} and selector predicates).
+     */
+    static Object linkPredicateConstPoolEntry(ServerRuntimeCaches caches, Object entry) {
+        Object linked = linkConstPoolEntry(caches, entry);
+        if (linked != entry) return linked;
+        linked = BlockRuntimeOps.linkConstPoolEntry(caches, entry);
+        if (linked != entry) return linked;
+        linked = SelectorRuntimeOps.linkConstPoolEntry(caches, entry);
+        if (linked != entry) return linked;
+        return NbtRuntimeOps.linkConstPoolEntry(caches, entry);
     }
 
     public static long selectorCompiledHits() { return SELECTOR_COMPILED_HITS.get(); }
@@ -138,6 +182,7 @@ public final class PredicateRuntimeBridge {
     record CompiledNamedPredicate(
             NamedPredState state,
             @Nullable HiddenClassLoader.LoadedClass loadedClass,
+            @Nullable MethodHandle exactHandle,
             @Nullable LootItemCondition vanillaCondition
     ) {}
 
@@ -165,30 +210,47 @@ public final class PredicateRuntimeBridge {
         if (entity == null || !(entity.level() instanceof ServerLevel entityLevel)) {
             return false;
         }
-        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(entityLevel);
-        long epoch = caches.cacheEpoch.get();
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevelOrNull(entityLevel);
         CompiledNamedPredicate entry;
-        if (filter.cachedOwner == caches && filter.cachedEpoch == epoch
-                && filter.cachedEntry instanceof CompiledNamedPredicate cached) {
-            entry = cached;
-        } else {
-            entry = caches.selectorPredicates.get(filter.predId());
-            if (entry == null) {
-                entry = caches.selectorPredicates.computeIfAbsent(filter.predId(),
-                        id -> compileNamedPredicateForSelector(entityLevel, id));
+        long epoch;
+        if (caches != null) {
+            epoch = caches.reloadEpoch.get();
+            if (filter.cachedOwner == caches && filter.cachedEpoch == epoch
+                    && filter.cachedEntry instanceof CompiledNamedPredicate cached) {
+                entry = cached;
+            } else {
+                entry = caches.selectorPredicates.get(filter.predId());
+                if (entry == null) {
+                    entry = caches.selectorPredicates.computeIfAbsent(filter.predId(),
+                            id -> compileNamedPredicateForSelector(entityLevel, id));
+                }
+                filter.cachedOwner = caches;
+                filter.cachedEntry = entry;
+                filter.cachedEpoch = epoch;
             }
-            filter.cachedOwner = caches;
-            filter.cachedEntry = entry;
-            filter.cachedEpoch = epoch;
+        } else {
+            epoch = Long.MIN_VALUE;
+            entry = compileNamedPredicateForSelector(entityLevel, filter.predId());
         }
         if (entry == null || entry.state() == NamedPredState.MISSING) {
             return false;
         }
-        if (entry.state() == NamedPredState.COMPILED && entry.loadedClass() != null) {
-            JitExecState st = TL_PRED_STATE.get();
+        if (entry.state() == NamedPredState.COMPILED && entry.exactHandle() != null) {
+            SelectorPredThreadSlot tlSlot = TL_PRED_STATE.get();
+            JitExecState st = tlSlot.state;
+            MinecraftServer srv = entityLevel.getServer();
+            int tick = srv != null ? srv.getTickCount() : Integer.MIN_VALUE;
+            if (srv == null || tlSlot.depth > 0 || tlSlot.lastTick != tick
+                    || tlSlot.lastReloadEpoch != epoch
+                    || st.cachedChunkLevel != entityLevel) {
+                st.invalidateBlockCache();
+                tlSlot.lastTick = tick;
+                tlSlot.lastReloadEpoch = epoch;
+            }
+            tlSlot.depth++;
             try {
-                MethodHandle mh = entry.loadedClass().entryHandle();
-                boolean res = (boolean) mh.invoke(st, entityLevel, entity,
+                MethodHandle mh = entry.exactHandle();
+                boolean res = (boolean) mh.invokeExact(st, entityLevel, entity,
                         entity.getX(), entity.getY(), entity.getZ());
                 SELECTOR_COMPILED_HITS.incrementAndGet();
                 return filter.negated() != res;
@@ -197,7 +259,17 @@ public final class PredicateRuntimeBridge {
             } catch (Throwable t) {
                 // Fall through to Vanilla safety net
             } finally {
-                st.scrub();
+                tlSlot.depth--;
+                if (tlSlot.depth <= 0) {
+                    tlSlot.depth = 0;
+                    if (srv != null) {
+                        st.scrubPredicateKeepingBlockCache();
+                    } else {
+                        st.scrub();
+                    }
+                } else {
+                    st.invalidateBlockCache();
+                }
             }
         }
         LootItemCondition cond = entry.vanillaCondition();
@@ -217,7 +289,7 @@ public final class PredicateRuntimeBridge {
     private static CompiledNamedPredicate compileNamedPredicateForSelector(ServerLevel level, ResourceId predId) {
         Optional<Holder.Reference<LootItemCondition>> holderOpt = lookupNamedPredicate(level, predId);
         if (holderOpt.isEmpty()) {
-            return new CompiledNamedPredicate(NamedPredState.MISSING, null, null);
+            return new CompiledNamedPredicate(NamedPredState.MISSING, null, null, null);
         }
         LootItemCondition vanillaCond = holderOpt.get().value();
         try {
@@ -226,7 +298,7 @@ public final class PredicateRuntimeBridge {
             DataResult<JsonElement> encoded = LootItemCondition.DIRECT_CODEC.encodeStart(ops, vanillaCond);
             JsonElement rootJson = encoded.result().orElse(null);
             if (rootJson == null) {
-                return new CompiledNamedPredicate(NamedPredState.VANILLA_FALLBACK, null, vanillaCond);
+                return new CompiledNamedPredicate(NamedPredState.VANILLA_FALLBACK, null, null, vanillaCond);
             }
 
             Function<ResourceId, JsonPredicateLowerer.ResolvedPredicate> resolver = id -> {
@@ -242,15 +314,19 @@ public final class PredicateRuntimeBridge {
                     resolver, objKinds, PredicateLowerer.ContextMode.COMMAND, unpacker::decodeResidualPredicate);
             PredicateLowerer.LowerResult lr = JsonPredicateLowerer.DEFAULT.lower(rootJson, vanillaCond, predId, opts);
             if (lr.nativeLeafCount() == 0 && !lr.fullyNative()) {
-                return new CompiledNamedPredicate(NamedPredState.VANILLA_FALLBACK, null, vanillaCond);
+                return new CompiledNamedPredicate(NamedPredState.VANILLA_FALLBACK, null, null, vanillaCond);
             }
-            HiddenClassLoader.LoadedClass loaded = PRED_COMPILER.compileAndLoad(predId.toString(), lr.expr());
-            return new CompiledNamedPredicate(NamedPredState.COMPILED, loaded, vanillaCond);
+            ServerRuntimeCaches caches = mgr != null ? mgr.caches() : ServerRuntimeCaches.forLevel(level);
+            HiddenClassLoader.LoadedClass loaded = PRED_COMPILER.compileAndLoad(
+                    predId.toString(), lr.expr(), null,
+                    entry -> linkPredicateConstPoolEntry(caches, entry));
+            MethodHandle exact = loaded.entryHandle().asType(EXACT_PREDICATE_TYPE);
+            return new CompiledNamedPredicate(NamedPredState.COMPILED, loaded, exact, vanillaCond);
         } catch (VirtualMachineError vme) {
             throw vme;
         } catch (Throwable t) {
             ServerJitManager.LOGGER.debug("Selector predicate {} falling back to Vanilla: {}", predId, t.toString());
-            return new CompiledNamedPredicate(NamedPredState.VANILLA_FALLBACK, null, vanillaCond);
+            return new CompiledNamedPredicate(NamedPredState.VANILLA_FALLBACK, null, null, vanillaCond);
         }
     }
 
@@ -357,19 +433,105 @@ public final class PredicateRuntimeBridge {
         return false;
     }
 
-    record ResolvedBlockSet(
-            boolean matchAnyBlock,
-            Set<Block> blocks,
-            List<TagKey<Block>> tags,
-            Map<String, String> stateProps
+    private record BlockPropBinding(
+            Block block,
+            Property<?>[] props,
+            Object[] values,
+            boolean impossible
     ) {}
 
+    static final class ResolvedBlockSet {
+        final boolean matchAnyBlock;
+        final Block singleBlock;
+        final Set<Block> blocks;
+        final List<TagKey<Block>> tags;
+        final Map<String, String> stateProps;
+        final Property<?>[] preParsedProps;
+        final Object[] preParsedValues;
+        final boolean impossibleProps;
+        final String[] dynPropNames;
+        final String[] dynPropValues;
+        volatile BlockPropBinding lastPropBinding;
+
+        ResolvedBlockSet(
+                boolean matchAnyBlock,
+                Set<Block> blocks,
+                List<TagKey<Block>> tags,
+                Map<String, String> stateProps
+        ) {
+            this.matchAnyBlock = matchAnyBlock;
+            this.blocks = blocks;
+            this.tags = tags;
+            this.stateProps = stateProps == null ? Map.of() : stateProps;
+            this.singleBlock = (!matchAnyBlock && blocks.size() == 1 && tags.isEmpty())
+                    ? blocks.iterator().next()
+                    : null;
+            if (this.stateProps.isEmpty()) {
+                this.preParsedProps = null;
+                this.preParsedValues = null;
+                this.impossibleProps = false;
+                this.dynPropNames = null;
+                this.dynPropValues = null;
+            } else if (this.singleBlock != null) {
+                int n = this.stateProps.size();
+                Property<?>[] props = new Property<?>[n];
+                Object[] vals = new Object[n];
+                boolean impossible = false;
+                int i = 0;
+                var stateDef = this.singleBlock.getStateDefinition();
+                for (Map.Entry<String, String> e : this.stateProps.entrySet()) {
+                    Property<?> prop = stateDef.getProperty(e.getKey());
+                    if (prop == null) {
+                        impossible = true;
+                        break;
+                    }
+                    Optional<?> parsed = prop.getValue(e.getValue());
+                    if (parsed.isEmpty()) {
+                        impossible = true;
+                        break;
+                    }
+                    props[i] = prop;
+                    vals[i] = parsed.get();
+                    i++;
+                }
+                this.preParsedProps = impossible ? null : props;
+                this.preParsedValues = impossible ? null : vals;
+                this.impossibleProps = impossible;
+                this.dynPropNames = null;
+                this.dynPropValues = null;
+            } else {
+                int n = this.stateProps.size();
+                String[] names = new String[n];
+                String[] vals = new String[n];
+                int i = 0;
+                for (Map.Entry<String, String> e : this.stateProps.entrySet()) {
+                    names[i] = e.getKey();
+                    vals[i] = e.getValue();
+                    i++;
+                }
+                this.preParsedProps = null;
+                this.preParsedValues = null;
+                this.impossibleProps = false;
+                this.dynPropNames = names;
+                this.dynPropValues = vals;
+            }
+        }
+
+        boolean matchAnyBlock() { return matchAnyBlock; }
+        Set<Block> blocks() { return blocks; }
+        List<TagKey<Block>> tags() { return tags; }
+        Map<String, String> stateProps() { return stateProps; }
+    }
+
     static ResolvedBlockSet resolveBlockSet(PredicateLowerer.BlockSetSpec spec) {
-        return resolveBlockSet(null, spec);
+        return resolveBlockSet(ServerRuntimeCaches.HEADLESS_FALLBACK, spec);
     }
 
     static ResolvedBlockSet resolveBlockSet(@Nullable ServerLevel level, PredicateLowerer.BlockSetSpec spec) {
-        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
+        return resolveBlockSet(ServerRuntimeCaches.forLevel(level), spec);
+    }
+
+    static ResolvedBlockSet resolveBlockSet(ServerRuntimeCaches caches, PredicateLowerer.BlockSetSpec spec) {
         ResolvedBlockSet cached = caches.predBlockSets.get(spec);
         if (cached != null) return cached;
         return caches.predBlockSets.computeIfAbsent(spec, s -> {
@@ -392,17 +554,58 @@ public final class PredicateRuntimeBridge {
         });
     }
 
+    private static BlockPropBinding bindBlockProperties(Block block, String[] names, String[] valStrs) {
+        var stateDef = block.getStateDefinition();
+        int n = names.length;
+        Property<?>[] props = new Property<?>[n];
+        Object[] vals = new Object[n];
+        for (int i = 0; i < n; i++) {
+            Property<?> prop = stateDef.getProperty(names[i]);
+            if (prop == null) {
+                return new BlockPropBinding(block, null, null, true);
+            }
+            Optional<?> parsed = prop.getValue(valStrs[i]);
+            if (parsed.isEmpty()) {
+                return new BlockPropBinding(block, null, null, true);
+            }
+            props[i] = prop;
+            vals[i] = parsed.get();
+        }
+        return new BlockPropBinding(block, props, vals, false);
+    }
+
     public static boolean predBlockMatches(
             JitExecState state, ServerLevel level, double x, double y, double z, Object specObj
     ) {
         if (level == null) return false;
         BlockState bs = BlockRuntimeOps.getBlockStateCached(state, level, Mth.floor(x), Mth.floor(y), Mth.floor(z));
         if (bs == null) return false;
-        ResolvedBlockSet rbs = resolveBlockSet(level, (PredicateLowerer.BlockSetSpec) specObj);
-        if (!rbs.matchAnyBlock()) {
-            boolean matched = rbs.blocks().contains(bs.getBlock());
+        ResolvedBlockSet rbs = (specObj instanceof ResolvedBlockSet linked)
+                ? linked
+                : resolveBlockSet(ServerRuntimeCaches.forState(state, level), (PredicateLowerer.BlockSetSpec) specObj);
+        return matchesResolvedBlockSet(bs, rbs);
+    }
+
+    static boolean matchesResolvedBlockSet(BlockState bs, ResolvedBlockSet rbs) {
+        if (rbs.singleBlock != null) {
+            if (bs.getBlock() != rbs.singleBlock) return false;
+            if (rbs.impossibleProps) return false;
+            Property<?>[] props = rbs.preParsedProps;
+            if (props != null) {
+                Object[] expected = rbs.preParsedValues;
+                for (int i = 0; i < props.length; i++) {
+                    Object actual = bs.getValue(props[i]);
+                    if (actual != expected[i] && !expected[i].equals(actual)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        if (!rbs.matchAnyBlock) {
+            boolean matched = rbs.blocks.contains(bs.getBlock());
             if (!matched) {
-                List<TagKey<Block>> tags = rbs.tags();
+                List<TagKey<Block>> tags = rbs.tags;
                 for (int i = 0; i < tags.size(); i++) {
                     if (bs.is(tags.get(i))) {
                         matched = true;
@@ -412,12 +615,20 @@ public final class PredicateRuntimeBridge {
             }
             if (!matched) return false;
         }
-        if (!rbs.stateProps().isEmpty()) {
-            for (var e : rbs.stateProps().entrySet()) {
-                Property<?> prop = bs.getBlock().getStateDefinition().getProperty(e.getKey());
-                if (prop == null) return false;
-                Optional<?> parsed = prop.getValue(e.getValue());
-                if (parsed.isEmpty() || !Objects.equals(bs.getValue(prop), parsed.get())) {
+        String[] names = rbs.dynPropNames;
+        if (names != null) {
+            Block blk = bs.getBlock();
+            BlockPropBinding binding = rbs.lastPropBinding;
+            if (binding == null || binding.block != blk) {
+                binding = bindBlockProperties(blk, names, rbs.dynPropValues);
+                rbs.lastPropBinding = binding;
+            }
+            if (binding.impossible) return false;
+            Property<?>[] props = binding.props;
+            Object[] expected = binding.values;
+            for (int i = 0; i < props.length; i++) {
+                Object actual = bs.getValue(props[i]);
+                if (actual != expected[i] && !expected[i].equals(actual)) {
                     return false;
                 }
             }
@@ -460,12 +671,12 @@ public final class PredicateRuntimeBridge {
     // =========================================================================
 
     record ResolvedEntityTypeSet(
+            @Nullable EntityType<?> singleType,
             Set<EntityType<?>> types,
             List<TagKey<EntityType<?>>> tags
     ) {}
 
-    private static ResolvedEntityTypeSet resolveEntityTypeSet(ServerLevel level, PredicateLowerer.EntityTypeSpec spec) {
-        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
+    static ResolvedEntityTypeSet resolveEntityTypeSet(ServerRuntimeCaches caches, PredicateLowerer.EntityTypeSpec spec) {
         ResolvedEntityTypeSet cached = caches.predEntityTypeSets.get(spec);
         if (cached != null) return cached;
         return caches.predEntityTypeSets.computeIfAbsent(spec, s -> {
@@ -479,14 +690,24 @@ public final class PredicateRuntimeBridge {
                 var id = McIds.tryParse(tag);
                 if (id != null) tags.add(TagKey.create(Registries.ENTITY_TYPE, id));
             }
-            return new ResolvedEntityTypeSet(Set.copyOf(types), List.copyOf(tags));
+            Set<EntityType<?>> immutableTypes = Set.copyOf(types);
+            List<TagKey<EntityType<?>>> immutableTags = List.copyOf(tags);
+            EntityType<?> single = (immutableTypes.size() == 1 && immutableTags.isEmpty())
+                    ? immutableTypes.iterator().next()
+                    : null;
+            return new ResolvedEntityTypeSet(single, immutableTypes, immutableTags);
         });
     }
 
     public static boolean predEntityType(ServerLevel level, Entity exec, Object specObj) {
         if (exec == null) return false;
-        ResolvedEntityTypeSet set = resolveEntityTypeSet(level, (PredicateLowerer.EntityTypeSpec) specObj);
+        ResolvedEntityTypeSet set = (specObj instanceof ResolvedEntityTypeSet linked)
+                ? linked
+                : resolveEntityTypeSet(ServerRuntimeCaches.forLevel(level), (PredicateLowerer.EntityTypeSpec) specObj);
         EntityType<?> actual = exec.getType();
+        if (set.singleType() != null) {
+            return actual == set.singleType();
+        }
         if (set.types().contains(actual)) return true;
         List<TagKey<EntityType<?>>> tags = set.tags();
         for (int i = 0; i < tags.size(); i++) {

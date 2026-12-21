@@ -1126,6 +1126,40 @@ public class TieredCallSiteRuntimeTest {
     }
 
     @Test
+    void invalidateAssumptionWithZeroCompiledFunctionsInvalidatesSwitchPointWithoutBumpingDeopts() {
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("s")
+                .function("demo:fn", "scoreboard players set #x s 1\n")
+                .build();
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+                .tier1Threshold(10)
+                .build();
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(pack),
+                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, ma) -> {})) {
+            assertEquals(0, rt.compiledCount());
+            SwitchPoint sp0 = rt.currentSwitchPoint();
+            long gen0 = rt.reloadGeneration();
+
+            // Startup scoreboard load before any function compiles: MUST still invalidate SwitchPoint & advance gen,
+            // while keeping deopts == 0!
+            rt.invalidateAssumption("scoreboard_loaded");
+            assertTrue(sp0.hasBeenInvalidated(), "SwitchPoint must still be invalidated on assumption reset");
+            assertTrue(rt.reloadGeneration() > gen0, "Generation must advance on assumption reset");
+            assertEquals(0, rt.assumptionInvalidationCount(),
+                    "invalidateAssumption with 0 compiled functions MUST NOT inflate deopts counter");
+
+            // Once a function IS compiled, invalidateAssumption MUST increment deopts to 1!
+            rt.compileNow(ResourceId.parse("demo:fn"), false);
+            assertEquals(1, rt.compiledCount());
+            rt.invalidateAssumption("scoreboard_objective_changed");
+            assertEquals(0, rt.compiledCount());
+            assertEquals(1, rt.assumptionInvalidationCount(),
+                    "invalidateAssumption with compiled functions MUST increment deopts counter");
+        }
+    }
+
+    @Test
     void requestAsyncCompileSubmitsNonBlockingBackgroundCompilation() throws Exception {
         IrPack pack = new McFunctionParser.PackSourceBuilder()
                 .dummyObjective("s")
@@ -1234,6 +1268,118 @@ public class TieredCallSiteRuntimeTest {
             ExecOutcome outcome = rt.tryExecute(pingId, st, w, null, 0, 64, 0, 0, 0, 0);
             assertEquals(ExecOutcome.MID_EXEC_FAILED, outcome);
             assertEquals(1, st.callDepth, "tryExecuteInternal finally block MUST restore saved callDepth on throw!");
+        }
+    }
+
+    @Test
+    void boundedIdentityCacheNeverCallsHashCodeOrEqualsAndBoundsCapacity() {
+        final class NoHashOrEqualsKey {
+            final int id;
+            NoHashOrEqualsKey(int id) { this.id = id; }
+            @Override public int hashCode() { throw new AssertionError("BoundedIdentityCache must NEVER call key.hashCode()"); }
+            @Override public boolean equals(Object o) { throw new AssertionError("BoundedIdentityCache must NEVER call key.equals()"); }
+        }
+
+        BoundedIdentityCache<NoHashOrEqualsKey, String> cache = new BoundedIdentityCache<>(4);
+        assertTrue(cache.isEmpty());
+        assertEquals(4, cache.maxCapacity());
+
+        NoHashOrEqualsKey k1 = new NoHashOrEqualsKey(1);
+        NoHashOrEqualsKey k1Dup = new NoHashOrEqualsKey(1);
+        NoHashOrEqualsKey k2 = new NoHashOrEqualsKey(2);
+        NoHashOrEqualsKey k3 = new NoHashOrEqualsKey(3);
+        NoHashOrEqualsKey k4 = new NoHashOrEqualsKey(4);
+        NoHashOrEqualsKey k5 = new NoHashOrEqualsKey(5);
+
+        assertNull(cache.get(k1));
+        assertNull(cache.put(k1, "v1"));
+        assertEquals("v1", cache.get(k1));
+        assertNull(cache.get(k1Dup), "Distinct instance must miss identity cache");
+
+        assertEquals("v2", cache.computeIfAbsent(k2, k -> "v2"));
+        assertEquals(0L, cache.rotations());
+
+        // 3rd unique key rotates generation 0 -> previous; all 3 remain readable
+        assertNull(cache.put(k3, "v3"));
+        assertEquals(1L, cache.rotations());
+        assertEquals("v1", cache.get(k1));
+        assertEquals("v2", cache.get(k2));
+        assertEquals("v3", cache.get(k3));
+        assertEquals(3, cache.size());
+
+        // 4th and 5th rotate again, dropping oldest generation (k1, k2)
+        assertEquals("v4", cache.computeIfAbsent(k4, k -> "v4"));
+        assertEquals("v5", cache.computeIfAbsent(k5, k -> "v5"));
+        assertTrue(cache.size() <= cache.maxCapacity());
+        assertNull(cache.get(k1), "Oldest generation must be evicted on rotation");
+        assertEquals("v3", cache.get(k3));
+        assertEquals("v4", cache.get(k4));
+        assertEquals("v5", cache.get(k5));
+
+        // Update + remove + re-insert
+        assertEquals("v3", cache.put(k3, "v3_updated"));
+        assertEquals("v3_updated", cache.get(k3));
+        assertEquals("v3_updated", cache.remove(k3));
+        assertNull(cache.get(k3));
+        assertNull(cache.put(k3, "v3_again"));
+        assertEquals("v3_again", cache.get(k3));
+
+        // Clear releases everything
+        cache.clear();
+        assertTrue(cache.isEmpty());
+        assertEquals(0, cache.size());
+        assertNull(cache.get(k5));
+
+        // Larger cache exercises table growth + lookups across 100 distinct keys
+        BoundedIdentityCache<NoHashOrEqualsKey, Integer> big = new BoundedIdentityCache<>(256);
+        List<NoHashOrEqualsKey> keys = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            NoHashOrEqualsKey k = new NoHashOrEqualsKey(i);
+            keys.add(k);
+            big.put(k, i * 7);
+        }
+        for (int i = 0; i < 100; i++) {
+            assertEquals(i * 7, big.get(keys.get(i)));
+        }
+    }
+
+    @Test
+    void compiledSlotDirectExecutionAndReloadInvalidation() {
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("d")
+                .function("demo:direct_slot", """
+                        scoreboard players add #v d 5
+                        return 42
+                        """)
+                .build();
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+                .tier1Threshold(1)
+                .verifyBytecodeOnCompile(true)
+                .build();
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(pack),
+                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, ma) -> {})) {
+            ResourceId fnId = ResourceId.parse("demo:direct_slot");
+            assertNull(rt.getCompiledSlot(fnId, false), "Uncompiled slot must return null");
+
+            rt.compileNow(fnId, false);
+            TieredCallSiteRuntime.FunctionSlot slot = rt.getCompiledSlot(fnId, false);
+            assertNotNull(slot);
+
+            MockWorld w = new MockWorld();
+            JitExecState st = new JitExecState();
+            st.reset(100, 100, false);
+            assertEquals(ExecOutcome.EXECUTED_OK,
+                    rt.tryExecuteCompiledSlot(slot, st, w, null, 0, 64, 0, 0, 0, 0, null, false));
+            assertEquals(5, w.getScore("#v", "d"));
+            assertTrue(st.hasReturned);
+            assertEquals(42, st.returnValue);
+
+            // Reload invalidates old compiled slot immediately
+            rt.reload(LazyFunctionProvider.fromStaticPack(pack));
+            assertNull(rt.getCompiledSlot(fnId, false));
+            assertEquals(ExecOutcome.PRE_EXEC_FALLBACK,
+                    rt.tryExecuteCompiledSlot(slot, st, w, null, 0, 64, 0, 0, 0, 0, null, false));
         }
     }
 }

@@ -240,7 +240,8 @@ class FabricAuditFixesRegressionTest {
         assertSame(OpRegistry.ANNOTATED_OPAQUE_CMD, giveOp.desc());
         assertEquals("give @s minecraft:diamond[max_stack_size=1] 101",
                 ((Expr.Const) giveOp.args().get(0)).value());
-        assertEquals(Boolean.FALSE, ((Expr.Const) giveOp.args().get(1)).value());
+        // P1-07: callback-capable /give can trigger advancement rewards that mutate blocks, so it invalidates block cache
+        assertEquals(Boolean.TRUE, ((Expr.Const) giveOp.args().get(1)).value());
         EffectSummary giveEff = assertInstanceOf(EffectSummary.class, ((Expr.Const) giveOp.args().get(2)).value());
         assertFalse(giveEff.opaqueWorldBarrier());
         assertSame(ScoreEffect.ALL, giveEff.scores());
@@ -1449,31 +1450,36 @@ class FabricAuditFixesRegressionTest {
         //assertFalse(PredicateRuntimeBridge.predPlayerInput(deadExec, com.mcfjit.ir.parser.PredicateLowerer.INPUT_JUMP, com.mcfjit.ir.parser.PredicateLowerer.INPUT_JUMP));
         //? }
 
-        MacroTemplateSlot scoreSlot = new MacroTemplateSlot(
-                "scoreboard players set $(holder) rw_tmp $(val)", List.of("holder", "val"));
+        // Layer-1 parametric scoreboard ops replace the old 32-entry MacroSiteCache string parser
         JitExecState mState = new JitExecState();
         mState.reset(100, 100, false);
         mState.runtimeHost = mgr;
-        CommandDispatchRuntimeOps.invokeMacroTemplateLine(
-                mState, level, scoreSlot, List.of("holder", "val"), new Object[]{"#m1", 42}, List.of("holder", "val"));
+        ScoreSlot rwMacroSlot = new ScoreSlot(new ScoreHolder.MacroHolder("holder"), "rw_tmp", true);
+        ScoreRuntimeOps.scoreOpComplex(
+                mState, level, null, 0, 0, 0,
+                rwMacroSlot, ScoreArithKind.ASSIGN.ordinal(), new Expr.MacroArg("val", ValueType.INT),
+                new Object[]{"#m1", 42}, List.of("holder", "val"));
         assertTrue(mState.lastSuccess);
         assertEquals(42, mState.lastResult);
         assertEquals(42, ScoreRuntimeOps.getNamedScore(level, "#m1", "rw_tmp"));
-        assertEquals(99, mState.remainingQuota);
-        assertNull(scoreSlot.runtimeCache, "ADR-7: MacroTemplateSlot AST node must remain unmutated");
-        assertNotNull(mgr.caches().macroSiteCaches.get(scoreSlot),
-                "Per-callsite macro cache must live in server-scoped bounded LRU");
 
-        CommandDispatchRuntimeOps.invokeMacroTemplateLine(
-                mState, level, scoreSlot, List.of("holder", "val"), new Object[]{"#m1", 42}, List.of("holder", "val"));
-        assertEquals(98, mState.remainingQuota);
+        ScoreSlot dynObjSlot = ScoreSlot.dynamicObjective(new ScoreHolder.MacroHolder("holder"), "obj");
+        ScoreRuntimeOps.scoreOpComplex(
+                mState, level, null, 0, 0, 0,
+                dynObjSlot, ScoreArithKind.ASSIGN.ordinal(), new Expr.Const(99, ValueType.INT),
+                new Object[]{"#m2", "rw_tmp"}, List.of("holder", "obj"));
+        assertTrue(mState.lastSuccess);
+        assertEquals(99, mState.lastResult);
+        assertEquals(99, ScoreRuntimeOps.getNamedScore(level, "#m2", "rw_tmp"));
 
-        MacroTemplateSlot roScoreSlot = new MacroTemplateSlot(
-                "scoreboard players set $(holder) ro_hp $(val)", List.of("holder", "val"));
-        CommandDispatchRuntimeOps.invokeMacroTemplateLine(
-                mState, level, roScoreSlot, List.of("holder", "val"), new Object[]{"#m1", 10}, List.of("holder", "val"));
+        // Read-only criterion objective must still reject writes cleanly
+        ScoreRuntimeOps.scoreOpComplex(
+                mState, level, null, 0, 0, 0,
+                dynObjSlot, ScoreArithKind.ASSIGN.ordinal(), new Expr.Const(10, ValueType.INT),
+                new Object[]{"#m2", "ro_hp"}, List.of("holder", "obj"));
         assertFalse(mState.lastSuccess);
         assertEquals(0, mState.lastResult);
+        assertFalse(ScoreRuntimeOps.hasNamedScore(level, "#m2", "ro_hp"));
 
         CompiledPath p1 = NbtRuntimeOps.parseCompiledPathCached(level, "arr[0].val");
         CompiledPath p2 = NbtRuntimeOps.parseCompiledPathCached(level, "arr[0].val");

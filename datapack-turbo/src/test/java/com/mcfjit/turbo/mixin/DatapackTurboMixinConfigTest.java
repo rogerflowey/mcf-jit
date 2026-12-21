@@ -116,6 +116,21 @@ class DatapackTurboMixinConfigTest {
         }
     }
 
+    @Test
+    void p0_01_mixinPluginContainsZeroMojmapMinecraftClassResourceProbes() throws Exception {
+        String resourcePath = DatapackTurboMixinPlugin.class.getName().replace('.', '/') + ".class";
+        byte[] bytes;
+        try (InputStream in = DatapackTurboMixinPlugin.class.getClassLoader().getResourceAsStream(resourcePath)) {
+            assertNotNull(in, "DatapackTurboMixinPlugin.class must be readable");
+            bytes = in.readAllBytes();
+        }
+        String rawAscii = new String(bytes, StandardCharsets.ISO_8859_1);
+        assertFalse(rawAscii.contains("net/minecraft/"),
+                "DatapackTurboMixinPlugin MUST NOT probe unremapped Mojmap net/minecraft/... paths!");
+        assertFalse(rawAscii.contains("ValueOutput.class"),
+                "DatapackTurboMixinPlugin MUST NOT probe ValueOutput.class!");
+    }
+
     private static boolean hasMixinAnnotation(Class<?> clazz) throws Exception {
         String resourcePath = clazz.getName().replace('.', '/') + ".class";
         try (InputStream in = clazz.getClassLoader().getResourceAsStream(resourcePath)) {

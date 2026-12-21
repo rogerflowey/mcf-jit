@@ -1168,6 +1168,7 @@ final class CfgMethodOutliner {
                     mustDef[b].or(w);
                 }
                 if (inst instanceof LoweredInst.QuotaCheck
+                        || (inst instanceof LoweredInst.CallInst ci && ci.bailoutBlockId() >= 0)
                         || (inst instanceof LoweredInst.IntrinsicInst ii
                         && McfBytecodeCompiler.mayTriggerOpaqueReturn(ii.desc()))) {
                     seenEarlyExit = true;
@@ -1247,7 +1248,8 @@ final class CfgMethodOutliner {
                     r.set(u.ctxDim);
                     if (sc.slot().holder() instanceof ScoreHolder.SelfEntity) {
                         r.set(u.ctxExec);
-                    } else if (sc.slot().holder() instanceof ScoreHolder.Selected) {
+                    } else if (sc.slot().holder() instanceof ScoreHolder.Selected
+                            || sc.slot().holder() instanceof ScoreHolder.MacroHolder) {
                         r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
                     }
                 }
@@ -1296,7 +1298,7 @@ final class CfgMethodOutliner {
                 ScoreSlot slot = (ScoreSlot) ((Expr.Const) ii.args().get(0)).value();
                 int pIdx = u.lf.promotedIndexOf(slot);
                 if (slot.holder() instanceof ScoreHolder.SelfEntity) r.set(u.ctxExec);
-                else if (slot.holder() instanceof ScoreHolder.Selected) {
+                else if (slot.holder() instanceof ScoreHolder.Selected || slot.holder() instanceof ScoreHolder.MacroHolder) {
                     r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
                 }
                 if (pIdx >= 0) {
@@ -1309,7 +1311,7 @@ final class CfgMethodOutliner {
                     ScoreSlot slotB = (ScoreSlot) ((Expr.Const) ii.args().get(1)).value();
                     int pIdxB = u.lf.promotedIndexOf(slotB);
                     if (slotB.holder() instanceof ScoreHolder.SelfEntity) r.set(u.ctxExec);
-                    else if (slotB.holder() instanceof ScoreHolder.Selected) {
+                    else if (slotB.holder() instanceof ScoreHolder.Selected || slotB.holder() instanceof ScoreHolder.MacroHolder) {
                         r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
                     }
                     if (pIdxB >= 0) {
@@ -1373,6 +1375,15 @@ final class CfgMethodOutliner {
         } else if (inst instanceof LoweredInst.CallInst ci) {
             markAllCtx(u, r);
             for (Expr a : ci.args()) collectExprReads(a, u, r);
+            if (ci.target() instanceof Callee.ParamMacro pm && pm.argEntityTarget() != null) {
+                collectEntityRefReads(pm.argEntityTarget(), u, r);
+            } else if (ci.target() instanceof Callee.DynamicMacro dm && dm.argEntityTarget() != null) {
+                collectEntityRefReads(dm.argEntityTarget(), u, r);
+            } else if (ci.target() instanceof Callee.TagMacro tm && tm.argEntityTarget() != null) {
+                collectEntityRefReads(tm.argEntityTarget(), u, r);
+            } else if (ci.target() instanceof Callee.DynamicTarget dt && dt.argEntityTarget() != null) {
+                collectEntityRefReads(dt.argEntityTarget(), u, r);
+            }
         } else if (inst instanceof LoweredInst.BranchIfCalleeReturned) {
             r.set(u.lastSuccess); r.set(u.lastResult);
             w.set(u.lastSuccess); w.set(u.lastResult);
@@ -1417,7 +1428,7 @@ final class CfgMethodOutliner {
         } else if (ref instanceof EntityRef.EntityLocal el) {
             int v = u.irLocalVar(el.localIndex());
             if (v >= 0) r.set(v);
-        } else if (ref instanceof EntityRef.SingleSelector) {
+        } else if (ref instanceof EntityRef.SingleSelector || ref instanceof EntityRef.MacroEntity) {
             r.set(u.ctxDim); r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
         }
     }
@@ -1480,7 +1491,8 @@ final class CfgMethodOutliner {
                 r.set(u.ctxDim);
                 if (sc.slot().holder() instanceof ScoreHolder.SelfEntity) {
                     r.set(u.ctxExec);
-                } else if (sc.slot().holder() instanceof ScoreHolder.Selected) {
+                } else if (sc.slot().holder() instanceof ScoreHolder.Selected
+                        || sc.slot().holder() instanceof ScoreHolder.MacroHolder) {
                     r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
                 }
             }
@@ -1639,6 +1651,8 @@ final class CfgMethodOutliner {
             for (LoweredInst inst : lf.blocks().get(b).instructions()) {
                 if (inst instanceof LoweredInst.QuotaCheck qc) {
                     set.add(qc.bailoutBlockId());
+                } else if (inst instanceof LoweredInst.CallInst ci) {
+                    if (ci.bailoutBlockId() >= 0) set.add(ci.bailoutBlockId());
                 } else if (inst instanceof LoweredInst.CondBranch cb) {
                     set.add(cb.trueBlockId());
                     set.add(cb.falseBlockId());
@@ -1917,15 +1931,15 @@ final class CfgMethodOutliner {
         if (inst instanceof LoweredInst.IntrinsicInst ii) {
             int argBytes = 0;
             for (Expr a : ii.args()) argBytes += estimateExprBytes(a);
-            return 48 + argBytes;
+            return 64 + argBytes;
         }
-        if (inst instanceof LoweredInst.StoreCommit) return 36;
-        if (inst instanceof LoweredInst.CondBranch cb) return 30 + estimateExprBytes(cb.cond());
+        if (inst instanceof LoweredInst.StoreCommit) return 42;
+        if (inst instanceof LoweredInst.CondBranch cb) return 32 + estimateExprBytes(cb.cond());
         if (inst instanceof LoweredInst.SwitchInst sw) return 32 + sw.keys().length * 10 + estimateExprBytes(sw.scrutinee());
-        if (inst instanceof LoweredInst.ForkLoopBegin) return 70;
-        if (inst instanceof LoweredInst.ForkLoopNext) return 56;
-        if (inst instanceof LoweredInst.CallInst ci) return 60 + ci.args().size() * 24;
-        if (inst instanceof LoweredInst.ReturnInst ri) return 32 + estimateExprBytes(ri.value());
+        if (inst instanceof LoweredInst.ForkLoopBegin) return 76;
+        if (inst instanceof LoweredInst.ForkLoopNext) return 58;
+        if (inst instanceof LoweredInst.CallInst ci) return 84 + ci.args().size() * 24;
+        if (inst instanceof LoweredInst.ReturnInst ri) return 34 + estimateExprBytes(ri.value());
         return 16;
     }
 

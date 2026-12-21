@@ -244,6 +244,9 @@ public final class ScoreEffect {
     }
 
     public static ScoreEffect readSlot(ScoreSlot slot, IrPack pack) {
+        if (slot.hasDynamicObjective()) {
+            return READ_ALL;
+        }
         if (slot.isDummy(pack)) {
             return new ScoreEffect(Set.of(DummyKey.fromSlot(slot)), Set.of(), false, false, Set.of(), Set.of(), false, false);
         }
@@ -255,6 +258,9 @@ public final class ScoreEffect {
     }
 
     public static ScoreEffect writeSlot(ScoreSlot slot, IrPack pack) {
+        if (slot.hasDynamicObjective()) {
+            return ALL;
+        }
         if (slot.isDummy(pack)) {
             return new ScoreEffect(Set.of(), Set.of(DummyKey.fromSlot(slot)), false, false, Set.of(), Set.of(), false, false);
         }

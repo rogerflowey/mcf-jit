@@ -296,6 +296,99 @@ class EntityIndexScalingTest {
         assertEquals(2000, idx.indexedTagCount());
     }
 
+    @Test
+    void p1_46_sortArbitraryPreservesVanillaTrackingOrderForTypeTagsDynamicTagsAndBoundedAabb() throws Exception {
+        List<TagKey<EntityType<?>>> prevZombie = bindTempTags(etZombie(), List.of(EntityTypeTags.UNDEAD));
+        List<TagKey<EntityType<?>>> prevSkeleton = bindTempTags(etSkeleton(), List.of(EntityTypeTags.UNDEAD));
+        try {
+            StubTurboServer server = alloc(StubTurboServer.class);
+            server.turboCtx = new TurboServerContext();
+            StubIndexedLevel level = alloc(StubIndexedLevel.class);
+            level.stubServer = server;
+            level.entityIndex = new ServerLevelEntityIndex();
+
+            // 1. Interleaved type=#undead tracking order: [z1, s1, z2, s2, z3]
+            Entity z1 = stubEntity(etZombie());
+            Entity s1 = stubEntity(etSkeleton());
+            Entity z2 = stubEntity(etZombie());
+            Entity s2 = stubEntity(etSkeleton());
+            Entity z3 = stubEntity(etZombie());
+            for (Entity e : List.of(z1, s1, z2, s2, z3)) {
+                level.entityIndex.onEntityAdded(e);
+            }
+
+            List<Entity> top3 = new ArrayList<>();
+            assertTrue(EntitySelectorFastPath.tryAddEntities(
+                    top3, level, null, e -> true, ANY_TYPE, List.of(EntityTypeTags.UNDEAD), null, null, 3));
+            assertEquals(List.of(z1, s1, z2), top3,
+                    "type=#tag with limit=3 MUST follow exact Vanilla onTrackingStart order, not IdentityHashMap type-bucket order");
+
+            List<Entity> allUndead = new ArrayList<>();
+            assertTrue(EntitySelectorFastPath.tryAddEntities(
+                    allUndead, level, null, e -> true, ANY_TYPE, List.of(EntityTypeTags.UNDEAD), null, null, Integer.MAX_VALUE));
+            assertEquals(List.of(z1, s1, z2, s2, z3), allUndead,
+                    "Unbounded type=#tag MUST follow exact Vanilla onTrackingStart order");
+
+            // 2. Dynamic tag added to older entity z1 AFTER newer entity s2 already had the tag
+            s2.entityTags().add("dyn");
+            level.entityIndex.onTagAdded(s2, "dyn");
+            z1.entityTags().add("dyn");
+            level.entityIndex.onTagAdded(z1, "dyn");
+
+            List<Entity> dynTop1 = new ArrayList<>();
+            assertTrue(EntitySelectorFastPath.tryAddEntities(
+                    dynTop1, level, null, e -> true, ANY_TYPE, null, "dyn", null, 1));
+            assertEquals(List.of(z1), dynTop1,
+                    "tag= with limit=1 MUST return older tracked entity z1 (Vanilla EntityLookup order), not tag-addition order s2");
+
+            List<Entity> dynAll = new ArrayList<>();
+            assertTrue(EntitySelectorFastPath.tryAddEntities(
+                    dynAll, level, null, e -> true, ANY_TYPE, null, "dyn", null, Integer.MAX_VALUE));
+            assertEquals(List.of(z1, s2), dynAll);
+
+            // 3. Bounded aabb != null (sort=arbitrary with limit < MAX_VALUE):
+            //    - empty bucket -> O(1) short-circuit (true)
+            //    - singleton bucket -> fast path (true)
+            //    - multi-candidate bucket -> spatial fallback (false) to preserve EntitySectionStorage order
+            AABB box = new AABB(-10, -10, -10, 10, 10, 10);
+            List<Entity> emptyOut = new ArrayList<>();
+            assertTrue(EntitySelectorFastPath.tryAddEntities(
+                    emptyOut, level, box, e -> true, ANY_TYPE, null, "missing_tag", null, 1));
+            assertTrue(emptyOut.isEmpty());
+
+            z3.entityTags().add("singleton");
+            level.entityIndex.onTagAdded(z3, "singleton");
+            List<Entity> singleOut = new ArrayList<>();
+            assertTrue(EntitySelectorFastPath.tryAddEntities(
+                    singleOut, level, box, e -> true, ANY_TYPE, null, "singleton", null, 1));
+            assertEquals(List.of(z3), singleOut,
+                    "Singleton tag bucket with bounded aabb must stay on fast path");
+
+            long fallbacksBefore = server.turboCtx.stats().entitySpatialFallbacks();
+            List<Entity> multiTagAabbOut = new ArrayList<>();
+            assertFalse(EntitySelectorFastPath.tryAddEntities(
+                    multiTagAabbOut, level, box, e -> true, ANY_TYPE, null, "dyn", null, 1),
+                    "Multi-candidate tag bucket with bounded aabb MUST fall back to Vanilla EntitySectionStorage order");
+            assertEquals(fallbacksBefore + 1, server.turboCtx.stats().entitySpatialFallbacks());
+
+            List<Entity> multiTypeTagAabbOut = new ArrayList<>();
+            assertFalse(EntitySelectorFastPath.tryAddEntities(
+                    multiTypeTagAabbOut, level, box, e -> true, ANY_TYPE, List.of(EntityTypeTags.UNDEAD), null, null, 2),
+                    "Multi-candidate type=#tag with bounded aabb MUST fall back to Vanilla EntitySectionStorage order");
+            assertEquals(fallbacksBefore + 2, server.turboCtx.stats().entitySpatialFallbacks());
+
+            // 4. Unbounded aabb (limit == Integer.MAX_VALUE, e.g. sort=nearest/furthest/random) stays on fast path!
+            List<Entity> unboundedAabbOut = new ArrayList<>();
+            assertTrue(EntitySelectorFastPath.tryAddEntities(
+                    unboundedAabbOut, level, box, e -> true, ANY_TYPE, null, "dyn", null, Integer.MAX_VALUE),
+                    "Unbounded aabb (sort=nearest/furthest/random) must remain on fast path");
+            assertEquals(List.of(z1, s2), unboundedAabbOut);
+        } finally {
+            bindTempTags(etZombie(), prevZombie);
+            bindTempTags(etSkeleton(), prevSkeleton);
+        }
+    }
+
     static final class StubTurboServer extends DedicatedServer implements TurboServerAccess {
         TurboServerContext turboCtx;
 

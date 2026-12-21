@@ -11,6 +11,7 @@
     "AccessorEntityDataAccessor",
     "AccessorIntRange",
     "AccessorPlayerAdvancements",
+    "AccessorPlayerList",
     "InvokerRecipeCraftedInstance",
     "MixinAdvancementDonePredicate",
     "MixinConditionReference",

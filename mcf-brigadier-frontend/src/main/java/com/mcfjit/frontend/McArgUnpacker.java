@@ -303,4 +303,20 @@ public interface McArgUnpacker {
     default Object permissionCacheKey(Object source) {
         return null;
     }
+
+    /**
+     * Returns a caller-safe instance of a parsed Brigadier argument value for Stage 2 per-binder
+     * caching on {@code ArgBinder.SubTemplateArgBinder}.
+     * <ul>
+     *   <li>Immutable parsed values (e.g. {@code EntitySelector}, {@code NbtPath}, {@code BlockInput},
+     *       {@code ItemInput}, {@code String}, {@code Number}) are returned as-is with zero copy.</li>
+     *   <li>Mutable values (e.g. Minecraft {@code Tag} / {@code CompoundTag}) MUST return a fresh
+     *       defensive {@code copy()} so downstream command mutations can never corrupt cached entries.</li>
+     *   <li>Returning {@code null} marks the parsed object as non-cacheable (caller returns the
+     *       freshly parsed instance without caching it).</li>
+     * </ul>
+     */
+    default Object safeCachedArgValue(Object parsed) {
+        return parsed;
+    }
 }

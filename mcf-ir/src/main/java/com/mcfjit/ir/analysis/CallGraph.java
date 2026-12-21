@@ -67,6 +67,7 @@ public final class CallGraph {
             case Callee.TagMacro tm -> out.addAll(pack.tagTargets(tm.tagId()));
             case Callee.ParamMacro pm -> out.add(pm.target());
             case Callee.DynamicMacro dm -> out.add(dm.target());
+            case Callee.DynamicTarget ignored -> {}
         }
     }
 

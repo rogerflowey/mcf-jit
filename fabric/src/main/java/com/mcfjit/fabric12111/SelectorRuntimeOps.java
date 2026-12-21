@@ -29,9 +29,11 @@ import net.minecraft.world.entity.*;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.entity.EntityTypeTest;
 import net.minecraft.world.phys.AABB;
+import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.PlayerTeam;
 import net.minecraft.world.scores.ReadOnlyScoreInfo;
+import net.minecraft.world.scores.Score;
 
 import java.util.*;
 import java.util.concurrent.ThreadLocalRandom;
@@ -83,12 +85,6 @@ public final class SelectorRuntimeOps {
 
     /** Link-time bound {@link EntityRef.SingleSelector} stored directly in hidden-class {@code classData}. */
     record LinkedSingleSelectorRef(CompiledSelector compiled) {}
-
-    /** Link-time bound {@link com.mcfjit.ir.model.ScoreSlot} with {@link com.mcfjit.ir.model.ScoreHolder.Selected}. */
-    record LinkedScoreSlot(com.mcfjit.ir.model.ScoreSlot slot, CompiledSelector compiled) {}
-
-    /** Link-time bound {@link com.mcfjit.ir.model.Expr.Load} of a selected {@link com.mcfjit.ir.model.StateLoc.Score}. */
-    record LinkedScoreLoad(com.mcfjit.ir.model.Expr.Load expr, com.mcfjit.ir.model.ScoreSlot slot, CompiledSelector compiled) {}
 
     static final class CompiledSelector {
         final SelectorPlan plan;
@@ -356,15 +352,6 @@ public final class SelectorRuntimeOps {
         }
         if (entry instanceof EntityRef.SingleSelector ss) {
             return new LinkedSingleSelectorRef(compileSelector(caches, ss.selector()));
-        }
-        if (entry instanceof com.mcfjit.ir.model.ScoreSlot slot
-                && slot.holder() instanceof com.mcfjit.ir.model.ScoreHolder.Selected sel) {
-            return new LinkedScoreSlot(slot, compileSelector(caches, sel.selector()));
-        }
-        if (entry instanceof com.mcfjit.ir.model.Expr.Load ld
-                && ld.loc() instanceof com.mcfjit.ir.model.StateLoc.Score sc
-                && sc.slot().holder() instanceof com.mcfjit.ir.model.ScoreHolder.Selected sel) {
-            return new LinkedScoreLoad(ld, sc.slot(), compileSelector(caches, sel.selector()));
         }
         return entry;
     }
@@ -2539,23 +2526,45 @@ public final class SelectorRuntimeOps {
             }
         }
 
-        // 7. Scoreboard (using hoisted Objective[]), NBT, and predicate checks (most expensive last)
+        // 7. Scoreboard (using hoisted Objective[] + entity-first PlayerScores fast path), NBT, and predicate checks
         if (cs.scoreFilterObjs.length > 0) {
             ScoreRange[] ranges = cs.scoreFilterRanges;
             if (hoistedObjs != null) {
-                for (int i = 0; i < hoistedObjs.length; i++) {
-                    ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(e, hoistedObjs[i]);
-                    if (info == null || !ranges[i].matches(info.value())) return false;
+                if (sb instanceof TrackableScoreboard tsb) {
+                    TrackablePlayerScores ps = ScoreRuntimeOps.resolveEntityPlayerScores(sb, tsb, e);
+                    if (ps == null) return false;
+                    Reference2ObjectOpenHashMap<Objective, Score> scores = ps.mcfjit$getScores();
+                    for (int i = 0; i < hoistedObjs.length; i++) {
+                        Score s = scores.get(hoistedObjs[i]);
+                        if (s == null || !ranges[i].matches(s.value())) return false;
+                    }
+                } else {
+                    for (int i = 0; i < hoistedObjs.length; i++) {
+                        ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(e, hoistedObjs[i]);
+                        if (info == null || !ranges[i].matches(info.value())) return false;
+                    }
                 }
             } else {
                 ServerScoreboard curSb = sb != null ? sb : (level != null ? level.getScoreboard() : null);
                 if (curSb == null) return false;
                 String[] objs = cs.scoreFilterObjs;
-                for (int i = 0; i < objs.length; i++) {
-                    Objective obj = ScoreRuntimeOps.getObjectiveCached(level, curSb, objs[i]);
-                    if (obj == null) return false;
-                    ReadOnlyScoreInfo info = curSb.getPlayerScoreInfo(e, obj);
-                    if (info == null || !ranges[i].matches(info.value())) return false;
+                if (curSb instanceof TrackableScoreboard tsb) {
+                    TrackablePlayerScores ps = ScoreRuntimeOps.resolveEntityPlayerScores(curSb, tsb, e);
+                    if (ps == null) return false;
+                    Reference2ObjectOpenHashMap<Objective, Score> scores = ps.mcfjit$getScores();
+                    for (int i = 0; i < objs.length; i++) {
+                        Objective obj = ScoreRuntimeOps.getObjectiveCached(level, curSb, objs[i]);
+                        if (obj == null) return false;
+                        Score s = scores.get(obj);
+                        if (s == null || !ranges[i].matches(s.value())) return false;
+                    }
+                } else {
+                    for (int i = 0; i < objs.length; i++) {
+                        Objective obj = ScoreRuntimeOps.getObjectiveCached(level, curSb, objs[i]);
+                        if (obj == null) return false;
+                        ReadOnlyScoreInfo info = curSb.getPlayerScoreInfo(e, obj);
+                        if (info == null || !ranges[i].matches(info.value())) return false;
+                    }
                 }
             }
         }
@@ -3018,7 +3027,7 @@ public final class SelectorRuntimeOps {
     private static String resolveMacroEntityTarget(
             EntityRef.MacroEntity me, Object[] macroArgs, List<String> paramNames
     ) {
-        int idx = paramNames.indexOf(me.paramName());
+        int idx = paramNames != null ? paramNames.indexOf(me.paramName()) : -1;
         if (macroArgs == null || idx < 0 || idx >= macroArgs.length || macroArgs[idx] == null) {
             return null;
         }
@@ -3029,7 +3038,12 @@ public final class SelectorRuntimeOps {
             ServerLevel level, Entity exec, double x, double y, double z, String targetName
     ) {
         if (targetName == null || targetName.isEmpty()) return null;
+        if ("@s".equals(targetName)) return exec;
         if (targetName.startsWith("@")) {
+            for (int i = 0; i < targetName.length(); i++) {
+                char c = targetName.charAt(i);
+                if (c == '\n' || c == '\r' || c == '\0') return null;
+            }
             try {
                 StringReader reader = new StringReader(targetName);
                 EntitySelector es = new EntitySelectorParser(reader, true).parse();
@@ -3050,6 +3064,10 @@ public final class SelectorRuntimeOps {
     ) {
         if (targetName == null || targetName.isEmpty()) return List.of();
         if (targetName.startsWith("@")) {
+            for (int i = 0; i < targetName.length(); i++) {
+                char c = targetName.charAt(i);
+                if (c == '\n' || c == '\r' || c == '\0') return List.of();
+            }
             try {
                 StringReader reader = new StringReader(targetName);
                 EntitySelector es = new EntitySelectorParser(reader, true).parse();
@@ -3067,9 +3085,26 @@ public final class SelectorRuntimeOps {
     }
 
     static Entity findByNameOrUuid(ServerLevel level, String nameOrUuid) {
+        return findByNameOrUuid(level, null, 0.0, 0.0, 0.0, nameOrUuid);
+    }
+
+    static Entity findByNameOrUuid(ServerLevel level, Entity exec, double x, double y, double z, String nameOrUuid) {
         if (nameOrUuid == null || nameOrUuid.isEmpty()) return null;
+        if ("@s".equals(nameOrUuid)) return exec;
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
-        if (nameOrUuid.indexOf('-') > 0) {
+        // Fast path: check uuidParse cache BEFORE scanning control chars.
+        // Any cached present UUID is already validated and cannot contain control chars or whitespace.
+        Optional<UUID> cachedUuid = caches.uuidParse.get(nameOrUuid);
+        if (cachedUuid != null && cachedUuid.isPresent()) {
+            return lookupEntityByUuid(level, cachedUuid.get());
+        }
+        // Fail-closed control-char guard on cache miss or cached Optional.empty()
+        // BEFORE parsing UUID, looking up players, or parsing selectors.
+        for (int i = 0; i < nameOrUuid.length(); i++) {
+            char c = nameOrUuid.charAt(i);
+            if (c == '\n' || c == '\r' || c == '\0') return null;
+        }
+        if (cachedUuid == null && nameOrUuid.indexOf('-') > 0) {
             Optional<UUID> optUuid = caches.uuidParse.computeIfAbsent(nameOrUuid, s -> {
                 try {
                     return Optional.of(UUID.fromString(s));
@@ -3078,23 +3113,38 @@ public final class SelectorRuntimeOps {
                 }
             });
             if (optUuid != null && optUuid.isPresent()) {
-                UUID uuid = optUuid.get();
-                Entity e = level.getEntity(uuid);
-                if (e != null) return e;
-                if (level.getServer() != null) {
-                    for (ServerLevel other : level.getServer().getAllLevels()) {
-                        if (other != level) {
-                            e = other.getEntity(uuid);
-                            if (e != null) return e;
-                        }
-                    }
-                }
-                return null;
+                return lookupEntityByUuid(level, optUuid.get());
             }
         }
-        if (level.getServer() != null && level.getServer().getPlayerList() != null) {
+        if (level != null && level.getServer() != null && level.getServer().getPlayerList() != null) {
             ServerPlayer player = level.getServer().getPlayerList().getPlayerByName(nameOrUuid);
             if (player != null) return player;
+        }
+        if (level != null && nameOrUuid.startsWith("@")) {
+            try {
+                StringReader reader = new StringReader(nameOrUuid);
+                EntitySelector es = new EntitySelectorParser(reader, true).parse();
+                if (reader.canRead()) return null;
+                CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
+                        null, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
+                List<? extends Entity> found = es.findEntities(css);
+                return found.isEmpty() ? null : found.get(0);
+            } catch (Exception ignored) {}
+        }
+        return null;
+    }
+
+    private static Entity lookupEntityByUuid(ServerLevel level, UUID uuid) {
+        if (level == null || uuid == null) return null;
+        Entity e = level.getEntity(uuid);
+        if (e != null) return e;
+        if (level.getServer() != null) {
+            for (ServerLevel other : level.getServer().getAllLevels()) {
+                if (other != level) {
+                    e = other.getEntity(uuid);
+                    if (e != null) return e;
+                }
+            }
         }
         return null;
     }

@@ -21,6 +21,16 @@ import java.util.Map;
  */
 public final class ForEachFusionPass implements IrPass {
 
+    private final boolean strictQuota;
+
+    public ForEachFusionPass() {
+        this(false);
+    }
+
+    public ForEachFusionPass(boolean strictQuota) {
+        this.strictQuota = strictQuota;
+    }
+
     @Override
     public String name() {
         return "ForEachFusion";
@@ -38,6 +48,9 @@ public final class ForEachFusionPass implements IrPass {
 
     @Override
     public IrPack runOnFunction(IrPack pack, ResourceId targetId, AnalysisManager analyses) {
+        if (strictQuota) {
+            return pack;
+        }
         if (targetId != null) {
             IrFunction fn = pack.function(targetId);
             if (fn == null || fn.kind() == FunctionKind.DYNAMIC_MACRO || !containsForEach(fn.body())) {

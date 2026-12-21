@@ -38,7 +38,13 @@ import java.util.Map;
  */
 public final class DatapackTurboCommand {
 
+    public static final String BENCH_ADV_ENABLE_PROP = "datapack_turbo.enableBenchAdv";
+
     private DatapackTurboCommand() {
+    }
+
+    static boolean isBenchAdvEnabled() {
+        return Boolean.getBoolean(BENCH_ADV_ENABLE_PROP);
     }
 
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
@@ -60,6 +66,8 @@ public final class DatapackTurboCommand {
                         .then(Commands.literal("stats").executes(ctx -> stats(ctx.getSource())))
                         .then(Commands.literal("reset_stats").executes(ctx -> resetStats(ctx.getSource())))
                         .then(Commands.literal("bench_adv")
+                                .requires(src -> isBenchAdvEnabled()
+                                        && Commands.hasPermission(new PermissionCheck.Require(Permissions.COMMANDS_OWNER)).test(src))
                                 .executes(ctx -> benchAdv(ctx.getSource(), 1000))
                                 //? if >=26.4 {
                                 .then(Commands.argument("iterations", IntegerArgument.integer(100, 50_000))
@@ -232,6 +240,11 @@ public final class DatapackTurboCommand {
     }
 
     private static int benchAdv(CommandSourceStack src, int iterations) {
+        if (!isBenchAdvEnabled()) {
+            src.sendFailure(Component.literal(
+                    "[dpturbo] bench_adv is disabled. Start JVM with -D" + BENCH_ADV_ENABLE_PROP + "=true to enable."));
+            return 0;
+        }
         String result = AdvancementBenchmarkRunner.run(src.getServer(), iterations);
         src.sendSuccess(() -> Component.literal(result), false);
         return 1;

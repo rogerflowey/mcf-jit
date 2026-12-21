@@ -666,7 +666,19 @@ public final class CfgGvnCsePass {
     private static boolean readsNonSsaState(Expr expr, LoweredFunction fn, IrPack pack) {
         if (expr == null) return false;
         return switch (expr) {
-            case Expr.Const ignored -> false;
+            case Expr.Const c -> {
+                if (c.value() instanceof Expr embedded) yield readsNonSsaState(embedded, fn, pack);
+                if (c.value() instanceof NbtValueExpr nbt) {
+                    EffectSummary ne = com.mcfjit.ir.analysis.EffectAnalyzer.analyzeNbtExpr(nbt, pack);
+                    yield ne.opaqueWorldBarrier()
+                            || ne.readsBlocks()
+                            || ne.storage().readAll() || !ne.storage().reads().isEmpty()
+                            || ne.entities().readTypeMask() != 0L
+                            || ne.entities().readFieldMask() != 0L || ne.entities().readAllTags()
+                            || !ne.entities().readTags().isEmpty();
+                }
+                yield false;
+            }
             case Expr.MacroArg ignored -> false;
             case Expr.Load ld -> LocalSsaForm.varForStateLoc(ld.loc(), fn) == null;
             case Expr.HasState hs -> LocalSsaForm.varForStateLoc(hs.loc(), fn) == null;
@@ -705,7 +717,7 @@ public final class CfgGvnCsePass {
     ) {
         if (expr == null) return null;
         return switch (expr) {
-            case Expr.Const c -> c;
+            case Expr.Const c -> buildConstGvnKey(c, fn, pack, reads, origMaxLocalId);
             case Expr.MacroArg ma -> ma;
             case Expr.Load ld -> {
                 LocalSsaForm.SsaVar v = LocalSsaForm.varForStateLoc(ld.loc(), fn);
@@ -787,6 +799,73 @@ public final class CfgGvnCsePass {
                 yield parts;
             }
         };
+    }
+
+    private static Object buildConstGvnKey(
+            Expr.Const c,
+            LoweredFunction fn,
+            IrPack pack,
+            Map<LocalSsaForm.SsaVar, LocalSsaForm.SsaValue> reads,
+            int origMaxLocalId
+    ) {
+        Object val = c.value();
+        if (val instanceof EntityRef.EntityLocal el) {
+            LocalSsaForm.SsaValue sv = lookupLocalSsa(el.localIndex(), ValueType.ENTITY, reads, origMaxLocalId);
+            return sv == null ? null : List.of("CONST_EL", c, sv);
+        }
+        if (val instanceof Expr embedded) {
+            Object ek = buildGvnKey(embedded, fn, pack, reads, origMaxLocalId);
+            return ek == null ? null : List.of("CONST_EXPR", ek);
+        }
+        if (val instanceof NbtValueExpr nbt) {
+            List<Object> parts = new ArrayList<>(4);
+            parts.add("CONST_NBT");
+            parts.add(c);
+            int fineCtx = com.mcfjit.ir.analysis.ContextLivenessAnalysis.coarseToFineMask(
+                    com.mcfjit.ir.analysis.EffectAnalyzer.analyzeNbtExpr(nbt, pack).ctxReadMask());
+            if (fineCtx != 0) {
+                for (StateLoc.CtxSlot slot : LocalSsaForm.canonicalCtxSlots()) {
+                    if ((fineCtx & com.mcfjit.ir.analysis.ContextLivenessAnalysis.slotBit(slot)) != 0) {
+                        LocalSsaForm.SsaValue sv = reads.get(new LocalSsaForm.SsaVar.CtxVar(slot));
+                        if (sv == null) return null;
+                        parts.add(sv);
+                    }
+                }
+            }
+            boolean[] unkeyable = new boolean[1];
+            IrTraversal.forEachNbtExpr(nbt, node -> {
+                if (unkeyable[0]) return;
+                if (node instanceof NbtValueExpr.FromEntity fe && fe.target() instanceof EntityRef.EntityLocal el) {
+                    LocalSsaForm.SsaValue sv = lookupLocalSsa(el.localIndex(), ValueType.ENTITY, reads, origMaxLocalId);
+                    if (sv == null) unkeyable[0] = true;
+                    else parts.add(sv);
+                } else if (node instanceof NbtValueExpr.StringSlice ss) {
+                    Object sk = buildGvnKey(ss.start(), fn, pack, reads, origMaxLocalId);
+                    Object ek = buildGvnKey(ss.end(), fn, pack, reads, origMaxLocalId);
+                    if (sk == null || ek == null) unkeyable[0] = true;
+                    else {
+                        parts.add(sk);
+                        parts.add(ek);
+                    }
+                }
+            });
+            return unkeyable[0] ? null : parts;
+        }
+        return c;
+    }
+
+    private static LocalSsaForm.SsaValue lookupLocalSsa(
+            int localId,
+            ValueType type,
+            Map<LocalSsaForm.SsaVar, LocalSsaForm.SsaValue> reads,
+            int origMaxLocalId
+    ) {
+        LocalSsaForm.SsaVar.LocalVar lv = new LocalSsaForm.SsaVar.LocalVar(localId, type);
+        LocalSsaForm.SsaValue sv = reads.get(lv);
+        if (sv == null && localId > origMaxLocalId) {
+            return new LocalSsaForm.SsaValue(lv, 1);
+        }
+        return sv;
     }
 
     private static Object keyWithEntitySsa(

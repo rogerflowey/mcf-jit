@@ -8,14 +8,13 @@ import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mcfjit.ir.model.BlockMatcher;
 import com.mcfjit.ir.model.CompiledPath;
-import com.mcfjit.ir.model.MacroTemplateSlot;
 import com.mcfjit.ir.model.NbtValue;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.runtime.BoundedIdentityCache;
 import com.mcfjit.runtime.BoundedReadCache;
-import com.mcfjit.runtime.MacroInlineCache;
 import com.mcfjit.runtime.ScoreSlotTable;
 import com.mcfjit.runtime.TieredCallSiteRuntime;
 import com.mojang.math.Transformation;
@@ -23,6 +22,7 @@ import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.commands.arguments.item.ItemInput;
 import net.minecraft.core.Holder;
+import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerScoreboard;
@@ -69,11 +69,13 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<String, ScoreHolder> scoreHolders = new BoundedReadCache<>(4096);
     final BoundedReadCache<ResourceId, net.minecraft.resources.Identifier> resourceIds = new BoundedReadCache<>(4096);
     final BoundedReadCache<String, Optional<net.minecraft.resources.Identifier>> stringIds = new BoundedReadCache<>(4096);
+    final BoundedReadCache<String, ResourceId> parsedResourceIds = new BoundedReadCache<>(4096);
 
     // Selector & Entity caches
     final BoundedReadCache<String, Optional<UUID>> uuidParse = new BoundedReadCache<>(2048);
     final BoundedReadCache<ResourceId, Optional<EntityType<?>>> entityTypes = new BoundedReadCache<>(512);
     final BoundedReadCache<SelectorPlan, SelectorRuntimeOps.CompiledSelector> selectors = new BoundedReadCache<>(4096);
+    final BoundedIdentityCache<NbtValue, Optional<Transformation>> transformationsByIdentity = new BoundedIdentityCache<>(2048);
     final BoundedReadCache<NbtValue, Optional<Transformation>> transformations = new BoundedReadCache<>(2048);
     final BoundedReadCache<String, Optional<ItemInput>> itemSpecs = new BoundedReadCache<>(2048);
     final BoundedReadCache<String, Predicate<ItemStack>> itemPredicates = new BoundedReadCache<>(2048);
@@ -84,17 +86,16 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<String, Optional<TagKey<Biome>>> biomeTags = new BoundedReadCache<>(512);
     final BoundedReadCache<String, Optional<ResourceKey<Biome>>> biomeKeys = new BoundedReadCache<>(512);
 
-    // NBT Path caches
+    // NBT Path & Literal caches
     final BoundedReadCache<String, NbtPathArgument.NbtPath> nbtPaths = new BoundedReadCache<>(4096);
     final BoundedReadCache<String, CompiledPath> compiledPaths = new BoundedReadCache<>(4096);
+    final BoundedReadCache<NbtValue, Tag> literalNbtTags = new BoundedReadCache<>(2048);
 
     // Command Dispatch & Macro caches
     final BoundedReadCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> opaqueCommands = new BoundedReadCache<>(4096);
     final BoundedReadCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> macroCommands = new BoundedReadCache<>(4096);
-    final BoundedReadCache<String, CommandDispatchRuntimeOps.ParsedDataGetEntity> dataGetEntity = new BoundedReadCache<>(2048);
     final BoundedReadCache<Object, Tier4FusedMacroLine<CommandSourceStack>> packratTier4Lines = new BoundedReadCache<>(512);
     final BoundedReadCache<ResourceId, Optional<Tier4FusedMacroFunction<CommandSourceStack>>> packratTier4Functions = new BoundedReadCache<>(256);
-    final BoundedReadCache<MacroTemplateSlot, MacroInlineCache> macroSiteCaches = new BoundedReadCache<>(2048);
     final BoundedReadCache<VanillaCommandPayload, CommandDispatchRuntimeOps.LinkedVanillaAction> actionMetaCache = new BoundedReadCache<>(2048);
 
     // Reload-scoped Universal Incremental Packrat + ASM Spine engine
@@ -171,7 +172,8 @@ final class ServerRuntimeCaches {
         return HEADLESS_FALLBACK;
     }
 
-    static ServerRuntimeCaches forLevel(@Nullable ServerLevel level) {
+    @Nullable
+    static ServerRuntimeCaches forLevelOrNull(@Nullable ServerLevel level) {
         if (level != null) {
             MinecraftServer server = level.getServer();
             if (server != null) {
@@ -179,7 +181,12 @@ final class ServerRuntimeCaches {
                 if (mgr != null) return mgr.caches();
             }
         }
-        return HEADLESS_FALLBACK;
+        return null;
+    }
+
+    static ServerRuntimeCaches forLevel(@Nullable ServerLevel level) {
+        ServerRuntimeCaches caches = forLevelOrNull(level);
+        return caches != null ? caches : HEADLESS_FALLBACK;
     }
 
     static ServerRuntimeCaches forState(@Nullable JitExecState state, @Nullable ServerLevel level) {
@@ -250,19 +257,18 @@ final class ServerRuntimeCaches {
         itemPredicates.clear();
         opaqueCommands.clear();
         macroCommands.clear();
-        dataGetEntity.clear();
         packratTier4Lines.clear();
         packratTier4Functions.clear();
         synchronized (packratEngineLock) {
             packratEngine = null;
             packratEngineDispatcher = null;
         }
-        macroSiteCaches.clear();
         actionMetaCache.clear();
         clearPredicateCaches();
     }
 
     void clearPredicateCaches() {
+        reloadEpoch.incrementAndGet();
         namedPredicates.clear();
         predBiomeSets.clear();
         predBlockSets.clear();
@@ -279,8 +285,11 @@ final class ServerRuntimeCaches {
         scoreHolders.clear();
         resourceIds.clear();
         stringIds.clear();
+        parsedResourceIds.clear();
         uuidParse.clear();
+        transformationsByIdentity.clear();
         transformations.clear();
+        literalNbtTags.clear();
     }
 
     static void clearHeadlessCaches() {

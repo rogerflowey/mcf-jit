@@ -634,7 +634,7 @@ public final class PredicateLowerer {
         Object predObj = map.get("predicate");
         if (predObj == null) {
             st.nativeLeaves++;
-            return Expr.TRUE;
+            return st.mode == ContextMode.LOOT_CONTEXT ? lootOriginGuard() : Expr.TRUE;
         }
         if (!(predObj instanceof Map<?, ?> predRaw)) {
             return st.fallbackInlineNode(map, namedRoot);
@@ -642,7 +642,7 @@ public final class PredicateLowerer {
         Map<String, Object> predMap = (Map<String, Object>) predRaw;
         if (predMap.isEmpty()) {
             st.nativeLeaves++;
-            return Expr.TRUE;
+            return st.mode == ContextMode.LOOT_CONTEXT ? lootOriginGuard() : Expr.TRUE;
         }
 
         Expr lx = offsetCoord(StateLoc.CTX_X, ox);
@@ -654,6 +654,11 @@ public final class PredicateLowerer {
         Expr nativeExpr = lowerLocationPredicate(predMap, callerLevel, true, lx, ly, lz, residualLoc, st);
 
         if (residualLoc.isEmpty()) {
+            if (st.mode == ContextMode.LOOT_CONTEXT
+                    && !nativeExpr.equals(Expr.FALSE)
+                    && !exprReferencesOrigin(nativeExpr)) {
+                return Expr.and(lootOriginGuard(), nativeExpr);
+            }
             return nativeExpr;
         }
         // If ALL fields ended up in residual, fall back the whole leaf cleanly
@@ -672,6 +677,41 @@ public final class PredicateLowerer {
     private static Expr offsetCoord(StateLoc.Ctx ctxSlot, int offset) {
         Expr base = new Expr.Load(ctxSlot, ValueType.DOUBLE);
         return offset == 0 ? base : Expr.add(base, Expr.Const.ofDouble(offset), ValueType.DOUBLE);
+    }
+
+    /**
+     * Always-true guard referencing {@link StateLoc#CTX_X} so {@code LOOT_CONTEXT} predicates with
+     * empty {@code location_check} / {@code position} / unbounded {@code distance} preserve Vanilla's
+     * mandatory {@code LootContextParams.ORIGIN != null} requirement in {@code exprNeedsOriginNatively}.
+     */
+    private static Expr lootOriginGuard() {
+        Expr x = new Expr.Load(StateLoc.CTX_X, ValueType.DOUBLE);
+        return new Expr.Binary(Expr.BinaryOp.OR,
+                new Expr.Binary(Expr.BinaryOp.EQ, x, x, ValueType.BOOL),
+                Expr.TRUE, ValueType.BOOL);
+    }
+
+    private static boolean exprReferencesOrigin(Expr expr) {
+        if (expr == null) return false;
+        if (expr instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Ctx c) {
+            return c.slot() == StateLoc.CtxSlot.X
+                    || c.slot() == StateLoc.CtxSlot.Y
+                    || c.slot() == StateLoc.CtxSlot.Z;
+        }
+        if (expr instanceof Expr.Query q) {
+            if (q.desc().needsPos()) return true;
+            for (Expr a : q.args()) {
+                if (exprReferencesOrigin(a)) return true;
+            }
+            return false;
+        }
+        if (expr instanceof Expr.Unary u) return exprReferencesOrigin(u.operand());
+        if (expr instanceof Expr.Binary b) return exprReferencesOrigin(b.lhs()) || exprReferencesOrigin(b.rhs());
+        if (expr instanceof Expr.InRange ir) return exprReferencesOrigin(ir.value());
+        if (expr instanceof Expr.Vec3 v) {
+            return exprReferencesOrigin(v.x()) || exprReferencesOrigin(v.y()) || exprReferencesOrigin(v.z());
+        }
+        return false;
     }
 
     @SuppressWarnings("unchecked")
@@ -744,7 +784,7 @@ public final class PredicateLowerer {
                         residualLoc.put(key, val);
                     } else {
                         Expr loaded = useCallerLevel
-                                ? new Expr.Query(OpRegistry.CHUNK_LOADED, List.of(lx, ly, lz))
+                                ? new Expr.Query(OpRegistry.POS_LOADED_IN_BOUNDS, List.of(lx, ly, lz))
                                 : new Expr.Query(OpRegistry.LEVEL_CHUNK_LOADED, List.of(levelExpr, lx, ly, lz));
                         Expr q = new Expr.Query(OpRegistry.PRED_CAN_SEE_SKY, List.of(levelExpr, lx, ly, lz));
                         acc = Expr.and(acc, Expr.and(loaded, want ? q : Expr.not(q)));
@@ -983,6 +1023,9 @@ public final class PredicateLowerer {
                         acc = Expr.FALSE;
                         st.nativeLeaves++;
                     } else if (dpr.alwaysTrue) {
+                        if (st.mode == ContextMode.LOOT_CONTEXT) {
+                            acc = Expr.and(acc, lootOriginGuard());
+                        }
                         st.nativeLeaves++;
                     } else {
                         acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_DISTANCE,
@@ -1559,9 +1602,11 @@ public final class PredicateLowerer {
     }
 
     private static final class JsonSnbtParser {
+        private static final int MAX_DEPTH = 512;
         private final String s;
         private final int len;
         int pos;
+        private int depth;
 
         JsonSnbtParser(String s) {
             this.s = Objects.requireNonNull(s, "input");
@@ -1594,66 +1639,83 @@ public final class PredicateLowerer {
         }
 
         Map<String, Object> parseObject() {
-            expect('{');
-            Map<String, Object> map = new LinkedHashMap<>();
-            skipWs();
-            if (!eof() && peek() == '}') {
-                pos++;
-                return map;
+            if (++depth > MAX_DEPTH) {
+                throw new IllegalArgumentException("JSON/SNBT nesting depth exceeds " + MAX_DEPTH);
             }
-            while (!eof()) {
+            try {
+                expect('{');
+                Map<String, Object> map = new LinkedHashMap<>();
                 skipWs();
-                String key = (peek() == '"' || peek() == '\'') ? parseQuotedString() : parseUnquotedKey();
-                skipWs();
-                expect(':');
-                Object val = parseValue();
-                map.put(key, val);
-                skipWs();
-                if (!eof() && peek() == ',') {
+                if (!eof() && peek() == '}') {
                     pos++;
+                    return map;
+                }
+                while (true) {
                     skipWs();
-                    if (!eof() && peek() == '}') {
+                    if (eof()) throw new IllegalArgumentException("Unterminated object at pos " + pos);
+                    String key = (peek() == '"' || peek() == '\'') ? parseQuotedString() : parseUnquotedKey();
+                    skipWs();
+                    expect(':');
+                    Object val = parseValue();
+                    map.put(key, val);
+                    skipWs();
+                    if (!eof() && peek() == ',') {
                         pos++;
+                        skipWs();
+                        if (!eof() && peek() == '}') {
+                            pos++;
+                            break;
+                        }
+                    } else {
+                        expect('}');
                         break;
                     }
-                } else {
-                    expect('}');
-                    break;
                 }
+                return map;
+            } finally {
+                depth--;
             }
-            return map;
         }
 
         List<Object> parseArray() {
-            expect('[');
-            skipWs();
-            // Skip SNBT typed array prefix `[B;`, `[I;`, `[L;`
-            if (pos + 1 < len && s.charAt(pos + 1) == ';'
-                    && (peek() == 'B' || peek() == 'I' || peek() == 'L')) {
-                pos += 2;
-                skipWs();
+            if (++depth > MAX_DEPTH) {
+                throw new IllegalArgumentException("JSON/SNBT nesting depth exceeds " + MAX_DEPTH);
             }
-            List<Object> list = new ArrayList<>();
-            if (!eof() && peek() == ']') {
-                pos++;
-                return list;
-            }
-            while (!eof()) {
-                list.add(parseValue());
+            try {
+                expect('[');
                 skipWs();
-                if (!eof() && peek() == ',') {
-                    pos++;
+                // Skip SNBT typed array prefix `[B;`, `[I;`, `[L;`
+                if (pos + 1 < len && s.charAt(pos + 1) == ';'
+                        && (peek() == 'B' || peek() == 'I' || peek() == 'L')) {
+                    pos += 2;
                     skipWs();
-                    if (!eof() && peek() == ']') {
+                }
+                List<Object> list = new ArrayList<>();
+                if (!eof() && peek() == ']') {
+                    pos++;
+                    return list;
+                }
+                while (true) {
+                    skipWs();
+                    if (eof()) throw new IllegalArgumentException("Unterminated array at pos " + pos);
+                    list.add(parseValue());
+                    skipWs();
+                    if (!eof() && peek() == ',') {
                         pos++;
+                        skipWs();
+                        if (!eof() && peek() == ']') {
+                            pos++;
+                            break;
+                        }
+                    } else {
+                        expect(']');
                         break;
                     }
-                } else {
-                    expect(']');
-                    break;
                 }
+                return list;
+            } finally {
+                depth--;
             }
-            return list;
         }
 
         String parseQuotedString() {

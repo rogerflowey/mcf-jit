@@ -283,7 +283,10 @@ public final class CfgGraph {
             case LoweredInst.IntrinsicInst ignored -> inst;
             case LoweredInst.StoreCommit ignored -> inst;
             case LoweredInst.SetLastResult ignored -> inst;
-            case LoweredInst.LoopMarkIter ignored -> inst;
+            case LoweredInst.LoopMarkIter lm -> new LoweredInst.LoopMarkIter(
+                    lm.loopId(), lm.isFirstIter(), lm.propagateReturn(),
+                    lm.loopExitBlockId() >= 0 ? remap.applyAsInt(lm.loopExitBlockId()) : -1,
+                    lm.sourceLine());
         };
     }
 
@@ -296,10 +299,34 @@ public final class CfgGraph {
         int n = fn.blocks().size();
         boolean[] keep = new boolean[n];
         int keptCount = 0;
+        Deque<Integer> keepWorklist = new ArrayDeque<>();
         for (int i = 0; i < n; i++) {
             if (cfg.isReachable(i) || i == 0 || i == fn.exitBlockId()) {
                 keep[i] = true;
                 keptCount++;
+                keepWorklist.add(i);
+            }
+        }
+        // Preserve non-propagating loop exit blocks (and their reachable tails) even when the loop's
+        // only exit is an implicit opaque/macro /return without an explicit CFG jump to loopExitBlockId.
+        while (!keepWorklist.isEmpty()) {
+            int b = keepWorklist.poll();
+            for (LoweredInst inst : fn.blocks().get(b).instructions()) {
+                if (inst instanceof LoweredInst.LoopMarkIter lm && !lm.propagateReturn()) {
+                    int exit = lm.loopExitBlockId();
+                    if (exit >= 0 && exit < n && !keep[exit]) {
+                        keep[exit] = true;
+                        keptCount++;
+                        keepWorklist.add(exit);
+                    }
+                }
+            }
+            for (int s : cfg.normalSuccessors(b)) {
+                if (s >= 0 && s < n && !keep[s]) {
+                    keep[s] = true;
+                    keptCount++;
+                    keepWorklist.add(s);
+                }
             }
         }
         if (keptCount == n) return fn;

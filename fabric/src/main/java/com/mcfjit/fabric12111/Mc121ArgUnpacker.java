@@ -55,6 +55,8 @@ import net.minecraft.resources.ResourceKey;
 //? if >=1.21.11 {
 import net.minecraft.server.permissions.LevelBasedPermissionSet;
 import net.minecraft.server.permissions.PermissionSet;
+import net.minecraft.server.permissions.PermissionSetSupplier;
+import net.minecraft.server.permissions.PermissionSetUnion;
 //? }
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.level.block.Block;
@@ -1091,6 +1093,14 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     }
 
     @Override
+    public Object safeCachedArgValue(Object parsed) {
+        if (parsed instanceof Tag t) {
+            return t.copy();
+        }
+        return parsed;
+    }
+
+    @Override
     public String stringifyVanillaTag(Object val) {
         if (val == null) return "";
         if (val instanceof String s) return s;
@@ -1107,27 +1117,31 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         if (val instanceof ShortTag st) return Short.toString(NbtRuntimeOps.tagShort(st));
         if (val instanceof IntTag it) return Integer.toString(NbtRuntimeOps.tagInt(it));
         if (val instanceof LongTag lt) return Long.toString(NbtRuntimeOps.tagLong(lt));
-        if (val instanceof EntityRuntimeOps.LinkedTransformation lt) return lt.raw().asString();
         if (val instanceof NbtValue nv) return nv.asString();
         return String.valueOf(val);
     }
 
     @Override
     public @Nullable Object permissionCacheKey(Object source) {
-        if (!(source instanceof CommandSourceStack css)) {
+        //? if >=1.21.11 {
+        PermissionSet perms;
+        if (source instanceof CommandSourceStack css) {
+            perms = css.permissions();
+        } else if (source instanceof PermissionSetSupplier supplier) {
+            perms = supplier.permissions();
+        } else if (source instanceof PermissionSet ps) {
+            perms = ps;
+        } else {
             return null;
         }
-        //? if >=1.21.11 {
-        PermissionSet perms = css.permissions();
         if (perms == null) {
             return PermissionSet.NO_PERMISSIONS;
         }
-        if (perms instanceof LevelBasedPermissionSet lb
-                && perms == LevelBasedPermissionSet.forLevel(lb.level())) {
-            return lb.level();
-        }
-        return perms;
+        return normalizePermissionKey(perms);
         //? } else {
+        //if (!(source instanceof CommandSourceStack css)) {
+        //    return null;
+        //}
         //int mask = (css.hasPermission(0) ? 1 : 0)
         //        | (css.hasPermission(1) ? 2 : 0)
         //        | (css.hasPermission(2) ? 4 : 0)
@@ -1141,6 +1155,28 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     public Object packNbtValue(NbtValue value) {
         return value != null ? NbtRuntimeOps.irNbtToMcTag(value) : null;
     }
+
+    //? if >=1.21.11 {
+    private static Object normalizePermissionKey(PermissionSet perms) {
+        if (perms == PermissionSet.NO_PERMISSIONS || perms == PermissionSet.ALL_PERMISSIONS) {
+            return perms;
+        }
+        if (perms instanceof LevelBasedPermissionSet lb
+                && perms == LevelBasedPermissionSet.forLevel(lb.level())) {
+            return lb.level();
+        }
+        if (perms instanceof PermissionSetUnion union) {
+            Set<Object> members = new HashSet<>();
+            for (PermissionSet part : union.getPermissions()) {
+                if (part != null) {
+                    members.add(normalizePermissionKey(part));
+                }
+            }
+            return Set.copyOf(members);
+        }
+        return perms;
+    }
+    //? }
 
     // ---- Internal Helpers ----
 

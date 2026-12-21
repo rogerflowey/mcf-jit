@@ -67,10 +67,9 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
     private static final byte KIND_TRIM = 4;
     private static final byte KIND_EQUIPMENT = 5;
     private static final byte KIND_WILDCARD = 6;
+    private static final byte KIND_MULTI_ITEM = 7;
 
     private static volatile @Nullable Field enchantmentsListField;
-
-    private final SharedState shared = new SharedState();
 
     public InventoryChangeTriggerIndex(String name) {
         super(name);
@@ -80,53 +79,32 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
     protected PlayerBucketBase<CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance>> createBucket(
             PlayerAdvancements player
     ) {
-        return new PlayerBucket(shared);
-    }
-
-    @Override
-    public void onAdvancementRevoked(PlayerAdvancements pa, net.minecraft.resources.Identifier advancementId) {
-        PlayerBucket bucket = getBucket(pa);
-        if (bucket != null && bucket.activeMultiItemCount > 0 && !shared.multiItemIds.isEmpty()) {
-            int[] ids = shared.multiItemIds.rawArray();
-            int n = Math.min(shared.multiItemIds.size(), ids.length);
-            for (int i = 0; i < n; i++) {
-                int id = ids[i];
-                if (bucket.activeCriteria.get(id)) {
-                    bucket.markPendingInitialMultiItemScan(id);
-                }
-            }
-        }
+        return new PlayerBucket(resolveSharedState(player, SharedState::new));
     }
 
     @Override
     public void clear() {
         super.clear();
-        shared.clear();
+        clearAllSharedStates();
     }
 
     int staticAnalysisCount() {
-        return shared.registry.staticAnalysisCount();
+        return totalStaticAnalysisCount();
     }
 
     int sharedActiveEntryCount() {
-        return shared.registry.activeEntryCount();
+        return totalSharedActiveEntryCount();
     }
 
-    private void tryResolveSharedPendingTags() {
-        if (!shared.byItem.hasPending()) {
+    private void tryResolveSharedPendingTags(SharedState shared) {
+        if (!shared.hasPending()) {
             return;
         }
         shared.tryResolvePending(
-                boundMultiId -> forEachTrackedBucket((PlayerBucket b) -> {
-                    if (b.activeCriteria.get(boundMultiId)) {
-                        b.markPendingInitialMultiItemScan(boundMultiId);
-                    }
-                }),
                 fallbackMultiId -> forEachTrackedBucket((PlayerBucket b) -> {
-                    if (b.activeCriteria.get(fallbackMultiId)) {
-                        if (b.activeMultiItemCount > 0) b.activeMultiItemCount--;
-                        if (b.pendingInitialMultiItemScan != null) {
-                            b.pendingInitialMultiItemScan.clear(fallbackMultiId);
+                    if (b.shared == shared && b.activeCriteria.get(fallbackMultiId)) {
+                        if (b.activeMultiItemCount > 0) {
+                            b.activeMultiItemCount--;
                         }
                     }
                 })
@@ -155,7 +133,8 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
             return !hasUnindexedVanillaListeners(pa);
         }
 
-        tryResolveSharedPendingTags();
+        SharedState shared = bucket.shared;
+        tryResolveSharedPendingTags(shared);
 
         boolean emptyStack = changedStack.isEmpty();
         int equippedMask = bucket.activeEquipmentGatedCount > 0 ? computeNonEmptyEquipmentMask(player) : 0;
@@ -169,10 +148,6 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
         boolean checkTrim = !emptyStack && !shared.requiresTrim.isEmpty()
                 && changedStack.get(DataComponents.TRIM) != null;
 
-        if (emptyStack && bucket.pendingInitialMultiItemScan != null && !bucket.pendingInitialMultiItemScan.isEmpty()) {
-            bucket.pendingInitialMultiItemScan.clear();
-        }
-
         BitSet active = bucket.activeCriteria;
         Object[] metas = shared.registry.rawMetadata();
         int candidateCount = 0;
@@ -185,10 +160,9 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
         List<CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance>> matched = null;
 
         try {
-            for (int pass = 0; pass < 8; pass++) {
+            for (int pass = 0; pass < 7; pass++) {
                 DenseIdList list;
                 boolean filterEquip = false;
-                boolean skipPending = false;
                 switch (pass) {
                     case 0 -> list = itemSet;
                     case 1 -> list = checkEnch ? shared.requiresEnchantments : null;
@@ -202,20 +176,14 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
                                 : null;
                         filterEquip = true;
                     }
-                    case 7 -> {
-                        list = (emptyStack && bucket.activeMultiItemCount > 0) ? shared.multiItemIds : null;
-                        skipPending = true;
-                    }
                     default -> list = null;
                 }
                 if (list == null || list.isEmpty()) continue;
 
                 int[] ids = list.rawArray();
-                int n = Math.min(list.size(), ids.length);
-                for (int i = 0; i < n; i++) {
+                for (int i = 0, n = ids.length; i < n; i++) {
                     int id = ids[i];
                     if (!active.get(id)) continue;
-                    if (skipPending && shared.byItem.isPending(id)) continue;
                     StaticCriterion sc = (id < metas.length) ? (StaticCriterion) metas[id] : null;
                     if (sc == null) continue;
                     if (filterEquip) {
@@ -224,7 +192,7 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
                     }
                     candidateCount++;
 
-                    if (sc.nonAnySlots && !slotsComputed) {
+                    if (sc.nonAnySlots && !slotsComputed && inventory != null) {
                         int size = inventory.getContainerSize();
                         for (int s = 0; s < size; s++) {
                             ItemStack slotStack = inventory.getItem(s);
@@ -265,41 +233,109 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
                 }
             }
 
-            // Initial multi-item scan on non-empty stack after load / revoke / pending-tag bind
-            if (!emptyStack && bucket.pendingInitialMultiItemScan != null && !bucket.pendingInitialMultiItemScan.isEmpty()) {
-                BitSet initScan = bucket.pendingInitialMultiItemScan;
-                for (int id = initScan.nextSetBit(0); id >= 0; id = initScan.nextSetBit(id + 1)) {
-                    if (!active.get(id)) continue;
-                    if (shared.byItem.isPending(id)) continue;
-                    if (itemSet != null && itemSet.contains(id)) continue;
-                    StaticCriterion sc = (id < metas.length) ? (StaticCriterion) metas[id] : null;
-                    if (sc == null || !sc.isMultiItem) continue;
-                    candidateCount++;
-
-                    InventoryChangeTrigger.TriggerInstance inst = sc.listener.trigger();
-                    if (!inst.matches(inventory, changedStack, full, empty, occupied)) {
-                        continue;
-                    }
-                    if (sc.hasPlayerPredicate) {
-                        if (playerCtx == null) {
-                            playerCtx = EntityPredicate.createContext(player, player);
-                            //? if >=1.21.5 {
-                            prevCache = TriggerEvalCache.open(player.level(), playerCtx);
-                            //? } else {
-                            //prevCache = TriggerEvalCache.open(player.serverLevel(), playerCtx);
-                            //? }
-                        }
-                        Optional<ContextAwarePredicate> playerPred = inst.player();
-                        if (playerPred.isPresent() && !playerPred.get().matches(playerCtx)) {
+            // P1-47: Multi-item AND criteria (items.size() > 1) scan all inventory slots in Vanilla
+            // regardless of changedStack (e.g. armor equipped by dispenser or /item replace while a
+            // container is open, followed by moving an unrelated item). Anchor each multi-item
+            // criterion under its smallest required item set and probe live inventory slots in O(41).
+            if (bucket.activeMultiItemCount > 0) {
+                if (shared.multiItemByAnchorItem.hasPending()) {
+                    int[] pendingIds = shared.multiItemByAnchorItem.rawPending().rawArray();
+                    for (int i = 0, n = pendingIds.length; i < n; i++) {
+                        int id = pendingIds[i];
+                        if (!active.get(id)) continue;
+                        StaticCriterion sc = (id < metas.length) ? (StaticCriterion) metas[id] : null;
+                        if (sc == null || !sc.isMultiItem) continue;
+                        candidateCount++;
+                        InventoryChangeTrigger.TriggerInstance inst = sc.listener.trigger();
+                        if (inventory == null || !inst.matches(inventory, changedStack, full, empty, occupied)) {
                             continue;
                         }
+                        if (sc.hasPlayerPredicate) {
+                            if (playerCtx == null) {
+                                playerCtx = EntityPredicate.createContext(player, player);
+                                //? if >=1.21.5 {
+                                prevCache = TriggerEvalCache.open(player.level(), playerCtx);
+                                //? } else {
+                                //prevCache = TriggerEvalCache.open(player.serverLevel(), playerCtx);
+                                //? }
+                            }
+                            Optional<ContextAwarePredicate> playerPred = inst.player();
+                            if (playerPred.isPresent() && !playerPred.get().matches(playerCtx)) {
+                                continue;
+                            }
+                        }
+                        if (matched == null) {
+                            matched = new ArrayList<>(2);
+                        }
+                        matched.add(sc.listener);
                     }
-                    if (matched == null) {
-                        matched = new ArrayList<>(2);
-                    }
-                    matched.add(sc.listener);
                 }
-                initScan.clear();
+
+                if (inventory != null && shared.multiItemByAnchorItem.hasIndexedKeys()) {
+                    Item firstHitItem = null;
+                    int[] firstHitIds = null;
+                    BitSet seenMultiIds = null;
+                    int invSize = inventory.getContainerSize();
+                    for (int s = 0; s < invSize; s++) {
+                        ItemStack slotStack = inventory.getItem(s);
+                        if (slotStack.isEmpty()) continue;
+                        Item slotItem = slotStack.getItem();
+                        if (slotItem == firstHitItem) continue;
+                        DenseIdList anchorBucket = shared.multiItemByAnchorItem.rawBucket(slotItem);
+                        if (anchorBucket == null) continue;
+                        int[] anchorIds = anchorBucket.rawArray();
+                        if (anchorIds.length == 0) continue;
+
+                        boolean useDedup;
+                        if (firstHitItem == null) {
+                            firstHitItem = slotItem;
+                            firstHitIds = anchorIds;
+                            useDedup = false;
+                        } else {
+                            if (seenMultiIds == null) {
+                                seenMultiIds = new BitSet();
+                                for (int k = 0; k < firstHitIds.length; k++) {
+                                    seenMultiIds.set(firstHitIds[k]);
+                                }
+                            }
+                            useDedup = true;
+                        }
+
+                        for (int i = 0, n = anchorIds.length; i < n; i++) {
+                            int id = anchorIds[i];
+                            if (!active.get(id)) continue;
+                            if (useDedup) {
+                                if (seenMultiIds.get(id)) continue;
+                                seenMultiIds.set(id);
+                            }
+                            StaticCriterion sc = (id < metas.length) ? (StaticCriterion) metas[id] : null;
+                            if (sc == null || !sc.isMultiItem) continue;
+                            candidateCount++;
+                            InventoryChangeTrigger.TriggerInstance inst = sc.listener.trigger();
+                            if (!inst.matches(inventory, changedStack, full, empty, occupied)) {
+                                continue;
+                            }
+                            if (sc.hasPlayerPredicate) {
+                                if (playerCtx == null) {
+                                    playerCtx = EntityPredicate.createContext(player, player);
+                                    //? if >=1.21.5 {
+                                    prevCache = TriggerEvalCache.open(player.level(), playerCtx);
+                                    //? } else {
+                                    //prevCache = TriggerEvalCache.open(player.serverLevel(), playerCtx);
+                                    //? }
+                                }
+                                Optional<ContextAwarePredicate> playerPred = inst.player();
+                                if (playerPred.isPresent() && !playerPred.get().matches(playerCtx)) {
+                                    continue;
+                                }
+                            }
+                            if (matched == null) {
+                                matched = new ArrayList<>(2);
+                            }
+                            matched.add(sc.listener);
+                        }
+                    }
+                }
             }
         } finally {
             if (playerCtx != null) {
@@ -323,88 +359,125 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
             PlayerAdvancements pa,
             ItemStack changedStack
     ) {
+        return candidateListenersFor(pa, null, changedStack);
+    }
+
+    /**
+     * Package-private lookup helper including live {@link Inventory} contents for anchor-indexed
+     * multi-item candidate verification.
+     */
+    List<CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance>> candidateListenersFor(
+            PlayerAdvancements pa,
+            @Nullable Inventory inventory,
+            ItemStack changedStack
+    ) {
         PlayerBucket bucket = getBucket(pa);
         if (bucket == null || bucket.isEmpty()) return List.of();
-        tryResolveSharedPendingTags();
-        return collectCandidatesForTest(bucket, changedStack, 0x3F);
+        tryResolveSharedPendingTags(bucket.shared);
+        return collectCandidatesForTest(bucket, inventory, changedStack, 0x3F);
     }
 
     private List<CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance>> collectCandidatesForTest(
             PlayerBucket bucket,
+            @Nullable Inventory inventory,
             ItemStack changedStack,
             int equippedMask
     ) {
+        SharedState shared = bucket.shared;
         BitSet active = bucket.activeCriteria;
         Object[] metas = shared.registry.rawMetadata();
         DenseIdList pendingSet = shared.byItem.rawPending();
         boolean emptyStack = changedStack.isEmpty();
 
-        if (emptyStack) {
-            if (bucket.pendingInitialMultiItemScan != null && !bucket.pendingInitialMultiItemScan.isEmpty()) {
-                bucket.pendingInitialMultiItemScan.clear();
-            }
-            List<CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance>> out = new ArrayList<>();
-            appendActive(shared.wildcardIds, active, metas, false, 0, false, out);
-            appendActive(pendingSet, active, metas, false, 0, false, out);
-            if (equippedMask != 0 && bucket.activeEquipmentGatedCount > 0) {
-                appendActive(shared.equipmentGatedIds, active, metas, true, equippedMask, false, out);
-            }
-            if (bucket.activeMultiItemCount > 0) {
-                appendActive(shared.multiItemIds, active, metas, false, 0, true, out);
-            }
-            return out;
-        }
-
-        DenseIdList itemSet = shared.byItem.rawBucket(changedStack.getItem());
-        boolean checkEnch = !shared.requiresEnchantments.isEmpty()
-                && !changedStack.getOrDefault(DataComponents.ENCHANTMENTS, ItemEnchantments.EMPTY).isEmpty();
-        boolean checkStoredEnch = !shared.requiresStoredEnchantments.isEmpty()
-                && !changedStack.getOrDefault(DataComponents.STORED_ENCHANTMENTS, ItemEnchantments.EMPTY).isEmpty();
-        boolean checkTrim = !shared.requiresTrim.isEmpty()
-                && changedStack.get(DataComponents.TRIM) != null;
-
         List<CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance>> out = new ArrayList<>();
-        if (itemSet != null) appendActive(itemSet, active, metas, false, 0, false, out);
-        if (checkEnch) appendActive(shared.requiresEnchantments, active, metas, false, 0, false, out);
-        if (checkStoredEnch) appendActive(shared.requiresStoredEnchantments, active, metas, false, 0, false, out);
-        if (checkTrim) appendActive(shared.requiresTrim, active, metas, false, 0, false, out);
-        appendActive(shared.wildcardIds, active, metas, false, 0, false, out);
-        appendActive(pendingSet, active, metas, false, 0, false, out);
-        if (equippedMask != 0 && bucket.activeEquipmentGatedCount > 0) {
-            appendActive(shared.equipmentGatedIds, active, metas, true, equippedMask, false, out);
+        if (!emptyStack) {
+            DenseIdList itemSet = shared.byItem.rawBucket(changedStack.getItem());
+            boolean checkEnch = !shared.requiresEnchantments.isEmpty()
+                    && !changedStack.getOrDefault(DataComponents.ENCHANTMENTS, ItemEnchantments.EMPTY).isEmpty();
+            boolean checkStoredEnch = !shared.requiresStoredEnchantments.isEmpty()
+                    && !changedStack.getOrDefault(DataComponents.STORED_ENCHANTMENTS, ItemEnchantments.EMPTY).isEmpty();
+            boolean checkTrim = !shared.requiresTrim.isEmpty()
+                    && changedStack.get(DataComponents.TRIM) != null;
+            if (itemSet != null) appendActive(shared, itemSet, active, metas, false, 0, false, out);
+            if (checkEnch) appendActive(shared, shared.requiresEnchantments, active, metas, false, 0, false, out);
+            if (checkStoredEnch) appendActive(shared, shared.requiresStoredEnchantments, active, metas, false, 0, false, out);
+            if (checkTrim) appendActive(shared, shared.requiresTrim, active, metas, false, 0, false, out);
         }
-        if (bucket.pendingInitialMultiItemScan != null && !bucket.pendingInitialMultiItemScan.isEmpty()) {
-            BitSet initScan = bucket.pendingInitialMultiItemScan;
-            for (int id = initScan.nextSetBit(0); id >= 0; id = initScan.nextSetBit(id + 1)) {
-                if (!active.get(id)) continue;
-                if (shared.byItem.isPending(id)) continue;
-                if (itemSet != null && itemSet.contains(id)) continue;
-                StaticCriterion sc = (id < metas.length) ? (StaticCriterion) metas[id] : null;
-                if (sc != null && sc.isMultiItem) {
-                    out.add(sc.listener);
-                }
+        appendActive(shared, shared.wildcardIds, active, metas, false, 0, false, out);
+        appendActive(shared, pendingSet, active, metas, false, 0, false, out);
+        if (equippedMask != 0 && bucket.activeEquipmentGatedCount > 0) {
+            appendActive(shared, shared.equipmentGatedIds, active, metas, true, equippedMask, false, out);
+        }
+        if (bucket.activeMultiItemCount > 0) {
+            if (shared.multiItemByAnchorItem.hasPending()) {
+                appendActive(shared, shared.multiItemByAnchorItem.rawPending(), active, metas, false, 0, false, out);
             }
-            initScan.clear();
+            if (inventory != null) {
+                if (shared.multiItemByAnchorItem.hasIndexedKeys()) {
+                    Item firstHitItem = null;
+                    int[] firstHitIds = null;
+                    BitSet seenMultiIds = null;
+                    int invSize = inventory.getContainerSize();
+                    for (int s = 0; s < invSize; s++) {
+                        ItemStack slotStack = inventory.getItem(s);
+                        if (slotStack.isEmpty()) continue;
+                        Item slotItem = slotStack.getItem();
+                        if (slotItem == firstHitItem) continue;
+                        DenseIdList anchorBucket = shared.multiItemByAnchorItem.rawBucket(slotItem);
+                        if (anchorBucket == null) continue;
+                        int[] anchorIds = anchorBucket.rawArray();
+                        if (anchorIds.length == 0) continue;
+                        boolean useDedup;
+                        if (firstHitItem == null) {
+                            firstHitItem = slotItem;
+                            firstHitIds = anchorIds;
+                            useDedup = false;
+                        } else {
+                            if (seenMultiIds == null) {
+                                seenMultiIds = new BitSet();
+                                for (int k = 0; k < firstHitIds.length; k++) {
+                                    seenMultiIds.set(firstHitIds[k]);
+                                }
+                            }
+                            useDedup = true;
+                        }
+                        for (int i = 0; i < anchorIds.length; i++) {
+                            int id = anchorIds[i];
+                            if (!active.get(id)) continue;
+                            if (useDedup) {
+                                if (seenMultiIds.get(id)) continue;
+                                seenMultiIds.set(id);
+                            }
+                            StaticCriterion sc = (id < metas.length) ? (StaticCriterion) metas[id] : null;
+                            if (sc != null && sc.isMultiItem) {
+                                out.add(sc.listener);
+                            }
+                        }
+                    }
+                }
+            } else {
+                appendActive(shared, shared.multiItemIds, active, metas, false, 0, true, out);
+            }
         }
         return out;
     }
 
-    private void appendActive(
+    private static void appendActive(
+            SharedState shared,
             DenseIdList list,
             BitSet active,
             Object[] metas,
             boolean filterEquip,
             int equippedMask,
-            boolean skipPending,
+            boolean skipPendingMulti,
             List<CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance>> out
     ) {
         if (list.isEmpty()) return;
         int[] ids = list.rawArray();
-        int n = Math.min(list.size(), ids.length);
-        for (int i = 0; i < n; i++) {
+        for (int i = 0, n = ids.length; i < n; i++) {
             int id = ids[i];
             if (!active.get(id)) continue;
-            if (skipPending && shared.byItem.isPending(id)) continue;
+            if (skipPendingMulti && shared.multiItemByAnchorItem.isPending(id)) continue;
             StaticCriterion sc = (id < metas.length) ? (StaticCriterion) metas[id] : null;
             if (sc == null) continue;
             if (filterEquip) {
@@ -613,19 +686,34 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
         }
     }
 
-    private static final class SharedState {
+    private static final class SharedState implements ServerSharedState {
         final SharedCriterionRegistry<
                 CriterionKey<InventoryChangeTrigger.TriggerInstance>,
                 CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance>,
                 StaticCriterion> registry = new SharedCriterionRegistry<>();
 
         final SharedHolderSetIndex<Item> byItem = SharedHolderSetIndex.identityKeyed();
+        final SharedHolderSetIndex<Item> multiItemByAnchorItem = SharedHolderSetIndex.identityKeyed();
         final DenseIdList requiresEnchantments = new DenseIdList();
         final DenseIdList requiresStoredEnchantments = new DenseIdList();
         final DenseIdList requiresTrim = new DenseIdList();
         final DenseIdList equipmentGatedIds = new DenseIdList();
         final DenseIdList multiItemIds = new DenseIdList();
         final DenseIdList wildcardIds = new DenseIdList();
+
+        boolean hasPending() {
+            return byItem.hasPending() || multiItemByAnchorItem.hasPending();
+        }
+
+        @Override
+        public int staticAnalysisCount() {
+            return registry.staticAnalysisCount();
+        }
+
+        @Override
+        public int sharedActiveEntryCount() {
+            return registry.activeEntryCount();
+        }
 
         synchronized int lookupId(CriterionKey<InventoryChangeTrigger.TriggerInstance> key) {
             return registry.lookupId(key);
@@ -642,37 +730,37 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
             registry.release(id, this::evictStatic, this::resetEmpty);
         }
 
-        synchronized void tryResolvePending(
-                java.util.function.IntConsumer onMultiBound,
-                java.util.function.IntConsumer onMultiFallback
-        ) {
-            if (!byItem.hasPending()) return;
-            byItem.tryResolvePending(
-                    boundId -> {
-                        StaticCriterion sc = registry.metadata(boundId);
-                        if (sc != null && sc.isMultiItem && onMultiBound != null) {
-                            onMultiBound.accept(boundId);
+        synchronized void tryResolvePending(java.util.function.IntConsumer onMultiFallback) {
+            if (byItem.hasPending()) {
+                byItem.tryResolvePending(fallbackId -> {
+                    StaticCriterion sc = registry.metadata(fallbackId);
+                    if (sc != null) {
+                        sc.kind = KIND_WILDCARD;
+                        wildcardIds.addUnchecked(fallbackId);
+                    }
+                });
+            }
+            if (multiItemByAnchorItem.hasPending()) {
+                multiItemByAnchorItem.tryResolvePending(fallbackId -> {
+                    StaticCriterion sc = registry.metadata(fallbackId);
+                    if (sc != null) {
+                        boolean wasMulti = sc.isMultiItem;
+                        if (wasMulti) {
+                            sc.isMultiItem = false;
+                            multiItemIds.remove(fallbackId);
                         }
-                    },
-                    fallbackId -> {
-                        StaticCriterion sc = registry.metadata(fallbackId);
-                        if (sc != null) {
-                            boolean wasMulti = sc.isMultiItem;
-                            if (wasMulti) {
-                                sc.isMultiItem = false;
-                                multiItemIds.remove(fallbackId);
-                            }
-                            sc.kind = KIND_WILDCARD;
-                            wildcardIds.addUnchecked(fallbackId);
-                            if (wasMulti && onMultiFallback != null) {
-                                onMultiFallback.accept(fallbackId);
-                            }
+                        sc.kind = KIND_WILDCARD;
+                        wildcardIds.addUnchecked(fallbackId);
+                        if (wasMulti && onMultiFallback != null) {
+                            onMultiFallback.accept(fallbackId);
                         }
                     }
-            );
+                });
+            }
         }
 
-        synchronized void clear() {
+        @Override
+        public synchronized void clear() {
             registry.clear();
             resetEmpty();
         }
@@ -720,11 +808,14 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
                 return new StaticCriterion(listener, false, 0, null, kind, false);
             }
 
-            // Multi-item AND (items.size() > 1)
+            // Multi-item AND (items.size() > 1): select the smallest required item set as the
+            // inventory anchor so every matching inventory is guaranteed to contain at least one
+            // anchor item in its 41 slots regardless of changedStack (P1-47).
             if (inst.player().isPresent()) {
                 return new StaticCriterion(listener, false, 0, null, KIND_WILDCARD, false);
             }
-            List<HolderSet<Item>> allSets = new ArrayList<>(items.size());
+            HolderSet<Item> anchor = null;
+            int anchorBoundSize = Integer.MAX_VALUE;
             for (ItemPredicate pred : items) {
                 var count = pred.count();
                 boolean validCount = count.max().isEmpty()
@@ -733,13 +824,24 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
                     return new StaticCriterion(listener, false, 0, null, KIND_WILDCARD, false);
                 }
                 HolderSet<Item> hs = pred.items().get();
-                if (PredicateConstraintExtractor.isHolderSetBound(hs) && hs.size() == 0) {
-                    return new StaticCriterion(listener, false, 0, null, KIND_WILDCARD, false);
+                if (PredicateConstraintExtractor.isHolderSetBound(hs)) {
+                    int sz = hs.size();
+                    if (sz == 0) {
+                        return new StaticCriterion(listener, false, 0, null, KIND_WILDCARD, false);
+                    }
+                    if (sz < anchorBoundSize) {
+                        anchor = hs;
+                        anchorBoundSize = sz;
+                    }
+                } else if (anchor == null) {
+                    anchor = hs;
                 }
-                allSets.add(hs);
+            }
+            if (anchor == null) {
+                return new StaticCriterion(listener, false, 0, null, KIND_WILDCARD, false);
             }
             return new StaticCriterion(
-                    listener, false, 0, multiHolderSetValues(allSets, true), KIND_BY_ITEM, true
+                    listener, false, 0, holderSetValues(anchor), KIND_MULTI_ITEM, true
             );
         }
 
@@ -750,10 +852,17 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
                 case KIND_BY_ITEM -> {
                     var res = byItem.add(id, sc.itemKeySource);
                     if (res == HolderSetBucket.AddResult.FALLBACK_WILDCARD) {
+                        sc.kind = KIND_WILDCARD;
+                        wildcardIds.addUnchecked(id);
+                    }
+                }
+                case KIND_MULTI_ITEM -> {
+                    var res = multiItemByAnchorItem.add(id, sc.itemKeySource);
+                    if (res == HolderSetBucket.AddResult.FALLBACK_WILDCARD) {
                         sc.isMultiItem = false;
                         sc.kind = KIND_WILDCARD;
                         wildcardIds.addUnchecked(id);
-                    } else if (sc.isMultiItem) {
+                    } else {
                         multiItemIds.addUnchecked(id);
                     }
                 }
@@ -773,6 +882,7 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
             }
             switch (sc.kind) {
                 case KIND_BY_ITEM -> byItem.remove(id);
+                case KIND_MULTI_ITEM -> multiItemByAnchorItem.remove(id);
                 case KIND_ENCHANTMENTS -> requiresEnchantments.remove(id);
                 case KIND_STORED_ENCHANTMENTS -> requiresStoredEnchantments.remove(id);
                 case KIND_TRIM -> requiresTrim.remove(id);
@@ -783,6 +893,7 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
 
         private void resetEmpty() {
             byItem.clear();
+            multiItemByAnchorItem.clear();
             requiresEnchantments.clear();
             requiresStoredEnchantments.clear();
             requiresTrim.clear();
@@ -797,21 +908,12 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
 
         private final SharedState shared;
         final BitSet activeCriteria = new BitSet();
-        @Nullable
-        BitSet pendingInitialMultiItemScan;
         int totalCount;
         int activeEquipmentGatedCount;
         int activeMultiItemCount;
 
         PlayerBucket(SharedState shared) {
             this.shared = shared;
-        }
-
-        void markPendingInitialMultiItemScan(int id) {
-            if (pendingInitialMultiItemScan == null) {
-                pendingInitialMultiItemScan = new BitSet();
-            }
-            pendingInitialMultiItemScan.set(id);
         }
 
         @Override
@@ -831,7 +933,6 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
                 }
                 if (sc.isMultiItem) {
                     activeMultiItemCount++;
-                    markPendingInitialMultiItemScan(id);
                 }
             }
             return true;
@@ -846,9 +947,6 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
             StaticCriterion sc = shared.meta(id);
             activeCriteria.clear(id);
             totalCount--;
-            if (pendingInitialMultiItemScan != null) {
-                pendingInitialMultiItemScan.clear(id);
-            }
             if (sc != null) {
                 if (sc.kind == KIND_EQUIPMENT) {
                     activeEquipmentGatedCount--;
@@ -867,7 +965,7 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
         public int indexedCount() {
             int c = 0;
             for (int id = activeCriteria.nextSetBit(0); id >= 0; id = activeCriteria.nextSetBit(id + 1)) {
-                if (shared.byItem.isBound(id)) c++;
+                if (shared.byItem.isBound(id) || shared.multiItemByAnchorItem.isBound(id)) c++;
             }
             return c;
         }
@@ -901,7 +999,7 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
         public int pendingTagCount() {
             int c = 0;
             for (int id = activeCriteria.nextSetBit(0); id >= 0; id = activeCriteria.nextSetBit(id + 1)) {
-                if (shared.byItem.isPending(id)) c++;
+                if (shared.byItem.isPending(id) || shared.multiItemByAnchorItem.isPending(id)) c++;
             }
             return c;
         }
@@ -912,10 +1010,6 @@ public final class InventoryChangeTriggerIndex extends McTriggerIndex<InventoryC
                 shared.release(id);
             }
             activeCriteria.clear();
-            if (pendingInitialMultiItemScan != null) {
-                pendingInitialMultiItemScan.clear();
-                pendingInitialMultiItemScan = null;
-            }
             totalCount = 0;
             activeEquipmentGatedCount = 0;
             activeMultiItemCount = 0;

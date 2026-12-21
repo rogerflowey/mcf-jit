@@ -260,11 +260,18 @@ public final class SelectorPlan {
      * {@code -1L} represents any/wildcard entity type (including unresolved {@code #entity_type_tag}s).
      */
     public long entityTypeMask() {
-        if (entityType != null && !entityTypeNegated) {
-            if (entityType.startsWith("#")) {
+        if (entityType != null) {
+            if (!entityTypeNegated) {
+                if (entityType.startsWith("#")) {
+                    return -1L;
+                }
+                return typeBit(entityType);
+            }
+            // In Vanilla, ANY `type=` filter (including negated `type=!player` / `type=!zombie`) on `@r`
+            // unlocks non-player entity selection instead of restricting `@r` to players!
+            if (base == SelectorBase.RANDOM_PLAYER) {
                 return -1L;
             }
-            return typeBit(entityType);
         }
         if (base == SelectorBase.ALL_PLAYERS || base == SelectorBase.NEAREST_PLAYER || base == SelectorBase.RANDOM_PLAYER) {
             return typeBit("minecraft:player");
@@ -329,6 +336,7 @@ public final class SelectorPlan {
         String argsBody = s.substring(3, s.length() - 1).trim();
         String entityType = null;
         boolean entityTypeNegated = false;
+        boolean seenType = false;
         Set<String> reqTags = new LinkedHashSet<>();
         Set<String> excTags = new LinkedHashSet<>();
         Double minDist = null;
@@ -337,6 +345,7 @@ public final class SelectorPlan {
         SelectorSort sort = defaultSort;
         Map<String, ScoreRange> scores = new LinkedHashMap<>();
         String named = null;
+        boolean seenName = false;
         int extraFlags = 0;
 
         if (!argsBody.isEmpty()) {
@@ -347,12 +356,21 @@ public final class SelectorPlan {
                 String v = entry.substring(eq + 1).trim();
                 switch (k) {
                     case "type" -> {
-                        if (v.startsWith("!")) {
-                            entityTypeNegated = true;
-                            entityType = normalizeEntityType(v.substring(1));
+                        boolean neg = v.startsWith("!");
+                        String norm = normalizeEntityType(neg ? v.substring(1) : v);
+                        if (!seenType) {
+                            seenType = true;
+                            entityTypeNegated = neg;
+                            entityType = norm;
                         } else {
-                            entityTypeNegated = false;
-                            entityType = normalizeEntityType(v);
+                            // Repeated `type=` filters (e.g. `@e[type=!player,type=!armor_stand]`,
+                            // `@e[type=zombie,type=!skeleton]`): mark opaque so single-type fast paths
+                            // never drop additional exclusions; preserve positive type if unique!
+                            extraFlags |= FILTER_OPAQUE;
+                            if (!neg && entityTypeNegated) {
+                                entityTypeNegated = false;
+                                entityType = norm;
+                            }
                         }
                     }
                     case "tag" -> {
@@ -397,7 +415,14 @@ public final class SelectorPlan {
                             }
                         }
                     }
-                    case "name" -> named = v;
+                    case "name" -> {
+                        if (!seenName) {
+                            seenName = true;
+                            named = v;
+                        } else {
+                            extraFlags |= FILTER_OPAQUE;
+                        }
+                    }
                     case "x", "y", "z", "dx", "dy", "dz" -> extraFlags |= FILTER_POS_VOLUME;
                     case "x_rotation", "y_rotation" -> extraFlags |= FILTER_ROTATION;
                     case "gamemode" -> extraFlags |= FILTER_GAMEMODE;

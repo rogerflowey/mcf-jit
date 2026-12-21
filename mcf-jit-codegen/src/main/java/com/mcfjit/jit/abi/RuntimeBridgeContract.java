@@ -165,19 +165,19 @@ public final class RuntimeBridgeContract {
             abi -> "(" + abi.execStateDesc() + abi.levelDesc() + abi.entityDesc()
                     + "DDDLjava/lang/Object;Ljava/lang/String;Z)V");
     public static final MethodSpec ENTITY_DATA_EXISTS = register(BridgeDomain.ENTITY, "entityDataExists",
-            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;Ljava/lang/Object;)Z");
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)Z");
 
     // ---- 4. NBT Domain ----
 
     public static final MethodSpec STORAGE_EXISTS = register(BridgeDomain.NBT, "storageExists",
-            abi -> "(" + abi.levelDesc() + "Ljava/lang/Object;Ljava/lang/Object;)Z");
+            abi -> "(" + abi.levelDesc() + "Ljava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)Z");
     public static final MethodSpec READ_STORAGE_OBJECT = register(BridgeDomain.NBT, "readStorageObject",
             abi -> "(" + abi.levelDesc() + "Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
     public static final MethodSpec EVAL_NBT_TEMPLATE = register(BridgeDomain.NBT, "evalNbtTemplate",
             abi -> "(" + abi.levelDesc() + abi.entityDesc()
                     + "DDDLjava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
     public static final MethodSpec COMMIT_STORE_SINK = register(BridgeDomain.NBT, "commitStoreSink",
-            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;Ljava/lang/Object;DI)V");
+            abi -> "(" + abi.levelDesc() + abi.entityDesc() + "DDDLjava/lang/Object;Ljava/lang/Object;DI[Ljava/lang/Object;Ljava/lang/Object;)V");
 
     // ---- 5. COMMAND Domain ----
 
@@ -199,6 +199,13 @@ public final class RuntimeBridgeContract {
     public static final MethodSpec INVOKE_TAG_MACRO = register(BridgeDomain.COMMAND, "invokeTagMacro",
             abi -> "(" + abi.execStateDesc() + abi.levelDesc()
                     + "Ljava/lang/Object;[Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V");
+    /**
+     * Layer-2 native indirect dynamic function/tag dispatch ({@code Callee.DynamicTarget}):
+     * {@code (JitExecState state, Level level, Object dynamicTargetDesc, Object[] callerArgs, Object callerParamNames) -> void}.
+     */
+    public static final MethodSpec INVOKE_DYNAMIC_FUNCTION_CALL = register(BridgeDomain.COMMAND, "invokeDynamicFunctionCall",
+            abi -> "(" + abi.execStateDesc() + abi.levelDesc()
+                    + "Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/Object;)V");
     public static final MethodSpec INVOKE_ANNOTATED_COMMAND_SLOT = register(BridgeDomain.COMMAND, "invokeAnnotatedCommand",
             abi -> "(" + abi.execStateDesc() + abi.levelDesc() + "Ljava/lang/Object;Z)V");
     public static final MethodSpec INVOKE_OPAQUE = register(BridgeDomain.COMMAND, "invokeOpaque",

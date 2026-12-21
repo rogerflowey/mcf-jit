@@ -662,7 +662,9 @@ public final class McfBytecodeCompiler {
             return exprNeedsMacroArray(sw.scrutinee(), lf, holeTypes);
         }
         if (inst instanceof LoweredInst.CallInst ci) {
-            if (ci.target() instanceof Callee.DynamicMacro || ci.target() instanceof Callee.TagMacro) {
+            if (ci.target() instanceof Callee.DynamicMacro
+                    || ci.target() instanceof Callee.TagMacro
+                    || ci.target() instanceof Callee.DynamicTarget) {
                 return true;
             }
             if (ci.target() instanceof Callee.ParamMacro && ci.macroDesc() != null) {
@@ -746,6 +748,9 @@ public final class McfBytecodeCompiler {
         if (loc instanceof StateLoc.Score sc) {
             return payloadNeedsMacroArray(sc.slot());
         }
+        if (loc instanceof StateLoc.Storage st) {
+            return payloadNeedsMacroArray(st.path());
+        }
         if (loc instanceof StateLoc.EntityField ef) {
             return payloadNeedsMacroArray(ef.entity());
         }
@@ -753,7 +758,10 @@ public final class McfBytecodeCompiler {
             return payloadNeedsMacroArray(et.entity());
         }
         if (loc instanceof StateLoc.EntityPath ep) {
-            return payloadNeedsMacroArray(ep.entity());
+            return payloadNeedsMacroArray(ep.entity()) || payloadNeedsMacroArray(ep.path());
+        }
+        if (loc instanceof StateLoc.BlockPath bp) {
+            return payloadNeedsMacroArray(bp.path());
         }
         return false;
     }
@@ -765,7 +773,6 @@ public final class McfBytecodeCompiler {
                 || payload instanceof Boolean
                 || payload instanceof Enum<?>
                 || payload instanceof ResourceId
-                || payload instanceof CompiledPath
                 || payload instanceof BlockMatcher
                 || payload instanceof NbtValue
                 || payload instanceof DoubleRange
@@ -777,20 +784,29 @@ public final class McfBytecodeCompiler {
                 || payload instanceof ScoreHolder.Named
                 || payload instanceof ScoreHolder.SelfEntity
                 || payload instanceof ScoreHolder.Selected
-                || payload instanceof NbtValueExpr.Literal
-                || payload instanceof NbtValueExpr.FromStorage) {
+                || payload instanceof NbtValueExpr.Literal) {
             return false;
         }
-        if (payload instanceof EntityRef.MacroEntity
+        if (payload instanceof CompiledPath cp) {
+            return cp.hasDynamicSegments();
+        }
+        if (payload instanceof ResourceIdTemplate
+                || payload instanceof EntityRef.MacroEntity
                 || payload instanceof ScoreHolder.MacroHolder
                 || payload instanceof NbtValueExpr.MacroParam) {
             return true;
         }
         if (payload instanceof ScoreSlot ss) {
-            return payloadNeedsMacroArray(ss.holder());
+            return ss.hasDynamicObjective() || payloadNeedsMacroArray(ss.holder());
+        }
+        if (payload instanceof NbtValueExpr.FromStorage fs) {
+            return payloadNeedsMacroArray(fs.path());
         }
         if (payload instanceof NbtValueExpr.FromEntity fe) {
-            return payloadNeedsMacroArray(fe.target());
+            return payloadNeedsMacroArray(fe.target()) || payloadNeedsMacroArray(fe.path());
+        }
+        if (payload instanceof NbtValueExpr.FromBlock fb) {
+            return payloadNeedsMacroArray(fb.path());
         }
         if (payload instanceof NbtValueExpr.MacroTemplateCompound c) {
             for (NbtValueExpr v : c.entries().values()) {
@@ -962,6 +978,7 @@ public final class McfBytecodeCompiler {
         String bucketDesc = methodDesc.substring(0, methodDesc.length() - 2) + "I)Z";
         AnalysisManager syntheticAm = new AnalysisManager();
         List<LoweredFunction> loweredBuckets = new ArrayList<>();
+        List<Set<Integer>> bucketNonPropIds = new ArrayList<>();
         List<int[]> bucketRanges = new ArrayList<>();
         for (int b = 0; b < buckets.size(); b++) {
             List<IrOp.SwitchCase> slice = buckets.get(b);
@@ -985,6 +1002,8 @@ public final class McfBytecodeCompiler {
                 }
             }
             loweredBuckets.add(lf);
+            IrOp.Switch sliceSw = new IrOp.Switch(Expr.ZERO_INT, slice, Region.EMPTY, sw.sourceLine());
+            bucketNonPropIds.add(collectNonPropLoopIds(Region.of(sliceSw)));
             bucketRanges.add(new int[]{slice.get(0).key(), slice.get(slice.size() - 1).key()});
         }
 
@@ -994,7 +1013,7 @@ public final class McfBytecodeCompiler {
             LoweredFunction blf = loweredBuckets.get(i);
             emitLoweredMethod(cw, ACC_PRIVATE | ACC_STATIC, name, bucketDesc, isMacro, blf,
                     sharedPool, resolver, scrutParamLocalId, matchedFlagLocalId, false,
-                    computeNonPropLoopsFromLowered(blf, Set.of()), classState);
+                    computeNonPropLoopsFromLowered(blf, bucketNonPropIds.get(i)), classState);
             bucketNames.add(name);
         }
 
@@ -1004,9 +1023,11 @@ public final class McfBytecodeCompiler {
             List<IrOp> defOps = new ArrayList<>(prologueOps.size() + sw.defaultBody().ops().size());
             defOps.addAll(prologueOps);
             defOps.addAll(sw.defaultBody().ops());
-            LoweredFunction defLf = lowerer.lower(fn.withBody(new Region(defOps)), pack, effects, liveness, snapshots);
+            Region defRegion = new Region(defOps);
+            LoweredFunction defLf = lowerer.lower(fn.withBody(defRegion), pack, effects, liveness, snapshots);
             emitLoweredMethod(cw, ACC_PRIVATE | ACC_STATIC, defaultMethodName, methodDesc, isMacro, defLf,
-                    sharedPool, resolver, -1, -1, false, computeNonPropLoopsFromLowered(defLf, Set.of()), classState);
+                    sharedPool, resolver, -1, -1, false,
+                    computeNonPropLoopsFromLowered(defLf, collectNonPropLoopIds(defRegion)), classState);
         }
 
         Map<Integer, ValueType> dispLocals = new LinkedHashMap<>();
@@ -1254,32 +1275,16 @@ public final class McfBytecodeCompiler {
 
     private static List<LoopStep> partitionLoopBody(List<IrOp> bodyOps) {
         int n = bodyOps.size();
-        // O(total AST) cross-op local data-dependency check:
-        // returns null iff some local id is written in op i and free-used in some distinct op j != i.
-        Map<Integer, Integer> firstFreeUser = new HashMap<>();
+        // O(total AST) local data-dependency check:
+        // Every split loop helper (`loop$seg$*` / `loop$ctrl$*`) initializes all IR locals to 0/null at entry,
+        // so reject splitting if ANY op free-uses a local without defining it first inside that op
+        // (covers cross-op dependencies, same-op loop-carried locals like `L0 = L0 + 1`, and read-only pre-loop locals).
         Set<Integer> scratch = new HashSet<>();
         for (int i = 0; i < n; i++) {
             scratch.clear();
             collectOpFreeUsedLocals(bodyOps.get(i), scratch);
-            for (int lid : scratch) {
-                Integer prev = firstFreeUser.get(lid);
-                if (prev == null) {
-                    firstFreeUser.put(lid, i);
-                } else if (prev != i) {
-                    firstFreeUser.put(lid, -2); // Used by >= 2 distinct ops
-                }
-            }
-        }
-        if (!firstFreeUser.isEmpty()) {
-            for (int i = 0; i < n; i++) {
-                scratch.clear();
-                collectAllWrittenLocals(Region.of(bodyOps.get(i)), scratch);
-                for (int lid : scratch) {
-                    Integer user = firstFreeUser.get(lid);
-                    if (user != null && user != i) {
-                        return null;
-                    }
-                }
+            if (!scratch.isEmpty()) {
+                return null;
             }
         }
 
@@ -1375,7 +1380,8 @@ public final class McfBytecodeCompiler {
                         lowerWithoutLayer2Opt(lowerer, fn.withBody(ctrlRegion), pack, effects, liveness, snapshots, syntheticAm));
                 String ctrlName = helperPrefix + "ctrl$" + (seq++);
                 emitLoweredMethod(cw, ACC_PRIVATE | ACC_STATIC, ctrlName, intRetDesc, isMacro, ctrlLf,
-                        sharedPool, resolver, -1, ctrlLocalId, step.modifiesCtx(), Map.of(), classState);
+                        sharedPool, resolver, -1, ctrlLocalId, step.modifiesCtx(),
+                        computeNonPropLoopsFromLowered(ctrlLf, collectNonPropLoopIds(ctrlRegion)), classState);
                 emitted.add(new EmittedStep(true, List.of(ctrlName), step.modifiesCtx()));
             }
         }
@@ -2117,9 +2123,9 @@ public final class McfBytecodeCompiler {
             Set<Integer> nonPropLoopIds
     ) {
         List<IrOp> allOps = truncateAtTopLevelTerminator(fn.body().ops());
-        // Run whole-function Layer-1 Mem2Reg+DSE ONCE before splitting giant functions into chunks
-        // so cross-chunk score propagation & dead-store elimination still fire under structuralOnly().
-        if (allOps.size() > 64) {
+        // Run whole-function Layer-1 Mem2Reg+DSE uniformly ONCE before splitting any oversized function
+        // into chunks so cross-chunk score propagation & dead-store elimination fire before outlining barriers.
+        if (pack != null && !allOps.isEmpty()) {
             var preSplitAm = new com.mcfjit.ir.analysis.AnalysisManager()
                     .prepopulate(pack, effects, liveness);
             IrPack preSplitPack = new com.mcfjit.ir.pass.Mem2RegAndDsePass(lowerer.isStrictQuota())
@@ -2133,6 +2139,7 @@ public final class McfBytecodeCompiler {
                 liveness = preSplitAm.contextLiveness(pack);
                 snapshots = preSplitAm.snapshots(pack);
                 fullLowered = null;
+                nonPropLoopIds = collectNonPropLoopIds(fn.body());
             }
         }
         SplitPlan plan = buildReplayableSplitPlan(allOps, liveness);
@@ -2873,6 +2880,10 @@ public final class McfBytecodeCompiler {
             if (info == null) return;
             ExprBytecodeEmitter.emitExprToType(c, ws.value(), info.type());
             emitStoreLocal(mv, info);
+            if (ws.captureResult() && (info.type() == ValueType.INT || info.type() == ValueType.BOOL)) {
+                mv.visitInsn(ICONST_1); mv.visitVarInsn(ISTORE, c.layout.lastSuccess);
+                mv.visitVarInsn(ILOAD, info.jvmSlot()); mv.visitVarInsn(ISTORE, c.layout.lastResult);
+            }
         } else if (target instanceof StateLoc.Ctx ctxLoc) {
             switch (ctxLoc.slot()) {
                 case EXECUTOR -> { ExprBytecodeEmitter.emitExprToType(c, ws.value(), ValueType.ENTITY); mv.visitVarInsn(ASTORE, L_EXECUTOR); }
@@ -3414,6 +3425,8 @@ public final class McfBytecodeCompiler {
         ExprBytecodeEmitter.emitConst(c, c.pool.add(sc.numericType()), "Ljava/lang/Object;");
         mv.visitLdcInsn(sc.scale());
         mv.visitVarInsn(ILOAD, valLocal);
+        ExprBytecodeEmitter.emitMacroArgsOrNull(c);
+        ExprBytecodeEmitter.emitParamNamesOrEmpty(c);
         RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.COMMIT_STORE_SINK);
     }
 
@@ -3497,8 +3510,13 @@ public final class McfBytecodeCompiler {
         mv.visitVarInsn(ISTORE, sizeSlot);
         mv.visitJumpInsn(IFEQ, c.blockLabels[flb.emptyBlockId()]);
 
+        String st = abi.execStateInternalName();
         mv.visitVarInsn(ALOAD, L_STATE);
-        mv.visitFieldInsn(GETFIELD, abi.execStateInternalName(), "remainingForks", "I");
+        mv.visitFieldInsn(GETFIELD, st, "remainingQuota", "I");
+        mv.visitJumpInsn(IFLE, c.blockLabels[flb.exitBlockId()]);
+
+        mv.visitVarInsn(ALOAD, L_STATE);
+        mv.visitFieldInsn(GETFIELD, st, "remainingForks", "I");
         mv.visitJumpInsn(IFLE, c.blockLabels[flb.exitBlockId()]);
 
         mv.visitInsn(ICONST_0);
@@ -3555,19 +3573,19 @@ public final class McfBytecodeCompiler {
         Callee target = ci.target();
         if (target instanceof Callee.Direct d) {
             MutableCallSite mcs = c.resolver.resolveDirectCallSite(d.target());
-            int csCid = c.pool.addUnique(mcs);
+            int csCid = c.pool.add(mcs);
             int targetCid = c.pool.add(d);
             emitDepthGuardedInvokeDynamic(c, targetCid, false, -1, -1,
                     "call_" + sanitizeName(d.target().path()), abi.plainMethodDesc(), csCid);
         } else if (target instanceof Callee.Tag t) {
             MutableCallSite mcs = c.resolver.resolveTagCallSite(t.tagId());
-            int csCid = c.pool.addUnique(mcs);
+            int csCid = c.pool.add(mcs);
             int targetCid = c.pool.add(t);
             emitDepthGuardedInvokeDynamic(c, targetCid, false, -1, -1,
                     "tag_" + sanitizeName(t.tagId().path()), abi.plainMethodDesc(), csCid);
         } else if (target instanceof Callee.ParamMacro pm) {
             MutableCallSite mcs = c.resolver.resolveMacroCallSite(pm.target());
-            int csCid = c.pool.addUnique(mcs);
+            int csCid = c.pool.add(mcs);
             int targetCid = c.pool.add(pm);
             if (ci.prepackedStaticMacroArgs() != null) {
                 int staticCid = c.pool.addUnique(ci.prepackedStaticMacroArgs());
@@ -3623,8 +3641,40 @@ public final class McfBytecodeCompiler {
             ExprBytecodeEmitter.emitMacroArgsOrNull(c);
             ExprBytecodeEmitter.emitConst(c, c.paramNamesConstId, "Ljava/lang/Object;");
             RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.INVOKE_TAG_MACRO);
+        } else if (target instanceof Callee.DynamicTarget dt) {
+            List<String> callerParamNames = c.lf.params().stream().map(MacroParamSchema::name).toList();
+            int[] targetParamSlots = dt.targetTemplate().resolveParamSlots(callerParamNames);
+            SemanticToCfgLowerer.DynamicTargetCallDesc dynDesc = new SemanticToCfgLowerer.DynamicTargetCallDesc(
+                    dt.targetTemplate(), targetParamSlots, dt.boundArgNames(), ci.args(),
+                    dt.argStorageNs(), dt.argStoragePath(), dt.argEntityTarget(), dt.argEntityPath(),
+                    dt.argBlockPos(), dt.argBlockPath(), dt.rawFallbackTemplate());
+            mv.visitVarInsn(ALOAD, L_STATE);
+            mv.visitVarInsn(ALOAD, L_LEVEL);
+            ExprBytecodeEmitter.emitConst(c, c.pool.add(dynDesc), "Ljava/lang/Object;");
+            ExprBytecodeEmitter.emitMacroArgsOrNull(c);
+            ExprBytecodeEmitter.emitConst(c, c.paramNamesConstId, "Ljava/lang/Object;");
+            RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.INVOKE_DYNAMIC_FUNCTION_CALL);
         }
-        if (!ci.captureResult()) emitClearStateReturn(c);
+        if (!ci.captureResult()) {
+            emitClearStateReturn(c);
+            if (ci.bailoutBlockId() >= 0) {
+                mv.visitVarInsn(ALOAD, L_STATE);
+                mv.visitFieldInsn(GETFIELD, abi.execStateInternalName(), "remainingQuota", "I");
+                mv.visitJumpInsn(IFLE, c.blockLabels[ci.bailoutBlockId()]);
+            }
+        } else if (ci.bailoutBlockId() >= 0) {
+            // Preserve callee return capture if callee executed /return on its final quota unit;
+            // otherwise bail out immediately when remainingQuota <= 0.
+            Label keepGoing = new Label();
+            String st = abi.execStateInternalName();
+            mv.visitVarInsn(ALOAD, L_STATE);
+            mv.visitFieldInsn(GETFIELD, st, "hasReturned", "Z");
+            mv.visitJumpInsn(IFNE, keepGoing);
+            mv.visitVarInsn(ALOAD, L_STATE);
+            mv.visitFieldInsn(GETFIELD, st, "remainingQuota", "I");
+            mv.visitJumpInsn(IFLE, c.blockLabels[ci.bailoutBlockId()]);
+            mv.visitLabel(keepGoing);
+        }
     }
 
     private void emitDepthGuardedInvokeDynamic(
@@ -3821,14 +3871,21 @@ public final class McfBytecodeCompiler {
     ) {
         if (lf.loopCount() <= 0) return Map.of();
         Map<Integer, Integer> loopExitFromReturns = new HashMap<>();
+        Set<Integer> nonPropFromInsts = new HashSet<>();
         for (BasicBlock b : lf.blocks()) {
             for (LoweredInst inst : b.instructions()) {
                 if (inst instanceof LoweredInst.ReturnInst ri && ri.nonPropLoopId() >= 0) {
                     loopExitFromReturns.putIfAbsent(ri.nonPropLoopId(), ri.nonPropLoopExitBlockId());
+                } else if (inst instanceof LoweredInst.LoopMarkIter lm && !lm.propagateReturn()) {
+                    nonPropFromInsts.add(lm.loopId());
+                    if (lm.loopExitBlockId() >= 0) {
+                        loopExitFromReturns.putIfAbsent(lm.loopId(), lm.loopExitBlockId());
+                    }
                 }
             }
         }
         Set<Integer> nonPropLoops = new HashSet<>(knownNonPropLoopIds);
+        nonPropLoops.addAll(nonPropFromInsts);
         nonPropLoops.addAll(loopExitFromReturns.keySet());
         if (nonPropLoops.isEmpty()) return Map.of();
 

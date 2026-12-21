@@ -544,7 +544,7 @@ class ArchV2FabricIntegrationTest {
         state.matX = 10.0; state.matY = 64.0; state.matZ = -5.0;
         state.matYaw = 90.0f; state.matPitch = 15.0f;
 
-        // 1. invokeVanillaAction with pre-parsed BuildContexts.Unbound (modded command, non-direct-leaf!)
+        // 1. invokeVanillaAction with pre-parsed BuildContexts.Unbound (modded command via watermark direct-leaf)
         String cmd = "mymod_action 123";
         ContextChain<CommandSourceStack> chain = parseChain(dispatcher, baseSource, cmd);
         BuildContexts.Unbound<CommandSourceStack> unbound = new BuildContexts.Unbound<>(cmd, chain);
@@ -564,11 +564,18 @@ class ArchV2FabricIntegrationTest {
         assertEquals("CustomOperator", observedSource.get().getTextName(),
                 "deriveSourceFromBase MUST preserve sender name!");
 
-        // Verify zero-alloc callback reuse across consecutive calls!
+        // Verify zero-alloc callback reuse across consecutive ExecutionContext calls (via UnboundEntryAction)!
+        CommandDispatchRuntimeOps.invokeVanillaAction(state, null, unbound, false);
+        assertEquals(2, observedCount.get());
         Object cbAfterFirst = state.reusableResultCallback;
         Object ctrlAfterFirst = state.reusableFrameControl;
         assertNotNull(cbAfterFirst);
         assertNotNull(ctrlAfterFirst);
+
+        CommandDispatchRuntimeOps.invokeVanillaAction(state, null, unbound, false);
+        assertEquals(3, observedCount.get());
+        assertSame(cbAfterFirst, state.reusableResultCallback, "ReusableStepCallback MUST be reused without reallocation");
+        assertSame(ctrlAfterFirst, state.reusableFrameControl, "ReusableReturnControl MUST be reused without reallocation");
 
         // 2. invokeTemplateAction fast path (binds macro arg directly via Packrat ParameterizedChainBlueprint)
         var tmplSpine = extractMc26Spine(dispatcher, "mymod_action $(amt)", Map.of("amt", "1"), baseSource, Mc26ArgUnpacker.DEFAULT);
@@ -581,7 +588,7 @@ class ArchV2FabricIntegrationTest {
         assertTrue(state.lastSuccess);
         assertEquals(456, state.lastResult);
         assertEquals(456, observedVal.get());
-        assertEquals(2, observedCount.get());
+        assertEquals(4, observedCount.get());
         assertFalse(sentinelRan.get(), "Template action watermark drain MUST still leave outer sentinel queued!");
         assertSame(cbAfterFirst, state.reusableResultCallback, "ReusableStepCallback MUST be reused without reallocation");
         assertSame(ctrlAfterFirst, state.reusableFrameControl, "ReusableReturnControl MUST be reused without reallocation");
@@ -593,7 +600,7 @@ class ArchV2FabricIntegrationTest {
                 state, null, "mymod_action $(amt)", false, new Object[]{"999 extra_token"}, List.of("amt"));
         assertFalse(state.lastSuccess, "Injection-guard fallback without live server fails closed cleanly");
         assertEquals(0, state.lastResult);
-        assertEquals(2, observedCount.get(), "Injection-guard trip must NOT execute template with corrupted token");
+        assertEquals(4, observedCount.get(), "Injection-guard trip must NOT execute template with corrupted token");
 
         // Drain outer sharedCtx normally -> sentinel now executes!
         sharedCtx.runCommandQueue();

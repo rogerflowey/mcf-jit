@@ -70,6 +70,15 @@ public final class IrPack {
         return unresolvedFunctionTags.contains(tagId);
     }
 
+    /**
+     * Returns {@code true} iff {@code tagId} is explicitly present in this pack's resolved tag map
+     * (including explicitly empty tags mapped to {@code List.of()}) and is NOT marked unresolved.
+     * Absent external tags return {@code false} so passes and analyses fail closed instead of treating them as empty/pure!
+     */
+    public boolean isTagKnown(ResourceId tagId) {
+        return functionTags.containsKey(tagId) && !unresolvedFunctionTags.contains(tagId);
+    }
+
     public PredExpr predicate(ResourceId id) {
         return predicates.get(id);
     }

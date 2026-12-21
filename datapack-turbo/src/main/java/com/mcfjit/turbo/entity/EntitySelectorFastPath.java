@@ -14,6 +14,7 @@ import net.minecraft.world.phys.AABB;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -147,26 +148,16 @@ public final class EntitySelectorFastPath {
             }
 
             TurboStats.recordEntityLookup(server);
-            if (shouldFallbackToSpatial(aabb, hasPositiveTags, typeGroupTotal)) {
+            if ((aabb != null && limit < Integer.MAX_VALUE)
+                    || shouldFallbackToSpatial(aabb, hasPositiveTags, typeGroupTotal)) {
                 TurboStats.recordEntitySpatialFallback(server);
                 return false;
             }
 
             TurboStats.recordEntityIndexHit(server, typeGroupTotal);
-            for (int i = 0; i < allTypeBuckets.length; i++) {
-                EntityIndexAccess.TypeBucket tb = allTypeBuckets[i];
-                if (!ServerLevelEntityIndex.matchesAllTypeTags(tb.type(), positiveTypeTags)) {
-                    continue;
-                }
-                for (Entity entity : tb.entities()) {
-                    if (predicate.test(entity)) {
-                        result.add(entity);
-                        if (result.size() >= limit) {
-                            return true;
-                        }
-                    }
-                }
-            }
+            mergeTypeBucketsInTrackingOrder(
+                    index, allTypeBuckets, positiveTypeTags, matchingBucketCount, predicate, result, limit
+            );
             return true;
         }
 
@@ -180,6 +171,69 @@ public final class EntitySelectorFastPath {
             return false;
         }
         return scanSingleBucket(result, server, aabb, predicate, positiveType, hasPositiveTags, bucket, limit);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void mergeTypeBucketsInTrackingOrder(
+            ServerLevelEntityIndex index,
+            EntityIndexAccess.TypeBucket[] allTypeBuckets,
+            List<TagKey<EntityType<?>>> positiveTypeTags,
+            int matchingBucketCount,
+            Predicate<Entity> predicate,
+            List<Entity> result,
+            int limit
+    ) {
+        Iterator<Entity>[] iters = (Iterator<Entity>[]) new Iterator<?>[matchingBucketCount];
+        Entity[] heads = new Entity[matchingBucketCount];
+        long[] headSeqs = new long[matchingBucketCount];
+        int active = 0;
+        for (int i = 0; i < allTypeBuckets.length && active < matchingBucketCount; i++) {
+            EntityIndexAccess.TypeBucket tb = allTypeBuckets[i];
+            if (!ServerLevelEntityIndex.matchesAllTypeTags(tb.type(), positiveTypeTags)) {
+                continue;
+            }
+            Iterator<Entity> it = tb.entities().iterator();
+            if (it.hasNext()) {
+                Entity first = it.next();
+                iters[active] = it;
+                heads[active] = first;
+                headSeqs[active] = index.trackingOrder(first);
+                active++;
+            }
+        }
+        while (active > 0) {
+            int bestIdx = 0;
+            long bestSeq = headSeqs[0];
+            for (int j = 1; j < active; j++) {
+                long s = headSeqs[j];
+                if (s < bestSeq) {
+                    bestSeq = s;
+                    bestIdx = j;
+                }
+            }
+            Entity entity = heads[bestIdx];
+            Iterator<Entity> it = iters[bestIdx];
+            if (it.hasNext()) {
+                Entity next = it.next();
+                heads[bestIdx] = next;
+                headSeqs[bestIdx] = index.trackingOrder(next);
+            } else {
+                int last = --active;
+                if (bestIdx != last) {
+                    iters[bestIdx] = iters[last];
+                    heads[bestIdx] = heads[last];
+                    headSeqs[bestIdx] = headSeqs[last];
+                }
+                iters[last] = null;
+                heads[last] = null;
+            }
+            if (predicate.test(entity)) {
+                result.add(entity);
+                if (result.size() >= limit) {
+                    return;
+                }
+            }
+        }
     }
 
     private static boolean scanSingleBucket(
@@ -200,7 +254,11 @@ public final class EntitySelectorFastPath {
         }
 
         int size = bucket.size();
-        if (shouldFallbackToSpatial(aabb, hasPositiveTags, size)) {
+        // When aabb != null and limit is bounded (sort=arbitrary with limit=N), Vanilla iterates
+        // EntitySectionStorage spatial order; delegate to Vanilla whenever >1 candidates exist
+        // so bounded sort=arbitrary returns the exact Vanilla entity set (P1-46).
+        if ((aabb != null && limit < Integer.MAX_VALUE && size > 1)
+                || shouldFallbackToSpatial(aabb, hasPositiveTags, size)) {
             TurboStats.recordEntitySpatialFallback(server);
             return false;
         }

@@ -33,6 +33,7 @@ public final class BoundedReadCache<K, V> {
     private final int genCapacity;
     private final Object rotationLock = new Object();
     private volatile Snapshot<K, V> state;
+    private volatile long prevRemoveSeq;
     private volatile long clearSeq;
     private volatile long rotations;
 
@@ -56,28 +57,43 @@ public final class BoundedReadCache<K, V> {
      * against {@code remove}/{@code clear}/{@code put} so a removed key can never reappear.
      */
     public V get(K key) {
-        Snapshot<K, V> snap = this.state;
-        V v = snap.current.get(key);
-        if (v != null) {
-            return v;
-        }
-        ConcurrentHashMap<K, V> prev = snap.previous;
-        if (prev == null) {
-            return null;
-        }
-        v = prev.get(key);
-        if (v != null && snap.current.size() < genCapacity && this.state == snap) {
-            synchronized (rotationLock) {
-                Snapshot<K, V> locked = this.state;
-                if (locked == snap && locked.previous == prev && locked.current.size() < genCapacity) {
-                    V stillPresent = prev.get(key);
-                    if (stillPresent != null) {
-                        locked.current.putIfAbsent(key, stillPresent);
+        for (int attempt = 0; attempt < 8; attempt++) {
+            long seq0 = this.prevRemoveSeq;
+            Snapshot<K, V> snap = this.state;
+            V v = snap.current.get(key);
+            if (v != null) {
+                return v;
+            }
+            ConcurrentHashMap<K, V> prev = snap.previous;
+            if (prev != null) {
+                v = prev.get(key);
+                if (v != null) {
+                    if (snap.current.size() < genCapacity && this.state == snap) {
+                        synchronized (rotationLock) {
+                            Snapshot<K, V> locked = this.state;
+                            if (locked == snap && locked.previous == prev && locked.current.size() < genCapacity) {
+                                V stillPresent = prev.get(key);
+                                if (stillPresent != null) {
+                                    locked.current.putIfAbsent(key, stillPresent);
+                                }
+                            }
+                        }
                     }
+                    return v;
                 }
             }
+            if (this.prevRemoveSeq == seq0 && this.state == snap) {
+                return null;
+            }
         }
-        return v;
+        synchronized (rotationLock) {
+            Snapshot<K, V> snap = this.state;
+            V v = snap.current.get(key);
+            if (v != null) {
+                return v;
+            }
+            return snap.previous != null ? snap.previous.get(key) : null;
+        }
     }
 
     public V put(K key, V value) {
@@ -93,10 +109,18 @@ public final class BoundedReadCache<K, V> {
                 ConcurrentHashMap<K, V> newPrev = (maxCapacity == 1) ? null : cur;
                 this.state = new Snapshot<>(next, newPrev, snap.epoch + 1L);
                 rotations++;
-                return prev != null ? prev.remove(key) : null;
+                if (prev != null) {
+                    this.prevRemoveSeq = this.prevRemoveSeq + 1L;
+                    return prev.remove(key);
+                }
+                return null;
             }
             V old = cur.put(key, value);
-            V prevOld = prev != null ? prev.remove(key) : null;
+            V prevOld = null;
+            if (prev != null && prev.containsKey(key)) {
+                this.prevRemoveSeq = this.prevRemoveSeq + 1L;
+                prevOld = prev.remove(key);
+            }
             return old != null ? old : prevOld;
         }
     }
@@ -134,6 +158,7 @@ public final class BoundedReadCache<K, V> {
                 if (prevVal != null) {
                     if (cur.size() < genCapacity) {
                         cur.putIfAbsent(key, prevVal);
+                        this.prevRemoveSeq = this.prevRemoveSeq + 1L;
                         prev.remove(key);
                     }
                     return prevVal;

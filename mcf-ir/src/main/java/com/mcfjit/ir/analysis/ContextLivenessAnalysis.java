@@ -187,6 +187,7 @@ public final class ContextLivenessAnalysis {
                         for (ResourceId tid : pack.tagTargets(tm.tagId())) addCallerEdge(tid, caller, callersOf);
                     }
                     case Callee.DynamicMacro dm -> addCallerEdge(dm.target(), caller, callersOf);
+                    case Callee.DynamicTarget ignored -> {}
                 }
             }
             for (Region child : op.childRegions()) {
@@ -293,7 +294,7 @@ public final class ContextLivenessAnalysis {
                 int callNeed = switch (call.target()) {
                     case Callee.Direct d -> fnLive.getOrDefault(d.target(), BIT_ALL);
                     case Callee.Tag t -> {
-                        if (pack.isTagUnresolved(t.tagId())) {
+                        if (!pack.isTagKnown(t.tagId())) {
                             yield BIT_ALL;
                         }
                         int acc = 0;
@@ -304,6 +305,7 @@ public final class ContextLivenessAnalysis {
                     }
                     case Callee.TagMacro ignored -> BIT_ALL;
                     case Callee.DynamicMacro ignored -> BIT_ALL;
+                    case Callee.DynamicTarget ignored -> BIT_ALL;
                     case Callee.ParamMacro pm -> {
                         int m = fnLive.getOrDefault(pm.target(), BIT_ALL);
                         if (pm.argEntityTarget() != null) {

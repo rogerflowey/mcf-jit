@@ -123,9 +123,9 @@ class MinecraftPackratGrammarsTest {
             assertEquals(NbtValue.parseSnbt(sample), parseOnce(valueGrammar, sample), "Parity mismatch for: " + sample);
         }
 
-        // Empty [B;] and [L;] parse cleanly as empty NbtList
-        assertEquals(new NbtValue.NbtList(), parseOnce(valueGrammar, "[B;]"));
-        assertEquals(new NbtValue.NbtList(), parseOnce(valueGrammar, "[L;]"));
+        // Empty [B;] and [L;] parse cleanly as empty typed NbtList arrays matching NbtValue.parseSnbt
+        assertEquals(NbtValue.NbtList.byteArray(new byte[0]), parseOnce(valueGrammar, "[B;]"));
+        assertEquals(NbtValue.NbtList.longArray(new long[0]), parseOnce(valueGrammar, "[L;]"));
 
         // Compound-only grammar accepts compounds and rejects non-compounds
         assertEquals(NbtValue.parseSnbt("{x:1,y:2}"), parseOnce(compoundGrammar, " { x : 1 , y : 2 } "));

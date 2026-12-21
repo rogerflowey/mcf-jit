@@ -30,12 +30,15 @@ import net.minecraft.world.level.storage.loot.predicates.ConditionReference;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 import org.jetbrains.annotations.Nullable;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiPredicate;
 
 /**
@@ -52,7 +55,6 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
     private static final byte PLACE_OTHER = 3;
 
     private final BiPredicate<PlayerAdvancements, net.minecraft.resources.Identifier> isAdvancementDone;
-    private final SharedState shared = new SharedState();
 
     public PlayerTriggerIndex(String name) {
         this(name, PlayerTriggerIndex::defaultIsAdvancementDone);
@@ -70,7 +72,7 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
     protected PlayerBucketBase<CriterionTrigger.Listener<PlayerTrigger.TriggerInstance>> createBucket(
             PlayerAdvancements player
     ) {
-        return new PlayerBucket(shared);
+        return new PlayerBucket(resolveSharedState(player, SharedState::new));
     }
 
     @Override
@@ -97,15 +99,15 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
     @Override
     public void clear() {
         super.clear();
-        shared.clear();
+        clearAllSharedStates();
     }
 
     int staticAnalysisCount() {
-        return shared.registry.staticAnalysisCount();
+        return totalStaticAnalysisCount();
     }
 
     int sharedActiveEntryCount() {
-        return shared.registry.activeEntryCount();
+        return totalSharedActiveEntryCount();
     }
 
     public boolean dispatch(ServerPlayer player) {
@@ -150,12 +152,13 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
         try {
             TriggerEvalCache cache = TriggerEvalCache.current();
             assert cache != null;
+            SharedState shared = bucket.shared;
             BitSet active = bucket.activeCriteria;
             boolean checkBiomeHints = bucket.activeBiomeHintCount > 0;
 
             // 1. Evaluate ungrouped active listeners in the shared top-level SpatialBucket
             if (bucket.activeUngroupedCount > 0 && shared.ungrouped.size > 0) {
-                evaluateSpatial(shared.ungrouped, active, checkBiomeHints, player, level, dimension, playerBlockPos, cache);
+                evaluateSpatial(shared, shared.ungrouped, active, checkBiomeHints, player, level, dimension, playerBlockPos, cache);
             }
 
             // 2. Evaluate Tier-2 GateGroups (skip entire subgroup in O(1) when player has 0 active or gate fails)
@@ -167,14 +170,14 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
                 for (int gid = 0; gid <= limit; gid++) {
                     int activeInGroup = groupCounts[gid];
                     if (activeInGroup <= 0) continue;
-                    SharedGateGroup group = groups[gid];
+                    SharedGateGroup group = (SharedGateGroup) SharedState.GATE_GROUP_ARRAY_VH.getAcquire(groups, gid);
                     if (group == null || group.spatial.size == 0) continue;
                     LootContext ctx = ensureLootContext(player, cache);
                     if (!group.evaluateGate(ctx, cache)) {
                         stats.recordGateSkips(activeInGroup);
                         continue;
                     }
-                    evaluateSpatial(group.spatial, active, checkBiomeHints, player, level, dimension, playerBlockPos, cache);
+                    evaluateSpatial(shared, group.spatial, active, checkBiomeHints, player, level, dimension, playerBlockPos, cache);
                 }
             }
 
@@ -194,6 +197,7 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
     }
 
     private void evaluateSpatial(
+            SharedState shared,
             SharedSpatialBucket spatial,
             BitSet active,
             boolean checkBiomeHints,
@@ -205,14 +209,15 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
     ) {
         SharedDimBucket dimBucket = spatial.byDimension.get(dimension);
         if (dimBucket != null && dimBucket.size > 0) {
-            evaluateDimBucket(dimBucket, active, checkBiomeHints, player, level, pos, cache);
+            evaluateDimBucket(shared, dimBucket, active, checkBiomeHints, player, level, pos, cache);
         }
         if (spatial.wildcardDimension.size > 0) {
-            evaluateDimBucket(spatial.wildcardDimension, active, checkBiomeHints, player, level, pos, cache);
+            evaluateDimBucket(shared, spatial.wildcardDimension, active, checkBiomeHints, player, level, pos, cache);
         }
     }
 
     private void evaluateDimBucket(
+            SharedState shared,
             SharedDimBucket dimBucket,
             BitSet active,
             boolean checkBiomeHints,
@@ -231,35 +236,36 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
                 if (currentBiome.isBound()) {
                     DenseIdList biomeMatches = dimBucket.byBiome.rawBucket(currentBiome.value());
                     if (biomeMatches != null && !biomeMatches.isEmpty()) {
-                        evalIdList(biomeMatches, active, player, cache);
+                        evalIdList(shared, biomeMatches, active, player, cache);
                     }
                 }
             }
         }
 
         if (dimBucket.byBiome.hasPending()) {
-            evalIdList(dimBucket.byBiome.rawPending(), active, player, cache);
+            evalIdList(shared, dimBucket.byBiome.rawPending(), active, player, cache);
         }
 
         if (!dimBucket.structureListeners.isEmpty() && hasAnyActive(dimBucket.structureListeners, active)) {
             if (cache.isLoaded(level, pos) && cache.hasAnyStructureReference(level, pos)) {
-                evalIdList(dimBucket.structureListeners, active, player, cache);
+                evalIdList(shared, dimBucket.structureListeners, active, player, cache);
             }
         }
 
         if (!dimBucket.otherListeners.isEmpty()) {
-            evalIdList(dimBucket.otherListeners, active, player, cache);
+            evalIdList(shared, dimBucket.otherListeners, active, player, cache);
         }
     }
 
     private void evalIdList(
+            SharedState shared,
             DenseIdList list,
             BitSet active,
             ServerPlayer player,
             TriggerEvalCache cache
     ) {
         int[] ids = list.rawArray();
-        int n = Math.min(list.size(), ids.length);
+        int n = ids.length;
         Object[] metas = shared.registry.rawMetadata();
         for (int i = 0; i < n; i++) {
             int id = ids[i];
@@ -348,7 +354,10 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
         }
     }
 
-    private static final class SharedState {
+    private static final class SharedState implements ServerSharedState {
+        static final VarHandle GATE_GROUP_ARRAY_VH =
+                MethodHandles.arrayElementVarHandle(SharedGateGroup[].class);
+
         final SharedCriterionRegistry<
                 CriterionKey<PlayerTrigger.TriggerInstance>,
                 CriterionTrigger.Listener<PlayerTrigger.TriggerInstance>,
@@ -359,6 +368,22 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
         int nextGateGroupId;
         int[] freeGateGroupIds = new int[8];
         int freeGateGroupCount;
+
+        @Override
+        public int staticAnalysisCount() {
+            return registry.staticAnalysisCount();
+        }
+
+        @Override
+        public int sharedActiveEntryCount() {
+            return registry.activeEntryCount();
+        }
+
+        @Override
+        public synchronized void clear() {
+            registry.clear();
+            resetEmpty();
+        }
 
         synchronized int lookupId(CriterionKey<PlayerTrigger.TriggerInstance> key) {
             return registry.lookupId(key);
@@ -385,11 +410,6 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
             });
         }
 
-        synchronized void clear() {
-            registry.clear();
-            resetEmpty();
-        }
-
         @Nullable
         StaticCriterion meta(int id) {
             return registry.metadata(id);
@@ -413,8 +433,7 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
                         gateGroups = Arrays.copyOf(gateGroups, Math.max(gid + 1, gateGroups.length << 1));
                     }
                     group = new SharedGateGroup(gid, gate.groupKey(), gate.conditions(), gate.isRefChain());
-                    gateGroups[gid] = group;
-                    gateGroups = gateGroups; // publish array update
+                    GATE_GROUP_ARRAY_VH.setRelease(gateGroups, gid, group);
                     gateGroupsByKey.put(gate.groupKey(), group);
                 }
                 group.refCount++;
@@ -439,7 +458,7 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
                 SharedGateGroup group = gateGroups[sc.gateGroupId];
                 if (group != null && --group.refCount <= 0) {
                     gateGroupsByKey.remove(group.groupKey);
-                    gateGroups[group.groupId] = null;
+                    GATE_GROUP_ARRAY_VH.setRelease(gateGroups, group.groupId, null);
                     if (freeGateGroupCount == freeGateGroupIds.length) {
                         freeGateGroupIds = Arrays.copyOf(freeGateGroupIds, freeGateGroupIds.length << 1);
                     }
@@ -495,9 +514,9 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
     }
 
     private static final class SharedSpatialBucket {
-        final Map<ResourceKey<Level>, SharedDimBucket> byDimension = new HashMap<>();
+        final Map<ResourceKey<Level>, SharedDimBucket> byDimension = new ConcurrentHashMap<>();
         final SharedDimBucket wildcardDimension = new SharedDimBucket();
-        int size;
+        volatile int size;
 
         void add(StaticCriterion sc) {
             size++;
@@ -532,7 +551,7 @@ public final class PlayerTriggerIndex extends McTriggerIndex<PlayerTrigger.Trigg
         final SharedHolderSetIndex<Biome> byBiome = SharedHolderSetIndex.identityKeyed();
         final DenseIdList structureListeners = new DenseIdList();
         final DenseIdList otherListeners = new DenseIdList();
-        int size;
+        volatile int size;
         int fastRejectCount;
 
         void add(StaticCriterion sc) {

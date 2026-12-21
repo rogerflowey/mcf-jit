@@ -1079,17 +1079,33 @@ public final class MockWorld {
         return maxY;
     }
 
+    /**
+     * Checks whether the source region matches the destination region, following the shared P1-35 contract:
+     * <ul>
+     *   <li>{@code >= 0}: matched block count ({@code 0} for all-air {@code masked} match)</li>
+     *   <li>{@code -1}: block mismatch</li>
+     *   <li>{@code -2}: error (unloaded chunk or volume {@code > 32768}, aborts both {@code if} and {@code unless})</li>
+     * </ul>
+     */
     public int checkBlocksRegion(double sx1, double sy1, double sz1, double sx2, double sy2, double sz2,
                                  double dx, double dy, double dz, boolean masked) {
-        if (!isLoaded(sx1, sy1, sz1) || !isLoaded(sx2, sy2, sz2) || !isLoaded(dx, dy, dz)) {
-            return -1;
-        }
         int x1 = (int) Math.floor(sx1), y1 = (int) Math.floor(sy1), z1 = (int) Math.floor(sz1);
         int x2 = (int) Math.floor(sx2), y2 = (int) Math.floor(sy2), z2 = (int) Math.floor(sz2);
         int minX = Math.min(x1, x2), maxX = Math.max(x1, x2);
         int minY = Math.min(y1, y2), maxY = Math.max(y1, y2);
         int minZ = Math.min(z1, z2), maxZ = Math.max(z1, z2);
+        int sizeX = maxX - minX + 1;
+        int sizeY = maxY - minY + 1;
+        int sizeZ = maxZ - minZ + 1;
+        long vol = (long) sizeX * (long) sizeY * (long) sizeZ;
+        if (vol > 32768L) {
+            return -2;
+        }
         int ox = (int) Math.floor(dx), oy = (int) Math.floor(dy), oz = (int) Math.floor(dz);
+        if (!isLoaded(minX, minY, minZ) || !isLoaded(maxX, maxY, maxZ)
+                || !isLoaded(ox, oy, oz) || !isLoaded(ox + sizeX - 1, oy + sizeY - 1, oz + sizeZ - 1)) {
+            return -2;
+        }
         int count = 0;
         for (int z = minZ; z <= maxZ; z++) {
             for (int y = minY; y <= maxY; y++) {
@@ -1097,7 +1113,7 @@ public final class MockWorld {
                     String src = getBlock(x, y, z);
                     if (masked && src.equals("minecraft:air")) continue;
                     String dst = getBlock(ox + (x - minX), oy + (y - minY), oz + (z - minZ));
-                    if (!src.equals(dst)) return 0;
+                    if (!src.equals(dst)) return -1;
                     count++;
                 }
             }

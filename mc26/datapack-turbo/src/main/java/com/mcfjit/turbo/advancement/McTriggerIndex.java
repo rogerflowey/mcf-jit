@@ -3,6 +3,7 @@ package com.mcfjit.turbo.advancement;
 import com.mcfjit.turbo.TurboServerAccess;
 import com.mcfjit.turbo.common.AbstractTriggerIndex;
 import com.mcfjit.turbo.common.HolderSetBucket;
+import com.mcfjit.turbo.common.TurboServerContext;
 import net.minecraft.advancements.AdvancementHolder;
 import net.minecraft.advancements.triggers.SimpleCriterionTrigger;
 import net.minecraft.core.Holder;
@@ -17,9 +18,15 @@ import net.minecraft.world.item.crafting.Recipe;
 import java.util.Optional;
 //? }
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * Minecraft-side adapter over {@link AbstractTriggerIndex} storing per-player buckets directly
@@ -68,6 +75,158 @@ public abstract class McTriggerIndex<T extends SimpleCriterionTrigger.SimpleInst
     };
 
     private volatile @Nullable IndexedCriterionTrigger<T> attachedTrigger;
+    private final Object sharedStateLock = new Object();
+    private volatile @Nullable ServerSharedState detachedSharedState;
+    private final Map<MinecraftServer, ServerSharedState> unmixedServerStates = new WeakHashMap<>();
+    private final Set<ServerSharedState> trackedServerStates = Collections.newSetFromMap(new WeakHashMap<>());
+
+    /**
+     * Per-server shared static trigger state managed by {@link McTriggerIndex} (P0-14).
+     */
+    protected interface ServerSharedState {
+        int staticAnalysisCount();
+        int sharedActiveEntryCount();
+        void clear();
+    }
+
+    @SuppressWarnings("unchecked")
+    protected final <S extends ServerSharedState> S resolveSharedState(
+            @Nullable PlayerAdvancements pa,
+            Supplier<S> factory
+    ) {
+        return resolveSharedStateForServer(AdvancementIndexRegistry.serverOf(pa), factory);
+    }
+
+    @SuppressWarnings("unchecked")
+    protected final <S extends ServerSharedState> S resolveSharedStateForServer(
+            @Nullable MinecraftServer server,
+            Supplier<S> factory
+    ) {
+        if (server == null) {
+            ServerSharedState d = this.detachedSharedState;
+            if (d != null) {
+                return (S) d;
+            }
+            synchronized (sharedStateLock) {
+                d = this.detachedSharedState;
+                if (d == null) {
+                    d = Objects.requireNonNull(factory.get(), "sharedState");
+                    this.detachedSharedState = d;
+                }
+                return (S) d;
+            }
+        }
+        TurboServerContext ctx = TurboServerAccess.get(server);
+        if (ctx != null) {
+            S state = ctx.getTriggerState(this);
+            if (state != null) {
+                return state;
+            }
+            state = ctx.getOrCreateTriggerState(this, factory);
+            synchronized (sharedStateLock) {
+                trackedServerStates.add(state);
+            }
+            return state;
+        }
+        synchronized (sharedStateLock) {
+            ServerSharedState existing = unmixedServerStates.get(server);
+            if (existing != null) {
+                return (S) existing;
+            }
+            S created = Objects.requireNonNull(factory.get(), "sharedState");
+            unmixedServerStates.put(server, created);
+            trackedServerStates.add(created);
+            return created;
+        }
+    }
+
+    @Nullable
+    final ServerSharedState peekSharedStateForServer(@Nullable MinecraftServer server) {
+        if (server == null) {
+            return this.detachedSharedState;
+        }
+        TurboServerContext ctx = TurboServerAccess.get(server);
+        if (ctx != null) {
+            return ctx.getTriggerState(this);
+        }
+        synchronized (sharedStateLock) {
+            return unmixedServerStates.get(server);
+        }
+    }
+
+    @Override
+    public void onServerStopped(@Nullable MinecraftServer server) {
+        if (server == null) {
+            clear();
+            return;
+        }
+        ServerSharedState removed = null;
+        TurboServerContext ctx = TurboServerAccess.get(server);
+        if (ctx != null) {
+            removed = ctx.removeTriggerState(this);
+        }
+        synchronized (sharedStateLock) {
+            ServerSharedState unmixed = unmixedServerStates.remove(server);
+            if (removed == null) {
+                removed = unmixed;
+            }
+            if (removed != null) {
+                trackedServerStates.remove(removed);
+            }
+        }
+        if (removed != null) {
+            removed.clear();
+        }
+    }
+
+    protected final void clearAllSharedStates() {
+        List<ServerSharedState> toClear;
+        synchronized (sharedStateLock) {
+            toClear = new ArrayList<>(trackedServerStates.size() + 1);
+            if (detachedSharedState != null) {
+                toClear.add(detachedSharedState);
+            }
+            toClear.addAll(trackedServerStates);
+        }
+        for (int i = 0, n = toClear.size(); i < n; i++) {
+            ServerSharedState s = toClear.get(i);
+            if (s != null) {
+                s.clear();
+            }
+        }
+    }
+
+    final int totalStaticAnalysisCount() {
+        int sum = 0;
+        ServerSharedState d = this.detachedSharedState;
+        if (d != null) {
+            sum += d.staticAnalysisCount();
+        }
+        synchronized (sharedStateLock) {
+            for (ServerSharedState s : trackedServerStates) {
+                if (s != null) {
+                    sum += s.staticAnalysisCount();
+                }
+            }
+        }
+        return sum;
+    }
+
+    final int totalSharedActiveEntryCount() {
+        int sum = 0;
+        ServerSharedState d = this.detachedSharedState;
+        if (d != null) {
+            sum += d.sharedActiveEntryCount();
+        }
+        synchronized (sharedStateLock) {
+            for (ServerSharedState s : trackedServerStates) {
+                if (s != null) {
+                    sum += s.sharedActiveEntryCount();
+                }
+            }
+        }
+        return sum;
+    }
 
     /**
      * Canonical static criterion deduplication key shared across all players on the same server

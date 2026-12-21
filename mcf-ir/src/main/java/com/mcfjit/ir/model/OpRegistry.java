@@ -12,6 +12,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -331,12 +332,18 @@ public final class OpRegistry {
             .countsQuota(true).producesResult(true)
             .effectFn((args, pack) -> {
                 ResourceId ns = constArg(args, 0, ResourceId.class);
+                ResourceIdTemplate nsTpl = constArg(args, 0, ResourceIdTemplate.class);
                 CompiledPath path = constArg(args, 1, CompiledPath.class);
                 Integer opOrd = constArg(args, 2, Integer.class);
                 NbtValueExpr val = constArg(args, 3, NbtValueExpr.class);
-                if (ns == null || path == null || opOrd == null) return EffectSummary.OPAQUE_BARRIER;
+                if ((ns == null && nsTpl == null) || path == null || opOrd == null) return EffectSummary.OPAQUE_BARRIER;
                 StorageOpKind kind = StorageOpKind.values()[opOrd];
-                StorageEffect ste = (kind == StorageOpKind.GET) ? StorageEffect.read(ns, path) : StorageEffect.write(ns, path);
+                StorageEffect ste;
+                if (nsTpl != null) {
+                    ste = (kind == StorageOpKind.GET) ? StorageEffect.READ_ALL : StorageEffect.ALL;
+                } else {
+                    ste = (kind == StorageOpKind.GET) ? StorageEffect.read(ns, path) : StorageEffect.write(ns, path);
+                }
                 EffectSummary acc = new EffectSummary(0, 0, ScoreEffect.NONE, ste, EntityEffect.NONE, false, false, false, false);
                 if (val != null) acc = acc.merge(EffectAnalyzer.analyzeNbtExpr(val));
                 return acc;
@@ -433,11 +440,12 @@ public final class OpRegistry {
             .build());
 
     /**
-     * Explicit-level chunk-loaded check used by {@code entity_properties.predicate.location} ({@code can_see_sky})
-     * so chunk loading is queried against {@code entity.level()} instead of caller's {@code L_LEVEL} (P1-11).
+     * Explicit-level in-bounds loaded check ({@code level.isLoaded(pos)}) used by
+     * {@code entity_properties.predicate.location} ({@code can_see_sky}) so vertical build bounds
+     * and chunk presence are queried against {@code entity.level()} instead of caller's {@code L_LEVEL}.
      * {@code args = [level (LEVEL), x (DOUBLE), y (DOUBLE), z (DOUBLE)] -> BOOL}.
      */
-    public static final OpDesc LEVEL_CHUNK_LOADED = register(OpDesc.builder("query.level_chunk_loaded", "isChunkLoaded")
+    public static final OpDesc LEVEL_CHUNK_LOADED = register(OpDesc.builder("query.level_chunk_loaded", "isPosLoaded")
             .category(OpCategory.QUERY)
             .returnType(ValueType.BOOL)
             .argKinds(ArgKind.LEVEL, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE)
@@ -525,7 +533,8 @@ public final class OpRegistry {
             .returnType(ValueType.INT)
             .argKinds(ArgKind.CONST_OBJ, ArgKind.CONST_OBJ)
             .needsLevel(true).countsQuota(false).queryCost(15)
-            .effect(EffectSummary.PURE)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    false, false, false, false, true, false, true))
             .build());
 
     // ---- 6. Non-Mutating Visual/Audio, Hybrid Macro Template, and Opaque World Action ----
@@ -904,7 +913,7 @@ public final class OpRegistry {
             .category(OpCategory.QUERY)
             .returnType(ValueType.INT)
             .argKinds(ArgKind.CONST_OBJ, ArgKind.CONST_OBJ)
-            .needsLevel(true).countsQuota(false).queryCost(25)
+            .needsLevel(true).needsMacroContext(true).countsQuota(false).queryCost(25)
             .effectFn((args, pack) -> {
                 ResourceId ns = constArg(args, 0, ResourceId.class);
                 CompiledPath path = constArg(args, 1, CompiledPath.class);
@@ -921,7 +930,7 @@ public final class OpRegistry {
             .category(OpCategory.QUERY)
             .returnType(ValueType.INT)
             .argKinds(ArgKind.CONST_OBJ, ArgKind.CONST_OBJ)
-            .needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).queryCost(100)
+            .needsLevel(true).needsExecutor(true).needsPos(true).needsMacroContext(true).countsQuota(false).queryCost(100)
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
                 CompiledPath path = constArg(args, 1, CompiledPath.class);
@@ -1285,7 +1294,7 @@ public final class OpRegistry {
             .returnType(ValueType.BOOL)
             .argKinds(ArgKind.FLOAT)
             .needsLevel(true).countsQuota(false).queryCost(3)
-            .effect(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     false, false, false, false, false, false, true))
             .build());
 
@@ -1375,7 +1384,7 @@ public final class OpRegistry {
             .argKinds(ArgKind.STRING)
             .needsExecutor(true).countsQuota(false).queryCost(20)
             .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
-                    EntityEffect.readFields(-1L, -1L, false), false, false, false, false))
+                    EntityEffect.readSelector(-1L, Set.of(), true, -1L, false), false, false, false, false))
             .build());
 
     /** Exact float-cast origin-to-entity distance check matching Vanilla {@code DistancePredicate.matches}. */
@@ -1485,8 +1494,14 @@ public final class OpRegistry {
             .returnType(ValueType.LEVEL)
             .argKinds(ArgKind.ENTITY)
             .needsLevel(true).countsQuota(false).queryCost(1)
-            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
-                    EntityEffect.readFields(-1L, EntityFieldId.ALL_POS_MASK, false), false, false, false, false))
+            .effectFn((args, pack) -> {
+                boolean isSelfOnly = args != null && args.size() == 1
+                        && args.get(0) instanceof Expr.Load ld
+                        && ld.loc().equals(StateLoc.CTX_EXECUTOR);
+                return new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                        EntityEffect.readFields(-1L, EntityFieldId.ALL_POS_MASK, !isSelfOnly),
+                        false, false, false, false);
+            })
             .build());
 
     /**
@@ -1505,15 +1520,22 @@ public final class OpRegistry {
     /**
      * Returns the Y anchor offset for local coordinates ({@code ^lx ^ly ^lz}):
      * {@code anchorBit == EYES && executor != null ? executor.getEyeHeight() : 0.0}.
+     * Reads entity dimensions/scale/pose ({@code ATTRIBUTES | PASSENGERS | ACTIVE_EFFECTS}) so it is
+     * never hoisted across {@code attribute @s minecraft:scale}, riding, or entity NBT mutations.
      * {@code args = [anchorBit (INT)] -> DOUBLE} with {@code needsExecutor = true}.
      */
     public static final OpDesc ANCHOR_EYE_OFFSET = register(OpDesc.builder("query.anchor_eye_offset", "entityEyeHeight")
-            .category(OpCategory.PURE_FUNC)
+            .category(OpCategory.QUERY)
             .returnType(ValueType.DOUBLE)
             .argKinds(ArgKind.INT)
             .needsExecutor(true).countsQuota(false).queryCost(1)
             .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
-                    EntityEffect.NONE, false, false, false, false))
+                    EntityEffect.readFields(-1L,
+                            EntityFieldId.ATTRIBUTES.bitMask()
+                                    | EntityFieldId.PASSENGERS.bitMask()
+                                    | EntityFieldId.ACTIVE_EFFECTS.bitMask(),
+                            false),
+                    false, false, false, false))
             .build());
 
     private static EffectSummary scoreHolderCheckEffect(ScoreHolder holder, String obj, IrPack pack) {

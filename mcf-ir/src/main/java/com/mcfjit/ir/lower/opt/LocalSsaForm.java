@@ -502,10 +502,17 @@ public final class LocalSsaForm {
                 case Expr.Const c -> {
                     if (c.value() instanceof EntityRef.EntityLocal el) {
                         out.add(new SsaVar.LocalVar(el.localIndex(), ValueType.ENTITY));
+                    } else if (c.value() instanceof Expr embedded) {
+                        collectExprReadVars(embedded, fn, out);
                     } else if (c.value() instanceof NbtValueExpr nbt) {
-                        IrTraversal.forEachEntityRef(nbt, ref -> {
-                            if (ref instanceof EntityRef.EntityLocal el) {
+                        addCtxReads(ContextLivenessAnalysis.coarseToFineMask(
+                                com.mcfjit.ir.analysis.EffectAnalyzer.analyzeNbtExpr(nbt).ctxReadMask()), out);
+                        IrTraversal.forEachNbtExpr(nbt, node -> {
+                            if (node instanceof NbtValueExpr.FromEntity fe && fe.target() instanceof EntityRef.EntityLocal el) {
                                 out.add(new SsaVar.LocalVar(el.localIndex(), ValueType.ENTITY));
+                            } else if (node instanceof NbtValueExpr.StringSlice ss) {
+                                collectExprReadVars(ss.start(), fn, out);
+                                collectExprReadVars(ss.end(), fn, out);
                             }
                         });
                     }

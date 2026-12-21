@@ -264,13 +264,15 @@ public final class Mem2RegAndDsePass implements IrPass {
                         anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, Math.min(64, weight * 8));
             } else if (op instanceof IrOp.CaptureResult cr) {
                 if (cr.sink() instanceof StateLoc.Score sc) {
-                    considerSlot(sc.slot(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives, weight);
+                    considerSlot(sc.slot(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                            anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
                 }
                 collectPromotableRegion(cr.body(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
                         anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
             } else if (op instanceof IrOp.WriteState ws) {
                 if (ws.target() instanceof StateLoc.Score sc) {
-                    considerSlot(sc.slot(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives, weight);
+                    considerSlot(sc.slot(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                            anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
                 }
                 collectPromotableExpr(ws.value(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
                         anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
@@ -297,7 +299,8 @@ public final class Mem2RegAndDsePass implements IrPass {
                 }
                 for (Expr a : intr.args()) {
                     if (a instanceof Expr.Const c && c.value() instanceof ScoreSlot ss) {
-                        considerSlot(ss, pack, out, entityAliasedObjectives, allHolderAliasedObjectives, weight);
+                        considerSlot(ss, pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                                anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
                     } else if (a instanceof Expr.Const c && c.value() instanceof Expr embeddedExpr) {
                         collectPromotableExpr(embeddedExpr, pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
                                 anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
@@ -323,11 +326,13 @@ public final class Mem2RegAndDsePass implements IrPass {
         if (expr == null) return;
         if (expr instanceof Expr.Load ld) {
             if (ld.loc() instanceof StateLoc.Score sc) {
-                considerSlot(sc.slot(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives, weight);
+                considerSlot(sc.slot(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                        anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
             }
         } else if (expr instanceof Expr.HasState hs) {
             if (hs.loc() instanceof StateLoc.Score sc) {
-                considerSlot(sc.slot(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives, weight);
+                considerSlot(sc.slot(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
+                        anyAllObjectivesEntityAliased, anyAllObjectivesAllHolderAliased, weight);
             }
         } else if (expr instanceof Expr.Unary u) {
             collectPromotableExpr(u.operand(), pack, out, entityAliasedObjectives, allHolderAliasedObjectives,
@@ -381,8 +386,15 @@ public final class Mem2RegAndDsePass implements IrPass {
             Map<ScoreSlot, Integer> out,
             Set<String> entityAliasedObjectives,
             Set<String> allHolderAliasedObjectives,
+            boolean[] anyAllObjectivesEntityAliased,
+            boolean[] anyAllObjectivesAllHolderAliased,
             int weight
     ) {
+        if (slot.hasDynamicObjective()) {
+            anyAllObjectivesEntityAliased[0] = true;
+            anyAllObjectivesAllHolderAliased[0] = true;
+            return;
+        }
         if (slot.holder() instanceof ScoreHolder.MacroHolder
                 || (slot.holder() instanceof ScoreHolder.Named n && n.isWildcard())) {
             allHolderAliasedObjectives.add(slot.objective());
@@ -432,12 +444,12 @@ public final class Mem2RegAndDsePass implements IrPass {
 
                 // Update value maps
                 if (dst instanceof StateLoc.Local l) {
+                    invalidateLocal(known, savedAliasLocal, l.id());
                     // Track `saveLocal = Load(Ctx.X)` so a matching unmodified restore is eliminated!
                     if (ws.value() instanceof Expr.Load origLd && origLd.loc() instanceof StateLoc.Ctx c
                             && !known.containsKey(c) && !savedAliasLocal.containsKey(c)) {
                         savedAliasLocal.put(c, l.id());
                     }
-                    invalidateDependentsOf(known, dst);
                     if (isForwardable(val) && !exprMentionsLoc(val, dst)) {
                         known.put(dst, val);
                     }
@@ -495,7 +507,7 @@ public final class Mem2RegAndDsePass implements IrPass {
 
                 IrOp.Intrinsic rebuilt = new IrOp.Intrinsic(intr.desc(), foldedArgs, intr.dstLocal(), intr.sourceLine());
                 if (intr.dstLocal() >= 0) {
-                    known.remove(new StateLoc.Local(intr.dstLocal(), intr.desc().returnType()));
+                    invalidateLocal(known, savedAliasLocal, intr.dstLocal());
                 }
                 // Fast O(1) invalidation for direct SCORE_DIV/SCORE_MOD/SCORE_RESET/SCORE_GET/SCORE_SWAP!
                 String dname = intr.desc().name();
@@ -526,7 +538,10 @@ public final class Mem2RegAndDsePass implements IrPass {
                 Region elseR = forwardOptimizeRegion(g.elseBody(), pack, effects, insideCapture, changed);
                 EffectSummary eff = effects.analyzeRegion(thenR).merge(effects.analyzeRegion(elseR));
                 invalidateConflicting(known, savedAliasLocal, eff, pack);
-                known.entrySet().removeIf(e -> e.getKey() instanceof StateLoc.Local);
+                Set<Integer> writtenLocals = new HashSet<>();
+                collectRegionWrittenLocals(thenR, writtenLocals);
+                collectRegionWrittenLocals(elseR, writtenLocals);
+                invalidateLocals(known, savedAliasLocal, writtenLocals);
                 out.add(new IrOp.If(cond, thenR, elseR, g.countsQuota(), g.sourceLine()));
             } else if (op instanceof IrOp.Switch sw) {
                 Expr scrut = foldExpr(substituteKnown(sw.scrutinee(), known, pack));
@@ -546,6 +561,10 @@ public final class Mem2RegAndDsePass implements IrPass {
                 Region body = forwardOptimizeRegion(f.body(), pack, effects, insideCapture, changed);
                 known.entrySet().removeIf(e -> !(e.getKey() instanceof StateLoc.Ctx || e.getKey() instanceof StateLoc.Local)
                         || usesNonCtxLocal(e.getValue()));
+                Set<Integer> writtenLocals = new HashSet<>();
+                writtenLocals.add(f.elemLocal());
+                collectRegionWrittenLocals(body, writtenLocals);
+                invalidateLocals(known, savedAliasLocal, writtenLocals);
                 out.add(new IrOp.ForEachEntity(f.selector(), f.relation(), f.elemLocal(), body, f.sourceLine()));
             } else if (op instanceof IrOp.CaptureResult cr) {
                 Region body = forwardOptimizeRegion(cr.body(), pack, effects, true, changed);
@@ -604,10 +623,14 @@ public final class Mem2RegAndDsePass implements IrPass {
 
     private static void invalidateAliasedScores(Map<StateLoc, Expr> known, ScoreSlot writtenSlot, IrPack pack) {
         known.remove(new StateLoc.Score(writtenSlot));
+        if (writtenSlot.hasDynamicObjective()) {
+            known.entrySet().removeIf(e -> e.getKey() instanceof StateLoc.Score);
+            return;
+        }
         if (!writtenSlot.isPromotableNamedDummy(pack)) {
             ScoreEffect.DummyKey writtenKey = ScoreEffect.DummyKey.fromSlot(writtenSlot);
             known.entrySet().removeIf(e -> e.getKey() instanceof StateLoc.Score ks
-                    && ScoreEffect.DummyKey.fromSlot(ks.slot()).aliases(writtenKey));
+                    && (ks.slot().hasDynamicObjective() || ScoreEffect.DummyKey.fromSlot(ks.slot()).aliases(writtenKey)));
         }
     }
 
@@ -631,23 +654,173 @@ public final class Mem2RegAndDsePass implements IrPass {
         return false;
     }
 
+    private static void invalidateLocal(
+            Map<StateLoc, Expr> known,
+            Map<StateLoc, Integer> savedAliasLocal,
+            int localId
+    ) {
+        savedAliasLocal.values().removeIf(id -> id == localId);
+        known.entrySet().removeIf(e -> locMentionsLocalId(e.getKey(), localId)
+                || exprMentionsLocalId(e.getValue(), localId));
+    }
+
+    private static void invalidateLocals(
+            Map<StateLoc, Expr> known,
+            Map<StateLoc, Integer> savedAliasLocal,
+            Set<Integer> localIds
+    ) {
+        if (localIds.isEmpty()) return;
+        savedAliasLocal.values().removeIf(localIds::contains);
+        known.entrySet().removeIf(e -> locMentionsAnyLocalId(e.getKey(), localIds)
+                || exprMentionsAnyLocalId(e.getValue(), localIds));
+    }
+
+    private static void collectRegionWrittenLocals(Region r, Set<Integer> out) {
+        for (IrOp op : r.ops()) {
+            if (op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Local l) {
+                out.add(l.id());
+            } else if (op instanceof IrOp.Intrinsic intr && intr.dstLocal() >= 0) {
+                out.add(intr.dstLocal());
+            } else if (op instanceof IrOp.ForEachEntity f) {
+                out.add(f.elemLocal());
+            }
+            for (Region child : op.childRegions()) {
+                collectRegionWrittenLocals(child, out);
+            }
+        }
+    }
+
+    private static boolean locMentionsLocalId(StateLoc loc, int localId) {
+        if (loc instanceof StateLoc.Local l) return l.id() == localId;
+        if (loc instanceof StateLoc.EntityField ef) {
+            return ef.entity() instanceof EntityRef.EntityLocal el && el.localIndex() == localId;
+        }
+        if (loc instanceof StateLoc.EntityTag et) {
+            return et.entity() instanceof EntityRef.EntityLocal el && el.localIndex() == localId;
+        }
+        if (loc instanceof StateLoc.EntityPath ep) {
+            return ep.entity() instanceof EntityRef.EntityLocal el && el.localIndex() == localId;
+        }
+        return false;
+    }
+
+    private static boolean locMentionsAnyLocalId(StateLoc loc, Set<Integer> localIds) {
+        if (loc instanceof StateLoc.Local l) return localIds.contains(l.id());
+        if (loc instanceof StateLoc.EntityField ef) {
+            return ef.entity() instanceof EntityRef.EntityLocal el && localIds.contains(el.localIndex());
+        }
+        if (loc instanceof StateLoc.EntityTag et) {
+            return et.entity() instanceof EntityRef.EntityLocal el && localIds.contains(el.localIndex());
+        }
+        if (loc instanceof StateLoc.EntityPath ep) {
+            return ep.entity() instanceof EntityRef.EntityLocal el && localIds.contains(el.localIndex());
+        }
+        return false;
+    }
+
+    private static boolean exprMentionsLocalId(Expr e, int localId) {
+        if (e == null) return false;
+        if (e instanceof Expr.Load ld) return locMentionsLocalId(ld.loc(), localId);
+        if (e instanceof Expr.HasState hs) return locMentionsLocalId(hs.loc(), localId);
+        if (e instanceof Expr.Unary u) return exprMentionsLocalId(u.operand(), localId);
+        if (e instanceof Expr.Binary b) return exprMentionsLocalId(b.lhs(), localId) || exprMentionsLocalId(b.rhs(), localId);
+        if (e instanceof Expr.InRange ir) return exprMentionsLocalId(ir.value(), localId);
+        if (e instanceof Expr.LocalDir ld) {
+            return exprMentionsLocalId(ld.yaw(), localId) || exprMentionsLocalId(ld.pitch(), localId)
+                    || exprMentionsLocalId(ld.lx(), localId) || exprMentionsLocalId(ld.ly(), localId)
+                    || exprMentionsLocalId(ld.lz(), localId);
+        }
+        if (e instanceof Expr.Vec3 v) {
+            return exprMentionsLocalId(v.x(), localId) || exprMentionsLocalId(v.y(), localId)
+                    || exprMentionsLocalId(v.z(), localId);
+        }
+        if (e instanceof Expr.Query q) {
+            for (Expr a : q.args()) if (exprMentionsLocalId(a, localId)) return true;
+            return false;
+        }
+        if (e instanceof Expr.Const c) {
+            if (c.value() instanceof EntityRef.EntityLocal el) return el.localIndex() == localId;
+            if (c.value() instanceof Expr embedded) return exprMentionsLocalId(embedded, localId);
+        }
+        return false;
+    }
+
+    private static boolean exprMentionsAnyLocalId(Expr e, Set<Integer> localIds) {
+        if (e == null) return false;
+        if (e instanceof Expr.Load ld) return locMentionsAnyLocalId(ld.loc(), localIds);
+        if (e instanceof Expr.HasState hs) return locMentionsAnyLocalId(hs.loc(), localIds);
+        if (e instanceof Expr.Unary u) return exprMentionsAnyLocalId(u.operand(), localIds);
+        if (e instanceof Expr.Binary b) return exprMentionsAnyLocalId(b.lhs(), localIds) || exprMentionsAnyLocalId(b.rhs(), localIds);
+        if (e instanceof Expr.InRange ir) return exprMentionsAnyLocalId(ir.value(), localIds);
+        if (e instanceof Expr.LocalDir ld) {
+            return exprMentionsAnyLocalId(ld.yaw(), localIds) || exprMentionsAnyLocalId(ld.pitch(), localIds)
+                    || exprMentionsAnyLocalId(ld.lx(), localIds) || exprMentionsAnyLocalId(ld.ly(), localIds)
+                    || exprMentionsAnyLocalId(ld.lz(), localIds);
+        }
+        if (e instanceof Expr.Vec3 v) {
+            return exprMentionsAnyLocalId(v.x(), localIds) || exprMentionsAnyLocalId(v.y(), localIds)
+                    || exprMentionsAnyLocalId(v.z(), localIds);
+        }
+        if (e instanceof Expr.Query q) {
+            for (Expr a : q.args()) if (exprMentionsAnyLocalId(a, localIds)) return true;
+            return false;
+        }
+        if (e instanceof Expr.Const c) {
+            if (c.value() instanceof EntityRef.EntityLocal el) return localIds.contains(el.localIndex());
+            if (c.value() instanceof Expr embedded) return exprMentionsAnyLocalId(embedded, localIds);
+        }
+        return false;
+    }
+
+    private static boolean exprMentionsCtxMask(Expr e, int fineCtxMask) {
+        if (e == null || fineCtxMask == 0) return false;
+        if (e instanceof Expr.Load ld) {
+            return ld.loc() instanceof StateLoc.Ctx c
+                    && (ContextLivenessAnalysis.slotBit(c.slot()) & fineCtxMask) != 0;
+        }
+        if (e instanceof Expr.HasState hs) {
+            return hs.loc() instanceof StateLoc.Ctx c
+                    && (ContextLivenessAnalysis.slotBit(c.slot()) & fineCtxMask) != 0;
+        }
+        if (e instanceof Expr.Unary u) return exprMentionsCtxMask(u.operand(), fineCtxMask);
+        if (e instanceof Expr.Binary b) return exprMentionsCtxMask(b.lhs(), fineCtxMask) || exprMentionsCtxMask(b.rhs(), fineCtxMask);
+        if (e instanceof Expr.InRange ir) return exprMentionsCtxMask(ir.value(), fineCtxMask);
+        if (e instanceof Expr.LocalDir ld) {
+            return exprMentionsCtxMask(ld.yaw(), fineCtxMask) || exprMentionsCtxMask(ld.pitch(), fineCtxMask)
+                    || exprMentionsCtxMask(ld.lx(), fineCtxMask) || exprMentionsCtxMask(ld.ly(), fineCtxMask)
+                    || exprMentionsCtxMask(ld.lz(), fineCtxMask);
+        }
+        if (e instanceof Expr.Vec3 v) {
+            return exprMentionsCtxMask(v.x(), fineCtxMask) || exprMentionsCtxMask(v.y(), fineCtxMask)
+                    || exprMentionsCtxMask(v.z(), fineCtxMask);
+        }
+        if (e instanceof Expr.Query q) {
+            for (Expr a : q.args()) if (exprMentionsCtxMask(a, fineCtxMask)) return true;
+            return false;
+        }
+        return false;
+    }
+
     private static void invalidateConflicting(
             Map<StateLoc, Expr> known,
             Map<StateLoc, Integer> savedAliasLocal,
             EffectSummary eff,
             IrPack pack
     ) {
-        if (eff.opaqueWorldBarrier()) {
-            // Opaque barrier does NOT mutate JVM locals or 5D Ctx (passed by value via mat* copy!),
-            // but invalidates all world/score/entity cached values!
-            known.entrySet().removeIf(e -> !(e.getKey() instanceof StateLoc.Ctx || e.getKey() instanceof StateLoc.Local)
-                    || usesNonCtxLocal(e.getValue()));
-            return;
-        }
         int fineCtxWrite = ContextLivenessAnalysis.coarseToFineMask(eff.ctxWriteMask());
         if (fineCtxWrite != 0) {
             savedAliasLocal.entrySet().removeIf(e -> e.getKey() instanceof StateLoc.Ctx c
                     && (ContextLivenessAnalysis.slotBit(c.slot()) & fineCtxWrite) != 0);
+        }
+        if (eff.opaqueWorldBarrier()) {
+            // Opaque barrier itself does NOT mutate JVM locals or 5D Ctx,
+            // but `eff` may be a merged region effect (e.g. from `If`) that ALSO writes Ctx!
+            known.entrySet().removeIf(e -> !(e.getKey() instanceof StateLoc.Ctx || e.getKey() instanceof StateLoc.Local)
+                    || usesNonCtxLocal(e.getValue())
+                    || (fineCtxWrite != 0 && ((e.getKey() instanceof StateLoc.Ctx c
+                            && (ContextLivenessAnalysis.slotBit(c.slot()) & fineCtxWrite) != 0)
+                            || exprMentionsCtxMask(e.getValue(), fineCtxWrite))));
+            return;
         }
         known.entrySet().removeIf(e -> {
             EffectSummary keyEff = e.getKey().readEffect(pack);
@@ -677,6 +850,12 @@ public final class Mem2RegAndDsePass implements IrPass {
                 return rep;
             }
             return ld;
+        }
+        if (expr instanceof Expr.Query q && q.desc().equals(OpRegistry.ENTITY_LEVEL)
+                && q.args().size() == 1
+                && q.args().get(0) instanceof Expr.Load ld
+                && ld.loc().equals(StateLoc.CTX_EXECUTOR)) {
+            return expr;
         }
         return expr.mapChildren(child -> substituteKnown(child, known, pack));
     }
@@ -970,12 +1149,15 @@ public final class Mem2RegAndDsePass implements IrPass {
                     liveLocalsInOut.remove(l.id());
                     liveCtx |= liveness.fineExprCtxRead(ws.value());
                     collectExprUsedLocals(ws.value(), liveLocalsInOut);
+                    overwrittenEntityFieldIdx.keySet().removeIf(ef ->
+                            ef.entity() instanceof EntityRef.EntityLocal el && el.localIndex() == l.id());
                     if (strictQuota && ws.countsQuota()) {
                         overwrittenDummyScores.clear();
                         overwrittenEntityFieldIdx.clear();
                     } else {
                         removeReadScores(ws.value(), valEff, effects, overwrittenDummyScores);
-                        if (valEff.opaqueWorldBarrier() || valEff.entities().readFieldMask() != 0L || valEff.entities().readAllTags()) {
+                        if (valEff.opaqueWorldBarrier() || valEff.observableIo()
+                                || valEff.entities().readFieldMask() != 0L || valEff.entities().readAllTags()) {
                             overwrittenEntityFieldIdx.clear();
                         }
                     }
@@ -1003,6 +1185,7 @@ public final class Mem2RegAndDsePass implements IrPass {
                         removeReadScores(ws.value(), valEff, effects, overwrittenDummyScores);
                         removeReadScoresFromEffect(dstEff, overwrittenDummyScores);
                         if (valEff.opaqueWorldBarrier() || dstEff.opaqueWorldBarrier()
+                                || valEff.observableIo() || dstEff.observableIo()
                                 || valEff.entities().readFieldMask() != 0L || valEff.entities().readAllTags()
                                 || dstEff.entities().readFieldMask() != 0L || dstEff.entities().readAllTags()) {
                             overwrittenEntityFieldIdx.clear();
@@ -1034,11 +1217,13 @@ public final class Mem2RegAndDsePass implements IrPass {
                         overwrittenEntityFieldIdx.clear();
                     } else {
                         EffectSummary dstEff = dst.writeEffect(pack);
-                        if (!insideCapture && fullOverwriteField && trackableEntity) {
+                        if (!insideCapture && fullOverwriteField && trackableEntity
+                                && ef.field().isGuaranteedOverwriteValue(ws.value())) {
                             overwrittenEntityFieldIdx.put(ef, i);
                         }
                         if (!trackableEntity || !fullOverwriteField
                                 || valEff.opaqueWorldBarrier() || dstEff.opaqueWorldBarrier()
+                                || valEff.observableIo() || dstEff.observableIo()
                                 || valEff.entities().readFieldMask() != 0L || valEff.entities().readAllTags()
                                 || dstEff.entities().readFieldMask() != 0L || dstEff.entities().readAllTags()) {
                             overwrittenEntityFieldIdx.clear();
@@ -1124,6 +1309,10 @@ public final class Mem2RegAndDsePass implements IrPass {
                 kept[i] = new IrOp.Loop(body, l.quotaWeight(), l.propagateReturn(), l.sourceLine());
             } else if (op instanceof IrOp.ForEachEntity f) {
                 Set<Integer> bodyLocals = new HashSet<>(liveLocalsInOut);
+                Set<Integer> loopCarriedLocals = new HashSet<>();
+                collectRegionUsedLocals(f.body(), loopCarriedLocals);
+                loopCarriedLocals.remove(f.elemLocal());
+                bodyLocals.addAll(loopCarriedLocals);
                 Region body = backwardDseRegion(f.body(), 0, bodyLocals,
                         loopHeaderLiveCtx, loopExitLiveCtx, loopHeaderLiveLocals, loopExitLiveLocals,
                         pack, effects, liveness, insideCapture, strictQuota, changed);
@@ -1178,7 +1367,12 @@ public final class Mem2RegAndDsePass implements IrPass {
                     changed[0] = true;
                     continue;
                 }
-                if (intr.dstLocal() >= 0) liveLocalsInOut.remove(intr.dstLocal());
+                if (intr.dstLocal() >= 0) {
+                    liveLocalsInOut.remove(intr.dstLocal());
+                    int dstId = intr.dstLocal();
+                    overwrittenEntityFieldIdx.keySet().removeIf(ef ->
+                            ef.entity() instanceof EntityRef.EntityLocal el && el.localIndex() == dstId);
+                }
                 for (Expr a : intr.args()) collectExprUsedLocals(a, liveLocalsInOut);
                 liveCtx = liveness.transferOpFine(intr, liveCtx);
                 if (strictQuota && intr.desc().countsQuota()) {
@@ -1205,7 +1399,8 @@ public final class Mem2RegAndDsePass implements IrPass {
                                 removeReadScores(a, null, effects, overwrittenDummyScores);
                             }
                         }
-                        if (intrEff.opaqueWorldBarrier() || intrEff.entities().readFieldMask() != 0L || intrEff.entities().readAllTags()) {
+                        if (intrEff.opaqueWorldBarrier() || intrEff.observableIo()
+                                || intrEff.entities().readFieldMask() != 0L || intrEff.entities().readAllTags()) {
                             overwrittenEntityFieldIdx.clear();
                         }
                     } else {
@@ -1226,10 +1421,14 @@ public final class Mem2RegAndDsePass implements IrPass {
 
     private static void removeAliasedOverwritten(ScoreSlot readSlot, Set<ScoreSlot> overwritten) {
         if (overwritten.isEmpty()) return;
+        if (readSlot.hasDynamicObjective()) {
+            overwritten.clear();
+            return;
+        }
         overwritten.remove(readSlot);
         if (!(readSlot.holder() instanceof ScoreHolder.Named n && !n.isWildcard())) {
             ScoreEffect.DummyKey readKey = ScoreEffect.DummyKey.fromSlot(readSlot);
-            overwritten.removeIf(s -> ScoreEffect.DummyKey.fromSlot(s).aliases(readKey));
+            overwritten.removeIf(s -> s.hasDynamicObjective() || ScoreEffect.DummyKey.fromSlot(s).aliases(readKey));
         }
     }
 

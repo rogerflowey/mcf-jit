@@ -634,6 +634,54 @@ class PerfAndScalingCodegenTest {
         }
     }
 
+    @Test
+    void functionInlineBytecodeBudgetKeepsHotDispatcherCompactAndBelowHotSpotHugeMethodLimit() throws Throwable {
+        McFunctionParser.PackSourceBuilder b = new McFunctionParser.PackSourceBuilder().dummyObjective("s");
+        StringBuilder dispatch = new StringBuilder();
+        for (int h = 0; h < 10; h++) {
+            StringBuilder helper = new StringBuilder();
+            for (int k = 0; k < 6; k++) {
+                helper.append("execute if score #flag_").append(h).append(" s matches ").append(k)
+                        .append(" run setblock ~").append(k).append(" ~ ~ minecraft:stone\n");
+            }
+            helper.append("scoreboard players add #cnt s 1\n");
+            b.function("perf:branch_" + h, helper.toString());
+            dispatch.append("execute as @e[tag=worker] at @s if score #en_").append(h)
+                    .append(" s matches 1.. run function perf:branch_").append(h).append("\n");
+        }
+        b.function("perf:main_dispatch", dispatch.toString());
+
+        IrPack pack = b.build();
+        ResourceId dispatchId = ResourceId.parse("perf:main_dispatch");
+        try (TieredJitEngine engine = new TieredJitEngine(pack, RuntimeAbiSpec.forMock(),
+                IrPassPipeline.structuralOnly(),
+                true, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES, 1, true)) {
+            engine.compileNow(dispatchId);
+            McfBytecodeCompiler.CompiledArtifact art = engine.compiledArtifact(dispatchId);
+            HiddenClassLoader.verifyBytecode(art.bytecode());
+
+            // Every emitted method must stay strictly below splitBudgetBytes (5,500 B << 8,000 B C2 HugeMethodLimit)
+            // AND FunctionInlinePass must NOT have bloated perf:main_dispatch into multi-region CfgMethodOutliner!
+            for (var e : art.methodBytecodeSizes().entrySet()) {
+                assertTrue(e.getValue() <= McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES,
+                        "Method " + e.getKey() + " exceeded splitBudgetBytes: " + e.getValue());
+                assertFalse(e.getKey().startsWith("region$"),
+                        "Compact dispatcher must not be bloated by inlining into CfgMethodOutliner regions: "
+                                + art.methodBytecodeSizes());
+            }
+
+            MockWorld w = new MockWorld();
+            MockEntity worker = w.spawnEntity("minecraft:armor_stand", "w1", 0, 64, 0, "worker");
+            w.setScore("#en_0", "s", 1);
+            w.setScore("#en_9", "s", 1);
+            w.setScore("#flag_0", "s", 1);
+            w.setScore("#flag_9", "s", 3);
+            JitExecState st = new JitExecState();
+            engine.execute(dispatchId, st, w, worker, 0, 64, 0, 0, 0);
+            assertEquals(2, w.getScore("#cnt", "s"));
+        }
+    }
+
     // =========================================================================
     // 6. Linear O(N) partitionLoopBody on 2,000-op Loop Body with Local Writes/Uses
     // =========================================================================

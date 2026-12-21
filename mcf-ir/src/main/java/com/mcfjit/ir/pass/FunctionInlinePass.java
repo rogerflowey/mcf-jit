@@ -2,6 +2,7 @@ package com.mcfjit.ir.pass;
 
 import com.mcfjit.ir.analysis.AnalysisManager;
 import com.mcfjit.ir.analysis.CallGraph;
+import com.mcfjit.ir.analysis.EffectSummary;
 import com.mcfjit.ir.model.*;
 
 import java.util.ArrayDeque;
@@ -55,6 +56,17 @@ public final class FunctionInlinePass implements IrPass {
     public static final int DEFAULT_MAX_CALLER_GROWTH = 128;
     public static final int DEFAULT_MAX_CALLER_HARD_CAP = 512;
 
+    /**
+     * C2-friendly single-method bytecode budgets (well below {@code McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES}
+     * = 5,500 B and HotSpot C2 {@code HugeMethodLimit} = 8,000 B) so inlining never bloats a compact
+     * single-method caller into an outlined multi-region spill-array CFG.
+     */
+    public static final int DEFAULT_MAX_CALLER_BYTES = 4200;
+    public static final int DEFAULT_MAX_CALLEE_BYTES = 1200;
+    public static final int DEFAULT_MAX_SINGLE_SITE_CALLEE_BYTES = 2200;
+    private static final int CALL_SITE_OVERHEAD_BYTES = 70;
+    private static final int EARLY_RETURN_WRAPPER_BYTES = 90;
+
     private final boolean strictQuota;
     private final int maxInlineDepth;
     private final int maxCalleeOps;
@@ -62,6 +74,9 @@ public final class FunctionInlinePass implements IrPass {
     private final int maxCallerOps;
     private final int maxCallerGrowth;
     private final int maxCallerHardCap;
+    private final int maxCallerBytes;
+    private final int maxCalleeBytes;
+    private final int maxSingleSiteCalleeBytes;
 
     public FunctionInlinePass() {
         this(false);
@@ -88,6 +103,32 @@ public final class FunctionInlinePass implements IrPass {
             int maxCallerGrowth,
             int maxCallerHardCap
     ) {
+        this(
+                strictQuota,
+                maxInlineDepth,
+                maxCalleeOps,
+                maxSingleSiteCalleeOps,
+                maxCallerOps,
+                maxCallerGrowth,
+                maxCallerHardCap,
+                DEFAULT_MAX_CALLER_BYTES,
+                DEFAULT_MAX_CALLEE_BYTES,
+                DEFAULT_MAX_SINGLE_SITE_CALLEE_BYTES
+        );
+    }
+
+    public FunctionInlinePass(
+            boolean strictQuota,
+            int maxInlineDepth,
+            int maxCalleeOps,
+            int maxSingleSiteCalleeOps,
+            int maxCallerOps,
+            int maxCallerGrowth,
+            int maxCallerHardCap,
+            int maxCallerBytes,
+            int maxCalleeBytes,
+            int maxSingleSiteCalleeBytes
+    ) {
         this.strictQuota = strictQuota;
         this.maxInlineDepth = Math.max(0, maxInlineDepth);
         this.maxCalleeOps = Math.max(0, maxCalleeOps);
@@ -95,6 +136,9 @@ public final class FunctionInlinePass implements IrPass {
         this.maxCallerOps = Math.max(0, maxCallerOps);
         this.maxCallerGrowth = Math.max(0, maxCallerGrowth);
         this.maxCallerHardCap = Math.max(this.maxCallerOps, maxCallerHardCap);
+        this.maxCallerBytes = Math.max(0, maxCallerBytes);
+        this.maxCalleeBytes = Math.max(0, maxCalleeBytes);
+        this.maxSingleSiteCalleeBytes = Math.max(this.maxCalleeBytes, maxSingleSiteCalleeBytes);
     }
 
     public boolean isStrictQuota() {
@@ -160,7 +204,8 @@ public final class FunctionInlinePass implements IrPass {
 
     private IrFunction inlineFunction(IrFunction caller, SharedCache shared) {
         int origCallerOps = caller.totalOpCount();
-        if (origCallerOps >= maxCallerHardCap) {
+        int origCallerBytes = estimateRegionBytes(caller.body());
+        if (origCallerOps >= maxCallerHardCap || origCallerBytes >= maxCallerBytes) {
             return caller;
         }
         int callerMaxOps = Math.min(maxCallerHardCap, Math.max(maxCallerOps, origCallerOps + maxCallerGrowth));
@@ -168,7 +213,7 @@ public final class FunctionInlinePass implements IrPass {
         int nextLocalId = maxLocalIdIncludingUses(caller.body()) + 1;
 
         InlineContext ctx = new InlineContext(
-                caller, shared, callerDirectCounts, callerMaxOps, origCallerOps, nextLocalId);
+                caller, shared, callerDirectCounts, callerMaxOps, origCallerOps, maxCallerBytes, origCallerBytes, nextLocalId);
         Set<ResourceId> inliningStack = new HashSet<>();
         inliningStack.add(caller.id());
 
@@ -283,10 +328,19 @@ public final class FunctionInlinePass implements IrPass {
         if (info.opCount() > calleeLimit) {
             return null;
         }
+        int calleeByteLimit = singleSiteBonus ? maxSingleSiteCalleeBytes : maxCalleeBytes;
+        if (info.estimatedBytes() > calleeByteLimit) {
+            return null;
+        }
 
         int wrapperOverhead = info.safety().returnKind() == ReturnKind.EARLY_SAFE ? 2 : 0;
         int estimatedDelta = (info.opCount() + wrapperOverhead) - 1;
         if (ctx.currentCallerOps + estimatedDelta > ctx.callerMaxOps) {
+            return null;
+        }
+        int wrapperByteOverhead = info.safety().returnKind() == ReturnKind.EARLY_SAFE ? EARLY_RETURN_WRAPPER_BYTES : 0;
+        int estimatedByteDelta = Math.max(0, (info.estimatedBytes() + wrapperByteOverhead) - CALL_SITE_OVERHEAD_BYTES);
+        if (ctx.currentCallerBytes + estimatedByteDelta > ctx.callerMaxBytes) {
             return null;
         }
 
@@ -310,6 +364,7 @@ public final class FunctionInlinePass implements IrPass {
                 return null;
             }
             ctx.currentCallerOps += (addedOps - 1);
+            ctx.currentCallerBytes += estimatedByteDelta;
             inliningStack.add(targetId);
             try {
                 Region expanded = inlineRegion(remapped, inlineDepth + 1, false, inliningStack, ctx);
@@ -336,6 +391,7 @@ public final class FunctionInlinePass implements IrPass {
                 return null;
             }
             ctx.currentCallerOps += (addedOps - 1);
+            ctx.currentCallerBytes += estimatedByteDelta;
             inliningStack.add(targetId);
             try {
                 Region expanded = inlineRegion(strippedRegion, inlineDepth + 1, false, inliningStack, ctx);
@@ -358,6 +414,7 @@ public final class FunctionInlinePass implements IrPass {
             return null;
         }
         ctx.currentCallerOps += (wrappedTotalOps - 1);
+        ctx.currentCallerBytes += estimatedByteDelta;
         inliningStack.add(targetId);
         try {
             Region expandedBody = inlineRegion(loopBody, inlineDepth + 1, false, inliningStack, ctx);
@@ -446,6 +503,8 @@ public final class FunctionInlinePass implements IrPass {
         final Map<ResourceId, Integer> callerDirectCounts;
         final int callerMaxOps;
         int currentCallerOps;
+        final int callerMaxBytes;
+        int currentCallerBytes;
         int nextLocalId;
         ConstPool.Builder poolBuilder;
         boolean changed;
@@ -456,6 +515,8 @@ public final class FunctionInlinePass implements IrPass {
                 Map<ResourceId, Integer> callerDirectCounts,
                 int callerMaxOps,
                 int origCallerOps,
+                int callerMaxBytes,
+                int origCallerBytes,
                 int nextLocalId
         ) {
             this.caller = caller;
@@ -463,6 +524,8 @@ public final class FunctionInlinePass implements IrPass {
             this.callerDirectCounts = callerDirectCounts;
             this.callerMaxOps = callerMaxOps;
             this.currentCallerOps = origCallerOps;
+            this.callerMaxBytes = callerMaxBytes;
+            this.currentCallerBytes = origCallerBytes;
             this.nextLocalId = nextLocalId;
         }
     }
@@ -477,17 +540,109 @@ public final class FunctionInlinePass implements IrPass {
         static final CalleeSafety UNSAFE = new CalleeSafety(false, ReturnKind.NONE);
     }
 
-    private record CalleeInfo(int opCount, int maxLocalId, boolean containsLoop, CalleeSafety safety) {}
+    private record CalleeInfo(int opCount, int estimatedBytes, int maxLocalId, boolean containsLoop, CalleeSafety safety) {}
 
-    // ---- Callee Analysis: Ctx Isolation & Return Safety ----
+    // ---- Callee Analysis: Ctx Isolation, Bytecode Size Estimation & Return Safety ----
 
     private static CalleeInfo analyzeCallee(IrFunction fn) {
         Region body = fn.body();
         int opCount = body.totalOpCount();
+        int estBytes = estimateRegionBytes(body);
         int maxLocal = maxLocalIdIncludingUses(body);
         boolean hasLoop = containsLoop(body);
         CalleeSafety safety = analyzeSafety(body);
-        return new CalleeInfo(opCount, maxLocal, hasLoop, safety);
+        return new CalleeInfo(opCount, estBytes, maxLocal, hasLoop, safety);
+    }
+
+    /**
+     * Lightweight O(AST) estimated JVM bytecode size for Layer-1 IR, calibrated to
+     * {@code McfBytecodeCompiler}'s lowered emission so inlining stays strictly inside a
+     * single C2-friendly method without accidentally triggering multi-region CFG outlining.
+     */
+    public static int estimateRegionBytes(Region region) {
+        if (region == null || region.isEmpty()) return 0;
+        int sum = 0;
+        for (IrOp op : region.ops()) {
+            sum += estimateOpBytes(op);
+        }
+        return sum;
+    }
+
+    private static int estimateOpBytes(IrOp op) {
+        return switch (op) {
+            case IrOp.WriteState ws -> {
+                int base;
+                if (ws.target() instanceof StateLoc.Local || ws.target() instanceof StateLoc.Ctx) {
+                    base = 18;
+                } else if (ws.target() instanceof StateLoc.Score sc) {
+                    base = (sc.slot().holder() instanceof ScoreHolder.Named n && !n.isWildcard()) ? 24 : 52;
+                } else {
+                    base = 64;
+                }
+                yield base + estimateExprBytes(ws.value());
+            }
+            case IrOp.Intrinsic intr -> {
+                int s = 84;
+                for (Expr a : intr.args()) s += estimateExprBytes(a);
+                yield s;
+            }
+            case IrOp.Call c -> {
+                int s = CALL_SITE_OVERHEAD_BYTES + c.args().size() * 24;
+                for (Expr a : c.args()) s += estimateExprBytes(a);
+                yield s;
+            }
+            case IrOp.If g -> {
+                int s = (g.countsQuota() ? 64 : 40) + estimateExprBytes(g.cond());
+                s += estimateRegionBytes(g.thenBody());
+                s += estimateRegionBytes(g.elseBody());
+                yield s;
+            }
+            case IrOp.Switch sw -> {
+                int s = 48 + sw.cases().size() * 16 + estimateExprBytes(sw.scrutinee());
+                for (IrOp.SwitchCase sc : sw.cases()) s += estimateRegionBytes(sc.body());
+                s += estimateRegionBytes(sw.defaultBody());
+                yield s;
+            }
+            case IrOp.ForEachEntity f -> 160 + estimateRegionBytes(f.body());
+            case IrOp.Loop l -> 72 + estimateRegionBytes(l.body());
+            case IrOp.CaptureResult cr -> 90 + estimateRegionBytes(cr.body());
+            case IrOp.Return r -> 44 + estimateExprBytes(r.value()) + (r.isRunWrapper() ? estimateRegionBytes(r.runBody()) : 0);
+            case IrOp.LoopControl ignored -> 28;
+        };
+    }
+
+    private static int estimateExprBytes(Expr expr) {
+        if (expr == null) return 0;
+        return switch (expr) {
+            case Expr.Const ignored -> 4;
+            case Expr.MacroArg ignored -> 12;
+            case Expr.Load ld -> {
+                if (ld.loc() instanceof StateLoc.Local || ld.loc() instanceof StateLoc.Ctx) yield 8;
+                if (ld.loc() instanceof StateLoc.Score sc) {
+                    yield (sc.slot().holder() instanceof ScoreHolder.Named n && !n.isWildcard()) ? 10 : 38;
+                }
+                yield 48;
+            }
+            case Expr.HasState hs -> {
+                if (hs.loc() instanceof StateLoc.Score sc
+                        && sc.slot().holder() instanceof ScoreHolder.Named n && !n.isWildcard()) {
+                    yield 18;
+                }
+                yield 44;
+            }
+            case Expr.Unary u -> 8 + estimateExprBytes(u.operand());
+            case Expr.Binary b -> 10 + estimateExprBytes(b.lhs()) + estimateExprBytes(b.rhs());
+            case Expr.InRange ir -> 22 + estimateExprBytes(ir.value());
+            case Expr.LocalDir ld -> 64 + estimateExprBytes(ld.yaw()) + estimateExprBytes(ld.pitch())
+                    + estimateExprBytes(ld.lx()) + estimateExprBytes(ld.ly()) + estimateExprBytes(ld.lz());
+            case Expr.Vec3 v -> 18 + estimateExprBytes(v.x()) + estimateExprBytes(v.y()) + estimateExprBytes(v.z());
+            case Expr.NbtTemplate ignored -> 52;
+            case Expr.Query q -> {
+                int s = 56;
+                for (Expr a : q.args()) s += estimateExprBytes(a);
+                yield s;
+            }
+        };
     }
 
     private static CalleeSafety analyzeSafety(Region body) {
@@ -580,6 +735,17 @@ public final class FunctionInlinePass implements IrPass {
                     }
                 }
                 case IrOp.Intrinsic intr -> {
+                    OpDesc desc = intr.desc();
+                    EffectSummary eff = desc.computeEffect(intr.args(), null);
+                    if (desc.equals(OpRegistry.OPAQUE_ACTION)
+                            || desc.equals(OpRegistry.VANILLA_ACTION_CMD)
+                            || desc.equals(OpRegistry.MACRO_TEMPLATE_LINE)
+                            || desc.equals(OpRegistry.TEMPLATE_ACTION_CMD)
+                            || eff.opaqueWorldBarrier()
+                            || eff.mayReturn()) {
+                        acc.unsafe = true;
+                        return new RegionCtxOutcome(true, dirty, cleanSaved);
+                    }
                     if (intr.dstLocal() >= 0) {
                         cleanSaved.remove(intr.dstLocal());
                     }
@@ -678,6 +844,10 @@ public final class FunctionInlinePass implements IrPass {
                     cleanSaved = mergedClean != null ? mergedClean : new HashMap<>();
                 }
                 case IrOp.Loop l -> {
+                    // Pre-invalidate any local written anywhere in the loop body BEFORE analyzing the body,
+                    // so a saved Ctx local mutated before CONTINUE cannot falsely appear clean on subsequent iterations!
+                    Set<Integer> writtenLocals = collectWrittenLocals(l.body());
+                    cleanSaved.keySet().removeAll(writtenLocals);
                     // Reject any Return inside an inner Loop (LoopControl(BREAK) would target the inner Loop!)
                     EnumSet<StateLoc.CtxSlot> escapeDirty = EnumSet.noneOf(StateLoc.CtxSlot.class);
                     RegionCtxOutcome bodyOut = checkRegionSafety(
@@ -688,18 +858,17 @@ public final class FunctionInlinePass implements IrPass {
                     if (!bodyOut.alwaysExits()) {
                         nextDirty.addAll(bodyOut.dirtyCtx());
                     }
-                    // Conservative invalidation of any local written inside the loop body
-                    Set<Integer> writtenLocals = collectWrittenLocals(l.body());
-                    cleanSaved.keySet().removeAll(writtenLocals);
                     dirty = nextDirty;
                 }
                 case IrOp.ForEachEntity f -> {
+                    // Pre-invalidate locals written inside the ForEachEntity body (including elemLocal)
+                    // BEFORE checking the body, since iterations share StateLoc.Local!
+                    cleanSaved.remove(f.elemLocal());
+                    cleanSaved.keySet().removeAll(collectWrittenLocals(f.body()));
                     // ForEachEntity automatically saves/restores ALL mutated Ctx slots on loop exit,
                     // but a Return inside ForEachEntity CANNOT be lowered to LoopControl(BREAK)!
                     checkRegionSafety(f.body(), true, 0, cleanSaved, dirty, null, acc);
                     if (acc.unsafe) return new RegionCtxOutcome(true, dirty, cleanSaved);
-                    cleanSaved.remove(f.elemLocal());
-                    cleanSaved.keySet().removeAll(collectWrittenLocals(f.body()));
                 }
                 case IrOp.CaptureResult cr -> {
                     // Return inside CaptureResult cannot cross CaptureResult as LoopControl(BREAK).
@@ -948,6 +1117,16 @@ public final class FunctionInlinePass implements IrPass {
                         : new Callee.DynamicMacro(dm.target(), dm.inlineArgNames(),
                                 dm.argStorageNs(), dm.argStoragePath(),
                                 nr, dm.argEntityPath());
+            }
+            case Callee.DynamicTarget dt -> {
+                if (dt.argEntityTarget() == null) yield dt;
+                EntityRef nr = remapEntityRef(dt.argEntityTarget(), localOffset);
+                yield nr == dt.argEntityTarget() ? dt
+                        : new Callee.DynamicTarget(dt.targetTemplate(), dt.boundArgNames(),
+                                dt.argStorageNs(), dt.argStoragePath(),
+                                nr, dt.argEntityPath(),
+                                dt.argBlockPos(), dt.argBlockPath(),
+                                dt.rawFallbackTemplate());
             }
         };
     }

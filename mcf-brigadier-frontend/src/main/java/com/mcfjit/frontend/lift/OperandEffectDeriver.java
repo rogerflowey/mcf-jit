@@ -44,6 +44,17 @@ public final class OperandEffectDeriver {
     private static final long PLAYER_TYPE_MASK = SelectorPlan.typeBit("minecraft:player");
     private static final long ITEM_TYPE_MASK = SelectorPlan.typeBit("minecraft:item");
 
+    /** Non-Mob Vanilla entities that NEVER invoke {@code Mob.finalizeSpawn()} or spawn riders on NBT-less {@code /summon}. */
+    private static final Set<String> NON_RIDER_SUMMON_TYPES = Set.of(
+            "minecraft:marker",
+            "minecraft:item_display",
+            "minecraft:block_display",
+            "minecraft:text_display",
+            "minecraft:interaction",
+            "minecraft:armor_stand",
+            "minecraft:area_effect_cloud"
+    );
+
     private static final EffectSummary DYNAMIC_SELECTOR_READ_EFFECT = new EffectSummary(
             StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_ROT_MASK | StateLoc.CTX_DIM_MASK | StateLoc.CTX_ANCHOR_MASK,
             0,
@@ -193,15 +204,14 @@ public final class OperandEffectDeriver {
         }
         ScoreHolder sh = unpacker.unpackScoreHolders(val);
         if (sh != null) {
-            int ctxMask = EffectAnalyzer.scoreHolderCtxRead(sh);
-            EntityEffect ee = EffectAnalyzer.scoreHolderEntityEffect(sh);
-            ScoreEffect se = sh instanceof ScoreHolder.Selected s
-                    ? EffectAnalyzer.selectorReadEffect(s.selector()).scores()
-                    : ScoreEffect.NONE;
-            scan.readEffect = scan.readEffect.merge(
-                    new EffectSummary(ctxMask, 0, se, StorageEffect.NONE, ee, false, false, false, false));
             if (sh instanceof ScoreHolder.Selected s) {
                 scan.selectors.add(s.selector());
+                scan.readEffect = scan.readEffect.merge(EffectAnalyzer.selectorReadEffect(s.selector()));
+            } else {
+                int ctxMask = EffectAnalyzer.scoreHolderCtxRead(sh);
+                EntityEffect ee = EffectAnalyzer.scoreHolderEntityEffect(sh);
+                scan.readEffect = scan.readEffect.merge(
+                        new EffectSummary(ctxMask, 0, ScoreEffect.NONE, StorageEffect.NONE, ee, false, false, false, false));
             }
             return;
         }
@@ -327,8 +337,14 @@ public final class OperandEffectDeriver {
                 yield new DerivedEffect(blkEff.merge(scan.readEffect), true);
             }
             case "summon" -> {
+                // Without explicit NBT, Vanilla SummonCommand runs Mob.finalizeSpawn() on Mob entities,
+                // which consumes RNG, reads world/block state, and can spawn riders (e.g. spider/chicken/strider jockeys)!
+                boolean hasStaticNbt = !scan.nbtValues.isEmpty();
                 EntityEffect ee = EntityEffect.SPAWN;
+                boolean knownNonRider = false;
                 if (!scan.hasDynamicResource && !scan.hasDynamicNbt && !scan.resourceIds.isEmpty()) {
+                    String typeStr = scan.resourceIds.get(0).toString();
+                    knownNonRider = NON_RIDER_SUMMON_TYPES.contains(typeStr);
                     boolean hasPassengers = false;
                     for (NbtValue nbt : scan.nbtValues) {
                         if (nbt instanceof NbtValue.NbtCompound cmp && cmp.contains("Passengers")) {
@@ -336,14 +352,16 @@ public final class OperandEffectDeriver {
                             break;
                         }
                     }
-                    if (!hasPassengers) {
-                        ee = EntityEffect.spawnType(SelectorPlan.typeBit(scan.resourceIds.get(0).toString()));
+                    if (!hasPassengers && (hasStaticNbt || knownNonRider)) {
+                        ee = EntityEffect.spawnType(SelectorPlan.typeBit(typeStr));
                     }
                 }
+                boolean mayFinalizeSpawn = (!hasStaticNbt && !knownNonRider) || scan.hasDynamicNbt;
                 EffectSummary eff = new EffectSummary(
                         StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
                         ScoreEffect.NONE, StorageEffect.NONE, ee,
-                        false, false, false, false);
+                        mayFinalizeSpawn, false, false, false,
+                        mayFinalizeSpawn, false, true);
                 yield new DerivedEffect(eff.merge(scan.readEffect), false);
             }
             case "schedule" -> {
@@ -381,9 +399,12 @@ public final class OperandEffectDeriver {
                 boolean isQuery = scan.literals.contains("get");
                 long tMask = combinedTypeMask(scan.selectors, scan.hasDynamicUnknownSelector);
                 boolean nonSelf = scan.hasDynamicUnknownSelector || anyNonSelf(scan.selectors);
+                long attrWriteFields = EntityFieldId.ATTRIBUTES.bitMask()
+                        | EntityFieldId.HEALTH.bitMask()
+                        | EntityFieldId.ABSORPTION.bitMask();
                 EntityEffect ee = isQuery
                         ? EntityEffect.readFields(tMask, EntityFieldId.ATTRIBUTES.bitMask(), nonSelf)
-                        : EntityEffect.writeFields(tMask, EntityFieldId.ATTRIBUTES.bitMask(), nonSelf);
+                        : EntityEffect.writeFields(tMask, attrWriteFields, nonSelf);
                 EffectSummary eff = new EffectSummary(
                         StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
                         false, false, false, false);
@@ -406,13 +427,13 @@ public final class OperandEffectDeriver {
                 yield new DerivedEffect(eff.merge(scan.readEffect), false);
             }
             case "bossbar" -> {
-                boolean mayReadTextComponents = scan.literals.contains("set") || scan.literals.contains("add") || isTemplate;
+                boolean mayReadTextComponents = scan.literals.contains("add") || scan.literals.contains("name") || isTemplate;
                 ScoreEffect se = mayReadTextComponents ? ScoreEffect.READ_ALL : ScoreEffect.NONE;
                 StorageEffect ste = mayReadTextComponents ? StorageEffect.READ_ALL : StorageEffect.NONE;
                 EntityEffect ee = mayReadTextComponents ? EntityEffect.READ_ALL : EntityEffect.NONE;
                 EffectSummary eff = new EffectSummary(
                         StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
-                        se, ste, ee, false, false, false, false,
+                        se, ste, ee, mayReadTextComponents, false, false, false,
                         false, false, false,
                         true, true, false);
                 yield new DerivedEffect(eff.merge(scan.readEffect), false);
@@ -430,16 +451,25 @@ public final class OperandEffectDeriver {
                 yield new DerivedEffect(EffectSummary.OPAQUE_BARRIER, true);
             }
             case "effect" -> {
-                boolean canKill = scan.hasDynamicResource || scan.resourceIds.stream()
-                        .anyMatch(id -> id.path().contains("instant_damage") || id.path().contains("instant_health"));
+                boolean isClear = scan.literals.size() >= 2 && "clear".equals(scan.literals.get(1));
+                // Fail-closed: `effect give` with unrecognized/missing resourceId (e.g. Holder.Reference<MobEffect>)
+                // MUST NOT assume safe non-killing effect!
+                boolean canKill = !isClear && (scan.hasDynamicResource || scan.resourceIds.isEmpty()
+                        || scan.resourceIds.stream().anyMatch(id ->
+                                id.path().contains("instant_damage") || id.path().contains("instant_health")));
                 boolean nonPlayer = !scan.hasDynamicUnknownSelector && allSelectorsNonPlayer(scan.selectors, selfGuaranteedNonPlayer);
                 int ctxMask = scan.readEffect.ctxReadMask() | StateLoc.CTX_EXECUTOR_MASK;
                 if (canKill || !nonPlayer) {
-                    yield new DerivedEffect(EffectSummary.callbackCapable(ctxMask), false);
+                    yield new DerivedEffect(EffectSummary.callbackCapable(ctxMask), true);
                 }
                 long tMask = combinedTypeMask(scan.selectors, false);
                 boolean nonSelf = anyNonSelf(scan.selectors);
-                EntityEffect ee = EntityEffect.writeFields(tMask, EntityFieldId.ACTIVE_EFFECTS.bitMask(), nonSelf);
+                long effectWriteFields = EntityFieldId.ACTIVE_EFFECTS.bitMask()
+                        | EntityFieldId.ATTRIBUTES.bitMask()
+                        | EntityFieldId.HEALTH.bitMask()
+                        | EntityFieldId.ABSORPTION.bitMask()
+                        | EntityFieldId.GLOWING.bitMask();
+                EntityEffect ee = EntityEffect.writeFields(tMask, effectWriteFields, nonSelf);
                 EffectSummary eff = new EffectSummary(ctxMask, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
                         false, false, false, false);
                 yield new DerivedEffect(eff.merge(scan.readEffect), false);
@@ -465,7 +495,7 @@ public final class OperandEffectDeriver {
                 boolean nonPlayer = !scan.hasDynamicUnknownSelector && allSelectorsNonPlayer(scan.selectors, selfGuaranteedNonPlayer);
                 int ctxMask = scan.readEffect.ctxReadMask() | StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK;
                 if (!nonPlayer) {
-                    yield new DerivedEffect(EffectSummary.callbackCapable(ctxMask), false);
+                    yield new DerivedEffect(EffectSummary.callbackCapable(ctxMask), true);
                 }
                 long tMask = combinedTypeMask(scan.selectors, false);
                 boolean nonSelf = anyNonSelf(scan.selectors);
@@ -484,9 +514,14 @@ public final class OperandEffectDeriver {
                 boolean nonPlayer = !scan.hasDynamicUnknownSelector && allSelectorsNonPlayer(scan.selectors, selfGuaranteedNonPlayer);
                 int ctxMask = scan.readEffect.ctxReadMask() | StateLoc.CTX_EXECUTOR_MASK;
                 if (isMount && !nonPlayer) {
-                    yield new DerivedEffect(EffectSummary.callbackCapable(ctxMask), false);
+                    yield new DerivedEffect(EffectSummary.callbackCapable(ctxMask), true);
                 }
-                EntityEffect ee = EntityEffect.writeFields(-1L, EntityFieldId.PASSENGERS.bitMask(), true);
+                long rideWriteFields = EntityFieldId.PASSENGERS.bitMask()
+                        | EntityFieldId.ALL_POS_MASK
+                        | EntityFieldId.ALL_ROT_MASK
+                        | EntityFieldId.ALL_MOTION_MASK
+                        | EntityFieldId.ON_GROUND.bitMask();
+                EntityEffect ee = EntityEffect.writeFields(-1L, rideWriteFields, true);
                 EffectSummary eff = new EffectSummary(ctxMask, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
                         false, false, false, false);
                 yield new DerivedEffect(eff.merge(scan.readEffect), false);
@@ -494,7 +529,7 @@ public final class OperandEffectDeriver {
             case "clear", "give", "damage", "kill" -> {
                 int ctxMask = scan.readEffect.ctxReadMask()
                         | StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK;
-                yield new DerivedEffect(EffectSummary.callbackCapable(ctxMask), false);
+                yield new DerivedEffect(EffectSummary.callbackCapable(ctxMask), true);
             }
             // Any unknown / modded command or unrecognized variant of hot commands -> strictly OPAQUE_BARRIER!
             default -> new DerivedEffect(EffectSummary.OPAQUE_BARRIER, true);

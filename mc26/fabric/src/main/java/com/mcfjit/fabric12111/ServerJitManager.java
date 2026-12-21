@@ -152,8 +152,35 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     public record PreparedCall(
             ResourceId fnId,
             boolean isMacro,
-            @Nullable Object[] preparedMacroArgs
-    ) {}
+            @Nullable Object[] preparedMacroArgs,
+            @Nullable List<MacroParamSchema> preparedMacroParams
+    ) {
+        public PreparedCall(ResourceId fnId, boolean isMacro, @Nullable Object[] preparedMacroArgs) {
+            this(fnId, isMacro, preparedMacroArgs, null);
+        }
+    }
+
+    private static final class ResolvedDynamicTarget {
+        final ResourceId targetId;
+        final long runtimeGenerationId;
+        final TieredCallSiteRuntime.FunctionSlot slot;
+        final boolean isMacro;
+        final List<MacroParamSchema> macroParams;
+
+        ResolvedDynamicTarget(
+                ResourceId targetId,
+                long runtimeGenerationId,
+                TieredCallSiteRuntime.FunctionSlot slot,
+                boolean isMacro,
+                List<MacroParamSchema> macroParams
+        ) {
+            this.targetId = targetId;
+            this.runtimeGenerationId = runtimeGenerationId;
+            this.slot = slot;
+            this.isMacro = isMacro;
+            this.macroParams = macroParams;
+        }
+    }
 
     /** Immutable per-reload datapack generation snapshot (all caches strictly bounded LRU). */
     private record ServerGeneration(
@@ -166,38 +193,40 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             @Nullable RegistryOps<JsonElement> predicateJsonOps,
             BoundedReadCache<ResourceId, Optional<JsonPredicateLowerer.ResolvedPredicate>> predicateCache,
             Mc26ArgUnpacker argUnpacker,
-            ParseContextCache parseContextCache
+            ParseContextCache parseContextCache,
+            BoundedReadCache<String, ResolvedDynamicTarget> dynamicTargets
     ) {}
 
     private record ParseContextKey(Object permissions, Object enabledFeatures) {}
+
+    private record CachedParseContext(Object perms, Object features, Object ctx) {}
 
     /**
      * Per-generation cache of MC 26.4+ immutable {@code ParseContext} instances, avoiding the
      * expensive {@code reloadableRegistries().lookup().filterFeatures(...)} registry rebuild on
      * every {@code invokeTemplateAction} / Packrat Tier-4 / command / item-predicate parse.
+     * <p>
+     * Uses a single immutable {@code volatile} {@link CachedParseContext} record for the fast-path
+     * slot so concurrent reads NEVER observe torn {@code (perms, features, ctx)} triples.
      */
     private static final class ParseContextCache {
         private final BoundedReadCache<ParseContextKey, Object> map = new BoundedReadCache<>(64);
-        private volatile Object lastPerms;
-        private volatile Object lastFeatures;
-        private volatile Object lastCtx;
+        private volatile CachedParseContext last;
 
         Object getOrCompute(CommandSourceStack css) {
             //? if >=26.4 {
             Object perms = css.permissions();
             Object features = css.enabledFeatures();
-            Object cached = lastCtx;
-            if (cached != null && lastPerms == perms && lastFeatures == features) {
-                return cached;
+            CachedParseContext snap = last;
+            if (snap != null && snap.perms() == perms && snap.features() == features) {
+                return snap.ctx();
             }
             ParseContextKey key = new ParseContextKey(perms, features);
             Object resolved = map.get(key);
             if (resolved == null) {
                 resolved = map.computeIfAbsent(key, k -> net.minecraft.commands.ParseContext.of(css));
             }
-            lastPerms = perms;
-            lastFeatures = features;
-            lastCtx = resolved;
+            last = new CachedParseContext(perms, features, resolved);
             return resolved;
             //? } else {
             //return css;
@@ -383,11 +412,16 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 .tier1Threshold(T1_THRESHOLD)
                 .asyncCompileOpThreshold(DEFAULT_ASYNC_COMPILE_OP_THRESHOLD)
                 .constPoolLinker(entry -> {
+                    if (isClosed()) return entry;
                     Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
                     if (linked != entry) return linked;
                     linked = SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry);
                     if (linked != entry) return linked;
-                    return EntityRuntimeOps.linkConstPoolEntry(this.caches, entry);
+                    linked = BlockRuntimeOps.linkConstPoolEntry(this.caches, entry);
+                    if (linked != entry) return linked;
+                    linked = PredicateRuntimeBridge.linkConstPoolEntry(this.caches, entry);
+                    if (linked != entry) return linked;
+                    return NbtRuntimeOps.linkConstPoolEntry(this.caches, entry);
                 })
                 .build();
 
@@ -469,7 +503,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 null, null,
                 new BoundedReadCache<>(1024),
                 unpacker,
-                new ParseContextCache());
+                new ParseContextCache(),
+                new BoundedReadCache<>(8192));
     }
 
     // ---- Accessors & Telemetry ----
@@ -645,7 +680,11 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             if (linked != entry) return linked;
             linked = SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry);
             if (linked != entry) return linked;
-            return EntityRuntimeOps.linkConstPoolEntry(this.caches, entry);
+            linked = BlockRuntimeOps.linkConstPoolEntry(this.caches, entry);
+            if (linked != entry) return linked;
+            linked = PredicateRuntimeBridge.linkConstPoolEntry(this.caches, entry);
+            if (linked != entry) return linked;
+            return NbtRuntimeOps.linkConstPoolEntry(this.caches, entry);
         });
     }
 
@@ -755,7 +794,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 regLookup, predOps,
                 new BoundedReadCache<>(1024),
                 unpacker,
-                new ParseContextCache());
+                new ParseContextCache(),
+                new BoundedReadCache<>(8192));
 
         this.activeGeneration = newGen;
         invalidateObjectiveSnapshotCache();
@@ -809,6 +849,12 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     public void close() {
         BY_RUNTIME.remove(this.runtime, this);
         this.runtime.close();
+        // P1-34: Await compiler executor termination cleanly BEFORE clearing activeGeneration & caches!
+        try {
+            this.runtime.awaitExecutorTermination(2_000L);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
         invalidateObjectiveSnapshotCache();
         this.plainCmdWarmup.clear();
         this.macroCmdWarmup.clear();
@@ -930,6 +976,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         if (cur == TieredCallSiteRuntime.Tier.TIER_1_COMPILED
                 || cur == TieredCallSiteRuntime.Tier.TIER_2_SPECIALIZED) {
             Object[] bound = null;
+            List<MacroParamSchema> boundParams = null;
             if (isMacroCall) {
                 List<MacroParamSchema> params = runtime.compiledMacroParams(fnId);
                 if (params == null) {
@@ -941,8 +988,9 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                     tier0VanillaInvocations.incrementAndGet();
                     return null;
                 }
+                boundParams = params;
             }
-            return new PreparedCall(fnId, isMacroCall, bound);
+            return new PreparedCall(fnId, isMacroCall, bound, boundParams);
         }
 
         // Cold TIER_0_FALLBACK: filter 1-shot cold functions cleanly without creating MutableCallSite slots
@@ -979,6 +1027,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             return null;
         }
         Object[] bound = null;
+        List<MacroParamSchema> boundParams = null;
         if (isMacroCall) {
             List<MacroParamSchema> params = runtime.compiledMacroParams(fnId);
             if (params == null) {
@@ -990,8 +1039,9 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 tier0VanillaInvocations.incrementAndGet();
                 return null;
             }
+            boundParams = params;
         }
-        return new PreparedCall(fnId, isMacroCall, bound);
+        return new PreparedCall(fnId, isMacroCall, bound, boundParams);
     }
 
     /**
@@ -1040,6 +1090,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             ExecOutcome outcome;
             if (isMacro) {
                 Object[] args = call.preparedMacroArgs();
+                List<MacroParamSchema> expectedParams = call.preparedMacroParams();
                 if (args == null) {
                     List<MacroParamSchema> params = resolveMacroParamSchema(fnId, false);
                     if (params != null) {
@@ -1049,6 +1100,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                             tier0VanillaInvocations.incrementAndGet();
                             return ExecOutcome.PRE_EXEC_FALLBACK;
                         }
+                        expectedParams = params;
                     } else if (runtime.tierOf(fnId, true) != TieredCallSiteRuntime.Tier.TIER_0_FALLBACK) {
                         if (deducted) state.remainingQuota++;
                         tier0VanillaInvocations.incrementAndGet();
@@ -1058,7 +1110,12 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 // Wave R4 Whole-Function Atomic Tier-4 Fast Path
                 if (args != null) {
                     Tier4FusedMacroFunction<Object> fnTier4 = getOrCreateTier4MacroFunction(fnId);
-                    Object parseSource = fnTier4 != null ? cachedParseContext(source) : null;
+                    CommandSourceStack effPermSource = fnTier4 != null
+                            ? CommandDispatchRuntimeOps.resolveEffectiveCommandParseSource(state, server, source)
+                            : null;
+                    Object parseSource = fnTier4 != null
+                            ? cachedParseContext(effPermSource != null ? effPermSource : source)
+                            : null;
                     if (fnTier4 != null && parseSource != null) {
                         if (fnTier4.tryExecuteFused(
                                 parseSource, args, state, level, executor,
@@ -1070,11 +1127,11 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                                 fnTier4.observeAndLearnFromRawArgs(parseSource, args);
                             }
                             outcome = runtime.tryExecuteMacroPrevalidated(fnId, state, level, executor,
-                                    pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, args);
+                                    pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, args, expectedParams);
                         }
                     } else {
                         outcome = runtime.tryExecuteMacroPrevalidated(fnId, state, level, executor,
-                                pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, args);
+                                pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, args, expectedParams);
                     }
                 } else {
                     outcome = runtime.tryExecuteMacro(fnId, state, level, executor,
@@ -1165,6 +1222,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         boolean slotCompiled = (tier == TieredCallSiteRuntime.Tier.TIER_1_COMPILED
                 || tier == TieredCallSiteRuntime.Tier.TIER_2_SPECIALIZED);
         Object[] boundArgs = null;
+        List<MacroParamSchema> boundParams = null;
         if (isMacroCall) {
             List<MacroParamSchema> schema = resolveMacroParamSchema(fnId, slotCompiled);
             if (schema != null) {
@@ -1173,6 +1231,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                     tier0VanillaInvocations.incrementAndGet();
                     return ExecOutcome.PRE_EXEC_FALLBACK;
                 }
+                boundParams = schema;
             } else if (slotCompiled) {
                 tier0VanillaInvocations.incrementAndGet();
                 return ExecOutcome.PRE_EXEC_FALLBACK;
@@ -1201,7 +1260,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             ExecOutcome outcome = isMacroCall
                     ? (boundArgs != null
                             ? runtime.tryExecuteMacroPrevalidated(fnId, state, level, executor,
-                                    pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, boundArgs)
+                                    pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, boundArgs, boundParams)
                             : runtime.tryExecuteMacro(fnId, state, level, executor,
                                     pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, null))
                     : runtime.tryExecute(fnId, state, level, executor,
@@ -1317,6 +1376,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         boolean slotCompiled = (fastTier == TieredCallSiteRuntime.Tier.TIER_1_COMPILED
                 || fastTier == TieredCallSiteRuntime.Tier.TIER_2_SPECIALIZED);
         Object[] boundArgs = null;
+        List<MacroParamSchema> boundParams = null;
         if (targetIsMacro) {
             if (!hasArgs) return ExecOutcome.PRE_EXEC_FALLBACK;
             List<MacroParamSchema> schema = resolveMacroParamSchema(fnId, slotCompiled);
@@ -1325,6 +1385,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 if (boundArgs == null) {
                     return ExecOutcome.PRE_EXEC_FALLBACK;
                 }
+                boundParams = schema;
             } else if (slotCompiled) {
                 return ExecOutcome.PRE_EXEC_FALLBACK;
             }
@@ -1346,7 +1407,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             outcome = targetIsMacro
                     ? (boundArgs != null
                             ? runtime.tryExecuteMacroPrevalidated(fnId, state, level, executor,
-                                    x, y, z, yaw, pitch, ctxFlags, boundArgs)
+                                    x, y, z, yaw, pitch, ctxFlags, boundArgs, boundParams)
                             : runtime.tryExecuteMacro(fnId, state, level, executor,
                                     x, y, z, yaw, pitch, ctxFlags, null))
                     : runtime.tryExecute(fnId, state, level, executor,
@@ -1385,6 +1446,110 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             state.hasReturned = savedHasRet;
             state.returnSuccess = savedRetSucc;
             state.returnValue = savedRetVal;
+        }
+        return outcome;
+    }
+
+    int dynamicTargetCacheSize() {
+        return activeGeneration.dynamicTargets().size();
+    }
+
+    /**
+     * O(1) string-keyed fast-path dispatch for Layer-2 dynamic function calls ({@code $function ns:$(var)}).
+     */
+    public ExecOutcome tryInvokeDynamicFunction(
+            String targetIdStr,
+            JitExecState state,
+            ServerLevel level,
+            Entity executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            @Nullable CompoundTag macroArgsTag
+    ) {
+        if (!isEnabled() || isClosed() || targetIdStr == null || state == null) {
+            return ExecOutcome.PRE_EXEC_FALLBACK;
+        }
+        if (state.callDepth >= state.safeStackDepth) {
+            return ExecOutcome.PRE_EXEC_FALLBACK;
+        }
+        ServerGeneration gen = this.activeGeneration;
+        ResolvedDynamicTarget cached = gen.dynamicTargets().get(targetIdStr);
+        long curGen = runtime.reloadGeneration();
+        boolean hasArgs = macroArgsTag != null;
+
+        if (cached != null
+                && cached.runtimeGenerationId == curGen
+                && cached.slot != null
+                && (!cached.isMacro || hasArgs)) {
+            Object[] boundArgs = null;
+            if (cached.isMacro) {
+                boundArgs = bindCompoundToMacroArgsStrict(cached.macroParams, macroArgsTag);
+                if (boundArgs == null) {
+                    return ExecOutcome.PRE_EXEC_FALLBACK;
+                }
+            }
+            if (state.remainingQuota <= 0) {
+                return ExecOutcome.EXECUTED_OK;
+            }
+            boolean savedHasRet = state.hasReturned;
+            boolean savedRetSucc = state.returnSuccess;
+            int savedRetVal = state.returnValue;
+            state.hasReturned = false;
+            state.returnSuccess = false;
+            state.returnValue = 0;
+
+            ExecOutcome fastOutcome;
+            state.callDepth++;
+            try {
+                fastOutcome = runtime.tryExecuteCompiledSlot(
+                        cached.slot, state, level, executor,
+                        x, y, z, yaw, pitch, ctxFlags, boundArgs,
+                        cached.isMacro ? cached.macroParams : null, cached.runtimeGenerationId);
+            } finally {
+                state.callDepth--;
+            }
+
+            if (fastOutcome == ExecOutcome.EXECUTED_OK) {
+                boolean didReturn = state.hasReturned;
+                boolean retSucc = state.returnSuccess;
+                int retVal = state.returnValue;
+                state.lastSuccess = didReturn && retSucc;
+                state.lastResult = didReturn ? retVal : 0;
+                state.hasReturned = didReturn;
+                state.returnSuccess = didReturn && retSucc;
+                state.returnValue = didReturn ? retVal : 0;
+                return ExecOutcome.EXECUTED_OK;
+            }
+            if (fastOutcome == ExecOutcome.MID_EXEC_FAILED) {
+                state.hasReturned = false;
+                state.returnSuccess = false;
+                state.returnValue = 0;
+                return ExecOutcome.MID_EXEC_FAILED;
+            }
+            state.hasReturned = savedHasRet;
+            state.returnSuccess = savedRetSucc;
+            state.returnValue = savedRetVal;
+        }
+
+        ResourceId targetId = (cached != null)
+                ? cached.targetId
+                : caches.parsedResourceIds.computeIfAbsent(targetIdStr, ResourceId::parse);
+        ExecOutcome outcome = tryInvokeFromRuntime(
+                targetId, state, level, executor,
+                x, y, z, yaw, pitch, ctxFlags,
+                macroArgsTag, null, null, false, true);
+        if (outcome == ExecOutcome.EXECUTED_OK && this.activeGeneration == gen) {
+            long postGen = runtime.reloadGeneration();
+            TieredCallSiteRuntime.FunctionSlot slot = hasArgs ? runtime.getCompiledSlot(targetId, true) : null;
+            boolean isMacro = slot != null;
+            if (slot == null) {
+                slot = runtime.getCompiledSlot(targetId, false);
+            }
+            if (slot != null) {
+                List<MacroParamSchema> params = isMacro ? slot.macroParams() : List.of();
+                gen.dynamicTargets().put(targetIdStr, new ResolvedDynamicTarget(targetId, postGen, slot, isMacro, params));
+            }
         }
         return outcome;
     }
@@ -1436,8 +1601,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         int savedRetVal = state.returnValue;
         boolean anyStarted = false;
         boolean anyRet = false;
-        boolean lastSucc = false;
-        int lastVal = 0;
+        boolean anySucc = false;
+        int sumVal = 0;
         try {
             for (int i = 0; i < targets.size(); i++) {
                 if (state.remainingQuota <= 0) break;
@@ -1463,24 +1628,28 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 anyStarted = true;
                 if (state.hasReturned) {
                     anyRet = true;
-                    lastSucc = state.returnSuccess;
-                    lastVal = state.returnValue;
-                    if (storeHolder != null) {
-                        ScoreRuntimeOps.setNamedScore(level, storeHolder, storeObj,
-                                storeSuccessMode ? (lastSucc ? 1 : 0) : lastVal);
-                    }
+                    anySucc |= state.returnSuccess;
+                    sumVal += state.returnValue;
                 }
             }
-            state.lastSuccess = anyRet && lastSucc;
-            state.lastResult = anyRet ? lastVal : 0;
+            if (anyRet && storeHolder != null) {
+                ScoreRuntimeOps.setNamedScore(level, storeHolder, storeObj,
+                        storeSuccessMode ? (anySucc ? 1 : 0) : sumVal);
+            }
+            state.lastSuccess = anyRet && anySucc;
+            state.lastResult = anyRet ? sumVal : 0;
             return true;
         } catch (VirtualMachineError vme) {
             throw vme;
         } catch (Throwable t) {
             LOGGER.warn("JIT runtime tag-dispatch error in #{}: {}", tagId, t.toString());
             if (anyStarted) {
-                state.lastSuccess = anyRet && lastSucc;
-                state.lastResult = anyRet ? lastVal : 0;
+                if (anyRet && storeHolder != null) {
+                    ScoreRuntimeOps.setNamedScore(level, storeHolder, storeObj,
+                            storeSuccessMode ? (anySucc ? 1 : 0) : sumVal);
+                }
+                state.lastSuccess = anyRet && anySucc;
+                state.lastResult = anyRet ? sumVal : 0;
                 return true;
             }
             return false;
@@ -1500,6 +1669,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             float yaw, float pitch,
             int ctxFlags
     ) {
+        if (state == null || state.remainingQuota <= 0) return false;
         ServerFunctionLibrary lib = this.activeGeneration.library();
         if (lib == null) return false;
         List<ResourceId> targets;
@@ -1513,6 +1683,15 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         }
         if (targets.isEmpty()) return false;
 
+        // P1-32: Upfront macro validation — `execute if function` passes no macro arguments, so any
+        // MacroFunction target fails instantiation upfront before executing entry 0!
+        for (int i = 0; i < targets.size(); i++) {
+            Optional<CommandFunction<CommandSourceStack>> opt = lib.getFunction(toIdentifier(targets.get(i)));
+            if (opt.isPresent() && opt.get() instanceof MacroFunction<?>) {
+                return false;
+            }
+        }
+
         boolean savedHasRet = state.hasReturned;
         boolean savedRetSucc = state.returnSuccess;
         int savedRetVal = state.returnValue;
@@ -1520,11 +1699,23 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         try {
             for (int i = 0; i < targets.size(); i++) {
                 if (state.remainingQuota <= 0) break;
+                ResourceId target = targets.get(i);
                 state.hasReturned = false;
                 state.returnSuccess = false;
                 state.returnValue = 0;
-                MethodHandle targetMh = runtime.dynamicInvoker(targets.get(i), false);
-                targetMh.invoke(state, level, exec, x, y, z, yaw, pitch, ctxFlags);
+                // P1-32: Respect safeStackDepth trampoline to prevent StackOverflowError on deep recursive predicates!
+                if (state.callDepth >= state.safeStackDepth) {
+                    CommandDispatchRuntimeOps.queueSingleFunctionOnHeap(
+                            this, target, null, state, level, exec, x, y, z, yaw, pitch, ctxFlags);
+                } else {
+                    state.callDepth++;
+                    try {
+                        MethodHandle targetMh = runtime.dynamicInvoker(target, false);
+                        targetMh.invoke(state, level, exec, x, y, z, yaw, pitch, ctxFlags);
+                    } finally {
+                        state.callDepth--;
+                    }
+                }
                 if (state.hasReturned) {
                     matched = (state.returnValue != 0);
                     break;
@@ -1570,8 +1761,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             }
         }
         boolean anyRet = false;
-        boolean lastSucc = false;
-        int lastVal = 0;
+        boolean anySucc = false;
+        int sumVal = 0;
         for (int i = 0; i < targets.size(); i++) {
             if (state.remainingQuota <= 0) break;
             ResourceId target = targets.get(i);
@@ -1595,15 +1786,15 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             }
             if (state.hasReturned) {
                 anyRet = true;
-                lastSucc = state.returnSuccess;
-                lastVal = state.returnValue;
+                anySucc |= state.returnSuccess;
+                sumVal += state.returnValue;
             }
         }
         state.hasReturned = anyRet;
-        state.returnSuccess = anyRet && lastSucc;
-        state.returnValue = anyRet ? lastVal : 0;
-        state.lastSuccess = anyRet && lastSucc;
-        state.lastResult = anyRet ? lastVal : 0;
+        state.returnSuccess = anyRet && anySucc;
+        state.returnValue = anyRet ? sumVal : 0;
+        state.lastSuccess = anyRet && anySucc;
+        state.lastResult = anyRet ? sumVal : 0;
     }
 
     public void runVanillaSubFunction(
@@ -1698,8 +1889,13 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 boolean expectMacro,
                 Map<String, ObjectiveKind> objectiveKinds
         ) {
+            // P1-34: Abort stale async compilation promptly across /reload or SERVER_STOPPED!
+            if (mgr.isClosed() || mgr.activeGeneration != gen || Thread.currentThread().isInterrupted()) {
+                return Optional.empty();
+            }
             IrFunction rawRoot = mgr.getOrLiftRawIr(gen, rootId);
-            if (rawRoot == null || rawRoot.kind() == FunctionKind.DYNAMIC_MACRO) {
+            if (rawRoot == null || rawRoot.kind() == FunctionKind.DYNAMIC_MACRO
+                    || mgr.isClosed() || mgr.activeGeneration != gen) {
                 return Optional.empty();
             }
             if ((rawRoot.kind() == FunctionKind.STRUCTURED_MACRO) != expectMacro) {
@@ -1714,6 +1910,9 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
 
     @Nullable
     private IrFunction getOrLiftRawIr(ServerGeneration gen, ResourceId fnId) {
+        if (isClosed() || this.activeGeneration != gen || Thread.currentThread().isInterrupted()) {
+            return null;
+        }
         Optional<IrFunction> cached = gen.rawIrCache().get(fnId);
         if (cached != null) return cached.orElse(null);
         Identifier mcId = toIdentifier(fnId);
@@ -1731,6 +1930,9 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         // Authoritative objective kinds live exclusively on each compilation's IrPack snapshot.
         IrFunction lifted = Mc26FunctionLifter.liftCommandFunction(
                 fnId, mcFn, fallbackLines, server, gen.argUnpacker(), Map.of(), predResolver);
+        if (isClosed() || this.activeGeneration != gen || Thread.currentThread().isInterrupted()) {
+            return null;
+        }
         gen.rawIrCache().put(fnId, Optional.ofNullable(lifted));
         if (lifted != null && lifted.kind() == FunctionKind.STRUCTURED_MACRO && !lifted.params().isEmpty()) {
             gen.macroParamSchemas().put(fnId, lifted.params());
@@ -1812,6 +2014,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                     case Callee.DynamicMacro dm -> direct.add(dm.target());
                     case Callee.Tag t -> tags.add(t.tagId());
                     case Callee.TagMacro tm -> tags.add(tm.tagId());
+                    case Callee.DynamicTarget ignored -> {}
                 }
             } else if (op instanceof IrOp.Intrinsic intr
                     && intr.desc() == OpRegistry.CALL_FUNCTION_PRED

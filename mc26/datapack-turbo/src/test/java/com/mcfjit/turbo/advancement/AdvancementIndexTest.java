@@ -156,6 +156,38 @@ class AdvancementIndexTest {
         return itemPred(Optional.of(hs), MinMaxBounds.Ints.ANY);
     }
 
+    private static net.minecraft.world.entity.player.Inventory stubInventory(ItemStack... slotStacks) {
+        try {
+            StubInventory inv = (StubInventory) UNSAFE.allocateInstance(StubInventory.class);
+            inv.slots = new ItemStack[41];
+            java.util.Arrays.fill(inv.slots, ItemStack.EMPTY);
+            for (int i = 0; i < Math.min(slotStacks.length, inv.slots.length); i++) {
+                inv.slots[i] = slotStacks[i] == null ? ItemStack.EMPTY : slotStacks[i];
+            }
+            return inv;
+        } catch (InstantiationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static final class StubInventory extends net.minecraft.world.entity.player.Inventory {
+        ItemStack[] slots;
+
+        StubInventory() {
+            super(null, null);
+        }
+
+        @Override
+        public int getContainerSize() {
+            return slots.length;
+        }
+
+        @Override
+        public ItemStack getItem(int slot) {
+            return slots[slot];
+        }
+    }
+
     @Test
     void testInventoryChangeSingleItemMultiItemWildcardAndEmptyStack() {
         InventoryChangeTriggerIndex idx = new InventoryChangeTriggerIndex("inventory_changed");
@@ -225,26 +257,33 @@ class AdvancementIndexTest {
         assertEquals(1, cov.gatedListeners());
         assertEquals(3, cov.wildcardListeners());
 
-        var firstCobbleCands = idx.candidateListenersFor(pa, new ItemStack(Items.COBBLESTONE));
-        assertEquals(Set.of(lSlots, lEmptyItems, lZeroCount, lMulti, lMultiDup), new HashSet<>(firstCobbleCands));
-
-        var cobbleCands = idx.candidateListenersFor(pa, new ItemStack(Items.COBBLESTONE));
+        // With an inventory containing ONLY cobblestone (no multi-item anchor), multi-item criteria are skipped!
+        var cobbleInv = stubInventory(new ItemStack(Items.COBBLESTONE));
+        var cobbleCands = idx.candidateListenersFor(pa, cobbleInv, new ItemStack(Items.COBBLESTONE));
         assertEquals(Set.of(lSlots, lEmptyItems, lZeroCount), new HashSet<>(cobbleCands));
 
-        var diamondCands = idx.candidateListenersFor(pa, new ItemStack(Items.DIAMOND));
+        // Single-item diamond lookup with only diamond in inventory -> skips lMulti & lTrim
+        var diamondInv = stubInventory(new ItemStack(Items.DIAMOND));
+        var diamondCands = idx.candidateListenersFor(pa, diamondInv, new ItemStack(Items.DIAMOND));
         assertTrue(diamondCands.contains(lDiamond));
         assertFalse(diamondCands.contains(lMulti));
         assertFalse(diamondCands.contains(lTrim));
         assertEquals(4, diamondCands.size());
 
-        assertTrue(idx.candidateListenersFor(pa, new ItemStack(Items.IRON_INGOT)).contains(lMulti));
-        assertTrue(idx.candidateListenersFor(pa, new ItemStack(Items.GOLD_INGOT)).contains(lMulti));
+        // P1-47: When iron + gold are present in inventory, EVEN an unrelated cobblestone change evaluates lMulti!
+        var ironGoldInv = stubInventory(new ItemStack(Items.COBBLESTONE), new ItemStack(Items.IRON_INGOT), new ItemStack(Items.GOLD_INGOT));
+        assertTrue(idx.candidateListenersFor(pa, ironGoldInv, new ItemStack(Items.COBBLESTONE)).contains(lMulti));
+        assertTrue(idx.candidateListenersFor(pa, ironGoldInv, new ItemStack(Items.COBBLESTONE)).contains(lMulti),
+                "Multi-item scan MUST remain active on subsequent unrelated changes (no one-shot drop)");
 
-        var emeraldCands = idx.candidateListenersFor(pa, new ItemStack(Items.EMERALD));
+        // Duplicate item predicates & duplicate inventory stacks must NOT produce duplicate candidate evaluations
+        var doubleEmeraldInv = stubInventory(new ItemStack(Items.EMERALD), new ItemStack(Items.EMERALD));
+        var emeraldCands = idx.candidateListenersFor(pa, doubleEmeraldInv, new ItemStack(Items.EMERALD));
         long dupCount = emeraldCands.stream().filter(l -> l == lMultiDup).count();
-        assertEquals(1, dupCount, "Duplicate item predicates must not produce duplicate candidate evaluations");
+        assertEquals(1, dupCount, "Duplicate item predicates/stacks must not produce duplicate candidate evaluations");
 
-        var emptyCands = idx.candidateListenersFor(pa, ItemStack.EMPTY);
+        // Empty stack with iron+gold in inventory evaluates wildcards + matching multi-item, skips single-item diamond
+        var emptyCands = idx.candidateListenersFor(pa, ironGoldInv, ItemStack.EMPTY);
         assertTrue(emptyCands.contains(lSlots));
         assertTrue(emptyCands.contains(lEmptyItems));
         assertTrue(emptyCands.contains(lZeroCount));
@@ -252,8 +291,8 @@ class AdvancementIndexTest {
         assertFalse(emptyCands.contains(lDiamond));
 
         idx.removeListener(pa, lMulti);
-        assertFalse(idx.candidateListenersFor(pa, new ItemStack(Items.IRON_INGOT)).contains(lMulti));
-        assertFalse(idx.candidateListenersFor(pa, new ItemStack(Items.GOLD_INGOT)).contains(lMulti));
+        assertFalse(idx.candidateListenersFor(pa, ironGoldInv, new ItemStack(Items.IRON_INGOT)).contains(lMulti));
+        assertFalse(idx.candidateListenersFor(pa, ironGoldInv, new ItemStack(Items.GOLD_INGOT)).contains(lMulti));
 
         idx.removeAllListeners(pa);
         assertEquals(0, idx.coverageSnapshot().totalListeners());
@@ -634,22 +673,26 @@ class AdvancementIndexTest {
         assertEquals(1, cov.indexedListeners());
         assertEquals(3, cov.wildcardListeners());
 
-        var dirt1 = idx.candidateListenersFor(pa, new ItemStack(Items.DIRT));
-        assertTrue(dirt1.contains(lDiamondEmerald));
-        assertTrue(dirt1.contains(lBoundedMax));
-        assertTrue(dirt1.contains(lEmptyHolderSet));
-        assertTrue(dirt1.contains(lWithPlayer));
+        // Inventory with only dirt -> anchor-indexed lDiamondEmerald is skipped while wildcards stay active
+        var dirtOnlyInv = stubInventory(new ItemStack(Items.DIRT));
+        var dirt1 = idx.candidateListenersFor(pa, dirtOnlyInv, new ItemStack(Items.DIRT));
+        assertFalse(dirt1.contains(lDiamondEmerald));
+        assertEquals(Set.of(lBoundedMax, lEmptyHolderSet, lWithPlayer), new HashSet<>(dirt1));
 
-        var dirt2 = idx.candidateListenersFor(pa, new ItemStack(Items.DIRT));
-        assertFalse(dirt2.contains(lDiamondEmerald));
-        assertEquals(Set.of(lBoundedMax, lEmptyHolderSet, lWithPlayer), new HashSet<>(dirt2));
+        // Once DIAMOND + EMERALD enter inventory (even silently in armor/offhand slots), ANY dirt change sees lDiamondEmerald!
+        StubInventory armorAndOffhandInv = (StubInventory) stubInventory(new ItemStack(Items.DIRT));
+        armorAndOffhandInv.slots[39] = new ItemStack(Items.DIAMOND);
+        armorAndOffhandInv.slots[40] = new ItemStack(Items.EMERALD);
+        var dirtAfterSilentEquip1 = idx.candidateListenersFor(pa, armorAndOffhandInv, new ItemStack(Items.DIRT));
+        assertTrue(dirtAfterSilentEquip1.contains(lDiamondEmerald));
+        var dirtAfterSilentEquip2 = idx.candidateListenersFor(pa, armorAndOffhandInv, new ItemStack(Items.DIRT));
+        assertTrue(dirtAfterSilentEquip2.contains(lDiamondEmerald),
+                "Multi-item criterion must still be found on repeated unrelated inventory changes");
 
-        assertTrue(idx.candidateListenersFor(pa, new ItemStack(Items.DIAMOND)).contains(lDiamondEmerald));
-        assertTrue(idx.candidateListenersFor(pa, new ItemStack(Items.EMERALD)).contains(lDiamondEmerald));
-
+        // After advancement revocation, multi-item criterion continues matching live inventory without any one-shot flag
         idx.onAdvancementRevoked(pa, DUMMY_ADV.id());
-        assertTrue(idx.candidateListenersFor(pa, new ItemStack(Items.DIRT)).contains(lDiamondEmerald));
-        assertFalse(idx.candidateListenersFor(pa, new ItemStack(Items.DIRT)).contains(lDiamondEmerald));
+        assertTrue(idx.candidateListenersFor(pa, armorAndOffhandInv, new ItemStack(Items.DIRT)).contains(lDiamondEmerald));
+        assertFalse(idx.candidateListenersFor(pa, dirtOnlyInv, new ItemStack(Items.DIRT)).contains(lDiamondEmerald));
     }
 
     @Test

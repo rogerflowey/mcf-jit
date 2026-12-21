@@ -13,7 +13,8 @@ public sealed interface Callee permits
         Callee.Tag,
         Callee.TagMacro,
         Callee.ParamMacro,
-        Callee.DynamicMacro {
+        Callee.DynamicMacro,
+        Callee.DynamicTarget {
 
     ResourceId targetId();
 
@@ -81,5 +82,33 @@ public sealed interface Callee permits
             inlineArgNames = List.copyOf(inlineArgNames == null ? List.of() : inlineArgNames);
         }
         @Override public ResourceId targetId() { return target; }
+    }
+
+    /**
+     * Native indirect dynamic function/tag dispatch (Layer 2): target function or {@code #tag} ID
+     * is parameterized by a pre-parsed {@link ResourceIdTemplate} (e.g.
+     * {@code $function stellarity:frames/$(frame) with storage ...}), eliminating value-based
+     * site caches and string re-parsing at arbitrary target cardinality.
+     */
+    record DynamicTarget(
+            ResourceIdTemplate targetTemplate,
+            List<String> boundArgNames,
+            ResourceId argStorageNs,
+            CompiledPath argStoragePath,
+            EntityRef argEntityTarget,
+            CompiledPath argEntityPath,
+            CoordExpr argBlockPos,
+            CompiledPath argBlockPath,
+            String rawFallbackTemplate
+    ) implements Callee {
+        public DynamicTarget {
+            Objects.requireNonNull(targetTemplate, "targetTemplate");
+            boundArgNames = List.copyOf(boundArgNames == null ? List.of() : boundArgNames);
+        }
+        @Override public ResourceId targetId() { return null; }
+        public boolean hasMacroArgs() {
+            return !boundArgNames.isEmpty() || argStorageNs != null
+                    || argEntityTarget != null || argBlockPos != null;
+        }
     }
 }

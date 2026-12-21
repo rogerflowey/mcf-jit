@@ -110,6 +110,7 @@ public final class AdvancementIndexRegistry {
         }
         for (TriggerIndex<?> index : ALL_INDICES) {
             index.clearMatching(pa -> belongsToServer(pa, server));
+            index.onServerStopped(server);
         }
     }
 

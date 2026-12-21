@@ -252,30 +252,32 @@ public final class SnbtPackratGrammar {
             return new NbtValue.NbtIntArray(ints);
         }
         if (kind == 'B') {
-            NbtValue.NbtList list = new NbtValue.NbtList();
-            for (NbtValue el : elements) {
+            byte[] bytes = new byte[elements.size()];
+            for (int i = 0; i < elements.size(); i++) {
+                NbtValue el = elements.get(i);
                 if (el instanceof NbtValue.NbtByte b) {
-                    list.add(new NbtValue.NbtInt(b.value()));
+                    bytes[i] = b.value();
                 } else if (el instanceof NbtValue.NbtInt ni && ni.value() >= Byte.MIN_VALUE && ni.value() <= Byte.MAX_VALUE) {
-                    list.add(ni);
+                    bytes[i] = (byte) ni.value();
                 } else {
                     return null;
                 }
             }
-            return list;
+            return NbtValue.NbtList.byteArray(bytes);
         }
         // kind == 'L'
-        NbtValue.NbtList list = new NbtValue.NbtList();
-        for (NbtValue el : elements) {
+        long[] longs = new long[elements.size()];
+        for (int i = 0; i < elements.size(); i++) {
+            NbtValue el = elements.get(i);
             if (el instanceof NbtValue.NbtLong l) {
-                list.add(new NbtValue.NbtInt((int) l.value()));
+                longs[i] = l.value();
             } else if (el instanceof NbtValue.NbtInt ni) {
-                list.add(ni);
+                longs[i] = ni.value();
             } else {
                 return null;
             }
         }
-        return list;
+        return NbtValue.NbtList.longArray(longs);
     }
 
     /**

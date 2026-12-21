@@ -26,6 +26,7 @@ import com.mojang.brigadier.context.ParsedArgument;
 import com.mojang.brigadier.context.ParsedCommandNode;
 import com.mojang.brigadier.context.StringRange;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
+import com.mojang.brigadier.tree.LiteralCommandNode;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.ScoreHolderArgument;
 import net.minecraft.commands.arguments.selector.EntitySelector;
@@ -118,6 +119,7 @@ public final class Mc26FunctionLifter {
         IdentityHashMap<EntitySelector, String> capturedSelectors = null;
         int line = 1;
         for (UnboundEntryAction<CommandSourceStack> action : rawEntries) {
+            if (Thread.currentThread().isInterrupted()) return null;
             ContextChain<CommandSourceStack> chain = extractContextChain(action);
             if (chain == null) {
                 // Fail closed: custom/non-BuildContexts UnboundEntryAction must NEVER be dropped!
@@ -202,6 +204,7 @@ public final class Mc26FunctionLifter {
         IdentityHashMap<EntitySelector, String> capturedSelectors = null;
         int line = 1;
         for (Object rawEntry : rawEntries) {
+            if (Thread.currentThread().isInterrupted()) return null;
             UnboundEntryAction<?> plainAction = extractPlainEntryAction(rawEntry);
             if (plainAction != null) {
                 ContextChain<Object> chain = (ContextChain<Object>) (ContextChain<?>) extractContextChain(plainAction);
@@ -390,9 +393,9 @@ public final class Mc26FunctionLifter {
 
     @Nullable
     public static Object createCompileSource(@Nullable MinecraftServer server) {
-        if (server == null || server.getFunctions() == null) return null;
+        if (server == null) return null;
         try {
-            CommandSourceStack sender = server.getFunctions().getGameLoopSender();
+            CommandSourceStack sender = CommandDispatchRuntimeOps.createFunctionCompileSource(server);
             if (sender == null) return null;
             //? if >=26.4 {
             ServerJitManager mgr = ServerJitManager.getIfPresent(server);
@@ -436,31 +439,38 @@ public final class Mc26FunctionLifter {
         return entries;
     }
 
-    private static boolean hasSubFunctionCall(@Nullable CommandFunction<?> fn, @Nullable List<String> fallbackLines) {
+    static boolean hasSubFunctionCall(@Nullable CommandFunction<?> fn, @Nullable List<String> fallbackLines) {
         if (fn instanceof PlainTextFunction<?> ptf) {
             List<?> list = ptf.entries();
-            int lim = Math.min(list.size(), 32);
-            for (int i = 0; i < lim; i++) {
-                String input = extractCommandInput(list.get(i));
-                if (lineContainsFunctionCall(input)) return true;
+            if (list == null) return false;
+            for (int i = 0; i < list.size(); i++) {
+                Object entry = list.get(i);
+                ContextChain<?> chain = extractContextChain(entry);
+                if (chain != null) {
+                    if (chainCallsFunction(chain)) return true;
+                } else if (macroLineMayCallFunction(extractCommandInput(entry))) {
+                    return true;
+                }
             }
             return false;
         }
         if (fn instanceof MacroFunction<?> mf) {
             List<?> list = extractMacroEntries(mf);
             if (list != null) {
-                int lim = Math.min(list.size(), 32);
-                for (int i = 0; i < lim; i++) {
+                for (int i = 0; i < list.size(); i++) {
                     Object entry = list.get(i);
                     UnboundEntryAction<?> plain = extractPlainEntryAction(entry);
                     if (plain != null) {
-                        if (lineContainsFunctionCall(extractCommandInput(plain))) return true;
+                        ContextChain<?> chain = extractContextChain(plain);
+                        if (chain != null) {
+                            if (chainCallsFunction(chain)) return true;
+                        } else if (macroLineMayCallFunction(extractCommandInput(plain))) {
+                            return true;
+                        }
                     } else {
                         StringTemplate st = extractMacroEntryTemplate(entry);
-                        if (st != null) {
-                            for (String seg : st.segments()) {
-                                if (lineContainsFunctionCall(seg)) return true;
-                            }
+                        if (st != null && macroLineMayCallFunction(reconstructRawTemplate(st))) {
+                            return true;
                         }
                     }
                 }
@@ -468,21 +478,119 @@ public final class Mc26FunctionLifter {
             }
         }
         if (fallbackLines != null) {
-            int lim = Math.min(fallbackLines.size(), 32);
-            for (int i = 0; i < lim; i++) {
-                if (lineContainsFunctionCall(fallbackLines.get(i))) return true;
+            for (int i = 0; i < fallbackLines.size(); i++) {
+                if (macroLineMayCallFunction(fallbackLines.get(i))) return true;
             }
         }
         return false;
     }
 
-    private static boolean lineContainsFunctionCall(@Nullable String line) {
-        if (line == null || line.isEmpty()) return false;
-        return line.startsWith("function ")
-                || line.startsWith("/function ")
-                || line.startsWith("$function ")
-                || line.contains(" function ")
-                || line.contains(" run function ");
+    /**
+     * Inspects a pre-parsed Brigadier {@link ContextChain} directly via its parsed command nodes:
+     * returns {@code true} iff the chain invokes {@code function}, an {@code execute}/{@code return}
+     * chain terminating in {@code function}, or {@code execute if|unless function}.
+     */
+    static boolean chainCallsFunction(@Nullable ContextChain<?> chain) {
+        ContextChain<?> cur = chain;
+        boolean inExecute = false;
+        while (cur != null) {
+            CommandContext<?> ctx = cur.getTopContext();
+            List<? extends ParsedCommandNode<?>> nodes = ctx != null ? ctx.getNodes() : List.of();
+            if (!nodes.isEmpty() && nodes.get(0).getNode() instanceof LiteralCommandNode<?> head) {
+                String lit = head.getLiteral();
+                if ("function".equals(lit)) {
+                    return true;
+                }
+                if ("execute".equals(lit)) {
+                    inExecute = true;
+                    if (executeStageHasIfFunction(nodes, 1)) return true;
+                } else if (inExecute && executeStageHasIfFunction(nodes, 0)) {
+                    return true;
+                }
+            }
+            cur = cur.nextStage();
+        }
+        return false;
+    }
+
+    private static boolean executeStageHasIfFunction(List<? extends ParsedCommandNode<?>> nodes, int startIdx) {
+        if (nodes.size() < startIdx + 2) return false;
+        if (!(nodes.get(startIdx).getNode() instanceof LiteralCommandNode<?> kw)) return false;
+        String k = kw.getLiteral();
+        if (!"if".equals(k) && !"unless".equals(k)) return false;
+        return nodes.get(startIdx + 1).getNode() instanceof LiteralCommandNode<?> target
+                && "function".equals(target.getLiteral());
+    }
+
+    /**
+     * Token-aware check for unparsed macro template lines and custom-function raw lines:
+     * inspects only the command root (plus {@code run function} / {@code if|unless function} inside
+     * {@code execute}/{@code return} chains, skipping quoted strings and balanced {@code {...}}/{@code [...]})
+     * so chat/text commands such as {@code say a function b} never false-positive.
+     */
+    static boolean macroLineMayCallFunction(@Nullable String rawLine) {
+        if (rawLine == null) return false;
+        String s = rawLine.trim();
+        if (s.isEmpty() || s.startsWith("#")) return false;
+        if (s.startsWith("$")) s = s.substring(1).trim();
+        if (s.startsWith("/")) s = s.substring(1).trim();
+        if (s.isEmpty()) return false;
+
+        int len = s.length();
+        int tokEnd = scanTopLevelToken(s, 0);
+        String head = s.substring(0, tokEnd);
+        if ("function".equals(head) || head.contains("$(")) {
+            return true;
+        }
+        if (!"execute".equals(head) && !"return".equals(head)) {
+            return false;
+        }
+
+        int pos = tokEnd;
+        String prev = head;
+        while (pos < len) {
+            while (pos < len && s.charAt(pos) <= ' ') pos++;
+            if (pos >= len) break;
+            int nextEnd = scanTopLevelToken(s, pos);
+            String tok = s.substring(pos, nextEnd);
+            if ("run".equals(prev)) {
+                if ("function".equals(tok) || tok.contains("$(")) return true;
+                if (!"execute".equals(tok) && !"return".equals(tok)) return false;
+            } else if ("if".equals(prev) || "unless".equals(prev)) {
+                if ("function".equals(tok) || tok.contains("$(")) return true;
+            } else if ("execute".equals(prev) && tok.contains("$(")) {
+                return true;
+            }
+            prev = tok;
+            pos = nextEnd;
+        }
+        return false;
+    }
+
+    private static int scanTopLevelToken(String s, int start) {
+        int len = s.length();
+        int i = start;
+        int braceDepth = 0;
+        int bracketDepth = 0;
+        boolean inQuote = false;
+        char q = 0;
+        while (i < len) {
+            char c = s.charAt(i);
+            if (inQuote) {
+                if (c == '\\' && i + 1 < len) { i += 2; continue; }
+                if (c == q) inQuote = false;
+                i++;
+                continue;
+            }
+            if (c <= ' ' && braceDepth == 0 && bracketDepth == 0) break;
+            if (c == '"' || c == '\'') { inQuote = true; q = c; }
+            else if (c == '{') braceDepth++;
+            else if (c == '}' && braceDepth > 0) braceDepth--;
+            else if (c == '[') bracketDepth++;
+            else if (c == ']' && bracketDepth > 0) bracketDepth--;
+            i++;
+        }
+        return i;
     }
 
     // ---- BuildContexts & MacroFunction Entry Extractors (Mixin + Headless Test Fallback) ----

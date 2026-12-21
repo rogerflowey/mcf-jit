@@ -211,10 +211,12 @@ public final class SelectorAliasAnalysis {
 
         EntityEffect e1 = firstEffects.entities();
 
-        // If first mutates any Ctx slot (other than EXECUTOR which second rebinds if it's `as`)
-        // that second reads live-in, check that first doesn't clobber second's expected outer Ctx.
-        int firstNonExecCtxWrite = firstEffects.ctxWriteMask() & ~StateLoc.CTX_EXECUTOR_MASK;
-        if ((firstNonExecCtxWrite & secondEffects.ctxReadMask()) != 0) {
+        // If first mutates any Ctx slot that second reads live-in, reject fusion so first
+        // cannot clobber second's expected outer Ctx (e.g. `as @e` + `at @e`).
+        // Valid `as @e` + `as @e` fusions still work because EffectAnalyzer.analyzeRegionStatic
+        // clears CTX_EXECUTOR from secondEffects.ctxReadMask() when second unconditionally overwrites
+        // CTX_EXECUTOR before reading it.
+        if ((firstEffects.ctxWriteMask() & secondEffects.ctxReadMask()) != 0) {
             return false;
         }
 
@@ -261,8 +263,7 @@ public final class SelectorAliasAnalysis {
             if (requiresSnapshot(second.selector(), null, secondEffects)) return false;
         }
 
-        int firstNonExecCtxWrite = firstAcc.ctxWriteMask & ~StateLoc.CTX_EXECUTOR_MASK;
-        if ((firstNonExecCtxWrite & secondEffects.ctxReadMask()) != 0) {
+        if ((firstAcc.ctxWriteMask & secondEffects.ctxReadMask()) != 0) {
             return false;
         }
 
