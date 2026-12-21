@@ -8,8 +8,10 @@ import com.mcfjit.frontend.lift.BrigadierToIrLifter;
 import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroInvoker;
+import com.mcfjit.frontend.packrat.fusion.FusedMacroRuntimeHelper;
 import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
 import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction;
+import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
 import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
@@ -151,6 +153,41 @@ public final class ServerJitManager implements AutoCloseable {
 
     /** Summary view returned by {@link #topCompiledSlots(int)} for `/mcfjit stats`. */
     public record CompiledSlotInfo(ResourceId id, boolean isMacro, long invocations) {}
+
+    /** Aggregated Packrat Tier-4 telemetry snapshot for {@code /mcfjit stats} and diagnostics. */
+    public record Tier4TelemetrySnapshot(
+            long fnHits,
+            long fnDeopts,
+            int activeFunctions,
+            int fnCompiledShapes,
+            int fnZeroStringifyShapes,
+            int megamorphicLines,
+            long lineHits,
+            long lineDeopts,
+            int activeLines,
+            int lineCompiledShapes,
+            int lineZeroStringifyShapes,
+            long totalTier4Hits,
+            long localHoleCacheHits,
+            long localHoleCacheMisses
+    ) {
+        public long totalDeopts() {
+            return fnDeopts + lineDeopts;
+        }
+
+        public int totalCompiledShapes() {
+            return fnCompiledShapes + lineCompiledShapes;
+        }
+
+        public int totalZeroStringifyShapes() {
+            return fnZeroStringifyShapes + lineZeroStringifyShapes;
+        }
+
+        public double localHoleCacheHitRatePercent() {
+            long total = localHoleCacheHits + localHoleCacheMisses;
+            return total == 0L ? 0.0 : (localHoleCacheHits * 100.0) / total;
+        }
+    }
 
     /**
      * Cached string-keyed resolution for Layer-2 dynamic function dispatch ({@code $function ns:$(var)}).
@@ -485,10 +522,96 @@ public final class ServerJitManager implements AutoCloseable {
     public long opaqueFallbackCount() { return opaqueFallbackCount.get(); }
     public long macroTemplateFastDispatches() { return macroTemplateFastDispatches.get(); }
     public long packratTier4Hits() { return packratTier4Hits.get(); }
+    public long packratTier4Deopts() { return tier4TelemetrySnapshot().totalDeopts(); }
     public long objectiveSnapshotCount() { return objectiveSnapshotCount.get(); }
     public void recordOpaqueFallback() { opaqueFallbackCount.incrementAndGet(); }
     public void recordMacroTemplateFastDispatch() { macroTemplateFastDispatches.incrementAndGet(); }
     public void recordPackratTier4Hit() { packratTier4Hits.incrementAndGet(); }
+
+    /** Captures a lock-free snapshot of Packrat Tier-4 whole-function, per-line, and LocalHoleCache telemetry. */
+    public Tier4TelemetrySnapshot tier4TelemetrySnapshot() {
+        long fnHits = 0L;
+        long fnDeopts = 0L;
+        int activeFns = 0;
+        int fnShapes = 0;
+        int fnZeroStrShapes = 0;
+        int megaLines = 0;
+        for (Optional<Tier4FusedMacroFunction<CommandSourceStack>> opt : caches.packratTier4Functions.snapshotValues()) {
+            if (opt == null || opt.isEmpty()) {
+                continue;
+            }
+            activeFns++;
+            Tier4FusedMacroFunction.Tier4FunctionStats s = opt.get().stats();
+            fnHits += s.tier4Hits();
+            fnDeopts += s.tier4Deopts();
+            fnShapes += s.compiledShapes();
+            fnZeroStrShapes += s.compiledZeroStringifyShapes();
+            if (s.hasMegamorphicLine()) {
+                megaLines++;
+            }
+        }
+
+        long lineHits = 0L;
+        long lineDeopts = 0L;
+        int activeLines = 0;
+        int lineShapes = 0;
+        int lineZeroStrShapes = 0;
+        for (Tier4FusedMacroLine<CommandSourceStack> line : caches.packratTier4Lines.snapshotValues()) {
+            if (line == null) {
+                continue;
+            }
+            activeLines++;
+            Tier4FusedMacroLine.Tier4Stats s = line.stats();
+            lineHits += s.tier4Hits();
+            lineDeopts += s.tier4Deopts();
+            lineShapes += s.compiledTier4Shapes();
+            lineZeroStrShapes += s.compiledZeroStringifyShapes();
+        }
+
+        long holeHits = FusedMacroRuntimeHelper.localHoleCacheHits();
+        long holeMisses = FusedMacroRuntimeHelper.localHoleCacheMisses();
+        return new Tier4TelemetrySnapshot(
+                fnHits,
+                fnDeopts,
+                activeFns,
+                fnShapes,
+                fnZeroStrShapes,
+                megaLines,
+                lineHits,
+                lineDeopts,
+                activeLines,
+                lineShapes,
+                lineZeroStrShapes,
+                packratTier4Hits(),
+                holeHits,
+                holeMisses
+        );
+    }
+
+    /** Formats the concise Packrat Tier-4 telemetry summary line for {@code /mcfjit stats}. */
+    public String formatTier4StatsSummary() {
+        Tier4TelemetrySnapshot t = tier4TelemetrySnapshot();
+        return String.format(
+                Locale.ROOT,
+                "[mcf-jit tier4] fn=%d (hits=%d, deopts=%d, shapes=%d [mode1=%d], megaLines=%d) | "
+                        + "line=%d (hits=%d, deopts=%d, shapes=%d [mode1=%d]) | "
+                        + "holeCache=%d hits/%d misses (%.1f%%)",
+                t.activeFunctions(),
+                t.fnHits(),
+                t.fnDeopts(),
+                t.fnCompiledShapes(),
+                t.fnZeroStringifyShapes(),
+                t.megamorphicLines(),
+                t.activeLines(),
+                t.lineHits(),
+                t.lineDeopts(),
+                t.lineCompiledShapes(),
+                t.lineZeroStringifyShapes(),
+                t.localHoleCacheHits(),
+                t.localHoleCacheMisses(),
+                t.localHoleCacheHitRatePercent()
+        );
+    }
 
     /**
      * Compiles a Tier-4 stabilized Packrat spine {@link IrFunction} into a Phase-2 hidden-class

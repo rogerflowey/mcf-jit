@@ -63,8 +63,15 @@ public final class McfJitCommand {
     private static int stats(CommandSourceStack src) {
         ServerJitManager mgr = ServerJitManager.getOrCreate(src.getServer());
         List<ServerJitManager.CompiledSlotInfo> top = mgr.topCompiledSlots(15);
+        String out = formatStatsReport(mgr, top);
+        src.sendSuccess(() -> Component.literal(out), false);
+        return top.size();
+    }
+
+    static String formatStatsReport(ServerJitManager mgr, List<ServerJitManager.CompiledSlotInfo> top) {
         StringBuilder sb = new StringBuilder();
         sb.append(String.format(
+                java.util.Locale.ROOT,
                 "[mcf-jit stats] compiled=%d/%d | pendingAsync=%d | deopts=%d | compileMs=%.2f | jitEntries=%d | opaque=%d | macroFast=%d",
                 mgr.compiledCount(), mgr.rawSourceCount(),
                 mgr.pendingAsyncCompiles(),
@@ -74,12 +81,11 @@ public final class McfJitCommand {
                 mgr.opaqueFallbackCount(),
                 mgr.macroTemplateFastDispatches()
         ));
+        sb.append('\n').append(mgr.formatTier4StatsSummary());
         for (ServerJitManager.CompiledSlotInfo s : top) {
             sb.append(String.format("\n  - %s (%s): calls=%d",
                     s.id(), s.isMacro() ? "MACRO" : "PLAIN", s.invocations()));
         }
-        String out = sb.toString();
-        src.sendSuccess(() -> Component.literal(out), false);
-        return top.size();
+        return sb.toString();
     }
 }

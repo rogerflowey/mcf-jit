@@ -188,3 +188,52 @@ To maximize throughput without creating merge conflicts between parallel writers
 - **Strict Phase Ordering**: Phases 0 → 1 → 2 → 3 → 4 → 5 execute sequentially because each layer builds on the previous layer's IR/Codegen/ABI contracts.
 - **Intra-Phase Parallelism (Disjoint File Ownership)**: Within Phases 2, 3, and 4, independent workstreams with disjoint file ownership (e.g., Packrat grammar + core tests vs IR/Codegen micro-ops vs MC 26 parity mirror) can run via parallel subagents (`invoke_subagent` with `TypeName: "self"`), coordinated and integrated by the parent orchestrator.
 - **Continuous Verification**: After every phase, the orchestrator runs Gradle compile + targeted JUnit tests + `RuntimeAbiSpec` reflection verification before committing a clean checkpoint on `exp/incremental-packrat`.
+
+---
+
+## 5. Implementation Status & Commit Log
+
+All 6 phases (Phases 0–5) are **COMPLETE** on branch `exp/incremental-packrat` with strict MC 1.21.x ↔ MC 26.x parity, zero `net.minecraft.*` imports in core modules (`:mcf-ir`, `:mcf-brigadier-frontend`, `:mcf-jit-codegen`, `:mcf-jit-runtime`), and zero new `IrOp` variants (all semantics expressed inside the existing 10 fixed `IrOp`s + `OpRegistry`).
+
+### Phase Commit Log (`backup/packrat-r4..HEAD`)
+
+| Phase | Commit | Summary |
+|---|---|---|
+| **Design Doc** | `bb962ab` | Added `docs/PACKRAT_MICRO_OP_SSA_DESIGN.md` architecture & phased roadmap |
+| **Phase 0: Base Convergence** | `0c9ffb3` | Converged `exp/incremental-packrat` onto `main` (`v0.4.0-alpha.5` @ `626ce64`), absorbing Phase-C perf (`c1`/`c23`/`c45`), `datapack-turbo`, `mcf-jit-runtime`, and Wave 2/3 P0/P1 fixes across MC 1.21.x & 26.x |
+| **Phase 1: Infrastructure** | `c2681b2` | Added `OpDesc.ArgKind.OBJECT`, eliminated whole-function `requiresBoxedMacroArgsArray` boxing cliff via site-local boxing, added mutable-tag copy guard on `LocalHoleCache`, wired `ParameterizedChainBlueprint` onto Phase-C CSS/direct-leaf bypass, moved `EarlierUsableArgGuard`/`DynamicIgnoredNodeGuard` to `LocalSpanSpec`, and added `LiftedArg` |
+| **Phase 2: Domain 1** | `6e5e1d0` | Added 17 Scoreboard/Function/Scalar/Dimension SSA micro-ops, refactored composable `ScalarPackratGrammars` (`resourceId`, `scoreRange`, `doubleRange`, `swizzle`), bound `FunctionArgument`/`DimensionArgument`/`ResourceArgument`/`ResourceOrTagArgument`/`RangeArgument.Floats`, and lifted dynamic scoreboard, function & inline macro arguments |
+| **Phase 3: Domain 2** | `f02e938` | Added 15 NBT & dynamic `NbtPath` SSA micro-ops, implemented `NbtPathPackratGrammar` + Mojang `NbtPath` `Node[]` splicing, and completed `SnbtPackratGrammar` (dynamic compound keys, `[I;]/[B;]/[L;]` typed arrays, quoted-string interpolation) |
+| **Phase 4: Domain 3** | `82a1935` | Added 11 plain-`Entity` SSA & dynamic selector micro-ops, implemented hybrid `EntitySelectorPackratGrammar` + `OpaqueSelectorOptionRule` delegating cold/modded options to `EntitySelectorOptions`, wired `StaticSelectorHints`, `EntityIndex` dynamic bucket intersection, and sound IR Filter Pushdown |
+| **Phase 5: Productionization** | *(this commit)* | Added `BoundedReadCache.snapshotValues()`, `ServerJitManager.Tier4TelemetrySnapshot` / `formatTier4StatsSummary()` / `packratTier4Deopts()` & `/mcfjit stats` Tier-4 telemetry line across `:fabric` & `mc26/:fabric`; fixed MC `1.21.8` Stonecutter `EntitySelectorParser.allowSelectors(src)` parity in `McPackratArgumentBindings`; verified 7-version Stonecutter compilation & targeted integration tests |
+
+### Implemented Micro-Op Inventory (`OpRegistry`: 43 new SSA micro-ops, 135 total ops)
+
+- **Domain 1 — Scoreboard, Function, Scalar/Range/ResourceId & Dimension (17 ops)**:
+  `score.resolve_objective`, `score.resolve_holder`, `score.get_dyn`, `score.mutate_dyn`, `score.op_dyn`, `query.score_matches_dyn`, `query.score_compare_dyn`, `score.store_dyn`, `range.make_int`, `range.make_double`, `id.compose`, `fn.resolve`, `fn.invoke_resolved`, `query.call_function_dyn`, `entity.tag_modify_dyn`, `query.resolve_level_dyn`, `query.level_matches_dim_dyn`
+- **Domain 2 — NBT Navigation, Mutation & Dynamic `NbtPath` (15 ops)**:
+  `nbt.storage_root`, `nbt.entity_root`, `nbt.block_root`, `nbt.get_key`, `nbt.get_index`, `nbt.tag_to_scaled_int`, `nbt.tag_exists`, `nbt.storage_put_key`, `nbt.storage_remove_key`, `nbt.apply_path_read`, `nbt.apply_path_exists`, `nbt.apply_path_modify`, `nbt.store_dyn`, `nbt.path_push`, `nbt.build_path_dyn`
+- **Domain 3 — Plain-Entity SSA & Dynamic Selectors (11 ops)**:
+  `entity.resolve_dyn`, `entity.teleport_local`, `entity.rotate_local`, `entity.tag_local`, `entity.has_tag_local`, `entity.in_distance_local`, `entity.matches_name_local`, `selector.with_clause`, `selector.select_dyn`, `selector.has_any_dyn`, `selector.count_dyn`
+
+### Implemented Packrat Grammar Inventory (`com.mcfjit.frontend.packrat.grammar`)
+
+1. `CoordsPackratGrammar` — `Vec3`, `BlockPos`, `Vec2`, `Rotation`
+2. `ScalarPackratGrammars` — composable `resourceId`, `scoreRange`, `doubleRange`, `swizzle`, typed scalar atoms
+3. `SnbtPackratGrammar` — compounds (including dynamic keys), lists, typed arrays (`[I;]/[B;]/[L;]`), quoted-string interpolation
+4. `NbtPathPackratGrammar` — root/key/index/`[]`/`{filter}` segments reusing `SnbtPackratGrammar` + `Node[]` splicing
+5. `EntitySelectorPackratGrammar` — hybrid `@p/@r/@a/@e/@s/@n` shell + 8 hot options + `OpaqueSelectorOptionRule` delegating cold/modded options to `EntitySelectorOptions`
+6. `GrammarSupport` — shared zero-alloc Packrat parsing primitives
+
+### 7-Version Stonecutter & Targeted Verification Matrix
+
+| Target | Toolchain | `compileJava` | `compileTestJava` | `PackratTier4FabricIntegrationTest` |
+|---|---|---|---|---|
+| Core (`:mcf-ir`, `:mcf-brigadier-frontend`, `:mcf-jit-codegen`, `:mcf-jit-runtime`, `:datapack-turbo-common`) | JDK 21 | PASS | — | Zero `net.minecraft.*` imports verified |
+| `:fabric:1.21.1` | JDK 21 | PASS | PASS | — |
+| `:fabric:1.21.4` | JDK 21 | PASS | PASS | — |
+| `:fabric:1.21.8` | JDK 21 | PASS | PASS | Fixed `EntitySelectorParser.allowSelectors(src)` |
+| `:fabric:1.21.11` | JDK 21 | PASS | PASS | **8/8 PASSED** (incl. ABI reflection & Phase 5 telemetry) |
+| `mc26/:fabric:26.1.2` | JDK 25 | PASS | PASS | — |
+| `mc26/:fabric:26.3` | JDK 25 | PASS | PASS | — |
+| `mc26/:fabric:26.4.1` | JDK 25 | PASS | PASS | **7/7 PASSED** (incl. ABI reflection & Phase 5 telemetry) |

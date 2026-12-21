@@ -5,6 +5,7 @@ import com.mcfjit.frontend.VanillaCommandPayload;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
 import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
 import com.mcfjit.frontend.packrat.PackratEngineConfig;
+import com.mcfjit.frontend.packrat.fusion.FusedMacroRuntimeHelper;
 import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
 import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction;
 import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
@@ -1375,6 +1376,157 @@ class PackratTier4FabricIntegrationTest {
                     + (zBossFar.entityTags().contains("single_hit") ? 1 : 0);
             assertEquals(1, singleHits, "`limit=1` dynamic selector MUST mutate EXACTLY 1 matching zombie!");
             assertEquals(0, level.fullScanCalls);
+        } finally {
+            ServerJitManager.shutdown(srv);
+        }
+    }
+
+    @Test
+    void phase5Tier4TelemetrySnapshotAndStatsSummary() {
+        FusedMacroRuntimeHelper.resetLocalHoleCacheStats();
+
+        ScoreStubServer srv = alloc(ScoreStubServer.class);
+        ServerScoreboard sb = new ServerScoreboard(srv) {
+            @Override public void onPlayerRemoved(ScoreHolder holder) {}
+            @Override public void onPlayerScoreRemoved(ScoreHolder holder, Objective obj) {}
+        };
+        Objective ptsObj = sb.addObjective("pts", ObjectiveCriteria.DUMMY,
+                Component.literal("pts"), ObjectiveCriteria.RenderType.INTEGER, false, null);
+        srv.sb = sb;
+
+        ScoreStubLevel level = alloc(ScoreStubLevel.class);
+        level.srv = srv;
+        level.sb = sb;
+
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+        try {
+            CustomModArg modArg = new CustomModArg();
+            AtomicReference<CompoundTag> lastModTag = new AtomicReference<>();
+            CommandDispatcher<Object> dispatcher = buildMc26Dispatcher(modArg, lastModTag);
+            Object admin = makeParseSource(true);
+            //? if >=26.3 {
+            CommandSourceStack adminCss = new CommandSourceStack(
+                    CommandSource.NULL,
+                    new Vec3(0.0, 64.0, 0.0),
+                    new Vec2(0.0f, 0.0f),
+                    level,
+                    LevelBasedPermissionSet.OWNER,
+                    Component.literal("Admin"),
+                    null
+            );
+            //? } else {
+            //CommandSourceStack adminCss = new CommandSourceStack(
+            //        CommandSource.NULL,
+            //        new Vec3(0.0, 64.0, 0.0),
+            //        new Vec2(0.0f, 0.0f),
+            //        level,
+            //        LevelBasedPermissionSet.OWNER,
+            //        "Admin",
+            //        Component.literal("Admin"),
+            //        srv,
+            //        null
+            //);
+            //? }
+
+            JitExecState state = new JitExecState();
+            state.runtimeHost = mgr;
+            state.baseSource = adminCss;
+            state.remainingQuota = 10_000;
+
+            BrigadierIncrementalMacroEngine<Object> engine = BrigadierIncrementalMacroEngine.create(
+                    dispatcher, McPackratArgumentBindings.createRegistry(), Mc26ArgUnpacker.DEFAULT, PackratEngineConfig.DEFAULT);
+            BrigadierToIrLifter.LiftOptions liftOpts = new BrigadierToIrLifter.LiftOptions(
+                    Map.of("pts", ObjectiveKind.DUMMY), null, null);
+
+            // 1. Whole-function Tier-4 function: 1 compiled Mode-1 shape, 2 hits, 1 deopt
+            Tier4FusedMacroFunction<Object> wholeFn = new Tier4FusedMacroFunction<>(
+                    ResourceId.of("p5", "whole_fn"),
+                    engine,
+                    List.of(new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(
+                            StringTemplateParser.parse("scoreboard players $(op) #p5 pts $(v)"),
+                            "scoreboard players $(op) #p5 pts $(v)", 1)),
+                    List.of("op", "v"),
+                    liftOpts,
+                    mgr.tier4FusedCompiler()
+            );
+            assertTrue(wholeFn.observeAndLearnFromRawArgs(admin, new Object[]{"add", 1}));
+            assertTrue(wholeFn.observeAndLearnFromRawArgs(admin, new Object[]{"add", 2}));
+            sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#p5"), ptsObj).set(0);
+            assertTrue(wholeFn.tryExecuteFused(admin, new Object[]{"add", 5}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertTrue(wholeFn.tryExecuteFused(admin, new Object[]{"add", 7}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertFalse(wholeFn.tryExecuteFused(admin, new Object[]{"add", "9 run say pwned"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            mgr.caches().packratTier4Functions.put(ResourceId.of("p5", "whole_fn"), java.util.Optional.of(wholeFn));
+
+            // 2. Megamorphic whole-function Tier-4 controller (maxShapesPerLine=1, 2 distinct shapes -> megamorphic)
+            PackratEngineConfig megaCfg = new PackratEngineConfig(
+                    PackratEngineConfig.DEFAULT.maxRedirectDepth(),
+                    2, 1,
+                    PackratEngineConfig.DEFAULT.maxFrontierEntries(),
+                    PackratEngineConfig.DEFAULT.maxScopesPerLine(),
+                    PackratEngineConfig.DEFAULT.maxSpineNodes(),
+                    PackratEngineConfig.DEFAULT.maxGlobalCompiledSpines());
+            BrigadierIncrementalMacroEngine<Object> megaEngine = BrigadierIncrementalMacroEngine.create(
+                    dispatcher, McPackratArgumentBindings.createRegistry(), Mc26ArgUnpacker.DEFAULT, megaCfg);
+            Tier4FusedMacroFunction<Object> megaFn = new Tier4FusedMacroFunction<>(
+                    ResourceId.of("p5", "mega_fn"),
+                    megaEngine,
+                    List.of(new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(
+                            StringTemplateParser.parse("scoreboard players $(op) #p5 pts 1"),
+                            "scoreboard players $(op) #p5 pts 1", 1)),
+                    List.of("op"),
+                    liftOpts,
+                    mgr.tier4FusedCompiler()
+            );
+            assertTrue(megaFn.observeAndLearnFromRawArgs(admin, new Object[]{"add"}));
+            assertTrue(megaFn.observeAndLearnFromRawArgs(admin, new Object[]{"set"}));
+            assertTrue(megaFn.stats().hasMegamorphicLine());
+            mgr.caches().packratTier4Functions.put(ResourceId.of("p5", "mega_fn"), java.util.Optional.of(megaFn));
+
+            // 3. Per-line Tier-4 with opaque CustomModArg -> exercises LocalHoleCache (miss -> hit -> miss) + deopt
+            Tier4FusedMacroLine<Object> modLine = new Tier4FusedMacroLine<>(
+                    engine,
+                    StringTemplateParser.parse("mymod_cmd $(h) {a:1,b:2,hot:$(v)}"),
+                    List.of("h", "v"),
+                    liftOpts,
+                    mgr.tier4FusedCompiler()
+            );
+            for (int i = 0; i < 2; i++) {
+                assertTrue(modLine.evaluateAndLearnFallback(admin, new Object[]{"@init", i}, Map.of("h", "@init", "v", i)).succeeded());
+            }
+            assertTrue(modLine.tryExecuteFused(admin, new Object[]{"@alpha", 10}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertTrue(modLine.tryExecuteFused(admin, new Object[]{"@alpha", 20}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertTrue(modLine.tryExecuteFused(admin, new Object[]{"@beta", 30}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertFalse(modLine.tryExecuteFused(admin, new Object[]{"no_at_prefix", 40}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            mgr.caches().packratTier4Lines.put("p5_mod_line", modLine);
+
+            // 4. Verify Tier4TelemetrySnapshot, packratTier4Deopts(), formatTier4StatsSummary(), and /mcfjit stats report!
+            ServerJitManager.Tier4TelemetrySnapshot snap = mgr.tier4TelemetrySnapshot();
+            assertEquals(2, snap.activeFunctions());
+            assertEquals(2L, snap.fnHits());
+            assertEquals(1L, snap.fnDeopts());
+            assertEquals(1, snap.fnCompiledShapes());
+            assertEquals(1, snap.fnZeroStringifyShapes());
+            assertEquals(1, snap.megamorphicLines());
+
+            assertEquals(1, snap.activeLines());
+            assertEquals(3L, snap.lineHits());
+            assertEquals(1L, snap.lineDeopts());
+            assertEquals(1, snap.lineCompiledShapes());
+            assertEquals(1, snap.lineZeroStringifyShapes());
+            assertEquals(2L, mgr.packratTier4Deopts());
+
+            assertTrue(snap.localHoleCacheHits() >= 1L, "Expected LocalHoleCache hit on repeated '@alpha', got " + snap.localHoleCacheHits());
+            assertTrue(snap.localHoleCacheMisses() >= 2L, "Expected LocalHoleCache misses for '@alpha' & '@beta', got " + snap.localHoleCacheMisses());
+            assertTrue(snap.localHoleCacheHitRatePercent() > 0.0 && snap.localHoleCacheHitRatePercent() < 100.0);
+
+            String tier4Line = mgr.formatTier4StatsSummary();
+            assertTrue(tier4Line.contains("[mcf-jit tier4] fn=2 (hits=2, deopts=1, shapes=1 [mode1=1], megaLines=1)"), tier4Line);
+            assertTrue(tier4Line.contains("line=1 (hits=3, deopts=1, shapes=1 [mode1=1])"), tier4Line);
+            assertTrue(tier4Line.contains("holeCache=" + snap.localHoleCacheHits() + " hits/" + snap.localHoleCacheMisses() + " misses"), tier4Line);
+
+            String statsReport = McfJitCommand.formatStatsReport(mgr, mgr.topCompiledSlots(15));
+            assertTrue(statsReport.startsWith("[mcf-jit stats]"), statsReport);
+            assertTrue(statsReport.contains(tier4Line), statsReport);
         } finally {
             ServerJitManager.shutdown(srv);
         }

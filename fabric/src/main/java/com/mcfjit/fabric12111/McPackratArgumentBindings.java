@@ -349,11 +349,7 @@ final class McPackratArgumentBindings {
     private static <S> boolean sourceAllowsSelectors(CommandTrackedInput<S> input) {
         Object src = input.source();
         if (src == null) return true;
-        //? if >=1.21.11 {
         return EntitySelectorParser.allowSelectors(src);
-        //? } else {
-        //return !(src instanceof net.minecraft.commands.SharedSuggestionProvider ssp) || ssp.hasPermission(2);
-        //? }
     }
 
     private static <S> Object parseMcSelectorOption(

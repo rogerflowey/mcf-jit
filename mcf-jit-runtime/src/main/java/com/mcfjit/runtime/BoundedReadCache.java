@@ -1,5 +1,8 @@
 package com.mcfjit.runtime;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
@@ -224,5 +227,29 @@ public final class BoundedReadCache<K, V> {
 
     public long rotations() {
         return rotations;
+    }
+
+    /**
+     * Returns a weakly-consistent snapshot of all currently cached values across active and
+     * previous generations (deduplicated by key, preferring {@code current}). Intended for
+     * cold telemetry/diagnostics paths such as {@code /mcfjit stats}.
+     */
+    public List<V> snapshotValues() {
+        Snapshot<K, V> snap = this.state;
+        ConcurrentHashMap<K, V> cur = snap.current;
+        ConcurrentHashMap<K, V> prev = snap.previous;
+        List<V> out = new ArrayList<>(cur.size() + (prev != null ? prev.size() : 0));
+        out.addAll(cur.values());
+        if (prev != null && !prev.isEmpty()) {
+            for (Map.Entry<K, V> entry : prev.entrySet()) {
+                if (!cur.containsKey(entry.getKey())) {
+                    V v = entry.getValue();
+                    if (v != null) {
+                        out.add(v);
+                    }
+                }
+            }
+        }
+        return out;
     }
 }
