@@ -1,7 +1,7 @@
 package com.mcfjit.frontend.packrat.macro;
 
 /**
- * Execution tier selected by {@link IncrementalMacroLine} for a single macro evaluation.
+ * Execution tier selected by {@link IncrementalMacroLine} for a single Packrat macro evaluation.
  */
 public enum ExecutionTier {
 
@@ -10,14 +10,6 @@ public enum ExecutionTier {
      * evaluation; returned the cached parse outcome in O(k) with zero rule executions.
      */
     EXACT_CACHE_HIT,
-
-    /**
-     * Tier 3 fast path: executes a compiled flat-bytecode {@link CompiledSpineExecutor} generated
-     * by a {@link SpineCompiler} directly over the expanded input and static segment coordinates,
-     * with zero {@link com.mcfjit.frontend.packrat.core.MemoTable} or Packrat memo overhead.
-     * Returning {@code null} triggers a clean, sound deopt to Tier 2/Tier 1.
-     */
-    ASM_COMPILED_SPINE,
 
     /**
      * Tier 2 fast path: seeded a reusable {@link com.mcfjit.frontend.packrat.core.MemoTable} using

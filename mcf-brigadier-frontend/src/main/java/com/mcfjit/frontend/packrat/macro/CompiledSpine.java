@@ -14,33 +14,14 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Tier 2 / Tier 3 compiled polymorphic spine shape for a macro line.
- * <p>
- * Pairs a length-independent 64-bit structural {@link #spineFingerprint()} (covering the exact
- * sequence of hole-covering {@link com.mcfjit.frontend.packrat.core.NamedRule} IDs and frozen
- * invariant frontier nodes) with the unconditionally sound {@link TemplateInvariantFrontier} for
- * O(frontier) seeding, plus an optional Tier 3 {@link CompiledSpineExecutor} produced by a
- * {@link SpineCompiler}.
+ * Tier-2 polymorphic spine shape for a macro line, pairing a length-independent 64-bit
+ * structural {@link #spineFingerprint()} with the unconditionally sound
+ * {@link TemplateInvariantFrontier} for O(frontier) seeding.
  *
  * @param <S> tracked input stream type
  * @param <T> root AST / value type
  */
 public final class CompiledSpine<S extends TrackedInput, T> {
-
-    /**
-     * Optional fast-path reconstructor hook for specialized grammars that can directly evaluate
-     * variable-slot leaf rules and assemble a residual result. Returning {@code null} triggers
-     * a clean, sound fallback (deopt) to frontier-seeded Packrat evaluation.
-     */
-    @FunctionalInterface
-    public interface ResultReconstructor<S extends TrackedInput, T> {
-        T tryReconstruct(
-                CompiledSpine<S, T> spine,
-                TemplateEditBuilder.ExpansionResult expansion,
-                Grammar<S, T> grammar,
-                S input
-        );
-    }
 
     /** Structural fingerprint and ordered hole-covering rule IDs extracted from a traced parse. */
     public record SpineSummary(long fingerprint, List<Integer> spineRuleIds) {
@@ -59,8 +40,6 @@ public final class CompiledSpine<S extends TrackedInput, T> {
     private int expectedRuleExecutions;
     private int expectedFrontierHits;
     private final boolean succeeded;
-    private CompiledSpineExecutor<S, T> asmExecutor;
-    private boolean compilationAttempted;
     private long hitCount;
     private long deoptCount;
 
@@ -86,7 +65,7 @@ public final class CompiledSpine<S extends TrackedInput, T> {
     }
 
     /**
-     * Executes a Tier 2 frontier-seeded parse using this spine's {@link TemplateInvariantFrontier}
+     * Executes a Tier-2 frontier-seeded parse using this spine's {@link TemplateInvariantFrontier}
      * in O({@code frontier.size()}) seeding time.
      */
     public ParseResult<T> parseWithFrontier(
@@ -112,60 +91,15 @@ public final class CompiledSpine<S extends TrackedInput, T> {
         return new ParseResult<>(value, consumed, state.stats(), state.memoTable(), state.trace());
     }
 
-    public long spineFingerprint() {
-        return spineFingerprint;
-    }
-
-    public int expectedVarCount() {
-        return expectedVarCount;
-    }
-
-    public List<Integer> spineRuleIds() {
-        return spineRuleIds;
-    }
-
-    public TemplateInvariantFrontier frontier() {
-        return frontier;
-    }
-
-    public int expectedRuleExecutions() {
-        return expectedRuleExecutions;
-    }
-
-    public int expectedFrontierHits() {
-        return expectedFrontierHits;
-    }
-
-    public boolean succeeded() {
-        return succeeded;
-    }
-
-    /** Returns the optional Tier 3 compiled executor attached to this spine, or {@code null}. */
-    public CompiledSpineExecutor<S, T> asmExecutor() {
-        return asmExecutor;
-    }
-
-    public boolean hasAsmExecutor() {
-        return asmExecutor != null;
-    }
-
-    /** Returns {@code true} once Tier 3 compilation has been attempted for this spine shape. */
-    public boolean compilationAttempted() {
-        return compilationAttempted;
-    }
-
-    public long hitCount() {
-        return hitCount;
-    }
-
-    public long deoptCount() {
-        return deoptCount;
-    }
-
-    void markCompilationResult(CompiledSpineExecutor<S, T> executor) {
-        this.compilationAttempted = true;
-        this.asmExecutor = executor;
-    }
+    public long spineFingerprint() { return spineFingerprint; }
+    public int expectedVarCount() { return expectedVarCount; }
+    public List<Integer> spineRuleIds() { return spineRuleIds; }
+    public TemplateInvariantFrontier frontier() { return frontier; }
+    public int expectedRuleExecutions() { return expectedRuleExecutions; }
+    public int expectedFrontierHits() { return expectedFrontierHits; }
+    public boolean succeeded() { return succeeded; }
+    public long hitCount() { return hitCount; }
+    public long deoptCount() { return deoptCount; }
 
     void updateFrontier(TemplateInvariantFrontier updatedFrontier) {
         this.frontier = Objects.requireNonNull(updatedFrontier, "updatedFrontier");
@@ -176,13 +110,8 @@ public final class CompiledSpine<S extends TrackedInput, T> {
         this.expectedFrontierHits = stats.crossEditReuseHits();
     }
 
-    void recordHit() {
-        hitCount++;
-    }
-
-    void recordDeopt() {
-        deoptCount++;
-    }
+    void recordHit() { hitCount++; }
+    void recordDeopt() { deoptCount++; }
 
     boolean matchesUntracedStats(ParseStats stats, boolean parseSucceeded) {
         return this.succeeded == parseSucceeded
@@ -258,13 +187,18 @@ public final class CompiledSpine<S extends TrackedInput, T> {
         }
 
         spineRuleIds.add(node.ruleId());
-        List<DerivationNode> children = node.children();
         hash[0] = mix(hash[0], 2);
         hash[0] = mix(hash[0], node.ruleId());
         hash[0] = mix(hash[0], node.succeeded() ? 1 : 0);
         hash[0] = mix(hash[0], depth);
         hash[0] = mix(hash[0], firstVar);
         hash[0] = mix(hash[0], lastVar);
+        // Failed attempts are structural negative-guard markers only: do not depend on whether
+        // internal sub-attempts were freshly explored or satisfied by a childless MemoTable hit.
+        if (!node.succeeded()) {
+            return;
+        }
+        List<DerivationNode> children = node.children();
         hash[0] = mix(hash[0], children.size());
 
         for (int i = 0, n = children.size(); i < n; i++) {

@@ -8,13 +8,11 @@ import com.mcfjit.frontend.packrat.brigadier.ParsedChainResult;
 import com.mcfjit.frontend.packrat.brigadier.ProjectedCommandGrammar;
 import com.mcfjit.frontend.packrat.core.ParseResult;
 import com.mcfjit.frontend.packrat.core.ParseStats;
-import com.mcfjit.frontend.packrat.jit.AsmSpineCompiler;
 import com.mcfjit.frontend.packrat.macro.ContextScopedMacroLine;
 import com.mcfjit.frontend.packrat.macro.ExecutionTier;
 import com.mcfjit.frontend.packrat.macro.IncrementalMacroLine;
 import com.mcfjit.frontend.packrat.macro.MacroLineStats;
 import com.mcfjit.frontend.packrat.macro.MacroParseOutcome;
-import com.mcfjit.frontend.packrat.macro.SpineCompiler;
 import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.context.ContextChain;
@@ -58,25 +56,22 @@ public final class BrigadierIncrementalMacroEngine<S> {
 
     private static final Object NULL_SCOPE_SENTINEL = new Object();
     private static final MacroLineStats ZERO_LINE_STATS =
-            new MacroLineStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            new MacroLineStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
     private final ProjectedCommandGrammar<S> projectedGrammar;
     private final McArgUnpacker unpacker;
     private final PackratEngineConfig config;
-    private final SpineCompiler<CommandTrackedInput<S>, ParsedChainResult<S>> spineCompiler;
     private final AtomicInteger globalCompiledSpines;
 
     private BrigadierIncrementalMacroEngine(
             ProjectedCommandGrammar<S> projectedGrammar,
             McArgUnpacker unpacker,
             PackratEngineConfig config,
-            SpineCompiler<CommandTrackedInput<S>, ParsedChainResult<S>> spineCompiler,
             AtomicInteger globalCompiledSpines
     ) {
         this.projectedGrammar = Objects.requireNonNull(projectedGrammar, "projectedGrammar");
         this.unpacker = unpacker;
         this.config = Objects.requireNonNull(config, "config");
-        this.spineCompiler = spineCompiler;
         this.globalCompiledSpines = globalCompiledSpines;
     }
 
@@ -104,42 +99,16 @@ public final class BrigadierIncrementalMacroEngine<S> {
                 registry != null ? registry : ArgumentGrammarRegistry.createDefault();
         ProjectedCommandGrammar<S> projected =
                 new BrigadierGrammarProjector<S>().project(root, resolvedRegistry, unpacker);
-        AtomicInteger counter = new AtomicInteger(0);
-        SpineCompiler<CommandTrackedInput<S>, ParsedChainResult<S>> compiler =
-                resolvedConfig.enableAsmSpine()
-                        ? new AsmSpineCompiler<>(
-                                resolvedConfig.maxSpineNodes(),
-                                resolvedConfig.maxGlobalCompiledSpines(),
-                                counter
-                        )
-                        : null;
-        return new BrigadierIncrementalMacroEngine<>(projected, unpacker, resolvedConfig, compiler, counter);
+        return new BrigadierIncrementalMacroEngine<>(projected, unpacker, resolvedConfig, new AtomicInteger(0));
     }
 
-    /** Creates an engine from a live {@link CommandDispatcher} with Tier 3 ASM Spine enabled by default. */
+    /** Creates an engine from a live {@link CommandDispatcher} with default config. */
     public static <S> BrigadierIncrementalMacroEngine<S> create(
             CommandDispatcher<S> dispatcher,
             ArgumentGrammarRegistry registry,
             McArgUnpacker unpacker
     ) {
-        return create(dispatcher, registry, unpacker, true);
-    }
-
-    /** Creates an engine from a live {@link CommandDispatcher} with configurable Tier 3 ASM Spine compilation. */
-    public static <S> BrigadierIncrementalMacroEngine<S> create(
-            CommandDispatcher<S> dispatcher,
-            ArgumentGrammarRegistry registry,
-            McArgUnpacker unpacker,
-            boolean enableAsmSpine
-    ) {
-        Objects.requireNonNull(dispatcher, "dispatcher");
-        return create(
-                dispatcher.getRoot(),
-                registry,
-                unpacker,
-                CommandTrackedInput.DEFAULT_MAX_REDIRECT_DEPTH,
-                enableAsmSpine
-        );
+        return create(dispatcher, registry, unpacker, PackratEngineConfig.DEFAULT);
     }
 
     /** Creates an engine from a live {@link CommandDispatcher} with {@link ArgumentGrammarRegistry#createDefault()}. */
@@ -147,7 +116,7 @@ public final class BrigadierIncrementalMacroEngine<S> {
             CommandDispatcher<S> dispatcher,
             McArgUnpacker unpacker
     ) {
-        return create(dispatcher, ArgumentGrammarRegistry.createDefault(), unpacker, true);
+        return create(dispatcher, ArgumentGrammarRegistry.createDefault(), unpacker, PackratEngineConfig.DEFAULT);
     }
 
     /** Creates an engine from a Brigadier {@link RootCommandNode} with explicit redirect depth cap. */
@@ -157,24 +126,11 @@ public final class BrigadierIncrementalMacroEngine<S> {
             McArgUnpacker unpacker,
             int maxRedirectDepth
     ) {
-        return create(root, registry, unpacker, maxRedirectDepth, true);
-    }
-
-    /** Creates an engine from a Brigadier {@link RootCommandNode} with explicit redirect depth cap and ASM Spine toggle. */
-    public static <S> BrigadierIncrementalMacroEngine<S> create(
-            RootCommandNode<S> root,
-            ArgumentGrammarRegistry registry,
-            McArgUnpacker unpacker,
-            int maxRedirectDepth,
-            boolean enableAsmSpine
-    ) {
         return create(
                 root,
                 registry,
                 unpacker,
-                PackratEngineConfig.DEFAULT
-                        .withMaxRedirectDepth(maxRedirectDepth)
-                        .withEnableAsmSpine(enableAsmSpine)
+                PackratEngineConfig.DEFAULT.withMaxRedirectDepth(maxRedirectDepth)
         );
     }
 
@@ -192,10 +148,6 @@ public final class BrigadierIncrementalMacroEngine<S> {
 
     public int maxRedirectDepth() {
         return config.maxRedirectDepth();
-    }
-
-    public boolean isAsmSpineEnabled() {
-        return spineCompiler != null;
     }
 
     public int globalCompiledSpineCount() {
@@ -337,9 +289,7 @@ public final class BrigadierIncrementalMacroEngine<S> {
                     cfg.maxScopesPerLine(),
                     cfg.maxFrontierEntries(),
                     cfg.maxShapesPerLine(),
-                    cfg.promotionThreshold(),
-                    null,
-                    engine.spineCompiler
+                    cfg.promotionThreshold()
             );
         }
 
@@ -357,6 +307,20 @@ public final class BrigadierIncrementalMacroEngine<S> {
          * Brigadier {@link ContextChain}.
          */
         public LineEvalResult<S> instantiate(S source, Map<String, Object> macroArgs) {
+            return instantiateWithOptionalTrace(source, macroArgs, false, null);
+        }
+
+        /**
+         * Same as {@link #instantiate(Object, Map)}, optionally forwarding the active Packrat
+         * pass's derivation trace &amp; live {@link com.mcfjit.frontend.packrat.core.MemoTable}
+         * to {@code traceSink} so Tier-4 fusion never pays a second parse during warmup.
+         */
+        public LineEvalResult<S> instantiateWithOptionalTrace(
+                S source,
+                Map<String, Object> macroArgs,
+                boolean forceTrace,
+                IncrementalMacroLine.TraceSink<ParsedChainResult<S>> traceSink
+        ) {
             Function<String, String> resolver = varName -> {
                 if (macroArgs == null) {
                     return null;
@@ -364,21 +328,27 @@ public final class BrigadierIncrementalMacroEngine<S> {
                 Object raw = macroArgs.get(varName);
                 return raw != null ? engine.stringifyArg(raw) : null;
             };
-            return evaluateWithResolver(source, resolver);
+            return evaluateWithResolver(source, resolver, forceTrace, traceSink);
         }
 
         /** Convenience overload for already-stringified macro variable maps. */
         public LineEvalResult<S> instantiateStrings(S source, Map<String, String> stringArgs) {
             Function<String, String> resolver = varName -> stringArgs != null ? stringArgs.get(varName) : null;
-            return evaluateWithResolver(source, resolver);
+            return evaluateWithResolver(source, resolver, false, null);
         }
 
-        private synchronized LineEvalResult<S> evaluateWithResolver(S source, Function<String, String> resolver) {
+        private synchronized LineEvalResult<S> evaluateWithResolver(
+                S source,
+                Function<String, String> resolver,
+                boolean forceTrace,
+                IncrementalMacroLine.TraceSink<ParsedChainResult<S>> traceSink
+        ) {
             Object permKey = engine.permissionKeyOf(source);
             seenScopeKeys.add(permKey != null ? permKey : NULL_SCOPE_SENTINEL);
 
             lastCreatedInput = null;
-            MacroParseOutcome<ParsedChainResult<S>> outcome = scopedLine.evaluate(resolver, source);
+            MacroParseOutcome<ParsedChainResult<S>> outcome =
+                    scopedLine.evaluateWithOptionalTrace(resolver, source, forceTrace, traceSink);
 
             if (permKey == null && lastCreatedInput != null) {
                 nullScopeLastSawDenial = lastCreatedInput.sawPermissionDenial();
@@ -441,7 +411,6 @@ public final class BrigadierIncrementalMacroEngine<S> {
         /** Returns aggregated statistics summed across all currently active permission scopes. */
         public synchronized MacroLineStats aggregatedStats() {
             long exactCacheHits = 0;
-            long asmSpineHits = 0;
             long frontierSeededParses = 0;
             long incrementalShiftParses = 0;
             long fullInitialParses = 0;
@@ -466,7 +435,6 @@ public final class BrigadierIncrementalMacroEngine<S> {
                 }
                 MacroLineStats s = line.stats();
                 exactCacheHits += s.exactCacheHits();
-                asmSpineHits += s.asmSpineHits();
                 frontierSeededParses += s.frontierSeededParses();
                 incrementalShiftParses += s.incrementalShiftParses();
                 fullInitialParses += s.fullInitialParses();
@@ -483,7 +451,6 @@ public final class BrigadierIncrementalMacroEngine<S> {
 
             return new MacroLineStats(
                     exactCacheHits,
-                    asmSpineHits,
                     frontierSeededParses,
                     incrementalShiftParses,
                     fullInitialParses,

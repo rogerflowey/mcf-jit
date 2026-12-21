@@ -26,7 +26,9 @@ public final class IncrementalParseState<S extends TrackedInput> implements Pars
     private int[] frameStartStack = new int[INITIAL_FRAME_CAPACITY];
     private int[] frameMaxExaminedStack = new int[INITIAL_FRAME_CAPACITY];
     private boolean[] frameTaintedStack = new boolean[INITIAL_FRAME_CAPACITY];
+    private boolean[] frameHasChildStack = new boolean[INITIAL_FRAME_CAPACITY];
     private int frameDepth = 0;
+    private boolean expandCompositeMemoHitsForTrace = false;
 
     private MutableControl[] controlStack = new MutableControl[INITIAL_CONTROL_CAPACITY];
     private int controlDepth = 0;
@@ -98,6 +100,22 @@ public final class IncrementalParseState<S extends TrackedInput> implements Pars
             int invalidatedEntries,
             boolean enableTracing
     ) {
+        reset(input, memoTable, shiftedEntries, invalidatedEntries, enableTracing, false);
+    }
+
+    /**
+     * Rebinds and resets this parse state, optionally expanding succeeded composite cross-edit memo
+     * hits (while still reusing every leaf &amp; failed memo hit!) so single-parse Tier-4 warmup
+     * observes a complete derivation tree without re-parsing leaf arguments.
+     */
+    public void reset(
+            S input,
+            MemoTable memoTable,
+            int shiftedEntries,
+            int invalidatedEntries,
+            boolean enableTracing,
+            boolean expandCompositeMemoHitsForTrace
+    ) {
         Objects.requireNonNull(input, "input");
         Objects.requireNonNull(memoTable, "memoTable");
         if (memoTable.inputLength() != input.rawLength()) {
@@ -116,6 +134,7 @@ public final class IncrementalParseState<S extends TrackedInput> implements Pars
         this.ruleExecutions = 0;
         this.sameParseMemoHits = 0;
         this.crossEditReuseHits = 0;
+        this.expandCompositeMemoHitsForTrace = enableTracing && expandCompositeMemoHitsForTrace;
         if (enableTracing) {
             if (this.reusableTraceRecorder == null) {
                 this.reusableTraceRecorder = new TraceRecorder();
@@ -148,6 +167,7 @@ public final class IncrementalParseState<S extends TrackedInput> implements Pars
         this.sameParseMemoHits = 0;
         this.crossEditReuseHits = 0;
         this.traceRecorder = null;
+        this.expandCompositeMemoHitsForTrace = false;
         input.attachTracker(this);
     }
 
@@ -276,53 +296,61 @@ public final class IncrementalParseState<S extends TrackedInput> implements Pars
         if (table != null) {
             int slot = table.findSlot(startPos, ruleId);
             if (slot >= 0) {
-                int examinedLen = table.slotExamined(slot);
-                int examinedEnd = startPos + examinedLen;
-                boolean pure = table.slotPure(slot);
-                if (frameDepth > 0) {
-                    int parentIdx = frameDepth - 1;
-                    if (examinedEnd > frameMaxExaminedStack[parentIdx]) {
-                        frameMaxExaminedStack[parentIdx] = examinedEnd;
-                    }
-                    if (!pure) {
-                        frameTaintedStack[parentIdx] = true;
-                    }
-                }
-
-                boolean reusedFromPrevious = table.slotGeneration(slot) < currentGeneration;
-                if (reusedFromPrevious) {
-                    crossEditReuseHits++;
-                } else {
-                    sameParseMemoHits++;
-                }
-
                 Object cachedVal = table.slotValue(slot);
-                int consumedLen = table.slotConsumed(slot);
-                if (cachedVal != null) {
-                    restore(startPos + consumedLen);
-                } else {
-                    restore(startPos);
-                }
+                boolean reusedFromPrevious = table.slotGeneration(slot) < currentGeneration;
+                if (!(expandCompositeMemoHitsForTrace && reusedFromPrevious
+                        && cachedVal != null && table.slotHasChildren(slot))) {
+                    int examinedLen = table.slotExamined(slot);
+                    int examinedEnd = startPos + examinedLen;
+                    boolean pure = table.slotPure(slot);
+                    if (frameDepth > 0) {
+                        int parentIdx = frameDepth - 1;
+                        frameHasChildStack[parentIdx] = true;
+                        if (examinedEnd > frameMaxExaminedStack[parentIdx]) {
+                            frameMaxExaminedStack[parentIdx] = examinedEnd;
+                        }
+                        if (!pure) {
+                            frameTaintedStack[parentIdx] = true;
+                        }
+                    }
 
-                if (traceRecorder != null) {
-                    traceRecorder.recordMemoHit(
-                            ruleId,
-                            startPos,
-                            cachedVal,
-                            consumedLen,
-                            examinedLen,
-                            reusedFromPrevious
-                    );
+                    if (reusedFromPrevious) {
+                        crossEditReuseHits++;
+                    } else {
+                        sameParseMemoHits++;
+                    }
+
+                    int consumedLen = table.slotConsumed(slot);
+                    if (cachedVal != null) {
+                        restore(startPos + consumedLen);
+                    } else {
+                        restore(startPos);
+                    }
+
+                    if (traceRecorder != null) {
+                        traceRecorder.recordMemoHit(
+                                ruleId,
+                                startPos,
+                                cachedVal,
+                                consumedLen,
+                                examinedLen,
+                                reusedFromPrevious
+                        );
+                    }
+                    return (T) cachedVal;
                 }
-                return (T) cachedVal;
             }
         }
 
         ensureFrameCapacity(frameDepth + 1);
         int myIdx = frameDepth++;
+        if (myIdx > 0) {
+            frameHasChildStack[myIdx - 1] = true;
+        }
         frameStartStack[myIdx] = startPos;
         frameMaxExaminedStack[myIdx] = startPos;
         frameTaintedStack[myIdx] = false;
+        frameHasChildStack[myIdx] = false;
 
         if (traceRecorder != null) {
             traceRecorder.enterRule();
@@ -381,6 +409,7 @@ public final class IncrementalParseState<S extends TrackedInput> implements Pars
                             consumedLength,
                             examinedLength,
                             pure,
+                            frameHasChildStack[myIdx],
                             currentGeneration
                     );
                 }
@@ -533,6 +562,7 @@ public final class IncrementalParseState<S extends TrackedInput> implements Pars
             frameStartStack = Arrays.copyOf(frameStartStack, newCap);
             frameMaxExaminedStack = Arrays.copyOf(frameMaxExaminedStack, newCap);
             frameTaintedStack = Arrays.copyOf(frameTaintedStack, newCap);
+            frameHasChildStack = Arrays.copyOf(frameHasChildStack, newCap);
         }
     }
 

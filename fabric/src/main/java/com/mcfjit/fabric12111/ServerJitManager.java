@@ -329,7 +329,6 @@ public final class ServerJitManager implements AutoCloseable {
     private final AtomicLong opaqueFallbackCount = new AtomicLong(0);
     private final AtomicLong macroTemplateFastDispatches = new AtomicLong(0);
     private final AtomicLong packratTier4Hits = new AtomicLong(0);
-    private final AtomicLong packratTier3Hits = new AtomicLong(0);
     private final AtomicLong objectiveSnapshotCount = new AtomicLong(0);
     private final AtomicLong objectiveSnapshotEpoch = new AtomicLong(0);
     private volatile CachedObjectiveSnapshot cachedObjectiveSnapshot;
@@ -435,12 +434,10 @@ public final class ServerJitManager implements AutoCloseable {
     public long opaqueFallbackCount() { return opaqueFallbackCount.get(); }
     public long macroTemplateFastDispatches() { return macroTemplateFastDispatches.get(); }
     public long packratTier4Hits() { return packratTier4Hits.get(); }
-    public long packratTier3Hits() { return packratTier3Hits.get(); }
     public long objectiveSnapshotCount() { return objectiveSnapshotCount.get(); }
     public void recordOpaqueFallback() { opaqueFallbackCount.incrementAndGet(); }
     public void recordMacroTemplateFastDispatch() { macroTemplateFastDispatches.incrementAndGet(); }
     public void recordPackratTier4Hit() { packratTier4Hits.incrementAndGet(); }
-    public void recordPackratTier3Hit() { packratTier3Hits.incrementAndGet(); }
 
     /**
      * Compiles a Tier-4 stabilized Packrat spine {@link IrFunction} into a Phase-2 hidden-class

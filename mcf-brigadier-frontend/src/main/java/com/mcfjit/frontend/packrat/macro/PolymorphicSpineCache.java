@@ -16,22 +16,6 @@ import java.util.Objects;
 /**
  * Bounded polymorphic spine cache and zero-conflict unified {@link TemplateInvariantFrontier}
  * accumulator for a single macro line.
- * <p>
- * Maintains:
- * <ul>
- *   <li>A single bounded union {@link TemplateInvariantFrontier} (capped at
- *       {@code maxFrontierEntries}, default {@value #DEFAULT_MAX_FRONTIER_ENTRIES}) accumulating
- *       unconditionally sound invariant entries across ALL observed syntactic shapes (e.g.
- *       {@code $tp @s $(dest)} alternating between {@code Entity} and {@code Vec3}, or
- *       {@code $scoreboard players $(op) ...} alternating between {@code set}/{@code add}/{@code remove}).</li>
- *   <li>Up to {@code maxShapes} (default {@value #DEFAULT_MAX_SHAPES}) promoted
- *       {@link CompiledSpine} entries, promoted once a structural {@code spineFingerprint} has
- *       been observed {@code >= promotionThreshold} times (default {@value #DEFAULT_PROMOTION_THRESHOLD}).</li>
- *   <li>An indexed list of Tier 3 ASM-compiled {@link CompiledSpine}s for zero-allocation hot-path
- *       dispatch without iterator creation.</li>
- * </ul>
- * Even when a macro line goes megamorphic ({@code > maxShapes} distinct shapes), the unified
- * {@link TemplateInvariantFrontier} remains unconditionally sound and strictly O(1)-bounded.
  *
  * @param <S> tracked input stream type
  * @param <T> root AST / value type
@@ -59,7 +43,6 @@ public final class PolymorphicSpineCache<S extends TrackedInput, T> {
     private TemplateInvariantFrontier unifiedFrontier;
     private final Map<Long, CompiledSpine<S, T>> spinesByFingerprint = new LinkedHashMap<>();
     private final ArrayList<CompiledSpine<S, T>> spinesList = new ArrayList<>();
-    private final ArrayList<CompiledSpine<S, T>> asmCompiledSpines = new ArrayList<>();
     private final Map<Long, Integer> candidateCounts = new LinkedHashMap<>();
 
     private long spineHits = 0;
@@ -174,37 +157,8 @@ public final class PolymorphicSpineCache<S extends TrackedInput, T> {
     }
 
     /**
-     * Records the Tier 3 compilation outcome for {@code spine} and indexes it for zero-allocation
-     * dispatch when {@code executor != null}.
-     */
-    void attachAsmExecutor(CompiledSpine<S, T> spine, CompiledSpineExecutor<S, T> executor) {
-        Objects.requireNonNull(spine, "spine");
-        spine.markCompilationResult(executor);
-        if (executor != null && !asmCompiledSpines.contains(spine)) {
-            asmCompiledSpines.add(spine);
-        }
-    }
-
-    boolean hasAsmCompiledSpines() {
-        return !asmCompiledSpines.isEmpty();
-    }
-
-    List<CompiledSpine<S, T>> rawAsmCompiledSpines() {
-        return asmCompiledSpines;
-    }
-
-    public int asmCompiledShapeCount() {
-        return asmCompiledSpines.size();
-    }
-
-    public List<CompiledSpine<S, T>> asmCompiledSpines() {
-        return Collections.unmodifiableList(asmCompiledSpines);
-    }
-
-    /**
-     * Checks whether an untraced Tier 2 frontier-seeded parse matches a previously compiled spine's
-     * execution signature. Returns {@code true} and records a spine hit if matched, or {@code false}
-     * to signal that discovery tracing should be re-armed for a potentially new shape.
+     * Checks whether an untraced Tier-2 frontier-seeded parse matches a previously observed spine's
+     * execution signature.
      */
     public boolean recordUntracedFastHit(ParseStats stats, boolean succeeded) {
         Objects.requireNonNull(stats, "stats");
@@ -219,7 +173,6 @@ public final class PolymorphicSpineCache<S extends TrackedInput, T> {
         return false;
     }
 
-    /** Records a reconstructor or compiled-spine fallback/deoptimization for {@code spine}. */
     public void recordDeopt(CompiledSpine<S, T> spine) {
         if (spine != null) {
             spine.recordDeopt();
@@ -227,7 +180,6 @@ public final class PolymorphicSpineCache<S extends TrackedInput, T> {
         spineDeopts++;
     }
 
-    /** Records a successful fast-path hit (via Tier 3 {@link CompiledSpineExecutor} or reconstructor). */
     public void recordDirectHit(CompiledSpine<S, T> spine) {
         if (spine != null) {
             spine.recordHit();
@@ -235,47 +187,20 @@ public final class PolymorphicSpineCache<S extends TrackedInput, T> {
         spineHits++;
     }
 
-    public TemplateInvariantFrontier unifiedFrontier() {
-        return unifiedFrontier;
-    }
-
-    public int maxShapes() {
-        return maxShapes;
-    }
-
-    public int maxFrontierEntries() {
-        return maxFrontierEntries;
-    }
-
-    public int promotionThreshold() {
-        return promotionThreshold;
-    }
-
-    public int compiledShapeCount() {
-        return spinesByFingerprint.size();
-    }
-
-    public CompiledSpine<S, T> findByFingerprint(long fingerprint) {
-        return spinesByFingerprint.get(fingerprint);
-    }
-
-    public Collection<CompiledSpine<S, T>> compiledSpines() {
-        return Collections.unmodifiableList(spinesList);
-    }
-
-    public long spineHits() {
-        return spineHits;
-    }
-
-    public long spineDeopts() {
-        return spineDeopts;
-    }
+    public TemplateInvariantFrontier unifiedFrontier() { return unifiedFrontier; }
+    public int maxShapes() { return maxShapes; }
+    public int maxFrontierEntries() { return maxFrontierEntries; }
+    public int promotionThreshold() { return promotionThreshold; }
+    public int compiledShapeCount() { return spinesByFingerprint.size(); }
+    public CompiledSpine<S, T> findByFingerprint(long fingerprint) { return spinesByFingerprint.get(fingerprint); }
+    public Collection<CompiledSpine<S, T>> compiledSpines() { return Collections.unmodifiableList(spinesList); }
+    public long spineHits() { return spineHits; }
+    public long spineDeopts() { return spineDeopts; }
 
     public void reset() {
         unifiedFrontier = TemplateInvariantFrontier.empty(segmentCount);
         spinesByFingerprint.clear();
         spinesList.clear();
-        asmCompiledSpines.clear();
         candidateCounts.clear();
         spineHits = 0;
         spineDeopts = 0;

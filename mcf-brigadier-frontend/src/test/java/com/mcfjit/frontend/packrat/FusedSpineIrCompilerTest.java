@@ -22,7 +22,10 @@ import com.mcfjit.frontend.packrat.core.Dictionary;
 import com.mcfjit.frontend.packrat.core.IncrementalParseState;
 import com.mcfjit.frontend.packrat.core.NamedRule;
 import com.mcfjit.frontend.packrat.core.Rule;
+import com.mcfjit.frontend.packrat.core.StringTerms;
+import com.mcfjit.frontend.packrat.core.Term;
 import com.mcfjit.frontend.packrat.core.TrackedInput;
+import com.mcfjit.frontend.packrat.core.TrackingStringReader;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.CompiledGuardArtifact;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.CompiledInvokerArtifact;
@@ -39,6 +42,7 @@ import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
 import com.mcfjit.frontend.packrat.jit.FirstCharSpaceAnalyzer;
+import com.mcfjit.frontend.packrat.jit.PosAnchor;
 import com.mcfjit.frontend.packrat.jit.SpineIr;
 import com.mcfjit.frontend.packrat.jit.SpineIrBuilder;
 import com.mcfjit.frontend.packrat.macro.ExecutionTier;
@@ -1024,12 +1028,12 @@ class FusedSpineIrCompilerTest {
 
         fx.unknownModArg.parseCalls.set(0);
         Phase2Capture cap = new Phase2Capture();
-        int asmHits = 0;
 
         // Run 40 calls with stable custom="flux_capacitor" and varying val:
-        // With Universal PARSED_VALUE + Mode-1 Isolated Single-Var Parse + ParameterizedChainBlueprint,
-        // even arbitrary third-party modded commands promote cleanly to Tier-4 Mode-1 with 1-entry caching!
+        // With Wave R2 single-parse warmup + Universal PARSED_VALUE + ParameterizedChainBlueprint,
+        // even arbitrary third-party modded commands promote cleanly with ZERO duplicate warmup parse!
         int t4Hits = 0;
+        int parseCallsAtPromotion = -1;
         for (int i = 0; i < 40; i++) {
             Object[] raw = {"flux_capacitor", i};
             if (modTier4.tryExecuteFused(src, raw, cap, null, null, 0, 0, 0, 0, 0, 0)) {
@@ -1042,10 +1046,18 @@ class FusedSpineIrCompilerTest {
             LineEvalResult<TestSource> res = modTier4.evaluateAndLearnFallback(
                     src, raw, Map.of("custom", "flux_capacitor", "val", i));
             assertTrue(res.succeeded());
-            if (res.tier() == ExecutionTier.ASM_COMPILED_SPINE) {
-                asmHits++;
+            if (parseCallsAtPromotion < 0 && modTier4.stats().compiledTier4Shapes() == 1) {
+                parseCallsAtPromotion = fx.unknownModArg.parseCalls.get();
             }
         }
+
+        // Single-parse warmup proof: 2 warmup calls with unchanged $(custom) -> Tier-0 parses once,
+        // Tier-1 shift reuses $(custom), ZERO duplicate warmup re-parse!
+        assertEquals(1, parseCallsAtPromotion,
+                "Single-parse warmup MUST reuse $(custom) without paying a duplicate Tier-4 trace parse!");
+        // First Tier-4 hit populates 1-entry LocalHoleCache once (+1); all remaining 37 calls hit cache!
+        assertEquals(2, fx.unknownModArg.parseCalls.get(),
+                "Total parses across 40 calls: 1 warmup + 1 Tier-4 LocalHoleCache fill = 2");
 
         // Promoted to Tier-4 Mode-1 zero-stringify (non-native ParameterizedChainBlueprint)
         assertEquals(1, modTier4.stats().compiledTier4Shapes());
@@ -1213,10 +1225,8 @@ class FusedSpineIrCompilerTest {
         assertEquals(1, threshLine.stats().compiledTier4Shapes(), "Should promote on observation #5");
 
         // 8b. PackratEngineConfig.withMaxGlobalCompiledSpines(2) cap enforcement
-        // Disable Tier 3 ASM spine so all 2 global slots go strictly to Tier 4 shapes for crisp cap accounting,
-        // and verify a declined modded line does NOT leak a slot!
+        // Verify a declined unanchored line does NOT leak a slot, and total Tier-4 shapes respect cap=2!
         PackratEngineConfig capCfg = PackratEngineConfig.DEFAULT
-                .withEnableAsmSpine(false)
                 .withMaxGlobalCompiledSpines(2);
         BrigadierIncrementalMacroEngine<TestSource> capEngine = BrigadierIncrementalMacroEngine.create(
                 fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker, capCfg);
@@ -1247,25 +1257,6 @@ class FusedSpineIrCompilerTest {
                 "Global compiled spines MUST be strictly capped at maxGlobalCompiledSpines=2");
         assertEquals(2, capLine.stats().compiledTier4Shapes(),
                 "Only 2 Tier-4 shapes may compile under maxGlobalCompiledSpines=2");
-
-        // Also verify combined Tier-3 + Tier-4 cap when enableAsmSpine=true and maxGlobalCompiledSpines=2
-        PackratEngineConfig combinedCapCfg = PackratEngineConfig.DEFAULT
-                .withEnableAsmSpine(true)
-                .withMaxGlobalCompiledSpines(2);
-        BrigadierIncrementalMacroEngine<TestSource> combinedEngine = BrigadierIncrementalMacroEngine.create(
-                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker, combinedCapCfg);
-        Tier4FusedMacroLine<TestSource> combinedLine = new Tier4FusedMacroLine<>(
-                combinedEngine, StringTemplateParser.parse("scoreboard players $(op) @s pts $(val)"), List.of("op", "val"),
-                BrigadierToIrLifter.LiftOptions.DEFAULT, capturingPhase2Compiler(null));
-        for (String op : List.of("set", "add", "remove")) {
-            for (int i = 1; i <= 3; i++) {
-                assertTrue(combinedLine.evaluateAndLearnFallback(
-                        src, new Object[]{op, i}, Map.of("op", op, "val", i)).succeeded());
-            }
-        }
-        assertTrue(combinedEngine.globalCompiledSpineCount() <= 2,
-                "Combined Tier-3 + Tier-4 global spines MUST never exceed cap=2, got "
-                        + combinedEngine.globalCompiledSpineCount());
 
         // 8c. Thread-safety smoke test across 6 threads on shared Tier4FusedMacroLine (Mode-1 + Mode-2)
         BrigadierIncrementalMacroEngine<TestSource> mtEngine = BrigadierIncrementalMacroEngine.create(
@@ -2068,16 +2059,13 @@ class FusedSpineIrCompilerTest {
                 "ArgumentType peeking past `' '` into another variable $(suf) MUST trip crossedBoundary and deopt!");
 
         // 3. Verify terminal `execute if entity $(e)` (redirect node WITH terminal command, NO `run`)
-        //    executes cleanly in Tier-3 ASM Spine with ZERO NPE AND promotes to Tier-4 Mode-1!
+        //    executes cleanly via Frontier Packrat AND promotes to Tier-4 Mode-1!
         var termExecLine = engine.compileLine("execute if entity $(e)");
-        int termAsmHits = 0;
         String[] termSels = {"@s", "@a", "@p", "@e[tag=a]", "@e[tag=b]", "@e[tag=c]"};
         for (int i = 0; i < termSels.length; i++) {
             LineEvalResult<TestSource> r = termExecLine.instantiate(src, Map.of("e", termSels[i]));
             assertTrue(r.succeeded(), "Terminal execute if MUST succeed at iter " + i);
-            if (r.tier() == ExecutionTier.ASM_COMPILED_SPINE) termAsmHits++;
         }
-        assertTrue(termAsmHits >= 2, "Terminal execute if MUST execute on Tier-3 ASM Spine without NPE");
         ExtractedSpine<TestSource> termEx = extractSampleSpine(
                 engine, "execute if entity $(e)", Map.of("e", "@s"), src, 0);
         assertNotNull(termEx);
@@ -2294,5 +2282,86 @@ class FusedSpineIrCompilerTest {
                 src, null, new Object[]{"{}"}, sumHoles, IncrementalParseState.createReusable()),
                 "Exact-var NBT_COMPOUND receiving raw String '{}' MUST succeed instead of deopting!");
         assertEquals(NbtValue.parseSnbt("{}"), sumHoles[0]);
+    }
+
+    @Test
+    void posAnchorHandlesEmptyVariableBoundariesAndLookaheadSoundness() {
+        StringTemplateParser.ParsedTemplate tpl = StringTemplateParser.parse("tp @s $(x) $(y) $(z)$(opt_rot)");
+        TemplateEditBuilder.ExpansionResult exp = TemplateEditBuilder.expandInitial(
+                tpl, Map.of("x", "1", "y", "2", "z", "3", "opt_rot", ""));
+        assertNotNull(exp);
+        int len = exp.expandedText().length();
+        assertEquals(11, len);
+
+        PosAnchor zStart = PosAnchor.anchorStart(10, 11, exp.segStarts(), exp.varStarts(), exp.varEnds(), len);
+        PosAnchor zEnd = PosAnchor.anchorEnd(10, 11, exp.segStarts(), exp.varStarts(), exp.varEnds(), len);
+        assertEquals(new PosAnchor(2, 1, false), zStart);
+        assertEquals(new PosAnchor(3, 0, false), zEnd);
+
+        PosAnchor zLook = PosAnchor.anchorLookahead(zEnd, 11, 12, exp.segStarts(), exp.varStarts(), exp.varEnds(), len);
+        assertEquals(PosAnchor.EOF_PLUS_ONE, zLook);
+
+        assertArrayEquals(new int[]{3}, PosAnchor.emptyVarsInRange(10, 12, exp.varStarts(), exp.varEnds()));
+        assertArrayEquals(new int[0], PosAnchor.emptyVarsInRange(6, 8, exp.varStarts(), exp.varEnds()));
+
+        TemplateEditBuilder.ExpansionResult exp2 = TemplateEditBuilder.expandInitial(
+                tpl, Map.of("x", "100", "y", "2", "z", "3", "opt_rot", " 90 0"));
+        assertNotNull(exp2);
+        assertNull(PosAnchor.anchorStart(7, 9, exp2.segStarts(), exp2.varStarts(), exp2.varEnds(),
+                exp2.expandedText().length()));
+        PosAnchor zEnd2 = PosAnchor.anchorEnd(12, 13, exp2.segStarts(), exp2.varStarts(), exp2.varEnds(),
+                exp2.expandedText().length());
+        assertNull(PosAnchor.anchorLookahead(zEnd2, 13, 15, exp2.segStarts(), exp2.varStarts(), exp2.varEnds(),
+                exp2.expandedText().length()));
+    }
+
+    @Test
+    void firstCharSpaceAnalyzerClassifiesSelectorScalarsStringsAndCyclesSoundly() {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        ArgumentGrammarRegistry reg = TestPackratArgumentBindings.createFixtureRegistry(fx);
+        Dictionary<CommandTrackedInput<TestSource>> dict = new Dictionary<>();
+
+        NamedRule<CommandTrackedInput<TestSource>, Object> entityRule =
+                reg.resolve(dict, new TestBrigadierFixture.TestEntityArg(), fx.unpacker);
+        assertEquals(FirstCharSpaceAnalyzer.ALWAYS_POSSIBLE, FirstCharSpaceAnalyzer.analyze(entityRule));
+
+        NamedRule<CommandTrackedInput<TestSource>, Object> intRule =
+                reg.resolve(dict, IntegerArgumentType.integer(), fx.unpacker);
+        assertEquals(FirstCharSpaceAnalyzer.NEVER_CONTAINS_SPACE, FirstCharSpaceAnalyzer.analyze(intRule));
+
+        NamedRule<CommandTrackedInput<TestSource>, Object> wordRule =
+                reg.resolve(dict, StringArgumentType.word(), fx.unpacker);
+        assertEquals(FirstCharSpaceAnalyzer.NEVER_CONTAINS_SPACE, FirstCharSpaceAnalyzer.analyze(wordRule));
+
+        NamedRule<CommandTrackedInput<TestSource>, Object> quotableRule =
+                reg.resolve(dict, StringArgumentType.string(), fx.unpacker);
+        assertEquals(FirstCharSpaceAnalyzer.onlyIfFirstCharIn('"', '\''),
+                FirstCharSpaceAnalyzer.analyze(quotableRule));
+
+        NamedRule<CommandTrackedInput<TestSource>, Object> greedyRule =
+                reg.resolve(dict, StringArgumentType.greedyString(), fx.unpacker);
+        assertEquals(FirstCharSpaceAnalyzer.ALWAYS_POSSIBLE, FirstCharSpaceAnalyzer.analyze(greedyRule));
+
+        SnbtPackratGrammar.SnbtRules<CommandTrackedInput<TestSource>> snbt = SnbtPackratGrammar.install(dict);
+        assertArrayEquals(new char[]{'{'}, FirstCharSpaceAnalyzer.possibleFirstChars(snbt.compoundRule()));
+        assertArrayEquals(new char[]{'['}, FirstCharSpaceAnalyzer.possibleFirstChars(snbt.listRule()));
+        assertArrayEquals(new char[]{'['}, FirstCharSpaceAnalyzer.possibleFirstChars(snbt.typedArrayRule()));
+
+        Dictionary<TrackingStringReader> cycDict = new Dictionary<>();
+        Atom<String> guardedRec = Atom.of("guarded_rec");
+        NamedRule<TrackingStringReader, String> guardedFwd = cycDict.forward(guardedRec);
+        cycDict.put(guardedRec, Term.alternative(
+                Term.sequence(StringTerms.character('('), Term.named(guardedFwd, guardedRec), StringTerms.character(')')),
+                StringTerms.charsWhile(c -> c == 'a', 1, guardedRec)
+        ), scope -> scope.getOrThrow(guardedRec));
+        assertEquals(FirstCharSpaceAnalyzer.onlyIfFirstCharIn('('), FirstCharSpaceAnalyzer.analyze(guardedFwd));
+
+        Atom<String> unguardedRec = Atom.of("unguarded_rec");
+        NamedRule<TrackingStringReader, String> unguardedFwd = cycDict.forward(unguardedRec);
+        cycDict.put(unguardedRec, Term.alternative(
+                Term.named(unguardedFwd, unguardedRec),
+                StringTerms.charsWhile(c -> c == 'a', 1, unguardedRec)
+        ), scope -> scope.getOrThrow(unguardedRec));
+        assertEquals(FirstCharSpaceAnalyzer.ALWAYS_POSSIBLE, FirstCharSpaceAnalyzer.analyze(unguardedFwd));
     }
 }

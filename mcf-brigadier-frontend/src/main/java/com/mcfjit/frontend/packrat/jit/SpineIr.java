@@ -12,7 +12,7 @@ import java.util.Objects;
 
 /**
  * Grammar-agnostic intermediate representation of a stabilized Packrat derivation spine ready for
- * straight-line JVM bytecode emission by {@link AsmSpineCompiler}.
+ * straight-line Phase-1 extraction &amp; Tier-4 IR fusion.
  */
 public final class SpineIr {
 

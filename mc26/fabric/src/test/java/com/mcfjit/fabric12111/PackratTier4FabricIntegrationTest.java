@@ -202,7 +202,7 @@ class PackratTier4FabricIntegrationTest {
         BrigadierIncrementalMacroEngine<Object> engine = BrigadierIncrementalMacroEngine.create(
                 dispatcher, McPackratArgumentBindings.createRegistry(), unpacker, PackratEngineConfig.DEFAULT);
 
-        // 1. 50-key SNBT compound + opaque modded arg promotes to Tier-3 ASM Spine & caches opaque slice
+        // 1. 50-key SNBT compound + opaque modded arg reuses unchanged sibling keys & opaque arg via Tier-1 shift
         StringBuilder sb = new StringBuilder("mymod_cmd $(h) {");
         for (int i = 0; i < 49; i++) {
             sb.append("k").append(i).append(':').append(i).append(',');
@@ -218,12 +218,12 @@ class PackratTier4FabricIntegrationTest {
             assertEquals(i, ((IntTag) tag.get("hot")).value());
             assertEquals(48, ((IntTag) tag.get("k48")).value());
         }
-        assertTrue(line.statsFor(admin).asmSpineHits() > 0, "Expected Tier-3 ASM Spine hits on MC 26.x");
+        assertTrue(line.statsFor(admin).incrementalShiftParses() > 0, "Expected Tier-1 incremental shift hits on MC 26.x");
         int parsesBefore = modArg.parseCalls.get();
         var hit = line.instantiate(admin, Map.of("h", "@mc26", "v", 777));
         assertTrue(hit.succeeded());
-        assertEquals(ExecutionTier.ASM_COMPILED_SPINE, hit.tier());
-        assertEquals(parsesBefore, modArg.parseCalls.get(), "Opaque mod arg should reuse slice cache");
+        assertEquals(ExecutionTier.INCREMENTAL_EDIT_SHIFT, hit.tier());
+        assertEquals(parsesBefore, modArg.parseCalls.get(), "Opaque mod arg should be reused on Tier-1 shift hit");
 
         // 2. ByteArrayTag & LongArrayTag preserve exact MC 26.x Tag classes
         var nbtLine = engine.compileLine("probe nbt $(v)");

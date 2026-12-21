@@ -15,15 +15,12 @@ import com.mcfjit.frontend.packrat.core.TextEdit;
 import com.mcfjit.frontend.packrat.core.TrackedInput;
 import com.mcfjit.frontend.packrat.core.TrackingStringReader;
 import com.mcfjit.frontend.packrat.macro.CompiledSpine;
-import com.mcfjit.frontend.packrat.macro.CompiledSpineExecutor;
 import com.mcfjit.frontend.packrat.macro.ContextScopedMacroLine;
 import com.mcfjit.frontend.packrat.macro.ExecutionTier;
-import com.mcfjit.frontend.packrat.macro.IncrementalMacroFunction;
 import com.mcfjit.frontend.packrat.macro.IncrementalMacroLine;
 import com.mcfjit.frontend.packrat.macro.MacroLineStats;
 import com.mcfjit.frontend.packrat.macro.MacroParseOutcome;
 import com.mcfjit.frontend.packrat.macro.PolymorphicSpineCache;
-import com.mcfjit.frontend.packrat.macro.SpineCompiler;
 import com.mcfjit.frontend.packrat.macro.TemplateEditBuilder;
 import com.mcfjit.frontend.packrat.macro.TemplateInvariantFrontier;
 import com.mcfjit.frontend.template.StringTemplateParser;
@@ -583,57 +580,6 @@ class IncrementalMacroSpineTest {
     }
 
     @Test
-    void optionalResultReconstructorFastPathAndCleanDeoptFallback() {
-        Dictionary<TrackingStringReader> dict = new Dictionary<>();
-        Atom<Integer> num = Atom.of("num");
-        Atom<String> top = Atom.of("top");
-        dict.put(num, StringTerms.integer());
-        NamedRule<TrackingStringReader, String> topRule = dict.put(
-                top,
-                Term.sequence(StringTerms.word("set"), StringTerms.character(' '), dict.named(num), StringTerms.eof()),
-                scope -> "SET:" + scope.getOrThrow(num)
-        );
-        Grammar<TrackingStringReader, String> grammar = new Grammar<>(dict, topRule);
-
-        // Custom reconstructor handles non-negative single-digit ints directly, deopts on everything else
-        CompiledSpine.ResultReconstructor<TrackingStringReader, String> reconstructor = (spine, exp, g, in) -> {
-            String raw = exp.resolvedValues()[0];
-            if (raw.length() == 1 && raw.charAt(0) >= '0' && raw.charAt(0) <= '9') {
-                return "SET:" + Integer.parseInt(raw);
-            }
-            return null; // deopt!
-        };
-
-        IncrementalMacroLine<TrackingStringReader, String> line = new IncrementalMacroLine<>(
-                grammar, StringTemplateParser.parse("set $(n)"), 64, 4, reconstructor);
-
-        // Warm up 2 calls so spine promotes
-        assertEquals("SET:1", line.evaluate(Map.of("n", "1"), TrackingStringReader::new).value());
-        assertEquals("SET:2", line.evaluate(Map.of("n", "2"), TrackingStringReader::new).value());
-        assertEquals(1, line.spineCache().compiledShapeCount());
-
-        // Direct reconstructor hit (0 Packrat rule executions!)
-        MacroParseOutcome<String> fast = line.evaluate(Map.of("n", "7"), TrackingStringReader::new);
-        assertTrue(fast.succeeded());
-        assertEquals("SET:7", fast.value());
-        assertEquals(ExecutionTier.FRONTIER_SPINE_FAST_PATH, fast.tier());
-        assertEquals(0, fast.stats().ruleExecutions());
-
-        // Deopt on multi-digit -> falls back seamlessly to frontier-seeded Packrat!
-        MacroParseOutcome<String> deopt = line.evaluate(Map.of("n", "42"), TrackingStringReader::new);
-        assertTrue(deopt.succeeded());
-        assertEquals("SET:42", deopt.value());
-        assertTrue(deopt.stats().ruleExecutions() > 0);
-        assertEquals(1, line.stats().spineDeopts());
-
-        // Deopt on syntax error -> cleanly fails!
-        MacroParseOutcome<String> bad = line.evaluate(Map.of("n", "oops"), TrackingStringReader::new);
-        assertFalse(bad.succeeded());
-        assertNull(bad.value());
-        assertEquals(2, line.stats().spineDeopts());
-    }
-
-    @Test
     void contextScopedMacroLineIsolatesPermissionsAndEnforcesBoundedLru() {
         record PermContext(int level) {}
         final class PermReader extends TrackingStringReader {
@@ -670,8 +616,7 @@ class IncrementalMacroSpineTest {
                 (text, ctx) -> new PermReader(text, ctx.level()),
                 4,
                 64,
-                4,
-                null
+                4
         );
 
         PermContext admin = new PermContext(2);
@@ -882,104 +827,7 @@ class IncrementalMacroSpineTest {
     }
 
     // =========================================================================
-    // 5. IncrementalMacroFunction Atomic All-or-Nothing Tests
-    // =========================================================================
-
-    @Test
-    void incrementalMacroFunctionEnforcesAtomicAllOrNothingAndPreParsesStaticLines() {
-        PolymorphicGrammarFixture poly = buildPolymorphicGrammar();
-
-        AtomicInteger staticParseCount = new AtomicInteger();
-        // Wrap input factory for compile-time static line parsing
-        List<String> rawFunction = List.of(
-                "# Comment line should be ignored",
-                "",
-                "tp @s 0 64 0",                                     // line 3: static #1
-                "$scoreboard players $(op) @s obj $(val)",          // line 4: dynamic #1
-                "demo static_ok",                                   // line 5: static #2
-                "$tp @s \\",                                        // line 6-7: line continuation dynamic #2
-                "$(dest)",
-                "$pair $(tag) mid $(tag) $(tag)"                    // line 8: dynamic #3
-        );
-
-        IncrementalMacroFunction<TrackingStringReader, String> fn = IncrementalMacroFunction.compile(
-                poly.grammar,
-                rawFunction,
-                text -> {
-                    staticParseCount.incrementAndGet();
-                    return new TrackingStringReader(text);
-                }
-        );
-
-        assertEquals(2, fn.staticLineCount());
-        assertEquals(3, fn.dynamicLineCount());
-        assertEquals(5, fn.totalLineCount());
-        assertEquals(2, staticParseCount.get(), "Static lines must be parsed exactly once at compile time");
-        assertEquals(List.of("op", "val", "dest", "tag"), fn.requiredVariables());
-
-        // Atomic failure: line 6 (4th logical entry) fails syntax on bad $(dest) -> Optional.empty()!
-        Map<String, String> badArgs = Map.of(
-                "op", "set",
-                "val", "10",
-                "dest", "INVALID_COORDS",
-                "tag", "hero"
-        );
-        IncrementalMacroFunction.InstantiationOutcome<String> failed =
-                fn.instantiateAllDetailed(badArgs::get, TrackingStringReader::new);
-        assertFalse(failed.succeeded());
-        assertTrue(failed.results().isEmpty(), "Must return Optional.empty() on any failing line (zero partial list)");
-        assertEquals(6, failed.failedLineNumber(), "Must report exact 1-based failing line number");
-        assertTrue(fn.instantiateAll(badArgs, TrackingStringReader::new).isEmpty());
-
-        // Missing variable -> Optional.empty()!
-        Map<String, String> missingArgs = Map.of("op", "set", "val", "10", "dest", "@p");
-        assertTrue(fn.instantiateAll(missingArgs, TrackingStringReader::new).isEmpty());
-
-        // Valid invocation -> returns ALL 5 commands in exact order, with static lines doing 0 work!
-        staticParseCount.set(0);
-        Map<String, String> valid1 = Map.of(
-                "op", "add",
-                "val", "25",
-                "dest", "10 64 -5",
-                "tag", "boss"
-        );
-        Optional<List<String>> ok1 = fn.instantiateAll(valid1, TrackingStringReader::new);
-        assertTrue(ok1.isPresent());
-        assertEquals(0, staticParseCount.get(), "Static lines must perform 0 parse work per invocation");
-        assertEquals(List.of(
-                "TP:VEC3(0,64,0)",
-                "SB:add:obj:25",
-                "DEMO:IDENT(static_ok)",
-                "TP:VEC3(10,64,-5)",
-                "PAIR:boss|boss|boss"
-        ), ok1.get());
-
-        // Second valid invocation with different values -> Frontier reuse kicks in across dynamic lines!
-        Map<String, String> valid2 = Map.of(
-                "op", "remove",
-                "val", "7",
-                "dest", "@e[tag=guard]",
-                "tag", "knight"
-        );
-        IncrementalMacroFunction.InstantiationOutcome<String> ok2 =
-                fn.instantiateAllDetailed(valid2::get, TrackingStringReader::new);
-        assertTrue(ok2.succeeded());
-        assertEquals(List.of(
-                "TP:VEC3(0,64,0)",
-                "SB:remove:obj:7",
-                "DEMO:IDENT(static_ok)",
-                "TP:ENTITY(@e[tag=guard])",
-                "PAIR:knight|knight|knight"
-        ), ok2.results().orElseThrow());
-        assertTrue(ok2.totalCrossEditReuseHits() > 0, "Dynamic lines should reuse template-invariant frontiers");
-
-        // tryCompile fails closed on bad static line
-        assertTrue(IncrementalMacroFunction.tryCompile(
-                poly.grammar, List.of("totally_invalid_static"), TrackingStringReader::new).isEmpty());
-    }
-
-    // =========================================================================
-    // 6. Zero-Alloc Frontier Seeding, ScratchExpansion & Tier 3 SpineCompiler SPI
+    // 5. Zero-Alloc Frontier Seeding & ScratchExpansion
     // =========================================================================
 
     @Test
@@ -1057,188 +905,6 @@ class IncrementalMacroSpineTest {
             assertEquals(freshParse(cmdFix.grammar, cmdScratch.expandedText()), parsed);
             assertEquals(settledCapacity, reusableMemo.capacity(), "MemoTable capacity changed at iter=" + iter);
         }
-    }
-
-    @Test
-    void spineCompilerSpiPromotesToAsmCompiledSpineDeoptsCleanlyAndPreserves100PercentParity() {
-        PolymorphicGrammarFixture poly = buildPolymorphicGrammar();
-        Dictionary<TrackingStringReader> dict = poly.grammar.rules();
-        NamedRule<TrackingStringReader, String> identRule = dict.getOrThrow(Atom.of("ident"));
-        NamedRule<TrackingStringReader, String> listKwRule = dict.getOrThrow(Atom.of("listKw"));
-        NamedRule<TrackingStringReader, String> selectorRule = dict.getOrThrow(Atom.of("selector"));
-        NamedRule<TrackingStringReader, String> vec3Rule = dict.getOrThrow(Atom.of("vec3"));
-
-        // --- Case 1: Single-shape promotion, literal-shadowing guard deopt, injection deopt, exact cache hit ---
-        AtomicInteger demoCompileCalls = new AtomicInteger();
-        SpineCompiler<TrackingStringReader, String> demoCompiler = (grammar, trace, memoTable, expansion) -> {
-            demoCompileCalls.incrementAndGet();
-            // Compile only the DEMO:IDENT shape (when trace produced DEMO:IDENT(...)+tail)
-            if (trace != null && trace.value() instanceof String s && s.startsWith("DEMO:IDENT(")) {
-                return (input, segStarts, varStarts, varEnds, scratchState) -> {
-                    int vs = varStarts[0];
-                    int ve = varEnds[0];
-                    // Negative guard: ensure earlier PEG alternative `listKw` still FAILS at vs!
-                    if (!scratchState.verifyRuleFailsAt(listKwRule, vs)) {
-                        return null;
-                    }
-                    // Unmemoized leaf parse with exact boundary & examined-space guard!
-                    String id = scratchState.invokeLeafRuleUnmemoized(identRule, vs, ve, ve + 1);
-                    if (id == null) {
-                        return null;
-                    }
-                    return "DEMO:IDENT(" + id + ")+tail";
-                };
-            }
-            return null; // ineligible shape
-        };
-
-        IncrementalMacroLine<TrackingStringReader, String> demoLine = new IncrementalMacroLine<>(
-                poly.grammar,
-                StringTemplateParser.parse("demo $(x) tail"),
-                demoCompiler
-        );
-
-        // Call 0 (Tier 0) & Call 1 (Tier 2): promotes DEMO:IDENT shape and compiles ONCE!
-        MacroParseOutcome<String> d0 = demoLine.evaluate(Map.of("x", "alpha"), TrackingStringReader::new);
-        assertEquals(ExecutionTier.INITIAL_FULL_PARSE, d0.tier());
-        assertEquals("DEMO:IDENT(alpha)+tail", d0.value());
-        assertEquals(0, demoCompileCalls.get());
-
-        MacroParseOutcome<String> d1 = demoLine.evaluate(Map.of("x", "beta"), TrackingStringReader::new);
-        assertEquals(ExecutionTier.FRONTIER_SPINE_FAST_PATH, d1.tier());
-        assertEquals("DEMO:IDENT(beta)+tail", d1.value());
-        assertEquals(1, demoCompileCalls.get(), "Promoted shape should compile exactly once");
-        assertEquals(1, demoLine.spineCache().asmCompiledShapeCount());
-
-        // Calls 2..11: steady-state Tier 3 ASM_COMPILED_SPINE with 0 rule executions!
-        for (int i = 0; i < 10; i++) {
-            String x = "hero_" + i;
-            MacroParseOutcome<String> dn = demoLine.evaluate(Map.of("x", x), TrackingStringReader::new);
-            assertTrue(dn.succeeded());
-            assertEquals(ExecutionTier.ASM_COMPILED_SPINE, dn.tier());
-            assertEquals(0, dn.stats().ruleExecutions());
-            assertEquals(freshParse(poly.grammar, dn.expandedText()), dn.value());
-        }
-        assertEquals(10, demoLine.stats().asmSpineHits());
-
-        // Guard failure 1 (literal shadowing: "list"): MUST deopt cleanly to Tier 2 and return DEMO:LIST+tail!
-        MacroParseOutcome<String> dList = demoLine.evaluate(Map.of("x", "list"), TrackingStringReader::new);
-        assertTrue(dList.succeeded());
-        assertEquals(ExecutionTier.FRONTIER_SPINE_FAST_PATH, dList.tier());
-        assertEquals("DEMO:LIST+tail", dList.value());
-        assertEquals(freshParse(poly.grammar, dList.expandedText()), dList.value());
-        assertTrue(demoLine.stats().spineDeopts() >= 1);
-
-        // Guard failure 2 (injection with space: "evil extra"): MUST deopt cleanly to Tier 2 and fail syntax!
-        MacroParseOutcome<String> dBad = demoLine.evaluate(Map.of("x", "evil extra"), TrackingStringReader::new);
-        assertFalse(dBad.succeeded());
-        assertNull(dBad.value());
-        assertEquals(ExecutionTier.FRONTIER_SPINE_FAST_PATH, dBad.tier());
-        assertEquals(freshParse(poly.grammar, dBad.expandedText()), dBad.value());
-
-        // Guard failure 3 (empty string): MUST deopt cleanly and fail syntax!
-        MacroParseOutcome<String> dEmpty = demoLine.evaluate(Map.of("x", ""), TrackingStringReader::new);
-        assertFalse(dEmpty.succeeded());
-        assertEquals(freshParse(poly.grammar, dEmpty.expandedText()), dEmpty.value());
-
-        // Back to valid IDENT -> seamlessly resumes Tier 3 ASM_COMPILED_SPINE!
-        MacroParseOutcome<String> dBack = demoLine.evaluate(Map.of("x", "omega"), TrackingStringReader::new);
-        assertTrue(dBack.succeeded());
-        assertEquals(ExecutionTier.ASM_COMPILED_SPINE, dBack.tier());
-        assertEquals("DEMO:IDENT(omega)+tail", dBack.value());
-
-        // Identical repeat -> Tier EXACT_CACHE_HIT takes precedence over Tier 3!
-        MacroParseOutcome<String> dExact = demoLine.evaluate(Map.of("x", "omega"), TrackingStringReader::new);
-        assertEquals(ExecutionTier.EXACT_CACHE_HIT, dExact.tier());
-        assertEquals("DEMO:IDENT(omega)+tail", dExact.value());
-
-        // Verify ineligible shape ("list") only attempts compilation AT MOST ONCE even when promoted!
-        demoLine.evaluate(Map.of("x", "list"), TrackingStringReader::new); // 2nd observation -> promotes LIST shape (ineligible -> returns null)
-        int compileCountAfterList = demoCompileCalls.get();
-        demoLine.evaluate(Map.of("x", "other_id"), TrackingStringReader::new);
-        demoLine.evaluate(Map.of("x", "list"), TrackingStringReader::new);
-        assertEquals(compileCountAfterList, demoCompileCalls.get(),
-                "Ineligible shape must never trigger repeated SpineCompiler.compile() calls");
-
-        // --- Case 2: Polymorphic 2-shape Tier 3 compilation (`tp @s $(dest)` Entity + Vec3) ---
-        AtomicInteger tpCompileCalls = new AtomicInteger();
-        SpineCompiler<TrackingStringReader, String> tpCompiler = (grammar, trace, memoTable, expansion) -> {
-            tpCompileCalls.incrementAndGet();
-            if (trace == null || !(trace.value() instanceof String val)) {
-                return null;
-            }
-            if (val.startsWith("TP:ENTITY(")) {
-                return (input, segStarts, varStarts, varEnds, scratchState) -> {
-                    int vs = varStarts[0];
-                    int ve = varEnds[0];
-                    String sel = scratchState.invokeLeafRuleUnmemoized(selectorRule, vs, ve, ve + 1);
-                    return sel != null ? "TP:ENTITY(" + sel + ")" : null;
-                };
-            }
-            if (val.startsWith("TP:VEC3(")) {
-                return (input, segStarts, varStarts, varEnds, scratchState) -> {
-                    int vs = varStarts[0];
-                    int ve = varEnds[0];
-                    // Negative guard: selector alternative must still fail before Vec3!
-                    if (!scratchState.verifyRuleFailsAt(selectorRule, vs)) {
-                        return null;
-                    }
-                    String v3 = scratchState.invokeLeafRuleUnmemoized(vec3Rule, vs, ve, ve + 1);
-                    return v3 != null ? "TP:VEC3(" + v3 + ")" : null;
-                };
-            }
-            return null;
-        };
-
-        IncrementalMacroLine<TrackingStringReader, String> tpLine = new IncrementalMacroLine<>(
-                poly.grammar,
-                StringTemplateParser.parse("tp @s $(dest)"),
-                tpCompiler
-        );
-
-        // Warm both shapes (2 observations each)
-        assertEquals("TP:ENTITY(@e[tag=a])", tpLine.evaluate(Map.of("dest", "@e[tag=a]"), TrackingStringReader::new).value());
-        assertEquals("TP:ENTITY(@e[tag=b])", tpLine.evaluate(Map.of("dest", "@e[tag=b]"), TrackingStringReader::new).value());
-        assertEquals(1, tpLine.spineCache().asmCompiledShapeCount());
-
-        // Now feed Vec3 inputs -> deopts from Entity ASM, discovers & compiles Vec3 ASM too!
-        assertEquals("TP:VEC3(1,2,3)", tpLine.evaluate(Map.of("dest", "1 2 3"), TrackingStringReader::new).value());
-        assertEquals("TP:VEC3(4,5,6)", tpLine.evaluate(Map.of("dest", "4 5 6"), TrackingStringReader::new).value());
-        assertEquals(2, tpLine.spineCache().asmCompiledShapeCount());
-        assertEquals(2, tpCompileCalls.get());
-
-        // Alternating between BOTH shapes now hits Tier 3 ASM_COMPILED_SPINE for BOTH!
-        String[] alternating = {"@e[tag=c]", "10 64 -5", "@p", "~ ~1 ~", "@e[tag=boss]", "0 0 0"};
-        for (String dest : alternating) {
-            MacroParseOutcome<String> out = tpLine.evaluate(Map.of("dest", dest), TrackingStringReader::new);
-            assertTrue(out.succeeded());
-            assertEquals(ExecutionTier.ASM_COMPILED_SPINE, out.tier(), "Expected ASM_COMPILED_SPINE for " + dest);
-            assertEquals(freshParse(poly.grammar, out.expandedText()), out.value());
-        }
-
-        // Syntax error deopts cleanly from both ASM shapes and matches fresh parse!
-        MacroParseOutcome<String> tpBad = tpLine.evaluate(Map.of("dest", "invalid_xyz"), TrackingStringReader::new);
-        assertFalse(tpBad.succeeded());
-        assertEquals(freshParse(poly.grammar, tpBad.expandedText()), tpBad.value());
-
-        // --- Case 3: ContextScopedMacroLine propagates SpineCompiler cleanly ---
-        ContextScopedMacroLine<TrackingStringReader, String, String> scopedWithCompiler =
-                new ContextScopedMacroLine<>(
-                        poly.grammar,
-                        StringTemplateParser.parse("tp @s $(dest)"),
-                        ctx -> ctx,
-                        (text, ctx) -> new TrackingStringReader(text),
-                        4,
-                        64,
-                        4,
-                        null,
-                        tpCompiler
-                );
-        scopedWithCompiler.evaluate(Map.of("dest", "@e[tag=s1]"), "scopeA");
-        scopedWithCompiler.evaluate(Map.of("dest", "@e[tag=s2]"), "scopeA");
-        MacroParseOutcome<String> scopedHit = scopedWithCompiler.evaluate(Map.of("dest", "@e[tag=s3]"), "scopeA");
-        assertEquals(ExecutionTier.ASM_COMPILED_SPINE, scopedHit.tier());
-        assertEquals("TP:ENTITY(@e[tag=s3])", scopedHit.value());
     }
 
     // =========================================================================

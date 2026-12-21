@@ -28,6 +28,8 @@ public final class MemoTable {
     private static final int MIN_CAPACITY = 16;
     private static final int MAX_CAPACITY = 1 << 30;
     private static final int LINEAR_EDIT_THRESHOLD = 8;
+    private static final byte FLAG_PURE = 1;
+    private static final byte FLAG_HAS_CHILDREN = 2;
 
     private int inputLength;
     private int generation;
@@ -156,7 +158,11 @@ public final class MemoTable {
     }
 
     public boolean slotPure(int slot) {
-        return slotPure[slot] != 0;
+        return (slotPure[slot] & FLAG_PURE) != 0;
+    }
+
+    public boolean slotHasChildren(int slot) {
+        return (slotPure[slot] & FLAG_HAS_CHILDREN) != 0;
     }
 
     public int slotGeneration(int slot) {
@@ -187,10 +193,27 @@ public final class MemoTable {
             boolean pure,
             int entryGeneration
     ) {
+        putRaw(ruleId, startPos, value, consumedLength, examinedLength, pure, false, entryGeneration);
+    }
+
+    /**
+     * Zero-allocation hot-path insert/overwrite carrying both purity and composite-child metadata.
+     */
+    public void putRaw(
+            int ruleId,
+            int startPos,
+            Object value,
+            int consumedLength,
+            int examinedLength,
+            boolean pure,
+            boolean hasChildren,
+            int entryGeneration
+    ) {
         if (startPos < 0 || startPos > inputLength) {
             throw new IndexOutOfBoundsException(
                     "MemoEntry startPos " + startPos + " out of range [0, " + inputLength + "]");
         }
+        byte flags = (byte) ((pure ? FLAG_PURE : 0) | (hasChildren ? FLAG_HAS_CHILDREN : 0));
         long k = ((long) startPos << 32) | (ruleId & 0xFFFFFFFFL);
         int m = this.mask;
         int idx = hashSlot(k, m);
@@ -204,7 +227,7 @@ public final class MemoTable {
                 this.slotValue[idx] = value;
                 this.slotConsumed[idx] = consumedLength;
                 this.slotExamined[idx] = examinedLength;
-                this.slotPure[idx] = pure ? (byte) 1 : (byte) 0;
+                this.slotPure[idx] = flags;
                 this.slotGeneration[idx] = entryGeneration;
                 return;
             }
@@ -227,7 +250,7 @@ public final class MemoTable {
         this.slotValue[idx] = value;
         this.slotConsumed[idx] = consumedLength;
         this.slotExamined[idx] = examinedLength;
-        this.slotPure[idx] = pure ? (byte) 1 : (byte) 0;
+        this.slotPure[idx] = flags;
         this.slotGeneration[idx] = entryGeneration;
         if (this.usedCount == this.usedSlots.length) {
             this.usedSlots = Arrays.copyOf(this.usedSlots, this.usedSlots.length * 2);
@@ -247,7 +270,7 @@ public final class MemoTable {
                 slotValue[slot],
                 slotConsumed[slot],
                 slotExamined[slot],
-                slotPure[slot] != 0,
+                (slotPure[slot] & FLAG_PURE) != 0,
                 slotGeneration[slot]
         );
     }
@@ -272,7 +295,7 @@ public final class MemoTable {
                         slotValue[slot],
                         slotConsumed[slot],
                         slotExamined[slot],
-                        slotPure[slot] != 0,
+                        (slotPure[slot] & FLAG_PURE) != 0,
                         slotGeneration[slot]
                 ));
             }
@@ -342,7 +365,7 @@ public final class MemoTable {
         if (editCount == 0) {
             for (int i = 0; i < n; i++) {
                 int slot = used[i];
-                if (pures[slot] == 0) {
+                if ((pures[slot] & FLAG_PURE) == 0) {
                     invalidated++;
                     continue;
                 }
@@ -354,6 +377,7 @@ public final class MemoTable {
                         consumed[slot],
                         examined[slot],
                         true,
+                        (pures[slot] & FLAG_HAS_CHILDREN) != 0,
                         gens[slot]
                 );
                 shifted++;
@@ -370,7 +394,7 @@ public final class MemoTable {
 
             for (int i = 0; i < n; i++) {
                 int slot = used[i];
-                if (pures[slot] == 0) {
+                if ((pures[slot] & FLAG_PURE) == 0) {
                     invalidated++;
                     continue;
                 }
@@ -399,7 +423,8 @@ public final class MemoTable {
                         continue;
                     }
                 }
-                target.putRaw((int) k, shiftedPos, vals[slot], consumed[slot], ex, true, gens[slot]);
+                target.putRaw((int) k, shiftedPos, vals[slot], consumed[slot], ex, true,
+                        (pures[slot] & FLAG_HAS_CHILDREN) != 0, gens[slot]);
                 shifted++;
             }
             return packShiftCounts(shifted, invalidated);
@@ -408,7 +433,7 @@ public final class MemoTable {
         if (editCount <= LINEAR_EDIT_THRESHOLD) {
             for (int i = 0; i < n; i++) {
                 int slot = used[i];
-                if (pures[slot] == 0) {
+                if ((pures[slot] & FLAG_PURE) == 0) {
                     invalidated++;
                     continue;
                 }
@@ -457,7 +482,8 @@ public final class MemoTable {
                     invalidated++;
                     continue;
                 }
-                target.putRaw((int) k, pos + shift, vals[slot], consumed[slot], ex, true, gens[slot]);
+                target.putRaw((int) k, pos + shift, vals[slot], consumed[slot], ex, true,
+                        (pures[slot] & FLAG_HAS_CHILDREN) != 0, gens[slot]);
                 shifted++;
             }
             return packShiftCounts(shifted, invalidated);
@@ -470,7 +496,7 @@ public final class MemoTable {
         }
         for (int i = 0; i < n; i++) {
             int slot = used[i];
-            if (pures[slot] == 0) {
+            if ((pures[slot] & FLAG_PURE) == 0) {
                 invalidated++;
                 continue;
             }
@@ -482,7 +508,8 @@ public final class MemoTable {
                 continue;
             }
             int shiftedPos = pos + prefixDelta[upperBoundOldEnd(pos, edits, editCount)];
-            target.putRaw((int) k, shiftedPos, vals[slot], consumed[slot], ex, true, gens[slot]);
+            target.putRaw((int) k, shiftedPos, vals[slot], consumed[slot], ex, true,
+                    (pures[slot] & FLAG_HAS_CHILDREN) != 0, gens[slot]);
             shifted++;
         }
         return packShiftCounts(shifted, invalidated);
@@ -560,12 +587,13 @@ public final class MemoTable {
         if (editCount == 0) {
             for (int i = 0; i < n; i++) {
                 int slot = used[i];
-                if (pures[slot] == 0) {
+                if ((pures[slot] & FLAG_PURE) == 0) {
                     invalidated++;
                     continue;
                 }
                 long k = keys[slot];
-                target.putRaw((int) k, (int) (k >>> 32), vals[slot], consumed[slot], examined[slot], true, gens[slot]);
+                target.putRaw((int) k, (int) (k >>> 32), vals[slot], consumed[slot], examined[slot], true,
+                        (pures[slot] & FLAG_HAS_CHILDREN) != 0, gens[slot]);
                 shifted++;
             }
             return packShiftCounts(shifted, invalidated);
@@ -579,7 +607,7 @@ public final class MemoTable {
 
             for (int i = 0; i < n; i++) {
                 int slot = used[i];
-                if (pures[slot] == 0) {
+                if ((pures[slot] & FLAG_PURE) == 0) {
                     invalidated++;
                     continue;
                 }
@@ -608,7 +636,8 @@ public final class MemoTable {
                         continue;
                     }
                 }
-                target.putRaw((int) k, shiftedPos, vals[slot], consumed[slot], ex, true, gens[slot]);
+                target.putRaw((int) k, shiftedPos, vals[slot], consumed[slot], ex, true,
+                        (pures[slot] & FLAG_HAS_CHILDREN) != 0, gens[slot]);
                 shifted++;
             }
             return packShiftCounts(shifted, invalidated);
@@ -617,7 +646,7 @@ public final class MemoTable {
         if (editCount <= LINEAR_EDIT_THRESHOLD) {
             for (int i = 0; i < n; i++) {
                 int slot = used[i];
-                if (pures[slot] == 0) {
+                if ((pures[slot] & FLAG_PURE) == 0) {
                     invalidated++;
                     continue;
                 }
@@ -666,7 +695,8 @@ public final class MemoTable {
                     invalidated++;
                     continue;
                 }
-                target.putRaw((int) k, pos + shift, vals[slot], consumed[slot], ex, true, gens[slot]);
+                target.putRaw((int) k, pos + shift, vals[slot], consumed[slot], ex, true,
+                        (pures[slot] & FLAG_HAS_CHILDREN) != 0, gens[slot]);
                 shifted++;
             }
             return packShiftCounts(shifted, invalidated);
@@ -678,7 +708,7 @@ public final class MemoTable {
         }
         for (int i = 0; i < n; i++) {
             int slot = used[i];
-            if (pures[slot] == 0) {
+            if ((pures[slot] & FLAG_PURE) == 0) {
                 invalidated++;
                 continue;
             }
@@ -690,7 +720,8 @@ public final class MemoTable {
                 continue;
             }
             int shiftedPos = pos + prefixDelta[upperBoundOldEndArrays(pos, editOldEnds, editCount)];
-            target.putRaw((int) k, shiftedPos, vals[slot], consumed[slot], ex, true, gens[slot]);
+            target.putRaw((int) k, shiftedPos, vals[slot], consumed[slot], ex, true,
+                    (pures[slot] & FLAG_HAS_CHILDREN) != 0, gens[slot]);
             shifted++;
         }
         return packShiftCounts(shifted, invalidated);

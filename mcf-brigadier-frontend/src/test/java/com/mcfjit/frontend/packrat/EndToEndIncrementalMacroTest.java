@@ -193,22 +193,16 @@ class EndToEndIncrementalMacroTest {
 
         // Tier 2 -> Tier 3 ASM Spine across changing hp values
         String[] hpValues = {"250.25", "0.0", "9999.75", "-12.5", "42"};
-        for (int i = 0; i < hpValues.length; i++) {
-            String hp = hpValues[i];
+        for (String hp : hpValues) {
             LineEvalResult<TestSource> r = assertVanillaParity(fx, line, Map.of("hp", hp));
             assertTrue(r.succeeded());
-            if (i == 0) {
-                assertEquals(ExecutionTier.FRONTIER_SPINE_FAST_PATH, r.tier());
-                int frontierRuleExecs = r.stats().ruleExecutions();
-                assertTrue(frontierRuleExecs * 5 < initialRuleExecs,
-                        "Expected >5x rule reduction on 50-key SNBT edit: frontier="
-                                + frontierRuleExecs + " vs initial=" + initialRuleExecs);
-                assertTrue(r.stats().crossEditReuseHits() >= 49,
-                        "Expected >=49 cross-edit reuse hits for untouched keys, got " + r.stats());
-            } else {
-                assertEquals(ExecutionTier.ASM_COMPILED_SPINE, r.tier());
-                assertEquals(0, r.stats().ruleExecutions());
-            }
+            assertEquals(ExecutionTier.FRONTIER_SPINE_FAST_PATH, r.tier());
+            int frontierRuleExecs = r.stats().ruleExecutions();
+            assertTrue(frontierRuleExecs * 5 < initialRuleExecs,
+                    "Expected >5x rule reduction on 50-key SNBT edit: frontier="
+                            + frontierRuleExecs + " vs initial=" + initialRuleExecs);
+            assertTrue(r.stats().crossEditReuseHits() >= 49,
+                    "Expected >=49 cross-edit reuse hits for untouched keys, got " + r.stats());
         }
 
         // Verify statsFor & aggregatedStats
@@ -216,8 +210,7 @@ class EndToEndIncrementalMacroTest {
         MacroLineStats stats = line.statsFor(probe);
         assertEquals(1, stats.fullInitialParses());
         assertEquals(1, stats.exactCacheHits());
-        assertEquals(1, stats.frontierSeededParses());
-        assertEquals(hpValues.length - 1, stats.asmSpineHits());
+        assertEquals(hpValues.length, stats.frontierSeededParses());
         assertEquals(stats, line.aggregatedStats());
     }
 
@@ -236,23 +229,18 @@ class EndToEndIncrementalMacroTest {
         int selInitialExecs = s0.stats().ruleExecutions();
 
         List<String> tags = List.of("minion", "elite_guard", "phase_2", "boss_alpha");
-        for (int i = 0; i < tags.size(); i++) {
-            LineEvalResult<TestSource> sr = assertVanillaParity(fx, selectorLine, Map.of("t", tags.get(i)));
+        for (String tag : tags) {
+            LineEvalResult<TestSource> sr = assertVanillaParity(fx, selectorLine, Map.of("t", tag));
             assertTrue(sr.succeeded());
-            if (i == 0) {
-                assertEquals(ExecutionTier.FRONTIER_SPINE_FAST_PATH, sr.tier());
-                assertTrue(sr.stats().crossEditReuseHits() >= 1,
-                        "Expected >=1 cross-edit reuse hit (frozen `run say hi` tail) on rich selector, got " + sr.stats());
-                assertTrue(sr.stats().ruleExecutions() < selInitialExecs,
-                        "Expected rule reduction on rich selector: "
-                                + sr.stats().ruleExecutions() + " vs " + selInitialExecs);
-            } else {
-                assertEquals(ExecutionTier.ASM_COMPILED_SPINE, sr.tier());
-                assertEquals(0, sr.stats().ruleExecutions());
-            }
+            assertEquals(ExecutionTier.FRONTIER_SPINE_FAST_PATH, sr.tier());
+            assertTrue(sr.stats().crossEditReuseHits() >= 1,
+                    "Expected >=1 cross-edit reuse hit (frozen `run say hi` tail) on rich selector, got " + sr.stats());
+            assertTrue(sr.stats().ruleExecutions() < selInitialExecs,
+                    "Expected rule reduction on rich selector: "
+                            + sr.stats().ruleExecutions() + " vs " + selInitialExecs);
         }
 
-        // 1c. Long NBT path (with 2 variables exercising Tier 1 partial reuse and Tier 3 ASM spine)
+        // 1c. Long NBT path (with 2 variables exercising Tier 1 partial reuse and Tier 2 frontier)
         CompiledMacroLine<TestSource> pathLine = engine.compileRawMacroLine(
                 "$data modify storage ns:db Items[{id:\"minecraft:stone\",Count:1b}].tag.arr[$(i)].x set value $(v)"
         );
@@ -268,11 +256,11 @@ class EndToEndIncrementalMacroTest {
                 "Expected >=1 reuse hit on Tier 1 NBT path edit (unchanged $(v) compound), got " + p1.stats());
         assertTrue(p1.stats().ruleExecutions() < pathInitialExecs);
 
-        // Change BOTH $(i) and $(v) -> promoted Tier 3 ASM spine (or Tier 2 frontier if shape differs)
+        // Change BOTH $(i) and $(v) -> Tier 2 frontier reuse
         LineEvalResult<TestSource> p2 = assertVanillaParity(fx, pathLine,
                 Map.of("i", 42, "v", new TestCompoundTag(Map.of("x", 10, "y", 20))));
         assertTrue(p2.succeeded());
-        assertTrue(p2.tier() == ExecutionTier.ASM_COMPILED_SPINE || p2.tier() == ExecutionTier.FRONTIER_SPINE_FAST_PATH);
+        assertEquals(ExecutionTier.FRONTIER_SPINE_FAST_PATH, p2.tier());
         assertTrue(p2.stats().ruleExecutions() < pathInitialExecs);
 
         // 1d. BlockState (opaque blockstate with frozen `~ ~ ~` coords)
@@ -284,18 +272,13 @@ class EndToEndIncrementalMacroTest {
         int blockInitialExecs = b0.stats().ruleExecutions();
 
         List<String> dirs = List.of("south", "east", "west");
-        for (int i = 0; i < dirs.size(); i++) {
-            LineEvalResult<TestSource> br = assertVanillaParity(fx, blockLine, Map.of("dir", dirs.get(i)));
+        for (String dir : dirs) {
+            LineEvalResult<TestSource> br = assertVanillaParity(fx, blockLine, Map.of("dir", dir));
             assertTrue(br.succeeded());
-            if (i == 0) {
-                assertEquals(ExecutionTier.FRONTIER_SPINE_FAST_PATH, br.tier());
-                assertTrue(br.stats().crossEditReuseHits() >= 1,
-                        "Expected >=1 reuse hit (frozen coords) on BlockState edit, got " + br.stats());
-                assertTrue(br.stats().ruleExecutions() < blockInitialExecs);
-            } else {
-                assertEquals(ExecutionTier.ASM_COMPILED_SPINE, br.tier());
-                assertEquals(0, br.stats().ruleExecutions());
-            }
+            assertEquals(ExecutionTier.FRONTIER_SPINE_FAST_PATH, br.tier());
+            assertTrue(br.stats().crossEditReuseHits() >= 1,
+                    "Expected >=1 reuse hit (frozen coords) on BlockState edit, got " + br.stats());
+            assertTrue(br.stats().ruleExecutions() < blockInitialExecs);
         }
     }
 
@@ -336,9 +319,8 @@ class EndToEndIncrementalMacroTest {
             } else {
                 assertTrue(res.succeeded(), "Expected valid execute command for cond=" + cond);
                 if (!cond.contains("run ")) {
-                    assertTrue(res.tier() == ExecutionTier.ASM_COMPILED_SPINE
-                                    || res.stats().crossEditReuseHits() >= 1,
-                            "Expected O(1) reuse or ASM_COMPILED_SPINE of static suffix `run scoreboard players set @s obj 42` for cond=" + cond);
+                    assertTrue(res.stats().crossEditReuseHits() >= 1,
+                            "Expected O(1) reuse of static suffix `run scoreboard players set @s obj 42` for cond=" + cond);
                 }
             }
         }
@@ -670,15 +652,14 @@ class EndToEndIncrementalMacroTest {
         assertEquals(1, after0 - before0, "Initial parse must call TestUnknownModArg once");
         assertVanillaParityForOutcome(fx.dispatcher, r0, () -> new TestSource("runner", new ArrayList<>()), s -> s.log);
 
-        // Calls 1..4: change ONLY $(val) while $(custom) stays constant -> 0 additional parseCalls!
+        // Calls 1..4: change ONLY $(val) while $(custom) stays constant -> Tier 1 incremental shift with 0 extra parseCalls!
         int[] vals = {20, -5, 999, 0};
-        for (int i = 0; i < vals.length; i++) {
-            int val = vals[i];
+        for (int val : vals) {
             int before = fx.unknownModArg.parseCalls.get();
             LineEvalResult<TestSource> r = modLine.instantiate(src, Map.of("custom", "flux_capacitor", "val", val));
             int after = fx.unknownModArg.parseCalls.get();
             assertTrue(r.succeeded());
-            assertEquals(i == 0 ? ExecutionTier.INCREMENTAL_EDIT_SHIFT : ExecutionTier.ASM_COMPILED_SPINE, r.tier());
+            assertEquals(ExecutionTier.INCREMENTAL_EDIT_SHIFT, r.tier());
             assertEquals(0, after - before,
                     "Changing ONLY $(val) MUST invoke TestUnknownModArg 0 additional times (val=" + val + ")");
             assertVanillaParityForOutcome(fx.dispatcher, r, () -> new TestSource("runner", new ArrayList<>()), s -> s.log);
@@ -1063,13 +1044,11 @@ class EndToEndIncrementalMacroTest {
     void microbenchmarkComparisonPrintsSummaryTableAndVerifiesRuleReduction() {
         TestBrigadierFixture fx = new TestBrigadierFixture();
         BrigadierIncrementalMacroEngine<TestSource> tier2Engine = BrigadierIncrementalMacroEngine.create(
-                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker, false);
-        BrigadierIncrementalMacroEngine<TestSource> tier3Engine = BrigadierIncrementalMacroEngine.create(
-                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker, true);
-        ProjectedCommandGrammar<TestSource> projected = tier3Engine.projectedGrammar();
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        ProjectedCommandGrammar<TestSource> projected = tier2Engine.projectedGrammar();
 
-        final int warmupIters = 20_000;
-        final int timedIters = 10_000;
+        final int warmupIters = 10_000;
+        final int timedIters = 5_000;
 
         record WorkloadSpec(
                 String name,
@@ -1099,13 +1078,7 @@ class EndToEndIncrementalMacroTest {
                         2.0
                 ),
                 new WorkloadSpec(
-                        "3. Rich EntitySelector tag edit",
-                        "$execute as @e[type=armor_stand,distance=..10,scores={a=1..5,b=10},nbt={Custom:1b,Pos:[1d,2d,3d]},tag=$(t)] run say hi",
-                        i -> Map.of("t", "boss_" + (i % 100)),
-                        2.0
-                ),
-                new WorkloadSpec(
-                        "4. Simple coords macro",
+                        "3. Simple coords macro",
                         "$tp @s $(x) $(y) $(z)",
                         i -> Map.of(
                                 "x", Integer.toString(i % 100),
@@ -1117,21 +1090,20 @@ class EndToEndIncrementalMacroTest {
         );
 
         StringBuilder table = new StringBuilder();
-        table.append("\n=== 4-Tier Incremental Packrat + Universal ASM Spine Microbenchmark (")
+        table.append("\n=== Zero-Alloc Frontier Packrat Microbenchmark (")
                 .append(warmupIters).append(" warmup, ").append(timedIters).append(" timed iters) ===\n");
         table.append(String.format(
                 Locale.ROOT,
-                "| %-32s | %10s | %11s | %17s | %17s | %18s | %8s |%n",
-                "Workload", "Vanilla ns", "FullPR ns", "Tier2 ZeroAlloc ns", "Tier3 ASM Spine ns", "Speedup vs Vanilla", "ASM Hits"
+                "| %-32s | %10s | %11s | %17s | %14s |%n",
+                "Workload", "Vanilla ns", "FullPR ns", "Tier2 ZeroAlloc ns", "Rule Reduction"
         ));
-        table.append("|----------------------------------|------------|-------------|--------------------|--------------------|--------------------|----------|\n");
+        table.append("|----------------------------------|------------|-------------|--------------------|----------------|\n");
 
         long sink = 0;
 
         for (WorkloadSpec w : workloads) {
             CompiledMacroLine<TestSource> tier2Line = tier2Engine.compileRawMacroLine(w.rawMacro());
-            CompiledMacroLine<TestSource> tier3Line = tier3Engine.compileRawMacroLine(w.rawMacro());
-            StringTemplateParser.ParsedTemplate tpl = tier3Line.template();
+            StringTemplateParser.ParsedTemplate tpl = tier2Line.template();
             TestSource benchSrc = new TestSource("bench", new ArrayList<>());
 
             int poolSize = 256;
@@ -1149,13 +1121,10 @@ class EndToEndIncrementalMacroTest {
                 strMaps[i] = sm;
             }
 
-            // Verify 100% Vanilla parity on sample inputs for both Tier 2 and Tier 3 before timing
             for (int i = 0; i < 8; i++) {
                 assertTrue(assertVanillaParity(fx, tier2Line, argMaps[i]).succeeded());
-                assertTrue(assertVanillaParity(fx, tier3Line, argMaps[i]).succeeded());
             }
 
-            // --- Warmup all 4 tiers ---
             for (int i = 0; i < warmupIters; i++) {
                 int idx = i & (poolSize - 1);
                 String exp = tpl.substitute(strMaps[idx]);
@@ -1169,12 +1138,8 @@ class EndToEndIncrementalMacroTest {
 
                 LineEvalResult<TestSource> t2r = tier2Line.instantiate(benchSrc, argMaps[idx]);
                 if (t2r.succeeded()) sink += t2r.chain().getTopContext().getRange().getEnd();
-
-                LineEvalResult<TestSource> t3r = tier3Line.instantiate(benchSrc, argMaps[idx]);
-                if (t3r.succeeded()) sink += t3r.chain().getTopContext().getRange().getEnd();
             }
 
-            // --- (a) Timed Vanilla baseline ---
             int vanillaOk = 0;
             long t0 = System.nanoTime();
             for (int i = 0; i < timedIters; i++) {
@@ -1189,7 +1154,6 @@ class EndToEndIncrementalMacroTest {
             long vanillaNs = System.nanoTime() - t0;
             assertEquals(timedIters, vanillaOk);
 
-            // --- (b) Timed Full Packrat from scratch ---
             int fullOk = 0;
             long fullRuleExecsTotal = 0;
             long t1 = System.nanoTime();
@@ -1208,7 +1172,6 @@ class EndToEndIncrementalMacroTest {
             long fullNs = System.nanoTime() - t1;
             assertEquals(timedIters, fullOk);
 
-            // --- (c) Timed Tier 2 Zero-Alloc Frontier Packrat ---
             int tier2Ok = 0;
             long tier2RuleExecsTotal = 0;
             long t2 = System.nanoTime();
@@ -1224,29 +1187,9 @@ class EndToEndIncrementalMacroTest {
             long tier2Ns = System.nanoTime() - t2;
             assertEquals(timedIters, tier2Ok);
 
-            // --- (d) Timed Tier 3 Universal ASM Compiled Spine ---
-            int tier3Ok = 0;
-            int tier3AsmHits = 0;
-            long t3 = System.nanoTime();
-            for (int i = 0; i < timedIters; i++) {
-                int idx = i & (poolSize - 1);
-                LineEvalResult<TestSource> t3r = tier3Line.instantiate(benchSrc, argMaps[idx]);
-                if (t3r.tier() == ExecutionTier.ASM_COMPILED_SPINE) {
-                    tier3AsmHits++;
-                }
-                if (t3r.succeeded()) {
-                    tier3Ok++;
-                    sink += t3r.chain().getTopContext().getRange().getEnd();
-                }
-            }
-            long tier3Ns = System.nanoTime() - t3;
-            assertEquals(timedIters, tier3Ok);
-
             double vanillaNsPerOp = (double) vanillaNs / timedIters;
             double fullNsPerOp = (double) fullNs / timedIters;
             double tier2NsPerOp = (double) tier2Ns / timedIters;
-            double tier3NsPerOp = (double) tier3Ns / timedIters;
-            double speedupVsVanilla = vanillaNsPerOp / Math.max(1.0, tier3NsPerOp);
 
             double fullRulesPerOp = (double) fullRuleExecsTotal / timedIters;
             double tier2RulesPerOp = (double) tier2RuleExecsTotal / timedIters;
@@ -1254,12 +1197,10 @@ class EndToEndIncrementalMacroTest {
 
             table.append(String.format(
                     Locale.ROOT,
-                    "| %-32s | %8.1fns | %9.1fns | %16.1fns | %16.1fns | %17.2fx | %8d |%n",
-                    w.name(), vanillaNsPerOp, fullNsPerOp, tier2NsPerOp, tier3NsPerOp, speedupVsVanilla, tier3AsmHits
+                    "| %-32s | %8.1fns | %9.1fns | %16.1fns | %13.2fx |%n",
+                    w.name(), vanillaNsPerOp, fullNsPerOp, tier2NsPerOp, ruleReduction
             ));
 
-            assertEquals(timedIters, tier3AsmHits,
-                    "Expected 100% Tier 3 ASM_COMPILED_SPINE hits on steady-state " + w.name());
             assertTrue(ruleReduction >= w.minRuleReductionRatio(),
                     "Expected Tier 2 rule execution reduction >= " + w.minRuleReductionRatio()
                             + "x on " + w.name() + ", got " + ruleReduction

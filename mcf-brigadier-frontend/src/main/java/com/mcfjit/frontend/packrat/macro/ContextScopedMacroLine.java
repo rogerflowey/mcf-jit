@@ -14,11 +14,6 @@ import java.util.function.Function;
 /**
  * Context-partitioned wrapper around {@link IncrementalMacroLine} using a bounded access-ordered
  * LRU cache (default max {@value #DEFAULT_MAX_SCOPES} scopes).
- * <p>
- * Guarantees that parses executed under distinct context keys (such as Minecraft
- * {@code CommandSourceStack} permission levels via {@link McArgUnpacker#permissionCacheKey(Object)})
- * maintain completely isolated {@link com.mcfjit.frontend.packrat.core.MemoTable}s,
- * {@link TemplateInvariantFrontier}s, and spine caches and can NEVER cross-poison one another.
  *
  * @param <S> tracked input stream type
  * @param <T> root AST / value type
@@ -38,8 +33,6 @@ public final class ContextScopedMacroLine<S extends TrackedInput, T, C> {
     private final int maxFrontierEntries;
     private final int maxShapes;
     private final int promotionThreshold;
-    private final CompiledSpine.ResultReconstructor<S, T> reconstructor;
-    private final SpineCompiler<S, T> spineCompiler;
     private final LinkedHashMap<Object, IncrementalMacroLine<S, T>> scopes;
 
     public ContextScopedMacroLine(
@@ -56,8 +49,7 @@ public final class ContextScopedMacroLine<S extends TrackedInput, T, C> {
                 DEFAULT_MAX_SCOPES,
                 PolymorphicSpineCache.DEFAULT_MAX_FRONTIER_ENTRIES,
                 PolymorphicSpineCache.DEFAULT_MAX_SHAPES,
-                null,
-                null
+                PolymorphicSpineCache.DEFAULT_PROMOTION_THRESHOLD
         );
     }
 
@@ -68,8 +60,7 @@ public final class ContextScopedMacroLine<S extends TrackedInput, T, C> {
             BiFunction<String, C, S> inputFactory,
             int maxScopes,
             int maxFrontierEntries,
-            int maxShapes,
-            CompiledSpine.ResultReconstructor<S, T> reconstructor
+            int maxShapes
     ) {
         this(
                 grammar,
@@ -79,8 +70,7 @@ public final class ContextScopedMacroLine<S extends TrackedInput, T, C> {
                 maxScopes,
                 maxFrontierEntries,
                 maxShapes,
-                reconstructor,
-                null
+                PolymorphicSpineCache.DEFAULT_PROMOTION_THRESHOLD
         );
     }
 
@@ -92,34 +82,7 @@ public final class ContextScopedMacroLine<S extends TrackedInput, T, C> {
             int maxScopes,
             int maxFrontierEntries,
             int maxShapes,
-            CompiledSpine.ResultReconstructor<S, T> reconstructor,
-            SpineCompiler<S, T> spineCompiler
-    ) {
-        this(
-                grammar,
-                template,
-                contextKeyExtractor,
-                inputFactory,
-                maxScopes,
-                maxFrontierEntries,
-                maxShapes,
-                PolymorphicSpineCache.DEFAULT_PROMOTION_THRESHOLD,
-                reconstructor,
-                spineCompiler
-        );
-    }
-
-    public ContextScopedMacroLine(
-            Grammar<S, T> grammar,
-            StringTemplateParser.ParsedTemplate template,
-            Function<C, Object> contextKeyExtractor,
-            BiFunction<String, C, S> inputFactory,
-            int maxScopes,
-            int maxFrontierEntries,
-            int maxShapes,
-            int promotionThreshold,
-            CompiledSpine.ResultReconstructor<S, T> reconstructor,
-            SpineCompiler<S, T> spineCompiler
+            int promotionThreshold
     ) {
         this.grammar = Objects.requireNonNull(grammar, "grammar");
         this.template = Objects.requireNonNull(template, "template");
@@ -132,8 +95,6 @@ public final class ContextScopedMacroLine<S extends TrackedInput, T, C> {
         this.maxFrontierEntries = maxFrontierEntries;
         this.maxShapes = maxShapes;
         this.promotionThreshold = promotionThreshold;
-        this.reconstructor = reconstructor;
-        this.spineCompiler = spineCompiler;
         this.scopes = new LinkedHashMap<>(Math.min(16, maxScopes * 2), 0.75f, true) {
             @Override
             protected boolean removeEldestEntry(Map.Entry<Object, IncrementalMacroLine<S, T>> eldest) {
@@ -142,9 +103,7 @@ public final class ContextScopedMacroLine<S extends TrackedInput, T, C> {
         };
     }
 
-    /**
-     * Convenience factory partitioning by {@link McArgUnpacker#permissionCacheKey(Object)}.
-     */
+    /** Convenience factory partitioning by {@link McArgUnpacker#permissionCacheKey(Object)}. */
     public static <S extends TrackedInput, T, C> ContextScopedMacroLine<S, T, C> forPermissionScope(
             Grammar<S, T> grammar,
             StringTemplateParser.ParsedTemplate template,
@@ -155,37 +114,21 @@ public final class ContextScopedMacroLine<S extends TrackedInput, T, C> {
         return new ContextScopedMacroLine<>(grammar, template, unpacker::permissionCacheKey, inputFactory);
     }
 
-    /**
-     * Convenience factory partitioning by {@link McArgUnpacker#permissionCacheKey(Object)} with a
-     * pluggable Tier 3 {@link SpineCompiler}.
-     */
-    public static <S extends TrackedInput, T, C> ContextScopedMacroLine<S, T, C> forPermissionScope(
-            Grammar<S, T> grammar,
-            StringTemplateParser.ParsedTemplate template,
-            McArgUnpacker unpacker,
-            BiFunction<String, C, S> inputFactory,
-            SpineCompiler<S, T> spineCompiler
-    ) {
-        Objects.requireNonNull(unpacker, "unpacker");
-        return new ContextScopedMacroLine<>(
-                grammar,
-                template,
-                unpacker::permissionCacheKey,
-                inputFactory,
-                DEFAULT_MAX_SCOPES,
-                PolymorphicSpineCache.DEFAULT_MAX_FRONTIER_ENTRIES,
-                PolymorphicSpineCache.DEFAULT_MAX_SHAPES,
-                null,
-                spineCompiler
-        );
-    }
-
     public MacroParseOutcome<T> evaluate(Map<String, String> values, C context) {
         Objects.requireNonNull(values, "values");
         return evaluate(values::get, context);
     }
 
-    public synchronized MacroParseOutcome<T> evaluate(Function<String, String> valueResolver, C context) {
+    public MacroParseOutcome<T> evaluate(Function<String, String> valueResolver, C context) {
+        return evaluateWithOptionalTrace(valueResolver, context, false, null);
+    }
+
+    public synchronized MacroParseOutcome<T> evaluateWithOptionalTrace(
+            Function<String, String> valueResolver,
+            C context,
+            boolean forceTrace,
+            IncrementalMacroLine.TraceSink<T> traceSink
+    ) {
         Objects.requireNonNull(valueResolver, "valueResolver");
         Object rawKey = contextKeyExtractor.apply(context);
         Object cacheKey = rawKey != null ? rawKey : NULL_CONTEXT_KEY;
@@ -197,31 +140,27 @@ public final class ContextScopedMacroLine<S extends TrackedInput, T, C> {
                     template,
                     maxFrontierEntries,
                     maxShapes,
-                    promotionThreshold,
-                    reconstructor,
-                    spineCompiler
+                    promotionThreshold
             );
             scopes.put(cacheKey, line);
         }
-        return line.evaluate(valueResolver, text -> inputFactory.apply(text, context));
+        return line.evaluateWithOptionalTrace(
+                valueResolver,
+                text -> inputFactory.apply(text, context),
+                forceTrace,
+                traceSink
+        );
     }
 
-    public synchronized int activeScopeCount() {
-        return scopes.size();
-    }
-
-    public int maxScopes() {
-        return maxScopes;
-    }
+    public synchronized int activeScopeCount() { return scopes.size(); }
+    public int maxScopes() { return maxScopes; }
 
     public synchronized IncrementalMacroLine<S, T> lineForKey(Object contextKey) {
         Object cacheKey = contextKey != null ? contextKey : NULL_CONTEXT_KEY;
         return scopes.get(cacheKey);
     }
 
-    public StringTemplateParser.ParsedTemplate template() {
-        return template;
-    }
+    public StringTemplateParser.ParsedTemplate template() { return template; }
 
     public synchronized void clear() {
         scopes.clear();

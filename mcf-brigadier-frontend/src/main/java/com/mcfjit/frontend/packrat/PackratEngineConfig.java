@@ -10,18 +10,16 @@ import com.mcfjit.frontend.packrat.macro.PolymorphicSpineCache;
  * {@link BrigadierIncrementalMacroEngine}.
  *
  * @param maxRedirectDepth        maximum recursive Brigadier redirect chain depth
- * @param enableAsmSpine          whether Tier 3 OW2 ASM spine compilation is enabled
- * @param promotionThreshold      minimum observations of a structural shape before Tier 3/4 promotion
+ * @param promotionThreshold      minimum observations of a structural shape before Tier-4 promotion
  * @param maxShapesPerLine        maximum compiled polymorphic shapes retained per macro line &amp; scope
  * @param maxFrontierEntries      maximum invariant frontier memo entries per macro line &amp; scope
  * @param maxScopesPerLine        maximum permission-partitioned LRU scopes per macro line
- * @param maxSpineNodes           maximum IR nodes in a single compiled spine (protects C2 inlining)
- * @param maxGlobalCompiledSpines hard global cap on HiddenClasses compiled per engine instance
+ * @param maxSpineNodes           maximum IR nodes in a single extracted spine (protects C2 inlining)
+ * @param maxGlobalCompiledSpines hard global cap on Tier-4 HiddenClasses compiled per engine instance
  *                                (0 or negative disables the cap)
  */
 public record PackratEngineConfig(
         int maxRedirectDepth,
-        boolean enableAsmSpine,
         int promotionThreshold,
         int maxShapesPerLine,
         int maxFrontierEntries,
@@ -33,7 +31,6 @@ public record PackratEngineConfig(
     /** Default configuration tuned for fast unit tests and interactive evaluation (promotionThreshold=2). */
     public static final PackratEngineConfig DEFAULT = new PackratEngineConfig(
             CommandTrackedInput.DEFAULT_MAX_REDIRECT_DEPTH,
-            true,
             PolymorphicSpineCache.DEFAULT_PROMOTION_THRESHOLD,
             PolymorphicSpineCache.DEFAULT_MAX_SHAPES,
             PolymorphicSpineCache.DEFAULT_MAX_FRONTIER_ENTRIES,
@@ -48,7 +45,6 @@ public record PackratEngineConfig(
      */
     public static final PackratEngineConfig PRODUCTION = new PackratEngineConfig(
             CommandTrackedInput.DEFAULT_MAX_REDIRECT_DEPTH,
-            true,
             8,
             PolymorphicSpineCache.DEFAULT_MAX_SHAPES,
             PolymorphicSpineCache.DEFAULT_MAX_FRONTIER_ENTRIES,
@@ -78,30 +74,23 @@ public record PackratEngineConfig(
         }
     }
 
-    public PackratEngineConfig withEnableAsmSpine(boolean enabled) {
-        return new PackratEngineConfig(
-                maxRedirectDepth, enabled, promotionThreshold, maxShapesPerLine,
-                maxFrontierEntries, maxScopesPerLine, maxSpineNodes, maxGlobalCompiledSpines
-        );
-    }
-
     public PackratEngineConfig withMaxRedirectDepth(int depth) {
         return new PackratEngineConfig(
-                depth, enableAsmSpine, promotionThreshold, maxShapesPerLine,
+                depth, promotionThreshold, maxShapesPerLine,
                 maxFrontierEntries, maxScopesPerLine, maxSpineNodes, maxGlobalCompiledSpines
         );
     }
 
     public PackratEngineConfig withPromotionThreshold(int threshold) {
         return new PackratEngineConfig(
-                maxRedirectDepth, enableAsmSpine, threshold, maxShapesPerLine,
+                maxRedirectDepth, threshold, maxShapesPerLine,
                 maxFrontierEntries, maxScopesPerLine, maxSpineNodes, maxGlobalCompiledSpines
         );
     }
 
     public PackratEngineConfig withMaxGlobalCompiledSpines(int maxGlobal) {
         return new PackratEngineConfig(
-                maxRedirectDepth, enableAsmSpine, promotionThreshold, maxShapesPerLine,
+                maxRedirectDepth, promotionThreshold, maxShapesPerLine,
                 maxFrontierEntries, maxScopesPerLine, maxSpineNodes, maxGlobal
         );
     }

@@ -362,7 +362,6 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     private final AtomicLong opaqueFallbackCount = new AtomicLong(0);
     private final AtomicLong macroTemplateFastDispatches = new AtomicLong(0);
     private final AtomicLong packratTier4Hits = new AtomicLong(0);
-    private final AtomicLong packratTier3Hits = new AtomicLong(0);
     private final AtomicLong objectiveSnapshotCount = new AtomicLong(0);
     private final AtomicLong objectiveSnapshotEpoch = new AtomicLong(0);
     private volatile CachedObjectiveSnapshot cachedObjectiveSnapshot;
@@ -502,12 +501,10 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     public long opaqueFallbackCount() { return opaqueFallbackCount.get(); }
     public long macroTemplateFastDispatches() { return macroTemplateFastDispatches.get(); }
     public long packratTier4Hits() { return packratTier4Hits.get(); }
-    public long packratTier3Hits() { return packratTier3Hits.get(); }
     public long objectiveSnapshotCount() { return objectiveSnapshotCount.get(); }
     public void recordOpaqueFallback() { opaqueFallbackCount.incrementAndGet(); }
     public void recordMacroTemplateFastDispatch() { macroTemplateFastDispatches.incrementAndGet(); }
     public void recordPackratTier4Hit() { packratTier4Hits.incrementAndGet(); }
-    public void recordPackratTier3Hit() { packratTier3Hits.incrementAndGet(); }
 
     @Nullable
     java.lang.invoke.MethodHandle compileTier4Phase2(IrFunction irFn) {
