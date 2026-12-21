@@ -253,19 +253,18 @@ final class BrigadierToIrLifterTest {
         assertFalse(leafEff.scores().writesAnyScore());
         assertFalse(leafEff.entities().spawnsEntities());
 
-        // Pure dynamic tag selector in execute -> Phase 4 IR Filter Pushdown (ForEachEntity + If) wrapping leaf TEMPLATE_ACTION!
+        // Dynamic entity selector in execute -> whole-chain TEMPLATE_ACTION preserving ParameterizedChainBlueprint!
         ExtractedSpine<TestSource> macroSpine = TestPackratArgumentBindings.extractSampleSpine(
                 engine, "execute as @e[tag=$(t)] run say hello $(name)",
                 Map.of("t", "boss", "name", "Alex"), compileSource, 0);
         BrigadierToIrLifter.LiftedSpineIr mr = lifter.liftExtractedSpine(
                 ResourceId.of("test", "dyn_exec"), macroSpine, 2, fx.unpacker, LiftOptions.DEFAULT);
         assertNotNull(mr);
-        IrOp.ForEachEntity pushedFe = assertInstanceOf(IrOp.ForEachEntity.class, mr.irFunction().body().ops().get(0));
-        IrOp.Intrinsic pushedLeaf = findIntrinsic(pushedFe.body(), FrontendOps.TEMPLATE_ACTION);
-        assertNotNull(pushedLeaf, "Expected leaf TEMPLATE_ACTION inside IR Filter Pushdown ForEachEntity");
-        assertInstanceOf(ParameterizedChainBlueprint.class, ((Expr.Const) pushedLeaf.args().get(0)).value());
+        IrOp.Intrinsic dynIntr = assertInstanceOf(IrOp.Intrinsic.class, mr.irFunction().body().ops().get(0));
+        assertEquals(FrontendOps.TEMPLATE_ACTION, dynIntr.desc());
+        assertInstanceOf(ParameterizedChainBlueprint.class, ((Expr.Const) dynIntr.args().get(0)).value());
 
-        // Non-pushdown multi-entity dynamic selector (limit=2) -> whole-chain TEMPLATE_ACTION preserving ParameterizedChainBlueprint!
+        // Multi-entity dynamic selector (limit=2) -> whole-chain TEMPLATE_ACTION preserving ParameterizedChainBlueprint!
         ExtractedSpine<TestSource> limitedSpine = TestPackratArgumentBindings.extractSampleSpine(
                 engine, "execute as @e[tag=$(t),limit=2] run say hello $(name)",
                 Map.of("t", "boss", "name", "Alex"), compileSource, 0);

@@ -159,6 +159,7 @@ public final class Tier4FusedMacroFunction<S> {
         volatile CompiledShape<S>[] shapes = EMPTY_SHAPES;
         volatile CompiledShape<S> preferred;
         volatile boolean megamorphic;
+        volatile boolean fallbackReleased;
 
         // Cold learning state guarded strictly by writeLock
         final Map<Long, Integer> fnShapeObservations = new LinkedHashMap<>();
@@ -364,16 +365,42 @@ public final class Tier4FusedMacroFunction<S> {
         return s == null || s.needsDiscovery(engine.config().maxShapesPerLine());
     }
 
+    /** Releases retained per-line Packrat {@code MemoTable} state for {@code source}'s scope (idempotent). */
+    public void releaseFallbackState(S source) {
+        Object permKey = permissionKeyOf(source);
+        Object cacheKey = permKey != null ? permKey : NULL_SCOPE_SENTINEL;
+        ScopeState<S> s = scopes.get(cacheKey);
+        if (s != null && !s.fallbackReleased) {
+            s.fallbackReleased = true;
+            for (DynamicLineSlot<S> slot : dynamicSlots) {
+                slot.packratLine.releaseScope(source);
+            }
+        }
+    }
+
     /**
-     * Convenience warmup observer for callers (such as {@code ServerJitManager}) that delegate
-     * fallback execution to Vanilla/Tier-0 while feeding raw arguments into whole-function learning.
+     * Single-parse atomic warmup &amp; learning from raw positional macro arguments: validates ALL
+     * lines once via Packrat, forwards derivation traces into whole-function promotion, and returns
+     * the already-parsed {@code ContextChain}s for immediate execution (ZERO duplicate parse and
+     * ZERO throwaway per-line Tier-4 compilation during warmup!).
+     */
+    public AtomicEvalResult<S> instantiateAndLearnFromRawArgs(S source, Object[] rawMacroArgs) {
+        if (rawMacroArgs == null) {
+            return AtomicEvalResult.failed(0);
+        }
+        Map<String, Object> view = new RawArgsMapView(callerParamNames, rawMacroArgs);
+        return instantiateAndLearnFallback(source, rawMacroArgs, view);
+    }
+
+    /**
+     * Convenience warmup observer for callers that delegate fallback execution while feeding raw
+     * arguments into whole-function learning.
      */
     public boolean observeAndLearnFromRawArgs(S source, Object[] rawMacroArgs) {
         if (!canFuse || rawMacroArgs == null || !needsDiscovery(source)) {
             return false;
         }
-        Map<String, Object> view = new RawArgsMapView(callerParamNames, rawMacroArgs);
-        return instantiateAndLearnFallback(source, rawMacroArgs, view).succeeded();
+        return instantiateAndLearnFromRawArgs(source, rawMacroArgs).succeeded();
     }
 
     /**
@@ -484,6 +511,7 @@ public final class Tier4FusedMacroFunction<S> {
                     && !scope.declinedFnShapes.isEmpty()
                     && scope.declinedAttempts >= cfg.maxShapesPerLine()) {
                 scope.discoveryBudget = 0;
+                releaseScopeLinesLocked(scope, source);
                 return;
             }
 
@@ -508,6 +536,7 @@ public final class Tier4FusedMacroFunction<S> {
                 if (scope.distinctLineFps[d].size() > cfg.maxShapesPerLine()) {
                     scope.megamorphic = true;
                     scope.discoveryBudget = 0;
+                    releaseScopeLinesLocked(scope, source);
                     return;
                 }
                 fnFp ^= lineFp;
@@ -535,6 +564,18 @@ public final class Tier4FusedMacroFunction<S> {
             scope.fnShapeObservations.remove(fnFp);
 
             compileAndPublishWholeFunctionLocked(source, permKey, scope, fnFp, rawMacroArgs, snapshots, expandedTexts);
+            if (!scope.needsDiscovery(cfg.maxShapesPerLine())) {
+                releaseScopeLinesLocked(scope, source);
+            }
+        }
+    }
+
+    private void releaseScopeLinesLocked(ScopeState<S> scope, S source) {
+        if (!scope.fallbackReleased) {
+            scope.fallbackReleased = true;
+            for (DynamicLineSlot<S> slot : dynamicSlots) {
+                slot.packratLine.releaseScope(source);
+            }
         }
     }
 

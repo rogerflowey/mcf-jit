@@ -9,7 +9,6 @@ import com.mcfjit.frontend.packrat.core.StringTerms;
 import com.mcfjit.frontend.packrat.core.Term;
 import com.mcfjit.frontend.packrat.core.TrackedInput;
 import com.mcfjit.ir.model.CompiledPath;
-import com.mcfjit.ir.model.NbtPathChain;
 import com.mcfjit.ir.model.NbtValue;
 
 import java.util.ArrayList;
@@ -44,6 +43,7 @@ public final class NbtPathPackratGrammar {
     public static final Atom<NbtValue.NbtCompound> FILTER_COMPOUND = Atom.of("nbt_path:filter_compound");
     public static final Atom<String> KEY_QUOTED = Atom.of("nbt_path:key_quoted");
     public static final Atom<String> KEY_UNQUOTED = Atom.of("nbt_path:key_unquoted");
+    private static final Atom<String> NBT_PATH_QUOTED_KEY = Atom.of("nbt_path:quoted_key_rule");
 
     private static final Atom<ParsedNbtPath> TOP_NBT_PATH = Atom.of("nbt_path:top");
 
@@ -75,19 +75,23 @@ public final class NbtPathPackratGrammar {
             for (int i = 0; i < segments.size(); i++) {
                 PathSegment seg = segments.get(i);
                 switch (seg) {
-                    case PathSegment.RootFilter rf -> sb.append(NbtPathChain.formatSnbt(rf.filter()));
+                    case PathSegment.RootFilter rf -> rf.filter().appendSnbt(sb);
                     case PathSegment.FieldKey fk -> {
                         if (i > 0) sb.append('.');
-                        sb.append(NbtPathChain.formatKey(fk.key(), fk.quoted()));
+                        appendFormattedKey(sb, fk.key(), fk.quoted());
                     }
                     case PathSegment.MatchObject mo -> {
                         if (i > 0) sb.append('.');
-                        sb.append(NbtPathChain.formatKey(mo.key(), mo.quoted()))
-                                .append(NbtPathChain.formatSnbt(mo.filter()));
+                        appendFormattedKey(sb, mo.key(), mo.quoted());
+                        mo.filter().appendSnbt(sb);
                     }
                     case PathSegment.IndexedElement ie -> sb.append('[').append(ie.index()).append(']');
                     case PathSegment.AllElements ignored -> sb.append("[]");
-                    case PathSegment.MatchElement me -> sb.append('[').append(NbtPathChain.formatSnbt(me.filter())).append(']');
+                    case PathSegment.MatchElement me -> {
+                        sb.append('[');
+                        me.filter().appendSnbt(sb);
+                        sb.append(']');
+                    }
                 }
             }
             return sb.toString();
@@ -150,18 +154,6 @@ public final class NbtPathPackratGrammar {
         record MatchElement(NbtValue.NbtCompound filter) implements PathSegment {
             public MatchElement { Objects.requireNonNull(filter, "filter"); }
         }
-
-        /** Converts a static AST segment into an immutable {@link NbtPathChain.StaticSegment}. */
-        default NbtPathChain.StaticSegment toStaticChainSegment() {
-            return switch (this) {
-                case RootFilter rf -> NbtPathChain.StaticSegment.rootFilter(rf.filter());
-                case FieldKey fk -> NbtPathChain.StaticSegment.fieldKey(fk.key(), fk.quoted());
-                case MatchObject mo -> NbtPathChain.StaticSegment.matchObject(mo.key(), mo.quoted(), mo.filter());
-                case IndexedElement ie -> NbtPathChain.StaticSegment.index(ie.index());
-                case AllElements ignored -> NbtPathChain.StaticSegment.allElements();
-                case MatchElement me -> NbtPathChain.StaticSegment.matchElement(me.filter());
-            };
-        }
     }
 
     /** Handles to all installed NBT path rules in a {@link Dictionary}. */
@@ -182,7 +174,19 @@ public final class NbtPathPackratGrammar {
      * {@link SnbtPackratGrammar#install(Dictionary)} for quoted keys and {@code {filter}} compounds.
      */
     public static <S extends TrackedInput> NbtPathRules<S> install(Dictionary<S> dict) {
+        return install(dict, SnbtPackratGrammar.Dialect.COMPAT);
+    }
+
+    /**
+     * Installs (idempotently) all NBT path rules into {@code dict}, ensuring embedded SNBT
+     * {@code {filter}} compounds use the specified {@link SnbtPackratGrammar.Dialect}.
+     */
+    public static <S extends TrackedInput> NbtPathRules<S> install(
+            Dictionary<S> dict,
+            SnbtPackratGrammar.Dialect snbtDialect
+    ) {
         Objects.requireNonNull(dict, "dict");
+        Objects.requireNonNull(snbtDialect, "snbtDialect");
         if (GrammarSupport.isBound(dict, NBT_PATH)) {
             return new NbtPathRules<>(
                     dict.getOrThrow(NBT_PATH),
@@ -196,8 +200,9 @@ public final class NbtPathPackratGrammar {
             );
         }
 
-        SnbtPackratGrammar.SnbtRules<S> snbt = SnbtPackratGrammar.install(dict);
+        SnbtPackratGrammar.SnbtRules<S> snbt = SnbtPackratGrammar.install(dict, snbtDialect);
 
+        NamedRule<S, String> quotedKeyRule = dict.put(NBT_PATH_QUOTED_KEY, nbtPathQuotedStringRule());
         NamedRule<S, String> unquotedKeyRule = dict.put(
                 NBT_PATH_UNQUOTED_KEY,
                 StringTerms.charsWhile(NbtPathPackratGrammar::isUnquotedKeyCharInt, 1)
@@ -206,7 +211,7 @@ public final class NbtPathPackratGrammar {
         NamedRule<S, ParsedKey> keyRule = dict.put(
                 NBT_PATH_KEY,
                 Term.alternative(
-                        Term.named(snbt.quotedStringRule(), KEY_QUOTED),
+                        Term.named(quotedKeyRule, KEY_QUOTED),
                         Term.named(unquotedKeyRule, KEY_UNQUOTED)
                 ),
                 scope -> {
@@ -299,7 +304,10 @@ public final class NbtPathPackratGrammar {
                         Term.sequence(
                                 StringTerms.character('.'),
                                 Term.cut(),
-                                Term.named(fieldSegRule, NBT_PATH_FIELD_SEG)
+                                Term.alternative(
+                                        Term.named(bracketRule, NBT_PATH_BRACKET),
+                                        Term.named(fieldSegRule, NBT_PATH_FIELD_SEG)
+                                )
                         )
                 ),
                 scope -> {
@@ -355,14 +363,81 @@ public final class NbtPathPackratGrammar {
         return new Grammar<>(dict, top);
     }
 
-    /** Vanilla NBT path unquoted field identifier character class: {@code [^\s"'.,\[\]{}]}. */
+    /** Formats a compound field key for Vanilla {@code NbtPathArgument} syntax. */
+    public static void appendFormattedKey(StringBuilder sb, String key, boolean forceQuoted) {
+        if (!forceQuoted && !key.isEmpty()) {
+            boolean allUnquoted = true;
+            for (int i = 0; i < key.length(); i++) {
+                if (!isUnquotedKeyChar(key.charAt(i))) {
+                    allUnquoted = false;
+                    break;
+                }
+            }
+            if (allUnquoted) {
+                sb.append(key);
+                return;
+            }
+        }
+        sb.append('"');
+        for (int i = 0; i < key.length(); i++) {
+            char c = key.charAt(i);
+            if (c == '\\' || c == '"') {
+                sb.append('\\');
+            }
+            sb.append(c);
+        }
+        sb.append('"');
+    }
+
+    /**
+     * Brigadier-strict quoted key rule matching Vanilla {@code NbtPathArgument} ({@code StringReader.readStringUntil}):
+     * accepts ONLY {@code \\} and {@code \} followed by the opening quote character ({@code \"} or {@code \'}).
+     */
+    private static <S extends TrackedInput> Rule<S, String> nbtPathQuotedStringRule() {
+        return Rule.startingWith(new char[]{'"', '\''}, true, state -> {
+            S input = state.input();
+            if (!input.canRead()) {
+                return null;
+            }
+            char quote = input.peek();
+            if (quote != '"' && quote != '\'') {
+                return null;
+            }
+            int start = input.cursor();
+            input.skip();
+            StringBuilder sb = new StringBuilder();
+            while (input.canRead()) {
+                char c = input.read();
+                if (c == '\\') {
+                    if (!input.canRead()) {
+                        input.setCursor(start);
+                        return null;
+                    }
+                    char esc = input.read();
+                    if (esc == '\\' || esc == quote) {
+                        sb.append(esc);
+                    } else {
+                        input.setCursor(start);
+                        return null;
+                    }
+                } else if (c == quote) {
+                    return sb.toString();
+                } else {
+                    sb.append(c);
+                }
+            }
+            input.setCursor(start);
+            return null;
+        });
+    }
+
+    /** Vanilla NBT path unquoted field identifier character class: {@code [^\s"'.\[\]{}]} (commas allowed). */
     public static boolean isUnquotedKeyChar(char c) {
         return c > ' '
                 && !Character.isWhitespace(c)
                 && c != '"'
                 && c != '\''
                 && c != '.'
-                && c != ','
                 && c != '['
                 && c != ']'
                 && c != '{'

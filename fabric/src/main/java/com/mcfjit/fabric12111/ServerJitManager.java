@@ -197,22 +197,25 @@ public final class ServerJitManager implements AutoCloseable {
     private static final class ResolvedDynamicTarget {
         final ResourceId targetId;
         final long runtimeGenerationId;
-        final TieredCallSiteRuntime.FunctionSlot slot;
+        @Nullable final TieredCallSiteRuntime.FunctionSlot slot;
         final boolean isMacro;
         final List<MacroParamSchema> macroParams;
+        @Nullable final Tier4FusedMacroFunction<CommandSourceStack> fnTier4;
 
         ResolvedDynamicTarget(
                 ResourceId targetId,
                 long runtimeGenerationId,
-                TieredCallSiteRuntime.FunctionSlot slot,
+                @Nullable TieredCallSiteRuntime.FunctionSlot slot,
                 boolean isMacro,
-                List<MacroParamSchema> macroParams
+                List<MacroParamSchema> macroParams,
+                @Nullable Tier4FusedMacroFunction<CommandSourceStack> fnTier4
         ) {
             this.targetId = targetId;
             this.runtimeGenerationId = runtimeGenerationId;
             this.slot = slot;
             this.isMacro = isMacro;
             this.macroParams = macroParams;
+            this.fnTier4 = fnTier4;
         }
     }
 
@@ -482,6 +485,8 @@ public final class ServerJitManager implements AutoCloseable {
                 this::tier0FallbackInvoke,
                 listener
         );
+        this.runtime.setMacroCallInterceptor((fnId, st, lvl, exec, x, y, z, yaw, pitch, flags, args) ->
+                tryExecuteWholeFunctionTier4(fnId, null, args, st, lvl, exec, x, y, z, yaw, pitch, flags, null));
         BY_RUNTIME.put(this.runtime, this);
     }
 
@@ -661,6 +666,13 @@ public final class ServerJitManager implements AutoCloseable {
         if (cached != null) {
             return cached.orElse(null);
         }
+        CommandDispatcher<CommandSourceStack> dispatcher = server != null && server.getCommands() != null
+                ? server.getCommands().getDispatcher() : null;
+        if (dispatcher == null) {
+            return null;
+        }
+        BrigadierIncrementalMacroEngine<CommandSourceStack> engine =
+                caches.getOrCreatePackratEngine(dispatcher, new Mc121ArgUnpacker());
         Optional<Tier4FusedMacroFunction<CommandSourceStack>> built = caches.packratTier4Functions.computeIfAbsent(fnId, id -> {
             ServerGeneration gen = this.activeGeneration;
             if (gen == null || gen.library == null || server == null) {
@@ -670,14 +682,7 @@ public final class ServerJitManager implements AutoCloseable {
             if (optFn.isEmpty() || !(optFn.get() instanceof MacroFunction<CommandSourceStack> mf)) {
                 return Optional.empty();
             }
-            CommandDispatcher<CommandSourceStack> dispatcher = server.getCommands() != null
-                    ? server.getCommands().getDispatcher() : null;
-            if (dispatcher == null) {
-                return Optional.empty();
-            }
             try {
-                BrigadierIncrementalMacroEngine<CommandSourceStack> engine =
-                        caches.getOrCreatePackratEngine(dispatcher, new Mc121ArgUnpacker());
                 BrigadierToIrLifter.LiftOptions liftOpts = new BrigadierToIrLifter.LiftOptions(
                         snapshotObjectiveKinds(), this::resolvePredicate, JsonPredicateLowerer.DEFAULT);
                 return Optional.ofNullable(Mc121FunctionLifter.buildTier4FusedMacroFunction(
@@ -1219,6 +1224,66 @@ public final class ServerJitManager implements AutoCloseable {
     }
 
     /**
+     * Unified whole-function atomic Tier-4 macro dispatch (B3 + B4):
+     * <ol>
+     *   <li>Hot hit: invokes the compiled single-class {@link Tier4FusedMacroFunction} lock-free.</li>
+     *   <li>Warmup discovery: parses ALL lines ONCE via {@link Tier4FusedMacroFunction#instantiateAndLearnFromRawArgs}
+     *       and executes the learned {@code ContextChain}s directly via Battle C2 (ZERO duplicate parse,
+     *       ZERO throwaway per-line {@link Tier4FusedMacroLine} HiddenClasses!).</li>
+     *   <li>Discovery ended (megamorphic/declined): releases Packrat fallback {@code MemoTable}s and
+     *       returns {@code null} so the caller falls through cleanly to Tier-1 / bimodal fallback.</li>
+     * </ol>
+     */
+    @Nullable
+    private ExecOutcome tryExecuteWholeFunctionTier4(
+            ResourceId fnId,
+            @Nullable Tier4FusedMacroFunction<CommandSourceStack> preResolvedFnTier4,
+            Object[] boundArgs,
+            JitExecState state,
+            ServerLevel level,
+            Entity executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            @Nullable CommandSourceStack fallbackPermSource
+    ) {
+        if (boundArgs == null || state == null || level == null) {
+            return null;
+        }
+        Tier4FusedMacroFunction<CommandSourceStack> fnTier4 =
+                preResolvedFnTier4 != null ? preResolvedFnTier4 : getOrCreateTier4MacroFunction(fnId);
+        if (fnTier4 == null) {
+            return null;
+        }
+        CommandSourceStack effPermSource =
+                CommandDispatchRuntimeOps.resolveEffectiveCommandParseSource(state, server);
+        CommandSourceStack tier4Source = effPermSource != null ? effPermSource : fallbackPermSource;
+        if (tier4Source == null && state.baseSource instanceof CommandSourceStack base) {
+            tier4Source = base;
+        }
+        if (tier4Source == null) {
+            return null;
+        }
+        if (fnTier4.tryExecuteFused(
+                tier4Source, boundArgs, state, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
+            recordPackratTier4Hit();
+            return ExecOutcome.EXECUTED_OK;
+        }
+        if (fnTier4.needsDiscovery(tier4Source)) {
+            Tier4FusedMacroFunction.AtomicEvalResult<CommandSourceStack> res =
+                    fnTier4.instantiateAndLearnFromRawArgs(tier4Source, boundArgs);
+            if (res.succeeded()) {
+                CommandDispatchRuntimeOps.executeLearnedTier4Chains(
+                        state, level, executor, x, y, z, yaw, pitch, ctxFlags, res.chains());
+                return ExecOutcome.EXECUTED_OK;
+            }
+            return ExecOutcome.PRE_EXEC_FALLBACK;
+        }
+        fnTier4.releaseFallbackState(tier4Source);
+        return null;
+    }
+
+    /**
      * Executes a {@link PreparedCall} queued by {@code MixinFunctionCommand}, aligning entry quota
      * with Vanilla {@code CallFunction.execute}'s {@code incrementCost()} when {@code deductEntryQuota} is true.
      */
@@ -1296,32 +1361,17 @@ public final class ServerJitManager implements AutoCloseable {
                         return ExecOutcome.PRE_EXEC_FALLBACK;
                     }
                 }
-                // Wave R4 Whole-Function Atomic Tier-4 Fast Path: validates ALL dynamic lines in Phase 1
-                // before executing line 1 and runs all static + dynamic lines in ONE single-class HiddenClass!
+                // Wave R4 Whole-Function Atomic Tier-4 Fast Path (B3 + B4): single-parse atomic warmup
+                // & single-class unboxed hot execution with ZERO throwaway per-line Tier-4 compilations!
                 if (args != null) {
-                    Tier4FusedMacroFunction<CommandSourceStack> fnTier4 = getOrCreateTier4MacroFunction(fnId);
-                    if (fnTier4 != null) {
-                        CommandSourceStack effPermSource =
-                                CommandDispatchRuntimeOps.resolveEffectiveCommandParseSource(state, server);
-                        CommandSourceStack tier4Source = effPermSource != null ? effPermSource : source;
-                        if (fnTier4.tryExecuteFused(
-                                tier4Source, args, state, level, executor,
-                                pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags)) {
-                            recordPackratTier4Hit();
-                            outcome = ExecOutcome.EXECUTED_OK;
-                        } else {
-                            if (fnTier4.needsDiscovery(tier4Source)) {
-                                fnTier4.observeAndLearnFromRawArgs(tier4Source, args);
-                            }
-                            outcome = runtime.tryExecuteMacroPrevalidated(
+                    ExecOutcome tier4Out = tryExecuteWholeFunctionTier4(
+                            fnId, null, args, state, level, executor,
+                            pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, source);
+                    outcome = tier4Out != null
+                            ? tier4Out
+                            : runtime.tryExecuteMacroPrevalidated(
                                     fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags,
                                     args, expectedParams);
-                        }
-                    } else {
-                        outcome = runtime.tryExecuteMacroPrevalidated(
-                                fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags,
-                                args, expectedParams);
-                    }
                 } else {
                     outcome = runtime.tryExecuteMacro(
                             fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, null);
@@ -1406,16 +1456,19 @@ public final class ServerJitManager implements AutoCloseable {
 
         Object[] boundArgs = null;
         List<MacroParamSchema> boundParams = null;
-        if (isMacroTarget && tier != TieredCallSiteRuntime.Tier.TIER_0_FALLBACK) {
-            List<MacroParamSchema> params = runtime.compiledMacroParams(fnId);
-            if (params == null) {
+        if (isMacroTarget) {
+            List<MacroParamSchema> params = (tier != TieredCallSiteRuntime.Tier.TIER_0_FALLBACK)
+                    ? runtime.compiledMacroParams(fnId)
+                    : macroParamsFor(fnId);
+            if (params != null) {
+                boundArgs = bindCompoundToMacroArgsStrict(params, macroArgsTag);
+                if (boundArgs == null) {
+                    return ExecOutcome.PRE_EXEC_FALLBACK;
+                }
+                boundParams = params;
+            } else if (tier != TieredCallSiteRuntime.Tier.TIER_0_FALLBACK) {
                 return ExecOutcome.PRE_EXEC_FALLBACK;
             }
-            boundArgs = bindCompoundToMacroArgsStrict(params, macroArgsTag);
-            if (boundArgs == null) {
-                return ExecOutcome.PRE_EXEC_FALLBACK;
-            }
-            boundParams = params;
         }
 
         if (state.remainingQuota <= 0) {
@@ -1429,52 +1482,66 @@ public final class ServerJitManager implements AutoCloseable {
         state.returnSuccess = false;
         state.returnValue = 0;
 
-        ExecOutcome outcome;
+        ExecOutcome outcome = null;
         if (isMacroTarget) {
-            // If cold macro hasn't had schemas lifted yet, validate after compileNow or let Tier-0 run during warmup
-            if (tier == TieredCallSiteRuntime.Tier.TIER_0_FALLBACK) {
-                var counter = macroCmdWarmup.computeIfAbsent(fnId, k -> new AtomicInteger(0));
-                if (counter.incrementAndGet() < T1_THRESHOLD) {
-                    restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
-                    return ExecOutcome.PRE_EXEC_FALLBACK;
-                }
-                ServerGeneration gen = this.activeGeneration;
-                var mcId = caches.toMcId(fnId);
-                CommandFunction<CommandSourceStack> mcFn =
-                        gen.library != null ? gen.library.getFunction(mcId).orElse(null) : null;
-                int estOps = Mc121FunctionLifter.estimateClosureCompileCost(mcFn, gen.rawSources.get(mcId));
-                if (estOps > runtime.asyncCompileOpThreshold()) {
-                    runtime.requestAsyncCompile(fnId, true);
-                    restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
-                    return ExecOutcome.PRE_EXEC_FALLBACK;
-                }
+            // B3 + B4: Try whole-function atomic Tier-4 FIRST (handles both single-parse warmup and
+            // fused hot execution without compiling throwaway Tier-1 or per-line Tier-4 HiddenClasses!)
+            if (boundArgs != null) {
+                state.callDepth++;
                 try {
-                    runtime.compileNow(fnId, true);
-                } catch (IllegalStateException ex) {
-                    restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
-                    return ExecOutcome.PRE_EXEC_FALLBACK;
+                    outcome = tryExecuteWholeFunctionTier4(
+                            fnId, null, boundArgs, state, level, executor,
+                            x, y, z, yaw, pitch, ctxFlags, null);
+                } finally {
+                    state.callDepth--;
                 }
-                List<MacroParamSchema> params = runtime.compiledMacroParams(fnId);
-                if (params == null) {
-                    restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
-                    return ExecOutcome.PRE_EXEC_FALLBACK;
-                }
-                boundArgs = bindCompoundToMacroArgsStrict(params, macroArgsTag);
-                if (boundArgs == null) {
-                    restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
-                    return ExecOutcome.PRE_EXEC_FALLBACK;
-                }
-                boundParams = params;
             }
-            state.callDepth++;
-            try {
-                outcome = boundArgs != null
-                        ? runtime.tryExecuteMacroPrevalidated(
-                                fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, boundArgs, boundParams)
-                        : runtime.tryExecuteMacro(
-                                fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, null);
-            } finally {
-                state.callDepth--;
+            if (outcome == null) {
+                // Whole-function Tier-4 declined/megamorphic/no dynamic lines -> Tier-1 fallback
+                if (tier == TieredCallSiteRuntime.Tier.TIER_0_FALLBACK) {
+                    var counter = macroCmdWarmup.computeIfAbsent(fnId, k -> new AtomicInteger(0));
+                    if (counter.incrementAndGet() < T1_THRESHOLD) {
+                        restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
+                        return ExecOutcome.PRE_EXEC_FALLBACK;
+                    }
+                    ServerGeneration gen = this.activeGeneration;
+                    var mcId = caches.toMcId(fnId);
+                    CommandFunction<CommandSourceStack> mcFn =
+                            gen.library != null ? gen.library.getFunction(mcId).orElse(null) : null;
+                    int estOps = Mc121FunctionLifter.estimateClosureCompileCost(mcFn, gen.rawSources.get(mcId));
+                    if (estOps > runtime.asyncCompileOpThreshold()) {
+                        runtime.requestAsyncCompile(fnId, true);
+                        restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
+                        return ExecOutcome.PRE_EXEC_FALLBACK;
+                    }
+                    try {
+                        runtime.compileNow(fnId, true);
+                    } catch (IllegalStateException ex) {
+                        restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
+                        return ExecOutcome.PRE_EXEC_FALLBACK;
+                    }
+                    List<MacroParamSchema> params = runtime.compiledMacroParams(fnId);
+                    if (params == null) {
+                        restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
+                        return ExecOutcome.PRE_EXEC_FALLBACK;
+                    }
+                    boundArgs = bindCompoundToMacroArgsStrict(params, macroArgsTag);
+                    if (boundArgs == null) {
+                        restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
+                        return ExecOutcome.PRE_EXEC_FALLBACK;
+                    }
+                    boundParams = params;
+                }
+                state.callDepth++;
+                try {
+                    outcome = boundArgs != null
+                            ? runtime.tryExecuteMacroPrevalidated(
+                                    fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, boundArgs, boundParams)
+                            : runtime.tryExecuteMacro(
+                                    fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, null);
+                } finally {
+                    state.callDepth--;
+                }
             }
         } else {
             state.callDepth++;
@@ -1557,7 +1624,7 @@ public final class ServerJitManager implements AutoCloseable {
 
         if (cached != null
                 && cached.runtimeGenerationId == curGen
-                && cached.slot != null
+                && (cached.slot != null || cached.fnTier4 != null)
                 && (!cached.isMacro || hasArgs)) {
             Object[] boundArgs = null;
             if (cached.isMacro) {
@@ -1576,13 +1643,20 @@ public final class ServerJitManager implements AutoCloseable {
             state.returnSuccess = false;
             state.returnValue = 0;
 
-            ExecOutcome fastOutcome;
+            ExecOutcome fastOutcome = null;
             state.callDepth++;
             try {
-                fastOutcome = runtime.tryExecuteCompiledSlot(
-                        cached.slot, state, level, executor,
-                        x, y, z, yaw, pitch, ctxFlags, boundArgs,
-                        cached.isMacro ? cached.macroParams : null, cached.runtimeGenerationId);
+                if (cached.isMacro && cached.fnTier4 != null) {
+                    fastOutcome = tryExecuteWholeFunctionTier4(
+                            cached.targetId, cached.fnTier4, boundArgs, state, level, executor,
+                            x, y, z, yaw, pitch, ctxFlags, null);
+                }
+                if (fastOutcome == null && cached.slot != null) {
+                    fastOutcome = runtime.tryExecuteCompiledSlot(
+                            cached.slot, state, level, executor,
+                            x, y, z, yaw, pitch, ctxFlags, boundArgs,
+                            cached.isMacro ? cached.macroParams : null, cached.runtimeGenerationId);
+                }
             } finally {
                 state.callDepth--;
             }
@@ -1605,6 +1679,9 @@ public final class ServerJitManager implements AutoCloseable {
                 return ExecOutcome.MID_EXEC_FAILED;
             }
             restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
+            if (fastOutcome == ExecOutcome.PRE_EXEC_FALLBACK) {
+                return ExecOutcome.PRE_EXEC_FALLBACK;
+            }
         }
 
         // Cold / warming-up / reloaded / deopted path
@@ -1618,13 +1695,19 @@ public final class ServerJitManager implements AutoCloseable {
         if (outcome == ExecOutcome.EXECUTED_OK && this.activeGeneration == gen) {
             long postGen = runtime.reloadGeneration();
             TieredCallSiteRuntime.FunctionSlot slot = hasArgs ? runtime.getCompiledSlot(targetId, true) : null;
-            boolean isMacro = slot != null;
-            if (slot == null) {
+            Tier4FusedMacroFunction<CommandSourceStack> fnTier4 = hasArgs ? getOrCreateTier4MacroFunction(targetId) : null;
+            boolean isMacro = slot != null || fnTier4 != null;
+            if (!isMacro) {
                 slot = runtime.getCompiledSlot(targetId, false);
             }
-            if (slot != null) {
-                List<MacroParamSchema> params = isMacro ? slot.macroParams() : List.of();
-                gen.dynamicTargets.put(targetIdStr, new ResolvedDynamicTarget(targetId, postGen, slot, isMacro, params));
+            if (slot != null || fnTier4 != null) {
+                List<MacroParamSchema> params = isMacro
+                        ? (slot != null ? slot.macroParams() : macroParamsFor(targetId))
+                        : List.of();
+                if (!isMacro || params != null) {
+                    gen.dynamicTargets.put(targetIdStr,
+                            new ResolvedDynamicTarget(targetId, postGen, slot, isMacro, params, fnTier4));
+                }
             }
         }
         return outcome;

@@ -18,6 +18,7 @@ import com.mcfjit.runtime.ExecOutcome;
 import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
 import com.mojang.brigadier.Command;
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.StringReader;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.context.ContextChain;
 import com.mojang.brigadier.context.ParsedCommandNode;
@@ -38,6 +39,9 @@ import net.minecraft.world.flag.FeatureFlags;
 //import net.minecraft.commands.Commands;
 //? }
 import net.minecraft.commands.arguments.EntityAnchorArgument;
+import net.minecraft.commands.arguments.coordinates.LocalCoordinates;
+import net.minecraft.commands.arguments.selector.EntitySelector;
+import net.minecraft.commands.arguments.selector.EntitySelectorParser;
 import net.minecraft.commands.execution.CommandQueueEntry;
 import net.minecraft.commands.execution.CustomCommandExecutor;
 import net.minecraft.commands.execution.EntryAction;
@@ -837,8 +841,10 @@ public final class CommandDispatchRuntimeOps {
         Mc26ArgUnpacker unpacker = mgr != null ? mgr.activeArgUnpacker() : Mc26ArgUnpacker.forLevel(execLevel);
         Entity exec = (Entity) state.matExecutor;
         CommandSourceStack css = getOrMaterializeDirectCss(state, execLevel, exec);
-        Object parseSource = toParseSource(mgr, execLevel, css);
-        if (parseSource == null) {
+        MinecraftServer srv = execLevel != null ? execLevel.getServer() : css.getServer();
+        CommandSourceStack permSrc = resolveEffectiveCommandParseSource(state, srv, css);
+        Object parseSource = toParseSource(mgr, execLevel, permSrc != null ? permSrc : css);
+        if (parseSource == null || !lba.blueprint.canUseAllNodes(parseSource)) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return;
@@ -1201,13 +1207,7 @@ public final class CommandDispatchRuntimeOps {
 
     // ---- Phase 2 Domain 1: Value-Oriented Dynamic Function Micro-Ops ----
 
-    record ResolvedFunctionTarget(
-            ResourceId id,
-            String rawId,
-            boolean isTag,
-            @Nullable CommandFunction<CommandSourceStack> fnOrNull,
-            @Nullable List<CommandFunction<CommandSourceStack>> tagFnsOrNull
-    ) {}
+    record ResolvedFunctionTarget(ResourceId id, String rawId, boolean isTag) {}
 
     public static Object resolveFunctionTarget(ServerLevel level, Object targetObj) {
         if (level == null || targetObj == null) {
@@ -1221,62 +1221,23 @@ public final class CommandDispatchRuntimeOps {
             return null;
         }
         ResourceId rid = ref.id();
-        String rawId = rid.toString();
-        boolean isTag = ref.isTag();
-        CommandFunction<CommandSourceStack> fn = null;
-        List<CommandFunction<CommandSourceStack>> tagFns = null;
-        ServerJitManager mgr = ServerJitManager.resolveFromState(null, level);
-        ServerFunctionLibrary lib = mgr != null ? mgr.activeLibrary() : null;
-        var mcId = ServerRuntimeCaches.forLevel(level).toMcId(rid);
-        if (lib != null) {
-            if (isTag) {
-                //? if >=26.4 {
-                Collection<CommandFunction<CommandSourceStack>> col = lib.getTag(mcId).orElse(List.of());
-                //? } else {
-                //Collection<CommandFunction<CommandSourceStack>> col = lib.getTag(mcId);
-                //? }
-                tagFns = col.isEmpty() ? List.of() : List.copyOf(col);
-            } else {
-                fn = lib.getFunction(mcId).orElse(null);
-            }
-        } else {
-            MinecraftServer server = level.getServer();
-            if (server != null && server.getFunctions() != null) {
-                if (isTag) {
-                    //? if >=26.4 {
-                    Collection<CommandFunction<CommandSourceStack>> col = server.getFunctions().getTag(mcId).orElse(List.of());
-                    //? } else {
-                    //Collection<CommandFunction<CommandSourceStack>> col = server.getFunctions().getTag(mcId);
-                    //? }
-                    tagFns = col.isEmpty() ? List.of() : List.copyOf(col);
-                } else {
-                    fn = server.getFunctions().get(mcId).orElse(null);
-                }
-            }
-        }
-        return new ResolvedFunctionTarget(rid, rawId, isTag, fn, tagFns);
+        return new ResolvedFunctionTarget(rid, rid.toString(), ref.isTag());
     }
 
     public static void invokeResolvedFunction(
             JitExecState state,
             ServerLevel level,
             Object resolvedFnObj,
-            Object macroCompoundObj
+            Object macroCompoundObj,
+            boolean hasMacroArgs
     ) {
         if (!(resolvedFnObj instanceof ResolvedFunctionTarget rt)) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return;
         }
-        ServerLevel execLevel = resolveMaterializedLevel(state, level);
-        ServerJitManager mgr = ServerJitManager.resolveFromState(state, execLevel);
-        if (mgr == null) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
-        }
         CompoundTag argTag = null;
-        if (macroCompoundObj != null) {
+        if (hasMacroArgs) {
             if (macroCompoundObj instanceof CompoundTag ct) {
                 argTag = ct;
             } else if (macroCompoundObj instanceof NbtValue.NbtCompound nc) {
@@ -1294,29 +1255,206 @@ public final class CommandDispatchRuntimeOps {
                 return;
             }
         }
+        dispatchResolvedFunction(state, resolveMaterializedLevel(state, level), rt, argTag);
+    }
 
+    public static void invokeResolvedFunctionWithData(
+            JitExecState state,
+            ServerLevel level,
+            Object resolvedFnObj,
+            int srcKind,
+            Object srcTarget,
+            Object compiledPathObj
+    ) {
+        if (!(resolvedFnObj instanceof ResolvedFunctionTarget rt)) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        ServerLevel execLevel = resolveMaterializedLevel(state, level);
+        if (execLevel == null || execLevel.getServer() == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        CompiledPath path = compiledPathObj instanceof CompiledPath cp ? cp : CompiledPath.ROOT;
+        CompoundTag argTag = null;
+        if (srcKind == 0) {
+            Object rootObj = NbtRuntimeOps.getStorageRoot(execLevel, srcTarget);
+            if (!(rootObj instanceof CompoundTag root)) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            Tag raw = path.isEmpty() ? root : NbtRuntimeOps.readMcTagPath(execLevel, root, path);
+            if (!(raw instanceof CompoundTag cmp)) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            argTag = cmp;
+        } else if (srcKind == 1) {
+            Entity ent = resolveSingleEntityForMacroData(
+                    state, execLevel, (Entity) state.matExecutor,
+                    state.matX, state.matY, state.matZ, srcTarget);
+            if (ent == null) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            CompoundTag saved = NbtRuntimeOps.saveEntityForCompiledPath(ent, path);
+            Tag raw = path.isEmpty() ? saved : NbtRuntimeOps.readMcTagPath(execLevel, saved, path);
+            if (!(raw instanceof CompoundTag cmp)) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            argTag = cmp;
+        } else if (srcKind == 2) {
+            BlockPos pos = resolveBlockPosForMacroData(state, execLevel, srcTarget);
+            if (pos == null || !BlockRuntimeOps.isPosLoaded(execLevel, pos)) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            BlockEntity be = execLevel.getBlockEntity(pos);
+            if (be == null) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            CompoundTag full = be.saveWithFullMetadata(execLevel.registryAccess());
+            Tag raw = path.isEmpty() ? full : NbtRuntimeOps.readMcTagPath(execLevel, full, path);
+            if (!(raw instanceof CompoundTag cmp)) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            argTag = cmp;
+        } else {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        dispatchResolvedFunction(state, execLevel, rt, argTag);
+    }
+
+    @Nullable
+    private static Entity resolveSingleEntityForMacroData(
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z, Object targetObj
+    ) {
+        if (targetObj == null) return null;
+        if (targetObj instanceof Entity e) return e;
+        if (targetObj instanceof EntityRef || targetObj instanceof SelectorRuntimeOps.LinkedSingleSelectorRef) {
+            return SelectorRuntimeOps.resolveEntityRefObj(targetObj, level, exec, x, y, z, null, List.of());
+        }
+        if (targetObj instanceof SelectorPlan plan) {
+            List<Entity> found = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, plan, true);
+            return found.size() == 1 ? found.get(0) : null;
+        }
+        if (targetObj instanceof EntitySelector es) {
+            try {
+                CommandSourceStack css = deriveSourceFromBase(
+                        state, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
+                return es.findSingleEntity(css);
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+        if (targetObj instanceof String s) {
+            if (s.startsWith("@")) {
+                if (!EntityRuntimeOps.allowsSelectors(state, level)) return null;
+                if ("@s".equals(s)) return exec;
+                try {
+                    StringReader reader = new StringReader(s);
+                    EntitySelector es = new EntitySelectorParser(reader, true).parse();
+                    if (reader.canRead()) return null;
+                    CommandSourceStack css = deriveSourceFromBase(
+                            state, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
+                    return es.findSingleEntity(css);
+                } catch (Exception ignored) {
+                    return null;
+                }
+            }
+            Entity found = level.getServer() != null
+                    ? level.getServer().getPlayerList().getPlayerByName(s) : null;
+            if (found == null) {
+                found = EntityRuntimeOps.findEntityByUuidAcrossLevels(level, s);
+            }
+            return found;
+        }
+        return null;
+    }
+
+    @Nullable
+    private static BlockPos resolveBlockPosForMacroData(JitExecState state, ServerLevel execLevel, Object srcTarget) {
+        if (srcTarget instanceof CoordExpr bp) {
+            if (bp.x().kind() == CoordExpr.CoordKind.LOCAL) {
+                CommandSourceStack css = getOrMaterializeDirectCss(state, execLevel, (Entity) state.matExecutor);
+                //? if >=26.4 {
+                Vec3 v = new LocalCoordinates.XYZ(bp.x().value(), bp.y().value(), bp.z().value()).getPosition(css);
+                //? } else {
+                //Vec3 v = new LocalCoordinates(bp.x().value(), bp.y().value(), bp.z().value()).getPosition(css);
+                //? }
+                return BlockPos.containing(v.x, v.y, v.z);
+            }
+            double bx = bp.x().kind() == CoordExpr.CoordKind.RELATIVE ? state.matX + bp.x().value() : bp.x().value();
+            double by = bp.y().kind() == CoordExpr.CoordKind.RELATIVE ? state.matY + bp.y().value() : bp.y().value();
+            double bz = bp.z().kind() == CoordExpr.CoordKind.RELATIVE ? state.matZ + bp.z().value() : bp.z().value();
+            return BlockPos.containing(bx, by, bz);
+        }
+        if (srcTarget instanceof double[] arr && arr.length >= 3) {
+            return BlockPos.containing(arr[0], arr[1], arr[2]);
+        }
+        return null;
+    }
+
+    private static void dispatchResolvedFunction(
+            JitExecState state,
+            ServerLevel execLevel,
+            ResolvedFunctionTarget rt,
+            @Nullable CompoundTag argTag
+    ) {
+        ServerJitManager mgr = ServerJitManager.resolveFromState(state, execLevel);
+        if (mgr == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
         Entity exec = (Entity) state.matExecutor;
+        boolean savedHasRet = state.hasReturned;
+        boolean savedRetSucc = state.returnSuccess;
+        int savedRetVal = state.returnValue;
         state.hasReturned = false;
         state.returnSuccess = false;
         state.returnValue = 0;
-        if (rt.isTag()) {
-            mgr.invokeTagWithMacroArgs(rt.id(), state, execLevel, exec,
-                    state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
-                    state.matAnchor, argTag);
-            mgr.recordMacroTemplateFastDispatch();
-        } else {
-            ExecOutcome outcome = mgr.tryInvokeDynamicFunction(rt.rawId(), state, execLevel, exec,
-                    state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
-                    state.matAnchor, argTag);
-            if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
-                mgr.runVanillaSubFunction(rt.id(), state, execLevel, exec,
+        try {
+            if (rt.isTag()) {
+                mgr.invokeTagWithMacroArgs(rt.id(), state, execLevel, exec,
                         state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
                         state.matAnchor, argTag);
-            } else {
                 mgr.recordMacroTemplateFastDispatch();
+            } else {
+                ExecOutcome outcome = mgr.tryInvokeDynamicFunction(rt.rawId(), state, execLevel, exec,
+                        state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
+                        state.matAnchor, argTag);
+                if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
+                    mgr.runVanillaSubFunction(rt.id(), state, execLevel, exec,
+                            state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
+                            state.matAnchor, argTag);
+                    boolean didRet = state.hasReturned;
+                    state.lastSuccess = didRet && state.returnSuccess;
+                    state.lastResult = didRet ? state.returnValue : 0;
+                } else {
+                    mgr.recordMacroTemplateFastDispatch();
+                }
             }
+            state.invalidateBlockCache();
+        } finally {
+            state.hasReturned = savedHasRet;
+            state.returnSuccess = savedRetSucc;
+            state.returnValue = savedRetVal;
         }
-        state.invalidateBlockCache();
     }
 
     public static boolean evalDynamicFunctionPredicate(
@@ -1757,10 +1895,10 @@ public final class CommandDispatchRuntimeOps {
             final String finalNormalized = normalized;
             tier4Line = caches.packratTier4Lines.get(lineKey);
             if (tier4Line == null) {
+                BrigadierIncrementalMacroEngine<Object> engine =
+                        caches.getOrCreatePackratEngine(dispatcher, unpacker);
                 tier4Line = caches.packratTier4Lines.computeIfAbsent(lineKey, cacheKey -> {
                     try {
-                        BrigadierIncrementalMacroEngine<Object> engine =
-                                caches.getOrCreatePackratEngine(dispatcher, unpacker);
                         BrigadierToIrLifter.LiftOptions liftOpts = mgr != null
                                 ? new BrigadierToIrLifter.LiftOptions(
                                         mgr.snapshotObjectiveKinds(),
@@ -1810,6 +1948,13 @@ public final class CommandDispatchRuntimeOps {
                 return true;
             }
 
+            // A4 Bimodal Direct Fallback: once discovery ends, drop Tier-2 Packrat and release MemoTable
+            // so misses fall straight through to StringTemplate -> Vanilla parse -> Battle C2!
+            if (!tier4Line.needsDiscovery(parseSource)) {
+                tier4Line.releaseFallbackState(parseSource);
+                return false;
+            }
+
             // Tier 2 / 1 / 0: Single-parse Zero-Alloc Frontier Packrat + Tier-4 shape learning
             MacroParamMapView argMap = new MacroParamMapView(safeFnParams, macroArgs);
             BrigadierIncrementalMacroEngine.LineEvalResult<Object> res =
@@ -1827,6 +1972,67 @@ public final class CommandDispatchRuntimeOps {
             }
         }
         return false;
+    }
+
+    /**
+     * Executes the already-parsed {@link ContextChain}s returned by
+     * {@link com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction#instantiateAndLearnFromRawArgs}
+     * directly via Battle C2 direct-leaf + shared {@link ExecutionContext}, avoiding duplicate
+     * warmup parsing and eliminating throwaway per-line {@link Tier4FusedMacroLine} compilations.
+     */
+    @SuppressWarnings("unchecked")
+    static void executeLearnedTier4Chains(
+            JitExecState state,
+            ServerLevel level,
+            @Nullable Entity exec,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            List<ContextChain<Object>> chains
+    ) {
+        Object savedMatLevel = state.matLevel;
+        Object savedMatExec = state.matExecutor;
+        double savedMatX = state.matX;
+        double savedMatY = state.matY;
+        double savedMatZ = state.matZ;
+        float savedMatYaw = state.matYaw;
+        float savedMatPitch = state.matPitch;
+        int savedMatAnchor = state.matAnchor;
+        boolean savedStrictQuota = state.strictQuota;
+        state.strictQuota = false;
+        try {
+            for (int i = 0, n = chains.size(); i < n; i++) {
+                if (state.hasReturned || state.remainingQuota <= 0) {
+                    break;
+                }
+                state.matLevel = level;
+                state.matExecutor = exec;
+                state.matX = x;
+                state.matY = y;
+                state.matZ = z;
+                state.matYaw = yaw;
+                state.matPitch = pitch;
+                state.matAnchor = ctxFlags;
+                ContextChain<CommandSourceStack> chain =
+                        (ContextChain<CommandSourceStack>) (ContextChain<?>) chains.get(i);
+                String rawInput = chain.getTopContext() != null && chain.getTopContext().getInput() != null
+                        ? trimOptionalPrefix(chain.getTopContext().getInput().trim())
+                        : "";
+                executeInstantiatedChain(state, level, rawInput, chain);
+            }
+        } finally {
+            state.matLevel = savedMatLevel;
+            state.matExecutor = savedMatExec;
+            state.matX = savedMatX;
+            state.matY = savedMatY;
+            state.matZ = savedMatZ;
+            state.matYaw = savedMatYaw;
+            state.matPitch = savedMatPitch;
+            state.matAnchor = savedMatAnchor;
+            state.strictQuota = savedStrictQuota;
+            state.invalidateCssCache();
+            state.invalidateBlockCache();
+        }
     }
 
     // =========================================================================

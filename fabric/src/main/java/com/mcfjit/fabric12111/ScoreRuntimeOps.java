@@ -1,8 +1,8 @@
 package com.mcfjit.fabric12111;
 
+import com.mcfjit.fabric12111.mixin.AccessorScoreHolderSelectorResult;
 import com.mcfjit.ir.model.CompareOp;
 import com.mcfjit.ir.model.DoubleRange;
-import com.mcfjit.ir.model.DynamicSelectorSpec;
 import com.mcfjit.ir.model.Expr;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.model.ScoreArithKind;
@@ -31,6 +31,7 @@ import net.minecraft.world.scores.ScoreAccess;
 import net.minecraft.world.scores.ScoreHolder;
 import net.minecraft.world.scores.criteria.ObjectiveCriteria;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -1161,6 +1162,36 @@ public final class ScoreRuntimeOps {
 
     // === PHASE 2 DOMAIN 1: VALUE-ORIENTED SSA MICRO-OPS ===
 
+    /** Wrapper preserving multi-target / wildcard semantics even when only 1 holder currently exists. */
+    private record MultiScoreHolders(List<ScoreHolder> holders) {}
+
+    private static final Field F_SELECTOR_RESULT_SELECTOR = findSelectorResultField();
+
+    private static Field findSelectorResultField() {
+        try {
+            Field f = ScoreHolderArgument.SelectorResult.class.getDeclaredField("selector");
+            f.setAccessible(true);
+            return f;
+        } catch (ReflectiveOperationException ignored) {
+            return null;
+        }
+    }
+
+    private static boolean isMultiSelectorResult(ScoreHolderArgument.Result shr) {
+        if ((Object) shr instanceof AccessorScoreHolderSelectorResult acc) {
+            EntitySelector es = acc.mcfjit$getSelector();
+            return es != null && es.getMaxResults() > 1;
+        }
+        if (shr instanceof ScoreHolderArgument.SelectorResult sr && F_SELECTOR_RESULT_SELECTOR != null) {
+            try {
+                Object s = F_SELECTOR_RESULT_SELECTOR.get(sr);
+                return s instanceof EntitySelector es && es.getMaxResults() > 1;
+            } catch (ReflectiveOperationException ignored) {
+            }
+        }
+        return false;
+    }
+
     public static Object resolveObjective(ServerLevel level, String objName) {
         if (level == null || objName == null || objName.isEmpty()) return null;
         for (int i = 0, n = objName.length(); i < n; i++) {
@@ -1170,6 +1201,7 @@ public final class ScoreRuntimeOps {
     }
 
     public static Object resolveScoreHolder(
+            JitExecState state,
             ServerLevel level,
             Entity exec,
             double x, double y, double z,
@@ -1179,21 +1211,30 @@ public final class ScoreRuntimeOps {
         if (rawHolderObj instanceof ScoreHolder sh) {
             return sh;
         }
+        if (rawHolderObj instanceof MultiScoreHolders mh) {
+            return mh.holders().isEmpty() ? null : mh;
+        }
         if (rawHolderObj instanceof Collection<?> col) {
-            return col.isEmpty() ? null : col;
+            if (col.isEmpty()) return null;
+            List<ScoreHolder> out = new ArrayList<>(col.size());
+            for (Object o : col) {
+                if (o instanceof ScoreHolder sh) out.add(sh);
+            }
+            return out.isEmpty() ? null : new MultiScoreHolders(out);
         }
         ServerScoreboard sb = level.getScoreboard();
         ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
         if (rawHolderObj instanceof SelectorRuntimeOps.LinkedSelectedScoreHolder linked) {
             List<Entity> ents = SelectorRuntimeOps.selectEntitiesCompiled(level, exec, x, y, z, linked.compiled(), true);
             if (ents.isEmpty()) return null;
-            return ents.size() == 1 ? ents.get(0) : new ArrayList<ScoreHolder>(ents);
+            return (linked.compiled().plan.isSingleEntity() && ents.size() == 1)
+                    ? ents.get(0) : new MultiScoreHolders(new ArrayList<>(ents));
         }
         if (rawHolderObj instanceof com.mcfjit.ir.model.ScoreHolder irHolder) {
             if (irHolder instanceof com.mcfjit.ir.model.ScoreHolder.Named n) {
                 if ("*".equals(n.name())) {
                     Collection<ScoreHolder> tracked = sb.getTrackedPlayers();
-                    return tracked.isEmpty() ? null : new ArrayList<>(tracked);
+                    return tracked.isEmpty() ? null : new MultiScoreHolders(new ArrayList<>(tracked));
                 }
                 return caches.holderForName(n.name());
             }
@@ -1203,18 +1244,25 @@ public final class ScoreRuntimeOps {
             if (irHolder instanceof com.mcfjit.ir.model.ScoreHolder.Selected sel) {
                 List<Entity> ents = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, sel.selector(), true);
                 if (ents.isEmpty()) return null;
-                return ents.size() == 1 ? ents.get(0) : new ArrayList<ScoreHolder>(ents);
+                return (sel.selector().isSingleEntity() && ents.size() == 1)
+                        ? ents.get(0) : new MultiScoreHolders(new ArrayList<>(ents));
             }
             return null;
         }
         if (rawHolderObj instanceof ScoreHolderArgument.Result shr) {
             try {
                 CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
-                        null, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
-                Collection<ScoreHolder> resolved = shr.getNames(css, sb::getTrackedPlayers);
+                        state, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
+                boolean[] usedWildcard = new boolean[1];
+                Collection<ScoreHolder> resolved = shr.getNames(css, () -> {
+                    usedWildcard[0] = true;
+                    return sb.getTrackedPlayers();
+                });
                 if (resolved.isEmpty()) return null;
-                if (resolved.size() == 1) return resolved.iterator().next();
-                return new ArrayList<>(resolved);
+                if (usedWildcard[0] || resolved.size() > 1 || isMultiSelectorResult(shr)) {
+                    return new MultiScoreHolders(new ArrayList<>(resolved));
+                }
+                return resolved.iterator().next();
             } catch (Exception ignored) {
                 return null;
             }
@@ -1222,10 +1270,11 @@ public final class ScoreRuntimeOps {
         if (rawHolderObj instanceof EntitySelector es) {
             try {
                 CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
-                        null, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
+                        state, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
                 List<? extends Entity> found = es.findEntities(css);
                 if (found.isEmpty()) return null;
-                return found.size() == 1 ? found.get(0) : new ArrayList<ScoreHolder>(found);
+                return (es.getMaxResults() <= 1 && found.size() == 1)
+                        ? found.get(0) : new MultiScoreHolders(new ArrayList<>(found));
             } catch (Exception ignored) {
                 return null;
             }
@@ -1233,23 +1282,23 @@ public final class ScoreRuntimeOps {
         if (rawHolderObj instanceof SelectorPlan plan) {
             List<Entity> ents = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, plan, true);
             if (ents.isEmpty()) return null;
-            return ents.size() == 1 ? ents.get(0) : new ArrayList<ScoreHolder>(ents);
-        }
-        if (rawHolderObj instanceof DynamicSelectorSpec) {
-            List<Entity> ents = SelectorRuntimeOps.selectEntitiesDynTyped(level, exec, x, y, z, rawHolderObj, true);
-            if (ents.isEmpty()) return null;
-            return ents.size() == 1 ? ents.get(0) : new ArrayList<ScoreHolder>(ents);
+            return (plan.isSingleEntity() && ents.size() == 1)
+                    ? ents.get(0) : new MultiScoreHolders(new ArrayList<>(ents));
         }
         String text = (rawHolderObj instanceof String s) ? s : NbtRuntimeOps.stringifyMacroArg(rawHolderObj);
         if (text == null || text.isEmpty()) return null;
         if ("*".equals(text)) {
             Collection<ScoreHolder> tracked = sb.getTrackedPlayers();
-            return tracked.isEmpty() ? null : new ArrayList<>(tracked);
-        }
-        if ("@s".equals(text)) {
-            return exec;
+            return tracked.isEmpty() ? null : new MultiScoreHolders(new ArrayList<>(tracked));
         }
         if (text.startsWith("@")) {
+            CommandSourceStack permSrc = CommandDispatchRuntimeOps.resolveEffectiveCommandParseSource(
+                    state, level.getServer());
+            boolean allowSel = permSrc == null || EntitySelectorParser.allowSelectors(permSrc);
+            if (!allowSel) return null;
+            if ("@s".equals(text)) {
+                return exec;
+            }
             for (int i = 0; i < text.length(); i++) {
                 char c = text.charAt(i);
                 if (c == '\n' || c == '\r' || c == '\0') return null;
@@ -1259,16 +1308,30 @@ public final class ScoreRuntimeOps {
                 EntitySelector es = new EntitySelectorParser(reader, true).parse();
                 if (reader.canRead()) return null;
                 CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
-                        null, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
+                        state, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
                 List<? extends Entity> found = es.findEntities(css);
                 if (found.isEmpty()) return null;
-                return found.size() == 1 ? found.get(0) : new ArrayList<ScoreHolder>(found);
+                return (es.getMaxResults() <= 1 && found.size() == 1)
+                        ? found.get(0) : new MultiScoreHolders(new ArrayList<>(found));
             } catch (Exception ignored) {
                 return null;
             }
         }
         for (int i = 0; i < text.length(); i++) {
             if (text.charAt(i) <= ' ') return null;
+        }
+        if (text.charAt(0) != '#') {
+            var server = level.getServer();
+            if (server != null) {
+                var player = server.getPlayerList().getPlayerByName(text);
+                if (player != null) {
+                    return player;
+                }
+            }
+            Entity byUuid = EntityRuntimeOps.findEntityByUuidAcrossLevels(level, text);
+            if (byUuid != null) {
+                return byUuid;
+            }
         }
         return caches.holderForName(text);
     }
@@ -1283,10 +1346,11 @@ public final class ScoreRuntimeOps {
 
     @SuppressWarnings("unchecked")
     private static List<ScoreHolder> unpackHoldersDyn(
-            ServerLevel level, Entity exec, double x, double y, double z, Object handle
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z, Object handle
     ) {
         if (handle == null) return List.of();
         if (handle instanceof ScoreHolder sh) return List.of(sh);
+        if (handle instanceof MultiScoreHolders mh) return mh.holders();
         if (handle instanceof List<?> list) {
             if (list.isEmpty()) return List.of();
             if (list.get(0) instanceof ScoreHolder) return (List<ScoreHolder>) list;
@@ -1303,20 +1367,20 @@ public final class ScoreRuntimeOps {
             }
             return out;
         }
-        Object resolved = resolveScoreHolder(level, exec, x, y, z, handle);
+        Object resolved = resolveScoreHolder(state, level, exec, x, y, z, handle);
         if (resolved == null || resolved == handle) return List.of();
-        return unpackHoldersDyn(level, exec, x, y, z, resolved);
+        return unpackHoldersDyn(state, level, exec, x, y, z, resolved);
     }
 
     private static ScoreHolder unpackSingleHolderDyn(
-            ServerLevel level, Entity exec, double x, double y, double z, Object handle
+            JitExecState state, ServerLevel level, Entity exec, double x, double y, double z, Object handle
     ) {
-        if (handle == null) return null;
-        if (handle instanceof com.mcfjit.ir.model.ScoreHolder.Named n && n.isWildcard()) return null;
-        if (handle instanceof String s && "*".equals(s)) return null;
+        if (handle == null || handle instanceof MultiScoreHolders || handle instanceof Collection<?>) {
+            return null;
+        }
         if (handle instanceof ScoreHolder sh) return sh;
-        List<ScoreHolder> list = unpackHoldersDyn(level, exec, x, y, z, handle);
-        return list.size() == 1 ? list.get(0) : null;
+        Object resolved = resolveScoreHolder(state, level, exec, x, y, z, handle);
+        return (resolved instanceof ScoreHolder sh) ? sh : null;
     }
 
     public static int scoreGetDyn(
@@ -1328,7 +1392,7 @@ public final class ScoreRuntimeOps {
             Object objectiveHandle
     ) {
         Objective obj = unpackObjective(level, objectiveHandle);
-        ScoreHolder sh = unpackSingleHolderDyn(level, exec, x, y, z, holderHandle);
+        ScoreHolder sh = unpackSingleHolderDyn(state, level, exec, x, y, z, holderHandle);
         if (level == null || obj == null || sh == null) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -1357,19 +1421,90 @@ public final class ScoreRuntimeOps {
             int opOrd,
             int value
     ) {
-        if (level == null || opOrd < 0 || opOrd >= SCORE_ARITH_VALUES.length) {
+        if (level == null || holderHandle == null || opOrd < 0 || opOrd >= SCORE_ARITH_VALUES.length) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return;
         }
         ScoreArithKind kind = SCORE_ARITH_VALUES[opOrd];
-        List<ScoreHolder> holders = unpackHoldersDyn(level, exec, x, y, z, holderHandle);
+        ServerScoreboard sb = level.getScoreboard();
+
+        // Zero-allocation single-holder fast path (avoids List.of(sh) for the 99% hot case)
+        if (holderHandle instanceof ScoreHolder single) {
+            if (kind == ScoreArithKind.RESET) {
+                if (value != 0) {
+                    sb.resetAllPlayerScores(single);
+                    state.lastSuccess = true;
+                    state.lastResult = 1;
+                    return;
+                }
+                Objective obj = unpackObjective(level, objectiveHandle);
+                if (obj == null) {
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return;
+                }
+                sb.resetSinglePlayerScore(single, obj);
+                state.lastSuccess = true;
+                state.lastResult = 1;
+                return;
+            }
+            Objective obj = unpackObjective(level, objectiveHandle);
+            if (obj == null) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            if (kind == ScoreArithKind.ENABLE) {
+                if (obj.getCriteria() != ObjectiveCriteria.TRIGGER) {
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return;
+                }
+                ScoreAccess acc = sb.getOrCreatePlayerScore(single, obj);
+                if (acc.locked()) {
+                    acc.unlock();
+                    state.lastSuccess = true;
+                    state.lastResult = 1;
+                } else {
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                }
+                return;
+            }
+            if (obj.getCriteria().isReadOnly()) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            int next;
+            if (kind == ScoreArithKind.SET || kind == ScoreArithKind.ASSIGN) {
+                next = value;
+                if (sb instanceof CachedServerScoreboard csb && single instanceof Entity ent) {
+                    setEntityScoreDirect(sb, csb, ent, obj, csb.mcfjit$isTracked(obj), next);
+                } else {
+                    sb.getOrCreatePlayerScore(single, obj).set(next);
+                }
+            } else if (kind == ScoreArithKind.ADD || kind == ScoreArithKind.SUB) {
+                ScoreAccess acc = sb.getOrCreatePlayerScore(single, obj);
+                next = (kind == ScoreArithKind.ADD) ? (acc.get() + value) : (acc.get() - value);
+                acc.set(next);
+            } else {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            state.lastSuccess = true;
+            state.lastResult = next;
+            return;
+        }
+
+        List<ScoreHolder> holders = unpackHoldersDyn(state, level, exec, x, y, z, holderHandle);
         if (holders.isEmpty()) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return;
         }
-        ServerScoreboard sb = level.getScoreboard();
         if (kind == ScoreArithKind.RESET) {
             boolean resetAll = value != 0;
             if (resetAll) {
@@ -1453,6 +1588,35 @@ public final class ScoreRuntimeOps {
         state.lastResult = total;
     }
 
+    private static boolean applyScoreOpPair(ScoreArithKind kind, ScoreAccess dstAcc, ScoreAccess srcAcc) {
+        int av = dstAcc.get();
+        int bv = srcAcc.get();
+        switch (kind) {
+            case SET, ASSIGN -> dstAcc.set(bv);
+            case ADD -> dstAcc.set(av + bv);
+            case SUB -> dstAcc.set(av - bv);
+            case MUL -> dstAcc.set(av * bv);
+            case DIV -> {
+                if (bv == 0) return false;
+                dstAcc.set(Mth.floorDiv(av, bv));
+            }
+            case MOD -> {
+                if (bv == 0) return false;
+                dstAcc.set(Mth.positiveModulo(av, bv));
+            }
+            case MIN -> dstAcc.set(Math.min(av, bv));
+            case MAX -> dstAcc.set(Math.max(av, bv));
+            case SWAP -> {
+                dstAcc.set(bv);
+                srcAcc.set(av);
+            }
+            default -> {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public static void scoreOpDyn(
             JitExecState state,
             ServerLevel level,
@@ -1474,58 +1638,37 @@ public final class ScoreRuntimeOps {
             return;
         }
         ScoreArithKind kind = SCORE_ARITH_VALUES[opOrd];
-        if (kind == ScoreArithKind.SWAP && srcObj.getCriteria().isReadOnly()) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
+        boolean forceSrcWritable = (kind == ScoreArithKind.SWAP);
+        ServerScoreboard sb = level.getScoreboard();
+        // Zero-allocation single-to-single fast path
+        if (dstHolderHandle instanceof ScoreHolder dstH && srcHolderHandle instanceof ScoreHolder srcH) {
+            ScoreAccess dstAcc = sb.getOrCreatePlayerScore(dstH, dstObj);
+            ScoreAccess srcAcc = sb.getOrCreatePlayerScore(srcH, srcObj, forceSrcWritable);
+            if (!applyScoreOpPair(kind, dstAcc, srcAcc)) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            state.lastSuccess = true;
+            state.lastResult = dstAcc.get();
             return;
         }
-        List<ScoreHolder> dstHolders = unpackHoldersDyn(level, exec, x, y, z, dstHolderHandle);
-        List<ScoreHolder> srcHolders = unpackHoldersDyn(level, exec, x, y, z, srcHolderHandle);
+        List<ScoreHolder> dstHolders = unpackHoldersDyn(state, level, exec, x, y, z, dstHolderHandle);
+        List<ScoreHolder> srcHolders = unpackHoldersDyn(state, level, exec, x, y, z, srcHolderHandle);
         if (dstHolders.isEmpty() || srcHolders.isEmpty()) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return;
         }
-        ServerScoreboard sb = level.getScoreboard();
         int total = 0;
         for (int i = 0; i < dstHolders.size(); i++) {
             ScoreAccess dstAcc = sb.getOrCreatePlayerScore(dstHolders.get(i), dstObj);
             for (int j = 0; j < srcHolders.size(); j++) {
-                ScoreAccess srcAcc = sb.getOrCreatePlayerScore(srcHolders.get(j), srcObj);
-                int av = dstAcc.get();
-                int bv = srcAcc.get();
-                switch (kind) {
-                    case SET, ASSIGN -> dstAcc.set(bv);
-                    case ADD -> dstAcc.set(av + bv);
-                    case SUB -> dstAcc.set(av - bv);
-                    case MUL -> dstAcc.set(av * bv);
-                    case DIV -> {
-                        if (bv == 0) {
-                            state.lastSuccess = false;
-                            state.lastResult = 0;
-                            return;
-                        }
-                        dstAcc.set(Mth.floorDiv(av, bv));
-                    }
-                    case MOD -> {
-                        if (bv == 0) {
-                            state.lastSuccess = false;
-                            state.lastResult = 0;
-                            return;
-                        }
-                        dstAcc.set(Mth.positiveModulo(av, bv));
-                    }
-                    case MIN -> dstAcc.set(Math.min(av, bv));
-                    case MAX -> dstAcc.set(Math.max(av, bv));
-                    case SWAP -> {
-                        dstAcc.set(bv);
-                        srcAcc.set(av);
-                    }
-                    default -> {
-                        state.lastSuccess = false;
-                        state.lastResult = 0;
-                        return;
-                    }
+                ScoreAccess srcAcc = sb.getOrCreatePlayerScore(srcHolders.get(j), srcObj, forceSrcWritable);
+                if (!applyScoreOpPair(kind, dstAcc, srcAcc)) {
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return;
                 }
             }
             total += dstAcc.get();
@@ -1535,6 +1678,7 @@ public final class ScoreRuntimeOps {
     }
 
     public static int scoreMatchesDyn(
+            JitExecState state,
             ServerLevel level,
             Entity exec,
             double x, double y, double z,
@@ -1543,7 +1687,7 @@ public final class ScoreRuntimeOps {
             Object rangeObj
     ) {
         Objective obj = unpackObjective(level, objectiveHandle);
-        ScoreHolder sh = unpackSingleHolderDyn(level, exec, x, y, z, holderHandle);
+        ScoreHolder sh = unpackSingleHolderDyn(state, level, exec, x, y, z, holderHandle);
         if (level == null || obj == null || sh == null || rangeObj == null) {
             return -1;
         }
@@ -1567,6 +1711,7 @@ public final class ScoreRuntimeOps {
     }
 
     public static int scoreCompareDyn(
+            JitExecState state,
             ServerLevel level,
             Entity exec,
             double x, double y, double z,
@@ -1578,8 +1723,8 @@ public final class ScoreRuntimeOps {
     ) {
         Objective lo = unpackObjective(level, lObjectiveHandle);
         Objective ro = unpackObjective(level, rObjectiveHandle);
-        ScoreHolder lh = unpackSingleHolderDyn(level, exec, x, y, z, lHolderHandle);
-        ScoreHolder rh = unpackSingleHolderDyn(level, exec, x, y, z, rHolderHandle);
+        ScoreHolder lh = unpackSingleHolderDyn(state, level, exec, x, y, z, lHolderHandle);
+        ScoreHolder rh = unpackSingleHolderDyn(state, level, exec, x, y, z, rHolderHandle);
         if (level == null || lo == null || ro == null || lh == null || rh == null
                 || cmpOrd < 0 || cmpOrd >= COMPARE_OP_VALUES.length) {
             return -1;
@@ -1600,24 +1745,6 @@ public final class ScoreRuntimeOps {
             case GE -> lv >= rv;
         };
         return ok ? 1 : 0;
-    }
-
-    public static void scoreStoreDyn(
-            JitExecState state,
-            ServerLevel level,
-            Entity exec,
-            double x, double y, double z,
-            Object holderHandle,
-            Object objectiveHandle,
-            int value
-    ) {
-        Objective obj = unpackObjective(level, objectiveHandle);
-        if (level == null || obj == null || obj.getCriteria().isReadOnly()) return;
-        List<ScoreHolder> holders = unpackHoldersDyn(level, exec, x, y, z, holderHandle);
-        ServerScoreboard sb = level.getScoreboard();
-        for (int i = 0; i < holders.size(); i++) {
-            sb.getOrCreatePlayerScore(holders.get(i), obj).set(value);
-        }
     }
 
     public static Object makeIntRange(int lo, boolean hasLo, int hi, boolean hasHi) {

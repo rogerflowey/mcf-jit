@@ -1495,15 +1495,6 @@ public final class MockRuntimeOps {
                 if (v == null) return null;
                 cmp.put(e.getKey(), v);
             }
-            for (NbtValueExpr.DynamicEntry de : c.dynamicEntries()) {
-                int idx = paramNames.indexOf(de.keyParamName());
-                Object rawKey = (macroArgs != null && idx >= 0 && idx < macroArgs.length) ? macroArgs[idx] : null;
-                if (rawKey == null) return null;
-                String k = rawKey instanceof NbtValue nv ? nv.asString() : String.valueOf(rawKey);
-                NbtValue v = evalNbtExpr(de.value(), level, exec, x, y, z, macroArgs, paramNames);
-                if (v == null) return null;
-                cmp.put(k, v);
-            }
             return cmp;
         }
         if (expr instanceof NbtValueExpr.MacroTemplateList l) {
@@ -1514,36 +1505,6 @@ public final class MockRuntimeOps {
                 list.add(v);
             }
             return list;
-        }
-        if (expr instanceof NbtValueExpr.MacroTemplateTypedArray ta) {
-            List<NbtValue> elems = new ArrayList<>(ta.elements().size());
-            for (NbtValueExpr el : ta.elements()) {
-                NbtValue v = evalNbtExpr(el, level, exec, x, y, z, macroArgs, paramNames);
-                if (v == null || !v.isNumeric()) return null;
-                elems.add(v);
-            }
-            return switch (ta.kind()) {
-                case 'B' -> {
-                    byte[] arr = new byte[elems.size()];
-                    for (int i = 0; i < elems.size(); i++) {
-                        int iv = elems.get(i).asInt();
-                        if (iv < Byte.MIN_VALUE || iv > Byte.MAX_VALUE) yield null;
-                        arr[i] = (byte) iv;
-                    }
-                    yield NbtValue.NbtList.byteArray(arr);
-                }
-                case 'I' -> {
-                    int[] arr = new int[elems.size()];
-                    for (int i = 0; i < elems.size(); i++) arr[i] = elems.get(i).asInt();
-                    yield new NbtValue.NbtIntArray(arr);
-                }
-                case 'L' -> {
-                    long[] arr = new long[elems.size()];
-                    for (int i = 0; i < elems.size(); i++) arr[i] = elems.get(i).asLong();
-                    yield NbtValue.NbtList.longArray(arr);
-                }
-                default -> null;
-            };
         }
         return null;
     }
@@ -2330,6 +2291,7 @@ public final class MockRuntimeOps {
     // === PHASE 2 DOMAIN 1: VALUE-ORIENTED MICRO-OPS (SCOREBOARD, FUNCTION, SCALAR, TAG, DIM) ===
 
     private record MockResolvedFunctionTarget(ResourceId id, boolean isTag) {}
+    private record MockMultiHolders(List<String> holders) {}
 
     public static Object resolveObjective(MockWorld level, String objName) {
         if (level == null || objName == null || objName.isEmpty()) return null;
@@ -2340,30 +2302,30 @@ public final class MockRuntimeOps {
     }
 
     public static Object resolveScoreHolder(
+            JitExecState state,
             MockWorld level,
             MockEntity exec,
             double x, double y, double z,
             Object rawHolderObj
     ) {
         if (level == null || rawHolderObj == null) return null;
+        if (rawHolderObj instanceof MockMultiHolders) return rawHolderObj;
         if (rawHolderObj instanceof ScoreHolder sh) {
-            if (sh instanceof ScoreHolder.Named n) return n.name();
+            if (sh instanceof ScoreHolder.Named n) {
+                return n.isWildcard() ? new MockMultiHolders(List.of("*")) : n.name();
+            }
             if (sh instanceof ScoreHolder.SelfEntity) return exec == null ? List.of() : exec.name();
             if (sh instanceof ScoreHolder.Selected sel) {
-                return level.selectEntities(sel.selector(), exec, x, y, z, true)
+                List<String> names = level.selectEntities(sel.selector(), exec, x, y, z, true)
                         .stream().map(MockEntity::name).toList();
+                return sel.selector().isSingleEntity() ? names : new MockMultiHolders(names);
             }
             return null;
         }
-        if (rawHolderObj instanceof DynamicSelectorSpec spec) {
-            SelectorPlan plan = spec.toSelectorPlanOrNull();
-            if (plan == null) return List.of();
-            return level.selectEntities(plan, exec, x, y, z, true)
-                    .stream().map(MockEntity::name).toList();
-        }
         if (rawHolderObj instanceof SelectorPlan plan) {
-            return level.selectEntities(plan, exec, x, y, z, true)
+            List<String> names = level.selectEntities(plan, exec, x, y, z, true)
                     .stream().map(MockEntity::name).toList();
+            return plan.isSingleEntity() ? names : new MockMultiHolders(names);
         }
         if (rawHolderObj instanceof MockEntity e) {
             return e.name();
@@ -2376,11 +2338,14 @@ public final class MockRuntimeOps {
         for (int i = 0; i < text.length(); i++) {
             if (text.charAt(i) <= ' ') return null;
         }
+        if ("*".equals(text)) return new MockMultiHolders(List.of("*"));
         if ("@s".equals(text)) return exec == null ? List.of() : exec.name();
         if (text.startsWith("@")) {
             try {
-                return level.selectEntities(SelectorPlan.parse(text), exec, x, y, z, true)
+                SelectorPlan plan = SelectorPlan.parse(text);
+                List<String> names = level.selectEntities(plan, exec, x, y, z, true)
                         .stream().map(MockEntity::name).toList();
+                return plan.isSingleEntity() ? names : new MockMultiHolders(names);
             } catch (RuntimeException ignored) {
                 return null;
             }
@@ -2389,10 +2354,11 @@ public final class MockRuntimeOps {
     }
 
     private static List<String> unpackMockHolders(
-            MockWorld level, MockEntity exec, double x, double y, double z, Object handle
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z, Object handle
     ) {
         if (handle == null) return List.of();
         if (handle instanceof String s) return s.isEmpty() ? List.of() : List.of(s);
+        if (handle instanceof MockMultiHolders mh) return mh.holders();
         if (handle instanceof List<?> list) {
             List<String> out = new java.util.ArrayList<>(list.size());
             for (Object item : list) {
@@ -2401,21 +2367,27 @@ public final class MockRuntimeOps {
             }
             return out;
         }
-        Object resolved = resolveScoreHolder(level, exec, x, y, z, handle);
+        Object resolved = resolveScoreHolder(state, level, exec, x, y, z, handle);
         if (resolved == null || resolved == handle) return List.of();
-        return unpackMockHolders(level, exec, x, y, z, resolved);
+        return unpackMockHolders(state, level, exec, x, y, z, resolved);
     }
 
     private static String unpackSingleMockHolder(
-            MockWorld level, MockEntity exec, double x, double y, double z, Object handle
+            JitExecState state, MockWorld level, MockEntity exec, double x, double y, double z, Object handle
     ) {
+        if (handle == null || handle instanceof MockMultiHolders) return null;
         if (handle instanceof String s) {
             return (s.isEmpty() || "*".equals(s)) ? null : s;
         }
-        List<String> list = unpackMockHolders(level, exec, x, y, z, handle);
-        if (list.size() != 1) return null;
-        String only = list.get(0);
-        return "*".equals(only) ? null : only;
+        if (handle instanceof List<?> list) {
+            if (list.size() != 1) return null;
+            Object item = list.get(0);
+            String only = item instanceof String s ? s : (item instanceof MockEntity e ? e.name() : null);
+            return (only == null || only.isEmpty() || "*".equals(only)) ? null : only;
+        }
+        Object resolved = resolveScoreHolder(state, level, exec, x, y, z, handle);
+        if (resolved == null || resolved == handle) return null;
+        return unpackSingleMockHolder(state, level, exec, x, y, z, resolved);
     }
 
     public static int scoreGetDyn(
@@ -2427,7 +2399,7 @@ public final class MockRuntimeOps {
             Object objectiveHandle
     ) {
         String obj = objectiveHandle instanceof String s ? s : null;
-        String holder = unpackSingleMockHolder(level, exec, x, y, z, holderHandle);
+        String holder = unpackSingleMockHolder(state, level, exec, x, y, z, holderHandle);
         if (level == null || obj == null || holder == null || level.isObjectiveMissing(obj)) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -2461,7 +2433,7 @@ public final class MockRuntimeOps {
             return;
         }
         ScoreArithKind kind = kinds[opOrd];
-        List<String> holders = unpackMockHolders(level, exec, x, y, z, holderHandle);
+        List<String> holders = unpackMockHolders(state, level, exec, x, y, z, holderHandle);
         if (holders.isEmpty()) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -2551,13 +2523,8 @@ public final class MockRuntimeOps {
             return;
         }
         ScoreArithKind kind = kinds[opOrd];
-        if (kind == ScoreArithKind.SWAP && !level.isObjectiveWritable(srcObj)) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
-        }
-        List<String> dstHolders = unpackMockHolders(level, exec, x, y, z, dstHolderHandle);
-        List<String> srcHolders = unpackMockHolders(level, exec, x, y, z, srcHolderHandle);
+        List<String> dstHolders = unpackMockHolders(state, level, exec, x, y, z, dstHolderHandle);
+        List<String> srcHolders = unpackMockHolders(state, level, exec, x, y, z, srcHolderHandle);
         if (dstHolders.isEmpty() || srcHolders.isEmpty()) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -2615,6 +2582,7 @@ public final class MockRuntimeOps {
     }
 
     public static int scoreMatchesDyn(
+            JitExecState state,
             MockWorld level,
             MockEntity exec,
             double x, double y, double z,
@@ -2623,7 +2591,7 @@ public final class MockRuntimeOps {
             Object rangeObj
     ) {
         String obj = objectiveHandle instanceof String s ? s : null;
-        String holder = unpackSingleMockHolder(level, exec, x, y, z, holderHandle);
+        String holder = unpackSingleMockHolder(state, level, exec, x, y, z, holderHandle);
         if (level == null || obj == null || holder == null || level.isObjectiveMissing(obj)) {
             return -1;
         }
@@ -2639,6 +2607,7 @@ public final class MockRuntimeOps {
     }
 
     public static int scoreCompareDyn(
+            JitExecState state,
             MockWorld level,
             MockEntity exec,
             double x, double y, double z,
@@ -2650,8 +2619,8 @@ public final class MockRuntimeOps {
     ) {
         String lo = lObjectiveHandle instanceof String s ? s : null;
         String ro = rObjectiveHandle instanceof String s ? s : null;
-        String lh = unpackSingleMockHolder(level, exec, x, y, z, lHolderHandle);
-        String rh = unpackSingleMockHolder(level, exec, x, y, z, rHolderHandle);
+        String lh = unpackSingleMockHolder(state, level, exec, x, y, z, lHolderHandle);
+        String rh = unpackSingleMockHolder(state, level, exec, x, y, z, rHolderHandle);
         CompareOp[] ops = CompareOp.values();
         if (level == null || lo == null || ro == null || lh == null || rh == null
                 || level.isObjectiveMissing(lo) || level.isObjectiveMissing(ro)
@@ -2669,24 +2638,6 @@ public final class MockRuntimeOps {
             case GE -> lv >= rv;
         };
         return ok ? 1 : 0;
-    }
-
-    public static void scoreStoreDyn(
-            JitExecState state,
-            MockWorld level,
-            MockEntity exec,
-            double x, double y, double z,
-            Object holderHandle,
-            Object objectiveHandle,
-            int value
-    ) {
-        String obj = objectiveHandle instanceof String s ? s : null;
-        if (level == null || obj == null || !level.isObjectiveWritable(obj)) return;
-        for (String h : unpackMockHolders(level, exec, x, y, z, holderHandle)) {
-            if (!"*".equals(h)) {
-                level.setScore(h, obj, value);
-            }
-        }
     }
 
     public static Object makeIntRange(int lo, boolean hasLo, int hi, boolean hasHi) {
@@ -2735,7 +2686,8 @@ public final class MockRuntimeOps {
             JitExecState state,
             MockWorld level,
             Object resolvedFnObj,
-            Object macroCompoundObj
+            Object macroCompoundObj,
+            boolean hasMacroArgs
     ) {
         if (!(state.runtimeHost instanceof TieredJitEngine engine)
                 || !(resolvedFnObj instanceof MockResolvedFunctionTarget rt)) {
@@ -2744,12 +2696,18 @@ public final class MockRuntimeOps {
             return;
         }
         Map<String, Object> argMap = null;
-        if (macroCompoundObj instanceof NbtValue.NbtCompound cmp) {
-            argMap = new LinkedHashMap<>();
-            for (var e : cmp.entries().entrySet()) argMap.put(e.getKey(), nbtToJava(e.getValue()));
-        } else if (macroCompoundObj instanceof Map<?, ?> m) {
-            argMap = new LinkedHashMap<>();
-            for (var e : m.entrySet()) argMap.put(String.valueOf(e.getKey()), e.getValue());
+        if (hasMacroArgs) {
+            if (macroCompoundObj instanceof NbtValue.NbtCompound cmp) {
+                argMap = new LinkedHashMap<>();
+                for (var e : cmp.entries().entrySet()) argMap.put(e.getKey(), nbtToJava(e.getValue()));
+            } else if (macroCompoundObj instanceof Map<?, ?> m) {
+                argMap = new LinkedHashMap<>();
+                for (var e : m.entrySet()) argMap.put(String.valueOf(e.getKey()), e.getValue());
+            } else {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
         }
         List<ResourceId> targets = rt.isTag() ? engine.currentPack().tagTargets(rt.id()) : List.of(rt.id());
         if (targets.isEmpty()) {
@@ -2759,43 +2717,90 @@ public final class MockRuntimeOps {
         }
         MockWorld activeLevel = (state.matLevel instanceof MockWorld mw) ? mw : level;
         MockEntity exec = (MockEntity) state.matExecutor;
+        boolean savedHasRet = state.hasReturned;
+        boolean savedRetSucc = state.returnSuccess;
+        int savedRetVal = state.returnValue;
         boolean anyRet = false;
         boolean lastRetSucc = false;
         int lastRetVal = 0;
         boolean executedAny = false;
-        for (int i = 0; i < targets.size(); i++) {
-            ResourceId tid = targets.get(i);
-            IrFunction targetFn = engine.currentPack().function(tid);
-            if (targetFn == null) continue;
-            executedAny = true;
-            state.hasReturned = false;
-            state.returnSuccess = false;
-            state.returnValue = 0;
-            if (targetFn.kind() == FunctionKind.PLAIN) {
-                engine.execute(tid, state, activeLevel, exec,
-                        state.matX, state.matY, state.matZ,
-                        state.matYaw, state.matPitch, state.matAnchor);
-            } else {
-                Object[] targetArgs = new Object[targetFn.params().size()];
-                for (int p = 0; p < targetFn.params().size(); p++) {
-                    String pname = targetFn.params().get(p).name();
-                    targetArgs[p] = argMap != null ? argMap.get(pname) : null;
+        try {
+            for (int i = 0; i < targets.size(); i++) {
+                ResourceId tid = targets.get(i);
+                IrFunction targetFn = engine.currentPack().function(tid);
+                if (targetFn == null) continue;
+                executedAny = true;
+                state.hasReturned = false;
+                state.returnSuccess = false;
+                state.returnValue = 0;
+                if (targetFn.kind() == FunctionKind.PLAIN) {
+                    engine.execute(tid, state, activeLevel, exec,
+                            state.matX, state.matY, state.matZ,
+                            state.matYaw, state.matPitch, state.matAnchor);
+                } else {
+                    Object[] targetArgs = new Object[targetFn.params().size()];
+                    for (int p = 0; p < targetFn.params().size(); p++) {
+                        String pname = targetFn.params().get(p).name();
+                        targetArgs[p] = argMap != null ? argMap.get(pname) : null;
+                    }
+                    engine.executeMacro(tid, state, activeLevel, exec,
+                            state.matX, state.matY, state.matZ,
+                            state.matYaw, state.matPitch, state.matAnchor, targetArgs);
                 }
-                engine.executeMacro(tid, state, activeLevel, exec,
-                        state.matX, state.matY, state.matZ,
-                        state.matYaw, state.matPitch, state.matAnchor, targetArgs);
+                if (state.hasReturned) {
+                    anyRet = true;
+                    lastRetSucc = state.returnSuccess;
+                    lastRetVal = state.returnValue;
+                }
             }
-            if (state.hasReturned) {
-                anyRet = true;
-                lastRetSucc = state.returnSuccess;
-                lastRetVal = state.returnValue;
-            }
+        } finally {
+            state.hasReturned = savedHasRet;
+            state.returnSuccess = savedRetSucc;
+            state.returnValue = savedRetVal;
         }
-        state.hasReturned = anyRet;
-        state.returnSuccess = anyRet && lastRetSucc;
-        state.returnValue = anyRet ? lastRetVal : 0;
         state.lastSuccess = anyRet ? lastRetSucc : executedAny;
         state.lastResult = anyRet ? lastRetVal : 0;
+    }
+
+    public static void invokeResolvedFunctionWithData(
+            JitExecState state,
+            MockWorld level,
+            Object resolvedFnObj,
+            int srcKind,
+            Object srcTarget,
+            Object compiledPathObj
+    ) {
+        MockWorld activeLevel = (state.matLevel instanceof MockWorld mw) ? mw : level;
+        MockEntity exec = (MockEntity) state.matExecutor;
+        CompiledPath path = compiledPathObj instanceof CompiledPath cp ? cp : CompiledPath.ROOT;
+        NbtValue found = null;
+        if (activeLevel != null) {
+            if (srcKind == 0) {
+                ResourceId rid = resolveMockStorageIdObj(srcTarget);
+                if (rid != null) {
+                    found = path.isEmpty() ? activeLevel.getOrCreateStorage(rid) : activeLevel.getStoragePath(rid, path);
+                }
+            } else if (srcKind == 1 && srcTarget instanceof EntityRef ref) {
+                List<MockEntity> ents = resolveEntities(ref, activeLevel, exec,
+                        state.matX, state.matY, state.matZ, null, List.of());
+                if (ents.size() == 1) {
+                    MockEntity e = ents.get(0);
+                    found = path.isEmpty() ? e.customData() : e.readEntityPath(path);
+                }
+            } else if (srcKind == 2 && srcTarget instanceof CoordExpr ce) {
+                int[] pos = evalCoordBlockPos(ce, state.matX, state.matY, state.matZ);
+                NbtValue.NbtCompound b = activeLevel.getBlockData(pos[0], pos[1], pos[2]);
+                if (b != null) {
+                    found = path.isEmpty() ? b : MockWorld.readPath(b, path);
+                }
+            }
+        }
+        if (!(found instanceof NbtValue.NbtCompound cmp)) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        invokeResolvedFunction(state, activeLevel, resolvedFnObj, cmp, true);
     }
 
     public static boolean evalDynamicFunctionPredicate(
@@ -2811,22 +2816,30 @@ public final class MockRuntimeOps {
         if (targets.isEmpty()) return false;
         MockWorld activeLevel = (state.matLevel instanceof MockWorld mw) ? mw : level;
         MockEntity exec = (MockEntity) state.matExecutor;
+        boolean savedHasRet = state.hasReturned;
+        boolean savedRetSucc = state.returnSuccess;
+        int savedRetVal = state.returnValue;
         boolean anyTrue = false;
-        for (int i = 0; i < targets.size(); i++) {
-            ResourceId tid = targets.get(i);
-            IrFunction targetFn = engine.currentPack().function(tid);
-            if (targetFn == null) continue;
-            state.hasReturned = false;
-            state.returnSuccess = false;
-            state.returnValue = 0;
-            engine.execute(tid, state, activeLevel, exec,
-                    state.matX, state.matY, state.matZ,
-                    state.matYaw, state.matPitch, state.matAnchor);
-            if (state.hasReturned && state.returnValue != 0) {
-                anyTrue = true;
+        try {
+            for (int i = 0; i < targets.size(); i++) {
+                ResourceId tid = targets.get(i);
+                IrFunction targetFn = engine.currentPack().function(tid);
+                if (targetFn == null) continue;
+                state.hasReturned = false;
+                state.returnSuccess = false;
+                state.returnValue = 0;
+                engine.execute(tid, state, activeLevel, exec,
+                        state.matX, state.matY, state.matZ,
+                        state.matYaw, state.matPitch, state.matAnchor);
+                if (state.hasReturned && state.returnValue != 0) {
+                    anyTrue = true;
+                }
             }
+        } finally {
+            state.hasReturned = savedHasRet;
+            state.returnSuccess = savedRetSucc;
+            state.returnValue = savedRetVal;
         }
-        state.hasReturned = false;
         return anyTrue;
     }
 
@@ -2845,9 +2858,7 @@ public final class MockRuntimeOps {
             return;
         }
         List<MockEntity> targets;
-        if (targetObj instanceof DynamicSelectorSpec spec) {
-            targets = selectEntitiesDynTyped(level, exec, x, y, z, spec, true);
-        } else if (targetObj instanceof EntityRef ref) {
+        if (targetObj instanceof EntityRef ref) {
             targets = resolveEntities(ref, level, exec, x, y, z, null, List.of());
         } else if (targetObj instanceof SelectorPlan plan) {
             targets = level.selectEntities(plan, exec, x, y, z, true);
@@ -2898,7 +2909,7 @@ public final class MockRuntimeOps {
         return dimStr.equals(level.dimensionId());
     }
 
-    // ---- Phase 3 Domain-2 Micro-Ops (NBT Navigation, Construction & Dynamic Paths) ----
+    // ---- Phase 3 Domain-2 Read-Only NBT Prefix Navigation Micro-Ops ----
 
     private static ResourceId resolveMockStorageIdObj(Object storageIdObj) {
         if (storageIdObj instanceof ResourceId rid) return rid;
@@ -2908,37 +2919,6 @@ public final class MockRuntimeOps {
             } catch (RuntimeException ignored) {
                 return null;
             }
-        }
-        return null;
-    }
-
-    private static CompiledPath resolveMockPathObj(Object pathObj) {
-        if (pathObj == null) return CompiledPath.ROOT;
-        if (pathObj instanceof CompiledPath cp) return cp;
-        if (pathObj instanceof NbtPathChain.Node node) return NbtPathChain.toCompiledPath(node);
-        if (pathObj instanceof String s) {
-            if (s.isEmpty() || "{}".equals(s)) return CompiledPath.ROOT;
-            try {
-                return CompiledPath.parseStrict(s);
-            } catch (RuntimeException ignored) {
-                return null;
-            }
-        }
-        return null;
-    }
-
-    private static MockEntity resolveMockSingleEntityObj(
-            Object targetObj, MockWorld level, MockEntity exec, double x, double y, double z
-    ) {
-        return resolveEntityDyn(level, exec, x, y, z, targetObj);
-    }
-
-    private static int[] resolveMockBlockPosObj(Object targetObj, double x, double y, double z) {
-        if (targetObj instanceof double[] arr && arr.length >= 3) {
-            return new int[]{(int) Math.floor(arr[0]), (int) Math.floor(arr[1]), (int) Math.floor(arr[2])};
-        }
-        if (targetObj instanceof CoordExpr ce) {
-            return evalCoordBlockPos(ce, x, y, z);
         }
         return null;
     }
@@ -2953,11 +2933,6 @@ public final class MockRuntimeOps {
     public static Object getEntityRoot(MockWorld level, MockEntity target) {
         if (level == null || target == null || !target.alive()) return null;
         return target.customData();
-    }
-
-    public static Object getBlockRoot(MockWorld level, double x, double y, double z) {
-        if (level == null) return null;
-        return level.getBlockData((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
     }
 
     public static Object nbtGetKey(Object parentTag, String key) {
@@ -3003,402 +2978,5 @@ public final class MockRuntimeOps {
 
     public static boolean nbtTagExists(Object tagOrNull) {
         return tagOrNull instanceof NbtValue;
-    }
-
-    public static void nbtStoragePutKey(
-            JitExecState state,
-            MockWorld level,
-            Object storageIdObj,
-            Object parentCompound,
-            String key,
-            Object valTag
-    ) {
-        ResourceId rid = resolveMockStorageIdObj(storageIdObj);
-        if (level == null || rid == null || !(parentCompound instanceof NbtValue.NbtCompound cmp)
-                || key == null || valTag == null) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
-        }
-        NbtValue nv = toNbt(valTag);
-        NbtValue prev = cmp.get(key);
-        if (Objects.equals(prev, nv)) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
-        }
-        cmp.put(key, nv.deepCopy());
-        state.lastSuccess = true;
-        state.lastResult = 1;
-    }
-
-    public static void nbtStorageRemoveKey(
-            JitExecState state,
-            MockWorld level,
-            Object storageIdObj,
-            Object parentCompound,
-            String key
-    ) {
-        ResourceId rid = resolveMockStorageIdObj(storageIdObj);
-        if (level == null || rid == null || !(parentCompound instanceof NbtValue.NbtCompound cmp) || key == null) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
-        }
-        boolean removed = cmp.remove(key) != null;
-        state.lastSuccess = removed;
-        state.lastResult = removed ? 1 : 0;
-    }
-
-    public static int nbtApplyPathRead(
-            JitExecState state,
-            MockWorld level,
-            MockEntity exec,
-            double x, double y, double z,
-            int targetKind,
-            Object targetObj,
-            Object nbtPathObj,
-            double scale,
-            boolean hasScale
-    ) {
-        if (level == null) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return 0;
-        }
-        CompiledPath path = resolveMockPathObj(nbtPathObj);
-        if (path == null) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return 0;
-        }
-        NbtValue found = null;
-        if (targetKind == 0) {
-            ResourceId rid = resolveMockStorageIdObj(targetObj);
-            if (rid != null) {
-                found = path.isEmpty() ? level.getOrCreateStorage(rid) : level.getStoragePath(rid, path);
-            }
-        } else if (targetKind == 1) {
-            MockEntity e = resolveMockSingleEntityObj(targetObj, level, exec, x, y, z);
-            if (e != null) {
-                found = path.isEmpty() ? e.customData() : e.readEntityPath(path);
-            }
-        } else if (targetKind == 2) {
-            int[] pos = resolveMockBlockPosObj(targetObj, x, y, z);
-            if (pos != null) {
-                NbtValue.NbtCompound b = level.getBlockData(pos[0], pos[1], pos[2]);
-                if (b != null) {
-                    found = path.isEmpty() ? b : MockWorld.readPath(b, path);
-                }
-            }
-        }
-        return nbtTagToScaledInt(state, found, scale, hasScale);
-    }
-
-    public static int nbtApplyPathExists(
-            MockWorld level,
-            MockEntity exec,
-            double x, double y, double z,
-            int targetKind,
-            Object targetObj,
-            Object nbtPathObj
-    ) {
-        if (level == null) return targetKind == 0 ? 0 : -1;
-        CompiledPath path = resolveMockPathObj(nbtPathObj);
-        if (path == null) return targetKind == 0 ? 0 : -1;
-        if (targetKind == 0) {
-            ResourceId rid = resolveMockStorageIdObj(targetObj);
-            return rid == null ? 0 : level.countStoragePath(rid, path);
-        }
-        if (targetKind == 1) {
-            MockEntity e = resolveMockSingleEntityObj(targetObj, level, exec, x, y, z);
-            return e == null ? -1 : e.countEntityPath(path);
-        }
-        if (targetKind == 2) {
-            int[] pos = resolveMockBlockPosObj(targetObj, x, y, z);
-            if (pos == null) return -1;
-            NbtValue.NbtCompound b = level.getBlockData(pos[0], pos[1], pos[2]);
-            if (b == null) return -1;
-            return MockWorld.readPath(b, path) != null ? 1 : 0;
-        }
-        return -1;
-    }
-
-    public static void nbtApplyPathModify(
-            JitExecState state,
-            MockWorld level,
-            MockEntity exec,
-            double x, double y, double z,
-            int targetKind,
-            Object targetObj,
-            Object nbtPathObj,
-            int opOrd,
-            int insertIdx,
-            Object srcValOrTag
-    ) {
-        if (level == null || opOrd < 0 || opOrd >= StorageOpKind.values().length) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
-        }
-        CompiledPath path = resolveMockPathObj(nbtPathObj);
-        if (path == null) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
-        }
-        StorageOpKind op = StorageOpKind.values()[opOrd];
-        NbtValue val = (op == StorageOpKind.REMOVE) ? null : (srcValOrTag == null ? null : toNbt(srcValOrTag));
-        if (op != StorageOpKind.REMOVE && val == null) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
-        }
-        boolean ok = false;
-        if (targetKind == 0) {
-            ResourceId rid = resolveMockStorageIdObj(targetObj);
-            if (rid != null) {
-                ok = level.modifyStoragePath(rid, path, op, val, insertIdx);
-            }
-        } else if (targetKind == 1) {
-            MockEntity e = resolveMockSingleEntityObj(targetObj, level, exec, x, y, z);
-            if (e != null && !"minecraft:player".equals(e.type())) {
-                ok = (op == StorageOpKind.REMOVE)
-                        ? MockWorld.removeCompoundPath(e.customData(), path)
-                        : MockWorld.writeCompoundPath(e.customData(), path, val.deepCopy(), op, insertIdx);
-                if (ok) e.markDirtySync();
-            }
-        } else if (targetKind == 2) {
-            int[] pos = resolveMockBlockPosObj(targetObj, x, y, z);
-            if (pos != null) {
-                NbtValue.NbtCompound b = level.getBlockData(pos[0], pos[1], pos[2]);
-                if (b != null) {
-                    ok = (op == StorageOpKind.REMOVE)
-                            ? MockWorld.removeCompoundPath(b, path)
-                            : MockWorld.writeCompoundPath(b, path, val.deepCopy(), op, insertIdx);
-                }
-            }
-        }
-        state.lastSuccess = ok;
-        state.lastResult = ok ? 1 : 0;
-    }
-
-    public static void nbtStoreDyn(
-            JitExecState state,
-            MockWorld level,
-            MockEntity exec,
-            double x, double y, double z,
-            int targetKind,
-            Object targetObj,
-            Object nbtPathObj,
-            int numTypeOrd,
-            double scale,
-            int intVal
-    ) {
-        if (level == null || numTypeOrd < 0 || numTypeOrd >= NumericType.values().length) return;
-        CompiledPath path = resolveMockPathObj(nbtPathObj);
-        if (path == null) return;
-        NbtValue boxed = NumericType.values()[numTypeOrd].boxScaled(intVal, scale);
-        if (targetKind == 0) {
-            ResourceId rid = resolveMockStorageIdObj(targetObj);
-            if (rid != null) level.setStoragePath(rid, path, boxed);
-        } else if (targetKind == 1) {
-            MockEntity e = resolveMockSingleEntityObj(targetObj, level, exec, x, y, z);
-            if (e != null && !"minecraft:player".equals(e.type())) {
-                MockWorld.writeCompoundPath(e.customData(), path, boxed, StorageOpKind.SET, 0);
-                e.markDirtySync();
-            }
-        } else if (targetKind == 2) {
-            int[] pos = resolveMockBlockPosObj(targetObj, x, y, z);
-            if (pos != null) {
-                NbtValue.NbtCompound b = level.getOrCreateBlockData(pos[0], pos[1], pos[2]);
-                MockWorld.writeCompoundPath(b, path, boxed, StorageOpKind.SET, 0);
-            }
-        }
-    }
-
-    public static Object nbtPathPush(Object prevNodeOrNull, int segKind, Object primary, Object secondary) {
-        return new NbtPathChain.Node(
-                prevNodeOrNull instanceof NbtPathChain.Node p ? p : null,
-                segKind, primary, secondary);
-    }
-
-    public static Object buildDynamicNbtPath(Object pathChainTail) {
-        if (pathChainTail instanceof NbtPathChain.Node node) {
-            return NbtPathChain.toCompiledPath(node);
-        }
-        return resolveMockPathObj(pathChainTail);
-    }
-
-    // ---- Phase 4 Domain-3 Micro-Ops (Plain-Entity SSA & Dynamic Selector Buckets) ----
-
-    public static Object selectorWithClause(Object baseObj, int clauseKind, Object value, boolean negated) {
-        return DynamicSelectorSpec.withClause(baseObj, clauseKind, value, negated);
-    }
-
-    private static List<MockEntity> selectEntitiesDynTyped(
-            MockWorld level,
-            MockEntity exec,
-            double x, double y, double z,
-            Object selectorSpecObj,
-            boolean snapshot
-    ) {
-        if (level == null || selectorSpecObj == null) return List.of();
-        if (selectorSpecObj instanceof DynamicSelectorSpec spec) {
-            SelectorPlan plan = spec.toSelectorPlanOrNull();
-            return plan == null ? List.of() : level.selectEntities(plan, exec, x, y, z, snapshot);
-        }
-        if (selectorSpecObj instanceof SelectorPlan plan) {
-            return level.selectEntities(plan, exec, x, y, z, snapshot);
-        }
-        if (selectorSpecObj instanceof EntityRef ref) {
-            return resolveEntities(ref, level, exec, x, y, z, null, List.of());
-        }
-        if (selectorSpecObj instanceof MockEntity e) {
-            return e.alive() ? List.of(e) : List.of();
-        }
-        if (selectorSpecObj instanceof String s && !s.isEmpty()) {
-            if ("@s".equals(s)) return (exec != null && exec.alive()) ? List.of(exec) : List.of();
-            try {
-                return level.selectEntities(SelectorPlan.parse(s), exec, x, y, z, snapshot);
-            } catch (RuntimeException ignored) {
-                return List.of();
-            }
-        }
-        return List.of();
-    }
-
-    @SuppressWarnings("rawtypes")
-    public static Object selectEntitiesDyn(
-            MockWorld level,
-            MockEntity exec,
-            double x, double y, double z,
-            Object selectorSpecObj,
-            boolean snapshot
-    ) {
-        return selectEntitiesDynTyped(level, exec, x, y, z, selectorSpecObj, snapshot);
-    }
-
-    public static boolean hasAnyEntityDyn(
-            MockWorld level,
-            MockEntity exec,
-            double x, double y, double z,
-            Object selectorSpecObj
-    ) {
-        return !selectEntitiesDynTyped(level, exec, x, y, z, selectorSpecObj, false).isEmpty();
-    }
-
-    public static int countEntitiesDyn(
-            MockWorld level,
-            MockEntity exec,
-            double x, double y, double z,
-            Object selectorSpecObj
-    ) {
-        return selectEntitiesDynTyped(level, exec, x, y, z, selectorSpecObj, false).size();
-    }
-
-    public static MockEntity resolveEntityDyn(
-            MockWorld level,
-            MockEntity exec,
-            double x, double y, double z,
-            Object targetObj
-    ) {
-        if (level == null || targetObj == null) return null;
-        if (targetObj instanceof MockEntity e) return e.alive() ? e : null;
-        if (targetObj instanceof EntityRef ref) {
-            List<MockEntity> found = resolveEntities(ref, level, exec, x, y, z, null, List.of());
-            return found.size() == 1 ? found.get(0) : null;
-        }
-        List<MockEntity> found = selectEntitiesDynTyped(level, exec, x, y, z, targetObj, false);
-        return found.size() == 1 ? found.get(0) : null;
-    }
-
-    public static void teleportEntityLocal(
-            JitExecState state,
-            MockWorld level,
-            MockEntity target,
-            double tx, double ty, double tz,
-            float yaw, float pitch,
-            boolean hasRot
-    ) {
-        if (level == null || target == null || !target.alive()) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
-        }
-        target.setPos(tx, ty, tz);
-        if (hasRot) {
-            target.setRot(yaw, pitch);
-        }
-        target.markDirtySync();
-        state.lastSuccess = true;
-        state.lastResult = 1;
-    }
-
-    public static void rotateEntityLocal(
-            JitExecState state,
-            MockEntity target,
-            float yaw, float pitch,
-            boolean yawRel, boolean pitchRel
-    ) {
-        if (target == null || !target.alive()) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
-        }
-        float ny = yawRel ? (target.yaw() + (yaw - target.yaw())) : yaw;
-        float np = pitchRel ? (target.pitch() + (pitch - target.pitch())) : pitch;
-        target.setRot(ny, np);
-        state.lastSuccess = true;
-        state.lastResult = 1;
-    }
-
-    public static void modifyTagLocal(
-            JitExecState state,
-            MockEntity target,
-            String tag,
-            boolean add
-    ) {
-        if (target == null || !target.alive() || tag == null || tag.isEmpty()) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
-        }
-        boolean changed = add ? target.addTagDirect(tag) : target.removeTagDirect(tag);
-        state.lastSuccess = changed;
-        state.lastResult = changed ? 1 : 0;
-    }
-
-    public static boolean entityHasTagLocal(MockEntity target, String tag) {
-        if (target == null || !target.alive() || tag == null) return false;
-        if (tag.isEmpty()) return target.tags().isEmpty();
-        return target.tags().contains(tag);
-    }
-
-    public static boolean entityInDistanceLocal(
-            double x, double y, double z,
-            MockEntity target,
-            double minDist, double maxDist,
-            boolean hasMin, boolean hasMax
-    ) {
-        if (target == null || !target.alive()) return false;
-        if ((hasMin && (minDist < 0.0 || !Double.isFinite(minDist)))
-                || (hasMax && (maxDist < 0.0 || !Double.isFinite(maxDist)))) {
-            return false;
-        }
-        if (hasMin && hasMax && minDist > maxDist) return false;
-        double dx = target.x() - x;
-        double dy = target.y() - y;
-        double dz = target.z() - z;
-        double distSq = dx * dx + dy * dy + dz * dz;
-        if (hasMin && distSq < minDist * minDist) return false;
-        if (hasMax && distSq > maxDist * maxDist) return false;
-        return true;
-    }
-
-    public static boolean entityMatchesNameLocal(MockEntity target, String name, boolean negated) {
-        if (target == null || !target.alive() || name == null) return false;
-        boolean eq = target.name().equals(name);
-        return negated ? !eq : eq;
     }
 }

@@ -103,8 +103,8 @@ public class ArchV2CodegenTest {
             MockRuntimeOps.scoreResetAll(s, l, e, x, y, z, h, o, ma, pn);
         }
         public static Object resolveObjective(MockWorld l, String o) { return MockRuntimeOps.resolveObjective(l, o); }
-        public static Object resolveScoreHolder(MockWorld l, MockEntity e, double x, double y, double z, Object h) {
-            return MockRuntimeOps.resolveScoreHolder(l, e, x, y, z, h);
+        public static Object resolveScoreHolder(JitExecState s, MockWorld l, MockEntity e, double x, double y, double z, Object h) {
+            return MockRuntimeOps.resolveScoreHolder(s, l, e, x, y, z, h);
         }
         public static int scoreGetDyn(JitExecState s, MockWorld l, MockEntity e, double x, double y, double z, Object h, Object o) {
             return MockRuntimeOps.scoreGetDyn(s, l, e, x, y, z, h, o);
@@ -115,14 +115,11 @@ public class ArchV2CodegenTest {
         public static void scoreOpDyn(JitExecState s, MockWorld l, MockEntity e, double x, double y, double z, Object dh, Object dObj, int op, Object sh, Object sObj) {
             MockRuntimeOps.scoreOpDyn(s, l, e, x, y, z, dh, dObj, op, sh, sObj);
         }
-        public static int scoreMatchesDyn(MockWorld l, MockEntity e, double x, double y, double z, Object h, Object o, Object r) {
-            return MockRuntimeOps.scoreMatchesDyn(l, e, x, y, z, h, o, r);
+        public static int scoreMatchesDyn(JitExecState s, MockWorld l, MockEntity e, double x, double y, double z, Object h, Object o, Object r) {
+            return MockRuntimeOps.scoreMatchesDyn(s, l, e, x, y, z, h, o, r);
         }
-        public static int scoreCompareDyn(MockWorld l, MockEntity e, double x, double y, double z, Object lh, Object lo, int cmp, Object rh, Object ro) {
-            return MockRuntimeOps.scoreCompareDyn(l, e, x, y, z, lh, lo, cmp, rh, ro);
-        }
-        public static void scoreStoreDyn(JitExecState s, MockWorld l, MockEntity e, double x, double y, double z, Object h, Object o, int v) {
-            MockRuntimeOps.scoreStoreDyn(s, l, e, x, y, z, h, o, v);
+        public static int scoreCompareDyn(JitExecState s, MockWorld l, MockEntity e, double x, double y, double z, Object lh, Object lo, int cmp, Object rh, Object ro) {
+            return MockRuntimeOps.scoreCompareDyn(s, l, e, x, y, z, lh, lo, cmp, rh, ro);
         }
         public static Object makeIntRange(int lo, boolean hasLo, int hi, boolean hasHi) {
             return MockRuntimeOps.makeIntRange(lo, hasLo, hi, hasHi);

@@ -287,9 +287,17 @@ public interface McArgUnpacker {
 
     /**
      * Returns {@code true} if an {@link ArgSpanKind#ENTITY_SELECTOR} argument type restricts targets
-     * to players only (e.g. {@code EntityArgument.player()} / {@code EntityArgument.players()}).
+     * to players only (e.g. {@code EntityArgument.player()} / {@code EntityArgument.players()} / {@code GameProfileArgument}).
      */
     default boolean isPlayersOnlyEntityArgumentType(ArgumentType<?> type) {
+        return false;
+    }
+
+    /**
+     * Returns {@code true} if {@code type} is a Vanilla {@code ScoreHolderArgument} (as opposed to
+     * {@code EntityArgument} / {@code GameProfileArgument}).
+     */
+    default boolean isScoreHolderArgumentType(ArgumentType<?> type) {
         return false;
     }
 
@@ -309,17 +317,6 @@ public interface McArgUnpacker {
      */
     default Object packNbtValue(NbtValue value) {
         return value;
-    }
-
-    /**
-     * Optional fast-path {@code NbtPathArgument.NbtPath} constructor/splicer accepting a
-     * {@link com.mcfjit.ir.model.NbtPathChain.Node} tail (used by
-     * {@link com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint} when materializing
-     * partially-static {@code DynamicNbtPathSlot}s for non-native commands without re-parsing).
-     * Returning {@code null} falls back to {@code ArgumentType.parse(StringReader)}.
-     */
-    default Object buildNbtPath(Object pathChainTail) {
-        return null;
     }
 
     /**
@@ -344,6 +341,9 @@ public interface McArgUnpacker {
      * </ul>
      */
     default Object safeCachedArgValue(Object parsed) {
+        if (parsed instanceof NbtValue nv) {
+            return nv.deepCopy();
+        }
         return parsed;
     }
 }

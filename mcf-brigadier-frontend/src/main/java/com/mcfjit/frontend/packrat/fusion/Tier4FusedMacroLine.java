@@ -92,6 +92,7 @@ public final class Tier4FusedMacroLine<S> {
         @SuppressWarnings("unchecked")
         volatile CompiledShape<S>[] shapes = EMPTY_SHAPES;
         volatile CompiledShape<S> preferred;
+        volatile boolean fallbackReleased;
 
         // Cold learning fields (mutated strictly under writeLock)
         final Map<Long, Integer> shapeObservations = new LinkedHashMap<>();
@@ -253,6 +254,35 @@ public final class Tier4FusedMacroLine<S> {
     }
 
     /**
+     * Lock-free check whether {@code source}'s permission scope is still discovering shapes.
+     * Once {@code false}, callers should drop Tier-2 Packrat fallback (bimodal direct fallback)
+     * and call {@link #releaseFallbackState(Object)} to free any retained {@code MemoTable}.
+     */
+    public boolean needsDiscovery(S source) {
+        if (phase2Compiler == null || templateVarToCallerSlot == null || engine.unpacker() == null) {
+            return false;
+        }
+        Object permKey = permissionKeyOf(source);
+        Object cacheKey = permKey != null ? permKey : NULL_SCOPE_SENTINEL;
+        return checkNeedsDiscovery(cacheKey);
+    }
+
+    /** Releases retained Tier-2 Packrat {@code MemoTable} state for {@code source}'s scope (idempotent). */
+    public void releaseFallbackState(S source) {
+        Object permKey = permissionKeyOf(source);
+        Object cacheKey = permKey != null ? permKey : NULL_SCOPE_SENTINEL;
+        ScopeState<S> s = scopes.get(cacheKey);
+        if (s != null) {
+            if (!s.fallbackReleased) {
+                s.fallbackReleased = true;
+                fallbackLine.releaseScope(source);
+            }
+        } else if (phase2Compiler == null || templateVarToCallerSlot == null || engine.unpacker() == null) {
+            fallbackLine.releaseScope(source);
+        }
+    }
+
+    /**
      * Single-parse fallback (Tier 2/1/0 Packrat) that forwards the active pass's derivation trace
      * directly into Tier-4 shape promotion with ZERO duplicate parse!
      */
@@ -343,6 +373,10 @@ public final class Tier4FusedMacroLine<S> {
                     && !scope.declinedShapes.isEmpty()
                     && scope.declinedAttempts >= cfg.maxShapesPerLine()) {
                 scope.discoveryBudget = 0;
+                if (!scope.fallbackReleased) {
+                    scope.fallbackReleased = true;
+                    fallbackLine.releaseScope(source);
+                }
                 return;
             }
             scope.discoveryBudget--;
@@ -372,6 +406,10 @@ public final class Tier4FusedMacroLine<S> {
             scope.shapeObservations.remove(fp);
 
             compileAndPublishShapeLocked(source, scope, fp, trace, memo, exp);
+            if (!scope.needsDiscovery(cfg.maxShapesPerLine()) && !scope.fallbackReleased) {
+                scope.fallbackReleased = true;
+                fallbackLine.releaseScope(source);
+            }
         }
     }
 
@@ -429,6 +467,10 @@ public final class Tier4FusedMacroLine<S> {
                 return;
             }
             compileAndPublishShapeLocked(source, scope, fp, trace, memo, exp);
+            if (!scope.needsDiscovery(cfg.maxShapesPerLine()) && !scope.fallbackReleased) {
+                scope.fallbackReleased = true;
+                fallbackLine.releaseScope(source);
+            }
         }
     }
 

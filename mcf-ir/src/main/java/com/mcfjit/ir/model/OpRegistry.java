@@ -1579,6 +1579,35 @@ public final class OpRegistry {
                     false, false, false, false, true, false, false))
             .build());
 
+    private static final EffectSummary SCORE_READ_ALL_EFFECT = new EffectSummary(
+            0, 0, ScoreEffect.READ_ALL, StorageEffect.NONE, EntityEffect.NONE,
+            false, false, false, false);
+
+    private static final EffectSummary SCORE_READ_CTX_EFFECT = new EffectSummary(
+            StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
+            ScoreEffect.READ_ALL, StorageEffect.NONE, EntityEffect.NONE,
+            false, false, false, false);
+
+    private static final EffectSummary SCORE_WRITE_CTX_EFFECT = new EffectSummary(
+            StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
+            ScoreEffect.ALL, StorageEffect.NONE, EntityEffect.NONE,
+            false, false, false, false);
+
+    private static EffectSummary dynamicScoreHolderReadEffect(List<Expr> args, int idx) {
+        ScoreHolder staticHolder = constArg(args, idx, ScoreHolder.class);
+        if (staticHolder instanceof ScoreHolder.Named n && !n.isWildcard()) {
+            return EffectSummary.PURE;
+        }
+        if (staticHolder instanceof ScoreHolder.SelfEntity) {
+            return new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0,
+                    ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE, false, false, false, false);
+        }
+        if (staticHolder instanceof ScoreHolder.Selected sel) {
+            return EffectAnalyzer.selectorReadEffect(sel.selector());
+        }
+        return EffectAnalyzer.MACRO_SELECTOR_READ_EFFECT;
+    }
+
     /**
      * Resolves a score holder operand ({@code ScoreHolder}, {@code EntitySelector},
      * {@code ScoreHolderArgument.Result}, or {@code String}) into a single holder or collection handle.
@@ -1588,24 +1617,8 @@ public final class OpRegistry {
             .category(OpCategory.QUERY)
             .returnType(ValueType.OBJECT)
             .argKinds(ArgKind.OBJECT)
-            .needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).producesResult(false).queryCost(25)
-            .effectFn((args, pack) -> {
-                ScoreHolder staticHolder = constArg(args, 0, ScoreHolder.class);
-                if (staticHolder instanceof ScoreHolder.Named n && !n.isWildcard()) {
-                    return EffectSummary.PURE;
-                }
-                if (staticHolder instanceof ScoreHolder.SelfEntity) {
-                    return new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0,
-                            ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE, false, false, false, false);
-                }
-                if (staticHolder instanceof ScoreHolder.Selected sel) {
-                    return EffectAnalyzer.selectorReadEffect(sel.selector());
-                }
-                return new EffectSummary(
-                        StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
-                        ScoreEffect.READ_ALL, StorageEffect.NONE, EntityEffect.READ_ALL,
-                        false, false, false, false);
-            })
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).producesResult(false).queryCost(25)
+            .effectFn((args, pack) -> dynamicScoreHolderReadEffect(args, 0))
             .build());
 
     /**
@@ -1619,10 +1632,7 @@ public final class OpRegistry {
             .argKinds(ArgKind.OBJECT, ArgKind.OBJECT)
             .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
             .countsQuota(true).producesResult(true)
-            .effect(new EffectSummary(
-                    StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
-                    ScoreEffect.READ_ALL, StorageEffect.NONE, EntityEffect.NONE,
-                    false, false, false, false))
+            .effectFn((args, pack) -> dynamicScoreHolderReadEffect(args, 0).merge(SCORE_READ_CTX_EFFECT))
             .build());
 
     /**
@@ -1638,10 +1648,7 @@ public final class OpRegistry {
             .argKinds(ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.INT, ArgKind.INT)
             .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
             .countsQuota(true).producesResult(true)
-            .effect(new EffectSummary(
-                    StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
-                    ScoreEffect.ALL, StorageEffect.NONE, EntityEffect.NONE,
-                    false, false, false, false))
+            .effectFn((args, pack) -> dynamicScoreHolderReadEffect(args, 0).merge(SCORE_WRITE_CTX_EFFECT))
             .build());
 
     /**
@@ -1654,10 +1661,9 @@ public final class OpRegistry {
             .argKinds(ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.INT, ArgKind.OBJECT, ArgKind.OBJECT)
             .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
             .countsQuota(true).producesResult(true)
-            .effect(new EffectSummary(
-                    StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
-                    ScoreEffect.ALL, StorageEffect.NONE, EntityEffect.NONE,
-                    false, false, false, false))
+            .effectFn((args, pack) -> dynamicScoreHolderReadEffect(args, 0)
+                    .merge(dynamicScoreHolderReadEffect(args, 3))
+                    .merge(SCORE_WRITE_CTX_EFFECT))
             .build());
 
     /**
@@ -1670,12 +1676,9 @@ public final class OpRegistry {
             .category(OpCategory.QUERY)
             .returnType(ValueType.INT)
             .argKinds(ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.OBJECT)
-            .needsLevel(true).needsExecutor(true).needsPos(true)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
             .countsQuota(false).producesResult(false).queryCost(25)
-            .effect(new EffectSummary(
-                    StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
-                    ScoreEffect.READ_ALL, StorageEffect.NONE, EntityEffect.READ_ALL,
-                    false, false, false, false))
+            .effectFn((args, pack) -> dynamicScoreHolderReadEffect(args, 0).merge(SCORE_READ_ALL_EFFECT))
             .build());
 
     /**
@@ -1687,29 +1690,11 @@ public final class OpRegistry {
             .category(OpCategory.QUERY)
             .returnType(ValueType.INT)
             .argKinds(ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.INT, ArgKind.OBJECT, ArgKind.OBJECT)
-            .needsLevel(true).needsExecutor(true).needsPos(true)
-            .countsQuota(false).producesResult(false).queryCost(30)
-            .effect(new EffectSummary(
-                    StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
-                    ScoreEffect.READ_ALL, StorageEffect.NONE, EntityEffect.READ_ALL,
-                    false, false, false, false))
-            .build());
-
-    /**
-     * Dynamic {@code execute store (result|success) score <holder> <obj>} commit sink helper:
-     * writes {@code value} to resolved holder(s) without overwriting {@code state.lastSuccess}/{@code state.lastResult}.
-     * {@code args = [holderHandle (OBJECT), objectiveHandle (OBJECT), value (INT)] -> VOID}.
-     */
-    public static final OpDesc SCORE_STORE_DYN = register(OpDesc.builder("score.store_dyn", "scoreStoreDyn")
-            .category(OpCategory.ACTION)
-            .returnType(ValueType.VOID)
-            .argKinds(ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.INT)
             .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
-            .countsQuota(false).producesResult(false)
-            .effect(new EffectSummary(
-                    StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
-                    ScoreEffect.ALL, StorageEffect.NONE, EntityEffect.NONE,
-                    false, false, false, false))
+            .countsQuota(false).producesResult(false).queryCost(30)
+            .effectFn((args, pack) -> dynamicScoreHolderReadEffect(args, 0)
+                    .merge(dynamicScoreHolderReadEffect(args, 3))
+                    .merge(SCORE_READ_ALL_EFFECT))
             .build());
 
     /**
@@ -1768,13 +1753,31 @@ public final class OpRegistry {
 
     /**
      * Invokes a pre-resolved function or {@code #tag} target via the JIT fast path with optional
-     * macro compound ({@code CompoundTag} / {@link NbtValue.NbtCompound} / {@code null}).
-     * {@code args = [resolvedFn (OBJECT), macroCompoundOrNull (OBJECT)] -> VOID}.
+     * inline macro compound ({@code CompoundTag} / {@link NbtValue.NbtCompound} / {@code null}).
+     * {@code hasMacroArgs} distinguishes "no macro arguments" ({@code false}) from an inline
+     * compound whose evaluation failed ({@code true, null} -> fails with Vanilla parity).
+     * {@code args = [resolvedFn (OBJECT), macroCompoundOrNull (OBJECT), hasMacroArgs (BOOL)] -> VOID}.
      */
     public static final OpDesc FN_INVOKE_RESOLVED = register(OpDesc.builder("fn.invoke_resolved", "invokeResolvedFunction")
             .category(OpCategory.ACTION)
             .returnType(ValueType.VOID)
-            .argKinds(ArgKind.OBJECT, ArgKind.OBJECT)
+            .argKinds(ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.BOOL)
+            .needsState(true).needsLevel(true).materializeCtx(true)
+            .countsQuota(true).producesResult(true)
+            .effect(EffectSummary.OPAQUE_BARRIER)
+            .build());
+
+    /**
+     * Invokes a pre-resolved function or {@code #tag} target with macro arguments fetched from a
+     * data source ({@code $function ns:$(frame) with storage|entity|block <src> [<path>]}).
+     * {@code srcKind}: {@code 0 = storage} ({@code ResourceId}), {@code 1 = entity} ({@code EntityRef}),
+     * {@code 2 = block} ({@code CoordExpr}).
+     * {@code args = [resolvedFn (OBJECT), srcKind (INT), srcTarget (OBJECT), compiledPath (OBJECT)] -> VOID}.
+     */
+    public static final OpDesc FN_INVOKE_RESOLVED_WITH_DATA = register(OpDesc.builder("fn.invoke_resolved_with_data", "invokeResolvedFunctionWithData")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.OBJECT, ArgKind.INT, ArgKind.OBJECT, ArgKind.OBJECT)
             .needsState(true).needsLevel(true).materializeCtx(true)
             .countsQuota(true).producesResult(true)
             .effect(EffectSummary.OPAQUE_BARRIER)
@@ -1810,10 +1813,7 @@ public final class OpRegistry {
                 EntityEffect ee = EntityEffect.writeFieldsAndAllTags(tMask, 0L, nonSelf);
                 EffectSummary res = ref != null
                         ? EffectAnalyzer.entityRefResolutionEffect(ref)
-                        : new EffectSummary(
-                                StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
-                                ScoreEffect.READ_ALL, StorageEffect.NONE, EntityEffect.READ_ALL,
-                                false, false, false, false);
+                        : EffectAnalyzer.MACRO_SELECTOR_READ_EFFECT;
                 return res.merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
                         false, false, false, false));
             })
@@ -1846,65 +1846,11 @@ public final class OpRegistry {
             .effect(EffectSummary.PURE)
             .build());
 
-    // ---- 12. Phase 3 Domain-2 Micro-Ops (NBT Navigation, Construction & Dynamic Paths) ----
+    // ---- 12. Phase 3 Domain-2 Micro-Ops (Read-Only NBT Prefix Navigation & CSE) ----
 
     private static final EffectSummary NBT_READ_NAV_EFFECT = new EffectSummary(
             0, 0, ScoreEffect.NONE, StorageEffect.READ_ALL, EntityEffect.READ_ALL,
             true, false, false, false);
-
-    private static EffectSummary nbtDynamicTargetReadEffect(List<Expr> args) {
-        Integer kind = constArg(args, 0, Integer.class);
-        if (kind != null) {
-            if (kind == 0) {
-                ResourceId ns = constArg(args, 1, ResourceId.class);
-                StorageEffect ste = ns != null ? StorageEffect.read(ns, CompiledPath.ROOT) : StorageEffect.READ_ALL;
-                return new EffectSummary(0, 0, ScoreEffect.NONE, ste, EntityEffect.NONE,
-                        false, false, false, false);
-            }
-            if (kind == 1) {
-                return new EffectSummary(
-                        StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
-                        ScoreEffect.READ_ALL, StorageEffect.NONE, EntityEffect.READ_ALL,
-                        false, false, false, false);
-            }
-            if (kind == 2) {
-                return new EffectSummary(StateLoc.CTX_DIM_MASK, 0,
-                        ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
-                        true, false, false, false);
-            }
-        }
-        return new EffectSummary(
-                StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
-                ScoreEffect.READ_ALL, StorageEffect.READ_ALL, EntityEffect.READ_ALL,
-                true, false, false, false);
-    }
-
-    private static EffectSummary nbtDynamicTargetWriteEffect(List<Expr> args) {
-        Integer kind = constArg(args, 0, Integer.class);
-        if (kind != null) {
-            if (kind == 0) {
-                ResourceId ns = constArg(args, 1, ResourceId.class);
-                StorageEffect ste = ns != null
-                        ? StorageEffect.read(ns, CompiledPath.ROOT).merge(StorageEffect.write(ns, CompiledPath.ROOT))
-                        : StorageEffect.ALL;
-                return new EffectSummary(0, 0, ScoreEffect.NONE, ste, EntityEffect.NONE,
-                        false, false, false, false);
-            }
-            if (kind == 1) {
-                EntityEffect ee = EntityEffect.READ_ALL.merge(EntityEffect.writeFieldsAndAllTags(-1L, -1L, true));
-                return new EffectSummary(
-                        StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
-                        ScoreEffect.READ_ALL, StorageEffect.NONE, ee,
-                        false, false, false, false);
-            }
-            if (kind == 2) {
-                return new EffectSummary(StateLoc.CTX_DIM_MASK, 0,
-                        ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
-                        true, true, false, false);
-            }
-        }
-        return EffectSummary.OPAQUE_BARRIER;
-    }
 
     /**
      * Resolves a command storage root compound tag (read-only view for navigation; CSE-able across reads!).
@@ -1934,19 +1880,6 @@ public final class OpRegistry {
             .needsLevel(true).countsQuota(false).producesResult(false).queryCost(40)
             .effect(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.READ_ALL,
                     false, false, false, false))
-            .build());
-
-    /**
-     * Reads a block entity's NBT snapshot at {@code (x, y, z)} (returns {@code null} if unloaded or not a block entity).
-     * {@code args = [x (DOUBLE), y (DOUBLE), z (DOUBLE)] -> OBJECT}.
-     */
-    public static final OpDesc NBT_BLOCK_ROOT = register(OpDesc.builder("nbt.block_root", "getBlockRoot")
-            .category(OpCategory.QUERY)
-            .returnType(ValueType.OBJECT)
-            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE)
-            .needsLevel(true).countsQuota(false).producesResult(false).queryCost(35)
-            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
-                    true, false, false, false))
             .build());
 
     /**
@@ -1998,361 +1931,6 @@ public final class OpRegistry {
             .argKinds(ArgKind.OBJECT)
             .countsQuota(false).producesResult(false).queryCost(1)
             .effect(EffectSummary.PURE)
-            .build());
-
-    /**
-     * Fast direct storage compound key set ({@code set value}) with exact Vanilla unchanged-value
-     * failure detection and storage persistence.
-     * {@code args = [storageId (OBJECT), parentCompound (OBJECT), key (STRING), valTag (OBJECT)] -> VOID}.
-     */
-    public static final OpDesc NBT_STORAGE_PUT_KEY = register(OpDesc.builder("nbt.storage_put_key", "nbtStoragePutKey")
-            .category(OpCategory.ACTION)
-            .returnType(ValueType.VOID)
-            .argKinds(ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.STRING, ArgKind.OBJECT)
-            .needsState(true).needsLevel(true).countsQuota(true).producesResult(true)
-            .effectFn((args, pack) -> {
-                ResourceId ns = constArg(args, 0, ResourceId.class);
-                StorageEffect ste = ns != null
-                        ? StorageEffect.read(ns, CompiledPath.ROOT).merge(StorageEffect.write(ns, CompiledPath.ROOT))
-                        : StorageEffect.ALL;
-                return new EffectSummary(0, 0, ScoreEffect.NONE, ste, EntityEffect.NONE,
-                        false, false, false, false);
-            })
-            .build());
-
-    /**
-     * Fast direct storage compound key removal with exact Vanilla absent-key failure detection.
-     * {@code args = [storageId (OBJECT), parentCompound (OBJECT), key (STRING)] -> VOID}.
-     */
-    public static final OpDesc NBT_STORAGE_REMOVE_KEY = register(OpDesc.builder("nbt.storage_remove_key", "nbtStorageRemoveKey")
-            .category(OpCategory.ACTION)
-            .returnType(ValueType.VOID)
-            .argKinds(ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.STRING)
-            .needsState(true).needsLevel(true).countsQuota(true).producesResult(true)
-            .effectFn((args, pack) -> {
-                ResourceId ns = constArg(args, 0, ResourceId.class);
-                StorageEffect ste = ns != null
-                        ? StorageEffect.read(ns, CompiledPath.ROOT).merge(StorageEffect.write(ns, CompiledPath.ROOT))
-                        : StorageEffect.ALL;
-                return new EffectSummary(0, 0, ScoreEffect.NONE, ste, EntityEffect.NONE,
-                        false, false, false, false);
-            })
-            .build());
-
-    /**
-     * Atomic {@code data get} for dynamic targets or complex dynamic {@code NbtPath}s ({@code []}, {@code {filter}}).
-     * {@code targetKind}: {@code 0 = storage}, {@code 1 = entity}, {@code 2 = block}.
-     * {@code args = [targetKind (INT), targetObj (OBJECT), nbtPathObj (OBJECT), scale (DOUBLE), hasScale (BOOL)] -> INT}.
-     */
-    public static final OpDesc NBT_APPLY_PATH_READ = register(OpDesc.builder("nbt.apply_path_read", "nbtApplyPathRead")
-            .category(OpCategory.ACTION)
-            .returnType(ValueType.INT)
-            .argKinds(ArgKind.INT, ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.DOUBLE, ArgKind.BOOL)
-            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
-            .countsQuota(true).producesResult(true)
-            .effectFn((args, pack) -> nbtDynamicTargetReadEffect(args))
-            .build());
-
-    /**
-     * Atomic {@code execute if/unless data} match count for dynamic targets or complex dynamic {@code NbtPath}s:
-     * returns {@code -1} on entity/block target error (missing/multi entity, unloaded/non-BE block),
-     * {@code 0} when absent, or {@code >= 1} exact match count.
-     * {@code args = [targetKind (INT), targetObj (OBJECT), nbtPathObj (OBJECT)] -> INT}.
-     */
-    public static final OpDesc NBT_APPLY_PATH_EXISTS = register(OpDesc.builder("nbt.apply_path_exists", "nbtApplyPathExists")
-            .category(OpCategory.QUERY)
-            .returnType(ValueType.INT)
-            .argKinds(ArgKind.INT, ArgKind.OBJECT, ArgKind.OBJECT)
-            .needsLevel(true).needsExecutor(true).needsPos(true)
-            .countsQuota(false).producesResult(false).queryCost(30)
-            .effectFn((args, pack) -> nbtDynamicTargetReadEffect(args))
-            .build());
-
-    /**
-     * Atomic {@code data modify / merge / remove} for dynamic targets or complex dynamic {@code NbtPath}s.
-     * {@code opOrd = StorageOpKind.ordinal()}.
-     * {@code args = [targetKind (INT), targetObj (OBJECT), nbtPathObj (OBJECT), opOrd (INT), insertIdx (INT), srcValOrTag (OBJECT)] -> VOID}.
-     */
-    public static final OpDesc NBT_APPLY_PATH_MODIFY = register(OpDesc.builder("nbt.apply_path_modify", "nbtApplyPathModify")
-            .category(OpCategory.ACTION)
-            .returnType(ValueType.VOID)
-            .argKinds(ArgKind.INT, ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.INT, ArgKind.INT, ArgKind.OBJECT)
-            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
-            .countsQuota(true).producesResult(true)
-            .effectFn((args, pack) -> nbtDynamicTargetWriteEffect(args))
-            .build());
-
-    /**
-     * Dynamic {@code execute store (result|success) (storage|entity|block) ...} commit sink:
-     * writes scaled boxed numeric tag without clobbering {@code state.lastSuccess}/{@code state.lastResult}.
-     * {@code args = [targetKind (INT), targetObj (OBJECT), nbtPathObj (OBJECT), numTypeOrd (INT), scale (DOUBLE), intVal (INT)] -> VOID}.
-     */
-    public static final OpDesc NBT_STORE_DYN = register(OpDesc.builder("nbt.store_dyn", "nbtStoreDyn")
-            .category(OpCategory.ACTION)
-            .returnType(ValueType.VOID)
-            .argKinds(ArgKind.INT, ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.INT, ArgKind.DOUBLE, ArgKind.INT)
-            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
-            .countsQuota(false).producesResult(false)
-            .effectFn((args, pack) -> nbtDynamicTargetWriteEffect(args))
-            .build());
-
-    /**
-     * Pure persistent segment-chain builder step ({@link NbtPathChain.Node}) feeding {@link #NBT_BUILD_PATH_DYN}.
-     * {@code args = [prevNodeOrNull (OBJECT), segKind (INT), primary (OBJECT), secondary (OBJECT)] -> OBJECT}.
-     */
-    public static final OpDesc NBT_PATH_PUSH = register(OpDesc.builder("nbt.path_push", "nbtPathPush")
-            .category(OpCategory.PURE_FUNC)
-            .returnType(ValueType.OBJECT)
-            .argKinds(ArgKind.OBJECT, ArgKind.INT, ArgKind.OBJECT, ArgKind.OBJECT)
-            .countsQuota(false).producesResult(false).queryCost(1)
-            .effect(EffectSummary.PURE)
-            .build());
-
-    /**
-     * Pure {@code Node[]} splicer converting an {@link NbtPathChain.Node} chain into a live
-     * Mojang {@code NbtPathArgument.NbtPath} (or {@link CompiledPath} in MC-free runtimes),
-     * reusing pre-linked static {@code NbtPathArgument.Node} instances. CSE-able across lines!
-     * {@code args = [pathChainTail (OBJECT)] -> OBJECT}.
-     */
-    public static final OpDesc NBT_BUILD_PATH_DYN = register(OpDesc.builder("nbt.build_path_dyn", "buildDynamicNbtPath")
-            .category(OpCategory.PURE_FUNC)
-            .returnType(ValueType.OBJECT)
-            .argKinds(ArgKind.OBJECT)
-            .countsQuota(false).producesResult(false).queryCost(3)
-            .effect(EffectSummary.PURE)
-            .build());
-
-    // ---- 13. Phase 4 Domain-3 Micro-Ops (Plain-Entity SSA & Dynamic Selector Buckets) ----
-
-    private static final EffectSummary DYNAMIC_SELECTOR_QUERY_EFFECT = new EffectSummary(
-            StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_ROT_MASK
-                    | StateLoc.CTX_DIM_MASK | StateLoc.CTX_ANCHOR_MASK,
-            0,
-            ScoreEffect.READ_ALL,
-            StorageEffect.READ_ALL,
-            EntityEffect.READ_ALL,
-            true, false, false, false,
-            true, false, false,
-            true, false, false);
-
-    private static final EffectSummary DYNAMIC_SELECTOR_QUERY_RNG_EFFECT = new EffectSummary(
-            StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_ROT_MASK
-                    | StateLoc.CTX_DIM_MASK | StateLoc.CTX_ANCHOR_MASK,
-            0,
-            ScoreEffect.READ_ALL,
-            StorageEffect.READ_ALL,
-            EntityEffect.READ_ALL,
-            true, false, false, false,
-            true, false, true,
-            true, false, false);
-
-    /**
-     * Resolves a single {@code Entity} SSA local from a {@link DynamicSelectorSpec}, pre-parsed
-     * {@code EntitySelector}, {@link EntityRef}, or {@code String} target (returns {@code null}
-     * on 0 or &gt;1 matches — exact Vanilla single-entity semantics).
-     * {@code args = [selectorOrTarget (OBJECT)] -> ENTITY}.
-     */
-    public static final OpDesc ENTITY_RESOLVE_DYN = register(OpDesc.builder("entity.resolve_dyn", "resolveEntityDyn")
-            .category(OpCategory.QUERY)
-            .returnType(ValueType.ENTITY)
-            .argKinds(ArgKind.OBJECT)
-            .needsLevel(true).needsExecutor(true).needsPos(true)
-            .countsQuota(false).producesResult(false).queryCost(20)
-            .effectFn((args, pack) -> {
-                EntityRef ref = constArg(args, 0, EntityRef.class);
-                if (ref != null) return EffectAnalyzer.entityRefResolutionEffect(ref);
-                SelectorPlan sp = constArg(args, 0, SelectorPlan.class);
-                if (sp != null) return EffectAnalyzer.selectorReadEffect(sp);
-                return DYNAMIC_SELECTOR_QUERY_EFFECT;
-            })
-            .build());
-
-    /**
-     * Directly teleports a resolved {@code Entity} SSA local with ZERO selector re-lookup.
-     * {@code args = [target (ENTITY), x (DOUBLE), y (DOUBLE), z (DOUBLE), yaw (FLOAT), pitch (FLOAT), hasRot (BOOL)] -> VOID}.
-     */
-    public static final OpDesc ENTITY_TELEPORT_LOCAL = register(OpDesc.builder("entity.teleport_local", "teleportEntityLocal")
-            .category(OpCategory.ACTION)
-            .returnType(ValueType.VOID)
-            .argKinds(ArgKind.ENTITY, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE,
-                    ArgKind.FLOAT, ArgKind.FLOAT, ArgKind.BOOL)
-            .needsState(true).needsLevel(true)
-            .countsQuota(true).producesResult(true)
-            .effectFn((args, pack) -> {
-                Boolean hasRot = constArg(args, 6, Boolean.class);
-                long fMask = EntityFieldId.ALL_POS_MASK | (Boolean.TRUE.equals(hasRot) ? EntityFieldId.ALL_ROT_MASK : 0L);
-                boolean isSelf = args != null && !args.isEmpty()
-                        && args.get(0) instanceof Expr.Load ld && ld.loc().equals(StateLoc.CTX_EXECUTOR);
-                EntityEffect ee = EntityEffect.writeFields(-1L, fMask, !isSelf);
-                return new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
-                        false, false, false, false);
-            })
-            .build());
-
-    /**
-     * Directly rotates a resolved {@code Entity} SSA local with ZERO selector re-lookup.
-     * {@code args = [target (ENTITY), yaw (FLOAT), pitch (FLOAT), yawRel (BOOL), pitchRel (BOOL)] -> VOID}.
-     */
-    public static final OpDesc ENTITY_ROTATE_LOCAL = register(OpDesc.builder("entity.rotate_local", "rotateEntityLocal")
-            .category(OpCategory.ACTION)
-            .returnType(ValueType.VOID)
-            .argKinds(ArgKind.ENTITY, ArgKind.FLOAT, ArgKind.FLOAT, ArgKind.BOOL, ArgKind.BOOL)
-            .needsState(true)
-            .countsQuota(true).producesResult(true)
-            .effectFn((args, pack) -> {
-                boolean isSelf = args != null && !args.isEmpty()
-                        && args.get(0) instanceof Expr.Load ld && ld.loc().equals(StateLoc.CTX_EXECUTOR);
-                EntityEffect ee = EntityEffect.writeFields(-1L, EntityFieldId.ALL_ROT_MASK, !isSelf);
-                return new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
-                        false, false, false, false);
-            })
-            .build());
-
-    /**
-     * Directly adds or removes a dynamic {@code tag} on a resolved {@code Entity} SSA local.
-     * {@code args = [target (ENTITY), tag (STRING), add (BOOL)] -> VOID}.
-     */
-    public static final OpDesc ENTITY_TAG_LOCAL = register(OpDesc.builder("entity.tag_local", "modifyTagLocal")
-            .category(OpCategory.ACTION)
-            .returnType(ValueType.VOID)
-            .argKinds(ArgKind.ENTITY, ArgKind.STRING, ArgKind.BOOL)
-            .needsState(true)
-            .countsQuota(true).producesResult(true)
-            .effectFn((args, pack) -> {
-                boolean isSelf = args != null && !args.isEmpty()
-                        && args.get(0) instanceof Expr.Load ld && ld.loc().equals(StateLoc.CTX_EXECUTOR);
-                String tag = constArg(args, 1, String.class);
-                EntityEffect ee = (tag != null && !tag.isEmpty())
-                        ? EntityEffect.writeTag(-1L, tag, !isSelf)
-                        : EntityEffect.writeFieldsAndAllTags(-1L, 0L, !isSelf);
-                return new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
-                        false, false, false, false);
-            })
-            .build());
-
-    /**
-     * O(1) {@code entity.getTags().contains(tag)} (or {@code isEmpty()} when {@code tag.isEmpty()})
-     * check on a resolved {@code Entity} SSA local, used by IR Filter Pushdown for dynamic {@code tag=$(t)}.
-     * {@code args = [target (ENTITY), tag (STRING)] -> BOOL}.
-     */
-    public static final OpDesc ENTITY_HAS_TAG_LOCAL = register(OpDesc.builder("entity.has_tag_local", "entityHasTagLocal")
-            .category(OpCategory.QUERY)
-            .returnType(ValueType.BOOL)
-            .argKinds(ArgKind.ENTITY, ArgKind.STRING)
-            .countsQuota(false).producesResult(false).queryCost(2)
-            .effectFn((args, pack) -> {
-                boolean isSelf = args != null && !args.isEmpty()
-                        && args.get(0) instanceof Expr.Load ld && ld.loc().equals(StateLoc.CTX_EXECUTOR);
-                String tag = constArg(args, 1, String.class);
-                EntityEffect ee = (tag != null && !tag.isEmpty())
-                        ? EntityEffect.readSelector(-1L, Set.of(tag), false, 0L, !isSelf)
-                        : EntityEffect.readSelector(-1L, Set.of(), true, 0L, !isSelf);
-                return new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
-                        false, false, false, false);
-            })
-            .build());
-
-    /**
-     * O(1) squared-distance range check against current {@code (x, y, z)} context on an {@code Entity}
-     * SSA local, used by IR Filter Pushdown for dynamic {@code distance=$(lo)..$(hi)}.
-     * {@code args = [target (ENTITY), minDist (DOUBLE), maxDist (DOUBLE), hasMin (BOOL), hasMax (BOOL)] -> BOOL}.
-     */
-    public static final OpDesc ENTITY_IN_DISTANCE_LOCAL = register(OpDesc.builder("entity.in_distance_local", "entityInDistanceLocal")
-            .category(OpCategory.QUERY)
-            .returnType(ValueType.BOOL)
-            .argKinds(ArgKind.ENTITY, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.BOOL, ArgKind.BOOL)
-            .needsPos(true)
-            .countsQuota(false).producesResult(false).queryCost(2)
-            .effectFn((args, pack) -> {
-                boolean isSelf = args != null && !args.isEmpty()
-                        && args.get(0) instanceof Expr.Load ld && ld.loc().equals(StateLoc.CTX_EXECUTOR);
-                EntityEffect ee = EntityEffect.readFields(-1L, EntityFieldId.ALL_POS_MASK, !isSelf);
-                return new EffectSummary(StateLoc.CTX_POS_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
-                        false, false, false, false);
-            })
-            .build());
-
-    /**
-     * O(1) {@code entity.getName().getString().equals(name)} (with {@code negated} flag) check on an
-     * {@code Entity} SSA local, used by IR Filter Pushdown for dynamic {@code name=$(n)}.
-     * {@code args = [target (ENTITY), name (STRING), negated (BOOL)] -> BOOL}.
-     */
-    public static final OpDesc ENTITY_MATCHES_NAME_LOCAL = register(OpDesc.builder("entity.matches_name_local", "entityMatchesNameLocal")
-            .category(OpCategory.QUERY)
-            .returnType(ValueType.BOOL)
-            .argKinds(ArgKind.ENTITY, ArgKind.STRING, ArgKind.BOOL)
-            .countsQuota(false).producesResult(false).queryCost(2)
-            .effectFn((args, pack) -> {
-                boolean isSelf = args != null && !args.isEmpty()
-                        && args.get(0) instanceof Expr.Load ld && ld.loc().equals(StateLoc.CTX_EXECUTOR);
-                EntityEffect ee = EntityEffect.readFields(-1L, -1L, !isSelf);
-                return new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
-                        false, false, false, false);
-            })
-            .build());
-
-    /**
-     * Pure persistent dynamic-selector clause builder chaining one dynamic clause onto a static
-     * {@link SelectorPlan} base or prior {@link DynamicSelectorSpec}. Zero {@code Object[]} varargs!
-     * {@code args = [base (OBJECT), clauseKind (INT), value (OBJECT), negated (BOOL)] -> OBJECT}.
-     */
-    public static final OpDesc SELECTOR_WITH_CLAUSE = register(OpDesc.builder("selector.with_clause", "selectorWithClause")
-            .category(OpCategory.PURE_FUNC)
-            .returnType(ValueType.OBJECT)
-            .argKinds(ArgKind.OBJECT, ArgKind.INT, ArgKind.OBJECT, ArgKind.BOOL)
-            .countsQuota(false).producesResult(false).queryCost(2)
-            .effect(EffectSummary.PURE)
-            .build());
-
-    /**
-     * Evaluates a {@link DynamicSelectorSpec} (or live {@code EntitySelector} / {@code String})
-     * via {@code EntityIndexAccess} dynamic bucket intersection and spatial AABB pruning.
-     * {@code args = [selectorSpec (OBJECT), snapshot (BOOL)] -> OBJECT (List<Entity>)}.
-     */
-    public static final OpDesc SELECTOR_SELECT_DYN = register(OpDesc.builder("selector.select_dyn", "selectEntitiesDyn")
-            .category(OpCategory.QUERY)
-            .returnType(ValueType.OBJECT)
-            .argKinds(ArgKind.OBJECT, ArgKind.BOOL)
-            .needsLevel(true).needsExecutor(true).needsPos(true)
-            .countsQuota(false).producesResult(false).queryCost(60)
-            .effectFn((args, pack) -> {
-                SelectorPlan sp = constArg(args, 0, SelectorPlan.class);
-                return sp != null ? EffectAnalyzer.selectorReadEffect(sp) : DYNAMIC_SELECTOR_QUERY_RNG_EFFECT;
-            })
-            .build());
-
-    /**
-     * O(1) short-circuiting existence check via {@code EntityIndexAccess} dynamic bucket intersection
-     * (used by {@code execute if/unless entity @e[tag=$(t), ...]}).
-     * {@code args = [selectorSpec (OBJECT)] -> BOOL}.
-     */
-    public static final OpDesc SELECTOR_HAS_ANY_DYN = register(OpDesc.builder("selector.has_any_dyn", "hasAnyEntityDyn")
-            .category(OpCategory.QUERY)
-            .returnType(ValueType.BOOL)
-            .argKinds(ArgKind.OBJECT)
-            .needsLevel(true).needsExecutor(true).needsPos(true)
-            .countsQuota(false).producesResult(false).queryCost(40)
-            .effectFn((args, pack) -> {
-                SelectorPlan sp = constArg(args, 0, SelectorPlan.class);
-                return sp != null ? EffectAnalyzer.selectorReadEffect(sp) : DYNAMIC_SELECTOR_QUERY_EFFECT;
-            })
-            .build());
-
-    /**
-     * Indexed entity match count via {@code EntityIndexAccess} dynamic bucket intersection
-     * (used when {@code execute store result ... if entity @e[tag=$(t)]} observes the exact count).
-     * {@code args = [selectorSpec (OBJECT)] -> INT}.
-     */
-    public static final OpDesc SELECTOR_COUNT_DYN = register(OpDesc.builder("selector.count_dyn", "countEntitiesDyn")
-            .category(OpCategory.QUERY)
-            .returnType(ValueType.INT)
-            .argKinds(ArgKind.OBJECT)
-            .needsLevel(true).needsExecutor(true).needsPos(true)
-            .countsQuota(false).producesResult(false).queryCost(60)
-            .effectFn((args, pack) -> {
-                SelectorPlan sp = constArg(args, 0, SelectorPlan.class);
-                return sp != null ? EffectAnalyzer.selectorReadEffect(sp) : DYNAMIC_SELECTOR_QUERY_EFFECT;
-            })
             .build());
 
     private static boolean scoreCheckUsesRandomSelector(List<Expr> args) {

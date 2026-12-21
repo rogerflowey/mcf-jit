@@ -79,8 +79,8 @@ class Phase2Domain1MicroOpsTest {
             return MockRuntimeOps.resolveObjective(level, objName);
         }
 
-        public static Object resolveScoreHolder(MockWorld l, MockEntity e, double x, double y, double z, Object h) {
-            return MockRuntimeOps.resolveScoreHolder(l, e, x, y, z, h);
+        public static Object resolveScoreHolder(JitExecState st, MockWorld l, MockEntity e, double x, double y, double z, Object h) {
+            return MockRuntimeOps.resolveScoreHolder(st, l, e, x, y, z, h);
         }
 
         public static int scoreGetDyn(JitExecState st, MockWorld l, MockEntity e, double x, double y, double z, Object h, Object o) {
@@ -95,16 +95,12 @@ class Phase2Domain1MicroOpsTest {
             MockRuntimeOps.scoreOpDyn(st, l, e, x, y, z, dh, dObj, opOrd, sh, sObj);
         }
 
-        public static int scoreMatchesDyn(MockWorld l, MockEntity e, double x, double y, double z, Object h, Object o, Object r) {
-            return MockRuntimeOps.scoreMatchesDyn(l, e, x, y, z, h, o, r);
+        public static int scoreMatchesDyn(JitExecState st, MockWorld l, MockEntity e, double x, double y, double z, Object h, Object o, Object r) {
+            return MockRuntimeOps.scoreMatchesDyn(st, l, e, x, y, z, h, o, r);
         }
 
-        public static int scoreCompareDyn(MockWorld l, MockEntity e, double x, double y, double z, Object lh, Object lo, int cmpOrd, Object rh, Object ro) {
-            return MockRuntimeOps.scoreCompareDyn(l, e, x, y, z, lh, lo, cmpOrd, rh, ro);
-        }
-
-        public static void scoreStoreDyn(JitExecState st, MockWorld l, MockEntity e, double x, double y, double z, Object h, Object o, int v) {
-            MockRuntimeOps.scoreStoreDyn(st, l, e, x, y, z, h, o, v);
+        public static int scoreCompareDyn(JitExecState st, MockWorld l, MockEntity e, double x, double y, double z, Object lh, Object lo, int cmpOrd, Object rh, Object ro) {
+            return MockRuntimeOps.scoreCompareDyn(st, l, e, x, y, z, lh, lo, cmpOrd, rh, ro);
         }
 
         public static Object makeIntRange(int lo, boolean hasLo, int hi, boolean hasHi) {
@@ -136,8 +132,14 @@ class Phase2Domain1MicroOpsTest {
             return MockRuntimeOps.resolveFunctionTarget(level, targetObj);
         }
 
-        public static void invokeResolvedFunction(JitExecState st, MockWorld l, Object rt, Object cmp) {
-            MockRuntimeOps.invokeResolvedFunction(st, l, rt, cmp);
+        public static void invokeResolvedFunction(JitExecState st, MockWorld l, Object rt, Object cmp, boolean hasMacroArgs) {
+            MockRuntimeOps.invokeResolvedFunction(st, l, rt, cmp, hasMacroArgs);
+        }
+
+        public static void invokeResolvedFunctionWithData(
+                JitExecState st, MockWorld l, Object rt, int srcKind, Object srcTarget, Object compiledPath
+        ) {
+            MockRuntimeOps.invokeResolvedFunctionWithData(st, l, rt, srcKind, srcTarget, compiledPath);
         }
 
         public static boolean evalDynamicFunctionPredicate(JitExecState st, MockWorld l, Object rt) {
@@ -315,12 +317,14 @@ class Phase2Domain1MicroOpsTest {
         // Invoke barrier between res2 and res3 -> res3 MUST NOT merge across OPAQUE_BARRIER!
         IrOp invoke1 = new IrOp.Intrinsic(OpRegistry.FN_INVOKE_RESOLVED,
                 List.of(new Expr.Load(new StateLoc.Local(1, ValueType.OBJECT), ValueType.OBJECT),
-                        new Expr.Const(null, ValueType.OBJECT)),
+                        new Expr.Const(null, ValueType.OBJECT),
+                        Expr.FALSE),
                 -1, 3);
         IrOp res3 = new IrOp.Intrinsic(OpRegistry.FN_RESOLVE, List.of(fnHole), 2, 4);
         IrOp invoke2 = new IrOp.Intrinsic(OpRegistry.FN_INVOKE_RESOLVED,
                 List.of(new Expr.Load(new StateLoc.Local(2, ValueType.OBJECT), ValueType.OBJECT),
-                        new Expr.Const(null, ValueType.OBJECT)),
+                        new Expr.Const(null, ValueType.OBJECT),
+                        Expr.FALSE),
                 -1, 5);
 
         IrFunction fn = new IrFunction(
@@ -358,8 +362,8 @@ class Phase2Domain1MicroOpsTest {
     }
 
     @Test
-    void captureResultToStateLocLocalWithScoreStoreDynAndScalarMicroOpsExecuteCleanly() {
-        ResourceId fnId = new ResourceId("p2", "store_dyn_and_scalars");
+    void dynamicScoreOpsScalarMicroOpsAndSingleHolderGuardsExecuteCleanly() {
+        ResourceId fnId = new ResourceId("p2", "dyn_score_and_scalars");
         Expr.MacroArg objHole = new Expr.MacroArg("__hole_0", ValueType.STRING);
         Expr.MacroArg loHole = new Expr.MacroArg("__hole_1", ValueType.INT);
         Expr.MacroArg tagHole = new Expr.MacroArg("__hole_2", ValueType.STRING);
@@ -368,18 +372,16 @@ class Phase2Domain1MicroOpsTest {
         Expr.Const selfHolder = new Expr.Const(ScoreHolder.SELF, ValueType.OBJECT);
         Expr.Query objHandle = new Expr.Query(OpRegistry.SCORE_RESOLVE_OBJECTIVE, List.of(objHole));
 
-        // CaptureResult(StateLoc.Local(0, INT)) around score.mutate_dyn -> score.store_dyn into dynamic objective!
-        IrOp innerSet = new IrOp.Intrinsic(OpRegistry.SCORE_MUTATE_DYN,
+        IrOp setTmp = new IrOp.Intrinsic(OpRegistry.SCORE_MUTATE_DYN,
                 List.of(new Expr.Const(new ScoreHolder.Named("#tmp"), ValueType.OBJECT),
                         objHandle,
                         new Expr.Const(ScoreArithKind.SET.ordinal(), ValueType.INT),
                         new Expr.Const(42, ValueType.INT)),
                 -1, 1);
-        IrOp captureToLocal = new IrOp.CaptureResult(
-                StoreMode.RESULT, new StateLoc.Local(0, ValueType.INT), NumericType.INT, 1.0,
-                new Region(List.of(innerSet)), 1);
-        IrOp storeDyn = new IrOp.Intrinsic(OpRegistry.SCORE_STORE_DYN,
-                List.of(selfHolder, objHandle, new Expr.Load(new StateLoc.Local(0, ValueType.INT), ValueType.INT)),
+        IrOp setSelf = new IrOp.Intrinsic(OpRegistry.SCORE_MUTATE_DYN,
+                List.of(selfHolder, objHandle,
+                        new Expr.Const(ScoreArithKind.SET.ordinal(), ValueType.INT),
+                        new Expr.Const(42, ValueType.INT)),
                 -1, 2);
 
         // range.make_int + score.matches_dyn
@@ -416,8 +418,8 @@ class Phase2Domain1MicroOpsTest {
                         new MacroParamSchema("__hole_2", MacroParamSchema.MacroParamType.STRING),
                         new MacroParamSchema("__hole_3", MacroParamSchema.MacroParamType.STRING)
                 ),
-                new Region(List.of(captureToLocal, storeDyn, tagIfMatch, resolveDim, markDim)),
-                ConstPool.EMPTY, "p2/store_dyn_and_scalars", List.of()
+                new Region(List.of(setTmp, setSelf, tagIfMatch, resolveDim, markDim)),
+                ConstPool.EMPTY, "p2/dyn_score_and_scalars", List.of()
         );
         IrPack pack = IrPassPipeline.structuralOnly().run(
                 IrPack.builder().objectiveKind("flags", ObjectiveKind.DUMMY).addFunction(fn).build());
@@ -461,5 +463,115 @@ class Phase2Domain1MicroOpsTest {
                 "Hero", "score_dyn", ScoreArithKind.DIV.ordinal(), "#zero", "score_dyn");
         assertFalse(st.lastSuccess, "Division by zero MUST fail closed");
         assertEquals(20, world.getScore("Hero", "score_dyn"), "Division by zero MUST leave score unchanged");
+
+        // C6 regression: multi-target / wildcard holders MUST be rejected by single-holder ops even when only 1 entity exists!
+        Object multiHandle = MockRuntimeOps.resolveScoreHolder(st, world, player, 0, 64, 0,
+                ScoreHolder.parse("@a"));
+        assertEquals(0, MockRuntimeOps.scoreGetDyn(st, world, player, 0, 64, 0, multiHandle, "score_dyn"));
+        assertFalse(st.lastSuccess, "@a MUST be rejected by single-holder scoreGetDyn even with 1 player!");
+        Object wildcardHandle = MockRuntimeOps.resolveScoreHolder(st, world, player, 0, 64, 0,
+                ScoreHolder.parse("*"));
+        assertEquals(0, MockRuntimeOps.scoreGetDyn(st, world, player, 0, 64, 0, wildcardHandle, "score_dyn"));
+        assertFalse(st.lastSuccess, "Wildcard '*' MUST be rejected by single-holder scoreGetDyn!");
+        assertEquals(-1, MockRuntimeOps.scoreMatchesDyn(st, world, player, 0, 64, 0,
+                multiHandle, "score_dyn", new ScoreRange(0, 100)),
+                "@a MUST be rejected by single-holder scoreMatchesDyn!");
+    }
+
+    @Test
+    void fnInvokeResolvedInsideForEachEntityIsolatesCalleeReturnAndSupportsWithData() {
+        // C1 regression: callee runs `/return 1`; calling it via FN_INVOKE_RESOLVED inside ForEachEntity
+        // over 3 zombies MUST execute all 3 iterations AND MUST NOT leak state.hasReturned to caller!
+        ResourceId calleeId = new ResourceId("c1", "ret_one");
+        ScoreSlot cntSlot = new ScoreSlot(new ScoreHolder.Named("#iters"), "s", false);
+        ScoreSlot afterSlot = new ScoreSlot(new ScoreHolder.Named("#after_loop"), "s", false);
+        IrFunction callee = new IrFunction(
+                calleeId, FunctionKind.PLAIN, List.of(),
+                new Region(List.of(
+                        new IrOp.WriteState(new StateLoc.Score(cntSlot),
+                                Expr.add(new Expr.Load(new StateLoc.Score(cntSlot), ValueType.INT),
+                                        new Expr.Const(1, ValueType.INT), ValueType.INT),
+                                false, 1),
+                        new IrOp.Return(new Expr.Const(1, ValueType.INT), false, false, 2)
+                )),
+                ConstPool.EMPTY, "c1/ret_one", List.of()
+        );
+
+        ResourceId callerId = new ResourceId("c1", "loop_caller");
+        Expr.MacroArg fnHole = new Expr.MacroArg("__hole_0", ValueType.STRING);
+        IrOp resFn = new IrOp.Intrinsic(OpRegistry.FN_RESOLVE, List.of(fnHole), 0, 1);
+        IrOp loopInvoke = new IrOp.ForEachEntity(
+                SelectorPlan.parse("@e[type=zombie]"),
+                null, 10,
+                new Region(List.of(
+                        new IrOp.Intrinsic(OpRegistry.FN_INVOKE_RESOLVED,
+                                List.of(new Expr.Load(new StateLoc.Local(0, ValueType.OBJECT), ValueType.OBJECT),
+                                        new Expr.Const(null, ValueType.OBJECT),
+                                        Expr.FALSE),
+                                -1, 2)
+                )),
+                2
+        );
+        IrOp markAfter = new IrOp.WriteState(new StateLoc.Score(afterSlot), new Expr.Const(77, ValueType.INT), false, 3);
+
+        // Also test B1 FN_INVOKE_RESOLVED_WITH_DATA with storage compound -> macro callee!
+        ResourceId dataCalleeId = new ResourceId("c1", "data_callee");
+        ScoreSlot gotSlot = new ScoreSlot(new ScoreHolder.Named("#got"), "s", false);
+        IrFunction dataCallee = new IrFunction(
+                dataCalleeId, FunctionKind.STRUCTURED_MACRO,
+                List.of(new MacroParamSchema("val", MacroParamSchema.MacroParamType.INT)),
+                new Region(List.of(
+                        new IrOp.WriteState(new StateLoc.Score(gotSlot),
+                                new Expr.MacroArg("val", ValueType.INT), false, 1)
+                )),
+                ConstPool.EMPTY, "c1/data_callee", List.of()
+        );
+
+        IrFunction caller = new IrFunction(
+                callerId, FunctionKind.STRUCTURED_MACRO,
+                List.of(new MacroParamSchema("__hole_0", MacroParamSchema.MacroParamType.STRING)),
+                new Region(List.of(resFn, loopInvoke, markAfter)),
+                ConstPool.EMPTY, "c1/loop_caller", List.of()
+        );
+
+        IrPack pack = IrPassPipeline.structuralOnly().run(
+                IrPack.builder().objectiveKind("s", ObjectiveKind.DUMMY)
+                        .addFunction(callee).addFunction(dataCallee).addFunction(caller).build());
+        TieredJitEngine engine = new TieredJitEngine(pack);
+        EffectAnalyzer effects = new EffectAnalyzer(pack);
+        ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(pack, effects);
+        McfBytecodeCompiler compiler = new McfBytecodeCompiler(RuntimeAbiSpec.forMock());
+        McfBytecodeCompiler.CompiledFusedArtifact art = compiler.compileFusedMacro(
+                pack.function(callerId), pack, new SemanticToCfgLowerer(true, true, true),
+                effects, liveness, NOOP_RESOLVER, makeStringObjectPrologue(ValueType.STRING));
+        HiddenClassLoader.verifyBytecode(art.bytecode(), TestInvoker.class.getClassLoader());
+        TestInvoker invoker = HiddenClassLoader.defineHiddenInstance(art.bytecode(), art.constPool(), TestInvoker.class);
+
+        MockWorld world = new MockWorld();
+        world.spawnEntity("minecraft:zombie", "z1", 0, 64, 0);
+        world.spawnEntity("minecraft:zombie", "z2", 1, 64, 0);
+        world.spawnEntity("minecraft:zombie", "z3", 2, 64, 0);
+
+        JitExecState st = new JitExecState();
+        st.remainingQuota = 1000;
+        st.runtimeHost = engine;
+
+        assertTrue(invoker.tryExecute(null, null, new Object[]{"c1:ret_one"}, null, st, world, null, 0, 64, 0, 0f, 0f, 0));
+        assertEquals(3, world.getScore("#iters", "s"),
+                "Callee `/return 1` MUST NOT abort caller's ForEachEntity loop early!");
+        assertEquals(77, world.getScore("#after_loop", "s"),
+                "Statements after ForEachEntity MUST still execute when callee ran `/return 1`!");
+        assertFalse(st.hasReturned, "Callee return flag MUST NOT leak onto caller's JitExecState!");
+
+        // Exercise FN_INVOKE_RESOLVED_WITH_DATA directly with storage compound!
+        ResourceId storageId = ResourceId.of("c1", "args");
+        NbtValue.NbtCompound payload = new NbtValue.NbtCompound();
+        payload.put("val", new NbtValue.NbtInt(314));
+        world.getOrCreateStorage(storageId).put("p", payload);
+        Object resolvedDataFn = MockRuntimeOps.resolveFunctionTarget(world, dataCalleeId);
+        MockRuntimeOps.invokeResolvedFunctionWithData(
+                st, world, resolvedDataFn, 0, storageId, CompiledPath.parse("p"));
+        assertEquals(314, world.getScore("#got", "s"),
+                "FN_INVOKE_RESOLVED_WITH_DATA MUST pass storage compound args to dynamic macro callee!");
     }
 }

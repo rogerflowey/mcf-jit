@@ -2,9 +2,9 @@ package com.mcfjit.frontend.packrat.fusion;
 
 import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule;
+import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.ir.model.CoordExpr;
 import com.mcfjit.ir.model.Expr;
-import com.mcfjit.ir.model.NbtPathChain;
 import com.mcfjit.ir.model.NbtValue;
 import com.mcfjit.ir.model.NbtValueExpr;
 import com.mcfjit.ir.model.RotExpr;
@@ -148,6 +148,22 @@ public final class ParameterizedChainBlueprint<S> {
      */
     public Command<S> singleStageCommand() {
         return isSingleExecuteStage() ? stages[0].command : null;
+    }
+
+    /** Returns {@code true} iff every Brigadier node across every stage allows {@code parseSource}. */
+    public boolean canUseAllNodes(S parseSource) {
+        if (parseSource == null) {
+            return true;
+        }
+        for (StageBlueprint<S> stage : stages) {
+            List<ParsedCommandNode<S>> nodes = stage.nodes;
+            for (int i = 0, n = nodes.size(); i < n; i++) {
+                if (!nodes.get(i).getNode().canUse(parseSource)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /**
@@ -415,8 +431,7 @@ public final class ParameterizedChainBlueprint<S> {
             ResourceIdAssembler,
             ScoreRangeAssembler,
             DoubleRangeAssembler,
-            NbtPathAssembler,
-            DynamicSelectorAssembler {
+            NbtPathAssembler {
         String argName();
         StringRange sampleRange();
         /** Returns assembled Brigadier argument object (or {@link OpaqueArgumentRule#NULL_PARSED_VALUE}); {@code null} signals failure. */
@@ -585,7 +600,7 @@ public final class ParameterizedChainBlueprint<S> {
     }
 
     private sealed interface CompiledNbt permits
-            NbtLitNode, NbtParamNode, NbtCompoundNode, NbtListNode, NbtTypedArrayNode {
+            NbtLitNode, NbtParamNode, NbtCompoundNode, NbtListNode {
         NbtValue evalToIr(Object[] holeValues, McArgUnpacker unpacker);
     }
 
@@ -604,31 +619,16 @@ public final class ParameterizedChainBlueprint<S> {
         }
     }
 
-    private record NbtCompoundNode(
-            String[] keys,
-            CompiledNbt[] vals,
-            int[] dynKeyHoles,
-            CompiledNbt[] dynVals
-    ) implements CompiledNbt {
+    private record NbtCompoundNode(String[] keys, CompiledNbt[] vals) implements CompiledNbt {
         @Override
         public NbtValue evalToIr(Object[] holeValues, McArgUnpacker unpacker) {
-            Map<String, NbtValue> map = new LinkedHashMap<>(Math.max(4, (keys.length + dynKeyHoles.length) * 2));
+            NbtValue.NbtCompound cmp = new NbtValue.NbtCompound();
             for (int i = 0; i < keys.length; i++) {
                 NbtValue v = vals[i].evalToIr(holeValues, unpacker);
                 if (v == null) return null;
-                map.put(keys[i], v);
+                cmp.put(keys[i], v);
             }
-            for (int i = 0; i < dynKeyHoles.length; i++) {
-                int kh = dynKeyHoles[i];
-                if (holeValues == null || kh < 0 || kh >= holeValues.length || holeValues[kh] == null) return null;
-                Object rawK = holeValues[kh];
-                String k = (rawK instanceof String s) ? s : (unpacker != null ? unpacker.stringifyVanillaTag(rawK) : String.valueOf(rawK));
-                if (k == null) return null;
-                NbtValue v = dynVals[i].evalToIr(holeValues, unpacker);
-                if (v == null) return null;
-                map.put(k, v);
-            }
-            return new NbtValue.NbtCompound(map);
+            return cmp;
         }
     }
 
@@ -642,40 +642,6 @@ public final class ParameterizedChainBlueprint<S> {
                 list.add(v);
             }
             return new NbtValue.NbtList(list);
-        }
-    }
-
-    private record NbtTypedArrayNode(char kind, CompiledNbt[] elems) implements CompiledNbt {
-        @Override
-        public NbtValue evalToIr(Object[] holeValues, McArgUnpacker unpacker) {
-            List<NbtValue> vals = new ArrayList<>(elems.length);
-            for (int i = 0; i < elems.length; i++) {
-                NbtValue v = elems[i].evalToIr(holeValues, unpacker);
-                if (v == null || !v.isNumeric()) return null;
-                vals.add(v);
-            }
-            return switch (kind) {
-                case 'B' -> {
-                    byte[] arr = new byte[vals.size()];
-                    for (int i = 0; i < vals.size(); i++) {
-                        int iv = vals.get(i).asInt();
-                        if (iv < Byte.MIN_VALUE || iv > Byte.MAX_VALUE) yield null;
-                        arr[i] = (byte) iv;
-                    }
-                    yield NbtValue.NbtList.byteArray(arr);
-                }
-                case 'I' -> {
-                    int[] arr = new int[vals.size()];
-                    for (int i = 0; i < vals.size(); i++) arr[i] = vals.get(i).asInt();
-                    yield new NbtValue.NbtIntArray(arr);
-                }
-                case 'L' -> {
-                    long[] arr = new long[vals.size()];
-                    for (int i = 0; i < vals.size(); i++) arr[i] = vals.get(i).asLong();
-                    yield NbtValue.NbtList.longArray(arr);
-                }
-                default -> null;
-            };
         }
     }
 
@@ -803,9 +769,6 @@ public final class ParameterizedChainBlueprint<S> {
         }
         if (slot instanceof SpineStageView.DynamicNbtPathSlot nps) {
             return NbtPathAssembler.tryCompile(nps);
-        }
-        if (slot instanceof SpineStageView.DynamicSelectorSlot dss) {
-            return DynamicSelectorAssembler.tryCompile(dss);
         }
         return null;
     }
@@ -1032,9 +995,18 @@ public final class ParameterizedChainBlueprint<S> {
     }
 
     private static final class NbtPathAssembler<S> implements DynamicSlotAssembler<S> {
+        private static final int KIND_STATIC = 0;
+        private static final int KIND_FIELD_KEY = 1;
+        private static final int KIND_INDEX = 2;
+        private static final int KIND_MATCH_OBJECT = 3;
+        private static final int KIND_MATCH_ELEMENT = 4;
+        private static final int KIND_ROOT_FILTER = 5;
+
+        private record CacheEntry(String text, Object parsed) {}
+
         private record CompiledSeg(
                 int kind,
-                NbtPathChain.StaticSegment staticSeg,
+                NbtPathPackratGrammar.PathSegment staticSeg,
                 String staticKey,
                 int keyHole,
                 int indexHole,
@@ -1046,6 +1018,7 @@ public final class ParameterizedChainBlueprint<S> {
         private final StringRange sampleRange;
         private final CompiledSeg[] segs;
         private final ArgumentType<?> argType;
+        private volatile CacheEntry cache;
 
         private NbtPathAssembler(String argName, StringRange sampleRange, CompiledSeg[] segs, ArgumentType<?> argType) {
             this.argName = argName;
@@ -1061,34 +1034,34 @@ public final class ParameterizedChainBlueprint<S> {
                 SpineStageView.DynamicNbtPathSlot.SegmentExpr seg = rawSegs.get(i);
                 switch (seg) {
                     case SpineStageView.DynamicNbtPathSlot.StaticSeg ss -> compiled[i] = new CompiledSeg(
-                            NbtPathChain.SEG_STATIC, ss.segment().toStaticChainSegment(), null, -1, -1, false, null);
+                            KIND_STATIC, ss.segment(), null, -1, -1, false, null);
                     case SpineStageView.DynamicNbtPathSlot.DynamicFieldKeySeg fk -> {
                         String sk = (fk.keyExpr() instanceof Expr.Const c) ? String.valueOf(c.value()) : null;
                         int kh = (fk.keyExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
                         if (sk == null && kh < 0) return null;
-                        compiled[i] = new CompiledSeg(NbtPathChain.SEG_FIELD_KEY, null, sk, kh, -1, fk.quoted(), null);
+                        compiled[i] = new CompiledSeg(KIND_FIELD_KEY, null, sk, kh, -1, fk.quoted(), null);
                     }
                     case SpineStageView.DynamicNbtPathSlot.DynamicIndexSeg idx -> {
                         int ih = (idx.indexExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
                         if (ih < 0) return null;
-                        compiled[i] = new CompiledSeg(NbtPathChain.SEG_INDEX, null, null, -1, ih, false, null);
+                        compiled[i] = new CompiledSeg(KIND_INDEX, null, null, -1, ih, false, null);
                     }
                     case SpineStageView.DynamicNbtPathSlot.DynamicMatchObjectSeg mo -> {
                         String sk = (mo.keyExpr() instanceof Expr.Const c) ? String.valueOf(c.value()) : null;
                         int kh = (mo.keyExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
                         CompiledNbt flt = compileNbtExpr(mo.filterExpr());
                         if ((sk == null && kh < 0) || flt == null) return null;
-                        compiled[i] = new CompiledSeg(NbtPathChain.SEG_MATCH_OBJECT, null, sk, kh, -1, mo.quoted(), flt);
+                        compiled[i] = new CompiledSeg(KIND_MATCH_OBJECT, null, sk, kh, -1, mo.quoted(), flt);
                     }
                     case SpineStageView.DynamicNbtPathSlot.DynamicMatchElementSeg me -> {
                         CompiledNbt flt = compileNbtExpr(me.filterExpr());
                         if (flt == null) return null;
-                        compiled[i] = new CompiledSeg(NbtPathChain.SEG_MATCH_ELEMENT, null, null, -1, -1, false, flt);
+                        compiled[i] = new CompiledSeg(KIND_MATCH_ELEMENT, null, null, -1, -1, false, flt);
                     }
                     case SpineStageView.DynamicNbtPathSlot.DynamicRootFilterSeg rf -> {
                         CompiledNbt flt = compileNbtExpr(rf.filterExpr());
                         if (flt == null) return null;
-                        compiled[i] = new CompiledSeg(NbtPathChain.SEG_ROOT_FILTER, null, null, -1, -1, false, flt);
+                        compiled[i] = new CompiledSeg(KIND_ROOT_FILTER, null, null, -1, -1, false, flt);
                     }
                 }
             }
@@ -1101,58 +1074,85 @@ public final class ParameterizedChainBlueprint<S> {
         @Override
         @SuppressWarnings({"unchecked", "rawtypes"})
         public Object assemble(S source, Object[] holeValues, McArgUnpacker unpacker) {
-            NbtPathChain.Node chain = null;
-            for (CompiledSeg s : segs) {
+            StringBuilder sb = new StringBuilder(32);
+            for (int i = 0; i < segs.length; i++) {
+                CompiledSeg s = segs[i];
                 switch (s.kind) {
-                    case NbtPathChain.SEG_STATIC -> chain = new NbtPathChain.Node(chain, NbtPathChain.SEG_STATIC, s.staticSeg, null);
-                    case NbtPathChain.SEG_FIELD_KEY -> {
+                    case KIND_STATIC -> appendStaticSegment(sb, s.staticSeg, i > 0);
+                    case KIND_FIELD_KEY -> {
                         String k = resolveKey(s, holeValues);
                         if (k == null) return null;
-                        chain = new NbtPathChain.Node(chain, NbtPathChain.SEG_FIELD_KEY, k, null);
+                        if (i > 0) sb.append('.');
+                        NbtPathPackratGrammar.appendFormattedKey(sb, k, s.quoted);
                     }
-                    case NbtPathChain.SEG_INDEX -> {
+                    case KIND_INDEX -> {
                         if (holeValues == null || s.indexHole < 0 || s.indexHole >= holeValues.length
                                 || !(holeValues[s.indexHole] instanceof Number num)) {
                             return null;
                         }
-                        chain = new NbtPathChain.Node(chain, NbtPathChain.SEG_INDEX, num.intValue(), null);
+                        sb.append('[').append(num.intValue()).append(']');
                     }
-                    case NbtPathChain.SEG_MATCH_OBJECT -> {
+                    case KIND_MATCH_OBJECT -> {
                         String k = resolveKey(s, holeValues);
                         NbtValue flt = s.filter.evalToIr(holeValues, unpacker);
                         if (k == null || !(flt instanceof NbtValue.NbtCompound cmp)) return null;
-                        chain = new NbtPathChain.Node(chain, NbtPathChain.SEG_MATCH_OBJECT, k, cmp);
+                        if (i > 0) sb.append('.');
+                        NbtPathPackratGrammar.appendFormattedKey(sb, k, s.quoted);
+                        cmp.appendSnbt(sb);
                     }
-                    case NbtPathChain.SEG_MATCH_ELEMENT -> {
+                    case KIND_MATCH_ELEMENT -> {
                         NbtValue flt = s.filter.evalToIr(holeValues, unpacker);
                         if (!(flt instanceof NbtValue.NbtCompound cmp)) return null;
-                        chain = new NbtPathChain.Node(chain, NbtPathChain.SEG_MATCH_ELEMENT, cmp, null);
+                        sb.append('[');
+                        cmp.appendSnbt(sb);
+                        sb.append(']');
                     }
-                    case NbtPathChain.SEG_ROOT_FILTER -> {
+                    case KIND_ROOT_FILTER -> {
                         NbtValue flt = s.filter.evalToIr(holeValues, unpacker);
                         if (!(flt instanceof NbtValue.NbtCompound cmp)) return null;
-                        chain = new NbtPathChain.Node(chain, NbtPathChain.SEG_ROOT_FILTER, cmp, null);
+                        cmp.appendSnbt(sb);
                     }
                     default -> {
                         return null;
                     }
                 }
             }
-            if (unpacker != null) {
-                Object spliced = unpacker.buildNbtPath(chain);
-                if (spliced != null) {
-                    return spliced;
-                }
+            String formatted = sb.toString();
+            CacheEntry c = cache;
+            if (c != null && formatted.equals(c.text())) {
+                return c.parsed();
             }
-            com.mcfjit.ir.model.CompiledPath cp = NbtPathChain.toCompiledPath(chain);
-            if (cp == null) return null;
             try {
-                StringReader reader = new StringReader(cp.rawPath());
+                StringReader reader = new StringReader(formatted);
                 Object parsed = ((ArgumentType) argType).parse(reader, source);
                 if (reader.canRead()) return null;
-                return parsed != null ? parsed : OpaqueArgumentRule.NULL_PARSED_VALUE;
+                Object stored = parsed != null ? parsed : OpaqueArgumentRule.NULL_PARSED_VALUE;
+                cache = new CacheEntry(formatted, stored);
+                return stored;
             } catch (CommandSyntaxException | RuntimeException e) {
                 return null;
+            }
+        }
+
+        private static void appendStaticSegment(StringBuilder sb, NbtPathPackratGrammar.PathSegment seg, boolean needDot) {
+            switch (seg) {
+                case NbtPathPackratGrammar.PathSegment.RootFilter rf -> rf.filter().appendSnbt(sb);
+                case NbtPathPackratGrammar.PathSegment.FieldKey fk -> {
+                    if (needDot) sb.append('.');
+                    NbtPathPackratGrammar.appendFormattedKey(sb, fk.key(), fk.quoted());
+                }
+                case NbtPathPackratGrammar.PathSegment.MatchObject mo -> {
+                    if (needDot) sb.append('.');
+                    NbtPathPackratGrammar.appendFormattedKey(sb, mo.key(), mo.quoted());
+                    mo.filter().appendSnbt(sb);
+                }
+                case NbtPathPackratGrammar.PathSegment.IndexedElement ie -> sb.append('[').append(ie.index()).append(']');
+                case NbtPathPackratGrammar.PathSegment.AllElements ignored -> sb.append("[]");
+                case NbtPathPackratGrammar.PathSegment.MatchElement me -> {
+                    sb.append('[');
+                    me.filter().appendSnbt(sb);
+                    sb.append(']');
+                }
             }
         }
 
@@ -1163,293 +1163,6 @@ public final class ParameterizedChainBlueprint<S> {
                 return null;
             }
             return str;
-        }
-    }
-
-    private static final class DynamicSelectorAssembler<S> implements DynamicSlotAssembler<S> {
-        private record CacheEntry(String text, Object parsed) {}
-
-        private sealed interface CompiledClause permits
-                CTag, CDistance, CType, CName, CLimit, CNbt, CScore, CCoord, CRaw {
-            boolean appendTo(StringBuilder sb, Object[] holeValues, McArgUnpacker unpacker);
-        }
-
-        private record CTag(String staticVal, int holeIdx, boolean negated) implements CompiledClause {
-            @Override public boolean appendTo(StringBuilder sb, Object[] hv, McArgUnpacker u) {
-                String v = staticVal != null ? staticVal : stringHole(hv, holeIdx);
-                if (v == null) return false;
-                sb.append("tag=").append(negated ? "!" : "").append(v);
-                return true;
-            }
-        }
-
-        private record CDistance(boolean hasMin, Double staticMin, int minHole,
-                                 boolean hasMax, Double staticMax, int maxHole) implements CompiledClause {
-            @Override public boolean appendTo(StringBuilder sb, Object[] hv, McArgUnpacker u) {
-                Double lo = hasMin ? (staticMin != null ? staticMin : doubleHole(hv, minHole)) : null;
-                Double hi = hasMax ? (staticMax != null ? staticMax : doubleHole(hv, maxHole)) : null;
-                if ((hasMin && lo == null) || (hasMax && hi == null)) return false;
-                if ((lo != null && (lo < 0.0 || !Double.isFinite(lo)))
-                        || (hi != null && (hi < 0.0 || !Double.isFinite(hi)))) return false;
-                if (lo != null && hi != null && lo > hi) return false;
-                sb.append("distance=");
-                if (lo != null && hi != null && lo.equals(hi) && minHole == maxHole && minHole >= 0) {
-                    sb.append(lo);
-                } else {
-                    if (lo != null) sb.append(lo);
-                    sb.append("..");
-                    if (hi != null) sb.append(hi);
-                }
-                return true;
-            }
-        }
-
-        private record CType(String staticNs, int nsHole, String staticPath, int pathHole,
-                             boolean isTag, boolean negated) implements CompiledClause {
-            @Override public boolean appendTo(StringBuilder sb, Object[] hv, McArgUnpacker u) {
-                String ns = staticNs != null ? staticNs : stringHole(hv, nsHole);
-                String path = staticPath != null ? staticPath : stringHole(hv, pathHole);
-                if (ns == null || path == null) return false;
-                sb.append("type=").append(negated ? "!" : "").append(isTag ? "#" : "").append(ns).append(':').append(path);
-                return true;
-            }
-        }
-
-        private record CName(String staticVal, int holeIdx, boolean negated) implements CompiledClause {
-            @Override public boolean appendTo(StringBuilder sb, Object[] hv, McArgUnpacker u) {
-                String v = staticVal != null ? staticVal : stringHole(hv, holeIdx);
-                if (v == null) return false;
-                sb.append("name=").append(negated ? "!" : "");
-                appendQuotedName(sb, v);
-                return true;
-            }
-        }
-
-        private record CLimit(int holeIdx) implements CompiledClause {
-            @Override public boolean appendTo(StringBuilder sb, Object[] hv, McArgUnpacker u) {
-                Integer v = intHole(hv, holeIdx);
-                if (v == null || v < 1) return false;
-                sb.append("limit=").append(v);
-                return true;
-            }
-        }
-
-        private record CNbt(CompiledNbt nbt, boolean negated) implements CompiledClause {
-            @Override public boolean appendTo(StringBuilder sb, Object[] hv, McArgUnpacker u) {
-                NbtValue nv = nbt.evalToIr(hv, u);
-                if (!(nv instanceof NbtValue.NbtCompound cmp)) return false;
-                sb.append("nbt=").append(negated ? "!" : "").append(cmp.toSnbt());
-                return true;
-            }
-        }
-
-        private record CScore(String staticObj, int objHole,
-                              boolean hasMin, Integer staticMin, int minHole,
-                              boolean hasMax, Integer staticMax, int maxHole) implements CompiledClause {
-            @Override public boolean appendTo(StringBuilder sb, Object[] hv, McArgUnpacker u) {
-                String obj = staticObj != null ? staticObj : stringHole(hv, objHole);
-                if (obj == null || obj.isEmpty()) return false;
-                Integer lo = hasMin ? (staticMin != null ? staticMin : intHole(hv, minHole)) : null;
-                Integer hi = hasMax ? (staticMax != null ? staticMax : intHole(hv, maxHole)) : null;
-                if ((hasMin && lo == null) || (hasMax && hi == null)) return false;
-                if (lo != null && hi != null && lo > hi) return false;
-                sb.append("scores={").append(obj).append('=');
-                if (lo != null && hi != null && lo.equals(hi) && minHole == maxHole && minHole >= 0) {
-                    sb.append(lo);
-                } else {
-                    if (lo != null) sb.append(lo);
-                    sb.append("..");
-                    if (hi != null) sb.append(hi);
-                }
-                sb.append('}');
-                return true;
-            }
-        }
-
-        private record CCoord(String axis, int holeIdx) implements CompiledClause {
-            @Override public boolean appendTo(StringBuilder sb, Object[] hv, McArgUnpacker u) {
-                Double v = doubleHole(hv, holeIdx);
-                if (v == null || !Double.isFinite(v)) return false;
-                sb.append(axis).append('=').append(v);
-                return true;
-            }
-        }
-
-        private record CRaw(String optionName, int holeIdx) implements CompiledClause {
-            @Override public boolean appendTo(StringBuilder sb, Object[] hv, McArgUnpacker u) {
-                if (hv == null || holeIdx < 0 || holeIdx >= hv.length || hv[holeIdx] == null) return false;
-                Object raw = hv[holeIdx];
-                if (raw instanceof com.mcfjit.frontend.packrat.grammar.EntitySelectorPackratGrammar.SelectorOption.OpaqueOpt oo) {
-                    sb.append(oo.format());
-                    return true;
-                }
-                sb.append(optionName).append('=').append(raw);
-                return true;
-            }
-        }
-
-        private final String argName;
-        private final StringRange sampleRange;
-        private final String baseRaw;
-        private final CompiledClause[] clauses;
-        private final ArgumentType<?> argType;
-        private volatile CacheEntry cache;
-
-        private DynamicSelectorAssembler(
-                String argName, StringRange sampleRange, String baseRaw,
-                CompiledClause[] clauses, ArgumentType<?> argType
-        ) {
-            this.argName = argName;
-            this.sampleRange = sampleRange;
-            this.baseRaw = baseRaw;
-            this.clauses = clauses;
-            this.argType = argType;
-        }
-
-        static <S> DynamicSelectorAssembler<S> tryCompile(SpineStageView.DynamicSelectorSlot slot) {
-            List<SpineStageView.DynamicSelectorSlot.DynamicClause> rawClauses = slot.dynamicClauses();
-            CompiledClause[] out = new CompiledClause[rawClauses.size()];
-            for (int i = 0; i < rawClauses.size(); i++) {
-                SpineStageView.DynamicSelectorSlot.DynamicClause dc = rawClauses.get(i);
-                CompiledClause cc = switch (dc) {
-                    case SpineStageView.DynamicSelectorSlot.TagClause tc -> {
-                        String sv = (tc.tagExpr() instanceof Expr.Const c) ? String.valueOf(c.value()) : null;
-                        int h = (tc.tagExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
-                        yield (sv != null || h >= 0) ? new CTag(sv, h, tc.negated()) : null;
-                    }
-                    case SpineStageView.DynamicSelectorSlot.DistanceClause dist -> {
-                        Double sMin = (dist.hasMin() && dist.minExpr() instanceof Expr.Const c) ? c.asDouble() : null;
-                        int hMin = (dist.hasMin() && dist.minExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
-                        Double sMax = (dist.hasMax() && dist.maxExpr() instanceof Expr.Const c) ? c.asDouble() : null;
-                        int hMax = (dist.hasMax() && dist.maxExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
-                        if ((dist.hasMin() && sMin == null && hMin < 0) || (dist.hasMax() && sMax == null && hMax < 0)) yield null;
-                        yield new CDistance(dist.hasMin(), sMin, hMin, dist.hasMax(), sMax, hMax);
-                    }
-                    case SpineStageView.DynamicSelectorSlot.TypeClause ty -> {
-                        String sNs = (ty.nsExpr() instanceof Expr.Const c) ? String.valueOf(c.value()) : null;
-                        int hNs = (ty.nsExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
-                        String sP = (ty.pathExpr() instanceof Expr.Const c) ? String.valueOf(c.value()) : null;
-                        int hP = (ty.pathExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
-                        if ((sNs == null && hNs < 0) || (sP == null && hP < 0)) yield null;
-                        yield new CType(sNs, hNs, sP, hP, ty.isTag(), ty.negated());
-                    }
-                    case SpineStageView.DynamicSelectorSlot.NameClause nc -> {
-                        String sv = (nc.nameExpr() instanceof Expr.Const c) ? String.valueOf(c.value()) : null;
-                        int h = (nc.nameExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
-                        yield (sv != null || h >= 0) ? new CName(sv, h, nc.negated()) : null;
-                    }
-                    case SpineStageView.DynamicSelectorSlot.LimitClause lc -> {
-                        int h = (lc.limitExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
-                        yield h >= 0 ? new CLimit(h) : null;
-                    }
-                    case SpineStageView.DynamicSelectorSlot.NbtClause nbt -> {
-                        CompiledNbt cn = compileNbtExpr(nbt.nbtExpr());
-                        yield cn != null ? new CNbt(cn, nbt.negated()) : null;
-                    }
-                    case SpineStageView.DynamicSelectorSlot.ScoreClause sc -> {
-                        String sObj = (sc.objectiveExpr() instanceof Expr.Const c) ? String.valueOf(c.value()) : null;
-                        int hObj = (sc.objectiveExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
-                        Integer sMin = (sc.hasMin() && sc.minExpr() instanceof Expr.Const c) ? c.asInt() : null;
-                        int hMin = (sc.hasMin() && sc.minExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
-                        Integer sMax = (sc.hasMax() && sc.maxExpr() instanceof Expr.Const c) ? c.asInt() : null;
-                        int hMax = (sc.hasMax() && sc.maxExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
-                        if ((sObj == null && hObj < 0)
-                                || (sc.hasMin() && sMin == null && hMin < 0)
-                                || (sc.hasMax() && sMax == null && hMax < 0)) yield null;
-                        yield new CScore(sObj, hObj, sc.hasMin(), sMin, hMin, sc.hasMax(), sMax, hMax);
-                    }
-                    case SpineStageView.DynamicSelectorSlot.CoordClause cc2 -> {
-                        int h = (cc2.valueExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
-                        yield h >= 0 ? new CCoord(cc2.axis(), h) : null;
-                    }
-                    case SpineStageView.DynamicSelectorSlot.RawClause rc -> {
-                        int h = (rc.rawValueExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
-                        yield h >= 0 ? new CRaw(rc.optionName(), h) : null;
-                    }
-                };
-                if (cc == null) return null;
-                out[i] = cc;
-            }
-            return new DynamicSelectorAssembler<>(
-                    slot.argName(), slot.sampleRange(), slot.staticBasePlan().rawSelector(), out, slot.argType());
-        }
-
-        @Override public String argName() { return argName; }
-        @Override public StringRange sampleRange() { return sampleRange; }
-
-        @Override
-        @SuppressWarnings({"unchecked", "rawtypes"})
-        public Object assemble(S source, Object[] holeValues, McArgUnpacker unpacker) {
-            StringBuilder suffix = new StringBuilder(32);
-            for (int i = 0; i < clauses.length; i++) {
-                if (i > 0) suffix.append(',');
-                if (!clauses[i].appendTo(suffix, holeValues, unpacker)) {
-                    return null;
-                }
-            }
-            String full;
-            if (baseRaw.endsWith("]")) {
-                int open = baseRaw.indexOf('[');
-                String inner = baseRaw.substring(open + 1, baseRaw.length() - 1).trim();
-                full = inner.isEmpty()
-                        ? baseRaw.substring(0, open + 1) + suffix + "]"
-                        : baseRaw.substring(0, baseRaw.length() - 1) + "," + suffix + "]";
-            } else {
-                full = baseRaw + "[" + suffix + "]";
-            }
-            CacheEntry c = cache;
-            if (c != null && full.equals(c.text())) {
-                return c.parsed();
-            }
-            try {
-                StringReader reader = new StringReader(full);
-                Object parsed = ((ArgumentType) argType).parse(reader, source);
-                if (reader.canRead()) return null;
-                Object stored = parsed != null ? parsed : OpaqueArgumentRule.NULL_PARSED_VALUE;
-                cache = new CacheEntry(full, stored);
-                return stored;
-            } catch (CommandSyntaxException | RuntimeException e) {
-                return null;
-            }
-        }
-
-        private static String stringHole(Object[] hv, int idx) {
-            return (hv != null && idx >= 0 && idx < hv.length && hv[idx] instanceof String s) ? s : null;
-        }
-
-        private static Integer intHole(Object[] hv, int idx) {
-            return (hv != null && idx >= 0 && idx < hv.length && hv[idx] instanceof Number n) ? n.intValue() : null;
-        }
-
-        private static Double doubleHole(Object[] hv, int idx) {
-            return (hv != null && idx >= 0 && idx < hv.length && hv[idx] instanceof Number n) ? n.doubleValue() : null;
-        }
-
-        private static void appendQuotedName(StringBuilder sb, String s) {
-            if (s.isEmpty()) {
-                sb.append("\"\"");
-                return;
-            }
-            boolean clean = true;
-            for (int i = 0; i < s.length(); i++) {
-                char c = s.charAt(i);
-                if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
-                        || c == '_' || c == '-' || c == '.' || c == '+')) {
-                    clean = false;
-                    break;
-                }
-            }
-            if (clean) {
-                sb.append(s);
-                return;
-            }
-            sb.append('"');
-            for (int i = 0; i < s.length(); i++) {
-                char c = s.charAt(i);
-                if (c == '\\' || c == '"') sb.append('\\');
-                sb.append(c);
-            }
-            sb.append('"');
         }
     }
 
@@ -1472,18 +1185,7 @@ public final class ParameterizedChainBlueprint<S> {
                 if (vals[i] == null) return null;
                 i++;
             }
-            int dn = cmp.dynamicEntries().size();
-            int[] dynKeyHoles = new int[dn];
-            CompiledNbt[] dynVals = new CompiledNbt[dn];
-            for (int j = 0; j < dn; j++) {
-                NbtValueExpr.DynamicEntry de = cmp.dynamicEntries().get(j);
-                int kh = parseHoleIndex(de.keyParamName());
-                CompiledNbt dv = compileNbtExpr(de.value());
-                if (kh < 0 || dv == null) return null;
-                dynKeyHoles[j] = kh;
-                dynVals[j] = dv;
-            }
-            return new NbtCompoundNode(keys, vals, dynKeyHoles, dynVals);
+            return new NbtCompoundNode(keys, vals);
         }
         if (expr instanceof NbtValueExpr.MacroTemplateList list) {
             int n = list.elements().size();
@@ -1493,15 +1195,6 @@ public final class ParameterizedChainBlueprint<S> {
                 if (elems[i] == null) return null;
             }
             return new NbtListNode(elems);
-        }
-        if (expr instanceof NbtValueExpr.MacroTemplateTypedArray ta) {
-            int n = ta.elements().size();
-            CompiledNbt[] elems = new CompiledNbt[n];
-            for (int i = 0; i < n; i++) {
-                elems[i] = compileNbtExpr(ta.elements().get(i));
-                if (elems[i] == null) return null;
-            }
-            return new NbtTypedArrayNode(ta.kind(), elems);
         }
         return null;
     }

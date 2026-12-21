@@ -162,6 +162,13 @@ public final class ContextScopedMacroLine<S extends TrackedInput, T, C> {
 
     public StringTemplateParser.ParsedTemplate template() { return template; }
 
+    /** Releases any retained incremental Packrat state / {@code MemoTable} for {@code context}'s scope. */
+    public synchronized void releaseScope(C context) {
+        Object rawKey = contextKeyExtractor.apply(context);
+        Object cacheKey = rawKey != null ? rawKey : NULL_CONTEXT_KEY;
+        scopes.remove(cacheKey);
+    }
+
     public synchronized void clear() {
         scopes.clear();
     }

@@ -226,12 +226,6 @@ public final class CfgDsePass {
                         long pbit = 1L << sc.promotedIdx();
                         pk |= pbit;
                         pu &= ~pbit;
-                    } else if (sc.sink() instanceof StateLoc.Local l) {
-                        Integer bit = localToBit.get(l.id());
-                        if (bit != null) {
-                            lk.set(bit);
-                            lu.clear(bit);
-                        }
                     }
                     if (su != null && sc.boundCtxSaveSlot() >= 0 && sc.boundCtxSaveSlot() < saveSlotCount) {
                         su[sc.boundCtxSaveSlot()] |= StateLoc.CTX_ALL_MASK;
@@ -624,11 +618,6 @@ public final class CfgDsePass {
                 } else if (inst instanceof LoweredInst.StoreCommit sc) {
                     if (hasPromoted && sc.promotedIdx() >= 0) {
                         liveProm &= ~(1L << sc.promotedIdx());
-                    } else if (sc.sink() instanceof StateLoc.Local l) {
-                        Integer bit = localToBit.get(l.id());
-                        if (bit != null) {
-                            liveLoc.clear(bit);
-                        }
                     }
                     if (sc.boundCtxSaveSlot() >= 0 && sc.boundCtxSaveSlot() < saveSlotCount) {
                         liveSave[sc.boundCtxSaveSlot()] |= StateLoc.CTX_ALL_MASK;
@@ -996,17 +985,11 @@ public final class CfgDsePass {
             case NbtValueExpr.MacroTemplateCompound c -> {
                 long m = 0L;
                 for (NbtValueExpr v : c.entries().values()) m |= collectNbtPromotedReads(v, fn);
-                for (NbtValueExpr.DynamicEntry de : c.dynamicEntries()) m |= collectNbtPromotedReads(de.value(), fn);
                 yield m;
             }
             case NbtValueExpr.MacroTemplateList l -> {
                 long m = 0L;
                 for (NbtValueExpr v : l.elements()) m |= collectNbtPromotedReads(v, fn);
-                yield m;
-            }
-            case NbtValueExpr.MacroTemplateTypedArray ta -> {
-                long m = 0L;
-                for (NbtValueExpr v : ta.elements()) m |= collectNbtPromotedReads(v, fn);
                 yield m;
             }
             case NbtValueExpr.Literal ignored -> 0L;

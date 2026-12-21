@@ -24,6 +24,23 @@ import java.util.Objects;
  */
 public final class SnbtPackratGrammar {
 
+    /**
+     * SNBT syntax dialect:
+     * <ul>
+     *   <li>{@link #COMPAT} — standalone default (full escapes, permissive unquoted values &amp; typed arrays).</li>
+     *   <li>{@link #LEGACY_1_21_1} — MC &lt;1.21.5 ({@code TagParser}): Brigadier-strict {@code \\} / opening-quote escapes only;
+     *       {@code [B;]} requires byte suffixes and {@code [L;]} requires long suffixes.</li>
+     *   <li>{@link #SNBT_2} — MC &gt;=1.21.5 / 26.x ({@code SnbtGrammar}): unquoted string values cannot start with
+     *       {@code [0-9+-.]} so hex/binary/underscored/unsigned literals ({@code 0xFF}, {@code 0b1010}, {@code 1_000},
+     *       {@code 200ub}) are never mis-parsed as {@code StringTag} and fall back cleanly to Vanilla.</li>
+     * </ul>
+     */
+    public enum Dialect {
+        COMPAT,
+        LEGACY_1_21_1,
+        SNBT_2
+    }
+
     public static final Atom<NbtValue> SNBT_VALUE = Atom.of("snbt:value");
     public static final Atom<NbtValue.NbtCompound> SNBT_COMPOUND = Atom.of("snbt:compound");
     public static final Atom<Map.Entry<String, NbtValue>> SNBT_COMPOUND_ENTRY = Atom.of("snbt:compound_entry");
@@ -34,6 +51,7 @@ public final class SnbtPackratGrammar {
     public static final Atom<String> SNBT_UNQUOTED_STRING = Atom.of("snbt:unquoted_string");
     public static final Atom<NbtValue> SNBT_NUMBER_OR_BOOL = Atom.of("snbt:number_or_bool");
 
+    private static final Atom<String> SNBT_UNQUOTED_KEY = Atom.of("snbt:unquoted_key");
     private static final Atom<List<Map.Entry<String, NbtValue>>> COMPOUND_ENTRIES = Atom.of("snbt:compound_entries");
     private static final Atom<List<NbtValue>> LIST_ELEMENTS = Atom.of("snbt:list_elements");
     private static final Atom<Character> ARRAY_KIND = Atom.of("snbt:array_kind");
@@ -64,7 +82,16 @@ public final class SnbtPackratGrammar {
      * parent grammars (selectors, NBT paths, block states, commands).
      */
     public static <S extends TrackedInput> SnbtRules<S> install(Dictionary<S> dict) {
+        return install(dict, Dialect.COMPAT);
+    }
+
+    /**
+     * Installs (idempotently) all SNBT rules for the specified {@link Dialect} into {@code dict}
+     * and returns handles to them.
+     */
+    public static <S extends TrackedInput> SnbtRules<S> install(Dictionary<S> dict, Dialect dialect) {
         Objects.requireNonNull(dict, "dict");
+        Objects.requireNonNull(dialect, "dialect");
         if (GrammarSupport.isBound(dict, SNBT_VALUE)) {
             return new SnbtRules<>(
                     dict.getOrThrow(SNBT_VALUE),
@@ -87,10 +114,16 @@ public final class SnbtPackratGrammar {
         Term<S> ws = StringTerms.whitespace();
         Term<S> commaSep = Term.sequence(ws, StringTerms.character(','), ws);
 
-        NamedRule<S, String> quotedStringRule = dict.put(SNBT_QUOTED_STRING, snbtQuotedStringRule());
+        NamedRule<S, String> quotedStringRule = dict.put(SNBT_QUOTED_STRING, snbtQuotedStringRule(dialect));
+        NamedRule<S, String> unquotedKeyRule = dict.put(
+                SNBT_UNQUOTED_KEY,
+                StringTerms.charsWhile(GrammarSupport::isUnquotedChar, 1)
+        );
         NamedRule<S, String> unquotedStringRule = dict.put(
                 SNBT_UNQUOTED_STRING,
-                StringTerms.charsWhile(GrammarSupport::isUnquotedChar, 1)
+                dialect == Dialect.SNBT_2
+                        ? snbt2UnquotedValueRule()
+                        : StringTerms.charsWhile(GrammarSupport::isUnquotedChar, 1)
         );
         NamedRule<S, NbtValue> numberOrBoolRule = dict.put(SNBT_NUMBER_OR_BOOL, snbtNumberOrBoolRule());
 
@@ -98,7 +131,7 @@ public final class SnbtPackratGrammar {
                 SNBT_KEY,
                 Term.alternative(
                         Term.named(quotedStringRule, SNBT_KEY),
-                        Term.named(unquotedStringRule, SNBT_KEY)
+                        Term.named(unquotedKeyRule, SNBT_KEY)
                 ),
                 scope -> scope.getOrThrow(SNBT_KEY)
         );
@@ -149,7 +182,7 @@ public final class SnbtPackratGrammar {
                         ws,
                         StringTerms.character(']')
                 ),
-                scope -> buildTypedArray(scope.getOrThrow(ARRAY_KIND), scope.getOrThrow(ARRAY_ELEMENTS))
+                scope -> buildTypedArray(scope.getOrThrow(ARRAY_KIND), scope.getOrThrow(ARRAY_ELEMENTS), dialect)
         );
 
         NamedRule<S, NbtValue.NbtList> listRule = dict.put(
@@ -204,8 +237,13 @@ public final class SnbtPackratGrammar {
 
     /** Creates a standalone full-input grammar for any SNBT {@link NbtValue}. */
     public static <S extends TrackedInput> Grammar<S, NbtValue> createValueGrammar() {
+        return createValueGrammar(Dialect.COMPAT);
+    }
+
+    /** Creates a standalone full-input grammar for any SNBT {@link NbtValue} using the given {@link Dialect}. */
+    public static <S extends TrackedInput> Grammar<S, NbtValue> createValueGrammar(Dialect dialect) {
         Dictionary<S> dict = new Dictionary<>();
-        SnbtRules<S> rules = install(dict);
+        SnbtRules<S> rules = install(dict, dialect);
         NamedRule<S, NbtValue> top = dict.put(
                 TOP_VALUE,
                 Term.sequence(
@@ -221,8 +259,13 @@ public final class SnbtPackratGrammar {
 
     /** Creates a standalone full-input grammar specifically for an SNBT {@link NbtValue.NbtCompound}. */
     public static <S extends TrackedInput> Grammar<S, NbtValue.NbtCompound> createCompoundGrammar() {
+        return createCompoundGrammar(Dialect.COMPAT);
+    }
+
+    /** Creates a standalone full-input grammar for an SNBT {@link NbtValue.NbtCompound} using the given {@link Dialect}. */
+    public static <S extends TrackedInput> Grammar<S, NbtValue.NbtCompound> createCompoundGrammar(Dialect dialect) {
         Dictionary<S> dict = new Dictionary<>();
-        SnbtRules<S> rules = install(dict);
+        SnbtRules<S> rules = install(dict, dialect);
         NamedRule<S, NbtValue.NbtCompound> top = dict.put(
                 TOP_COMPOUND,
                 Term.sequence(
@@ -238,7 +281,32 @@ public final class SnbtPackratGrammar {
 
     // ---- Rule Helpers ----
 
-    private static NbtValue buildTypedArray(char kind, List<NbtValue> elements) {
+    /**
+     * SNBT 2.0 unquoted value rule: rejects tokens starting with {@code [0-9+-.]} so hex/binary/underscored/unsigned
+     * literals ({@code 0xFF}, {@code 0b1010}, {@code 1_000}, {@code 200ub}) are never mis-parsed as {@code NbtString}.
+     */
+    private static <S extends TrackedInput> Rule<S, String> snbt2UnquotedValueRule() {
+        return state -> {
+            S input = state.input();
+            if (!input.canRead()) {
+                return null;
+            }
+            char first = input.peek();
+            if ((first >= '0' && first <= '9') || first == '+' || first == '-' || first == '.'
+                    || !GrammarSupport.isUnquotedChar(first)) {
+                return null;
+            }
+            int start = input.cursor();
+            input.skip();
+            while (input.canRead() && GrammarSupport.isUnquotedChar(input.peek())) {
+                input.skip();
+            }
+            return input.substring(start, input.cursor());
+        };
+    }
+
+    private static NbtValue buildTypedArray(char kind, List<NbtValue> elements, Dialect dialect) {
+        boolean strictLegacy = (dialect == Dialect.LEGACY_1_21_1);
         if (kind == 'I') {
             int[] ints = new int[elements.size()];
             for (int i = 0; i < elements.size(); i++) {
@@ -257,7 +325,8 @@ public final class SnbtPackratGrammar {
                 NbtValue el = elements.get(i);
                 if (el instanceof NbtValue.NbtByte b) {
                     bytes[i] = b.value();
-                } else if (el instanceof NbtValue.NbtInt ni && ni.value() >= Byte.MIN_VALUE && ni.value() <= Byte.MAX_VALUE) {
+                } else if (!strictLegacy && el instanceof NbtValue.NbtInt ni
+                        && ni.value() >= Byte.MIN_VALUE && ni.value() <= Byte.MAX_VALUE) {
                     bytes[i] = (byte) ni.value();
                 } else {
                     return null;
@@ -271,7 +340,7 @@ public final class SnbtPackratGrammar {
             NbtValue el = elements.get(i);
             if (el instanceof NbtValue.NbtLong l) {
                 longs[i] = l.value();
-            } else if (el instanceof NbtValue.NbtInt ni) {
+            } else if (!strictLegacy && el instanceof NbtValue.NbtInt ni) {
                 longs[i] = ni.value();
             } else {
                 return null;
@@ -281,11 +350,11 @@ public final class SnbtPackratGrammar {
     }
 
     /**
-     * SNBT single- or double-quoted string with strict Vanilla escape validation
-     * ({@code \\}, {@code \"}, {@code \'}, {@code \n}, {@code \r}, {@code \t}, {@code \b},
-     * {@code \f}, {@code \s}, {@code \xHH}, and 4-digit hex unicode escapes).
+     * SNBT single- or double-quoted string with strict dialect escape validation.
+     * In {@link Dialect#LEGACY_1_21_1}, accepts ONLY {@code \\} and opening-quote escape ({@code \"} / {@code \'}).
      */
-    private static <S extends TrackedInput> Rule<S, String> snbtQuotedStringRule() {
+    private static <S extends TrackedInput> Rule<S, String> snbtQuotedStringRule(Dialect dialect) {
+        final boolean legacyEscapes = (dialect == Dialect.LEGACY_1_21_1);
         return Rule.startingWith(new char[]{'"', '\''}, true, state -> {
             S input = state.input();
             if (!input.canRead()) {
@@ -306,6 +375,15 @@ public final class SnbtPackratGrammar {
                         return null;
                     }
                     char esc = input.read();
+                    if (legacyEscapes) {
+                        if (esc == '\\' || esc == quote) {
+                            sb.append(esc);
+                        } else {
+                            input.setCursor(start);
+                            return null;
+                        }
+                        continue;
+                    }
                     switch (esc) {
                         case '\\', '"', '\'' -> sb.append(esc);
                         case 'n' -> sb.append('\n');

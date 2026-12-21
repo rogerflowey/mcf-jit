@@ -15,10 +15,10 @@ import com.mcfjit.frontend.packrat.core.TrackedInput;
 import com.mcfjit.frontend.packrat.core.TrackingStringReader;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroInvoker;
+import com.mcfjit.frontend.packrat.fusion.FusedMacroRuntimeHelper;
 import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
 import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction;
 import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
-import com.mcfjit.frontend.packrat.grammar.EntitySelectorPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
 import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.IrFunction;
@@ -282,6 +282,7 @@ class PackratMicroOpSsaBenchmarkTest {
         MinecraftServer stubServer;
         ServerScoreboard stubScoreboard;
         List<Entity> entities;
+        Map<UUID, Entity> byUuid;
         ServerLevelEntityIndex entityIndex;
         int fullScanCalls;
         int vanillaLinearScanCalls;
@@ -308,6 +309,11 @@ class PackratMicroOpSsaBenchmarkTest {
         @Override public List<ServerPlayer> players() { return List.of(); }
         @Override public FeatureFlagSet enabledFeatures() { return FeatureFlags.VANILLA_SET; }
         @Override public ServerLevelEntityIndex dpturbo$getEntityIndex() { return entityIndex; }
+
+        @Override
+        public Entity getEntity(UUID uuid) {
+            return byUuid != null ? byUuid.get(uuid) : null;
+        }
 
         //? if >=1.21.11 {
         @Override
@@ -486,6 +492,7 @@ class PackratMicroOpSsaBenchmarkTest {
         level.stubServer = srv;
         level.stubScoreboard = sb;
         level.entities = new ArrayList<>();
+        level.byUuid = new HashMap<>();
         level.entityIndex = new ServerLevelEntityIndex();
         setField(level, ServerLevel.class, "server", srv);
         //? if <1.21.2 {
@@ -796,13 +803,12 @@ class PackratMicroOpSsaBenchmarkTest {
         rows.add(benchW2DynamicScoreboardCse());
         rows.add(benchW3DynamicNbtPathPrefixCse());
         rows.add(benchW4FortyKeySnbt());
-        rows.add(benchW5aSelectorIncrementalParse());
-        rows.addAll(benchW5bDynamicSelectorAndFilterPushdown());
+        rows.add(benchW5UuidDirectUnboxTeleport());
         rows.addAll(benchW6DynamicAndInlineMacroFunctions());
 
         long suiteElapsedMs = (System.nanoTime() - suiteStart) / 1_000_000L;
         printSummaryReport(rows, suiteElapsedMs);
-        assertEquals(9, rows.size());
+        assertEquals(8, rows.size());
     }
 
     // =========================================================================
@@ -1143,7 +1149,7 @@ class PackratMicroOpSsaBenchmarkTest {
     }
 
     // =========================================================================
-    // W4 — 40-Key SNBT with Dynamic Key + Typed Array + Quoted String Interpolation
+    // W4 — 40-Key SNBT with Static Keys + MacroTemplateList + Quoted String Interpolation
     // =========================================================================
 
     private BenchRow benchW4FortyKeySnbt() throws Exception {
@@ -1155,7 +1161,7 @@ class PackratMicroOpSsaBenchmarkTest {
         for (int i = 0; i < 40; i++) {
             tplSb.append('k').append(i).append(':').append(i).append(',');
         }
-        tplSb.append("$(dk):[I;$(a),2,$(b)],msg:\"hi $(name)!\"}");
+        tplSb.append("vals:[$(a),2,$(b)],msg:\"hi $(name)!\"}");
         String rawLine = tplSb.toString();
         StringTemplate vTpl = parseVanillaTemplate(rawLine);
 
@@ -1166,13 +1172,13 @@ class PackratMicroOpSsaBenchmarkTest {
         ArtifactInspector inspector = new ArtifactInspector(tEnv.jitManager);
         Tier4FusedMacroLine<CommandSourceStack> tier4Line = new Tier4FusedMacroLine<>(
                 engine, StringTemplateParser.parse(rawLine),
-                List.of("dk", "a", "b", "name"), liftOpts, inspector);
+                List.of("a", "b", "name"), liftOpts, inspector);
 
         for (int w = 0; w < 2; w++) {
             assertTrue(tier4Line.evaluateAndLearnFallback(
                     tEnv.source,
-                    new Object[]{"dk_" + w, 100 + w, 200 + w, "u" + w},
-                    Map.of("dk", "dk_" + w, "a", 100 + w, "b", 200 + w, "name", "u" + w)).succeeded());
+                    new Object[]{100 + w, 200 + w, "u" + w},
+                    Map.of("a", 100 + w, "b", 200 + w, "name", "u" + w)).succeeded());
         }
         assertEquals(1, tier4Line.stats().compiledZeroStringifyShapes(), "W4 40-key SNBT MUST compile in Mode-1!");
         assertNotNull(inspector.lastArtifact);
@@ -1182,12 +1188,11 @@ class PackratMicroOpSsaBenchmarkTest {
         List<String>[] vArgSets = new List[64];
         Object[][] tArgSets = new Object[64][];
         for (int i = 0; i < 64; i++) {
-            String dk = "dk_" + i;
             int a = 100 + i;
             int b = 200 + i;
             String name = "user_" + i;
-            vArgSets[i] = List.of(dk, Integer.toString(a), Integer.toString(b), name);
-            tArgSets[i] = new Object[]{dk, a, b, name};
+            vArgSets[i] = List.of(Integer.toString(a), Integer.toString(b), name);
+            tArgSets[i] = new Object[]{a, b, name};
         }
 
         // --- Bit-exact Vanilla parity across all 64 inputs ---
@@ -1204,8 +1209,6 @@ class PackratMicroOpSsaBenchmarkTest {
             CompoundTag tPayload = (CompoundTag) tEnv.storage.get(snbtId).get("payload");
             assertEquals(vPayload, tPayload, "W4 bit-exact CompoundTag parity mismatch at i=" + i);
             assertEquals(42, tPayload.size());
-            assertInstanceOf(IntArrayTag.class, tPayload.get("dk_" + i));
-            assertArrayEquals(new int[]{100 + i, 2, 200 + i}, ((IntArrayTag) tPayload.get("dk_" + i)).getAsIntArray());
             assertInstanceOf(StringTag.class, tPayload.get("msg"));
             assertEquals("hi user_" + i + "!", NbtRuntimeOps.tagString((StringTag) tPayload.get("msg")));
         }
@@ -1224,345 +1227,99 @@ class PackratMicroOpSsaBenchmarkTest {
 
         assertEquals(0L, tier4Line.stats().tier4Deopts());
         return new BenchRow(
-                "W4", "40-Key SNBT (dynKey + [I;] + interp)",
+                "W4", "40-Key SNBT (static keys + list + interp)",
                 median3(vTrials), vTrials, median3(tTrials), tTrials,
-                "Mode1|Unboxed|42Keys+IntArr|Parity=OK"
+                "Mode1|Unboxed|42Keys+List|Parity=OK"
         );
     }
 
     // =========================================================================
-    // W5a — `@e[nbt={40 keys}, tag=$(t)]` Selector Parse Throughput (Phase 4 Hybrid Grammar)
+    // W5 — Animated-Java UUID Direct Unbox (`tp $(bone) ~ ~$(dy) ~`, 0 LocalHoleCache Misses!)
     // =========================================================================
 
-    private BenchRow benchW5aSelectorIncrementalParse() throws Exception {
-        StringBuilder nbt40 = new StringBuilder("{");
-        for (int i = 0; i < 40; i++) {
-            if (i > 0) nbt40.append(',');
-            nbt40.append('k').append(i).append(':').append(i);
-        }
-        nbt40.append('}');
-        String prefix = "@e[nbt=" + nbt40 + ", tag=";
-        String suffix = "]";
-        StringTemplate vTpl = parseVanillaTemplate(prefix + "$(t)" + suffix);
-        EntityArgument entityArg = EntityArgument.entities();
-
-        String[] tags = new String[64];
-        String[] expandedInputs = new String[64];
-        List<String>[] vArgLists = new List[64];
-        for (int i = 0; i < 64; i++) {
-            tags[i] = "boss_tag_" + i;
-            expandedInputs[i] = prefix + tags[i] + suffix;
-            vArgLists[i] = List.of(tags[i]);
-        }
-
-        // Hybrid EntitySelectorPackratGrammar wired with real Mojang EntitySelectorOptions fallback
-        EntitySelectorPackratGrammar.SelectorOptionFallback<TrackedInput> mcFallback = (input, optionName, src) -> {
-            int start = input.cursor();
-            StringReader sr = new StringReader(input.rawText());
-            sr.setCursor(start);
-            try {
-                EntitySelectorParser parser = new EntitySelectorParser(sr, true);
-                EntitySelectorOptions.Modifier mod = EntitySelectorOptions.get(parser, optionName, start);
-                mod.handle(parser);
-                input.setCursor(sr.getCursor());
-                return input.substring(start, input.cursor());
-            } catch (Exception ignored) {
-                input.setCursor(start);
-                return null;
-            }
-        };
-        Grammar<TrackedInput, EntitySelectorPackratGrammar.ParsedSelector> selGrammar =
-                EntitySelectorPackratGrammar.createGrammar(mcFallback);
-        int snbtEntryRuleId = selGrammar.rules().getOrThrow(SnbtPackratGrammar.SNBT_COMPOUND_ENTRY).ruleId();
-
-        // --- Verify 0/40 SNBT entry re-parses & 100% Vanilla parity across all 64 tags ---
-        IncrementalSession<TrackedInput, EntitySelectorPackratGrammar.ParsedSelector> verifySession =
-                new IncrementalSession<>(selGrammar, true);
-        ParseResult<EntitySelectorPackratGrammar.ParsedSelector> r0 =
-                verifySession.parseInitial(new TrackingStringReader(expandedInputs[0]));
-        assertTrue(r0.succeeded());
-        int tagStart = prefix.length();
-        String prevTag = tags[0];
-
-        for (int i = 0; i < 64; i++) {
-            String expanded = vTpl.substitute(vArgLists[i]);
-            EntitySelector vSel = entityArg.parse(new StringReader(expanded));
-            assertNotNull(vSel);
-            if (i > 0) {
-                TextEdit edit = TextEdit.replace(tagStart, tagStart + prevTag.length(), tags[i]);
-                ParseResult<EntitySelectorPackratGrammar.ParsedSelector> ri = verifySession.parseIncremental(
-                        new TrackingStringReader(expanded), List.of(edit));
-                assertTrue(ri.succeeded(), "Incremental selector parse must succeed for " + tags[i]);
-                assertEquals(0, countFreshNodesForRule(ri.trace(), snbtEntryRuleId),
-                        "ZERO of the 40 SNBT compound entries may be re-parsed when only tag=$(t) changes!");
-                assertEquals(java.util.Set.of(tags[i]), ri.value().toSelectorPlan().requiredTags());
-                assertEquals(expanded, ri.value().format().replace(",tag=", ", tag="));
-                prevTag = tags[i];
-            }
-        }
-
-        // --- Benchmark: Vanilla full parse vs Packrat incremental session (trace=false hot path) ---
-        double[] vTrials = measureTrials(2_000, 3_000, null, i -> {
-            try {
-                String expanded = vTpl.substitute(vArgLists[i & 63]);
-                EntitySelector sel = entityArg.parse(new StringReader(expanded));
-                return sel.getMaxResults();
-            } catch (Exception e) {
-                throw new RuntimeException(e);
-            }
-        });
-
-        IncrementalSession<TrackedInput, EntitySelectorPackratGrammar.ParsedSelector> benchSession =
-                new IncrementalSession<>(selGrammar, false);
-        final int[] prevLen = new int[1];
-        Runnable resetPackratSession = () -> {
-            ParseResult<EntitySelectorPackratGrammar.ParsedSelector> init =
-                    benchSession.parseInitial(new TrackingStringReader(expandedInputs[0]));
-            assertTrue(init.succeeded());
-            prevLen[0] = tags[0].length();
-        };
-
-        double[] tTrials = measureTrials(5_000, 50_000, resetPackratSession, i -> {
-            int idx = (i + 1) & 63;
-            String nextTag = tags[idx];
-            TextEdit edit = TextEdit.replace(tagStart, tagStart + prevLen[0], nextTag);
-            ParseResult<EntitySelectorPackratGrammar.ParsedSelector> res = benchSession.parseIncremental(
-                    new TrackingStringReader(expandedInputs[idx]), List.of(edit));
-            prevLen[0] = nextTag.length();
-            return res.value().toSelectorPlan().requiredTags().size();
-        });
-
-        return new BenchRow(
-                "W5a", "@e[nbt={40 keys},tag=$(t)] Parse",
-                median3(vTrials), vTrials, median3(tTrials), tTrials,
-                "IncrPackrat|0/40 SNBT reparses|Parity=OK"
-        );
-    }
-
-    private static int countFreshNodesForRule(DerivationNode node, int ruleId) {
-        if (node == null || node.reusedFromPrevious()) {
-            return 0;
-        }
-        int count = (node.ruleId() == ruleId && node.succeeded()) ? 1 : 0;
-        for (DerivationNode child : node.children()) {
-            count += countFreshNodesForRule(child, ruleId);
-        }
-        return count;
-    }
-
-    // =========================================================================
-    // W5b — Dynamic Selector EntityIndex Buckets & IR Filter Pushdown (500 Entities)
-    // =========================================================================
-
-    private static void populate500Entities(BenchEnv env) {
-        int id = 1;
-        // 400 non-zombies: 150 sheep, 150 villagers, 100 cows spread around origin (1, 64, -2)
-        EntityType<?>[] nonZombieTypes = new EntityType<?>[]{
-                EntityType.SHEEP, EntityType.VILLAGER, EntityType.COW
-        };
-        for (int i = 0; i < 400; i++) {
-            EntityType<?> type = i < 150 ? nonZombieTypes[0] : (i < 300 ? nonZombieTypes[1] : nonZombieTypes[2]);
-            double angle = (i * 0.61803398875) * Math.PI * 2.0;
-            double dist = 2.0 + (i % 45);
-            Entity e = createStubEntity(type, env.level, id++,
-                    1.0 + Math.cos(angle) * dist, 64.0, -2.0 + Math.sin(angle) * dist,
-                    "ambient_" + (i & 7));
-            env.level.entities.add(e);
-            env.level.entityIndex.onEntityAdded(e);
-        }
-
-        // 100 zombies: 32 tagged with boss_0..boss_7 (4 per tag at distances 4, 10, 22, 40) + 68 untagged
-        double[] bossDists = {4.0, 10.0, 22.0, 40.0};
-        for (int b = 0; b < 8; b++) {
-            String bossTag = "boss_" + b;
-            for (int j = 0; j < 4; j++) {
-                double angle = ((b * 4 + j) / 32.0) * Math.PI * 2.0;
-                double d = bossDists[j];
-                Entity z = createStubEntity(EntityType.ZOMBIE, env.level, id++,
-                        1.0 + Math.cos(angle) * d, 64.0, -2.0 + Math.sin(angle) * d,
-                        bossTag);
-                env.level.entities.add(z);
-                env.level.entityIndex.onEntityAdded(z);
-            }
-        }
-        for (int i = 0; i < 68; i++) {
-            double angle = (i / 68.0) * Math.PI * 2.0;
-            double dist = 3.0 + (i % 40);
-            Entity z = createStubEntity(EntityType.ZOMBIE, env.level, id++,
-                    1.0 + Math.cos(angle) * dist, 64.0, -2.0 + Math.sin(angle) * dist,
-                    "minion");
-            env.level.entities.add(z);
-            env.level.entityIndex.onEntityAdded(z);
-        }
-        assertEquals(500, env.level.entities.size());
-    }
-
-    private List<BenchRow> benchW5bDynamicSelectorAndFilterPushdown() throws Exception {
+    private BenchRow benchW5UuidDirectUnboxTeleport() throws Exception {
         BenchEnv vEnv = newBenchEnv(false);
         BenchEnv tEnv = newBenchEnv(false);
-        Objective vFound = addDummyObjective(vEnv.scoreboard, "s");
-        Objective tFound = addDummyObjective(tEnv.scoreboard, "s");
-        Objective vHits = addDummyObjective(vEnv.scoreboard, "hits");
-        Objective tHits = addDummyObjective(tEnv.scoreboard, "hits");
+        Entity[] vBones = new Entity[64];
+        Entity[] tBones = new Entity[64];
+        String[] uuids = new String[64];
+        for (int i = 0; i < 64; i++) {
+            vBones[i] = createStubEntity(EntityType.MARKER, vEnv.level, 1000 + i, 1.0, 64.0, -2.0, "bone");
+            tBones[i] = createStubEntity(EntityType.MARKER, tEnv.level, 1000 + i, 1.0, 64.0, -2.0, "bone");
+            vEnv.level.entities.add(vBones[i]);
+            tEnv.level.entities.add(tBones[i]);
+            vEnv.level.byUuid.put(vBones[i].getUUID(), vBones[i]);
+            tEnv.level.byUuid.put(tBones[i].getUUID(), tBones[i]);
+            vEnv.level.entityIndex.onEntityAdded(vBones[i]);
+            tEnv.level.entityIndex.onEntityAdded(tBones[i]);
+            uuids[i] = vBones[i].getStringUUID();
+            assertEquals(uuids[i], tBones[i].getStringUUID());
+        }
 
-        populate500Entities(vEnv);
-        populate500Entities(tEnv);
-
+        String rawLine = "tp $(bone) ~ ~$(dy) ~";
+        StringTemplate vTpl = parseVanillaTemplate(rawLine);
         BrigadierIncrementalMacroEngine<CommandSourceStack> engine = BrigadierIncrementalMacroEngine.create(
                 tEnv.dispatcher, McPackratArgumentBindings.createRegistry(), new Mc121ArgUnpacker(), PackratEngineConfig.DEFAULT);
         BrigadierToIrLifter.LiftOptions liftOpts = new BrigadierToIrLifter.LiftOptions(
                 tEnv.jitManager.snapshotObjectiveKinds(), null, null);
-
-        // ---------------------------------------------------------------------
-        // W5b-i: `execute if entity @e[type=zombie, tag=$(t), distance=..$(r)] run scoreboard players add #found s 1`
-        // ---------------------------------------------------------------------
-        String rawIf = "execute if entity @e[type=zombie, tag=$(t), distance=..$(r)] run scoreboard players add #found s 1";
-        StringTemplate vIfTpl = parseVanillaTemplate(rawIf);
-        ArtifactInspector ifInspector = new ArtifactInspector(tEnv.jitManager);
-        Tier4FusedMacroLine<CommandSourceStack> ifLine = new Tier4FusedMacroLine<>(
-                engine, StringTemplateParser.parse(rawIf), List.of("t", "r"), liftOpts, ifInspector);
+        ArtifactInspector inspector = new ArtifactInspector(tEnv.jitManager);
+        Tier4FusedMacroLine<CommandSourceStack> tpLine = new Tier4FusedMacroLine<>(
+                engine, StringTemplateParser.parse(rawLine), List.of("bone", "dy"), liftOpts, inspector);
 
         for (int w = 0; w < 2; w++) {
-            assertTrue(ifLine.evaluateAndLearnFallback(
-                    tEnv.source, new Object[]{"boss_0", 12.0}, Map.of("t", "boss_0", "r", 12.0)).succeeded());
+            assertTrue(tpLine.evaluateAndLearnFallback(
+                    tEnv.source, new Object[]{uuids[w], 0.5}, Map.of("bone", uuids[w], "dy", 0.5)).succeeded());
         }
-        assertEquals(1, ifLine.stats().compiledZeroStringifyShapes(), "W5b-i must compile in Mode-1");
-        assertNotNull(ifInspector.lastArtifact);
-        assertTrue(ifInspector.lastArtifact.unboxedHoles(), "W5b-i must compile with unboxedHoles == true");
-        assertTrue(ifInspector.callCount("hasAnyEntityDyn") >= 1,
-                "W5b-i MUST compile to SELECTOR_HAS_ANY_DYN (hasAnyEntityDyn)!");
+        assertEquals(1, tpLine.stats().compiledZeroStringifyShapes(), "W5 UUID tp MUST compile in Mode-1!");
+        assertNotNull(inspector.lastArtifact);
+        assertTrue(inspector.lastArtifact.unboxedHoles(), "W5 UUID tp MUST compile with unboxedHoles == true!");
+        assertTrue(inspector.callCount("extractEntityTargetTextUnboxed") >= 1,
+                "W5 UUID tp MUST use 15ns zero-alloc extractEntityTargetTextUnboxed fast path!");
 
-        // 32 distinct (tag, radius) inputs: boss_0..boss_7 x {2.0, 6.0, 15.0, 30.0}
-        double[] radii = {2.0, 6.0, 15.0, 30.0};
         @SuppressWarnings("unchecked")
-        List<String>[] vIfArgs = new List[32];
-        Object[][] tIfArgs = new Object[32][];
-        for (int i = 0; i < 32; i++) {
-            String tag = "boss_" + (i & 7);
-            double r = radii[(i >> 3) & 3];
-            vIfArgs[i] = List.of(tag, Double.toString(r));
-            tIfArgs[i] = new Object[]{tag, r};
+        List<String>[] vArgs = new List[64];
+        Object[][] tArgs = new Object[64][];
+        for (int i = 0; i < 64; i++) {
+            double dy = (i & 7) * 0.25;
+            vArgs[i] = List.of(uuids[i], Double.toString(dy));
+            tArgs[i] = new Object[]{uuids[i], dy};
         }
 
-        Runnable resetIf = () -> {
-            vEnv.scoreboard.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#found"), vFound).set(0);
-            tEnv.scoreboard.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#found"), tFound).set(0);
-            vEnv.level.resetCounters();
-            tEnv.level.resetCounters();
-        };
-        resetIf.run();
-
+        // Verify ZERO LocalHoleCache misses across 64 distinct UUIDs!
+        FusedMacroRuntimeHelper.resetLocalHoleCacheStats();
         JitExecState tState = tEnv.newState();
-        for (int i = 0; i < 32; i++) {
-            runVanillaParsedLine(vEnv.dispatcher, vEnv.source, vIfTpl.substitute(vIfArgs[i]));
+        for (int i = 0; i < 64; i++) {
             tState.remainingQuota = 10_000;
-            assertTrue(ifLine.tryExecuteFused(
-                    tEnv.source, tIfArgs[i], tState, tEnv.level, null, 1.0, 64.0, -2.0, 0f, 0f, 0));
+            assertTrue(tpLine.tryExecuteFused(
+                    tEnv.source, tArgs[i], tState, tEnv.level, null, 1.0, 64.0, -2.0, 0f, 0f, 0));
         }
-        assertEquals(24, scoreOf(vEnv.scoreboard, ScoreHolder.forNameOnly("#found"), vFound),
-                "Expected 24/32 matches (r=2 misses, r=6/15/30 hit)");
-        assertEquals(24, scoreOf(tEnv.scoreboard, ScoreHolder.forNameOnly("#found"), tFound),
-                "W5b-i bit-exact Vanilla parity mismatch");
-        assertTrue(vEnv.level.vanillaLinearScanCalls + vEnv.level.spatialQueryCalls >= 32,
-                "Vanilla must query BenchLevel for all 32 selector evaluations");
-        assertTrue(vEnv.level.vanillaEntitiesScanned >= 32L * 500L,
-                "Vanilla must scan all 500 entities across queries");
-        assertEquals(0, tEnv.level.fullScanCalls,
-                "W5b-i MUST use EntityIndex dynamic bucket intersection (fullScanCalls == 0)!");
+        assertEquals(0L, FusedMacroRuntimeHelper.localHoleCacheMisses(),
+                "W5 64-UUID rotation MUST incur ZERO LocalHoleCache misses!");
 
-        double[] vIfTrials = measureTrials(3_500, 3_500, resetIf, i ->
-                runVanillaParsedLine(vEnv.dispatcher, vEnv.source, vIfTpl.substitute(vIfArgs[i & 31])));
-        double[] tIfTrials = measureTrials(30_000, 120_000, resetIf, i -> {
+        double[] vTrials = measureTrials(2_500, 2_500, null, i -> {
+            String expanded = vTpl.substitute(vArgs[i & 63]);
+            try {
+                // Measure real Mojang EntityArgument + Brigadier parse cost for UUID target
+                var parsed = vEnv.dispatcher.parse(expanded, vEnv.source);
+                return parsed.getContext().getNodes().size();
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+        double[] tTrials = measureTrials(30_000, 120_000, null, i -> {
             tState.remainingQuota = 10_000;
-            ifLine.tryExecuteFused(
-                    tEnv.source, tIfArgs[i & 31], tState, tEnv.level, null, 1.0, 64.0, -2.0, 0f, 0f, 0);
+            tpLine.tryExecuteFused(
+                    tEnv.source, tArgs[i & 63], tState, tEnv.level, null, 1.0, 64.0, -2.0, 0f, 0f, 0);
             return tState.lastResult;
         });
-        assertEquals(0, tEnv.level.fullScanCalls, "W5b-i benchmark MUST incur ZERO full scans");
-        assertEquals(0L, ifLine.stats().tier4Deopts());
+        assertEquals(0L, tpLine.stats().tier4Deopts());
+        assertEquals(0L, FusedMacroRuntimeHelper.localHoleCacheMisses());
 
-        BenchRow rowIf = new BenchRow(
-                "W5b-i", "if entity @e[type=zombie,tag=$(t),dist] (500E)",
-                median3(vIfTrials), vIfTrials, median3(tIfTrials), tIfTrials,
-                "Mode1|Unboxed|IdxBucket(scans=0)|Parity=OK"
+        return new BenchRow(
+                "W5", "UUID Direct Unbox `tp $(bone) ~ ~$(dy) ~` (64 UUID)",
+                median3(vTrials), vTrials, median3(tTrials), tTrials,
+                "Mode1|Unboxed|HoleCacheMisses=0|Parity=OK"
         );
-
-        // ---------------------------------------------------------------------
-        // W5b-ii: `execute as @e[type=zombie, tag=$(t)] run scoreboard players add @s hits 1`
-        // ---------------------------------------------------------------------
-        String rawAs = "execute as @e[type=zombie, tag=$(t)] run scoreboard players add @s hits 1";
-        StringTemplate vAsTpl = parseVanillaTemplate(rawAs);
-        ArtifactInspector asInspector = new ArtifactInspector(tEnv.jitManager);
-        Tier4FusedMacroLine<CommandSourceStack> asLine = new Tier4FusedMacroLine<>(
-                engine, StringTemplateParser.parse(rawAs), List.of("t"), liftOpts, asInspector);
-
-        for (int w = 0; w < 2; w++) {
-            assertTrue(asLine.evaluateAndLearnFallback(
-                    tEnv.source, new Object[]{"boss_0"}, Map.of("t", "boss_0")).succeeded());
-        }
-        assertEquals(1, asLine.stats().compiledZeroStringifyShapes(), "W5b-ii must compile in Mode-1");
-        assertNotNull(asInspector.lastArtifact);
-        assertTrue(asInspector.lastArtifact.unboxedHoles(), "W5b-ii must compile with unboxedHoles == true");
-        assertTrue(asInspector.callCount("entityHasTagLocal") >= 1,
-                "W5b-ii MUST compile with IR Filter Pushdown (ENTITY_HAS_TAG_LOCAL / entityHasTagLocal)!");
-
-        @SuppressWarnings("unchecked")
-        List<String>[] vAsArgs = new List[8];
-        Object[][] tAsArgs = new Object[8][];
-        for (int b = 0; b < 8; b++) {
-            String tag = "boss_" + b;
-            vAsArgs[b] = List.of(tag);
-            tAsArgs[b] = new Object[]{tag};
-        }
-
-        Runnable resetAs = () -> {
-            for (Entity e : vEnv.level.entities) {
-                vEnv.scoreboard.resetSinglePlayerScore(e, vHits);
-            }
-            for (Entity e : tEnv.level.entities) {
-                tEnv.scoreboard.resetSinglePlayerScore(e, tHits);
-            }
-            vEnv.level.resetCounters();
-            tEnv.level.resetCounters();
-        };
-        resetAs.run();
-
-        // Bit-exact Vanilla parity across ALL 500 entities!
-        for (int b = 0; b < 8; b++) {
-            runVanillaParsedLine(vEnv.dispatcher, vEnv.source, vAsTpl.substitute(vAsArgs[b]));
-            tState.remainingQuota = 10_000;
-            assertTrue(asLine.tryExecuteFused(
-                    tEnv.source, tAsArgs[b], tState, tEnv.level, null, 1.0, 64.0, -2.0, 0f, 0f, 0));
-        }
-        int totalMatched = 0;
-        for (int idx = 0; idx < 500; idx++) {
-            int vs = scoreOf(vEnv.scoreboard, vEnv.level.entities.get(idx), vHits);
-            int ts = scoreOf(tEnv.scoreboard, tEnv.level.entities.get(idx), tHits);
-            assertEquals(vs, ts, "W5b-ii per-entity score parity mismatch at entity #" + idx);
-            totalMatched += ts;
-        }
-        assertEquals(32, totalMatched, "Expected exactly 32 boss zombies (4 x 8 tags) incremented");
-        assertTrue(vEnv.level.vanillaLinearScanCalls >= 8);
-        assertEquals(0, tEnv.level.fullScanCalls,
-                "W5b-ii Filter Pushdown MUST iterate EntityIndex type=zombie bucket (fullScanCalls == 0)!");
-
-        double[] vAsTrials = measureTrials(3_000, 3_000, resetAs, i ->
-                runVanillaParsedLine(vEnv.dispatcher, vEnv.source, vAsTpl.substitute(vAsArgs[i & 7])));
-        double[] tAsTrials = measureTrials(25_000, 80_000, resetAs, i -> {
-            tState.remainingQuota = 10_000;
-            asLine.tryExecuteFused(
-                    tEnv.source, tAsArgs[i & 7], tState, tEnv.level, null, 1.0, 64.0, -2.0, 0f, 0f, 0);
-            return tState.lastResult;
-        });
-        assertEquals(0, tEnv.level.fullScanCalls, "W5b-ii benchmark MUST incur ZERO full scans");
-        assertEquals(0L, asLine.stats().tier4Deopts());
-
-        BenchRow rowAs = new BenchRow(
-                "W5b-ii", "as @e[type=zombie,tag=$(t)] add @s hits 1 (500E)",
-                median3(vAsTrials), vAsTrials, median3(tAsTrials), tAsTrials,
-                "Mode1|Unboxed|Pushdown+Idx(scans=0)|Parity=OK"
-        );
-        return List.of(rowIf, rowAs);
     }
 
     // =========================================================================
@@ -1737,7 +1494,67 @@ class PackratMicroOpSsaBenchmarkTest {
                 median3(vInlineTrials), vInlineTrials, median3(tInlineTrials), tInlineTrials,
                 "Mode1|Unboxed|ParamMacro|Parity=OK"
         );
-        return List.of(rowW6a, rowW6b);
+
+        // ---------------------------------------------------------------------
+        // W6c: `$function bench:$(fn) with storage bench:args payload` (B1!)
+        // ---------------------------------------------------------------------
+        var argsStorageId = McIds.fromNamespaceAndPath("bench", "args");
+        CompoundTag argsRoot = new CompoundTag();
+        CompoundTag argsPayload = new CompoundTag();
+        argsPayload.putInt("x", 15);
+        argsPayload.putInt("y", 42);
+        argsRoot.put("payload", argsPayload);
+        vEnv.storage.set(argsStorageId, argsRoot.copy());
+        tEnv.storage.set(argsStorageId, argsRoot.copy());
+
+        String rawWithStorage = "function bench:$(fn) with storage bench:args payload";
+        StringTemplate vWithStorageTpl = parseVanillaTemplate(rawWithStorage);
+        ArtifactInspector wsInspector = new ArtifactInspector(tEnv.jitManager);
+        Tier4FusedMacroLine<CommandSourceStack> wsLine = new Tier4FusedMacroLine<>(
+                engine, StringTemplateParser.parse(rawWithStorage), List.of("fn"), liftOpts, wsInspector);
+        for (int w = 0; w < 2; w++) {
+            assertTrue(wsLine.evaluateAndLearnFallback(
+                    tEnv.source, new Object[]{"target"}, Map.of("fn", "target")).succeeded());
+        }
+        assertEquals(1, wsLine.stats().compiledZeroStringifyShapes(), "W6c MUST compile in Mode-1!");
+        assertNotNull(wsInspector.lastArtifact);
+        assertTrue(wsInspector.lastArtifact.unboxedHoles());
+        assertEquals(1, wsInspector.callCount("resolveFunctionTarget"), "W6c must emit fn.resolve");
+        assertEquals(1, wsInspector.callCount("invokeResolvedFunctionWithData"),
+                "W6c MUST emit fn.invoke_resolved_with_data!");
+
+        List<String> vWsArg = List.of("target");
+        Object[] tWsArg = new Object[]{"target"};
+        Runnable resetW6c = () -> {
+            vEnv.scoreboard.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#x_acc"), vObj).set(0);
+            tEnv.scoreboard.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#x_acc"), tObj).set(0);
+        };
+        resetW6c.run();
+        for (int i = 0; i < 16; i++) {
+            runVanillaParsedLine(vEnv.dispatcher, vEnv.source, vWithStorageTpl.substitute(vWsArg));
+            tState.remainingQuota = 10_000;
+            assertTrue(wsLine.tryExecuteFused(
+                    tEnv.source, tWsArg, tState, tEnv.level, null, 1.0, 64.0, -2.0, 0f, 0f, 0));
+        }
+        assertEquals(240, scoreOf(vEnv.scoreboard, ScoreHolder.forNameOnly("#x_acc"), vObj));
+        assertEquals(240, scoreOf(tEnv.scoreboard, ScoreHolder.forNameOnly("#x_acc"), tObj));
+
+        double[] vWsTrials = measureTrials(3_000, 3_000, resetW6c, i ->
+                runVanillaParsedLine(vEnv.dispatcher, vEnv.source, vWithStorageTpl.substitute(vWsArg)));
+        double[] tWsTrials = measureTrials(30_000, 150_000, resetW6c, i -> {
+            tState.remainingQuota = 10_000;
+            wsLine.tryExecuteFused(
+                    tEnv.source, tWsArg, tState, tEnv.level, null, 1.0, 64.0, -2.0, 0f, 0f, 0);
+            return tState.lastResult;
+        });
+        assertEquals(0L, wsLine.stats().tier4Deopts());
+
+        BenchRow rowW6c = new BenchRow(
+                "W6c", "$function bench:$(fn) with storage (JIT->JIT)",
+                median3(vWsTrials), vWsTrials, median3(tWsTrials), tWsTrials,
+                "Mode1|Unboxed|fn.invoke_with_data|Parity=OK"
+        );
+        return List.of(rowW6a, rowW6b, rowW6c);
     }
 
     // =========================================================================

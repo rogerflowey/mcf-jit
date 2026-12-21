@@ -43,6 +43,7 @@ import net.minecraft.commands.arguments.TeamColorArgument;
 //? }
 import com.mcfjit.frontend.ArgSpanKind;
 import com.mcfjit.frontend.McArgUnpacker;
+import com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule;
 import com.mcfjit.ir.model.*;
 import com.mojang.brigadier.arguments.ArgumentType;
 import com.mojang.serialization.DynamicOps;
@@ -88,6 +89,7 @@ import net.minecraft.commands.arguments.blocks.BlockPredicateArgument;
 import net.minecraft.commands.arguments.blocks.BlockStateArgument;
 import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
 import net.minecraft.commands.arguments.coordinates.ColumnPosArgument;
+import net.minecraft.commands.arguments.coordinates.Coordinates;
 import net.minecraft.commands.arguments.coordinates.LocalCoordinates;
 import net.minecraft.commands.arguments.coordinates.RotationArgument;
 import net.minecraft.commands.arguments.coordinates.SwizzleArgument;
@@ -97,6 +99,7 @@ import net.minecraft.commands.arguments.coordinates.WorldCoordinate;
 import net.minecraft.commands.arguments.coordinates.WorldCoordinates;
 import net.minecraft.commands.arguments.item.FunctionArgument;
 import net.minecraft.commands.arguments.item.ItemArgument;
+import net.minecraft.commands.arguments.item.ItemInput;
 import net.minecraft.commands.arguments.item.ItemPredicateArgument;
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.arguments.selector.EntitySelectorParser;
@@ -441,6 +444,7 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
     public boolean isPlayersOnlyEntityArgumentType(ArgumentType<?> type) {
         if (type == null) return false;
         Object unwrapped = unwrapArgumentType(type);
+        if (unwrapped instanceof GameProfileArgument) return true;
         if (!(unwrapped instanceof EntityArgument ea)) return false;
         try {
             //? if >=26.4 {
@@ -452,6 +456,11 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
         } catch (Exception ignored) {
             return true;
         }
+    }
+
+    @Override
+    public boolean isScoreHolderArgumentType(ArgumentType<?> type) {
+        return type != null && unwrapArgumentType(type) instanceof ScoreHolderArgument;
     }
 
     // ---- 2. Typed Argument Extractors ----
@@ -1188,10 +1197,43 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
 
     @Override
     public Object safeCachedArgValue(Object parsed) {
-        if (parsed instanceof Tag t) {
-            return t.copy();
+        if (parsed == null) return null;
+        if (parsed instanceof Tag t) return t.copy();
+        if (parsed instanceof NbtValue nv) return nv.deepCopy();
+        if (parsed instanceof EnumSet<?> es) return es.clone();
+        if (parsed == OpaqueArgumentRule.NULL_PARSED_VALUE
+                || parsed instanceof String
+                || parsed instanceof Number
+                || parsed instanceof Boolean
+                || parsed instanceof Enum<?>
+                || parsed instanceof UUID
+                || parsed instanceof Identifier
+                || parsed instanceof ResourceKey<?>
+                || parsed instanceof Holder<?>
+                || parsed instanceof TagKey<?>
+                || parsed instanceof ResourceId
+                || parsed instanceof ScoreRange
+                || parsed instanceof DoubleRange
+                || parsed instanceof SelectorPlan
+                || parsed instanceof CoordExpr
+                || parsed instanceof RotExpr
+                || parsed instanceof CompiledPath
+                || parsed instanceof EntitySelector
+                || parsed instanceof NbtPathArgument.NbtPath
+                || parsed instanceof MinMaxBounds<?>
+                || parsed instanceof Coordinates
+                || parsed instanceof FunctionArgument.Result
+                || parsed instanceof ScoreHolderArgument.Result
+                || parsed instanceof GameProfileArgument.Result
+                || parsed instanceof BlockInput
+                || parsed instanceof ItemInput
+                || parsed instanceof Component
+                || parsed instanceof OperationArgument.Operation
+                || parsed instanceof MessageArgument.Message) {
+            return parsed;
         }
-        return parsed;
+        // Fail closed for unknown/modded argument types so mutable objects are never shared by reference!
+        return null;
     }
 
     @Override
@@ -1240,11 +1282,6 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
     @Override
     public Object packNbtValue(NbtValue value) {
         return value != null ? NbtRuntimeOps.irNbtToMcTag(value) : null;
-    }
-
-    @Override
-    public Object buildNbtPath(Object pathChainTail) {
-        return NbtRuntimeOps.buildDynamicNbtPath(pathChainTail);
     }
 
     // ---- Lightweight ProbeScore & Cached Reflection Handles for Non-Mixin Unit Tests ----

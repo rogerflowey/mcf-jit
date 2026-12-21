@@ -208,7 +208,7 @@ public final class FusedMacroGuardCompiler {
                 case FLOAT, ROT_AXIS -> ValueType.FLOAT;
                 case SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
                      ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT,
-                     RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY, SELECTOR_TAG -> ValueType.STRING;
+                     RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY -> ValueType.STRING;
                 case LONG, NBT_NUMBER, NBT_VALUE, NBT_COMPOUND, PARSED_VALUE -> ValueType.OBJECT;
             };
         }
@@ -1033,10 +1033,22 @@ public final class FusedMacroGuardCompiler {
                             return;
                         }
                     }
-                    case SELECTOR_TAG -> {
+                    case ENTITY_TARGET_TEXT -> {
+                        if (targetType == ValueType.STRING) {
+                            emitIntConst(mv, hole.directAllowUuid() ? 1 : 0);
+                            emitLoadUnpacker(mv);
+                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractEntityTargetTextUnboxed",
+                                    "(" + OBJ_DESC + "Z" + UNPACKER_DESC + ")" + STRING_DESC, false);
+                            mv.visitVarInsn(ASTORE, targetLocal);
+                            mv.visitVarInsn(ALOAD, targetLocal);
+                            emitJump(mv, IFNULL, deoptLabel);
+                            return;
+                        }
+                    }
+                    case SCORE_HOLDER_TEXT -> {
                         if (targetType == ValueType.STRING) {
                             emitLoadUnpacker(mv);
-                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractSelectorTagHole",
+                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractScoreHolderTextUnboxed",
                                     "(" + OBJ_DESC + UNPACKER_DESC + ")" + STRING_DESC, false);
                             mv.visitVarInsn(ASTORE, targetLocal);
                             mv.visitVarInsn(ALOAD, targetLocal);
@@ -1171,9 +1183,15 @@ public final class FusedMacroGuardCompiler {
                         mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractNbtPathKeyHole",
                                 "(" + OBJ_DESC + UNPACKER_DESC + ")" + STRING_DESC, false);
                     }
-                    case SELECTOR_TAG -> {
+                    case ENTITY_TARGET_TEXT -> {
+                        emitIntConst(mv, hole.directAllowUuid() ? 1 : 0);
                         emitLoadUnpacker(mv);
-                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractSelectorTagHole",
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractEntityTargetTextUnboxed",
+                                "(" + OBJ_DESC + "Z" + UNPACKER_DESC + ")" + STRING_DESC, false);
+                    }
+                    case SCORE_HOLDER_TEXT -> {
+                        emitLoadUnpacker(mv);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractScoreHolderTextUnboxed",
                                 "(" + OBJ_DESC + UNPACKER_DESC + ")" + STRING_DESC, false);
                     }
                     case COORD_AXIS -> {
@@ -1279,9 +1297,10 @@ public final class FusedMacroGuardCompiler {
             emitLoadConst(mv, editBuilder, EDIT_BUILDER_DESC);
             mv.visitVarInsn(ALOAD, localRawArgs);
             emitLoadConst(mv, line.templateVarToCallerSlot(), "[I");
+            mv.visitVarInsn(ALOAD, localState);
             emitLoadUnpacker(mv);
             mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "expandTemplate",
-                    "(" + EDIT_BUILDER_DESC + OBJ_ARRAY_DESC + "[I" + UNPACKER_DESC + ")" + EXP_RESULT_DESC, false);
+                    "(" + EDIT_BUILDER_DESC + OBJ_ARRAY_DESC + "[I" + STATE_DESC + UNPACKER_DESC + ")" + EXP_RESULT_DESC, false);
             mv.visitVarInsn(ASTORE, expLocal);
             mv.visitVarInsn(ALOAD, expLocal);
             emitJump(mv, IFNULL, deoptLabel);

@@ -947,7 +947,8 @@ public final class McfBytecodeCompiler {
                 || payload instanceof ScoreHolder.Named
                 || payload instanceof ScoreHolder.SelfEntity
                 || payload instanceof ScoreHolder.Selected
-                || payload instanceof NbtValueExpr.Literal) {
+                || payload instanceof NbtValueExpr.Literal
+                || payload instanceof NbtValueExpr.None) {
             return false;
         }
         if (payload instanceof CompiledPath cp) {
@@ -972,9 +973,6 @@ public final class McfBytecodeCompiler {
             return payloadNeedsMacroArray(fb.path());
         }
         if (payload instanceof NbtValueExpr.MacroTemplateCompound c) {
-            if (c.hasDynamicKeys()) {
-                return true;
-            }
             for (NbtValueExpr v : c.entries().values()) {
                 if (payloadNeedsMacroArray(v)) {
                     return true;
@@ -984,14 +982,6 @@ public final class McfBytecodeCompiler {
         }
         if (payload instanceof NbtValueExpr.MacroTemplateList l) {
             for (NbtValueExpr v : l.elements()) {
-                if (payloadNeedsMacroArray(v)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (payload instanceof NbtValueExpr.MacroTemplateTypedArray ta) {
-            for (NbtValueExpr v : ta.elements()) {
                 if (payloadNeedsMacroArray(v)) {
                     return true;
                 }
@@ -3588,14 +3578,6 @@ public final class McfBytecodeCompiler {
             emitMarkPromotedWritten(c, sc.promotedIdx());
             return;
         }
-        if (sc.sink() instanceof StateLoc.Local l) {
-            EmitTargetContext.LocalSlot info = c.layout.irLocals.get(l.id());
-            if (info != null) {
-                mv.visitVarInsn(ILOAD, valLocal);
-                mv.visitVarInsn(ISTORE, info.jvmSlot());
-            }
-            return;
-        }
         int localEntitySlot = -1;
         if (sc.sink() instanceof StateLoc.EntityField ef && ef.entity() instanceof EntityRef.EntityLocal el) {
             EmitTargetContext.LocalSlot info = c.layout.irLocals.get(el.localIndex());
@@ -4353,11 +4335,8 @@ public final class McfBytecodeCompiler {
             if (fe.target() instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
         } else if (expr instanceof NbtValueExpr.MacroTemplateCompound c) {
             for (NbtValueExpr v : c.entries().values()) collectNbtExprLocals(v, out);
-            for (NbtValueExpr.DynamicEntry de : c.dynamicEntries()) collectNbtExprLocals(de.value(), out);
         } else if (expr instanceof NbtValueExpr.MacroTemplateList l) {
             for (NbtValueExpr v : l.elements()) collectNbtExprLocals(v, out);
-        } else if (expr instanceof NbtValueExpr.MacroTemplateTypedArray ta) {
-            for (NbtValueExpr v : ta.elements()) collectNbtExprLocals(v, out);
         }
     }
 

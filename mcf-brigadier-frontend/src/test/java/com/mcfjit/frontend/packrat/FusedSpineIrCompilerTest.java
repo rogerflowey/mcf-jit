@@ -3111,17 +3111,17 @@ class FusedSpineIrCompilerTest {
                         && q.desc().equals(OpRegistry.NBT_TAG_EXISTS)),
                 "Expected NBT_TAG_EXISTS over NBT_GET_INDEX(NBT_GET_KEY(NBT_STORAGE_ROOT(ID_COMPOSE(...))))!");
 
-        // 3. SNBT completion: dynamic compound key + typed array + quoted-string interpolation + frozen static sibling!
-        String snbtCompTpl = "data modify storage ns:db root set value {$(k): [I; $(a), 2], msg: \"hi $(name)!\", staticKey: 99}";
+        // 3. SNBT static-key MacroTemplateCompound + MacroTemplateList + quoted-string interpolation + frozen static sibling!
+        String snbtCompTpl = "data modify storage ns:db root set value {vals: [$(a), 2], msg: \"hi $(name)!\", staticKey: 99}";
         ExtractedSpine<TestSource> snbtEx = extractSampleSpine(
-                engine, snbtCompTpl, Map.of("k", "scores", "a", "10", "name", "Steve"), src, 0);
+                engine, snbtCompTpl, Map.of("a", "10", "name", "Steve"), src, 0);
         assertNotNull(snbtEx);
         assertTrue(snbtEx.guardPlan().supportsZeroStringifyFastPath(),
-                "Dynamic key + typed array + quoted-string interpolation SNBT MUST stay Mode-1!");
+                "Static-key compound + list + quoted-string interpolation SNBT MUST stay Mode-1!");
         BrigadierToIrLifter.LiftedSpineIr snbtLifted = lifter.liftExtractedSpine(
                 ResourceId.of("p3", "snbt_complete"), snbtEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
         assertNotNull(snbtLifted);
-        assertTrue(snbtLifted.fullyNative(), "SNBT completion command MUST lift natively!");
+        assertTrue(snbtLifted.fullyNative(), "Static-key SNBT completion command MUST lift natively!");
 
         NbtValueExpr.MacroTemplateCompound foundCmp = null;
         for (IrOp op : collectOps(snbtLifted.irFunction().body(), IrOp.Intrinsic.class::isInstance)) {
@@ -3137,41 +3137,47 @@ class FusedSpineIrCompilerTest {
                 "Untouched sibling `staticKey: 99` MUST stay frozen as Literal!");
         assertInstanceOf(NbtValueExpr.MacroParam.class, foundCmp.entries().get("msg"),
                 "Quoted string interpolation `\"hi $(name)!\"` MUST decompose to localized MacroParam!");
-        assertTrue(foundCmp.hasDynamicKeys());
-        assertEquals(1, foundCmp.dynamicEntries().size());
-        assertInstanceOf(NbtValueExpr.MacroTemplateTypedArray.class, foundCmp.dynamicEntries().getFirst().value(),
-                "`[I; $(a), 2]` MUST decompose to MacroTemplateTypedArray!");
-        var ta = (NbtValueExpr.MacroTemplateTypedArray) foundCmp.dynamicEntries().getFirst().value();
-        assertEquals('I', ta.kind());
-        assertEquals(2, ta.elements().size());
-        assertInstanceOf(NbtValueExpr.MacroParam.class, ta.elements().get(0));
-        assertEquals(new NbtValueExpr.Literal(new NbtValue.NbtInt(2)), ta.elements().get(1));
+        assertInstanceOf(NbtValueExpr.MacroTemplateList.class, foundCmp.entries().get("vals"),
+                "`[$(a), 2]` MUST decompose to MacroTemplateList!");
+        var ml = (NbtValueExpr.MacroTemplateList) foundCmp.entries().get("vals");
+        assertEquals(2, ml.elements().size());
+        assertInstanceOf(NbtValueExpr.MacroParam.class, ml.elements().get(0));
+        assertEquals(new NbtValueExpr.Literal(new NbtValue.NbtInt(2)), ml.elements().get(1));
 
-        // 4. Complex dynamic paths with `{filter}`: `players.$(uuid).stats{hp:100}` & `items[{id:"$(id)"}]`
-        String complexGetTpl = "data get storage ns:db players.$(uuid).stats{hp:100}";
-        ExtractedSpine<TestSource> cgEx = extractSampleSpine(engine, complexGetTpl, Map.of("uuid", "alice"), src, 0);
-        assertNotNull(cgEx);
-        assertTrue(cgEx.guardPlan().supportsZeroStringifyFastPath());
-        BrigadierToIrLifter.LiftedSpineIr cgLifted = lifter.liftExtractedSpine(
-                ResourceId.of("p3", "complex_get"), cgEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
-        assertNotNull(cgLifted);
-        assertTrue(cgLifted.fullyNative(), "Complex `{filter}` dynamic path MUST lift natively via NBT_APPLY_PATH_READ!");
-        assertTrue(containsOp(cgLifted.irFunction().body(),
-                op -> op instanceof IrOp.Intrinsic intr && intr.desc().equals(OpRegistry.NBT_APPLY_PATH_READ)));
+        // Dynamic compound keys `{$(k): 1}` MUST NOT decompose to MacroTemplateCompound (falls back to raw template string!)
+        String dynKeySnbtTpl = "data modify storage ns:db root set value {$(k): 1, staticKey: 99}";
+        ExtractedSpine<TestSource> dynKeyEx = extractSampleSpine(engine, dynKeySnbtTpl, Map.of("k", "a"), src, 0);
+        assertNotNull(dynKeyEx);
+        BrigadierToIrLifter.LiftedSpineIr dynKeyLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p3", "snbt_dyn_key"), dynKeyEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(dynKeyLifted);
+        boolean hasDynKeyMtc = false;
+        for (IrOp op : collectOps(dynKeyLifted.irFunction().body(), IrOp.Intrinsic.class::isInstance)) {
+            for (Expr arg : ((IrOp.Intrinsic) op).args()) {
+                if (arg instanceof Expr.Const c && c.value() instanceof NbtValueExpr.MacroTemplateCompound) {
+                    hasDynKeyMtc = true;
+                }
+            }
+        }
+        assertFalse(hasDynKeyMtc, "Dynamic compound key MUST NOT emit MacroTemplateCompound!");
 
-        String filterListTpl = "execute if data storage ns:db items[{id:\"$(id)\"}] run scoreboard players set #ok s 1";
-        ExtractedSpine<TestSource> flEx = extractSampleSpine(engine, filterListTpl, Map.of("id", "diamond"), src, 0);
-        assertNotNull(flEx);
-        assertTrue(flEx.guardPlan().supportsZeroStringifyFastPath(),
-                "`items[{id:\"$(id)\"}]` MUST stay Mode-1 zero-stringify!");
-        BrigadierToIrLifter.LiftedSpineIr flLifted = lifter.liftExtractedSpine(
-                ResourceId.of("p3", "filter_list"), flEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
-        assertNotNull(flLifted);
-        assertTrue(flLifted.fullyNative(), "`items[{id:\"$(id)\"}]` MUST lift natively via NBT_APPLY_PATH_EXISTS!");
-        assertTrue(containsOp(flLifted.irFunction().body(),
-                op -> op instanceof IrOp.If iff
-                        && iff.cond() instanceof Expr.Query q
-                        && q.desc().equals(OpRegistry.NBT_APPLY_PATH_EXISTS)));
+        // 4. Complex `{filter}` dynamic paths & 4-node no-path `data get storage $(ns)` fall back cleanly to Blueprint
+        //    (preserving Vanilla parity without private reflection or root.size() bug R3-P1-3!)
+        for (String[] fbCase : new String[][]{
+                {"data get storage ns:db players.$(uuid).stats{hp:100}", "uuid", "alice"},
+                {"execute if data storage ns:db items[{id:\"$(id)\"}] run scoreboard players set #ok s 1", "id", "diamond"},
+                {"data get storage ns:$(ns)", "ns", "db"}
+        }) {
+            ExtractedSpine<TestSource> fbEx = extractSampleSpine(engine, fbCase[0], Map.of(fbCase[1], fbCase[2]), src, 0);
+            assertNotNull(fbEx, "Expected extracted spine for: " + fbCase[0]);
+            BrigadierToIrLifter.LiftedSpineIr fbLifted = lifter.liftExtractedSpine(
+                    ResourceId.of("p3", "fb"), fbEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+            assertNotNull(fbLifted);
+            assertFalse(fbLifted.fullyNative(), "Must fall back cleanly to Blueprint for: " + fbCase[0]);
+            assertFalse(containsOp(fbLifted.irFunction().body(),
+                    op -> op instanceof IrOp.Intrinsic intr && intr.desc().equals(OpRegistry.NBT_TAG_TO_SCALED_INT)),
+                    "Must NOT emit NBT_TAG_TO_SCALED_INT for: " + fbCase[0]);
+        }
 
         // 5. Static storage path MUST keep emitting exact existing static STORAGE_ACCESS (zero static regression!)
         String staticGetTpl = "data get storage ns:db players.hp";
@@ -3187,184 +3193,316 @@ class FusedSpineIrCompilerTest {
     }
 
     // =========================================================================
-    // Phase 4 Domain 3: Entity SSA Micro-Ops, Hybrid Selector Grammar, Filter Pushdown & Effect Hints
+    // Consolidation & Hardening Regressions (B1, B2, C2, C3, C4)
     // =========================================================================
 
     @Test
-    void phase4Domain3EntitySelectorFilterPushdownDynamicQueriesAndStaticHintsEffects() {
+    void b1DynamicFunctionWithStorageEntityAndBlockLiftsNativelyInMode1() {
         TestBrigadierFixture fx = new TestBrigadierFixture();
         BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
                 fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
         BrigadierToIrLifter lifter = new BrigadierToIrLifter();
-        TestSource src = new TestSource("p4", new ArrayList<>());
+        TestSource src = new TestSource("b1", new ArrayList<>());
 
-        // 1. IR Filter Pushdown: `execute as @e[type=zombie, tag=$(t)] run tp @s ~ ~1 ~`
-        //    MUST lift to ForEachEntity(@e[type=zombie]) + If(ENTITY_HAS_TAG_LOCAL(elem, %t)) in Mode-1!
-        String pushdownTpl = "execute as @e[type=zombie, tag=$(t)] run tp @s ~ ~1 ~";
-        ExtractedSpine<TestSource> pdEx = extractSampleSpine(engine, pushdownTpl, Map.of("t", "boss"), src, 0);
-        assertNotNull(pdEx);
-        assertTrue(pdEx.guardPlan().supportsZeroStringifyFastPath(),
-                "`execute as @e[type=zombie, tag=$(t)] run tp @s ~ ~1 ~` MUST stay Mode-1 zero-stringify!");
-        assertEquals(1, pdEx.guardPlan().holes().size());
-        assertEquals(SpineHoleSpec.HoleKind.SELECTOR_TAG, pdEx.guardPlan().holes().getFirst().kind());
+        for (String[] tc : new String[][]{
+                {"function myns:$(frame) with storage s:args p", "frame", "f0", "0"},
+                {"function myns:$(frame) with storage s:args", "frame", "f0", "0"},
+                {"function myns:$(frame) with entity @s data", "frame", "f0", "1"},
+                {"function myns:$(frame) with block 1 2 3 p", "frame", "f0", "2"}
+        }) {
+            ExtractedSpine<TestSource> ex = extractSampleSpine(engine, tc[0], Map.of(tc[1], tc[2]), src, 0);
+            assertNotNull(ex, "Expected extracted spine for: " + tc[0]);
+            assertTrue(ex.guardPlan().supportsZeroStringifyFastPath(), "Expected Mode-1 for: " + tc[0]);
+            BrigadierToIrLifter.LiftedSpineIr lifted = lifter.liftExtractedSpine(
+                    ResourceId.of("b1", "fn_with_data"), ex, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+            assertNotNull(lifted);
+            assertTrue(lifted.fullyNative(), "Dynamic `$function ... with ...` MUST lift 100% natively (NOT TEMPLATE_ACTION_CMD): " + tc[0]);
+            int expectedKind = Integer.parseInt(tc[3]);
+            assertTrue(containsOp(lifted.irFunction().body(),
+                    op -> op instanceof IrOp.Intrinsic intr
+                            && intr.desc().equals(OpRegistry.FN_INVOKE_RESOLVED_WITH_DATA)
+                            && intr.args().get(1) instanceof Expr.Const c && c.asInt() == expectedKind),
+                    "Expected FN_INVOKE_RESOLVED_WITH_DATA(srcKind=" + expectedKind + ") for: " + tc[0]);
+        }
+    }
 
-        var pdSlot = pdEx.stages().getFirst().dynamicSelector("targets");
-        assertNotNull(pdSlot, "Expected DynamicSelectorSlot on `execute as` targets");
-        assertTrue(pdSlot.hints().filterPushdownEligible());
-        assertTrue(pdSlot.canPushdownAllDynamicClauses());
+    @Test
+    void b2EntityTargetUuidAndScoreHolderDirectUnboxAvoidsLocalHoleCacheMisses() {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        TestSource src = new TestSource("b2", new ArrayList<>());
 
-        BrigadierToIrLifter.LiftedSpineIr pdLifted = lifter.liftExtractedSpine(
-                ResourceId.of("p4", "pushdown_tag"), pdEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
-        assertNotNull(pdLifted);
-        assertTrue(pdLifted.fullyNative(), "Filter-pushdown command MUST lift 100% natively!");
+        // 1. UUID bone target `tp $(bone) ~ ~1 ~` -> directFastPath=true, usesDirectScalarUnbox()=true, ZERO LocalHoleCache misses!
+        String uuid1 = "123e4567-e89b-12d3-a456-426614174000";
+        String uuid2 = "abcdef01-2345-6789-abcd-ef0123456789";
+        ExtractedSpine<TestSource> uuidEx = extractSampleSpine(
+                engine, "tp $(bone) ~ ~1 ~", Map.of("bone", uuid1), src, 0);
+        assertNotNull(uuidEx);
+        assertTrue(uuidEx.guardPlan().supportsZeroStringifyFastPath());
+        assertEquals(1, uuidEx.guardPlan().holes().size());
+        SpineHoleSpec boneHole = uuidEx.guardPlan().holes().getFirst();
+        assertEquals(SpineHoleSpec.HoleKind.ENTITY_TARGET_TEXT, boneHole.kind());
+        assertTrue(boneHole.directFastPath(), "UUID sample MUST enable directFastPath on ENTITY_TARGET_TEXT!");
+        assertTrue(boneHole.usesDirectScalarUnbox(), "Direct-fast-path ENTITY_TARGET_TEXT MUST use unboxed direct extraction!");
 
-        List<IrOp> forEachOps = collectOps(pdLifted.irFunction().body(), IrOp.ForEachEntity.class::isInstance);
-        assertEquals(1, forEachOps.size(), "Expected static base ForEachEntity(@e[type=zombie])");
-        IrOp.ForEachEntity fe = (IrOp.ForEachEntity) forEachOps.getFirst();
-        assertEquals("minecraft:zombie", fe.selector().entityType());
-        assertTrue(fe.selector().requiredTags().isEmpty(), "Dynamic tag MUST NOT be baked into static base plan!");
-        assertTrue(containsOp(fe.body(), op -> op instanceof IrOp.If iff
-                        && iff.cond() instanceof Expr.Query q
-                        && q.desc().equals(OpRegistry.ENTITY_HAS_TAG_LOCAL)),
-                "Expected pushed-down IrOp.If(ENTITY_HAS_TAG_LOCAL) inside ForEachEntity body!");
+        CompiledGuardArtifact<TestSource> boneGuard = FusedMacroGuardCompiler.compileGuard(
+                LineSpec.identity(uuidEx.template(), uuidEx.guardPlan()), fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(boneGuard.bytecode(), "B2 Direct UUID EntityTargetText Guard");
 
-        // Phase-1 Mode-1 SELECTOR_TAG guard: allows unquoted tags & empty string, rejects spaces/brackets!
-        CompiledGuardArtifact<TestSource> pdGuard = FusedMacroGuardCompiler.compileGuard(
-                LineSpec.identity(pdEx.template(), pdEx.guardPlan()), fx.unpacker, engine.maxRedirectDepth());
-        verifyBytecode(pdGuard.bytecode(), "Phase4 Filter Pushdown SELECTOR_TAG Guard");
-        Object[] pdOut = new Object[pdGuard.totalHoles()];
-        assertTrue(pdGuard.guard().validateAndExtract(src, null, new Object[]{"boss_1"}, pdOut, null));
-        assertEquals("boss_1", pdOut[0]);
-        assertTrue(pdGuard.guard().validateAndExtract(src, null, new Object[]{""}, pdOut, null),
-                "Empty tag (`tag=`) MUST be accepted by SELECTOR_TAG hole guard");
-        assertFalse(pdGuard.guard().validateAndExtract(src, null, new Object[]{"bad space"}, pdOut, null));
-        assertFalse(pdGuard.guard().validateAndExtract(src, null, new Object[]{"bad]inject"}, pdOut, null));
+        FusedMacroRuntimeHelper.resetLocalHoleCacheStats();
+        Object[] out = new Object[boneGuard.totalHoles()];
+        assertTrue(boneGuard.guard().validateAndExtract(src, null, new Object[]{uuid1}, out, null));
+        assertEquals(uuid1, out[0]);
+        assertTrue(boneGuard.guard().validateAndExtract(src, null, new Object[]{uuid2}, out, null));
+        assertEquals(uuid2, out[0]);
+        assertTrue(boneGuard.guard().validateAndExtract(src, null, new Object[]{"Steve"}, out, null));
+        assertEquals("Steve", out[0]);
+        // Selector or invalid text deopts cleanly instead of bypassing validation
+        assertFalse(boneGuard.guard().validateAndExtract(src, null, new Object[]{"@e[type=zombie]"}, out, null));
+        assertFalse(boneGuard.guard().validateAndExtract(src, null, new Object[]{"bad space"}, out, null));
+        assertFalse(boneGuard.guard().validateAndExtract(src, null, new Object[]{""}, out, null));
+        assertEquals(0L, FusedMacroRuntimeHelper.localHoleCacheMisses(),
+                "UUID / plain-name ENTITY_TARGET_TEXT direct unbox MUST incur ZERO LocalHoleCache misses!");
+        assertEquals(0L, FusedMacroRuntimeHelper.localHoleCacheHits(),
+                "UUID / plain-name ENTITY_TARGET_TEXT direct unbox MUST bypass LocalHoleCache completely!");
 
-        // 2. Multi-clause pushdown (`distance=..$(r)` + `name=$(n)`) emits ENTITY_IN_DISTANCE_LOCAL + ENTITY_MATCHES_NAME_LOCAL
-        String multiPdTpl = "execute as @e[type=zombie, distance=..$(r), name=$(n)] run tp @s ~ ~1 ~";
-        ExtractedSpine<TestSource> mpdEx = extractSampleSpine(
-                engine, multiPdTpl, Map.of("r", "10.5", "n", "Boss"), src, 0);
-        assertNotNull(mpdEx);
-        assertTrue(mpdEx.guardPlan().supportsZeroStringifyFastPath());
-        BrigadierToIrLifter.LiftedSpineIr mpdLifted = lifter.liftExtractedSpine(
-                ResourceId.of("p4", "pushdown_multi"), mpdEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
-        assertNotNull(mpdLifted);
-        assertTrue(mpdLifted.fullyNative());
-        assertTrue(containsOp(mpdLifted.irFunction().body(), op -> op instanceof IrOp.If iff
-                && containsQuery(iff.cond(), OpRegistry.ENTITY_IN_DISTANCE_LOCAL)));
-        assertTrue(containsOp(mpdLifted.irFunction().body(), op -> op instanceof IrOp.If iff
-                && containsQuery(iff.cond(), OpRegistry.ENTITY_MATCHES_NAME_LOCAL)));
+        // 2. `@e[...]` sample stays on LocalHoleCache (directFastPath=false) so selectors don't deopt-loop!
+        ExtractedSpine<TestSource> selEx = extractSampleSpine(
+                engine, "tp $(target) ~ ~1 ~", Map.of("target", "@e[type=zombie]"), src, 0);
+        assertNotNull(selEx);
+        assertEquals(SpineHoleSpec.HoleKind.ENTITY_TARGET_TEXT, selEx.guardPlan().holes().getFirst().kind());
+        assertFalse(selEx.guardPlan().holes().getFirst().directFastPath(),
+                "Selector sample `@e[...]` MUST stay on LocalHoleCache (directFastPath=false)!");
 
-        // 3. `execute if entity @e[type=zombie, tag=$(t), distance=..$(r)] run ...` -> SELECTOR_HAS_ANY_DYN!
-        String ifEntTpl = "execute if entity @e[type=zombie, tag=$(t), distance=..$(r)] run scoreboard players set #hit s 1";
-        ExtractedSpine<TestSource> ifEntEx = extractSampleSpine(
-                engine, ifEntTpl, Map.of("t", "boss", "r", "12"), src, 0);
-        assertNotNull(ifEntEx);
-        assertTrue(ifEntEx.guardPlan().supportsZeroStringifyFastPath());
-        BrigadierToIrLifter.LiftedSpineIr ifEntLifted = lifter.liftExtractedSpine(
-                ResourceId.of("p4", "if_ent_dyn"), ifEntEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
-        assertNotNull(ifEntLifted);
-        assertTrue(ifEntLifted.fullyNative());
-        assertTrue(containsOp(ifEntLifted.irFunction().body(), op -> op instanceof IrOp.If iff
-                        && iff.cond() instanceof Expr.Query q
-                        && q.desc().equals(OpRegistry.SELECTOR_HAS_ANY_DYN)
-                        && containsQuery(q, OpRegistry.SELECTOR_WITH_CLAUSE)),
-                "Expected SELECTOR_HAS_ANY_DYN over chained SELECTOR_WITH_CLAUSE!");
+        // 3. Simple score holder `scoreboard players add $(h) s 1` -> directFastPath=true, ZERO LocalHoleCache misses!
+        ExtractedSpine<TestSource> shEx = extractSampleSpine(
+                engine, "scoreboard players add $(h) s 1", Map.of("h", "#acc"), src, 0);
+        assertNotNull(shEx);
+        assertTrue(shEx.guardPlan().supportsZeroStringifyFastPath());
+        SpineHoleSpec shHole = shEx.guardPlan().holes().getFirst();
+        assertEquals(SpineHoleSpec.HoleKind.SCORE_HOLDER_TEXT, shHole.kind());
+        assertTrue(shHole.directFastPath());
+        assertTrue(shHole.usesDirectScalarUnbox());
 
-        // Terminal `execute store result score #cnt s run execute if entity @e[type=zombie, tag=$(t)]` -> SELECTOR_COUNT_DYN!
-        String cntEntTpl = "execute store result score #cnt s run execute if entity @e[type=zombie, tag=$(t)]";
-        ExtractedSpine<TestSource> cntEntEx = extractSampleSpine(
-                engine, cntEntTpl, Map.of("t", "boss"), src, 0);
-        assertNotNull(cntEntEx);
-        assertTrue(cntEntEx.guardPlan().supportsZeroStringifyFastPath());
-        BrigadierToIrLifter.LiftedSpineIr cntEntLifted = lifter.liftExtractedSpine(
-                ResourceId.of("p4", "cnt_ent_dyn"), cntEntEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
-        assertNotNull(cntEntLifted);
-        assertTrue(cntEntLifted.fullyNative());
-        assertTrue(containsOp(cntEntLifted.irFunction().body(), op ->
-                        (op instanceof IrOp.WriteState ws && containsQuery(ws.value(), OpRegistry.SELECTOR_COUNT_DYN))
-                        || (op instanceof IrOp.If iff && containsQuery(iff.cond(), OpRegistry.SELECTOR_COUNT_DYN))
-                        || (op instanceof IrOp.Intrinsic intr && intr.args().stream().anyMatch(a -> containsQuery(a, OpRegistry.SELECTOR_COUNT_DYN)))),
-                "Terminal `execute if entity <dynSel>` MUST emit SELECTOR_COUNT_DYN for exact count capture!");
+        CompiledGuardArtifact<TestSource> shGuard = FusedMacroGuardCompiler.compileGuard(
+                LineSpec.identity(shEx.template(), shEx.guardPlan()), fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(shGuard.bytecode(), "B2 Direct ScoreHolderText Guard");
+        FusedMacroRuntimeHelper.resetLocalHoleCacheStats();
+        Object[] shOut = new Object[shGuard.totalHoles()];
+        assertTrue(shGuard.guard().validateAndExtract(src, null, new Object[]{"#acc_1"}, shOut, null));
+        assertEquals("#acc_1", shOut[0]);
+        assertTrue(shGuard.guard().validateAndExtract(src, null, new Object[]{"#acc_2"}, shOut, null));
+        assertEquals("#acc_2", shOut[0]);
+        assertFalse(shGuard.guard().validateAndExtract(src, null, new Object[]{"@a"}, shOut, null));
+        assertFalse(shGuard.guard().validateAndExtract(src, null, new Object[]{"*"}, shOut, null));
+        assertFalse(shGuard.guard().validateAndExtract(src, null, new Object[]{"bad space"}, shOut, null));
+        assertEquals(0L, FusedMacroRuntimeHelper.localHoleCacheMisses(),
+                "Simple SCORE_HOLDER_TEXT direct unbox MUST incur ZERO LocalHoleCache misses!");
+    }
 
-        // 4. `tp $(target) ~ ~$(dy) ~` (multi-target safe Mode-1 native!) AND
-        //    `tp @e[type=zombie, tag=$(t), limit=1] ~ ~$(dy) ~` -> ENTITY_RESOLVE_DYN + ENTITY_TELEPORT_LOCAL!
-        String tpDynTpl = "tp $(target) ~ ~$(dy) ~";
-        ExtractedSpine<TestSource> tpDynEx = extractSampleSpine(
-                engine, tpDynTpl, Map.of("target", "@p", "dy", "1.5"), src, 0);
-        assertNotNull(tpDynEx);
-        assertTrue(tpDynEx.guardPlan().supportsZeroStringifyFastPath());
-        BrigadierToIrLifter.LiftedSpineIr tpDynLifted = lifter.liftExtractedSpine(
-                ResourceId.of("p4", "tp_dyn"), tpDynEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
-        assertNotNull(tpDynLifted);
-        assertTrue(tpDynLifted.fullyNative(), "`tp $(target) ~ ~$(dy) ~` MUST lift natively in Mode-1!");
+    @Test
+    void c2VerifyEarlierUsableArgLocalSpanDoesNotShortCircuitNonEofWithoutSpace() {
+        // C2 (R2-P0-6) regression: when span & suffix have no spaces and suffixEndsAtEof == false,
+        // verifyEarlierUsableArgLocalSpan MUST run the earlier rule and fail closed if it reads past boundary
+        // (previously `!atEof` inverted the check and falsely returned true!).
+        Dictionary<TrackedInput> dict = new Dictionary<>();
+        // Earlier rule consumes all readable chars and succeeds if it reaches end of input (so crossing boundary!)
+        NamedRule<TrackedInput, Object> greedyEarlierRule = dict.put(Atom.of("test:greedy_earlier"), st -> {
+            while (st.input().canRead()) {
+                st.input().skip();
+            }
+            return "MATCHED";
+        });
+        // Template `cmd $(x)tail $(y)`: segment 0 = "cmd ", var 0 = $(x), segment 1 = "tail ", var 1 = $(y)
+        // Span covering $(x) has staticSuffix = "tail" (no spaces!) and suffixEndsAtEof = false (followed by $(y))!
+        StringTemplateParser.ParsedTemplate tpl = StringTemplateParser.parse("cmd $(x)tail$(y)");
+        PosAnchor start = new PosAnchor(0, 4, false);
+        PosAnchor end = new PosAnchor(1, 0, false);
+        com.mcfjit.frontend.packrat.fusion.LocalSpanSpec spec =
+                com.mcfjit.frontend.packrat.fusion.LocalSpanSpec.tryCreate(tpl, start, end);
+        assertNotNull(spec);
+        assertFalse(spec.suffixEndsAtEof(), "Suffix MUST NOT end at EOF because $(y) follows");
+        assertEquals(-1, spec.staticSuffix().indexOf(' '), "Suffix 'tail' has no spaces");
 
-        String tpSingleDynTpl = "tp @e[type=zombie, tag=$(t), limit=1] ~ ~$(dy) ~";
-        ExtractedSpine<TestSource> tpSingleEx = extractSampleSpine(
-                engine, tpSingleDynTpl, Map.of("t", "boss", "dy", "1.5"), src, 0);
-        assertNotNull(tpSingleEx);
-        assertTrue(tpSingleEx.guardPlan().supportsZeroStringifyFastPath());
-        BrigadierToIrLifter.LiftedSpineIr tpSingleLifted = lifter.liftExtractedSpine(
-                ResourceId.of("p4", "tp_single_dyn"), tpSingleEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
-        assertNotNull(tpSingleLifted);
-        assertTrue(tpSingleLifted.fullyNative());
-        assertTrue(containsOp(tpSingleLifted.irFunction().body(), op -> op instanceof IrOp.Intrinsic intr
-                        && intr.desc().equals(OpRegistry.ENTITY_TELEPORT_LOCAL)
-                        && containsQuery(intr.args().getFirst(), OpRegistry.ENTITY_RESOLVE_DYN)),
-                "`tp @e[type=zombie, tag=$(t), limit=1] ~ ~$(dy) ~` MUST lift to ENTITY_RESOLVE_DYN -> ENTITY_TELEPORT_LOCAL!");
+        com.mojang.brigadier.tree.ArgumentCommandNode<TestSource, String> dummyArgNode =
+                RequiredArgumentBuilder.<TestSource, String>argument("earlier", StringArgumentType.word()).build();
+        SpineIr.EarlierArgGuard eg = new SpineIr.EarlierArgGuard(
+                dummyArgNode, greedyEarlierRule, null, false,
+                new com.mcfjit.frontend.packrat.jit.FirstCharSpaceAnalyzer.NeverContainsSpace(),
+                false);
+        boolean ok = FusedMacroRuntimeHelper.verifyEarlierUsableArgLocalSpan(
+                new Object[]{"abc", "def"}, new int[]{0, 1}, spec, eg,
+                new TestSource("c2", new ArrayList<>()), null, 8, null, new TestBrigadierFixture().unpacker);
+        assertFalse(ok, "C2 regression: MUST fail closed (false) when earlier rule matches or crosses non-EOF boundary!");
+    }
 
-        // 5. Soundness: `limit=1` MUST NOT unsoundly push down `tag=$(t)` inside `ForEachEntity(@e[type=zombie, limit=1])`!
-        String limTpl = "execute as @e[type=zombie, tag=$(t), limit=1] run tp @s ~ ~1 ~";
-        ExtractedSpine<TestSource> limEx = extractSampleSpine(engine, limTpl, Map.of("t", "boss"), src, 0);
-        assertNotNull(limEx);
-        assertTrue(limEx.guardPlan().supportsZeroStringifyFastPath());
-        var limSlot = limEx.stages().getFirst().dynamicSelector("targets");
-        assertNotNull(limSlot);
-        assertFalse(limSlot.hints().filterPushdownEligible(),
-                "`limit=1` selector MUST NEVER be marked filterPushdownEligible!");
-        BrigadierToIrLifter.LiftedSpineIr limLifted = lifter.liftExtractedSpine(
-                ResourceId.of("p4", "limit_no_pushdown"), limEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
-        assertNotNull(limLifted);
-        assertTrue(limLifted.fullyNative());
-        assertFalse(containsOp(limLifted.irFunction().body(), IrOp.ForEachEntity.class::isInstance),
-                "`limit=1` dynamic selector MUST NOT emit ForEachEntity with pushed-down filter!");
-        assertTrue(containsOp(limLifted.irFunction().body(), op -> op instanceof IrOp.Intrinsic intr
-                        && intr.desc().equals(OpRegistry.ENTITY_RESOLVE_DYN)
-                        && containsQuery(intr.args().getFirst(), OpRegistry.SELECTOR_WITH_CLAUSE)),
-                "`limit=1` dynamic selector MUST resolve via ENTITY_RESOLVE_DYN(SELECTOR_WITH_CLAUSE)!");
+    @Test
+    void c3CanonicalHoleAliasesRequireExactArgumentTypeIdentityAndSkipBlueprintPromotedHoles() {
+        // C3 (R2-P0-7) regression: two distinct ArgumentType instances of the SAME class (with different parsing rules!)
+        // MUST NEVER be canonicalized to the same hole even when backed by the same macro variable!
+        final class PrefixedWordArg implements ArgumentType<String> {
+            final String prefix;
+            PrefixedWordArg(String prefix) { this.prefix = prefix; }
 
-        // Also verify `sort=random` sets filterPushdownEligible == false!
-        String rndTpl = "execute as @e[type=zombie, tag=$(t), sort=random] run tp @s ~ ~1 ~";
-        ExtractedSpine<TestSource> rndEx = extractSampleSpine(engine, rndTpl, Map.of("t", "boss"), src, 0);
-        assertNotNull(rndEx);
-        assertFalse(rndEx.stages().getFirst().dynamicSelector("targets").hints().filterPushdownEligible(),
-                "`sort=random` MUST NOT be filterPushdownEligible!");
+            @Override
+            public String parse(com.mojang.brigadier.StringReader reader) throws CommandSyntaxException {
+                int s = reader.getCursor();
+                while (reader.canRead() && reader.peek() != ' ') reader.skip();
+                if (reader.getCursor() == s) {
+                    throw CommandSyntaxException.BUILT_IN_EXCEPTIONS.dispatcherExpectedArgumentSeparator().createWithContext(reader);
+                }
+                return prefix + ":" + reader.getString().substring(s, reader.getCursor());
+            }
+        }
+        PrefixedWordArg argA = new PrefixedWordArg("A");
+        PrefixedWordArg argB = new PrefixedWordArg("B");
+        List<String> observed = new ArrayList<>();
 
-        // 6. OperandEffectDeriver StaticSelectorHints refinement:
-        //    `tag @e[type=zombie, tag=$(t)] add foo` derives narrowed EntityEffect typeMask for zombie ONLY (NOT -1L),
-        //    omits ScoreEffect.READ_ALL, and sets usesRng == false!
-        ExtractedSpine<TestSource> tagHintEx = extractSampleSpine(
-                engine, "tag @e[type=zombie, tag=$(t)] add foo", Map.of("t", "boss"), src, 0);
-        assertNotNull(tagHintEx);
-        var derivedEff = OperandEffectDeriver.deriveForSpineSuffix(
-                tagHintEx.stages(), "tag @e[type=zombie, tag=$(t)] add foo", fx.unpacker, false).summary();
-        assertFalse(derivedEff.usesRng(), "`@e[type=zombie, tag=$(t)]` MUST NOT taint usesRng!");
-        assertEquals(com.mcfjit.ir.analysis.ScoreEffect.NONE, derivedEff.scores(),
-                "`@e[type=zombie, tag=$(t)]` without `scores=` MUST NOT merge ScoreEffect.READ_ALL!");
-        assertEquals(com.mcfjit.ir.model.SelectorPlan.typeBit("minecraft:zombie"), derivedEff.entities().readTypeMask(),
-                "StaticSelectorHints MUST narrow EntityEffect readTypeMask to minecraft:zombie!");
+        CommandDispatcher<TestSource> disp = new CommandDispatcher<>();
+        disp.register(LiteralArgumentBuilder.<TestSource>literal("dual")
+                .then(RequiredArgumentBuilder.<TestSource, String>argument("first", argA)
+                        .then(RequiredArgumentBuilder.<TestSource, String>argument("second", argB)
+                                .executes(ctx -> {
+                                    observed.add(ctx.getArgument("first", String.class)
+                                            + "|" + ctx.getArgument("second", String.class));
+                                    return 1;
+                                }))));
 
-        // 7. Zero regression on purely static selector: exact existing ForEachEntity(@e[type=zombie,tag=boss])
-        String staticSelCmd = "execute as @e[type=zombie,tag=boss] run tp @s ~ ~1 ~";
-        var stParse = fx.dispatcher.parse(staticSelCmd, src);
-        var stChain = ContextChain.tryFlatten(stParse.getContext().build(staticSelCmd)).orElseThrow();
-        Region stRegion = lifter.liftPlainCommand(
-                stChain, null, staticSelCmd, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
-        assertNotNull(stRegion);
-        List<IrOp> stFeOps = collectOps(stRegion, IrOp.ForEachEntity.class::isInstance);
-        assertEquals(1, stFeOps.size());
-        assertEquals(Set.of("boss"), ((IrOp.ForEachEntity) stFeOps.getFirst()).selector().requiredTags());
-        assertFalse(containsOp(stRegion, op -> op instanceof IrOp.If));
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                disp, ArgumentGrammarRegistry.createDefault(), fx.unpacker, PackratEngineConfig.DEFAULT);
+        TestSource src = new TestSource("c3", new ArrayList<>());
+        ExtractedSpine<TestSource> ex = extractSampleSpine(engine, "dual $(x) $(x)", Map.of("x", "val"), src, 0);
+        assertNotNull(ex);
+        assertEquals(2, ex.guardPlan().holes().size());
+
+        BrigadierToIrLifter lifter = new BrigadierToIrLifter();
+        BrigadierToIrLifter.LiftedSpineIr lifted = lifter.liftExtractedSpine(
+                ResourceId.of("c3", "dual"), ex, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(lifted);
+        // Extract the ParameterizedChainBlueprint from TEMPLATE_ACTION_CMD and verify BOTH holes retain distinct parsed values!
+        ParameterizedChainBlueprint<TestSource> bp = null;
+        for (IrOp op : collectOps(lifted.irFunction().body(), IrOp.Intrinsic.class::isInstance)) {
+            IrOp.Intrinsic intr = (IrOp.Intrinsic) op;
+            for (Expr arg : intr.args()) {
+                if (arg instanceof Expr.Const c && c.value() instanceof ParameterizedChainBlueprint<?> rawBp) {
+                    @SuppressWarnings("unchecked")
+                    ParameterizedChainBlueprint<TestSource> castBp = (ParameterizedChainBlueprint<TestSource>) rawBp;
+                    bp = castBp;
+                }
+            }
+        }
+        assertNotNull(bp, "Expected ParameterizedChainBlueprint for opaque `dual $(x) $(x)` command");
+        // Verify hole 0 -> "A:hello" and hole 1 -> "B:hello" are NEVER aliased onto the same hole!
+        var leaf = bp.instantiateLeafContext(src, new Object[]{"A:hello", "B:hello"}, null);
+        assertNotNull(leaf);
+        assertEquals("A:hello", leaf.getArgument("first", String.class));
+        assertEquals("B:hello", leaf.getArgument("second", String.class));
+    }
+
+    @Test
+    void c4LocalHoleCacheDeepCopiesMutableNbtValueAndRefusesCachingUnknownModdedObjects() {
+        // C4 (R2-P0-10) regression:
+        // (1) Mutable IR NbtValue.NbtCompound MUST be deep-copied even when McArgUnpacker uses default safeCachedArgValue!
+        // (2) When safeCachedArgValue returns null (unknown/modded mutable object), LocalHoleCache MUST skip caching!
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        TestSource src = new TestSource("c4", new ArrayList<>());
+        Dictionary<TrackedInput> dict = new Dictionary<>();
+        StringTemplateParser.ParsedTemplate tpl = StringTemplateParser.parse("c4 $(v) ok");
+        PosAnchor vStart = new PosAnchor(0, 3, false);
+        PosAnchor vEnd = new PosAnchor(1, 0, false);
+        com.mcfjit.frontend.packrat.fusion.LocalSpanSpec spanSpec =
+                com.mcfjit.frontend.packrat.fusion.LocalSpanSpec.tryCreate(tpl, vStart, vEnd);
+        assertNotNull(spanSpec);
+
+        // (1) Mutable NbtValue.NbtCompound with default McArgUnpacker (does NOT manually copy NbtValue!)
+        AtomicInteger nbtParses = new AtomicInteger();
+        NamedRule<TrackedInput, NbtValue.NbtCompound> nbtRule = dict.put(Atom.of("c4:nbt_cmp"), st -> {
+            int s = st.input().cursor();
+            while (st.input().canRead() && st.input().peek() != ' ') st.input().skip();
+            if (st.input().cursor() == s) return null;
+            nbtParses.incrementAndGet();
+            NbtValue.NbtCompound c = new NbtValue.NbtCompound();
+            c.put("hp", new NbtValue.NbtInt(100));
+            return c;
+        });
+        SpineHoleSpec nbtHole = new SpineHoleSpec(
+                0, SpineHoleSpec.HoleKind.PARSED_VALUE,
+                new SpineIr.HoleLeaf(nbtRule, vStart, vEnd, vEnd, PosAnchor.EMPTY_VARS),
+                0, "v", '\0', 0L, 0L, 0.0, 0.0, false, false, false, false, vStart, vEnd, spanSpec);
+        var nbtCaches = new com.mcfjit.frontend.packrat.fusion.LocalSpanSpec.LocalHoleCache[1];
+        int[] idSlot1 = new int[]{0};
+
+        Object firstNbt = FusedMacroRuntimeHelper.extractLocalSpanHole(
+                new Object[]{"tok"}, idSlot1, nbtHole, src, null, 8, null, fx.unpacker, nbtCaches, 0);
+        assertInstanceOf(NbtValue.NbtCompound.class, firstNbt);
+        ((NbtValue.NbtCompound) firstNbt).put("hp", new NbtValue.NbtInt(-1));
+        Object secondNbt = FusedMacroRuntimeHelper.extractLocalSpanHole(
+                new Object[]{"tok"}, idSlot1, nbtHole, src, null, 8, null, fx.unpacker, nbtCaches, 0);
+        assertEquals(1, nbtParses.get(), "NbtCompound MUST still hit LocalHoleCache (1 parse)!");
+        assertNotSame(firstNbt, secondNbt);
+        assertEquals(new NbtValue.NbtInt(100), ((NbtValue.NbtCompound) secondNbt).get("hp"),
+                "Mutating returned NbtValue.NbtCompound MUST NEVER corrupt cached LocalHoleCache value!");
+
+        // (2) Strict allowlist unpacker returning null for unknown modded object -> skips caching cleanly!
+        McArgUnpacker strictAllowlistUnpacker = new McArgUnpacker() {
+            @Override public ArgSpanKind classifyArgumentType(ArgumentType<?> t) { return fx.unpacker.classifyArgumentType(t); }
+            @Override public CoordExpr unpackCoordinates(Object v) { return fx.unpacker.unpackCoordinates(v); }
+            @Override public com.mcfjit.ir.model.RotExpr unpackRotation(Object v) { return fx.unpacker.unpackRotation(v); }
+            @Override public com.mcfjit.ir.model.SelectorPlan unpackEntitySelector(Object v) { return fx.unpacker.unpackEntitySelector(v); }
+            @Override public com.mcfjit.ir.model.ScoreHolder unpackScoreHolders(Object v) { return fx.unpacker.unpackScoreHolders(v); }
+            @Override public com.mcfjit.ir.model.ScoreRange unpackIntRange(Object v) { return fx.unpacker.unpackIntRange(v); }
+            @Override public NbtValue unpackNbtTag(Object v) { return fx.unpacker.unpackNbtTag(v); }
+            @Override public com.mcfjit.ir.model.CompiledPath unpackNbtPath(Object v) { return fx.unpacker.unpackNbtPath(v); }
+            @Override public com.mcfjit.ir.model.BlockMatcher unpackBlockMatcher(Object v) { return fx.unpacker.unpackBlockMatcher(v); }
+            @Override public ResourceId unpackResourceId(Object v) { return fx.unpacker.unpackResourceId(v); }
+            @Override public int unpackSwizzle(Object v) { return fx.unpacker.unpackSwizzle(v); }
+            @Override public com.mcfjit.ir.model.ScoreArithKind unpackScoreOp(Object v) { return fx.unpacker.unpackScoreOp(v); }
+            @Override public PredicatePayload unpackPredicateToJson(Object v) { return fx.unpacker.unpackPredicateToJson(v); }
+            @Override public Object makeVec3Coordinates(double x, boolean rx, double y, boolean ry, double z, boolean rz, boolean loc) {
+                return fx.unpacker.makeVec3Coordinates(x, rx, y, ry, z, rz, loc);
+            }
+            @Override public Object makeVec2Coordinates(double x, boolean rx, double z, boolean rz) {
+                return fx.unpacker.makeVec2Coordinates(x, rx, z, rz);
+            }
+            @Override public Object makeRotation(float yaw, boolean ry, float pitch, boolean rp) {
+                return fx.unpacker.makeRotation(yaw, ry, pitch, rp);
+            }
+            @Override public Number unwrapNumericTag(Object v) { return fx.unpacker.unwrapNumericTag(v); }
+            @Override public String unwrapStringTag(Object v) { return fx.unpacker.unwrapStringTag(v); }
+            @Override public Object copyCompoundTag(Object v) { return fx.unpacker.copyCompoundTag(v); }
+            @Override public String stringifyVanillaTag(Object v) { return fx.unpacker.stringifyVanillaTag(v); }
+            @Override public Object safeCachedArgValue(Object parsedValue) {
+                return (parsedValue instanceof String) ? parsedValue : null; // reject unknown modded objects!
+            }
+        };
+        AtomicInteger modParses = new AtomicInteger();
+        NamedRule<TrackedInput, List<String>> modMutableRule = dict.put(Atom.of("c4:mod_list"), st -> {
+            int s = st.input().cursor();
+            while (st.input().canRead() && st.input().peek() != ' ') st.input().skip();
+            if (st.input().cursor() == s) return null;
+            modParses.incrementAndGet();
+            List<String> list = new ArrayList<>();
+            list.add("fresh");
+            return list;
+        });
+        SpineHoleSpec modHole = new SpineHoleSpec(
+                0, SpineHoleSpec.HoleKind.PARSED_VALUE,
+                new SpineIr.HoleLeaf(modMutableRule, vStart, vEnd, vEnd, PosAnchor.EMPTY_VARS),
+                0, "v", '\0', 0L, 0L, 0.0, 0.0, false, false, false, false, vStart, vEnd, spanSpec);
+        var modCaches = new com.mcfjit.frontend.packrat.fusion.LocalSpanSpec.LocalHoleCache[1];
+
+        @SuppressWarnings("unchecked")
+        List<String> m1 = (List<String>) FusedMacroRuntimeHelper.extractLocalSpanHole(
+                new Object[]{"same"}, idSlot1, modHole, src, null, 8, null, strictAllowlistUnpacker, modCaches, 0);
+        m1.add("mutated");
+        @SuppressWarnings("unchecked")
+        List<String> m2 = (List<String>) FusedMacroRuntimeHelper.extractLocalSpanHole(
+                new Object[]{"same"}, idSlot1, modHole, src, null, 8, null, strictAllowlistUnpacker, modCaches, 0);
+        assertEquals(2, modParses.get(), "Unknown modded object returning null from safeCachedArgValue MUST skip caching!");
+        assertNotSame(m1, m2);
+        assertEquals(List.of("fresh"), m2);
     }
 
     private static boolean containsQuery(Expr expr, com.mcfjit.ir.model.OpDesc desc) {

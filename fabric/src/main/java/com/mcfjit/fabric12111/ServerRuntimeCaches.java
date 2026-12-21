@@ -116,6 +116,7 @@ final class ServerRuntimeCaches {
             if (eng != null && this.packratEngineDispatcher == dispatcher) {
                 return eng;
             }
+            boolean replacing = this.packratEngine != null;
             eng = BrigadierIncrementalMacroEngine.create(
                     dispatcher,
                     McPackratArgumentBindings.createRegistry(),
@@ -124,8 +125,10 @@ final class ServerRuntimeCaches {
             );
             this.packratEngine = eng;
             this.packratEngineDispatcher = dispatcher;
-            this.packratTier4Lines.clear();
-            this.packratTier4Functions.clear();
+            if (replacing) {
+                this.packratTier4Lines.clear();
+                this.packratTier4Functions.clear();
+            }
             return eng;
         }
     }

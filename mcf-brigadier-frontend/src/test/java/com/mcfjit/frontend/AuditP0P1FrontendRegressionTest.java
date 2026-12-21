@@ -374,8 +374,8 @@ final class AuditP0P1FrontendRegressionTest {
         var xpQueryEff = derivePlain(disp, "xp query @s levels");
         assertFalse(xpQueryEff.scores().criterionWriteAll(), "xp query must NOT write criterion scores");
 
-        // 5. Truly opaque dynamic ENTITY_SELECTOR ($(target)) -> includes CTX_ROT_MASK, StorageEffect.READ_ALL,
-        //    readsBlocks, readsWorldGlobals, readsBossbar, usesRng; whereas structured `@e[tag=$(t)]` refines via StaticSelectorHints!
+        // 5. Dynamic ENTITY_SELECTOR ($(target) and @e[tag=$(t)]) -> conservatively includes CTX_ROT_MASK,
+        //    StorageEffect.READ_ALL, readsBlocks, readsWorldGlobals, readsBossbar, usesRng.
         BrigadierIncrementalMacroEngine<TestSource> dispEngine = BrigadierIncrementalMacroEngine.create(
                 disp, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
         ExtractedSpine<TestSource> opaqueDynSpine = TestPackratArgumentBindings.extractSampleSpine(
@@ -389,14 +389,14 @@ final class AuditP0P1FrontendRegressionTest {
         assertTrue(opaqueDynEff.readsBossbar());
         assertTrue(opaqueDynEff.usesRng());
 
-        ExtractedSpine<TestSource> hintedDynSpine = TestPackratArgumentBindings.extractSampleSpine(
+        ExtractedSpine<TestSource> dynTagSpine = TestPackratArgumentBindings.extractSampleSpine(
                 dispEngine, "gamemode creative @e[tag=$(t)]", Map.of("t", "boss"), compileSource, 0);
-        EffectSummary hintedDynEff = OperandEffectDeriver.deriveForSpineSuffix(
-                hintedDynSpine.stages(), hintedDynSpine.sampleExpandedInput(), fx.unpacker, false).summary();
-        assertTrue(hintedDynEff.entities().readTypeMask() != 0L && hintedDynEff.entities().readAllTags(),
-                "Structured dynamic tag selector still reads entities and tags");
-        assertFalse(hintedDynEff.usesRng(), "Structured @e[tag=$(t)] without predicate/sort=random must not claim usesRng");
-        assertFalse(hintedDynEff.readsBossbar(), "Structured @e[tag=$(t)] must not claim readsBossbar");
+        EffectSummary dynTagEff = OperandEffectDeriver.deriveForSpineSuffix(
+                dynTagSpine.stages(), dynTagSpine.sampleExpandedInput(), fx.unpacker, false).summary();
+        assertTrue(dynTagEff.entities().readTypeMask() != 0L && dynTagEff.entities().readAllTags(),
+                "Dynamic tag selector reads entities and tags");
+        assertTrue(dynTagEff.usesRng(), "Dynamic @e[tag=$(t)] conservatively preserves usesRng");
+        assertTrue(dynTagEff.readsBossbar(), "Dynamic @e[tag=$(t)] conservatively preserves readsBossbar");
     }
 
     // =========================================================================

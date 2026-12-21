@@ -8,6 +8,7 @@ import com.mcfjit.fabric12111.mixin.AccessorWorldCoordinate;
 import com.mcfjit.fabric12111.mixin.AccessorWorldCoordinates;
 import com.mcfjit.frontend.ArgSpanKind;
 import com.mcfjit.frontend.McArgUnpacker;
+import com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule;
 import com.mcfjit.ir.model.AnchorKind;
 import com.mcfjit.ir.model.BlockMatcher;
 import com.mcfjit.ir.model.CompiledPath;
@@ -41,6 +42,7 @@ import net.minecraft.commands.arguments.blocks.BlockStateArgument;
 import net.minecraft.commands.arguments.coordinates.*;
 import net.minecraft.commands.arguments.item.FunctionArgument;
 import net.minecraft.commands.arguments.item.ItemArgument;
+import net.minecraft.commands.arguments.item.ItemInput;
 import net.minecraft.commands.arguments.item.ItemPredicateArgument;
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.arguments.selector.EntitySelectorParser;
@@ -314,6 +316,7 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
 
     @Override
     public boolean isPlayersOnlyEntityArgumentType(ArgumentType<?> type) {
+        if (type instanceof GameProfileArgument) return true;
         if (!(type instanceof EntityArgument ea)) return false;
         try {
             ea.parse(new com.mojang.brigadier.StringReader("@e[limit=1]"));
@@ -321,6 +324,11 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         } catch (Exception ignored) {
             return true;
         }
+    }
+
+    @Override
+    public boolean isScoreHolderArgumentType(ArgumentType<?> type) {
+        return type instanceof ScoreHolderArgument;
     }
 
     // ---- 2. Typed Argument Extractors ----
@@ -1116,10 +1124,43 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
 
     @Override
     public Object safeCachedArgValue(Object parsed) {
-        if (parsed instanceof Tag t) {
-            return t.copy();
+        if (parsed == null) return null;
+        if (parsed instanceof Tag t) return t.copy();
+        if (parsed instanceof NbtValue nv) return nv.deepCopy();
+        if (parsed instanceof EnumSet<?> es) return es.clone();
+        if (parsed == OpaqueArgumentRule.NULL_PARSED_VALUE
+                || parsed instanceof String
+                || parsed instanceof Number
+                || parsed instanceof Boolean
+                || parsed instanceof Enum<?>
+                || parsed instanceof UUID
+                || parsed instanceof net.minecraft.resources.Identifier
+                || parsed instanceof ResourceKey<?>
+                || parsed instanceof Holder<?>
+                || parsed instanceof TagKey<?>
+                || parsed instanceof ResourceId
+                || parsed instanceof ScoreRange
+                || parsed instanceof DoubleRange
+                || parsed instanceof SelectorPlan
+                || parsed instanceof CoordExpr
+                || parsed instanceof RotExpr
+                || parsed instanceof CompiledPath
+                || parsed instanceof EntitySelector
+                || parsed instanceof NbtPathArgument.NbtPath
+                || parsed instanceof MinMaxBounds<?>
+                || parsed instanceof Coordinates
+                || parsed instanceof FunctionArgument.Result
+                || parsed instanceof ScoreHolderArgument.Result
+                || parsed instanceof GameProfileArgument.Result
+                || parsed instanceof BlockInput
+                || parsed instanceof ItemInput
+                || parsed instanceof Component
+                || parsed instanceof OperationArgument.Operation
+                || parsed instanceof MessageArgument.Message) {
+            return parsed;
         }
-        return parsed;
+        // Fail closed for unknown/modded argument types so mutable objects are never shared by reference!
+        return null;
     }
 
     @Override
@@ -1199,11 +1240,6 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         return perms;
     }
     //? }
-
-    @Override
-    public Object buildNbtPath(Object pathChainTail) {
-        return NbtRuntimeOps.buildDynamicNbtPath(pathChainTail);
-    }
 
     // ---- Internal Helpers ----
 

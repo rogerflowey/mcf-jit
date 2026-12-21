@@ -40,10 +40,8 @@ public final class SpineHoleSpec {
         RESOURCE_NAMESPACE,
         /** Validated Minecraft resource path segment ({@code [a-z0-9_./-]+}). */
         RESOURCE_PATH,
-        /** Validated unquoted NBT path key segment ({@code [^\s"'.,\[\]{}]+}). */
+        /** Validated unquoted NBT path key segment ({@code [^\s"'.\[\]{}]+}). */
         NBT_PATH_KEY,
-        /** Validated unquoted selector tag/name word ({@code [0-9A-Za-z_.+-]*}, empty allowed for {@code tag=}). */
-        SELECTOR_TAG,
         /**
          * Universal type-erased Brigadier/modded argument value parsed in Phase 1 directly into
          * its exact Brigadier Java object (or {@link com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule#NULL_PARSED_VALUE})
@@ -74,6 +72,10 @@ public final class SpineHoleSpec {
     private final PosAnchor endAnchor;
     /** Optional localized span enabling zero-whole-line-expansion extraction with 1-entry caching. */
     private final LocalSpanSpec localSpan;
+    /** True iff {@code ENTITY_TARGET_TEXT} / {@code SCORE_HOLDER_TEXT} may use zero-alloc direct unbox fast path. */
+    private final boolean directFastPath;
+    /** True iff {@code ENTITY_TARGET_TEXT} direct fast path allows strict 36-char UUIDs (false for player-only args). */
+    private final boolean directAllowUuid;
 
     public SpineHoleSpec(
             int holeIndex,
@@ -93,6 +95,35 @@ public final class SpineHoleSpec {
             PosAnchor startAnchor,
             PosAnchor endAnchor,
             LocalSpanSpec localSpan
+    ) {
+        this(
+                holeIndex, kind, sourceNode, exactVarIndex, exactVarName, staticPrefixChar,
+                minIntOrLong, maxIntOrLong, minDouble, maxDouble,
+                expectedRelative, expectedLocal, centerCorrect, intCoords,
+                startAnchor, endAnchor, localSpan, false, false
+        );
+    }
+
+    public SpineHoleSpec(
+            int holeIndex,
+            HoleKind kind,
+            SpineIr.SpineNode sourceNode,
+            int exactVarIndex,
+            String exactVarName,
+            char staticPrefixChar,
+            long minIntOrLong,
+            long maxIntOrLong,
+            double minDouble,
+            double maxDouble,
+            boolean expectedRelative,
+            boolean expectedLocal,
+            boolean centerCorrect,
+            boolean intCoords,
+            PosAnchor startAnchor,
+            PosAnchor endAnchor,
+            LocalSpanSpec localSpan,
+            boolean directFastPath,
+            boolean directAllowUuid
     ) {
         if (holeIndex < 0) {
             throw new IllegalArgumentException("holeIndex must be >= 0, got " + holeIndex);
@@ -115,6 +146,8 @@ public final class SpineHoleSpec {
         this.startAnchor = startAnchor;
         this.endAnchor = endAnchor;
         this.localSpan = localSpan;
+        this.directFastPath = directFastPath;
+        this.directAllowUuid = directAllowUuid;
     }
 
     public int holeIndex() { return holeIndex; }
@@ -135,6 +168,8 @@ public final class SpineHoleSpec {
     public PosAnchor startAnchor() { return startAnchor; }
     public PosAnchor endAnchor() { return endAnchor; }
     public LocalSpanSpec localSpan() { return localSpan; }
+    public boolean directFastPath() { return directFastPath; }
+    public boolean directAllowUuid() { return directAllowUuid; }
 
     public boolean hasExactVarSlot() {
         return exactVarIndex >= 0 && exactVarName != null;
@@ -145,11 +180,13 @@ public final class SpineHoleSpec {
         if (newKind == this.kind) {
             return this;
         }
+        boolean keepDirect = (newKind == HoleKind.ENTITY_TARGET_TEXT || newKind == HoleKind.SCORE_HOLDER_TEXT) && directFastPath;
+        boolean keepUuid = (newKind == HoleKind.ENTITY_TARGET_TEXT) && directAllowUuid;
         return new SpineHoleSpec(
                 holeIndex, newKind, sourceNode, exactVarIndex, exactVarName, staticPrefixChar,
                 minIntOrLong, maxIntOrLong, minDouble, maxDouble,
                 expectedRelative, expectedLocal, centerCorrect, intCoords,
-                startAnchor, endAnchor, localSpan
+                startAnchor, endAnchor, localSpan, keepDirect, keepUuid
         );
     }
 
@@ -161,7 +198,8 @@ public final class SpineHoleSpec {
         return switch (kind) {
             case INT, LONG, DOUBLE, FLOAT, BOOL, SINGLE_WORD, QUOTABLE_STRING,
                  COORD_AXIS, ROT_AXIS, NBT_NUMBER,
-                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY, SELECTOR_TAG -> true;
+                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY -> true;
+            case ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT -> directFastPath && staticPrefixChar == '\0';
             default -> false;
         };
     }
@@ -194,7 +232,7 @@ public final class SpineHoleSpec {
             case NBT_VALUE, NBT_NUMBER, NBT_COMPOUND -> MacroParamSchema.MacroParamType.NBT;
             case BOOL, SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
                  ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT,
-                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY, SELECTOR_TAG -> MacroParamSchema.MacroParamType.STRING;
+                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY -> MacroParamSchema.MacroParamType.STRING;
             case PARSED_VALUE -> MacroParamSchema.MacroParamType.ANY;
         };
     }

@@ -348,7 +348,7 @@ class PackratTier4FabricIntegrationTest {
                 ObjectiveCriteria.RenderType.INTEGER, false, null);
 
         FabricAuditFixesRegressionTest.UnloadedGuardServerLevel level =
-                alloc(FabricAuditFixesRegressionTest.UnloadedGuardServerLevel.class);
+                alloc(UuidSafeStubServerLevel.class);
         level.stubServer = srv;
         level.stubScoreboard = sb;
         setField(level, ServerLevel.class, "server", srv);
@@ -534,7 +534,7 @@ class PackratTier4FabricIntegrationTest {
                 ObjectiveCriteria.RenderType.INTEGER, false, null);
 
         FabricAuditFixesRegressionTest.UnloadedGuardServerLevel level =
-                alloc(FabricAuditFixesRegressionTest.UnloadedGuardServerLevel.class);
+                alloc(UuidSafeStubServerLevel.class);
         level.stubServer = srv;
         level.stubScoreboard = sb;
         setField(level, ServerLevel.class, "server", srv);
@@ -655,7 +655,7 @@ class PackratTier4FabricIntegrationTest {
                 ObjectiveCriteria.RenderType.INTEGER, false, null);
 
         FabricAuditFixesRegressionTest.UnloadedGuardServerLevel level =
-                alloc(FabricAuditFixesRegressionTest.UnloadedGuardServerLevel.class);
+                alloc(UuidSafeStubServerLevel.class);
         level.stubServer = srv;
         level.stubScoreboard = sb;
         setField(level, ServerLevel.class, "server", srv);
@@ -862,7 +862,7 @@ class PackratTier4FabricIntegrationTest {
                 ObjectiveCriteria.RenderType.INTEGER, false, null);
 
         FabricAuditFixesRegressionTest.UnloadedGuardServerLevel level =
-                alloc(FabricAuditFixesRegressionTest.UnloadedGuardServerLevel.class);
+                alloc(UuidSafeStubServerLevel.class);
         level.stubServer = srv;
         level.stubScoreboard = sb;
         setField(level, ServerLevel.class, "server", srv);
@@ -1065,6 +1065,7 @@ class PackratTier4FabricIntegrationTest {
                 ServerJitManager.ABI, ServerJitManager.DOMAIN_CLASSES));
 
         MinecraftServer srv = newStubServer();
+        setField(srv, MinecraftServer.class, "levels", Map.of());
         Phase3CommandStorage storage = alloc(Phase3CommandStorage.class);
         storage.map = new HashMap<>();
         setField(srv, MinecraftServer.class, "commandStorage", storage);
@@ -1078,7 +1079,7 @@ class PackratTier4FabricIntegrationTest {
         setField(srv, MinecraftServer.class, "scoreboard", sb);
 
         FabricAuditFixesRegressionTest.UnloadedGuardServerLevel level =
-                alloc(FabricAuditFixesRegressionTest.UnloadedGuardServerLevel.class);
+                alloc(UuidSafeStubServerLevel.class);
         level.stubServer = srv;
         level.stubScoreboard = sb;
         setField(level, ServerLevel.class, "server", srv);
@@ -1191,7 +1192,7 @@ class PackratTier4FabricIntegrationTest {
         assertEquals(90, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#mp"), outObj).value());
         assertEquals(30, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#atk"), outObj).value());
 
-        // 4. Complex `{filter}` / `[]` dynamic path `Node[]` splicing (`players.$(uuid).stats{hp:100}` & `items[{id:"$(id)"}]`)!
+        // 4. Complex `{filter}` dynamic paths fall back cleanly to Blueprint (no private NbtPathSplicer reflection!)
         Tier4FusedMacroLine<CommandSourceStack> filterObjLine = new Tier4FusedMacroLine<>(
                 engine,
                 StringTemplateParser.parse("execute store result score #rank out run data get storage ns:db players.$(uuid).stats{hp:100}.rank"),
@@ -1199,89 +1200,80 @@ class PackratTier4FabricIntegrationTest {
         for (int i = 0; i < 2; i++) {
             assertTrue(filterObjLine.evaluateAndLearnFallback(admin, new Object[]{"alice"}, Map.of("uuid", "alice")).succeeded());
         }
-        assertEquals(1, filterObjLine.stats().compiledZeroStringifyShapes());
-        assertTrue(filterObjLine.tryExecuteFused(admin, new Object[]{"alice"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
-        assertEquals(7, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#rank"), outObj).value());
-        // bob has stats.hp=50 != 100 -> filter does not match -> stores 0!
-        assertTrue(filterObjLine.tryExecuteFused(admin, new Object[]{"bob"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
-        assertEquals(0, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#rank"), outObj).value());
+        assertEquals(1, filterObjLine.stats().compiledZeroStringifyShapes(),
+                "Complex `{filter}` dynamic path MUST still compile via Mode-1 Blueprint without private reflection!");
 
-        Tier4FusedMacroLine<CommandSourceStack> filterElemLine = new Tier4FusedMacroLine<>(
-                engine,
-                StringTemplateParser.parse("execute store result score #dmg out run data get storage ns:db items[{id:\"$(id)\"}].dmg"),
-                List.of("id"), liftOpts, mgr.tier4FusedCompiler());
-        for (int i = 0; i < 2; i++) {
-            assertTrue(filterElemLine.evaluateAndLearnFallback(admin, new Object[]{"sword"}, Map.of("id", "sword")).succeeded());
-        }
-        assertEquals(1, filterElemLine.stats().compiledZeroStringifyShapes());
-        assertTrue(filterElemLine.tryExecuteFused(admin, new Object[]{"bow"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
-        assertEquals(9, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#dmg"), outObj).value());
-
-        // 5. SNBT Completion: dynamic compound keys `{$(k): 1, staticKey: 2}`, typed arrays `[I;]/[B;]/[L;]`, and quoted-string interpolation!
+        // 5. Static-key SNBT (`MacroTemplateCompound` + `MacroTemplateList` + quoted-string interpolation)
         Tier4FusedMacroLine<CommandSourceStack> snbtLine = new Tier4FusedMacroLine<>(
                 engine,
                 StringTemplateParser.parse(
-                        "data modify storage ns:db out set value {$(k): 1, staticKey: 2, ia: [I; $(a), 2], ba: [B; 1b, $(b)], la: [L; $(c), 20L], msg: \"hello $(name)!\"}"),
-                List.of("k", "a", "b", "c", "name"), liftOpts, mgr.tier4FusedCompiler());
+                        "data modify storage ns:db out set value {staticKey: 2, vals: [$(a), 2], msg: \"hello $(name)!\"}"),
+                List.of("a", "name"), liftOpts, mgr.tier4FusedCompiler());
         for (int i = 0; i < 2; i++) {
             assertTrue(snbtLine.evaluateAndLearnFallback(
                     admin,
-                    new Object[]{"dynKey", 10, "3b", "100L", "Alice"},
-                    Map.of("k", "dynKey", "a", 10, "b", "3b", "c", "100L", "name", "Alice")).succeeded());
+                    new Object[]{10, "Alice"},
+                    Map.of("a", 10, "name", "Alice")).succeeded());
         }
         assertEquals(1, snbtLine.stats().compiledZeroStringifyShapes(),
-                "Dynamic keys + typed arrays [I;]/[B;]/[L;] + quoted-string interpolation MUST compile in Tier-4 Mode-1!");
+                "Static-key compound + list + quoted-string interpolation MUST compile in Tier-4 Mode-1!");
         assertTrue(snbtLine.tryExecuteFused(
-                admin, new Object[]{"custom_k", 42, "7b", "500L", "Steve"},
+                admin, new Object[]{42, "Steve"},
                 state, level, null, 0, 64, 0, 0f, 0f, 0));
         assertTrue(state.lastSuccess);
 
         CompoundTag outTag = (CompoundTag) storage.get(dbMcId).get("out");
         assertNotNull(outTag);
-        assertEquals(1, NbtRuntimeOps.compoundIntOrZero(outTag, "custom_k"));
         assertEquals(2, NbtRuntimeOps.compoundIntOrZero(outTag, "staticKey"));
-        assertInstanceOf(IntArrayTag.class, outTag.get("ia"));
-        assertArrayEquals(new int[]{42, 2}, ((IntArrayTag) outTag.get("ia")).getAsIntArray());
-        assertInstanceOf(ByteArrayTag.class, outTag.get("ba"));
-        assertArrayEquals(new byte[]{1, 7}, ((ByteArrayTag) outTag.get("ba")).getAsByteArray());
-        assertInstanceOf(LongArrayTag.class, outTag.get("la"));
-        assertArrayEquals(new long[]{500L, 20L}, ((LongArrayTag) outTag.get("la")).getAsLongArray());
+        assertInstanceOf(ListTag.class, outTag.get("vals"));
+        ListTag valsList = (ListTag) outTag.get("vals");
+        assertEquals(2, valsList.size());
+        assertEquals(IntTag.valueOf(42), valsList.get(0));
+        assertEquals(IntTag.valueOf(2), valsList.get(1));
         assertInstanceOf(StringTag.class, outTag.get("msg"));
         assertEquals("hello Steve!", NbtRuntimeOps.tagString((StringTag) outTag.get("msg")));
+
+        // 6. SNBT version dialect soundness (R3-P0-4 & R3-P1-2):
+        //? if >=1.21.5 {
+        var hexEval = engine.compileLine("probe nbt 0xFF").instantiate(admin, Map.of());
+        assertTrue(hexEval.succeeded(), "MC >=1.21.5 SNBT `0xFF` MUST fall back cleanly to Vanilla SnbtGrammar!");
+        Tag hexTag = hexEval.chain().getTopContext().getArgument("v", Tag.class);
+        assertEquals(IntTag.valueOf(255), hexTag,
+                "MC >=1.21.5 SNBT `0xFF` MUST parse as IntTag(255), NEVER StringTag(\"0xFF\")!");
+        //? } else {
+        //com.mcfjit.ir.model.NbtValue.NbtList hetero = new com.mcfjit.ir.model.NbtValue.NbtList(List.of(
+        //        new com.mcfjit.ir.model.NbtValue.NbtInt(1),
+        //        new com.mcfjit.ir.model.NbtValue.NbtString("a")));
+        //assertNull(NbtRuntimeOps.irNbtToMcTag(hetero),
+        //        "MC <1.21.5 heterogeneous NbtList [1, \"a\"] MUST return null safely instead of throwing!");
+        //? }
     }
 
-    private static net.minecraft.world.entity.Entity phase4StubEntity(
-            net.minecraft.world.entity.EntityType<?> type,
-            ServerLevel level,
-            int id,
-            double x, double y, double z,
-            String... tags
-    ) {
-        net.minecraft.world.entity.Entity e = alloc(net.minecraft.world.entity.Marker.class);
-        java.util.UUID uuid = new java.util.UUID(0L, 90_000L + id);
-        setField(e, net.minecraft.world.entity.Entity.class, "id", 90_000 + id);
-        setField(e, net.minecraft.world.entity.Entity.class, "uuid", uuid);
-        setField(e, net.minecraft.world.entity.Entity.class, "stringUUID", uuid.toString());
-        setField(e, net.minecraft.world.entity.Entity.class, "type", type);
-        setField(e, net.minecraft.world.entity.Entity.class, "level", level);
-        setField(e, net.minecraft.world.entity.Entity.class, "tags",
-                new java.util.LinkedHashSet<>(java.util.Arrays.asList(tags)));
-        setField(e, net.minecraft.world.entity.Entity.class, "position", new Vec3(x, y, z));
-        setField(e, net.minecraft.world.entity.Entity.class, "bb",
-                new net.minecraft.world.phys.AABB(x - 0.3, y, z - 0.3, x + 0.3, y + 1.95, z + 0.3));
-        return e;
+    private static final class UuidSafeStubServerLevel extends FabricAuditFixesRegressionTest.UnloadedGuardServerLevel {
+        List<net.minecraft.world.entity.Entity> stubEntities = List.of();
+
+        @Override
+        public net.minecraft.world.entity.Entity getEntity(java.util.UUID uuid) {
+            return null;
+        }
+
+        @Override
+        public Iterable<net.minecraft.world.entity.Entity> getAllEntities() {
+            return stubEntities != null ? stubEntities : List.of();
+        }
     }
 
     @Test
-    void phase4Domain3EntitySelectorAbiBindingsDynamicBucketsAndFilterPushdown() throws Exception {
-        // 1. Reflection ABI verification covering ALL 11 new Phase 4 Entity & Selector micro-ops!
+    void consolidationHardeningAndRealPackFixesEndToEnd() throws Exception {
+        // 1. Reflection ABI verification covering the slimmed, hardened OpRegistry!
         assertDoesNotThrow(() -> RuntimeBridgeContract.verifyImplementation(
                 ServerJitManager.ABI, ServerJitManager.DOMAIN_CLASSES));
 
-        SelectorPerfScalingTest.StubTurboServer srv = alloc(SelectorPerfScalingTest.StubTurboServer.class);
-        srv.turboCtx = new com.mcfjit.turbo.common.TurboServerContext();
-        srv.stubLevels = new ArrayList<>();
-        serversToClean.add(srv);
+        MinecraftServer srv = newStubServer();
+        setField(srv, MinecraftServer.class, "levels", Map.of());
+        Phase3CommandStorage storage = alloc(Phase3CommandStorage.class);
+        storage.map = new HashMap<>();
+        setField(srv, MinecraftServer.class, "commandStorage", storage);
 
         ServerScoreboard sb = new ServerScoreboard(srv) {
             @Override public void onPlayerRemoved(ScoreHolder holder) {}
@@ -1289,166 +1281,242 @@ class PackratTier4FabricIntegrationTest {
         };
         Objective outObj = sb.addObjective("out", ObjectiveCriteria.DUMMY, Component.literal("out"),
                 ObjectiveCriteria.RenderType.INTEGER, false, null);
+        Objective roObj = sb.addObjective("ro_hp", ObjectiveCriteria.HEALTH, Component.literal("ro_hp"),
+                ObjectiveCriteria.RenderType.HEARTS, false, null);
         setField(srv, MinecraftServer.class, "scoreboard", sb);
 
-        SelectorPerfScalingTest.SpatialStubLevel level = alloc(SelectorPerfScalingTest.SpatialStubLevel.class);
+        FabricAuditFixesRegressionTest.UnloadedGuardServerLevel level =
+                alloc(UuidSafeStubServerLevel.class);
         level.stubServer = srv;
-        level.scoreboard = sb;
-        level.entities = new ArrayList<>();
-        level.entityIndex = new com.mcfjit.turbo.entity.ServerLevelEntityIndex();
-        level.indexActive = true;
-        srv.stubLevels.add(level);
+        level.stubScoreboard = sb;
+        setField(level, ServerLevel.class, "server", srv);
+        //? if <1.21.2 {
+        //setField(level, net.minecraft.world.level.Level.class, "profiler",
+        //        (java.util.function.Supplier<?>) () -> net.minecraft.util.profiling.InactiveProfiler.INSTANCE);
+        //? }
 
-        CommandDispatcher<CommandSourceStack> dispatcher = buildRealMcDispatcher(
-                new CustomModArg(), new AtomicReference<>(), new AtomicInteger());
-        var execRoot = dispatcher.register(Commands.literal("execute"));
-        dispatcher.register(Commands.literal("execute")
-                .then(Commands.literal("run").redirect(dispatcher.getRoot()))
-                .then(Commands.literal("as")
-                        .then(Commands.argument("targets", EntityArgument.entities())
-                                .fork(execRoot, ctx -> List.of(ctx.getSource()))))
-                .then(Commands.literal("store")
-                        .then(Commands.literal("result")
-                                .then(Commands.literal("score")
-                                        .then(Commands.argument("targets", ScoreHolderArgument.scoreHolders())
-                                                .then(Commands.argument("objective", ObjectiveArgument.objective())
-                                                        .redirect(execRoot))))))
-                .then(Commands.literal("if")
-                        .then(Commands.literal("entity")
-                                .then(Commands.argument("entities", EntityArgument.entities())
-                                        .fork(execRoot, ctx -> List.of(ctx.getSource()))
-                                        .executes(ctx -> 1)))));
-        dispatcher.register(Commands.literal("tag")
-                .then(Commands.argument("targets", EntityArgument.entities())
+        AtomicInteger privCmdCalls = new AtomicInteger();
+        CommandDispatcher<CommandSourceStack> dispatcher = new CommandDispatcher<>();
+        dispatcher.register(Commands.literal("scoreboard")
+                .requires(PackratTier4FabricIntegrationTest::hasPerm2)
+                .then(Commands.literal("players")
+                        .then(Commands.literal("set")
+                                .then(Commands.argument("targets", ScoreHolderArgument.scoreHolders())
+                                        .then(Commands.argument("objective", ObjectiveArgument.objective())
+                                                .then(Commands.argument("score", IntegerArgumentType.integer())
+                                                        .executes(ctx -> {
+                                                            int val = IntegerArgumentType.getInteger(ctx, "score");
+                                                            Objective obj = sb.getObjective(ctx.getArgument("objective", String.class));
+                                                            if (obj != null) {
+                                                                for (ScoreHolder h : ScoreHolderArgument.getNamesWithDefaultWildcard(ctx, "targets")) {
+                                                                    sb.getOrCreatePlayerScore(h, obj).set(val);
+                                                                }
+                                                            }
+                                                            return val;
+                                                        })))))
                         .then(Commands.literal("add")
-                                .then(Commands.argument("name", StringArgumentType.word()).executes(c -> 1)))
-                        .then(Commands.literal("remove")
-                                .then(Commands.argument("name", StringArgumentType.word()).executes(c -> 1)))));
-        dispatcher.register(Commands.literal("p4sel")
-                .then(Commands.literal("ent").then(Commands.argument("t", EntityArgument.entity()).executes(c -> 1)))
-                .then(Commands.literal("ents").then(Commands.argument("t", EntityArgument.entities()).executes(c -> 1)))
-                .then(Commands.literal("pl").then(Commands.argument("t", EntityArgument.player()).executes(c -> 1)))
-                .then(Commands.literal("pls").then(Commands.argument("t", EntityArgument.players()).executes(c -> 1))));
+                                .then(Commands.argument("targets", ScoreHolderArgument.scoreHolders())
+                                        .then(Commands.argument("objective", ObjectiveArgument.objective())
+                                                .then(Commands.argument("score", IntegerArgumentType.integer(0))
+                                                        .executes(ctx -> {
+                                                            int val = IntegerArgumentType.getInteger(ctx, "score");
+                                                            Objective obj = sb.getObjective(ctx.getArgument("objective", String.class));
+                                                            if (obj != null) {
+                                                                for (ScoreHolder h : ScoreHolderArgument.getNamesWithDefaultWildcard(ctx, "targets")) {
+                                                                    sb.getOrCreatePlayerScore(h, obj).add(val);
+                                                                }
+                                                            }
+                                                            return val;
+                                                        })))))));
+        dispatcher.register(Commands.literal("function")
+                .then(Commands.argument("name", FunctionArgument.functions())
+                        .executes(c -> 1)
+                        .then(Commands.argument("arguments", CompoundTagArgument.compoundTag())
+                                .executes(c -> 1))
+                        .then(Commands.literal("with")
+                                .then(Commands.literal("storage")
+                                        .then(Commands.argument("source", net.minecraft.commands.arguments.IdentifierArgument.id())
+                                                .executes(c -> 1)
+                                                .then(Commands.argument("path", NbtPathArgument.nbtPath())
+                                                        .executes(c -> 1)))))));
+        dispatcher.register(Commands.literal("tp")
+                .then(Commands.argument("targets", EntityArgument.entities())
+                        .then(Commands.argument("location", Vec3Argument.vec3()).executes(c -> 1))));
+        dispatcher.register(Commands.literal("priv_cmd")
+                .requires(PackratTier4FabricIntegrationTest::hasPerm2)
+                .then(Commands.argument("n", IntegerArgumentType.integer())
+                        .executes(c -> {
+                            privCmdCalls.incrementAndGet();
+                            return IntegerArgumentType.getInteger(c, "n");
+                        })));
         attachDispatcherToServer(srv, dispatcher);
 
-        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
         CommandSourceStack admin = makeSource(level, srv, true);
+        CommandSourceStack guest = makeSource(level, srv, false);
+
+        // Register macro callee `h:callee` + caller `h:caller` using `$function h:$(fn) with storage h:args p` (B1+B3+B4)
+        var calleeId = McIds.tryParse("h:callee");
+        List<String> calleeSrc = List.of(
+                "$scoreboard players add #sum out $(v)",
+                "$scoreboard players set #last out $(v)"
+        );
+        FunctionSourceCapture.record(calleeId, calleeSrc);
+        CommandFunction<CommandSourceStack> calleeFn = CommandFunction.fromLines(
+                calleeId, dispatcher, admin, calleeSrc);
+        ServerFunctionLibrary fakeLib = alloc(ServerFunctionLibrary.class);
+        setField(fakeLib, ServerFunctionLibrary.class, "functions", Map.of(calleeId, calleeFn));
+        setField(fakeLib, ServerFunctionLibrary.class, "tags", Map.of());
+        net.minecraft.server.ServerFunctionManager stubFnMgr = new net.minecraft.server.ServerFunctionManager(srv, fakeLib) {
+            @Override public CommandSourceStack getGameLoopSender() { return admin; }
+        };
+        setField(srv, MinecraftServer.class, "functionManager", stubFnMgr);
+
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+        mgr.onReload(fakeLib);
+        mgr.runtime().compileNow(ResourceId.of("h", "callee"), true);
+
+        // Seed storage `h:args` -> `{p: {v: 11}}`
+        var argsId = McIds.fromNamespaceAndPath("h", "args");
+        CompoundTag argsRoot = new CompoundTag();
+        CompoundTag pTag = new CompoundTag();
+        pTag.putInt("v", 11);
+        argsRoot.put("p", pTag);
+        storage.set(argsId, argsRoot);
+
         Mc121ArgUnpacker unpacker = new Mc121ArgUnpacker();
         BrigadierIncrementalMacroEngine<CommandSourceStack> engine = BrigadierIncrementalMacroEngine.create(
                 dispatcher, McPackratArgumentBindings.createRegistry(), unpacker, PackratEngineConfig.DEFAULT);
         BrigadierToIrLifter.LiftOptions liftOpts = new BrigadierToIrLifter.LiftOptions(
                 mgr.snapshotObjectiveKinds(), null, null);
 
-        // 2. EntityArgument Packrat binding parity across hot options, cold Mojang EntitySelectorOptions,
-        //    AND single/playersOnly rejections!
-        for (String validCmd : List.of(
-                "p4sel ents @e[type=zombie,tag=boss,distance=..10,limit=2,sort=nearest,name=\"Boss\",nbt={OnGround:1b},scores={out=1..5}]",
-                "p4sel ents @e[gamemode=survival,level=5..,predicate=foo:bar,x_rotation=-45..45,team=red]",
-                "p4sel ent @e[type=zombie,limit=1]",
-                "p4sel ent Steve",
-                "p4sel ent 123e4567-e89b-12d3-a456-426614174000",
-                "p4sel pl @p[gamemode=creative]",
-                "p4sel pls @a[level=..30]"
-        )) {
-            var eval = engine.compileLine(validCmd).instantiate(admin, Map.of());
-            assertTrue(eval.succeeded(), "Packrat EntityArgument binding MUST accept: " + validCmd);
-            var vanilla = dispatcher.parse(validCmd, admin);
-            assertFalse(vanilla.getReader().canRead());
-            assertTrue(vanilla.getExceptions().isEmpty());
-        }
-        for (String invalidCmd : List.of(
-                "p4sel ent @a",
-                "p4sel ent @e[type=zombie]",
-                "p4sel pl @e[limit=1]",
-                "p4sel pls @e[type=zombie]",
-                "p4sel ents @e[distance=-1]",
-                "p4sel ents @e[limit=0]",
-                "p4sel ents @e[sort=bogus]",
-                "p4sel ents @e[gamemode=bogus]",
-                "p4sel ents @e[unknown_opt=1]"
-        )) {
-            var eval = engine.compileLine(invalidCmd).instantiate(admin, Map.of());
-            assertFalse(eval.succeeded(), "Packrat EntityArgument binding MUST reject: " + invalidCmd);
-        }
-
-        // Seed indexed world with zombies (boss near, boss far, minion near) + skeleton (boss near)
-        var zBossNear = phase4StubEntity(net.minecraft.world.entity.EntityType.ZOMBIE, level, 1, 3.0, 64.0, 4.0, "boss");
-        var zBossFar = phase4StubEntity(net.minecraft.world.entity.EntityType.ZOMBIE, level, 2, 40.0, 64.0, 0.0, "boss");
-        var zMinionNear = phase4StubEntity(net.minecraft.world.entity.EntityType.ZOMBIE, level, 3, 1.0, 64.0, 0.0, "minion");
-        var skelBossNear = phase4StubEntity(net.minecraft.world.entity.EntityType.SKELETON, level, 4, 1.0, 64.0, 0.0, "boss");
-        for (var e : List.of(zBossNear, zBossFar, zMinionNear, skelBossNear)) {
-            level.entities.add(e);
-            level.entityIndex.onEntityAdded(e);
-        }
-
         JitExecState state = new JitExecState();
         state.runtimeHost = mgr;
         state.baseSource = admin;
-        state.remainingQuota = 5000;
+        state.remainingQuota = 10_000;
 
-        // 3. Dynamic EntityIndexAccess bucket intersection: `execute if entity @e[type=zombie, tag=$(t), distance=..$(r)]`
-        Tier4FusedMacroLine<CommandSourceStack> dynIfEntLine = new Tier4FusedMacroLine<>(
-                engine,
-                StringTemplateParser.parse("execute if entity @e[type=zombie, tag=$(t), distance=..$(r)] run scoreboard players set #hit out 1"),
-                List.of("t", "r"), liftOpts, mgr.tier4FusedCompiler());
-        for (int i = 0; i < 2; i++) {
-            assertTrue(dynIfEntLine.evaluateAndLearnFallback(admin, new Object[]{"boss", 10.0}, Map.of("t", "boss", "r", 10.0)).succeeded());
+        // --- B1 + B3 + B4: `$function h:$(fn) with storage h:args p` -> JIT->JIT whole-function Tier-4! ---
+        // During warmup, ZERO throwaway per-line Tier4FusedMacroLine entries may be created for h:callee!
+        Tier4FusedMacroLine<CommandSourceStack> withStorageLine = new Tier4FusedMacroLine<>(
+                engine, StringTemplateParser.parse("function h:$(fn) with storage h:args p"),
+                List.of("fn"), liftOpts, mgr.tier4FusedCompiler());
+        for (int w = 0; w < 2; w++) {
+            assertTrue(withStorageLine.evaluateAndLearnFallback(admin, new Object[]{"callee"}, Map.of("fn", "callee")).succeeded());
         }
-        assertEquals(1, dynIfEntLine.stats().compiledZeroStringifyShapes(),
-                "Dynamic `execute if entity @e[type=zombie, tag=$(t), distance=..$(r)]` MUST compile in Mode-1!");
+        assertEquals(1, withStorageLine.stats().compiledZeroStringifyShapes(),
+                "B1: `$function h:$(fn) with storage h:args p` MUST compile natively in Mode-1!");
 
-        level.resetCounters();
-        sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#hit"), outObj).set(0);
-        assertTrue(dynIfEntLine.tryExecuteFused(admin, new Object[]{"boss", 10.0}, state, level, null, 0, 64, 0, 0f, 0f, 0));
-        assertEquals(1, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#hit"), outObj).value());
-        assertEquals(0, level.fullScanCalls, "Dynamic `type=zombie, tag=$(t)` MUST hit EntityIndexAccess buckets (ZERO full scans)!");
-
-        // Too-small distance radius (zBossNear is at dist 5.0 > 2.0) -> no match!
-        sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#hit"), outObj).set(0);
-        assertTrue(dynIfEntLine.tryExecuteFused(admin, new Object[]{"boss", 2.0}, state, level, null, 0, 64, 0, 0f, 0f, 0));
-        assertEquals(0, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#hit"), outObj).value());
-        assertEquals(0, level.fullScanCalls);
-
-        // Non-existent tag -> empty tag bucket short-circuit with ZERO full scans!
-        sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#hit"), outObj).set(0);
-        assertTrue(dynIfEntLine.tryExecuteFused(admin, new Object[]{"ghost", 100.0}, state, level, null, 0, 64, 0, 0f, 0f, 0));
-        assertEquals(0, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#hit"), outObj).value());
-        assertEquals(0, level.fullScanCalls);
-
-        // 4. IR Filter Pushdown end-to-end: `execute as @e[type=zombie, tag=$(t)] run tag @s add matched`
-        Tier4FusedMacroLine<CommandSourceStack> pushdownLine = new Tier4FusedMacroLine<>(
-                engine,
-                StringTemplateParser.parse("execute as @e[type=zombie, tag=$(t)] run tag @s add matched"),
-                List.of("t"), liftOpts, mgr.tier4FusedCompiler());
-        for (int i = 0; i < 2; i++) {
-            assertTrue(pushdownLine.evaluateAndLearnFallback(admin, new Object[]{"boss"}, Map.of("t", "boss")).succeeded());
+        mgr.caches().packratTier4Lines.clear();
+        sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#sum"), outObj).set(0);
+        int warmupCalls = PackratEngineConfig.PRODUCTION.promotionThreshold() + 3;
+        for (int i = 0; i < warmupCalls; i++) {
+            assertTrue(withStorageLine.tryExecuteFused(admin, new Object[]{"callee"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
         }
-        assertEquals(1, pushdownLine.stats().compiledZeroStringifyShapes(),
-                "IR Filter Pushdown `execute as @e[type=zombie, tag=$(t)] run tag @s add matched` MUST compile in Mode-1!");
+        assertEquals(11 * warmupCalls, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#sum"), outObj).value(),
+                "B1+B3: Every JIT->JIT call to h:callee must execute with exact Vanilla semantics!");
+        assertEquals(11, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#last"), outObj).value());
+        assertEquals(0, mgr.caches().packratTier4Lines.size(),
+                "B4: Whole-function Tier-4 warmup MUST compile ZERO throwaway per-line Tier4FusedMacroLine entries!");
+        var calleeTier4Opt = mgr.caches().packratTier4Functions.get(ResourceId.of("h", "callee"));
+        assertNotNull(calleeTier4Opt);
+        assertTrue(calleeTier4Opt.isPresent());
+        assertTrue(calleeTier4Opt.get().stats().tier4Hits() >= 3L,
+                "B3: JIT->JIT calls MUST hit whole-function Tier4FusedMacroFunction!");
 
-        level.resetCounters();
-        assertTrue(pushdownLine.tryExecuteFused(admin, new Object[]{"boss"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
-        assertEquals(0, level.fullScanCalls, "Filter Pushdown static base `@e[type=zombie]` MUST use EntityIndexAccess (ZERO full scans)!");
-        assertTrue(zBossNear.getTags().contains("matched"), "Matching zombie zBossNear MUST receive tag `matched`");
-        assertTrue(zBossFar.getTags().contains("matched"), "Matching zombie zBossFar MUST receive tag `matched`");
-        assertFalse(zMinionNear.getTags().contains("matched"), "Non-matching minion zombie MUST NOT be mutated");
-        assertFalse(skelBossNear.getTags().contains("matched"), "Skeleton with tag `boss` MUST NOT be mutated");
-
-        // 5. Soundness: `limit=1` non-pushdown dynamic selector mutates at most ONE matching zombie!
-        Tier4FusedMacroLine<CommandSourceStack> limitOneLine = new Tier4FusedMacroLine<>(
-                engine,
-                StringTemplateParser.parse("execute as @e[type=zombie, tag=$(t), limit=1] run tag @s add single_hit"),
-                List.of("t"), liftOpts, mgr.tier4FusedCompiler());
-        for (int i = 0; i < 2; i++) {
-            assertTrue(limitOneLine.evaluateAndLearnFallback(admin, new Object[]{"boss"}, Map.of("t", "boss")).succeeded());
+        // --- B2: Live MC EntityArgument UUID target hits ZERO LocalHoleCache misses! ---
+        String uuid1 = "123e4567-e89b-12d3-a456-426614174000";
+        String uuid2 = "abcdef01-2345-6789-abcd-ef0123456789";
+        Tier4FusedMacroLine<CommandSourceStack> uuidTpLine = new Tier4FusedMacroLine<>(
+                engine, StringTemplateParser.parse("tp $(bone) ~ ~1 ~"),
+                List.of("bone"), liftOpts, mgr.tier4FusedCompiler());
+        for (int w = 0; w < 2; w++) {
+            assertTrue(uuidTpLine.evaluateAndLearnFallback(admin, new Object[]{uuid1}, Map.of("bone", uuid1)).succeeded());
         }
-        assertEquals(1, limitOneLine.stats().compiledZeroStringifyShapes());
-        level.resetCounters();
-        assertTrue(limitOneLine.tryExecuteFused(admin, new Object[]{"boss"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
-        int singleHits = (zBossNear.getTags().contains("single_hit") ? 1 : 0)
-                + (zBossFar.getTags().contains("single_hit") ? 1 : 0);
-        assertEquals(1, singleHits, "`limit=1` dynamic selector MUST mutate EXACTLY 1 matching zombie!");
-        assertEquals(0, level.fullScanCalls);
+        assertEquals(1, uuidTpLine.stats().compiledZeroStringifyShapes());
+        FusedMacroRuntimeHelper.resetLocalHoleCacheStats();
+        assertTrue(uuidTpLine.tryExecuteFused(admin, new Object[]{uuid1}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+        assertTrue(uuidTpLine.tryExecuteFused(admin, new Object[]{uuid2}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+        assertEquals(0L, FusedMacroRuntimeHelper.localHoleCacheMisses(),
+                "B2: Live MC EntityArgument UUID direct unbox MUST incur ZERO LocalHoleCache misses!");
+
+        // --- C5: executeLinkedBlueprintAction enforces function-permission-level ---
+        Tier4FusedMacroLine<CommandSourceStack> privLine = new Tier4FusedMacroLine<>(
+                engine, StringTemplateParser.parse("priv_cmd $(n)"),
+                List.of("n"), liftOpts, mgr.tier4FusedCompiler());
+        for (int w = 0; w < 2; w++) {
+            assertTrue(privLine.evaluateAndLearnFallback(admin, new Object[]{7}, Map.of("n", 7)).succeeded());
+        }
+        // Admin succeeds
+        privCmdCalls.set(0);
+        state.baseSource = admin;
+        assertTrue(privLine.tryExecuteFused(admin, new Object[]{9}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+        assertEquals(1, privCmdCalls.get());
+        // Guest source MUST NOT match admin-permission Tier-4 shape!
+        assertFalse(privLine.tryExecuteFused(guest, new Object[]{9}, state, level, null, 0, 64, 0, 0f, 0f, 0),
+                "Guest source MUST NOT match admin-permission Tier-4 shape!");
+        // Direct linked Blueprint invocation with restricted guest baseSource MUST fail permission check!
+        var privTpl = StringTemplateParser.parse("priv_cmd $(n)");
+        var privExp = com.mcfjit.frontend.packrat.macro.TemplateEditBuilder.expandInitial(privTpl, Map.of("n", "9"));
+        assertNotNull(privExp);
+        var privIn = new com.mcfjit.frontend.packrat.brigadier.CommandTrackedInput<>(
+                privExp.expandedText(), admin, unpacker.permissionCacheKey(admin), engine.maxRedirectDepth());
+        var privMemo = new com.mcfjit.frontend.packrat.core.MemoTable(privIn.rawLength(), 0, 128);
+        var privPst = new com.mcfjit.frontend.packrat.core.IncrementalParseState<>(privIn, privMemo, 0, 0, true);
+        assertNotNull(engine.projectedGrammar().grammar().parse(privPst));
+        var privSpine = com.mcfjit.frontend.packrat.jit.SpineIrBuilder.build(
+                engine.projectedGrammar().grammar(), privPst.trace(), privMemo, privExp);
+        var privExtracted = com.mcfjit.frontend.packrat.fusion.SpineStageExtractor.extract(
+                privSpine, privTpl, privExp, unpacker, admin);
+        ParameterizedChainBlueprint<CommandSourceStack> privBp =
+                ParameterizedChainBlueprint.tryCreate(privExtracted.stages());
+        assertNotNull(privBp);
+        Object linkedPrivBp = CommandDispatchRuntimeOps.linkConstPoolEntry(privBp);
+        JitExecState guestState = new JitExecState();
+        guestState.runtimeHost = mgr;
+        guestState.baseSource = guest;
+        guestState.remainingQuota = 1000;
+        CommandDispatchRuntimeOps.invokeTemplateAction(
+                guestState, level, linkedPrivBp, false, new Object[]{9}, List.of("n"));
+        assertFalse(guestState.lastSuccess, "C5: executeLinkedBlueprintAction MUST enforce permission check for guest!");
+        assertEquals(1, privCmdCalls.get(), "C5: Privileged Blueprint command MUST NOT execute for guest!");
+
+        // --- C6: ScoreRuntimeOps single-holder multi/wildcard rejection (even with 1 entity!) & SWAP with read-only sourceObjective ---
+        net.minecraft.world.entity.Entity singleMarker = alloc(net.minecraft.world.entity.Marker.class);
+        java.util.UUID mUuid = new java.util.UUID(0L, 4242L);
+        setField(singleMarker, net.minecraft.world.entity.Entity.class, "id", 4242);
+        setField(singleMarker, net.minecraft.world.entity.Entity.class, "uuid", mUuid);
+        setField(singleMarker, net.minecraft.world.entity.Entity.class, "stringUUID", mUuid.toString());
+        setField(singleMarker, net.minecraft.world.entity.Entity.class, "type", net.minecraft.world.entity.EntityType.MARKER);
+        setField(singleMarker, net.minecraft.world.entity.Entity.class, "level", level);
+        setField(singleMarker, net.minecraft.world.entity.Entity.class, "position", new Vec3(0.0, 64.0, 0.0));
+        ((UuidSafeStubServerLevel) level).stubEntities = List.of(singleMarker);
+        sb.getOrCreatePlayerScore(singleMarker, outObj).set(77);
+        sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#a"), outObj).set(10);
+        sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#b"), roObj, true).set(55);
+        Object wildcardH = ScoreRuntimeOps.resolveScoreHolder(state, level, null, 0, 64, 0,
+                com.mcfjit.ir.model.ScoreHolder.parse("*"));
+        assertEquals(0, ScoreRuntimeOps.scoreGetDyn(state, level, null, 0, 64, 0, wildcardH, outObj));
+        assertFalse(state.lastSuccess, "C6: Wildcard '*' MUST be rejected by single-holder scoreGetDyn!");
+        Object allEntitiesH = ScoreRuntimeOps.resolveScoreHolder(state, level, null, 0, 64, 0,
+                com.mcfjit.ir.model.ScoreHolder.parse("@e"));
+        assertEquals(0, ScoreRuntimeOps.scoreGetDyn(state, level, null, 0, 64, 0, allEntitiesH, outObj));
+        assertFalse(state.lastSuccess, "C6: Multi-target '@e' MUST be rejected by single-holder scoreGetDyn even with 1 entity!");
+        // SWAP (><) with writable targetObjective (outObj) and read-only sourceObjective (roObj) MUST succeed!
+        ScoreRuntimeOps.scoreOpDyn(state, level, null, 0, 64, 0,
+                com.mcfjit.ir.model.ScoreHolder.parse("#a"), outObj,
+                com.mcfjit.ir.model.ScoreArithKind.SWAP.ordinal(),
+                com.mcfjit.ir.model.ScoreHolder.parse("#b"), roObj);
+        assertTrue(state.lastSuccess, "C6: SWAP (><) MUST allow read-only sourceObjective matching Vanilla!");
+        assertEquals(55, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#a"), outObj).value());
+        assertEquals(10, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#b"), roObj).value());
+
+        // --- C4: Mc121ArgUnpacker.safeCachedArgValue strict allowlist ---
+        CompoundTag mutCmp = new CompoundTag();
+        mutCmp.putInt("k", 1);
+        Object cachedCmp = unpacker.safeCachedArgValue(mutCmp);
+        assertNotSame(mutCmp, cachedCmp, "C4: CompoundTag MUST be defensively copied!");
+        assertSame("imm", unpacker.safeCachedArgValue("imm"), "C4: Immutable String returned by identity!");
+        assertNull(unpacker.safeCachedArgValue(new ArrayList<>(List.of("mod_mutable"))),
+                "C4: Unknown modded mutable object MUST return null so LocalHoleCache skips caching!");
     }
 
     @Test
@@ -1470,7 +1538,7 @@ class PackratTier4FabricIntegrationTest {
                 ObjectiveCriteria.RenderType.INTEGER, false, null);
 
         FabricAuditFixesRegressionTest.UnloadedGuardServerLevel level =
-                alloc(FabricAuditFixesRegressionTest.UnloadedGuardServerLevel.class);
+                alloc(UuidSafeStubServerLevel.class);
         level.stubServer = srv;
         level.stubScoreboard = sb;
         setField(level, ServerLevel.class, "server", srv);

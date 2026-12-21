@@ -437,6 +437,11 @@ public final class TestBrigadierFixture {
         }
 
         @Override
+        public boolean isScoreHolderArgumentType(ArgumentType<?> type) {
+            return type instanceof TestScoreHolderArg;
+        }
+
+        @Override
         public CoordExpr unpackCoordinates(Object argValue) {
             return argValue instanceof TestCoords c ? c.toIr() : null;
         }

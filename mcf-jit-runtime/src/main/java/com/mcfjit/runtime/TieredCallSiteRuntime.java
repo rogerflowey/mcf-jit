@@ -77,6 +77,32 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     }
 
     /**
+     * Optional interceptor for JIT-to-JIT macro calls ({@code Callee.ParamMacro} / macro
+     * {@link MutableCallSite}s), allowing whole-function Tier-4 fused macro controllers to
+     * handle warmup and hot execution before Tier-1 compilation.
+     *
+     * @param <L> world/level type
+     * @param <E> entity type
+     */
+    @FunctionalInterface
+    public interface MacroCallInterceptor<L, E> {
+        /**
+         * Returns {@link ExecOutcome#EXECUTED_OK} if handled, {@link ExecOutcome#PRE_EXEC_FALLBACK}
+         * to delegate directly to Tier-0 Vanilla fallback, or {@code null} to proceed with Tier-1.
+         */
+        ExecOutcome tryInvokeMacro(
+                ResourceId fnId,
+                JitExecState state,
+                L level,
+                E executor,
+                double x, double y, double z,
+                float yaw, float pitch,
+                int ctxFlags,
+                Object[] macroArgs
+        );
+    }
+
+    /**
      * Immutable atomic snapshot of a compiled function's generation, hidden class, macro parameter
      * schema, and pre-adapted erased {@link MethodHandle} for zero-allocation {@code invokeExact} dispatch.
      */
@@ -187,6 +213,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             float.class, float.class, int.class, Object[].class);
     private static final MethodHandle MH_PLAIN_TRAMPOLINE;
     private static final MethodHandle MH_MACRO_TRAMPOLINE;
+    private static final MethodHandle MH_MACRO_INTERCEPTED;
     private static final MethodHandle MH_TAG_DISPATCH;
     private static final MethodHandle MH_CHECK_MACRO_ARGS;
     private static final MethodHandle MH_ON_CALLEE_EX;
@@ -201,6 +228,11 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                             float.class, float.class, int.class));
             MH_MACRO_TRAMPOLINE = l.findVirtual(TieredCallSiteRuntime.class, "macroTrampoline",
                     MethodType.methodType(void.class, ResourceId.class,
+                            JitExecState.class, Object.class, Object.class,
+                            double.class, double.class, double.class,
+                            float.class, float.class, int.class, Object[].class));
+            MH_MACRO_INTERCEPTED = l.findVirtual(TieredCallSiteRuntime.class, "interceptedMacroDispatch",
+                    MethodType.methodType(void.class, ResourceId.class, CompilationGeneration.class, MethodHandle.class,
                             JitExecState.class, Object.class, Object.class,
                             double.class, double.class, double.class,
                             float.class, float.class, int.class, Object[].class));
@@ -261,6 +293,12 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     private volatile boolean enabled = true;
     private volatile boolean closed = false;
     private volatile int asyncCompileOpThreshold;
+    private volatile MacroCallInterceptor<L, E> macroCallInterceptor;
+
+    /** Installs or clears the optional whole-function JIT-to-JIT macro call interceptor. */
+    public void setMacroCallInterceptor(MacroCallInterceptor<L, E> interceptor) {
+        this.macroCallInterceptor = interceptor;
+    }
 
     // Package-private deterministic concurrency test hooks
     private volatile Runnable asyncCompileTestHook;
@@ -1577,11 +1615,21 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 MethodHandle guardedEntry = MethodHandles.catchException(
                         loaded.entryHandle(), Throwable.class,
                         MethodHandles.insertArguments(MH_ON_CALLEE_EX, 0, this, slot, gen.generationId()));
-                MethodHandle targetHandle = artifact.isMacro()
-                        ? MethodHandles.guardWithTest(
-                                MethodHandles.insertArguments(adaptedCheckMacroArgsBase, 0, gen.provider(), paramsSnapshot),
-                                guardedEntry, fallback)
-                        : guardedEntry;
+                MethodHandle targetHandle;
+                if (artifact.isMacro()) {
+                    MethodHandle tier1Target = MethodHandles.guardWithTest(
+                            MethodHandles.insertArguments(adaptedCheckMacroArgsBase, 0, gen.provider(), paramsSnapshot),
+                            guardedEntry, fallback);
+                    if (this.macroCallInterceptor != null) {
+                        targetHandle = MethodHandles.insertArguments(
+                                        MH_MACRO_INTERCEPTED, 0, this, slot.id, gen, tier1Target.asType(ERASED_MACRO_MT))
+                                .asType(abi.macroMethodType());
+                    } else {
+                        targetHandle = tier1Target;
+                    }
+                } else {
+                    targetHandle = guardedEntry;
+                }
                 MethodHandle guarded = gen.switchPoint().guardWithTest(targetHandle, fallback);
 
                 slot.compiledState = newState;
@@ -2173,6 +2221,19 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                         x, y, z, yaw, pitch, ctxFlags, macroArgs);
                 return;
             }
+            MacroCallInterceptor<L, E> interceptor = this.macroCallInterceptor;
+            if (interceptor != null && macroArgs != null) {
+                ExecOutcome intercepted = interceptor.tryInvokeMacro(
+                        fnId, state, (L) levelObj, (E) execObj, x, y, z, yaw, pitch, ctxFlags, macroArgs);
+                if (intercepted == ExecOutcome.EXECUTED_OK) {
+                    return;
+                }
+                if (intercepted == ExecOutcome.PRE_EXEC_FALLBACK) {
+                    gen.fallbackInvoker().invoke(fnId, true, state, (L) levelObj, (E) execObj,
+                            x, y, z, yaw, pitch, ctxFlags, macroArgs);
+                    return;
+                }
+            }
             FunctionSlot slot = getOrCreateSlotForGeneration(fnId, true, gen);
             if (slot == null) {
                 continue;
@@ -2232,6 +2293,35 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         CompilationGeneration<L, E> gen = this.activeGeneration;
         gen.fallbackInvoker().invoke(fnId, true, state, (L) levelObj, (E) execObj,
                 x, y, z, yaw, pitch, ctxFlags, macroArgs);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void interceptedMacroDispatch(
+            ResourceId fnId,
+            CompilationGeneration<L, E> gen,
+            MethodHandle erasedTier1Target,
+            JitExecState state,
+            Object levelObj,
+            Object execObj,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            Object[] macroArgs
+    ) throws Throwable {
+        MacroCallInterceptor<L, E> interceptor = this.macroCallInterceptor;
+        if (interceptor != null && macroArgs != null) {
+            ExecOutcome intercepted = interceptor.tryInvokeMacro(
+                    fnId, state, (L) levelObj, (E) execObj, x, y, z, yaw, pitch, ctxFlags, macroArgs);
+            if (intercepted == ExecOutcome.EXECUTED_OK) {
+                return;
+            }
+            if (intercepted == ExecOutcome.PRE_EXEC_FALLBACK) {
+                gen.fallbackInvoker().invoke(fnId, true, state, (L) levelObj, (E) execObj,
+                        x, y, z, yaw, pitch, ctxFlags, macroArgs);
+                return;
+            }
+        }
+        erasedTier1Target.invokeExact(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, macroArgs);
     }
 
     private void invokeCalleeCompiled(

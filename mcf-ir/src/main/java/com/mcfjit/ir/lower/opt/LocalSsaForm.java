@@ -377,9 +377,7 @@ public final class LocalSsaForm {
             case LoweredInst.SlotLoad sl -> List.of(new SsaVar.PromotedScoreVar(sl.promotedIdx()));
             case LoweredInst.StoreCommit sc -> sc.promotedIdx() >= 0
                     ? List.of(new SsaVar.PromotedScoreVar(sc.promotedIdx()))
-                    : (sc.sink() instanceof StateLoc.Local l
-                            ? List.of(new SsaVar.LocalVar(l.id(), l.type()))
-                            : List.of());
+                    : List.of();
             case LoweredInst.CtxRestore cr -> {
                 int fine = ContextLivenessAnalysis.coarseToFineMask(cr.mask());
                 List<SsaVar> out = new ArrayList<>();

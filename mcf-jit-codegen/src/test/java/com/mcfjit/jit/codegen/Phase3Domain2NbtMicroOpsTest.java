@@ -29,16 +29,16 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.objectweb.asm.Opcodes.*;
 
 /**
- * Phase 3 Domain 2 (NBT Navigation/Construction Micro-Ops + {@link NbtPathChain} + SNBT Completion) tests:
+ * Phase 3 Domain 2 (Read-Only NBT Navigation Micro-Ops + Multi-Hop {@code CfgGvnCsePass} {@code ssaAlias} CSE) tests:
  * <ol>
- *   <li>Reflection verification of all 15 new Phase 3 {@link OpRegistry} ops against {@link MockRuntimeOps}.</li>
- *   <li>{@code CfgGvnCsePass} deduplication of {@code nbt.storage_root("ns:db")} + {@code nbt.get_key("players")}
+ *   <li>Reflection verification of the 6 read-only NBT {@link OpRegistry} ops against {@link MockRuntimeOps}.</li>
+ *   <li>{@code CfgGvnCsePass} single-pass deduplication of {@code nbt.storage_root("ns:db")} + {@code nbt.get_key("players")}
  *       + {@code nbt.get_key(%uuid)} across 3 consecutive reads ({@code .hp}/{@code .mp}/{@code .atk}) down to
- *       <b>1</b> root lookup and <b>1</b> shared prefix traversal!</li>
+ *       <b>1</b> root lookup and <b>5</b> {@code nbt.get_key} calls (including multi-hop {@code StateLoc.Local} aliases!).</li>
  *   <li>Strict soundness: {@code CfgGvnCsePass} refuses to reuse navigated tags across an intervening
- *       {@link OpRegistry#NBT_STORAGE_PUT_KEY} / {@link OpRegistry#NBT_APPLY_PATH_MODIFY} write.</li>
+ *       {@link OpRegistry#STORAGE_ACCESS} write.</li>
  *   <li>Negative indexing ({@code nbt.get_index}), {@code nbt.tag_to_scaled_int} scale/non-numeric parity,
- *       {@code nbt.path_push} + {@code nbt.build_path_dyn}, dynamic compound keys, and typed arrays.</li>
+ *       and static-key {@link NbtValueExpr.MacroTemplateCompound} + {@link NbtValueExpr.MacroTemplateList}.</li>
  * </ol>
  */
 class Phase3Domain2NbtMicroOpsTest {
@@ -75,13 +75,11 @@ class Phase3Domain2NbtMicroOpsTest {
         static final AtomicInteger STORAGE_ROOT_CALLS = new AtomicInteger();
         static final AtomicInteger GET_KEY_CALLS = new AtomicInteger();
         static final AtomicInteger GET_INDEX_CALLS = new AtomicInteger();
-        static final AtomicInteger PUT_KEY_CALLS = new AtomicInteger();
 
         static void reset() {
             STORAGE_ROOT_CALLS.set(0);
             GET_KEY_CALLS.set(0);
             GET_INDEX_CALLS.set(0);
-            PUT_KEY_CALLS.set(0);
         }
 
         public static Object getStorageRoot(MockWorld level, Object storageIdObj) {
@@ -91,10 +89,6 @@ class Phase3Domain2NbtMicroOpsTest {
 
         public static Object getEntityRoot(MockWorld level, MockEntity target) {
             return MockRuntimeOps.getEntityRoot(level, target);
-        }
-
-        public static Object getBlockRoot(MockWorld level, double x, double y, double z) {
-            return MockRuntimeOps.getBlockRoot(level, x, y, z);
         }
 
         public static Object nbtGetKey(Object parentTag, String key) {
@@ -115,43 +109,6 @@ class Phase3Domain2NbtMicroOpsTest {
             return MockRuntimeOps.nbtTagExists(tagOrNull);
         }
 
-        public static void nbtStoragePutKey(JitExecState st, MockWorld l, Object ns, Object p, String k, Object v) {
-            PUT_KEY_CALLS.incrementAndGet();
-            MockRuntimeOps.nbtStoragePutKey(st, l, ns, p, k, v);
-        }
-
-        public static void nbtStorageRemoveKey(JitExecState st, MockWorld l, Object ns, Object p, String k) {
-            MockRuntimeOps.nbtStorageRemoveKey(st, l, ns, p, k);
-        }
-
-        public static int nbtApplyPathRead(JitExecState st, MockWorld l, MockEntity e, double x, double y, double z,
-                                           int kind, Object target, Object path, double scale, boolean hasScale) {
-            return MockRuntimeOps.nbtApplyPathRead(st, l, e, x, y, z, kind, target, path, scale, hasScale);
-        }
-
-        public static int nbtApplyPathExists(MockWorld l, MockEntity e, double x, double y, double z,
-                                             int kind, Object target, Object path) {
-            return MockRuntimeOps.nbtApplyPathExists(l, e, x, y, z, kind, target, path);
-        }
-
-        public static void nbtApplyPathModify(JitExecState st, MockWorld l, MockEntity e, double x, double y, double z,
-                                              int kind, Object target, Object path, int opOrd, int idx, Object val) {
-            MockRuntimeOps.nbtApplyPathModify(st, l, e, x, y, z, kind, target, path, opOrd, idx, val);
-        }
-
-        public static void nbtStoreDyn(JitExecState st, MockWorld l, MockEntity e, double x, double y, double z,
-                                       int kind, Object target, Object path, int numOrd, double scale, int intVal) {
-            MockRuntimeOps.nbtStoreDyn(st, l, e, x, y, z, kind, target, path, numOrd, scale, intVal);
-        }
-
-        public static Object nbtPathPush(Object prev, int segKind, Object p, Object s) {
-            return MockRuntimeOps.nbtPathPush(prev, segKind, p, s);
-        }
-
-        public static Object buildDynamicNbtPath(Object tail) {
-            return MockRuntimeOps.buildDynamicNbtPath(tail);
-        }
-
         public static Object evalNbtTemplate(MockWorld l, MockEntity e, double x, double y, double z,
                                              Object tpl, Object[] args, Object params) {
             return MockRuntimeOps.evalNbtTemplate(l, e, x, y, z, tpl, args, params);
@@ -165,6 +122,11 @@ class Phase3Domain2NbtMicroOpsTest {
         public static void commitStoreSink(MockWorld l, MockEntity e, double x, double y, double z,
                                            Object sink, Object numType, double scale, int val, Object[] a, Object p) {
             MockRuntimeOps.commitStoreSink(l, e, x, y, z, sink, numType, scale, val, a, p);
+        }
+
+        public static void storageAccess(JitExecState st, MockWorld l, MockEntity e, double x, double y, double z,
+                                         Object ns, Object path, int opOrd, Object val, double scale, Object[] ma, Object pn) {
+            MockRuntimeOps.storageAccess(st, l, e, x, y, z, ns, path, opOrd, val, scale, ma, pn);
         }
     }
 
@@ -303,7 +265,7 @@ class Phase3Domain2NbtMicroOpsTest {
         assertEquals(5, CountingNbtOps.GET_KEY_CALLS.get(),
                 "CfgGvnCsePass MUST share players.$(uuid) prefix across .hp/.mp/.atk (5 nbtGetKey calls instead of 9)!");
 
-        // Soundness check: intervening nbt.storage_put_key write MUST prevent reusing pre-write tag!
+        // Soundness check: intervening STORAGE_ACCESS write MUST prevent reusing pre-write tag!
         CountingNbtOps.reset();
         Expr.Query preRoot = new Expr.Query(OpRegistry.NBT_STORAGE_ROOT, List.of(dbConst));
         Expr.Query prePlayers = new Expr.Query(OpRegistry.NBT_GET_KEY, List.of(preRoot, Expr.Const.ofString("players")));
@@ -314,8 +276,14 @@ class Phase3Domain2NbtMicroOpsTest {
                 Region.of(new IrOp.Intrinsic(OpRegistry.NBT_TAG_TO_SCALED_INT,
                         List.of(new Expr.Query(OpRegistry.NBT_GET_KEY, List.of(prePlayer, Expr.Const.ofString("hp"))),
                                 Expr.Const.ofDouble(1.0), Expr.FALSE), -1, 1)), 1);
-        IrOp writeHp = new IrOp.Intrinsic(OpRegistry.NBT_STORAGE_PUT_KEY,
-                List.of(dbConst, prePlayer, Expr.Const.ofString("hp"), Expr.Const.ofNbt(new NbtValue.NbtInt(999))),
+        IrOp writeHp = new IrOp.Intrinsic(OpRegistry.STORAGE_ACCESS,
+                List.of(
+                        dbConst,
+                        Expr.Const.ofObj(CompiledPath.parse("players.alice.hp")),
+                        Expr.Const.ofInt(StorageOpKind.SET.ordinal()),
+                        Expr.Const.ofObj(new NbtValueExpr.Literal(new NbtValue.NbtInt(999))),
+                        Expr.Const.ofDouble(1.0)
+                ),
                 -1, 2);
         IrOp readAfter = makeCaptureStatRead(dbConst, uuidHole, "hp", "#after", 3);
 
@@ -339,9 +307,90 @@ class Phase3Domain2NbtMicroOpsTest {
         assertEquals(120, world.getScore("#before", "stats"));
         assertEquals(999, world.getScore("#after", "stats"),
                 "Post-write read MUST observe newly written value 999 (never stale CSE'd tag!)");
-        assertEquals(1, CountingNbtOps.PUT_KEY_CALLS.get());
         assertEquals(2, CountingNbtOps.STORAGE_ROOT_CALLS.get(),
-                "CfgGvnCsePass MUST NOT hoist post-write nbt.storage_root across nbt.storage_put_key!");
+                "CfgGvnCsePass MUST NOT hoist post-write nbt.storage_root across STORAGE_ACCESS write!");
+    }
+
+    @Test
+    void singlePassCfgGvnCsePropagatesMultiHopSsaAliasesThroughLocalWrites() {
+        // C7 regression: multi-hop Local copies (`root2 = root1`, `players2 = get_key(root2, "players")`)
+        // MUST deduplicate in a SINGLE CfgGvnCsePass invocation!
+        CountingNbtOps.reset();
+        RuntimeAbiSpec spyAbi = RuntimeAbiSpec.forMock()
+                .withDomainOwnerClasses(Map.of(BridgeDomain.NBT, CountingNbtOps.class));
+        ResourceId dbId = new ResourceId("ns", "db");
+        Expr.Const dbConst = Expr.Const.ofObj(dbId);
+        Expr.MacroArg uuidHole = new Expr.MacroArg("__hole_0", ValueType.STRING);
+
+        StateLoc.Local root1 = new StateLoc.Local(10, ValueType.OBJECT);
+        StateLoc.Local root2 = new StateLoc.Local(11, ValueType.OBJECT);
+        StateLoc.Local p1 = new StateLoc.Local(12, ValueType.OBJECT);
+        StateLoc.Local p2 = new StateLoc.Local(13, ValueType.OBJECT);
+        StateLoc.Local u1 = new StateLoc.Local(14, ValueType.OBJECT);
+        StateLoc.Local u2 = new StateLoc.Local(15, ValueType.OBJECT);
+
+        List<IrOp> ops = List.of(
+                new IrOp.WriteState(root1, new Expr.Query(OpRegistry.NBT_STORAGE_ROOT, List.of(dbConst)), false, 1),
+                new IrOp.WriteState(p1, new Expr.Query(OpRegistry.NBT_GET_KEY,
+                        List.of(new Expr.Load(root1, ValueType.OBJECT), Expr.Const.ofString("players"))), false, 1),
+                new IrOp.WriteState(u1, new Expr.Query(OpRegistry.NBT_GET_KEY,
+                        List.of(new Expr.Load(p1, ValueType.OBJECT), uuidHole)), false, 1),
+                new IrOp.CaptureResult(StoreMode.RESULT,
+                        new StateLoc.Score(new ScoreSlot(new ScoreHolder.Named("#hp"), "stats", true)),
+                        NumericType.INT, 1.0,
+                        Region.of(new IrOp.Intrinsic(OpRegistry.NBT_TAG_TO_SCALED_INT,
+                                List.of(new Expr.Query(OpRegistry.NBT_GET_KEY,
+                                                List.of(new Expr.Load(u1, ValueType.OBJECT), Expr.Const.ofString("hp"))),
+                                        Expr.Const.ofDouble(1.0), Expr.FALSE), -1, 1)), 1),
+                // Independent second chain stored through distinct locals — single-pass ssaAlias MUST merge all 3 hops!
+                new IrOp.WriteState(root2, new Expr.Query(OpRegistry.NBT_STORAGE_ROOT, List.of(dbConst)), false, 2),
+                new IrOp.WriteState(p2, new Expr.Query(OpRegistry.NBT_GET_KEY,
+                        List.of(new Expr.Load(root2, ValueType.OBJECT), Expr.Const.ofString("players"))), false, 2),
+                new IrOp.WriteState(u2, new Expr.Query(OpRegistry.NBT_GET_KEY,
+                        List.of(new Expr.Load(p2, ValueType.OBJECT), uuidHole)), false, 2),
+                new IrOp.CaptureResult(StoreMode.RESULT,
+                        new StateLoc.Score(new ScoreSlot(new ScoreHolder.Named("#mp"), "stats", true)),
+                        NumericType.INT, 1.0,
+                        Region.of(new IrOp.Intrinsic(OpRegistry.NBT_TAG_TO_SCALED_INT,
+                                List.of(new Expr.Query(OpRegistry.NBT_GET_KEY,
+                                                List.of(new Expr.Load(u2, ValueType.OBJECT), Expr.Const.ofString("mp"))),
+                                        Expr.Const.ofDouble(1.0), Expr.FALSE), -1, 2)), 2)
+        );
+
+        ResourceId fnId = new ResourceId("p3", "multihop_alias_cse");
+        IrFunction fn = new IrFunction(
+                fnId, FunctionKind.STRUCTURED_MACRO,
+                List.of(new MacroParamSchema("__hole_0", MacroParamSchema.MacroParamType.STRING)),
+                new Region(ops), ConstPool.EMPTY, "p3/multihop_alias_cse", List.of()
+        );
+        IrPack pack = IrPassPipeline.structuralOnly().run(
+                IrPack.builder().objectiveKind("stats", ObjectiveKind.DUMMY).addFunction(fn).build());
+        EffectAnalyzer effects = new EffectAnalyzer(pack);
+        ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(pack, effects);
+        McfBytecodeCompiler compiler = new McfBytecodeCompiler(spyAbi);
+        McfBytecodeCompiler.CompiledFusedArtifact art = compiler.compileFusedMacro(
+                pack.function(fnId), pack, new SemanticToCfgLowerer(true, true, true),
+                effects, liveness, NOOP_RESOLVER, makePrologue(ValueType.STRING));
+        HiddenClassLoader.verifyBytecode(art.bytecode(), TestInvoker.class.getClassLoader());
+        TestInvoker inv = HiddenClassLoader.defineHiddenInstance(art.bytecode(), art.constPool(), TestInvoker.class);
+
+        MockWorld world = new MockWorld();
+        NbtValue.NbtCompound alice = new NbtValue.NbtCompound();
+        alice.put("hp", new NbtValue.NbtInt(75));
+        alice.put("mp", new NbtValue.NbtInt(30));
+        NbtValue.NbtCompound players = new NbtValue.NbtCompound();
+        players.put("alice", alice);
+        world.getOrCreateStorage(dbId).put("players", players);
+
+        JitExecState st = new JitExecState();
+        st.remainingQuota = 1000;
+        assertTrue(inv.tryExecute(null, null, new Object[]{"alice"}, null, st, world, null, 0, 0, 0, 0f, 0f, 0));
+        assertEquals(75, world.getScore("#hp", "stats"));
+        assertEquals(30, world.getScore("#mp", "stats"));
+        assertEquals(1, CountingNbtOps.STORAGE_ROOT_CALLS.get(),
+                "Multi-hop Local chain MUST deduplicate storage_root to 1!");
+        assertEquals(4, CountingNbtOps.GET_KEY_CALLS.get(),
+                "Multi-hop Local chain MUST deduplicate players + %uuid hops (1 players + 1 uuid + 2 leaves = 4)!");
     }
 
     private static IrOp makeCaptureStatRead(Expr.Const dbConst, Expr.MacroArg uuidHole, String leafKey, String holder, int line) {
@@ -357,10 +406,9 @@ class Phase3Domain2NbtMicroOpsTest {
     }
 
     @Test
-    void negativeIndexingScaledIntPathChainDynamicKeysAndTypedArrays() {
+    void negativeIndexingScaledIntAndStaticKeySnbtTemplates() {
         MockWorld world = new MockWorld();
         JitExecState st = new JitExecState();
-        ResourceId ns = ResourceId.of("p3", "bag");
 
         // Negative indexing & tag_to_scaled_int (with/without scale, non-numeric failure with scale)
         NbtValue.NbtList arr = new NbtValue.NbtList(List.of(
@@ -370,6 +418,8 @@ class Phase3Domain2NbtMicroOpsTest {
         ));
         assertEquals(new NbtValue.NbtDouble(2.75), MockRuntimeOps.nbtGetIndex(arr, -1));
         assertNull(MockRuntimeOps.nbtGetIndex(arr, -4));
+        assertTrue(MockRuntimeOps.nbtTagExists(MockRuntimeOps.nbtGetIndex(arr, 0)));
+        assertFalse(MockRuntimeOps.nbtTagExists(MockRuntimeOps.nbtGetIndex(arr, -4)));
 
         assertEquals(27, MockRuntimeOps.nbtTagToScaledInt(st, MockRuntimeOps.nbtGetIndex(arr, -1), 10.0, true));
         assertTrue(st.lastSuccess);
@@ -381,52 +431,19 @@ class Phase3Domain2NbtMicroOpsTest {
         assertEquals(0, MockRuntimeOps.nbtTagToScaledInt(st, MockRuntimeOps.nbtGetIndex(arr, 1), 1.0, true));
         assertFalse(st.lastSuccess);
 
-        // NbtPathChain push + build + apply_path_modify/read/exists
-        Object c1 = MockRuntimeOps.nbtPathPush(null, NbtPathChain.SEG_STATIC,
-                NbtPathChain.StaticSegment.fieldKey("items", false), null);
-        Object c2 = MockRuntimeOps.nbtPathPush(c1, NbtPathChain.SEG_INDEX, 0, null);
-        Object builtPath = MockRuntimeOps.buildDynamicNbtPath(c2);
-        assertInstanceOf(CompiledPath.class, builtPath);
-
-        world.getOrCreateStorage(ns).put("items", new NbtValue.NbtList(List.of(new NbtValue.NbtInt(77))));
-        assertEquals(1, MockRuntimeOps.nbtApplyPathExists(world, null, 0, 0, 0, 0, ns, builtPath));
-        assertEquals(77, MockRuntimeOps.nbtApplyPathRead(st, world, null, 0, 0, 0, 0, ns, builtPath, 1.0, false));
-        assertTrue(st.lastSuccess);
-
-        // Dynamic compound keys & typed arrays via evalNbtTemplate
+        // Static-key MacroTemplateCompound + MacroTemplateList via evalNbtTemplate
         Map<String, NbtValueExpr> staticMap = new LinkedHashMap<>();
         staticMap.put("staticKey", new NbtValueExpr.Literal(new NbtValue.NbtInt(2)));
-        NbtValueExpr.MacroTemplateTypedArray intArrExpr = new NbtValueExpr.MacroTemplateTypedArray('I', List.of(
+        staticMap.put("vals", new NbtValueExpr.MacroTemplateList(List.of(
                 new NbtValueExpr.MacroParam("a"),
                 new NbtValueExpr.Literal(new NbtValue.NbtInt(9))
-        ));
-        NbtValueExpr.MacroTemplateCompound dynCmp = new NbtValueExpr.MacroTemplateCompound(
-                staticMap,
-                List.of(new NbtValueExpr.DynamicEntry("k", intArrExpr))
-        );
+        )));
+        NbtValueExpr.MacroTemplateCompound cmpExpr = new NbtValueExpr.MacroTemplateCompound(staticMap);
         Object evalObj = MockRuntimeOps.evalNbtTemplate(
-                world, null, 0, 0, 0, dynCmp, new Object[]{"scores", 42}, List.of("k", "a"));
+                world, null, 0, 0, 0, cmpExpr, new Object[]{42}, List.of("a"));
         assertInstanceOf(NbtValue.NbtCompound.class, evalObj);
         NbtValue.NbtCompound resCmp = (NbtValue.NbtCompound) evalObj;
         assertEquals(new NbtValue.NbtInt(2), resCmp.get("staticKey"));
-        assertEquals(new NbtValue.NbtIntArray(new int[]{42, 9}), resCmp.get("scores"));
-
-        NbtValueExpr.MacroTemplateTypedArray byteArrExpr = new NbtValueExpr.MacroTemplateTypedArray('B', List.of(
-                new NbtValueExpr.Literal(new NbtValue.NbtByte((byte) 1)),
-                new NbtValueExpr.MacroParam("b")
-        ));
-        Object byteEval = MockRuntimeOps.evalNbtTemplate(
-                world, null, 0, 0, 0, byteArrExpr, new Object[]{5}, List.of("b"));
-        assertInstanceOf(NbtValue.NbtList.class, byteEval);
-        assertTrue(((NbtValue.NbtList) byteEval).isByteArray());
-
-        NbtValueExpr.MacroTemplateTypedArray longArrExpr = new NbtValueExpr.MacroTemplateTypedArray('L', List.of(
-                new NbtValueExpr.MacroParam("c"),
-                new NbtValueExpr.Literal(new NbtValue.NbtLong(20L))
-        ));
-        Object longEval = MockRuntimeOps.evalNbtTemplate(
-                world, null, 0, 0, 0, longArrExpr, new Object[]{100L}, List.of("c"));
-        assertInstanceOf(NbtValue.NbtList.class, longEval);
-        assertTrue(((NbtValue.NbtList) longEval).isLongArray());
+        assertEquals(new NbtValue.NbtList(List.of(new NbtValue.NbtInt(42), new NbtValue.NbtInt(9))), resCmp.get("vals"));
     }
 }

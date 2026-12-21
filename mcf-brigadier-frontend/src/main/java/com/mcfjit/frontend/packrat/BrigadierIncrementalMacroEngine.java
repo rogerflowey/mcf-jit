@@ -477,6 +477,16 @@ public final class BrigadierIncrementalMacroEngine<S> {
             return scopedLine.activeScopeCount();
         }
 
+        /** Releases retained Packrat {@code MemoTable} &amp; frontier state for {@code source}'s permission scope. */
+        public synchronized void releaseScope(S source) {
+            scopedLine.releaseScope(source);
+            Object permKey = engine.permissionKeyOf(source);
+            seenScopeKeys.remove(permKey != null ? permKey : NULL_SCOPE_SENTINEL);
+            if (permKey == null) {
+                nullScopeLastSawDenial = false;
+            }
+        }
+
         public synchronized void clear() {
             scopedLine.clear();
             seenScopeKeys.clear();

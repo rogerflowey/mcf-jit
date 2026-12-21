@@ -280,7 +280,6 @@ public final class RuntimeBridgeContract {
         m.put("score.op_dyn", BridgeDomain.SCORE);
         m.put("query.score_matches_dyn", BridgeDomain.SCORE);
         m.put("query.score_compare_dyn", BridgeDomain.SCORE);
-        m.put("score.store_dyn", BridgeDomain.SCORE);
         m.put("range.make_int", BridgeDomain.SCORE);
         m.put("range.make_double", BridgeDomain.SCORE);
         m.put("id.compose", BridgeDomain.SCORE);
@@ -288,10 +287,6 @@ public final class RuntimeBridgeContract {
         // SELECTOR
         m.put("entity.resolve", BridgeDomain.SELECTOR);
         m.put("query.entity_count", BridgeDomain.SELECTOR);
-        m.put("selector.with_clause", BridgeDomain.SELECTOR);
-        m.put("selector.select_dyn", BridgeDomain.SELECTOR);
-        m.put("selector.has_any_dyn", BridgeDomain.SELECTOR);
-        m.put("selector.count_dyn", BridgeDomain.SELECTOR);
 
         // ENTITY
         m.put("entity.sync", BridgeDomain.ENTITY);
@@ -314,13 +309,6 @@ public final class RuntimeBridgeContract {
         m.put("query.entity_level", BridgeDomain.ENTITY);
         m.put("query.anchor_eye_offset", BridgeDomain.ENTITY);
         m.put("entity.tag_modify_dyn", BridgeDomain.ENTITY);
-        m.put("entity.resolve_dyn", BridgeDomain.ENTITY);
-        m.put("entity.teleport_local", BridgeDomain.ENTITY);
-        m.put("entity.rotate_local", BridgeDomain.ENTITY);
-        m.put("entity.tag_local", BridgeDomain.ENTITY);
-        m.put("entity.has_tag_local", BridgeDomain.ENTITY);
-        m.put("entity.in_distance_local", BridgeDomain.ENTITY);
-        m.put("entity.matches_name_local", BridgeDomain.ENTITY);
 
         // BLOCK
         m.put("query.block_matches", BridgeDomain.BLOCK);
@@ -355,24 +343,16 @@ public final class RuntimeBridgeContract {
         m.put("block.data_remove", BridgeDomain.NBT);
         m.put("nbt.storage_root", BridgeDomain.NBT);
         m.put("nbt.entity_root", BridgeDomain.NBT);
-        m.put("nbt.block_root", BridgeDomain.NBT);
         m.put("nbt.get_key", BridgeDomain.NBT);
         m.put("nbt.get_index", BridgeDomain.NBT);
         m.put("nbt.tag_to_scaled_int", BridgeDomain.NBT);
         m.put("nbt.tag_exists", BridgeDomain.NBT);
-        m.put("nbt.storage_put_key", BridgeDomain.NBT);
-        m.put("nbt.storage_remove_key", BridgeDomain.NBT);
-        m.put("nbt.apply_path_read", BridgeDomain.NBT);
-        m.put("nbt.apply_path_exists", BridgeDomain.NBT);
-        m.put("nbt.apply_path_modify", BridgeDomain.NBT);
-        m.put("nbt.store_dyn", BridgeDomain.NBT);
-        m.put("nbt.path_push", BridgeDomain.NBT);
-        m.put("nbt.build_path_dyn", BridgeDomain.NBT);
 
         // COMMAND
         m.put("query.call_function", BridgeDomain.COMMAND);
         m.put("fn.resolve", BridgeDomain.COMMAND);
         m.put("fn.invoke_resolved", BridgeDomain.COMMAND);
+        m.put("fn.invoke_resolved_with_data", BridgeDomain.COMMAND);
         m.put("query.call_function_dyn", BridgeDomain.COMMAND);
         m.put("visual.particle", BridgeDomain.COMMAND);
         m.put("visual.playsound", BridgeDomain.COMMAND);

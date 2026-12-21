@@ -366,14 +366,6 @@ public final class MockEntity {
         return tags.remove(tag);
     }
 
-    public boolean addTagDirect(String tag) {
-        return tags.add(tag);
-    }
-
-    public boolean removeTagDirect(String tag) {
-        return tags.remove(tag);
-    }
-
     public boolean hasTag(String tag) {
         return tags.contains(tag);
     }

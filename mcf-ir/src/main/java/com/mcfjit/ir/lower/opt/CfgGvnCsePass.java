@@ -92,11 +92,18 @@ public final class CfgGvnCsePass {
                     localDefCounts.merge(flb.elemLocal(), 1, Integer::sum);
                 } else if (inst instanceof LoweredInst.ForkLoopNext fln) {
                     localDefCounts.merge(fln.elemLocal(), 1, Integer::sum);
-                } else if (inst instanceof LoweredInst.StoreCommit sc && sc.sink() instanceof StateLoc.Local l) {
-                    localDefCounts.merge(l.id(), 1, Integer::sum);
                 }
             }
             blockEffs[b] = bAcc.build();
+        }
+
+        // Single-def original locals -> their unique defining SsaValue (used for dominator-scoped alias propagation)
+        Map<Integer, LocalSsaForm.SsaValue> singleDefLocalSsa = new HashMap<>();
+        for (LocalSsaForm.SsaValue sv : ssa.defSites().keySet()) {
+            if (sv.var() instanceof LocalSsaForm.SsaVar.LocalVar lv
+                    && localDefCounts.getOrDefault(lv.localId(), 0) == 1) {
+                singleDefLocalSsa.put(lv.localId(), sv);
+            }
         }
 
         // Mutable working copy of block instructions + localTypes
@@ -117,32 +124,39 @@ public final class CfgGvnCsePass {
 
         // Scoped dominator-tree pre-order walk (iterative to prevent StackOverflow on huge CFGs)
         Map<Object, ExprOccurrence> activeTable = new HashMap<>();
-        record WalkFrame(int blockId, List<Object> addedKeys, List<Integer> children, int childIdx) {}
+        Map<LocalSsaForm.SsaValue, LocalSsaForm.SsaValue> ssaAlias = new HashMap<>();
+        record WalkFrame(int blockId, List<Object> addedKeys, List<LocalSsaForm.SsaValue> addedAliases,
+                         List<Integer> children, int childIdx) {}
         Deque<WalkFrame> stack = new ArrayDeque<>();
 
         int cur = 0;
         if (cfg.isReachable(0)) {
             while (true) {
                 List<Object> addedKeys = new ArrayList<>();
+                List<LocalSsaForm.SsaValue> addedAliases = new ArrayList<>();
                 processBlock(cur, fn, pack, cfg, dom, ssa, instEffs, blockEffs, localDefCounts,
-                        mutableBlocks, localTypes, origMaxLocalId, nextLocalId, activeTable, addedKeys,
+                        singleDefLocalSsa, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
+                        activeTable, addedKeys, ssaAlias, addedAliases,
                         materializedLocals, insertions, eliminated);
 
                 List<Integer> kids = dom.children(cur);
-                stack.push(new WalkFrame(cur, addedKeys, kids, 0));
+                stack.push(new WalkFrame(cur, addedKeys, addedAliases, kids, 0));
 
                 boolean movedDown = false;
                 while (!stack.isEmpty()) {
                     WalkFrame top = stack.pop();
                     if (top.childIdx < top.children.size()) {
                         int nextChild = top.children.get(top.childIdx);
-                        stack.push(new WalkFrame(top.blockId, top.addedKeys, top.children, top.childIdx + 1));
+                        stack.push(new WalkFrame(top.blockId, top.addedKeys, top.addedAliases, top.children, top.childIdx + 1));
                         cur = nextChild;
                         movedDown = true;
                         break;
                     } else {
                         for (Object key : top.addedKeys) {
                             activeTable.remove(key);
+                        }
+                        for (LocalSsaForm.SsaValue aliasKey : top.addedAliases) {
+                            ssaAlias.remove(aliasKey);
                         }
                     }
                 }
@@ -190,12 +204,15 @@ public final class CfgGvnCsePass {
             EffectSummary[][] instEffs,
             EffectSummary[] blockEffs,
             Map<Integer, Integer> localDefCounts,
+            Map<Integer, LocalSsaForm.SsaValue> singleDefLocalSsa,
             List<List<LoweredInst>> mutableBlocks,
             Map<Integer, ValueType> localTypes,
             int origMaxLocalId,
             int[] nextLocalId,
             Map<Object, ExprOccurrence> activeTable,
             List<Object> addedKeys,
+            Map<LocalSsaForm.SsaValue, LocalSsaForm.SsaValue> ssaAlias,
+            List<LocalSsaForm.SsaValue> addedAliases,
             Map<MatSiteKey, StateLoc.Local> materializedLocals,
             Map<Long, List<PendingMaterialize>> insertions,
             int[] eliminated
@@ -212,9 +229,10 @@ public final class CfgGvnCsePass {
                 LoweredInst replaced = tryReplaceQueryIntrinsic(
                         ii, blockId, j, fn, pack, cfg, instEffs, blockEffs,
                         mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
-                        reads, activeTable, materializedLocals, insertions, eliminated);
+                        reads, activeTable, ssaAlias, materializedLocals, insertions, eliminated);
                 if (replaced != null) {
                     insts.set(j, replaced);
+                    recordLocalCopyAlias(replaced, blockId, j, ssa, reads, singleDefLocalSsa, origMaxLocalId, ssaAlias, addedAliases);
                     continue;
                 }
             }
@@ -237,7 +255,7 @@ public final class CfgGvnCsePass {
                     rewriteExprGvn(rootExpr, true, finalBoundLocalId, false, disallowEntityCountCse,
                             blockId, instIdx, inst.sourceLine(), intraEpoch,
                             fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
-                            reads, activeTable, addedKeys, materializedLocals, insertions, eliminated));
+                            reads, activeTable, addedKeys, ssaAlias, materializedLocals, insertions, eliminated));
             // Also apply any same-instruction materializations (in strict inner-before-outer topological order)
             List<PendingMaterialize> sameInstMats = insertions.get(siteKey(blockId, j));
             if (sameInstMats != null) {
@@ -258,7 +276,7 @@ public final class CfgGvnCsePass {
                     LoweredInst replaced = tryReplaceQueryIntrinsic(
                             rwii, blockId, j, fn, pack, cfg, instEffs, blockEffs,
                             mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
-                            reads, activeTable, materializedLocals, insertions, eliminated);
+                            reads, activeTable, ssaAlias, materializedLocals, insertions, eliminated);
                     if (replaced != null) {
                         rewritten = replaced;
                     }
@@ -270,7 +288,7 @@ public final class CfgGvnCsePass {
                         EffectSummary eff = EffectAnalyzer.analyzeExprStatic(synthetic, pack);
                         boolean readsNonSsa = readsNonSsaState(synthetic, fn, pack);
                         if (eff.isSideEffectFree() && (!readsNonSsa || intraEpoch[0] == 0)) {
-                            Object key = buildGvnKey(synthetic, fn, pack, reads, origMaxLocalId);
+                            Object key = buildGvnKey(synthetic, fn, pack, reads, origMaxLocalId, ssaAlias);
                             if (key != null && !activeTable.containsKey(key)) {
                                 activeTable.put(key, new ExprOccurrence(
                                         blockId, j, 0, synthetic, eff, readsNonSsa,
@@ -284,7 +302,63 @@ public final class CfgGvnCsePass {
             if (rewritten != inst) {
                 insts.set(j, rewritten);
             }
+            recordLocalCopyAlias(rewritten, blockId, j, ssa, reads, singleDefLocalSsa, origMaxLocalId, ssaAlias, addedAliases);
         }
+    }
+
+    private static void recordLocalCopyAlias(
+            LoweredInst inst,
+            int blockId,
+            int instIdx,
+            LocalSsaForm ssa,
+            Map<LocalSsaForm.SsaVar, LocalSsaForm.SsaValue> reads,
+            Map<Integer, LocalSsaForm.SsaValue> singleDefLocalSsa,
+            int origMaxLocalId,
+            Map<LocalSsaForm.SsaValue, LocalSsaForm.SsaValue> ssaAlias,
+            List<LocalSsaForm.SsaValue> addedAliases
+    ) {
+        if (!(inst instanceof LoweredInst.WriteStateInst ws)
+                || !(ws.target() instanceof StateLoc.Local dst)
+                || !(ws.value() instanceof Expr.Load ld)
+                || !(ld.loc() instanceof StateLoc.Local src)) {
+            return;
+        }
+        LocalSsaForm.SsaValue dstSsa = null;
+        for (LocalSsaForm.SsaValue dv : ssa.defsAt(blockId, instIdx)) {
+            if (dv.var() instanceof LocalSsaForm.SsaVar.LocalVar lv && lv.localId() == dst.id()) {
+                dstSsa = dv;
+                break;
+            }
+        }
+        if (dstSsa == null) return;
+        LocalSsaForm.SsaValue srcSsa = reads.get(new LocalSsaForm.SsaVar.LocalVar(src.id(), src.type()));
+        if (srcSsa == null) {
+            if (src.id() > origMaxLocalId) {
+                srcSsa = new LocalSsaForm.SsaValue(new LocalSsaForm.SsaVar.LocalVar(src.id(), src.type()), 1);
+            } else {
+                srcSsa = singleDefLocalSsa.get(src.id());
+            }
+        }
+        if (srcSsa == null) return;
+        LocalSsaForm.SsaValue canon = canonicalizeSsa(srcSsa, ssaAlias);
+        if (canon != null && !canon.equals(dstSsa) && !ssaAlias.containsKey(dstSsa)) {
+            ssaAlias.put(dstSsa, canon);
+            addedAliases.add(dstSsa);
+        }
+    }
+
+    private static LocalSsaForm.SsaValue canonicalizeSsa(
+            LocalSsaForm.SsaValue sv,
+            Map<LocalSsaForm.SsaValue, LocalSsaForm.SsaValue> ssaAlias
+    ) {
+        if (sv == null || ssaAlias.isEmpty()) return sv;
+        LocalSsaForm.SsaValue cur = sv;
+        for (int guard = 0; guard < 32; guard++) {
+            LocalSsaForm.SsaValue next = ssaAlias.get(cur);
+            if (next == null || next.equals(cur)) break;
+            cur = next;
+        }
+        return cur;
     }
 
     private static boolean isCseableQueryIntrinsic(LoweredInst.IntrinsicInst ii) {
@@ -312,6 +386,7 @@ public final class CfgGvnCsePass {
             int[] nextLocalId,
             Map<LocalSsaForm.SsaVar, LocalSsaForm.SsaValue> reads,
             Map<Object, ExprOccurrence> activeTable,
+            Map<LocalSsaForm.SsaValue, LocalSsaForm.SsaValue> ssaAlias,
             Map<MatSiteKey, StateLoc.Local> materializedLocals,
             Map<Long, List<PendingMaterialize>> insertions,
             int[] eliminated
@@ -324,7 +399,7 @@ public final class CfgGvnCsePass {
         if (!eff.isSideEffectFree()) {
             return null;
         }
-        Object key = buildGvnKey(synthetic, fn, pack, reads, origMaxLocalId);
+        Object key = buildGvnKey(synthetic, fn, pack, reads, origMaxLocalId, ssaAlias);
         if (key == null) {
             return null;
         }
@@ -370,6 +445,7 @@ public final class CfgGvnCsePass {
             Map<LocalSsaForm.SsaVar, LocalSsaForm.SsaValue> reads,
             Map<Object, ExprOccurrence> activeTable,
             List<Object> addedKeys,
+            Map<LocalSsaForm.SsaValue, LocalSsaForm.SsaValue> ssaAlias,
             Map<MatSiteKey, StateLoc.Local> materializedLocals,
             Map<Long, List<PendingMaterialize>> insertions,
             int[] eliminated
@@ -384,7 +460,7 @@ public final class CfgGvnCsePass {
         if (canCseThis) {
             EffectSummary eff = EffectAnalyzer.analyzeExprStatic(expr, pack);
             if (eff.isSideEffectFree() && !OpRegistry.containsImpureRng(expr)) {
-                Object key = buildGvnKey(expr, fn, pack, reads, origMaxLocalId);
+                Object key = buildGvnKey(expr, fn, pack, reads, origMaxLocalId, ssaAlias);
                 if (key != null) {
                     boolean readsNonSsa = readsNonSsaState(expr, fn, pack);
                     boolean blockedByIntraSideEffect = readsNonSsa && intraEpoch[0] > 0;
@@ -408,11 +484,11 @@ public final class CfgGvnCsePass {
                     Expr mapped = mapChildrenGvn(expr, inConditionalRhs, disallowEntityCountCse,
                             blockId, instIdx, sourceLine, intraEpoch,
                             fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
-                            reads, activeTable, addedKeys, materializedLocals, insertions, eliminated);
+                            reads, activeTable, addedKeys, ssaAlias, materializedLocals, insertions, eliminated);
                     // NEVER record subexpressions from conditionally-evaluated short-circuit AND/OR RHS into activeTable,
                     // and NEVER record readsNonSsa expressions after an intra-instruction side effect (would hoist read above it)!
                     if (!inConditionalRhs && !blockedByIntraSideEffect && (!readsNonSsa || intraEpoch[0] == 0)) {
-                        Object mappedKey = mapped == expr ? key : buildGvnKey(mapped, fn, pack, reads, origMaxLocalId);
+                        Object mappedKey = mapped == expr ? key : buildGvnKey(mapped, fn, pack, reads, origMaxLocalId, ssaAlias);
                         if (mappedKey != null && !activeTable.containsKey(mappedKey)) {
                             int existingId = isRootOfWriteState ? boundLocalId : -1;
                             activeTable.put(mappedKey, new ExprOccurrence(
@@ -428,7 +504,7 @@ public final class CfgGvnCsePass {
         Expr mapped = mapChildrenGvn(expr, inConditionalRhs, disallowEntityCountCse,
                 blockId, instIdx, sourceLine, intraEpoch,
                 fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
-                reads, activeTable, addedKeys, materializedLocals, insertions, eliminated);
+                reads, activeTable, addedKeys, ssaAlias, materializedLocals, insertions, eliminated);
         if (hasOwnSideEffect(expr, pack)) {
             intraEpoch[0]++;
         }
@@ -455,6 +531,7 @@ public final class CfgGvnCsePass {
             Map<LocalSsaForm.SsaVar, LocalSsaForm.SsaValue> reads,
             Map<Object, ExprOccurrence> activeTable,
             List<Object> addedKeys,
+            Map<LocalSsaForm.SsaValue, LocalSsaForm.SsaValue> ssaAlias,
             Map<MatSiteKey, StateLoc.Local> materializedLocals,
             Map<Long, List<PendingMaterialize>> insertions,
             int[] eliminated
@@ -463,18 +540,18 @@ public final class CfgGvnCsePass {
             Expr nl = rewriteExprGvn(b.lhs(), false, -1, inConditionalRhs, disallowEntityCountCse,
                     blockId, instIdx, sourceLine, intraEpoch,
                     fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
-                    reads, activeTable, addedKeys, materializedLocals, insertions, eliminated);
+                    reads, activeTable, addedKeys, ssaAlias, materializedLocals, insertions, eliminated);
             Expr nr = rewriteExprGvn(b.rhs(), false, -1, true, disallowEntityCountCse,
                     blockId, instIdx, sourceLine, intraEpoch,
                     fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
-                    reads, activeTable, addedKeys, materializedLocals, insertions, eliminated);
+                    reads, activeTable, addedKeys, ssaAlias, materializedLocals, insertions, eliminated);
             return (nl == b.lhs() && nr == b.rhs()) ? b : new Expr.Binary(b.op(), nl, nr, b.type());
         }
         return expr.mapChildren(child -> rewriteExprGvn(
                 child, false, -1, inConditionalRhs, disallowEntityCountCse,
                 blockId, instIdx, sourceLine, intraEpoch,
                 fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
-                reads, activeTable, addedKeys, materializedLocals, insertions, eliminated));
+                reads, activeTable, addedKeys, ssaAlias, materializedLocals, insertions, eliminated));
     }
 
     private static StateLoc.Local materializeOrGetLocal(
@@ -682,7 +759,7 @@ public final class CfgGvnCsePass {
         if (expr == null) return false;
         return switch (expr) {
             case Expr.Query q -> {
-                if (q.desc().equals(OpRegistry.ENTITY_COUNT) || q.desc().equals(OpRegistry.SELECTOR_COUNT_DYN)) yield true;
+                if (q.desc().equals(OpRegistry.ENTITY_COUNT)) yield true;
                 for (Expr a : q.args()) if (containsEntityCount(a)) yield true;
                 yield false;
             }
@@ -817,22 +894,23 @@ public final class CfgGvnCsePass {
             LoweredFunction fn,
             IrPack pack,
             Map<LocalSsaForm.SsaVar, LocalSsaForm.SsaValue> reads,
-            int origMaxLocalId
+            int origMaxLocalId,
+            Map<LocalSsaForm.SsaValue, LocalSsaForm.SsaValue> ssaAlias
     ) {
         if (expr == null) return null;
         return switch (expr) {
-            case Expr.Const c -> buildConstGvnKey(c, fn, pack, reads, origMaxLocalId);
+            case Expr.Const c -> buildConstGvnKey(c, fn, pack, reads, origMaxLocalId, ssaAlias);
             case Expr.MacroArg ma -> ma;
             case Expr.Load ld -> {
                 LocalSsaForm.SsaVar v = LocalSsaForm.varForStateLoc(ld.loc(), fn);
                 if (v != null) {
                     LocalSsaForm.SsaValue sv = reads.get(v);
                     if (sv == null && v instanceof LocalSsaForm.SsaVar.LocalVar lv && lv.localId() > origMaxLocalId) {
-                        yield new LocalSsaForm.SsaValue(v, 1);
+                        sv = new LocalSsaForm.SsaValue(v, 1);
                     }
-                    yield sv;
+                    yield canonicalizeSsa(sv, ssaAlias);
                 }
-                yield keyWithEntitySsa("LOAD", ld.loc(), ld.type(), reads);
+                yield keyWithEntitySsa("LOAD", ld.loc(), ld.type(), reads, ssaAlias);
             }
             case Expr.HasState hs -> {
                 LocalSsaForm.SsaVar v = LocalSsaForm.varForStateLoc(hs.loc(), fn);
@@ -841,17 +919,18 @@ public final class CfgGvnCsePass {
                     if (sv == null && v instanceof LocalSsaForm.SsaVar.LocalVar lv && lv.localId() > origMaxLocalId) {
                         sv = new LocalSsaForm.SsaValue(v, 1);
                     }
+                    sv = canonicalizeSsa(sv, ssaAlias);
                     yield sv == null ? null : List.of("HAS", sv);
                 }
-                yield keyWithEntitySsa("HAS", hs.loc(), ValueType.BOOL, reads);
+                yield keyWithEntitySsa("HAS", hs.loc(), ValueType.BOOL, reads, ssaAlias);
             }
             case Expr.Unary u -> {
-                Object ok = buildGvnKey(u.operand(), fn, pack, reads, origMaxLocalId);
+                Object ok = buildGvnKey(u.operand(), fn, pack, reads, origMaxLocalId, ssaAlias);
                 yield ok == null ? null : List.of("UN", u.op(), ok, u.factor(), u.type());
             }
             case Expr.Binary b -> {
-                Object lk = buildGvnKey(b.lhs(), fn, pack, reads, origMaxLocalId);
-                Object rk = buildGvnKey(b.rhs(), fn, pack, reads, origMaxLocalId);
+                Object lk = buildGvnKey(b.lhs(), fn, pack, reads, origMaxLocalId, ssaAlias);
+                Object rk = buildGvnKey(b.rhs(), fn, pack, reads, origMaxLocalId, ssaAlias);
                 if (lk == null || rk == null) yield null;
                 if (b.op().isCommutative() && Integer.compare(lk.hashCode(), rk.hashCode()) > 0) {
                     Object tmp = lk; lk = rk; rk = tmp;
@@ -859,22 +938,22 @@ public final class CfgGvnCsePass {
                 yield List.of("BIN", b.op(), lk, rk, b.type());
             }
             case Expr.InRange ir -> {
-                Object vk = buildGvnKey(ir.value(), fn, pack, reads, origMaxLocalId);
+                Object vk = buildGvnKey(ir.value(), fn, pack, reads, origMaxLocalId, ssaAlias);
                 yield vk == null ? null : List.of("RNG", vk, ir.range());
             }
             case Expr.LocalDir ld -> {
-                Object ky = buildGvnKey(ld.yaw(), fn, pack, reads, origMaxLocalId);
-                Object kp = buildGvnKey(ld.pitch(), fn, pack, reads, origMaxLocalId);
-                Object kx = buildGvnKey(ld.lx(), fn, pack, reads, origMaxLocalId);
-                Object kly = buildGvnKey(ld.ly(), fn, pack, reads, origMaxLocalId);
-                Object kz = buildGvnKey(ld.lz(), fn, pack, reads, origMaxLocalId);
+                Object ky = buildGvnKey(ld.yaw(), fn, pack, reads, origMaxLocalId, ssaAlias);
+                Object kp = buildGvnKey(ld.pitch(), fn, pack, reads, origMaxLocalId, ssaAlias);
+                Object kx = buildGvnKey(ld.lx(), fn, pack, reads, origMaxLocalId, ssaAlias);
+                Object kly = buildGvnKey(ld.ly(), fn, pack, reads, origMaxLocalId, ssaAlias);
+                Object kz = buildGvnKey(ld.lz(), fn, pack, reads, origMaxLocalId, ssaAlias);
                 if (ky == null || kp == null || kx == null || kly == null || kz == null) yield null;
                 yield List.of("LDIR", ld.axis(), ky, kp, kx, kly, kz);
             }
             case Expr.Vec3 v -> {
-                Object kx = buildGvnKey(v.x(), fn, pack, reads, origMaxLocalId);
-                Object ky = buildGvnKey(v.y(), fn, pack, reads, origMaxLocalId);
-                Object kz = buildGvnKey(v.z(), fn, pack, reads, origMaxLocalId);
+                Object kx = buildGvnKey(v.x(), fn, pack, reads, origMaxLocalId, ssaAlias);
+                Object ky = buildGvnKey(v.y(), fn, pack, reads, origMaxLocalId, ssaAlias);
+                Object kz = buildGvnKey(v.z(), fn, pack, reads, origMaxLocalId, ssaAlias);
                 if (kx == null || ky == null || kz == null) yield null;
                 yield List.of("VEC3", kx, ky, kz);
             }
@@ -896,7 +975,7 @@ public final class CfgGvnCsePass {
                     }
                 }
                 for (Expr a : q.args()) {
-                    Object ak = buildGvnKey(a, fn, pack, reads, origMaxLocalId);
+                    Object ak = buildGvnKey(a, fn, pack, reads, origMaxLocalId, ssaAlias);
                     if (ak == null) yield null;
                     parts.add(ak);
                 }
@@ -910,15 +989,16 @@ public final class CfgGvnCsePass {
             LoweredFunction fn,
             IrPack pack,
             Map<LocalSsaForm.SsaVar, LocalSsaForm.SsaValue> reads,
-            int origMaxLocalId
+            int origMaxLocalId,
+            Map<LocalSsaForm.SsaValue, LocalSsaForm.SsaValue> ssaAlias
     ) {
         Object val = c.value();
         if (val instanceof EntityRef.EntityLocal el) {
-            LocalSsaForm.SsaValue sv = lookupLocalSsa(el.localIndex(), ValueType.ENTITY, reads, origMaxLocalId);
+            LocalSsaForm.SsaValue sv = lookupLocalSsa(el.localIndex(), ValueType.ENTITY, reads, origMaxLocalId, ssaAlias);
             return sv == null ? null : List.of("CONST_EL", c, sv);
         }
         if (val instanceof Expr embedded) {
-            Object ek = buildGvnKey(embedded, fn, pack, reads, origMaxLocalId);
+            Object ek = buildGvnKey(embedded, fn, pack, reads, origMaxLocalId, ssaAlias);
             return ek == null ? null : List.of("CONST_EXPR", ek);
         }
         if (val instanceof NbtValueExpr nbt) {
@@ -940,12 +1020,12 @@ public final class CfgGvnCsePass {
             IrTraversal.forEachNbtExpr(nbt, node -> {
                 if (unkeyable[0]) return;
                 if (node instanceof NbtValueExpr.FromEntity fe && fe.target() instanceof EntityRef.EntityLocal el) {
-                    LocalSsaForm.SsaValue sv = lookupLocalSsa(el.localIndex(), ValueType.ENTITY, reads, origMaxLocalId);
+                    LocalSsaForm.SsaValue sv = lookupLocalSsa(el.localIndex(), ValueType.ENTITY, reads, origMaxLocalId, ssaAlias);
                     if (sv == null) unkeyable[0] = true;
                     else parts.add(sv);
                 } else if (node instanceof NbtValueExpr.StringSlice ss) {
-                    Object sk = buildGvnKey(ss.start(), fn, pack, reads, origMaxLocalId);
-                    Object ek = buildGvnKey(ss.end(), fn, pack, reads, origMaxLocalId);
+                    Object sk = buildGvnKey(ss.start(), fn, pack, reads, origMaxLocalId, ssaAlias);
+                    Object ek = buildGvnKey(ss.end(), fn, pack, reads, origMaxLocalId, ssaAlias);
                     if (sk == null || ek == null) unkeyable[0] = true;
                     else {
                         parts.add(sk);
@@ -962,21 +1042,23 @@ public final class CfgGvnCsePass {
             int localId,
             ValueType type,
             Map<LocalSsaForm.SsaVar, LocalSsaForm.SsaValue> reads,
-            int origMaxLocalId
+            int origMaxLocalId,
+            Map<LocalSsaForm.SsaValue, LocalSsaForm.SsaValue> ssaAlias
     ) {
         LocalSsaForm.SsaVar.LocalVar lv = new LocalSsaForm.SsaVar.LocalVar(localId, type);
         LocalSsaForm.SsaValue sv = reads.get(lv);
         if (sv == null && localId > origMaxLocalId) {
-            return new LocalSsaForm.SsaValue(lv, 1);
+            sv = new LocalSsaForm.SsaValue(lv, 1);
         }
-        return sv;
+        return canonicalizeSsa(sv, ssaAlias);
     }
 
     private static Object keyWithEntitySsa(
             String tag,
             StateLoc loc,
             ValueType type,
-            Map<LocalSsaForm.SsaVar, LocalSsaForm.SsaValue> reads
+            Map<LocalSsaForm.SsaVar, LocalSsaForm.SsaValue> reads,
+            Map<LocalSsaForm.SsaValue, LocalSsaForm.SsaValue> ssaAlias
     ) {
         List<Object> parts = new ArrayList<>(4);
         parts.add(tag);
@@ -995,7 +1077,8 @@ public final class CfgGvnCsePass {
         boolean[] missingLocal = new boolean[1];
         IrTraversal.forEachEntityRef(loc, ref -> {
             if (ref instanceof EntityRef.EntityLocal el) {
-                LocalSsaForm.SsaValue sv = reads.get(new LocalSsaForm.SsaVar.LocalVar(el.localIndex(), ValueType.ENTITY));
+                LocalSsaForm.SsaValue sv = canonicalizeSsa(
+                        reads.get(new LocalSsaForm.SsaVar.LocalVar(el.localIndex(), ValueType.ENTITY)), ssaAlias);
                 if (sv == null) missingLocal[0] = true;
                 else parts.add(sv);
             }

@@ -828,17 +828,11 @@ public final class EffectAnalyzer {
             case NbtValueExpr.MacroTemplateCompound c -> {
                 EffectSummary acc = EffectSummary.PURE;
                 for (NbtValueExpr v : c.entries().values()) acc = acc.merge(analyzeNbtExpr(v, pack));
-                for (NbtValueExpr.DynamicEntry de : c.dynamicEntries()) acc = acc.merge(analyzeNbtExpr(de.value(), pack));
                 yield acc;
             }
             case NbtValueExpr.MacroTemplateList l -> {
                 EffectSummary acc = EffectSummary.PURE;
                 for (NbtValueExpr v : l.elements()) acc = acc.merge(analyzeNbtExpr(v, pack));
-                yield acc;
-            }
-            case NbtValueExpr.MacroTemplateTypedArray ta -> {
-                EffectSummary acc = EffectSummary.PURE;
-                for (NbtValueExpr v : ta.elements()) acc = acc.merge(analyzeNbtExpr(v, pack));
                 yield acc;
             }
         };
@@ -849,7 +843,7 @@ public final class EffectAnalyzer {
      * / {@link ScoreHolder.MacroHolder}), which may expand at runtime to an arbitrary selector (e.g.
      * {@code @e[predicate=...,scores=...,sort=random]}).
      */
-    private static final EffectSummary MACRO_SELECTOR_READ_EFFECT = new EffectSummary(
+    public static final EffectSummary MACRO_SELECTOR_READ_EFFECT = new EffectSummary(
             StateLoc.CTX_ALL_MASK, 0,
             ScoreEffect.READ_ALL,
             StorageEffect.READ_ALL,

@@ -442,7 +442,7 @@ public final class FusedMacroRuntimeHelper {
                 if (eg.onlyNeedsCheckIfReachesEof()) {
                     return true;
                 }
-                if (!atEof || span.indexOf(' ') >= 0 || suffix.indexOf(' ') >= 0) {
+                if (span.indexOf(' ') >= 0 || suffix.indexOf(' ') >= 0) {
                     return true;
                 }
             }
@@ -780,8 +780,13 @@ public final class FusedMacroRuntimeHelper {
         return s;
     }
 
-    /** Mode-1 zero-stringify validator for unquoted selector tag/name values ({@code [0-9A-Za-z_.+-]*}, empty allowed). */
-    public static String extractSelectorTagHole(Object raw, McArgUnpacker unpacker) {
+    /**
+     * Zero-allocation 15ns Mode-1 fast path for {@code ENTITY_TARGET_TEXT} holes: directly validates
+     * strict 36-char UUIDs (when {@code allowUuid}) and plain 1..16-char {@code [A-Za-z0-9_]} player
+     * names without allocating {@link IsolatedSpanTrackedInput} or touching {@link LocalSpanSpec.LocalHoleCache}.
+     * Returns {@code null} (clean deopt) for selectors ({@code @...}), quoted names, spaces, or invalid inputs.
+     */
+    public static String extractEntityTargetTextUnboxed(Object raw, boolean allowUuid, McArgUnpacker unpacker) {
         if (raw == null) {
             return null;
         }
@@ -789,13 +794,76 @@ public final class FusedMacroRuntimeHelper {
         if (s == null && unwrapNumber(raw, unpacker) != null) {
             s = stringify(raw, unpacker);
         }
-        if (s == null) {
+        return isDirectFastEntityTarget(s, allowUuid) ? s : null;
+    }
+
+    /**
+     * Zero-allocation 15ns Mode-1 fast path for {@code SCORE_HOLDER_TEXT} holes: directly validates
+     * non-selector, non-wildcard, whitespace-free fake-player/player/UUID score holders (e.g.
+     * {@code #global}, {@code $temp}, {@code Steve}, bone UUIDs) without touching {@link LocalSpanSpec.LocalHoleCache}.
+     */
+    public static String extractScoreHolderTextUnboxed(Object raw, McArgUnpacker unpacker) {
+        if (raw == null) {
             return null;
         }
-        if (!s.isEmpty() && !isCleanBrigadierUnquotedWord(s)) {
-            return null;
+        String s = unwrapString(raw, unpacker);
+        if (s == null && unwrapNumber(raw, unpacker) != null) {
+            s = stringify(raw, unpacker);
         }
-        return s;
+        return isDirectFastScoreHolder(s) ? s : null;
+    }
+
+    /** Returns {@code true} iff {@code s} is a strict canonical 36-char hex UUID ({@code 8-4-4-4-12}). */
+    public static boolean isStrictUuidString(String s) {
+        if (s == null || s.length() != 36) {
+            return false;
+        }
+        if (s.charAt(8) != '-' || s.charAt(13) != '-' || s.charAt(18) != '-' || s.charAt(23) != '-') {
+            return false;
+        }
+        for (int i = 0; i < 36; i++) {
+            if (i == 8 || i == 13 || i == 18 || i == 23) continue;
+            char c = s.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Returns {@code true} iff {@code s} is a plain 1..16-char {@code [A-Za-z0-9_]} Minecraft username. */
+    public static boolean isPlainPlayerName(String s) {
+        if (s == null) return false;
+        int len = s.length();
+        if (len < 1 || len > 16) return false;
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Returns {@code true} iff {@code s} is eligible for zero-alloc {@code ENTITY_TARGET_TEXT} direct unbox. */
+    public static boolean isDirectFastEntityTarget(String s, boolean allowUuid) {
+        if (s == null || s.isEmpty()) return false;
+        if (allowUuid && s.length() == 36) {
+            return isStrictUuidString(s);
+        }
+        return isPlainPlayerName(s);
+    }
+
+    /** Returns {@code true} iff {@code s} is eligible for zero-alloc {@code SCORE_HOLDER_TEXT} direct unbox. */
+    public static boolean isDirectFastScoreHolder(String s) {
+        if (s == null || s.isEmpty()) return false;
+        char c0 = s.charAt(0);
+        if (c0 == '@') return false;
+        if (s.length() == 1 && c0 == '*') return false;
+        for (int i = 0, n = s.length(); i < n; i++) {
+            if (s.charAt(i) <= ' ') return false;
+        }
+        return true;
     }
 
     /** Post-hole Phase-1 order check for boxed {@link SpineGuardSpec.RangeOrderGuard}. */
@@ -1074,7 +1142,7 @@ public final class FusedMacroRuntimeHelper {
             if (cacheArr != null) {
                 LocalSpanSpec.LocalHoleCache cached = cacheArr[cacheIdx];
                 if (cached != null && v0.equals(cached.singleVarKey)) {
-                    Object safe = unpacker != null ? unpacker.safeCachedArgValue(cached.value) : cached.value;
+                    Object safe = safeCacheCopy(cached.value, unpacker);
                     if (safe != null) {
                         LOCAL_HOLE_CACHE_HITS.increment();
                         return safe;
@@ -1111,7 +1179,7 @@ public final class FusedMacroRuntimeHelper {
             if (cacheArr != null) {
                 LocalSpanSpec.LocalHoleCache cached = cacheArr[cacheIdx];
                 if (cached != null && cached.multiVarKeys != null && Arrays.equals(vals, cached.multiVarKeys)) {
-                    Object safe = unpacker != null ? unpacker.safeCachedArgValue(cached.value) : cached.value;
+                    Object safe = safeCacheCopy(cached.value, unpacker);
                     if (safe != null) {
                         LOCAL_HOLE_CACHE_HITS.increment();
                         return safe;
@@ -1158,9 +1226,9 @@ public final class FusedMacroRuntimeHelper {
 
         Object outVal = convertParsedHoleValue(hole, rawParsed, spanText, unpacker);
         if (outVal != null && cacheArr != null) {
-            // Store pristine outVal untouched in cache and hand caller safeCachedArgValue(outVal)
-            // so downstream mutations to mutable MC Tags NEVER corrupt cached entries!
-            Object safeOut = unpacker != null ? unpacker.safeCachedArgValue(outVal) : outVal;
+            // Store pristine outVal untouched in cache and hand caller safeCacheCopy(outVal, unpacker)
+            // so downstream mutations to mutable MC Tags / NbtValues NEVER corrupt cached entries!
+            Object safeOut = safeCacheCopy(outVal, unpacker);
             if (safeOut != null) {
                 cacheArr[cacheIdx] = (k == 1)
                         ? new LocalSpanSpec.LocalHoleCache(singleKey, outVal)
@@ -1169,6 +1237,14 @@ public final class FusedMacroRuntimeHelper {
             }
         }
         return outVal;
+    }
+
+    private static Object safeCacheCopy(Object val, McArgUnpacker unpacker) {
+        if (val == null) return null;
+        if (unpacker != null) {
+            return unpacker.safeCachedArgValue(val);
+        }
+        return (val instanceof NbtValue nv) ? nv.deepCopy() : val;
     }
 
     private static Object convertParsedHoleValue(
@@ -1184,7 +1260,7 @@ public final class FusedMacroRuntimeHelper {
             case FLOAT -> (rawParsed instanceof Float f) ? f : null;
             case BOOL -> (rawParsed instanceof Boolean b) ? b : null;
             case SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
-                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY, SELECTOR_TAG -> (rawParsed instanceof String s) ? s : null;
+                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY -> (rawParsed instanceof String s) ? s : null;
             case COORD_AXIS -> {
                 if (!(rawParsed instanceof CoordsPackratGrammar.SingleCoord sc)) yield null;
                 if (sc.relative() != hole.expectedRelative() || sc.local() != hole.expectedLocal()) yield null;
@@ -1243,6 +1319,20 @@ public final class FusedMacroRuntimeHelper {
             int[] varToCallerSlot,
             McArgUnpacker unpacker
     ) {
+        return expandTemplate(editBuilder, rawMacroArgs, varToCallerSlot, null, unpacker);
+    }
+
+    /**
+     * Same as {@link #expandTemplate(TemplateEditBuilder, Object[], int[], McArgUnpacker)},
+     * additionally reusing {@code state.scratchStringBuilder(...)} to avoid per-call buffer allocation.
+     */
+    public static TemplateEditBuilder.ExpansionResult expandTemplate(
+            TemplateEditBuilder editBuilder,
+            Object[] rawMacroArgs,
+            int[] varToCallerSlot,
+            IncrementalParseState state,
+            McArgUnpacker unpacker
+    ) {
         if (rawMacroArgs == null) {
             return null;
         }
@@ -1264,7 +1354,8 @@ public final class FusedMacroRuntimeHelper {
         int[] varStarts = new int[k];
         int[] varEnds = new int[k];
         int[] segStarts = new int[k + 1];
-        StringBuilder sb = new StringBuilder(template.rawTemplate().length() + 16);
+        int estCap = template.rawTemplate().length() + 16;
+        StringBuilder sb = state != null ? state.scratchStringBuilder(estCap) : new StringBuilder(estCap);
         int cursor = 0;
         for (int i = 0; i < k; i++) {
             int slot = varToCallerSlot[i];
@@ -1346,7 +1437,7 @@ public final class FusedMacroRuntimeHelper {
             case FLOAT -> (rawParsed instanceof Float f) ? f : null;
             case BOOL -> (rawParsed instanceof Boolean b) ? b : null;
             case SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
-                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY, SELECTOR_TAG -> (rawParsed instanceof String s) ? s : null;
+                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY -> (rawParsed instanceof String s) ? s : null;
             case COORD_AXIS -> {
                 if (!(rawParsed instanceof CoordsPackratGrammar.SingleCoord sc)) yield null;
                 if (sc.relative() != hole.expectedRelative() || sc.local() != hole.expectedLocal()) yield null;
