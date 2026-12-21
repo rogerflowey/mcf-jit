@@ -8,14 +8,13 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Standard {@link IMixinConfigPlugin} gating MC-version-specific mixins cleanly by
- * runtime class resource presence (without early classloading or brittle JSON line-filtering).
+ * Standard {@link IMixinConfigPlugin} gating MC-version-specific mixins cleanly via
+ * Stonecutter compile-time version flag plus unobfuscated mod mixin class resource checks
+ * (never probing Mojmap {@code net/minecraft/...} paths that do not exist under Intermediary
+ * in production JARs).
  * <p>
- * Gates {@code MixinPlayerFilterGuard} strictly on MC {@code < 1.21.6} (where
- * {@code net/minecraft/world/level/storage/ValueOutput.class} is absent and
- * {@code MixinPlayerFilterGuard.class} is packaged from {@code src/pre1216}) and
- * {@code MixinPlayerValueOutputFilterGuard} strictly on MC {@code >= 1.21.6} (where
- * {@code ValueOutput.class} is present).
+ * Gates {@code MixinPlayerFilterGuard} strictly on MC {@code < 1.21.6} and
+ * {@code MixinPlayerValueOutputFilterGuard} strictly on MC {@code >= 1.21.6}.
  */
 public final class DatapackTurboMixinPlugin implements IMixinConfigPlugin {
 
@@ -24,16 +23,19 @@ public final class DatapackTurboMixinPlugin implements IMixinConfigPlugin {
     private static final String PRE_1216_FULL_NAME = MIXIN_PREFIX + PRE_1216_SIMPLE_NAME;
     private static final String POST_1216_SIMPLE_NAME = "MixinPlayerValueOutputFilterGuard";
     private static final String POST_1216_FULL_NAME = MIXIN_PREFIX + POST_1216_SIMPLE_NAME;
-    private static final String VALUE_OUTPUT_RESOURCE = "net/minecraft/world/level/storage/ValueOutput.class";
+    //? if >=1.21.6 {
+    private static final boolean COMPILED_POST_1216 = true;
+    //? } else {
+    //private static final boolean COMPILED_POST_1216 = false;
+    //? }
 
     private boolean isPre1216;
     private boolean isPost1216;
 
     @Override
     public void onLoad(String mixinPackage) {
-        boolean hasValueOutput = hasResource(VALUE_OUTPUT_RESOURCE);
-        this.isPre1216 = !hasValueOutput && hasClassResource(PRE_1216_FULL_NAME);
-        this.isPost1216 = hasValueOutput && hasClassResource(POST_1216_FULL_NAME);
+        this.isPre1216 = !COMPILED_POST_1216 && hasClassResource(PRE_1216_FULL_NAME);
+        this.isPost1216 = COMPILED_POST_1216 && hasClassResource(POST_1216_FULL_NAME);
     }
 
     @Override

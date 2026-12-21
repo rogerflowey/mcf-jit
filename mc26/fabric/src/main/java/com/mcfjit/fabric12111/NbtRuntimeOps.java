@@ -852,10 +852,11 @@ public final class NbtRuntimeOps {
         if (segs.size() == 1) {
             return switch (k0) {
                 case "Pos" -> {
+                    Entity veh = e.getVehicle();
                     ListTag lt = new ListTag();
-                    lt.add(DoubleTag.valueOf(e.getX()));
+                    lt.add(DoubleTag.valueOf(veh != null ? veh.getX() : e.getX()));
                     lt.add(DoubleTag.valueOf(e.getY()));
-                    lt.add(DoubleTag.valueOf(e.getZ()));
+                    lt.add(DoubleTag.valueOf(veh != null ? veh.getZ() : e.getZ()));
                     yield lt;
                 }
                 case "Motion" -> {
@@ -902,10 +903,11 @@ public final class NbtRuntimeOps {
             int i = idx.index();
             if ("Pos".equals(k0)) {
                 int p = i < 0 ? 3 + i : i;
+                Entity veh = e.getVehicle();
                 return switch (p) {
-                    case 0 -> DoubleTag.valueOf(e.getX());
+                    case 0 -> DoubleTag.valueOf(veh != null ? veh.getX() : e.getX());
                     case 1 -> DoubleTag.valueOf(e.getY());
-                    case 2 -> DoubleTag.valueOf(e.getZ());
+                    case 2 -> DoubleTag.valueOf(veh != null ? veh.getZ() : e.getZ());
                     default -> null;
                 };
             }

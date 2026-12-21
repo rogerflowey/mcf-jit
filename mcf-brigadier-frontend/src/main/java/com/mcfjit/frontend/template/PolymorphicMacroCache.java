@@ -5,6 +5,7 @@ import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.context.ContextChain;
 import com.mojang.brigadier.tree.RootCommandNode;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -36,12 +37,17 @@ public final class PolymorphicMacroCache<S> {
 
     private static final AtomicLongFieldUpdater<PolymorphicMacroCache> FAST_HITS_UPDATER =
             AtomicLongFieldUpdater.newUpdater(PolymorphicMacroCache.class, "fastHits");
+    private static final Object NULL_SOURCE_PERM_KEY = new Object();
 
     private final RootCommandNode<S> root;
     private final StringTemplateParser.ParsedTemplate baseTemplate;
     private final List<String> structuralVariables;
     /** Non-null when {@code structuralVariables.size() == 1}, enabling lock-free zero-alloc hit probes. */
     private final String singleStructuralVar;
+    /** True if any literal segment preceding a structural variable ends with {@code '$'}. */
+    private final boolean hasPrecedingDollar;
+    /** Expected number of macro variable occurrences remaining after substituting all structural variables. */
+    private final int expectedRemainingVarOccurrences;
     private final TemplateCommandParser parser;
     private final int maxEntries;
 
@@ -98,6 +104,23 @@ public final class PolymorphicMacroCache<S> {
             throw new IllegalArgumentException("structuralVariables must not be empty");
         }
         this.singleStructuralVar = this.structuralVariables.size() == 1 ? this.structuralVariables.get(0) : null;
+        boolean precedingDollar = false;
+        int remainingVars = 0;
+        List<String> baseVars = this.baseTemplate.variables();
+        List<String> baseSegs = this.baseTemplate.segments();
+        for (int i = 0; i < baseVars.size(); i++) {
+            String varName = baseVars.get(i);
+            if (this.structuralVariables.contains(varName)) {
+                String segBefore = baseSegs.get(i);
+                if (!segBefore.isEmpty() && segBefore.charAt(segBefore.length() - 1) == '$') {
+                    precedingDollar = true;
+                }
+            } else {
+                remainingVars++;
+            }
+        }
+        this.hasPrecedingDollar = precedingDollar;
+        this.expectedRemainingVarOccurrences = remainingVars;
         this.parser = Objects.requireNonNull(parser, "parser");
         if (maxEntries < 1) {
             throw new IllegalArgumentException("maxEntries must be >= 1");
@@ -225,7 +248,7 @@ public final class PolymorphicMacroCache<S> {
             Object permissionKey
     ) {
         String val = (raw instanceof String s) ? s : unpacker.stringifyVanillaTag(raw);
-        if (!isSafeStructuralValue(val)) {
+        if (!isSafeStructuralValue(val) || (hasPrecedingDollar && val.charAt(0) == '(')) {
             return null;
         }
         Object effPermKey = resolvePermKey(permissionKey, compileSource, unpacker);
@@ -235,7 +258,7 @@ public final class PolymorphicMacroCache<S> {
         for (int i = 0, len = snap.length; i < len; i++) {
             SingleEntry<S> e = snap[i];
             if (val.equals(e.value) && Objects.equals(effPermKey, e.permKey)) {
-                FAST_HITS_UPDATER.lazySet(this, this.fastHits + 1L);
+                FAST_HITS_UPDATER.getAndIncrement(this);
                 return e.chain;
             }
         }
@@ -252,6 +275,9 @@ public final class PolymorphicMacroCache<S> {
         }
 
         String specializedTemplate = baseTemplate.substitutePartial(Map.of(singleStructuralVar, val));
+        if (!hasExpectedTemplateVariables(specializedTemplate)) {
+            return null;
+        }
         Optional<TemplateContextChain<S>> parsed = parser.parse(root, specializedTemplate, compileSource, unpacker);
         TemplateContextChain<S> result = parsed.orElse(null);
         CacheEntry<S> entry = new CacheEntry<>(result);
@@ -304,6 +330,9 @@ public final class PolymorphicMacroCache<S> {
             subst.put(structuralVariables.get(i), values.get(i));
         }
         String specializedTemplate = baseTemplate.substitutePartial(subst);
+        if (!hasExpectedTemplateVariables(specializedTemplate)) {
+            return null;
+        }
         Optional<TemplateContextChain<S>> parsed = parser.parse(root, specializedTemplate, compileSource, unpacker);
         TemplateContextChain<S> result = parsed.orElse(null);
         CacheEntry<S> entry = new CacheEntry<>(result);
@@ -451,15 +480,52 @@ public final class PolymorphicMacroCache<S> {
         return specialized.bindToParams(fnParams).instantiateIndexed(source, macroArgs, unpacker);
     }
 
+    private boolean hasExpectedTemplateVariables(String specializedTemplate) {
+        try {
+            StringTemplateParser.ParsedTemplate reparsed = StringTemplateParser.parse(specializedTemplate);
+            return reparsed.variables().size() == expectedRemainingVarOccurrences;
+        } catch (IllegalArgumentException ex) {
+            // Unterminated "$(" or invalid variable name introduced at boundary -> fail closed
+            return false;
+        }
+    }
+
+    /**
+     * Weak identity key used ONLY when {@link McArgUnpacker#permissionCacheKey(Object)} returns
+     * {@code null}: isolates distinct source instances of the same class (preventing cross-permission
+     * cache collisions) without retaining strong references to command sources.
+     */
+    private static final class WeakIdentityKey extends WeakReference<Object> {
+        private final int hash;
+
+        WeakIdentityKey(Object referent) {
+            super(referent);
+            this.hash = System.identityHashCode(referent);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) return true;
+            if (!(obj instanceof WeakIdentityKey other)) return false;
+            Object mine = this.get();
+            return mine != null && mine == other.get();
+        }
+    }
+
     private static Object defaultPermissionKey(Object source) {
-        return source != null ? source.getClass() : Integer.valueOf(2);
+        return source != null ? new WeakIdentityKey(source) : NULL_SOURCE_PERM_KEY;
     }
 
     private static boolean isSafeStructuralValue(String val) {
         if (val == null || val.isEmpty() || val.length() > MAX_STRUCTURAL_VALUE_LEN) {
             return false;
         }
-        if (val.contains("$(")) {
+        if (val.contains("$(") || val.charAt(val.length() - 1) == '$') {
             return false;
         }
         for (int i = 0; i < val.length(); i++) {

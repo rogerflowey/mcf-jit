@@ -2022,13 +2022,7 @@ public final class ServerJitManager implements AutoCloseable {
 
     @Nullable
     private static CommandSourceStack safeGetCompileSource(@Nullable MinecraftServer srv) {
-        if (srv == null) return null;
-        try {
-            var fns = srv.getFunctions();
-            return fns != null ? fns.getGameLoopSender() : null;
-        } catch (NullPointerException ignored) {
-            return null;
-        }
+        return CommandDispatchRuntimeOps.createFunctionCompileSource(srv);
     }
 
     @Nullable

@@ -44,12 +44,17 @@ public final class DatapackTurboMixinPlugin implements IMixinConfigPlugin {
             MIXIN_PREFIX + "AccessorIntRangeLine"
     );
 
+    //? if >=26.3 {
+    private static final boolean COMPILED_263_PLUS = true;
+    //? } else {
+    //private static final boolean COMPILED_263_PLUS = false;
+    //? }
+
     private boolean is263Plus;
 
     @Override
     public void onLoad(String mixinPackage) {
-        this.is263Plus = hasClassResource("net.minecraft.world.level.storage.loot.IntRangePredicate$Line")
-                && !hasClassResource("net.minecraft.advancements.criterion.ContextAwarePredicate");
+        this.is263Plus = COMPILED_263_PLUS;
     }
 
     @Override

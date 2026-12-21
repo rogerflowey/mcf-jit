@@ -188,33 +188,34 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
 
     private record ParseContextKey(Object permissions, Object enabledFeatures) {}
 
+    private record CachedParseContext(Object perms, Object features, Object ctx) {}
+
     /**
      * Per-generation cache of MC 26.4+ immutable {@code ParseContext} instances, avoiding the
      * expensive {@code reloadableRegistries().lookup().filterFeatures(...)} registry rebuild on
      * every {@code invokeTemplateAction} / {@code PolymorphicMacroCache} / command / item-predicate parse.
+     * <p>
+     * Uses a single immutable {@code volatile} {@link CachedParseContext} record for the fast-path
+     * slot so concurrent reads NEVER observe torn {@code (perms, features, ctx)} triples.
      */
     private static final class ParseContextCache {
         private final BoundedReadCache<ParseContextKey, Object> map = new BoundedReadCache<>(64);
-        private volatile Object lastPerms;
-        private volatile Object lastFeatures;
-        private volatile Object lastCtx;
+        private volatile CachedParseContext last;
 
         Object getOrCompute(CommandSourceStack css) {
             //? if >=26.4 {
             Object perms = css.permissions();
             Object features = css.enabledFeatures();
-            Object cached = lastCtx;
-            if (cached != null && lastPerms == perms && lastFeatures == features) {
-                return cached;
+            CachedParseContext snap = last;
+            if (snap != null && snap.perms() == perms && snap.features() == features) {
+                return snap.ctx();
             }
             ParseContextKey key = new ParseContextKey(perms, features);
             Object resolved = map.get(key);
             if (resolved == null) {
                 resolved = map.computeIfAbsent(key, k -> net.minecraft.commands.ParseContext.of(css));
             }
-            lastPerms = perms;
-            lastFeatures = features;
-            lastCtx = resolved;
+            last = new CachedParseContext(perms, features, resolved);
             return resolved;
             //? } else {
             //return css;

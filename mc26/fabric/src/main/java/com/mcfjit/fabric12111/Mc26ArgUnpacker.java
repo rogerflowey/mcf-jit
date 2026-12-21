@@ -1141,7 +1141,7 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
             return null;
         }
         if (perms == null) {
-            return null;
+            return PermissionSet.NO_PERMISSIONS;
         }
         return normalizePermissionKey(perms);
     }

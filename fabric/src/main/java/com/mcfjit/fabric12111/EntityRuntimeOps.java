@@ -1163,7 +1163,7 @@ public final class EntityRuntimeOps {
                     for (int i = 0; i < targets.size(); i++) {
                         Entity e = targets.get(i);
                         SlotAccess sa = e.getSlot(slotId);
-                        if (sa != null && sa.set(optItem.get().createItemStack(count, false))) {
+                        if (sa != null && sa.set(optItem.get().createItemStack(count, true))) {
                             changed++;
                             if (e instanceof ServerPlayer sp) {
                                 sp.containerMenu.broadcastChanges();

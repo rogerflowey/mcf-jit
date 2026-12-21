@@ -18,6 +18,7 @@ import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.ParseResults;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.context.ContextChain;
+import com.mojang.brigadier.context.ParsedCommandNode;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import net.minecraft.commands.CommandResultCallback;
 import net.minecraft.commands.CommandSigningContext;
@@ -368,10 +369,23 @@ public final class CommandDispatchRuntimeOps {
         final int leafMode;
         final boolean isDirectLeaf;
         final boolean mayMutateCss;
+        final @Nullable Object permKey;
+        final @Nullable CachedCommandEntry nextPerm;
 
         CachedCommandEntry(String trimmedCmd, ContextChain<CommandSourceStack> chain) {
+            this(trimmedCmd, chain, null, null);
+        }
+
+        CachedCommandEntry(
+                String trimmedCmd,
+                ContextChain<CommandSourceStack> chain,
+                @Nullable Object permKey,
+                @Nullable CachedCommandEntry nextPerm
+        ) {
             this.trimmedCmd = trimmedCmd;
             this.chain = chain;
+            this.permKey = permKey;
+            this.nextPerm = nextPerm;
             String root = firstCommandToken(trimmedCmd);
             this.mayMutateCss = "team".equals(root) || "data".equals(root);
             CommandContext<CommandSourceStack> top = (chain != null
@@ -479,6 +493,10 @@ public final class CommandDispatchRuntimeOps {
                 }
             }
         }
+        CompoundTag blockCmp = null;
+        if (desc.argBlockPos() != null) {
+            blockCmp = readBlockCompoundArg(level, x, y, z, desc.argBlockPos(), desc.argBlockPath(), callerArgs, callerParams);
+        }
 
         List<String> boundNames = desc.boundArgNames();
 
@@ -493,9 +511,29 @@ public final class CommandDispatchRuntimeOps {
             } else if (entityCmp != null) {
                 Tag t = entityCmp.get(name);
                 out[i] = t == null ? null : NbtRuntimeOps.mcTagToJava(t);
+            } else if (blockCmp != null) {
+                Tag t = blockCmp.get(name);
+                out[i] = t == null ? null : NbtRuntimeOps.mcTagToJava(t);
             }
         }
         return out;
+    }
+
+    @Nullable
+    private static CompoundTag readBlockCompoundArg(
+            ServerLevel level, double x, double y, double z, CoordExpr posExpr, @Nullable CompiledPath path,
+            Object[] callerArgs, List<String> callerParams
+    ) {
+        double bx = posExpr.x().kind() == CoordExpr.CoordKind.RELATIVE ? x + posExpr.x().value() : posExpr.x().value();
+        double by = posExpr.y().kind() == CoordExpr.CoordKind.RELATIVE ? y + posExpr.y().value() : posExpr.y().value();
+        double bz = posExpr.z().kind() == CoordExpr.CoordKind.RELATIVE ? z + posExpr.z().value() : posExpr.z().value();
+        BlockPos pos = BlockPos.containing(bx, by, bz);
+        if (!BlockRuntimeOps.isPosLoaded(level, pos)) return null;
+        BlockEntity be = level.getBlockEntity(pos);
+        if (be == null) return null;
+        CompoundTag full = be.saveWithFullMetadata(level.registryAccess());
+        Tag raw = (path == null || path.isEmpty()) ? full : NbtRuntimeOps.readMcTagPath(level, full, path, callerArgs, callerParams);
+        return raw instanceof CompoundTag cmp ? cmp : null;
     }
 
     public static int macroArgAsInt(Object[] args, int idx) {
@@ -627,6 +665,102 @@ public final class CommandDispatchRuntimeOps {
         //? } else {
         //return css.hasPermission(2);
         //? }
+    }
+
+    private static int approximatePermLevel(CommandSourceStack css) {
+        //? if >=1.21.11 {
+        PermissionSet perms = css.permissions();
+        if (perms == null || perms == PermissionSet.NO_PERMISSIONS) return -1;
+        if (perms == PermissionSet.ALL_PERMISSIONS || perms.hasPermission(Permissions.COMMANDS_OWNER)) return 4;
+        if (perms.hasPermission(Permissions.COMMANDS_ADMIN)) return 3;
+        if (perms.hasPermission(Permissions.COMMANDS_GAMEMASTER)) return 2;
+        if (perms.hasPermission(Permissions.COMMANDS_MODERATOR)) return 1;
+        return 0;
+        //? } else {
+        //if (css.hasPermission(4)) return 4;
+        //if (css.hasPermission(3)) return 3;
+        //if (css.hasPermission(2)) return 2;
+        //if (css.hasPermission(1)) return 1;
+        //return 0;
+        //? }
+    }
+
+    /**
+     * Builds the Vanilla function compilation source matching {@code server.properties}'s
+     * {@code function-permission-level} ({@link MinecraftServer#getFunctionCompilationPermissions()}
+     * on 1.21.11+ / {@code getFunctionCompilationLevel()} on &lt;1.21.11) rather than hardcoded
+     * level-2 {@code getGameLoopSender()}.
+     */
+    @Nullable
+    static CommandSourceStack createFunctionCompileSource(@Nullable MinecraftServer server) {
+        if (server == null) return null;
+        try {
+            var fns = server.getFunctions();
+            CommandSourceStack base = fns != null ? fns.getGameLoopSender() : null;
+            //? if >=1.21.11 {
+            PermissionSet fnPerms = null;
+            try {
+                fnPerms = server.getFunctionCompilationPermissions();
+            } catch (RuntimeException ignored) {
+            }
+            if (base != null) {
+                return fnPerms != null ? base.withPermission(fnPerms) : base;
+            }
+            return fnPerms != null ? Commands.createCompilationContext(fnPerms) : null;
+            //? } else {
+            //if (base == null) return null;
+            //try {
+            //    int fnLevel = server.getFunctionCompilationLevel();
+            //    return base.withPermission(fnLevel);
+            //} catch (RuntimeException ignored) {
+            //    return base;
+            //}
+            //? }
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Resolves the effective permission source for parsing/authorizing commands executed by a JIT frame:
+     * <ul>
+     *   <li>Honors {@code function-permission-level} (0/1 restricts even op/gameloop callers; 3/4 permits
+     *       admin/owner commands in functions).</li>
+     *   <li>Never escalates a restricted caller ({@code baseSource} below gamemaster level) above its own
+     *       permissions or above {@code function-permission-level}.</li>
+     * </ul>
+     */
+    @Nullable
+    static CommandSourceStack resolveEffectiveCommandParseSource(
+            @Nullable JitExecState state,
+            @Nullable MinecraftServer server
+    ) {
+        CommandSourceStack fnComp = createFunctionCompileSource(server);
+        CommandSourceStack base = (state != null && state.baseSource instanceof CommandSourceStack b) ? b : null;
+        if (base == null) return fnComp;
+        if (fnComp == null) return base;
+        int baseLvl = approximatePermLevel(base);
+        if (baseLvl >= 2) {
+            return fnComp;
+        }
+        int fnLvl = approximatePermLevel(fnComp);
+        return fnLvl < baseLvl ? fnComp : base;
+    }
+
+    private static boolean canUseAllNodes(
+            @Nullable CommandContext<CommandSourceStack> topCtx,
+            @Nullable CommandSourceStack permSrc
+    ) {
+        if (topCtx == null || permSrc == null) {
+            return true;
+        }
+        List<ParsedCommandNode<CommandSourceStack>> nodes = topCtx.getNodes();
+        for (int i = 0, n = nodes.size(); i < n; i++) {
+            if (!nodes.get(i).getNode().canUse(permSrc)) {
+                return false;
+            }
+        }
+        return true;
     }
     /**
      * Layer-3 pre-parsed parameterized {@link TemplateContextChain} execution hook:
@@ -851,8 +985,11 @@ public final class CommandDispatchRuntimeOps {
     ) {
         Entity exec = (Entity) state.matExecutor;
         CommandSourceStack css = getOrMaterializeDirectCss(state, execLevel, exec);
+        MinecraftServer srv = execLevel != null ? execLevel.getServer() : css.getServer();
+        CommandSourceStack permSrc = resolveEffectiveCommandParseSource(state, srv);
+        CommandSourceStack compileSrc = permSrc != null ? permSrc : css;
         TemplateContextChain<CommandSourceStack> tc =
-                poly.lookupOrSpecializeChainIndexed(macroArgs, structSlots, css, DEFAULT_UNPACKER, null);
+                poly.lookupOrSpecializeChainIndexed(macroArgs, structSlots, compileSrc, DEFAULT_UNPACKER, null);
         if (tc == null) {
             return false;
         }
@@ -903,12 +1040,10 @@ public final class CommandDispatchRuntimeOps {
             return;
         }
         MinecraftServer server = execLevel.getServer();
-        ContextChain<CommandSourceStack> chain;
-        if (state != null && state.baseSource instanceof CommandSourceStack base && !hasGamemasterPerm(base)) {
-            chain = parseCommandChainForSource(server.getCommands().getDispatcher(), base, cmd);
-        } else {
-            chain = parseCommandChain(server.getCommands().getDispatcher(), server, cmd);
-        }
+        CommandSourceStack parseSrc = resolveEffectiveCommandParseSource(state, server);
+        ContextChain<CommandSourceStack> chain = parseSrc != null
+                ? parseCommandChainForSource(server.getCommands().getDispatcher(), parseSrc, cmd)
+                : null;
         if (chain == null) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -1554,7 +1689,7 @@ public final class CommandDispatchRuntimeOps {
             MinecraftServer server = execLevel.getServer();
             try {
                 CommandDispatcher<CommandSourceStack> dispatcher = server.getCommands().getDispatcher();
-                CommandSourceStack compileSrc = server.getFunctions().getGameLoopSender();
+                CommandSourceStack compileSrc = createFunctionCompileSource(server);
                 if (dispatcher != null && compileSrc != null) {
                     Optional<TemplateContextChain<CommandSourceStack>> directOpt =
                             POLY_TEMPLATE_PARSER.parse(dispatcher, trimmed, compileSrc, DEFAULT_UNPACKER);
@@ -1617,7 +1752,8 @@ public final class CommandDispatchRuntimeOps {
             optPoly = caches.polyMacroCaches.computeIfAbsent(trimmed, tpl -> {
                 try {
                     CommandDispatcher<CommandSourceStack> dispatcher = server.getCommands().getDispatcher();
-                    CommandSourceStack compileSrc = server.getFunctions().getGameLoopSender();
+                    CommandSourceStack compileSrc = createFunctionCompileSource(server);
+                    if (dispatcher == null || compileSrc == null) return Optional.empty();
                     return PolymorphicMacroCache.createAuto(
                             dispatcher, tpl, compileSrc, DEFAULT_UNPACKER, POLY_TEMPLATE_PARSER,
                             PolymorphicMacroCache.DEFAULT_MAX_ENTRIES);
@@ -1635,7 +1771,10 @@ public final class CommandDispatchRuntimeOps {
                 directLta = caches.templateActionCache.computeIfAbsent(trimmed, tpl -> {
                     try {
                         CommandDispatcher<CommandSourceStack> dispatcher = server.getCommands().getDispatcher();
-                        CommandSourceStack compileSrc = server.getFunctions().getGameLoopSender();
+                        CommandSourceStack compileSrc = createFunctionCompileSource(server);
+                        if (dispatcher == null || compileSrc == null) {
+                            return new LinkedTemplateAction((String) tpl, null);
+                        }
                         Optional<TemplateContextChain<CommandSourceStack>> parsed = POLY_TEMPLATE_PARSER.parse(
                                 dispatcher, (String) tpl, compileSrc, DEFAULT_UNPACKER);
                         return new LinkedTemplateAction((String) tpl, parsed.orElse(null));
@@ -1674,7 +1813,9 @@ public final class CommandDispatchRuntimeOps {
             return;
         }
         ServerLevel execLevel = resolveMaterializedLevel(state, fallbackLevel);
-        CachedCommandEntry entry = lookupOrParseCommand(execLevel.getServer(), cmd, false);
+        MinecraftServer server = execLevel != null ? execLevel.getServer()
+                : (state != null && state.baseSource instanceof CommandSourceStack b ? b.getServer() : null);
+        CachedCommandEntry entry = lookupOrParseCommand(state, server, cmd, false);
         executeCachedEntry(state, execLevel, entry);
     }
 
@@ -1693,26 +1834,38 @@ public final class CommandDispatchRuntimeOps {
             return;
         }
         ServerLevel execLevel = resolveMaterializedLevel(state, fallbackLevel);
-        CachedCommandEntry entry = lookupOrParseCommand(execLevel.getServer(), cmd, useMacroCache);
+        MinecraftServer server = execLevel != null ? execLevel.getServer()
+                : (state != null && state.baseSource instanceof CommandSourceStack b ? b.getServer() : null);
+        CachedCommandEntry entry = lookupOrParseCommand(state, server, cmd, useMacroCache);
         executeCachedEntry(state, execLevel, entry);
     }
 
     private static CachedCommandEntry lookupOrParseCommand(
-            MinecraftServer server, String cmd, boolean useMacroCache
+            @Nullable JitExecState state, @Nullable MinecraftServer server, String cmd, boolean useMacroCache
     ) {
         if (server == null) return null;
+        CommandSourceStack parseSrc = resolveEffectiveCommandParseSource(state, server);
+        if (parseSrc == null) return null;
+        Object permKey = DEFAULT_UNPACKER.permissionCacheKey(parseSrc);
         ServerRuntimeCaches caches = ServerRuntimeCaches.forServer(server);
         var cache = useMacroCache ? caches.macroCommands : caches.opaqueCommands;
-        CachedCommandEntry entry = cache.get(cmd);
-        if (entry != null) {
-            return entry;
+        CachedCommandEntry head = cache.get(cmd);
+        int depth = 0;
+        for (CachedCommandEntry cur = head; cur != null; cur = cur.nextPerm) {
+            if (Objects.equals(cur.permKey, permKey)) {
+                return cur;
+            }
+            depth++;
         }
-        ContextChain<CommandSourceStack> chain = parseCommandChain(server.getCommands().getDispatcher(), server, cmd);
+        ContextChain<CommandSourceStack> chain =
+                parseCommandChainForSource(server.getCommands().getDispatcher(), parseSrc, cmd);
         if (chain == null) {
             return null;
         }
-        entry = new CachedCommandEntry(cmd, chain);
-        cache.put(cmd, entry);
+        CachedCommandEntry entry = new CachedCommandEntry(cmd, chain, permKey, depth < 8 ? head : null);
+        if (depth < 8) {
+            cache.put(cmd, entry);
+        }
         return entry;
     }
 
@@ -1775,6 +1928,13 @@ public final class CommandDispatchRuntimeOps {
         CommandSourceStack css = preMaterializedCss != null
                 ? preMaterializedCss
                 : getOrMaterializeDirectCss(state, execLevel, (Entity) state.matExecutor);
+        MinecraftServer srv = execLevel != null ? execLevel.getServer() : css.getServer();
+        CommandSourceStack permSrc = resolveEffectiveCommandParseSource(state, srv);
+        if (!canUseAllNodes(topCtx, permSrc != null ? permSrc : css)) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
         try {
             CommandContext<CommandSourceStack> bound = topCtx.getSource() == css ? topCtx : topCtx.copyFor(css);
             int result = leafCmd.run(bound);
@@ -1860,6 +2020,20 @@ public final class CommandDispatchRuntimeOps {
             state.remainingQuota--;
         }
 
+        CommandSourceStack css = preMaterializedCss != null
+                ? preMaterializedCss
+                : getOrMaterializeDirectCss(state, execLevel, (Entity) state.matExecutor);
+        MinecraftServer srv = execLevel != null ? execLevel.getServer() : css.getServer();
+        CommandSourceStack permSrc = resolveEffectiveCommandParseSource(state, srv);
+        if (!canUseAllNodes(topCtx, permSrc != null ? permSrc : css)) {
+            if (mountedHere) {
+                tl.set(prevMounted);
+            }
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+
         Deque<CommandQueueEntry<CommandSourceStack>> queue = null;
         List<CommandQueueEntry<CommandSourceStack>> newTop = null;
         int wm = 0;
@@ -1882,9 +2056,6 @@ public final class CommandDispatchRuntimeOps {
             }
         }
 
-        CommandSourceStack css = preMaterializedCss != null
-                ? preMaterializedCss
-                : getOrMaterializeDirectCss(state, execLevel, (Entity) state.matExecutor);
         try {
             CommandContext<CommandSourceStack> bound = topCtx.getSource() == css ? topCtx : topCtx.copyFor(css);
             int result = leafCmd.run(bound);
@@ -2601,7 +2772,8 @@ public final class CommandDispatchRuntimeOps {
             String cmd
     ) {
         try {
-            return parseCommandChainForSource(dispatcher, server.getFunctions().getGameLoopSender(), cmd);
+            CommandSourceStack compSource = createFunctionCompileSource(server);
+            return compSource != null ? parseCommandChainForSource(dispatcher, compSource, cmd) : null;
         } catch (VirtualMachineError vme) {
             throw vme;
         } catch (Throwable t) {

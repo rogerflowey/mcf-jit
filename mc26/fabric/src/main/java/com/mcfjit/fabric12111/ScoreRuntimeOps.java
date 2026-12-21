@@ -9,6 +9,11 @@ import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.ir.model.StateLoc;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.runtime.ScoreSlotTable;
+import com.mojang.brigadier.StringReader;
+import net.minecraft.commands.CommandResultCallback;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.arguments.selector.EntitySelector;
+import net.minecraft.commands.arguments.selector.EntitySelectorParser;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.level.ServerLevel;
@@ -308,12 +313,22 @@ public final class ScoreRuntimeOps {
                     yield exec == null ? List.of() : List.of(exec);
                 }
                 if (name.startsWith("@")) {
+                    // Reject line breaks/control chars; parse as Vanilla entity selector with strict full-token check
+                    // (and NEVER cache high-cardinality dynamic macro selectors in ServerRuntimeCaches.selectors!)
+                    for (int i = 0; i < name.length(); i++) {
+                        char c = name.charAt(i);
+                        if (c == '\n' || c == '\r' || c == '\0') yield List.of();
+                    }
                     try {
-                        SelectorPlan plan = SelectorPlan.parse(name);
-                        List<Entity> ents = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, plan, true);
-                        if (ents.isEmpty()) yield List.of();
-                        List<ScoreHolder> out = new ArrayList<>(ents.size());
-                        out.addAll(ents);
+                        StringReader reader = new StringReader(name);
+                        EntitySelector es = new EntitySelectorParser(reader, true).parse();
+                        if (reader.canRead()) yield List.of();
+                        CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
+                                level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
+                        List<? extends Entity> found = es.findEntities(css);
+                        if (found.isEmpty()) yield List.of();
+                        List<ScoreHolder> out = new ArrayList<>(found.size());
+                        out.addAll(found);
                         yield out;
                     } catch (Exception ignored) {
                         yield List.of();

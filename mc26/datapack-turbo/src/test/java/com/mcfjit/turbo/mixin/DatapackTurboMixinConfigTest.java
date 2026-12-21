@@ -98,4 +98,17 @@ class DatapackTurboMixinConfigTest {
         assertNotNull(firstAbilities);
         assertSame(firstAbilities, secondAbilities, "Empty Abilities.Packed sentinel must be lazily cached");
     }
+
+    @Test
+    void p0_01_mixinPluginUsesCompileTimeGenerationFlagWithoutMcPathProbes() throws Exception {
+        String resourcePath = DatapackTurboMixinPlugin.class.getName().replace('.', '/') + ".class";
+        byte[] bytes;
+        try (InputStream in = DatapackTurboMixinPlugin.class.getClassLoader().getResourceAsStream(resourcePath)) {
+            assertNotNull(in, "DatapackTurboMixinPlugin.class must be readable");
+            bytes = in.readAllBytes();
+        }
+        String rawAscii = new String(bytes, StandardCharsets.ISO_8859_1);
+        assertFalse(rawAscii.contains("net.minecraft.world.level.storage.loot.IntRangePredicate"),
+                "mc26 DatapackTurboMixinPlugin should use Stonecutter compile-time flag rather than MC path probes");
+    }
 }

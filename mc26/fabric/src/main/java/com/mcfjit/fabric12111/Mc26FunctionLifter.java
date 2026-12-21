@@ -390,9 +390,9 @@ public final class Mc26FunctionLifter {
 
     @Nullable
     public static Object createCompileSource(@Nullable MinecraftServer server) {
-        if (server == null || server.getFunctions() == null) return null;
+        if (server == null) return null;
         try {
-            CommandSourceStack sender = server.getFunctions().getGameLoopSender();
+            CommandSourceStack sender = CommandDispatchRuntimeOps.createFunctionCompileSource(server);
             if (sender == null) return null;
             //? if >=26.4 {
             ServerJitManager mgr = ServerJitManager.getIfPresent(server);

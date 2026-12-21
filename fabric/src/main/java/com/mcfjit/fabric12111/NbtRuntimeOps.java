@@ -375,7 +375,7 @@ public final class NbtRuntimeOps {
                     //? }
                 }
             }
-            case StateLoc.BlockPath bp -> commitBlockPathStore(level, x, y, z, bp, numType, scale, val);
+            case StateLoc.BlockPath bp -> commitBlockPathStore(level, x, y, z, bp, numType, scale, val, macroArgs, paramNames);
             case StateLoc.Bossbar bb -> commitBossbarStore(level, bb, val);
             default -> {}
         }
@@ -384,6 +384,14 @@ public final class NbtRuntimeOps {
     static void commitBlockPathStore(
             ServerLevel level, double x, double y, double z,
             StateLoc.BlockPath bp, NumericType numType, double scale, int val
+    ) {
+        commitBlockPathStore(level, x, y, z, bp, numType, scale, val, null, List.of());
+    }
+
+    static void commitBlockPathStore(
+            ServerLevel level, double x, double y, double z,
+            StateLoc.BlockPath bp, NumericType numType, double scale, int val,
+            Object[] macroArgs, List<String> paramNames
     ) {
         double bx = bp.pos().x().kind() == CoordExpr.CoordKind.RELATIVE ? x + bp.pos().x().value() : bp.pos().x().value();
         double by = bp.pos().y().kind() == CoordExpr.CoordKind.RELATIVE ? y + bp.pos().y().value() : bp.pos().y().value();
@@ -395,7 +403,7 @@ public final class NbtRuntimeOps {
         if (be == null) return;
         CompoundTag full = be.saveWithFullMetadata(level.registryAccess());
         Tag boxed = irNbtToMcTag(numType.boxScaled(val, scale));
-        if (modifyMcTagPath(level, full, bp.path(), StorageOpKind.SET, boxed, 0, true)) {
+        if (modifyMcTagPath(level, full, bp.path(), StorageOpKind.SET, boxed, 0, true, macroArgs, paramNames)) {
             saveBlockEntityNbt(level, pos, be, full);
         }
     }
@@ -870,7 +878,7 @@ public final class NbtRuntimeOps {
                 && segs.get(0) instanceof CompiledPath.PathSegment.FieldKey k0 && "item".equals(k0.key())
                 && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey k1 && "components".equals(k1.key())
                 && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey k2
-                && ("minecraft:custom_data".equals(k2.key()) || "custom_data".equals(k2.key()))) {
+                && "minecraft:custom_data".equals(k2.key())) {
             SlotAccess sa = id.getSlot(0);
             ItemStack stack = sa != null ? sa.get() : ItemStack.EMPTY;
             if (stack.isEmpty()) return Boolean.FALSE;
@@ -973,16 +981,21 @@ public final class NbtRuntimeOps {
                 default -> null;
             };
         }
-        if (segs.size() >= 3 && "item".equals(k)
+        if (segs.size() >= 3
+                && ("item".equals(k) || "Item".equals(k) || "SelectedItem".equals(k))
                 && segs.get(1) instanceof CompiledPath.PathSegment.FieldKey fk1 && "components".equals(fk1.key())
                 && segs.get(2) instanceof CompiledPath.PathSegment.FieldKey fk2
-                && ("minecraft:custom_data".equals(fk2.key()) || "custom_data".equals(fk2.key()))) {
-            ItemStack stack = null;
-            if (e instanceof Display.ItemDisplay id) {
+                && "minecraft:custom_data".equals(fk2.key())) {
+            ItemStack stack = ItemStack.EMPTY;
+            if ("SelectedItem".equals(k) && e instanceof Player p) {
+                stack = p.getMainHandItem();
+            } else if ("Item".equals(k) && e instanceof ItemEntity ie) {
+                stack = ie.getItem();
+            } else if ("item".equals(k) && e instanceof Display.ItemDisplay id) {
                 SlotAccess sa = id.getSlot(0);
                 if (sa != null) stack = sa.get();
-            } else if (e instanceof ItemEntity ie) {
-                stack = ie.getItem();
+            } else {
+                return null;
             }
             if (stack == null || stack.isEmpty()) return null;
             CustomData cd = stack.get(DataComponents.CUSTOM_DATA);
@@ -1177,7 +1190,7 @@ public final class NbtRuntimeOps {
     ) {
         if (root == null) return 0;
         if (path == null || path.isEmpty()) return 1;
-        if (hasComplexSegment(path)) {
+        if (hasComplexSegment(path) || hasInjectedDynamicSegment(path, macroArgs, paramNames)) {
             try {
                 NbtPathArgument.NbtPath p = parseVanillaPathForEval(level, path, macroArgs, paramNames);
                 return p == null ? 0 : p.countMatching(root);

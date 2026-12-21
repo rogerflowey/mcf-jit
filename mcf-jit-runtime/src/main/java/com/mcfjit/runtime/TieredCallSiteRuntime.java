@@ -1357,15 +1357,16 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     public void reload(LazyFunctionProvider newProvider, Tier0FallbackInvoker<L, E> newFallbackInvoker) {
         Objects.requireNonNull(newProvider, "newProvider");
         Objects.requireNonNull(newFallbackInvoker, "newFallbackInvoker");
-        SwitchPoint newSp = new SwitchPoint();
-        long newGenId = generationSeq.incrementAndGet();
-        CompilationGeneration<L, E> newGen = new CompilationGeneration<>(newGenId, newSp, newProvider, newFallbackInvoker);
 
         long oldGenId;
-        SwitchPoint oldSp;
+        long newGenId;
         synchronized (installLock) {
+            SwitchPoint newSp = new SwitchPoint();
+            newGenId = generationSeq.incrementAndGet();
+            CompilationGeneration<L, E> newGen =
+                    new CompilationGeneration<>(newGenId, newSp, newProvider, newFallbackInvoker);
             oldGenId = activeGeneration.generationId();
-            oldSp = activeGeneration.switchPoint();
+            SwitchPoint oldSp = activeGeneration.switchPoint();
             // Invalidate oldSp BEFORE resetting slots, and publish newGen AFTER resetSlotsUnderLock,
             // so concurrent readers NEVER see newGen paired with a retired CompiledSlotState.
             SwitchPoint.invalidateAll(new SwitchPoint[]{oldSp});
@@ -1488,15 +1489,15 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
      */
     public void invalidateAssumption(String reason) {
         String effectiveReason = (reason == null || reason.isEmpty()) ? "assumption_invalidated" : reason;
-        SwitchPoint newSp = new SwitchPoint();
-        long newGenId = generationSeq.incrementAndGet();
 
         long oldGenId;
-        SwitchPoint oldSp;
+        long newGenId;
         synchronized (installLock) {
             CompilationGeneration<L, E> oldGen = this.activeGeneration;
             oldGenId = oldGen.generationId();
-            oldSp = oldGen.switchPoint();
+            SwitchPoint oldSp = oldGen.switchPoint();
+            SwitchPoint newSp = new SwitchPoint();
+            newGenId = generationSeq.incrementAndGet();
             SwitchPoint.invalidateAll(new SwitchPoint[]{oldSp});
             int prevCompiled = compiledCount.getAndSet(0);
 
@@ -1606,11 +1607,11 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         }
     }
 
-    private void drainStaleQueuedTasks(long minKeepGenId, String reason) {
+    private void drainStaleQueuedTasks(long activeGenId, String reason) {
         List<Runnable> drained = new ArrayList<>();
         compileQueue.drainTo(drained);
         for (Runnable r : drained) {
-            if (r instanceof CompileTask task && task.generationId < minKeepGenId) {
+            if (r instanceof CompileTask task && task.generationId != activeGenId) {
                 asyncCompilesDiscarded.incrementAndGet();
                 listener.onCompileDiscarded(task.fnId, task.generationId, reason);
                 finishPendingAsync();
