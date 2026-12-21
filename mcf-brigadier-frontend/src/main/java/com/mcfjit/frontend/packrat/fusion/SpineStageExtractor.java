@@ -254,14 +254,21 @@ public final class SpineStageExtractor {
                 if (bl.literalTouchesVar()) {
                     int exactVar = findExactVarSlot(bl.startAnchor(), bl.endAnchor());
                     String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                    LocalSpanSpec litSpan = LocalSpanSpec.tryCreate(template, bl.startAnchor(), bl.endAnchor());
+                    boolean delimited = litSpan != null
+                            && (litSpan.suffixEndsAtEof()
+                                    || (!litSpan.staticSuffix().isEmpty() && litSpan.staticSuffix().charAt(0) == ' '));
+                    LocalSpanSpec usableSpan = delimited ? litSpan : null;
+                    int usableExactVar = delimited ? exactVar : -1;
                     guards.add(new SpineGuardSpec.LiteralWordGuard(
                             bl.expectedLiteral(),
                             bl.startAnchor(),
                             bl.endAnchor(),
-                            exactVar,
-                            exactVarName
+                            usableExactVar,
+                            usableExactVar >= 0 ? exactVarName : null,
+                            usableSpan
                     ));
-                    if (exactVar < 0) {
+                    if (usableExactVar < 0 && usableSpan == null) {
                         zeroStringifySafe = false;
                     }
                 }
@@ -306,13 +313,17 @@ public final class SpineStageExtractor {
                             exactVar = findSpaceOrEofDelimitedVarStart(ba.startAnchor());
                         }
                         String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                        LocalSpanSpec wordSpan = exactVar >= 0
+                                ? null
+                                : LocalSpanSpec.tryCreateWordWindow(template, ba.startAnchor());
                         guards.add(new SpineGuardSpec.SiblingLiteralExclusionGuard(
                                 ba.startAnchor(),
                                 litBranches,
                                 exactVar,
-                                exactVarName
+                                exactVarName,
+                                wordSpan
                         ));
-                        if (exactVar < 0) {
+                        if (exactVar < 0 && wordSpan == null) {
                             zeroStringifySafe = false;
                         }
                     }
@@ -543,17 +554,14 @@ public final class SpineStageExtractor {
                     case QUOTABLE_PHRASE -> SpineHoleSpec.HoleKind.QUOTABLE_STRING;
                     case GREEDY_PHRASE -> SpineHoleSpec.HoleKind.GREEDY_STRING;
                 };
-                boolean isolated = hk == SpineHoleSpec.HoleKind.GREEDY_STRING && isIsolatedSingleVarDelimited(exactVar);
-                boolean trailingSpace = isolated && !templateSegments.get(exactVar + 1).isEmpty();
-                if (hk == SpineHoleSpec.HoleKind.GREEDY_STRING && !isolated) {
-                    zeroStringifySafe = false;
-                }
                 SpineHoleSpec hole = addHole(
                         hk, hl, exactVar, exactVarName, '\0',
                         0L, 0L, 0.0, 0.0,
-                        false, false, false, false, hl.startAnchor(), hl.endAnchor(),
-                        isolated, trailingSpace
+                        false, false, false, false, hl.startAnchor(), hl.endAnchor()
                 );
+                if (!hole.supportsDirectUnbox()) {
+                    zeroStringifySafe = false;
+                }
                 if (st.getType() == StringArgumentType.StringType.SINGLE_WORD) {
                     currentStage.dynamicBinders.put(argName, new ArgBinder.WordBinder<>(
                             argName, argStart, argEnd, hole.syntheticParamName()));
@@ -569,17 +577,14 @@ public final class SpineStageExtractor {
                 return bindWholeNbtHole(argName, rawType, hl, argStart, argEnd);
             }
             if (spanKind == ArgSpanKind.ENTITY_SELECTOR) {
-                boolean isolated = isIsolatedSingleVarDelimited(exactVar);
-                boolean trailingSpace = isolated && !templateSegments.get(exactVar + 1).isEmpty();
-                if (!isolated) {
-                    zeroStringifySafe = false;
-                }
                 SpineHoleSpec hole = addHole(
                         SpineHoleSpec.HoleKind.ENTITY_TARGET_TEXT, hl, exactVar, exactVarName, '\0',
                         0L, 0L, 0.0, 0.0,
-                        false, false, false, false, hl.startAnchor(), hl.endAnchor(),
-                        isolated, trailingSpace
+                        false, false, false, false, hl.startAnchor(), hl.endAnchor()
                 );
+                if (!hole.supportsDirectUnbox()) {
+                    zeroStringifySafe = false;
+                }
                 currentStage.dynamicBinders.put(argName, new ArgBinder.WordBinder<>(
                         argName, argStart, argEnd, hole.syntheticParamName()));
                 currentStage.dynamicArgSlots.put(argName, new SpineStageView.TextReparseHoleSlot(
@@ -610,11 +615,6 @@ public final class SpineStageExtractor {
 
             int exactVar = findExactVarSlot(start, end);
             String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
-            boolean isolated = isIsolatedSingleVarDelimited(exactVar);
-            boolean trailingSpace = isolated && !templateSegments.get(exactVar + 1).isEmpty();
-            if (!isolated) {
-                zeroStringifySafe = false;
-            }
 
             SpineHoleSpec hole = addHole(
                     SpineHoleSpec.HoleKind.PARSED_VALUE,
@@ -624,9 +624,11 @@ public final class SpineStageExtractor {
                     '\0',
                     0L, 0L, 0.0, 0.0,
                     false, false, false, false,
-                    start, end,
-                    isolated, trailingSpace
+                    start, end
             );
+            if (!hole.supportsDirectUnbox()) {
+                zeroStringifySafe = false;
+            }
             currentStage.dynamicArgSlots.put(argName, new SpineStageView.DirectHoleSlot(
                     argName, new StringRange(argStart, argEnd), hole.holeIndex()));
             return true;
@@ -643,7 +645,9 @@ public final class SpineStageExtractor {
             if (nbtNode instanceof HoleLeaf hl) {
                 addEmptyVarsGuard(hl.mustBeEmptyVars());
             } else if (nbtNode instanceof WrappedActionNode wa) {
-                hoistWrappedNodeGuards(wa);
+                // Binding the full rule directly as the hole evaluates its own PEG alternatives &
+                // guards at runtime, so only empty-var constraints need hoisting here.
+                addEmptyVarsGuard(wa.mustBeEmptyVars());
             }
             boolean compoundOnly = unpacker.isCompoundTagOnlyType(rawType);
             int exactVar = findExactVarSlot(start, end);
@@ -654,6 +658,9 @@ public final class SpineStageExtractor {
                     0L, 0L, 0.0, 0.0,
                     false, false, false, false, start, end
             );
+            if (!hole.supportsDirectUnbox()) {
+                zeroStringifySafe = false;
+            }
             NbtValueExpr expr = new NbtValueExpr.MacroParam(hole.syntheticParamName());
             currentStage.dynamicNbts.put(argName, expr);
             currentStage.dynamicArgSlots.put(argName, new SpineStageView.NbtHoleSlot(
@@ -674,17 +681,14 @@ public final class SpineStageExtractor {
             addEmptyVarsGuard(wa.mustBeEmptyVars());
             int exactVar = findExactVarSlot(wa.startAnchor(), wa.endAnchor());
             String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
-            boolean isolated = isIsolatedSingleVarDelimited(exactVar);
-            boolean trailingSpace = isolated && !templateSegments.get(exactVar + 1).isEmpty();
-            if (!isolated) {
-                zeroStringifySafe = false;
-            }
             SpineHoleSpec hole = addHole(
                     SpineHoleSpec.HoleKind.ENTITY_TARGET_TEXT, wa, exactVar, exactVarName, '\0',
                     0L, 0L, 0.0, 0.0,
-                    false, false, false, false, wa.startAnchor(), wa.endAnchor(),
-                    isolated, trailingSpace
+                    false, false, false, false, wa.startAnchor(), wa.endAnchor()
             );
+            if (!hole.supportsDirectUnbox()) {
+                zeroStringifySafe = false;
+            }
             currentStage.dynamicBinders.put(argName, new ArgBinder.WordBinder<>(
                     argName, argStart, argEnd, hole.syntheticParamName()));
             currentStage.dynamicArgSlots.put(argName, new SpineStageView.TextReparseHoleSlot(
@@ -1039,11 +1043,17 @@ public final class SpineStageExtractor {
             }
 
             String ruleName = wa.ruleName().name();
-            // `snbt:value` alternative wrapper -> ALWAYS hoist all guards universally, then unwrap active branch
+            // `snbt:value` alternative wrapper:
+            // - When the entire `snbt:value` spans strictly a single variable and its child is an
+            //   all-variable compound/list (zero static sibling keys in the template, e.g. `{i:$(props)}`),
+            //   or when the child is a quoted/unquoted string or typed array (e.g. `set value "$(mod)"`),
+            //   bind the full `snbt:value` rule directly as a polymorphic `NBT_VALUE` hole (zero
+            //   negative-rule guards needed and zero whole-line expansion!).
+            // - Only hoist `wa`'s negative guards when actually unwrapping into a specialized child.
             if (SnbtPackratGrammar.SNBT_VALUE.name().equals(ruleName)) {
                 if (wa.bindings().size() == 1 && wa.bindings().getFirst() instanceof SingleBinding sb) {
-                    hoistWrappedNodeGuards(wa);
                     String atomName = sb.atom().name();
+                    int wholeExactVar = findExactVarSlot(wa.startAnchor(), wa.endAnchor());
                     if (SnbtPackratGrammar.SNBT_NUMBER_OR_BOOL.name().equals(atomName)
                             && sb.valueNode() instanceof HoleLeaf numHl) {
                         if (numHl.startAnchor() == null
@@ -1051,6 +1061,7 @@ public final class SpineStageExtractor {
                                 || numHl.maxLookaheadAnchor() == null) {
                             return null;
                         }
+                        hoistWrappedNodeGuards(wa);
                         addEmptyVarsGuard(numHl.mustBeEmptyVars());
                         int exactVar = findExactVarSlot(numHl.startAnchor(), numHl.endAnchor());
                         String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
@@ -1066,21 +1077,30 @@ public final class SpineStageExtractor {
                         );
                         return new NbtValueExpr.MacroParam(hole.syntheticParamName());
                     }
-                    if (SnbtPackratGrammar.SNBT_COMPOUND.name().equals(atomName)
-                            || SnbtPackratGrammar.SNBT_LIST.name().equals(atomName)
-                            || SnbtPackratGrammar.SNBT_NUMBER_OR_BOOL.name().equals(atomName)) {
+                    if ((SnbtPackratGrammar.SNBT_COMPOUND.name().equals(atomName)
+                            || SnbtPackratGrammar.SNBT_LIST.name().equals(atomName))
+                            && wholeExactVar < 0) {
+                        // Has static sibling structure in the template (e.g. `{a:1, hot:$(v)}` or `[1, $(v)]`):
+                        // decompose into MacroTemplateCompound / MacroTemplateList!
+                        hoistWrappedNodeGuards(wa);
                         return decomposePartialSnbt(sb.valueNode());
                     }
-                    // Quoted / unquoted string or typed array -> treat whole snbt:value as NBT_VALUE hole
-                    zeroStringifySafe = false;
+                    // Whole-variable compound/list (e.g. `{i:$(props)}`), or quoted/unquoted string
+                    // (e.g. `"$(module)"`), or typed array -> bind full `snbt:value` rule as polymorphic
+                    // NBT_VALUE hole (no preGuards needed since `snbt:value` runs all PEG alternatives!).
+                    addEmptyVarsGuard(wa.mustBeEmptyVars());
+                    String wholeExactVarName = wholeExactVar >= 0 ? templateVars.get(wholeExactVar) : null;
                     SpineHoleSpec hole = addHole(
                             SpineHoleSpec.HoleKind.NBT_VALUE,
                             wa,
-                            -1, null, '\0',
+                            wholeExactVar, wholeExactVarName, '\0',
                             0L, 0L, 0.0, 0.0,
                             false, false, false, false,
                             wa.startAnchor(), wa.endAnchor()
                     );
+                    if (!hole.supportsDirectUnbox()) {
+                        zeroStringifySafe = false;
+                    }
                     return new NbtValueExpr.MacroParam(hole.syntheticParamName());
                 }
                 return null;
@@ -1214,42 +1234,55 @@ public final class SpineStageExtractor {
                     } else if (locOff == seg.length() && sIdx < templateVars.size()) {
                         // Grammar-agnostic self-consistency check: if the training sample itself starts
                         // with a character inside `firstChars` (e.g. shared first-char PEG alternatives),
-                        // a first-char-only Mode-1 guard would always reject its own shape -> stay Mode-2!
+                        // a first-char-only guard would reject its own shape -> use local guard window!
                         int samplePos = anchor.resolve(segStarts, sampleLen);
                         boolean sampleStartsWithForbidden = samplePos >= 0
                                 && samplePos < sampleLen
                                 && containsChar(firstChars, sampleText.charAt(samplePos));
                         if (!sampleStartsWithForbidden) {
-                            // Variable boundary with finite non-nullable first-char set -> Mode-1 eligible!
+                            // Variable boundary with finite non-nullable first-char set -> 1-cycle check!
                             guards.add(new SpineGuardSpec.NegativeRuleGuardEntry(
-                                    ng, sIdx, firstChars, computeEmptyNextChar(sIdx)));
+                                    ng, sIdx, firstChars, computeEmptyNextChar(sIdx), null));
                             continue;
                         }
                     }
                 }
-                guards.add(new SpineGuardSpec.NegativeRuleGuardEntry(ng, -1, null, -2));
-                zeroStringifySafe = false;
+                LocalSpanSpec localWin = LocalSpanSpec.tryCreateGuardWindow(template, anchor);
+                guards.add(new SpineGuardSpec.NegativeRuleGuardEntry(ng, -1, null, -2, localWin));
+                if (localWin == null) {
+                    zeroStringifySafe = false;
+                }
             }
             for (StaticSliceGuard sg : wa.staticGuards()) {
                 PosAnchor anchor = sg.startAnchor();
-                if (sg.requireNotWhitespace() && anchor != null && !anchor.isEofPlusOne()) {
+                if (anchor != null && !anchor.isEofPlusOne()) {
                     int sIdx = anchor.segIdx();
                     int locOff = anchor.localOffset();
                     String seg = templateSegments.get(sIdx);
-                    if (locOff < seg.length()) {
-                        if (!Character.isWhitespace(seg.charAt(locOff))) {
-                            // Statically non-whitespace char inside static template segment.
+                    if (sg.requireNotWhitespace()) {
+                        if (locOff < seg.length()) {
+                            if (!Character.isWhitespace(seg.charAt(locOff))) {
+                                continue;
+                            }
+                        } else if (locOff == seg.length() && sIdx < templateVars.size()) {
+                            guards.add(new SpineGuardSpec.StaticSliceGuardEntry(
+                                    sg, sIdx, computeEmptyNextChar(sIdx), null));
                             continue;
                         }
-                    } else if (locOff == seg.length() && sIdx < templateVars.size()) {
-                        // Variable boundary non-whitespace guard -> Mode-1 eligible!
-                        guards.add(new SpineGuardSpec.StaticSliceGuardEntry(
-                                sg, sIdx, computeEmptyNextChar(sIdx)));
-                        continue;
+                    } else {
+                        String expected = sg.expectedSlice();
+                        if (locOff + expected.length() <= seg.length()
+                                && seg.regionMatches(locOff, expected, 0, expected.length())) {
+                            // Statically verified inside a single static template segment!
+                            continue;
+                        }
                     }
                 }
-                guards.add(new SpineGuardSpec.StaticSliceGuardEntry(sg, -1, -2));
-                zeroStringifySafe = false;
+                LocalSpanSpec localWin = LocalSpanSpec.tryCreateGuardWindow(template, anchor);
+                guards.add(new SpineGuardSpec.StaticSliceGuardEntry(sg, -1, -2, localWin));
+                if (localWin == null) {
+                    zeroStringifySafe = false;
+                }
             }
             for (SpineNode ign : wa.ignoredChildren()) {
                 if (!(ign instanceof FrozenConst)) {
@@ -1363,33 +1396,7 @@ public final class SpineStageExtractor {
                 PosAnchor startAnchor,
                 PosAnchor endAnchor
         ) {
-            return addHole(
-                    kind, sourceNode, exactVarIndex, exactVarName, staticPrefixChar,
-                    minIntOrLong, maxIntOrLong, minDouble, maxDouble,
-                    expectedRelative, expectedLocal, centerCorrect, intCoords,
-                    startAnchor, endAnchor, false, false
-            );
-        }
-
-        private SpineHoleSpec addHole(
-                SpineHoleSpec.HoleKind kind,
-                SpineNode sourceNode,
-                int exactVarIndex,
-                String exactVarName,
-                char staticPrefixChar,
-                long minIntOrLong,
-                long maxIntOrLong,
-                double minDouble,
-                double maxDouble,
-                boolean expectedRelative,
-                boolean expectedLocal,
-                boolean centerCorrect,
-                boolean intCoords,
-                PosAnchor startAnchor,
-                PosAnchor endAnchor,
-                boolean supportsDirectIsolatedParse,
-                boolean isolatedHasTrailingSpace
-        ) {
+            LocalSpanSpec localSpan = LocalSpanSpec.tryCreate(template, startAnchor, endAnchor);
             SpineHoleSpec spec = new SpineHoleSpec(
                     holeIndexOffset + holes.size(),
                     kind,
@@ -1407,35 +1414,10 @@ public final class SpineStageExtractor {
                     intCoords,
                     startAnchor,
                     endAnchor,
-                    supportsDirectIsolatedParse,
-                    isolatedHasTrailingSpace
+                    localSpan
             );
             holes.add(spec);
             return spec;
-        }
-
-        /**
-         * Returns {@code true} iff variable slot {@code v} is cleanly delimited on both sides
-         * ({@code seg[v]} is empty at start-of-line or ends with {@code ' '}, AND {@code seg[v + 1]}
-         * is empty at EOF or starts with {@code ' '}), enabling zero-whole-line-stringify Mode-1
-         * isolated single-variable parsing via {@link com.mcfjit.frontend.packrat.brigadier.IsolatedVarTrackedInput}.
-         */
-        private boolean isIsolatedSingleVarDelimited(int v) {
-            if (v < 0 || v >= templateVars.size()) {
-                return false;
-            }
-            String prevSeg = templateSegments.get(v);
-            boolean leftDelimited = prevSeg.isEmpty()
-                    ? (v == 0)
-                    : (prevSeg.charAt(prevSeg.length() - 1) == ' ');
-            if (!leftDelimited) {
-                return false;
-            }
-            String nextSeg = templateSegments.get(v + 1);
-            if (nextSeg.isEmpty()) {
-                return v == templateVars.size() - 1;
-            }
-            return nextSeg.charAt(0) == ' ';
         }
 
         /**

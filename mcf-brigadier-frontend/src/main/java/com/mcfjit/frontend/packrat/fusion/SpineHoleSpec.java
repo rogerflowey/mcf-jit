@@ -64,36 +64,8 @@ public final class SpineHoleSpec {
     private final boolean intCoords;
     private final PosAnchor startAnchor;
     private final PosAnchor endAnchor;
-    /** True iff this hole can run boundary-aware Mode-1 isolated single-var parsing without expanding the full line. */
-    private final boolean supportsDirectIsolatedParse;
-    /** For Mode-1 isolated parsing: {@code true} if {@code seg[v + 1]} starts with {@code ' '}, {@code false} for EOF. */
-    private final boolean isolatedHasTrailingSpace;
-
-    public SpineHoleSpec(
-            int holeIndex,
-            HoleKind kind,
-            SpineIr.SpineNode sourceNode,
-            int exactVarIndex,
-            String exactVarName,
-            char staticPrefixChar,
-            long minIntOrLong,
-            long maxIntOrLong,
-            double minDouble,
-            double maxDouble,
-            boolean expectedRelative,
-            boolean expectedLocal,
-            boolean centerCorrect,
-            boolean intCoords,
-            PosAnchor startAnchor,
-            PosAnchor endAnchor
-    ) {
-        this(
-                holeIndex, kind, sourceNode, exactVarIndex, exactVarName, staticPrefixChar,
-                minIntOrLong, maxIntOrLong, minDouble, maxDouble,
-                expectedRelative, expectedLocal, centerCorrect, intCoords,
-                startAnchor, endAnchor, false, false
-        );
-    }
+    /** Optional localized span enabling zero-whole-line-expansion extraction with 1-entry caching. */
+    private final LocalSpanSpec localSpan;
 
     public SpineHoleSpec(
             int holeIndex,
@@ -112,8 +84,7 @@ public final class SpineHoleSpec {
             boolean intCoords,
             PosAnchor startAnchor,
             PosAnchor endAnchor,
-            boolean supportsDirectIsolatedParse,
-            boolean isolatedHasTrailingSpace
+            LocalSpanSpec localSpan
     ) {
         if (holeIndex < 0) {
             throw new IllegalArgumentException("holeIndex must be >= 0, got " + holeIndex);
@@ -135,8 +106,7 @@ public final class SpineHoleSpec {
         this.intCoords = intCoords;
         this.startAnchor = startAnchor;
         this.endAnchor = endAnchor;
-        this.supportsDirectIsolatedParse = supportsDirectIsolatedParse;
-        this.isolatedHasTrailingSpace = isolatedHasTrailingSpace;
+        this.localSpan = localSpan;
     }
 
     public int holeIndex() { return holeIndex; }
@@ -156,24 +126,54 @@ public final class SpineHoleSpec {
     public boolean intCoords() { return intCoords; }
     public PosAnchor startAnchor() { return startAnchor; }
     public PosAnchor endAnchor() { return endAnchor; }
-    public boolean supportsDirectIsolatedParse() { return supportsDirectIsolatedParse; }
-    public boolean isolatedHasTrailingSpace() { return isolatedHasTrailingSpace; }
+    public LocalSpanSpec localSpan() { return localSpan; }
 
     public boolean hasExactVarSlot() {
         return exactVarIndex >= 0 && exactVarName != null;
     }
 
-    /** Whether this hole supports Mode-1 zero-whole-line-stringify extraction from {@code rawMacroArgs}. */
-    public boolean supportsDirectUnbox() {
+    /** Returns a copy of this hole with a refined {@link HoleKind} (e.g. Blueprint promotion to {@code PARSED_VALUE}). */
+    public SpineHoleSpec withKind(HoleKind newKind) {
+        if (newKind == this.kind) {
+            return this;
+        }
+        return new SpineHoleSpec(
+                holeIndex, newKind, sourceNode, exactVarIndex, exactVarName, staticPrefixChar,
+                minIntOrLong, maxIntOrLong, minDouble, maxDouble,
+                expectedRelative, expectedLocal, centerCorrect, intCoords,
+                startAnchor, endAnchor, localSpan
+        );
+    }
+
+    /** True iff this hole can directly unbox from {@code rawMacroArgs[varToSlot[exactVarIndex]]} without parsing. */
+    public boolean usesDirectScalarUnbox() {
         if (!hasExactVarSlot()) {
             return false;
         }
         return switch (kind) {
             case INT, LONG, DOUBLE, FLOAT, BOOL, SINGLE_WORD, QUOTABLE_STRING,
-                 COORD_AXIS, ROT_AXIS, NBT_NUMBER, NBT_VALUE, NBT_COMPOUND -> true;
-            case GREEDY_STRING, ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT, PARSED_VALUE ->
-                    supportsDirectIsolatedParse;
+                 COORD_AXIS, ROT_AXIS, NBT_NUMBER -> true;
+            default -> false;
         };
+    }
+
+    /** True iff this hole can be extracted via direct unboxing OR localized span parsing without full-line expansion. */
+    public boolean supportsDirectUnbox() {
+        if (usesDirectScalarUnbox()) {
+            return true;
+        }
+        if (hasExactVarSlot() && (kind == HoleKind.NBT_VALUE || kind == HoleKind.NBT_COMPOUND)) {
+            return true;
+        }
+        return localSpan != null;
+    }
+
+    /** True iff this hole requires a 1-entry {@link LocalSpanSpec.LocalHoleCache} slot in no-full-line mode. */
+    public boolean needsLocalCacheSlot() {
+        if (usesDirectScalarUnbox()) {
+            return false;
+        }
+        return localSpan != null;
     }
 
     /** Corresponding {@link MacroParamSchema.MacroParamType} for {@code IrFunction.params()}. */

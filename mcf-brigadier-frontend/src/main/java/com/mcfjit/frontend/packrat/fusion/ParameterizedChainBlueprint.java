@@ -19,12 +19,17 @@ import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
 import com.mojang.brigadier.tree.CommandNode;
 
+import java.util.AbstractMap;
+import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Type-erased parameterized Brigadier {@link ContextChain} blueprint built from a stabilized
@@ -67,6 +72,18 @@ public final class ParameterizedChainBlueprint<S> {
      * argument binding is missing (fail closed).
      */
     public static <S> ParameterizedChainBlueprint<S> tryCreate(List<SpineStageView<S>> suffixStages) {
+        return tryCreate(suffixStages, null);
+    }
+
+    /**
+     * Same as {@link #tryCreate(List)}, additionally recording any {@code TextReparseHoleSlot} hole
+     * indices into {@code promotedDirectHoleIndicesOut} so Phase 1 can promote them to
+     * {@code PARSED_VALUE} and eliminate double parsing completely.
+     */
+    public static <S> ParameterizedChainBlueprint<S> tryCreate(
+            List<SpineStageView<S>> suffixStages,
+            Set<Integer> promotedDirectHoleIndicesOut
+    ) {
         if (suffixStages == null || suffixStages.isEmpty()) {
             return null;
         }
@@ -93,7 +110,7 @@ public final class ParameterizedChainBlueprint<S> {
             if (sv.rootNode() == null || sv.nodes().isEmpty()) {
                 return null;
             }
-            StageBlueprint<S> sb = StageBlueprint.tryCreate(sv);
+            StageBlueprint<S> sb = StageBlueprint.tryCreate(sv, promotedDirectHoleIndicesOut);
             if (sb == null) {
                 return null;
             }
@@ -155,6 +172,7 @@ public final class ParameterizedChainBlueprint<S> {
         final boolean forks;
         final Map<String, ParsedArgument<S, ?>> staticParsedArgs;
         final DynamicSlotAssembler<S>[] dynamicAssemblers;
+        final String[] dynArgNames;
 
         @SuppressWarnings("unchecked")
         private StageBlueprint(
@@ -173,11 +191,19 @@ public final class ParameterizedChainBlueprint<S> {
             this.command = command;
             this.redirectModifier = redirectModifier;
             this.forks = forks;
-            this.staticParsedArgs = staticParsedArgs;
+            this.staticParsedArgs = staticParsedArgs.isEmpty() ? Map.of() : Map.copyOf(staticParsedArgs);
             this.dynamicAssemblers = dynamicAssemblers.toArray(DynamicSlotAssembler[]::new);
+            String[] names = new String[this.dynamicAssemblers.length];
+            for (int i = 0; i < names.length; i++) {
+                names[i] = this.dynamicAssemblers[i].argName();
+            }
+            this.dynArgNames = names;
         }
 
-        static <S> StageBlueprint<S> tryCreate(SpineStageView<S> sv) {
+        static <S> StageBlueprint<S> tryCreate(
+                SpineStageView<S> sv,
+                Set<Integer> promotedDirectHoleIndicesOut
+        ) {
             Map<String, ParsedArgument<S, ?>> staticArgs = new LinkedHashMap<>();
             List<DynamicSlotAssembler<S>> dynAssemblers = new ArrayList<>();
 
@@ -195,6 +221,9 @@ public final class ParameterizedChainBlueprint<S> {
                 SpineStageView.DynamicArgSlot slot = sv.dynamicArgSlot(argName);
                 if (slot == null) {
                     return null;
+                }
+                if (promotedDirectHoleIndicesOut != null && slot instanceof SpineStageView.TextReparseHoleSlot ts) {
+                    promotedDirectHoleIndicesOut.add(ts.holeIndex());
                 }
                 DynamicSlotAssembler<S> asm = compileSlot(slot);
                 if (asm == null) {
@@ -215,6 +244,7 @@ public final class ParameterizedChainBlueprint<S> {
             );
         }
 
+        @SuppressWarnings("unchecked")
         CommandContext<S> buildContext(
                 S source,
                 String input,
@@ -223,23 +253,22 @@ public final class ParameterizedChainBlueprint<S> {
                 CommandContext<S> child
         ) {
             Map<String, ParsedArgument<S, ?>> argsMap;
-            if (dynamicAssemblers.length == 0) {
+            int dynCount = dynamicAssemblers.length;
+            if (dynCount == 0) {
                 argsMap = staticParsedArgs;
             } else {
-                argsMap = new LinkedHashMap<>(Math.max(4, (staticParsedArgs.size() + dynamicAssemblers.length) * 2));
-                if (!staticParsedArgs.isEmpty()) {
-                    argsMap.putAll(staticParsedArgs);
-                }
-                for (int i = 0; i < dynamicAssemblers.length; i++) {
+                ParsedArgument<S, ?>[] dynArgs = new ParsedArgument[dynCount];
+                for (int i = 0; i < dynCount; i++) {
                     DynamicSlotAssembler<S> asm = dynamicAssemblers[i];
                     Object val = asm.assemble(source, holeValues, unpacker);
                     if (val == null) {
                         return null;
                     }
                     Object unwrapped = OpaqueArgumentRule.unwrapNullSentinel(val);
-                    argsMap.put(asm.argName(), new ParsedArgument<>(
-                            asm.sampleRange().getStart(), asm.sampleRange().getEnd(), unwrapped));
+                    dynArgs[i] = new ParsedArgument<>(
+                            asm.sampleRange().getStart(), asm.sampleRange().getEnd(), unwrapped);
                 }
+                argsMap = new MergedArgsMap<>(staticParsedArgs, dynArgNames, dynArgs);
             }
 
             return new CommandContext<>(
@@ -254,6 +283,94 @@ public final class ParameterizedChainBlueprint<S> {
                     redirectModifier,
                     forks
             );
+        }
+    }
+
+    /**
+     * Zero-HashMap-allocation {@link Map} overlaying a tiny dynamic array ({@code dynNames}/{@code dynArgs})
+     * over an immutable pre-built {@code staticArgs} map shared across invocations.
+     */
+    private static final class MergedArgsMap<S> extends AbstractMap<String, ParsedArgument<S, ?>> {
+        private final Map<String, ParsedArgument<S, ?>> staticArgs;
+        private final String[] dynNames;
+        private final ParsedArgument<S, ?>[] dynArgs;
+
+        MergedArgsMap(
+                Map<String, ParsedArgument<S, ?>> staticArgs,
+                String[] dynNames,
+                ParsedArgument<S, ?>[] dynArgs
+        ) {
+            this.staticArgs = staticArgs;
+            this.dynNames = dynNames;
+            this.dynArgs = dynArgs;
+        }
+
+        @Override
+        public ParsedArgument<S, ?> get(Object key) {
+            if (key instanceof String s) {
+                String[] names = this.dynNames;
+                for (int i = 0, n = names.length; i < n; i++) {
+                    String dn = names[i];
+                    if (dn == s || dn.equals(s)) {
+                        return dynArgs[i];
+                    }
+                }
+            }
+            return staticArgs.get(key);
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            if (key instanceof String s) {
+                String[] names = this.dynNames;
+                for (int i = 0, n = names.length; i < n; i++) {
+                    String dn = names[i];
+                    if (dn == s || dn.equals(s)) {
+                        return true;
+                    }
+                }
+            }
+            return staticArgs.containsKey(key);
+        }
+
+        @Override
+        public int size() {
+            return staticArgs.size() + dynNames.length;
+        }
+
+        @Override
+        public Set<Entry<String, ParsedArgument<S, ?>>> entrySet() {
+            return new AbstractSet<>() {
+                @Override
+                public Iterator<Entry<String, ParsedArgument<S, ?>>> iterator() {
+                    Iterator<Entry<String, ParsedArgument<S, ?>>> staticIt = staticArgs.entrySet().iterator();
+                    return new Iterator<>() {
+                        int dynIdx = 0;
+
+                        @Override
+                        public boolean hasNext() {
+                            return dynIdx < dynNames.length || staticIt.hasNext();
+                        }
+
+                        @Override
+                        public Entry<String, ParsedArgument<S, ?>> next() {
+                            if (dynIdx < dynNames.length) {
+                                int i = dynIdx++;
+                                return new SimpleImmutableEntry<>(dynNames[i], dynArgs[i]);
+                            }
+                            if (staticIt.hasNext()) {
+                                return staticIt.next();
+                            }
+                            throw new NoSuchElementException();
+                        }
+                    };
+                }
+
+                @Override
+                public int size() {
+                    return MergedArgsMap.this.size();
+                }
+            };
         }
     }
 
@@ -318,8 +435,13 @@ public final class ParameterizedChainBlueprint<S> {
                 return null;
             }
             Object raw = holeValues[holeIndex];
-            if (!(raw instanceof String text)) {
+            if (raw == null) {
                 return null;
+            }
+            // Fast zero-double-parse path: Phase 1 already promoted this hole to PARSED_VALUE and
+            // supplied the exact Brigadier object (e.g. EntitySelector / ScoreHolderArgument.Result)!
+            if (!(raw instanceof String text)) {
+                return raw;
             }
             CacheEntry c = cache;
             if (c != null && text.equals(c.text())) {

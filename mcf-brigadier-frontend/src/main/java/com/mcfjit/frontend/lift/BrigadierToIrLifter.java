@@ -4,6 +4,7 @@ import com.mcfjit.frontend.FrontendOps;
 import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.frontend.VanillaCommandPayload;
 import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
+import com.mcfjit.frontend.packrat.fusion.SpineGuardSpec;
 import com.mcfjit.frontend.packrat.fusion.SpineHoleSpec;
 import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor;
 import com.mcfjit.frontend.packrat.fusion.SpineStageView;
@@ -56,9 +57,11 @@ import com.mojang.brigadier.tree.LiteralCommandNode;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
@@ -173,7 +176,7 @@ public final class BrigadierToIrLifter {
             views.add(StageView.ofPlain(st));
         }
         Map<String, MacroParamSchema.MacroParamType> ignoredParams = new LinkedHashMap<>();
-        LiftCtx<S> lctx = new LiftCtx<>(unpacker, opts, ignoredParams, false, originalUnboundAction, chain, raw, sourceLine, null);
+        LiftCtx<S> lctx = new LiftCtx<>(unpacker, opts, ignoredParams, false, originalUnboundAction, chain, raw, sourceLine, null, null);
         List<IrOp> lifted = liftStageSequence(views, 0, false, false, lctx);
         if (lifted == null) {
             return Region.of(makeWholeChainFallback(lctx, rawStages, null));
@@ -214,7 +217,7 @@ public final class BrigadierToIrLifter {
 
         boolean[] localConflict = new boolean[1];
         LiftCtx<S> lctx = new LiftCtx<>(unpacker, opts, new LinkedHashMap<>(), true, null,
-                templateChain, templateChain.rawTemplate(), sourceLine, localConflict);
+                templateChain, templateChain.rawTemplate(), sourceLine, localConflict, null);
         List<IrOp> lifted = liftStageSequence(views, 0, false, false, lctx);
         if (lifted == null) {
             for (String v : templateChain.referencedVariables()) {
@@ -240,14 +243,27 @@ public final class BrigadierToIrLifter {
      * Result of lifting one stabilized {@link SpineStageExtractor.ExtractedSpine} (or multi-line
      * spine sequence) into an Orthogonal IR v2 {@link IrFunction} parameterized by synthetic hole
      * slots ({@code __hole_0 .. __hole_{K-1}}).
+     *
+     * @param blueprintDirectHoleIndices hole indices consumed exclusively by
+     *                                   {@link ParameterizedChainBlueprint} that Phase 1 can
+     *                                   promote to {@code PARSED_VALUE} (zero double-parse)
      */
     public record LiftedSpineIr(
             IrFunction irFunction,
             boolean fullyNative,
-            boolean hasAnyLiftedOp
+            boolean hasAnyLiftedOp,
+            Set<Integer> blueprintDirectHoleIndices
     ) {
         public LiftedSpineIr {
             Objects.requireNonNull(irFunction, "irFunction");
+            blueprintDirectHoleIndices = blueprintDirectHoleIndices == null
+                    ? Set.of()
+                    : Set.copyOf(blueprintDirectHoleIndices);
+        }
+
+        /** Optimizes a single line's guard plan by promoting Blueprint-only text holes to {@code PARSED_VALUE}. */
+        public SpineGuardSpec.LineGuardPlan optimizeGuardPlan(SpineGuardSpec.LineGuardPlan plan) {
+            return plan.promoteHolesToParsedValue(blueprintDirectHoleIndices);
         }
     }
 
@@ -277,9 +293,10 @@ public final class BrigadierToIrLifter {
         }
         Map<String, MacroParamSchema.MacroParamType> inferred = new LinkedHashMap<>();
         boolean[] conflict = new boolean[1];
+        Set<Integer> promotedDirectHoles = new LinkedHashSet<>();
         LiftCtx<S> lctx = new LiftCtx<>(
                 unpacker, opts, inferred, true, null,
-                extracted, extracted.template().rawTemplate(), sourceLine, conflict
+                extracted, extracted.template().rawTemplate(), sourceLine, conflict, promotedDirectHoles
         );
         List<IrOp> lifted = liftStageSequence(views, 0, false, false, lctx);
         if (lifted == null || lifted.isEmpty()) {
@@ -289,7 +306,9 @@ public final class BrigadierToIrLifter {
         List<SpineHoleSpec> holes = extracted.guardPlan().holes();
         List<MacroParamSchema> schemas = new ArrayList<>(holes.size());
         for (SpineHoleSpec h : holes) {
-            MacroParamSchema.MacroParamType t = inferred.getOrDefault(h.syntheticParamName(), h.toMacroParamType());
+            MacroParamSchema.MacroParamType t = promotedDirectHoles.contains(h.holeIndex())
+                    ? MacroParamSchema.MacroParamType.ANY
+                    : inferred.getOrDefault(h.syntheticParamName(), h.toMacroParamType());
             schemas.add(new MacroParamSchema(h.syntheticParamName(), t));
         }
 
@@ -303,7 +322,7 @@ public final class BrigadierToIrLifter {
                 "packrat-spine/" + syntheticId.namespace() + "/" + syntheticId.path(),
                 List.of("$" + extracted.template().rawTemplate())
         );
-        return new LiftedSpineIr(fn, fullyNative, true);
+        return new LiftedSpineIr(fn, fullyNative, true, promotedDirectHoles);
     }
 
     /**
@@ -332,6 +351,7 @@ public final class BrigadierToIrLifter {
         List<String> rawLines = new ArrayList<>(lineSpines.size());
         Map<String, MacroParamSchema.MacroParamType> inferred = new LinkedHashMap<>();
         boolean[] conflict = new boolean[1];
+        Set<Integer> promotedDirectHoles = new LinkedHashSet<>();
 
         for (int i = 0; i < lineSpines.size(); i++) {
             SpineStageExtractor.ExtractedSpine<S> line = lineSpines.get(i);
@@ -342,7 +362,7 @@ public final class BrigadierToIrLifter {
             }
             LiftCtx<S> lctx = new LiftCtx<>(
                     unpacker, opts, inferred, true, null,
-                    line, line.template().rawTemplate(), i + 1, conflict
+                    line, line.template().rawTemplate(), i + 1, conflict, promotedDirectHoles
             );
             List<IrOp> lifted = liftStageSequence(views, 0, false, false, lctx);
             if (lifted == null || lifted.isEmpty()) {
@@ -353,7 +373,9 @@ public final class BrigadierToIrLifter {
 
         List<MacroParamSchema> schemas = new ArrayList<>(globalHoles.size());
         for (SpineHoleSpec h : globalHoles) {
-            MacroParamSchema.MacroParamType t = inferred.getOrDefault(h.syntheticParamName(), h.toMacroParamType());
+            MacroParamSchema.MacroParamType t = promotedDirectHoles.contains(h.holeIndex())
+                    ? MacroParamSchema.MacroParamType.ANY
+                    : inferred.getOrDefault(h.syntheticParamName(), h.toMacroParamType());
             schemas.add(new MacroParamSchema(h.syntheticParamName(), t));
         }
 
@@ -367,7 +389,7 @@ public final class BrigadierToIrLifter {
                 "packrat-spine/" + fnId.namespace() + "/" + fnId.path(),
                 rawLines
         );
-        return new LiftedSpineIr(fn, fullyNative, true);
+        return new LiftedSpineIr(fn, fullyNative, true, promotedDirectHoles);
     }
 
     private static boolean containsFallbackOp(List<IrOp> ops) {
@@ -572,7 +594,8 @@ public final class BrigadierToIrLifter {
             Object topChainOrTemplate,
             String rawCommand,
             int line,
-            boolean[] paramTypeConflict
+            boolean[] paramTypeConflict,
+            Set<Integer> blueprintPromotedHoles
     ) {}
 
     @FunctionalInterface
@@ -2322,7 +2345,8 @@ public final class BrigadierToIrLifter {
                         -1, ctx.line());
             }
         }
-        ParameterizedChainBlueprint<S> blueprint = ParameterizedChainBlueprint.tryCreate(suffix);
+        ParameterizedChainBlueprint<S> blueprint =
+                ParameterizedChainBlueprint.tryCreate(suffix, ctx.blueprintPromotedHoles());
         if (blueprint == null) {
             return null;
         }

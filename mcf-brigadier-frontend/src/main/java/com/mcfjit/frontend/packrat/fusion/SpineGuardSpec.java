@@ -5,9 +5,11 @@ import com.mcfjit.frontend.packrat.jit.SpineIr;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
 import com.mojang.brigadier.tree.CommandNode;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Declarative Phase-1 guards hoisted from a {@link SpineIr.SpinePlan} so ALL syntactic,
@@ -40,15 +42,16 @@ public final class SpineGuardSpec {
 
     /**
      * Verifies a Brigadier literal step touching a variable matches {@code expectedLiteral}
-     * delimited by space or EOF. When {@code exactVarIndex >= 0}, Mode-1 checks the variable
-     * string directly without expanding the whole command template.
+     * delimited by space or EOF. Supports direct exact-var comparison OR localized span check
+     * without expanding the whole command template.
      */
     public record LiteralWordGuard(
             String expectedLiteral,
             PosAnchor startAnchor,
             PosAnchor endAnchor,
             int exactVarIndex,
-            String exactVarName
+            String exactVarName,
+            LocalSpanSpec localSpan
     ) implements Guard {
         public LiteralWordGuard {
             Objects.requireNonNull(expectedLiteral, "expectedLiteral");
@@ -59,19 +62,22 @@ public final class SpineGuardSpec {
         public boolean supportsDirectCheck() {
             return exactVarIndex >= 0 && exactVarName != null;
         }
+
+        public boolean supportsNoFullLineCheck() {
+            return supportsDirectCheck() || localSpan != null;
+        }
     }
 
     /**
      * Verifies an anchored static substring or non-whitespace constraint inside a {@code WrappedActionNode}.
-     * When {@code directVarIndex >= 0} and {@code guard.requireNotWhitespace()}, Mode-1 checks the
-     * leading character directly on {@code rawMacroArgs[varToSlot[directVarIndex]]} without template expansion
-     * (using {@code emptyNextChar}: {@code >= 0} = concrete char from {@code seg[v+1]}, {@code -1} = EOF,
-     * {@code -2} = adjacent variable → fail-closed deopt on empty string).
+     * Supports direct variable-boundary non-whitespace check OR localized span verification without
+     * full-line template expansion.
      */
     public record StaticSliceGuardEntry(
             SpineIr.StaticSliceGuard guard,
             int directVarIndex,
-            int emptyNextChar
+            int emptyNextChar,
+            LocalSpanSpec localSpan
     ) implements Guard {
         public StaticSliceGuardEntry {
             Objects.requireNonNull(guard, "guard");
@@ -80,19 +86,24 @@ public final class SpineGuardSpec {
         public boolean supportsDirectNotWhitespaceCheck() {
             return directVarIndex >= 0 && guard.requireNotWhitespace();
         }
+
+        public boolean supportsNoFullLineCheck() {
+            return supportsDirectNotWhitespaceCheck() || localSpan != null;
+        }
     }
 
     /**
      * Verifies an earlier failed PEG alternative rule still fails at its anchor.
-     * When {@code directVarIndex >= 0} and {@code directFirstChars != null} (derived universally from
-     * {@link com.mcfjit.frontend.packrat.jit.FirstCharSpaceAnalyzer#possibleFirstChars}), Mode-1
-     * checks the leading character directly on {@code rawMacroArgs[varToSlot[directVarIndex]]}.
+     * Supports 1-cycle variable-boundary first-char check OR localized {@link LocalSpanSpec} check
+     * via {@link com.mcfjit.frontend.packrat.brigadier.IsolatedSpanTrackedInput} (fail-closed on
+     * boundary cross) without full-line template expansion.
      */
     public record NegativeRuleGuardEntry(
             SpineIr.NegativeRuleGuard guard,
             int directVarIndex,
             char[] directFirstChars,
-            int emptyNextChar
+            int emptyNextChar,
+            LocalSpanSpec localSpan
     ) implements Guard {
         public NegativeRuleGuardEntry {
             Objects.requireNonNull(guard, "guard");
@@ -109,6 +120,10 @@ public final class SpineGuardSpec {
         public boolean supportsDirectFirstCharCheck() {
             return directVarIndex >= 0 && directFirstChars != null && directFirstChars.length > 0;
         }
+
+        public boolean supportsNoFullLineCheck() {
+            return supportsDirectFirstCharCheck() || localSpan != null;
+        }
     }
 
     /** Verifies a dynamic argument token does NOT match any sibling Brigadier literal branch. */
@@ -116,11 +131,20 @@ public final class SpineGuardSpec {
             PosAnchor startAnchor,
             Map<String, ?> literalBranches,
             int exactVarIndex,
-            String exactVarName
+            String exactVarName,
+            LocalSpanSpec localSpan
     ) implements Guard {
         public SiblingLiteralExclusionGuard {
             Objects.requireNonNull(startAnchor, "startAnchor");
             Objects.requireNonNull(literalBranches, "literalBranches");
+        }
+
+        public boolean supportsDirectCheck() {
+            return exactVarIndex >= 0 && exactVarName != null;
+        }
+
+        public boolean supportsNoFullLineCheck() {
+            return supportsDirectCheck() || localSpan != null;
         }
     }
 
@@ -168,6 +192,32 @@ public final class SpineGuardSpec {
         public LineGuardPlan {
             guards = List.copyOf(Objects.requireNonNull(guards, "guards"));
             holes = List.copyOf(Objects.requireNonNull(holes, "holes"));
+        }
+
+        /**
+         * Promotes {@code ENTITY_TARGET_TEXT} / {@code SCORE_HOLDER_TEXT} holes consumed exclusively
+         * by {@link ParameterizedChainBlueprint} into {@code PARSED_VALUE} so Phase 1 passes the
+         * already-parsed Brigadier object directly (zero double-parse!).
+         */
+        public LineGuardPlan promoteHolesToParsedValue(Set<Integer> blueprintDirectHoleIndices) {
+            if (blueprintDirectHoleIndices == null || blueprintDirectHoleIndices.isEmpty()) {
+                return this;
+            }
+            boolean changed = false;
+            List<SpineHoleSpec> updated = new ArrayList<>(holes.size());
+            for (SpineHoleSpec h : holes) {
+                if (blueprintDirectHoleIndices.contains(h.holeIndex())
+                        && (h.kind() == SpineHoleSpec.HoleKind.ENTITY_TARGET_TEXT
+                                || h.kind() == SpineHoleSpec.HoleKind.SCORE_HOLDER_TEXT)) {
+                    updated.add(h.withKind(SpineHoleSpec.HoleKind.PARSED_VALUE));
+                    changed = true;
+                } else {
+                    updated.add(h);
+                }
+            }
+            return changed
+                    ? new LineGuardPlan(guards, updated, finalEndAnchor, requireFullConsumption, supportsZeroStringifyFastPath)
+                    : this;
         }
     }
 }

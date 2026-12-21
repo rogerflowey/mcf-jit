@@ -2,12 +2,13 @@ package com.mcfjit.frontend.packrat.fusion;
 
 import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.frontend.packrat.brigadier.CommandTrackedInput;
-import com.mcfjit.frontend.packrat.brigadier.IsolatedVarTrackedInput;
+import com.mcfjit.frontend.packrat.brigadier.IsolatedSpanTrackedInput;
 import com.mcfjit.frontend.packrat.core.IncrementalParseState;
 import com.mcfjit.frontend.packrat.core.NamedRule;
 import com.mcfjit.frontend.packrat.core.Rule;
 import com.mcfjit.frontend.packrat.core.Scope;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
+import com.mcfjit.frontend.packrat.jit.FirstCharSpaceAnalyzer;
 import com.mcfjit.frontend.packrat.jit.PosAnchor;
 import com.mcfjit.frontend.packrat.jit.SpineIr;
 import com.mcfjit.frontend.packrat.jit.SpineRuntimeHelper;
@@ -234,6 +235,154 @@ public final class FusedMacroRuntimeHelper {
             return !Character.isWhitespace((char) emptyNextChar);
         }
         return !Character.isWhitespace(s.charAt(0));
+    }
+
+    // ---- Localized-Span Guards (Zero Whole-Line Expansion!) ----
+
+    /** Expands ONLY a tiny {@link LocalSpanSpec} using {@code state.scratchStringBuilder}. */
+    private static String expandLocalSpan(
+            LocalSpanSpec spec,
+            Object[] rawMacroArgs,
+            int[] varToSlot,
+            IncrementalParseState state,
+            McArgUnpacker unpacker
+    ) {
+        int[] varIndices = spec.varIndicesRaw();
+        if (spec.isPureSingleVar()) {
+            Object raw = rawMacroArgs[varToSlot[varIndices[0]]];
+            String s = unwrapString(raw, unpacker);
+            return s != null ? s : stringify(raw, unpacker);
+        }
+        String[] pieces = spec.staticPiecesRaw();
+        StringBuilder sb = state != null
+                ? state.scratchStringBuilder(spec.staticLength() + 16)
+                : new StringBuilder(spec.staticLength() + 16);
+        sb.append(pieces[0]);
+        for (int i = 0; i < varIndices.length; i++) {
+            Object raw = rawMacroArgs[varToSlot[varIndices[i]]];
+            String s = unwrapString(raw, unpacker);
+            if (s == null) {
+                s = stringify(raw, unpacker);
+                if (s == null) {
+                    return null;
+                }
+            }
+            sb.append(s);
+            sb.append(pieces[i + 1]);
+        }
+        return sb.toString();
+    }
+
+    public static boolean matchesLocalSpanExact(
+            Object[] rawMacroArgs,
+            int[] varToSlot,
+            LocalSpanSpec spec,
+            String expectedLiteral,
+            IncrementalParseState state,
+            McArgUnpacker unpacker
+    ) {
+        String actual = expandLocalSpan(spec, rawMacroArgs, varToSlot, state, unpacker);
+        return expectedLiteral.equals(actual);
+    }
+
+    public static boolean matchesSiblingLiteralLocalSpan(
+            Object[] rawMacroArgs,
+            int[] varToSlot,
+            LocalSpanSpec spec,
+            Map<String, ?> literalBranches,
+            String singleLiteralOrNull,
+            IncrementalParseState state,
+            McArgUnpacker unpacker
+    ) {
+        String span = expandLocalSpan(spec, rawMacroArgs, varToSlot, state, unpacker);
+        if (span == null) {
+            return true; // fail closed -> deopt
+        }
+        int sp = span.indexOf(' ');
+        String firstWord = sp < 0 ? span : span.substring(0, sp);
+        if (singleLiteralOrNull != null) {
+            return singleLiteralOrNull.equals(firstWord);
+        }
+        return literalBranches.containsKey(firstWord);
+    }
+
+    public static boolean matchesStaticSliceLocalSpan(
+            Object[] rawMacroArgs,
+            int[] varToSlot,
+            LocalSpanSpec spec,
+            String expectedSlice,
+            boolean requireNotWhitespace,
+            IncrementalParseState state,
+            McArgUnpacker unpacker
+    ) {
+        String span = expandLocalSpan(spec, rawMacroArgs, varToSlot, state, unpacker);
+        if (span == null) {
+            return false;
+        }
+        int spanLen = span.length();
+        String suffix = spec.staticSuffix();
+        if (requireNotWhitespace) {
+            if (spanLen > 0) {
+                return !Character.isWhitespace(span.charAt(0));
+            }
+            if (!suffix.isEmpty()) {
+                return !Character.isWhitespace(suffix.charAt(0));
+            }
+            return spec.suffixEndsAtEof();
+        }
+        int expLen = expectedSlice.length();
+        if (expLen <= spanLen) {
+            return span.regionMatches(0, expectedSlice, 0, expLen);
+        }
+        int rem = expLen - spanLen;
+        if (rem <= suffix.length()) {
+            return span.regionMatches(0, expectedSlice, 0, spanLen)
+                    && suffix.regionMatches(0, expectedSlice, spanLen, rem);
+        }
+        return false; // needs characters beyond staticSuffix -> fail closed -> deopt
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public static boolean verifyNegativeRuleLocalSpan(
+            Object[] rawMacroArgs,
+            int[] varToSlot,
+            LocalSpanSpec spec,
+            NamedRule rule,
+            char[] firstChars,
+            Object source,
+            Object permissionKey,
+            int maxRedirectDepth,
+            IncrementalParseState state,
+            McArgUnpacker unpacker
+    ) {
+        String span = expandLocalSpan(spec, rawMacroArgs, varToSlot, state, unpacker);
+        if (span == null) {
+            return false;
+        }
+        String suffix = spec.staticSuffix();
+        // 1-cycle first-char fast check before creating IsolatedSpanTrackedInput!
+        if (firstChars != null) {
+            if (span.isEmpty() && suffix.isEmpty()) {
+                return spec.suffixEndsAtEof();
+            }
+            char c0 = !span.isEmpty() ? span.charAt(0) : suffix.charAt(0);
+            boolean match = false;
+            for (int i = 0; i < firstChars.length; i++) {
+                if (firstChars[i] == c0) {
+                    match = true;
+                    break;
+                }
+            }
+            if (!match) {
+                return true;
+            }
+        }
+        IncrementalParseState st = state != null ? state : IncrementalParseState.createReusable();
+        IsolatedSpanTrackedInput isolated = new IsolatedSpanTrackedInput(
+                span, suffix, spec.suffixEndsAtEof(), source, permissionKey, maxRedirectDepth);
+        st.resetUnmemoized(isolated);
+        Object res = rule.value().parse(st);
+        return res == null && !isolated.crossedBoundary();
     }
 
     // =========================================================================
@@ -522,7 +671,21 @@ public final class FusedMacroRuntimeHelper {
         return parseStrictSnbtNumberOrBool(s);
     }
 
-    public static Object extractNbtValueHole(Object raw, boolean compoundOnly, McArgUnpacker unpacker) {
+    @SuppressWarnings("rawtypes")
+    public static Object extractNbtValueHole(
+            Object raw,
+            boolean compoundOnly,
+            SpineHoleSpec hole,
+            Object[] rawMacroArgs,
+            int[] varToSlot,
+            Object source,
+            Object permissionKey,
+            int maxRedirectDepth,
+            IncrementalParseState state,
+            McArgUnpacker unpacker,
+            LocalSpanSpec.LocalHoleCache[] cacheArr,
+            int cacheIdx
+    ) {
         if (raw == null) {
             return null;
         }
@@ -541,75 +704,193 @@ public final class FusedMacroRuntimeHelper {
                 return num;
             }
         }
+        // Raw String SNBT (e.g. `summon ... $(_)` with `"{}"` or `{i:$(props)}` with `"{a:1}"`):
+        // parse via localized span with 1-entry cache instead of deopting!
+        if (hole != null && hole.localSpan() != null) {
+            return extractLocalSpanHole(
+                    rawMacroArgs, varToSlot, hole, source, permissionKey,
+                    maxRedirectDepth, state, unpacker, cacheArr, cacheIdx);
+        }
         return null;
     }
 
     /**
-     * Mode-1 zero-whole-line-stringify boundary-aware isolated single-variable parser with 1-entry
-     * slice caching. Works universally for ALL Vanilla and third-party modded {@code ArgumentType}s
-     * ({@code PARSED_VALUE}, {@code ENTITY_TARGET_TEXT}, {@code SCORE_HOLDER_TEXT}, {@code GREEDY_STRING}).
-     * <p>
-     * Returns {@code null} (zero-side-effect deopt) if the variable is empty, fails to parse, fails
-     * to consume 100% of {@code varStr}, or probes past the terminating delimiter ({@code ' '} / EOF).
+     * Universal zero-whole-line-expansion localized-span hole extractor with 1-entry variable-keyed
+     * {@link LocalSpanSpec.LocalHoleCache}. Handles ALL 16 {@link SpineHoleSpec.HoleKind}s — both
+     * pure single-variable spans (zero concatenation) AND partial-variable spans (e.g.
+     * {@code block.items."$(item)"}, {@code $(mod).major}, {@code "$(val)"}, {@code ^-$(x)},
+     * {@code @e[tag=$(t)]}, and arbitrary modded {@code ArgumentType}s).
      */
     @SuppressWarnings({"unchecked", "rawtypes"})
-    public static Object extractIsolatedHole(
-            Object raw,
+    public static Object extractLocalSpanHole(
+            Object[] rawMacroArgs,
+            int[] varToSlot,
             SpineHoleSpec hole,
             Object source,
             Object permissionKey,
             int maxRedirectDepth,
             IncrementalParseState state,
             McArgUnpacker unpacker,
-            SpineRuntimeHelper.HoleSliceCache[] cacheArr,
+            LocalSpanSpec.LocalHoleCache[] cacheArr,
             int cacheIdx
     ) {
-        if (raw == null) {
+        LocalSpanSpec spec = hole.localSpan();
+        if (spec == null) {
             return null;
         }
-        String varStr = unwrapString(raw, unpacker);
-        if (varStr == null) {
-            varStr = stringify(raw, unpacker);
-        }
-        if (varStr == null || varStr.isEmpty()) {
-            return null;
-        }
-        if (cacheArr != null) {
-            SpineRuntimeHelper.HoleSliceCache cached = cacheArr[cacheIdx];
-            if (cached != null && varStr.equals(cached.slice())) {
-                return cached.value();
+        int[] varIndices = spec.varIndicesRaw();
+        int k = varIndices.length;
+
+        String spanText;
+        String singleKey = null;
+        String[] multiKeys = null;
+
+        if (k == 1) {
+            Object raw0 = rawMacroArgs[varToSlot[varIndices[0]]];
+            if (raw0 == null) {
+                return null;
             }
+            String v0 = unwrapString(raw0, unpacker);
+            if (v0 == null) {
+                v0 = stringify(raw0, unpacker);
+                if (v0 == null) {
+                    return null;
+                }
+            }
+            // Check 1-entry cache BEFORE concatenating staticPieces!
+            if (cacheArr != null) {
+                LocalSpanSpec.LocalHoleCache cached = cacheArr[cacheIdx];
+                if (cached != null && v0.equals(cached.singleVarKey)) {
+                    return cached.value;
+                }
+            }
+            singleKey = v0;
+            if (spec.isPureSingleVar()) {
+                spanText = v0;
+            } else {
+                String[] pieces = spec.staticPiecesRaw();
+                StringBuilder sb = state != null
+                        ? state.scratchStringBuilder(spec.staticLength() + v0.length())
+                        : new StringBuilder(spec.staticLength() + v0.length());
+                sb.append(pieces[0]).append(v0).append(pieces[1]);
+                spanText = sb.toString();
+            }
+        } else {
+            String[] vals = new String[k];
+            for (int i = 0; i < k; i++) {
+                Object raw = rawMacroArgs[varToSlot[varIndices[i]]];
+                if (raw == null) {
+                    return null;
+                }
+                String s = unwrapString(raw, unpacker);
+                if (s == null) {
+                    s = stringify(raw, unpacker);
+                    if (s == null) {
+                        return null;
+                    }
+                }
+                vals[i] = s;
+            }
+            if (cacheArr != null) {
+                LocalSpanSpec.LocalHoleCache cached = cacheArr[cacheIdx];
+                if (cached != null && cached.multiVarKeys != null && Arrays.equals(vals, cached.multiVarKeys)) {
+                    return cached.value;
+                }
+            }
+            multiKeys = vals;
+            String[] pieces = spec.staticPiecesRaw();
+            StringBuilder sb = state != null
+                    ? state.scratchStringBuilder(spec.staticLength() + k * 8)
+                    : new StringBuilder(spec.staticLength() + k * 8);
+            sb.append(pieces[0]);
+            for (int i = 0; i < k; i++) {
+                sb.append(vals[i]).append(pieces[i + 1]);
+            }
+            spanText = sb.toString();
+        }
+
+        if (spanText.isEmpty()) {
+            return null;
         }
 
         IncrementalParseState st = state != null ? state : IncrementalParseState.createReusable();
-        IsolatedVarTrackedInput isolated = new IsolatedVarTrackedInput(
-                varStr, hole.isolatedHasTrailingSpace(), source, permissionKey, maxRedirectDepth);
+        IsolatedSpanTrackedInput isolated = new IsolatedSpanTrackedInput(
+                spanText, spec.staticSuffix(), spec.suffixEndsAtEof(), source, permissionKey, maxRedirectDepth);
         st.resetUnmemoized(isolated);
 
         SpineIr.SpineNode srcNode = hole.sourceNode();
-        Object parsed;
+        Object rawParsed;
         if (srcNode instanceof SpineIr.HoleLeaf hl) {
-            parsed = hl.rule().value().parse(st);
+            rawParsed = hl.rule().value().parse(st);
         } else if (srcNode instanceof SpineIr.WrappedActionNode wa) {
-            parsed = wa.rule().parse(st);
+            rawParsed = wa.rule().parse(st);
         } else {
             return null;
         }
 
-        if (parsed == null || isolated.crossedBoundary() || isolated.cursor() != isolated.varLength()) {
+        if (rawParsed == null || isolated.crossedBoundary() || isolated.cursor() != isolated.spanLength()) {
             return null;
         }
 
-        Object outVal = switch (hole.kind()) {
-            case ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT -> varStr;
-            case GREEDY_STRING -> (parsed instanceof String s) ? s : null;
-            case PARSED_VALUE -> parsed;
-            default -> null;
-        };
+        Object outVal = convertParsedHoleValue(hole, rawParsed, spanText, unpacker);
         if (outVal != null && cacheArr != null) {
-            cacheArr[cacheIdx] = new SpineRuntimeHelper.HoleSliceCache(varStr, outVal);
+            cacheArr[cacheIdx] = (k == 1)
+                    ? new LocalSpanSpec.LocalHoleCache(singleKey, outVal)
+                    : new LocalSpanSpec.LocalHoleCache(multiKeys, outVal);
         }
         return outVal;
+    }
+
+    private static Object convertParsedHoleValue(
+            SpineHoleSpec hole,
+            Object rawParsed,
+            String spanText,
+            McArgUnpacker unpacker
+    ) {
+        return switch (hole.kind()) {
+            case INT -> (rawParsed instanceof Integer i) ? i : null;
+            case LONG -> (rawParsed instanceof Long l) ? l : null;
+            case DOUBLE -> (rawParsed instanceof Double d) ? d : null;
+            case FLOAT -> (rawParsed instanceof Float f) ? f : null;
+            case BOOL -> (rawParsed instanceof Boolean b) ? b : null;
+            case SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING -> (rawParsed instanceof String s) ? s : null;
+            case COORD_AXIS -> {
+                if (!(rawParsed instanceof CoordsPackratGrammar.SingleCoord sc)) yield null;
+                if (sc.relative() != hole.expectedRelative() || sc.local() != hole.expectedLocal()) yield null;
+                if (hole.intCoords() && !sc.local() && !sc.isIntegerCoord()) yield null;
+                double val = (!sc.relative() && !sc.local() && hole.centerCorrect() && !hole.intCoords() && !sc.hasDecimal())
+                        ? (sc.value() + 0.5)
+                        : sc.value();
+                yield Double.valueOf(val);
+            }
+            case ROT_AXIS -> {
+                if (!(rawParsed instanceof CoordsPackratGrammar.SingleCoord sc)) yield null;
+                if (sc.local() || sc.relative() != hole.expectedRelative()) yield null;
+                float f = (float) sc.value();
+                yield Float.isFinite(f) ? Float.valueOf(f) : null;
+            }
+            case NBT_NUMBER, NBT_VALUE, NBT_COMPOUND -> {
+                if (rawParsed instanceof NbtValue nv) {
+                    if (hole.kind() == SpineHoleSpec.HoleKind.NBT_COMPOUND && !(nv instanceof NbtValue.NbtCompound)) {
+                        yield null;
+                    }
+                    yield nv;
+                }
+                if (unpacker != null) {
+                    NbtValue unpacked = unpacker.unpackNbtTag(rawParsed);
+                    if (unpacked != null) {
+                        if (hole.kind() == SpineHoleSpec.HoleKind.NBT_COMPOUND
+                                && !(unpacked instanceof NbtValue.NbtCompound)) {
+                            yield null;
+                        }
+                        yield unpacked;
+                    }
+                }
+                yield rawParsed;
+            }
+            case ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT -> spanText;
+            case PARSED_VALUE -> rawParsed;
+        };
     }
 
     // =========================================================================

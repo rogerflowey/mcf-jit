@@ -78,8 +78,9 @@ public final class FusedMacroGuardCompiler {
     private static final String ARG_NODE_DESC = Type.getDescriptor(ArgumentCommandNode.class);
     private static final String NAMED_RULE_DESC = Type.getDescriptor(NamedRule.class);
     private static final String HOLE_SPEC_DESC = Type.getDescriptor(SpineHoleSpec.class);
-    private static final String HOLE_CACHE_INTERNAL = Type.getInternalName(SpineRuntimeHelper.HoleSliceCache.class);
-    private static final String HOLE_CACHE_ARRAY_DESC = "[" + Type.getDescriptor(SpineRuntimeHelper.HoleSliceCache.class);
+    private static final String LOCAL_SPAN_DESC = Type.getDescriptor(LocalSpanSpec.class);
+    private static final String LOCAL_CACHE_INTERNAL = Type.getInternalName(LocalSpanSpec.LocalHoleCache.class);
+    private static final String LOCAL_CACHE_ARRAY_DESC = "[" + Type.getDescriptor(LocalSpanSpec.LocalHoleCache.class);
     private static final String SPINE_NODE_DESC = Type.getDescriptor(SpineIr.SpineNode.class);
     private static final String SPACE_CAP_DESC = Type.getDescriptor(FirstCharSpaceAnalyzer.SpaceMatchCapability.class);
     private static final String MAP_DESC = Type.getDescriptor(Map.class);
@@ -270,8 +271,8 @@ public final class FusedMacroGuardCompiler {
         private final MethodHandle phase2Handle;
         private final int totalHoles;
         private final boolean allZeroStringify;
-        private final int isolatedCacheCount;
-        private int nextIsolatedCacheIdx = 0;
+        private final int localCacheCount;
+        private int nextLocalCacheIdx = 0;
 
         private final List<Object> constants = new ArrayList<>();
         private final IdentityHashMap<Object, Integer> constantIds = new IdentityHashMap<>();
@@ -291,7 +292,7 @@ public final class FusedMacroGuardCompiler {
             this.maxRedirectDepth = maxRedirectDepth;
             this.phase2Handle = phase2Handle;
             int holes = 0;
-            int isoCaches = 0;
+            int cacheSlots = 0;
             boolean allZero = true;
             for (LineSpec line : lines) {
                 boolean lineZero = line.guardPlan().supportsZeroStringifyFastPath();
@@ -300,22 +301,14 @@ public final class FusedMacroGuardCompiler {
                 }
                 for (SpineHoleSpec h : line.guardPlan().holes()) {
                     holes = Math.max(holes, h.holeIndex() + 1);
-                    if (lineZero && isIsolatedDirectHole(h)) {
-                        isoCaches++;
+                    if (lineZero && h.needsLocalCacheSlot()) {
+                        cacheSlots++;
                     }
                 }
             }
             this.totalHoles = holes;
             this.allZeroStringify = allZero;
-            this.isolatedCacheCount = isoCaches;
-        }
-
-        private static boolean isIsolatedDirectHole(SpineHoleSpec h) {
-            return switch (h.kind()) {
-                case PARSED_VALUE, ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT, GREEDY_STRING ->
-                        h.supportsDirectIsolatedParse();
-                default -> false;
-            };
+            this.localCacheCount = cacheSlots;
         }
 
         byte[] emitGuardClass() {
@@ -403,8 +396,8 @@ public final class FusedMacroGuardCompiler {
         }
 
         private void emitIsolatedCacheField(ClassWriter cw) {
-            if (isolatedCacheCount > 0) {
-                cw.visitField(ACC_PRIVATE | ACC_FINAL, "isolatedCaches", HOLE_CACHE_ARRAY_DESC, null, null)
+            if (localCacheCount > 0) {
+                cw.visitField(ACC_PRIVATE | ACC_FINAL, "localCaches", LOCAL_CACHE_ARRAY_DESC, null, null)
                         .visitEnd();
             }
         }
@@ -414,11 +407,11 @@ public final class FusedMacroGuardCompiler {
             mv.visitCode();
             mv.visitVarInsn(ALOAD, 0);
             mv.visitMethodInsn(INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
-            if (isolatedCacheCount > 0) {
+            if (localCacheCount > 0) {
                 mv.visitVarInsn(ALOAD, 0);
-                emitIntConst(mv, isolatedCacheCount);
-                mv.visitTypeInsn(ANEWARRAY, HOLE_CACHE_INTERNAL);
-                mv.visitFieldInsn(PUTFIELD, className, "isolatedCaches", HOLE_CACHE_ARRAY_DESC);
+                emitIntConst(mv, localCacheCount);
+                mv.visitTypeInsn(ANEWARRAY, LOCAL_CACHE_INTERNAL);
+                mv.visitFieldInsn(PUTFIELD, className, "localCaches", LOCAL_CACHE_ARRAY_DESC);
             }
             mv.visitInsn(RETURN);
             mv.visitMaxs(0, 0);
@@ -489,10 +482,7 @@ public final class FusedMacroGuardCompiler {
             // 2. Pre-coalesce Mode-1 negative-rule first-char guards sharing (directVarIndex, emptyNextChar)
             Map<Long, char[]> mergedNegFirstChars = new LinkedHashMap<>();
             for (SpineGuardSpec.Guard g : gp.guards()) {
-                if (g instanceof SpineGuardSpec.NegativeRuleGuardEntry nge) {
-                    if (!nge.supportsDirectFirstCharCheck()) {
-                        throw new IllegalStateException("Non-direct NegativeRuleGuardEntry in Mode-1: " + nge);
-                    }
+                if (g instanceof SpineGuardSpec.NegativeRuleGuardEntry nge && nge.supportsDirectFirstCharCheck()) {
                     long key = packVarBoundaryKey(nge.directVarIndex(), nge.emptyNextChar());
                     char[] prev = mergedNegFirstChars.get(key);
                     char[] next = nge.directFirstChars();
@@ -501,7 +491,7 @@ public final class FusedMacroGuardCompiler {
             }
             Set<Long> emittedNotWhitespace = new HashSet<>();
 
-            // 3. Emit all hoisted Phase-1 guards directly over rawMacroArgs[] & source
+            // 3. Emit all hoisted Phase-1 guards directly over rawMacroArgs[] & source (no full-line expansion!)
             for (SpineGuardSpec.Guard g : gp.guards()) {
                 if (g instanceof SpineGuardSpec.NodePermissionGuard pg) {
                     mv.visitVarInsn(ALOAD, localSource);
@@ -526,76 +516,147 @@ public final class FusedMacroGuardCompiler {
                         emitJump(mv, IFEQ, deoptLabel);
                     }
                 } else if (g instanceof SpineGuardSpec.LiteralWordGuard lwg) {
-                    mv.visitVarInsn(ALOAD, localRawArgs);
-                    emitIntConst(mv, varToSlot[lwg.exactVarIndex()]);
-                    mv.visitInsn(AALOAD);
-                    mv.visitLdcInsn(lwg.expectedLiteral());
-                    emitLoadUnpacker(mv);
-                    mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "matchesExactLiteralArg",
-                            "(" + OBJ_DESC + STRING_DESC + UNPACKER_DESC + ")Z", false);
+                    if (lwg.supportsDirectCheck()) {
+                        mv.visitVarInsn(ALOAD, localRawArgs);
+                        emitIntConst(mv, varToSlot[lwg.exactVarIndex()]);
+                        mv.visitInsn(AALOAD);
+                        mv.visitLdcInsn(lwg.expectedLiteral());
+                        emitLoadUnpacker(mv);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "matchesExactLiteralArg",
+                                "(" + OBJ_DESC + STRING_DESC + UNPACKER_DESC + ")Z", false);
+                    } else if (lwg.localSpan() != null) {
+                        mv.visitVarInsn(ALOAD, localRawArgs);
+                        emitLoadConst(mv, varToSlot, "[I");
+                        emitLoadConst(mv, lwg.localSpan(), LOCAL_SPAN_DESC);
+                        mv.visitLdcInsn(lwg.expectedLiteral());
+                        mv.visitVarInsn(ALOAD, localState);
+                        emitLoadUnpacker(mv);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "matchesLocalSpanExact",
+                                "(" + OBJ_ARRAY_DESC + "[I" + LOCAL_SPAN_DESC + STRING_DESC
+                                        + STATE_DESC + UNPACKER_DESC + ")Z", false);
+                    } else {
+                        throw new IllegalStateException("Non-local LiteralWordGuard in Mode-1: " + lwg);
+                    }
                     emitJump(mv, IFEQ, deoptLabel);
                 } else if (g instanceof SpineGuardSpec.SiblingLiteralExclusionGuard sleg) {
-                    boolean anyDigitOrMinus = anyLiteralStartsWithDigitOrMinus(sleg.literalBranches().keySet());
-                    mv.visitVarInsn(ALOAD, localRawArgs);
-                    emitIntConst(mv, varToSlot[sleg.exactVarIndex()]);
-                    mv.visitInsn(AALOAD);
-                    if (sleg.literalBranches().size() == 1) {
-                        String only = sleg.literalBranches().keySet().iterator().next();
-                        mv.visitLdcInsn(only);
-                        emitIntConst(mv, anyDigitOrMinus ? 1 : 0);
-                        emitLoadUnpacker(mv);
-                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "matchesSingleSiblingLiteralArg",
-                                "(" + OBJ_DESC + STRING_DESC + "Z" + UNPACKER_DESC + ")Z", false);
-                    } else {
+                    if (sleg.supportsDirectCheck()) {
+                        boolean anyDigitOrMinus = anyLiteralStartsWithDigitOrMinus(sleg.literalBranches().keySet());
+                        mv.visitVarInsn(ALOAD, localRawArgs);
+                        emitIntConst(mv, varToSlot[sleg.exactVarIndex()]);
+                        mv.visitInsn(AALOAD);
+                        if (sleg.literalBranches().size() == 1) {
+                            String only = sleg.literalBranches().keySet().iterator().next();
+                            mv.visitLdcInsn(only);
+                            emitIntConst(mv, anyDigitOrMinus ? 1 : 0);
+                            emitLoadUnpacker(mv);
+                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "matchesSingleSiblingLiteralArg",
+                                    "(" + OBJ_DESC + STRING_DESC + "Z" + UNPACKER_DESC + ")Z", false);
+                        } else {
+                            emitLoadConst(mv, sleg.literalBranches(), MAP_DESC);
+                            emitIntConst(mv, anyDigitOrMinus ? 1 : 0);
+                            emitLoadUnpacker(mv);
+                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "matchesAnySiblingLiteralArg",
+                                    "(" + OBJ_DESC + MAP_DESC + "Z" + UNPACKER_DESC + ")Z", false);
+                        }
+                    } else if (sleg.localSpan() != null) {
+                        mv.visitVarInsn(ALOAD, localRawArgs);
+                        emitLoadConst(mv, varToSlot, "[I");
+                        emitLoadConst(mv, sleg.localSpan(), LOCAL_SPAN_DESC);
                         emitLoadConst(mv, sleg.literalBranches(), MAP_DESC);
-                        emitIntConst(mv, anyDigitOrMinus ? 1 : 0);
+                        if (sleg.literalBranches().size() == 1) {
+                            mv.visitLdcInsn(sleg.literalBranches().keySet().iterator().next());
+                        } else {
+                            mv.visitInsn(ACONST_NULL);
+                        }
+                        mv.visitVarInsn(ALOAD, localState);
                         emitLoadUnpacker(mv);
-                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "matchesAnySiblingLiteralArg",
-                                "(" + OBJ_DESC + MAP_DESC + "Z" + UNPACKER_DESC + ")Z", false);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "matchesSiblingLiteralLocalSpan",
+                                "(" + OBJ_ARRAY_DESC + "[I" + LOCAL_SPAN_DESC + MAP_DESC + STRING_DESC
+                                        + STATE_DESC + UNPACKER_DESC + ")Z", false);
+                    } else {
+                        throw new IllegalStateException("Non-local SiblingLiteralExclusionGuard in Mode-1: " + sleg);
                     }
                     emitJump(mv, IFNE, deoptLabel);
                 } else if (g instanceof SpineGuardSpec.NegativeRuleGuardEntry nge) {
-                    long key = packVarBoundaryKey(nge.directVarIndex(), nge.emptyNextChar());
-                    char[] merged = mergedNegFirstChars.remove(key);
-                    if (merged != null) {
+                    if (nge.supportsDirectFirstCharCheck()) {
+                        long key = packVarBoundaryKey(nge.directVarIndex(), nge.emptyNextChar());
+                        char[] merged = mergedNegFirstChars.remove(key);
+                        if (merged != null) {
+                            mv.visitVarInsn(ALOAD, localRawArgs);
+                            emitIntConst(mv, varToSlot[nge.directVarIndex()]);
+                            mv.visitInsn(AALOAD);
+                            emitLoadConst(mv, merged, "[C");
+                            emitIntConst(mv, nge.emptyNextChar());
+                            emitIntConst(mv, containsDigitOrMinus(merged) ? 1 : 0);
+                            emitLoadUnpacker(mv);
+                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "firstCharNotIn",
+                                    "(" + OBJ_DESC + "[CIZ" + UNPACKER_DESC + ")Z", false);
+                            emitJump(mv, IFEQ, deoptLabel);
+                        }
+                    } else if (nge.localSpan() != null) {
+                        char[] fc = FirstCharSpaceAnalyzer.possibleFirstChars(nge.guard().rule());
                         mv.visitVarInsn(ALOAD, localRawArgs);
-                        emitIntConst(mv, varToSlot[nge.directVarIndex()]);
-                        mv.visitInsn(AALOAD);
-                        emitLoadConst(mv, merged, "[C");
-                        emitIntConst(mv, nge.emptyNextChar());
-                        emitIntConst(mv, containsDigitOrMinus(merged) ? 1 : 0);
+                        emitLoadConst(mv, varToSlot, "[I");
+                        emitLoadConst(mv, nge.localSpan(), LOCAL_SPAN_DESC);
+                        emitLoadConst(mv, nge.guard().rule(), NAMED_RULE_DESC);
+                        if (fc == null) {
+                            mv.visitInsn(ACONST_NULL);
+                        } else {
+                            emitLoadConst(mv, fc, "[C");
+                        }
+                        mv.visitVarInsn(ALOAD, localSource);
+                        mv.visitVarInsn(ALOAD, localPermKey);
+                        emitIntConst(mv, maxRedirectDepth);
+                        mv.visitVarInsn(ALOAD, localState);
                         emitLoadUnpacker(mv);
-                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "firstCharNotIn",
-                                "(" + OBJ_DESC + "[CIZ" + UNPACKER_DESC + ")Z", false);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "verifyNegativeRuleLocalSpan",
+                                "(" + OBJ_ARRAY_DESC + "[I" + LOCAL_SPAN_DESC + NAMED_RULE_DESC + "[C"
+                                        + OBJ_DESC + OBJ_DESC + "I" + STATE_DESC + UNPACKER_DESC + ")Z", false);
                         emitJump(mv, IFEQ, deoptLabel);
+                    } else {
+                        throw new IllegalStateException("Non-local NegativeRuleGuardEntry in Mode-1: " + nge);
                     }
                 } else if (g instanceof SpineGuardSpec.StaticSliceGuardEntry sge) {
-                    if (!sge.supportsDirectNotWhitespaceCheck()) {
-                        throw new IllegalStateException("Non-direct StaticSliceGuardEntry in Mode-1: " + sge);
-                    }
-                    long key = packVarBoundaryKey(sge.directVarIndex(), sge.emptyNextChar());
-                    if (emittedNotWhitespace.add(key)) {
+                    if (sge.supportsDirectNotWhitespaceCheck()) {
+                        long key = packVarBoundaryKey(sge.directVarIndex(), sge.emptyNextChar());
+                        if (emittedNotWhitespace.add(key)) {
+                            mv.visitVarInsn(ALOAD, localRawArgs);
+                            emitIntConst(mv, varToSlot[sge.directVarIndex()]);
+                            mv.visitInsn(AALOAD);
+                            emitIntConst(mv, sge.emptyNextChar());
+                            emitLoadUnpacker(mv);
+                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "firstCharNotWhitespace",
+                                    "(" + OBJ_DESC + "I" + UNPACKER_DESC + ")Z", false);
+                            emitJump(mv, IFEQ, deoptLabel);
+                        }
+                    } else if (sge.localSpan() != null) {
                         mv.visitVarInsn(ALOAD, localRawArgs);
-                        emitIntConst(mv, varToSlot[sge.directVarIndex()]);
-                        mv.visitInsn(AALOAD);
-                        emitIntConst(mv, sge.emptyNextChar());
+                        emitLoadConst(mv, varToSlot, "[I");
+                        emitLoadConst(mv, sge.localSpan(), LOCAL_SPAN_DESC);
+                        if (sge.guard().expectedSlice() != null) {
+                            mv.visitLdcInsn(sge.guard().expectedSlice());
+                        } else {
+                            mv.visitInsn(ACONST_NULL);
+                        }
+                        emitIntConst(mv, sge.guard().requireNotWhitespace() ? 1 : 0);
+                        mv.visitVarInsn(ALOAD, localState);
                         emitLoadUnpacker(mv);
-                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "firstCharNotWhitespace",
-                                "(" + OBJ_DESC + "I" + UNPACKER_DESC + ")Z", false);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "matchesStaticSliceLocalSpan",
+                                "(" + OBJ_ARRAY_DESC + "[I" + LOCAL_SPAN_DESC + STRING_DESC + "Z"
+                                        + STATE_DESC + UNPACKER_DESC + ")Z", false);
                         emitJump(mv, IFEQ, deoptLabel);
+                    } else {
+                        throw new IllegalStateException("Non-local StaticSliceGuardEntry in Mode-1: " + sge);
                     }
                 } else {
                     throw new IllegalStateException("Unsupported guard in Mode-1 zero-stringify emitter: " + g);
                 }
             }
 
-            // 4. Directly unbox (or isolated-parse) every dynamic hole into holeOut[hole.holeIndex()]
+            // 4. Directly unbox OR localized-span parse every dynamic hole into holeOut[hole.holeIndex()]
             for (SpineHoleSpec hole : gp.holes()) {
-                int callerSlot = varToSlot[hole.exactVarIndex()];
-                mv.visitVarInsn(ALOAD, localRawArgs);
-                emitIntConst(mv, callerSlot);
-                mv.visitInsn(AALOAD);
-                emitDirectHoleExtraction(mv, hole, localSource, localPermKey, localState);
+                emitNoFullLineHoleExtraction(
+                        mv, hole, varToSlot, localRawArgs, localSource, localPermKey, localState);
                 int valLoc = allocLocal();
                 mv.visitVarInsn(ASTORE, valLoc);
                 mv.visitVarInsn(ALOAD, valLoc);
@@ -607,101 +668,140 @@ public final class FusedMacroGuardCompiler {
             }
         }
 
-        private void emitDirectHoleExtraction(
+        private void emitNoFullLineHoleExtraction(
                 MethodVisitor mv,
                 SpineHoleSpec hole,
+                int[] varToSlot,
+                int localRawArgs,
                 int localSource,
                 int localPermKey,
                 int localState
         ) {
-            switch (hole.kind()) {
-                case INT -> {
-                    emitIntConst(mv, (int) hole.minIntOrLong());
-                    emitIntConst(mv, (int) hole.maxIntOrLong());
-                    emitLoadUnpacker(mv);
-                    mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractIntHole",
-                            "(" + OBJ_DESC + "II" + UNPACKER_DESC + ")Ljava/lang/Integer;", false);
-                }
-                case LONG -> {
-                    mv.visitLdcInsn(hole.minIntOrLong());
-                    mv.visitLdcInsn(hole.maxIntOrLong());
-                    emitLoadUnpacker(mv);
-                    mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractLongHole",
-                            "(" + OBJ_DESC + "JJ" + UNPACKER_DESC + ")Ljava/lang/Long;", false);
-                }
-                case DOUBLE -> {
-                    mv.visitLdcInsn(hole.minDouble());
-                    mv.visitLdcInsn(hole.maxDouble());
-                    emitLoadUnpacker(mv);
-                    mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractDoubleHole",
-                            "(" + OBJ_DESC + "DD" + UNPACKER_DESC + ")Ljava/lang/Double;", false);
-                }
-                case FLOAT -> {
-                    mv.visitLdcInsn((float) hole.minDouble());
-                    mv.visitLdcInsn((float) hole.maxDouble());
-                    emitLoadUnpacker(mv);
-                    mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractFloatHole",
-                            "(" + OBJ_DESC + "FF" + UNPACKER_DESC + ")Ljava/lang/Float;", false);
-                }
-                case BOOL -> {
-                    emitLoadUnpacker(mv);
-                    mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractBoolHole",
-                            "(" + OBJ_DESC + UNPACKER_DESC + ")Ljava/lang/Boolean;", false);
-                }
-                case SINGLE_WORD, QUOTABLE_STRING -> {
-                    emitLoadUnpacker(mv);
-                    mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractWordHole",
-                            "(" + OBJ_DESC + UNPACKER_DESC + ")" + STRING_DESC, false);
-                }
-                case COORD_AXIS -> {
-                    emitIntConst(mv, hole.staticPrefixChar());
-                    emitIntConst(mv, hole.expectedRelative() ? 1 : 0);
-                    emitIntConst(mv, hole.expectedLocal() ? 1 : 0);
-                    emitIntConst(mv, hole.centerCorrect() ? 1 : 0);
-                    emitIntConst(mv, hole.intCoords() ? 1 : 0);
-                    emitLoadUnpacker(mv);
-                    mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractCoordAxisHole",
-                            "(" + OBJ_DESC + "CZZZZ" + UNPACKER_DESC + ")Ljava/lang/Double;", false);
-                }
-                case ROT_AXIS -> {
-                    emitIntConst(mv, hole.staticPrefixChar());
-                    emitIntConst(mv, hole.expectedRelative() ? 1 : 0);
-                    emitLoadUnpacker(mv);
-                    mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractRotAxisHole",
-                            "(" + OBJ_DESC + "CZ" + UNPACKER_DESC + ")Ljava/lang/Float;", false);
-                }
-                case NBT_NUMBER -> {
-                    emitLoadUnpacker(mv);
-                    mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractNbtNumberHole",
-                            "(" + OBJ_DESC + UNPACKER_DESC + ")" + NBT_VAL_DESC, false);
-                }
-                case NBT_VALUE, NBT_COMPOUND -> {
-                    emitIntConst(mv, hole.kind() == SpineHoleSpec.HoleKind.NBT_COMPOUND ? 1 : 0);
-                    emitLoadUnpacker(mv);
-                    mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractNbtValueHole",
-                            "(" + OBJ_DESC + "Z" + UNPACKER_DESC + ")" + OBJ_DESC, false);
-                }
-                case PARSED_VALUE, ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT, GREEDY_STRING -> {
-                    if (!hole.supportsDirectIsolatedParse()) {
-                        throw new IllegalStateException("Non-isolated hole in Mode-1: " + hole.kind());
+            if (hole.usesDirectScalarUnbox()) {
+                int callerSlot = varToSlot[hole.exactVarIndex()];
+                mv.visitVarInsn(ALOAD, localRawArgs);
+                emitIntConst(mv, callerSlot);
+                mv.visitInsn(AALOAD);
+                switch (hole.kind()) {
+                    case INT -> {
+                        emitIntConst(mv, (int) hole.minIntOrLong());
+                        emitIntConst(mv, (int) hole.maxIntOrLong());
+                        emitLoadUnpacker(mv);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractIntHole",
+                                "(" + OBJ_DESC + "II" + UNPACKER_DESC + ")Ljava/lang/Integer;", false);
                     }
-                    int cacheIdx = nextIsolatedCacheIdx++;
-                    emitLoadConst(mv, hole, HOLE_SPEC_DESC);
-                    mv.visitVarInsn(ALOAD, localSource);
-                    mv.visitVarInsn(ALOAD, localPermKey);
-                    emitIntConst(mv, maxRedirectDepth);
-                    mv.visitVarInsn(ALOAD, localState);
-                    emitLoadUnpacker(mv);
-                    mv.visitVarInsn(ALOAD, 0);
-                    mv.visitFieldInsn(GETFIELD, className, "isolatedCaches", HOLE_CACHE_ARRAY_DESC);
-                    emitIntConst(mv, cacheIdx);
-                    mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractIsolatedHole",
-                            "(" + OBJ_DESC + HOLE_SPEC_DESC + OBJ_DESC + OBJ_DESC + "I"
-                                    + STATE_DESC + UNPACKER_DESC + HOLE_CACHE_ARRAY_DESC + "I)" + OBJ_DESC,
-                            false);
+                    case LONG -> {
+                        mv.visitLdcInsn(hole.minIntOrLong());
+                        mv.visitLdcInsn(hole.maxIntOrLong());
+                        emitLoadUnpacker(mv);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractLongHole",
+                                "(" + OBJ_DESC + "JJ" + UNPACKER_DESC + ")Ljava/lang/Long;", false);
+                    }
+                    case DOUBLE -> {
+                        mv.visitLdcInsn(hole.minDouble());
+                        mv.visitLdcInsn(hole.maxDouble());
+                        emitLoadUnpacker(mv);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractDoubleHole",
+                                "(" + OBJ_DESC + "DD" + UNPACKER_DESC + ")Ljava/lang/Double;", false);
+                    }
+                    case FLOAT -> {
+                        mv.visitLdcInsn((float) hole.minDouble());
+                        mv.visitLdcInsn((float) hole.maxDouble());
+                        emitLoadUnpacker(mv);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractFloatHole",
+                                "(" + OBJ_DESC + "FF" + UNPACKER_DESC + ")Ljava/lang/Float;", false);
+                    }
+                    case BOOL -> {
+                        emitLoadUnpacker(mv);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractBoolHole",
+                                "(" + OBJ_DESC + UNPACKER_DESC + ")Ljava/lang/Boolean;", false);
+                    }
+                    case SINGLE_WORD, QUOTABLE_STRING -> {
+                        emitLoadUnpacker(mv);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractWordHole",
+                                "(" + OBJ_DESC + UNPACKER_DESC + ")" + STRING_DESC, false);
+                    }
+                    case COORD_AXIS -> {
+                        emitIntConst(mv, hole.staticPrefixChar());
+                        emitIntConst(mv, hole.expectedRelative() ? 1 : 0);
+                        emitIntConst(mv, hole.expectedLocal() ? 1 : 0);
+                        emitIntConst(mv, hole.centerCorrect() ? 1 : 0);
+                        emitIntConst(mv, hole.intCoords() ? 1 : 0);
+                        emitLoadUnpacker(mv);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractCoordAxisHole",
+                                "(" + OBJ_DESC + "CZZZZ" + UNPACKER_DESC + ")Ljava/lang/Double;", false);
+                    }
+                    case ROT_AXIS -> {
+                        emitIntConst(mv, hole.staticPrefixChar());
+                        emitIntConst(mv, hole.expectedRelative() ? 1 : 0);
+                        emitLoadUnpacker(mv);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractRotAxisHole",
+                                "(" + OBJ_DESC + "CZ" + UNPACKER_DESC + ")Ljava/lang/Float;", false);
+                    }
+                    case NBT_NUMBER -> {
+                        emitLoadUnpacker(mv);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractNbtNumberHole",
+                                "(" + OBJ_DESC + UNPACKER_DESC + ")" + NBT_VAL_DESC, false);
+                    }
+                    default -> throw new IllegalStateException("Unexpected direct scalar kind: " + hole.kind());
                 }
-                default -> throw new IllegalStateException("Unsupported direct hole kind: " + hole.kind());
+                return;
             }
+
+            if (hole.hasExactVarSlot()
+                    && (hole.kind() == SpineHoleSpec.HoleKind.NBT_VALUE
+                            || hole.kind() == SpineHoleSpec.HoleKind.NBT_COMPOUND)) {
+                int callerSlot = varToSlot[hole.exactVarIndex()];
+                int cacheIdx = hole.needsLocalCacheSlot() ? nextLocalCacheIdx++ : -1;
+                mv.visitVarInsn(ALOAD, localRawArgs);
+                emitIntConst(mv, callerSlot);
+                mv.visitInsn(AALOAD);
+                emitIntConst(mv, hole.kind() == SpineHoleSpec.HoleKind.NBT_COMPOUND ? 1 : 0);
+                emitLoadConst(mv, hole, HOLE_SPEC_DESC);
+                mv.visitVarInsn(ALOAD, localRawArgs);
+                emitLoadConst(mv, varToSlot, "[I");
+                mv.visitVarInsn(ALOAD, localSource);
+                mv.visitVarInsn(ALOAD, localPermKey);
+                emitIntConst(mv, maxRedirectDepth);
+                mv.visitVarInsn(ALOAD, localState);
+                emitLoadUnpacker(mv);
+                if (cacheIdx >= 0) {
+                    mv.visitVarInsn(ALOAD, 0);
+                    mv.visitFieldInsn(GETFIELD, className, "localCaches", LOCAL_CACHE_ARRAY_DESC);
+                    emitIntConst(mv, cacheIdx);
+                } else {
+                    mv.visitInsn(ACONST_NULL);
+                    mv.visitInsn(ICONST_0);
+                }
+                mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractNbtValueHole",
+                        "(" + OBJ_DESC + "Z" + HOLE_SPEC_DESC + OBJ_ARRAY_DESC + "[I"
+                                + OBJ_DESC + OBJ_DESC + "I" + STATE_DESC + UNPACKER_DESC
+                                + LOCAL_CACHE_ARRAY_DESC + "I)" + OBJ_DESC,
+                        false);
+                return;
+            }
+
+            if (hole.localSpan() != null) {
+                int cacheIdx = nextLocalCacheIdx++;
+                mv.visitVarInsn(ALOAD, localRawArgs);
+                emitLoadConst(mv, varToSlot, "[I");
+                emitLoadConst(mv, hole, HOLE_SPEC_DESC);
+                mv.visitVarInsn(ALOAD, localSource);
+                mv.visitVarInsn(ALOAD, localPermKey);
+                emitIntConst(mv, maxRedirectDepth);
+                mv.visitVarInsn(ALOAD, localState);
+                emitLoadUnpacker(mv);
+                mv.visitVarInsn(ALOAD, 0);
+                mv.visitFieldInsn(GETFIELD, className, "localCaches", LOCAL_CACHE_ARRAY_DESC);
+                emitIntConst(mv, cacheIdx);
+                mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractLocalSpanHole",
+                        "(" + OBJ_ARRAY_DESC + "[I" + HOLE_SPEC_DESC + OBJ_DESC + OBJ_DESC + "I"
+                                + STATE_DESC + UNPACKER_DESC + LOCAL_CACHE_ARRAY_DESC + "I)" + OBJ_DESC,
+                        false);
+                return;
+            }
+
+            throw new IllegalStateException("Unsupported hole in no-full-line emitter: " + hole.kind());
         }
 
         // ---- Mode 2: Universal Anchored Guard + Localized Packrat Hole Parsing ----

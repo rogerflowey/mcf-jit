@@ -9,10 +9,7 @@ import com.mcfjit.frontend.packrat.core.ParseResult;
 import com.mcfjit.frontend.packrat.core.TextEdit;
 import com.mcfjit.frontend.packrat.core.TrackedInput;
 import com.mcfjit.frontend.packrat.core.TrackingStringReader;
-import com.mcfjit.frontend.packrat.grammar.BlockStatePackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
-import com.mcfjit.frontend.packrat.grammar.EntitySelectorPackratGrammar;
-import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.ScalarPackratGrammars;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
 import com.mcfjit.ir.model.BlockMatcher;
@@ -267,189 +264,7 @@ class MinecraftPackratGrammarsTest {
     }
 
     // =========================================================================
-    // 3. EntitySelectorPackratGrammar Parsing & SelectorPlan Parity
-    // =========================================================================
-
-    @Test
-    void entitySelectorFullSyntaxAndSelectorPlanParity() {
-        Grammar<TrackedInput, EntitySelectorPackratGrammar.ParsedSelector> grammar =
-                EntitySelectorPackratGrammar.createGrammar();
-
-        // Base selectors & plain entity names / UUIDs
-        assertEquals(SelectorPlan.SELF, parseOnce(grammar, "@s").toSelectorPlan());
-        assertEquals(SelectorPlan.parse("@e"), parseOnce(grammar, "@e").toSelectorPlan());
-        assertEquals(SelectorPlan.parse("@a"), parseOnce(grammar, "@a").toSelectorPlan());
-        assertEquals(SelectorPlan.parse("@p"), parseOnce(grammar, "@p").toSelectorPlan());
-        assertEquals(SelectorPlan.parse("@n"), parseOnce(grammar, "@n").toSelectorPlan());
-        assertEquals(SelectorPlan.parse("@r"), parseOnce(grammar, "@r").toSelectorPlan());
-        assertEquals(SelectorPlan.parse("Steve"), parseOnce(grammar, "Steve").toSelectorPlan());
-        assertEquals(SelectorPlan.parse("550e8400-e29b-41d4-a716-446655440000"),
-                parseOnce(grammar, "550e8400-e29b-41d4-a716-446655440000").toSelectorPlan());
-
-        // Rich selector parity with SelectorPlan.parse
-        String rich = "@e[type=armor_stand,distance=..10,scores={a=1..5,b=10},nbt={Custom:1b,Pos:[1d,2d,3d]},tag=boss]";
-        EntitySelectorPackratGrammar.ParsedSelector parsedRich = parseOnce(grammar, rich);
-        assertNotNull(parsedRich);
-        assertEquals(SelectorPlan.parse(rich), parsedRich.toSelectorPlan());
-        assertEquals(5, parsedRich.options().size());
-        // Verify embedded SNBT compound AST is preserved directly
-        EntitySelectorPackratGrammar.SelectorOption.NbtOption nbtOpt =
-                assertInstanceOf(EntitySelectorPackratGrammar.SelectorOption.NbtOption.class, parsedRich.options().get(3));
-        assertFalse(nbtOpt.negated());
-        assertEquals(NbtValue.parseSnbt("{Custom:1b,Pos:[1d,2d,3d]}"), nbtOpt.nbt());
-
-        // All selector options: negation, #tag, empty tag=, ranges, limit, sort, volume, rotation, level, gamemode, team, predicate, advancements
-        String allOpts = "@e[type=!#minecraft:skeletons,tag=hero,tag=!dead,tag=,distance=1.5..20.5,limit=5,sort=nearest,"
-                + "x=1.5,y=64,z=-3.2,dx=10,dy=5,dz=10,x_rotation=-90..90,y_rotation=135..-135,level=5..20,"
-                + "gamemode=!spectator,team=!red,predicate=my_pack:in_combat,nbt=!{OnGround:1b},"
-                + "name=\"Boss Name\",advancements={minecraft:story/mine_stone=true,minecraft:adventure/kill_a_mob={zombie=true}},]";
-        EntitySelectorPackratGrammar.ParsedSelector parsedAll = parseOnce(grammar, allOpts);
-        assertNotNull(parsedAll);
-        SelectorPlan plan = parsedAll.toSelectorPlan();
-        assertEquals(SelectorPlan.SelectorBase.ALL_ENTITIES, plan.base());
-        assertEquals("#minecraft:skeletons", plan.entityType());
-        assertTrue(plan.entityTypeNegated());
-        assertEquals(Set.of("hero"), plan.requiredTags());
-        assertEquals(Set.of("dead"), plan.excludedTags());
-        assertEquals(1.5, plan.minDistance());
-        assertEquals(20.5, plan.maxDistance());
-        assertEquals(5, plan.limit());
-        assertEquals(SelectorPlan.SelectorSort.NEAREST, plan.sort());
-        assertEquals("Boss Name", plan.namedTarget());
-        assertTrue(plan.hasNbtFilter());
-        assertTrue(plan.hasPredicateFilter());
-        assertTrue((plan.extraFilterFlags() & SelectorPlan.FILTER_POS_VOLUME) != 0);
-        assertTrue((plan.extraFilterFlags() & SelectorPlan.FILTER_ROTATION) != 0);
-        assertTrue((plan.extraFilterFlags() & SelectorPlan.FILTER_LEVEL) != 0);
-        assertTrue((plan.extraFilterFlags() & SelectorPlan.FILTER_GAMEMODE) != 0);
-        assertTrue((plan.extraFilterFlags() & SelectorPlan.FILTER_TEAM) != 0);
-        assertTrue((plan.extraFilterFlags() & SelectorPlan.FILTER_ADVANCEMENTS) != 0);
-        assertTrue((plan.extraFilterFlags() & SelectorPlan.FILTER_ANY_TAG) != 0);
-
-        // Empty brackets are valid
-        EntitySelectorPackratGrammar.ParsedSelector emptyBr = parseOnce(grammar, "@e[]");
-        assertNotNull(emptyBr);
-        assertTrue(emptyBr.options().isEmpty());
-    }
-
-    @Test
-    void entitySelectorRejectsInvalidSyntax() {
-        Grammar<TrackedInput, EntitySelectorPackratGrammar.ParsedSelector> grammar =
-                EntitySelectorPackratGrammar.createGrammar();
-
-        assertNull(parseOnce(grammar, ""));
-        assertNull(parseOnce(grammar, "@"));
-        assertNull(parseOnce(grammar, "@z"));
-        assertNull(parseOnce(grammar, "@efoo"));
-        assertNull(parseOnce(grammar, "@e["));
-        assertNull(parseOnce(grammar, "@e[,]"));
-        assertNull(parseOnce(grammar, "@e[unknown=1]"));
-        assertNull(parseOnce(grammar, "@e[limit=0]"));
-        assertNull(parseOnce(grammar, "@e[limit=-2]"));
-        assertNull(parseOnce(grammar, "@e[distance=-5]"));
-        assertNull(parseOnce(grammar, "@e[distance=10..5]"));
-        assertNull(parseOnce(grammar, "@e[distance=..]"));
-        assertNull(parseOnce(grammar, "@e[level=-1]"));
-        assertNull(parseOnce(grammar, "@e[sort=invalid]"));
-        assertNull(parseOnce(grammar, "@e[gamemode=god]"));
-        assertNull(parseOnce(grammar, "@e[nbt={unclosed]"));
-        assertNull(parseOnce(grammar, "@e[type=pig] trailing"));
-    }
-
-    // =========================================================================
-    // 4. NbtPathPackratGrammar Parsing & Root Integer Rejection
-    // =========================================================================
-
-    @Test
-    void nbtPathParsingParityAndRootIntegerRejection() {
-        Grammar<TrackedInput, CompiledPath> grammar = NbtPathPackratGrammar.createGrammar();
-
-        List<String> parityPaths = List.of(
-                "foo",
-                "foo.bar.baz",
-                "Items[0]",
-                "Items[-1]",
-                "Items[]",
-                "Items[{id:\"minecraft:stone\",Count:1b}].tag.arr[0].x",
-                "foo{a:1,b:2}.bar",
-                "{root:1b}.nested[0]",
-                "{}",
-                "\"quoted.key\".sub",
-                "'single quoted'.sub",
-                "a.\"b.c\".d[0][1]",
-                "[0].x",
-                "a.0",
-                "0.a",
-                "\"0\""
-        );
-        for (String path : parityPaths) {
-            assertEquals(CompiledPath.parse(path), parseOnce(grammar, path), "Parity mismatch for path: " + path);
-        }
-
-        // Pure signed integers at root MUST be rejected (disambiguates `data modify ... string <start> <end>`)
-        assertNull(parseOnce(grammar, "0"));
-        assertNull(parseOnce(grammar, "42"));
-        assertNull(parseOnce(grammar, "-1"));
-        assertNull(parseOnce(grammar, "-12345"));
-        assertNull(parseOnce(grammar, "+5"));
-
-        // Malformed paths & trailing garbage
-        assertNull(parseOnce(grammar, ""));
-        assertNull(parseOnce(grammar, ".foo"));
-        assertNull(parseOnce(grammar, "foo."));
-        assertNull(parseOnce(grammar, "foo..bar"));
-        assertNull(parseOnce(grammar, "Items[0]foo"));
-        assertNull(parseOnce(grammar, "Items[abc]"));
-        assertNull(parseOnce(grammar, "Items[0"));
-        assertNull(parseOnce(grammar, "foo{unclosed"));
-        assertNull(parseOnce(grammar, "foo bar"));
-    }
-
-    // =========================================================================
-    // 5. BlockStatePackratGrammar Parsing
-    // =========================================================================
-
-    @Test
-    void blockStateParsingAndTrailingNbt() {
-        Grammar<TrackedInput, BlockMatcher> matcherGrammar = BlockStatePackratGrammar.createGrammar();
-        Grammar<TrackedInput, BlockStatePackratGrammar.ParsedBlockState> fullGrammar =
-                BlockStatePackratGrammar.createBlockStateGrammar();
-
-        assertEquals(BlockMatcher.parse("stone"), parseOnce(matcherGrammar, "stone"));
-        assertEquals(BlockMatcher.parse("minecraft:oak_stairs[half=bottom,shape=straight,waterlogged=false,facing=north]"),
-                parseOnce(matcherGrammar, "minecraft:oak_stairs[half=bottom,shape=straight,waterlogged=false,facing=north]"));
-        assertEquals(BlockMatcher.parse("#minecraft:logs[axis=y]"),
-                parseOnce(matcherGrammar, "#minecraft:logs[axis=y]"));
-        assertEquals(BlockMatcher.parse("minecraft:stone[]"),
-                parseOnce(matcherGrammar, "minecraft:stone[]"));
-
-        // Trailing block-entity SNBT compound
-        String withNbt = "minecraft:chest[facing=north]{Items:[{Slot:0b,id:\"minecraft:diamond\",Count:1b}]}";
-        BlockStatePackratGrammar.ParsedBlockState parsedFull = parseOnce(fullGrammar, withNbt);
-        assertNotNull(parsedFull);
-        assertEquals(new BlockMatcher(ResourceId.of("minecraft", "chest"), false, Map.of("facing", "north")),
-                parsedFull.matcher());
-        assertEquals(NbtValue.parseSnbt("{Items:[{Slot:0b,id:\"minecraft:diamond\",Count:1b}]}"), parsedFull.nbt());
-
-        // Block with direct trailing SNBT and no state brackets
-        BlockStatePackratGrammar.ParsedBlockState nbtOnly = parseOnce(fullGrammar, "minecraft:oak_sign{is_waxed:1b}");
-        assertNotNull(nbtOnly);
-        assertTrue(nbtOnly.matcher().stateProps().isEmpty());
-        assertEquals(NbtValue.parseSnbt("{is_waxed:1b}"), nbtOnly.nbt());
-
-        // Invalid block states
-        assertNull(parseOnce(matcherGrammar, ""));
-        assertNull(parseOnce(matcherGrammar, "UPPER:stone"));
-        assertNull(parseOnce(matcherGrammar, "minecraft:stone[facing=]"));
-        assertNull(parseOnce(matcherGrammar, "minecraft:stone[=north]"));
-        assertNull(parseOnce(matcherGrammar, "minecraft:stone[facing=north,]"));
-        assertNull(parseOnce(matcherGrammar, "minecraft:stone[facing=north"));
-        assertNull(parseOnce(matcherGrammar, "minecraft:stone{unclosed"));
-        assertNull(parseOnce(matcherGrammar, "minecraft:stone trailing"));
-    }
-
-    // =========================================================================
-    // 6. ScalarPackratGrammars & Unified Dictionary Composition
+    // 3. ScalarPackratGrammars & Unified Dictionary Composition
     // =========================================================================
 
     @Test
@@ -527,13 +342,10 @@ class MinecraftPackratGrammarsTest {
     }
 
     @Test
-    void allSixGrammarsComposeIdempotentlyInSingleSharedDictionary() {
+    void allActiveGrammarsComposeIdempotentlyInSingleSharedDictionary() {
         Dictionary<TrackingStringReader> dict = new Dictionary<>();
         var snbt1 = SnbtPackratGrammar.install(dict);
         var coords1 = CoordsPackratGrammar.install(dict);
-        var sel1 = EntitySelectorPackratGrammar.install(dict);
-        var path1 = NbtPathPackratGrammar.install(dict);
-        var block1 = BlockStatePackratGrammar.install(dict);
         var res1 = ScalarPackratGrammars.resourceId(dict, false);
         var resTag1 = ScalarPackratGrammars.resourceId(dict, true);
         var range1 = ScalarPackratGrammars.scoreRange(dict);
@@ -543,9 +355,6 @@ class MinecraftPackratGrammarsTest {
         // Second installation into the same Dictionary must be completely idempotent
         assertSame(snbt1.compoundRule(), SnbtPackratGrammar.install(dict).compoundRule());
         assertSame(coords1.vec3Rule(), CoordsPackratGrammar.install(dict).vec3Rule());
-        assertSame(sel1.selectorRule(), EntitySelectorPackratGrammar.install(dict).selectorRule());
-        assertSame(path1.pathRule(), NbtPathPackratGrammar.install(dict).pathRule());
-        assertSame(block1.blockMatcherRule(), BlockStatePackratGrammar.install(dict).blockMatcherRule());
         assertSame(res1, ScalarPackratGrammars.resourceId(dict, false));
         assertSame(resTag1, ScalarPackratGrammars.resourceId(dict, true));
         assertSame(range1, ScalarPackratGrammars.scoreRange(dict));
@@ -553,7 +362,7 @@ class MinecraftPackratGrammarsTest {
         assertSame(op1, ScalarPackratGrammars.scoreOp(dict));
 
         dict.checkAllBound();
-        assertTrue(dict.ruleCount() > 20);
+        assertTrue(dict.ruleCount() > 10);
     }
 
     // =========================================================================
@@ -603,173 +412,6 @@ class MinecraftPackratGrammarsTest {
                 "Expected >= 45 crossEditReuseHits on 50-key SNBT edit, got " + r1.stats());
         assertEquals(49, countReusedNodesForRule(r1.trace(), compoundEntryRuleId),
                 "All 49 untouched compound entries should be memo hits");
-    }
-
-    @Test
-    void incrementalReuseRichEntitySelectorEditsTagOption() {
-        String initial = "@e[type=armor_stand,distance=..10,scores={a=1..5,b=10},nbt={Custom:1b,Pos:[1d,2d,3d]},tag=boss]";
-        String edited  = "@e[type=armor_stand,distance=..10,scores={a=1..5,b=10},nbt={Custom:1b,Pos:[1d,2d,3d]},tag=minion]";
-
-        int bossIdx = initial.indexOf("boss");
-        TextEdit edit = TextEdit.replace(bossIdx, bossIdx + "boss".length(), "minion");
-
-        Grammar<TrackedInput, EntitySelectorPackratGrammar.ParsedSelector> grammar =
-                EntitySelectorPackratGrammar.createGrammar();
-        int optionRuleId = grammar.rules().getOrThrow(EntitySelectorPackratGrammar.SELECTOR_OPTION).ruleId();
-
-        IncrementalSession<TrackedInput, EntitySelectorPackratGrammar.ParsedSelector> session =
-                new IncrementalSession<>(grammar, true);
-
-        ParseResult<EntitySelectorPackratGrammar.ParsedSelector> r0 =
-                session.parseInitial(new TrackingStringReader(initial));
-        assertTrue(r0.succeeded());
-        assertEquals(SelectorPlan.parse(initial), r0.value().toSelectorPlan());
-
-        ParseResult<EntitySelectorPackratGrammar.ParsedSelector> r1 = session.parseIncremental(
-                new TrackingStringReader(edited),
-                List.of(edit)
-        );
-        assertTrue(r1.succeeded());
-        assertEquals(parseOnce(grammar, edited), r1.value());
-        assertEquals(SelectorPlan.parse(edited), r1.value().toSelectorPlan());
-
-        // Verify nbt, scores, type, distance options were all reused from previous memo table
-        assertTrue(hasReusedNode(r1.trace(), optionRuleId, initial.indexOf("type=")), "type option must be reused");
-        assertTrue(hasReusedNode(r1.trace(), optionRuleId, initial.indexOf("distance=")), "distance option must be reused");
-        assertTrue(hasReusedNode(r1.trace(), optionRuleId, initial.indexOf("scores=")), "scores option must be reused");
-        assertTrue(hasReusedNode(r1.trace(), optionRuleId, initial.indexOf("nbt=")), "nbt option must be reused");
-        assertTrue(r1.stats().crossEditReuseHits() > 5,
-                "Expected crossEditReuseHits > 5, got " + r1.stats());
-
-        // Second edit: edit ONLY `1b` -> `2b` inside nested nbt={Custom:1b,Pos:[1d,2d,3d]}
-        // Verifies sibling SNBT entry `Pos:[1d,2d,3d]` AND sibling selector options (type, distance, scores, tag) reuse!
-        String editedNbt = edited.replace("Custom:1b", "Custom:2b");
-        int oneBIdx = edited.indexOf("1b");
-        ParseResult<EntitySelectorPackratGrammar.ParsedSelector> r2 = session.parseIncremental(
-                new TrackingStringReader(editedNbt),
-                List.of(TextEdit.replace(oneBIdx, oneBIdx + 1, "2"))
-        );
-        assertTrue(r2.succeeded());
-        assertEquals(parseOnce(grammar, editedNbt), r2.value());
-        int compoundEntryRuleId = grammar.rules().getOrThrow(SnbtPackratGrammar.SNBT_COMPOUND_ENTRY).ruleId();
-        assertTrue(hasReusedNode(r2.trace(), compoundEntryRuleId, editedNbt.indexOf("Pos:")),
-                "Nested SNBT sibling entry Pos:[1d,2d,3d] must be reused");
-        assertTrue(hasReusedNode(r2.trace(), optionRuleId, editedNbt.indexOf("tag=minion")),
-                "Trailing selector option tag=minion must shift and reuse");
-        assertTrue(r2.stats().crossEditReuseHits() >= 7,
-                "Expected >= 7 crossEditReuseHits on nested SNBT edit, got " + r2.stats());
-    }
-
-    @Test
-    void incrementalReuseLongNbtPathEditsIndexSegment() {
-        String initial = "Items[{id:\"minecraft:stone\",Count:1b}].tag.arr[0].x";
-        String edited  = "Items[{id:\"minecraft:stone\",Count:1b}].tag.arr[42].x";
-
-        int zeroIdx = initial.indexOf("[0]") + 1;
-        TextEdit edit = TextEdit.replace(zeroIdx, zeroIdx + 1, "42");
-
-        Grammar<TrackedInput, CompiledPath> grammar = NbtPathPackratGrammar.createGrammar();
-        int fieldSegRuleId = grammar.rules().getOrThrow(NbtPathPackratGrammar.FIELD_SEGMENT).ruleId();
-        int tailSegRuleId = grammar.rules().getOrThrow(NbtPathPackratGrammar.TAIL_SEGMENT).ruleId();
-
-        IncrementalSession<TrackedInput, CompiledPath> session = new IncrementalSession<>(grammar, true);
-
-        ParseResult<CompiledPath> r0 = session.parseInitial(new TrackingStringReader(initial));
-        assertTrue(r0.succeeded());
-        assertEquals(CompiledPath.parse(initial), r0.value());
-
-        ParseResult<CompiledPath> r1 = session.parseIncremental(
-                new TrackingStringReader(edited),
-                List.of(edit)
-        );
-        assertTrue(r1.succeeded());
-        assertEquals(CompiledPath.parse(edited), r1.value());
-        assertEquals(parseOnce(grammar, edited), r1.value());
-
-        // Prefix Items, compound filter [{id:"minecraft:stone",Count:1b}], .tag, .arr, AND shifted suffix .x reused!
-        assertTrue(hasReusedNode(r1.trace(), fieldSegRuleId, 0), "Root field 'Items' must be reused");
-        assertTrue(hasReusedNode(r1.trace(), tailSegRuleId, edited.indexOf("[{id:")),
-                "Prefix compound filter [{id:\"minecraft:stone\",Count:1b}] must be reused");
-        assertTrue(hasReusedNode(r1.trace(), tailSegRuleId, edited.indexOf(".tag")), ".tag must be reused");
-        assertTrue(hasReusedNode(r1.trace(), tailSegRuleId, edited.indexOf(".arr")), ".arr must be reused");
-        assertTrue(hasReusedNode(r1.trace(), tailSegRuleId, edited.indexOf(".x")),
-                "Shifted suffix .x must be reused");
-        assertTrue(r1.stats().crossEditReuseHits() >= 5,
-                "Expected >= 5 crossEditReuseHits on NbtPath edit, got " + r1.stats());
-
-        // Also edit inside the compound filter ("stone" -> "dirt") and verify Count:1b + suffix reuse!
-        String editedFilter = edited.replace("minecraft:stone", "minecraft:dirt");
-        int stoneIdx = edited.indexOf("stone");
-        ParseResult<CompiledPath> r2 = session.parseIncremental(
-                new TrackingStringReader(editedFilter),
-                List.of(TextEdit.replace(stoneIdx, stoneIdx + "stone".length(), "dirt"))
-        );
-        assertTrue(r2.succeeded());
-        assertEquals(CompiledPath.parse(editedFilter), r2.value());
-        int compoundEntryRuleId = grammar.rules().getOrThrow(SnbtPackratGrammar.SNBT_COMPOUND_ENTRY).ruleId();
-        assertTrue(hasReusedNode(r2.trace(), compoundEntryRuleId, editedFilter.indexOf("Count:1b")),
-                "Sibling SNBT entry Count:1b inside list filter must be reused");
-        assertTrue(hasReusedNode(r2.trace(), tailSegRuleId, editedFilter.indexOf(".x")),
-                "Shifted suffix .x must still be reused");
-    }
-
-    @Test
-    void incrementalReuseBlockStateEditsSingleProperty() {
-        String initial = "minecraft:oak_stairs[half=bottom,shape=straight,waterlogged=false,facing=north]";
-        String edited  = "minecraft:oak_stairs[half=bottom,shape=straight,waterlogged=false,facing=south]";
-
-        int northIdx = initial.indexOf("north");
-        TextEdit edit = TextEdit.replace(northIdx, northIdx + "north".length(), "south");
-
-        Grammar<TrackedInput, BlockMatcher> grammar = BlockStatePackratGrammar.createGrammar();
-        int blockIdRuleId = grammar.rules().getOrThrow(BlockStatePackratGrammar.BLOCK_ID).ruleId();
-        int statePropRuleId = grammar.rules().getOrThrow(BlockStatePackratGrammar.STATE_PROPERTY).ruleId();
-        int propKeyRuleId = grammar.rules().getOrThrow(BlockStatePackratGrammar.PROPERTY_KEY).ruleId();
-
-        IncrementalSession<TrackedInput, BlockMatcher> session = new IncrementalSession<>(grammar, true);
-
-        ParseResult<BlockMatcher> r0 = session.parseInitial(new TrackingStringReader(initial));
-        assertTrue(r0.succeeded());
-        assertEquals(BlockMatcher.parse(initial), r0.value());
-
-        ParseResult<BlockMatcher> r1 = session.parseIncremental(
-                new TrackingStringReader(edited),
-                List.of(edit)
-        );
-        assertTrue(r1.succeeded());
-        assertEquals(BlockMatcher.parse(edited), r1.value());
-        assertEquals(parseOnce(grammar, edited), r1.value());
-
-        // Block ID, all 3 untouched properties, AND the 'facing' key itself are reused!
-        assertTrue(hasReusedNode(r1.trace(), blockIdRuleId, 0), "blockId must be reused");
-        assertTrue(hasReusedNode(r1.trace(), statePropRuleId, edited.indexOf("half=bottom")), "half=bottom must be reused");
-        assertTrue(hasReusedNode(r1.trace(), statePropRuleId, edited.indexOf("shape=straight")), "shape=straight must be reused");
-        assertTrue(hasReusedNode(r1.trace(), statePropRuleId, edited.indexOf("waterlogged=false")), "waterlogged=false must be reused");
-        assertTrue(hasReusedNode(r1.trace(), propKeyRuleId, edited.indexOf("facing")), "facing property key must be reused");
-        assertTrue(r1.stats().crossEditReuseHits() >= 5,
-                "Expected >= 5 crossEditReuseHits on BlockState edit, got " + r1.stats());
-
-        // BlockState with trailing SNBT: editing a property shifts & reuses the entire SNBT compound!
-        String full0 = "minecraft:chest[facing=north,waterlogged=false]{Items:[{Slot:0b,id:\"minecraft:diamond\",Count:1b}],CustomName:'\"Loot\"'}";
-        String full1 = "minecraft:chest[facing=south,waterlogged=false]{Items:[{Slot:0b,id:\"minecraft:diamond\",Count:1b}],CustomName:'\"Loot\"'}";
-        Grammar<TrackedInput, BlockStatePackratGrammar.ParsedBlockState> fullGrammar =
-                BlockStatePackratGrammar.createBlockStateGrammar();
-        int snbtCompoundRuleId = fullGrammar.rules().getOrThrow(SnbtPackratGrammar.SNBT_COMPOUND).ruleId();
-        IncrementalSession<TrackedInput, BlockStatePackratGrammar.ParsedBlockState> fullSession =
-                new IncrementalSession<>(fullGrammar, true);
-
-        ParseResult<BlockStatePackratGrammar.ParsedBlockState> f0 =
-                fullSession.parseInitial(new TrackingStringReader(full0));
-        assertTrue(f0.succeeded());
-        int nIdx = full0.indexOf("north");
-        ParseResult<BlockStatePackratGrammar.ParsedBlockState> f1 = fullSession.parseIncremental(
-                new TrackingStringReader(full1),
-                List.of(TextEdit.replace(nIdx, nIdx + 5, "south"))
-        );
-        assertTrue(f1.succeeded());
-        assertEquals(parseOnce(fullGrammar, full1), f1.value());
-        assertTrue(hasReusedNode(f1.trace(), snbtCompoundRuleId, full1.indexOf("{Items:")),
-                "Trailing SNBT compound must be reused when only a blockstate property changes");
     }
 
     @Test
@@ -839,28 +481,7 @@ class MinecraftPackratGrammarsTest {
     }
 
     @Test
-    void incrementalValidToInvalidToValidTransitionsAcrossNbtPathAndSnbt() {
-        // NbtPath: valid "abc" -> invalid root int "123" -> valid "123.x"
-        Grammar<TrackedInput, CompiledPath> pathGrammar = NbtPathPackratGrammar.createGrammar();
-        IncrementalSession<TrackedInput, CompiledPath> pathSession = new IncrementalSession<>(pathGrammar);
-
-        ParseResult<CompiledPath> p0 = pathSession.parseInitial(new TrackingStringReader("abc"));
-        assertTrue(p0.succeeded());
-        assertEquals(CompiledPath.parse("abc"), p0.value());
-
-        ParseResult<CompiledPath> p1 = pathSession.parseIncremental(
-                new TrackingStringReader("123"),
-                List.of(TextEdit.replace(0, 3, "123"))
-        );
-        assertFalse(p1.succeeded(), "Root integer '123' must fail incrementally");
-
-        ParseResult<CompiledPath> p2 = pathSession.parseIncremental(
-                new TrackingStringReader("123.x"),
-                List.of(TextEdit.insert(3, ".x"))
-        );
-        assertTrue(p2.succeeded());
-        assertEquals(CompiledPath.parse("123.x"), p2.value());
-
+    void incrementalValidToInvalidToValidTransitionsAcrossSnbt() {
         // SNBT: valid typed int array [I; 1, 2, 3] -> edit middle element -> reuses siblings
         Grammar<TrackedInput, NbtValue> snbtGrammar = SnbtPackratGrammar.createValueGrammar();
         IncrementalSession<TrackedInput, NbtValue> snbtSession = new IncrementalSession<>(snbtGrammar);

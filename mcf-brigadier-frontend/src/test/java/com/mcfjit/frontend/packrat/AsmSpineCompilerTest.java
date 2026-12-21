@@ -20,7 +20,6 @@ import com.mcfjit.frontend.packrat.core.StringTerms;
 import com.mcfjit.frontend.packrat.core.Term;
 import com.mcfjit.frontend.packrat.core.TrackedInput;
 import com.mcfjit.frontend.packrat.core.TrackingStringReader;
-import com.mcfjit.frontend.packrat.grammar.EntitySelectorPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
 import com.mcfjit.frontend.packrat.jit.AsmSpineCompiler;
 import com.mcfjit.frontend.packrat.jit.FirstCharSpaceAnalyzer;
@@ -309,14 +308,10 @@ class AsmSpineCompilerTest {
         ArgumentGrammarRegistry reg = TestPackratArgumentBindings.createFixtureRegistry(fx);
         Dictionary<CommandTrackedInput<TestSource>> dict = new Dictionary<>();
 
-        // EntitySelector -> ONLY_IF_FIRST_CHAR_IN(['@'])!
+        // EntitySelector falls through to OpaqueArgumentRule (matching production McPackratArgumentBindings) -> ALWAYS_POSSIBLE
         NamedRule<CommandTrackedInput<TestSource>, Object> entityRule =
                 reg.resolve(dict, new TestBrigadierFixture.TestEntityArg(), fx.unpacker);
-        FirstCharSpaceAnalyzer.SpaceMatchCapability entityCap = FirstCharSpaceAnalyzer.analyze(entityRule);
-        assertEquals(FirstCharSpaceAnalyzer.onlyIfFirstCharIn('@'), entityCap);
-        assertTrue(entityCap.cannotConsumeSpaceWithFirstChar('1'));
-        assertTrue(entityCap.cannotConsumeSpaceWithFirstChar('~'));
-        assertFalse(entityCap.cannotConsumeSpaceWithFirstChar('@'));
+        assertEquals(FirstCharSpaceAnalyzer.ALWAYS_POSSIBLE, FirstCharSpaceAnalyzer.analyze(entityRule));
 
         // IntegerArgumentType & Word -> NEVER_CONTAINS_SPACE!
         NamedRule<CommandTrackedInput<TestSource>, Object> intRule =
@@ -390,7 +385,7 @@ class AsmSpineCompilerTest {
         assertTrue(snbtArt.plan().frozenCount() >= 50,
                 "Expected >= 50 frozen entries in 50-key SNBT plan, got " + snbtArt.plan().frozenCount());
 
-        // 2b. Rich EntitySelector (WrappedActionNode + FixedListBinding with frozen nested SnbtCompound)
+        // 2b. Rich EntitySelector (OpaqueArgumentRule + frozen `run say hi` tail)
         var selArt = compileAndVerifyArtifact(
                 pg.grammar(),
                 "execute as @e[type=armor_stand,distance=..10,scores={a=1..5,b=10},nbt={Custom:1b,Pos:[1d,2d,3d]},tag=$(t)] run say hi",
@@ -398,12 +393,9 @@ class AsmSpineCompilerTest {
                 inputFn,
                 "Rich EntitySelector"
         );
-        assertTrue(containsBinding(selArt.plan().root(), b ->
-                b instanceof FixedListBinding flb && flb.frozenTemplateArray().length == 5
-                        && flb.dynamicSlotIndices().length == 1));
         assertTrue(containsNode(selArt.plan().root(), FrozenConst.class::isInstance));
 
-        // 2c. Long NBT Path (WrappedActionNode + FixedListBinding)
+        // 2c. Long NBT Path + SNBT value (Opaque path + declarative SNBT value)
         var pathArt = compileAndVerifyArtifact(
                 pg.grammar(),
                 "data modify storage ns:db Items[{id:\"minecraft:stone\",Count:1b}].tag.arr[$(i)].x set value $(v)",
@@ -411,9 +403,9 @@ class AsmSpineCompilerTest {
                 inputFn,
                 "Long NbtPath"
         );
-        assertTrue(containsBinding(pathArt.plan().root(), FixedListBinding.class::isInstance));
+        assertTrue(containsNode(pathArt.plan().root(), BrigadierArgStep.class::isInstance));
 
-        // 2d. BlockState (WrappedActionNode + FixedListBinding)
+        // 2d. BlockState (Opaque blockstate + frozen `~ ~ ~` coords)
         var blockArt = compileAndVerifyArtifact(
                 pg.grammar(),
                 "setblock ~ ~ ~ minecraft:oak_stairs[half=bottom,shape=straight,waterlogged=false,facing=$(dir)]",
@@ -421,9 +413,7 @@ class AsmSpineCompilerTest {
                 inputFn,
                 "BlockState"
         );
-        assertTrue(containsBinding(blockArt.plan().root(), b ->
-                b instanceof FixedListBinding flb && flb.frozenTemplateArray().length == 4
-                        && flb.dynamicSlotIndices().length == 1));
+        assertTrue(containsNode(blockArt.plan().root(), FrozenConst.class::isInstance));
 
         // 2e. Simple coords `tp @s $(x) $(y) $(z)` (static `@s ` eliminates EarlierArgGuard via TemplateInvariantFrontier!)
         var coordsArt = compileAndVerifyArtifact(
@@ -449,9 +439,7 @@ class AsmSpineCompilerTest {
         assertTrue(containsNode(dynCoordsArt.plan().root(), BrigadierLiteralStep.class::isInstance));
         assertTrue(containsNode(dynCoordsArt.plan().root(), n ->
                 n instanceof BrigadierArgStep ba && !ba.earlierUsableGuards().isEmpty()
-                        && ba.earlierUsableGuards().stream().anyMatch(g ->
-                                g.spaceCap().equals(FirstCharSpaceAnalyzer.onlyIfFirstCharIn('@'))
-                                        && g.onlyNeedsCheckIfReachesEof())));
+                        && ba.earlierUsableGuards().stream().anyMatch(g -> g.onlyNeedsCheckIfReachesEof())));
         assertTrue(containsNode(dynCoordsArt.plan().root(), WrappedActionNode.class::isInstance));
 
         // 2f. Deep `execute $(cond) run <heavy_suffix>` across all 4 condition shapes!

@@ -31,6 +31,8 @@ public final class IncrementalParseState<S extends TrackedInput> implements Pars
     private MutableControl[] controlStack = new MutableControl[INITIAL_CONTROL_CAPACITY];
     private int controlDepth = 0;
 
+    private StringBuilder scratchBuilder;
+
     private int ruleExecutions = 0;
     private int sameParseMemoHits = 0;
     private int crossEditReuseHits = 0;
@@ -157,6 +159,21 @@ public final class IncrementalParseState<S extends TrackedInput> implements Pars
     @Override
     public S input() {
         return input;
+    }
+
+    /** Returns a cleared reusable {@link StringBuilder} owned by this state (avoids per-call allocations on local spans). */
+    public StringBuilder scratchStringBuilder(int minCapacity) {
+        StringBuilder sb = this.scratchBuilder;
+        if (sb == null) {
+            sb = new StringBuilder(Math.max(32, minCapacity));
+            this.scratchBuilder = sb;
+        } else {
+            sb.setLength(0);
+            if (minCapacity > 32) {
+                sb.ensureCapacity(minCapacity);
+            }
+        }
+        return sb;
     }
 
     @Override

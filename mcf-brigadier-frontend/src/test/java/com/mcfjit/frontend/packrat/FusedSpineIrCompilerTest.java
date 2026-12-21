@@ -1941,7 +1941,8 @@ class FusedSpineIrCompilerTest {
             return null; // Legitimate Brigadier null parsed result!
         };
 
-        // B. Boundary-peeking argument: peeks 1 char past terminating ' ' (tests IsolatedVarTrackedInput soundness!)
+        // B. Boundary-peeking argument: peeks 1 char past terminating ' ' when token starts with "peek"
+        //    (tests IsolatedSpanTrackedInput soundness!)
         ArgumentType<String> peekingArg = reader -> {
             int s = reader.getCursor();
             while (reader.canRead() && reader.peek() != ' ') reader.skip();
@@ -1950,7 +1951,7 @@ class FusedSpineIrCompilerTest {
                         .createWithContext(reader);
             }
             String word = reader.getString().substring(s, reader.getCursor());
-            if (reader.canRead(2) && reader.peek(1) == '!') {
+            if (word.startsWith("peek") && reader.canRead(2) && reader.peek(1) == '!') {
                 // Intentionally peeks past the single terminating space into next segment!
                 return word + "_BANG";
             }
@@ -2035,17 +2036,36 @@ class FusedSpineIrCompilerTest {
         assertEquals(7, nullChain.getTopContext().getCommand().run(nullChain.getTopContext()));
         assertNull(capturedNullArg.get(), "Blueprint MUST pass real null to Command.run");
 
-        // 2. Verify boundary-peeking ArgumentType triggers crossedBoundary and soundly deopts Mode-1!
-        ExtractedSpine<TestSource> peekEx = extractSampleSpine(engine, "peekcmd $(t) !end", Map.of("t", "abc"), src, 0);
-        assertNotNull(peekEx);
-        assertTrue(peekEx.guardPlan().supportsZeroStringifyFastPath());
-        var peekGuard = FusedMacroGuardCompiler.<TestSource>compileGuard(
-                FusedMacroGuardCompiler.LineSpec.identity(peekEx.template(), peekEx.guardPlan()),
+        // 2. Verify boundary-peeking ArgumentType:
+        //    - When followed by static text to EOF (`peekcmd $(t) !end`), staticSuffix = " !end" + EOF -> SOUND!
+        //    - When followed by ANOTHER dynamic variable (`peekcmd $(t) $(suf)`), peeking past `' '` crosses
+        //      into `$(suf)` and MUST trip crossedBoundary -> zero-side-effect deopt!
+        ExtractedSpine<TestSource> peekStaticEx = extractSampleSpine(engine, "peekcmd $(t) !end", Map.of("t", "peek1"), src, 0);
+        assertNotNull(peekStaticEx);
+        assertTrue(peekStaticEx.guardPlan().supportsZeroStringifyFastPath());
+        var peekStaticGuard = FusedMacroGuardCompiler.<TestSource>compileGuard(
+                FusedMacroGuardCompiler.LineSpec.identity(peekStaticEx.template(), peekStaticEx.guardPlan()),
                 helperFx.unpacker, 16);
-        Object[] peekHoles = new Object[1];
-        assertFalse(peekGuard.guard().validateAndExtract(
-                src, null, new Object[]{"abc"}, peekHoles, IncrementalParseState.createReusable()),
-                "ArgumentType peeking past terminating ' ' MUST trip crossedBoundary and deopt Mode-1!");
+        Object[] peekStaticHoles = new Object[1];
+        assertTrue(peekStaticGuard.guard().validateAndExtract(
+                src, null, new Object[]{"peek1"}, peekStaticHoles, IncrementalParseState.createReusable()),
+                "Static suffix '!end' to EOF is compile-time invariant -> peeking into staticSuffix is sound!");
+        assertEquals("peek1_BANG", peekStaticHoles[0]);
+
+        ExtractedSpine<TestSource> peekDynEx = extractSampleSpine(
+                engine, "peekcmd $(t) $(suf)", Map.of("t", "safe", "suf", "!end"), src, 0);
+        assertNotNull(peekDynEx);
+        assertTrue(peekDynEx.guardPlan().supportsZeroStringifyFastPath());
+        var peekDynGuard = FusedMacroGuardCompiler.<TestSource>compileGuard(
+                FusedMacroGuardCompiler.LineSpec.identity(peekDynEx.template(), peekDynEx.guardPlan()),
+                helperFx.unpacker, 16);
+        Object[] peekDynHoles = new Object[1];
+        assertTrue(peekDynGuard.guard().validateAndExtract(
+                src, null, new Object[]{"other", "!end"}, peekDynHoles, IncrementalParseState.createReusable()));
+        assertEquals("other", peekDynHoles[0]);
+        assertFalse(peekDynGuard.guard().validateAndExtract(
+                src, null, new Object[]{"peekme", "!end"}, peekDynHoles, IncrementalParseState.createReusable()),
+                "ArgumentType peeking past `' '` into another variable $(suf) MUST trip crossedBoundary and deopt!");
 
         // 3. Verify terminal `execute if entity $(e)` (redirect node WITH terminal command, NO `run`)
         //    executes cleanly in Tier-3 ASM Spine with ZERO NPE AND promotes to Tier-4 Mode-1!
@@ -2118,6 +2138,161 @@ class FusedSpineIrCompilerTest {
         assertEquals(6.0, wtc.z(), 1e-9);
         assertFalse(wholePosGuard.guard().validateAndExtract(
                 src, null, new Object[]{"~4 ~5 ~6 extra"}, wholePosHoles, IncrementalParseState.createReusable()),
-                "Trailing-token injection in whole-var Vec3 MUST fail cursor == varLen and deopt!");
+                "Trailing-token injection in whole-var Vec3 MUST fail cursor == spanLen and deopt!");
+    }
+
+    @Test
+    void waveR1PerHoleLocalSpanPolymorphicNbtAndZeroDoubleParseBlueprint() throws Exception {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        AtomicInteger entityParseCount = new AtomicInteger(0);
+        ArgumentType<TestBrigadierFixture.TestSelector> countingEntityArg = reader -> {
+            entityParseCount.incrementAndGet();
+            return new TestBrigadierFixture.TestEntityArg().parse(reader);
+        };
+        AtomicInteger customPathParseCount = new AtomicInteger(0);
+        ArgumentType<String> countingPathArg = reader -> {
+            customPathParseCount.incrementAndGet();
+            int s = reader.getCursor();
+            while (reader.canRead() && reader.peek() != ' ') reader.skip();
+            if (reader.getCursor() == s) {
+                throw CommandSyntaxException.BUILT_IN_EXCEPTIONS.dispatcherExpectedArgumentSeparator()
+                        .createWithContext(reader);
+            }
+            return reader.getString().substring(s, reader.getCursor());
+        };
+
+        CommandDispatcher<TestSource> d = new CommandDispatcher<>();
+        AtomicReference<Object> capturedTarget = new AtomicReference<>();
+        AtomicReference<Object> capturedPath = new AtomicReference<>();
+        AtomicReference<Object> capturedNbt = new AtomicReference<>();
+        AtomicReference<Object> capturedCoords = new AtomicReference<>();
+        d.register(LiteralArgumentBuilder.<TestSource>literal("give_custom")
+                .then(RequiredArgumentBuilder.<TestSource, TestBrigadierFixture.TestSelector>argument("target", countingEntityArg)
+                        .then(RequiredArgumentBuilder.<TestSource, String>argument("path", countingPathArg)
+                                .then(RequiredArgumentBuilder.<TestSource, TestCoords>argument("pos", new TestCoordsArg())
+                                        .then(RequiredArgumentBuilder.<TestSource, NbtValue>argument("nbt", new TestBrigadierFixture.TestNbtArg())
+                                                .executes(c -> {
+                                                    capturedTarget.set(c.getArgument("target", Object.class));
+                                                    capturedPath.set(c.getArgument("path", Object.class));
+                                                    capturedCoords.set(c.getArgument("pos", Object.class));
+                                                    capturedNbt.set(c.getArgument("nbt", Object.class));
+                                                    return 1;
+                                                }))))));
+
+        // 1. Combined partial-var local spans + zero-double-parse Blueprint + MergedArgsMap + 1-entry cache!
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                d, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        TestSource src = new TestSource("op", new ArrayList<>());
+
+        String tpl = "give_custom @e[tag=$(t)] block.items.\"$(item)\" ~-$(half).5 ~ ~ {i:$(props)}";
+        ExtractedSpine<TestSource> ex = extractSampleSpine(
+                engine, tpl,
+                Map.of("t", "boss", "item", "stone", "half", "3", "props", "{a:1}"),
+                src, 0);
+        assertNotNull(ex);
+        assertTrue(ex.guardPlan().supportsZeroStringifyFastPath(),
+                "ALL partial-var holes (entity selector, opaque path, ~-$(half).5 coord, {i:$(props)} SNBT) MUST run without full-line expansion!");
+
+        BrigadierToIrLifter.LiftedSpineIr lifted = new BrigadierToIrLifter().liftExtractedSpine(
+                new ResourceId("test", "r1_combo"), ex, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(lifted);
+        SpineGuardSpec.LineGuardPlan optimizedPlan = lifted.optimizeGuardPlan(ex.guardPlan());
+        assertEquals(SpineHoleSpec.HoleKind.PARSED_VALUE, optimizedPlan.holes().get(0).kind(),
+                "Blueprint-only entity selector hole MUST be promoted to PARSED_VALUE to eliminate double-parse!");
+
+        IrOp.Intrinsic intr = (IrOp.Intrinsic) lifted.irFunction().body().ops().getFirst();
+        @SuppressWarnings("unchecked")
+        ParameterizedChainBlueprint<TestSource> bp =
+                (ParameterizedChainBlueprint<TestSource>) ((Expr.Const) intr.args().getFirst()).value();
+
+        var guardArt = FusedMacroGuardCompiler.<TestSource>compileGuard(
+                FusedMacroGuardCompiler.LineSpec.identity(ex.template(), optimizedPlan),
+                fx.unpacker, 16);
+        assertTrue(guardArt.allLinesZeroStringify());
+
+        // Reset counters and execute with CHANGED values: entityParseCount MUST increment by EXACTLY 1 (zero double-parse!)
+        entityParseCount.set(0);
+        customPathParseCount.set(0);
+        Object[] holes = new Object[guardArt.totalHoles()];
+        assertTrue(guardArt.guard().validateAndExtract(
+                src, null,
+                new Object[]{"hero", "diamond", 5, "{k:99}"},
+                holes, IncrementalParseState.createReusable()));
+        assertEquals(1, entityParseCount.get(), "Phase 1 parses entity selector ONCE");
+        assertEquals(1, customPathParseCount.get(), "Phase 1 parses local-span path ONCE");
+
+        ContextChain<TestSource> chain1 = bp.instantiate(src, holes, fx.unpacker);
+        assertNotNull(chain1);
+        assertEquals(1, entityParseCount.get(), "Blueprint MUST reuse Phase-1 parsed selector with ZERO double-parse!");
+        assertEquals(1, chain1.getTopContext().getCommand().run(chain1.getTopContext()));
+        assertEquals("block.items.\"diamond\"", capturedPath.get());
+        TestCoords tc1 = assertInstanceOf(TestCoords.class, capturedCoords.get());
+        assertEquals(-5.5, tc1.x(), 1e-9);
+        assertTrue(tc1.relX());
+        assertEquals(NbtValue.parseSnbt("{i:{k:99}}"), capturedNbt.get());
+
+        // Polymorphic {i:$(props)}: switching from compound -> int -> list MUST NOT DEOPT!
+        assertTrue(guardArt.guard().validateAndExtract(
+                src, null,
+                new Object[]{"hero", "diamond", 5, 42},
+                holes, IncrementalParseState.createReusable()));
+        assertEquals(1, entityParseCount.get(), "1-entry LocalHoleCache avoids re-parsing unchanged @e[tag=hero]!");
+        assertEquals(1, customPathParseCount.get(), "1-entry LocalHoleCache avoids re-parsing unchanged block.items.\"diamond\"!");
+        ContextChain<TestSource> chain2 = bp.instantiate(src, holes, fx.unpacker);
+        assertNotNull(chain2);
+        chain2.getTopContext().getCommand().run(chain2.getTopContext());
+        assertEquals(NbtValue.parseSnbt("{i:42}"), capturedNbt.get());
+
+        assertTrue(guardArt.guard().validateAndExtract(
+                src, null,
+                new Object[]{"hero", "diamond", 5, "[1,2,3]"},
+                holes, IncrementalParseState.createReusable()));
+        ContextChain<TestSource> chain3 = bp.instantiate(src, holes, fx.unpacker);
+        assertNotNull(chain3);
+        chain3.getTopContext().getCommand().run(chain3.getTopContext());
+        assertEquals(NbtValue.parseSnbt("{i:[1,2,3]}"), capturedNbt.get());
+
+        // Injection into ~-$(half).5 (`half = "1 2"`) MUST fail cursor == spanLength and deopt!
+        assertFalse(guardArt.guard().validateAndExtract(
+                src, null,
+                new Object[]{"hero", "diamond", "1 2", 42},
+                holes, IncrementalParseState.createReusable()));
+
+        // 2. Partial-var SNBT string `set value "$(mod)"` including empty string `""`!
+        BrigadierIncrementalMacroEngine<TestSource> fxEngine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        String strNbtTpl = "data modify storage ns:db mod set value \"$(mod)\"";
+        ExtractedSpine<TestSource> strEx = extractSampleSpine(
+                fxEngine, strNbtTpl, Map.of("mod", "bookshelf"), src, 0);
+        assertNotNull(strEx);
+        assertTrue(strEx.guardPlan().supportsZeroStringifyFastPath(),
+                "Partial SNBT string `\"$(mod)\"` MUST run without full-line expansion");
+        var strGuard = FusedMacroGuardCompiler.<TestSource>compileGuard(
+                FusedMacroGuardCompiler.LineSpec.identity(strEx.template(), strEx.guardPlan()),
+                fx.unpacker, 16);
+        Object[] strHoles = new Object[strGuard.totalHoles()];
+        assertTrue(strGuard.guard().validateAndExtract(
+                src, null, new Object[]{"my_module"}, strHoles, IncrementalParseState.createReusable()));
+        assertEquals(new NbtValue.NbtString("my_module"), strHoles[0]);
+        assertTrue(strGuard.guard().validateAndExtract(
+                src, null, new Object[]{""}, strHoles, IncrementalParseState.createReusable()));
+        assertEquals(new NbtValue.NbtString(""), strHoles[0]);
+        assertFalse(strGuard.guard().validateAndExtract(
+                src, null, new Object[]{"a\" extra"}, strHoles, IncrementalParseState.createReusable()));
+
+        // 3. Exact-var CompoundTagArgument receiving raw String `"{}"` (fixes summon ... $(_) false deopt!)
+        String sumTpl = "data merge storage ns:db $(_)";
+        ExtractedSpine<TestSource> sumEx = extractSampleSpine(
+                fxEngine, sumTpl, Map.of("_", "{a:1}"), src, 0);
+        assertNotNull(sumEx);
+        assertTrue(sumEx.guardPlan().supportsZeroStringifyFastPath());
+        var sumGuard = FusedMacroGuardCompiler.<TestSource>compileGuard(
+                FusedMacroGuardCompiler.LineSpec.identity(sumEx.template(), sumEx.guardPlan()),
+                fx.unpacker, 16);
+        Object[] sumHoles = new Object[sumGuard.totalHoles()];
+        assertTrue(sumGuard.guard().validateAndExtract(
+                src, null, new Object[]{"{}"}, sumHoles, IncrementalParseState.createReusable()),
+                "Exact-var NBT_COMPOUND receiving raw String '{}' MUST succeed instead of deopting!");
+        assertEquals(NbtValue.parseSnbt("{}"), sumHoles[0]);
     }
 }

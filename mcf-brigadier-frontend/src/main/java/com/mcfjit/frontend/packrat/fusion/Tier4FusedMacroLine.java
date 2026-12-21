@@ -330,7 +330,7 @@ public final class Tier4FusedMacroLine<S> {
         }
 
         FusedMacroGuardCompiler.LineSpec lineSpec = new FusedMacroGuardCompiler.LineSpec(
-                template, extracted.guardPlan(), templateVarToCallerSlot);
+                template, lifted.optimizeGuardPlan(extracted.guardPlan()), templateVarToCallerSlot);
         FusedMacroGuardCompiler.CompiledInvokerArtifact<S> invArt = FusedMacroGuardCompiler.compileInvoker(
                 lineSpec, phase2Handle, unpacker, engine.maxRedirectDepth());
         CompiledShape<S> compiled = new CompiledShape<>(
