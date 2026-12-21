@@ -179,7 +179,12 @@ public final class TestPackratArgumentBindings {
                                 if (raw.contains("$(")) return null;
                                 EntitySelectorPackratGrammar.ParsedSelector parsed =
                                         scope.getOrThrow(EntitySelectorPackratGrammar.ENTITY_SELECTOR);
-                                return new TestSelector(parsed.toSelectorPlan());
+                                if (parsed == null) return null;
+                                try {
+                                    return new TestSelector(com.mcfjit.ir.model.SelectorPlan.parse(raw));
+                                } catch (RuntimeException ex) {
+                                    return null;
+                                }
                             }
                     );
                 });

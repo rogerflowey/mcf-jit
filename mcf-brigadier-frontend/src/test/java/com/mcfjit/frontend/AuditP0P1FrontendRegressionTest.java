@@ -374,19 +374,29 @@ final class AuditP0P1FrontendRegressionTest {
         var xpQueryEff = derivePlain(disp, "xp query @s levels");
         assertFalse(xpQueryEff.scores().criterionWriteAll(), "xp query must NOT write criterion scores");
 
-        // 5. Dynamic ENTITY_SELECTOR -> includes CTX_ROT_MASK, StorageEffect.READ_ALL, readsBlocks, readsWorldGlobals, readsBossbar, usesRng
+        // 5. Truly opaque dynamic ENTITY_SELECTOR ($(target)) -> includes CTX_ROT_MASK, StorageEffect.READ_ALL,
+        //    readsBlocks, readsWorldGlobals, readsBossbar, usesRng; whereas structured `@e[tag=$(t)]` refines via StaticSelectorHints!
         BrigadierIncrementalMacroEngine<TestSource> dispEngine = BrigadierIncrementalMacroEngine.create(
                 disp, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
-        ExtractedSpine<TestSource> dynSpine = TestPackratArgumentBindings.extractSampleSpine(
+        ExtractedSpine<TestSource> opaqueDynSpine = TestPackratArgumentBindings.extractSampleSpine(
+                dispEngine, "gamemode creative $(target)", Map.of("target", "@e[tag=boss]"), compileSource, 0);
+        EffectSummary opaqueDynEff = OperandEffectDeriver.deriveForSpineSuffix(
+                opaqueDynSpine.stages(), opaqueDynSpine.sampleExpandedInput(), fx.unpacker, false).summary();
+        assertNotEquals(0, opaqueDynEff.ctxReadMask() & StateLoc.CTX_ROT_MASK);
+        assertEquals(StorageEffect.READ_ALL, opaqueDynEff.storage());
+        assertTrue(opaqueDynEff.readsBlocks());
+        assertTrue(opaqueDynEff.readsWorldGlobals());
+        assertTrue(opaqueDynEff.readsBossbar());
+        assertTrue(opaqueDynEff.usesRng());
+
+        ExtractedSpine<TestSource> hintedDynSpine = TestPackratArgumentBindings.extractSampleSpine(
                 dispEngine, "gamemode creative @e[tag=$(t)]", Map.of("t", "boss"), compileSource, 0);
-        EffectSummary dynEff = OperandEffectDeriver.deriveForSpineSuffix(
-                dynSpine.stages(), dynSpine.sampleExpandedInput(), fx.unpacker, false).summary();
-        assertNotEquals(0, dynEff.ctxReadMask() & StateLoc.CTX_ROT_MASK);
-        assertEquals(StorageEffect.READ_ALL, dynEff.storage());
-        assertTrue(dynEff.readsBlocks());
-        assertTrue(dynEff.readsWorldGlobals());
-        assertTrue(dynEff.readsBossbar());
-        assertTrue(dynEff.usesRng());
+        EffectSummary hintedDynEff = OperandEffectDeriver.deriveForSpineSuffix(
+                hintedDynSpine.stages(), hintedDynSpine.sampleExpandedInput(), fx.unpacker, false).summary();
+        assertTrue(hintedDynEff.entities().readTypeMask() != 0L && hintedDynEff.entities().readAllTags(),
+                "Structured dynamic tag selector still reads entities and tags");
+        assertFalse(hintedDynEff.usesRng(), "Structured @e[tag=$(t)] without predicate/sort=random must not claim usesRng");
+        assertFalse(hintedDynEff.readsBossbar(), "Structured @e[tag=$(t)] must not claim readsBossbar");
     }
 
     // =========================================================================
