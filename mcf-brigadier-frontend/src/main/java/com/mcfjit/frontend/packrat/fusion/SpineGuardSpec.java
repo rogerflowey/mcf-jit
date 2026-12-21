@@ -30,7 +30,8 @@ public final class SpineGuardSpec {
             EarlierUnusableArgGuard,
             EarlierUsableArgGuard,
             NodePermissionGuard,
-            DynamicIgnoredNodeGuard {
+            DynamicIgnoredNodeGuard,
+            RangeOrderGuard {
     }
 
     /** Verifies every variable index in {@code varIndices} expanded to empty ({@code varStarts[j] == varEnds[j]}). */
@@ -204,6 +205,22 @@ public final class SpineGuardSpec {
 
         public boolean supportsNoFullLineCheck() {
             return localSpan != null;
+        }
+    }
+
+    /**
+     * Post-hole Phase-1 invariant verifying {@code min <= max} for a two-dynamic-bound
+     * {@code SCORE_RANGE} or {@code DOUBLE_RANGE} (e.g. {@code $(lo)..$(hi)}).
+     */
+    public record RangeOrderGuard(
+            int minHoleIndex,
+            int maxHoleIndex,
+            boolean isDouble
+    ) implements Guard {
+        public RangeOrderGuard {
+            if (minHoleIndex < 0 || maxHoleIndex < 0) {
+                throw new IllegalArgumentException("hole indices must be >= 0");
+            }
         }
     }
 

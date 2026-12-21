@@ -10,6 +10,7 @@ import com.mcfjit.frontend.packrat.brigadier.RelativeStage;
 import com.mcfjit.frontend.packrat.core.Atom;
 import com.mcfjit.frontend.packrat.core.Rule;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
+import com.mcfjit.frontend.packrat.grammar.ScalarPackratGrammars;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
 import com.mcfjit.frontend.packrat.jit.FirstCharSpaceAnalyzer;
 import com.mcfjit.frontend.packrat.jit.PosAnchor;
@@ -31,9 +32,11 @@ import com.mcfjit.frontend.packrat.jit.SpineIr.WrappedActionNode;
 import com.mcfjit.frontend.packrat.macro.TemplateEditBuilder;
 import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.CoordExpr;
+import com.mcfjit.ir.model.Expr;
 import com.mcfjit.ir.model.NbtValue;
 import com.mcfjit.ir.model.NbtValueExpr;
 import com.mcfjit.ir.model.RotExpr;
+import com.mcfjit.ir.model.ValueType;
 import com.mojang.brigadier.Command;
 import com.mojang.brigadier.RedirectModifier;
 import com.mojang.brigadier.arguments.ArgumentType;
@@ -772,6 +775,75 @@ public final class SpineStageExtractor {
                 return false;
             }
 
+            // 4. Partial ResourceId / ResourceOrTag (`myns:$(path)`, `$(ns):foo/bar`, `#myns:$(tag)`)
+            if (ScalarPackratGrammars.RESOURCE_ID.name().equals(ruleName)
+                    || ScalarPackratGrammars.RESOURCE_OR_TAG.name().equals(ruleName)) {
+                // Keep whole-variable `$(fn)` / `$(dim)` on polymorphic PARSED_VALUE (LocalSpanSpec + cache)
+                // so "foo", "ns:bar", and "#ns:tag" all hit ONE shape without deopting.
+                if (findExactVarSlot(target.startAnchor(), target.endAnchor()) >= 0) {
+                    return false;
+                }
+                int savedGuards = guards.size();
+                int savedHoles = holes.size();
+                boolean savedZero = zeroStringifySafe;
+                SpineStageView.DynamicResourceIdSlot resSlot = decomposePartialResourceId(
+                        argName, new StringRange(argStart, argEnd), rawType, target);
+                if (resSlot != null) {
+                    for (WrappedActionNode w : wrapperChain) {
+                        hoistWrappedNodeGuards(w);
+                    }
+                    hoistWrappedNodeGuards(target);
+                    currentStage.dynamicArgSlots.put(argName, resSlot);
+                    return true;
+                }
+                truncateList(guards, savedGuards);
+                truncateList(holes, savedHoles);
+                zeroStringifySafe = savedZero;
+                return false;
+            }
+
+            // 5. Partial ScoreRange (`$(lo)..100`, `0..$(hi)`, `..$(hi)`, `$(lo)..`, `$(lo)..$(hi)`, `$(v)`)
+            if (ScalarPackratGrammars.SCORE_RANGE.name().equals(ruleName)) {
+                int savedGuards = guards.size();
+                int savedHoles = holes.size();
+                boolean savedZero = zeroStringifySafe;
+                SpineStageView.DynamicScoreRangeSlot rangeSlot = decomposePartialScoreRange(
+                        argName, new StringRange(argStart, argEnd), rawType, target);
+                if (rangeSlot != null) {
+                    for (WrappedActionNode w : wrapperChain) {
+                        hoistWrappedNodeGuards(w);
+                    }
+                    hoistWrappedNodeGuards(target);
+                    currentStage.dynamicArgSlots.put(argName, rangeSlot);
+                    return true;
+                }
+                truncateList(guards, savedGuards);
+                truncateList(holes, savedHoles);
+                zeroStringifySafe = savedZero;
+                return false;
+            }
+
+            // 6. Partial DoubleRange (`0.5..$(hi)`, `$(lo)..10.25`, `..$(hi)`, `$(lo)..`, `$(lo)..$(hi)`, `$(v)`)
+            if (ScalarPackratGrammars.DOUBLE_RANGE.name().equals(ruleName)) {
+                int savedGuards = guards.size();
+                int savedHoles = holes.size();
+                boolean savedZero = zeroStringifySafe;
+                SpineStageView.DynamicDoubleRangeSlot rangeSlot = decomposePartialDoubleRange(
+                        argName, new StringRange(argStart, argEnd), rawType, target);
+                if (rangeSlot != null) {
+                    for (WrappedActionNode w : wrapperChain) {
+                        hoistWrappedNodeGuards(w);
+                    }
+                    hoistWrappedNodeGuards(target);
+                    currentStage.dynamicArgSlots.put(argName, rangeSlot);
+                    return true;
+                }
+                truncateList(guards, savedGuards);
+                truncateList(holes, savedHoles);
+                zeroStringifySafe = savedZero;
+                return false;
+            }
+
             return false;
         }
 
@@ -784,7 +856,11 @@ public final class SpineStageExtractor {
                         || CoordsPackratGrammar.ROTATION.name().equals(name)
                         || SnbtPackratGrammar.SNBT_COMPOUND.name().equals(name)
                         || SnbtPackratGrammar.SNBT_LIST.name().equals(name)
-                        || SnbtPackratGrammar.SNBT_VALUE.name().equals(name)) {
+                        || SnbtPackratGrammar.SNBT_VALUE.name().equals(name)
+                        || ScalarPackratGrammars.RESOURCE_ID.name().equals(name)
+                        || ScalarPackratGrammars.RESOURCE_OR_TAG.name().equals(name)
+                        || ScalarPackratGrammars.SCORE_RANGE.name().equals(name)
+                        || ScalarPackratGrammars.DOUBLE_RANGE.name().equals(name)) {
                     return cur;
                 }
                 if (cur.bindings().size() == 1
@@ -1207,6 +1283,319 @@ public final class SpineStageExtractor {
                 return null;
             }
             return Map.entry(frozenKey, valExpr);
+        }
+
+        private SpineStageView.DynamicResourceIdSlot decomposePartialResourceId(
+                String argName,
+                StringRange sampleRange,
+                ArgumentType<?> rawType,
+                WrappedActionNode resWa
+        ) {
+            boolean isTag = false;
+            SpineNode nsNode = null;
+            SpineNode pathNode = null;
+            for (ScopeBinding b : resWa.bindings()) {
+                if (!(b instanceof SingleBinding sb)) {
+                    return null;
+                }
+                String an = sb.atom().name();
+                if (ScalarPackratGrammars.RES_TAG_PREFIX.name().equals(an)) {
+                    if (sb.valueNode() instanceof FrozenConst fc && fc.value() instanceof Boolean bv) {
+                        isTag = bv;
+                    } else {
+                        return null;
+                    }
+                } else if (ScalarPackratGrammars.RES_NAMESPACE.name().equals(an)) {
+                    nsNode = sb.valueNode();
+                } else if (ScalarPackratGrammars.RES_PATH.name().equals(an)) {
+                    pathNode = sb.valueNode();
+                }
+            }
+            if (pathNode == null) {
+                return null;
+            }
+            Expr nsExpr;
+            if (nsNode == null) {
+                nsExpr = Expr.Const.ofString("minecraft");
+            } else if (nsNode instanceof FrozenConst fc && fc.value() instanceof String s) {
+                nsExpr = Expr.Const.ofString(s);
+            } else if (nsNode instanceof HoleLeaf hl) {
+                if (hl.startAnchor() == null || hl.endAnchor() == null || hl.maxLookaheadAnchor() == null) {
+                    return null;
+                }
+                addEmptyVarsGuard(hl.mustBeEmptyVars());
+                int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
+                String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                SpineHoleSpec hole = addHole(
+                        SpineHoleSpec.HoleKind.RESOURCE_NAMESPACE, hl, exactVar, exactVarName, '\0',
+                        0L, 0L, 0.0, 0.0, false, false, false, false,
+                        hl.startAnchor(), hl.endAnchor()
+                );
+                nsExpr = new Expr.MacroArg(hole.syntheticParamName(), ValueType.STRING);
+            } else {
+                return null;
+            }
+
+            Expr pathExpr;
+            if (pathNode instanceof FrozenConst fc && fc.value() instanceof String s) {
+                pathExpr = Expr.Const.ofString(s);
+            } else if (pathNode instanceof HoleLeaf hl) {
+                if (hl.startAnchor() == null || hl.endAnchor() == null || hl.maxLookaheadAnchor() == null) {
+                    return null;
+                }
+                addEmptyVarsGuard(hl.mustBeEmptyVars());
+                int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
+                String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                SpineHoleSpec hole = addHole(
+                        SpineHoleSpec.HoleKind.RESOURCE_PATH, hl, exactVar, exactVarName, '\0',
+                        0L, 0L, 0.0, 0.0, false, false, false, false,
+                        hl.startAnchor(), hl.endAnchor()
+                );
+                pathExpr = new Expr.MacroArg(hole.syntheticParamName(), ValueType.STRING);
+            } else {
+                return null;
+            }
+
+            // Require at least one dynamic sub-part (fully static should already be FrozenConst)
+            if (nsExpr instanceof Expr.Const && pathExpr instanceof Expr.Const) {
+                return null;
+            }
+            return new SpineStageView.DynamicResourceIdSlot(argName, sampleRange, nsExpr, pathExpr, isTag, rawType);
+        }
+
+        private SpineStageView.DynamicScoreRangeSlot decomposePartialScoreRange(
+                String argName,
+                StringRange sampleRange,
+                ArgumentType<?> rawType,
+                WrappedActionNode rangeWa
+        ) {
+            SpineNode minNode = null;
+            SpineNode maxNode = null;
+            boolean hasDots = false;
+            for (ScopeBinding b : rangeWa.bindings()) {
+                if (!(b instanceof SingleBinding sb)) {
+                    return null;
+                }
+                String an = sb.atom().name();
+                if (ScalarPackratGrammars.RANGE_DOTS.name().equals(an)) {
+                    if (sb.valueNode() instanceof FrozenConst fc && Boolean.TRUE.equals(fc.value())) {
+                        hasDots = true;
+                    } else {
+                        return null;
+                    }
+                } else if (ScalarPackratGrammars.SCORE_RANGE_MIN.name().equals(an)) {
+                    minNode = sb.valueNode();
+                } else if (ScalarPackratGrammars.SCORE_RANGE_MAX.name().equals(an)) {
+                    maxNode = sb.valueNode();
+                } else if ("scalar:range_end_boundary".equals(an)) {
+                    if (!(sb.valueNode() instanceof FrozenConst)) {
+                        return null;
+                    }
+                }
+            }
+
+            if (!hasDots) {
+                // Single exact integer range `$(v)` -> one unboxed INT hole used as both min and max
+                if (!(minNode instanceof HoleLeaf hl)
+                        || hl.startAnchor() == null || hl.endAnchor() == null || hl.maxLookaheadAnchor() == null) {
+                    return null;
+                }
+                addEmptyVarsGuard(hl.mustBeEmptyVars());
+                int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
+                String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                SpineHoleSpec hole = addHole(
+                        SpineHoleSpec.HoleKind.INT, hl, exactVar, exactVarName, '\0',
+                        Integer.MIN_VALUE, Integer.MAX_VALUE, 0.0, 0.0,
+                        false, false, false, false, hl.startAnchor(), hl.endAnchor()
+                );
+                Expr boundExpr = new Expr.MacroArg(hole.syntheticParamName(), ValueType.INT);
+                return new SpineStageView.DynamicScoreRangeSlot(
+                        argName, sampleRange, boundExpr, boundExpr, true, true, rawType);
+            }
+
+            if (minNode == null && maxNode == null) {
+                return null;
+            }
+            Integer staticMin = (minNode instanceof FrozenConst fc && fc.value() instanceof Integer iv) ? iv : null;
+            Integer staticMax = (maxNode instanceof FrozenConst fc && fc.value() instanceof Integer iv) ? iv : null;
+            if ((minNode != null && staticMin == null && !(minNode instanceof HoleLeaf))
+                    || (maxNode != null && staticMax == null && !(maxNode instanceof HoleLeaf))) {
+                return null;
+            }
+
+            Expr minExpr = null;
+            SpineHoleSpec minHole = null;
+            if (staticMin != null) {
+                minExpr = Expr.Const.ofInt(staticMin);
+            } else if (minNode instanceof HoleLeaf hl) {
+                if (hl.startAnchor() == null || hl.endAnchor() == null || hl.maxLookaheadAnchor() == null) {
+                    return null;
+                }
+                addEmptyVarsGuard(hl.mustBeEmptyVars());
+                int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
+                String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                int upperCap = staticMax != null ? staticMax : Integer.MAX_VALUE;
+                minHole = addHole(
+                        SpineHoleSpec.HoleKind.INT, hl, exactVar, exactVarName, '\0',
+                        Integer.MIN_VALUE, upperCap, 0.0, 0.0,
+                        false, false, false, false, hl.startAnchor(), hl.endAnchor()
+                );
+                minExpr = new Expr.MacroArg(minHole.syntheticParamName(), ValueType.INT);
+            }
+
+            Expr maxExpr = null;
+            SpineHoleSpec maxHole = null;
+            if (staticMax != null) {
+                maxExpr = Expr.Const.ofInt(staticMax);
+            } else if (maxNode instanceof HoleLeaf hl) {
+                if (hl.startAnchor() == null || hl.endAnchor() == null || hl.maxLookaheadAnchor() == null) {
+                    return null;
+                }
+                addEmptyVarsGuard(hl.mustBeEmptyVars());
+                int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
+                String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                int lowerCap = staticMin != null ? staticMin : Integer.MIN_VALUE;
+                maxHole = addHole(
+                        SpineHoleSpec.HoleKind.INT, hl, exactVar, exactVarName, '\0',
+                        lowerCap, Integer.MAX_VALUE, 0.0, 0.0,
+                        false, false, false, false, hl.startAnchor(), hl.endAnchor()
+                );
+                maxExpr = new Expr.MacroArg(maxHole.syntheticParamName(), ValueType.INT);
+            }
+
+            if (minHole == null && maxHole == null) {
+                return null;
+            }
+            if (minHole != null && maxHole != null) {
+                guards.add(new SpineGuardSpec.RangeOrderGuard(minHole.holeIndex(), maxHole.holeIndex(), false));
+            }
+            return new SpineStageView.DynamicScoreRangeSlot(
+                    argName, sampleRange, minExpr, maxExpr, minExpr != null, maxExpr != null, rawType);
+        }
+
+        private SpineStageView.DynamicDoubleRangeSlot decomposePartialDoubleRange(
+                String argName,
+                StringRange sampleRange,
+                ArgumentType<?> rawType,
+                WrappedActionNode rangeWa
+        ) {
+            SpineNode minNode = null;
+            SpineNode maxNode = null;
+            boolean hasDots = false;
+            for (ScopeBinding b : rangeWa.bindings()) {
+                if (!(b instanceof SingleBinding sb)) {
+                    return null;
+                }
+                String an = sb.atom().name();
+                if (ScalarPackratGrammars.RANGE_DOTS.name().equals(an)) {
+                    if (sb.valueNode() instanceof FrozenConst fc && Boolean.TRUE.equals(fc.value())) {
+                        hasDots = true;
+                    } else {
+                        return null;
+                    }
+                } else if (ScalarPackratGrammars.DOUBLE_RANGE_MIN.name().equals(an)) {
+                    minNode = sb.valueNode();
+                } else if (ScalarPackratGrammars.DOUBLE_RANGE_MAX.name().equals(an)) {
+                    maxNode = sb.valueNode();
+                } else if ("scalar:range_end_boundary".equals(an)) {
+                    if (!(sb.valueNode() instanceof FrozenConst)) {
+                        return null;
+                    }
+                }
+            }
+
+            if (!hasDots) {
+                if (!(minNode instanceof HoleLeaf hl)
+                        || hl.startAnchor() == null || hl.endAnchor() == null || hl.maxLookaheadAnchor() == null) {
+                    return null;
+                }
+                addEmptyVarsGuard(hl.mustBeEmptyVars());
+                int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
+                String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                SpineHoleSpec hole = addHole(
+                        SpineHoleSpec.HoleKind.DOUBLE, hl, exactVar, exactVarName, '\0',
+                        0L, 0L, -Double.MAX_VALUE, Double.MAX_VALUE,
+                        false, false, false, false, hl.startAnchor(), hl.endAnchor()
+                );
+                Expr boundExpr = new Expr.MacroArg(hole.syntheticParamName(), ValueType.DOUBLE);
+                return new SpineStageView.DynamicDoubleRangeSlot(
+                        argName, sampleRange, boundExpr, boundExpr, true, true, rawType);
+            }
+
+            if (minNode == null && maxNode == null) {
+                return null;
+            }
+            Double staticMin = (minNode instanceof FrozenConst fc && fc.value() instanceof Double dv) ? dv : null;
+            Double staticMax = (maxNode instanceof FrozenConst fc && fc.value() instanceof Double dv) ? dv : null;
+            if ((minNode != null && staticMin == null && !(minNode instanceof HoleLeaf))
+                    || (maxNode != null && staticMax == null && !(maxNode instanceof HoleLeaf))) {
+                return null;
+            }
+
+            Expr minExpr = null;
+            SpineHoleSpec minHole = null;
+            if (staticMin != null) {
+                minExpr = Expr.Const.ofDouble(staticMin);
+            } else if (minNode instanceof HoleLeaf hl) {
+                if (hl.startAnchor() == null || hl.endAnchor() == null || hl.maxLookaheadAnchor() == null) {
+                    return null;
+                }
+                addEmptyVarsGuard(hl.mustBeEmptyVars());
+                int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
+                String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                double upperCap = staticMax != null ? staticMax : Double.MAX_VALUE;
+                minHole = addHole(
+                        SpineHoleSpec.HoleKind.DOUBLE, hl, exactVar, exactVarName, '\0',
+                        0L, 0L, -Double.MAX_VALUE, upperCap,
+                        false, false, false, false, hl.startAnchor(), hl.endAnchor()
+                );
+                minExpr = new Expr.MacroArg(minHole.syntheticParamName(), ValueType.DOUBLE);
+            }
+
+            Expr maxExpr = null;
+            SpineHoleSpec maxHole = null;
+            if (staticMax != null) {
+                maxExpr = Expr.Const.ofDouble(staticMax);
+            } else if (maxNode instanceof HoleLeaf hl) {
+                if (hl.startAnchor() == null || hl.endAnchor() == null || hl.maxLookaheadAnchor() == null) {
+                    return null;
+                }
+                addEmptyVarsGuard(hl.mustBeEmptyVars());
+                int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
+                String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                double lowerCap = staticMin != null ? staticMin : -Double.MAX_VALUE;
+                maxHole = addHole(
+                        SpineHoleSpec.HoleKind.DOUBLE, hl, exactVar, exactVarName, '\0',
+                        0L, 0L, lowerCap, Double.MAX_VALUE,
+                        false, false, false, false, hl.startAnchor(), hl.endAnchor()
+                );
+                maxExpr = new Expr.MacroArg(maxHole.syntheticParamName(), ValueType.DOUBLE);
+            }
+
+            if (minHole == null && maxHole == null) {
+                return null;
+            }
+            if (minHole != null && maxHole != null) {
+                guards.add(new SpineGuardSpec.RangeOrderGuard(minHole.holeIndex(), maxHole.holeIndex(), true));
+            }
+            return new SpineStageView.DynamicDoubleRangeSlot(
+                    argName, sampleRange, minExpr, maxExpr, minExpr != null, maxExpr != null, rawType);
+        }
+
+        /**
+         * Same as {@link #findExactVarSlot}, additionally requiring the span NOT to be immediately
+         * followed by an adjacent variable ({@code seg[v+1].isEmpty() && v < templateVars.size() - 1})
+         * so direct scalar/sub-segment unboxing is 100% sound.
+         */
+        private int findSafeExactVarSlot(PosAnchor startAnchor, PosAnchor endAnchor) {
+            int v = findExactVarSlot(startAnchor, endAnchor);
+            if (v < 0) {
+                return -1;
+            }
+            if (templateSegments.get(v + 1).isEmpty() && v < templateVars.size() - 1) {
+                return -1;
+            }
+            return v;
         }
 
         // ---- Guard & Anchor Utilities (100% Grammar-Agnostic) ----

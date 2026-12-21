@@ -930,6 +930,9 @@ public final class SemanticToCfgLowerer {
                     releaseForkLoopId(loopId);
                 }
                 case IrOp.CaptureResult cr -> {
+                    if (cr.sink() instanceof StateLoc.Local l) {
+                        recordLocal(l.id(), l.type());
+                    }
                     int pIdx = (cr.sink() instanceof StateLoc.Score sc) ? promotedIdx(sc.slot()) : -1;
                     int boundSlot = -1;
                     if (pIdx < 0) {

@@ -207,7 +207,8 @@ public final class FusedMacroGuardCompiler {
                 case DOUBLE, COORD_AXIS -> ValueType.DOUBLE;
                 case FLOAT, ROT_AXIS -> ValueType.FLOAT;
                 case SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
-                     ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT -> ValueType.STRING;
+                     ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT,
+                     RESOURCE_NAMESPACE, RESOURCE_PATH -> ValueType.STRING;
                 case LONG, NBT_NUMBER, NBT_VALUE, NBT_COMPOUND, PARSED_VALUE -> ValueType.OBJECT;
             };
         }
@@ -844,6 +845,8 @@ public final class FusedMacroGuardCompiler {
                             "(" + OBJ_ARRAY_DESC + "[I" + LOCAL_SPAN_DESC + SPINE_NODE_DESC
                                     + OBJ_DESC + OBJ_DESC + "I" + STATE_DESC + UNPACKER_DESC + ")Z", false);
                     emitJump(mv, IFEQ, deoptLabel);
+                } else if (g instanceof SpineGuardSpec.RangeOrderGuard) {
+                    // Checked immediately after hole extraction below.
                 } else {
                     throw new IllegalStateException("Unsupported guard in Mode-1 zero-stringify emitter: " + g);
                 }
@@ -867,6 +870,9 @@ public final class FusedMacroGuardCompiler {
                     mv.visitInsn(AASTORE);
                 }
             }
+
+            // 5. Post-hole range-order guards (e.g. `$(lo)..$(hi)` requiring `lo <= hi`)
+            emitPostHoleRangeOrderGuards(mv, gp.guards(), localHoleOut, deoptLabel);
         }
 
         private void emitNoFullLineHoleIntoUnboxedLocal(
@@ -994,6 +1000,28 @@ public final class FusedMacroGuardCompiler {
                             return;
                         }
                     }
+                    case RESOURCE_NAMESPACE -> {
+                        if (targetType == ValueType.STRING) {
+                            emitLoadUnpacker(mv);
+                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractResourceNamespaceHole",
+                                    "(" + OBJ_DESC + UNPACKER_DESC + ")" + STRING_DESC, false);
+                            mv.visitVarInsn(ASTORE, targetLocal);
+                            mv.visitVarInsn(ALOAD, targetLocal);
+                            emitJump(mv, IFNULL, deoptLabel);
+                            return;
+                        }
+                    }
+                    case RESOURCE_PATH -> {
+                        if (targetType == ValueType.STRING) {
+                            emitLoadUnpacker(mv);
+                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractResourcePathHole",
+                                    "(" + OBJ_DESC + UNPACKER_DESC + ")" + STRING_DESC, false);
+                            mv.visitVarInsn(ASTORE, targetLocal);
+                            mv.visitVarInsn(ALOAD, targetLocal);
+                            emitJump(mv, IFNULL, deoptLabel);
+                            return;
+                        }
+                    }
                     default -> {
                     }
                 }
@@ -1104,6 +1132,16 @@ public final class FusedMacroGuardCompiler {
                     case SINGLE_WORD, QUOTABLE_STRING -> {
                         emitLoadUnpacker(mv);
                         mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractWordHole",
+                                "(" + OBJ_DESC + UNPACKER_DESC + ")" + STRING_DESC, false);
+                    }
+                    case RESOURCE_NAMESPACE -> {
+                        emitLoadUnpacker(mv);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractResourceNamespaceHole",
+                                "(" + OBJ_DESC + UNPACKER_DESC + ")" + STRING_DESC, false);
+                    }
+                    case RESOURCE_PATH -> {
+                        emitLoadUnpacker(mv);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractResourcePathHole",
                                 "(" + OBJ_DESC + UNPACKER_DESC + ")" + STRING_DESC, false);
                     }
                     case COORD_AXIS -> {
@@ -1393,6 +1431,47 @@ public final class FusedMacroGuardCompiler {
                     emitIntConst(mv, hole.holeIndex());
                     mv.visitVarInsn(ALOAD, valLoc);
                     mv.visitInsn(AASTORE);
+                }
+            }
+
+            // 5. Post-hole range-order guards (e.g. `$(lo)..$(hi)` requiring `lo <= hi`)
+            emitPostHoleRangeOrderGuards(mv, gp.guards(), localHoleOut, deoptLabel);
+        }
+
+        private void emitPostHoleRangeOrderGuards(
+                MethodVisitor mv,
+                List<SpineGuardSpec.Guard> guards,
+                int localHoleOut,
+                Label deoptLabel
+        ) {
+            for (SpineGuardSpec.Guard g : guards) {
+                if (!(g instanceof SpineGuardSpec.RangeOrderGuard rog)) {
+                    continue;
+                }
+                if (unboxedHoleTypes != null && unboxedHoleLocals != null) {
+                    int loSlot = unboxedHoleLocals[rog.minHoleIndex()];
+                    int hiSlot = unboxedHoleLocals[rog.maxHoleIndex()];
+                    if (rog.isDouble()) {
+                        mv.visitVarInsn(DLOAD, loSlot);
+                        mv.visitVarInsn(DLOAD, hiSlot);
+                        mv.visitInsn(DCMPG);
+                        emitJump(mv, IFGT, deoptLabel);
+                    } else {
+                        mv.visitVarInsn(ILOAD, loSlot);
+                        mv.visitVarInsn(ILOAD, hiSlot);
+                        emitJump(mv, IF_ICMPGT, deoptLabel);
+                    }
+                } else {
+                    mv.visitVarInsn(ALOAD, localHoleOut);
+                    emitIntConst(mv, rog.minHoleIndex());
+                    mv.visitInsn(AALOAD);
+                    mv.visitVarInsn(ALOAD, localHoleOut);
+                    emitIntConst(mv, rog.maxHoleIndex());
+                    mv.visitInsn(AALOAD);
+                    emitIntConst(mv, rog.isDouble() ? 1 : 0);
+                    mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "isValidRangeOrder",
+                            "(" + OBJ_DESC + OBJ_DESC + "Z)Z", false);
+                    emitJump(mv, IFEQ, deoptLabel);
                 }
             }
         }

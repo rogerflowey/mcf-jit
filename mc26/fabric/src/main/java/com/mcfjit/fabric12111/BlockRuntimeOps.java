@@ -226,6 +226,33 @@ public final class BlockRuntimeOps {
         return expectedDim.equals(dimensionId(level));
     }
 
+    @SuppressWarnings("unchecked")
+    public static ServerLevel resolveLevelDyn(ServerLevel currentLevel, Object dimObj) {
+        if (currentLevel == null || dimObj == null) {
+            return null;
+        }
+        if (dimObj instanceof ResourceKey<?> rk) {
+            if (rk == currentLevel.dimension() || rk.equals(currentLevel.dimension())) {
+                return currentLevel;
+            }
+            MinecraftServer server = currentLevel.getServer();
+            return server != null ? server.getLevel((ResourceKey<Level>) rk) : null;
+        }
+        String dimStr = (dimObj instanceof ResourceId rid) ? rid.toString() : String.valueOf(dimObj);
+        return resolveLevel(currentLevel, dimStr);
+    }
+
+    public static boolean levelMatchesDimDyn(ServerLevel level, Object expectedDimObj) {
+        if (level == null || expectedDimObj == null) {
+            return false;
+        }
+        if (expectedDimObj instanceof ResourceKey<?> rk) {
+            return rk == level.dimension() || rk.equals(level.dimension());
+        }
+        String dimStr = (expectedDimObj instanceof ResourceId rid) ? rid.toString() : String.valueOf(expectedDimObj);
+        return levelMatchesDim(level, dimStr);
+    }
+
     static boolean isPosLoaded(ServerLevel level, BlockPos pos) {
         return level.isInWorldBounds(pos) && level.hasChunkAt(pos);
     }

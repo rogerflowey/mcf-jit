@@ -1561,6 +1561,291 @@ public final class OpRegistry {
         return base;
     }
 
+    // ---- 11. Phase 2 Domain 1: Value-Oriented SSA Micro-Ops (Scoreboard, Function, Scalar, Tag, Dim) ----
+
+    /**
+     * Resolves a dynamic objective name to its cached live {@code Objective} handle (or {@code null}).
+     * {@code readsWorldGlobals = true} with zero score-value write conflicts so {@code CfgGvnCsePass}
+     * and {@code CfgLicmPass} deduplicate and hoist repeated resolutions across scoreboard mutations
+     * while never crossing {@code OPAQUE_BARRIER} or {@code callbackCapable} ops.
+     * {@code args = [objName (STRING)] -> OBJECT}.
+     */
+    public static final OpDesc SCORE_RESOLVE_OBJECTIVE = register(OpDesc.builder("score.resolve_objective", "resolveObjective")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.OBJECT)
+            .argKinds(ArgKind.STRING)
+            .needsLevel(true).countsQuota(false).producesResult(false).queryCost(5)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    false, false, false, false, true, false, false))
+            .build());
+
+    /**
+     * Resolves a score holder operand ({@code ScoreHolder}, {@code EntitySelector},
+     * {@code ScoreHolderArgument.Result}, or {@code String}) into a single holder or collection handle.
+     * {@code args = [rawHolder (OBJECT)] -> OBJECT}.
+     */
+    public static final OpDesc SCORE_RESOLVE_HOLDER = register(OpDesc.builder("score.resolve_holder", "resolveScoreHolder")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.OBJECT)
+            .argKinds(ArgKind.OBJECT)
+            .needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).producesResult(false).queryCost(25)
+            .effectFn((args, pack) -> {
+                ScoreHolder staticHolder = constArg(args, 0, ScoreHolder.class);
+                if (staticHolder instanceof ScoreHolder.Named n && !n.isWildcard()) {
+                    return EffectSummary.PURE;
+                }
+                if (staticHolder instanceof ScoreHolder.SelfEntity) {
+                    return new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0,
+                            ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE, false, false, false, false);
+                }
+                if (staticHolder instanceof ScoreHolder.Selected sel) {
+                    return EffectAnalyzer.selectorReadEffect(sel.selector());
+                }
+                return new EffectSummary(
+                        StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
+                        ScoreEffect.READ_ALL, StorageEffect.NONE, EntityEffect.READ_ALL,
+                        false, false, false, false);
+            })
+            .build());
+
+    /**
+     * Dynamic {@code scoreboard players get <holder> <objective>}: captures exact Vanilla presence,
+     * single-holder requirement, and value into {@code state.lastSuccess}/{@code state.lastResult}.
+     * {@code args = [holderHandle (OBJECT), objectiveHandle (OBJECT)] -> INT}.
+     */
+    public static final OpDesc SCORE_GET_DYN = register(OpDesc.builder("score.get_dyn", "scoreGetDyn")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.OBJECT, ArgKind.OBJECT)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(true).producesResult(true)
+            .effect(new EffectSummary(
+                    StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
+                    ScoreEffect.READ_ALL, StorageEffect.NONE, EntityEffect.NONE,
+                    false, false, false, false))
+            .build());
+
+    /**
+     * Dynamic {@code scoreboard players (set|add|remove|reset|enable) <holder> [<objective>] [<val>]}:
+     * {@code opOrd = ScoreArithKind.ordinal()} ({@code RESET} uses {@code value == 1} for reset-all,
+     * {@code 0} for reset-single). Does not write world globals so {@link #SCORE_RESOLVE_OBJECTIVE}
+     * remains CSE-eligible across consecutive mutations!
+     * {@code args = [holderHandle (OBJECT), objectiveHandleOrNull (OBJECT), opOrd (INT), value (INT)] -> VOID}.
+     */
+    public static final OpDesc SCORE_MUTATE_DYN = register(OpDesc.builder("score.mutate_dyn", "scoreMutateDyn")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.INT, ArgKind.INT)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(true).producesResult(true)
+            .effect(new EffectSummary(
+                    StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
+                    ScoreEffect.ALL, StorageEffect.NONE, EntityEffect.NONE,
+                    false, false, false, false))
+            .build());
+
+    /**
+     * Atomic dynamic {@code scoreboard players operation <dstH> <dstObj> <op> <srcH> <srcObj>}.
+     * {@code args = [dstH (OBJECT), dstObj (OBJECT), opOrd (INT), srcH (OBJECT), srcObj (OBJECT)] -> VOID}.
+     */
+    public static final OpDesc SCORE_OP_DYN = register(OpDesc.builder("score.op_dyn", "scoreOpDyn")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.INT, ArgKind.OBJECT, ArgKind.OBJECT)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(true).producesResult(true)
+            .effect(new EffectSummary(
+                    StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
+                    ScoreEffect.ALL, StorageEffect.NONE, EntityEffect.NONE,
+                    false, false, false, false))
+            .build());
+
+    /**
+     * Tri-state dynamic {@code execute if/unless score <holder> <obj> matches <range>}:
+     * returns {@code -1} on error (missing objective / non-single holder / null range), {@code 0} on
+     * absent/mismatch, {@code 1} on match.
+     * {@code args = [holderHandle (OBJECT), objectiveHandle (OBJECT), rangeOrMinMax (OBJECT)] -> INT}.
+     */
+    public static final OpDesc QUERY_SCORE_MATCHES_DYN = register(OpDesc.builder("query.score_matches_dyn", "scoreMatchesDyn")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.OBJECT)
+            .needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(false).producesResult(false).queryCost(25)
+            .effect(new EffectSummary(
+                    StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
+                    ScoreEffect.READ_ALL, StorageEffect.NONE, EntityEffect.READ_ALL,
+                    false, false, false, false))
+            .build());
+
+    /**
+     * Tri-state dynamic {@code execute if/unless score <lh> <lo> (<|<=|=|>=|>) <rh> <ro>}:
+     * returns {@code -1} on error, {@code 0} on absent/false, {@code 1} on true.
+     * {@code args = [lh (OBJECT), lo (OBJECT), cmpOrd (INT), rh (OBJECT), ro (OBJECT)] -> INT}.
+     */
+    public static final OpDesc QUERY_SCORE_COMPARE_DYN = register(OpDesc.builder("query.score_compare_dyn", "scoreCompareDyn")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.INT, ArgKind.OBJECT, ArgKind.OBJECT)
+            .needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(false).producesResult(false).queryCost(30)
+            .effect(new EffectSummary(
+                    StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
+                    ScoreEffect.READ_ALL, StorageEffect.NONE, EntityEffect.READ_ALL,
+                    false, false, false, false))
+            .build());
+
+    /**
+     * Dynamic {@code execute store (result|success) score <holder> <obj>} commit sink helper:
+     * writes {@code value} to resolved holder(s) without overwriting {@code state.lastSuccess}/{@code state.lastResult}.
+     * {@code args = [holderHandle (OBJECT), objectiveHandle (OBJECT), value (INT)] -> VOID}.
+     */
+    public static final OpDesc SCORE_STORE_DYN = register(OpDesc.builder("score.store_dyn", "scoreStoreDyn")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.INT)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(false).producesResult(false)
+            .effect(new EffectSummary(
+                    StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
+                    ScoreEffect.ALL, StorageEffect.NONE, EntityEffect.NONE,
+                    false, false, false, false))
+            .build());
+
+    /**
+     * Pure constructor for {@link ScoreRange} from dynamic integer bounds (returns {@code null} on
+     * empty bounds or {@code lo > hi}).
+     * {@code args = [lo (INT), hasLo (BOOL), hi (INT), hasHi (BOOL)] -> OBJECT}.
+     */
+    public static final OpDesc RANGE_MAKE_INT = register(OpDesc.builder("range.make_int", "makeIntRange")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.OBJECT)
+            .argKinds(ArgKind.INT, ArgKind.BOOL, ArgKind.INT, ArgKind.BOOL)
+            .countsQuota(false).producesResult(false).queryCost(1)
+            .effect(EffectSummary.PURE)
+            .build());
+
+    /**
+     * Pure constructor for {@link DoubleRange} from dynamic double bounds (returns {@code null} on
+     * empty bounds, non-finite values, or {@code lo > hi}).
+     * {@code args = [lo (DOUBLE), hasLo (BOOL), hi (DOUBLE), hasHi (BOOL)] -> OBJECT}.
+     */
+    public static final OpDesc RANGE_MAKE_DOUBLE = register(OpDesc.builder("range.make_double", "makeDoubleRange")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.OBJECT)
+            .argKinds(ArgKind.DOUBLE, ArgKind.BOOL, ArgKind.DOUBLE, ArgKind.BOOL)
+            .countsQuota(false).producesResult(false).queryCost(1)
+            .effect(EffectSummary.PURE)
+            .build());
+
+    /**
+     * Pure validated resource identifier composer: validates {@code ns} ({@code [a-z0-9_.-]+}) and
+     * {@code path} ({@code [a-z0-9_./-]+}) and returns {@link ResourceId} (when {@code !isTag}) or
+     * {@code "#" + ns + ":" + path} (when {@code isTag}), or {@code null} on invalid characters.
+     * {@code args = [ns (STRING), path (STRING), isTag (BOOL)] -> OBJECT}.
+     */
+    public static final OpDesc ID_COMPOSE = register(OpDesc.builder("id.compose", "composeResourceId")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.OBJECT)
+            .argKinds(ArgKind.STRING, ArgKind.STRING, ArgKind.BOOL)
+            .countsQuota(false).producesResult(false).queryCost(2)
+            .effect(EffectSummary.PURE)
+            .build());
+
+    /**
+     * Resolves a dynamic function or {@code #tag} target ({@link ResourceId}, {@code FunctionArgument.Result},
+     * or validated {@code String}) against {@code ServerFunctionLibrary}. CSE-able across non-barrier code!
+     * {@code args = [idOrTag (OBJECT)] -> OBJECT}.
+     */
+    public static final OpDesc FN_RESOLVE = register(OpDesc.builder("fn.resolve", "resolveFunctionTarget")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.OBJECT)
+            .argKinds(ArgKind.OBJECT)
+            .needsLevel(true).countsQuota(false).producesResult(false).queryCost(10)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    false, false, false, false, true, false, false))
+            .build());
+
+    /**
+     * Invokes a pre-resolved function or {@code #tag} target via the JIT fast path with optional
+     * macro compound ({@code CompoundTag} / {@link NbtValue.NbtCompound} / {@code null}).
+     * {@code args = [resolvedFn (OBJECT), macroCompoundOrNull (OBJECT)] -> VOID}.
+     */
+    public static final OpDesc FN_INVOKE_RESOLVED = register(OpDesc.builder("fn.invoke_resolved", "invokeResolvedFunction")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.OBJECT, ArgKind.OBJECT)
+            .needsState(true).needsLevel(true).materializeCtx(true)
+            .countsQuota(true).producesResult(true)
+            .effect(EffectSummary.OPAQUE_BARRIER)
+            .build());
+
+    /**
+     * Dynamic {@code execute if/unless function $(fn)} predicate evaluation against a resolved target.
+     * {@code args = [resolvedFn (OBJECT)] -> BOOL}.
+     */
+    public static final OpDesc QUERY_CALL_FUNCTION_DYN = register(OpDesc.builder("query.call_function_dyn", "evalDynamicFunctionPredicate")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.OBJECT)
+            .needsState(true).needsLevel(true).materializeCtx(true)
+            .countsQuota(false).producesResult(false).queryCost(100)
+            .effect(EffectSummary.OPAQUE_BARRIER)
+            .build());
+
+    /**
+     * Dynamic {@code tag <target> (add|remove) $(tag)} supporting static or dynamic targets and dynamic tag strings.
+     * {@code args = [targetObj (OBJECT), tag (STRING), add (BOOL)] -> VOID}.
+     */
+    public static final OpDesc ENTITY_TAG_MODIFY_DYN = register(OpDesc.builder("entity.tag_modify_dyn", "modifyTagDyn")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.OBJECT, ArgKind.STRING, ArgKind.BOOL)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                EntityRef ref = constArg(args, 0, EntityRef.class);
+                long tMask = ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L;
+                boolean nonSelf = ref == null || EffectAnalyzer.isNonSelf(ref);
+                EntityEffect ee = EntityEffect.writeFieldsAndAllTags(tMask, 0L, nonSelf);
+                EffectSummary res = ref != null
+                        ? EffectAnalyzer.entityRefResolutionEffect(ref)
+                        : new EffectSummary(
+                                StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
+                                ScoreEffect.READ_ALL, StorageEffect.NONE, EntityEffect.READ_ALL,
+                                false, false, false, false);
+                return res.merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                        false, false, false, false));
+            })
+            .build());
+
+    /**
+     * Dynamic-object overload of {@link #RESOLVE_LEVEL} accepting {@link ResourceId}, {@code Identifier},
+     * MC 26.4 {@code ResourceKey<Level>}, or {@code String} without stringification drift.
+     * {@code args = [dimObj (OBJECT)] -> LEVEL}.
+     */
+    public static final OpDesc RESOLVE_LEVEL_DYN = register(OpDesc.builder("query.resolve_level_dyn", "resolveLevelDyn")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.LEVEL)
+            .argKinds(ArgKind.OBJECT)
+            .needsLevel(true).countsQuota(false).queryCost(2)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    false, false, false, false))
+            .build());
+
+    /**
+     * Dynamic-object overload of {@link #LEVEL_MATCHES_DIM} accepting {@link ResourceId}, {@code Identifier},
+     * MC 26.4 {@code ResourceKey<Level>}, or {@code String}.
+     * {@code args = [level (LEVEL), expectedDimObj (OBJECT)] -> BOOL}.
+     */
+    public static final OpDesc LEVEL_MATCHES_DIM_DYN = register(OpDesc.builder("query.level_matches_dim_dyn", "levelMatchesDimDyn")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.LEVEL, ArgKind.OBJECT)
+            .needsLevel(false).countsQuota(false).queryCost(1)
+            .effect(EffectSummary.PURE)
+            .build());
+
     private static boolean scoreCheckUsesRandomSelector(List<Expr> args) {
         for (Expr a : args) {
             if (a instanceof Expr.Const c && c.value() instanceof ScoreHolder.Selected sel

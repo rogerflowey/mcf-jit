@@ -2,6 +2,7 @@ package com.mcfjit.frontend.packrat.fusion;
 
 import com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule;
 import com.mcfjit.ir.model.CoordExpr;
+import com.mcfjit.ir.model.Expr;
 import com.mcfjit.ir.model.NbtValueExpr;
 import com.mcfjit.ir.model.RotExpr;
 import com.mojang.brigadier.Command;
@@ -35,7 +36,10 @@ public final class SpineStageView<S> {
             TextReparseHoleSlot,
             CoordHoleSlot,
             RotHoleSlot,
-            NbtHoleSlot {
+            NbtHoleSlot,
+            DynamicResourceIdSlot,
+            DynamicScoreRangeSlot,
+            DynamicDoubleRangeSlot {
         String argName();
         StringRange sampleRange();
     }
@@ -105,6 +109,68 @@ public final class SpineStageView<S> {
             Objects.requireNonNull(argName, "argName");
             Objects.requireNonNull(sampleRange, "sampleRange");
             Objects.requireNonNull(nbtExpr, "nbtExpr");
+        }
+    }
+
+    /**
+     * Partially-static Minecraft resource identifier or {@code #tag} (e.g. {@code myns:$(path)},
+     * {@code $(ns):foo/bar}, {@code #myns:$(tag)}). Static sub-parts are {@link Expr.Const};
+     * dynamic sub-parts are {@link Expr.MacroArg}.
+     */
+    public record DynamicResourceIdSlot(
+            String argName,
+            StringRange sampleRange,
+            Expr nsExpr,
+            Expr pathExpr,
+            boolean isTag,
+            ArgumentType<?> argType
+    ) implements DynamicArgSlot {
+        public DynamicResourceIdSlot {
+            Objects.requireNonNull(argName, "argName");
+            Objects.requireNonNull(sampleRange, "sampleRange");
+            Objects.requireNonNull(nsExpr, "nsExpr");
+            Objects.requireNonNull(pathExpr, "pathExpr");
+            Objects.requireNonNull(argType, "argType");
+        }
+    }
+
+    /**
+     * Partially-static integer range (e.g. {@code $(lo)..100}, {@code 0..$(hi)}, {@code ..$(hi)},
+     * {@code $(lo)..}, {@code $(lo)..$(hi)}, or exact {@code $(v)}).
+     */
+    public record DynamicScoreRangeSlot(
+            String argName,
+            StringRange sampleRange,
+            Expr minExpr,
+            Expr maxExpr,
+            boolean hasMin,
+            boolean hasMax,
+            ArgumentType<?> argType
+    ) implements DynamicArgSlot {
+        public DynamicScoreRangeSlot {
+            Objects.requireNonNull(argName, "argName");
+            Objects.requireNonNull(sampleRange, "sampleRange");
+            Objects.requireNonNull(argType, "argType");
+        }
+    }
+
+    /**
+     * Partially-static floating-point range (e.g. {@code 0.5..$(hi)}, {@code $(lo)..10.25},
+     * {@code ..$(hi)}, {@code $(lo)..}, {@code $(lo)..$(hi)}, or exact {@code $(v)}).
+     */
+    public record DynamicDoubleRangeSlot(
+            String argName,
+            StringRange sampleRange,
+            Expr minExpr,
+            Expr maxExpr,
+            boolean hasMin,
+            boolean hasMax,
+            ArgumentType<?> argType
+    ) implements DynamicArgSlot {
+        public DynamicDoubleRangeSlot {
+            Objects.requireNonNull(argName, "argName");
+            Objects.requireNonNull(sampleRange, "sampleRange");
+            Objects.requireNonNull(argType, "argType");
         }
     }
 
@@ -194,5 +260,14 @@ public final class SpineStageView<S> {
     public NbtValueExpr dynamicNbtExpr(String argName) { return dynamicNbts.get(argName); }
     public Map<String, DynamicArgSlot> dynamicArgSlots() { return dynamicArgSlots; }
     public DynamicArgSlot dynamicArgSlot(String argName) { return dynamicArgSlots.get(argName); }
+    public DynamicResourceIdSlot dynamicResourceId(String argName) {
+        return dynamicArgSlots.get(argName) instanceof DynamicResourceIdSlot s ? s : null;
+    }
+    public DynamicScoreRangeSlot dynamicScoreRange(String argName) {
+        return dynamicArgSlots.get(argName) instanceof DynamicScoreRangeSlot s ? s : null;
+    }
+    public DynamicDoubleRangeSlot dynamicDoubleRange(String argName) {
+        return dynamicArgSlots.get(argName) instanceof DynamicDoubleRangeSlot s ? s : null;
+    }
     public CommandContext<S> frozenLeafContextOrNull() { return frozenLeafContextOrNull; }
 }

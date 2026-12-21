@@ -3577,6 +3577,14 @@ public final class McfBytecodeCompiler {
             emitMarkPromotedWritten(c, sc.promotedIdx());
             return;
         }
+        if (sc.sink() instanceof StateLoc.Local l) {
+            EmitTargetContext.LocalSlot info = c.layout.irLocals.get(l.id());
+            if (info != null) {
+                mv.visitVarInsn(ILOAD, valLocal);
+                mv.visitVarInsn(ISTORE, info.jvmSlot());
+            }
+            return;
+        }
         int localEntitySlot = -1;
         if (sc.sink() instanceof StateLoc.EntityField ef && ef.entity() instanceof EntityRef.EntityLocal el) {
             EmitTargetContext.LocalSlot info = c.layout.irLocals.get(el.localIndex());

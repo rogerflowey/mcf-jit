@@ -17,15 +17,18 @@ import com.mcfjit.frontend.packrat.core.Term;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.ScalarPackratGrammars;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
+import com.mcfjit.ir.model.DoubleRange;
 import com.mcfjit.ir.model.NbtValue;
 import com.mcfjit.ir.model.ScoreRange;
 import com.mcfjit.ir.model.StateLoc;
 import com.mojang.brigadier.StringReader;
 import com.mojang.brigadier.arguments.ArgumentType;
 import net.minecraft.commands.arguments.CompoundTagArgument;
+import net.minecraft.commands.arguments.DimensionArgument;
 import net.minecraft.commands.arguments.IdentifierArgument;
 import net.minecraft.commands.arguments.NbtTagArgument;
 import net.minecraft.commands.arguments.RangeArgument;
+import net.minecraft.commands.arguments.item.FunctionArgument;
 import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
 import net.minecraft.commands.arguments.coordinates.ColumnPosArgument;
 import net.minecraft.commands.arguments.coordinates.RotationArgument;
@@ -33,6 +36,10 @@ import net.minecraft.commands.arguments.coordinates.SwizzleArgument;
 import net.minecraft.commands.arguments.coordinates.Vec2Argument;
 import net.minecraft.commands.arguments.coordinates.Vec3Argument;
 import net.minecraft.core.Direction;
+//? if >=26.4 {
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceKey;
+//? }
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.Identifier;
@@ -61,8 +68,11 @@ final class McPackratArgumentBindings {
     private static final Atom<Object> MC_COLUMN_POS = Atom.of("mc26:column_pos");
     private static final Atom<Object> MC_ROTATION = Atom.of("mc26:rotation");
     private static final Atom<Object> MC_INT_RANGE = Atom.of("mc26:int_range");
+    private static final Atom<Object> MC_DOUBLE_RANGE = Atom.of("mc26:double_range");
     private static final Atom<Object> MC_SWIZZLE = Atom.of("mc26:swizzle");
     private static final Atom<Object> MC_IDENTIFIER = Atom.of("mc26:identifier");
+    private static final Atom<Object> MC_DIMENSION = Atom.of("mc26:dimension");
+    private static final Atom<Object> MC_FUNCTION = Atom.of("mc26:function");
 
     private McPackratArgumentBindings() {
     }
@@ -229,6 +239,52 @@ final class McPackratArgumentBindings {
                 });
             }
 
+            if (effective instanceof RangeArgument.Floats) {
+                return getOrPut(dict, MC_DOUBLE_RANGE, () -> {
+                    NamedRule<CommandTrackedInput<S>, DoubleRange> rangeRule = ScalarPackratGrammars.doubleRange(dict);
+                    return Rule.fromTerm(
+                            Term.sequence(Term.named(rangeRule), argDelimiter()),
+                            scope -> toMcDoubleBounds(scope.getOrThrow(ScalarPackratGrammars.DOUBLE_RANGE))
+                    );
+                });
+            }
+
+            if (effective instanceof FunctionArgument fa) {
+                return getOrPut(dict, MC_FUNCTION, () -> {
+                    NamedRule<CommandTrackedInput<S>, ScalarPackratGrammars.ParsedResourceId> resRule =
+                            ScalarPackratGrammars.resourceId(dict, true);
+                    return Rule.fromTerm(
+                            Term.sequence(Term.named(resRule), argDelimiter()),
+                            scope -> {
+                                ScalarPackratGrammars.ParsedResourceId res =
+                                        scope.getOrThrow(ScalarPackratGrammars.RESOURCE_OR_TAG);
+                                return parseFunctionViaVanilla(fa, res.formatted());
+                            }
+                    );
+                });
+            }
+
+            if (effective instanceof DimensionArgument) {
+                return getOrPut(dict, MC_DIMENSION, () -> {
+                    NamedRule<CommandTrackedInput<S>, ScalarPackratGrammars.ParsedResourceId> resRule =
+                            ScalarPackratGrammars.resourceId(dict, false);
+                    return Rule.fromTerm(
+                            Term.sequence(Term.named(resRule), argDelimiter()),
+                            scope -> {
+                                ScalarPackratGrammars.ParsedResourceId res =
+                                        scope.getOrThrow(ScalarPackratGrammars.RESOURCE_ID);
+                                Identifier id = Identifier.tryBuild(res.id().namespace(), res.id().path());
+                                if (id == null) return null;
+                                //? if >=26.4 {
+                                return ResourceKey.create(Registries.DIMENSION, id);
+                                //? } else {
+                                //return id;
+                                //? }
+                            }
+                    );
+                });
+            }
+
             if (effective instanceof SwizzleArgument) {
                 return getOrPut(dict, MC_SWIZZLE, () -> {
                     NamedRule<CommandTrackedInput<S>, Integer> swizRule = ScalarPackratGrammars.swizzle(dict);
@@ -271,6 +327,31 @@ final class McPackratArgumentBindings {
             return MinMaxBounds.Ints.atMost(max);
         }
         return MinMaxBounds.Ints.ANY;
+    }
+
+    private static MinMaxBounds.Doubles toMcDoubleBounds(DoubleRange range) {
+        Double min = range.min();
+        Double max = range.max();
+        if (min != null && max != null) {
+            return min.equals(max) ? MinMaxBounds.Doubles.exactly(min) : MinMaxBounds.Doubles.between(min, max);
+        }
+        if (min != null) {
+            return MinMaxBounds.Doubles.atLeast(min);
+        }
+        if (max != null) {
+            return MinMaxBounds.Doubles.atMost(max);
+        }
+        return MinMaxBounds.Doubles.ANY;
+    }
+
+    private static Object parseFunctionViaVanilla(FunctionArgument fa, String formatted) {
+        try {
+            StringReader reader = new StringReader(formatted);
+            Object parsed = fa.parse(reader);
+            return reader.canRead() ? null : parsed;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private static EnumSet<Direction.Axis> toAxisEnumSet(int mask) {

@@ -15,6 +15,7 @@ import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
 import com.mcfjit.ir.model.BlockMatcher;
 import com.mcfjit.ir.model.CompiledPath;
 import com.mcfjit.ir.model.CoordExpr;
+import com.mcfjit.ir.model.DoubleRange;
 import com.mcfjit.ir.model.NbtValue;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.model.RotExpr;
@@ -495,5 +496,135 @@ class MinecraftPackratGrammarsTest {
         assertEquals(new NbtValue.NbtIntArray(new int[]{1, 200, 3}), s1.value());
         assertTrue(s1.stats().crossEditReuseHits() >= 2,
                 "Both sibling array elements (1 and 3) should be reused, got " + s1.stats());
+    }
+
+    // =========================================================================
+    // Phase 2: Composable ResourceId, ScoreRange, and DoubleRange + Memo Reuse
+    // =========================================================================
+
+    @Test
+    void composableResourceIdParsingRejectionAndIncrementalPartialReuse() {
+        Grammar<TrackedInput, ScalarPackratGrammars.ParsedResourceId> idG =
+                ScalarPackratGrammars.createResourceIdGrammar(false);
+        Grammar<TrackedInput, ScalarPackratGrammars.ParsedResourceId> tagG =
+                ScalarPackratGrammars.createResourceIdGrammar(true);
+
+        // Parsing parity
+        assertEquals(new ScalarPackratGrammars.ParsedResourceId(ResourceId.of("minecraft", "foo"), false),
+                parseOnce(idG, "foo"));
+        assertEquals(new ScalarPackratGrammars.ParsedResourceId(ResourceId.of("myns", "sub/bar_1-2.3"), false),
+                parseOnce(idG, "myns:sub/bar_1-2.3"));
+        assertEquals(new ScalarPackratGrammars.ParsedResourceId(ResourceId.of("myns", "sub/tag"), true),
+                parseOnce(tagG, "#myns:sub/tag"));
+        assertEquals(new ScalarPackratGrammars.ParsedResourceId(ResourceId.of("minecraft", "tick"), true),
+                parseOnce(tagG, "#tick"));
+
+        // Exact Vanilla rejections
+        assertNull(parseOnce(idG, "#myns:tag"));
+        assertNull(parseOnce(idG, "a/b:c"));
+        assertNull(parseOnce(idG, "a:b:c"));
+        assertNull(parseOnce(idG, "a:"));
+        assertNull(parseOnce(idG, ":b"));
+        assertNull(parseOnce(idG, "MyNs:path"));
+        assertNull(parseOnce(idG, "myns:Path"));
+        assertNull(parseOnce(tagG, "#"));
+        assertNull(parseOnce(tagG, "#a/b:c"));
+        assertNull(parseOnce(tagG, "#a:b:c"));
+
+        // Incremental memo reuse on namespace vs path edits!
+        int nsRuleId = tagG.rules().getOrThrow(ScalarPackratGrammars.RES_NAMESPACE).ruleId();
+        int pathRuleId = tagG.rules().getOrThrow(ScalarPackratGrammars.RES_PATH).ruleId();
+        IncrementalSession<TrackedInput, ScalarPackratGrammars.ParsedResourceId> session =
+                new IncrementalSession<>(tagG, true);
+
+        ParseResult<ScalarPackratGrammars.ParsedResourceId> r0 =
+                session.parseInitial(new TrackingStringReader("#myns:path/one"));
+        assertTrue(r0.succeeded());
+        assertEquals(new ScalarPackratGrammars.ParsedResourceId(ResourceId.of("myns", "path/one"), true), r0.value());
+
+        // Edit path ONLY (`path/one` -> `path/two`): namespace `#` and `myns` MUST be memo-reused!
+        ParseResult<ScalarPackratGrammars.ParsedResourceId> r1 = session.parseIncremental(
+                new TrackingStringReader("#myns:path/two"),
+                List.of(TextEdit.replace(6, 14, "path/two")));
+        assertTrue(r1.succeeded());
+        assertEquals(new ScalarPackratGrammars.ParsedResourceId(ResourceId.of("myns", "path/two"), true), r1.value());
+        assertTrue(hasReusedNode(r1.trace(), nsRuleId, 1),
+                "RES_NAMESPACE ('myns') MUST be memo-reused when only path changes!");
+
+        // Edit namespace ONLY (`myns` -> `other_ns`): path (`path/two`) MUST be shifted & memo-reused!
+        ParseResult<ScalarPackratGrammars.ParsedResourceId> r2 = session.parseIncremental(
+                new TrackingStringReader("#other_ns:path/two"),
+                List.of(TextEdit.replace(1, 5, "other_ns")));
+        assertTrue(r2.succeeded());
+        assertEquals(new ScalarPackratGrammars.ParsedResourceId(ResourceId.of("other_ns", "path/two"), true), r2.value());
+        assertTrue(hasReusedNode(r2.trace(), pathRuleId, 10),
+                "RES_PATH ('path/two') MUST be shifted & memo-reused when only namespace changes!");
+    }
+
+    @Test
+    void composableScoreRangeAndDoubleRangeParsingRejectionAndPartialReuse() {
+        Grammar<TrackedInput, ScoreRange> intG = ScalarPackratGrammars.createScoreRangeGrammar();
+        Grammar<TrackedInput, DoubleRange> dblG = ScalarPackratGrammars.createDoubleRangeGrammar();
+
+        // ScoreRange valid forms
+        assertEquals(ScoreRange.exact(42), parseOnce(intG, "42"));
+        assertEquals(ScoreRange.exact(-7), parseOnce(intG, "-7"));
+        assertEquals(ScoreRange.between(1, 100), parseOnce(intG, "1..100"));
+        assertEquals(ScoreRange.atLeast(5), parseOnce(intG, "5.."));
+        assertEquals(ScoreRange.atMost(99), parseOnce(intG, "..99"));
+        assertEquals(ScoreRange.between(-10, -2), parseOnce(intG, "-10..-2"));
+
+        // ScoreRange Vanilla rejections
+        assertNull(parseOnce(intG, "1.5"));
+        assertNull(parseOnce(intG, "1..5..9"));
+        assertNull(parseOnce(intG, "1..abc"));
+        assertNull(parseOnce(intG, "10..5"));
+        assertNull(parseOnce(intG, ".."));
+        assertNull(parseOnce(intG, ""));
+
+        // DoubleRange valid forms (matching Mojang MinMaxBounds.Doubles)
+        assertEquals(DoubleRange.exact(3.5), parseOnce(dblG, "3.5"));
+        assertEquals(DoubleRange.exact(-0.25), parseOnce(dblG, "-0.25"));
+        assertEquals(DoubleRange.between(0.5, 10.25), parseOnce(dblG, "0.5..10.25"));
+        assertEquals(DoubleRange.between(0.5, 2.5), parseOnce(dblG, ".5..2.5"));
+        assertEquals(DoubleRange.atLeast(-1.5), parseOnce(dblG, "-1.5.."));
+        assertEquals(DoubleRange.atMost(100.0), parseOnce(dblG, "..100.0"));
+
+        // DoubleRange Vanilla rejections
+        assertNull(parseOnce(dblG, "10..5"));
+        assertNull(parseOnce(dblG, "10.5..10.25"));
+        assertNull(parseOnce(dblG, "abc"));
+        assertNull(parseOnce(dblG, "1..abc"));
+        assertNull(parseOnce(dblG, "1..5..9"));
+        assertNull(parseOnce(dblG, "NaN"));
+        assertNull(parseOnce(dblG, "Infinity"));
+        assertNull(parseOnce(dblG, ".."));
+        assertNull(parseOnce(dblG, "1.2.3"));
+
+        // Incremental sub-bound reuse on ScoreRange (`10..100` -> `25..100` reuses `100`)
+        int intBoundId = intG.rules().getOrThrow(ScalarPackratGrammars.SCORE_RANGE_BOUND).ruleId();
+        IncrementalSession<TrackedInput, ScoreRange> intSession = new IncrementalSession<>(intG, true);
+        assertEquals(ScoreRange.between(10, 100),
+                intSession.parseInitial(new TrackingStringReader("10..100")).value());
+        ParseResult<ScoreRange> ir1 = intSession.parseIncremental(
+                new TrackingStringReader("25..100"),
+                List.of(TextEdit.replace(0, 2, "25")));
+        assertTrue(ir1.succeeded());
+        assertEquals(ScoreRange.between(25, 100), ir1.value());
+        assertTrue(hasReusedNode(ir1.trace(), intBoundId, 4),
+                "Upper SCORE_RANGE_BOUND ('100') MUST be memo-reused when lower bound edits!");
+
+        // Incremental sub-bound reuse on DoubleRange (`0.5..10.25` -> `0.5..99.75` reuses `0.5`)
+        int dblBoundId = dblG.rules().getOrThrow(ScalarPackratGrammars.DOUBLE_RANGE_BOUND).ruleId();
+        IncrementalSession<TrackedInput, DoubleRange> dblSession = new IncrementalSession<>(dblG, true);
+        assertEquals(DoubleRange.between(0.5, 10.25),
+                dblSession.parseInitial(new TrackingStringReader("0.5..10.25")).value());
+        ParseResult<DoubleRange> dr1 = dblSession.parseIncremental(
+                new TrackingStringReader("0.5..99.75"),
+                List.of(TextEdit.replace(5, 10, "99.75")));
+        assertTrue(dr1.succeeded());
+        assertEquals(DoubleRange.between(0.5, 99.75), dr1.value());
+        assertTrue(hasReusedNode(dr1.trace(), dblBoundId, 0),
+                "Lower DOUBLE_RANGE_BOUND ('0.5') MUST be memo-reused when upper bound edits!");
     }
 }

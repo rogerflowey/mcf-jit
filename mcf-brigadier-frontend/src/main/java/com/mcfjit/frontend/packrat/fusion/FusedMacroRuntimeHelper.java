@@ -624,7 +624,7 @@ public final class FusedMacroRuntimeHelper {
             return (Double.isFinite(d) && d >= min && d <= max) ? d : Double.NaN;
         }
         String s = unwrapString(raw, unpacker);
-        if (s != null && isStrictBrigadierNumber(s)) {
+        if (s != null && isStrictBrigadierNumber(s) && s.charAt(s.length() - 1) != '.') {
             try {
                 double d = Double.parseDouble(s);
                 return (Double.isFinite(d) && d >= min && d <= max) ? d : Double.NaN;
@@ -716,6 +716,61 @@ public final class FusedMacroRuntimeHelper {
             return null;
         }
         return s;
+    }
+
+    /** Mode-1 zero-stringify validator for Minecraft resource namespace segments ({@code [a-z0-9_.-]+}). */
+    public static String extractResourceNamespaceHole(Object raw, McArgUnpacker unpacker) {
+        if (raw == null) {
+            return null;
+        }
+        String s = unwrapString(raw, unpacker);
+        if (s == null && unwrapNumber(raw, unpacker) != null) {
+            s = stringify(raw, unpacker);
+        }
+        if (s == null || s.isEmpty()) {
+            return null;
+        }
+        for (int i = 0, n = s.length(); i < n; i++) {
+            char c = s.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')) {
+                return null;
+            }
+        }
+        return s;
+    }
+
+    /** Mode-1 zero-stringify validator for Minecraft resource path segments ({@code [a-z0-9_./-]+}). */
+    public static String extractResourcePathHole(Object raw, McArgUnpacker unpacker) {
+        if (raw == null) {
+            return null;
+        }
+        String s = unwrapString(raw, unpacker);
+        if (s == null && unwrapNumber(raw, unpacker) != null) {
+            s = stringify(raw, unpacker);
+        }
+        if (s == null || s.isEmpty()) {
+            return null;
+        }
+        for (int i = 0, n = s.length(); i < n; i++) {
+            char c = s.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/')) {
+                return null;
+            }
+        }
+        return s;
+    }
+
+    /** Post-hole Phase-1 order check for boxed {@link SpineGuardSpec.RangeOrderGuard}. */
+    public static boolean isValidRangeOrder(Object loObj, Object hiObj, boolean isDouble) {
+        if (!(loObj instanceof Number lo) || !(hiObj instanceof Number hi)) {
+            return false;
+        }
+        if (isDouble) {
+            double lv = lo.doubleValue();
+            double hv = hi.doubleValue();
+            return Double.isFinite(lv) && Double.isFinite(hv) && lv <= hv;
+        }
+        return lo.intValue() <= hi.intValue();
     }
 
     /**
@@ -1090,7 +1145,8 @@ public final class FusedMacroRuntimeHelper {
             case DOUBLE -> (rawParsed instanceof Double d) ? d : null;
             case FLOAT -> (rawParsed instanceof Float f) ? f : null;
             case BOOL -> (rawParsed instanceof Boolean b) ? b : null;
-            case SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING -> (rawParsed instanceof String s) ? s : null;
+            case SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
+                 RESOURCE_NAMESPACE, RESOURCE_PATH -> (rawParsed instanceof String s) ? s : null;
             case COORD_AXIS -> {
                 if (!(rawParsed instanceof CoordsPackratGrammar.SingleCoord sc)) yield null;
                 if (sc.relative() != hole.expectedRelative() || sc.local() != hole.expectedLocal()) yield null;
@@ -1246,7 +1302,8 @@ public final class FusedMacroRuntimeHelper {
             case DOUBLE -> (rawParsed instanceof Double d) ? d : null;
             case FLOAT -> (rawParsed instanceof Float f) ? f : null;
             case BOOL -> (rawParsed instanceof Boolean b) ? b : null;
-            case SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING -> (rawParsed instanceof String s) ? s : null;
+            case SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
+                 RESOURCE_NAMESPACE, RESOURCE_PATH -> (rawParsed instanceof String s) ? s : null;
             case COORD_AXIS -> {
                 if (!(rawParsed instanceof CoordsPackratGrammar.SingleCoord sc)) yield null;
                 if (sc.relative() != hole.expectedRelative() || sc.local() != hole.expectedLocal()) yield null;
@@ -1399,17 +1456,37 @@ public final class FusedMacroRuntimeHelper {
 
     private static Number unwrapNumber(Object raw, McArgUnpacker unpacker) {
         if (raw instanceof Number n) return n;
+        if (raw instanceof NbtValue nv) {
+            if (nv instanceof NbtValue.NbtByte b) return Byte.valueOf(b.value());
+            if (nv instanceof NbtValue.NbtShort s) return Short.valueOf(s.value());
+            if (nv instanceof NbtValue.NbtInt i) return Integer.valueOf(i.value());
+            if (nv instanceof NbtValue.NbtLong l) return Long.valueOf(l.value());
+            if (nv instanceof NbtValue.NbtFloat f) return Float.valueOf(f.value());
+            if (nv instanceof NbtValue.NbtDouble d) return Double.valueOf(d.value());
+            return null;
+        }
         return unpacker != null ? unpacker.unwrapNumericTag(raw) : null;
     }
 
     private static String unwrapString(Object raw, McArgUnpacker unpacker) {
         if (raw instanceof String s) return s;
+        if (raw instanceof NbtValue.NbtString ns) return ns.value();
         return unpacker != null ? unpacker.unwrapStringTag(raw) : null;
     }
 
     private static String stringify(Object raw, McArgUnpacker unpacker) {
         if (raw == null) return null;
         if (raw instanceof String s) return s;
+        if (raw instanceof NbtValue nv) {
+            if (nv instanceof NbtValue.NbtString ns) return ns.value();
+            if (nv instanceof NbtValue.NbtByte b) return Byte.toString(b.value());
+            if (nv instanceof NbtValue.NbtShort s) return Short.toString(s.value());
+            if (nv instanceof NbtValue.NbtInt i) return Integer.toString(i.value());
+            if (nv instanceof NbtValue.NbtLong l) return Long.toString(l.value());
+            if (nv instanceof NbtValue.NbtFloat f) return unpacker != null ? unpacker.stringifyVanillaTag(Float.valueOf(f.value())) : Float.toString(f.value());
+            if (nv instanceof NbtValue.NbtDouble d) return unpacker != null ? unpacker.stringifyVanillaTag(Double.valueOf(d.value())) : Double.toString(d.value());
+            return nv.asString();
+        }
         if (unpacker != null) return unpacker.stringifyVanillaTag(raw);
         return String.valueOf(raw);
     }

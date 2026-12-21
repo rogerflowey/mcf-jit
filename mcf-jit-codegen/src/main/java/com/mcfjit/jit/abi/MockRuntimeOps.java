@@ -2283,4 +2283,567 @@ public final class MockRuntimeOps {
     public static int checkStopwatch(MockWorld level, Object idObj, Object rangeObj) {
         return -1;
     }
+
+    // === PHASE 2 DOMAIN 1: VALUE-ORIENTED MICRO-OPS (SCOREBOARD, FUNCTION, SCALAR, TAG, DIM) ===
+
+    private record MockResolvedFunctionTarget(ResourceId id, boolean isTag) {}
+
+    public static Object resolveObjective(MockWorld level, String objName) {
+        if (level == null || objName == null || objName.isEmpty()) return null;
+        for (int i = 0; i < objName.length(); i++) {
+            if (objName.charAt(i) <= ' ') return null;
+        }
+        return level.isObjectiveMissing(objName) ? null : objName;
+    }
+
+    public static Object resolveScoreHolder(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object rawHolderObj
+    ) {
+        if (level == null || rawHolderObj == null) return null;
+        if (rawHolderObj instanceof ScoreHolder sh) {
+            if (sh instanceof ScoreHolder.Named n) return n.name();
+            if (sh instanceof ScoreHolder.SelfEntity) return exec == null ? List.of() : exec.name();
+            if (sh instanceof ScoreHolder.Selected sel) {
+                return level.selectEntities(sel.selector(), exec, x, y, z, true)
+                        .stream().map(MockEntity::name).toList();
+            }
+            return null;
+        }
+        if (rawHolderObj instanceof SelectorPlan plan) {
+            return level.selectEntities(plan, exec, x, y, z, true)
+                    .stream().map(MockEntity::name).toList();
+        }
+        if (rawHolderObj instanceof MockEntity e) {
+            return e.name();
+        }
+        if (rawHolderObj instanceof List<?> list) {
+            return list;
+        }
+        String text = (rawHolderObj instanceof NbtValue nv) ? nv.asString() : String.valueOf(rawHolderObj);
+        if (text.isEmpty()) return null;
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) <= ' ') return null;
+        }
+        if ("@s".equals(text)) return exec == null ? List.of() : exec.name();
+        if (text.startsWith("@")) {
+            try {
+                return level.selectEntities(SelectorPlan.parse(text), exec, x, y, z, true)
+                        .stream().map(MockEntity::name).toList();
+            } catch (RuntimeException ignored) {
+                return null;
+            }
+        }
+        return text;
+    }
+
+    private static List<String> unpackMockHolders(
+            MockWorld level, MockEntity exec, double x, double y, double z, Object handle
+    ) {
+        if (handle == null) return List.of();
+        if (handle instanceof String s) return s.isEmpty() ? List.of() : List.of(s);
+        if (handle instanceof List<?> list) {
+            List<String> out = new java.util.ArrayList<>(list.size());
+            for (Object item : list) {
+                if (item instanceof String s) out.add(s);
+                else if (item instanceof MockEntity e) out.add(e.name());
+            }
+            return out;
+        }
+        Object resolved = resolveScoreHolder(level, exec, x, y, z, handle);
+        if (resolved == null || resolved == handle) return List.of();
+        return unpackMockHolders(level, exec, x, y, z, resolved);
+    }
+
+    private static String unpackSingleMockHolder(
+            MockWorld level, MockEntity exec, double x, double y, double z, Object handle
+    ) {
+        if (handle instanceof String s) {
+            return (s.isEmpty() || "*".equals(s)) ? null : s;
+        }
+        List<String> list = unpackMockHolders(level, exec, x, y, z, handle);
+        if (list.size() != 1) return null;
+        String only = list.get(0);
+        return "*".equals(only) ? null : only;
+    }
+
+    public static int scoreGetDyn(
+            JitExecState state,
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object holderHandle,
+            Object objectiveHandle
+    ) {
+        String obj = objectiveHandle instanceof String s ? s : null;
+        String holder = unpackSingleMockHolder(level, exec, x, y, z, holderHandle);
+        if (level == null || obj == null || holder == null || level.isObjectiveMissing(obj)) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return 0;
+        }
+        Integer v = level.getScoreRaw(holder, obj);
+        if (v == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return 0;
+        }
+        state.lastSuccess = true;
+        state.lastResult = v;
+        return v;
+    }
+
+    public static void scoreMutateDyn(
+            JitExecState state,
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object holderHandle,
+            Object objectiveHandle,
+            int opOrd,
+            int value
+    ) {
+        ScoreArithKind[] kinds = ScoreArithKind.values();
+        if (level == null || opOrd < 0 || opOrd >= kinds.length) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        ScoreArithKind kind = kinds[opOrd];
+        List<String> holders = unpackMockHolders(level, exec, x, y, z, holderHandle);
+        if (holders.isEmpty()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        if (kind == ScoreArithKind.RESET) {
+            boolean resetAll = value != 0;
+            String obj = resetAll ? null : (objectiveHandle instanceof String s ? s : null);
+            if (!resetAll && (obj == null || level.isObjectiveMissing(obj))) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            int count = 0;
+            for (String h : holders) {
+                if ("*".equals(h) || resetAll) {
+                    count += level.resetAllScores(h, obj);
+                } else {
+                    level.resetScore(h, obj);
+                    count++;
+                }
+            }
+            state.lastSuccess = count > 0;
+            state.lastResult = count;
+            return;
+        }
+        String obj = objectiveHandle instanceof String s ? s : null;
+        if (obj == null || level.isObjectiveMissing(obj)) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        if (kind == ScoreArithKind.ENABLE) {
+            int count = 0;
+            for (String h : holders) {
+                if (!"*".equals(h) && level.enableTrigger(h, obj)) {
+                    count++;
+                }
+            }
+            state.lastSuccess = count > 0;
+            state.lastResult = count;
+            return;
+        }
+        if (!level.isObjectiveWritable(obj)) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        int total = 0;
+        int validHolders = 0;
+        for (String h : holders) {
+            if ("*".equals(h)) continue;
+            validHolders++;
+            int next = switch (kind) {
+                case SET, ASSIGN -> value;
+                case ADD -> level.getScore(h, obj) + value;
+                case SUB -> level.getScore(h, obj) - value;
+                default -> value;
+            };
+            level.setScore(h, obj, next);
+            total += next;
+        }
+        state.lastSuccess = validHolders > 0;
+        state.lastResult = validHolders > 0 ? total : 0;
+    }
+
+    public static void scoreOpDyn(
+            JitExecState state,
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object dstHolderHandle,
+            Object dstObjectiveHandle,
+            int opOrd,
+            Object srcHolderHandle,
+            Object srcObjectiveHandle
+    ) {
+        ScoreArithKind[] kinds = ScoreArithKind.values();
+        String dstObj = dstObjectiveHandle instanceof String s ? s : null;
+        String srcObj = srcObjectiveHandle instanceof String s ? s : null;
+        if (level == null || dstObj == null || srcObj == null
+                || level.isObjectiveMissing(dstObj) || level.isObjectiveMissing(srcObj)
+                || !level.isObjectiveWritable(dstObj)
+                || opOrd < 0 || opOrd >= kinds.length) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        ScoreArithKind kind = kinds[opOrd];
+        if (kind == ScoreArithKind.SWAP && !level.isObjectiveWritable(srcObj)) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        List<String> dstHolders = unpackMockHolders(level, exec, x, y, z, dstHolderHandle);
+        List<String> srcHolders = unpackMockHolders(level, exec, x, y, z, srcHolderHandle);
+        if (dstHolders.isEmpty() || srcHolders.isEmpty()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        int acc = 0;
+        boolean anyApplied = false;
+        for (String dh : dstHolders) {
+            if ("*".equals(dh)) continue;
+            for (String sh : srcHolders) {
+                if ("*".equals(sh)) continue;
+                int a = level.getScore(dh, dstObj);
+                int b = level.getScore(sh, srcObj);
+                switch (kind) {
+                    case SET, ASSIGN -> { level.setScore(dh, dstObj, b); anyApplied = true; }
+                    case ADD -> { level.setScore(dh, dstObj, a + b); anyApplied = true; }
+                    case SUB -> { level.setScore(dh, dstObj, a - b); anyApplied = true; }
+                    case MUL -> { level.setScore(dh, dstObj, a * b); anyApplied = true; }
+                    case DIV -> {
+                        if (b == 0) {
+                            state.lastSuccess = false;
+                            state.lastResult = 0;
+                            return;
+                        }
+                        level.setScore(dh, dstObj, Math.floorDiv(a, b));
+                        anyApplied = true;
+                    }
+                    case MOD -> {
+                        if (b == 0) {
+                            state.lastSuccess = false;
+                            state.lastResult = 0;
+                            return;
+                        }
+                        level.setScore(dh, dstObj, Math.floorMod(a, b));
+                        anyApplied = true;
+                    }
+                    case MIN -> { level.setScore(dh, dstObj, Math.min(a, b)); anyApplied = true; }
+                    case MAX -> { level.setScore(dh, dstObj, Math.max(a, b)); anyApplied = true; }
+                    case SWAP -> {
+                        level.setScore(dh, dstObj, b);
+                        level.setScore(sh, srcObj, a);
+                        anyApplied = true;
+                    }
+                    default -> {
+                        state.lastSuccess = false;
+                        state.lastResult = 0;
+                        return;
+                    }
+                }
+            }
+            acc += level.getScore(dh, dstObj);
+        }
+        state.lastSuccess = anyApplied;
+        state.lastResult = anyApplied ? acc : 0;
+    }
+
+    public static int scoreMatchesDyn(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object holderHandle,
+            Object objectiveHandle,
+            Object rangeObj
+    ) {
+        String obj = objectiveHandle instanceof String s ? s : null;
+        String holder = unpackSingleMockHolder(level, exec, x, y, z, holderHandle);
+        if (level == null || obj == null || holder == null || level.isObjectiveMissing(obj)) {
+            return -1;
+        }
+        ScoreRange range = null;
+        if (rangeObj instanceof ScoreRange sr) {
+            range = sr;
+        } else if (rangeObj instanceof String s) {
+            try { range = ScoreRange.parse(s); } catch (RuntimeException ignored) { return -1; }
+        }
+        if (range == null) return -1;
+        if (!level.hasScore(holder, obj)) return 0;
+        return range.matches(level.getScore(holder, obj)) ? 1 : 0;
+    }
+
+    public static int scoreCompareDyn(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object lHolderHandle,
+            Object lObjectiveHandle,
+            int cmpOrd,
+            Object rHolderHandle,
+            Object rObjectiveHandle
+    ) {
+        String lo = lObjectiveHandle instanceof String s ? s : null;
+        String ro = rObjectiveHandle instanceof String s ? s : null;
+        String lh = unpackSingleMockHolder(level, exec, x, y, z, lHolderHandle);
+        String rh = unpackSingleMockHolder(level, exec, x, y, z, rHolderHandle);
+        CompareOp[] ops = CompareOp.values();
+        if (level == null || lo == null || ro == null || lh == null || rh == null
+                || level.isObjectiveMissing(lo) || level.isObjectiveMissing(ro)
+                || cmpOrd < 0 || cmpOrd >= ops.length) {
+            return -1;
+        }
+        if (!level.hasScore(lh, lo) || !level.hasScore(rh, ro)) return 0;
+        int lv = level.getScore(lh, lo);
+        int rv = level.getScore(rh, ro);
+        boolean ok = switch (ops[cmpOrd]) {
+            case EQ -> lv == rv;
+            case LT -> lv < rv;
+            case LE -> lv <= rv;
+            case GT -> lv > rv;
+            case GE -> lv >= rv;
+        };
+        return ok ? 1 : 0;
+    }
+
+    public static void scoreStoreDyn(
+            JitExecState state,
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object holderHandle,
+            Object objectiveHandle,
+            int value
+    ) {
+        String obj = objectiveHandle instanceof String s ? s : null;
+        if (level == null || obj == null || !level.isObjectiveWritable(obj)) return;
+        for (String h : unpackMockHolders(level, exec, x, y, z, holderHandle)) {
+            if (!"*".equals(h)) {
+                level.setScore(h, obj, value);
+            }
+        }
+    }
+
+    public static Object makeIntRange(int lo, boolean hasLo, int hi, boolean hasHi) {
+        if (!hasLo && !hasHi) return null;
+        if (hasLo && hasHi && lo > hi) return null;
+        return new ScoreRange(hasLo ? lo : null, hasHi ? hi : null);
+    }
+
+    public static Object makeDoubleRange(double lo, boolean hasLo, double hi, boolean hasHi) {
+        if (!hasLo && !hasHi) return null;
+        if ((hasLo && !Double.isFinite(lo)) || (hasHi && !Double.isFinite(hi))) return null;
+        if (hasLo && hasHi && lo > hi) return null;
+        return new DoubleRange(hasLo ? lo : null, hasHi ? hi : null);
+    }
+
+    public static Object composeResourceId(String ns, String path, boolean isTag) {
+        if (ns == null || ns.isEmpty() || path == null || path.isEmpty()) return null;
+        for (int i = 0; i < ns.length(); i++) {
+            char c = ns.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')) return null;
+        }
+        for (int i = 0; i < path.length(); i++) {
+            char c = path.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' || c == '/')) return null;
+        }
+        return isTag ? ("#" + ns + ":" + path) : ResourceId.of(ns, path);
+    }
+
+    public static Object resolveFunctionTarget(MockWorld level, Object targetObj) {
+        if (level == null || targetObj == null) return null;
+        if (targetObj instanceof MockResolvedFunctionTarget rt) return rt;
+        if (targetObj instanceof ResourceId rid) return new MockResolvedFunctionTarget(rid, false);
+        String raw = String.valueOf(targetObj);
+        if (raw.isEmpty()) return null;
+        boolean isTag = raw.charAt(0) == '#';
+        String body = isTag ? raw.substring(1) : raw;
+        if (body.isEmpty()) return null;
+        int colon = body.indexOf(':');
+        String ns = colon >= 0 ? body.substring(0, colon) : "minecraft";
+        String path = colon >= 0 ? body.substring(colon + 1) : body;
+        if (composeResourceId(ns, path, false) == null) return null;
+        return new MockResolvedFunctionTarget(ResourceId.of(ns, path), isTag);
+    }
+
+    public static void invokeResolvedFunction(
+            JitExecState state,
+            MockWorld level,
+            Object resolvedFnObj,
+            Object macroCompoundObj
+    ) {
+        if (!(state.runtimeHost instanceof TieredJitEngine engine)
+                || !(resolvedFnObj instanceof MockResolvedFunctionTarget rt)) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        Map<String, Object> argMap = null;
+        if (macroCompoundObj instanceof NbtValue.NbtCompound cmp) {
+            argMap = new LinkedHashMap<>();
+            for (var e : cmp.entries().entrySet()) argMap.put(e.getKey(), nbtToJava(e.getValue()));
+        } else if (macroCompoundObj instanceof Map<?, ?> m) {
+            argMap = new LinkedHashMap<>();
+            for (var e : m.entrySet()) argMap.put(String.valueOf(e.getKey()), e.getValue());
+        }
+        List<ResourceId> targets = rt.isTag() ? engine.currentPack().tagTargets(rt.id()) : List.of(rt.id());
+        if (targets.isEmpty()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        MockWorld activeLevel = (state.matLevel instanceof MockWorld mw) ? mw : level;
+        MockEntity exec = (MockEntity) state.matExecutor;
+        boolean anyRet = false;
+        boolean lastRetSucc = false;
+        int lastRetVal = 0;
+        boolean executedAny = false;
+        for (int i = 0; i < targets.size(); i++) {
+            ResourceId tid = targets.get(i);
+            IrFunction targetFn = engine.currentPack().function(tid);
+            if (targetFn == null) continue;
+            executedAny = true;
+            state.hasReturned = false;
+            state.returnSuccess = false;
+            state.returnValue = 0;
+            if (targetFn.kind() == FunctionKind.PLAIN) {
+                engine.execute(tid, state, activeLevel, exec,
+                        state.matX, state.matY, state.matZ,
+                        state.matYaw, state.matPitch, state.matAnchor);
+            } else {
+                Object[] targetArgs = new Object[targetFn.params().size()];
+                for (int p = 0; p < targetFn.params().size(); p++) {
+                    String pname = targetFn.params().get(p).name();
+                    targetArgs[p] = argMap != null ? argMap.get(pname) : null;
+                }
+                engine.executeMacro(tid, state, activeLevel, exec,
+                        state.matX, state.matY, state.matZ,
+                        state.matYaw, state.matPitch, state.matAnchor, targetArgs);
+            }
+            if (state.hasReturned) {
+                anyRet = true;
+                lastRetSucc = state.returnSuccess;
+                lastRetVal = state.returnValue;
+            }
+        }
+        state.hasReturned = anyRet;
+        state.returnSuccess = anyRet && lastRetSucc;
+        state.returnValue = anyRet ? lastRetVal : 0;
+        state.lastSuccess = anyRet ? lastRetSucc : executedAny;
+        state.lastResult = anyRet ? lastRetVal : 0;
+    }
+
+    public static boolean evalDynamicFunctionPredicate(
+            JitExecState state,
+            MockWorld level,
+            Object resolvedFnObj
+    ) {
+        if (!(state.runtimeHost instanceof TieredJitEngine engine)
+                || !(resolvedFnObj instanceof MockResolvedFunctionTarget rt)) {
+            return false;
+        }
+        List<ResourceId> targets = rt.isTag() ? engine.currentPack().tagTargets(rt.id()) : List.of(rt.id());
+        if (targets.isEmpty()) return false;
+        MockWorld activeLevel = (state.matLevel instanceof MockWorld mw) ? mw : level;
+        MockEntity exec = (MockEntity) state.matExecutor;
+        boolean anyTrue = false;
+        for (int i = 0; i < targets.size(); i++) {
+            ResourceId tid = targets.get(i);
+            IrFunction targetFn = engine.currentPack().function(tid);
+            if (targetFn == null) continue;
+            state.hasReturned = false;
+            state.returnSuccess = false;
+            state.returnValue = 0;
+            engine.execute(tid, state, activeLevel, exec,
+                    state.matX, state.matY, state.matZ,
+                    state.matYaw, state.matPitch, state.matAnchor);
+            if (state.hasReturned && state.returnValue != 0) {
+                anyTrue = true;
+            }
+        }
+        state.hasReturned = false;
+        return anyTrue;
+    }
+
+    public static void modifyTagDyn(
+            JitExecState state,
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object targetObj,
+            String tag,
+            boolean add
+    ) {
+        if (level == null || targetObj == null || tag == null || tag.isEmpty()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        List<MockEntity> targets;
+        if (targetObj instanceof EntityRef ref) {
+            targets = resolveEntities(ref, level, exec, x, y, z, null, List.of());
+        } else if (targetObj instanceof SelectorPlan plan) {
+            targets = level.selectEntities(plan, exec, x, y, z, true);
+        } else if (targetObj instanceof MockEntity e) {
+            targets = List.of(e);
+        } else if (targetObj instanceof String s) {
+            if ("@s".equals(s)) {
+                targets = exec == null ? List.of() : List.of(exec);
+            } else if (s.startsWith("@")) {
+                try {
+                    targets = level.selectEntities(SelectorPlan.parse(s), exec, x, y, z, true);
+                } catch (RuntimeException ignored) {
+                    targets = List.of();
+                }
+            } else {
+                targets = level.allEntities().stream().filter(e -> e.alive() && e.name().equals(s)).toList();
+            }
+        } else {
+            targets = List.of();
+        }
+        int modified = 0;
+        for (MockEntity e : targets) {
+            boolean changed = add ? level.addEntityTag(e, tag) : level.removeEntityTag(e, tag);
+            if (changed) modified++;
+        }
+        state.lastSuccess = modified > 0;
+        state.lastResult = modified;
+    }
+
+    public static MockWorld resolveLevelDyn(MockWorld currentLevel, Object dimObj) {
+        if (currentLevel == null || dimObj == null) return null;
+        String dimStr = (dimObj instanceof ResourceId rid) ? rid.toString() : String.valueOf(dimObj);
+        return currentLevel.resolveDimension(dimStr);
+    }
+
+    public static boolean levelMatchesDimDyn(MockWorld level, Object expectedDimObj) {
+        if (level == null || expectedDimObj == null) return false;
+        String dimStr;
+        if (expectedDimObj instanceof ResourceId rid) {
+            dimStr = rid.toString();
+        } else {
+            try {
+                dimStr = ResourceId.parse(String.valueOf(expectedDimObj)).toString();
+            } catch (RuntimeException ignored) {
+                return false;
+            }
+        }
+        return dimStr.equals(level.dimensionId());
+    }
 }

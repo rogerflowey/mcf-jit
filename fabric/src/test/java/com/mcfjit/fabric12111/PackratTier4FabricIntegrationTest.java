@@ -6,11 +6,14 @@ import com.mcfjit.frontend.lift.BrigadierToIrLifter;
 import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
 import com.mcfjit.frontend.packrat.PackratEngineConfig;
 import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
+import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction;
 import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
 import com.mcfjit.frontend.packrat.macro.ExecutionTier;
 import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.MacroTemplateSlot;
+import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.jit.abi.RuntimeBridgeContract;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.StringReader;
 import com.mojang.brigadier.arguments.ArgumentType;
@@ -29,14 +32,19 @@ import net.minecraft.util.profiling.Profiler;
 //import net.minecraft.util.profiling.InactiveProfiler;
 //? }
 import net.minecraft.commands.arguments.CompoundTagArgument;
+import net.minecraft.commands.arguments.DimensionArgument;
 import net.minecraft.commands.arguments.NbtTagArgument;
 import net.minecraft.commands.arguments.ObjectiveArgument;
+import net.minecraft.commands.arguments.OperationArgument;
 import net.minecraft.commands.arguments.RangeArgument;
 import net.minecraft.commands.arguments.ScoreHolderArgument;
+import net.minecraft.commands.arguments.item.FunctionArgument;
 import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
 import net.minecraft.commands.arguments.coordinates.RotationArgument;
 import net.minecraft.commands.arguments.coordinates.SwizzleArgument;
 import net.minecraft.commands.arguments.coordinates.Vec3Argument;
+import net.minecraft.commands.functions.CommandFunction;
+import net.minecraft.commands.functions.PlainTextFunction;
 import net.minecraft.nbt.ByteArrayTag;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.IntTag;
@@ -45,6 +53,7 @@ import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.ServerFunctionLibrary;
 import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.dedicated.DedicatedServer;
 import net.minecraft.server.level.ServerLevel;
@@ -772,5 +781,252 @@ class PackratTier4FabricIntegrationTest {
                 "Mismatched condition MUST NOT overwrite #out");
         assertFalse(state.lastSuccess, "Non-matching native `execute if score ... run` MUST write lastSuccess=false");
         assertEquals(0, state.lastResult, "Non-matching native `execute if score ... run` MUST write lastResult=0");
+    }
+
+    @Test
+    void phase2Domain1AbiContractBindingsDynamicScoreboardCseAndDynamicFunctions() throws Exception {
+        // 1. Reflection ABI verification covering ALL 17 new Phase 2 OpRegistry ops!
+        assertDoesNotThrow(() -> RuntimeBridgeContract.verifyImplementation(
+                ServerJitManager.ABI, ServerJitManager.DOMAIN_CLASSES));
+
+        MinecraftServer srv = newStubServer();
+        CommandDispatcher<CommandSourceStack> dispatcher = buildRealMcDispatcher(
+                new CustomModArg(), new AtomicReference<>(), new AtomicInteger());
+        // Extend dispatcher with scoreboard get/reset/enable/operation, execute if score, function, and range/dim bindings
+        dispatcher.register(Commands.literal("scoreboard")
+                .then(Commands.literal("players")
+                        .then(Commands.literal("get")
+                                .then(Commands.argument("target", ScoreHolderArgument.scoreHolder())
+                                        .then(Commands.argument("objective", ObjectiveArgument.objective())
+                                                .executes(c -> 1))))
+                        .then(Commands.literal("reset")
+                                .then(Commands.argument("targets", ScoreHolderArgument.scoreHolders())
+                                        .executes(c -> 1)
+                                        .then(Commands.argument("objective", ObjectiveArgument.objective())
+                                                .executes(c -> 1))))
+                        .then(Commands.literal("enable")
+                                .then(Commands.argument("targets", ScoreHolderArgument.scoreHolders())
+                                        .then(Commands.argument("objective", ObjectiveArgument.objective())
+                                                .executes(c -> 1))))
+                        .then(Commands.literal("operation")
+                                .then(Commands.argument("targets", ScoreHolderArgument.scoreHolders())
+                                        .then(Commands.argument("targetObjective", ObjectiveArgument.objective())
+                                                .then(Commands.argument("operation", OperationArgument.operation())
+                                                        .then(Commands.argument("source", ScoreHolderArgument.scoreHolders())
+                                                                .then(Commands.argument("sourceObjective", ObjectiveArgument.objective())
+                                                                        .executes(c -> 1)))))))));
+        var execRoot = dispatcher.register(Commands.literal("execute"));
+        dispatcher.register(Commands.literal("execute")
+                .then(Commands.literal("run").redirect(dispatcher.getRoot()))
+                .then(Commands.literal("if")
+                        .then(Commands.literal("score")
+                                .then(Commands.argument("target", ScoreHolderArgument.scoreHolder())
+                                        .then(Commands.argument("targetObjective", ObjectiveArgument.objective())
+                                                .then(Commands.literal("matches")
+                                                        .then(Commands.argument("range", RangeArgument.intRange())
+                                                                .fork(execRoot, ctx -> List.of(ctx.getSource()))
+                                                                .executes(ctx -> 1))))))));
+        dispatcher.register(Commands.literal("function")
+                .then(Commands.argument("name", FunctionArgument.functions())
+                        .executes(c -> 1)
+                        .then(Commands.argument("arguments", CompoundTagArgument.compoundTag())
+                                .executes(c -> 1))));
+        dispatcher.register(Commands.literal("p2bind")
+                .then(Commands.literal("frange").then(Commands.argument("r", RangeArgument.floatRange()).executes(c -> 1)))
+                .then(Commands.literal("dim").then(Commands.argument("d", DimensionArgument.dimension()).executes(c -> 1)))
+                .then(Commands.literal("fn").then(Commands.argument("f", FunctionArgument.functions()).executes(c -> 1))));
+        attachDispatcherToServer(srv, dispatcher);
+
+        ServerScoreboard sb = new ServerScoreboard(srv) {
+            @Override public void onPlayerRemoved(ScoreHolder holder) {}
+            @Override public void onPlayerScoreRemoved(ScoreHolder holder, Objective obj) {}
+        };
+        Objective dynA = sb.addObjective("dyn_a", ObjectiveCriteria.DUMMY, Component.literal("dyn_a"),
+                ObjectiveCriteria.RenderType.INTEGER, false, null);
+        Objective dynB = sb.addObjective("dyn_b", ObjectiveCriteria.DUMMY, Component.literal("dyn_b"),
+                ObjectiveCriteria.RenderType.INTEGER, false, null);
+        Objective roObj = sb.addObjective("ro_health", ObjectiveCriteria.HEALTH, Component.literal("ro"),
+                ObjectiveCriteria.RenderType.HEARTS, false, null);
+        Objective trigObj = sb.addObjective("trig_x", ObjectiveCriteria.TRIGGER, Component.literal("trig"),
+                ObjectiveCriteria.RenderType.INTEGER, false, null);
+        Objective staticOut = sb.addObjective("out", ObjectiveCriteria.DUMMY, Component.literal("out"),
+                ObjectiveCriteria.RenderType.INTEGER, false, null);
+
+        FabricAuditFixesRegressionTest.UnloadedGuardServerLevel level =
+                alloc(FabricAuditFixesRegressionTest.UnloadedGuardServerLevel.class);
+        level.stubServer = srv;
+        level.stubScoreboard = sb;
+        setField(level, ServerLevel.class, "server", srv);
+        //? if <1.21.2 {
+        //setField(level, net.minecraft.world.level.Level.class, "profiler",
+        //        (java.util.function.Supplier<?>) () -> net.minecraft.util.profiling.InactiveProfiler.INSTANCE);
+        //? }
+        setField(srv, MinecraftServer.class, "scoreboard", sb);
+
+        // Register target plain & macro functions for dynamic & static `$function` dispatch tests!
+        var dynCalleeId = McIds.tryParse("p2:dyn_callee");
+        var staticCalleeId = McIds.tryParse("p2:static_callee");
+        List<String> dynCalleeSrc = List.of("scoreboard players add #fn_hits out 10");
+        List<String> staticCalleeSrc = List.of("$scoreboard players set #x_got out $(x)", "$scoreboard players set #y_got out $(y)");
+        FunctionSourceCapture.record(dynCalleeId, dynCalleeSrc);
+        FunctionSourceCapture.record(staticCalleeId, staticCalleeSrc);
+        CommandSourceStack admin = makeSource(level, srv, true);
+        CommandFunction<CommandSourceStack> dynCalleeFn = CommandFunction.fromLines(
+                dynCalleeId, dispatcher, admin, dynCalleeSrc);
+        CommandFunction<CommandSourceStack> staticCalleeFn = CommandFunction.fromLines(
+                staticCalleeId, dispatcher, admin, staticCalleeSrc);
+        ServerFunctionLibrary fakeLib = alloc(ServerFunctionLibrary.class);
+        setField(fakeLib, ServerFunctionLibrary.class, "functions",
+                Map.of(dynCalleeId, dynCalleeFn, staticCalleeId, staticCalleeFn));
+        setField(fakeLib, ServerFunctionLibrary.class, "tags", Map.of());
+        // Provide a working ServerFunctionManager.getGameLoopSender() so ServerJitManager.onReload gets a real compileSource for MacroFunction lifting!
+        net.minecraft.server.ServerFunctionManager stubFnMgr = new net.minecraft.server.ServerFunctionManager(srv, fakeLib) {
+            @Override public CommandSourceStack getGameLoopSender() { return admin; }
+        };
+        setField(srv, MinecraftServer.class, "functionManager", stubFnMgr);
+
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+        mgr.onReload(fakeLib);
+
+        Mc121ArgUnpacker unpacker = new Mc121ArgUnpacker();
+        BrigadierIncrementalMacroEngine<CommandSourceStack> engine = BrigadierIncrementalMacroEngine.create(
+                dispatcher, McPackratArgumentBindings.createRegistry(), unpacker, PackratEngineConfig.DEFAULT);
+        BrigadierToIrLifter.LiftOptions liftOpts = new BrigadierToIrLifter.LiftOptions(
+                mgr.snapshotObjectiveKinds(), null, null);
+
+        // 2. Verify McPackratArgumentBindings for RangeArgument.Floats, DimensionArgument, FunctionArgument
+        for (String[] pair : new String[][]{
+                {"p2bind frange 0.5..$(hi)", "hi", "10.25"},
+                {"p2bind frange $(lo)..2.5", "lo", "-1.5"},
+                {"p2bind dim minecraft:$(d)", "d", "the_nether"},
+                {"p2bind fn p2:$(f)", "f", "dyn_callee"}
+        }) {
+            var line = engine.compileLine(pair[0]);
+            var eval = line.instantiate(admin, Map.of(pair[1], pair[2]));
+            assertTrue(eval.succeeded(), "Packrat binding MUST succeed for: " + pair[0]);
+            var vanilla = dispatcher.parse(eval.expandedText(), admin);
+            assertFalse(vanilla.getReader().canRead());
+            assertTrue(vanilla.getExceptions().isEmpty());
+        }
+        // Invalid float range (min > max) & invalid resource ID rejected identically to Vanilla
+        assertFalse(engine.compileLine("p2bind frange 10.5..$(hi)").instantiate(admin, Map.of("hi", "2.0")).succeeded());
+        assertFalse(engine.compileLine("p2bind dim minecraft:$(d)").instantiate(admin, Map.of("d", "BadUpper")).succeeded());
+
+        // 3. Multi-line dynamic objective scoreboard Tier-4 execution + missing/read-only parity + CSE!
+        String l1 = "scoreboard players set #hero $(obj) $(v)";
+        String l2 = "scoreboard players add #hero $(obj) 5";
+        String l3 = "execute if score #hero $(obj) matches $(lo)..100 run scoreboard players set #matched out 1";
+        Tier4FusedMacroFunction<CommandSourceStack> dynScoreFn = new Tier4FusedMacroFunction<>(
+                ResourceId.of("p2", "dyn_sb_cse"),
+                engine,
+                List.of(
+                        new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(StringTemplateParser.parse(l1), l1, 1),
+                        new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(StringTemplateParser.parse(l2), l2, 2),
+                        new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(StringTemplateParser.parse(l3), l3, 3)
+                ),
+                List.of("obj", "v", "lo"),
+                liftOpts,
+                mgr.tier4FusedCompiler()
+        );
+        for (int i = 0; i < 2; i++) {
+            assertTrue(dynScoreFn.observeAndLearnFromRawArgs(admin, new Object[]{"dyn_a", 10, 5}));
+        }
+        assertEquals(1, dynScoreFn.stats().compiledZeroStringifyShapes(),
+                "Multi-line dynamic scoreboard + partial ScoreRange MUST compile as Tier-4 Mode-1 shape!");
+
+        JitExecState state = new JitExecState();
+        state.runtimeHost = mgr;
+        state.baseSource = admin;
+        state.remainingQuota = 5000;
+
+        // Execute against dyn_a: set 20 + add 5 = 25, matches 10..100 -> #matched = 1
+        sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#matched"), staticOut).set(0);
+        assertTrue(dynScoreFn.tryExecuteFused(admin, new Object[]{"dyn_a", 20, 10}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+        assertEquals(25, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#hero"), dynA).value());
+        assertEquals(1, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#matched"), staticOut).value());
+
+        // Execute against dyn_b (different objective, SAME compiled shape!): set 50 + add 5 = 55, lo=60 -> no match!
+        sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#matched"), staticOut).set(0);
+        assertTrue(dynScoreFn.tryExecuteFused(admin, new Object[]{"dyn_b", 50, 60}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+        assertEquals(55, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#hero"), dynB).value());
+        assertEquals(0, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#matched"), staticOut).value());
+
+        // Missing objective & read-only objective fail closed with Vanilla parity!
+        Object missingObj = ScoreRuntimeOps.resolveObjective(level, "no_such_obj");
+        assertNull(missingObj);
+        ScoreRuntimeOps.scoreMutateDyn(state, level, null, 0, 64, 0,
+                com.mcfjit.ir.model.ScoreHolder.parse("#hero"), missingObj,
+                com.mcfjit.ir.model.ScoreArithKind.SET.ordinal(), 99);
+        assertFalse(state.lastSuccess);
+        assertEquals(0, state.lastResult);
+
+        ScoreRuntimeOps.scoreMutateDyn(state, level, null, 0, 64, 0,
+                com.mcfjit.ir.model.ScoreHolder.parse("#hero"), roObj,
+                com.mcfjit.ir.model.ScoreArithKind.SET.ordinal(), 99);
+        assertFalse(state.lastSuccess, "Read-only objective MUST reject SET");
+        assertEquals(0, state.lastResult);
+
+        // Enable trigger + reset single + operation (+= & div-by-zero)
+        ScoreRuntimeOps.scoreMutateDyn(state, level, null, 0, 64, 0,
+                com.mcfjit.ir.model.ScoreHolder.parse("#hero"), trigObj,
+                com.mcfjit.ir.model.ScoreArithKind.ENABLE.ordinal(), 0);
+        assertTrue(state.lastSuccess);
+        assertEquals(1, state.lastResult);
+
+        sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#rhs"), dynA).set(7);
+        ScoreRuntimeOps.scoreOpDyn(state, level, null, 0, 64, 0,
+                com.mcfjit.ir.model.ScoreHolder.parse("#hero"), dynA,
+                com.mcfjit.ir.model.ScoreArithKind.ADD.ordinal(),
+                com.mcfjit.ir.model.ScoreHolder.parse("#rhs"), dynA);
+        assertTrue(state.lastSuccess);
+        assertEquals(32, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#hero"), dynA).value());
+
+        ScoreRuntimeOps.scoreMutateDyn(state, level, null, 0, 64, 0,
+                com.mcfjit.ir.model.ScoreHolder.parse("#hero"), dynA,
+                com.mcfjit.ir.model.ScoreArithKind.RESET.ordinal(), 0);
+        assertTrue(state.lastSuccess);
+        assertNull(sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#hero"), dynA));
+
+        // 4. Dynamic `$function p2:$(fn)` (fn.resolve + fn.invoke_resolved) AND static `$function p2:static_callee {x: $(x), y: 42}`!
+        mgr.runtime().compileNow(ResourceId.of("p2", "dyn_callee"), false);
+        mgr.runtime().compileNow(ResourceId.of("p2", "static_callee"), true);
+        Tier4FusedMacroLine<CommandSourceStack> dynFnLine = new Tier4FusedMacroLine<>(
+                engine, StringTemplateParser.parse("function p2:$(fn)"),
+                List.of("fn"), liftOpts, mgr.tier4FusedCompiler());
+        for (int i = 0; i < 2; i++) {
+            assertTrue(dynFnLine.evaluateAndLearnFallback(admin, new Object[]{"dyn_callee"}, Map.of("fn", "dyn_callee")).succeeded());
+        }
+        assertEquals(1, dynFnLine.stats().compiledZeroStringifyShapes(),
+                "Dynamic `$function p2:$(fn)` MUST compile natively in Mode-1!");
+        sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#fn_hits"), staticOut).set(0);
+        assertTrue(dynFnLine.tryExecuteFused(admin, new Object[]{"dyn_callee"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+        assertEquals(10, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#fn_hits"), staticOut).value(),
+                "Dynamic `$function p2:$(fn)` MUST execute resolved callee natively!");
+
+        // Missing dynamic function fails closed with Vanilla parity
+        state.lastSuccess = true;
+        state.lastResult = 99;
+        assertTrue(dynFnLine.tryExecuteFused(admin, new Object[]{"no_such_fn"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+        assertFalse(state.lastSuccess, "Missing dynamic function MUST set lastSuccess=false");
+        assertEquals(0, state.lastResult, "Missing dynamic function MUST set lastResult=0");
+
+        Tier4FusedMacroLine<CommandSourceStack> staticMacroCallLine = new Tier4FusedMacroLine<>(
+                engine, StringTemplateParser.parse("function p2:static_callee {x: $(x), y: 42}"),
+                List.of("x"), liftOpts, mgr.tier4FusedCompiler());
+        for (int i = 0; i < 2; i++) {
+            assertTrue(staticMacroCallLine.evaluateAndLearnFallback(admin, new Object[]{7}, Map.of("x", 7)).succeeded());
+        }
+        assertEquals(1, staticMacroCallLine.stats().compiledZeroStringifyShapes(),
+                "Static `$function p2:static_callee {x: $(x), y: 42}` MUST compile natively in Mode-1!");
+        // Warm up p2:static_callee's internal Tier-4 MACRO_TEMPLATE_LINE (PRODUCTION promotion threshold), then run natively!
+        assertEquals(com.mcfjit.runtime.TieredCallSiteRuntime.Tier.TIER_1_COMPILED,
+                mgr.runtime().tierOf(ResourceId.of("p2", "static_callee"), true),
+                "p2:static_callee MUST compile at Tier-1");
+        for (int w = 0; w < PackratEngineConfig.PRODUCTION.promotionThreshold(); w++) {
+            assertTrue(staticMacroCallLine.tryExecuteFused(admin, new Object[]{w + 1}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+        }
+        assertTrue(staticMacroCallLine.tryExecuteFused(admin, new Object[]{123}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+        assertEquals(123, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#x_got"), staticOut).value());
+        assertEquals(42, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#y_got"), staticOut).value());
     }
 }

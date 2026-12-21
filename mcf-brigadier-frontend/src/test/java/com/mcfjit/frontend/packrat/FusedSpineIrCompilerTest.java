@@ -2895,4 +2895,161 @@ class FusedSpineIrCompilerTest {
         withPref.prependTo(outOps);
         assertEquals(List.of(dummyPrefix), outOps);
     }
+
+    // =========================================================================
+    // Phase 2 Domain 1: Scoreboard, Function, Tag, Random & Composable Partial Extraction
+    // =========================================================================
+
+    @Test
+    void phase2Domain1DynamicScoreboardFunctionTagAndRandomLiftNativelyInMode1() {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        BrigadierToIrLifter lifter = new BrigadierToIrLifter();
+        TestSource src = new TestSource("p2", new ArrayList<>());
+
+        // 1. Dynamic scoreboard players set/add/get/operation ... $(obj) -> native SCORE_MUTATE_DYN / SCORE_GET_DYN / SCORE_OP_DYN
+        for (String[] tc : new String[][]{
+                {"scoreboard players set @s $(obj) $(v)", "score.mutate_dyn"},
+                {"scoreboard players add @s $(obj) $(v)", "score.mutate_dyn"},
+                {"scoreboard players get @s $(obj)", "score.get_dyn"},
+                {"scoreboard players operation @s $(obj) += #rhs $(obj)", "score.op_dyn"}
+        }) {
+            Map<String, String> sample = tc[0].contains("$(v)")
+                    ? Map.of("obj", "hp", "v", "10")
+                    : Map.of("obj", "hp");
+            ExtractedSpine<TestSource> ex = extractSampleSpine(engine, tc[0], sample, src, 0);
+            assertNotNull(ex, "Expected extracted spine for: " + tc[0]);
+            assertTrue(ex.guardPlan().supportsZeroStringifyFastPath(), "Expected Mode-1 for: " + tc[0]);
+
+            BrigadierToIrLifter.LiftedSpineIr lifted = lifter.liftExtractedSpine(
+                    ResourceId.of("p2", "sb"), ex, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+            assertNotNull(lifted, "Expected native lift for: " + tc[0]);
+            assertTrue(lifted.fullyNative(), "MUST lift natively (NOT TEMPLATE_ACTION_CMD) for: " + tc[0]);
+            assertTrue(containsOp(lifted.irFunction().body(),
+                    op -> op instanceof IrOp.Intrinsic intr && tc[1].equals(intr.desc().name())),
+                    "Expected " + tc[1] + " intrinsic for: " + tc[0]);
+        }
+
+        // 2. Dynamic `execute if score @s $(obj) matches $(lo)..100 run scoreboard players set #hit s 1`
+        String matchTpl = "execute if score @s $(obj) matches $(lo)..100 run scoreboard players set #hit s 1";
+        ExtractedSpine<TestSource> matchEx = extractSampleSpine(
+                engine, matchTpl, Map.of("obj", "hp", "lo", "10"), src, 0);
+        assertNotNull(matchEx);
+        assertTrue(matchEx.guardPlan().supportsZeroStringifyFastPath(),
+                "Partial range `$(lo)..100` + dynamic obj MUST stay Mode-1 zero-stringify!");
+        BrigadierToIrLifter.LiftedSpineIr matchLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p2", "sb_match"), matchEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(matchLifted);
+        assertTrue(matchLifted.fullyNative(), "Dynamic score matches with partial range MUST lift natively!");
+        assertTrue(containsOp(matchLifted.irFunction().body(), op -> op instanceof IrOp.If iff
+                && iff.cond() instanceof Expr.Query q && q.desc().equals(OpRegistry.QUERY_SCORE_MATCHES_DYN)),
+                "Expected QUERY_SCORE_MATCHES_DYN with RANGE_MAKE_INT!");
+
+        // Verify Phase-1 Mode-1 guard rejects lo > 100 atomically!
+        CompiledGuardArtifact<TestSource> matchGuard = FusedMacroGuardCompiler.compileGuard(
+                LineSpec.identity(matchEx.template(), matchEx.guardPlan()), fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(matchGuard.bytecode(), "Phase2 Partial ScoreRange Guard");
+        Object[] holesOut = new Object[matchGuard.totalHoles()];
+        assertTrue(matchGuard.guard().validateAndExtract(src, null, new Object[]{"hp", 50}, holesOut, null));
+        assertEquals("hp", holesOut[0]);
+        assertEquals(50, holesOut[1]);
+        assertFalse(matchGuard.guard().validateAndExtract(src, null, new Object[]{"hp", 101}, holesOut, null),
+                "Phase-1 MUST atomically reject lo=101 > hi=100!");
+
+        // Verify two-dynamic-bound RangeOrderGuard (`$(lo)..$(hi)`) rejects lo > hi atomically!
+        String twoBoundTpl = "execute if score @s hp matches $(lo)..$(hi) run scoreboard players set #hit s 1";
+        ExtractedSpine<TestSource> twoBoundEx = extractSampleSpine(
+                engine, twoBoundTpl, Map.of("lo", "5", "hi", "20"), src, 0);
+        assertNotNull(twoBoundEx);
+        assertTrue(twoBoundEx.guardPlan().supportsZeroStringifyFastPath());
+        CompiledGuardArtifact<TestSource> twoBoundGuard = FusedMacroGuardCompiler.compileGuard(
+                LineSpec.identity(twoBoundEx.template(), twoBoundEx.guardPlan()), fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(twoBoundGuard.bytecode(), "Phase2 Two-Dynamic ScoreRange RangeOrderGuard");
+        Object[] tbOut = new Object[twoBoundGuard.totalHoles()];
+        assertTrue(twoBoundGuard.guard().validateAndExtract(src, null, new Object[]{5, 20}, tbOut, null));
+        assertTrue(twoBoundGuard.guard().validateAndExtract(src, null, new Object[]{20, 20}, tbOut, null));
+        assertFalse(twoBoundGuard.guard().validateAndExtract(src, null, new Object[]{21, 20}, tbOut, null),
+                "RangeOrderGuard MUST atomically reject lo=21 > hi=20!");
+
+        // 3. Dynamic `$function ns:$(fn)` -> ID_COMPOSE + FN_RESOLVE + FN_INVOKE_RESOLVED in Mode-1!
+        String dynFnTpl = "function myns:$(fn)";
+        ExtractedSpine<TestSource> dynFnEx = extractSampleSpine(
+                engine, dynFnTpl, Map.of("fn", "sub/run"), src, 0);
+        assertNotNull(dynFnEx);
+        assertTrue(dynFnEx.guardPlan().supportsZeroStringifyFastPath(),
+                "Partial resource ID `myns:$(fn)` MUST stay Mode-1 zero-stringify!");
+        assertEquals(1, dynFnEx.guardPlan().holes().size());
+        assertEquals(SpineHoleSpec.HoleKind.RESOURCE_PATH, dynFnEx.guardPlan().holes().get(0).kind());
+        BrigadierToIrLifter.LiftedSpineIr dynFnLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p2", "dyn_fn"), dynFnEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(dynFnLifted);
+        assertTrue(dynFnLifted.fullyNative(), "Dynamic `$function myns:$(fn)` MUST lift natively!");
+        assertTrue(containsOp(dynFnLifted.irFunction().body(),
+                op -> op instanceof IrOp.Intrinsic intr && intr.desc().equals(OpRegistry.FN_INVOKE_RESOLVED)));
+        CompiledGuardArtifact<TestSource> dynFnGuard = FusedMacroGuardCompiler.compileGuard(
+                LineSpec.identity(dynFnEx.template(), dynFnEx.guardPlan()), fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(dynFnGuard.bytecode(), "Phase2 Partial ResourceId Guard");
+        Object[] fnOut = new Object[dynFnGuard.totalHoles()];
+        assertTrue(dynFnGuard.guard().validateAndExtract(src, null, new Object[]{"valid/path_1"}, fnOut, null));
+        assertEquals("valid/path_1", fnOut[0]);
+        assertFalse(dynFnGuard.guard().validateAndExtract(src, null, new Object[]{"BadUpper"}, fnOut, null),
+                "RESOURCE_PATH Mode-1 validator MUST reject uppercase letters!");
+        assertFalse(dynFnGuard.guard().validateAndExtract(src, null, new Object[]{"a:b"}, fnOut, null),
+                "RESOURCE_PATH Mode-1 validator MUST reject second colon!");
+
+        // 4. Static target + dynamic inline compound `$function foo:bar {x: $(x), y: 42}` -> Callee.ParamMacro!
+        String staticFnDynCmpTpl = "function foo:bar {x: $(x), y: 42}";
+        ExtractedSpine<TestSource> sfEx = extractSampleSpine(
+                engine, staticFnDynCmpTpl, Map.of("x", "7"), src, 0);
+        assertNotNull(sfEx);
+        assertTrue(sfEx.guardPlan().supportsZeroStringifyFastPath());
+        BrigadierToIrLifter.LiftedSpineIr sfLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p2", "static_fn_dyn_cmp"), sfEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(sfLifted);
+        assertTrue(sfLifted.fullyNative(), "`$function foo:bar {x: $(x), y: 42}` MUST lift natively!");
+        assertTrue(containsOp(sfLifted.irFunction().body(),
+                op -> op instanceof IrOp.Call call && call.target() instanceof com.mcfjit.ir.model.Callee.ParamMacro pm
+                        && pm.target().equals(ResourceId.of("foo", "bar"))
+                        && pm.boundArgNames().equals(List.of("x", "y"))
+                        && call.args().size() == 2));
+
+        // 5. Dynamic `tag @s add $(t)` -> native ENTITY_TAG_MODIFY_DYN in Mode-1!
+        String tagTpl = "tag @s add $(t)";
+        ExtractedSpine<TestSource> tagEx = extractSampleSpine(engine, tagTpl, Map.of("t", "active"), src, 0);
+        assertNotNull(tagEx);
+        assertTrue(tagEx.guardPlan().supportsZeroStringifyFastPath());
+        BrigadierToIrLifter.LiftedSpineIr tagLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p2", "dyn_tag"), tagEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(tagLifted);
+        assertTrue(tagLifted.fullyNative(), "`tag @s add $(t)` MUST lift natively!");
+        assertTrue(containsOp(tagLifted.irFunction().body(),
+                op -> op instanceof IrOp.Intrinsic intr && intr.desc().equals(OpRegistry.ENTITY_TAG_MODIFY_DYN)));
+
+        // 6. Dynamic `random value $(lo)..100` -> native WORLD_RANDOM with unboxed INT bound in Mode-1!
+        String rndTpl = "random value $(lo)..100";
+        ExtractedSpine<TestSource> rndEx = extractSampleSpine(engine, rndTpl, Map.of("lo", "1"), src, 0);
+        assertNotNull(rndEx);
+        assertTrue(rndEx.guardPlan().supportsZeroStringifyFastPath());
+        BrigadierToIrLifter.LiftedSpineIr rndLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p2", "dyn_rnd"), rndEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(rndLifted);
+        assertTrue(rndLifted.fullyNative(), "`random value $(lo)..100` MUST lift natively!");
+        assertTrue(containsOp(rndLifted.irFunction().body(),
+                op -> op instanceof IrOp.Intrinsic intr && intr.desc().equals(OpRegistry.WORLD_RANDOM)
+                        && intr.args().get(0) instanceof Expr.MacroArg
+                        && intr.args().get(1) instanceof Expr.Const c && c.asInt() == 100));
+
+        // 7. Static scoreboard MUST still emit static StateLoc.Score (preserving dummy-score Mem2Reg)!
+        String staticSbTpl = "scoreboard players add #acc s $(v)";
+        ExtractedSpine<TestSource> staticSbEx = extractSampleSpine(engine, staticSbTpl, Map.of("v", "5"), src, 0);
+        assertNotNull(staticSbEx);
+        BrigadierToIrLifter.LiftedSpineIr staticSbLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p2", "static_sb"), staticSbEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(staticSbLifted);
+        assertTrue(staticSbLifted.fullyNative());
+        assertTrue(containsOp(staticSbLifted.irFunction().body(),
+                op -> op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Score),
+                "Static holder + static objective MUST keep emitting static StateLoc.Score for Mem2Reg!");
+    }
 }

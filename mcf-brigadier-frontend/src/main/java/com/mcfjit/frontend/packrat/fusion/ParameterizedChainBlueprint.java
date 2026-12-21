@@ -3,6 +3,7 @@ package com.mcfjit.frontend.packrat.fusion;
 import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule;
 import com.mcfjit.ir.model.CoordExpr;
+import com.mcfjit.ir.model.Expr;
 import com.mcfjit.ir.model.NbtValue;
 import com.mcfjit.ir.model.NbtValueExpr;
 import com.mcfjit.ir.model.RotExpr;
@@ -409,7 +410,10 @@ public final class ParameterizedChainBlueprint<S> {
             TextReparseAssembler,
             CoordAssembler,
             RotAssembler,
-            NbtAssembler {
+            NbtAssembler,
+            ResourceIdAssembler,
+            ScoreRangeAssembler,
+            DoubleRangeAssembler {
         String argName();
         StringRange sampleRange();
         /** Returns assembled Brigadier argument object (or {@link OpaqueArgumentRule#NULL_PARSED_VALUE}); {@code null} signals failure. */
@@ -703,7 +707,269 @@ public final class ParameterizedChainBlueprint<S> {
             }
             return new NbtAssembler<>(ns.argName(), ns.sampleRange(), compiled, ns.compoundOnly());
         }
+        if (slot instanceof SpineStageView.DynamicResourceIdSlot rs) {
+            String staticNs = (rs.nsExpr() instanceof Expr.Const c) ? String.valueOf(c.value()) : null;
+            int nsHole = (rs.nsExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+            String staticPath = (rs.pathExpr() instanceof Expr.Const c) ? String.valueOf(c.value()) : null;
+            int pathHole = (rs.pathExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+            if ((staticNs == null && nsHole < 0) || (staticPath == null && pathHole < 0)) {
+                return null;
+            }
+            return new ResourceIdAssembler<>(
+                    rs.argName(), rs.sampleRange(), staticNs, nsHole, staticPath, pathHole, rs.isTag(), rs.argType());
+        }
+        if (slot instanceof SpineStageView.DynamicScoreRangeSlot srs) {
+            Integer staticMin = (srs.hasMin() && srs.minExpr() instanceof Expr.Const c) ? c.asInt() : null;
+            int minHole = (srs.hasMin() && srs.minExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+            Integer staticMax = (srs.hasMax() && srs.maxExpr() instanceof Expr.Const c) ? c.asInt() : null;
+            int maxHole = (srs.hasMax() && srs.maxExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+            if ((srs.hasMin() && staticMin == null && minHole < 0)
+                    || (srs.hasMax() && staticMax == null && maxHole < 0)) {
+                return null;
+            }
+            return new ScoreRangeAssembler<>(
+                    srs.argName(), srs.sampleRange(),
+                    srs.hasMin(), staticMin, minHole,
+                    srs.hasMax(), staticMax, maxHole,
+                    srs.argType());
+        }
+        if (slot instanceof SpineStageView.DynamicDoubleRangeSlot drs) {
+            Double staticMin = (drs.hasMin() && drs.minExpr() instanceof Expr.Const c) ? c.asDouble() : null;
+            int minHole = (drs.hasMin() && drs.minExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+            Double staticMax = (drs.hasMax() && drs.maxExpr() instanceof Expr.Const c) ? c.asDouble() : null;
+            int maxHole = (drs.hasMax() && drs.maxExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+            if ((drs.hasMin() && staticMin == null && minHole < 0)
+                    || (drs.hasMax() && staticMax == null && maxHole < 0)) {
+                return null;
+            }
+            return new DoubleRangeAssembler<>(
+                    drs.argName(), drs.sampleRange(),
+                    drs.hasMin(), staticMin, minHole,
+                    drs.hasMax(), staticMax, maxHole,
+                    drs.argType());
+        }
         return null;
+    }
+
+    private static final class ResourceIdAssembler<S> implements DynamicSlotAssembler<S> {
+        private record CacheEntry(String text, Object parsed) {}
+
+        private final String argName;
+        private final StringRange sampleRange;
+        private final String staticNs;
+        private final int nsHole;
+        private final String staticPath;
+        private final int pathHole;
+        private final boolean isTag;
+        private final ArgumentType<?> argType;
+        private volatile CacheEntry cache;
+
+        ResourceIdAssembler(
+                String argName, StringRange sampleRange,
+                String staticNs, int nsHole, String staticPath, int pathHole,
+                boolean isTag, ArgumentType<?> argType
+        ) {
+            this.argName = argName;
+            this.sampleRange = sampleRange;
+            this.staticNs = staticNs;
+            this.nsHole = nsHole;
+            this.staticPath = staticPath;
+            this.pathHole = pathHole;
+            this.isTag = isTag;
+            this.argType = argType;
+        }
+
+        @Override public String argName() { return argName; }
+        @Override public StringRange sampleRange() { return sampleRange; }
+
+        @Override
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        public Object assemble(S source, Object[] holeValues, McArgUnpacker unpacker) {
+            String ns = staticNs;
+            if (ns == null) {
+                if (holeValues == null || nsHole < 0 || nsHole >= holeValues.length || !(holeValues[nsHole] instanceof String s)) {
+                    return null;
+                }
+                ns = s;
+            }
+            String path = staticPath;
+            if (path == null) {
+                if (holeValues == null || pathHole < 0 || pathHole >= holeValues.length || !(holeValues[pathHole] instanceof String s)) {
+                    return null;
+                }
+                path = s;
+            }
+            String formatted = (isTag ? "#" : "") + ns + ":" + path;
+            CacheEntry c = cache;
+            if (c != null && formatted.equals(c.text())) {
+                return c.parsed();
+            }
+            try {
+                StringReader reader = new StringReader(formatted);
+                Object parsed = ((ArgumentType) argType).parse(reader, source);
+                if (reader.canRead()) {
+                    return null;
+                }
+                Object stored = parsed != null ? parsed : OpaqueArgumentRule.NULL_PARSED_VALUE;
+                cache = new CacheEntry(formatted, stored);
+                return stored;
+            } catch (CommandSyntaxException | RuntimeException e) {
+                return null;
+            }
+        }
+    }
+
+    private static final class ScoreRangeAssembler<S> implements DynamicSlotAssembler<S> {
+        private final String argName;
+        private final StringRange sampleRange;
+        private final boolean hasMin;
+        private final Integer staticMin;
+        private final int minHole;
+        private final boolean hasMax;
+        private final Integer staticMax;
+        private final int maxHole;
+        private final ArgumentType<?> argType;
+
+        ScoreRangeAssembler(
+                String argName, StringRange sampleRange,
+                boolean hasMin, Integer staticMin, int minHole,
+                boolean hasMax, Integer staticMax, int maxHole,
+                ArgumentType<?> argType
+        ) {
+            this.argName = argName;
+            this.sampleRange = sampleRange;
+            this.hasMin = hasMin;
+            this.staticMin = staticMin;
+            this.minHole = minHole;
+            this.hasMax = hasMax;
+            this.staticMax = staticMax;
+            this.maxHole = maxHole;
+            this.argType = argType;
+        }
+
+        @Override public String argName() { return argName; }
+        @Override public StringRange sampleRange() { return sampleRange; }
+
+        @Override
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        public Object assemble(S source, Object[] holeValues, McArgUnpacker unpacker) {
+            Integer lo = null;
+            if (hasMin) {
+                if (staticMin != null) {
+                    lo = staticMin;
+                } else {
+                    if (holeValues == null || minHole < 0 || minHole >= holeValues.length || !(holeValues[minHole] instanceof Number n)) {
+                        return null;
+                    }
+                    lo = n.intValue();
+                }
+            }
+            Integer hi = null;
+            if (hasMax) {
+                if (staticMax != null) {
+                    hi = staticMax;
+                } else {
+                    if (holeValues == null || maxHole < 0 || maxHole >= holeValues.length || !(holeValues[maxHole] instanceof Number n)) {
+                        return null;
+                    }
+                    hi = n.intValue();
+                }
+            }
+            if (lo != null && hi != null && lo > hi) {
+                return null;
+            }
+            String formatted = (lo != null && hi != null && lo.equals(hi) && minHole == maxHole && minHole >= 0)
+                    ? lo.toString()
+                    : (lo == null ? "" : lo.toString()) + ".." + (hi == null ? "" : hi.toString());
+            try {
+                StringReader reader = new StringReader(formatted);
+                Object parsed = ((ArgumentType) argType).parse(reader, source);
+                if (reader.canRead()) {
+                    return null;
+                }
+                return parsed != null ? parsed : OpaqueArgumentRule.NULL_PARSED_VALUE;
+            } catch (CommandSyntaxException | RuntimeException e) {
+                return null;
+            }
+        }
+    }
+
+    private static final class DoubleRangeAssembler<S> implements DynamicSlotAssembler<S> {
+        private final String argName;
+        private final StringRange sampleRange;
+        private final boolean hasMin;
+        private final Double staticMin;
+        private final int minHole;
+        private final boolean hasMax;
+        private final Double staticMax;
+        private final int maxHole;
+        private final ArgumentType<?> argType;
+
+        DoubleRangeAssembler(
+                String argName, StringRange sampleRange,
+                boolean hasMin, Double staticMin, int minHole,
+                boolean hasMax, Double staticMax, int maxHole,
+                ArgumentType<?> argType
+        ) {
+            this.argName = argName;
+            this.sampleRange = sampleRange;
+            this.hasMin = hasMin;
+            this.staticMin = staticMin;
+            this.minHole = minHole;
+            this.hasMax = hasMax;
+            this.staticMax = staticMax;
+            this.maxHole = maxHole;
+            this.argType = argType;
+        }
+
+        @Override public String argName() { return argName; }
+        @Override public StringRange sampleRange() { return sampleRange; }
+
+        @Override
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        public Object assemble(S source, Object[] holeValues, McArgUnpacker unpacker) {
+            Double lo = null;
+            if (hasMin) {
+                if (staticMin != null) {
+                    lo = staticMin;
+                } else {
+                    if (holeValues == null || minHole < 0 || minHole >= holeValues.length || !(holeValues[minHole] instanceof Number n)) {
+                        return null;
+                    }
+                    lo = n.doubleValue();
+                }
+            }
+            Double hi = null;
+            if (hasMax) {
+                if (staticMax != null) {
+                    hi = staticMax;
+                } else {
+                    if (holeValues == null || maxHole < 0 || maxHole >= holeValues.length || !(holeValues[maxHole] instanceof Number n)) {
+                        return null;
+                    }
+                    hi = n.doubleValue();
+                }
+            }
+            if ((lo != null && !Double.isFinite(lo)) || (hi != null && !Double.isFinite(hi))) {
+                return null;
+            }
+            if (lo != null && hi != null && lo > hi) {
+                return null;
+            }
+            String formatted = (lo != null && hi != null && lo.equals(hi) && minHole == maxHole && minHole >= 0)
+                    ? lo.toString()
+                    : (lo == null ? "" : lo.toString()) + ".." + (hi == null ? "" : hi.toString());
+            try {
+                StringReader reader = new StringReader(formatted);
+                Object parsed = ((ArgumentType) argType).parse(reader, source);
+                if (reader.canRead()) {
+                    return null;
+                }
+                return parsed != null ? parsed : OpaqueArgumentRule.NULL_PARSED_VALUE;
+            } catch (CommandSyntaxException | RuntimeException e) {
+                return null;
+            }
+        }
     }
 
     private static CompiledNbt compileNbtExpr(NbtValueExpr expr) {

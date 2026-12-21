@@ -1199,6 +1199,148 @@ public final class CommandDispatchRuntimeOps {
                 state.matAnchor);
     }
 
+    // ---- Phase 2 Domain 1: Value-Oriented Dynamic Function Micro-Ops ----
+
+    record ResolvedFunctionTarget(
+            ResourceId id,
+            String rawId,
+            boolean isTag,
+            @Nullable CommandFunction<CommandSourceStack> fnOrNull,
+            @Nullable List<CommandFunction<CommandSourceStack>> tagFnsOrNull
+    ) {}
+
+    public static Object resolveFunctionTarget(ServerLevel level, Object targetObj) {
+        if (level == null || targetObj == null) {
+            return null;
+        }
+        if (targetObj instanceof ResolvedFunctionTarget rt) {
+            return rt;
+        }
+        com.mcfjit.frontend.McArgUnpacker.ResourceRef ref = Mc26ArgUnpacker.DEFAULT.unpackResourceOrTag(targetObj);
+        if (ref == null) {
+            return null;
+        }
+        ResourceId rid = ref.id();
+        String rawId = rid.toString();
+        boolean isTag = ref.isTag();
+        CommandFunction<CommandSourceStack> fn = null;
+        List<CommandFunction<CommandSourceStack>> tagFns = null;
+        ServerJitManager mgr = ServerJitManager.resolveFromState(null, level);
+        ServerFunctionLibrary lib = mgr != null ? mgr.activeLibrary() : null;
+        var mcId = ServerRuntimeCaches.forLevel(level).toMcId(rid);
+        if (lib != null) {
+            if (isTag) {
+                //? if >=26.4 {
+                Collection<CommandFunction<CommandSourceStack>> col = lib.getTag(mcId).orElse(List.of());
+                //? } else {
+                //Collection<CommandFunction<CommandSourceStack>> col = lib.getTag(mcId);
+                //? }
+                tagFns = col.isEmpty() ? List.of() : List.copyOf(col);
+            } else {
+                fn = lib.getFunction(mcId).orElse(null);
+            }
+        } else {
+            MinecraftServer server = level.getServer();
+            if (server != null && server.getFunctions() != null) {
+                if (isTag) {
+                    //? if >=26.4 {
+                    Collection<CommandFunction<CommandSourceStack>> col = server.getFunctions().getTag(mcId).orElse(List.of());
+                    //? } else {
+                    //Collection<CommandFunction<CommandSourceStack>> col = server.getFunctions().getTag(mcId);
+                    //? }
+                    tagFns = col.isEmpty() ? List.of() : List.copyOf(col);
+                } else {
+                    fn = server.getFunctions().get(mcId).orElse(null);
+                }
+            }
+        }
+        return new ResolvedFunctionTarget(rid, rawId, isTag, fn, tagFns);
+    }
+
+    public static void invokeResolvedFunction(
+            JitExecState state,
+            ServerLevel level,
+            Object resolvedFnObj,
+            Object macroCompoundObj
+    ) {
+        if (!(resolvedFnObj instanceof ResolvedFunctionTarget rt)) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        ServerLevel execLevel = resolveMaterializedLevel(state, level);
+        ServerJitManager mgr = ServerJitManager.resolveFromState(state, execLevel);
+        if (mgr == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        CompoundTag argTag = null;
+        if (macroCompoundObj != null) {
+            if (macroCompoundObj instanceof CompoundTag ct) {
+                argTag = ct;
+            } else if (macroCompoundObj instanceof NbtValue.NbtCompound nc) {
+                Tag converted = NbtRuntimeOps.irNbtToMcTag(nc);
+                if (converted instanceof CompoundTag ct) {
+                    argTag = ct;
+                } else {
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return;
+                }
+            } else {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+        }
+
+        Entity exec = (Entity) state.matExecutor;
+        state.hasReturned = false;
+        state.returnSuccess = false;
+        state.returnValue = 0;
+        if (rt.isTag()) {
+            mgr.invokeTagWithMacroArgs(rt.id(), state, execLevel, exec,
+                    state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
+                    state.matAnchor, argTag);
+            mgr.recordMacroTemplateFastDispatch();
+        } else {
+            ExecOutcome outcome = mgr.tryInvokeDynamicFunction(rt.rawId(), state, execLevel, exec,
+                    state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
+                    state.matAnchor, argTag);
+            if (outcome == ExecOutcome.PRE_EXEC_FALLBACK) {
+                mgr.runVanillaSubFunction(rt.id(), state, execLevel, exec,
+                        state.matX, state.matY, state.matZ, state.matYaw, state.matPitch,
+                        state.matAnchor, argTag);
+            } else {
+                mgr.recordMacroTemplateFastDispatch();
+            }
+        }
+        state.invalidateBlockCache();
+    }
+
+    public static boolean evalDynamicFunctionPredicate(
+            JitExecState state,
+            ServerLevel level,
+            Object resolvedFnObj
+    ) {
+        if (!(resolvedFnObj instanceof ResolvedFunctionTarget rt)) {
+            return false;
+        }
+        ServerJitManager mgr = ServerJitManager.resolveFromState(state, level);
+        if (mgr == null) {
+            return false;
+        }
+        ServerLevel execLevel = resolveMaterializedLevel(state, level);
+        Entity exec = (Entity) state.matExecutor;
+        Callee callee = rt.isTag() ? new Callee.Tag(rt.id()) : new Callee.Direct(rt.id());
+        return mgr.evalFunctionPredicate(
+                callee, state, execLevel, exec,
+                state.matX, state.matY, state.matZ,
+                state.matYaw, state.matPitch,
+                state.matAnchor);
+    }
+
     @SuppressWarnings("unchecked")
     public static void invokeDynamicMacro(
             JitExecState state,

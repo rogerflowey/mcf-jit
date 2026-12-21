@@ -622,6 +622,33 @@ public final class BlockRuntimeOps {
         return expectedDim.equals(McIds.dimensionId(level));
     }
 
+    @SuppressWarnings("unchecked")
+    public static ServerLevel resolveLevelDyn(ServerLevel currentLevel, Object dimObj) {
+        if (currentLevel == null || dimObj == null) {
+            return null;
+        }
+        if (dimObj instanceof ResourceKey<?> rk) {
+            if (rk.equals(currentLevel.dimension())) {
+                return currentLevel;
+            }
+            MinecraftServer server = currentLevel.getServer();
+            return server != null ? server.getLevel((ResourceKey<Level>) rk) : null;
+        }
+        String dimStr = (dimObj instanceof ResourceId rid) ? rid.toString() : String.valueOf(dimObj);
+        return resolveLevel(currentLevel, dimStr);
+    }
+
+    public static boolean levelMatchesDimDyn(ServerLevel level, Object expectedDimObj) {
+        if (level == null || expectedDimObj == null) {
+            return false;
+        }
+        if (expectedDimObj instanceof ResourceKey<?> rk) {
+            return rk.equals(level.dimension());
+        }
+        String dimStr = (expectedDimObj instanceof ResourceId rid) ? rid.toString() : String.valueOf(expectedDimObj);
+        return levelMatchesDim(level, dimStr);
+    }
+
     public static void worldRandom(
             JitExecState state,
             ServerLevel level,

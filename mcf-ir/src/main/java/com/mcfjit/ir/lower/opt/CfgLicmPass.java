@@ -136,6 +136,10 @@ public final class CfgLicmPass {
                         case LoweredInst.SlotLoad sl -> writtenPromoted.add(sl.promotedIdx());
                         case LoweredInst.StoreCommit sc -> {
                             if (sc.promotedIdx() >= 0) writtenPromoted.add(sc.promotedIdx());
+                            if (sc.sink() instanceof StateLoc.Local l) {
+                                writtenLocals.add(l.id());
+                                localDefCountInLoop.merge(l.id(), 1, Integer::sum);
+                            }
                         }
                         case LoweredInst.ForkLoopBegin flb -> {
                             writtenLocals.add(flb.elemLocal());

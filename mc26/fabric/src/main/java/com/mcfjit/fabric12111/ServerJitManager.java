@@ -680,12 +680,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         }
         try {
             Map<String, ObjectiveKind> objKinds = snapshotObjectiveKinds();
-            IrPack.Builder pb = IrPack.builder();
-            for (var e : objKinds.entrySet()) {
-                pb.objectiveKind(e.getKey(), e.getValue());
-            }
-            pb.addFunction(irFn);
-            IrPack rawPack = pb.build();
+            IrPack rawPack = buildTier4ClosurePack(irFn, objKinds);
             IrPack optPack = com.mcfjit.ir.pass.IrPassPipeline.structuralOnly().run(rawPack);
             IrFunction optFn = optPack.function(irFn.id());
             if (optFn == null) {
@@ -774,12 +769,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         }
         try {
             Map<String, ObjectiveKind> objKinds = snapshotObjectiveKinds();
-            IrPack.Builder pb = IrPack.builder();
-            for (var e : objKinds.entrySet()) {
-                pb.objectiveKind(e.getKey(), e.getValue());
-            }
-            pb.addFunction(irFn);
-            IrPack rawPack = pb.build();
+            IrPack rawPack = buildTier4ClosurePack(irFn, objKinds);
             IrPack optPack = com.mcfjit.ir.pass.IrPassPipeline.structuralOnly().run(rawPack);
             IrFunction optFn = optPack.function(irFn.id());
             if (optFn == null) {
@@ -803,6 +793,48 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             LOGGER.debug("Tier-4 Phase-2 compilation declined for {}: {}", irFn.id(), t.toString());
             return null;
         }
+    }
+
+    @Nullable
+    ServerFunctionLibrary activeLibrary() {
+        ServerGeneration gen = this.activeGeneration;
+        return gen != null ? gen.library() : null;
+    }
+
+    private IrPack buildTier4ClosurePack(IrFunction irFn, Map<String, ObjectiveKind> objKinds) {
+        IrPack rawPack = buildLazyClosurePack(this.activeGeneration, irFn.id(), irFn, objKinds);
+        IrFunction relinked = relinkTier4ParamMacros(irFn, rawPack);
+        return relinked == irFn ? rawPack : rawPack.toBuilder().addFunction(relinked).build();
+    }
+
+    private static IrFunction relinkTier4ParamMacros(IrFunction fn, IrPack pack) {
+        Region updated = relinkTier4ParamMacrosRegion(fn.body(), pack);
+        if (updated == fn.body()) {
+            return fn;
+        }
+        return fn.withBody(updated);
+    }
+
+    private static Region relinkTier4ParamMacrosRegion(Region region, IrPack pack) {
+        boolean changed = false;
+        List<IrOp> out = new ArrayList<>(region.ops().size());
+        for (IrOp op : region.ops()) {
+            if (op instanceof IrOp.Call call && call.target() instanceof Callee.ParamMacro pm) {
+                IrFunction callee = pack.function(pm.target());
+                if (callee == null || callee.kind() != FunctionKind.STRUCTURED_MACRO) {
+                    Callee.DynamicMacro dm = new Callee.DynamicMacro(
+                            pm.target(), pm.boundArgNames(), pm.argStorageNs(), pm.argStoragePath(),
+                            pm.argEntityTarget(), pm.argEntityPath());
+                    out.add(new IrOp.Call(dm, call.args(), call.callSiteId(), call.sourceLine()));
+                    changed = true;
+                    continue;
+                }
+            }
+            IrOp mapped = op.mapRegions(r -> relinkTier4ParamMacrosRegion(r, pack));
+            if (mapped != op) changed = true;
+            out.add(mapped);
+        }
+        return changed ? new Region(out) : region;
     }
 
     public boolean awaitPendingCompilations(long timeoutMillis) throws InterruptedException {

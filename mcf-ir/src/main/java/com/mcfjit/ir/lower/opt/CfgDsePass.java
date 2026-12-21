@@ -226,6 +226,12 @@ public final class CfgDsePass {
                         long pbit = 1L << sc.promotedIdx();
                         pk |= pbit;
                         pu &= ~pbit;
+                    } else if (sc.sink() instanceof StateLoc.Local l) {
+                        Integer bit = localToBit.get(l.id());
+                        if (bit != null) {
+                            lk.set(bit);
+                            lu.clear(bit);
+                        }
                     }
                     if (su != null && sc.boundCtxSaveSlot() >= 0 && sc.boundCtxSaveSlot() < saveSlotCount) {
                         su[sc.boundCtxSaveSlot()] |= StateLoc.CTX_ALL_MASK;
@@ -618,6 +624,11 @@ public final class CfgDsePass {
                 } else if (inst instanceof LoweredInst.StoreCommit sc) {
                     if (hasPromoted && sc.promotedIdx() >= 0) {
                         liveProm &= ~(1L << sc.promotedIdx());
+                    } else if (sc.sink() instanceof StateLoc.Local l) {
+                        Integer bit = localToBit.get(l.id());
+                        if (bit != null) {
+                            liveLoc.clear(bit);
+                        }
                     }
                     if (sc.boundCtxSaveSlot() >= 0 && sc.boundCtxSaveSlot() < saveSlotCount) {
                         liveSave[sc.boundCtxSaveSlot()] |= StateLoc.CTX_ALL_MASK;
