@@ -132,6 +132,36 @@ public final class ParameterizedChainBlueprint<S> {
     }
 
     /**
+     * Returns {@code true} iff this blueprint consists of a single executable leaf stage with a
+     * non-null {@link Command} and no redirect modifier (eligible for Phase-C direct-leaf dispatch
+     * without allocating a {@link ContextChain} or queueing on {@code ExecutionContext}).
+     */
+    public boolean isSingleExecuteStage() {
+        return stages.length == 1 && stages[0].command != null && stages[0].redirectModifier == null;
+    }
+
+    /**
+     * Returns the single executable stage's {@link Command} when {@link #isSingleExecuteStage()}
+     * is {@code true}, else {@code null}.
+     */
+    public Command<S> singleStageCommand() {
+        return isSingleExecuteStage() ? stages[0].command : null;
+    }
+
+    /**
+     * Instantiates ONLY the single executable leaf {@link CommandContext} (skipping
+     * {@code new ContextChain<>(List.of(), execCtx)} allocation) when
+     * {@link #isSingleExecuteStage()} is {@code true}. Returns {@code null} if this blueprint is
+     * multi-stage or if any dynamic slot fails materialization.
+     */
+    public CommandContext<S> instantiateLeafContext(S source, Object[] holeValues, McArgUnpacker unpacker) {
+        if (!isSingleExecuteStage()) {
+            return null;
+        }
+        return stages[0].buildContext(source, sampleInput, holeValues, unpacker, null);
+    }
+
+    /**
      * Instantiates a live Brigadier {@link ContextChain} directly from Phase-1's extracted
      * {@code holeValues} array with zero command-line re-parsing. Returns {@code null} if any
      * dynamic slot fails materialization.

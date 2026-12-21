@@ -124,21 +124,22 @@ public final class SemanticToCfgLowerer {
     private final boolean enableSnapshotElimination;
     private final boolean enableLayer2Opt;
     private final boolean strictQuota;
+    private final boolean captureTopLevelResult;
 
     public SemanticToCfgLowerer() {
-        this(true, true, false, false);
+        this(true, true, false, false, false);
     }
 
     public SemanticToCfgLowerer(boolean enableSlotPromotion) {
-        this(enableSlotPromotion, true, false, false);
+        this(enableSlotPromotion, true, false, false, false);
     }
 
     public SemanticToCfgLowerer(boolean enableSlotPromotion, boolean enableSnapshotElimination) {
-        this(enableSlotPromotion, enableSnapshotElimination, false, false);
+        this(enableSlotPromotion, enableSnapshotElimination, false, false, false);
     }
 
     public SemanticToCfgLowerer(boolean enableSlotPromotion, boolean enableSnapshotElimination, boolean enableLayer2Opt) {
-        this(enableSlotPromotion, enableSnapshotElimination, enableLayer2Opt, false);
+        this(enableSlotPromotion, enableSnapshotElimination, enableLayer2Opt, false, false);
     }
 
     public SemanticToCfgLowerer(
@@ -147,20 +148,41 @@ public final class SemanticToCfgLowerer {
             boolean enableLayer2Opt,
             boolean strictQuota
     ) {
+        this(enableSlotPromotion, enableSnapshotElimination, enableLayer2Opt, strictQuota, false);
+    }
+
+    public SemanticToCfgLowerer(
+            boolean enableSlotPromotion,
+            boolean enableSnapshotElimination,
+            boolean enableLayer2Opt,
+            boolean strictQuota,
+            boolean captureTopLevelResult
+    ) {
         this.enableSlotPromotion = enableSlotPromotion;
         this.enableSnapshotElimination = enableSnapshotElimination;
         this.enableLayer2Opt = enableLayer2Opt;
         this.strictQuota = strictQuota;
+        this.captureTopLevelResult = captureTopLevelResult;
     }
 
     public SemanticToCfgLowerer withStrictQuota(boolean strictQuota) {
         return this.strictQuota == strictQuota
                 ? this
-                : new SemanticToCfgLowerer(enableSlotPromotion, enableSnapshotElimination, enableLayer2Opt, strictQuota);
+                : new SemanticToCfgLowerer(enableSlotPromotion, enableSnapshotElimination, enableLayer2Opt, strictQuota, captureTopLevelResult);
+    }
+
+    public SemanticToCfgLowerer withCaptureTopLevelResult(boolean captureTopLevelResult) {
+        return this.captureTopLevelResult == captureTopLevelResult
+                ? this
+                : new SemanticToCfgLowerer(enableSlotPromotion, enableSnapshotElimination, enableLayer2Opt, strictQuota, captureTopLevelResult);
     }
 
     public boolean isStrictQuota() {
         return strictQuota;
+    }
+
+    public boolean isCaptureTopLevelResult() {
+        return captureTopLevelResult;
     }
 
     public LoweredFunction lower(IrFunction fn, IrPack pack) {
@@ -279,7 +301,7 @@ public final class SemanticToCfgLowerer {
             }
         }
 
-        ctx.lowerRegion(fn.body(), false);
+        ctx.lowerRegion(fn.body(), captureTopLevelResult);
 
         if (!ctx.isTerminated()) {
             ctx.emit(new LoweredInst.Jump(exitId));
@@ -642,10 +664,12 @@ public final class SemanticToCfgLowerer {
             }
         }
 
-        void emitFailureCommits(int line) {
-            if (!activeStores.isEmpty()) {
+        void emitFailureCommits(int line, boolean insideReturnRun) {
+            if (!activeStores.isEmpty() || insideReturnRun) {
                 emit(new LoweredInst.SetLastResult(false, 0, line));
-                emitStoreCommits(line);
+                if (!activeStores.isEmpty()) {
+                    emitStoreCommits(line);
+                }
             }
         }
 
@@ -837,7 +861,7 @@ public final class SemanticToCfgLowerer {
                     } else {
                         Expr retVal = r.value();
                         boolean hasAnyStores = !activeStores.isEmpty() || !detachedReturnRunStores.isEmpty();
-                        if (hasAnyStores) {
+                        if (hasAnyStores || insideReturnRun) {
                             if (r.isFail()) {
                                 emit(new LoweredInst.SetLastResult(false, 0, line));
                             } else if (retVal instanceof Expr.Const c) {
@@ -850,9 +874,11 @@ public final class SemanticToCfgLowerer {
                             } else {
                                 emit(new LoweredInst.SetLastResult(true, 0, line));
                             }
-                            emitStoreCommits(line);
-                            for (List<ActiveStore> detached : detachedReturnRunStores) {
-                                emitStoreCommitList(detached, line);
+                            if (hasAnyStores) {
+                                emitStoreCommits(line);
+                                for (List<ActiveStore> detached : detachedReturnRunStores) {
+                                    emitStoreCommitList(detached, line);
+                                }
                             }
                         }
                         emit(new LoweredInst.ReturnInst(retVal, r.isFail(), false, nonPropId, nonPropExit, exitBlockId, line));
@@ -884,7 +910,7 @@ public final class SemanticToCfgLowerer {
                             snap, bodyBlock, emptyBlock, exitBlock, line));
 
                     setCurrent(emptyBlock);
-                    emitFailureCommits(line);
+                    emitFailureCommits(line, insideReturnRun);
                     emit(new LoweredInst.Jump(exitBlock, line));
 
                     setCurrent(bodyBlock);

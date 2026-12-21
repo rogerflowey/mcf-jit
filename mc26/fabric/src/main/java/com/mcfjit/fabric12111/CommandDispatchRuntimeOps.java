@@ -327,6 +327,28 @@ public final class CommandDispatchRuntimeOps {
         }
     }
 
+    /** Pre-linked compile-time metadata for {@link ParameterizedChainBlueprint} (Phase-C direct-leaf bypass). */
+    static final class LinkedBlueprintAction {
+        final ParameterizedChainBlueprint<Object> blueprint;
+        final String trimmedCmd;
+        final int leafMode;
+        final boolean mayMutateCss;
+        @Nullable final Command<CommandSourceStack> directLeafCmd;
+
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        LinkedBlueprintAction(ParameterizedChainBlueprint<?> rawBlueprint) {
+            this.blueprint = (ParameterizedChainBlueprint<Object>) rawBlueprint;
+            this.trimmedCmd = trimOptionalPrefix(this.blueprint.trimmedSampleInput().trim());
+            String root = firstCommandToken(this.trimmedCmd);
+            this.mayMutateCss = "team".equals(root) || "data".equals(root);
+            boolean singleStage = this.blueprint.isSingleExecuteStage();
+            Command<CommandSourceStack> cmd = singleStage
+                    ? (Command<CommandSourceStack>) (Command) this.blueprint.singleStageCommand() : null;
+            this.leafMode = classifyLeafMode(this.trimmedCmd, cmd, singleStage);
+            this.directLeafCmd = this.leafMode != LEAF_NONE ? cmd : null;
+        }
+    }
+
     /** Pre-linked compile-time carrier for {@link MacroTemplateSlot} with direct Packrat Tier-4 line caching. */
     static final class LinkedMacroSlot {
         final MacroTemplateSlot slot;
@@ -388,8 +410,16 @@ public final class CommandDispatchRuntimeOps {
     }
 
     static Object linkConstPoolEntry(Object entry) {
-        if (entry instanceof VanillaCommandPayload payload && !payload.isTemplate()) {
-            return new LinkedVanillaAction(payload);
+        if (entry instanceof ParameterizedChainBlueprint<?> bp) {
+            return new LinkedBlueprintAction(bp);
+        }
+        if (entry instanceof VanillaCommandPayload payload) {
+            if (payload.isTemplate() && payload.contextChainOrTemplate() instanceof ParameterizedChainBlueprint<?> bp) {
+                return new LinkedBlueprintAction(bp);
+            }
+            if (!payload.isTemplate()) {
+                return new LinkedVanillaAction(payload);
+            }
         }
         if (entry instanceof MacroTemplateSlot slot) {
             return new LinkedMacroSlot(slot);
@@ -766,26 +796,17 @@ public final class CommandDispatchRuntimeOps {
             ServerLevel execLevel = resolveMaterializedLevel(state, level);
             List<String> fnParams = fnParamNamesObj instanceof List<?> l ? (List<String>) l : List.of();
 
-            ParameterizedChainBlueprint<?> rawBp = templateObj instanceof ParameterizedChainBlueprint<?> bp ? bp
-                    : (templateObj instanceof VanillaCommandPayload vp
-                            && vp.contextChainOrTemplate() instanceof ParameterizedChainBlueprint<?> bp ? bp : null);
-            if (rawBp != null) {
-                ServerJitManager mgr = ServerJitManager.resolveFromState(state, execLevel);
-                Mc26ArgUnpacker unpacker = mgr != null ? mgr.activeArgUnpacker() : Mc26ArgUnpacker.forLevel(execLevel);
-                Entity exec = (Entity) state.matExecutor;
-                CommandSourceStack probeCss = getOrMaterializeDirectCss(state, execLevel, exec);
-                Object parseSource = toParseSource(mgr, execLevel, probeCss);
-                ContextChain<CommandSourceStack> chain = parseSource != null
-                        ? (ContextChain<CommandSourceStack>) (ContextChain<?>)
-                                ((ParameterizedChainBlueprint<Object>) rawBp).instantiate(parseSource, macroArgs, unpacker)
-                        : null;
-                if (chain != null) {
-                    executeInstantiatedChain(state, execLevel, rawBp.trimmedSampleInput(), chain);
-                    if (mgr != null) mgr.recordMacroTemplateFastDispatch();
-                    return;
+            LinkedBlueprintAction lba = templateObj instanceof LinkedBlueprintAction linked ? linked : null;
+            if (lba == null) {
+                ParameterizedChainBlueprint<?> rawBp = templateObj instanceof ParameterizedChainBlueprint<?> bp ? bp
+                        : (templateObj instanceof VanillaCommandPayload vp
+                                && vp.contextChainOrTemplate() instanceof ParameterizedChainBlueprint<?> bp ? bp : null);
+                if (rawBp != null) {
+                    lba = new LinkedBlueprintAction(rawBp);
                 }
-                state.lastSuccess = false;
-                state.lastResult = 0;
+            }
+            if (lba != null) {
+                executeLinkedBlueprintAction(state, execLevel, lba, macroArgs);
                 return;
             }
 
@@ -803,6 +824,59 @@ public final class CommandDispatchRuntimeOps {
                 state.invalidateBlockCache();
             }
         }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static void executeLinkedBlueprintAction(
+            JitExecState state,
+            ServerLevel execLevel,
+            LinkedBlueprintAction lba,
+            Object[] macroArgs
+    ) {
+        ServerJitManager mgr = ServerJitManager.resolveFromState(state, execLevel);
+        Mc26ArgUnpacker unpacker = mgr != null ? mgr.activeArgUnpacker() : Mc26ArgUnpacker.forLevel(execLevel);
+        Entity exec = (Entity) state.matExecutor;
+        CommandSourceStack css = getOrMaterializeDirectCss(state, execLevel, exec);
+        Object parseSource = toParseSource(mgr, execLevel, css);
+        if (parseSource == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        if (lba.leafMode == LEAF_SAFE && lba.directLeafCmd != null) {
+            CommandContext<CommandSourceStack> leafCtx = (CommandContext<CommandSourceStack>) (CommandContext)
+                    lba.blueprint.instantiateLeafContext(parseSource, macroArgs, unpacker);
+            if (leafCtx == null) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            executeDirectLeaf(state, execLevel, lba.directLeafCmd, leafCtx, lba.mayMutateCss, css);
+            if (mgr != null) mgr.recordMacroTemplateFastDispatch();
+            return;
+        }
+        if (lba.leafMode == LEAF_WATERMARK && lba.directLeafCmd != null) {
+            CommandContext<CommandSourceStack> leafCtx = (CommandContext<CommandSourceStack>) (CommandContext)
+                    lba.blueprint.instantiateLeafContext(parseSource, macroArgs, unpacker);
+            if (leafCtx == null) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            executeWatermarkDirectLeaf(state, execLevel, lba.directLeafCmd, leafCtx,
+                    lba.trimmedCmd, null, null, css);
+            if (mgr != null) mgr.recordMacroTemplateFastDispatch();
+            return;
+        }
+        ContextChain<CommandSourceStack> chain = (ContextChain<CommandSourceStack>) (ContextChain<?>)
+                lba.blueprint.instantiate(parseSource, macroArgs, unpacker);
+        if (chain != null) {
+            executeChainOnSharedContext(state, execLevel, lba.trimmedCmd, chain);
+            if (mgr != null) mgr.recordMacroTemplateFastDispatch();
+            return;
+        }
+        state.lastSuccess = false;
+        state.lastResult = 0;
     }
 
     private static void executeStringTemplateFallback(
@@ -1824,6 +1898,8 @@ public final class CommandDispatchRuntimeOps {
                 executeUnboundActionOnSharedContext(state, execLevel, fallbackUnbound);
             } else if (chain != null) {
                 executeChainOnSharedContext(state, execLevel, trimmedCmd, chain);
+            } else {
+                executeChainOnSharedContext(state, execLevel, trimmedCmd, new ContextChain<>(List.of(), topCtx));
             }
             return;
         }

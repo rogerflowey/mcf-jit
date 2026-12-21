@@ -20,6 +20,7 @@ import com.mojang.brigadier.tree.CommandNode;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.LongAdder;
 
 /**
  * Tiny, HotSpot C2-inlineable runtime helper methods invoked directly by Tier-4 hidden classes
@@ -39,7 +40,26 @@ public final class FusedMacroRuntimeHelper {
 
     public static final Object[] EMPTY_OBJECT_ARRAY = new Object[0];
 
+    private static final LongAdder LOCAL_HOLE_CACHE_HITS = new LongAdder();
+    private static final LongAdder LOCAL_HOLE_CACHE_MISSES = new LongAdder();
+
     private FusedMacroRuntimeHelper() {
+    }
+
+    /** Total {@link LocalSpanSpec.LocalHoleCache} hits across all Tier-4 hidden classes. */
+    public static long localHoleCacheHits() {
+        return LOCAL_HOLE_CACHE_HITS.sum();
+    }
+
+    /** Total {@link LocalSpanSpec.LocalHoleCache} misses across all Tier-4 hidden classes. */
+    public static long localHoleCacheMisses() {
+        return LOCAL_HOLE_CACHE_MISSES.sum();
+    }
+
+    /** Resets {@link LocalSpanSpec.LocalHoleCache} telemetry counters (for stats/tests). */
+    public static void resetLocalHoleCacheStats() {
+        LOCAL_HOLE_CACHE_HITS.reset();
+        LOCAL_HOLE_CACHE_MISSES.reset();
     }
 
     // =========================================================================
@@ -383,6 +403,127 @@ public final class FusedMacroRuntimeHelper {
         st.resetUnmemoized(isolated);
         Object res = rule.value().parse(st);
         return res == null && !isolated.crossedBoundary();
+    }
+
+    /**
+     * Mode-1 localized {@link SpineGuardSpec.EarlierUsableArgGuard} verification using
+     * {@link IsolatedSpanTrackedInput}. Returns {@code true} ONLY when the earlier sibling branch
+     * is mathematically proven NOT to shadow without crossing the known {@link LocalSpanSpec}
+     * boundary; returns {@code false} (fail-closed deopt) if the earlier branch succeeds OR reads
+     * past the known local suffix boundary.
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public static boolean verifyEarlierUsableArgLocalSpan(
+            Object[] rawMacroArgs,
+            int[] varToSlot,
+            LocalSpanSpec spec,
+            SpineIr.EarlierArgGuard eg,
+            Object source,
+            Object permissionKey,
+            int maxRedirectDepth,
+            IncrementalParseState state,
+            McArgUnpacker unpacker
+    ) {
+        if (!canUse(source, eg.node())) {
+            return true;
+        }
+        String span = expandLocalSpan(spec, rawMacroArgs, varToSlot, state, unpacker);
+        if (span == null) {
+            return false;
+        }
+        String suffix = spec.staticSuffix();
+        boolean atEof = spec.suffixEndsAtEof();
+        int virtualLen = span.length() + suffix.length();
+
+        // 1-cycle fast-reject for terminal earlier branches when a space precedes EOF
+        if (eg.nextRule() == null && !eg.isRedirect() && virtualLen > 0) {
+            char firstChar = !span.isEmpty() ? span.charAt(0) : suffix.charAt(0);
+            if (eg.spaceCap().cannotConsumeSpaceWithFirstChar(firstChar)) {
+                if (eg.onlyNeedsCheckIfReachesEof()) {
+                    return true;
+                }
+                if (!atEof || span.indexOf(' ') >= 0 || suffix.indexOf(' ') >= 0) {
+                    return true;
+                }
+            }
+        }
+
+        IncrementalParseState st = state != null ? state : IncrementalParseState.createReusable();
+        IsolatedSpanTrackedInput isolated = new IsolatedSpanTrackedInput(
+                span, suffix, atEof, source, permissionKey, maxRedirectDepth);
+        st.resetUnmemoized(isolated);
+
+        Object parsedVal = st.parse(eg.argRule());
+        if (parsedVal == null) {
+            return !isolated.crossedBoundary();
+        }
+        if (isolated.crossedBoundary()) {
+            return false;
+        }
+
+        int parsedEnd = isolated.cursor();
+        if (parsedEnd == virtualLen) {
+            if (!atEof) {
+                return false; // unknown trailing characters -> fail closed
+            }
+            return eg.node().getCommand() == null;
+        }
+        if (isolated.charAt(parsedEnd) != ' ') {
+            return true; // did not stop at space/EOF delimiter -> earlier branch cannot match
+        }
+        if (eg.isRedirect()) {
+            return false; // Brigadier commits immediately on redirect with remaining input -> deopt
+        }
+        if (eg.nextRule() == null) {
+            if (parsedEnd + 1 < virtualLen) {
+                return true; // non-empty input follows terminal earlier node -> cannot match
+            }
+            return atEof; // at EOF with trailing space -> cannot match; else unknown -> fail closed
+        }
+        if (parsedEnd + 1 >= virtualLen) {
+            return atEof; // nothing follows space at EOF -> nextRule fails; else unknown -> fail closed
+        }
+
+        isolated.setCursor(parsedEnd + 1);
+        Object sub = st.parse(eg.nextRule());
+        return sub == null && !isolated.crossedBoundary();
+    }
+
+    /**
+     * Mode-1 localized {@link SpineGuardSpec.DynamicIgnoredNodeGuard} verification using
+     * {@link IsolatedSpanTrackedInput}. Returns {@code true} iff the ignored child rule succeeds,
+     * consumes the exact local span length, and never crosses the known static suffix boundary.
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public static boolean verifyDynamicIgnoredNodeLocalSpan(
+            Object[] rawMacroArgs,
+            int[] varToSlot,
+            LocalSpanSpec spec,
+            SpineIr.SpineNode ignNode,
+            Object source,
+            Object permissionKey,
+            int maxRedirectDepth,
+            IncrementalParseState state,
+            McArgUnpacker unpacker
+    ) {
+        String span = expandLocalSpan(spec, rawMacroArgs, varToSlot, state, unpacker);
+        if (span == null) {
+            return false;
+        }
+        IncrementalParseState st = state != null ? state : IncrementalParseState.createReusable();
+        IsolatedSpanTrackedInput isolated = new IsolatedSpanTrackedInput(
+                span, spec.staticSuffix(), spec.suffixEndsAtEof(), source, permissionKey, maxRedirectDepth);
+        st.resetUnmemoized(isolated);
+
+        Object parsed;
+        if (ignNode instanceof SpineIr.HoleLeaf hl) {
+            parsed = hl.rule().value().parse(st);
+        } else if (ignNode instanceof SpineIr.WrappedActionNode wa) {
+            parsed = wa.rule().parse(st);
+        } else {
+            return false;
+        }
+        return parsed != null && !isolated.crossedBoundary() && isolated.cursor() == isolated.spanLength();
     }
 
     // =========================================================================
@@ -840,7 +981,11 @@ public final class FusedMacroRuntimeHelper {
             if (cacheArr != null) {
                 LocalSpanSpec.LocalHoleCache cached = cacheArr[cacheIdx];
                 if (cached != null && v0.equals(cached.singleVarKey)) {
-                    return cached.value;
+                    Object safe = unpacker != null ? unpacker.safeCachedArgValue(cached.value) : cached.value;
+                    if (safe != null) {
+                        LOCAL_HOLE_CACHE_HITS.increment();
+                        return safe;
+                    }
                 }
             }
             singleKey = v0;
@@ -873,7 +1018,11 @@ public final class FusedMacroRuntimeHelper {
             if (cacheArr != null) {
                 LocalSpanSpec.LocalHoleCache cached = cacheArr[cacheIdx];
                 if (cached != null && cached.multiVarKeys != null && Arrays.equals(vals, cached.multiVarKeys)) {
-                    return cached.value;
+                    Object safe = unpacker != null ? unpacker.safeCachedArgValue(cached.value) : cached.value;
+                    if (safe != null) {
+                        LOCAL_HOLE_CACHE_HITS.increment();
+                        return safe;
+                    }
                 }
             }
             multiKeys = vals;
@@ -888,6 +1037,9 @@ public final class FusedMacroRuntimeHelper {
             spanText = sb.toString();
         }
 
+        if (cacheArr != null) {
+            LOCAL_HOLE_CACHE_MISSES.increment();
+        }
         if (spanText.isEmpty()) {
             return null;
         }
@@ -913,9 +1065,15 @@ public final class FusedMacroRuntimeHelper {
 
         Object outVal = convertParsedHoleValue(hole, rawParsed, spanText, unpacker);
         if (outVal != null && cacheArr != null) {
-            cacheArr[cacheIdx] = (k == 1)
-                    ? new LocalSpanSpec.LocalHoleCache(singleKey, outVal)
-                    : new LocalSpanSpec.LocalHoleCache(multiKeys, outVal);
+            // Store pristine outVal untouched in cache and hand caller safeCachedArgValue(outVal)
+            // so downstream mutations to mutable MC Tags NEVER corrupt cached entries!
+            Object safeOut = unpacker != null ? unpacker.safeCachedArgValue(outVal) : outVal;
+            if (safeOut != null) {
+                cacheArr[cacheIdx] = (k == 1)
+                        ? new LocalSpanSpec.LocalHoleCache(singleKey, outVal)
+                        : new LocalSpanSpec.LocalHoleCache(multiKeys, outVal);
+                return safeOut;
+            }
         }
         return outVal;
     }

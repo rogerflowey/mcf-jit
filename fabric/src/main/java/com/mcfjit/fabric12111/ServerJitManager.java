@@ -508,7 +508,18 @@ public final class ServerJitManager implements AutoCloseable {
                 McArgUnpacker unpacker,
                 int maxRedirectDepth
         ) {
-            return compileTier4SingleClass(lines, irFn, unpacker, maxRedirectDepth);
+            return compileTier4SingleClass(lines, irFn, unpacker, maxRedirectDepth, false);
+        }
+
+        @Override
+        public <S> FusedMacroInvoker<S> compileFused(
+                List<FusedMacroGuardCompiler.LineSpec> lines,
+                IrFunction irFn,
+                McArgUnpacker unpacker,
+                int maxRedirectDepth,
+                boolean writeBackLastResultToState
+        ) {
+            return compileTier4SingleClass(lines, irFn, unpacker, maxRedirectDepth, writeBackLastResultToState);
         }
     };
 
@@ -564,8 +575,19 @@ public final class ServerJitManager implements AutoCloseable {
             McArgUnpacker unpacker,
             int maxRedirectDepth
     ) {
+        return compileTier4SingleClass(lines, irFn, unpacker, maxRedirectDepth, false);
+    }
+
+    @Nullable
+    <S> FusedMacroInvoker<S> compileTier4SingleClass(
+            List<FusedMacroGuardCompiler.LineSpec> lines,
+            IrFunction irFn,
+            McArgUnpacker unpacker,
+            int maxRedirectDepth,
+            boolean writeBackLastResultToState
+    ) {
         McfBytecodeCompiler.CompiledFusedArtifact art =
-                compileTier4SingleClassArtifact(lines, irFn, unpacker, maxRedirectDepth);
+                compileTier4SingleClassArtifact(lines, irFn, unpacker, maxRedirectDepth, writeBackLastResultToState);
         if (art == null) {
             return null;
         }
@@ -590,6 +612,17 @@ public final class ServerJitManager implements AutoCloseable {
             McArgUnpacker unpacker,
             int maxRedirectDepth
     ) {
+        return compileTier4SingleClassArtifact(lines, irFn, unpacker, maxRedirectDepth, false);
+    }
+
+    @Nullable
+    McfBytecodeCompiler.CompiledFusedArtifact compileTier4SingleClassArtifact(
+            List<FusedMacroGuardCompiler.LineSpec> lines,
+            IrFunction irFn,
+            McArgUnpacker unpacker,
+            int maxRedirectDepth,
+            boolean writeBackLastResultToState
+    ) {
         if (isClosed() || irFn == null || lines == null || lines.isEmpty()) {
             return null;
         }
@@ -608,7 +641,7 @@ public final class ServerJitManager implements AutoCloseable {
             }
             FusedMacroGuardCompiler.Phase1Emitter p1 =
                     FusedMacroGuardCompiler.preparePhase1Emitter(lines, unpacker, maxRedirectDepth);
-            FusedMacroPrologueSpec prologueSpec = adaptPhase1Emitter(p1);
+            FusedMacroPrologueSpec prologueSpec = adaptPhase1Emitter(p1, writeBackLastResultToState);
             EffectAnalyzer effects = new EffectAnalyzer(optPack);
             ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(optPack, effects);
             SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true);
@@ -637,6 +670,13 @@ public final class ServerJitManager implements AutoCloseable {
     }
 
     static FusedMacroPrologueSpec adaptPhase1Emitter(FusedMacroGuardCompiler.Phase1Emitter p1) {
+        return adaptPhase1Emitter(p1, false);
+    }
+
+    static FusedMacroPrologueSpec adaptPhase1Emitter(
+            FusedMacroGuardCompiler.Phase1Emitter p1,
+            boolean writeBackLastResultToState
+    ) {
         return new FusedMacroPrologueSpec() {
             @Override public String interfaceInternalName() { return p1.interfaceInternalName(); }
             @Override public String entryMethodName() { return p1.entryMethodName(); }
@@ -654,6 +694,7 @@ public final class ServerJitManager implements AutoCloseable {
             @Override public int holeCount() { return p1.holeCount(); }
             @Override public ValueType holeStorageType(int holeIndex) { return p1.holeStorageType(holeIndex); }
             @Override public ClassLoader frameClassLoader() { return FusedMacroInvoker.class.getClassLoader(); }
+            @Override public boolean writeBackLastResultToState() { return writeBackLastResultToState; }
             @Override public void emitFieldsAndCtor(org.objectweb.asm.ClassWriter cw, String genClass) {
                 p1.emitFieldsAndCtor(cw, genClass);
             }

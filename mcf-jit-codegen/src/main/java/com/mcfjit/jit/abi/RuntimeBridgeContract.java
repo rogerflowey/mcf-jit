@@ -424,7 +424,7 @@ public final class RuntimeBridgeContract {
                 case STRING -> "Ljava/lang/String;";
                 case ENTITY -> abi.entityDesc();
                 case LEVEL -> abi.levelDesc();
-                case CONST_OBJ -> "Ljava/lang/Object;";
+                case CONST_OBJ, OBJECT -> "Ljava/lang/Object;";
             });
         }
         if (desc.needsMacroContext()) {

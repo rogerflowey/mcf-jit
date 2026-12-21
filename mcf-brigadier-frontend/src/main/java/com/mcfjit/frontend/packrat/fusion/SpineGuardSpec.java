@@ -159,11 +159,25 @@ public final class SpineGuardSpec {
     public record EarlierUsableArgGuard(
             SpineIr.EarlierArgGuard guard,
             PosAnchor startAnchor,
-            PosAnchor argEndAnchor
+            PosAnchor argEndAnchor,
+            LocalSpanSpec localSpan
     ) implements Guard {
         public EarlierUsableArgGuard {
             Objects.requireNonNull(guard, "guard");
             Objects.requireNonNull(startAnchor, "startAnchor");
+        }
+
+        /** Backwards-compatible 3-arg constructor (Mode-2 only). */
+        public EarlierUsableArgGuard(
+                SpineIr.EarlierArgGuard guard,
+                PosAnchor startAnchor,
+                PosAnchor argEndAnchor
+        ) {
+            this(guard, startAnchor, argEndAnchor, null);
+        }
+
+        public boolean supportsNoFullLineCheck() {
+            return localSpan != null;
         }
     }
 
@@ -175,9 +189,21 @@ public final class SpineGuardSpec {
     }
 
     /** Verifies a non-frozen ignored child inside a {@code WrappedActionNode} still parses non-null. */
-    public record DynamicIgnoredNodeGuard(SpineIr.SpineNode ignoredNode) implements Guard {
+    public record DynamicIgnoredNodeGuard(
+            SpineIr.SpineNode ignoredNode,
+            LocalSpanSpec localSpan
+    ) implements Guard {
         public DynamicIgnoredNodeGuard {
             Objects.requireNonNull(ignoredNode, "ignoredNode");
+        }
+
+        /** Backwards-compatible 1-arg constructor (Mode-2 only). */
+        public DynamicIgnoredNodeGuard(SpineIr.SpineNode ignoredNode) {
+            this(ignoredNode, null);
+        }
+
+        public boolean supportsNoFullLineCheck() {
+            return localSpan != null;
         }
     }
 

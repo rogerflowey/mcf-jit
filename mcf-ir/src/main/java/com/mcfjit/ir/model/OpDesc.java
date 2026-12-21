@@ -44,7 +44,9 @@ public final class OpDesc {
         ENTITY,
         LEVEL,
         /** Compile-time constant descriptor passed via {@code ConstantDynamic} as {@code Ljava/lang/Object;}. */
-        CONST_OBJ
+        CONST_OBJ,
+        /** Dynamic runtime SSA object expression passed as {@code Ljava/lang/Object;} (unlike {@link #CONST_OBJ}, which embeds a compile-time constant via {@code ConstantDynamic}). */
+        OBJECT
     }
 
     @FunctionalInterface

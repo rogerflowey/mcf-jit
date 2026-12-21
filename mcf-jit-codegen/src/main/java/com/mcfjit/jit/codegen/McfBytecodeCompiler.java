@@ -329,8 +329,12 @@ public final class McfBytecodeCompiler {
         Objects.requireNonNull(fn, "fn");
         Objects.requireNonNull(prologueSpec, "prologueSpec");
 
+        boolean writeBackLastResult = prologueSpec.writeBackLastResultToState();
+        SemanticToCfgLowerer effectiveLowerer = writeBackLastResult
+                ? lowerer.withCaptureTopLevelResult(true) : lowerer;
+
         Set<Integer> nonPropLoopIds = collectNonPropLoopIds(fn.body());
-        LoweredFunction full = lowerer.lower(fn, pack, effects, liveness, snapshots);
+        LoweredFunction full = effectiveLowerer.lower(fn, pack, effects, liveness, snapshots);
         Map<Integer, int[]> fullNonProp = computeNonPropLoopsFromLowered(full, nonPropLoopIds);
 
         int holeCount = prologueSpec.holeCount();
@@ -341,12 +345,13 @@ public final class McfBytecodeCompiler {
 
         boolean eligibleUnboxed = holeCount <= MAX_UNBOXED_HOLE_PARAMS
                 && fn.body().ops().size() <= 160
-                && !requiresBoxedMacroArgsArray(full, holeTypes);
+                && !hasIncompatibleUnboxedMacroArg(full, holeTypes);
 
         if (eligibleUnboxed) {
+            boolean needsLazyMacroArray = needsLazyMacroArgsArray(full);
             try {
                 CompiledFusedArtifact unboxed = compileFusedSingleUnboxed(
-                        full, resolver, fullNonProp, prologueSpec, holeTypes);
+                        full, resolver, fullNonProp, prologueSpec, holeTypes, needsLazyMacroArray, writeBackLastResult);
                 int bodySize = unboxed.methodBytecodeSizes().getOrDefault("runFused", 0);
                 int entrySize = unboxed.methodBytecodeSizes().getOrDefault(prologueSpec.entryMethodName(), 0);
                 if (bodySize <= splitBudgetBytes && entrySize <= 60_000) {
@@ -358,7 +363,8 @@ public final class McfBytecodeCompiler {
         }
 
         try {
-            CompiledFusedArtifact boxed = compileFusedSingleBoxed(full, resolver, fullNonProp, prologueSpec);
+            CompiledFusedArtifact boxed = compileFusedSingleBoxed(
+                    full, resolver, fullNonProp, prologueSpec, writeBackLastResult);
             int bodySize = boxed.methodBytecodeSizes().getOrDefault("runMacro", 0);
             if (bodySize <= splitBudgetBytes) {
                 return boxed;
@@ -381,10 +387,14 @@ public final class McfBytecodeCompiler {
             CallSiteResolver resolver,
             Map<Integer, int[]> nonPropMap,
             FusedMacroPrologueSpec spec,
-            ValueType[] holeTypes
+            ValueType[] holeTypes,
+            boolean needsLazyMacroArray,
+            boolean writeBackLastResult
     ) {
         String className = makeClassName(lowered.id());
         String runFusedDesc = buildUnboxedFusedDesc(abi.plainMethodDesc(), holeTypes);
+        String boxHelperDesc = (needsLazyMacroArray && holeTypes.length > 0)
+                ? buildBoxMacroArgsHelperDesc(holeTypes) : null;
 
         int holeCount = holeTypes.length;
         EmitTargetContext.LocalSlot[] runFusedHoleSlots = new EmitTargetContext.LocalSlot[holeCount];
@@ -406,7 +416,11 @@ public final class McfBytecodeCompiler {
             spec.emitFieldsAndCtor(cw, className);
             emitFusedUnboxedTryExecuteMethod(cw, className, "runFused", runFusedDesc, spec, holeTypes, pool, classState);
             emitLoweredMethod(cw, ACC_PRIVATE | ACC_STATIC, "runFused", runFusedDesc, false, lowered,
-                    pool, resolver, -1, -1, false, nonPropMap, classState, extraParamSlots, runFusedHoleSlots);
+                    pool, resolver, -1, -1, false, nonPropMap, classState, extraParamSlots, runFusedHoleSlots,
+                    needsLazyMacroArray, boxHelperDesc, writeBackLastResult);
+            if (boxHelperDesc != null) {
+                emitBoxMacroArgsHelper(cw, holeTypes, boxHelperDesc);
+            }
             emitPendingClassHelpers(cw, classState);
 
             cw.visitEnd();
@@ -427,7 +441,8 @@ public final class McfBytecodeCompiler {
             LoweredFunction lowered,
             CallSiteResolver resolver,
             Map<Integer, int[]> nonPropMap,
-            FusedMacroPrologueSpec spec
+            FusedMacroPrologueSpec spec,
+            boolean writeBackLastResult
     ) {
         String className = makeClassName(lowered.id());
         String runMacroDesc = abi.macroMethodDesc();
@@ -443,7 +458,8 @@ public final class McfBytecodeCompiler {
             spec.emitFieldsAndCtor(cw, className);
             emitFusedBoxedTryExecuteMethod(cw, className, "runMacro", runMacroDesc, spec, pool, classState);
             emitLoweredMethod(cw, ACC_PRIVATE | ACC_STATIC, "runMacro", runMacroDesc, true, lowered,
-                    pool, resolver, -1, -1, false, nonPropMap, classState);
+                    pool, resolver, -1, -1, false, nonPropMap, classState, 0, null,
+                    false, null, writeBackLastResult);
             emitPendingClassHelpers(cw, classState);
 
             cw.visitEnd();
@@ -615,17 +631,73 @@ public final class McfBytecodeCompiler {
         return sb.toString();
     }
 
+    private static String buildBoxMacroArgsHelperDesc(ValueType[] holeTypes) {
+        StringBuilder sb = new StringBuilder(holeTypes.length * 18 + 24);
+        sb.append('(');
+        for (ValueType vt : holeTypes) {
+            switch (vt) {
+                case INT -> sb.append('I');
+                case BOOL -> sb.append('Z');
+                case DOUBLE -> sb.append('D');
+                case FLOAT -> sb.append('F');
+                case STRING -> sb.append("Ljava/lang/String;");
+                default -> sb.append("Ljava/lang/Object;");
+            }
+        }
+        sb.append(")[Ljava/lang/Object;");
+        return sb.toString();
+    }
+
+    private static void emitBoxMacroArgsHelper(ClassWriter cw, ValueType[] holeTypes, String boxHelperDesc) {
+        MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, "$boxMacroArgs", boxHelperDesc, null, null);
+        mv.visitCode();
+        ExprBytecodeEmitter.pushInt(mv, holeTypes.length);
+        mv.visitTypeInsn(ANEWARRAY, "java/lang/Object");
+        int paramSlot = 0;
+        for (int k = 0; k < holeTypes.length; k++) {
+            mv.visitInsn(DUP);
+            ExprBytecodeEmitter.pushInt(mv, k);
+            switch (holeTypes[k]) {
+                case INT -> {
+                    mv.visitVarInsn(ILOAD, paramSlot);
+                    mv.visitMethodInsn(INVOKESTATIC, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", false);
+                    paramSlot += 1;
+                }
+                case BOOL -> {
+                    mv.visitVarInsn(ILOAD, paramSlot);
+                    mv.visitMethodInsn(INVOKESTATIC, "java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;", false);
+                    paramSlot += 1;
+                }
+                case DOUBLE -> {
+                    mv.visitVarInsn(DLOAD, paramSlot);
+                    mv.visitMethodInsn(INVOKESTATIC, "java/lang/Double", "valueOf", "(D)Ljava/lang/Double;", false);
+                    paramSlot += 2;
+                }
+                case FLOAT -> {
+                    mv.visitVarInsn(FLOAD, paramSlot);
+                    mv.visitMethodInsn(INVOKESTATIC, "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;", false);
+                    paramSlot += 1;
+                }
+                default -> {
+                    mv.visitVarInsn(ALOAD, paramSlot);
+                    paramSlot += 1;
+                }
+            }
+            mv.visitInsn(AASTORE);
+        }
+        mv.visitInsn(ARETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+    }
+
     /**
-     * Sound fail-closed check deciding whether {@code lf} requires a runtime {@code Object[]}
-     * macro-args array (e.g. {@code TEMPLATE_ACTION_CMD}, {@code MACRO_TEMPLATE_LINE},
-     * {@code MacroHolder}/{@code MacroEntity}/{@code NbtValueExpr.MacroParam} payloads, or
-     * dynamic macro calls). Returns {@code false} iff EVERY macro argument access in {@code lf}
-     * can execute directly from unboxed JVM local registers with zero {@code Object[]} allocation.
+     * Checks whether any {@link Expr.MacroArg} in {@code lf} requires runtime string/object-to-primitive
+     * coercion that cannot be read directly from unboxed {@code holeTypes[]}.
      */
-    private static boolean requiresBoxedMacroArgsArray(LoweredFunction lf, ValueType[] holeTypes) {
+    private static boolean hasIncompatibleUnboxedMacroArg(LoweredFunction lf, ValueType[] holeTypes) {
         for (BasicBlock block : lf.blocks()) {
             for (LoweredInst inst : block.instructions()) {
-                if (instRequiresBoxedMacroArgs(inst, lf, holeTypes)) {
+                if (instHasIncompatibleUnboxedMacroArg(inst, lf, holeTypes)) {
                     return true;
                 }
             }
@@ -633,60 +705,36 @@ public final class McfBytecodeCompiler {
         return false;
     }
 
-    private static boolean instRequiresBoxedMacroArgs(LoweredInst inst, LoweredFunction lf, ValueType[] holeTypes) {
+    private static boolean instHasIncompatibleUnboxedMacroArg(LoweredInst inst, LoweredFunction lf, ValueType[] holeTypes) {
         if (inst instanceof LoweredInst.WriteStateInst ws) {
-            return locNeedsMacroArray(ws.target()) || exprNeedsMacroArray(ws.value(), lf, holeTypes);
+            return exprHasIncompatibleUnboxedMacroArg(ws.value(), lf, holeTypes);
         }
         if (inst instanceof LoweredInst.IntrinsicInst ii) {
-            OpDesc desc = ii.desc();
-            if (desc == OpRegistry.TEMPLATE_ACTION_CMD || desc == OpRegistry.MACRO_TEMPLATE_LINE) {
-                return true;
-            }
             for (Expr arg : ii.args()) {
-                if (exprNeedsMacroArray(arg, lf, holeTypes)) {
-                    return true;
-                }
-                if (desc.needsMacroContext() && arg instanceof Expr.Const con && payloadNeedsMacroArray(con.value())) {
-                    return true;
-                }
+                if (exprHasIncompatibleUnboxedMacroArg(arg, lf, holeTypes)) return true;
             }
             return false;
         }
-        if (inst instanceof LoweredInst.StoreCommit sc) {
-            return locNeedsMacroArray(sc.sink());
-        }
         if (inst instanceof LoweredInst.CondBranch cb) {
-            return exprNeedsMacroArray(cb.cond(), lf, holeTypes);
+            return exprHasIncompatibleUnboxedMacroArg(cb.cond(), lf, holeTypes);
         }
         if (inst instanceof LoweredInst.SwitchInst sw) {
-            return exprNeedsMacroArray(sw.scrutinee(), lf, holeTypes);
+            return exprHasIncompatibleUnboxedMacroArg(sw.scrutinee(), lf, holeTypes);
         }
         if (inst instanceof LoweredInst.CallInst ci) {
-            if (ci.target() instanceof Callee.DynamicMacro
-                    || ci.target() instanceof Callee.TagMacro
-                    || ci.target() instanceof Callee.DynamicTarget) {
-                return true;
-            }
-            if (ci.target() instanceof Callee.ParamMacro && ci.macroDesc() != null) {
-                return true;
-            }
             for (Expr a : ci.args()) {
-                if (exprNeedsMacroArray(a, lf, holeTypes)) {
-                    return true;
-                }
+                if (exprHasIncompatibleUnboxedMacroArg(a, lf, holeTypes)) return true;
             }
             return false;
         }
         if (inst instanceof LoweredInst.ReturnInst ri) {
-            return exprNeedsMacroArray(ri.value(), lf, holeTypes);
+            return exprHasIncompatibleUnboxedMacroArg(ri.value(), lf, holeTypes);
         }
         return false;
     }
 
-    private static boolean exprNeedsMacroArray(Expr e, LoweredFunction lf, ValueType[] holeTypes) {
-        if (e == null) {
-            return false;
-        }
+    private static boolean exprHasIncompatibleUnboxedMacroArg(Expr e, LoweredFunction lf, ValueType[] holeTypes) {
+        if (e == null) return false;
         if (e instanceof Expr.MacroArg ma) {
             int idx = lf.paramIndex(ma.paramName());
             if (idx < 0 || idx >= holeTypes.length) {
@@ -701,6 +749,121 @@ public final class McfBytecodeCompiler {
             }
             return false;
         }
+        if (e instanceof Expr.Unary u) return exprHasIncompatibleUnboxedMacroArg(u.operand(), lf, holeTypes);
+        if (e instanceof Expr.Binary b) {
+            return exprHasIncompatibleUnboxedMacroArg(b.lhs(), lf, holeTypes)
+                    || exprHasIncompatibleUnboxedMacroArg(b.rhs(), lf, holeTypes);
+        }
+        if (e instanceof Expr.InRange ir) return exprHasIncompatibleUnboxedMacroArg(ir.value(), lf, holeTypes);
+        if (e instanceof Expr.LocalDir ld) {
+            return exprHasIncompatibleUnboxedMacroArg(ld.yaw(), lf, holeTypes)
+                    || exprHasIncompatibleUnboxedMacroArg(ld.pitch(), lf, holeTypes)
+                    || exprHasIncompatibleUnboxedMacroArg(ld.lx(), lf, holeTypes)
+                    || exprHasIncompatibleUnboxedMacroArg(ld.ly(), lf, holeTypes)
+                    || exprHasIncompatibleUnboxedMacroArg(ld.lz(), lf, holeTypes);
+        }
+        if (e instanceof Expr.Vec3 v) {
+            return exprHasIncompatibleUnboxedMacroArg(v.x(), lf, holeTypes)
+                    || exprHasIncompatibleUnboxedMacroArg(v.y(), lf, holeTypes)
+                    || exprHasIncompatibleUnboxedMacroArg(v.z(), lf, holeTypes);
+        }
+        if (e instanceof Expr.Query q) {
+            for (Expr a : q.args()) {
+                if (exprHasIncompatibleUnboxedMacroArg(a, lf, holeTypes)) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Sound fail-closed check deciding whether ANY instruction in {@code lf} may materialize a
+     * runtime {@code Object[]} macro-args array on demand (e.g. {@code TEMPLATE_ACTION_CMD},
+     * {@code MACRO_TEMPLATE_LINE}, {@code MacroHolder}/{@code MacroEntity}/{@code NbtValueExpr.MacroParam},
+     * or indirect/dynamic macro calls). When {@code true} in unboxed register mode, {@code runFused}
+     * keeps Phase 1 and all native IR lines 100% unboxed and materializes the {@code Object[]}
+     * lazily once via {@code $boxMacroArgs} strictly on paths that reach such an instruction!
+     */
+    private static boolean needsLazyMacroArgsArray(LoweredFunction lf) {
+        for (BasicBlock block : lf.blocks()) {
+            for (LoweredInst inst : block.instructions()) {
+                if (instNeedsLazyMacroArgs(inst)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static boolean opDescCallNeedsMacroArray(OpDesc desc, List<Expr> args) {
+        if (!desc.needsMacroContext()) {
+            return false;
+        }
+        if (desc == OpRegistry.TEMPLATE_ACTION_CMD || desc == OpRegistry.MACRO_TEMPLATE_LINE) {
+            return true;
+        }
+        for (Expr arg : args) {
+            if (arg instanceof Expr.Const con && payloadNeedsMacroArray(con.value())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean instNeedsLazyMacroArgs(LoweredInst inst) {
+        if (inst instanceof LoweredInst.WriteStateInst ws) {
+            return locNeedsMacroArray(ws.target()) || exprNeedsLazyMacroArray(ws.value());
+        }
+        if (inst instanceof LoweredInst.IntrinsicInst ii) {
+            if (opDescCallNeedsMacroArray(ii.desc(), ii.args())) {
+                return true;
+            }
+            for (Expr arg : ii.args()) {
+                if (exprNeedsLazyMacroArray(arg)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (inst instanceof LoweredInst.StoreCommit sc) {
+            return locNeedsMacroArray(sc.sink());
+        }
+        if (inst instanceof LoweredInst.CondBranch cb) {
+            return exprNeedsLazyMacroArray(cb.cond());
+        }
+        if (inst instanceof LoweredInst.SwitchInst sw) {
+            return exprNeedsLazyMacroArray(sw.scrutinee());
+        }
+        if (inst instanceof LoweredInst.CallInst ci) {
+            if (ci.target() instanceof Callee.DynamicMacro
+                    || ci.target() instanceof Callee.TagMacro
+                    || ci.target() instanceof Callee.DynamicTarget) {
+                return true;
+            }
+            if (ci.target() instanceof Callee.ParamMacro pm) {
+                boolean directBound = ci.prepackedStaticMacroArgs() != null
+                        || (pm.argStorageNs() == null && pm.argEntityTarget() == null
+                                && ci.macroDesc() != null && ci.macroDesc().argBlockPos() == null);
+                if (!directBound) {
+                    return true;
+                }
+            }
+            for (Expr a : ci.args()) {
+                if (exprNeedsLazyMacroArray(a)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (inst instanceof LoweredInst.ReturnInst ri) {
+            return exprNeedsLazyMacroArray(ri.value());
+        }
+        return false;
+    }
+
+    private static boolean exprNeedsLazyMacroArray(Expr e) {
+        if (e == null) {
+            return false;
+        }
         if (e instanceof Expr.NbtTemplate nt) {
             return payloadNeedsMacroArray(nt.template());
         }
@@ -711,32 +874,32 @@ public final class McfBytecodeCompiler {
             return locNeedsMacroArray(hs.loc());
         }
         if (e instanceof Expr.Unary u) {
-            return exprNeedsMacroArray(u.operand(), lf, holeTypes);
+            return exprNeedsLazyMacroArray(u.operand());
         }
         if (e instanceof Expr.Binary b) {
-            return exprNeedsMacroArray(b.lhs(), lf, holeTypes) || exprNeedsMacroArray(b.rhs(), lf, holeTypes);
+            return exprNeedsLazyMacroArray(b.lhs()) || exprNeedsLazyMacroArray(b.rhs());
         }
         if (e instanceof Expr.InRange ir) {
-            return exprNeedsMacroArray(ir.value(), lf, holeTypes);
+            return exprNeedsLazyMacroArray(ir.value());
         }
         if (e instanceof Expr.LocalDir ld) {
-            return exprNeedsMacroArray(ld.yaw(), lf, holeTypes)
-                    || exprNeedsMacroArray(ld.pitch(), lf, holeTypes)
-                    || exprNeedsMacroArray(ld.lx(), lf, holeTypes)
-                    || exprNeedsMacroArray(ld.ly(), lf, holeTypes)
-                    || exprNeedsMacroArray(ld.lz(), lf, holeTypes);
+            return exprNeedsLazyMacroArray(ld.yaw())
+                    || exprNeedsLazyMacroArray(ld.pitch())
+                    || exprNeedsLazyMacroArray(ld.lx())
+                    || exprNeedsLazyMacroArray(ld.ly())
+                    || exprNeedsLazyMacroArray(ld.lz());
         }
         if (e instanceof Expr.Vec3 v) {
-            return exprNeedsMacroArray(v.x(), lf, holeTypes)
-                    || exprNeedsMacroArray(v.y(), lf, holeTypes)
-                    || exprNeedsMacroArray(v.z(), lf, holeTypes);
+            return exprNeedsLazyMacroArray(v.x())
+                    || exprNeedsLazyMacroArray(v.y())
+                    || exprNeedsLazyMacroArray(v.z());
         }
         if (e instanceof Expr.Query q) {
+            if (opDescCallNeedsMacroArray(q.desc(), q.args())) {
+                return true;
+            }
             for (Expr a : q.args()) {
-                if (exprNeedsMacroArray(a, lf, holeTypes)) {
-                    return true;
-                }
-                if (q.desc().needsMacroContext() && a instanceof Expr.Const con && payloadNeedsMacroArray(con.value())) {
+                if (exprNeedsLazyMacroArray(a)) {
                     return true;
                 }
             }
@@ -744,7 +907,7 @@ public final class McfBytecodeCompiler {
         return false;
     }
 
-    private static boolean locNeedsMacroArray(StateLoc loc) {
+    static boolean locNeedsMacroArray(StateLoc loc) {
         if (loc instanceof StateLoc.Score sc) {
             return payloadNeedsMacroArray(sc.slot());
         }
@@ -766,7 +929,7 @@ public final class McfBytecodeCompiler {
         return false;
     }
 
-    private static boolean payloadNeedsMacroArray(Object payload) {
+    static boolean payloadNeedsMacroArray(Object payload) {
         if (payload == null
                 || payload instanceof String
                 || payload instanceof Number
@@ -2472,6 +2635,11 @@ public final class McfBytecodeCompiler {
                 mv.visitVarInsn(ISTORE, slot);
             }
         }
+        if (layout.lazyMacroArgsSlot >= 0) {
+            mv.visitInsn(ACONST_NULL);
+            mv.visitTypeInsn(CHECKCAST, "[Ljava/lang/Object;");
+            mv.visitVarInsn(ASTORE, layout.lazyMacroArgsSlot);
+        }
     }
 
     void emitLoweredMethod(
@@ -2482,7 +2650,7 @@ public final class McfBytecodeCompiler {
     ) {
         emitLoweredMethod(cw, access, methodName, methodDesc, isMacro, lf, pool, resolver,
                 extraIntParamIrLocal, returnIntIrLocal, materializeCtxOnExit, nonPropLoopByBlock,
-                classState, 0, null);
+                classState, 0, null, false, null, false);
     }
 
     void emitLoweredMethod(
@@ -2490,12 +2658,14 @@ public final class McfBytecodeCompiler {
             LoweredFunction lf, ConstPool.Builder pool, CallSiteResolver resolver,
             int extraIntParamIrLocal, int returnIntIrLocal, boolean materializeCtxOnExit,
             Map<Integer, int[]> nonPropLoopByBlock, ClassEmitState classState,
-            int reservedExtraParamSlots, EmitTargetContext.LocalSlot[] unboxedMacroArgs
+            int reservedExtraParamSlots, EmitTargetContext.LocalSlot[] unboxedMacroArgs,
+            boolean needsLazyMacroArray, String boxHelperDesc, boolean writeBackLastResultOnExit
     ) {
         MethodVisitor mv = cw.visitMethod(access, methodName, methodDesc, null, null);
         mv.visitCode();
 
-        LocalLayout layout = new LocalLayout(isMacro, lf, extraIntParamIrLocal, reservedExtraParamSlots);
+        boolean allocLazySlot = needsLazyMacroArray && boxHelperDesc != null;
+        LocalLayout layout = new LocalLayout(isMacro, lf, extraIntParamIrLocal, reservedExtraParamSlots, allocLazySlot);
         List<String> paramNames = lf.params().stream().map(MacroParamSchema::name).toList();
         int paramNamesConstId = pool.add(paramNames);
 
@@ -2506,7 +2676,7 @@ public final class McfBytecodeCompiler {
 
         MethodEmitCtx ctx = new MethodEmitCtx(mv, abi, lf, layout, pool, resolver, blockLabels, isMacro,
                 paramNamesConstId, returnIntIrLocal, materializeCtxOnExit, nonPropLoopByBlock, classState,
-                unboxedMacroArgs);
+                unboxedMacroArgs, needsLazyMacroArray, boxHelperDesc, writeBackLastResultOnExit);
 
         // Emit clean basic blocks with ZERO method-wide try/catch wrappers so HotSpot C2
         // register allocation (PhaseChaitin) never sees artificial whole-method exception edges;
@@ -2700,6 +2870,15 @@ public final class McfBytecodeCompiler {
         else if (inst instanceof LoweredInst.ExitInst) {
             if (c.materializeCtxOnExit) {
                 emitCtxMaterialize(c);
+            }
+            if (c.writeBackLastResultOnExit) {
+                String st = abi.execStateInternalName();
+                mv.visitVarInsn(ALOAD, L_STATE);
+                mv.visitVarInsn(ILOAD, c.layout.lastSuccess);
+                mv.visitFieldInsn(PUTFIELD, st, "lastSuccess", "Z");
+                mv.visitVarInsn(ALOAD, L_STATE);
+                mv.visitVarInsn(ILOAD, c.layout.lastResult);
+                mv.visitFieldInsn(PUTFIELD, st, "lastResult", "I");
             }
             if (c.returnIntIrLocal >= 0) {
                 EmitTargetContext.LocalSlot retInfo = c.layout.irLocals.get(c.returnIntIrLocal);
@@ -2942,7 +3121,7 @@ public final class McfBytecodeCompiler {
                         } else {
                             emitIndirectEntityFieldPrefix(c, ef);
                             ExprBytecodeEmitter.emitExprAsDouble(c, ws.value());
-                            emitMacroContextArgs(c);
+                            emitMacroContextArgs(c, payloadNeedsMacroArray(ef.entity()));
                             spec = RuntimeBridgeContract.WRITE_ENTITY_FIELD_DOUBLE;
                         }
                     }
@@ -2955,7 +3134,7 @@ public final class McfBytecodeCompiler {
                         } else {
                             emitIndirectEntityFieldPrefix(c, ef);
                             ExprBytecodeEmitter.emitExprAsFloat(c, ws.value());
-                            emitMacroContextArgs(c);
+                            emitMacroContextArgs(c, payloadNeedsMacroArray(ef.entity()));
                             spec = RuntimeBridgeContract.WRITE_ENTITY_FIELD_FLOAT;
                         }
                     }
@@ -2969,7 +3148,7 @@ public final class McfBytecodeCompiler {
                         } else {
                             emitIndirectEntityFieldPrefix(c, ef);
                             ExprBytecodeEmitter.emitExprAsInt(c, ws.value());
-                            emitMacroContextArgs(c);
+                            emitMacroContextArgs(c, payloadNeedsMacroArray(ef.entity()));
                             spec = RuntimeBridgeContract.WRITE_ENTITY_FIELD_INT;
                         }
                     }
@@ -2982,7 +3161,7 @@ public final class McfBytecodeCompiler {
                         } else {
                             emitIndirectEntityFieldPrefix(c, ef);
                             ExprBytecodeEmitter.emitExprAsBool(c, ws.value());
-                            emitMacroContextArgs(c);
+                            emitMacroContextArgs(c, payloadNeedsMacroArray(ef.entity()));
                             spec = RuntimeBridgeContract.WRITE_ENTITY_FIELD_BOOL;
                         }
                     }
@@ -3000,7 +3179,7 @@ public final class McfBytecodeCompiler {
                 } else {
                     emitIndirectEntityFieldPrefix(c, ef);
                     ExprBytecodeEmitter.emitExprAsObject(c, ws.value());
-                    emitMacroContextArgs(c);
+                    emitMacroContextArgs(c, payloadNeedsMacroArray(ef.entity()));
                     spec = RuntimeBridgeContract.WRITE_ENTITY_FIELD_OBJ;
                 }
             }
@@ -3059,8 +3238,8 @@ public final class McfBytecodeCompiler {
         ExprBytecodeEmitter.pushInt(mv, ef.field().ordinal());
     }
 
-    private void emitMacroContextArgs(MethodEmitCtx c) {
-        ExprBytecodeEmitter.emitMacroArgsOrNull(c);
+    private void emitMacroContextArgs(MethodEmitCtx c, boolean needed) {
+        ExprBytecodeEmitter.emitMacroArgsOrNull(c, needed);
         ExprBytecodeEmitter.emitConst(c, c.paramNamesConstId, "Ljava/lang/Object;");
     }
 
@@ -3425,7 +3604,7 @@ public final class McfBytecodeCompiler {
         ExprBytecodeEmitter.emitConst(c, c.pool.add(sc.numericType()), "Ljava/lang/Object;");
         mv.visitLdcInsn(sc.scale());
         mv.visitVarInsn(ILOAD, valLocal);
-        ExprBytecodeEmitter.emitMacroArgsOrNull(c);
+        ExprBytecodeEmitter.emitMacroArgsOrNull(c, locNeedsMacroArray(sc.sink()));
         ExprBytecodeEmitter.emitParamNamesOrEmpty(c);
         RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.COMMIT_STORE_SINK);
     }
@@ -4212,6 +4391,9 @@ public final class McfBytecodeCompiler {
         final Map<Integer, int[]> nonPropLoopByBlock;
         final ClassEmitState classState;
         final EmitTargetContext.LocalSlot[] unboxedMacroArgs;
+        final boolean needsLazyMacroArray;
+        final String boxHelperDesc;
+        final boolean writeBackLastResultOnExit;
 
         MethodEmitCtx(MethodVisitor mv, RuntimeAbiSpec abi, LoweredFunction lf, LocalLayout layout,
                       ConstPool.Builder pool, CallSiteResolver resolver, Label[] blockLabels,
@@ -4219,14 +4401,15 @@ public final class McfBytecodeCompiler {
                       boolean materializeCtxOnExit, Map<Integer, int[]> nonPropLoopByBlock,
                       ClassEmitState classState) {
             this(mv, abi, lf, layout, pool, resolver, blockLabels, isMacro, paramNamesConstId,
-                    returnIntIrLocal, materializeCtxOnExit, nonPropLoopByBlock, classState, null);
+                    returnIntIrLocal, materializeCtxOnExit, nonPropLoopByBlock, classState, null, false, null, false);
         }
 
         MethodEmitCtx(MethodVisitor mv, RuntimeAbiSpec abi, LoweredFunction lf, LocalLayout layout,
                       ConstPool.Builder pool, CallSiteResolver resolver, Label[] blockLabels,
                       boolean isMacro, int paramNamesConstId, int returnIntIrLocal,
                       boolean materializeCtxOnExit, Map<Integer, int[]> nonPropLoopByBlock,
-                      ClassEmitState classState, EmitTargetContext.LocalSlot[] unboxedMacroArgs) {
+                      ClassEmitState classState, EmitTargetContext.LocalSlot[] unboxedMacroArgs,
+                      boolean needsLazyMacroArray, String boxHelperDesc, boolean writeBackLastResultOnExit) {
             this.mv = mv; this.abi = abi; this.lf = lf; this.layout = layout;
             this.pool = pool; this.resolver = resolver; this.blockLabels = blockLabels;
             this.isMacro = isMacro; this.paramNamesConstId = paramNamesConstId;
@@ -4235,6 +4418,9 @@ public final class McfBytecodeCompiler {
             this.nonPropLoopByBlock = nonPropLoopByBlock;
             this.classState = classState;
             this.unboxedMacroArgs = unboxedMacroArgs;
+            this.needsLazyMacroArray = needsLazyMacroArray;
+            this.boxHelperDesc = boxHelperDesc;
+            this.writeBackLastResultOnExit = writeBackLastResultOnExit;
         }
 
         @Override public MethodVisitor mv() { return mv; }
@@ -4250,6 +4436,40 @@ public final class McfBytecodeCompiler {
         @Override public int pitchSlot() { return L_PITCH; }
         @Override public int flagsSlot() { return L_FLAGS; }
         @Override public int macroArgsSlot() { return isMacro ? L_MACRO : -1; }
+        @Override public void emitLoadMacroArgsOrNull(boolean needed) {
+            if (isMacro) {
+                mv.visitVarInsn(ALOAD, L_MACRO);
+                return;
+            }
+            if (!needed || !needsLazyMacroArray) {
+                mv.visitInsn(ACONST_NULL);
+                return;
+            }
+            if (unboxedMacroArgs == null || unboxedMacroArgs.length == 0) {
+                ExprBytecodeEmitter.emitConst(this, pool.addUnique(EMPTY_HOLE_ARRAY), "[Ljava/lang/Object;");
+                return;
+            }
+            int lazySlot = layout.lazyMacroArgsSlot;
+            if (lazySlot < 0 || boxHelperDesc == null) {
+                mv.visitInsn(ACONST_NULL);
+                return;
+            }
+            Label haveArr = new Label();
+            mv.visitVarInsn(ALOAD, lazySlot);
+            mv.visitJumpInsn(IFNONNULL, haveArr);
+            for (EmitTargetContext.LocalSlot hs : unboxedMacroArgs) {
+                switch (hs.type()) {
+                    case INT, BOOL -> mv.visitVarInsn(ILOAD, hs.jvmSlot());
+                    case DOUBLE -> mv.visitVarInsn(DLOAD, hs.jvmSlot());
+                    case FLOAT -> mv.visitVarInsn(FLOAD, hs.jvmSlot());
+                    default -> mv.visitVarInsn(ALOAD, hs.jvmSlot());
+                }
+            }
+            mv.visitMethodInsn(INVOKESTATIC, classState.className, "$boxMacroArgs", boxHelperDesc, false);
+            mv.visitVarInsn(ASTORE, lazySlot);
+            mv.visitLabel(haveArr);
+            mv.visitVarInsn(ALOAD, lazySlot);
+        }
         @Override public int scratchIntSlot() { return layout.scratchInt0; }
         @Override public int paramNamesConstId() { return paramNamesConstId; }
         @Override public int paramIndex(String paramName) { return lf.paramIndex(paramName); }
@@ -4278,8 +4498,13 @@ public final class McfBytecodeCompiler {
         final int scratchInt0;
         final int scratchInt1;
         final int scratchRef0;
+        final int lazyMacroArgsSlot;
 
         LocalLayout(boolean isMacro, LoweredFunction lf, int extraIntParamIrLocal, int reservedExtraParamSlots) {
+            this(isMacro, lf, extraIntParamIrLocal, reservedExtraParamSlots, false);
+        }
+
+        LocalLayout(boolean isMacro, LoweredFunction lf, int extraIntParamIrLocal, int reservedExtraParamSlots, boolean allocLazyMacroArgsSlot) {
             int next = (isMacro ? (L_MACRO + 1) : (L_FLAGS + 1)) + reservedExtraParamSlots;
             if (extraIntParamIrLocal >= 0) {
                 irLocals.put(extraIntParamIrLocal, new EmitTargetContext.LocalSlot(next, ValueType.INT));
@@ -4321,6 +4546,7 @@ public final class McfBytecodeCompiler {
             this.scratchInt0 = next++;
             this.scratchInt1 = next++;
             this.scratchRef0 = next++;
+            this.lazyMacroArgsSlot = allocLazyMacroArgsSlot ? next++ : -1;
         }
 
         /**
@@ -4405,6 +4631,7 @@ public final class McfBytecodeCompiler {
             this.scratchInt0 = next++;
             this.scratchInt1 = next++;
             this.scratchRef0 = next++;
+            this.lazyMacroArgsSlot = -1;
         }
 
         int promotedSlot(int idx) {

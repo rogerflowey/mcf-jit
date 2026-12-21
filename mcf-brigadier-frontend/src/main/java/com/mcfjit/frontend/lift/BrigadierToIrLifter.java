@@ -2683,14 +2683,93 @@ public final class BrigadierToIrLifter {
         return (name != null && st.isStaticArg(name)) ? st.staticArgValue(name) : null;
     }
 
+    // ---- Uniform Argument Lifting Abstraction (Phase 1+ Value-Oriented Micro-Op SSA Foundation) ----
+
+    /**
+     * Uniform lifted argument representation decoupling compile-time constants from dynamic SSA
+     * micro-op sequences so Phases 2–4 can lift any argument uniformly into
+     * {@code (prefixOps, SSA Expr)}.
+     *
+     * @param prefixOps zero or more micro-ops that must execute before evaluating {@code expr}
+     * @param expr      the SSA {@link Expr} representing the argument value
+     * @param isConst   {@code true} iff {@code expr} is a compile-time constant with no prefix ops
+     */
+    public record LiftedArg(List<IrOp> prefixOps, Expr expr, boolean isConst) {
+        public LiftedArg {
+            prefixOps = (prefixOps == null || prefixOps.isEmpty()) ? List.of() : List.copyOf(prefixOps);
+            Objects.requireNonNull(expr, "expr");
+        }
+
+        public static LiftedArg ofConst(Expr.Const constant) {
+            return new LiftedArg(List.of(), Objects.requireNonNull(constant, "constant"), true);
+        }
+
+        public static LiftedArg ofConst(Object value, ValueType type) {
+            return ofConst(new Expr.Const(value, type));
+        }
+
+        public static LiftedArg ofExpr(Expr expr) {
+            Objects.requireNonNull(expr, "expr");
+            return new LiftedArg(List.of(), expr, expr instanceof Expr.Const);
+        }
+
+        public static LiftedArg ofHole(SpineHoleSpec hole, ValueType valueType) {
+            Objects.requireNonNull(hole, "hole");
+            Objects.requireNonNull(valueType, "valueType");
+            return new LiftedArg(List.of(), new Expr.MacroArg(hole.syntheticParamName(), valueType), false);
+        }
+
+        public static LiftedArg withPrefix(List<IrOp> prefixOps, Expr expr) {
+            return new LiftedArg(prefixOps, expr, false);
+        }
+
+        public static LiftedArg withPrefix(IrOp prefixOp, Expr expr) {
+            return new LiftedArg(List.of(Objects.requireNonNull(prefixOp, "prefixOp")), expr, false);
+        }
+
+        public void prependTo(List<IrOp> target) {
+            if (!prefixOps.isEmpty()) {
+                target.addAll(prefixOps);
+            }
+        }
+    }
+
+    /**
+     * Uniformly lifts a dynamic hole on {@code st} (including {@link SpineHoleSpec.HoleKind#PARSED_VALUE})
+     * into an SSA {@link Expr.MacroArg} of {@link ValueType#OBJECT}, or returns {@code null} if
+     * {@code argName} is not a dynamic hole on {@code st}.
+     */
+    public static <S> Expr.MacroArg liftHoleAsObjectExpr(SpineStageView<S> st, String argName) {
+        if (st == null || argName == null) {
+            return null;
+        }
+        SpineHoleSpec hole = st.dynamicHole(argName);
+        if (hole == null) {
+            return null;
+        }
+        return new Expr.MacroArg(hole.syntheticParamName(), ValueType.OBJECT);
+    }
+
     private static <S> SpineHoleSpec dynamicHoleOf(StageView<S> st, ParsedCommandNode<S> pn) {
         String name = argNameOf(pn);
         return name != null ? st.dynamicHole(name) : null;
     }
 
+    private static <S> Expr.MacroArg liftHoleAsObjectExpr(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
+        SpineHoleSpec hole = dynamicHoleOf(st, pn);
+        if (hole == null) {
+            return null;
+        }
+        recordParamType(ctx, hole.syntheticParamName(), hole.toMacroParamType());
+        return new Expr.MacroArg(hole.syntheticParamName(), ValueType.OBJECT);
+    }
+
     private static <S> String pureMacroVarName(StageView<S> st, ParsedCommandNode<S> pn) {
         SpineHoleSpec hole = dynamicHoleOf(st, pn);
-        return hole != null ? hole.syntheticParamName() : null;
+        if (hole == null || hole.kind() == SpineHoleSpec.HoleKind.PARSED_VALUE) {
+            return null;
+        }
+        return hole.syntheticParamName();
     }
 
     /**

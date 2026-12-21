@@ -204,6 +204,19 @@ public final class CfgGvnCsePass {
             Map<LocalSsaForm.SsaVar, LocalSsaForm.SsaValue> reads = ssa.reachingReadsAt(blockId, j);
             final int instIdx = j;
 
+            // Fast whole-instruction GVN match for side-effect-free QUERY/PURE_FUNC IntrinsicInsts
+            // (shares the exact same ["Q", ...] value-numbering space as Expr.Query, including ArgKind.OBJECT & ValueType.OBJECT!)
+            if (inst instanceof LoweredInst.IntrinsicInst ii && isCseableQueryIntrinsic(ii)) {
+                LoweredInst replaced = tryReplaceQueryIntrinsic(
+                        ii, blockId, j, fn, pack, cfg, instEffs, blockEffs,
+                        mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
+                        reads, activeTable, materializedLocals, insertions, eliminated);
+                if (replaced != null) {
+                    insts.set(j, replaced);
+                    continue;
+                }
+            }
+
             // Check if this instruction is `WriteStateInst(Local(id), expr)` with a single-def local
             int boundLocalId = -1;
             if (inst instanceof LoweredInst.WriteStateInst ws && ws.target() instanceof StateLoc.Local l
@@ -238,10 +251,99 @@ public final class CfgGvnCsePass {
                     }
                 }
             }
+            if (rewritten instanceof LoweredInst.IntrinsicInst rwii && isCseableQueryIntrinsic(rwii)) {
+                if (rewritten != inst && intraEpoch[0] == 0) {
+                    LoweredInst replaced = tryReplaceQueryIntrinsic(
+                            rwii, blockId, j, fn, pack, cfg, instEffs, blockEffs,
+                            mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
+                            reads, activeTable, materializedLocals, insertions, eliminated);
+                    if (replaced != null) {
+                        rewritten = replaced;
+                    }
+                }
+                if (rewritten instanceof LoweredInst.IntrinsicInst keptIi
+                        && localDefCounts.getOrDefault(keptIi.dstLocal(), 0) == 1) {
+                    Expr.Query synthetic = new Expr.Query(keptIi.desc(), keptIi.args());
+                    if (!containsUnsafeDivMod(synthetic) && !OpRegistry.containsImpureRng(synthetic)) {
+                        EffectSummary eff = EffectAnalyzer.analyzeExprStatic(synthetic, pack);
+                        boolean readsNonSsa = readsNonSsaState(synthetic, fn, pack);
+                        if (eff.isSideEffectFree() && (!readsNonSsa || intraEpoch[0] == 0)) {
+                            Object key = buildGvnKey(synthetic, fn, pack, reads, origMaxLocalId);
+                            if (key != null && !activeTable.containsKey(key)) {
+                                activeTable.put(key, new ExprOccurrence(
+                                        blockId, j, 0, synthetic, eff, readsNonSsa,
+                                        keptIi.dstLocal(), keptIi.desc().returnType()));
+                                addedKeys.add(key);
+                            }
+                        }
+                    }
+                }
+            }
             if (rewritten != inst) {
                 insts.set(j, rewritten);
             }
         }
+    }
+
+    private static boolean isCseableQueryIntrinsic(LoweredInst.IntrinsicInst ii) {
+        OpDesc desc = ii.desc();
+        return ii.dstLocal() >= 0
+                && !ii.captureResult()
+                && desc.returnType() != ValueType.VOID
+                && !desc.isImpureRng()
+                && (desc.category() == OpDesc.OpCategory.PURE_FUNC
+                        || desc.category() == OpDesc.OpCategory.QUERY);
+    }
+
+    private static LoweredInst tryReplaceQueryIntrinsic(
+            LoweredInst.IntrinsicInst ii,
+            int blockId,
+            int instIdx,
+            LoweredFunction fn,
+            IrPack pack,
+            CfgGraph cfg,
+            EffectSummary[][] instEffs,
+            EffectSummary[] blockEffs,
+            List<List<LoweredInst>> mutableBlocks,
+            Map<Integer, ValueType> localTypes,
+            int origMaxLocalId,
+            int[] nextLocalId,
+            Map<LocalSsaForm.SsaVar, LocalSsaForm.SsaValue> reads,
+            Map<Object, ExprOccurrence> activeTable,
+            Map<MatSiteKey, StateLoc.Local> materializedLocals,
+            Map<Long, List<PendingMaterialize>> insertions,
+            int[] eliminated
+    ) {
+        Expr.Query synthetic = new Expr.Query(ii.desc(), ii.args());
+        if (containsUnsafeDivMod(synthetic) || OpRegistry.containsImpureRng(synthetic)) {
+            return null;
+        }
+        EffectSummary eff = EffectAnalyzer.analyzeExprStatic(synthetic, pack);
+        if (!eff.isSideEffectFree()) {
+            return null;
+        }
+        Object key = buildGvnKey(synthetic, fn, pack, reads, origMaxLocalId);
+        if (key == null) {
+            return null;
+        }
+        boolean readsNonSsa = readsNonSsaState(synthetic, fn, pack);
+        ExprOccurrence prev = activeTable.get(key);
+        if (prev == null) {
+            return null;
+        }
+        if (readsNonSsa && hasConflictingPath(
+                prev.defBlock(), prev.defInstIdx(), blockId, instIdx, eff, cfg, instEffs, blockEffs)) {
+            return null;
+        }
+        StateLoc.Local reuseLocal = materializeOrGetLocal(
+                key, prev, blockId, instIdx, pack,
+                mutableBlocks, localTypes, nextLocalId, materializedLocals, insertions, ii.sourceLine());
+        if (reuseLocal == null) {
+            return null;
+        }
+        eliminated[0]++;
+        StateLoc.Local dstLoc = new StateLoc.Local(ii.dstLocal(), ii.desc().returnType());
+        return new LoweredInst.WriteStateInst(dstLoc, new Expr.Load(reuseLocal, reuseLocal.type()), -1, false, ii.sourceLine());
     }
 
     private static Expr rewriteExprGvn(

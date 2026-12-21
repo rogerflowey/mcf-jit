@@ -255,8 +255,10 @@ final class CfgMethodOutliner {
             compiler.emitFusedBoxedTryExecuteMethod(cw, className, entryName, entryDesc, prologueSpec, pool, classState);
         }
         int entryAccess = prologueSpec != null ? (ACC_PRIVATE | ACC_STATIC) : (ACC_PUBLIC | ACC_STATIC);
+        boolean writeBackLastResult = prologueSpec != null && prologueSpec.writeBackLastResultToState();
         compiler.emitLoweredMethod(cw, entryAccess, entryName, entryDesc, isMacro,
-                lf, pool, resolver, -1, -1, false, nonPropMap, classState);
+                lf, pool, resolver, -1, -1, false, nonPropMap, classState, 0, null,
+                false, null, writeBackLastResult);
         compiler.emitPendingClassHelpers(cw, classState);
         cw.visitEnd();
         byte[] bytes = cw.toByteArray();
@@ -338,6 +340,7 @@ final class CfgMethodOutliner {
                 }
             }
         }
+        boolean writeBackLastResult = prologueSpec != null && prologueSpec.writeBackLastResultToState();
         // Guarantee dirtyMask + every mutated promoted slot lives in primSpill so exitBlock flushes cleanly
         boolean hasPromoted = !lf.promotedSlots().isEmpty();
         if (hasPromoted && allMayDef.get(u.dirtyMaskVar)) {
@@ -348,6 +351,10 @@ final class CfgMethodOutliner {
                 }
             }
         }
+        if (writeBackLastResult) {
+            if (allMayDef.get(u.lastSuccess)) spillSet.set(u.lastSuccess);
+            if (allMayDef.get(u.lastResult)) spillSet.set(u.lastResult);
+        }
 
         for (int r = 0; r < regions.size(); r++) {
             List<Integer> entries = new ArrayList<>(entrySets.get(r));
@@ -356,6 +363,14 @@ final class CfgMethodOutliner {
             BitSet li = new BitSet(u.numVars);
             for (int e : entries) {
                 li.or(liveness.liveIn[e]);
+            }
+            if (writeBackLastResult) {
+                if (spillSet.get(u.lastSuccess) && regionUsedVarsList.get(r).get(u.lastSuccess)) {
+                    li.set(u.lastSuccess);
+                }
+                if (spillSet.get(u.lastResult) && regionUsedVarsList.get(r).get(u.lastResult)) {
+                    li.set(u.lastResult);
+                }
             }
             // Only unpack live-in spilled variables actually read or written in region$r;
             // pass-through live variables remain untouched in primSpill/refSpill without local slots!
@@ -415,14 +430,14 @@ final class CfgMethodOutliner {
                     regions.get(r), regionEntries.get(r), regionLiveIns.get(r),
                     regionMayDefs.get(r), regionUsedVarsList.get(r),
                     succs, blockToRegion, r, u, liveness,
-                    varToPrimSpillIdx, varToRefSpillIdx, primSpillCount, refSpillCount);
+                    varToPrimSpillIdx, varToRefSpillIdx, primSpillCount, refSpillCount, writeBackLastResult);
         }
 
         // Emit entry dispatcher (with hierarchical sub-dispatchers & zero-boxing promoted-slot flush helper)
         emitOutlinedDispatcher(
                 cw, compiler, lf, pool, classState, className, entryName, entryDesc, regionDesc, isMacro,
                 regions, regionEntries, u, varToPrimSpillIdx, varToRefSpillIdx,
-                primSpillVars, refSpillVars, splitBudgetBytes);
+                primSpillVars, refSpillVars, splitBudgetBytes, writeBackLastResult);
 
         compiler.emitPendingClassHelpers(cw, classState);
         cw.visitEnd();
@@ -500,7 +515,8 @@ final class CfgMethodOutliner {
             int[] varToPrimSpillIdx,
             int[] varToRefSpillIdx,
             int primSpillCount,
-            int refSpillCount
+            int refSpillCount,
+            boolean writeBackLastResult
     ) {
         MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, methodName, regionDesc, null, null);
         mv.visitCode();
@@ -578,6 +594,10 @@ final class CfgMethodOutliner {
                         toPack.set(u.promotedVar(p));
                     }
                 }
+                if (writeBackLastResult) {
+                    toPack.set(u.lastSuccess);
+                    toPack.set(u.lastResult);
+                }
                 toPack.and(regionMayDef);
                 for (int v = toPack.nextSetBit(0); v >= 0; v = toPack.nextSetBit(v + 1)) {
                     int pIdx = varToPrimSpillIdx[v];
@@ -613,7 +633,8 @@ final class CfgMethodOutliner {
             int[] varToRefSpillIdx,
             List<Integer> primSpillVars,
             List<Integer> refSpillVars,
-            int splitBudgetBytes
+            int splitBudgetBytes,
+            boolean writeBackLastResult
     ) {
         RuntimeAbiSpec abi = compiler.abi();
         int exitId = lf.exitBlockId();
@@ -707,6 +728,38 @@ final class CfgMethodOutliner {
             mv.visitVarInsn(ALOAD, McfBytecodeCompiler.L_LEVEL);
             mv.visitVarInsn(ALOAD, primSpillLocal);
             mv.visitMethodInsn(INVOKESTATIC, className, "flush$promoted", flushHelperDesc, false);
+        }
+        if (writeBackLastResult) {
+            String st = abi.execStateInternalName();
+            int lsIdx = varToPrimSpillIdx[u.lastSuccess];
+            int lrIdx = varToPrimSpillIdx[u.lastResult];
+            mv.visitVarInsn(ALOAD, McfBytecodeCompiler.L_STATE);
+            if (lsIdx >= 0 && primSpillLocal >= 0) {
+                mv.visitVarInsn(ALOAD, primSpillLocal);
+                ExprBytecodeEmitter.pushInt(mv, lsIdx);
+                mv.visitInsn(LALOAD);
+                mv.visitInsn(L2I);
+                Label nz = new Label(), done = new Label();
+                mv.visitJumpInsn(IFNE, nz);
+                mv.visitInsn(ICONST_0);
+                mv.visitJumpInsn(GOTO, done);
+                mv.visitLabel(nz);
+                mv.visitInsn(ICONST_1);
+                mv.visitLabel(done);
+            } else {
+                mv.visitInsn(ICONST_0);
+            }
+            mv.visitFieldInsn(PUTFIELD, st, "lastSuccess", "Z");
+            mv.visitVarInsn(ALOAD, McfBytecodeCompiler.L_STATE);
+            if (lrIdx >= 0 && primSpillLocal >= 0) {
+                mv.visitVarInsn(ALOAD, primSpillLocal);
+                ExprBytecodeEmitter.pushInt(mv, lrIdx);
+                mv.visitInsn(LALOAD);
+                mv.visitInsn(L2I);
+            } else {
+                mv.visitInsn(ICONST_0);
+            }
+            mv.visitFieldInsn(PUTFIELD, st, "lastResult", "I");
         }
         mv.visitInsn(RETURN);
 

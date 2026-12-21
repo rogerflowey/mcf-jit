@@ -641,7 +641,7 @@ public final class Tier4FusedMacroFunction<S> {
         }
 
         FusedMacroInvoker<S> invoker = phase2Compiler.compileFused(
-                lineSpecs, lifted.irFunction(), unpacker, engine.maxRedirectDepth());
+                lineSpecs, lifted.irFunction(), unpacker, engine.maxRedirectDepth(), false);
         if (invoker == null) {
             declineFnShape(scope, fnFp);
             return;

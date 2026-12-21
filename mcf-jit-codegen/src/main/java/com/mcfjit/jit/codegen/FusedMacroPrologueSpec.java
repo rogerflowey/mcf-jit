@@ -84,6 +84,16 @@ public interface FusedMacroPrologueSpec {
         return null;
     }
 
+    /**
+     * When {@code true} (single-line {@code Tier4FusedMacroLine}), Phase-2 captures top-level
+     * command success/result into local registers and writes {@code lastSuccess} and
+     * {@code lastResult} back to {@code state.lastSuccess} and {@code state.lastResult} before
+     * returning. Whole-function {@code Tier4FusedMacroFunction} keeps the default {@code false}.
+     */
+    default boolean writeBackLastResultToState() {
+        return false;
+    }
+
     /** Emits any Phase-1 instance fields (e.g. {@code localCaches}) and the public {@code <init>()V}. */
     void emitFieldsAndCtor(ClassWriter cw, String generatedClassInternalName);
 

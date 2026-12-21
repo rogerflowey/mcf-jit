@@ -83,6 +83,7 @@ public final class FusedMacroGuardCompiler {
     private static final String LOCAL_CACHE_INTERNAL = Type.getInternalName(LocalSpanSpec.LocalHoleCache.class);
     private static final String LOCAL_CACHE_ARRAY_DESC = "[" + Type.getDescriptor(LocalSpanSpec.LocalHoleCache.class);
     private static final String SPINE_NODE_DESC = Type.getDescriptor(SpineIr.SpineNode.class);
+    private static final String EARLIER_ARG_GUARD_DESC = Type.getDescriptor(SpineIr.EarlierArgGuard.class);
     private static final String SPACE_CAP_DESC = Type.getDescriptor(FirstCharSpaceAnalyzer.SpaceMatchCapability.class);
     private static final String MAP_DESC = Type.getDescriptor(Map.class);
     private static final String MH_INTERNAL = "java/lang/invoke/MethodHandle";
@@ -809,6 +810,40 @@ public final class FusedMacroGuardCompiler {
                     } else {
                         throw new IllegalStateException("Non-local StaticSliceGuardEntry in Mode-1: " + sge);
                     }
+                } else if (g instanceof SpineGuardSpec.EarlierUsableArgGuard euag) {
+                    if (euag.localSpan() == null) {
+                        throw new IllegalStateException("Non-local EarlierUsableArgGuard in Mode-1: " + euag);
+                    }
+                    mv.visitVarInsn(ALOAD, localRawArgs);
+                    emitLoadConst(mv, varToSlot, "[I");
+                    emitLoadConst(mv, euag.localSpan(), LOCAL_SPAN_DESC);
+                    emitLoadConst(mv, euag.guard(), EARLIER_ARG_GUARD_DESC);
+                    mv.visitVarInsn(ALOAD, localSource);
+                    mv.visitVarInsn(ALOAD, localPermKey);
+                    emitIntConst(mv, maxRedirectDepth);
+                    mv.visitVarInsn(ALOAD, localState);
+                    emitLoadUnpacker(mv);
+                    mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "verifyEarlierUsableArgLocalSpan",
+                            "(" + OBJ_ARRAY_DESC + "[I" + LOCAL_SPAN_DESC + EARLIER_ARG_GUARD_DESC
+                                    + OBJ_DESC + OBJ_DESC + "I" + STATE_DESC + UNPACKER_DESC + ")Z", false);
+                    emitJump(mv, IFEQ, deoptLabel);
+                } else if (g instanceof SpineGuardSpec.DynamicIgnoredNodeGuard ding) {
+                    if (ding.localSpan() == null) {
+                        throw new IllegalStateException("Non-local DynamicIgnoredNodeGuard in Mode-1: " + ding);
+                    }
+                    mv.visitVarInsn(ALOAD, localRawArgs);
+                    emitLoadConst(mv, varToSlot, "[I");
+                    emitLoadConst(mv, ding.localSpan(), LOCAL_SPAN_DESC);
+                    emitLoadConst(mv, ding.ignoredNode(), SPINE_NODE_DESC);
+                    mv.visitVarInsn(ALOAD, localSource);
+                    mv.visitVarInsn(ALOAD, localPermKey);
+                    emitIntConst(mv, maxRedirectDepth);
+                    mv.visitVarInsn(ALOAD, localState);
+                    emitLoadUnpacker(mv);
+                    mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "verifyDynamicIgnoredNodeLocalSpan",
+                            "(" + OBJ_ARRAY_DESC + "[I" + LOCAL_SPAN_DESC + SPINE_NODE_DESC
+                                    + OBJ_DESC + OBJ_DESC + "I" + STATE_DESC + UNPACKER_DESC + ")Z", false);
+                    emitJump(mv, IFEQ, deoptLabel);
                 } else {
                     throw new IllegalStateException("Unsupported guard in Mode-1 zero-stringify emitter: " + g);
                 }

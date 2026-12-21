@@ -46,6 +46,22 @@ public interface EmitTargetContext {
     /** Returns {@code -1} when macro args array is absent in this target signature. */
     int macroArgsSlot();
 
+    /**
+     * Emits bytecode pushing the runtime {@code Object[]} macro-arguments array onto the stack
+     * (or {@code null} when absent / unnecessary).
+     * <p>
+     * In unboxed fused mode with lazy on-demand boxing, materializes and caches the {@code Object[]}
+     * strictly when {@code needed} is {@code true}, keeping pure native execution paths zero-alloc.
+     */
+    default void emitLoadMacroArgsOrNull(boolean needed) {
+        int slot = macroArgsSlot();
+        if (slot >= 0) {
+            mv().visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, slot);
+        } else {
+            mv().visitInsn(org.objectweb.asm.Opcodes.ACONST_NULL);
+        }
+    }
+
     /** Scratch {@code int} local slot used for bounded {@code Expr.InRange} evaluation. */
     int scratchIntSlot();
 

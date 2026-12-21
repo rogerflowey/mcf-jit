@@ -402,14 +402,36 @@ class FusedSpineIrCompilerTest {
                 FusedMacroGuardCompiler.compileInvoker(tpPreSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth()).bytecode(),
                 "Mode-1 Prefixed Coords FusedMacroInvoker");
 
-        // 1e. Mode-2 Anchored: `tp $(target) $(x) $(y) $(z)` (dynamic entity target -> EarlierUsableArgGuard + ENTITY_TARGET_TEXT)
+        // 1e. Phase 1 Mode-1 Localized EarlierUsableArgGuard: `tp $(target) $(x) $(y) $(z)` now stays in Mode-1!
         String tpDynTargetTpl = "tp $(target) $(x) $(y) $(z)";
-        ExtractedSpine<TestSource> tpMode2Ex = extractSampleSpine(
+        ExtractedSpine<TestSource> tpDynTargetEx = extractSampleSpine(
                 engine, tpDynTargetTpl, Map.of("target", "@s", "x", "10", "y", "64", "z", "-5"), src, 0);
-        assertNotNull(tpMode2Ex);
-        assertFalse(tpMode2Ex.guardPlan().supportsZeroStringifyFastPath(),
-                "Expected Mode-2 anchored for dynamic-target tp");
-        LineSpec tpMode2Spec = LineSpec.identity(tpMode2Ex.template(), tpMode2Ex.guardPlan());
+        assertNotNull(tpDynTargetEx);
+        assertTrue(tpDynTargetEx.guardPlan().supportsZeroStringifyFastPath(),
+                "Phase 1: localized EarlierUsableArgGuard MUST keep `tp $(target) $(x) $(y) $(z)` in Mode-1");
+        assertTrue(tpDynTargetEx.guardPlan().guards().stream()
+                        .anyMatch(g -> g instanceof SpineGuardSpec.EarlierUsableArgGuard e && e.localSpan() != null),
+                "Expected localized EarlierUsableArgGuard with non-null LocalSpanSpec");
+        LineSpec tpDynTargetSpec = LineSpec.identity(tpDynTargetEx.template(), tpDynTargetEx.guardPlan());
+        CompiledGuardArtifact<TestSource> tpDynGuard =
+                FusedMacroGuardCompiler.compileGuard(tpDynTargetSpec, fx.unpacker, engine.maxRedirectDepth());
+        CompiledInvokerArtifact<TestSource> tpDynInvoker =
+                FusedMacroGuardCompiler.compileInvoker(tpDynTargetSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(tpDynGuard.bytecode(), "Mode-1 Localized EarlierUsableArgGuard FusedMacroGuard");
+        verifyBytecode(tpDynInvoker.bytecode(), "Mode-1 Localized EarlierUsableArgGuard FusedMacroInvoker");
+        assertTrue(tpDynGuard.allLinesZeroStringify());
+        assertTrue(tpDynInvoker.allLinesZeroStringify());
+        assertEquals(4, tpDynInvoker.totalHoles());
+
+        // Also explicitly verify Mode-2 Anchored ASM bytecode via an unlocalized (forced Mode-2) LineGuardPlan!
+        SpineGuardSpec.LineGuardPlan forcedMode2Plan = new SpineGuardSpec.LineGuardPlan(
+                tpDynTargetEx.guardPlan().guards(),
+                tpDynTargetEx.guardPlan().holes(),
+                tpDynTargetEx.guardPlan().finalEndAnchor(),
+                tpDynTargetEx.guardPlan().requireFullConsumption(),
+                false
+        );
+        LineSpec tpMode2Spec = LineSpec.identity(tpDynTargetEx.template(), forcedMode2Plan);
         CompiledGuardArtifact<TestSource> tpMode2Guard =
                 FusedMacroGuardCompiler.compileGuard(tpMode2Spec, fx.unpacker, engine.maxRedirectDepth());
         CompiledInvokerArtifact<TestSource> tpMode2Invoker =
@@ -430,9 +452,16 @@ class FusedSpineIrCompilerTest {
         ExtractedSpine<TestSource> l2 = extractSampleSpine(
                 engine, snbtTpl, Map.of("v", "42"), src,
                 l0.guardPlan().holes().size() + l1.guardPlan().holes().size());
+        SpineGuardSpec.LineGuardPlan l1ForcedMode2 = new SpineGuardSpec.LineGuardPlan(
+                l1.guardPlan().guards(),
+                l1.guardPlan().holes(),
+                l1.guardPlan().finalEndAnchor(),
+                l1.guardPlan().requireFullConsumption(),
+                false
+        );
         List<LineSpec> multiSpecs = List.of(
                 LineSpec.mappedToParams(l0.template(), l0.guardPlan(), fnParams),
-                LineSpec.mappedToParams(l1.template(), l1.guardPlan(), fnParams),
+                LineSpec.mappedToParams(l1.template(), l1ForcedMode2, fnParams),
                 LineSpec.mappedToParams(l2.template(), l2.guardPlan(), fnParams)
         );
         CompiledGuardArtifact<TestSource> multiGuard =
@@ -815,10 +844,11 @@ class FusedSpineIrCompilerTest {
             assertTrue(dupMode2Tier4.evaluateAndLearnFallback(
                     src, new Object[]{"@s", i, i + 10}, Map.of("t", "@s", "dx", i, "dz", i + 10)).succeeded());
         }
-        assertEquals(0, dupMode2Tier4.stats().compiledZeroStringifyShapes());
+        assertEquals(1, dupMode2Tier4.stats().compiledZeroStringifyShapes(),
+                "Phase 1: localized EarlierUsableArgGuard keeps `tp $(t) ~$(dx) ~$(dx) ~$(dz)` in Mode-1!");
         assertTrue(dupMode2Tier4.tryExecuteFused(src, new Object[]{"@s", 3.0, 99.0}, cap, null, null, 0, 0, 0, 0, 0, 0));
         assertArrayEquals(new Object[]{"@s", 3.0, 3.0, 99.0}, cap.lastHoles,
-                "Duplicate variable $(dx) MUST NOT corrupt subsequent $(dz) in Mode-2 expansion!");
+                "Duplicate variable $(dx) MUST NOT corrupt subsequent $(dz) in localized Mode-1 expansion!");
 
         // 4c. Unprefixed coords `tp @s $(x) $(y) $(z)`: guarded relativity flip ("~5" vs "10.5") + polymorphic shapes!
         String unprefixedTp = "tp @s $(x) $(y) $(z)";
@@ -1701,13 +1731,17 @@ class FusedSpineIrCompilerTest {
         ExtractedSpine<TestSource> dynTargetTp = extractSampleSpine(
                 engine, "tp $(target) ~$(dx) ~ ~$(dz)", Map.of("target", "@s", "dx", "5", "dz", "-3"), src, 0);
         assertNotNull(dynTargetTp);
-        assertFalse(dynTargetTp.guardPlan().supportsZeroStringifyFastPath());
+        assertTrue(dynTargetTp.guardPlan().guards().stream().anyMatch(SpineGuardSpec.EarlierUsableArgGuard.class::isInstance),
+                "Dynamic $(target) MUST retain EarlierUsableArgGuard");
+        assertTrue(dynTargetTp.guardPlan().supportsZeroStringifyFastPath(),
+                "Phase 1: localized EarlierUsableArgGuard keeps `tp $(target) ~$(dx) ~ ~$(dz)` in Mode-1");
 
         ExtractedSpine<TestSource> suffixTp = extractSampleSpine(
                 engine, "tp @s$(suf) ~$(dx) ~ ~$(dz)", Map.of("suf", "", "dx", "5", "dz", "-3"), src, 0);
         assertNotNull(suffixTp);
-        assertFalse(suffixTp.guardPlan().supportsZeroStringifyFastPath(),
-                "Variable $(suf) touching `@s` end boundary MUST NOT eliminate EarlierUsableArgGuard");
+        assertTrue(suffixTp.guardPlan().guards().stream()
+                        .anyMatch(g -> g instanceof SpineGuardSpec.EarlierUsableArgGuard e && e.localSpan() != null),
+                "Variable $(suf) touching `@s` end boundary MUST retain a localized EarlierUsableArgGuard");
 
         // 3. Direct runtime helper edge cases: NaN/Infinity, empty vars, EOF, adjacent vars (-2)
         char[] forbidNI = new char[]{'I', 'N'};
@@ -2539,5 +2573,326 @@ class FusedSpineIrCompilerTest {
         assertFalse(permFn.tryExecuteFused(guest, new Object[]{10}, permCap, null, null, 0, 64, 0, 0f, 0f, 0),
                 "Guest (level 0) MUST NEVER hit admin's compiled Tier4FusedMacroFunction shape!");
         assertEquals(1, permCap.callCount);
+    }
+
+    // =========================================================================
+    // 14. Phase 1: Mode-1 Localized Guards, Safe LocalHoleCache, PARSED_VALUE & LiftedArg
+    // =========================================================================
+
+    @Test
+    void phase1Mode1EarlierUsableArgGuardAndDynamicIgnoredNodeGuardStayZeroStringifyAndDeoptSoundly() {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        TestSource src = new TestSource("tester", new ArrayList<>());
+        PackratEngineConfig cfg = PackratEngineConfig.DEFAULT;
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, ArgumentGrammarRegistry.createDefault(), fx.unpacker, cfg);
+
+        // 1. Vanilla TeleportCommand ordering: `targets` (EntityArgument) registered BEFORE `location` (Vec3Argument),
+        //    so `tp $(x) $(y) $(z)` hits `EarlierUsableArgGuard` for `targets`!
+        //    Phase 1 MUST keep `tp $(x) $(y) $(z)` in Mode-1 (`supportsZeroStringifyFastPath() == true`) while STILL
+        //    deopting soundly whenever `$(x)` is an entity selector (`@s`, `@p`) or shadows into `tp <targets> ...`!
+        CommandDispatcher<TestSource> mcOrderTpDisp = new CommandDispatcher<>();
+        mcOrderTpDisp.register(LiteralArgumentBuilder.<TestSource>literal("tp")
+                .then(RequiredArgumentBuilder.<TestSource, TestBrigadierFixture.TestSelector>argument(
+                                "targets", new TestBrigadierFixture.TestEntityArg())
+                        .then(RequiredArgumentBuilder.<TestSource, TestCoords>argument("location", new TestCoordsArg())
+                                .executes(c -> 1))
+                        .then(RequiredArgumentBuilder.<TestSource, TestBrigadierFixture.TestSelector>argument(
+                                        "destination", new TestBrigadierFixture.TestEntityArg())
+                                .executes(c -> 1)))
+                .then(RequiredArgumentBuilder.<TestSource, TestCoords>argument("location", new TestCoordsArg())
+                        .executes(c -> 1)));
+        BrigadierIncrementalMacroEngine<TestSource> tpEngine = BrigadierIncrementalMacroEngine.create(
+                mcOrderTpDisp, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker, cfg);
+
+        ExtractedSpine<TestSource> tpCoordsEx = extractSampleSpine(
+                tpEngine, "tp $(x) $(y) $(z)", Map.of("x", "10", "y", "64", "z", "-5"), src, 0);
+        assertNotNull(tpCoordsEx);
+        assertTrue(tpCoordsEx.guardPlan().supportsZeroStringifyFastPath(),
+                "Phase 1: `tp $(x) $(y) $(z)` MUST stay in Mode-1 (zeroStringifySafe == true)!");
+        assertTrue(tpCoordsEx.guardPlan().guards().stream()
+                        .anyMatch(g -> g instanceof SpineGuardSpec.EarlierUsableArgGuard e && e.localSpan() != null),
+                "Expected localized EarlierUsableArgGuard on `tp $(x) $(y) $(z)`");
+
+        Phase2Capture cap = new Phase2Capture();
+        Tier4FusedMacroLine<TestSource> tpLine = new Tier4FusedMacroLine<>(
+                tpEngine, StringTemplateParser.parse("tp $(x) $(y) $(z)"), List.of("x", "y", "z"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT, capturingPhase2Compiler(null));
+        for (int i = 0; i < 2; i++) {
+            assertTrue(tpLine.evaluateAndLearnFallback(
+                    src, new Object[]{10 + i, 64, -5}, Map.of("x", 10 + i, "y", 64, "z", -5)).succeeded());
+        }
+        assertEquals(1, tpLine.stats().compiledZeroStringifyShapes(),
+                "`tp $(x) $(y) $(z)` MUST compile as a Mode-1 zero-stringify shape");
+
+        // Valid coordinates execute via Mode-1 fast path
+        assertTrue(tpLine.tryExecuteFused(src, new Object[]{10.5, 64.0, -5.25}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        assertArrayEquals(new Object[]{10.5, 64.0, -5.25}, cap.lastHoles);
+        int callsAfterValid = cap.callCount;
+
+        // Adversarial shadowing: `$(x)` is `@s` or `@p` -> MUST deopt soundly (ZERO Phase-2 execution)!
+        assertFalse(tpLine.tryExecuteFused(src, new Object[]{"@s", 64, -5}, cap, null, null, 0, 0, 0, 0, 0, 0),
+                "`tp @s 64 -5` MUST deopt soundly");
+        assertFalse(tpLine.tryExecuteFused(src, new Object[]{"@p", 64, -5}, cap, null, null, 0, 0, 0, 0, 0, 0),
+                "`tp @p 64 -5` MUST deopt soundly");
+        assertFalse(tpLine.tryExecuteFused(src, new Object[]{"@s", "10", "20 30"}, cap, null, null, 0, 0, 0, 0, 0, 0),
+                "`tp @s 10 20 30` (shadows into `tp <targets> <location>`) MUST deopt via EarlierUsableArgGuard!");
+        assertFalse(tpLine.tryExecuteFused(src, new Object[]{"@p", "@s", ""}, cap, null, null, 0, 0, 0, 0, 0, 0),
+                "`tp @p @s` (shadows into `tp <targets> <destination>`) MUST deopt via EarlierUsableArgGuard!");
+        assertEquals(callsAfterValid, cap.callCount, "Deopted calls MUST NOT invoke Phase 2");
+
+        // Direct guard-only test on `tp $(x) $(y) $(z)` verifying EarlierUsableArgGuard specifically rejects
+        // an input that shadows into `tp <targets> <destination>` or `tp <targets> <location>`!
+        SpineGuardSpec.EarlierUsableArgGuard eag = tpCoordsEx.guardPlan().guards().stream()
+                .filter(SpineGuardSpec.EarlierUsableArgGuard.class::isInstance)
+                .map(SpineGuardSpec.EarlierUsableArgGuard.class::cast)
+                .findFirst().orElseThrow();
+        assertNotNull(eag.localSpan());
+        int[] idSlots3 = new int[]{0, 1, 2};
+        // Valid coord `10 64 -5`: earlier `targets` (`EntityArgument`) parses "10", then trailing space + "64 -5"
+        // is NOT a valid destination/vec3-3-coords so EarlierUsableArgGuard MUST pass (not shadowed)!
+        assertTrue(FusedMacroRuntimeHelper.verifyEarlierUsableArgLocalSpan(
+                new Object[]{"10", "64", "-5"}, idSlots3, eag.localSpan(), eag.guard(),
+                src, null, tpEngine.maxRedirectDepth(), null, fx.unpacker),
+                "Non-shadowing coords `10 64 -5` MUST pass localized EarlierUsableArgGuard");
+        // Shadowing `tp @s 10 20 30`: earlier `targets` (`@s`) + nextRule (`location` = `10 20 30`) succeeds -> MUST deopt!
+        assertFalse(FusedMacroRuntimeHelper.verifyEarlierUsableArgLocalSpan(
+                new Object[]{"@s", "10", "20 30"}, idSlots3, eag.localSpan(), eag.guard(),
+                src, null, tpEngine.maxRedirectDepth(), null, fx.unpacker),
+                "Shadowing `@s 10 20 30` MUST fail localized EarlierUsableArgGuard!");
+        // Shadowing `tp @p 10 20 30`: earlier `targets` (`@p`) + nextRule (`location` = `10 20 30`) -> MUST deopt!
+        assertFalse(FusedMacroRuntimeHelper.verifyEarlierUsableArgLocalSpan(
+                new Object[]{"@p", "10 20", "30"}, idSlots3, eag.localSpan(), eag.guard(),
+                src, null, tpEngine.maxRedirectDepth(), null, fx.unpacker),
+                "Shadowing `@p 10 20 30` MUST fail localized EarlierUsableArgGuard!");
+
+        // 2. DynamicIgnoredNodeGuard with LocalSpanSpec stays Mode-1, passes valid input, and deopts on invalid/boundary cross!
+        Dictionary<TrackedInput> dict = new Dictionary<>();
+        NamedRule<TrackedInput, String> digitsRule = dict.put(Atom.of("test:digits_ign"), st -> {
+            int start = st.input().cursor();
+            while (st.input().canRead() && Character.isDigit(st.input().peek())) {
+                st.input().skip();
+            }
+            if (st.input().cursor() == start) {
+                return null;
+            }
+            return st.input().substring(start, st.input().cursor());
+        });
+        StringTemplateParser.ParsedTemplate ignTpl = StringTemplateParser.parse("cmd $(d) end");
+        // Segment 0 is "cmd " (len 4), var 0 is $(d), segment 1 is " end" (len 4)
+        PosAnchor ignStart = new PosAnchor(0, 4, false);
+        PosAnchor ignEnd = new PosAnchor(1, 0, false);
+        com.mcfjit.frontend.packrat.fusion.LocalSpanSpec ignSpan =
+                com.mcfjit.frontend.packrat.fusion.LocalSpanSpec.tryCreate(ignTpl, ignStart, ignEnd);
+        assertNotNull(ignSpan);
+        SpineIr.HoleLeaf ignHole = new SpineIr.HoleLeaf(digitsRule, ignStart, ignEnd, ignEnd, PosAnchor.EMPTY_VARS);
+        SpineGuardSpec.DynamicIgnoredNodeGuard dynIgnGuard =
+                new SpineGuardSpec.DynamicIgnoredNodeGuard(ignHole, ignSpan);
+        assertTrue(dynIgnGuard.supportsNoFullLineCheck());
+
+        int[] idSlot1 = new int[]{0};
+        assertTrue(FusedMacroRuntimeHelper.verifyDynamicIgnoredNodeLocalSpan(
+                new Object[]{"12345"}, idSlot1, ignSpan, ignHole,
+                src, null, engine.maxRedirectDepth(), null, fx.unpacker),
+                "Valid digits span MUST pass localized DynamicIgnoredNodeGuard");
+        assertFalse(FusedMacroRuntimeHelper.verifyDynamicIgnoredNodeLocalSpan(
+                new Object[]{"abc"}, idSlot1, ignSpan, ignHole,
+                src, null, engine.maxRedirectDepth(), null, fx.unpacker),
+                "Non-digit span MUST fail localized DynamicIgnoredNodeGuard");
+        assertFalse(FusedMacroRuntimeHelper.verifyDynamicIgnoredNodeLocalSpan(
+                new Object[]{"12x34"}, idSlot1, ignSpan, ignHole,
+                src, null, engine.maxRedirectDepth(), null, fx.unpacker),
+                "Partial consumption MUST fail localized DynamicIgnoredNodeGuard");
+
+        // Compile Mode-1 guard with DynamicIgnoredNodeGuard and verify ASM bytecode with CheckClassAdapter!
+        SpineGuardSpec.LineGuardPlan ignPlan = new SpineGuardSpec.LineGuardPlan(
+                List.of(dynIgnGuard), List.of(), new PosAnchor(1, 4, false), false, true);
+        CompiledGuardArtifact<TestSource> ignGuardArt = FusedMacroGuardCompiler.compileGuard(
+                LineSpec.identity(ignTpl, ignPlan), fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(ignGuardArt.bytecode(), "Mode-1 Localized DynamicIgnoredNodeGuard FusedMacroGuard");
+        assertTrue(ignGuardArt.allLinesZeroStringify());
+        assertTrue(ignGuardArt.guard().validateAndExtract(src, null, new Object[]{"987"}, new Object[0], null));
+        assertFalse(ignGuardArt.guard().validateAndExtract(src, null, new Object[]{"bad"}, new Object[0], null));
+    }
+
+    @Test
+    void phase1SafeLocalHoleCacheCopiesMutableValuesTracksTelemetryAndPlumbsParsedValueAndLiftedArg() {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        TestSource src = new TestSource("tester", new ArrayList<>());
+
+        // Custom unpacker whose safeCachedArgValue defensively clones mutable TestCompoundTag while
+        // returning immutable values (Strings, numbers) by exact identity (zero allocation)!
+        McArgUnpacker safeCopyUnpacker = new McArgUnpacker() {
+            @Override public ArgSpanKind classifyArgumentType(ArgumentType<?> t) { return fx.unpacker.classifyArgumentType(t); }
+            @Override public CoordExpr unpackCoordinates(Object v) { return fx.unpacker.unpackCoordinates(v); }
+            @Override public com.mcfjit.ir.model.RotExpr unpackRotation(Object v) { return fx.unpacker.unpackRotation(v); }
+            @Override public com.mcfjit.ir.model.SelectorPlan unpackEntitySelector(Object v) { return fx.unpacker.unpackEntitySelector(v); }
+            @Override public com.mcfjit.ir.model.ScoreHolder unpackScoreHolders(Object v) { return fx.unpacker.unpackScoreHolders(v); }
+            @Override public com.mcfjit.ir.model.ScoreRange unpackIntRange(Object v) { return fx.unpacker.unpackIntRange(v); }
+            @Override public NbtValue unpackNbtTag(Object v) { return fx.unpacker.unpackNbtTag(v); }
+            @Override public com.mcfjit.ir.model.CompiledPath unpackNbtPath(Object v) { return fx.unpacker.unpackNbtPath(v); }
+            @Override public com.mcfjit.ir.model.BlockMatcher unpackBlockMatcher(Object v) { return fx.unpacker.unpackBlockMatcher(v); }
+            @Override public ResourceId unpackResourceId(Object v) { return fx.unpacker.unpackResourceId(v); }
+            @Override public int unpackSwizzle(Object v) { return fx.unpacker.unpackSwizzle(v); }
+            @Override public com.mcfjit.ir.model.ScoreArithKind unpackScoreOp(Object v) { return fx.unpacker.unpackScoreOp(v); }
+            @Override public PredicatePayload unpackPredicateToJson(Object v) { return fx.unpacker.unpackPredicateToJson(v); }
+            @Override public Object makeVec3Coordinates(double x, boolean rx, double y, boolean ry, double z, boolean rz, boolean loc) {
+                return fx.unpacker.makeVec3Coordinates(x, rx, y, ry, z, rz, loc);
+            }
+            @Override public Object makeVec2Coordinates(double x, boolean rx, double z, boolean rz) {
+                return fx.unpacker.makeVec2Coordinates(x, rx, z, rz);
+            }
+            @Override public Object makeRotation(float yaw, boolean ry, float pitch, boolean rp) {
+                return fx.unpacker.makeRotation(yaw, ry, pitch, rp);
+            }
+            @Override public Number unwrapNumericTag(Object v) { return fx.unpacker.unwrapNumericTag(v); }
+            @Override public String unwrapStringTag(Object v) { return fx.unpacker.unwrapStringTag(v); }
+            @Override public Object copyCompoundTag(Object v) { return fx.unpacker.copyCompoundTag(v); }
+            @Override public String stringifyVanillaTag(Object v) { return fx.unpacker.stringifyVanillaTag(v); }
+            @Override
+            public Object safeCachedArgValue(Object parsedValue) {
+                if (parsedValue instanceof TestBrigadierFixture.TestCompoundTag cmp) {
+                    return cmp.copy();
+                }
+                return parsedValue;
+            }
+        };
+
+        // 1. Mutable Tag cached in LocalHoleCache MUST return defensive copies on BOTH miss AND hit!
+        Dictionary<TrackedInput> dict = new Dictionary<>();
+        AtomicInteger parseCount = new AtomicInteger();
+        NamedRule<TrackedInput, TestBrigadierFixture.TestCompoundTag> mutableTagRule = dict.put(
+                Atom.of("test:mutable_tag"), st -> {
+                    int start = st.input().cursor();
+                    while (st.input().canRead() && st.input().peek() != ' ') {
+                        st.input().skip();
+                    }
+                    String tok = st.input().substring(start, st.input().cursor());
+                    if (tok.isEmpty()) return null;
+                    parseCount.incrementAndGet();
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("token", tok);
+                    m.put("hp", 20);
+                    return new TestBrigadierFixture.TestCompoundTag(m);
+                });
+        StringTemplateParser.ParsedTemplate tpl = StringTemplateParser.parse("custom $(tag) ok");
+        // Segment 0 is "custom " (len 7), var 0 is $(tag), segment 1 is " ok" (len 3)
+        PosAnchor tagStart = new PosAnchor(0, 7, false);
+        PosAnchor tagEnd = new PosAnchor(1, 0, false);
+        com.mcfjit.frontend.packrat.fusion.LocalSpanSpec spanSpec =
+                com.mcfjit.frontend.packrat.fusion.LocalSpanSpec.tryCreate(tpl, tagStart, tagEnd);
+        assertNotNull(spanSpec);
+        SpineHoleSpec parsedValHole = new SpineHoleSpec(
+                0, SpineHoleSpec.HoleKind.PARSED_VALUE,
+                new SpineIr.HoleLeaf(mutableTagRule, tagStart, tagEnd, tagEnd, PosAnchor.EMPTY_VARS),
+                0, "tag", '\0', 0L, 0L, 0.0, 0.0,
+                false, false, false, false,
+                tagStart, tagEnd, spanSpec);
+        com.mcfjit.frontend.packrat.fusion.LocalSpanSpec.LocalHoleCache[] caches =
+                new com.mcfjit.frontend.packrat.fusion.LocalSpanSpec.LocalHoleCache[1];
+        int[] idSlot1 = new int[]{0};
+
+        FusedMacroRuntimeHelper.resetLocalHoleCacheStats();
+        Object missVal = FusedMacroRuntimeHelper.extractLocalSpanHole(
+                new Object[]{"alpha"}, idSlot1, parsedValHole, src, null, 8, null, safeCopyUnpacker, caches, 0);
+        assertInstanceOf(TestBrigadierFixture.TestCompoundTag.class, missVal);
+        assertEquals(1, parseCount.get());
+        assertEquals(1L, FusedMacroRuntimeHelper.localHoleCacheMisses());
+        assertEquals(0L, FusedMacroRuntimeHelper.localHoleCacheHits());
+
+        // Mutate call #1's returned object aggressively!
+        TestBrigadierFixture.TestCompoundTag firstTag = (TestBrigadierFixture.TestCompoundTag) missVal;
+        firstTag.entries.put("hp", -999);
+        firstTag.entries.put("poisoned", Boolean.TRUE);
+
+        // Call #2 hits LocalHoleCache with zero re-parse AND receives an uncorrupted defensive copy!
+        Object hitVal = FusedMacroRuntimeHelper.extractLocalSpanHole(
+                new Object[]{"alpha"}, idSlot1, parsedValHole, src, null, 8, null, safeCopyUnpacker, caches, 0);
+        assertInstanceOf(TestBrigadierFixture.TestCompoundTag.class, hitVal);
+        assertEquals(1, parseCount.get(), "Identical input MUST hit LocalHoleCache without re-parsing");
+        assertEquals(1L, FusedMacroRuntimeHelper.localHoleCacheMisses());
+        assertEquals(1L, FusedMacroRuntimeHelper.localHoleCacheHits());
+        assertNotSame(firstTag, hitVal, "Mutable cached value MUST be defensively copied!");
+        TestBrigadierFixture.TestCompoundTag secondTag = (TestBrigadierFixture.TestCompoundTag) hitVal;
+        assertEquals(20, secondTag.entries.get("hp"), "Call #1 mutation MUST NEVER corrupt call #2 cache hit!");
+        assertFalse(secondTag.entries.containsKey("poisoned"), "Call #1 injected key MUST NOT leak into cache!");
+
+        // Immutable String cached in LocalHoleCache returns exact same reference (zero allocation)!
+        NamedRule<TrackedInput, String> immutRule = dict.put(Atom.of("test:immut_str"), st -> {
+            int start = st.input().cursor();
+            while (st.input().canRead() && st.input().peek() != ' ') st.input().skip();
+            String tok = st.input().substring(start, st.input().cursor());
+            return tok.isEmpty() ? null : ("IMM:" + tok);
+        });
+        SpineHoleSpec immutHole = new SpineHoleSpec(
+                0, SpineHoleSpec.HoleKind.PARSED_VALUE,
+                new SpineIr.HoleLeaf(immutRule, tagStart, tagEnd, tagEnd, PosAnchor.EMPTY_VARS),
+                0, "tag", '\0', 0L, 0L, 0.0, 0.0,
+                false, false, false, false,
+                tagStart, tagEnd, spanSpec);
+        com.mcfjit.frontend.packrat.fusion.LocalSpanSpec.LocalHoleCache[] immutCaches =
+                new com.mcfjit.frontend.packrat.fusion.LocalSpanSpec.LocalHoleCache[1];
+        Object imm1 = FusedMacroRuntimeHelper.extractLocalSpanHole(
+                new Object[]{"beta"}, idSlot1, immutHole, src, null, 8, null, safeCopyUnpacker, immutCaches, 0);
+        Object imm2 = FusedMacroRuntimeHelper.extractLocalSpanHole(
+                new Object[]{"beta"}, idSlot1, immutHole, src, null, 8, null, safeCopyUnpacker, immutCaches, 0);
+        assertEquals("IMM:beta", imm1);
+        assertSame(imm1, imm2, "Immutable cached values MUST return by identity with zero allocation!");
+
+        // 2. Direct PARSED_VALUE hole plumbing -> Phase1Emitter stores ValueType.OBJECT + BrigadierToIrLifter.liftHoleAsObjectExpr
+        CommandDispatcher<TestSource> modDisp = new CommandDispatcher<>();
+        ArgumentType<String> opaqueArg = reader -> {
+            int s = reader.getCursor();
+            while (reader.canRead() && reader.peek() != ' ') reader.skip();
+            if (reader.getCursor() == s) {
+                throw CommandSyntaxException.BUILT_IN_EXCEPTIONS.dispatcherExpectedArgumentSeparator().createWithContext(reader);
+            }
+            return "OPAQUE:" + reader.getString().substring(s, reader.getCursor());
+        };
+        modDisp.register(LiteralArgumentBuilder.<TestSource>literal("modcmd")
+                .then(RequiredArgumentBuilder.<TestSource, String>argument("handle", opaqueArg)
+                        .then(RequiredArgumentBuilder.<TestSource, Integer>argument("n", IntegerArgumentType.integer())
+                                .executes(c -> IntegerArgumentType.getInteger(c, "n")))));
+        BrigadierIncrementalMacroEngine<TestSource> modEngine = BrigadierIncrementalMacroEngine.create(
+                modDisp, ArgumentGrammarRegistry.createDefault(), safeCopyUnpacker, PackratEngineConfig.DEFAULT);
+        ExtractedSpine<TestSource> modEx = extractSampleSpine(
+                modEngine, "modcmd $(h) 10", Map.of("h", "@x"), src, 0);
+        assertNotNull(modEx);
+        assertTrue(modEx.guardPlan().supportsZeroStringifyFastPath());
+        assertEquals(1, modEx.guardPlan().holes().size());
+        assertEquals(SpineHoleSpec.HoleKind.PARSED_VALUE, modEx.guardPlan().holes().get(0).kind());
+
+        FusedMacroGuardCompiler.Phase1Emitter p1 = FusedMacroGuardCompiler.preparePhase1Emitter(
+                List.of(LineSpec.identity(modEx.template(), modEx.guardPlan())), safeCopyUnpacker, modEngine.maxRedirectDepth());
+        assertEquals(com.mcfjit.ir.model.ValueType.OBJECT, p1.holeStorageType(0),
+                "PARSED_VALUE hole MUST map to unboxed ValueType.OBJECT register!");
+
+        Expr.MacroArg objHoleExpr = BrigadierToIrLifter.liftHoleAsObjectExpr(modEx.stages().get(0), "handle");
+        assertNotNull(objHoleExpr, "liftHoleAsObjectExpr MUST map PARSED_VALUE hole to Expr.MacroArg(..., OBJECT)!");
+        assertEquals("__hole_0", objHoleExpr.paramName());
+        assertEquals(com.mcfjit.ir.model.ValueType.OBJECT, objHoleExpr.type());
+        assertNull(BrigadierToIrLifter.liftHoleAsObjectExpr(modEx.stages().get(0), "n"),
+                "Static arg 'n' is NOT a dynamic hole");
+
+        // 3. Uniform BrigadierToIrLifter.LiftedArg helper factories & prependTo
+        BrigadierToIrLifter.LiftedArg constArg = BrigadierToIrLifter.LiftedArg.ofConst(42, com.mcfjit.ir.model.ValueType.INT);
+        assertTrue(constArg.isConst());
+        assertTrue(constArg.prefixOps().isEmpty());
+        assertEquals(new Expr.Const(42, com.mcfjit.ir.model.ValueType.INT), constArg.expr());
+
+        BrigadierToIrLifter.LiftedArg holeArg = BrigadierToIrLifter.LiftedArg.ofHole(
+                modEx.guardPlan().holes().get(0), com.mcfjit.ir.model.ValueType.OBJECT);
+        assertFalse(holeArg.isConst());
+        assertEquals(new Expr.MacroArg("__hole_0", com.mcfjit.ir.model.ValueType.OBJECT), holeArg.expr());
+
+        IrOp dummyPrefix = new IrOp.WriteState(
+                new StateLoc.Local(0, com.mcfjit.ir.model.ValueType.INT),
+                new Expr.Const(7, com.mcfjit.ir.model.ValueType.INT), false, 1);
+        BrigadierToIrLifter.LiftedArg withPref = BrigadierToIrLifter.LiftedArg.withPrefix(
+                List.of(dummyPrefix), new Expr.Load(new StateLoc.Local(0, com.mcfjit.ir.model.ValueType.INT), com.mcfjit.ir.model.ValueType.INT));
+        assertFalse(withPref.isConst());
+        List<IrOp> outOps = new ArrayList<>();
+        withPref.prependTo(outOps);
+        assertEquals(List.of(dummyPrefix), outOps);
     }
 }

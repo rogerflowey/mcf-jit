@@ -1,10 +1,13 @@
 package com.mcfjit.fabric12111;
 
 import com.mcfjit.frontend.FrontendOps;
+import com.mcfjit.frontend.VanillaCommandPayload;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
 import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
 import com.mcfjit.frontend.packrat.PackratEngineConfig;
+import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
 import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction;
+import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
 import com.mcfjit.frontend.packrat.macro.ExecutionTier;
 import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.ObjectiveKind;
@@ -17,9 +20,12 @@ import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.builder.RequiredArgumentBuilder;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import com.mojang.brigadier.exceptions.SimpleCommandExceptionType;
 import net.minecraft.SharedConstants;
 import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.execution.ExecutionContext;
+import net.minecraft.util.profiling.InactiveProfiler;
 //? if >=26.4 {
 import net.minecraft.commands.ParseContext;
 import net.minecraft.commands.arguments.ValidationWrapper;
@@ -301,6 +307,12 @@ class PackratTier4FabricIntegrationTest {
         }
         @Override public MinecraftServer getServer() { return srv; }
         @Override public ServerScoreboard getScoreboard() { return sb; }
+        @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() {
+            return net.minecraft.world.flag.FeatureFlags.VANILLA_SET;
+        }
+        @Override public RegistryAccess registryAccess() {
+            return RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
+        }
     }
 
     @Test
@@ -380,6 +392,204 @@ class PackratTier4FabricIntegrationTest {
                     guest, new Object[]{"add", 1, 2},
                     state, level, null, 0.0, 64.0, 0.0, 0f, 0f, 0));
             assertEquals(888, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#base"), ptsObj).value());
+        } finally {
+            ServerJitManager.shutdown(srv);
+        }
+    }
+
+    @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void phase1BlueprintDirectLeafZeroQueueBypassAndTier4PerLineLastResultWriteback() {
+        ScoreStubServer srv = alloc(ScoreStubServer.class);
+        ServerScoreboard sb = new ServerScoreboard(srv) {
+            @Override public void onPlayerRemoved(ScoreHolder holder) {}
+            @Override public void onPlayerScoreRemoved(ScoreHolder holder, Objective obj) {}
+        };
+        Objective ptsObj = sb.addObjective("pts", ObjectiveCriteria.DUMMY,
+                Component.literal("pts"), ObjectiveCriteria.RenderType.INTEGER, false, null);
+        srv.sb = sb;
+
+        ScoreStubLevel level = alloc(ScoreStubLevel.class);
+        level.srv = srv;
+        level.sb = sb;
+
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+        try {
+            AtomicInteger leafCalls = new AtomicInteger();
+            AtomicInteger leafLastArg = new AtomicInteger();
+            SimpleCommandExceptionType failErr = new SimpleCommandExceptionType(Component.literal("neg"));
+
+            CommandDispatcher<Object> dispatcher = buildMc26Dispatcher(new CustomModArg(), new AtomicReference<>());
+            // Register LEAF_SAFE command ("say") returning n * 3 (or throwing CommandSyntaxException for n < 0)
+            dispatcher.register(LiteralArgumentBuilder.<Object>literal("say")
+                    .then(RequiredArgumentBuilder.<Object, Integer>argument("n", IntegerArgumentType.integer())
+                            .executes(ctx -> {
+                                int n = IntegerArgumentType.getInteger(ctx, "n");
+                                if (n < 0) {
+                                    throw failErr.create();
+                                }
+                                leafCalls.incrementAndGet();
+                                leafLastArg.set(n);
+                                return n * 3;
+                            })));
+            // Register `execute if score <target> <obj> matches <range> run <cmd>` for native conditional writeback test
+            var execRoot = dispatcher.register(LiteralArgumentBuilder.<Object>literal("execute"));
+            dispatcher.register(LiteralArgumentBuilder.<Object>literal("execute")
+                    .then(LiteralArgumentBuilder.<Object>literal("run").redirect(dispatcher.getRoot()))
+                    .then(LiteralArgumentBuilder.<Object>literal("if")
+                            .then(LiteralArgumentBuilder.<Object>literal("score")
+                                    .then(RequiredArgumentBuilder.<Object, Object>argument(
+                                                    "target", (ArgumentType<Object>) (ArgumentType<?>) ScoreHolderArgument.scoreHolder())
+                                            .then(RequiredArgumentBuilder.<Object, String>argument("targetObjective", ObjectiveArgument.objective())
+                                                    .then(LiteralArgumentBuilder.<Object>literal("matches")
+                                                            .then(RequiredArgumentBuilder.<Object, Object>argument(
+                                                                            "range", (ArgumentType<Object>) (ArgumentType<?>) RangeArgument.intRange())
+                                                                    .fork(execRoot, ctx -> List.of(ctx.getSource()))
+                                                                    .executes(ctx -> 1))))))));
+
+            Object adminParseSrc = makeParseSource(true);
+            //? if >=26.3 {
+            CommandSourceStack adminCss = new CommandSourceStack(
+                    CommandSource.NULL,
+                    new Vec3(1.0, 64.0, -2.0),
+                    new Vec2(15.0f, 90.0f),
+                    level,
+                    LevelBasedPermissionSet.OWNER,
+                    Component.literal("Admin"),
+                    null
+            );
+            //? } else {
+            //CommandSourceStack adminCss = new CommandSourceStack(
+            //        CommandSource.NULL,
+            //        new Vec3(1.0, 64.0, -2.0),
+            //        new Vec2(15.0f, 90.0f),
+            //        level,
+            //        LevelBasedPermissionSet.OWNER,
+            //        "Admin",
+            //        Component.literal("Admin"),
+            //        srv,
+            //        null
+            //);
+            //? }
+
+            Mc26ArgUnpacker unpacker = Mc26ArgUnpacker.DEFAULT;
+            BrigadierIncrementalMacroEngine<Object> engine = BrigadierIncrementalMacroEngine.create(
+                    dispatcher, McPackratArgumentBindings.createRegistry(), unpacker, PackratEngineConfig.DEFAULT);
+
+            // 1. ParameterizedChainBlueprint direct-leaf (`LEAF_SAFE`) execution with ZERO ExecutionContext queueing!
+            var sayTpl = StringTemplateParser.parse("say $(n)");
+            var sayExp = com.mcfjit.frontend.packrat.macro.TemplateEditBuilder.expandInitial(sayTpl, Map.of("n", "14"));
+            assertNotNull(sayExp);
+            var sayInput = new com.mcfjit.frontend.packrat.brigadier.CommandTrackedInput<>(
+                    sayExp.expandedText(), adminParseSrc, unpacker.permissionCacheKey(adminParseSrc), engine.maxRedirectDepth());
+            var sayMemo = new com.mcfjit.frontend.packrat.core.MemoTable(sayInput.rawLength(), 0, 128);
+            var sayPstate = new com.mcfjit.frontend.packrat.core.IncrementalParseState<>(sayInput, sayMemo, 0, 0, true);
+            assertNotNull(engine.projectedGrammar().grammar().parse(sayPstate));
+            var saySpine = com.mcfjit.frontend.packrat.jit.SpineIrBuilder.build(
+                    engine.projectedGrammar().grammar(), sayPstate.trace(), sayMemo, sayExp);
+            assertNotNull(saySpine);
+            var sayExtracted = com.mcfjit.frontend.packrat.fusion.SpineStageExtractor.extract(
+                    saySpine, sayTpl, sayExp, unpacker, adminParseSrc);
+            assertNotNull(sayExtracted);
+            ParameterizedChainBlueprint<Object> bp =
+                    ParameterizedChainBlueprint.tryCreate(sayExtracted.stages());
+            assertNotNull(bp);
+            assertTrue(bp.isSingleExecuteStage(), "Single-stage `say $(n)` blueprint MUST report isSingleExecuteStage()");
+            assertNotNull(bp.singleStageCommand());
+
+            Object linkedRaw = CommandDispatchRuntimeOps.linkConstPoolEntry(bp);
+            assertInstanceOf(CommandDispatchRuntimeOps.LinkedBlueprintAction.class, linkedRaw);
+            CommandDispatchRuntimeOps.LinkedBlueprintAction lba =
+                    (CommandDispatchRuntimeOps.LinkedBlueprintAction) linkedRaw;
+            assertEquals(CommandDispatchRuntimeOps.LEAF_SAFE, lba.leafMode, "`say` MUST pre-link as LEAF_SAFE");
+            Object linkedPayload = CommandDispatchRuntimeOps.linkConstPoolEntry(
+                    VanillaCommandPayload.forTemplate(bp, "say $(n)"));
+            assertInstanceOf(CommandDispatchRuntimeOps.LinkedBlueprintAction.class, linkedPayload);
+
+            JitExecState state = new JitExecState();
+            state.runtimeHost = mgr;
+            state.baseSource = adminCss;
+            state.remainingQuota = 1000;
+            state.matX = 1.0;
+            state.matY = 64.0;
+            state.matZ = -2.0;
+            state.matYaw = 90.0f;
+            state.matPitch = 15.0f;
+            state.executionContext = null; // NO ExecutionContext mounted!
+
+            long fastBefore = mgr.macroTemplateFastDispatches();
+            CommandDispatchRuntimeOps.invokeTemplateAction(
+                    state, level, linkedRaw, false, new Object[]{14}, List.of("__hole_0"));
+            assertTrue(state.lastSuccess);
+            assertEquals(42, state.lastResult, "Direct-leaf blueprint MUST return exact Vanilla result (14 * 3 = 42)");
+            assertEquals(1, leafCalls.get());
+            assertEquals(14, leafLastArg.get());
+            assertEquals(fastBefore + 1, mgr.macroTemplateFastDispatches());
+            assertEquals(999, state.remainingQuota);
+
+            // Also verify with a mounted ExecutionContext (zero queueing!) & unlinked raw blueprint
+            ExecutionContext<CommandSourceStack> mountedEc = new ExecutionContext<>(100, 100, InactiveProfiler.INSTANCE);
+            state.executionContext = mountedEc;
+            CommandDispatchRuntimeOps.invokeTemplateAction(
+                    state, level, bp, false, new Object[]{7}, List.of("__hole_0"));
+            assertTrue(state.lastSuccess);
+            assertEquals(21, state.lastResult);
+            assertEquals(2, leafCalls.get());
+            assertEquals(fastBefore + 2, mgr.macroTemplateFastDispatches());
+
+            // CommandSyntaxException from direct-leaf sets lastSuccess=false, lastResult=0 cleanly
+            CommandDispatchRuntimeOps.invokeTemplateAction(
+                    state, level, linkedPayload, false, new Object[]{-5}, List.of("__hole_0"));
+            assertFalse(state.lastSuccess);
+            assertEquals(0, state.lastResult);
+
+            // 2. Tier4FusedMacroLine native per-line execution updates JitExecState.lastSuccess & lastResult!
+            BrigadierToIrLifter.LiftOptions liftOpts = new BrigadierToIrLifter.LiftOptions(
+                    Map.of("pts", ObjectiveKind.DUMMY), null, null);
+            Tier4FusedMacroLine<Object> addLine = new Tier4FusedMacroLine<>(
+                    engine, StringTemplateParser.parse("scoreboard players add #p1 pts $(val)"),
+                    List.of("val"), liftOpts, mgr.tier4FusedCompiler());
+            for (int i = 1; i <= 2; i++) {
+                assertTrue(addLine.evaluateAndLearnFallback(adminParseSrc, new Object[]{i}, Map.of("val", i)).succeeded());
+            }
+            assertEquals(1, addLine.stats().compiledZeroStringifyShapes());
+
+            sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#p1"), ptsObj).set(10);
+            state.lastSuccess = false;
+            state.lastResult = -777;
+            assertTrue(addLine.tryExecuteFused(adminParseSrc, new Object[]{32}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertEquals(42, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#p1"), ptsObj).value());
+            assertTrue(state.lastSuccess, "Tier4FusedMacroLine native execution MUST write lastSuccess=true back to JitExecState");
+            assertEquals(42, state.lastResult, "Tier4FusedMacroLine native execution MUST write lastResult=42 back to JitExecState");
+
+            // Native `execute if score #p1 pts matches 42 run scoreboard players set #out pts $(v)` per-line writeback!
+            Tier4FusedMacroLine<Object> condLine = new Tier4FusedMacroLine<>(
+                    engine, StringTemplateParser.parse("execute if score #p1 pts matches 42 run scoreboard players set #out pts $(v)"),
+                    List.of("v"), liftOpts, mgr.tier4FusedCompiler());
+            for (int i = 1; i <= 2; i++) {
+                assertTrue(condLine.evaluateAndLearnFallback(adminParseSrc, new Object[]{i}, Map.of("v", i)).succeeded());
+            }
+            assertEquals(1, condLine.stats().compiledZeroStringifyShapes());
+
+            // Match (#p1 == 42): sets #out = 77 and writes (true, 77) back to JitExecState!
+            sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#p1"), ptsObj).set(42);
+            sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#out"), ptsObj).set(0);
+            state.lastSuccess = false;
+            state.lastResult = -1;
+            assertTrue(condLine.tryExecuteFused(adminParseSrc, new Object[]{77}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertEquals(77, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#out"), ptsObj).value());
+            assertTrue(state.lastSuccess, "Matching native `execute if score ... run` MUST write lastSuccess=true");
+            assertEquals(77, state.lastResult, "Matching native `execute if score ... run` MUST write lastResult=77");
+
+            // Mismatch (#p1 == 999): skips `set #out` and writes (false, 0) back to JitExecState!
+            sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#p1"), ptsObj).set(999);
+            state.lastSuccess = true;
+            state.lastResult = 555;
+            assertTrue(condLine.tryExecuteFused(adminParseSrc, new Object[]{88}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertEquals(77, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#out"), ptsObj).value(),
+                    "Mismatched condition MUST NOT overwrite #out");
+            assertFalse(state.lastSuccess, "Non-matching native `execute if score ... run` MUST write lastSuccess=false");
+            assertEquals(0, state.lastResult, "Non-matching native `execute if score ... run` MUST write lastResult=0");
         } finally {
             ServerJitManager.shutdown(srv);
         }

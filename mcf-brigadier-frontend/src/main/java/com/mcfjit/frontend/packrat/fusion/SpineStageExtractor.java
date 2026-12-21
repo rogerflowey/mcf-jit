@@ -336,8 +336,15 @@ public final class SpineStageExtractor {
                             && eag.spaceCap() instanceof FirstCharSpaceAnalyzer.NeverContainsSpace) {
                         continue;
                     }
-                    guards.add(new SpineGuardSpec.EarlierUsableArgGuard(eag, ba.startAnchor(), ba.argEndAnchor()));
-                    zeroStringifySafe = false;
+                    LocalSpanSpec localSpan = LocalSpanSpec.tryCreate(template, ba.startAnchor(), ba.argEndAnchor());
+                    if (localSpan == null) {
+                        localSpan = LocalSpanSpec.tryCreateGuardWindow(template, ba.startAnchor());
+                    }
+                    guards.add(new SpineGuardSpec.EarlierUsableArgGuard(
+                            eag, ba.startAnchor(), ba.argEndAnchor(), localSpan));
+                    if (localSpan == null) {
+                        zeroStringifySafe = false;
+                    }
                 }
 
                 addPermissionGuard(ba.argNode());
@@ -616,6 +623,7 @@ public final class SpineStageExtractor {
             if (!hole.supportsDirectUnbox()) {
                 zeroStringifySafe = false;
             }
+            currentStage.dynamicHoles.put(argName, hole);
             currentStage.dynamicArgSlots.put(argName, new SpineStageView.DirectHoleSlot(
                     argName, new StringRange(argStart, argEnd), hole.holeIndex()));
             return true;
@@ -1272,8 +1280,24 @@ public final class SpineStageExtractor {
             }
             for (SpineNode ign : wa.ignoredChildren()) {
                 if (!(ign instanceof FrozenConst)) {
-                    guards.add(new SpineGuardSpec.DynamicIgnoredNodeGuard(ign));
-                    zeroStringifySafe = false;
+                    PosAnchor ignStart = startAnchorOf(ign);
+                    PosAnchor ignEnd = endAnchorOf(ign);
+                    LocalSpanSpec localSpan = null;
+                    if (ign instanceof HoleLeaf hl) {
+                        localSpan = LocalSpanSpec.tryCreate(template, ignStart, ignEnd);
+                        if (localSpan != null) {
+                            addEmptyVarsGuard(hl.mustBeEmptyVars());
+                        }
+                    } else if (ign instanceof WrappedActionNode ignWa) {
+                        localSpan = LocalSpanSpec.tryCreate(template, ignStart, ignEnd);
+                        if (localSpan != null) {
+                            addEmptyVarsGuard(ignWa.mustBeEmptyVars());
+                        }
+                    }
+                    guards.add(new SpineGuardSpec.DynamicIgnoredNodeGuard(ign, localSpan));
+                    if (localSpan == null) {
+                        zeroStringifySafe = false;
+                    }
                 }
             }
         }

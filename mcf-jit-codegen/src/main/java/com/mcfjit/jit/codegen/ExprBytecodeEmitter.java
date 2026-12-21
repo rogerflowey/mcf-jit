@@ -344,6 +344,7 @@ public final class ExprBytecodeEmitter {
                 case STRING -> emitExprAsString(c, arg);
                 case ENTITY -> emitExprToType(c, arg, ValueType.ENTITY);
                 case LEVEL -> emitExprAsLevel(c, arg);
+                case OBJECT -> emitExprAsObject(c, arg);
                 case CONST_OBJ -> {
                     Object payload = (arg instanceof Expr.Const con) ? con.value() : arg;
                     if (payload == null) mv.visitInsn(ACONST_NULL);
@@ -354,7 +355,7 @@ public final class ExprBytecodeEmitter {
         }
 
         if (desc.needsMacroContext()) {
-            emitMacroArgsOrNull(c);
+            emitMacroArgsOrNull(c, McfBytecodeCompiler.opDescCallNeedsMacroArray(desc, args));
             emitParamNamesOrEmpty(c);
         }
 
@@ -1025,7 +1026,7 @@ public final class ExprBytecodeEmitter {
             mv.visitVarInsn(DLOAD, c.ySlot());
             mv.visitVarInsn(DLOAD, c.zSlot());
             emitConst(c, c.pool().add(nt.template()), "Ljava/lang/Object;");
-            emitMacroArgsOrNull(c);
+            emitMacroArgsOrNull(c, McfBytecodeCompiler.payloadNeedsMacroArray(nt.template()));
             int pCid = c.paramNamesConstId();
             if (pCid >= 0) {
                 emitConst(c, pCid, "Ljava/lang/Object;");
@@ -1392,7 +1393,7 @@ public final class ExprBytecodeEmitter {
             mv.visitVarInsn(ALOAD, c.levelSlot());
             emitConst(c, c.pool().add(st.ns()), "Ljava/lang/Object;");
             emitConst(c, c.pool().add(st.path()), "Ljava/lang/Object;");
-            emitMacroArgsOrNull(c);
+            emitMacroArgsOrNull(c, McfBytecodeCompiler.payloadNeedsMacroArray(st.path()));
             emitParamNamesOrEmpty(c);
             RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.STORAGE_EXISTS);
         } else if (loc instanceof StateLoc.EntityPath ep) {
@@ -1403,7 +1404,8 @@ public final class ExprBytecodeEmitter {
             mv.visitVarInsn(DLOAD, c.zSlot());
             emitConst(c, c.pool().add(ep.entity()), "Ljava/lang/Object;");
             emitConst(c, c.pool().add(ep.path()), "Ljava/lang/Object;");
-            emitMacroArgsOrNull(c);
+            emitMacroArgsOrNull(c, McfBytecodeCompiler.payloadNeedsMacroArray(ep.entity())
+                    || McfBytecodeCompiler.payloadNeedsMacroArray(ep.path()));
             emitParamNamesOrEmpty(c);
             RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.ENTITY_DATA_EXISTS);
         } else {
@@ -1491,8 +1493,11 @@ public final class ExprBytecodeEmitter {
     }
 
     public static void emitMacroArgsOrNull(EmitTargetContext c) {
-        if (c.macroArgsSlot() >= 0) c.mv().visitVarInsn(ALOAD, c.macroArgsSlot());
-        else c.mv().visitInsn(ACONST_NULL);
+        c.emitLoadMacroArgsOrNull(true);
+    }
+
+    public static void emitMacroArgsOrNull(EmitTargetContext c, boolean needed) {
+        c.emitLoadMacroArgsOrNull(needed);
     }
 
     /**

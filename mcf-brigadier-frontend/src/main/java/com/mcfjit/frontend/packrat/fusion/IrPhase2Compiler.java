@@ -42,4 +42,20 @@ public interface IrPhase2Compiler {
         }
         return FusedMacroGuardCompiler.<S>compileMultiLineInvoker(lines, mh, unpacker, maxRedirectDepth).invoker();
     }
+
+    /**
+     * Same as {@link #compileFused(List, IrFunction, McArgUnpacker, int)}, additionally specifying
+     * whether Phase-2 should capture top-level command results and write {@code lastSuccess} and
+     * {@code lastResult} back to {@code state} at exit ({@code true} for single-line
+     * {@link Tier4FusedMacroLine}, {@code false} for whole-function {@link Tier4FusedMacroFunction}).
+     */
+    default <S> FusedMacroInvoker<S> compileFused(
+            List<FusedMacroGuardCompiler.LineSpec> lines,
+            IrFunction irFunction,
+            McArgUnpacker unpacker,
+            int maxRedirectDepth,
+            boolean writeBackLastResultToState
+    ) {
+        return compileFused(lines, irFunction, unpacker, maxRedirectDepth);
+    }
 }

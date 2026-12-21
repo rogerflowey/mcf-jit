@@ -479,7 +479,7 @@ public final class Tier4FusedMacroLine<S> {
         FusedMacroGuardCompiler.LineSpec lineSpec = new FusedMacroGuardCompiler.LineSpec(
                 template, optimizedPlan, templateVarToCallerSlot);
         FusedMacroInvoker<S> invoker = phase2Compiler.compileFused(
-                List.of(lineSpec), lifted.irFunction(), unpacker, engine.maxRedirectDepth());
+                List.of(lineSpec), lifted.irFunction(), unpacker, engine.maxRedirectDepth(), true);
         if (invoker == null) {
             scope.declinedShapes.put(fp, Boolean.TRUE);
             scope.declinedAttempts++;
