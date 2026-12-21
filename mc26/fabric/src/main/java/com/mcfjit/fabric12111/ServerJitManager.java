@@ -507,8 +507,36 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 this::tier0FallbackInvoke,
                 listener
         );
-        this.runtime.setMacroCallInterceptor((fnId, st, lvl, exec, x, y, z, yaw, pitch, flags, args) ->
-                tryExecuteWholeFunctionTier4(fnId, null, args, st, lvl, exec, x, y, z, yaw, pitch, flags, null));
+        this.runtime.setMacroCallInterceptor(new TieredCallSiteRuntime.MacroCallInterceptor<>() {
+            @Override
+            public boolean supportsHandleCaching() {
+                return true;
+            }
+
+            @Override
+            public Object resolveMacroHandle(ResourceId fnId) {
+                return getOrCreateTier4MacroFunction(fnId);
+            }
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public ExecOutcome tryInvokeMacroWithHandle(
+                    ResourceId fnId, Object cachedHandle, JitExecState st, ServerLevel lvl, Entity exec,
+                    double x, double y, double z, float yaw, float pitch, int flags, Object[] args
+            ) {
+                return tryExecuteWholeFunctionTier4(
+                        fnId, (Tier4FusedMacroFunction<Object>) cachedHandle,
+                        args, st, lvl, exec, x, y, z, yaw, pitch, flags, null);
+            }
+
+            @Override
+            public ExecOutcome tryInvokeMacro(
+                    ResourceId fnId, JitExecState st, ServerLevel lvl, Entity exec,
+                    double x, double y, double z, float yaw, float pitch, int flags, Object[] args
+            ) {
+                return tryExecuteWholeFunctionTier4(fnId, null, args, st, lvl, exec, x, y, z, yaw, pitch, flags, null);
+            }
+        });
         BY_RUNTIME.put(this.runtime, this);
     }
 
@@ -1027,6 +1055,11 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         if (isClosed()) return;
         invalidateObjectiveSnapshotCache();
         this.caches.clearScoreCache();
+        this.runtime.clearMacroInterceptorHandles();
+        ServerGeneration gen = this.activeGeneration;
+        if (gen != null) {
+            gen.dynamicTargets().clear();
+        }
         if (objectiveName == null || objectiveName.isEmpty()) {
             this.caches.clearPredicateCaches();
             this.predicateFastPathProvider.clearCaches();
@@ -1285,8 +1318,13 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         if (parseSource == null) {
             return null;
         }
-        if (fnTier4.tryExecuteFused(
-                parseSource, boundArgs, state, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
+        boolean hit = (permCss != null && permCss == state.cachedEffectivePermSource)
+                ? fnTier4.tryExecuteFusedWithPermKey(
+                        parseSource, state.cachedEffectivePermKey, boundArgs,
+                        state, level, executor, x, y, z, yaw, pitch, ctxFlags)
+                : fnTier4.tryExecuteFused(
+                        parseSource, boundArgs, state, level, executor, x, y, z, yaw, pitch, ctxFlags);
+        if (hit) {
             recordPackratTier4Hit();
             return ExecOutcome.EXECUTED_OK;
         }

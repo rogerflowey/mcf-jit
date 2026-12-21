@@ -780,6 +780,119 @@ public final class FusedMacroRuntimeHelper {
         return s;
     }
 
+    /** Zero-alloc Mode-1 affix extractor for partial resource namespace spans (e.g. {@code ns_$(v):...}). */
+    public static String extractResourceNamespaceSpanUnboxed(
+            Object raw, String prefix, String suffix, McArgUnpacker unpacker
+    ) {
+        if (raw == null) {
+            return null;
+        }
+        String s = unwrapString(raw, unpacker);
+        if (s == null && unwrapNumber(raw, unpacker) != null) {
+            s = stringify(raw, unpacker);
+        }
+        if (s == null) {
+            return null;
+        }
+        if (s.isEmpty() && prefix.isEmpty() && suffix.isEmpty()) {
+            return null;
+        }
+        for (int i = 0, n = s.length(); i < n; i++) {
+            char c = s.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')) {
+                return null;
+            }
+        }
+        return concatAffixes(prefix, s, suffix);
+    }
+
+    /** Zero-alloc Mode-1 affix extractor for partial resource path spans (e.g. {@code util/.../frames/$(frame)}). */
+    public static String extractResourcePathSpanUnboxed(
+            Object raw, String prefix, String suffix, McArgUnpacker unpacker
+    ) {
+        if (raw == null) {
+            return null;
+        }
+        String s = unwrapString(raw, unpacker);
+        if (s == null && unwrapNumber(raw, unpacker) != null) {
+            s = stringify(raw, unpacker);
+        }
+        if (s == null) {
+            return null;
+        }
+        if (s.isEmpty() && prefix.isEmpty() && suffix.isEmpty()) {
+            return null;
+        }
+        for (int i = 0, n = s.length(); i < n; i++) {
+            char c = s.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/')) {
+                return null;
+            }
+        }
+        return concatAffixes(prefix, s, suffix);
+    }
+
+    /** Zero-alloc Mode-1 affix extractor for partial unquoted NBT path keys (e.g. {@code k_$(idx)}). */
+    public static String extractNbtPathKeySpanUnboxed(
+            Object raw, String prefix, String suffix, McArgUnpacker unpacker
+    ) {
+        if (raw == null) {
+            return null;
+        }
+        String s = unwrapString(raw, unpacker);
+        if (s == null && unwrapNumber(raw, unpacker) != null) {
+            s = stringify(raw, unpacker);
+        }
+        if (s == null) {
+            return null;
+        }
+        if (s.isEmpty() && prefix.isEmpty() && suffix.isEmpty()) {
+            return null;
+        }
+        for (int i = 0, n = s.length(); i < n; i++) {
+            if (!com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar.isUnquotedKeyChar(s.charAt(i))) {
+                return null;
+            }
+        }
+        return concatAffixes(prefix, s, suffix);
+    }
+
+    /**
+     * Zero-alloc Mode-1 affix extractor for quoted NBT path keys (e.g. {@code "$(id)"}, {@code "k_$(idx)"}):
+     * rejects quotes ({@code " '}), backslash escapes ({@code \}), and control chars (clean deopt to Packrat/Vanilla).
+     */
+    public static String extractQuotedNbtKeySpanUnboxed(
+            Object raw, String innerPrefix, String innerSuffix, McArgUnpacker unpacker
+    ) {
+        if (raw == null) {
+            return null;
+        }
+        String s = unwrapString(raw, unpacker);
+        if (s == null && unwrapNumber(raw, unpacker) != null) {
+            s = stringify(raw, unpacker);
+        }
+        if (s == null) {
+            return null;
+        }
+        for (int i = 0, n = s.length(); i < n; i++) {
+            char c = s.charAt(i);
+            if (c == '"' || c == '\'' || c == '\\' || c == '\n' || c == '\r' || c == '\0') {
+                return null;
+            }
+        }
+        return concatAffixes(innerPrefix, s, innerSuffix);
+    }
+
+    private static String concatAffixes(String prefix, String mid, String suffix) {
+        if (prefix.isEmpty()) {
+            return suffix.isEmpty() ? mid : mid.concat(suffix);
+        }
+        if (suffix.isEmpty()) {
+            return prefix.concat(mid);
+        }
+        return prefix + mid + suffix;
+    }
+
     /**
      * Zero-allocation 15ns Mode-1 fast path for {@code ENTITY_TARGET_TEXT} holes: directly validates
      * strict 36-char UUIDs (when {@code allowUuid}) and plain 1..16-char {@code [A-Za-z0-9_]} player
@@ -1260,7 +1373,8 @@ public final class FusedMacroRuntimeHelper {
             case FLOAT -> (rawParsed instanceof Float f) ? f : null;
             case BOOL -> (rawParsed instanceof Boolean b) ? b : null;
             case SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
-                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY -> (rawParsed instanceof String s) ? s : null;
+                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY, QUOTED_NBT_PATH_KEY ->
+                    (rawParsed instanceof String s) ? s : null;
             case COORD_AXIS -> {
                 if (!(rawParsed instanceof CoordsPackratGrammar.SingleCoord sc)) yield null;
                 if (sc.relative() != hole.expectedRelative() || sc.local() != hole.expectedLocal()) yield null;
@@ -1437,7 +1551,8 @@ public final class FusedMacroRuntimeHelper {
             case FLOAT -> (rawParsed instanceof Float f) ? f : null;
             case BOOL -> (rawParsed instanceof Boolean b) ? b : null;
             case SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
-                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY -> (rawParsed instanceof String s) ? s : null;
+                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY, QUOTED_NBT_PATH_KEY ->
+                    (rawParsed instanceof String s) ? s : null;
             case COORD_AXIS -> {
                 if (!(rawParsed instanceof CoordsPackratGrammar.SingleCoord sc)) yield null;
                 if (sc.relative() != hole.expectedRelative() || sc.local() != hole.expectedLocal()) yield null;

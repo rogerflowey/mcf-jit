@@ -286,6 +286,15 @@ public final class MockRuntimeOps {
         return resolveEntityRef((EntityRef) entityRefObj, level, exec, x, y, z, macroArgs, (List<String>) paramNamesObj);
     }
 
+    public static MockEntity resolveEntityByName(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            String targetName
+    ) {
+        return resolveMacroSingleEntity(level, exec, x, y, z, targetName);
+    }
+
     public static int checkEntityItems(
             MockWorld level,
             MockEntity exec,
@@ -1333,24 +1342,32 @@ public final class MockRuntimeOps {
             if (macroArgs == null || idx < 0 || idx >= macroArgs.length || macroArgs[idx] == null) return null;
             Object v = macroArgs[idx];
             String targetName = (v instanceof NbtValue nv) ? nv.asString() : String.valueOf(v);
-            if (targetName.startsWith("@")) {
-                try {
-                    SelectorPlan sp = SelectorPlan.parse(targetName);
-                    if (!sp.isSingleEntity()) return null;
-                    List<MockEntity> list = level.selectEntities(sp, exec, x, y, z, false);
-                    return list.size() == 1 ? list.get(0) : null;
-                } catch (IllegalArgumentException ignored) {
-                    return null;
-                }
-            }
-            List<MockEntity> all = level.allEntities();
-            for (int i = 0; i < all.size(); i++) {
-                MockEntity e = all.get(i);
-                if (e.alive() && e.name().equals(targetName)) return e;
-            }
-            return null;
+            return resolveMacroSingleEntity(level, exec, x, y, z, targetName);
         }
         throw new IllegalStateException("Unhandled EntityRef: " + ref);
+    }
+
+    private static MockEntity resolveMacroSingleEntity(
+            MockWorld level, MockEntity exec, double x, double y, double z, String targetName
+    ) {
+        if (targetName == null || targetName.isEmpty()) return null;
+        if ("@s".equals(targetName)) return exec;
+        if (targetName.startsWith("@")) {
+            try {
+                SelectorPlan sp = SelectorPlan.parse(targetName);
+                if (!sp.isSingleEntity()) return null;
+                List<MockEntity> list = level.selectEntities(sp, exec, x, y, z, false);
+                return list.size() == 1 ? list.get(0) : null;
+            } catch (IllegalArgumentException ignored) {
+                return null;
+            }
+        }
+        List<MockEntity> all = level.allEntities();
+        for (int i = 0; i < all.size(); i++) {
+            MockEntity e = all.get(i);
+            if (e.alive() && e.name().equals(targetName)) return e;
+        }
+        return null;
     }
 
     private static List<MockEntity> resolveEntities(

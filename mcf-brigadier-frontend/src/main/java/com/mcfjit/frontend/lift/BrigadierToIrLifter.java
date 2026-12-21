@@ -803,6 +803,21 @@ public final class BrigadierToIrLifter {
                     };
                     yield new ExecuteClauseResult(w, nextNonPlayer);
                 }
+                SpineHoleSpec entHole = singleEntityDirectMacroHole(st, nodes.get(nIdx + 1));
+                if (entHole != null) {
+                    String holeName = canonicalHoleName(entHole.syntheticParamName(), ctx);
+                    recordParamType(ctx, entHole.syntheticParamName(), MacroParamSchema.MacroParamType.STRING);
+                    int eLocal = localSeq.getAndIncrement();
+                    Expr targetStr = new Expr.MacroArg(holeName, ValueType.STRING);
+                    Expr entLoad = new Expr.Load(new StateLoc.Local(eLocal, ValueType.ENTITY), ValueType.ENTITY);
+                    FrameWrapper w = body -> {
+                        IrOp resolve = new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY_NAME, List.of(targetStr), eLocal, line);
+                        Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL, entLoad, ValueType.BOOL);
+                        Region wrapped = wrapCtxWrites(List.of(StateLoc.CTX_EXECUTOR), List.of(entLoad), body, line);
+                        return Region.of(resolve, new IrOp.If(notNull, wrapped, Region.EMPTY, false, line));
+                    };
+                    yield new ExecuteClauseResult(w, false);
+                }
                 yield null;
             }
             case "at" -> {
@@ -810,6 +825,32 @@ public final class BrigadierToIrLifter {
                 SelectorPlan sel = unpackStaticSelector(st, nodes.get(nIdx + 1), ctx);
                 if (sel != null) {
                     FrameWrapper w = buildAtWrapper(sel, line);
+                    yield new ExecuteClauseResult(w, curSelfNonPlayer);
+                }
+                SpineHoleSpec entHole = singleEntityDirectMacroHole(st, nodes.get(nIdx + 1));
+                if (entHole != null) {
+                    String holeName = canonicalHoleName(entHole.syntheticParamName(), ctx);
+                    recordParamType(ctx, entHole.syntheticParamName(), MacroParamSchema.MacroParamType.STRING);
+                    int eLocal = localSeq.getAndIncrement();
+                    EntityRef eRef = new EntityRef.EntityLocal(eLocal, false);
+                    Expr targetStr = new Expr.MacroArg(holeName, ValueType.STRING);
+                    Expr entLoad = new Expr.Load(new StateLoc.Local(eLocal, ValueType.ENTITY), ValueType.ENTITY);
+                    Expr entLvl = new Expr.Query(OpRegistry.ENTITY_LEVEL, List.of(entLoad));
+                    FrameWrapper w = body -> {
+                        Region guarded = wrapCtxWrites(
+                                List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z, StateLoc.CTX_YAW, StateLoc.CTX_PITCH, StateLoc.CTX_DIM),
+                                List.of(
+                                        new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_X), ValueType.DOUBLE),
+                                        new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Y), ValueType.DOUBLE),
+                                        new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Z), ValueType.DOUBLE),
+                                        new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_YAW), ValueType.FLOAT),
+                                        new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_PITCH), ValueType.FLOAT),
+                                        entLvl
+                                ), body, line);
+                        IrOp resolve = new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY_NAME, List.of(targetStr), eLocal, line);
+                        Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL, entLoad, ValueType.BOOL);
+                        return Region.of(resolve, new IrOp.If(notNull, guarded, Region.EMPTY, false, line));
+                    };
                     yield new ExecuteClauseResult(w, curSelfNonPlayer);
                 }
                 yield null;
@@ -838,8 +879,32 @@ public final class BrigadierToIrLifter {
             case "positioned" -> {
                 if (nodes.size() == nIdx + 3 && isLiteral(nodes.get(nIdx + 1), "as")) {
                     SelectorPlan sel = unpackStaticSelector(st, nodes.get(nIdx + 2), ctx);
-                    if (sel == null) yield null;
-                    yield new ExecuteClauseResult(buildPositionedAsWrapper(sel, line), curSelfNonPlayer);
+                    if (sel != null) {
+                        yield new ExecuteClauseResult(buildPositionedAsWrapper(sel, line), curSelfNonPlayer);
+                    }
+                    SpineHoleSpec entHole = singleEntityDirectMacroHole(st, nodes.get(nIdx + 2));
+                    if (entHole != null) {
+                        String holeName = canonicalHoleName(entHole.syntheticParamName(), ctx);
+                        recordParamType(ctx, entHole.syntheticParamName(), MacroParamSchema.MacroParamType.STRING);
+                        int eLocal = localSeq.getAndIncrement();
+                        EntityRef eRef = new EntityRef.EntityLocal(eLocal, false);
+                        Expr targetStr = new Expr.MacroArg(holeName, ValueType.STRING);
+                        Expr entLoad = new Expr.Load(new StateLoc.Local(eLocal, ValueType.ENTITY), ValueType.ENTITY);
+                        FrameWrapper w = body -> {
+                            Region guarded = wrapCtxWrites(
+                                    List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z),
+                                    List.of(
+                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_X), ValueType.DOUBLE),
+                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Y), ValueType.DOUBLE),
+                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Z), ValueType.DOUBLE)
+                                    ), body, line);
+                            IrOp resolve = new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY_NAME, List.of(targetStr), eLocal, line);
+                            Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL, entLoad, ValueType.BOOL);
+                            return Region.of(resolve, new IrOp.If(notNull, guarded, Region.EMPTY, false, line));
+                        };
+                        yield new ExecuteClauseResult(w, curSelfNonPlayer);
+                    }
+                    yield null;
                 }
                 if (nodes.size() == nIdx + 3 && isLiteral(nodes.get(nIdx + 1), "over")) {
                     int hmOrd = unpackHeightmap(st, nodes.get(nIdx + 2), ctx);
@@ -870,8 +935,31 @@ public final class BrigadierToIrLifter {
             case "rotated" -> {
                 if (nodes.size() == nIdx + 3 && isLiteral(nodes.get(nIdx + 1), "as")) {
                     SelectorPlan sel = unpackStaticSelector(st, nodes.get(nIdx + 2), ctx);
-                    if (sel == null) yield null;
-                    yield new ExecuteClauseResult(buildRotatedAsWrapper(sel, line), curSelfNonPlayer);
+                    if (sel != null) {
+                        yield new ExecuteClauseResult(buildRotatedAsWrapper(sel, line), curSelfNonPlayer);
+                    }
+                    SpineHoleSpec entHole = singleEntityDirectMacroHole(st, nodes.get(nIdx + 2));
+                    if (entHole != null) {
+                        String holeName = canonicalHoleName(entHole.syntheticParamName(), ctx);
+                        recordParamType(ctx, entHole.syntheticParamName(), MacroParamSchema.MacroParamType.STRING);
+                        int eLocal = localSeq.getAndIncrement();
+                        EntityRef eRef = new EntityRef.EntityLocal(eLocal, false);
+                        Expr targetStr = new Expr.MacroArg(holeName, ValueType.STRING);
+                        Expr entLoad = new Expr.Load(new StateLoc.Local(eLocal, ValueType.ENTITY), ValueType.ENTITY);
+                        FrameWrapper w = body -> {
+                            Region guarded = wrapCtxWrites(
+                                    List.of(StateLoc.CTX_YAW, StateLoc.CTX_PITCH),
+                                    List.of(
+                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_YAW), ValueType.FLOAT),
+                                            new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_PITCH), ValueType.FLOAT)
+                                    ), body, line);
+                            IrOp resolve = new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY_NAME, List.of(targetStr), eLocal, line);
+                            Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL, entLoad, ValueType.BOOL);
+                            return Region.of(resolve, new IrOp.If(notNull, guarded, Region.EMPTY, false, line));
+                        };
+                        yield new ExecuteClauseResult(w, curSelfNonPlayer);
+                    }
+                    yield null;
                 }
                 if (nodes.size() == nIdx + 2) {
                     RotExpr rot = liftRotArg(st, nodes.get(nIdx + 1), ctx);
@@ -1159,13 +1247,25 @@ public final class BrigadierToIrLifter {
                                 List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(rawPred)));
                         triStateInt = true;
                     } else {
-                        String macroVar = pureMacroVarName(st, blkNode);
-                        if (macroVar == null) return null;
-                        recordParamType(ctx, macroVar, MacroParamSchema.MacroParamType.STRING);
-                        cond = new Expr.Query(OpRegistry.BLOCK_MATCHES_DYNAMIC,
-                                List.of(xyz[0], xyz[1], xyz[2], new Expr.MacroArg(macroVar, ValueType.STRING)));
-                        if (negated) {
-                            loadedGuard = new Expr.Query(OpRegistry.POS_LOADED_IN_BOUNDS, List.of(xyz[0], xyz[1], xyz[2]));
+                        SpineHoleSpec blkHole = dynamicHoleOf(st, blkNode);
+                        if (blkHole != null
+                                && blkHole.kind() == SpineHoleSpec.HoleKind.PARSED_VALUE
+                                && blkNode.getNode() instanceof ArgumentCommandNode<S, ?> blkArg
+                                && ctx.unpacker().isBlockPredicateArgumentType(blkArg.getType())) {
+                            String holeName = canonicalHoleName(blkHole.syntheticParamName(), ctx);
+                            recordParamType(ctx, blkHole.syntheticParamName(), blkHole.toMacroParamType());
+                            cond = new Expr.Query(OpRegistry.BLOCK_PREDICATE_EVAL,
+                                    List.of(xyz[0], xyz[1], xyz[2], new Expr.MacroArg(holeName, ValueType.OBJECT)));
+                            triStateInt = true;
+                        } else {
+                            String macroVar = pureMacroVarName(st, blkNode);
+                            if (macroVar == null) return null;
+                            recordParamType(ctx, macroVar, MacroParamSchema.MacroParamType.STRING);
+                            cond = new Expr.Query(OpRegistry.BLOCK_MATCHES_DYNAMIC,
+                                    List.of(xyz[0], xyz[1], xyz[2], new Expr.MacroArg(macroVar, ValueType.STRING)));
+                            if (negated) {
+                                loadedGuard = new Expr.Query(OpRegistry.POS_LOADED_IN_BOUNDS, List.of(xyz[0], xyz[1], xyz[2]));
+                            }
                         }
                     }
                 }
@@ -1411,14 +1511,14 @@ public final class BrigadierToIrLifter {
             case "storage" -> {
                 if (nodes.size() != sIdx + 6) return null;
                 ResourceId staticNs = unpackStaticResourceId(st, nodes.get(sIdx + 2), ctx);
-                CompiledPath staticPath = liftNbtPathArg(st, nodes.get(sIdx + 3), ctx);
+                CompiledPath targetPath = liftMutableNbtPathArg(st, nodes.get(sIdx + 3), ctx);
                 String typeLit = literalAt(nodes, sIdx + 4);
                 Double staticSc = unpackStaticDouble(st, nodes.get(sIdx + 5));
-                if (staticNs == null || staticPath == null || typeLit == null || staticSc == null) return null;
+                if (staticNs == null || targetPath == null || typeLit == null || staticSc == null) return null;
                 numType = parseNumericType(typeLit);
                 if (numType == null) return null;
                 scale = staticSc;
-                sink = new StateLoc.Storage(staticNs, staticPath);
+                sink = new StateLoc.Storage(staticNs, targetPath);
             }
             case "entity" -> {
                 if (nodes.size() != sIdx + 6) return null;
@@ -1901,9 +2001,9 @@ public final class BrigadierToIrLifter {
             }
             case "remove" -> {
                 if (nodes.size() != 5) yield null;
-                CompiledPath staticPath = liftNbtPathArg(st, nodes.get(4), ctx);
-                if (staticNs == null || staticPath == null) yield null;
-                yield List.of(storageOp(staticNs, staticPath, StorageOpKind.REMOVE, NbtValueExpr.NONE, Expr.Const.ofDouble(1.0), line));
+                CompiledPath targetPath = liftMutableNbtPathArg(st, nodes.get(4), ctx);
+                if (staticNs == null || targetPath == null) yield null;
+                yield List.of(storageOp(staticNs, targetPath, StorageOpKind.REMOVE, NbtValueExpr.NONE, Expr.Const.ofDouble(1.0), line));
             }
             case "merge" -> {
                 if (nodes.size() != 5 || staticNs == null) yield null;
@@ -1913,9 +2013,9 @@ public final class BrigadierToIrLifter {
             }
             case "modify" -> {
                 if (nodes.size() < 7 || staticNs == null) yield null;
-                CompiledPath staticPath = liftNbtPathArg(st, nodes.get(4), ctx);
+                CompiledPath targetPath = liftMutableNbtPathArg(st, nodes.get(4), ctx);
                 ModifySpec mod = liftModifySpec(st, 5, ctx);
-                if (staticPath == null || mod == null) yield null;
+                if (targetPath == null || mod == null) yield null;
                 Expr scaleOrIdx;
                 if (mod.kind() == StorageOpKind.INSERT) {
                     scaleOrIdx = (mod.insertIdx() instanceof Expr.Const c)
@@ -1924,7 +2024,7 @@ public final class BrigadierToIrLifter {
                 } else {
                     scaleOrIdx = Expr.Const.ofDouble(1.0);
                 }
-                yield List.of(storageOp(staticNs, staticPath, mod.kind(), mod.source(), scaleOrIdx, line));
+                yield List.of(storageOp(staticNs, targetPath, mod.kind(), mod.source(), scaleOrIdx, line));
             }
             default -> null;
         };
@@ -1978,10 +2078,10 @@ public final class BrigadierToIrLifter {
             }
             case "remove" -> {
                 if (nodes.size() != 5) yield null;
-                CompiledPath staticPath = liftNbtPathArg(st, nodes.get(4), ctx);
-                if (staticPath == null) yield null;
+                CompiledPath targetPath = liftMutableNbtPathArg(st, nodes.get(4), ctx);
+                if (targetPath == null) yield null;
                 yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_REMOVE,
-                        List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(staticPath)), -1, line));
+                        List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(targetPath)), -1, line));
             }
             case "merge" -> {
                 if (nodes.size() != 5) yield null;
@@ -1997,17 +2097,17 @@ public final class BrigadierToIrLifter {
             case "modify" -> {
                 if (nodes.size() < 7) yield null;
                 ModifySpec mod = liftModifySpec(st, 5, ctx);
-                CompiledPath staticPath = liftNbtPathArg(st, nodes.get(4), ctx);
-                if (mod == null || staticPath == null) yield null;
+                CompiledPath targetPath = liftMutableNbtPathArg(st, nodes.get(4), ctx);
+                if (mod == null || targetPath == null) yield null;
                 // `data modify entity <target> {} merge value <compound>` === `data merge entity`!
-                if (!staticPath.hasDynamicSegments() && "{}".equals(staticPath.rawPath()) && mod.kind() == StorageOpKind.MERGE) {
+                if (!targetPath.hasDynamicSegments() && "{}".equals(targetPath.rawPath()) && mod.kind() == StorageOpKind.MERGE) {
                     List<IrOp> directWrites = liftEntityMergeCompound(ref, mod.source(), ctx, line, insideCaptureResult);
                     if (directWrites != null && !directWrites.isEmpty()) yield directWrites;
                 }
                 // Direct EntityFieldId fast-path for `set` (enables LoopFusionPass + EntityBatchingPass zero-NBT writes!)
-                if (!staticPath.hasDynamicSegments()) {
-                    EntityFieldId field = EntityFieldId.fromNbtPath(staticPath.rawPath());
-                    if (mod.kind() == StorageOpKind.SET && isDirectWritableEntityField(staticPath.rawPath(), field)) {
+                if (!targetPath.hasDynamicSegments()) {
+                    EntityFieldId field = EntityFieldId.fromNbtPath(targetPath.rawPath());
+                    if (mod.kind() == StorageOpKind.SET && isDirectWritableEntityField(targetPath.rawPath(), field)) {
                         Expr valExpr = liftDirectEntityFieldSource(field, mod.source(), ctx);
                         if (valExpr != null) {
                             yield List.of(
@@ -2018,7 +2118,7 @@ public final class BrigadierToIrLifter {
                     }
                 }
                 yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_MODIFY,
-                        List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(staticPath),
+                        List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(targetPath),
                                 Expr.Const.ofInt(mod.kind().ordinal()), mod.insertIdx(),
                                 Expr.Const.ofObj(mod.source())), -1, line));
             }
@@ -2110,7 +2210,10 @@ public final class BrigadierToIrLifter {
                 inner.add(new IrOp.Intrinsic(OpRegistry.ENTITY_LOCAL_SYNC,
                         List.of(new Expr.Load(new StateLoc.Local(eLocal, ValueType.ENTITY), ValueType.ENTITY)), -1, line));
             }
-            IrOp resolve = new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY, List.of(Expr.Const.ofObj(ref)), eLocal, line);
+            IrOp resolve = (ref instanceof EntityRef.MacroEntity me)
+                    ? new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY_NAME,
+                            List.of(new Expr.MacroArg(canonicalHoleName(me.paramName(), ctx), ValueType.STRING)), eLocal, line)
+                    : new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY, List.of(Expr.Const.ofObj(ref)), eLocal, line);
             Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL,
                     new Expr.Load(new StateLoc.Local(eLocal, ValueType.ENTITY), ValueType.ENTITY), ValueType.BOOL);
             return List.of(resolve, new IrOp.If(notNull, new Region(inner), Region.EMPTY, false, line));
@@ -2327,7 +2430,7 @@ public final class BrigadierToIrLifter {
         if (afterTarget < nodes.size()) {
             CompiledPath maybePath = "block".equals(kind)
                     ? unpackStaticNbtPath(st, nodes.get(afterTarget), ctx)
-                    : liftNbtPathArg(st, nodes.get(afterTarget), ctx);
+                    : liftMutableNbtPathArg(st, nodes.get(afterTarget), ctx);
             if (maybePath != null) {
                 path = maybePath;
                 nextIdx = afterTarget + 1;
@@ -2412,7 +2515,7 @@ public final class BrigadierToIrLifter {
                 if (nodes.size() == 6) {
                     path = "block".equals(srcKind)
                             ? unpackStaticNbtPath(st, nodes.get(5), ctx)
-                            : liftNbtPathArg(st, nodes.get(5), ctx);
+                            : liftMutableNbtPathArg(st, nodes.get(5), ctx);
                     if (path == null) return null;
                 }
                 if ("storage".equals(srcKind)) {
@@ -3224,8 +3327,103 @@ public final class BrigadierToIrLifter {
         return null;
     }
 
+    private static <S> SpineHoleSpec singleEntityDirectMacroHole(StageView<S> st, ParsedCommandNode<S> pn) {
+        SpineHoleSpec hole = dynamicHoleOf(st, pn);
+        if (hole != null
+                && hole.kind() == SpineHoleSpec.HoleKind.ENTITY_TARGET_TEXT
+                && hole.directFastPath()
+                && hole.staticPrefixChar() == '\0') {
+            return hole;
+        }
+        return null;
+    }
+
     private <S> CompiledPath liftNbtPathArg(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
         return unpackStaticNbtPath(st, pn, ctx);
+    }
+
+    /**
+     * Lifts a static OR partially-dynamic NBT path (via {@link SpineStageView.DynamicNbtPathSlot})
+     * into a {@link CompiledPath} carrying {@link CompiledPath.PathSegment.DynamicFieldKey} /
+     * {@link CompiledPath.PathSegment.DynamicIndex} for mutating storage/entity ops and data sources.
+     */
+    private <S> CompiledPath liftMutableNbtPathArg(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
+        CompiledPath staticPath = unpackStaticNbtPath(st, pn, ctx);
+        if (staticPath != null) {
+            return staticPath;
+        }
+        String argName = argNameOf(pn);
+        if (argName == null) {
+            return null;
+        }
+        SpineStageView.DynamicNbtPathSlot slot = st.dynamicNbtPath(argName);
+        if (slot == null || slot.segments().isEmpty()) {
+            return null;
+        }
+        List<CompiledPath.PathSegment> out = new ArrayList<>(slot.segments().size() + 1);
+        StringBuilder rawSb = new StringBuilder();
+        List<SpineStageView.DynamicNbtPathSlot.SegmentExpr> segs = slot.segments();
+        for (int i = 0; i < segs.size(); i++) {
+            SpineStageView.DynamicNbtPathSlot.SegmentExpr seg = segs.get(i);
+            if (seg instanceof SpineStageView.DynamicNbtPathSlot.StaticSeg ss) {
+                switch (ss.segment()) {
+                    case NbtPathPackratGrammar.PathSegment.RootFilter rf -> {
+                        out.add(new CompiledPath.PathSegment.FilteredCompound(rf.filter().entries()));
+                        rf.filter().appendSnbt(rawSb);
+                    }
+                    case NbtPathPackratGrammar.PathSegment.FieldKey fk -> {
+                        if (i > 0) rawSb.append('.');
+                        NbtPathPackratGrammar.appendFormattedKey(rawSb, fk.key(), fk.quoted());
+                        out.add(new CompiledPath.PathSegment.FieldKey(fk.key()));
+                    }
+                    case NbtPathPackratGrammar.PathSegment.MatchObject mo -> {
+                        if (i > 0) rawSb.append('.');
+                        NbtPathPackratGrammar.appendFormattedKey(rawSb, mo.key(), mo.quoted());
+                        mo.filter().appendSnbt(rawSb);
+                        out.add(new CompiledPath.PathSegment.FieldKey(mo.key()));
+                        out.add(new CompiledPath.PathSegment.FilteredCompound(mo.filter().entries()));
+                    }
+                    case NbtPathPackratGrammar.PathSegment.IndexedElement ie -> {
+                        rawSb.append('[').append(ie.index()).append(']');
+                        out.add(new CompiledPath.PathSegment.Index(ie.index()));
+                    }
+                    case NbtPathPackratGrammar.PathSegment.AllElements ignored -> {
+                        rawSb.append("[]");
+                        out.add(new CompiledPath.PathSegment.AllElements());
+                    }
+                    case NbtPathPackratGrammar.PathSegment.MatchElement me -> {
+                        rawSb.append('[');
+                        me.filter().appendSnbt(rawSb);
+                        rawSb.append(']');
+                        out.add(new CompiledPath.PathSegment.FilteredList(me.filter().entries()));
+                    }
+                }
+            } else if (seg instanceof SpineStageView.DynamicNbtPathSlot.DynamicFieldKeySeg fk
+                    && fk.keyExpr() instanceof Expr.MacroArg ma) {
+                if (fk.quoted() && !fk.directUnboxedQuoted()) {
+                    return null;
+                }
+                String holeName = canonicalHoleName(ma.paramName(), ctx);
+                recordParamType(ctx, ma.paramName(), MacroParamSchema.MacroParamType.STRING);
+                if (i > 0) rawSb.append('.');
+                if (fk.quoted()) {
+                    rawSb.append("\"$(").append(holeName).append(")\"");
+                } else {
+                    rawSb.append("$(").append(holeName).append(')');
+                }
+                out.add(new CompiledPath.PathSegment.DynamicFieldKey(
+                        List.of("", ""), List.of(holeName), fk.quoted()));
+            } else if (seg instanceof SpineStageView.DynamicNbtPathSlot.DynamicIndexSeg idx
+                    && idx.indexExpr() instanceof Expr.MacroArg ma) {
+                String holeName = canonicalHoleName(ma.paramName(), ctx);
+                recordParamType(ctx, ma.paramName(), MacroParamSchema.MacroParamType.INT);
+                rawSb.append("[$(").append(holeName).append(")]");
+                out.add(new CompiledPath.PathSegment.DynamicIndex(holeName));
+            } else {
+                return null;
+            }
+        }
+        return out.isEmpty() ? null : new CompiledPath(out, rawSb.toString());
     }
 
     private <S> Object liftStorageTargetArg(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {

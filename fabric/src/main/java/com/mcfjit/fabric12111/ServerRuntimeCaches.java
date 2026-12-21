@@ -27,6 +27,9 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.level.ServerLevel;
+//? if >=1.21.11 {
+import net.minecraft.server.permissions.PermissionSet;
+//? }
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.entity.Entity;
@@ -98,6 +101,22 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<ResourceId, Optional<Tier4FusedMacroFunction<CommandSourceStack>>> packratTier4Functions = new BoundedReadCache<>(256);
     final BoundedReadCache<VanillaCommandPayload, CommandDispatchRuntimeOps.LinkedVanillaAction> actionMetaCache = new BoundedReadCache<>(2048);
 
+    // Cached function-compilation CommandSourceStack matching server.properties function-permission-level
+    //? if >=1.21.11 {
+    record CachedFnComp(
+            @Nullable CommandSourceStack loopSender,
+            @Nullable PermissionSet fnPerms,
+            @Nullable CommandSourceStack compileSource
+    ) {}
+    //? } else {
+    //record CachedFnComp(
+    //        @Nullable CommandSourceStack loopSender,
+    //        int fnLevel,
+    //        @Nullable CommandSourceStack compileSource
+    //) {}
+    //? }
+    volatile CachedFnComp cachedFnComp;
+
     // Reload-scoped Universal Incremental Packrat + ASM Spine engine
     private volatile BrigadierIncrementalMacroEngine<CommandSourceStack> packratEngine;
     private volatile CommandDispatcher<CommandSourceStack> packratEngineDispatcher;
@@ -167,12 +186,18 @@ final class ServerRuntimeCaches {
         return fastScoreThread != null || fastScoreCache != null;
     }
 
-    static ServerRuntimeCaches forServer(@Nullable MinecraftServer server) {
+    @Nullable
+    static ServerRuntimeCaches forServerOrNull(@Nullable MinecraftServer server) {
         if (server != null) {
             ServerJitManager mgr = ServerJitManager.get(server);
             if (mgr != null) return mgr.caches();
         }
-        return HEADLESS_FALLBACK;
+        return null;
+    }
+
+    static ServerRuntimeCaches forServer(@Nullable MinecraftServer server) {
+        ServerRuntimeCaches caches = forServerOrNull(server);
+        return caches != null ? caches : HEADLESS_FALLBACK;
     }
 
     @Nullable
@@ -262,6 +287,7 @@ final class ServerRuntimeCaches {
         macroCommands.clear();
         packratTier4Lines.clear();
         packratTier4Functions.clear();
+        cachedFnComp = null;
         synchronized (packratEngineLock) {
             packratEngine = null;
             packratEngineDispatcher = null;

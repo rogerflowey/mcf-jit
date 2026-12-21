@@ -107,6 +107,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.HolderSet;
+import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.*;
 import net.minecraft.network.chat.Component;
@@ -120,6 +121,7 @@ import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.server.permissions.PermissionSetSupplier;
 import net.minecraft.server.permissions.PermissionSetUnion;
 import net.minecraft.tags.TagKey;
+import net.minecraft.world.inventory.SlotRange;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
@@ -127,6 +129,7 @@ import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.scores.ScoreAccess;
+import net.minecraft.world.scores.criteria.ObjectiveCriteria;
 import org.jetbrains.annotations.Nullable;
 
 import java.lang.reflect.Field;
@@ -819,6 +822,11 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
     }
 
     @Override
+    public boolean isBlockPredicateArgumentType(ArgumentType<?> type) {
+        return type != null && unwrapArgumentType(type) instanceof BlockPredicateArgument;
+    }
+
+    @Override
     public String unpackSlotRange(Object argValue, String rawSlice) {
         if (rawSlice == null || rawSlice.isEmpty()) return null;
         //? if >=26.4 {
@@ -1226,7 +1234,16 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
                 || parsed instanceof ScoreHolderArgument.Result
                 || parsed instanceof GameProfileArgument.Result
                 || parsed instanceof BlockInput
+                || parsed instanceof BlockPredicateArgument.Result
                 || parsed instanceof ItemInput
+                || parsed instanceof ItemPredicateArgument.Result
+                || parsed instanceof ResourceOrTagArgument.Result<?>
+                //? if <26.4 {
+                //|| parsed instanceof ResourceOrTagKeyArgument.Result<?>
+                //? }
+                || parsed instanceof ParticleOptions
+                || parsed instanceof SlotRange
+                || parsed instanceof ObjectiveCriteria
                 || parsed instanceof Component
                 || parsed instanceof OperationArgument.Operation
                 || parsed instanceof MessageArgument.Message) {

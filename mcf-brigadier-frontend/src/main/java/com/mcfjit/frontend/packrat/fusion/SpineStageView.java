@@ -206,8 +206,9 @@ public final class SpineStageView<S> {
             public StaticSeg { Objects.requireNonNull(segment, "segment"); }
         }
 
-        public record DynamicFieldKeySeg(Expr keyExpr, boolean quoted) implements SegmentExpr {
+        public record DynamicFieldKeySeg(Expr keyExpr, boolean quoted, boolean directUnboxedQuoted) implements SegmentExpr {
             public DynamicFieldKeySeg { Objects.requireNonNull(keyExpr, "keyExpr"); }
+            public DynamicFieldKeySeg(Expr keyExpr, boolean quoted) { this(keyExpr, quoted, false); }
         }
 
         public record DynamicIndexSeg(Expr indexExpr) implements SegmentExpr {

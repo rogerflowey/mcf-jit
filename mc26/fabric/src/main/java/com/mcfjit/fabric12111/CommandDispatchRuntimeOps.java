@@ -702,15 +702,28 @@ public final class CommandDispatchRuntimeOps {
         try {
             var fns = server.getFunctions();
             CommandSourceStack base = fns != null ? fns.getGameLoopSender() : null;
+            ServerRuntimeCaches caches = ServerRuntimeCaches.forServerOrNull(server);
             PermissionSet fnPerms = null;
             try {
                 fnPerms = server.getFunctionCompilationPermissions();
             } catch (RuntimeException ignored) {
             }
-            if (base != null) {
-                return fnPerms != null ? base.withPermission(fnPerms) : base;
+            if (caches != null) {
+                ServerRuntimeCaches.CachedFnComp cached = caches.cachedFnComp;
+                if (cached != null
+                        && cached.loopSender() == base
+                        && Objects.equals(cached.fnPerms(), fnPerms)) {
+                    return cached.compileSource();
+                }
             }
-            return null;
+            CommandSourceStack compiled = null;
+            if (base != null) {
+                compiled = fnPerms != null ? base.withPermission(fnPerms) : base;
+            }
+            if (caches != null) {
+                caches.cachedFnComp = new ServerRuntimeCaches.CachedFnComp(base, fnPerms, compiled);
+            }
+            return compiled;
         } catch (RuntimeException ignored) {
             return null;
         }
@@ -730,14 +743,33 @@ public final class CommandDispatchRuntimeOps {
         CommandSourceStack fnComp = createFunctionCompileSource(server);
         CommandSourceStack base = (state != null && state.baseSource instanceof CommandSourceStack b)
                 ? b : fallbackBase;
-        if (base == null) return fnComp;
-        if (fnComp == null) return base;
-        int baseLvl = approximatePermLevel(base);
-        if (baseLvl >= 2) {
-            return fnComp;
+        if (state != null
+                && state.cachedFnCompRef == fnComp
+                && state.cachedPermBaseRef == base
+                && state.cachedEffectivePermSource instanceof CommandSourceStack cachedEff) {
+            return cachedEff;
         }
-        int fnLvl = approximatePermLevel(fnComp);
-        return fnLvl < baseLvl ? fnComp : base;
+        CommandSourceStack eff;
+        if (base == null) {
+            eff = fnComp;
+        } else if (fnComp == null) {
+            eff = base;
+        } else {
+            int baseLvl = approximatePermLevel(base);
+            if (baseLvl >= 2) {
+                eff = fnComp;
+            } else {
+                int fnLvl = approximatePermLevel(fnComp);
+                eff = fnLvl < baseLvl ? fnComp : base;
+            }
+        }
+        if (state != null) {
+            state.cachedFnCompRef = fnComp;
+            state.cachedPermBaseRef = base;
+            state.cachedEffectivePermSource = eff;
+            state.cachedEffectivePermKey = (eff != null) ? Mc26ArgUnpacker.DEFAULT.permissionCacheKey(eff) : null;
+        }
+        return eff;
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})

@@ -24,9 +24,14 @@ import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.exceptions.SimpleCommandExceptionType;
 import net.minecraft.SharedConstants;
+import net.minecraft.commands.CommandBuildContext;
 import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
+import net.minecraft.commands.arguments.blocks.BlockPredicateArgument;
+import net.minecraft.commands.arguments.item.ItemPredicateArgument;
+import net.minecraft.commands.arguments.ResourceOrTagArgument;
+import net.minecraft.commands.arguments.ResourceOrTagKeyArgument;
 import net.minecraft.commands.execution.ExecutionContext;
 //? if >=1.21.2 {
 import net.minecraft.util.profiling.Profiler;
@@ -1649,5 +1654,631 @@ class PackratTier4FabricIntegrationTest {
         String statsReport = McfJitCommand.formatStatsReport(mgr, mgr.topCompiledSlots(15));
         assertTrue(statsReport.startsWith("[mcf-jit stats]"), statsReport);
         assertTrue(statsReport.contains(tier4Line), statsReport);
+    }
+
+    private static final class RealPackPolishStubLevel extends FabricAuditFixesRegressionTest.UnloadedGuardServerLevel {
+        List<net.minecraft.world.entity.Entity> stubEntities = List.of();
+        boolean loaded = true;
+        net.minecraft.world.level.block.state.BlockState blockState =
+                net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+
+        @Override
+        public boolean hasChunk(int chunkX, int chunkZ) {
+            return loaded;
+        }
+
+        @Override
+        public boolean isLoaded(net.minecraft.core.BlockPos pos) {
+            return loaded;
+        }
+
+        @Override
+        public net.minecraft.world.level.block.state.BlockState getBlockState(net.minecraft.core.BlockPos pos) {
+            return blockState;
+        }
+
+        @Override
+        public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(net.minecraft.core.BlockPos pos) {
+            return null;
+        }
+
+        @Override
+        public net.minecraft.world.entity.Entity getEntity(java.util.UUID uuid) {
+            if (stubEntities != null && uuid != null) {
+                for (net.minecraft.world.entity.Entity e : stubEntities) {
+                    if (uuid.equals(e.getUUID())) {
+                        return e;
+                    }
+                }
+            }
+            return null;
+        }
+
+        @Override
+        public Iterable<net.minecraft.world.entity.Entity> getAllEntities() {
+            return stubEntities != null ? stubEntities : List.of();
+        }
+    }
+
+    private static final class DynamicPermStubServer extends DedicatedServer {
+        net.minecraft.server.ServerFunctionManager stubFnMgr;
+        //? if >=1.21.11 {
+        net.minecraft.server.permissions.PermissionSet fnPerms =
+                net.minecraft.server.permissions.LevelBasedPermissionSet.GAMEMASTER;
+        //? } else {
+        //int fnLevel = 2;
+        //? }
+
+        DynamicPermStubServer() {
+            //? if >=1.21.11 {
+            super(null, null, null, null, null, null, null);
+            //? } else {
+            //super(null, null, null, null, null, null, null, null);
+            //? }
+        }
+
+        @Override
+        public net.minecraft.server.ServerFunctionManager getFunctions() {
+            return stubFnMgr;
+        }
+
+        //? if >=1.21.11 {
+        @Override
+        public net.minecraft.server.permissions.PermissionSet getFunctionCompilationPermissions() {
+            return fnPerms;
+        }
+        //? } else {
+        //@Override
+        //public int getFunctionCompilationLevel() {
+        //    return fnLevel;
+        //}
+        //? }
+    }
+
+    private static final class StubFnManagerForPerm extends net.minecraft.server.ServerFunctionManager {
+        CommandSourceStack loopSender;
+
+        StubFnManagerForPerm() {
+            super(null, null);
+        }
+
+        @Override
+        public CommandSourceStack getGameLoopSender() {
+            return loopSender;
+        }
+    }
+
+    private static boolean containsOp(com.mcfjit.ir.model.Region region, com.mcfjit.ir.model.OpDesc op) {
+        if (region == null) return false;
+        for (com.mcfjit.ir.model.IrOp ir : region.ops()) {
+            if (ir instanceof com.mcfjit.ir.model.IrOp.Intrinsic intr && intr.desc() == op) {
+                return true;
+            }
+            if (ir instanceof com.mcfjit.ir.model.IrOp.If iff) {
+                if (exprContainsOp(iff.cond(), op) || containsOp(iff.thenBody(), op) || containsOp(iff.elseBody(), op)) {
+                    return true;
+                }
+            } else if (ir instanceof com.mcfjit.ir.model.IrOp.ForEachEntity fe) {
+                if (containsOp(fe.body(), op)) return true;
+            } else if (ir instanceof com.mcfjit.ir.model.IrOp.CaptureResult cr) {
+                if (containsOp(cr.body(), op)) return true;
+            } else if (ir instanceof com.mcfjit.ir.model.IrOp.Return ret) {
+                if (containsOp(ret.runBody(), op)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean exprContainsOp(com.mcfjit.ir.model.Expr expr, com.mcfjit.ir.model.OpDesc op) {
+        if (expr == null) return false;
+        if (expr instanceof com.mcfjit.ir.model.Expr.Query q) {
+            if (q.desc() == op) return true;
+            for (com.mcfjit.ir.model.Expr a : q.args()) {
+                if (exprContainsOp(a, op)) return true;
+            }
+        } else if (expr instanceof com.mcfjit.ir.model.Expr.Unary u) {
+            return exprContainsOp(u.operand(), op);
+        } else if (expr instanceof com.mcfjit.ir.model.Expr.Binary b) {
+            return exprContainsOp(b.lhs(), op) || exprContainsOp(b.rhs(), op);
+        }
+        return false;
+    }
+
+    private static int countObjectArrayAllocs(byte[] bytecode) {
+        AtomicInteger count = new AtomicInteger();
+        new org.objectweb.asm.ClassReader(bytecode).accept(new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9) {
+            @Override
+            public org.objectweb.asm.MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9) {
+                    @Override
+                    public void visitTypeInsn(int opcode, String type) {
+                        if (opcode == org.objectweb.asm.Opcodes.ANEWARRAY && "java/lang/Object".equals(type)) {
+                            count.incrementAndGet();
+                        }
+                    }
+                };
+            }
+        }, 0);
+        return count.get();
+    }
+
+    private static com.mcfjit.frontend.packrat.fusion.SpineStageExtractor.ExtractedSpine<CommandSourceStack> extractRealLine(
+            BrigadierIncrementalMacroEngine<CommandSourceStack> engine,
+            Mc121ArgUnpacker unpacker,
+            CommandSourceStack src,
+            String template,
+            Map<String, Object> sampleArgs
+    ) {
+        var tpl = StringTemplateParser.parse(template);
+        Map<String, String> strArgs = new HashMap<>();
+        for (var e : sampleArgs.entrySet()) {
+            strArgs.put(e.getKey(), String.valueOf(e.getValue()));
+        }
+        var exp = com.mcfjit.frontend.packrat.macro.TemplateEditBuilder.expandInitial(tpl, strArgs);
+        assertNotNull(exp, "expandInitial failed for: " + template);
+        var input = new com.mcfjit.frontend.packrat.brigadier.CommandTrackedInput<>(
+                exp.expandedText(), src, unpacker.permissionCacheKey(src), engine.maxRedirectDepth());
+        var memo = new com.mcfjit.frontend.packrat.core.MemoTable(input.rawLength(), 0, 256);
+        var pstate = new com.mcfjit.frontend.packrat.core.IncrementalParseState<>(input, memo, 0, 0, true);
+        assertNotNull(engine.projectedGrammar().grammar().parse(pstate), "Packrat parse failed for: " + exp.expandedText());
+        var spinePlan = com.mcfjit.frontend.packrat.jit.SpineIrBuilder.build(
+                engine.projectedGrammar().grammar(), pstate.trace(), memo, exp);
+        assertNotNull(spinePlan, "SpineIrBuilder failed for: " + template);
+        var extracted = com.mcfjit.frontend.packrat.fusion.SpineStageExtractor.extract(
+                spinePlan, tpl, exp, unpacker, src);
+        assertNotNull(extracted, "SpineStageExtractor failed for: " + template);
+        return extracted;
+    }
+
+    @Test
+    void realPackFinalPolishBookshelfStellarityShingekiAndMicrobench() throws Exception {
+        MinecraftServer srv = newStubServer();
+        Phase3CommandStorage storage = alloc(Phase3CommandStorage.class);
+        storage.map = new HashMap<>();
+        setField(srv, MinecraftServer.class, "commandStorage", storage);
+
+        ServerScoreboard sb = new ServerScoreboard(srv) {
+            @Override public void onPlayerRemoved(ScoreHolder holder) {}
+            @Override public void onPlayerScoreRemoved(ScoreHolder holder, Objective obj) {}
+        };
+        Objective ajI = sb.addObjective("aj.i", ObjectiveCriteria.DUMMY, Component.literal("aj.i"),
+                ObjectiveCriteria.RenderType.INTEGER, false, null);
+        Objective hitObj = sb.addObjective("hits", ObjectiveCriteria.DUMMY, Component.literal("hits"),
+                ObjectiveCriteria.RenderType.INTEGER, false, null);
+        setField(srv, MinecraftServer.class, "scoreboard", sb);
+
+        RealPackPolishStubLevel level = alloc(RealPackPolishStubLevel.class);
+        level.stubServer = srv;
+        level.stubScoreboard = sb;
+        level.loaded = true;
+        level.blockState = net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+        setField(level, ServerLevel.class, "server", srv);
+        //? if <1.21.2 {
+        //setField(level, net.minecraft.world.level.Level.class, "profiler",
+        //        (java.util.function.Supplier<?>) () -> net.minecraft.util.profiling.InactiveProfiler.INSTANCE);
+        //? }
+        setField(srv, MinecraftServer.class, "levels", Map.of(net.minecraft.world.level.Level.OVERWORLD, level));
+
+        // Real Vanilla Brigadier command tree with BlockPredicateArgument, ExecuteCommand, DataCommands, ScoreboardCommand, FunctionCommand!
+        CommandDispatcher<CommandSourceStack> dispatcher = new CommandDispatcher<>();
+        CommandBuildContext buildCtx = Commands.createValidationContext(
+                net.minecraft.data.registries.VanillaRegistries.createLookup());
+        net.minecraft.server.commands.ScoreboardCommand.register(dispatcher, buildCtx);
+        net.minecraft.server.commands.data.DataCommands.register(dispatcher);
+        net.minecraft.server.commands.ExecuteCommand.register(dispatcher, buildCtx);
+        net.minecraft.server.commands.FunctionCommand.register(dispatcher);
+        attachDispatcherToServer(srv, dispatcher);
+
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+        CommandSourceStack admin = makeSource(level, srv, true);
+        Mc121ArgUnpacker unpacker = new Mc121ArgUnpacker();
+        BrigadierIncrementalMacroEngine<CommandSourceStack> engine = BrigadierIncrementalMacroEngine.create(
+                dispatcher, McPackratArgumentBindings.createRegistry(), unpacker, PackratEngineConfig.DEFAULT);
+        BrigadierToIrLifter.LiftOptions liftOpts = new BrigadierToIrLifter.LiftOptions(
+                Map.of("aj.i", com.mcfjit.ir.model.ObjectiveKind.DUMMY,
+                        "hits", com.mcfjit.ir.model.ObjectiveKind.DUMMY),
+                null, null);
+
+        // Register real Vanilla target functions for Bookshelf, Stellarity frames, and Shingeki locator
+        Map<net.minecraft.resources.Identifier, CommandFunction<CommandSourceStack>> fnMap = new HashMap<>();
+        var bsCheckId = McIds.fromNamespaceAndPath("bs.raycast", "check/block/any");
+        List<String> bsCheckSrc = List.of("scoreboard players add #raycast hits 1");
+        FunctionSourceCapture.record(bsCheckId, bsCheckSrc);
+        fnMap.put(bsCheckId, CommandFunction.fromLines(bsCheckId, dispatcher, admin, bsCheckSrc));
+        for (int f = 0; f < 12; f++) {
+            var fid = McIds.fromNamespaceAndPath("stellarity",
+                    "util/animated_java/eol/animations/eol_flying/zzz/frames/" + f);
+            List<String> fSrc = List.of("scoreboard players set #frame hits " + (100 + f));
+            FunctionSourceCapture.record(fid, fSrc);
+            fnMap.put(fid, CommandFunction.fromLines(fid, dispatcher, admin, fSrc));
+        }
+        var locatorCalleeId = McIds.fromNamespaceAndPath("animated_java",
+                "attack/root/on_tick/select_locator_consume/as_locator_consume");
+        List<String> locCalleeSrc = List.of("scoreboard players add @s hits 1");
+        FunctionSourceCapture.record(locatorCalleeId, locCalleeSrc);
+        fnMap.put(locatorCalleeId, CommandFunction.fromLines(locatorCalleeId, dispatcher, admin, locCalleeSrc));
+
+        ServerFunctionLibrary fakeLib = alloc(ServerFunctionLibrary.class);
+        setField(fakeLib, ServerFunctionLibrary.class, "functions", fnMap);
+        setField(fakeLib, ServerFunctionLibrary.class, "tags", Map.of());
+        net.minecraft.server.ServerFunctionManager stubFnMgr = new net.minecraft.server.ServerFunctionManager(srv, fakeLib) {
+            @Override public CommandSourceStack getGameLoopSender() { return admin; }
+        };
+        setField(srv, MinecraftServer.class, "functionManager", stubFnMgr);
+        mgr.onReload(fakeLib);
+
+        // Seed storage for Bookshelf & Stellarity
+        storage.set(McIds.fromNamespaceAndPath("bs", "data"),
+                NbtRuntimeOps.parseCompoundTag("{raycast:{step:1}}"));
+        storage.set(McIds.fromNamespaceAndPath("animated_java", "temp"),
+                NbtRuntimeOps.parseCompoundTag("{entry:{data:{uuids_by_name:{b0:\"x\"}}}}"));
+
+        // --- Fix 2: Complete immutable allowlist in Mc121ArgUnpacker.safeCachedArgValue ---
+        BlockPredicateArgument.Result blkPred = BlockPredicateArgument.blockPredicate(buildCtx)
+                .parse(new StringReader("minecraft:stone"));
+        assertSame(blkPred, unpacker.safeCachedArgValue(blkPred),
+                "BlockPredicateArgument.Result MUST be allowlisted in safeCachedArgValue!");
+        ItemPredicateArgument.Result itemPred = ItemPredicateArgument.itemPredicate(buildCtx)
+                .parse(new StringReader("minecraft:stone"));
+        assertSame(itemPred, unpacker.safeCachedArgValue(itemPred),
+                "ItemPredicateArgument.Result MUST be allowlisted!");
+        ResourceOrTagArgument.Result<?> resOrTag = ResourceOrTagArgument.resourceOrTag(buildCtx,
+                net.minecraft.core.registries.Registries.BIOME).parse(new StringReader("minecraft:plains"));
+        assertSame(resOrTag, unpacker.safeCachedArgValue(resOrTag),
+                "ResourceOrTagArgument.Result MUST be allowlisted!");
+        ResourceOrTagKeyArgument.Result<?> resOrTagKey = ResourceOrTagKeyArgument.resourceOrTagKey(
+                net.minecraft.core.registries.Registries.BIOME).parse(new StringReader("minecraft:plains"));
+        assertSame(resOrTagKey, unpacker.safeCachedArgValue(resOrTagKey),
+                "ResourceOrTagKeyArgument.Result MUST be allowlisted!");
+        assertSame(net.minecraft.core.particles.ParticleTypes.FLAME,
+                unpacker.safeCachedArgValue(net.minecraft.core.particles.ParticleTypes.FLAME),
+                "ParticleOptions MUST be allowlisted!");
+        net.minecraft.world.inventory.SlotRange slotRange = net.minecraft.world.inventory.SlotRanges.nameToIds("weapon.mainhand");
+        assertNotNull(slotRange);
+        assertSame(slotRange, unpacker.safeCachedArgValue(slotRange), "SlotRange MUST be allowlisted!");
+        assertSame(ObjectiveCriteria.DUMMY, unpacker.safeCachedArgValue(ObjectiveCriteria.DUMMY),
+                "ObjectiveCriteria MUST be allowlisted!");
+        assertNull(unpacker.safeCachedArgValue(new ArrayList<>(List.of("mod_mutable"))),
+                "Unknown mutable modded types MUST still fail closed (return null)!");
+
+        JitExecState state = new JitExecState();
+        state.runtimeHost = mgr;
+        state.baseSource = admin;
+        state.remainingQuota = 50_000;
+
+        // --- Fix 3 + Fix 2: Bookshelf `bs.raycast:recurse/1/next` (`execute unless block ~ ~ ~ $(ignored_blocks)`) ---
+        String bsLine = "execute unless block ~ ~ ~ $(ignored_blocks) run function bs.raycast:check/block/any with storage bs:data raycast";
+        var bsExtracted = extractRealLine(engine, unpacker, admin, bsLine, Map.of("ignored_blocks", "minecraft:stone"));
+        var bsLifted = new BrigadierToIrLifter().liftExtractedSpine(
+                ResourceId.of("bs.raycast", "recurse_1_next"), bsExtracted, 1, unpacker, liftOpts);
+        assertNotNull(bsLifted);
+        assertTrue(bsLifted.fullyNative(), "Bookshelf `execute unless block ~ ~ ~ $(ignored_blocks)` MUST lift 100% natively (0 LinkedBlueprintAction)!");
+        assertTrue(containsOp(bsLifted.irFunction().body(), com.mcfjit.ir.model.OpRegistry.BLOCK_PREDICATE_EVAL),
+                "Must emit OpRegistry.BLOCK_PREDICATE_EVAL!");
+        assertFalse(containsOp(bsLifted.irFunction().body(), com.mcfjit.ir.model.OpRegistry.TEMPLATE_ACTION_CMD),
+                "Must NOT emit TEMPLATE_ACTION_CMD / LinkedBlueprintAction!");
+
+        Tier4FusedMacroFunction<CommandSourceStack> bsFn = new Tier4FusedMacroFunction<>(
+                ResourceId.of("bs.raycast", "recurse_1_next"), engine,
+                List.of(new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(StringTemplateParser.parse(bsLine), bsLine, 1)),
+                List.of("ignored_blocks"), liftOpts, mgr.tier4FusedCompiler());
+        assertTrue(bsFn.observeAndLearnFromRawArgs(admin, new Object[]{"minecraft:stone"}));
+        assertTrue(bsFn.observeAndLearnFromRawArgs(admin, new Object[]{"minecraft:stone"}));
+        assertEquals(1, bsFn.stats().compiledZeroStringifyShapes());
+
+        FusedMacroRuntimeHelper.resetLocalHoleCacheStats();
+        sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#raycast"), hitObj).set(0);
+        // 1) Block is AIR, ignored_blocks is minecraft:stone -> unless matches -> runs check/block/any 10 times!
+        level.loaded = true;
+        level.blockState = net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+        for (int i = 0; i < 10; i++) {
+            assertTrue(bsFn.tryExecuteFused(admin, new Object[]{"minecraft:stone"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+        }
+        assertEquals(10, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#raycast"), hitObj).value());
+        assertEquals(1L, FusedMacroRuntimeHelper.localHoleCacheMisses(),
+                "BlockPredicateArgument.Result MUST incur exactly 1 LocalHoleCache miss across 10 calls!");
+        assertEquals(9L, FusedMacroRuntimeHelper.localHoleCacheHits(),
+                "BlockPredicateArgument.Result MUST hit LocalHoleCache 9/10 times!");
+
+        // 2) Block is STONE -> unless fails -> does NOT run callee
+        level.blockState = net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();
+        assertTrue(bsFn.tryExecuteFused(admin, new Object[]{"minecraft:stone"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+        assertEquals(10, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#raycast"), hitObj).value(),
+                "Matching ignored block MUST suppress `unless block`!");
+
+        // 3) Unloaded chunk tri-state semantics -> `unless block` MUST ALSO skip (not run callee)!
+        level.loaded = false;
+        assertTrue(bsFn.tryExecuteFused(admin, new Object[]{"minecraft:stone"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+        assertEquals(10, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#raycast"), hitObj).value(),
+                "Unloaded chunk tri-state (-1) MUST fail `unless block` matching Vanilla!");
+        level.loaded = true;
+
+        // --- Fix 4a: Stellarity `apply_frame` partial RESOURCE_ID (`...frames/$(frame)`) -> 0 LocalHoleCache misses! ---
+        String applyFrameLine = "function stellarity:util/animated_java/eol/animations/eol_flying/zzz/frames/$(frame) with storage animated_java:temp entry.data.uuids_by_name";
+        var afExtracted = extractRealLine(engine, unpacker, admin, applyFrameLine, Map.of("frame", 0));
+        assertEquals(1, afExtracted.guardPlan().holes().size());
+        assertTrue(afExtracted.guardPlan().holes().get(0).usesDirectAffixUnbox(),
+                "Partial RESOURCE_PATH `...frames/$(frame)` MUST use zero-alloc direct affix unbox!");
+        assertFalse(afExtracted.guardPlan().holes().get(0).needsLocalCacheSlot(),
+                "Partial RESOURCE_PATH `...frames/$(frame)` MUST NOT use LocalHoleCache!");
+        var afLifted = new BrigadierToIrLifter().liftExtractedSpine(
+                ResourceId.of("stellarity", "apply_frame"), afExtracted, 1, unpacker, liftOpts);
+        assertNotNull(afLifted);
+        assertTrue(afLifted.fullyNative(), "`apply_frame` MUST lift 100% natively (0 LinkedBlueprintAction)!");
+
+        Tier4FusedMacroFunction<CommandSourceStack> afFn = new Tier4FusedMacroFunction<>(
+                ResourceId.of("stellarity", "apply_frame"), engine,
+                List.of(new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(StringTemplateParser.parse(applyFrameLine), applyFrameLine, 1)),
+                List.of("frame"), liftOpts, mgr.tier4FusedCompiler());
+        assertTrue(afFn.observeAndLearnFromRawArgs(admin, new Object[]{0}));
+        assertTrue(afFn.observeAndLearnFromRawArgs(admin, new Object[]{1}));
+        assertEquals(1, afFn.stats().compiledZeroStringifyShapes());
+
+        FusedMacroRuntimeHelper.resetLocalHoleCacheStats();
+        for (int f = 0; f < 12; f++) {
+            assertTrue(afFn.tryExecuteFused(admin, new Object[]{f}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertEquals(100 + f, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#frame"), hitObj).value());
+        }
+        assertEquals(0L, FusedMacroRuntimeHelper.localHoleCacheMisses(),
+                "Changing frames 0..11 MUST incur ZERO LocalHoleCache misses!");
+        assertEquals(0L, FusedMacroRuntimeHelper.localHoleCacheHits(),
+                "Direct affix unbox MUST bypass LocalHoleCache completely!");
+        // Injection / invalid resource path chars cleanly deopt!
+        assertFalse(afFn.tryExecuteFused(admin, new Object[]{"0 run say pwned"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+        assertFalse(afFn.tryExecuteFused(admin, new Object[]{"UPPER"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+        assertFalse(afFn.tryExecuteFused(admin, new Object[]{"bad:colon"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+
+        // --- Fix 4b: Shingeki `select_locator_consume` (`as $(uuid) positioned ^$(px) ^$(py) ^$(pz) rotated ~$(ry) ~$(rx)`) ---
+        net.minecraft.world.entity.Marker locatorMarker = alloc(net.minecraft.world.entity.Marker.class);
+        java.util.UUID locUuid = new java.util.UUID(0x1111L, 0x2222L);
+        setField(locatorMarker, net.minecraft.world.entity.Entity.class, "id", 777);
+        setField(locatorMarker, net.minecraft.world.entity.Entity.class, "uuid", locUuid);
+        setField(locatorMarker, net.minecraft.world.entity.Entity.class, "stringUUID", locUuid.toString());
+        setField(locatorMarker, net.minecraft.world.entity.Entity.class, "type", net.minecraft.world.entity.EntityType.MARKER);
+        setField(locatorMarker, net.minecraft.world.entity.Entity.class, "level", level);
+        setField(locatorMarker, net.minecraft.world.entity.Entity.class, "position", new Vec3(5.0, 70.0, -3.0));
+        level.stubEntities = List.of(locatorMarker);
+
+        String locLine = "execute as $(uuid) positioned ^$(px) ^$(py) ^$(pz) rotated ~$(ry) ~$(rx) run function animated_java:attack/root/on_tick/select_locator_consume/as_locator_consume";
+        Map<String, Object> locSample = Map.of("uuid", locUuid.toString(), "px", 0.5, "py", 1.0, "pz", -0.25, "ry", 15.0, "rx", -5.0);
+        var locExtracted = extractRealLine(engine, unpacker, admin, locLine, locSample);
+        var locLifted = new BrigadierToIrLifter().liftExtractedSpine(
+                ResourceId.of("animated_java", "select_locator_consume"), locExtracted, 1, unpacker, liftOpts);
+        assertNotNull(locLifted);
+        assertTrue(locLifted.fullyNative(), "Shingeki `select_locator_consume` MUST lift 100% natively (0 LinkedBlueprintAction)!");
+        assertTrue(containsOp(locLifted.irFunction().body(), com.mcfjit.ir.model.OpRegistry.RESOLVE_ENTITY_NAME),
+                "Dynamic `execute as $(uuid)` MUST emit unboxed OpRegistry.RESOLVE_ENTITY_NAME!");
+        assertFalse(containsOp(locLifted.irFunction().body(), com.mcfjit.ir.model.OpRegistry.TEMPLATE_ACTION_CMD),
+                "Must NOT emit TEMPLATE_ACTION_CMD / LinkedBlueprintAction!");
+        var locSpec = com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.LineSpec.identity(
+                StringTemplateParser.parse(locLine), locLifted.optimizeGuardPlan(locExtracted.guardPlan()));
+        var locArt = mgr.compileTier4SingleClassArtifact(List.of(locSpec), locLifted.irFunction(), unpacker, engine.maxRedirectDepth());
+        assertNotNull(locArt);
+        assertTrue(locArt.unboxedHoles());
+        assertEquals(0, countObjectArrayAllocs(locArt.bytecode()),
+                "`select_locator_consume` single-class HiddenClass MUST have ZERO Object[] ($boxMacroArgs) allocations!");
+
+        Tier4FusedMacroFunction<CommandSourceStack> locFn = new Tier4FusedMacroFunction<>(
+                ResourceId.of("animated_java", "select_locator_consume"), engine,
+                List.of(new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(StringTemplateParser.parse(locLine), locLine, 1)),
+                List.of("uuid", "px", "py", "pz", "ry", "rx"), liftOpts, mgr.tier4FusedCompiler());
+        Object[] locArgs = new Object[]{locUuid.toString(), 0.5, 1.0, -0.25, 15.0, -5.0};
+        assertTrue(locFn.observeAndLearnFromRawArgs(admin, locArgs));
+        assertTrue(locFn.observeAndLearnFromRawArgs(admin, locArgs));
+        FusedMacroRuntimeHelper.resetLocalHoleCacheStats();
+        sb.getOrCreatePlayerScore(locatorMarker, hitObj).set(0);
+        assertTrue(locFn.tryExecuteFused(admin, locArgs, state, level, null, 0, 64, 0, 0f, 0f, 0));
+        assertEquals(1, sb.getPlayerScoreInfo(locatorMarker, hitObj).value(),
+                "`execute as $(uuid) ... run function` MUST resolve locatorMarker and run callee as it!");
+        // Missing UUID -> clean no-op (stays on Tier-4 fast path, does NOT increment score)
+        Object[] missingArgs = new Object[]{new java.util.UUID(0x9999L, 0x8888L).toString(), 0.5, 1.0, -0.25, 15.0, -5.0};
+        assertTrue(locFn.tryExecuteFused(admin, missingArgs, state, level, null, 0, 64, 0, 0f, 0f, 0));
+        assertEquals(1, sb.getPlayerScoreInfo(locatorMarker, hitObj).value());
+        assertEquals(0L, FusedMacroRuntimeHelper.localHoleCacheMisses(),
+                "UUID target in `execute as $(uuid)` MUST incur ZERO LocalHoleCache misses!");
+        // Multi-entity selector `@e` MUST cleanly deopt out of single-entity directFastPath!
+        Object[] multiSelArgs = new Object[]{"@e", 0.5, 1.0, -0.25, 15.0, -5.0};
+        assertFalse(locFn.tryExecuteFused(admin, multiSelArgs, state, level, null, 0, 64, 0, 0f, 0f, 0),
+                "Multi-entity selector `@e` MUST cleanly deopt out of single-entity `RESOLVE_ENTITY_NAME` fast path!");
+
+        // --- Fix 4b-2: Stellarity/Shingeki `frames/0..1` (`$data merge entity $(bone) {transformation:[...], ...}`) -> 0 $boxMacroArgs! ---
+        String boneLine0 = "data merge entity $(bone0) {transformation:[1.0f,0.0f,0.0f,0.0f,0.0f,1.0f,0.0f,0.0f,0.0f,0.0f,1.0f,0.0f,0.0f,0.0f,0.0f,1.0f],start_interpolation:0,interpolation_duration:1}";
+        var boneExtracted = extractRealLine(engine, unpacker, admin, boneLine0, Map.of("bone0", locUuid.toString()));
+        var boneLifted = new BrigadierToIrLifter().liftExtractedSpine(
+                ResourceId.of("stellarity", "frames_0"), boneExtracted, 1, unpacker, liftOpts);
+        assertNotNull(boneLifted);
+        assertTrue(boneLifted.fullyNative(), "AJ bone `$data merge entity $(bone0) {transformation:[...]}` MUST lift 100% natively!");
+        assertTrue(containsOp(boneLifted.irFunction().body(), com.mcfjit.ir.model.OpRegistry.RESOLVE_ENTITY_NAME),
+                "Bone merge MUST emit unboxed OpRegistry.RESOLVE_ENTITY_NAME!");
+        assertFalse(containsOp(boneLifted.irFunction().body(), com.mcfjit.ir.model.OpRegistry.RESOLVE_ENTITY),
+                "Bone merge MUST NOT emit boxed OpRegistry.RESOLVE_ENTITY!");
+        var boneSpec = com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.LineSpec.identity(
+                StringTemplateParser.parse(boneLine0), boneLifted.optimizeGuardPlan(boneExtracted.guardPlan()));
+        var boneArt = mgr.compileTier4SingleClassArtifact(List.of(boneSpec), boneLifted.irFunction(), unpacker, engine.maxRedirectDepth());
+        assertNotNull(boneArt);
+        assertTrue(boneArt.unboxedHoles());
+        assertEquals(0, countObjectArrayAllocs(boneArt.bytecode()),
+                "AJ `$data merge entity $(bone)` HiddenClass MUST have ZERO Object[] ($boxMacroArgs) allocations!");
+
+        // --- Fix 4c: Stellarity `data_manager/zzz/1` (`"$(id)"`) & Microbench (`"k_$(idx)"`) -> 0 LocalHoleCache misses, 0 LinkedBlueprintAction! ---
+        String dmLine = "execute if score #success aj.i matches 0 run data remove storage animated_java:data \"$(id)\"";
+        var dmExtracted = extractRealLine(engine, unpacker, admin, dmLine, Map.of("id", "ent_0"));
+        assertEquals(1, dmExtracted.guardPlan().holes().size());
+        assertEquals(com.mcfjit.frontend.packrat.fusion.SpineHoleSpec.HoleKind.QUOTED_NBT_PATH_KEY,
+                dmExtracted.guardPlan().holes().get(0).kind());
+        assertTrue(dmExtracted.guardPlan().holes().get(0).usesDirectAffixUnbox());
+        assertFalse(dmExtracted.guardPlan().holes().get(0).needsLocalCacheSlot());
+        var dmLifted = new BrigadierToIrLifter().liftExtractedSpine(
+                ResourceId.of("stellarity", "data_manager_1"), dmExtracted, 1, unpacker, liftOpts);
+        assertNotNull(dmLifted);
+        assertTrue(dmLifted.fullyNative(), "Stellarity `data remove storage ... \"$(id)\"` MUST lift 100% natively!");
+
+        String mbLine = "data modify storage mcfbench:st \"k_$(idx)\" set value $(val)";
+        var mbExtracted = extractRealLine(engine, unpacker, admin, mbLine, Map.of("idx", 0, "val", 42));
+        assertTrue(mbExtracted.guardPlan().holes().get(0).usesDirectAffixUnbox());
+        assertFalse(mbExtracted.guardPlan().holes().get(0).needsLocalCacheSlot());
+        var mbLifted = new BrigadierToIrLifter().liftExtractedSpine(
+                ResourceId.of("mcfbench", "write_key"), mbExtracted, 1, unpacker, liftOpts);
+        assertNotNull(mbLifted);
+        assertTrue(mbLifted.fullyNative(), "Microbench `data modify storage mcfbench:st \"k_$(idx)\" set value $(val)` MUST lift 100% natively!");
+
+        Tier4FusedMacroFunction<CommandSourceStack> mbFn = new Tier4FusedMacroFunction<>(
+                ResourceId.of("mcfbench", "write_key"), engine,
+                List.of(new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(StringTemplateParser.parse(mbLine), mbLine, 1)),
+                List.of("idx", "val"), liftOpts, mgr.tier4FusedCompiler());
+        assertTrue(mbFn.observeAndLearnFromRawArgs(admin, new Object[]{0, 10}));
+        assertTrue(mbFn.observeAndLearnFromRawArgs(admin, new Object[]{1, 20}));
+
+        Tier4FusedMacroFunction<CommandSourceStack> dmFn = new Tier4FusedMacroFunction<>(
+                ResourceId.of("stellarity", "data_manager_1"), engine,
+                List.of(new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(StringTemplateParser.parse(dmLine), dmLine, 1)),
+                List.of("id"), liftOpts, mgr.tier4FusedCompiler());
+        assertTrue(dmFn.observeAndLearnFromRawArgs(admin, new Object[]{"e0"}));
+        assertTrue(dmFn.observeAndLearnFromRawArgs(admin, new Object[]{"e1"}));
+
+        FusedMacroRuntimeHelper.resetLocalHoleCacheStats();
+        var mbId = McIds.fromNamespaceAndPath("mcfbench", "st");
+        var ajDataId = McIds.fromNamespaceAndPath("animated_java", "data");
+        CompoundTag ajSeed = new CompoundTag();
+        for (int i = 0; i < 10; i++) {
+            ajSeed.putInt("e" + i, i);
+        }
+        storage.set(ajDataId, ajSeed);
+        sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#success"), ajI).set(0);
+
+        for (int i = 0; i < 10; i++) {
+            assertTrue(mbFn.tryExecuteFused(admin, new Object[]{i, i * 100}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertTrue(dmFn.tryExecuteFused(admin, new Object[]{"e" + i}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+        }
+        assertEquals(0L, FusedMacroRuntimeHelper.localHoleCacheMisses(),
+                "Quoted dynamic NBT keys `\"k_$(idx)\"` and `\"$(id)\"` MUST incur ZERO LocalHoleCache misses!");
+        CompoundTag mbRoot = storage.get(mbId);
+        for (int i = 0; i < 10; i++) {
+            assertEquals(i * 100, NbtRuntimeOps.compoundIntOrZero(mbRoot, "k_" + i));
+            assertFalse(storage.get(ajDataId).contains("e" + i), "Key e" + i + " MUST have been removed!");
+        }
+        // Quote / backslash injection cleanly deopts!
+        assertFalse(mbFn.tryExecuteFused(admin, new Object[]{"0\" evil", 1}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+        assertFalse(dmFn.tryExecuteFused(admin, new Object[]{"a\\b"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+    }
+
+    @Test
+    void fix1FunctionCompileSourceCachePermInvalidationAndSlotHandleCaching() {
+        DynamicPermStubServer srv = alloc(DynamicPermStubServer.class);
+        serversToClean.add(srv);
+        StubFnManagerForPerm fnMgr = alloc(StubFnManagerForPerm.class);
+        CommandSourceStack loopSender = makeSource(null, srv, true);
+        fnMgr.loopSender = loopSender;
+        srv.stubFnMgr = fnMgr;
+        //? if >=1.21.11 {
+        srv.fnPerms = LevelBasedPermissionSet.GAMEMASTER;
+        //? } else {
+        //srv.fnLevel = 2;
+        //? }
+
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+
+        // 1. createFunctionCompileSource caches identical CommandSourceStack reference when perms unchanged
+        CommandSourceStack c1 = CommandDispatchRuntimeOps.createFunctionCompileSource(srv);
+        CommandSourceStack c2 = CommandDispatchRuntimeOps.createFunctionCompileSource(srv);
+        assertNotNull(c1);
+        assertSame(c1, c2, "createFunctionCompileSource MUST reuse cached CommandSourceStack (0 per-call allocation)!");
+
+        // 2. JitExecState caches effective perm source + perm key, and invalidates immediately on dynamic perm change (p0_03!)
+        JitExecState state = new JitExecState();
+        state.baseSource = loopSender;
+        CommandSourceStack eff1 = CommandDispatchRuntimeOps.resolveEffectiveCommandParseSource(state, srv);
+        Object key1 = state.cachedEffectivePermKey;
+        assertSame(c1, eff1);
+        assertNotNull(key1);
+        assertSame(eff1, CommandDispatchRuntimeOps.resolveEffectiveCommandParseSource(state, srv));
+
+        // Simulate dynamic `function-permission-level` change (2 -> 0)
+        //? if >=1.21.11 {
+        srv.fnPerms = LevelBasedPermissionSet.ALL;
+        //? } else {
+        //srv.fnLevel = 0;
+        //? }
+        CommandSourceStack c3 = CommandDispatchRuntimeOps.createFunctionCompileSource(srv);
+        assertNotNull(c3);
+        assertNotSame(c1, c3, "Changing function-permission-level MUST invalidate cachedFnComp immediately (p0_03)!");
+        CommandSourceStack eff2 = CommandDispatchRuntimeOps.resolveEffectiveCommandParseSource(state, srv);
+        assertSame(c3, eff2, "JitExecState perm cache MUST immediately observe changed fnComp!");
+        assertNotEquals(key1, state.cachedEffectivePermKey, "Cached perm key MUST update on dynamic perm change!");
+
+        // Resetting JitExecState clears its cached perm refs cleanly
+        state.reset(100, 32, false);
+        assertNull(state.cachedFnCompRef);
+        assertNull(state.cachedEffectivePermSource);
+        assertNull(state.cachedEffectivePermKey);
+
+        // Reload clears ServerRuntimeCaches.cachedFnComp cleanly
+        mgr.caches().clearOnReload();
+        assertNull(mgr.caches().cachedFnComp);
+
+        // 3. TieredCallSiteRuntime caches opaque macro interceptor handle on FunctionSlot per generation
+        AtomicInteger resolveCount = new AtomicInteger();
+        AtomicInteger invokeWithHandleCount = new AtomicInteger();
+        Object sentinelHandle = new Object();
+        com.mcfjit.runtime.LazyFunctionProvider stubProvider = new com.mcfjit.runtime.LazyFunctionProvider() {
+            @Override public int estimateOpCount(ResourceId fnId) { return 1; }
+            @Override public List<ResourceId> resolveTagTargets(ResourceId tagId) { return List.of(); }
+            @Override public java.util.Optional<com.mcfjit.ir.model.IrPack> loadClosurePack(
+                    ResourceId rootId, boolean expectMacro, Map<String, com.mcfjit.ir.model.ObjectiveKind> objectiveKinds) {
+                return java.util.Optional.empty();
+            }
+        };
+        com.mcfjit.runtime.TieredCallSiteRuntime<ServerLevel, net.minecraft.world.entity.Entity> rt =
+                new com.mcfjit.runtime.TieredCallSiteRuntime<>(
+                        com.mcfjit.runtime.RuntimeConfig.builder(ServerJitManager.ABI).build(),
+                        stubProvider,
+                        (id, isMacro, st, lvl, exec, x, y, z, yaw, pitch, flags, args) -> {},
+                        com.mcfjit.runtime.CompilationListener.NOOP
+                );
+        try {
+            rt.setMacroCallInterceptor(new com.mcfjit.runtime.TieredCallSiteRuntime.MacroCallInterceptor<>() {
+                @Override public boolean supportsHandleCaching() { return true; }
+                @Override public Object resolveMacroHandle(ResourceId fnId) {
+                    resolveCount.incrementAndGet();
+                    return sentinelHandle;
+                }
+                @Override public com.mcfjit.runtime.ExecOutcome tryInvokeMacroWithHandle(
+                        ResourceId fnId, Object cachedHandle, JitExecState st, ServerLevel lvl, net.minecraft.world.entity.Entity exec,
+                        double x, double y, double z, float yaw, float pitch, int flags, Object[] args) {
+                    assertSame(sentinelHandle, cachedHandle);
+                    invokeWithHandleCount.incrementAndGet();
+                    return com.mcfjit.runtime.ExecOutcome.EXECUTED_OK;
+                }
+                @Override public com.mcfjit.runtime.ExecOutcome tryInvokeMacro(
+                        ResourceId fnId, JitExecState st, ServerLevel lvl, net.minecraft.world.entity.Entity exec,
+                        double x, double y, double z, float yaw, float pitch, int flags, Object[] args) {
+                    fail("Expected tryInvokeMacroWithHandle to be called when supportsHandleCaching() == true!");
+                    return null;
+                }
+            });
+
+            ResourceId fnId = ResourceId.of("bs.raycast", "recurse/1/next");
+            java.lang.invoke.MutableCallSite mcs = rt.resolveMacroCallSite(fnId);
+            java.lang.invoke.MethodHandle invoker = mcs.dynamicInvoker();
+            JitExecState st = new JitExecState();
+            st.remainingQuota = 1000;
+            for (int i = 0; i < 5; i++) {
+                invoker.invokeWithArguments(st, null, null, 0.0, 0.0, 0.0, 0f, 0f, 0, new Object[]{"a"});
+            }
+            assertEquals(1, resolveCount.get(), "FunctionSlot MUST cache macro interceptor handle (1 resolve for 5 calls)!");
+            assertEquals(5, invokeWithHandleCount.get());
+
+            rt.clearMacroInterceptorHandles();
+            invoker.invokeWithArguments(st, null, null, 0.0, 0.0, 0.0, 0f, 0f, 0, new Object[]{"a"});
+            assertEquals(2, resolveCount.get(), "clearMacroInterceptorHandles MUST force re-resolution on next call!");
+
+            rt.reload(stubProvider);
+            invoker.invokeWithArguments(st, null, null, 0.0, 0.0, 0.0, 0f, 0f, 0, new Object[]{"a"});
+            assertEquals(3, resolveCount.get(), "reload MUST invalidate cached handle on FunctionSlot!");
+        } catch (Throwable t) {
+            throw new RuntimeException(t);
+        } finally {
+            rt.close();
+        }
     }
 }

@@ -134,6 +134,14 @@ public interface McArgUnpacker {
     }
 
     /**
+     * Returns {@code true} if {@code type} is a Vanilla {@code BlockPredicateArgument} whose parsed
+     * {@code PARSED_VALUE} holes can be evaluated directly via {@link com.mcfjit.ir.model.OpRegistry#BLOCK_PREDICATE_EVAL}.
+     */
+    default boolean isBlockPredicateArgumentType(ArgumentType<?> type) {
+        return false;
+    }
+
+    /**
      * Validates and unpacks a slot-range argument (Vanilla {@code SlotRange} on 1.21.x–26.1.2,
      * or {@code SlotSourceArgument.Result/SlotResult} on 26.3+). Returns {@code null} for inline
      * SNBT {@code SlotSource} values that have no classic slot-range name so callers fail closed.

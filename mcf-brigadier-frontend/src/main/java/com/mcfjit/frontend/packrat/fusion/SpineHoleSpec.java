@@ -42,6 +42,8 @@ public final class SpineHoleSpec {
         RESOURCE_PATH,
         /** Validated unquoted NBT path key segment ({@code [^\s"'.\[\]{}]+}). */
         NBT_PATH_KEY,
+        /** Validated quoted NBT path key segment ({@code "prefix$(v)suffix"} / {@code 'prefix$(v)suffix'}). */
+        QUOTED_NBT_PATH_KEY,
         /**
          * Universal type-erased Brigadier/modded argument value parsed in Phase 1 directly into
          * its exact Brigadier Java object (or {@link com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule#NULL_PARSED_VALUE})
@@ -180,7 +182,12 @@ public final class SpineHoleSpec {
         if (newKind == this.kind) {
             return this;
         }
-        boolean keepDirect = (newKind == HoleKind.ENTITY_TARGET_TEXT || newKind == HoleKind.SCORE_HOLDER_TEXT) && directFastPath;
+        boolean keepDirect = (newKind == HoleKind.ENTITY_TARGET_TEXT
+                || newKind == HoleKind.SCORE_HOLDER_TEXT
+                || newKind == HoleKind.RESOURCE_PATH
+                || newKind == HoleKind.RESOURCE_NAMESPACE
+                || newKind == HoleKind.NBT_PATH_KEY
+                || newKind == HoleKind.QUOTED_NBT_PATH_KEY) && directFastPath;
         boolean keepUuid = (newKind == HoleKind.ENTITY_TARGET_TEXT) && directAllowUuid;
         return new SpineHoleSpec(
                 holeIndex, newKind, sourceNode, exactVarIndex, exactVarName, staticPrefixChar,
@@ -204,9 +211,25 @@ public final class SpineHoleSpec {
         };
     }
 
+    /**
+     * True iff this hole wraps a single template variable with static compile-time affixes
+     * (e.g. {@code util/.../frames/$(frame)}, {@code "$(id)"}, {@code "k_$(idx)"}, {@code k_$(idx)})
+     * and can be extracted directly without touching {@link LocalSpanSpec.LocalHoleCache} or Packrat.
+     */
+    public boolean usesDirectAffixUnbox() {
+        if (!directFastPath || localSpan == null || localSpan.varCount() != 1) {
+            return false;
+        }
+        return switch (kind) {
+            case RESOURCE_PATH, RESOURCE_NAMESPACE, NBT_PATH_KEY -> true;
+            case QUOTED_NBT_PATH_KEY -> staticPrefixChar == '"' || staticPrefixChar == '\'';
+            default -> false;
+        };
+    }
+
     /** True iff this hole can be extracted via direct unboxing OR localized span parsing without full-line expansion. */
     public boolean supportsDirectUnbox() {
-        if (usesDirectScalarUnbox()) {
+        if (usesDirectScalarUnbox() || usesDirectAffixUnbox()) {
             return true;
         }
         if (hasExactVarSlot() && (kind == HoleKind.NBT_VALUE || kind == HoleKind.NBT_COMPOUND)) {
@@ -217,7 +240,7 @@ public final class SpineHoleSpec {
 
     /** True iff this hole requires a 1-entry {@link LocalSpanSpec.LocalHoleCache} slot in no-full-line mode. */
     public boolean needsLocalCacheSlot() {
-        if (usesDirectScalarUnbox()) {
+        if (usesDirectScalarUnbox() || usesDirectAffixUnbox()) {
             return false;
         }
         return localSpan != null;
@@ -232,7 +255,7 @@ public final class SpineHoleSpec {
             case NBT_VALUE, NBT_NUMBER, NBT_COMPOUND -> MacroParamSchema.MacroParamType.NBT;
             case BOOL, SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
                  ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT,
-                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY -> MacroParamSchema.MacroParamType.STRING;
+                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY, QUOTED_NBT_PATH_KEY -> MacroParamSchema.MacroParamType.STRING;
             case PARSED_VALUE -> MacroParamSchema.MacroParamType.ANY;
         };
     }

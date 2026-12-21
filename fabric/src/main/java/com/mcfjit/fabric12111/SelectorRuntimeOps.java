@@ -3034,6 +3034,12 @@ public final class SelectorRuntimeOps {
         return NbtRuntimeOps.stringifyMacroArg(macroArgs[idx]);
     }
 
+    public static Entity resolveEntityByName(
+            ServerLevel level, Entity exec, double x, double y, double z, String targetName
+    ) {
+        return resolveMacroSingleEntity(level, exec, x, y, z, targetName);
+    }
+
     private static Entity resolveMacroSingleEntity(
             ServerLevel level, Entity exec, double x, double y, double z, String targetName
     ) {

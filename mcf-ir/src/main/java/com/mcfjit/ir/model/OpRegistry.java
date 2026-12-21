@@ -101,6 +101,22 @@ public final class OpRegistry {
             })
             .build());
 
+    /**
+     * Unboxed single-entity resolution from a validated {@code String} target (UUID, player name, or
+     * {@code @s} / single-entity selector): eliminates {@code $boxMacroArgs} allocation and
+     * {@code paramNames.indexOf(...)} scans for {@code $data merge entity $(bone)} and
+     * {@code $execute as/at $(uuid)}.
+     * {@code args = [targetName (STRING)] -> ENTITY}.
+     */
+    public static final OpDesc RESOLVE_ENTITY_NAME = register(OpDesc.builder("entity.resolve_name", "resolveEntityByName")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.ENTITY)
+            .argKinds(ArgKind.STRING)
+            .needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(false).producesResult(false).queryCost(20)
+            .effect(EffectAnalyzer.MACRO_SELECTOR_READ_EFFECT)
+            .build());
+
     /** {@code tp / teleport <target> <x> <y> <z> [<yaw> <pitch>]} */
     public static final OpDesc ENTITY_TELEPORT = register(OpDesc.builder("entity.teleport", "teleportEntity")
             .category(OpCategory.ACTION)
@@ -476,7 +492,7 @@ public final class OpRegistry {
     public static final OpDesc BLOCK_PREDICATE_EVAL = register(OpDesc.builder("query.block_predicate_eval", "matchesBlockPredicate")
             .category(OpCategory.QUERY)
             .returnType(ValueType.INT)
-            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.CONST_OBJ)
+            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.OBJECT)
             .needsLevel(true).countsQuota(false).queryCost(25)
             .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     true, false, false, false))

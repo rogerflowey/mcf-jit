@@ -49,6 +49,7 @@ import net.minecraft.commands.arguments.selector.EntitySelectorParser;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
+import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.*;
 import net.minecraft.network.chat.Component;
@@ -61,6 +62,7 @@ import net.minecraft.server.permissions.PermissionSetSupplier;
 import net.minecraft.server.permissions.PermissionSetUnion;
 //? }
 import net.minecraft.tags.TagKey;
+import net.minecraft.world.inventory.SlotRange;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
@@ -68,6 +70,7 @@ import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.scores.ScoreAccess;
+import net.minecraft.world.scores.criteria.ObjectiveCriteria;
 import org.jetbrains.annotations.Nullable;
 
 import java.lang.reflect.Field;
@@ -764,6 +767,11 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         return argValue instanceof BlockPredicateArgument.Result;
     }
 
+    @Override
+    public boolean isBlockPredicateArgumentType(ArgumentType<?> type) {
+        return type instanceof BlockPredicateArgument;
+    }
+
     @Nullable
     static BlockMatcher unpackBlockInput(BlockInput bi, @Nullable Field fallbackTagField) {
         if (bi instanceof AccessorBlockInput acc) {
@@ -1153,7 +1161,14 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
                 || parsed instanceof ScoreHolderArgument.Result
                 || parsed instanceof GameProfileArgument.Result
                 || parsed instanceof BlockInput
+                || parsed instanceof BlockPredicateArgument.Result
                 || parsed instanceof ItemInput
+                || parsed instanceof ItemPredicateArgument.Result
+                || parsed instanceof ResourceOrTagArgument.Result<?>
+                || parsed instanceof ResourceOrTagKeyArgument.Result<?>
+                || parsed instanceof ParticleOptions
+                || parsed instanceof SlotRange
+                || parsed instanceof ObjectiveCriteria
                 || parsed instanceof Component
                 || parsed instanceof OperationArgument.Operation
                 || parsed instanceof MessageArgument.Message) {

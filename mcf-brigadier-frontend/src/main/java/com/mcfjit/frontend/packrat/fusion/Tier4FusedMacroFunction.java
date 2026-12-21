@@ -273,11 +273,34 @@ public final class Tier4FusedMacroFunction<S> {
         if (!canFuse || rawMacroArgs == null) {
             return false;
         }
-        Object permKey = permissionKeyOf(source);
+        return tryExecuteFusedWithPermKey(
+                source, permissionKeyOf(source), rawMacroArgs,
+                execState, level, executor, x, y, z, yaw, pitch, ctxFlags);
+    }
+
+    /**
+     * Same as {@link #tryExecuteFused}, accepting an already-computed permission cache key
+     * (eliminating per-call {@code permissionCacheKey(source)} normalization on hot callers).
+     */
+    @SuppressWarnings("unchecked")
+    public boolean tryExecuteFusedWithPermKey(
+            S source,
+            Object permKey,
+            Object[] rawMacroArgs,
+            Object execState,
+            Object level,
+            Object executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags
+    ) {
+        if (!canFuse || rawMacroArgs == null) {
+            return false;
+        }
         Object cacheKey = permKey != null ? permKey : NULL_SCOPE_SENTINEL;
 
         ScopeState<S> scope = this.fastScope;
-        if (scope == null || !scope.cacheKey.equals(cacheKey)) {
+        if (scope == null || (scope.cacheKey != cacheKey && !scope.cacheKey.equals(cacheKey))) {
             scope = scopes.get(cacheKey);
             if (scope == null) {
                 return false;

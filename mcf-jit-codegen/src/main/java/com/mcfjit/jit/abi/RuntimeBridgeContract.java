@@ -286,6 +286,7 @@ public final class RuntimeBridgeContract {
 
         // SELECTOR
         m.put("entity.resolve", BridgeDomain.SELECTOR);
+        m.put("entity.resolve_name", BridgeDomain.SELECTOR);
         m.put("query.entity_count", BridgeDomain.SELECTOR);
 
         // ENTITY

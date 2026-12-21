@@ -1523,7 +1523,8 @@ public final class SpineStageExtractor {
                         return new SpineStageView.DynamicNbtPathSlot.StaticSeg(
                                 new NbtPathPackratGrammar.PathSegment.FieldKey(keyDecomp.staticKey, keyDecomp.quoted));
                     }
-                    return new SpineStageView.DynamicNbtPathSlot.DynamicFieldKeySeg(keyDecomp.keyExpr, keyDecomp.quoted);
+                    return new SpineStageView.DynamicNbtPathSlot.DynamicFieldKeySeg(
+                            keyDecomp.keyExpr, keyDecomp.quoted, keyDecomp.directUnboxedQuoted);
                 }
                 NbtValueExpr filterExpr = decomposePartialSnbt(filterNode);
                 if (filterExpr == null) return null;
@@ -1540,11 +1541,11 @@ public final class SpineStageExtractor {
             return null;
         }
 
-        private record PathKeyDecomp(String staticKey, Expr keyExpr, boolean quoted) {}
+        private record PathKeyDecomp(String staticKey, Expr keyExpr, boolean quoted, boolean directUnboxedQuoted) {}
 
         private PathKeyDecomp decomposeNbtPathKey(SpineNode keyNode) {
             if (keyNode instanceof FrozenConst fc && fc.value() instanceof NbtPathPackratGrammar.ParsedKey pk) {
-                return new PathKeyDecomp(pk.key(), Expr.Const.ofString(pk.key()), pk.quoted());
+                return new PathKeyDecomp(pk.key(), Expr.Const.ofString(pk.key()), pk.quoted(), false);
             }
             if (keyNode instanceof WrappedActionNode keyWa
                     && NbtPathPackratGrammar.NBT_PATH_KEY.name().equals(keyWa.ruleName().name())
@@ -1555,7 +1556,7 @@ public final class SpineStageExtractor {
                 SpineNode val = sb.valueNode();
                 boolean quoted = NbtPathPackratGrammar.KEY_QUOTED.name().equals(an);
                 if (val instanceof FrozenConst fc && fc.value() instanceof String s) {
-                    return new PathKeyDecomp(s, Expr.Const.ofString(s), quoted);
+                    return new PathKeyDecomp(s, Expr.Const.ofString(s), quoted, false);
                 }
                 if (val instanceof HoleLeaf hl
                         && hl.startAnchor() != null
@@ -1563,6 +1564,17 @@ public final class SpineStageExtractor {
                         && hl.maxLookaheadAnchor() != null) {
                     addEmptyVarsGuard(hl.mustBeEmptyVars());
                     if (quoted) {
+                        LocalSpanSpec span = LocalSpanSpec.tryCreate(template, hl.startAnchor(), hl.endAnchor());
+                        char quoteChar = detectDirectQuotedNbtKeyAffix(span);
+                        if (quoteChar != '\0') {
+                            SpineHoleSpec hole = addHole(
+                                    SpineHoleSpec.HoleKind.QUOTED_NBT_PATH_KEY, hl, -1, null, quoteChar,
+                                    0L, 0L, 0.0, 0.0, false, false, false, false,
+                                    hl.startAnchor(), hl.endAnchor(), true, false
+                            );
+                            return new PathKeyDecomp(
+                                    null, new Expr.MacroArg(hole.syntheticParamName(), ValueType.STRING), true, true);
+                        }
                         SpineHoleSpec hole = addHole(
                                 SpineHoleSpec.HoleKind.QUOTABLE_STRING, hl, -1, null, '\0',
                                 0L, 0L, 0.0, 0.0, false, false, false, false,
@@ -1571,22 +1583,133 @@ public final class SpineStageExtractor {
                         if (!hole.supportsDirectUnbox()) {
                             zeroStringifySafe = false;
                         }
-                        return new PathKeyDecomp(null, new Expr.MacroArg(hole.syntheticParamName(), ValueType.STRING), true);
+                        return new PathKeyDecomp(
+                                null, new Expr.MacroArg(hole.syntheticParamName(), ValueType.STRING), true, false);
                     }
                     int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
                     String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                    boolean directAffix = false;
+                    if (exactVar < 0) {
+                        LocalSpanSpec span = LocalSpanSpec.tryCreate(template, hl.startAnchor(), hl.endAnchor());
+                        directAffix = isDirectUnquotedNbtKeyAffix(span);
+                    }
                     SpineHoleSpec hole = addHole(
                             SpineHoleSpec.HoleKind.NBT_PATH_KEY, hl, exactVar, exactVarName, '\0',
                             0L, 0L, 0.0, 0.0, false, false, false, false,
-                            hl.startAnchor(), hl.endAnchor()
+                            hl.startAnchor(), hl.endAnchor(), directAffix, false
                     );
                     if (!hole.supportsDirectUnbox()) {
                         zeroStringifySafe = false;
                     }
-                    return new PathKeyDecomp(null, new Expr.MacroArg(hole.syntheticParamName(), ValueType.STRING), false);
+                    return new PathKeyDecomp(
+                            null, new Expr.MacroArg(hole.syntheticParamName(), ValueType.STRING), false, false);
                 }
             }
             return null;
+        }
+
+        private static char detectDirectQuotedNbtKeyAffix(LocalSpanSpec span) {
+            if (span == null || span.varCount() != 1) {
+                return '\0';
+            }
+            if (!span.suffixEndsAtEof() && span.staticSuffix().isEmpty()) {
+                return '\0';
+            }
+            String[] pieces = span.staticPiecesRaw();
+            String p0 = pieces[0];
+            String p1 = pieces[1];
+            if (p0.isEmpty() || p1.isEmpty()) {
+                return '\0';
+            }
+            char q = p0.charAt(0);
+            if ((q != '"' && q != '\'') || p1.charAt(p1.length() - 1) != q) {
+                return '\0';
+            }
+            String inner0 = p0.substring(1);
+            String inner1 = p1.substring(0, p1.length() - 1);
+            if (!isSafeDirectQuotedNbtInner(inner0) || !isSafeDirectQuotedNbtInner(inner1)) {
+                return '\0';
+            }
+            return q;
+        }
+
+        private static boolean isSafeDirectQuotedNbtInner(String s) {
+            for (int i = 0, n = s.length(); i < n; i++) {
+                char c = s.charAt(i);
+                if (c == '"' || c == '\'' || c == '\\' || c == '\n' || c == '\r' || c == '\0') {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static boolean isDirectUnquotedNbtKeyAffix(LocalSpanSpec span) {
+            if (span == null || span.varCount() != 1) {
+                return false;
+            }
+            if (!span.suffixEndsAtEof()) {
+                String suf = span.staticSuffix();
+                if (suf.isEmpty() || NbtPathPackratGrammar.isUnquotedKeyChar(suf.charAt(0))) {
+                    return false;
+                }
+            }
+            String[] pieces = span.staticPiecesRaw();
+            return areAllUnquotedNbtKeyChars(pieces[0]) && areAllUnquotedNbtKeyChars(pieces[1]);
+        }
+
+        private static boolean areAllUnquotedNbtKeyChars(String s) {
+            for (int i = 0, n = s.length(); i < n; i++) {
+                if (!NbtPathPackratGrammar.isUnquotedKeyChar(s.charAt(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static boolean isDirectResourceNamespaceAffix(LocalSpanSpec span) {
+            if (span == null || span.varCount() != 1) {
+                return false;
+            }
+            String suf = span.staticSuffix();
+            if (suf.isEmpty() || suf.charAt(0) != ':') {
+                return false;
+            }
+            String[] pieces = span.staticPiecesRaw();
+            return areAllResourceNsChars(pieces[0]) && areAllResourceNsChars(pieces[1]);
+        }
+
+        private static boolean isDirectResourcePathAffix(LocalSpanSpec span) {
+            if (span == null || span.varCount() != 1) {
+                return false;
+            }
+            if (!span.suffixEndsAtEof()) {
+                String suf = span.staticSuffix();
+                if (suf.isEmpty() || suf.charAt(0) != ' ') {
+                    return false;
+                }
+            }
+            String[] pieces = span.staticPiecesRaw();
+            return areAllResourcePathChars(pieces[0]) && areAllResourcePathChars(pieces[1]);
+        }
+
+        private static boolean areAllResourceNsChars(String s) {
+            for (int i = 0, n = s.length(); i < n; i++) {
+                char c = s.charAt(i);
+                if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static boolean areAllResourcePathChars(String s) {
+            for (int i = 0, n = s.length(); i < n; i++) {
+                char c = s.charAt(i);
+                if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/')) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         private SpineStageView.DynamicResourceIdSlot decomposePartialResourceId(
@@ -1630,10 +1753,15 @@ public final class SpineStageExtractor {
                 addEmptyVarsGuard(hl.mustBeEmptyVars());
                 int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
                 String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                boolean directAffix = false;
+                if (exactVar < 0) {
+                    LocalSpanSpec span = LocalSpanSpec.tryCreate(template, hl.startAnchor(), hl.endAnchor());
+                    directAffix = isDirectResourceNamespaceAffix(span);
+                }
                 SpineHoleSpec hole = addHole(
                         SpineHoleSpec.HoleKind.RESOURCE_NAMESPACE, hl, exactVar, exactVarName, '\0',
                         0L, 0L, 0.0, 0.0, false, false, false, false,
-                        hl.startAnchor(), hl.endAnchor()
+                        hl.startAnchor(), hl.endAnchor(), directAffix, false
                 );
                 nsExpr = new Expr.MacroArg(hole.syntheticParamName(), ValueType.STRING);
             } else {
@@ -1650,10 +1778,15 @@ public final class SpineStageExtractor {
                 addEmptyVarsGuard(hl.mustBeEmptyVars());
                 int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
                 String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                boolean directAffix = false;
+                if (exactVar < 0) {
+                    LocalSpanSpec span = LocalSpanSpec.tryCreate(template, hl.startAnchor(), hl.endAnchor());
+                    directAffix = isDirectResourcePathAffix(span);
+                }
                 SpineHoleSpec hole = addHole(
                         SpineHoleSpec.HoleKind.RESOURCE_PATH, hl, exactVar, exactVarName, '\0',
                         0L, 0L, 0.0, 0.0, false, false, false, false,
-                        hl.startAnchor(), hl.endAnchor()
+                        hl.startAnchor(), hl.endAnchor(), directAffix, false
                 );
                 pathExpr = new Expr.MacroArg(hole.syntheticParamName(), ValueType.STRING);
             } else {

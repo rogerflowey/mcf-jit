@@ -29,6 +29,7 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.entity.Entity;
@@ -101,6 +102,14 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<ResourceId, Optional<Tier4FusedMacroFunction<Object>>> packratTier4Functions = new BoundedReadCache<>(256);
     final BoundedReadCache<VanillaCommandPayload, CommandDispatchRuntimeOps.LinkedVanillaAction> actionMetaCache = new BoundedReadCache<>(2048);
     final BoundedReadCache<CommandCacheSlot, CommandDispatchRuntimeOps.CachedCommandEntry> cmdSlotCache = new BoundedReadCache<>(2048);
+
+    // Cached function-compilation CommandSourceStack (zero per-call base.withPermission allocation!)
+    record CachedFnComp(
+            @Nullable CommandSourceStack loopSender,
+            @Nullable PermissionSet fnPerms,
+            @Nullable CommandSourceStack compileSource
+    ) {}
+    volatile CachedFnComp cachedFnComp;
 
     // Reload-scoped Universal Incremental Packrat + ASM Spine engine (source-typed as Object to unify
     // MC 26.1.2/26.3 CommandSourceStack and MC 26.4+ ParseContext seamlessly!)
@@ -285,6 +294,7 @@ final class ServerRuntimeCaches {
         macroCommands.clear();
         packratTier4Lines.clear();
         packratTier4Functions.clear();
+        cachedFnComp = null;
         synchronized (packratEngineLock) {
             packratEngine = null;
             packratEngineDispatcher = null;
