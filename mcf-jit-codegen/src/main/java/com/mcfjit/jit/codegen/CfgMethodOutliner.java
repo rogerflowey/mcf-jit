@@ -73,6 +73,22 @@ final class CfgMethodOutliner {
             int splitBudgetBytes,
             Map<Integer, int[]> nonPropLoopByBlock
     ) {
+        return compileOutlinedFunction(
+                compiler, originalLf, resolver, className, entryName, isMacro,
+                splitBudgetBytes, nonPropLoopByBlock, null);
+    }
+
+    static McfBytecodeCompiler.CompiledArtifact compileOutlinedFunction(
+            McfBytecodeCompiler compiler,
+            LoweredFunction originalLf,
+            CallSiteResolver resolver,
+            String className,
+            String entryName,
+            boolean isMacro,
+            int splitBudgetBytes,
+            Map<Integer, int[]> nonPropLoopByBlock,
+            FusedMacroPrologueSpec prologueSpec
+    ) {
         RuntimeAbiSpec abi = compiler.abi();
         String entryDesc = isMacro ? abi.macroMethodDesc() : abi.plainMethodDesc();
 
@@ -92,7 +108,8 @@ final class CfgMethodOutliner {
 
             if (rpoNonExit.isEmpty()) {
                 // Degenerate empty function -> emit directly
-                return emitSingleFallback(compiler, lf, resolver, className, entryName, entryDesc, isMacro, nonPropMap);
+                return emitSingleFallback(compiler, lf, resolver, className, entryName, entryDesc,
+                        isMacro, nonPropMap, prologueSpec);
             }
 
             CfgGraph cfg = CfgGraph.build(lf);
@@ -116,7 +133,7 @@ final class CfgMethodOutliner {
                     EmitResult probe = tryEmitOutlinedClass(
                             compiler, lf, nonPropMap, resolver, className, entryName, entryDesc,
                             isMacro, succs, universe, liveness, regions, splitBudgetBytes,
-                            /* computeFrames */ false, useIndexedConstPool);
+                            /* computeFrames */ false, useIndexedConstPool, prologueSpec);
 
                     if (!useIndexedConstPool
                             && probe.pool.size() > ExprBytecodeEmitter.INDEXED_CONST_POOL_THRESHOLD) {
@@ -154,7 +171,7 @@ final class CfgMethodOutliner {
                     EmitResult finalRes = tryEmitOutlinedClass(
                             compiler, lf, nonPropMap, resolver, className, entryName, entryDesc,
                             isMacro, succs, universe, liveness, regions, splitBudgetBytes,
-                            /* computeFrames */ true, useIndexedConstPool);
+                            /* computeFrames */ true, useIndexedConstPool, prologueSpec);
                     return new McfBytecodeCompiler.CompiledArtifact(
                             originalLf.id(), className, entryName, isMacro,
                             finalRes.bytes, finalRes.pool, originalLf, finalRes.sizes.size(), finalRes.sizes);
@@ -222,14 +239,23 @@ final class CfgMethodOutliner {
             String entryName,
             String entryDesc,
             boolean isMacro,
-            Map<Integer, int[]> nonPropMap
+            Map<Integer, int[]> nonPropMap,
+            FusedMacroPrologueSpec prologueSpec
     ) {
         ConstPool.Builder pool = ConstPool.builder();
         ClassEmitState classState = new ClassEmitState(className, false);
-        ClassWriter cw = new SafeClassWriter();
-        cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+        ClassWriter cw = prologueSpec != null
+                ? new SafeClassWriter(ClassWriter.COMPUTE_FRAMES, prologueSpec.frameClassLoader())
+                : new SafeClassWriter();
+        String[] ifaces = prologueSpec != null ? new String[]{prologueSpec.interfaceInternalName()} : null;
+        cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", ifaces);
         cw.visitSource(lf.sourceFile(), null);
-        compiler.emitLoweredMethod(cw, ACC_PUBLIC | ACC_STATIC, entryName, entryDesc, isMacro,
+        if (prologueSpec != null) {
+            prologueSpec.emitFieldsAndCtor(cw, className);
+            compiler.emitFusedBoxedTryExecuteMethod(cw, className, entryName, entryDesc, prologueSpec, pool, classState);
+        }
+        int entryAccess = prologueSpec != null ? (ACC_PRIVATE | ACC_STATIC) : (ACC_PUBLIC | ACC_STATIC);
+        compiler.emitLoweredMethod(cw, entryAccess, entryName, entryDesc, isMacro,
                 lf, pool, resolver, -1, -1, false, nonPropMap, classState);
         compiler.emitPendingClassHelpers(cw, classState);
         cw.visitEnd();
@@ -254,7 +280,8 @@ final class CfgMethodOutliner {
             List<List<Integer>> regions,
             int splitBudgetBytes,
             boolean computeFrames,
-            boolean useIndexedConstPool
+            boolean useIndexedConstPool,
+            FusedMacroPrologueSpec prologueSpec
     ) {
         RuntimeAbiSpec abi = compiler.abi();
         int blockCount = lf.blocks().size();
@@ -368,9 +395,17 @@ final class CfgMethodOutliner {
         int paramNamesConstId = pool.add(lf.params().stream().map(MacroParamSchema::name).toList());
         ClassEmitState classState = new ClassEmitState(className, useIndexedConstPool);
 
-        ClassWriter cw = computeFrames ? new SafeClassWriter() : new SafeClassWriter(0);
-        cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", null);
+        ClassLoader frameLoader = prologueSpec != null ? prologueSpec.frameClassLoader() : null;
+        ClassWriter cw = computeFrames
+                ? new SafeClassWriter(ClassWriter.COMPUTE_FRAMES, frameLoader)
+                : new SafeClassWriter(0, frameLoader);
+        String[] ifaces = prologueSpec != null ? new String[]{prologueSpec.interfaceInternalName()} : null;
+        cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object", ifaces);
         cw.visitSource(lf.sourceFile(), null);
+        if (prologueSpec != null) {
+            prologueSpec.emitFieldsAndCtor(cw, className);
+            compiler.emitFusedBoxedTryExecuteMethod(cw, className, entryName, entryDesc, prologueSpec, pool, classState);
+        }
 
         // Emit each region helper method with compacted region-local LocalLayout
         for (int r = 0; r < regions.size(); r++) {

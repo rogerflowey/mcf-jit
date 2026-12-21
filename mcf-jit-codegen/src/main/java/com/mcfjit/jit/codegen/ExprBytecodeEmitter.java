@@ -482,9 +482,20 @@ public final class ExprBytecodeEmitter {
         if (expr instanceof Expr.Const con) {
             pushInt(mv, con.asInt());
         } else if (expr instanceof Expr.MacroArg ma) {
-            emitMacroArgsOrNull(c);
-            pushInt(mv, c.paramIndex(ma.paramName()));
-            RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.MACRO_ARG_AS_INT);
+            int pIdx = c.paramIndex(ma.paramName());
+            EmitTargetContext.LocalSlot unboxed = pIdx >= 0 ? c.unboxedMacroArg(pIdx) : null;
+            if (unboxed != null) {
+                switch (unboxed.type()) {
+                    case INT, BOOL -> mv.visitVarInsn(ILOAD, unboxed.jvmSlot());
+                    case DOUBLE -> { mv.visitVarInsn(DLOAD, unboxed.jvmSlot()); mv.visitInsn(D2I); }
+                    case FLOAT -> { mv.visitVarInsn(FLOAD, unboxed.jvmSlot()); mv.visitInsn(F2I); }
+                    default -> mv.visitInsn(ICONST_0);
+                }
+            } else {
+                emitMacroArgsOrNull(c);
+                pushInt(mv, pIdx);
+                RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.MACRO_ARG_AS_INT);
+            }
         } else if (expr instanceof Expr.Load ld) {
             emitLoadAsInt(c, ld.loc());
         } else if (expr instanceof Expr.HasState hs) {
@@ -557,9 +568,20 @@ public final class ExprBytecodeEmitter {
         if (expr instanceof Expr.Const con) {
             mv.visitLdcInsn(con.asDouble());
         } else if (expr instanceof Expr.MacroArg ma) {
-            emitMacroArgsOrNull(c);
-            pushInt(mv, c.paramIndex(ma.paramName()));
-            RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.MACRO_ARG_AS_DOUBLE);
+            int pIdx = c.paramIndex(ma.paramName());
+            EmitTargetContext.LocalSlot unboxed = pIdx >= 0 ? c.unboxedMacroArg(pIdx) : null;
+            if (unboxed != null) {
+                switch (unboxed.type()) {
+                    case DOUBLE -> mv.visitVarInsn(DLOAD, unboxed.jvmSlot());
+                    case FLOAT -> { mv.visitVarInsn(FLOAD, unboxed.jvmSlot()); mv.visitInsn(F2D); }
+                    case INT, BOOL -> { mv.visitVarInsn(ILOAD, unboxed.jvmSlot()); mv.visitInsn(I2D); }
+                    default -> mv.visitInsn(DCONST_0);
+                }
+            } else {
+                emitMacroArgsOrNull(c);
+                pushInt(mv, pIdx);
+                RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.MACRO_ARG_AS_DOUBLE);
+            }
         } else if (expr instanceof Expr.Load ld) {
             emitLoadAsDouble(c, ld.loc());
         } else if (expr instanceof Expr.HasState hs) {
@@ -623,9 +645,20 @@ public final class ExprBytecodeEmitter {
         if (expr instanceof Expr.Const con) {
             mv.visitLdcInsn(con.asFloat());
         } else if (expr instanceof Expr.MacroArg ma) {
-            emitMacroArgsOrNull(c);
-            pushInt(mv, c.paramIndex(ma.paramName()));
-            RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.MACRO_ARG_AS_FLOAT);
+            int pIdx = c.paramIndex(ma.paramName());
+            EmitTargetContext.LocalSlot unboxed = pIdx >= 0 ? c.unboxedMacroArg(pIdx) : null;
+            if (unboxed != null) {
+                switch (unboxed.type()) {
+                    case FLOAT -> mv.visitVarInsn(FLOAD, unboxed.jvmSlot());
+                    case DOUBLE -> { mv.visitVarInsn(DLOAD, unboxed.jvmSlot()); mv.visitInsn(D2F); }
+                    case INT, BOOL -> { mv.visitVarInsn(ILOAD, unboxed.jvmSlot()); mv.visitInsn(I2F); }
+                    default -> mv.visitInsn(FCONST_0);
+                }
+            } else {
+                emitMacroArgsOrNull(c);
+                pushInt(mv, pIdx);
+                RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.MACRO_ARG_AS_FLOAT);
+            }
         } else if (expr instanceof Expr.Load ld) {
             emitLoadAsFloat(c, ld.loc());
         } else if (expr instanceof Expr.HasState hs) {
@@ -786,6 +819,17 @@ public final class ExprBytecodeEmitter {
     private static void emitMacroArgAsBool(EmitTargetContext c, Expr.MacroArg ma) {
         MethodVisitor mv = c.mv();
         int pIdx = c.paramIndex(ma.paramName());
+        EmitTargetContext.LocalSlot unboxed = pIdx >= 0 ? c.unboxedMacroArg(pIdx) : null;
+        if (unboxed != null) {
+            switch (unboxed.type()) {
+                case BOOL -> mv.visitVarInsn(ILOAD, unboxed.jvmSlot());
+                case INT -> { mv.visitVarInsn(ILOAD, unboxed.jvmSlot()); convertStackType(mv, ValueType.INT, ValueType.BOOL); }
+                case DOUBLE -> { mv.visitVarInsn(DLOAD, unboxed.jvmSlot()); convertStackType(mv, ValueType.DOUBLE, ValueType.BOOL); }
+                case FLOAT -> { mv.visitVarInsn(FLOAD, unboxed.jvmSlot()); convertStackType(mv, ValueType.FLOAT, ValueType.BOOL); }
+                default -> { mv.visitVarInsn(ALOAD, unboxed.jvmSlot()); convertStackType(mv, ValueType.OBJECT, ValueType.BOOL); }
+            }
+            return;
+        }
         if (c.macroArgsSlot() < 0 || pIdx < 0) {
             mv.visitInsn(ICONST_0);
             return;
@@ -831,9 +875,37 @@ public final class ExprBytecodeEmitter {
             return;
         }
         if (expr instanceof Expr.MacroArg ma) {
-            emitMacroArgsOrNull(c);
-            pushInt(mv, c.paramIndex(ma.paramName()));
-            RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.MACRO_ARG_AS_STRING);
+            int pIdx = c.paramIndex(ma.paramName());
+            EmitTargetContext.LocalSlot unboxed = pIdx >= 0 ? c.unboxedMacroArg(pIdx) : null;
+            if (unboxed != null) {
+                switch (unboxed.type()) {
+                    case STRING -> mv.visitVarInsn(ALOAD, unboxed.jvmSlot());
+                    case INT -> {
+                        mv.visitVarInsn(ILOAD, unboxed.jvmSlot());
+                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Integer", "toString", "(I)Ljava/lang/String;", false);
+                    }
+                    case BOOL -> {
+                        mv.visitVarInsn(ILOAD, unboxed.jvmSlot());
+                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Boolean", "toString", "(Z)Ljava/lang/String;", false);
+                    }
+                    case DOUBLE -> {
+                        mv.visitVarInsn(DLOAD, unboxed.jvmSlot());
+                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Double", "toString", "(D)Ljava/lang/String;", false);
+                    }
+                    case FLOAT -> {
+                        mv.visitVarInsn(FLOAD, unboxed.jvmSlot());
+                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Float", "toString", "(F)Ljava/lang/String;", false);
+                    }
+                    default -> {
+                        mv.visitVarInsn(ALOAD, unboxed.jvmSlot());
+                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;", false);
+                    }
+                }
+            } else {
+                emitMacroArgsOrNull(c);
+                pushInt(mv, pIdx);
+                RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.MACRO_ARG_AS_STRING);
+            }
             return;
         }
         if (expr instanceof Expr.Query q && q.type() == ValueType.STRING) {
@@ -1046,7 +1118,28 @@ public final class ExprBytecodeEmitter {
         }
         if (expr instanceof Expr.MacroArg ma) {
             int pIdx = c.paramIndex(ma.paramName());
-            if (c.macroArgsSlot() >= 0 && pIdx >= 0) {
+            EmitTargetContext.LocalSlot unboxed = pIdx >= 0 ? c.unboxedMacroArg(pIdx) : null;
+            if (unboxed != null) {
+                switch (unboxed.type()) {
+                    case INT -> {
+                        mv.visitVarInsn(ILOAD, unboxed.jvmSlot());
+                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", false);
+                    }
+                    case BOOL -> {
+                        mv.visitVarInsn(ILOAD, unboxed.jvmSlot());
+                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;", false);
+                    }
+                    case DOUBLE -> {
+                        mv.visitVarInsn(DLOAD, unboxed.jvmSlot());
+                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Double", "valueOf", "(D)Ljava/lang/Double;", false);
+                    }
+                    case FLOAT -> {
+                        mv.visitVarInsn(FLOAD, unboxed.jvmSlot());
+                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;", false);
+                    }
+                    default -> mv.visitVarInsn(ALOAD, unboxed.jvmSlot());
+                }
+            } else if (c.macroArgsSlot() >= 0 && pIdx >= 0) {
                 mv.visitVarInsn(ALOAD, c.macroArgsSlot());
                 pushInt(mv, pIdx);
                 mv.visitInsn(AALOAD);

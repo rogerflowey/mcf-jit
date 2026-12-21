@@ -475,19 +475,18 @@ public final class Tier4FusedMacroLine<S> {
             return;
         }
 
-        MethodHandle phase2Handle = phase2Compiler.compile(lifted.irFunction());
-        if (phase2Handle == null) {
+        SpineGuardSpec.LineGuardPlan optimizedPlan = lifted.optimizeGuardPlan(extracted.guardPlan());
+        FusedMacroGuardCompiler.LineSpec lineSpec = new FusedMacroGuardCompiler.LineSpec(
+                template, optimizedPlan, templateVarToCallerSlot);
+        FusedMacroInvoker<S> invoker = phase2Compiler.compileFused(
+                List.of(lineSpec), lifted.irFunction(), unpacker, engine.maxRedirectDepth());
+        if (invoker == null) {
             scope.declinedShapes.put(fp, Boolean.TRUE);
             scope.declinedAttempts++;
             return;
         }
-
-        FusedMacroGuardCompiler.LineSpec lineSpec = new FusedMacroGuardCompiler.LineSpec(
-                template, lifted.optimizeGuardPlan(extracted.guardPlan()), templateVarToCallerSlot);
-        FusedMacroGuardCompiler.CompiledInvokerArtifact<S> invArt = FusedMacroGuardCompiler.compileInvoker(
-                lineSpec, phase2Handle, unpacker, engine.maxRedirectDepth());
         CompiledShape<S> compiled = new CompiledShape<>(
-                fp, invArt.invoker(), invArt.allLinesZeroStringify(), lifted.fullyNative());
+                fp, invoker, optimizedPlan.supportsZeroStringifyFastPath(), lifted.fullyNative());
 
         // Publish into sorted CoW array (zero-full-line shapes first, full-line shapes after)
         CompiledShape<S>[] prev = scope.shapes;

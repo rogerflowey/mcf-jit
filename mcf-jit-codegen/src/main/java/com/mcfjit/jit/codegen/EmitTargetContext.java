@@ -55,6 +55,14 @@ public interface EmitTargetContext {
     /** Returns macro parameter index for {@code paramName}, or {@code -1} if not a macro function. */
     int paramIndex(String paramName);
 
+    /**
+     * Optional Wave R3 unboxed macro-arg JVM local slot for {@code paramIndex}, or {@code null}
+     * when macro arguments are passed in boxed {@code Object[]} via {@link #macroArgsSlot()}.
+     */
+    default LocalSlot unboxedMacroArg(int paramIndex) {
+        return null;
+    }
+
     /** Returns promoted scoreboard slot index {@code >= 0}, or {@code -1} if not promoted. */
     int promotedIndexOf(ScoreSlot slot);
 

@@ -389,38 +389,52 @@ public final class FusedMacroRuntimeHelper {
     // 2. Mode-1 Zero-Stringify Typed Hole Extractors (Exact Vanilla Parity)
     // =========================================================================
 
-    public static Integer extractIntHole(Object raw, int min, int max, McArgUnpacker unpacker) {
+    /**
+     * Unboxed Mode-1 int extractor (Wave R3): returns {@code ((long) val) & 0xFFFFFFFFL} ({@code >= 0L})
+     * on valid match (preserving all 2^32 ints including {@code Integer.MIN_VALUE} and {@code -1}),
+     * or {@code -1L} ({@code < 0L}) on deopt — ZERO {@code Integer} boxing!
+     */
+    public static long extractIntHoleUnboxed(Object raw, int min, int max, McArgUnpacker unpacker) {
         if (raw == null) {
-            return null;
+            return -1L;
         }
         if (raw instanceof Integer i) {
             int v = i;
-            return (v >= min && v <= max) ? i : null;
+            return (v >= min && v <= max) ? (v & 0xFFFFFFFFL) : -1L;
         }
         Number n = unwrapNumber(raw, unpacker);
         if (n != null) {
             if (n instanceof Byte || n instanceof Short || n instanceof Integer || n instanceof Long) {
                 long v = n.longValue();
-                return (v >= min && v <= max) ? Integer.valueOf((int) v) : null;
+                return (v >= min && v <= max) ? (((int) v) & 0xFFFFFFFFL) : -1L;
             }
             double d = n.doubleValue();
             // Vanilla DecimalFormat("#") formats positive whole doubles as integer digits; reject -0.0 & fractions
             if (Double.isFinite(d) && !isNegativeZero(d) && d == (long) d) {
                 long v = (long) d;
-                return (v >= min && v <= max) ? Integer.valueOf((int) v) : null;
+                return (v >= min && v <= max) ? (((int) v) & 0xFFFFFFFFL) : -1L;
             }
-            return null;
+            return -1L;
         }
         String s = unwrapString(raw, unpacker);
         if (s != null && isStrictBrigadierInt(s)) {
             try {
                 long v = Long.parseLong(s);
-                return (v >= min && v <= max) ? Integer.valueOf((int) v) : null;
+                return (v >= min && v <= max) ? (((int) v) & 0xFFFFFFFFL) : -1L;
             } catch (NumberFormatException ignored) {
-                return null;
+                return -1L;
             }
         }
-        return null;
+        return -1L;
+    }
+
+    public static Integer extractIntHole(Object raw, int min, int max, McArgUnpacker unpacker) {
+        if (raw instanceof Integer i) {
+            int v = i;
+            return (v >= min && v <= max) ? i : null;
+        }
+        long packed = extractIntHoleUnboxed(raw, min, max, unpacker);
+        return packed < 0L ? null : Integer.valueOf((int) packed);
     }
 
     public static Long extractLongHole(Object raw, long min, long max, McArgUnpacker unpacker) {
@@ -451,67 +465,102 @@ public final class FusedMacroRuntimeHelper {
         return null;
     }
 
-    public static Double extractDoubleHole(Object raw, double min, double max, McArgUnpacker unpacker) {
+    /**
+     * Unboxed Mode-1 double extractor (Wave R3): returns finite {@code double} in {@code [min, max]}
+     * on valid match, or {@code Double.NaN} on deopt — ZERO {@code Double} boxing!
+     */
+    public static double extractDoubleHoleUnboxed(Object raw, double min, double max, McArgUnpacker unpacker) {
         if (raw == null) {
-            return null;
+            return Double.NaN;
         }
         if (raw instanceof Double dObj) {
             double d = dObj;
-            return (Double.isFinite(d) && d >= min && d <= max) ? dObj : null;
+            return (Double.isFinite(d) && d >= min && d <= max) ? d : Double.NaN;
         }
         Number n = unwrapNumber(raw, unpacker);
         if (n != null) {
             double d = n.doubleValue();
-            return (Double.isFinite(d) && d >= min && d <= max) ? Double.valueOf(d) : null;
+            return (Double.isFinite(d) && d >= min && d <= max) ? d : Double.NaN;
         }
         String s = unwrapString(raw, unpacker);
         if (s != null && isStrictBrigadierNumber(s)) {
             try {
                 double d = Double.parseDouble(s);
-                return (Double.isFinite(d) && d >= min && d <= max) ? Double.valueOf(d) : null;
+                return (Double.isFinite(d) && d >= min && d <= max) ? d : Double.NaN;
             } catch (NumberFormatException ignored) {
-                return null;
+                return Double.NaN;
             }
         }
-        return null;
+        return Double.NaN;
     }
 
-    public static Float extractFloatHole(Object raw, float min, float max, McArgUnpacker unpacker) {
+    public static Double extractDoubleHole(Object raw, double min, double max, McArgUnpacker unpacker) {
+        if (raw instanceof Double dObj) {
+            double d = dObj;
+            return (Double.isFinite(d) && d >= min && d <= max) ? dObj : null;
+        }
+        double d = extractDoubleHoleUnboxed(raw, min, max, unpacker);
+        return Double.isNaN(d) ? null : Double.valueOf(d);
+    }
+
+    /**
+     * Unboxed Mode-1 float extractor (Wave R3): returns finite {@code float} in {@code [min, max]}
+     * on valid match, or {@code Float.NaN} on deopt — ZERO {@code Float} boxing!
+     */
+    public static float extractFloatHoleUnboxed(Object raw, float min, float max, McArgUnpacker unpacker) {
         if (raw == null) {
-            return null;
+            return Float.NaN;
         }
         if (raw instanceof Float fObj) {
             float f = fObj;
-            return (Float.isFinite(f) && f >= min && f <= max) ? fObj : null;
+            return (Float.isFinite(f) && f >= min && f <= max) ? f : Float.NaN;
         }
         Number n = unwrapNumber(raw, unpacker);
         if (n != null) {
             float f = n.floatValue();
-            return (Float.isFinite(f) && f >= min && f <= max) ? Float.valueOf(f) : null;
+            return (Float.isFinite(f) && f >= min && f <= max) ? f : Float.NaN;
         }
         String s = unwrapString(raw, unpacker);
         if (s != null && isStrictBrigadierNumber(s)) {
             try {
                 float f = Float.parseFloat(s);
-                return (Float.isFinite(f) && f >= min && f <= max) ? Float.valueOf(f) : null;
+                return (Float.isFinite(f) && f >= min && f <= max) ? f : Float.NaN;
             } catch (NumberFormatException ignored) {
-                return null;
+                return Float.NaN;
             }
         }
-        return null;
+        return Float.NaN;
+    }
+
+    public static Float extractFloatHole(Object raw, float min, float max, McArgUnpacker unpacker) {
+        if (raw instanceof Float fObj) {
+            float f = fObj;
+            return (Float.isFinite(f) && f >= min && f <= max) ? fObj : null;
+        }
+        float f = extractFloatHoleUnboxed(raw, min, max, unpacker);
+        return Float.isNaN(f) ? null : Float.valueOf(f);
+    }
+
+    /**
+     * Unboxed Mode-1 boolean extractor (Wave R3): returns {@code 1} ({@code true}), {@code 0}
+     * ({@code false}), or {@code -1} on deopt — ZERO {@code Boolean} boxing!
+     */
+    public static int extractBoolHoleUnboxed(Object raw, McArgUnpacker unpacker) {
+        if (raw == null) {
+            return -1;
+        }
+        if (raw instanceof Boolean b) {
+            return b ? 1 : 0;
+        }
+        String s = unwrapString(raw, unpacker);
+        if ("true".equals(s)) return 1;
+        if ("false".equals(s)) return 0;
+        return -1;
     }
 
     public static Boolean extractBoolHole(Object raw, McArgUnpacker unpacker) {
-        if (raw == null) {
-            return null;
-        }
-        if (raw instanceof Boolean b) {
-            return b;
-        }
-        String s = unwrapString(raw, unpacker);
-        if ("true".equals(s)) return Boolean.TRUE;
-        if ("false".equals(s)) return Boolean.FALSE;
-        return null;
+        int r = extractBoolHoleUnboxed(raw, unpacker);
+        return r < 0 ? null : Boolean.valueOf(r != 0);
     }
 
     public static String extractWordHole(Object raw, McArgUnpacker unpacker) {
@@ -528,7 +577,11 @@ public final class FusedMacroRuntimeHelper {
         return s;
     }
 
-    public static Double extractCoordAxisHole(
+    /**
+     * Unboxed Mode-1 coordinate-axis extractor (Wave R3): returns resolved finite {@code double}
+     * on valid match, or {@code Double.NaN} on deopt — ZERO {@code Double} boxing!
+     */
+    public static double extractCoordAxisHoleUnboxed(
             Object raw,
             char staticPrefixChar,
             boolean expectedRelative,
@@ -538,33 +591,33 @@ public final class FusedMacroRuntimeHelper {
             McArgUnpacker unpacker
     ) {
         if (raw == null) {
-            return null;
+            return Double.NaN;
         }
         // Case A: Template had static prefix '~' or '^' strictly before $(var)
         if (staticPrefixChar == '~' || staticPrefixChar == '^') {
             Number n = unwrapNumber(raw, unpacker);
             if (n != null) {
                 double d = n.doubleValue();
-                if (!Double.isFinite(d)) return null;
-                if (intCoords && !expectedLocal && !isValidIntCoordNumber(n, d)) return null;
-                return Double.valueOf(d);
+                if (!Double.isFinite(d)) return Double.NaN;
+                if (intCoords && !expectedLocal && !isValidIntCoordNumber(n, d)) return Double.NaN;
+                return d;
             }
             String s = unwrapString(raw, unpacker);
-            if (s == null) return null;
+            if (s == null) return Double.NaN;
             if (s.isEmpty()) {
-                return Double.valueOf(0.0);
+                return 0.0;
             }
-            if (!isStrictBrigadierNumber(s)) return null;
+            if (!isStrictBrigadierNumber(s)) return Double.NaN;
             boolean hasDecimal = s.indexOf('.') >= 0;
             try {
                 double d = Double.parseDouble(s);
-                if (!Double.isFinite(d)) return null;
+                if (!Double.isFinite(d)) return Double.NaN;
                 if (intCoords && !expectedLocal && (hasDecimal || d < Integer.MIN_VALUE || d > Integer.MAX_VALUE || d != Math.rint(d))) {
-                    return null;
+                    return Double.NaN;
                 }
-                return Double.valueOf(d);
+                return d;
             } catch (NumberFormatException ignored) {
-                return null;
+                return Double.NaN;
             }
         }
 
@@ -572,17 +625,16 @@ public final class FusedMacroRuntimeHelper {
         Number n = unwrapNumber(raw, unpacker);
         if (n != null) {
             if (expectedRelative || expectedLocal) {
-                return null; // Numeric tag produces bare digits, never '~' or '^'
+                return Double.NaN; // Numeric tag produces bare digits, never '~' or '^'
             }
             double d = n.doubleValue();
-            if (!Double.isFinite(d)) return null;
+            if (!Double.isFinite(d)) return Double.NaN;
             boolean isIntNum = isIntegerOrWholeDouble(n, d);
-            if (intCoords && !isValidIntCoordNumber(n, d)) return null;
-            double resolved = (centerCorrect && !intCoords && isIntNum) ? (d + 0.5) : d;
-            return Double.valueOf(resolved);
+            if (intCoords && !isValidIntCoordNumber(n, d)) return Double.NaN;
+            return (centerCorrect && !intCoords && isIntNum) ? (d + 0.5) : d;
         }
         String s = unwrapString(raw, unpacker);
-        if (s == null || s.isEmpty()) return null;
+        if (s == null || s.isEmpty()) return Double.NaN;
         int pos = 0;
         boolean actualLocal = false;
         boolean actualRel = false;
@@ -595,25 +647,54 @@ public final class FusedMacroRuntimeHelper {
             pos = 1;
         }
         if (actualLocal != expectedLocal || actualRel != expectedRelative) {
-            return null;
+            return Double.NaN;
         }
         if (pos == s.length()) {
-            return Double.valueOf(0.0);
+            return 0.0;
         }
         String numPart = pos == 0 ? s : s.substring(pos);
-        if (!isStrictBrigadierNumber(numPart)) return null;
+        if (!isStrictBrigadierNumber(numPart)) return Double.NaN;
         boolean hasDecimal = numPart.indexOf('.') >= 0;
         try {
             double d = Double.parseDouble(numPart);
-            if (!Double.isFinite(d)) return null;
+            if (!Double.isFinite(d)) return Double.NaN;
             if (intCoords && !actualLocal && (hasDecimal || d < Integer.MIN_VALUE || d > Integer.MAX_VALUE || d != Math.rint(d))) {
-                return null;
+                return Double.NaN;
             }
-            double resolved = (!actualRel && !actualLocal && centerCorrect && !intCoords && !hasDecimal) ? (d + 0.5) : d;
-            return Double.valueOf(resolved);
+            return (!actualRel && !actualLocal && centerCorrect && !intCoords && !hasDecimal) ? (d + 0.5) : d;
         } catch (NumberFormatException ignored) {
-            return null;
+            return Double.NaN;
         }
+    }
+
+    public static Double extractCoordAxisHole(
+            Object raw,
+            char staticPrefixChar,
+            boolean expectedRelative,
+            boolean expectedLocal,
+            boolean centerCorrect,
+            boolean intCoords,
+            McArgUnpacker unpacker
+    ) {
+        double d = extractCoordAxisHoleUnboxed(
+                raw, staticPrefixChar, expectedRelative, expectedLocal, centerCorrect, intCoords, unpacker);
+        return Double.isNaN(d) ? null : Double.valueOf(d);
+    }
+
+    /**
+     * Unboxed Mode-1 rotation-axis extractor (Wave R3): returns finite {@code float}
+     * on valid match, or {@code Float.NaN} on deopt — ZERO {@code Float} boxing!
+     */
+    public static float extractRotAxisHoleUnboxed(
+            Object raw,
+            char staticPrefixChar,
+            boolean expectedRelative,
+            McArgUnpacker unpacker
+    ) {
+        double d = extractCoordAxisHoleUnboxed(raw, staticPrefixChar, expectedRelative, false, false, false, unpacker);
+        if (Double.isNaN(d)) return Float.NaN;
+        float f = (float) d;
+        return Float.isFinite(f) ? f : Float.NaN;
     }
 
     public static Float extractRotAxisHole(
@@ -622,10 +703,8 @@ public final class FusedMacroRuntimeHelper {
             boolean expectedRelative,
             McArgUnpacker unpacker
     ) {
-        Double d = extractCoordAxisHole(raw, staticPrefixChar, expectedRelative, false, false, false, unpacker);
-        if (d == null) return null;
-        float f = d.floatValue();
-        return Float.isFinite(f) ? Float.valueOf(f) : null;
+        float f = extractRotAxisHoleUnboxed(raw, staticPrefixChar, expectedRelative, unpacker);
+        return Float.isNaN(f) ? null : Float.valueOf(f);
     }
 
     /**

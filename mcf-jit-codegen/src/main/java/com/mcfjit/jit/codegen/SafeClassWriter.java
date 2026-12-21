@@ -10,12 +10,24 @@ import org.objectweb.asm.ClassWriter;
  */
 final class SafeClassWriter extends ClassWriter {
 
+    private final ClassLoader frameClassLoader;
+
     SafeClassWriter() {
-        super(ClassWriter.COMPUTE_FRAMES);
+        this(ClassWriter.COMPUTE_FRAMES, null);
     }
 
     SafeClassWriter(int flags) {
+        this(flags, null);
+    }
+
+    SafeClassWriter(int flags, ClassLoader frameClassLoader) {
         super(flags);
+        this.frameClassLoader = frameClassLoader;
+    }
+
+    @Override
+    protected ClassLoader getClassLoader() {
+        return frameClassLoader != null ? frameClassLoader : SafeClassWriter.class.getClassLoader();
     }
 
     @Override

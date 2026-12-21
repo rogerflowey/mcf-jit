@@ -427,5 +427,67 @@ class PackratTier4FabricIntegrationTest {
         assertTrue(caches.packratTier4Lines.size() > 0);
         caches.clearScoreCache();
         assertEquals(0, caches.packratTier4Lines.size(), "Scoreboard assumption clear must evict Tier-4 lines");
+
+        // Wave R3 proof: inspect ACTUAL compiled single-class HiddenClass artifact for real MC scoreboard macro!
+        BrigadierIncrementalMacroEngine<CommandSourceStack> engine =
+                caches.getOrCreatePackratEngine(dispatcher, new Mc121ArgUnpacker());
+        var tpl = StringTemplateParser.parse("scoreboard players $(op) p1 pts $(val)");
+        var exp = com.mcfjit.frontend.packrat.macro.TemplateEditBuilder.expandInitial(tpl, Map.of("op", "add", "val", "5"));
+        assertNotNull(exp);
+        var input = new com.mcfjit.frontend.packrat.brigadier.CommandTrackedInput<>(
+                exp.expandedText(), admin, new Mc121ArgUnpacker().permissionCacheKey(admin), engine.maxRedirectDepth());
+        var memo = new com.mcfjit.frontend.packrat.core.MemoTable(input.rawLength(), 0, 128);
+        var pstate = new com.mcfjit.frontend.packrat.core.IncrementalParseState<>(input, memo, 0, 0, true);
+        assertNotNull(engine.projectedGrammar().grammar().parse(pstate));
+        var spinePlan = com.mcfjit.frontend.packrat.jit.SpineIrBuilder.build(
+                engine.projectedGrammar().grammar(), pstate.trace(), memo, exp);
+        assertNotNull(spinePlan);
+        var extracted = com.mcfjit.frontend.packrat.fusion.SpineStageExtractor.extract(
+                spinePlan, tpl, exp, new Mc121ArgUnpacker(), admin);
+        assertNotNull(extracted);
+        var lifted = new BrigadierToIrLifter().liftExtractedSpine(
+                new com.mcfjit.ir.model.ResourceId("test", "wave_r3_sb"),
+                extracted, 1, new Mc121ArgUnpacker(),
+                new BrigadierToIrLifter.LiftOptions(mgr.snapshotObjectiveKinds(), null, null));
+        assertNotNull(lifted);
+        var lineSpec = com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.LineSpec.identity(
+                tpl, lifted.optimizeGuardPlan(extracted.guardPlan()));
+        var fusedArt = mgr.compileTier4SingleClassArtifact(
+                List.of(lineSpec), lifted.irFunction(), new Mc121ArgUnpacker(), engine.maxRedirectDepth());
+        assertNotNull(fusedArt, "Wave R3 single-class compilation must succeed");
+        assertTrue(fusedArt.unboxedHoles(),
+                "scoreboard players $(op) p1 pts $(val) MUST compile in Wave R3 unboxed register mode!");
+        com.mcfjit.jit.codegen.HiddenClassLoader.verifyBytecode(
+                fusedArt.bytecode(), com.mcfjit.frontend.packrat.fusion.FusedMacroInvoker.class.getClassLoader());
+
+        AtomicInteger objArrays = new AtomicInteger();
+        AtomicInteger mhInvokes = new AtomicInteger();
+        AtomicInteger intBoxings = new AtomicInteger();
+        new org.objectweb.asm.ClassReader(fusedArt.bytecode()).accept(new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9) {
+            @Override
+            public org.objectweb.asm.MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9) {
+                    @Override
+                    public void visitTypeInsn(int opcode, String type) {
+                        if (opcode == org.objectweb.asm.Opcodes.ANEWARRAY && "java/lang/Object".equals(type)) {
+                            objArrays.incrementAndGet();
+                        }
+                    }
+
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean itf) {
+                        if ("java/lang/invoke/MethodHandle".equals(owner)) {
+                            mhInvokes.incrementAndGet();
+                        }
+                        if ("java/lang/Integer".equals(owner) && "valueOf".equals(mName)) {
+                            intBoxings.incrementAndGet();
+                        }
+                    }
+                };
+            }
+        }, 0);
+        assertEquals(0, objArrays.get(), "Wave R3 unboxed scoreboard HiddenClass MUST have ZERO Object[] allocations!");
+        assertEquals(0, mhInvokes.get(), "Wave R3 single-class HiddenClass MUST have ZERO MethodHandle calls!");
+        assertEquals(0, intBoxings.get(), "Wave R3 unboxed scoreboard HiddenClass MUST have ZERO Integer.valueOf boxing!");
     }
 }

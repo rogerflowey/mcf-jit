@@ -1730,7 +1730,7 @@ public final class CommandDispatchRuntimeOps {
                                         mgr::resolvePredicateElement,
                                         com.mcfjit.frontend.predicate.JsonPredicateLowerer.DEFAULT)
                                 : BrigadierToIrLifter.LiftOptions.DEFAULT;
-                        IrPhase2Compiler phase2 = mgr != null ? mgr::compileTier4Phase2 : null;
+                        IrPhase2Compiler phase2 = mgr != null ? mgr.tier4FusedCompiler() : null;
                         return new Tier4FusedMacroLine<>(
                                 engine,
                                 StringTemplateParser.parse(finalNormalized),

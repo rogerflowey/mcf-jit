@@ -4,6 +4,10 @@ import com.google.gson.JsonElement;
 import com.mcfjit.fabric12111.mixin.AccessorExecutionContext;
 import com.mcfjit.fabric12111.mixin.AccessorMacroFunction;
 import com.mcfjit.frontend.FrontendOps;
+import com.mcfjit.frontend.McArgUnpacker;
+import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler;
+import com.mcfjit.frontend.packrat.fusion.FusedMacroInvoker;
+import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
 import com.mcfjit.frontend.template.PolymorphicMacroCache;
 import com.mcfjit.ir.model.*;
@@ -11,6 +15,7 @@ import com.mcfjit.jit.abi.BridgeDomain;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.CallSiteResolver;
+import com.mcfjit.jit.codegen.FusedMacroPrologueSpec;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
 import com.mcfjit.runtime.BoundedReadCache;
@@ -506,6 +511,141 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     public void recordMacroTemplateFastDispatch() { macroTemplateFastDispatches.incrementAndGet(); }
     public void recordPackratTier4Hit() { packratTier4Hits.incrementAndGet(); }
 
+    private final IrPhase2Compiler tier4FusedCompiler = new IrPhase2Compiler() {
+        @Override
+        public MethodHandle compile(IrFunction irFn) {
+            return compileTier4Phase2(irFn);
+        }
+
+        @Override
+        public <S> FusedMacroInvoker<S> compileFused(
+                List<FusedMacroGuardCompiler.LineSpec> lines,
+                IrFunction irFn,
+                McArgUnpacker unpacker,
+                int maxRedirectDepth
+        ) {
+            return compileTier4SingleClass(lines, irFn, unpacker, maxRedirectDepth);
+        }
+    };
+
+    /** Returns the Wave R3 single-class unboxed Parse+IR fused compiler for this server manager. */
+    IrPhase2Compiler tier4FusedCompiler() {
+        return tier4FusedCompiler;
+    }
+
+    @Nullable
+    <S> FusedMacroInvoker<S> compileTier4SingleClass(
+            List<FusedMacroGuardCompiler.LineSpec> lines,
+            IrFunction irFn,
+            McArgUnpacker unpacker,
+            int maxRedirectDepth
+    ) {
+        McfBytecodeCompiler.CompiledFusedArtifact art =
+                compileTier4SingleClassArtifact(lines, irFn, unpacker, maxRedirectDepth);
+        if (art == null) {
+            return null;
+        }
+        try {
+            ConstPool linkedPool = linkTier4ConstPool(art.constPool());
+            @SuppressWarnings("unchecked")
+            FusedMacroInvoker<S> invoker = (FusedMacroInvoker<S>) HiddenClassLoader.defineHiddenInstance(
+                    art.bytecode(), linkedPool, FusedMacroInvoker.class);
+            return invoker;
+        } catch (VirtualMachineError vme) {
+            throw vme;
+        } catch (Throwable t) {
+            LOGGER.debug("Tier-4 single-class HiddenClass define failed for {}: {}", irFn.id(), t.toString());
+            return null;
+        }
+    }
+
+    @Nullable
+    McfBytecodeCompiler.CompiledFusedArtifact compileTier4SingleClassArtifact(
+            List<FusedMacroGuardCompiler.LineSpec> lines,
+            IrFunction irFn,
+            McArgUnpacker unpacker,
+            int maxRedirectDepth
+    ) {
+        if (isClosed() || irFn == null || lines == null || lines.isEmpty()) {
+            return null;
+        }
+        try {
+            Map<String, ObjectiveKind> objKinds = snapshotObjectiveKinds();
+            IrPack.Builder pb = IrPack.builder();
+            for (var e : objKinds.entrySet()) {
+                pb.objectiveKind(e.getKey(), e.getValue());
+            }
+            pb.addFunction(irFn);
+            IrPack rawPack = pb.build();
+            IrPack optPack = com.mcfjit.ir.pass.IrPassPipeline.structuralOnly().run(rawPack);
+            IrFunction optFn = optPack.function(irFn.id());
+            if (optFn == null) {
+                return null;
+            }
+            FusedMacroGuardCompiler.Phase1Emitter p1 =
+                    FusedMacroGuardCompiler.preparePhase1Emitter(lines, unpacker, maxRedirectDepth);
+            FusedMacroPrologueSpec prologueSpec = adaptPhase1Emitter(p1);
+            com.mcfjit.ir.analysis.EffectAnalyzer effects = new com.mcfjit.ir.analysis.EffectAnalyzer(optPack);
+            com.mcfjit.ir.analysis.ContextLivenessAnalysis liveness = new com.mcfjit.ir.analysis.ContextLivenessAnalysis(optPack, effects);
+            com.mcfjit.ir.lower.SemanticToCfgLowerer lowerer = new com.mcfjit.ir.lower.SemanticToCfgLowerer(true);
+            McfBytecodeCompiler compiler = new McfBytecodeCompiler(ABI, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES);
+            return compiler.compileFusedMacro(optFn, optPack, lowerer, effects, liveness, runtime, prologueSpec);
+        } catch (VirtualMachineError vme) {
+            throw vme;
+        } catch (Throwable t) {
+            LOGGER.debug("Tier-4 single-class compilation declined for {}: {}", irFn.id(), t.toString());
+            return null;
+        }
+    }
+
+    private ConstPool linkTier4ConstPool(ConstPool pool) {
+        return pool.map(entry -> {
+            Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
+            if (linked != entry) return linked;
+            linked = SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry);
+            if (linked != entry) return linked;
+            return EntityRuntimeOps.linkConstPoolEntry(this.caches, entry);
+        });
+    }
+
+    static FusedMacroPrologueSpec adaptPhase1Emitter(FusedMacroGuardCompiler.Phase1Emitter p1) {
+        return new FusedMacroPrologueSpec() {
+            @Override public String interfaceInternalName() { return p1.interfaceInternalName(); }
+            @Override public String entryMethodName() { return p1.entryMethodName(); }
+            @Override public String entryMethodDesc() { return p1.entryMethodDesc(); }
+            @Override public int execStateLocal() { return p1.execStateLocal(); }
+            @Override public int levelLocal() { return p1.levelLocal(); }
+            @Override public int executorLocal() { return p1.executorLocal(); }
+            @Override public int xLocal() { return p1.xLocal(); }
+            @Override public int yLocal() { return p1.yLocal(); }
+            @Override public int zLocal() { return p1.zLocal(); }
+            @Override public int yawLocal() { return p1.yawLocal(); }
+            @Override public int pitchLocal() { return p1.pitchLocal(); }
+            @Override public int flagsLocal() { return p1.flagsLocal(); }
+            @Override public int firstFreeLocal() { return p1.firstFreeLocal(); }
+            @Override public int holeCount() { return p1.holeCount(); }
+            @Override public ValueType holeStorageType(int holeIndex) { return p1.holeStorageType(holeIndex); }
+            @Override public ClassLoader frameClassLoader() { return FusedMacroInvoker.class.getClassLoader(); }
+            @Override public void emitFieldsAndCtor(org.objectweb.asm.ClassWriter cw, String genClass) {
+                p1.emitFieldsAndCtor(cw, genClass);
+            }
+            @Override public boolean emitPhase1Body(
+                    org.objectweb.asm.MethodVisitor mv,
+                    String genClass,
+                    ConstEmitter constEmitter,
+                    ValueType[] holeTargetTypes,
+                    int[] holeTargetLocals,
+                    int boxedHoleArrayLocal,
+                    int nextFreeLocal,
+                    org.objectweb.asm.Label deoptLabel
+            ) {
+                return p1.emitPhase1Body(
+                        mv, genClass, constEmitter::emitConst,
+                        holeTargetTypes, holeTargetLocals, boxedHoleArrayLocal, nextFreeLocal, deoptLabel);
+            }
+        };
+    }
+
     @Nullable
     java.lang.invoke.MethodHandle compileTier4Phase2(IrFunction irFn) {
         if (isClosed() || irFn == null) {
@@ -531,13 +671,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                     new com.mcfjit.jit.codegen.McfBytecodeCompiler(ABI, com.mcfjit.jit.codegen.McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES);
             com.mcfjit.jit.codegen.McfBytecodeCompiler.CompiledArtifact art = compiler.compileFunction(
                     optFn, optPack, lowerer, effects, liveness, runtime);
-            ConstPool linkedPool = art.constPool().map(entry -> {
-                Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
-                if (linked != entry) return linked;
-                linked = SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry);
-                if (linked != entry) return linked;
-                return EntityRuntimeOps.linkConstPoolEntry(this.caches, entry);
-            });
+            ConstPool linkedPool = linkTier4ConstPool(art.constPool());
             com.mcfjit.jit.codegen.HiddenClassLoader.LoadedClass loaded =
                     com.mcfjit.jit.codegen.HiddenClassLoader.defineHidden(
                             art.bytecode(), linkedPool, art.entryMethodName(), ABI.macroMethodType());

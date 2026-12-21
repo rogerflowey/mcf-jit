@@ -12,6 +12,7 @@ import com.mcfjit.frontend.packrat.jit.SpineRuntimeHelper;
 import com.mcfjit.frontend.packrat.macro.TemplateEditBuilder;
 import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.NbtValue;
+import com.mcfjit.ir.model.ValueType;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
 import com.mojang.brigadier.tree.CommandNode;
 import org.objectweb.asm.ClassWriter;
@@ -103,6 +104,127 @@ public final class FusedMacroGuardCompiler {
     private static final String PHASE2_INVOKE_DESC =
             "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;DDDFFI[Ljava/lang/Object;)V";
 
+    /**
+     * Pure-ASM constant-loading callback allowing {@link Phase1Emitter} to share a single unified
+     * {@code ConstPool} with {@code McfBytecodeCompiler} (Wave R3 single-class fusion).
+     */
+    @FunctionalInterface
+    public interface ConstLoader {
+        void emitConst(MethodVisitor mv, Object value, String descriptor);
+    }
+
+    /**
+     * Wave R3 reusable single-class Phase-1 prologue emitter.
+     * <p>
+     * Can be plugged directly into {@code McfBytecodeCompiler.compileFusedMacro(...)} so Phase 1
+     * (guards + unboxed/boxed hole extraction) and Phase 2 (Orthogonal IR v2 CFG bytecode) live in
+     * ONE single unloadable HiddenClass implementing {@link FusedMacroInvoker}.
+     */
+    public static final class Phase1Emitter {
+        private final List<LineSpec> lines;
+        private final McArgUnpacker unpacker;
+        private final int maxRedirectDepth;
+        private final int totalHoles;
+        private final boolean allZeroStringify;
+        private final ValueType[] holeStorageTypes;
+
+        Phase1Emitter(List<LineSpec> lines, McArgUnpacker unpacker, int maxRedirectDepth) {
+            this.lines = List.copyOf(lines);
+            this.unpacker = unpacker;
+            this.maxRedirectDepth = maxRedirectDepth;
+            int holes = 0;
+            boolean allZero = true;
+            for (LineSpec line : this.lines) {
+                if (!line.guardPlan().supportsZeroStringifyFastPath()) {
+                    allZero = false;
+                }
+                for (SpineHoleSpec h : line.guardPlan().holes()) {
+                    holes = Math.max(holes, h.holeIndex() + 1);
+                }
+            }
+            this.totalHoles = holes;
+            this.allZeroStringify = allZero;
+            this.holeStorageTypes = new ValueType[holes];
+            Arrays.fill(this.holeStorageTypes, ValueType.OBJECT);
+            for (LineSpec line : this.lines) {
+                for (SpineHoleSpec h : line.guardPlan().holes()) {
+                    this.holeStorageTypes[h.holeIndex()] = storageTypeFor(h.kind());
+                }
+            }
+        }
+
+        public String interfaceInternalName() { return INVOKER_IFACE; }
+        public String entryMethodName() { return "tryExecute"; }
+        public String entryMethodDesc() { return INVOKER_METHOD_DESC; }
+        public int execStateLocal() { return 5; }
+        public int levelLocal() { return 6; }
+        public int executorLocal() { return 7; }
+        public int xLocal() { return 8; }
+        public int yLocal() { return 10; }
+        public int zLocal() { return 12; }
+        public int yawLocal() { return 14; }
+        public int pitchLocal() { return 15; }
+        public int flagsLocal() { return 16; }
+        public int firstFreeLocal() { return 17; }
+        public int holeCount() { return totalHoles; }
+        public boolean allLinesZeroStringify() { return allZeroStringify; }
+        public ValueType holeStorageType(int holeIndex) { return holeStorageTypes[holeIndex]; }
+
+        public void emitFieldsAndCtor(ClassWriter cw, String generatedClassInternalName) {
+            Emitter e = new Emitter(generatedClassInternalName, lines, unpacker, maxRedirectDepth, null, null);
+            e.emitIsolatedCacheField(cw);
+            e.emitCtor(cw);
+        }
+
+        /**
+         * Emits Phase-1 guards and hole extractions inside {@code tryExecute} of
+         * {@code generatedClassInternalName}, writing holes either directly into unboxed JVM local
+         * registers ({@code holeTargetTypes != null && holeTargetLocals != null}) or into
+         * {@code boxedHoleArrayLocal}.
+         *
+         * @return {@code true} iff {@code deoptLabel} was referenced by at least one jump
+         */
+        public boolean emitPhase1Body(
+                MethodVisitor mv,
+                String generatedClassInternalName,
+                ConstLoader constLoader,
+                ValueType[] holeTargetTypes,
+                int[] holeTargetLocals,
+                int boxedHoleArrayLocal,
+                int nextFreeLocal,
+                Label deoptLabel
+        ) {
+            Emitter e = new Emitter(generatedClassInternalName, lines, unpacker, maxRedirectDepth, null, constLoader);
+            return e.emitEmbeddedTryExecuteBody(
+                    mv, holeTargetTypes, holeTargetLocals, boxedHoleArrayLocal, nextFreeLocal, deoptLabel);
+        }
+
+        private static ValueType storageTypeFor(SpineHoleSpec.HoleKind kind) {
+            return switch (kind) {
+                case INT -> ValueType.INT;
+                case BOOL -> ValueType.BOOL;
+                case DOUBLE, COORD_AXIS -> ValueType.DOUBLE;
+                case FLOAT, ROT_AXIS -> ValueType.FLOAT;
+                case SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
+                     ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT -> ValueType.STRING;
+                case LONG, NBT_NUMBER, NBT_VALUE, NBT_COMPOUND, PARSED_VALUE -> ValueType.OBJECT;
+            };
+        }
+    }
+
+    /** Prepares a reusable Wave R3 {@link Phase1Emitter} for single-class fusion with {@code McfBytecodeCompiler}. */
+    public static Phase1Emitter preparePhase1Emitter(
+            List<LineSpec> lines,
+            McArgUnpacker unpacker,
+            int maxRedirectDepth
+    ) {
+        Objects.requireNonNull(lines, "lines");
+        if (lines.isEmpty()) {
+            throw new IllegalArgumentException("lines must not be empty");
+        }
+        return new Phase1Emitter(lines, unpacker, maxRedirectDepth);
+    }
+
     /** One line's input specification to {@link FusedMacroGuardCompiler}. */
     public record LineSpec(
             StringTemplateParser.ParsedTemplate template,
@@ -193,7 +315,7 @@ public final class FusedMacroGuardCompiler {
             throw new IllegalArgumentException("lines must not be empty");
         }
         String className = GENERATED_CLASS_PREFIX + "Guard$" + CLASS_SEQ.incrementAndGet();
-        Emitter emitter = new Emitter(className, lines, unpacker, maxRedirectDepth, null);
+        Emitter emitter = new Emitter(className, lines, unpacker, maxRedirectDepth, null, null);
         byte[] bytecode = emitter.emitGuardClass();
         List<Object> classData = List.copyOf(emitter.constants);
         try {
@@ -241,7 +363,7 @@ public final class FusedMacroGuardCompiler {
                 : phase2Handle.asType(FusedMacroInvoker.PHASE2_METHOD_TYPE);
 
         String className = GENERATED_CLASS_PREFIX + "Invoker$" + CLASS_SEQ.incrementAndGet();
-        Emitter emitter = new Emitter(className, lines, unpacker, maxRedirectDepth, adapted);
+        Emitter emitter = new Emitter(className, lines, unpacker, maxRedirectDepth, adapted, null);
         byte[] bytecode = emitter.emitInvokerClass();
         List<Object> classData = List.copyOf(emitter.constants);
         try {
@@ -269,6 +391,7 @@ public final class FusedMacroGuardCompiler {
         private final McArgUnpacker unpacker;
         private final int maxRedirectDepth;
         private final MethodHandle phase2Handle;
+        private final ConstLoader externalConstLoader;
         private final int totalHoles;
         private final boolean allZeroStringify;
         private final int localCacheCount;
@@ -278,19 +401,24 @@ public final class FusedMacroGuardCompiler {
         private final IdentityHashMap<Object, Integer> constantIds = new IdentityHashMap<>();
         private int nextLocal;
         private boolean deoptReferenced;
+        private ValueType[] unboxedHoleTypes;
+        private int[] unboxedHoleLocals;
+        private boolean[] unboxedHoleWritten;
 
         Emitter(
                 String className,
                 List<LineSpec> lines,
                 McArgUnpacker unpacker,
                 int maxRedirectDepth,
-                MethodHandle phase2Handle
+                MethodHandle phase2Handle,
+                ConstLoader externalConstLoader
         ) {
             this.className = className;
             this.lines = lines;
             this.unpacker = unpacker;
             this.maxRedirectDepth = maxRedirectDepth;
             this.phase2Handle = phase2Handle;
+            this.externalConstLoader = externalConstLoader;
             int holes = 0;
             int cacheSlots = 0;
             boolean allZero = true;
@@ -393,6 +521,39 @@ public final class FusedMacroGuardCompiler {
 
             cw.visitEnd();
             return cw.toByteArray();
+        }
+
+        boolean emitEmbeddedTryExecuteBody(
+                MethodVisitor mv,
+                ValueType[] holeTargetTypes,
+                int[] holeTargetLocals,
+                int boxedHoleArrayLocal,
+                int nextFreeLocal,
+                Label deoptLabel
+        ) {
+            this.nextLocal = nextFreeLocal;
+            this.deoptReferenced = false;
+            this.unboxedHoleTypes = holeTargetTypes;
+            this.unboxedHoleLocals = holeTargetLocals;
+            this.unboxedHoleWritten = (holeTargetTypes != null) ? new boolean[holeTargetTypes.length] : null;
+
+            // 0=this, 1=source, 2=permKey, 3=rawMacroArgs, 4=state
+            emitAllLinesPhase1(mv, 1, 2, 3, boxedHoleArrayLocal, 4, deoptLabel);
+
+            // Guarantee verifier-initialized locals even if a synthetic test leaves a hole-index gap
+            if (unboxedHoleTypes != null && unboxedHoleLocals != null && unboxedHoleWritten != null) {
+                for (int k = 0; k < unboxedHoleTypes.length; k++) {
+                    if (!unboxedHoleWritten[k]) {
+                        switch (unboxedHoleTypes[k]) {
+                            case INT, BOOL -> { mv.visitInsn(ICONST_0); mv.visitVarInsn(ISTORE, unboxedHoleLocals[k]); }
+                            case DOUBLE -> { mv.visitInsn(DCONST_0); mv.visitVarInsn(DSTORE, unboxedHoleLocals[k]); }
+                            case FLOAT -> { mv.visitInsn(FCONST_0); mv.visitVarInsn(FSTORE, unboxedHoleLocals[k]); }
+                            default -> { mv.visitInsn(ACONST_NULL); mv.visitVarInsn(ASTORE, unboxedHoleLocals[k]); }
+                        }
+                    }
+                }
+            }
+            return deoptReferenced;
         }
 
         private void emitIsolatedCacheField(ClassWriter cw) {
@@ -653,18 +814,207 @@ public final class FusedMacroGuardCompiler {
                 }
             }
 
-            // 4. Directly unbox OR localized-span parse every dynamic hole into holeOut[hole.holeIndex()]
+            // 4. Directly unbox OR localized-span parse every dynamic hole into unboxed local OR holeOut[]
             for (SpineHoleSpec hole : gp.holes()) {
-                emitNoFullLineHoleExtraction(
-                        mv, hole, varToSlot, localRawArgs, localSource, localPermKey, localState);
-                int valLoc = allocLocal();
-                mv.visitVarInsn(ASTORE, valLoc);
-                mv.visitVarInsn(ALOAD, valLoc);
-                emitJump(mv, IFNULL, deoptLabel);
-                mv.visitVarInsn(ALOAD, localHoleOut);
-                emitIntConst(mv, hole.holeIndex());
-                mv.visitVarInsn(ALOAD, valLoc);
-                mv.visitInsn(AASTORE);
+                if (unboxedHoleTypes != null && unboxedHoleLocals != null) {
+                    emitNoFullLineHoleIntoUnboxedLocal(
+                            mv, hole, varToSlot, localRawArgs, localSource, localPermKey, localState, deoptLabel);
+                } else {
+                    emitNoFullLineHoleExtraction(
+                            mv, hole, varToSlot, localRawArgs, localSource, localPermKey, localState);
+                    int valLoc = allocLocal();
+                    mv.visitVarInsn(ASTORE, valLoc);
+                    mv.visitVarInsn(ALOAD, valLoc);
+                    emitJump(mv, IFNULL, deoptLabel);
+                    mv.visitVarInsn(ALOAD, localHoleOut);
+                    emitIntConst(mv, hole.holeIndex());
+                    mv.visitVarInsn(ALOAD, valLoc);
+                    mv.visitInsn(AASTORE);
+                }
+            }
+        }
+
+        private void emitNoFullLineHoleIntoUnboxedLocal(
+                MethodVisitor mv,
+                SpineHoleSpec hole,
+                int[] varToSlot,
+                int localRawArgs,
+                int localSource,
+                int localPermKey,
+                int localState,
+                Label deoptLabel
+        ) {
+            int hIdx = hole.holeIndex();
+            ValueType targetType = unboxedHoleTypes[hIdx];
+            int targetLocal = unboxedHoleLocals[hIdx];
+            unboxedHoleWritten[hIdx] = true;
+
+            if (hole.usesDirectScalarUnbox()) {
+                int callerSlot = varToSlot[hole.exactVarIndex()];
+                mv.visitVarInsn(ALOAD, localRawArgs);
+                emitIntConst(mv, callerSlot);
+                mv.visitInsn(AALOAD);
+                switch (hole.kind()) {
+                    case INT -> {
+                        if (targetType == ValueType.INT) {
+                            emitIntConst(mv, (int) hole.minIntOrLong());
+                            emitIntConst(mv, (int) hole.maxIntOrLong());
+                            emitLoadUnpacker(mv);
+                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractIntHoleUnboxed",
+                                    "(" + OBJ_DESC + "II" + UNPACKER_DESC + ")J", false);
+                            int packedLocal = allocWideLocal();
+                            mv.visitVarInsn(LSTORE, packedLocal);
+                            mv.visitVarInsn(LLOAD, packedLocal);
+                            mv.visitInsn(LCONST_0);
+                            mv.visitInsn(LCMP);
+                            emitJump(mv, IFLT, deoptLabel);
+                            mv.visitVarInsn(LLOAD, packedLocal);
+                            mv.visitInsn(L2I);
+                            mv.visitVarInsn(ISTORE, targetLocal);
+                            return;
+                        }
+                    }
+                    case BOOL -> {
+                        if (targetType == ValueType.BOOL) {
+                            emitLoadUnpacker(mv);
+                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractBoolHoleUnboxed",
+                                    "(" + OBJ_DESC + UNPACKER_DESC + ")I", false);
+                            mv.visitVarInsn(ISTORE, targetLocal);
+                            mv.visitVarInsn(ILOAD, targetLocal);
+                            emitJump(mv, IFLT, deoptLabel);
+                            return;
+                        }
+                    }
+                    case DOUBLE -> {
+                        if (targetType == ValueType.DOUBLE) {
+                            mv.visitLdcInsn(hole.minDouble());
+                            mv.visitLdcInsn(hole.maxDouble());
+                            emitLoadUnpacker(mv);
+                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractDoubleHoleUnboxed",
+                                    "(" + OBJ_DESC + "DD" + UNPACKER_DESC + ")D", false);
+                            mv.visitVarInsn(DSTORE, targetLocal);
+                            mv.visitVarInsn(DLOAD, targetLocal);
+                            mv.visitVarInsn(DLOAD, targetLocal);
+                            mv.visitInsn(DCMPL);
+                            emitJump(mv, IFNE, deoptLabel);
+                            return;
+                        }
+                    }
+                    case FLOAT -> {
+                        if (targetType == ValueType.FLOAT) {
+                            mv.visitLdcInsn((float) hole.minDouble());
+                            mv.visitLdcInsn((float) hole.maxDouble());
+                            emitLoadUnpacker(mv);
+                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractFloatHoleUnboxed",
+                                    "(" + OBJ_DESC + "FF" + UNPACKER_DESC + ")F", false);
+                            mv.visitVarInsn(FSTORE, targetLocal);
+                            mv.visitVarInsn(FLOAD, targetLocal);
+                            mv.visitVarInsn(FLOAD, targetLocal);
+                            mv.visitInsn(FCMPL);
+                            emitJump(mv, IFNE, deoptLabel);
+                            return;
+                        }
+                    }
+                    case COORD_AXIS -> {
+                        if (targetType == ValueType.DOUBLE) {
+                            emitIntConst(mv, hole.staticPrefixChar());
+                            emitIntConst(mv, hole.expectedRelative() ? 1 : 0);
+                            emitIntConst(mv, hole.expectedLocal() ? 1 : 0);
+                            emitIntConst(mv, hole.centerCorrect() ? 1 : 0);
+                            emitIntConst(mv, hole.intCoords() ? 1 : 0);
+                            emitLoadUnpacker(mv);
+                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractCoordAxisHoleUnboxed",
+                                    "(" + OBJ_DESC + "CZZZZ" + UNPACKER_DESC + ")D", false);
+                            mv.visitVarInsn(DSTORE, targetLocal);
+                            mv.visitVarInsn(DLOAD, targetLocal);
+                            mv.visitVarInsn(DLOAD, targetLocal);
+                            mv.visitInsn(DCMPL);
+                            emitJump(mv, IFNE, deoptLabel);
+                            return;
+                        }
+                    }
+                    case ROT_AXIS -> {
+                        if (targetType == ValueType.FLOAT) {
+                            emitIntConst(mv, hole.staticPrefixChar());
+                            emitIntConst(mv, hole.expectedRelative() ? 1 : 0);
+                            emitLoadUnpacker(mv);
+                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractRotAxisHoleUnboxed",
+                                    "(" + OBJ_DESC + "CZ" + UNPACKER_DESC + ")F", false);
+                            mv.visitVarInsn(FSTORE, targetLocal);
+                            mv.visitVarInsn(FLOAD, targetLocal);
+                            mv.visitVarInsn(FLOAD, targetLocal);
+                            mv.visitInsn(FCMPL);
+                            emitJump(mv, IFNE, deoptLabel);
+                            return;
+                        }
+                    }
+                    case SINGLE_WORD, QUOTABLE_STRING -> {
+                        if (targetType == ValueType.STRING) {
+                            emitLoadUnpacker(mv);
+                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractWordHole",
+                                    "(" + OBJ_DESC + UNPACKER_DESC + ")" + STRING_DESC, false);
+                            mv.visitVarInsn(ASTORE, targetLocal);
+                            mv.visitVarInsn(ALOAD, targetLocal);
+                            emitJump(mv, IFNULL, deoptLabel);
+                            return;
+                        }
+                    }
+                    default -> {
+                    }
+                }
+                // Unhandled kind or target-type mismatch: pop raw arg and fall through to boxed extractor
+                mv.visitInsn(POP);
+            }
+
+            emitNoFullLineHoleExtraction(
+                    mv, hole, varToSlot, localRawArgs, localSource, localPermKey, localState);
+            emitStoreExtractedObjectIntoUnboxedLocal(mv, targetType, targetLocal, deoptLabel);
+        }
+
+        private void emitStoreExtractedObjectIntoUnboxedLocal(
+                MethodVisitor mv,
+                ValueType targetType,
+                int targetLocal,
+                Label deoptLabel
+        ) {
+            int valLoc = allocLocal();
+            mv.visitVarInsn(ASTORE, valLoc);
+            mv.visitVarInsn(ALOAD, valLoc);
+            emitJump(mv, IFNULL, deoptLabel);
+            switch (targetType) {
+                case INT -> {
+                    mv.visitVarInsn(ALOAD, valLoc);
+                    mv.visitTypeInsn(CHECKCAST, "java/lang/Number");
+                    mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Number", "intValue", "()I", false);
+                    mv.visitVarInsn(ISTORE, targetLocal);
+                }
+                case BOOL -> {
+                    mv.visitVarInsn(ALOAD, valLoc);
+                    mv.visitTypeInsn(CHECKCAST, "java/lang/Boolean");
+                    mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Boolean", "booleanValue", "()Z", false);
+                    mv.visitVarInsn(ISTORE, targetLocal);
+                }
+                case DOUBLE -> {
+                    mv.visitVarInsn(ALOAD, valLoc);
+                    mv.visitTypeInsn(CHECKCAST, "java/lang/Number");
+                    mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Number", "doubleValue", "()D", false);
+                    mv.visitVarInsn(DSTORE, targetLocal);
+                }
+                case FLOAT -> {
+                    mv.visitVarInsn(ALOAD, valLoc);
+                    mv.visitTypeInsn(CHECKCAST, "java/lang/Number");
+                    mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Number", "floatValue", "()F", false);
+                    mv.visitVarInsn(FSTORE, targetLocal);
+                }
+                case STRING -> {
+                    mv.visitVarInsn(ALOAD, valLoc);
+                    mv.visitTypeInsn(CHECKCAST, "java/lang/String");
+                    mv.visitVarInsn(ASTORE, targetLocal);
+                }
+                default -> {
+                    mv.visitVarInsn(ALOAD, valLoc);
+                    mv.visitVarInsn(ASTORE, targetLocal);
+                }
             }
         }
 
@@ -983,7 +1333,7 @@ public final class FusedMacroGuardCompiler {
                 }
             }
 
-            // 4. Evaluate every anchored dynamic hole into holeOut[hole.holeIndex()]
+            // 4. Evaluate every anchored dynamic hole into unboxed local OR holeOut[hole.holeIndex()]
             for (SpineHoleSpec hole : gp.holes()) {
                 mv.visitVarInsn(ALOAD, localState);
                 mv.visitVarInsn(ALOAD, cmdInputLocal);
@@ -995,14 +1345,20 @@ public final class FusedMacroGuardCompiler {
                 mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "evalAnchoredHole",
                         "(" + STATE_DESC + CMD_INPUT_DESC + HOLE_SPEC_DESC + "[I[I[I" + UNPACKER_DESC + ")" + OBJ_DESC,
                         false);
-                int valLoc = allocLocal();
-                mv.visitVarInsn(ASTORE, valLoc);
-                mv.visitVarInsn(ALOAD, valLoc);
-                emitJump(mv, IFNULL, deoptLabel);
-                mv.visitVarInsn(ALOAD, localHoleOut);
-                emitIntConst(mv, hole.holeIndex());
-                mv.visitVarInsn(ALOAD, valLoc);
-                mv.visitInsn(AASTORE);
+                if (unboxedHoleTypes != null && unboxedHoleLocals != null) {
+                    int hIdx = hole.holeIndex();
+                    unboxedHoleWritten[hIdx] = true;
+                    emitStoreExtractedObjectIntoUnboxedLocal(mv, unboxedHoleTypes[hIdx], unboxedHoleLocals[hIdx], deoptLabel);
+                } else {
+                    int valLoc = allocLocal();
+                    mv.visitVarInsn(ASTORE, valLoc);
+                    mv.visitVarInsn(ALOAD, valLoc);
+                    emitJump(mv, IFNULL, deoptLabel);
+                    mv.visitVarInsn(ALOAD, localHoleOut);
+                    emitIntConst(mv, hole.holeIndex());
+                    mv.visitVarInsn(ALOAD, valLoc);
+                    mv.visitInsn(AASTORE);
+                }
             }
         }
 
@@ -1033,6 +1389,10 @@ public final class FusedMacroGuardCompiler {
         }
 
         private void emitLoadConst(MethodVisitor mv, Object value, String descriptor) {
+            if (externalConstLoader != null) {
+                externalConstLoader.emitConst(mv, value, descriptor);
+                return;
+            }
             Integer existing = constantIds.get(value);
             int idx;
             if (existing != null) {
@@ -1052,6 +1412,12 @@ public final class FusedMacroGuardCompiler {
 
         private int allocLocal() {
             return nextLocal++;
+        }
+
+        private int allocWideLocal() {
+            int slot = nextLocal;
+            nextLocal += 2;
+            return slot;
         }
 
         private static void emitIntConst(MethodVisitor mv, int v) {

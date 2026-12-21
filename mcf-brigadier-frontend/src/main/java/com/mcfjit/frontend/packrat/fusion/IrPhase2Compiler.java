@@ -1,26 +1,45 @@
 package com.mcfjit.frontend.packrat.fusion;
 
+import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.ir.model.IrFunction;
 
 import java.lang.invoke.MethodHandle;
+import java.util.List;
 
 /**
- * Decoupled SPI bridging `:mcf-brigadier-frontend` to `:mcf-jit-codegen` ({@code McfBytecodeCompiler})
- * without introducing a compile dependency from frontend to codegen.
+ * Decoupled SPI bridging {@code :mcf-brigadier-frontend} to {@code :mcf-jit-codegen}
+ * ({@code McfBytecodeCompiler}) without introducing a compile dependency from frontend to codegen.
  * <p>
- * Implementations compile the fused {@link IrFunction} (parameterized by synthetic hole slots
- * {@code __hole_0 .. __hole_{K-1}}) and return a {@link MethodHandle} with adapted type:
- * {@code (Object state, Object level, Object exec, double x, double y, double z, float yaw, float pitch, int flags, Object[] holeArgs) -> void},
- * or {@code null} if compilation is declined.
+ * Production implementations override {@link #compileFused} (Wave R3) to emit BOTH Phase-1 guards
+ * / unboxed hole extraction AND Phase-2 Orthogonal IR v2 CFG bytecode into ONE single unloadable
+ * HiddenClass implementing {@link FusedMacroInvoker} (zero {@code Object[]} allocation, zero
+ * primitive boxing, zero {@code MethodHandle.invokeExact}). Lightweight unit-test stubs may simply
+ * implement the functional method {@link #compile(IrFunction)}.
  */
 @FunctionalInterface
 public interface IrPhase2Compiler {
 
     /**
-     * Compiles {@code irFunction} into a Phase-2 executable {@link MethodHandle}.
-     *
-     * @param irFunction lifted Orthogonal IR v2 function for one stabilized macro shape
-     * @return bound {@code MethodHandle} matching {@link FusedMacroInvoker#PHASE2_METHOD_TYPE}, or {@code null}
+     * Compiles {@code irFunction} into a standalone Phase-2 {@link MethodHandle} (used primarily
+     * by frontend unit tests stubbing Phase 2 with a capture MethodHandle).
      */
     MethodHandle compile(IrFunction irFunction);
+
+    /**
+     * Wave R3 Single-Class Unboxed Parse+IR Fusion: compiles {@code lines} (Phase 1) and
+     * {@code irFunction} (Phase 2) into ONE single unloadable HiddenClass implementing
+     * {@link FusedMacroInvoker}.
+     */
+    default <S> FusedMacroInvoker<S> compileFused(
+            List<FusedMacroGuardCompiler.LineSpec> lines,
+            IrFunction irFunction,
+            McArgUnpacker unpacker,
+            int maxRedirectDepth
+    ) {
+        MethodHandle mh = compile(irFunction);
+        if (mh == null) {
+            return null;
+        }
+        return FusedMacroGuardCompiler.<S>compileMultiLineInvoker(lines, mh, unpacker, maxRedirectDepth).invoker();
+    }
 }
