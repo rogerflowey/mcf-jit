@@ -7,14 +7,17 @@ import com.mcfjit.frontend.TestBrigadierFixture.TestSource;
 import com.mcfjit.frontend.TestBrigadierFixture.TestStrTag;
 import com.mcfjit.frontend.TestBrigadierFixture.TestVec2;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
-import com.mcfjit.frontend.lift.BrigadierToIrLifter.FunctionEntry;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter.LiftOptions;
 import com.mcfjit.frontend.lift.OperandEffectDeriver;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
+import com.mcfjit.frontend.packrat.PackratEngineConfig;
+import com.mcfjit.frontend.packrat.TestPackratArgumentBindings;
+import com.mcfjit.frontend.packrat.brigadier.ArgumentGrammarRegistry;
+import com.mcfjit.frontend.packrat.fusion.FusedMacroRuntimeHelper;
+import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
+import com.mcfjit.frontend.packrat.fusion.SpineHoleSpec;
+import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor.ExtractedSpine;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
-import com.mcfjit.frontend.template.ArgBinder;
-import com.mcfjit.frontend.template.PolymorphicMacroCache;
-import com.mcfjit.frontend.template.TemplateCommandParser;
-import com.mcfjit.frontend.template.TemplateContextChain;
 import com.mcfjit.ir.analysis.EffectSummary;
 import com.mcfjit.ir.analysis.ScoreEffect;
 import com.mcfjit.ir.analysis.StorageEffect;
@@ -44,14 +47,15 @@ final class AuditP0P1FrontendRegressionTest {
     private static final ResultConsumer<TestSource> NOOP_CONSUMER = (ctx, success, result) -> {};
 
     private TestBrigadierFixture fx;
-    private TemplateCommandParser templateParser;
+    private BrigadierIncrementalMacroEngine<TestSource> engine;
     private BrigadierToIrLifter lifter;
     private TestSource compileSource;
 
     @BeforeEach
     void setUp() {
         fx = new TestBrigadierFixture();
-        templateParser = new TemplateCommandParser();
+        engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
         lifter = new BrigadierToIrLifter();
         compileSource = new TestSource("compile", new ArrayList<>());
     }
@@ -64,29 +68,26 @@ final class AuditP0P1FrontendRegressionTest {
     void executeLeafTemplateFallbackAndItemReplaceSliceOnlyLeafText() throws CommandSyntaxException {
         // 1. Leaf TEMPLATE_ACTION inside `execute as @e[type=armor_stand] positioned ~1 ~ ~ run say hello $(name)`
         String fullMacro = "execute as @e[type=armor_stand] positioned ~1 ~ ~ run say hello $(name)";
-        TemplateContextChain<TestSource> parsed = templateParser
-                .parse(fx.dispatcher, fullMacro, compileSource, fx.unpacker)
-                .orElseThrow();
-        Region r = lifter.liftTemplateCommand(parsed, 1, fx.unpacker, LiftOptions.DEFAULT, new LinkedHashMap<>());
+        ExtractedSpine<TestSource> extracted = TestPackratArgumentBindings.extractSampleSpine(
+                engine, fullMacro, Map.of("name", "Alex"), compileSource, 0);
+        BrigadierToIrLifter.LiftedSpineIr lifted = lifter.liftExtractedSpine(
+                ResourceId.of("audit", "exec_say"), extracted, 1, fx.unpacker, LiftOptions.DEFAULT);
+        assertNotNull(lifted);
+        Region r = lifted.irFunction().body();
         IrOp.ForEachEntity fe = assertInstanceOf(IrOp.ForEachEntity.class, r.ops().get(0));
         IrOp.Intrinsic leaf = findIntrinsic(fe.body(), FrontendOps.TEMPLATE_ACTION);
         assertNotNull(leaf, "Expected TEMPLATE_ACTION leaf inside lifted ForEachEntity");
 
-        VanillaCommandPayload payload = (VanillaCommandPayload) ((Expr.Const) leaf.args().get(0)).value();
-        assertEquals("say hello $(name)", payload.rawCommand());
         @SuppressWarnings("unchecked")
-        TemplateContextChain<TestSource> leafChain = (TemplateContextChain<TestSource>) payload.contextChainOrTemplate();
-        assertEquals("say hello $(name)", leafChain.rawTemplate(),
-                "Leaf TemplateContextChain.rawTemplate MUST be sliced to leaf command only!");
-        assertEquals("say hello $(name)", leafChain.parsedTemplate().rawTemplate(),
-                "Leaf fallback parsedTemplate MUST NOT contain enclosing execute modifiers!");
-        assertEquals(0, leafChain.executableStage().range().getStart(),
-                "Rebased leaf stage range must start at 0");
+        ParameterizedChainBlueprint<TestSource> leafBlueprint =
+                (ParameterizedChainBlueprint<TestSource>) ((Expr.Const) leaf.args().get(0)).value();
+        assertEquals("say hello Alex", leafBlueprint.trimmedSampleInput(),
+                "Leaf ParameterizedChainBlueprint sample input MUST be sliced to leaf command only!");
 
-        // Instantiating and executing the rebased leaf chain must run ONLY `say`!
+        // Instantiating and executing the leaf blueprint must run ONLY `say`!
         List<String> log = new ArrayList<>();
         TestSource src = new TestSource("stand1", log);
-        ContextChain<TestSource> live = leafChain.instantiate(src, Map.of("name", new TestStrTag("Alex")), fx.unpacker);
+        ContextChain<TestSource> live = leafBlueprint.instantiate(src, new Object[]{"hello Alex"}, fx.unpacker);
         assertNotNull(live);
         live.executeAll(src, NOOP_CONSUMER);
         assertEquals(List.of("say:stand1:hello Alex"), log);
@@ -178,53 +179,46 @@ final class AuditP0P1FrontendRegressionTest {
     }
 
     @Test
-    void unprefixedMacroCoordsFailClosedAndConflictingMacroParamTypesWidenToAny() {
-        // 1. Unprefixed `$(x) $(y) $(z)` and `$(yaw) $(pitch)` fail closed to TEMPLATE_ACTION
-        TemplateContextChain<TestSource> unprefTp = templateParser
-                .parse(fx.dispatcher, "teleport @s $(x) $(y) $(z)", compileSource, fx.unpacker)
-                .orElseThrow();
-        Region rUnprefTp = lifter.liftTemplateCommand(unprefTp, 1, fx.unpacker, LiftOptions.DEFAULT, new LinkedHashMap<>());
-        assertEquals(FrontendOps.TEMPLATE_ACTION, assertInstanceOf(IrOp.Intrinsic.class, rUnprefTp.ops().get(0)).desc(),
-                "Unprefixed macro coords must fail closed to TEMPLATE_ACTION");
+    void unprefixedMacroCoordsGuardRelativePrefixAndConflictingMacroParamTypesNarrowStrictly() {
+        // 1. Unprefixed `$(x) $(y) $(z)` lifts natively ONLY with Phase-1 COORD_AXIS guards rejecting ~ / ^ injection!
+        ExtractedSpine<TestSource> unprefTp = TestPackratArgumentBindings.extractSampleSpine(
+                engine, "teleport @s $(x) $(y) $(z)", Map.of("x", "1", "y", "64", "z", "2"), compileSource, 0);
+        assertNotNull(unprefTp);
+        assertEquals(3, unprefTp.guardPlan().holes().size());
+        for (SpineHoleSpec h : unprefTp.guardPlan().holes()) {
+            assertEquals(SpineHoleSpec.HoleKind.COORD_AXIS, h.kind(),
+                    "Unprefixed macro coord axis must carry Phase-1 COORD_AXIS guard");
+            assertFalse(h.expectedRelative());
+            assertFalse(h.expectedLocal());
+        }
+        // Runtime COORD_AXIS guard rejects relative/local prefix injection when absolute was specialized!
+        assertNull(FusedMacroRuntimeHelper.extractCoordAxisHole(
+                new TestStrTag("~5"), '\0', false, false, false, false, fx.unpacker),
+                "Unprefixed absolute COORD_AXIS guard MUST reject relative '~5'");
+        assertNull(FusedMacroRuntimeHelper.extractCoordAxisHole(
+                new TestStrTag("^5"), '\0', false, false, false, false, fx.unpacker),
+                "Unprefixed absolute COORD_AXIS guard MUST reject local '^5'");
 
-        TemplateContextChain<TestSource> unprefRot = templateParser
-                .parse(fx.dispatcher, "rotate @s $(yaw) $(pitch)", compileSource, fx.unpacker)
-                .orElseThrow();
-        Region rUnprefRot = lifter.liftTemplateCommand(unprefRot, 2, fx.unpacker, LiftOptions.DEFAULT, new LinkedHashMap<>());
-        assertEquals(FrontendOps.TEMPLATE_ACTION, assertInstanceOf(IrOp.Intrinsic.class, rUnprefRot.ops().get(0)).desc(),
-                "Unprefixed macro rotation must fail closed to TEMPLATE_ACTION");
-
-        // Prefixed `~$(dx) ~ ~$(dz)` and `~$(dy) ~$(dp)` still lift natively!
-        TemplateContextChain<TestSource> prefRot = templateParser
-                .parse(fx.dispatcher, "rotate @s ~$(dy) ~$(dp)", compileSource, fx.unpacker)
-                .orElseThrow();
-        Region rPrefRot = lifter.liftTemplateCommand(prefRot, 3, fx.unpacker, LiftOptions.DEFAULT, new LinkedHashMap<>());
+        // Prefixed `~$(dy) ~$(dp)` lifts natively to ENTITY_ROTATE!
+        ExtractedSpine<TestSource> prefRot = TestPackratArgumentBindings.extractSampleSpine(
+                engine, "rotate @s ~$(dy) ~$(dp)", Map.of("dy", "10", "dp", "5"), compileSource, 0);
+        Region rPrefRot = lifter.liftExtractedSpine(
+                ResourceId.of("audit", "pref_rot"), prefRot, 3, fx.unpacker, LiftOptions.DEFAULT).irFunction().body();
         assertEquals(OpRegistry.ENTITY_ROTATE, assertInstanceOf(IrOp.Intrinsic.class, rPrefRot.ops().get(0)).desc());
 
-        // 2. Overlapping macro parameter types across lines narrow to their strict intersection (INT ∩ DOUBLE = INT)!
-        TemplateContextChain<TestSource> line1 = templateParser
-                .parse(fx.dispatcher, "scoreboard players add #cnt obj $(v)", compileSource, fx.unpacker)
-                .orElseThrow();
-        TemplateContextChain<TestSource> line2 = templateParser
-                .parse(fx.dispatcher, "teleport @s ~$(v) ~ ~", compileSource, fx.unpacker)
-                .orElseThrow();
-        IrFunction fn = lifter.liftFunction(ResourceId.of("audit", "narrow"),
-                List.of(
-                        new FunctionEntry.TemplateCommand<>(line1, line1.rawTemplate(), 1),
-                        new FunctionEntry.TemplateCommand<>(line2, line2.rawTemplate(), 2)
-                ), fx.unpacker, LiftOptions.DEFAULT);
-        assertEquals(1, fn.params().size());
-        assertEquals("v", fn.params().get(0).name());
-        assertEquals(MacroParamSchema.MacroParamType.INT, fn.params().get(0).type(),
+        // 2. Overlapping macro parameter types narrow to their strict intersection (INT ∩ DOUBLE = INT)!
+        assertEquals(MacroParamSchema.MacroParamType.INT,
+                BrigadierToIrLifter.intersectParamType(
+                        MacroParamSchema.MacroParamType.INT, MacroParamSchema.MacroParamType.DOUBLE),
                 "INT + DOUBLE macro param usage MUST intersect to strictest required type INT!");
     }
 
     // =========================================================================
-    // Item 9: PolymorphicMacroCache
+    // Item 9: Packrat Macro Engine — Injection Guard & Permission Isolation
     // =========================================================================
 
     @Test
-    void polymorphicMacroCacheRejectsMacroSyntaxInjectionAndIsolatesByPermissionKey() {
+    void packratEngineRejectsMacroSyntaxInjectionAndIsolatesByPermissionKey() {
         record PermSource(int permLevel, List<String> log) {}
         CommandDispatcher<PermSource> disp = new CommandDispatcher<>();
         disp.register(LiteralArgumentBuilder.<PermSource>literal("admin")
@@ -236,66 +230,9 @@ final class AuditP0P1FrontendRegressionTest {
                 .then(RequiredArgumentBuilder.<PermSource, Integer>argument("v", IntegerArgumentType.integer())
                         .executes(c -> { c.getSource().log.add("user:" + IntegerArgumentType.getInteger(c, "v")); return 1; })));
 
-        PolymorphicMacroCache<PermSource> cache = new PolymorphicMacroCache<>(
-                disp, "$(cmd) $(v)", List.of("cmd"), templateParser, 8);
-
-        PermSource opSrc = new PermSource(4, new ArrayList<>());
-        PermSource playerSrc = new PermSource(0, new ArrayList<>());
-
-        // 1. Structural value containing `$()` MUST be rejected (prevents double macro expansion)!
-        assertTrue(cache.lookupOrSpecialize(Map.of("cmd", new TestStrTag("$(nested)"), "v", new TestNumTag(1)),
-                opSrc, fx.unpacker, Integer.valueOf(4)).isEmpty(),
-                "Structural values containing '$(' MUST be rejected!");
-
-        // 2. Op specializes `admin` -> succeeds under permissionKey=4
-        assertTrue(cache.lookupOrSpecialize(Map.of("cmd", new TestStrTag("admin"), "v", new TestNumTag(5)),
-                opSrc, fx.unpacker, Integer.valueOf(4)).isPresent());
-
-        // 3. Non-op (permissionKey=0) MUST NOT hit op's cached `admin` chain!
-        assertTrue(cache.lookupOrSpecialize(Map.of("cmd", new TestStrTag("admin"), "v", new TestNumTag(5)),
-                playerSrc, fx.unpacker, Integer.valueOf(0)).isEmpty(),
-                "Non-op permissionKey=0 MUST NOT reuse op-level cached chain (no cache poisoning)!");
-
-        // 4. Op calling again still hits its own cached entry!
-        long hitsBefore = cache.hits();
-        assertTrue(cache.lookupOrSpecialize(Map.of("cmd", new TestStrTag("admin"), "v", new TestNumTag(9)),
-                opSrc, fx.unpacker, Integer.valueOf(4)).isPresent());
-        assertEquals(hitsBefore + 1, cache.hits());
-    }
-
-    // =========================================================================
-    // Item 10: ArgBinder + ArgSpanScanner + McArgUnpacker
-    // =========================================================================
-
-    @Test
-    void argBinderAppliesVanillaCenterCorrectAndRejectsNonIntOnIntCoords() throws CommandSyntaxException {
-        CommandDispatcher<TestSource> disp = new CommandDispatcher<>();
-        TestBrigadierFixture.TestCoordsArg centeredVec3 = new TestBrigadierFixture.TestCoordsArg();
-        TestBrigadierFixture.TestVec2Arg centeredVec2 = new TestBrigadierFixture.TestVec2Arg();
-        TestBrigadierFixture.TestVec2Arg intColumnPos = new TestBrigadierFixture.TestVec2Arg();
-
-        disp.register(LiteralArgumentBuilder.<TestSource>literal("cvec3")
-                .then(RequiredArgumentBuilder.<TestSource, TestCoords>argument("pos", centeredVec3)
-                        .executes(c -> { c.getSource().log.add(String.valueOf(c.getArgument("pos", TestCoords.class))); return 1; })));
-        disp.register(LiteralArgumentBuilder.<TestSource>literal("cvec2")
-                .then(RequiredArgumentBuilder.<TestSource, TestVec2>argument("pos", centeredVec2)
-                        .executes(c -> { c.getSource().log.add(String.valueOf(c.getArgument("pos", TestVec2.class))); return 1; })));
-        disp.register(LiteralArgumentBuilder.<TestSource>literal("colpos")
-                .then(RequiredArgumentBuilder.<TestSource, TestVec2>argument("pos", intColumnPos)
-                        .executes(c -> { c.getSource().log.add(String.valueOf(c.getArgument("pos", TestVec2.class))); return 1; })));
-
-        McArgUnpacker customUnpacker = new McArgUnpacker() {
-            @Override public ArgSpanKind classifyArgumentType(ArgumentType<?> type) {
-                if (type == centeredVec3) return ArgSpanKind.VEC3_OR_BLOCKPOS;
-                if (type == centeredVec2 || type == intColumnPos) return ArgSpanKind.VEC2_OR_ROT;
-                return fx.unpacker.classifyArgumentType(type);
-            }
-            @Override public boolean requiresCenterCorrect(ArgumentType<?> type) {
-                return type == centeredVec3 || type == centeredVec2;
-            }
-            @Override public boolean isIntCoordsArgumentType(ArgumentType<?> type) {
-                return type == intColumnPos;
-            }
+        McArgUnpacker permUnpacker = new McArgUnpacker() {
+            @Override public Object permissionCacheKey(Object s) { return s instanceof PermSource p ? p.permLevel() : null; }
+            @Override public ArgSpanKind classifyArgumentType(ArgumentType<?> t) { return fx.unpacker.classifyArgumentType(t); }
             @Override public CoordExpr unpackCoordinates(Object v) { return fx.unpacker.unpackCoordinates(v); }
             @Override public RotExpr unpackRotation(Object v) { return fx.unpacker.unpackRotation(v); }
             @Override public SelectorPlan unpackEntitySelector(Object v) { return fx.unpacker.unpackEntitySelector(v); }
@@ -323,39 +260,65 @@ final class AuditP0P1FrontendRegressionTest {
             @Override public String stringifyVanillaTag(Object v) { return fx.unpacker.stringifyVanillaTag(v); }
         };
 
-        // 1. Static dotless X=10 -> 10.5, static Y=64 -> 64.0 (NO centering on Y!), dynamic Z=Int(-3) -> -2.5!
-        var v3Chain = templateParser.parse(disp, "cvec3 10 64 $(z)", compileSource, customUnpacker).orElseThrow();
-        List<String> log = new ArrayList<>();
-        TestSource src = new TestSource("p", log);
-        var live1 = v3Chain.instantiate(src, Map.of("z", new TestNumTag(-3)), customUnpacker);
-        assertNotNull(live1);
-        live1.executeAll(src, NOOP_CONSUMER);
-        assertEquals(List.of("TestCoords[x=10.5, relX=false, y=64.0, relY=false, z=-2.5, relZ=false, local=false]"), log);
+        BrigadierIncrementalMacroEngine<PermSource> permEngine = BrigadierIncrementalMacroEngine.create(
+                disp, ArgumentGrammarRegistry.createDefault(), permUnpacker, PackratEngineConfig.DEFAULT);
+        var line = permEngine.compileLine("$(cmd) $(v)");
 
-        // Dynamic dotless StringTag("7") -> 7.5; dotted StringTag("7.0") -> 7.0; relative StringTag("~7") -> 7.0 (rel=true)!
-        log.clear();
-        v3Chain.instantiate(src, Map.of("z", new TestStrTag("7")), customUnpacker).executeAll(src, NOOP_CONSUMER);
-        assertTrue(log.get(0).contains("z=7.5, relZ=false"), "Dotless StringTag must center +0.5: " + log.get(0));
-        log.clear();
-        v3Chain.instantiate(src, Map.of("z", new TestStrTag("7.0")), customUnpacker).executeAll(src, NOOP_CONSUMER);
-        assertTrue(log.get(0).contains("z=7.0, relZ=false"), "Dotted StringTag must NOT center: " + log.get(0));
-        log.clear();
-        v3Chain.instantiate(src, Map.of("z", new TestStrTag("~7")), customUnpacker).executeAll(src, NOOP_CONSUMER);
-        assertTrue(log.get(0).contains("z=7.0, relZ=true"), "Relative StringTag must NOT center: " + log.get(0));
+        PermSource opSrc = new PermSource(4, new ArrayList<>());
+        PermSource playerSrc = new PermSource(0, new ArrayList<>());
 
-        // 2. ColumnPosArgument (isIntCoordsArgumentType == true): rejects non-integer floats/doubles & dotted strings!
-        var colChain = templateParser.parse(disp, "colpos $(x) $(z)", compileSource, customUnpacker).orElseThrow();
-        assertNull(colChain.instantiate(src, Map.of("x", new TestNumTag(3.5), "z", new TestNumTag(1)), customUnpacker),
+        // 1. Structural value containing `$()` MUST be rejected (no unknown root command match)!
+        assertFalse(line.instantiate(opSrc, Map.of("cmd", new TestStrTag("$(nested)"), "v", new TestNumTag(1))).succeeded(),
+                "Structural values containing '$(' MUST be rejected!");
+
+        // 2. Op specializes `admin` -> succeeds under permissionKey=4
+        assertTrue(line.instantiate(opSrc, Map.of("cmd", new TestStrTag("admin"), "v", new TestNumTag(5))).succeeded());
+
+        // 3. Non-op (permissionKey=0) MUST NOT hit op's cached `admin` scope!
+        assertFalse(line.instantiate(playerSrc, Map.of("cmd", new TestStrTag("admin"), "v", new TestNumTag(5))).succeeded(),
+                "Non-op permissionKey=0 MUST NOT reuse op-level cached scope (no cache poisoning)!");
+
+        // 4. Op calling again still succeeds cleanly under its own scope!
+        assertTrue(line.instantiate(opSrc, Map.of("cmd", new TestStrTag("admin"), "v", new TestNumTag(9))).succeeded());
+    }
+
+    // =========================================================================
+    // Item 10: FusedMacroRuntimeHelper — Vanilla Center-Correct & IntCoords
+    // =========================================================================
+
+    @Test
+    void fusedCoordAxisExtractorAppliesVanillaCenterCorrectAndRejectsNonIntOnIntCoords() {
+        // 1. Center-correct X/Z axis: dotless integer -3 -> -2.5, dotless StringTag("7") -> 7.5,
+        //    dotted StringTag("7.0") -> 7.0, relative StringTag("~7") -> 7.0!
+        assertEquals(-2.5, FusedMacroRuntimeHelper.extractCoordAxisHoleUnboxed(
+                new TestNumTag(-3), '\0', false, false, true, false, fx.unpacker));
+        assertEquals(7.5, FusedMacroRuntimeHelper.extractCoordAxisHoleUnboxed(
+                new TestStrTag("7"), '\0', false, false, true, false, fx.unpacker),
+                "Dotless StringTag must center +0.5");
+        assertEquals(7.0, FusedMacroRuntimeHelper.extractCoordAxisHoleUnboxed(
+                new TestStrTag("7.0"), '\0', false, false, true, false, fx.unpacker),
+                "Dotted StringTag must NOT center");
+        assertEquals(7.0, FusedMacroRuntimeHelper.extractCoordAxisHoleUnboxed(
+                new TestStrTag("~7"), '\0', true, false, true, false, fx.unpacker),
+                "Relative StringTag must NOT center");
+        // Y axis (centerCorrect=false): dotless integer 64 -> 64.0 (NO centering!)
+        assertEquals(64.0, FusedMacroRuntimeHelper.extractCoordAxisHoleUnboxed(
+                new TestNumTag(64), '\0', false, false, false, false, fx.unpacker));
+
+        // 2. ColumnPosArgument (intCoords == true): rejects non-integer floats/doubles & dotted strings!
+        assertTrue(Double.isNaN(FusedMacroRuntimeHelper.extractCoordAxisHoleUnboxed(
+                new TestNumTag(3.5), '\0', false, false, false, true, fx.unpacker)),
                 "IntCoords must reject non-integer Double 3.5");
-        assertNull(colChain.instantiate(src, Map.of("x", new TestNumTag(3.25f), "z", new TestNumTag(1)), customUnpacker),
+        assertTrue(Double.isNaN(FusedMacroRuntimeHelper.extractCoordAxisHoleUnboxed(
+                new TestNumTag(3.25f), '\0', false, false, false, true, fx.unpacker)),
                 "IntCoords must reject non-integer Float 3.25f");
-        assertNull(colChain.instantiate(src, Map.of("x", new TestStrTag("3.5"), "z", new TestNumTag(1)), customUnpacker),
+        assertTrue(Double.isNaN(FusedMacroRuntimeHelper.extractCoordAxisHoleUnboxed(
+                new TestStrTag("3.5"), '\0', false, false, false, true, fx.unpacker)),
                 "IntCoords must reject dotted String '3.5'");
-        log.clear();
-        var colOk = colChain.instantiate(src, Map.of("x", new TestNumTag(5), "z", new TestStrTag("-8")), customUnpacker);
-        assertNotNull(colOk);
-        colOk.executeAll(src, NOOP_CONSUMER);
-        assertEquals(List.of("TestVec2[x=5.0, relX=false, z=-8.0, relZ=false]"), log);
+        assertEquals(5.0, FusedMacroRuntimeHelper.extractCoordAxisHoleUnboxed(
+                new TestNumTag(5), '\0', false, false, false, true, fx.unpacker));
+        assertEquals(-8.0, FusedMacroRuntimeHelper.extractCoordAxisHoleUnboxed(
+                new TestStrTag("-8"), '\0', false, false, false, true, fx.unpacker));
     }
 
     // =========================================================================
@@ -412,8 +375,12 @@ final class AuditP0P1FrontendRegressionTest {
         assertFalse(xpQueryEff.scores().criterionWriteAll(), "xp query must NOT write criterion scores");
 
         // 5. Dynamic ENTITY_SELECTOR -> includes CTX_ROT_MASK, StorageEffect.READ_ALL, readsBlocks, readsWorldGlobals, readsBossbar, usesRng
-        var dynChain = templateParser.parse(disp, "gamemode creative @e[tag=$(t)]", compileSource, fx.unpacker).orElseThrow();
-        EffectSummary dynEff = OperandEffectDeriver.deriveForTemplate(dynChain, fx.unpacker, false).summary();
+        BrigadierIncrementalMacroEngine<TestSource> dispEngine = BrigadierIncrementalMacroEngine.create(
+                disp, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        ExtractedSpine<TestSource> dynSpine = TestPackratArgumentBindings.extractSampleSpine(
+                dispEngine, "gamemode creative @e[tag=$(t)]", Map.of("t", "boss"), compileSource, 0);
+        EffectSummary dynEff = OperandEffectDeriver.deriveForSpineSuffix(
+                dynSpine.stages(), dynSpine.sampleExpandedInput(), fx.unpacker, false).summary();
         assertNotEquals(0, dynEff.ctxReadMask() & StateLoc.CTX_ROT_MASK);
         assertEquals(StorageEffect.READ_ALL, dynEff.storage());
         assertTrue(dynEff.readsBlocks());

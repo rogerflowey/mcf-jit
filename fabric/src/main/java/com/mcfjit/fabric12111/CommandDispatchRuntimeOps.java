@@ -9,10 +9,7 @@ import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
 import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
 import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
 import com.mcfjit.frontend.packrat.macro.ExecutionTier;
-import com.mcfjit.frontend.template.PolymorphicMacroCache;
 import com.mcfjit.frontend.template.StringTemplateParser;
-import com.mcfjit.frontend.template.TemplateCommandParser;
-import com.mcfjit.frontend.template.TemplateContextChain;
 import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
@@ -83,7 +80,7 @@ import java.util.function.Consumer;
  *       reusable zero-allocation {@link StepFrameState}.</li>
  *   <li>Pre-parsed Vanilla {@link UnboundEntryAction} / {@link ContextChain} execution
  *       ({@link #invokeVanillaAction}) preserving {@code state.baseSource} sender/permissions/silent flags.</li>
- *   <li>Pre-parsed parameterized {@link TemplateContextChain} execution ({@link #invokeTemplateAction})
+ *   <li>Pre-parsed parametric macro Blueprint execution ({@link #invokeTemplateAction})
  *       using zero-{@code HashMap} {@link MacroArgMapView} with single-call Vanilla {@code StringTemplate}
  *       fallback whenever an injection guard trips.</li>
  *   <li>ADR-3 stack-depth trampoline ({@link #invokeHeapQueueFallback}) routing deep non-tail calls
@@ -93,7 +90,6 @@ import java.util.function.Consumer;
  */
 public final class CommandDispatchRuntimeOps {
 
-    private static final TemplateCommandParser POLY_TEMPLATE_PARSER = new TemplateCommandParser();
     private static final Mc121ArgUnpacker DEFAULT_UNPACKER = new Mc121ArgUnpacker();
 
     /**
@@ -222,22 +218,6 @@ public final class CommandDispatchRuntimeOps {
         }
     }
 
-    /** Pre-linked compile-time carrier for parametric {@link VanillaCommandPayload} with epoch-validated inline cache. */
-    static final class LinkedTemplateAction {
-        @Nullable final TemplateContextChain<CommandSourceStack> tc;
-        final String rawTemplate;
-        final StringTemplateParser.ParsedTemplate parsedTemplate;
-        volatile TemplateSiteCache siteCache;
-
-        @SuppressWarnings("unchecked")
-        LinkedTemplateAction(VanillaCommandPayload payload) {
-            this.rawTemplate = payload.rawCommand();
-            this.tc = payload.contextChainOrTemplate() instanceof TemplateContextChain<?> rawTc
-                    ? (TemplateContextChain<CommandSourceStack>) rawTc : null;
-            this.parsedTemplate = this.tc != null ? this.tc.parsedTemplate() : StringTemplateParser.parse(this.rawTemplate);
-        }
-    }
-
     /** Pre-linked compile-time carrier for {@link MacroTemplateSlot} with direct Tier-4 &amp; inline cache fields. */
     static final class LinkedMacroSlot {
         final MacroTemplateSlot slot;
@@ -254,40 +234,14 @@ public final class CommandDispatchRuntimeOps {
         }
     }
 
-    /** Per-callsite 32-entry direct-mapped cache for {@link #invokeTemplateAction}. */
-    static final class TemplateSiteCache {
-        final long epoch;
-        final List<String> fnParams;
-        final MacroTemplateSlot slot;
-        @Nullable final TemplateContextChain<CommandSourceStack> tc;
-        final StringTemplateParser.ParsedTemplate parsedTemplate;
-        final boolean hasStructuralKind;
-        final MacroInlineCache cache = new MacroInlineCache();
-
-        TemplateSiteCache(
-                long epoch,
-                String rawTemplate,
-                List<String> fnParams,
-                @Nullable TemplateContextChain<CommandSourceStack> tc,
-                StringTemplateParser.ParsedTemplate parsedTemplate
-        ) {
-            this.epoch = epoch;
-            this.fnParams = fnParams;
-            this.slot = new MacroTemplateSlot(rawTemplate, fnParams);
-            this.tc = tc;
-            this.parsedTemplate = parsedTemplate;
-            this.hasStructuralKind = this.slot.kind() != MacroTemplateSlot.TemplateKind.GENERAL_COMMAND;
-        }
-    }
-
     /**
      * Compile-time {@code ConstPool} linker hook: wraps static {@link VanillaCommandPayload} and
      * {@link MacroTemplateSlot} constants once at hidden-class load time so hot dispatch performs
      * zero map lookups, zero string trimming, and zero per-call cache wrapper allocations.
      */
     static Object linkConstPoolEntry(Object entry) {
-        if (entry instanceof VanillaCommandPayload payload) {
-            return payload.isTemplate() ? new LinkedTemplateAction(payload) : new LinkedVanillaAction(payload);
+        if (entry instanceof VanillaCommandPayload payload && !payload.isTemplate()) {
+            return new LinkedVanillaAction(payload);
         }
         if (entry instanceof MacroTemplateSlot slot) {
             return new LinkedMacroSlot(slot);
@@ -672,11 +626,8 @@ public final class CommandDispatchRuntimeOps {
     }
 
     /**
-     * ADR-2 pre-parsed parameterized {@link TemplateContextChain} execution hook with a 32-entry
-     * direct-mapped per-site inline cache and general structural fast-paths ({@link CachedMacroFnTarget},
-     * {@link CachedStorageOp}, {@link CachedScoreOp}, {@link ParsedDataGetEntity}, and cached
-     * instantiated {@link ContextChain}s) — zero {@code MacroArgMapView}, zero {@code StringBuilder},
-     * and zero {@code ArgBinder.parse} allocation on cache hits!
+     * Packrat Tier-4 {@link ParameterizedChainBlueprint} execution hook (with safe Vanilla
+     * {@link StringTemplateParser} fallback for any raw template payload).
      */
     @SuppressWarnings("unchecked")
     public static void invokeTemplateAction(
@@ -716,287 +667,21 @@ public final class CommandDispatchRuntimeOps {
                 return;
             }
 
-            if (templateObj instanceof PolymorphicMacroCache<?> rawPoly) {
-                PolymorphicMacroCache<CommandSourceStack> poly = (PolymorphicMacroCache<CommandSourceStack>) rawPoly;
-                MacroArgMapView argMap = new MacroArgMapView(fnParams, macroArgs);
-                StepFrameState step = getStepFrameState(state);
-                CommandSourceStack css = materializeSourceForStep(state, execLevel, step.cmdCallback);
-                ContextChain<CommandSourceStack> chain = poly.instantiate(css, argMap, DEFAULT_UNPACKER);
-                if (chain != null) {
-                    String cmdInput = trimOptionalPrefix(poly.rawTemplate().trim());
-                    if (!tryExecuteDirectLeafChain(state, execLevel, chain, cmdInput)) {
-                        executeContextChainOnSharedCtx(state, execLevel, cmdInput, chain);
-                    }
-                    ServerJitManager mgr = ServerJitManager.resolve(state, execLevel);
-                    if (mgr != null) mgr.recordMacroTemplateFastDispatch();
-                    return;
-                }
-                executeStringTemplateFallback(state, execLevel, StringTemplateParser.parse(poly.rawTemplate()), argMap);
-                return;
-            }
-
-            ServerRuntimeCaches caches = ServerRuntimeCaches.forState(state, execLevel);
-            long ep = caches.reloadEpoch.get();
-            TemplateSiteCache siteCache = resolveTemplateSiteCache(templateObj, fnParams, caches, ep);
-            if (siteCache == null) {
+            String rawTemplate = templateObj instanceof VanillaCommandPayload payload
+                    ? payload.rawCommand()
+                    : (templateObj instanceof String s ? s : null);
+            if (rawTemplate == null) {
                 state.lastSuccess = false;
                 state.lastResult = 0;
                 return;
             }
-
-            MacroTemplateSlot slot = siteCache.slot;
-            int pCount = slot.paramCount();
-            if (slot.allParamsResolved() && macroArgs != null) {
-                Object curPerm = permissionKey(state);
-                if (pCount == 1) {
-                    int s0 = slot.paramSlot(0);
-                    if (s0 >= 0 && s0 < macroArgs.length) {
-                        Object a0 = macroArgs[s0];
-                        if (MacroInlineCache.isImmutableMacroCacheKey(a0)) {
-                            Object hit = siteCache.cache.lookup1(a0, curPerm);
-                            if (hit != null) {
-                                executeTemplateCachedPayload(state, execLevel, hit);
-                                return;
-                            }
-                            Object resolved = resolveTemplateMiss(state, execLevel, siteCache, macroArgs, fnParams);
-                            if (resolved != null) {
-                                siteCache.cache.put1(a0, curPerm, resolved);
-                                executeTemplateCachedPayload(state, execLevel, resolved);
-                            }
-                            return;
-                        }
-                    }
-                } else if (pCount == 2) {
-                    int s0 = slot.paramSlot(0);
-                    int s1 = slot.paramSlot(1);
-                    if (s0 >= 0 && s0 < macroArgs.length && s1 >= 0 && s1 < macroArgs.length) {
-                        Object a0 = macroArgs[s0];
-                        Object a1 = macroArgs[s1];
-                        if (MacroInlineCache.isImmutableMacroCacheKey(a0)
-                                && MacroInlineCache.isImmutableMacroCacheKey(a1)) {
-                            Object hit = siteCache.cache.lookup2(a0, a1, curPerm);
-                            if (hit != null) {
-                                executeTemplateCachedPayload(state, execLevel, hit);
-                                return;
-                            }
-                            Object resolved = resolveTemplateMiss(state, execLevel, siteCache, macroArgs, fnParams);
-                            if (resolved != null) {
-                                siteCache.cache.put2(a0, a1, curPerm, resolved);
-                                executeTemplateCachedPayload(state, execLevel, resolved);
-                            }
-                            return;
-                        }
-                    }
-                } else if (pCount == 0) {
-                    Object hit = siteCache.cache.lookup0(curPerm);
-                    if (hit != null) {
-                        executeTemplateCachedPayload(state, execLevel, hit);
-                        return;
-                    }
-                    Object resolved = resolveTemplateMiss(state, execLevel, siteCache, macroArgs, fnParams);
-                    if (resolved != null) {
-                        siteCache.cache.put0(curPerm, resolved);
-                        executeTemplateCachedPayload(state, execLevel, resolved);
-                    }
-                    return;
-                } else if (MacroInlineCache.allTupleArgsImmutable(slot, macroArgs)) {
-                    Object hit = siteCache.cache.lookupTuple(slot, macroArgs, curPerm);
-                    if (hit != null) {
-                        executeTemplateCachedPayload(state, execLevel, hit);
-                        return;
-                    }
-                    Object resolved = resolveTemplateMiss(state, execLevel, siteCache, macroArgs, fnParams);
-                    if (resolved != null) {
-                        siteCache.cache.putTuple(slot, macroArgs, curPerm, resolved);
-                        executeTemplateCachedPayload(state, execLevel, resolved);
-                    }
-                    return;
-                }
-            }
-
-            // Uncacheable path (missing/mutable/compound macro arg): direct instantiate or StringTemplate fallback
-            executeTemplateUncached(state, execLevel, siteCache, macroArgs, fnParams);
+            MacroArgMapView argMap = new MacroArgMapView(fnParams, macroArgs);
+            executeStringTemplateFallback(state, execLevel, StringTemplateParser.parse(rawTemplate), argMap);
         } finally {
             if (invalidatesBlockCache) {
                 state.invalidateBlockCache();
             }
         }
-    }
-
-    @SuppressWarnings("unchecked")
-    @Nullable
-    private static TemplateSiteCache resolveTemplateSiteCache(
-            Object templateObj, List<String> fnParams, ServerRuntimeCaches caches, long ep
-    ) {
-        if (templateObj instanceof LinkedTemplateAction lta) {
-            TemplateSiteCache sc = lta.siteCache;
-            if (sc != null && sc.epoch == ep && (sc.fnParams == fnParams || sc.fnParams.equals(fnParams))) {
-                return sc;
-            }
-            sc = new TemplateSiteCache(ep, lta.rawTemplate, fnParams, lta.tc, lta.parsedTemplate);
-            lta.siteCache = sc;
-            return sc;
-        }
-        TemplateSiteCache cached = caches.templateSiteCaches.get(templateObj);
-        if (cached != null && cached.epoch == ep && (cached.fnParams == fnParams || cached.fnParams.equals(fnParams))) {
-            return cached;
-        }
-        TemplateContextChain<CommandSourceStack> tc = null;
-        String rawTemplate = null;
-        if (templateObj instanceof VanillaCommandPayload payload) {
-            if (payload.contextChainOrTemplate() instanceof TemplateContextChain<?> rawTc) {
-                tc = (TemplateContextChain<CommandSourceStack>) rawTc;
-            }
-            rawTemplate = payload.rawCommand();
-        } else if (templateObj instanceof TemplateContextChain<?> rawTc) {
-            tc = (TemplateContextChain<CommandSourceStack>) rawTc;
-            rawTemplate = tc.rawTemplate();
-        } else if (templateObj instanceof String s) {
-            rawTemplate = s;
-        }
-        if (rawTemplate == null) return null;
-        StringTemplateParser.ParsedTemplate pt = tc != null ? tc.parsedTemplate() : StringTemplateParser.parse(rawTemplate);
-        TemplateSiteCache fresh = new TemplateSiteCache(ep, rawTemplate, fnParams, tc, pt);
-        caches.templateSiteCaches.put(templateObj, fresh);
-        return fresh;
-    }
-
-    /**
-     * Resolves a cache miss on {@link TemplateSiteCache}: tries structural fast-paths first
-     * ({@code function}, {@code data storage}, {@code scoreboard players}, {@code data get entity}),
-     * then instantiates {@link TemplateContextChain} and returns the cacheable payload.
-     * Returns {@code null} if the injection guard tripped and fallback already executed.
-     */
-    @Nullable
-    private static Object resolveTemplateMiss(
-            JitExecState state,
-            ServerLevel execLevel,
-            TemplateSiteCache siteCache,
-            Object[] macroArgs,
-            List<String> fnParams
-    ) {
-        if (siteCache.hasStructuralKind && execLevel != null && execLevel.getServer() != null
-                && hasGamemasterPermission(state, execLevel)) {
-            String expanded = siteCache.slot.expand(macroArgs, NbtRuntimeOps::stringifyMacroArg);
-            Object structural = tryResolveStructuralMacroPayload(execLevel, siteCache.slot.kind(), expanded);
-            if (structural != null) {
-                return structural;
-            }
-        }
-        MacroArgMapView argMap = new MacroArgMapView(fnParams, macroArgs);
-        if (siteCache.tc != null) {
-            StepFrameState step = getStepFrameState(state);
-            CommandSourceStack css = materializeSourceForStep(state, execLevel, step.cmdCallback);
-            ContextChain<CommandSourceStack> chain = siteCache.tc.instantiate(css, argMap, DEFAULT_UNPACKER);
-            if (chain != null) {
-                return new CachedCommandEntry(siteCache.slot.trimmedTemplate(), chain);
-            }
-            // Injection guard tripped or out-of-range/invalid arg -> single-call Vanilla fallback (uncached!)
-            executeStringTemplateFallback(state, execLevel, siteCache.parsedTemplate, argMap);
-            return null;
-        }
-        String expanded = siteCache.slot.expand(macroArgs, NbtRuntimeOps::stringifyMacroArg);
-        Object payload = (execLevel != null && execLevel.getServer() != null)
-                ? resolveMacroPayload(state, execLevel, siteCache.slot.kind(), expanded)
-                : null;
-        if (payload != null) {
-            return payload;
-        }
-        state.lastSuccess = false;
-        state.lastResult = 0;
-        return null;
-    }
-
-    private static void executeTemplateUncached(
-            JitExecState state,
-            ServerLevel execLevel,
-            TemplateSiteCache siteCache,
-            Object[] macroArgs,
-            List<String> fnParams
-    ) {
-        MacroArgMapView argMap = new MacroArgMapView(fnParams, macroArgs);
-        if (siteCache.tc != null) {
-            StepFrameState step = getStepFrameState(state);
-            CommandSourceStack css = materializeSourceForStep(state, execLevel, step.cmdCallback);
-            ContextChain<CommandSourceStack> chain = siteCache.tc.instantiate(css, argMap, DEFAULT_UNPACKER);
-            if (chain != null) {
-                String cmdInput = siteCache.slot.trimmedTemplate();
-                if (!tryExecuteDirectLeafChain(state, execLevel, chain, cmdInput)) {
-                    executeContextChainOnSharedCtx(state, execLevel, cmdInput, chain);
-                }
-                return;
-            }
-            executeStringTemplateFallback(state, execLevel, siteCache.parsedTemplate, argMap);
-            return;
-        }
-        executeStringTemplateFallback(state, execLevel, siteCache.parsedTemplate, argMap);
-    }
-
-    private static void executeTemplateCachedPayload(JitExecState state, ServerLevel execLevel, Object payload) {
-        if (payload == null) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
-        }
-        ServerJitManager mgr = ServerJitManager.resolve(state, execLevel);
-        if (payload instanceof CachedCommandEntry entry) {
-            executeCachedEntry(state, execLevel, entry);
-            if (mgr != null) mgr.recordMacroTemplateFastDispatch();
-            return;
-        }
-        if (payload instanceof CachedMacroFnTarget fn) {
-            if (mgr != null && executeCachedMacroFnTarget(mgr, state, execLevel, fn)) {
-                mgr.recordMacroTemplateFastDispatch();
-                return;
-            }
-            CachedCommandEntry fallback = lookupOrParseCommand(execLevel.getServer(), fn.rawExpanded(), true);
-            executeCachedEntry(state, execLevel, fallback);
-            return;
-        }
-        if (payload instanceof CachedStorageOp st) {
-            executeCachedStorageOp(state, execLevel, st);
-            if (mgr != null) mgr.recordMacroTemplateFastDispatch();
-            return;
-        }
-        if (payload instanceof ParsedDataGetEntity dg) {
-            executeParsedDataGetEntity(state, execLevel, dg);
-            if (mgr != null) mgr.recordMacroTemplateFastDispatch();
-            return;
-        }
-        if (payload instanceof CachedScoreOp sc) {
-            executeCachedScoreOp(state, execLevel, sc);
-            if (mgr != null) mgr.recordMacroTemplateFastDispatch();
-        }
-    }
-
-    @Nullable
-    private static Object tryResolveStructuralMacroPayload(
-            ServerLevel execLevel,
-            MacroTemplateSlot.TemplateKind kind,
-            String expanded
-    ) {
-        String s = expanded.trim();
-        if (s.startsWith("/")) s = s.substring(1).trim();
-        if (s.isEmpty() || s.contains("$(")) return null;
-        return switch (kind) {
-            case FUNCTION_CALL -> tryParseCachedMacroFnTarget(execLevel, s);
-            case DATA_STORAGE -> tryParseCachedStorageOp(execLevel, s);
-            case DATA_GET_ENTITY -> {
-                ParsedDataGetEntity dg = parseDataGetEntityCached(execLevel, s);
-                yield dg.supported() ? dg : null;
-            }
-            case SCOREBOARD_PLAYERS -> tryParseCachedScoreOp(s);
-            case DYNAMIC_HEAD -> {
-                CachedMacroFnTarget fn = tryParseCachedMacroFnTarget(execLevel, s);
-                if (fn != null) yield fn;
-                CachedStorageOp st = tryParseCachedStorageOp(execLevel, s);
-                if (st != null) yield st;
-                ParsedDataGetEntity dg = parseDataGetEntityCached(execLevel, s);
-                if (dg.supported()) yield dg;
-                yield tryParseCachedScoreOp(s);
-            }
-            case GENERAL_COMMAND -> null;
-        };
     }
 
     private static void executeStringTemplateFallback(
@@ -1197,8 +882,6 @@ public final class CommandDispatchRuntimeOps {
     public static void invokeVisualAudio(JitExecState state, ServerLevel level, int kindOrdinal, Object rawTextObj) {
         if (rawTextObj instanceof LinkedVanillaAction || rawTextObj instanceof VanillaCommandPayload) {
             invokeVanillaAction(state, level, rawTextObj, false);
-        } else if (rawTextObj instanceof LinkedTemplateAction lta) {
-            invokeTemplateAction(state, level, lta, false, null, List.of());
         } else if (rawTextObj instanceof CommandCacheSlot slot) {
             executeCachedCommandSlot(state, level, slot);
         } else {
@@ -1214,10 +897,6 @@ public final class CommandDispatchRuntimeOps {
     ) {
         if (cmdSlotOrStr instanceof LinkedVanillaAction || cmdSlotOrStr instanceof VanillaCommandPayload) {
             invokeVanillaAction(state, level, cmdSlotOrStr, invalidatesBlockCache);
-            return;
-        }
-        if (cmdSlotOrStr instanceof LinkedTemplateAction lta) {
-            invokeTemplateAction(state, level, lta, invalidatesBlockCache, null, List.of());
             return;
         }
         if (cmdSlotOrStr instanceof CommandCacheSlot slot) {
@@ -1247,12 +926,6 @@ public final class CommandDispatchRuntimeOps {
             ServerJitManager mgr = ServerJitManager.resolve(state, level);
             if (mgr != null) mgr.recordOpaqueFallback();
             invokeVanillaAction(state, level, rawTextObj, true);
-            return;
-        }
-        if (rawTextObj instanceof LinkedTemplateAction lta) {
-            ServerJitManager mgr = ServerJitManager.resolve(state, level);
-            if (mgr != null) mgr.recordOpaqueFallback();
-            invokeTemplateAction(state, level, lta, true, null, List.of());
             return;
         }
         if (rawTextObj instanceof CommandCacheSlot slot) {
@@ -1442,7 +1115,7 @@ public final class CommandDispatchRuntimeOps {
     }
 
     // =========================================================================
-    // 4. HYBRID MACRO TEMPLATE LINE (MacroInlineCache + PolymorphicMacroCache)
+    // 4. HYBRID MACRO TEMPLATE LINE (Tier-4 Packrat Fusion + MacroInlineCache)
     // =========================================================================
 
     @SuppressWarnings("unchecked")

@@ -6,9 +6,11 @@ import com.mcfjit.fabric12111.mixin.AccessorMacroEntry;
 import com.mcfjit.fabric12111.mixin.AccessorMacroFunction;
 import com.mcfjit.fabric12111.mixin.AccessorMacroPlainTextEntry;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
+import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
+import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
-import com.mcfjit.frontend.template.TemplateCommandParser;
-import com.mcfjit.frontend.template.TemplateContextChain;
+import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.FunctionKind;
 import com.mcfjit.ir.model.IrFunction;
 import com.mcfjit.ir.model.MacroParamSchema;
@@ -32,22 +34,19 @@ import java.util.*;
 import java.util.function.Function;
 
 /**
- * Unified MC 1.21.1–1.21.11 Brigadier function lifter (ADR-1 &amp; ADR-2):
+ * Unified MC 1.21.1–1.21.11 Brigadier function lifter:
  * <ul>
  *   <li>{@link PlainTextFunction}: lifts directly from pre-parsed {@link PlainTextFunction#entries()}
  *       ({@link BuildContexts} &rarr; {@link ContextChain} + original {@link UnboundEntryAction})
  *       with ZERO re-parsing!</li>
  *   <li>{@link MacroFunction}: lifts {@code PlainTextEntry} directly from its pre-parsed
- *       {@link UnboundEntryAction}, and lifts {@code MacroEntry} via {@link TemplateCommandParser}
- *       into {@link TemplateContextChain} (falling back cleanly to {@code DynamicMacroLine} /
- *       Vanilla {@link StringTemplate} when structural, ambiguous, or unrecognized).</li>
+ *       {@link UnboundEntryAction}, emits {@code DynamicMacroLine} for {@code MacroEntry}s, and
+ *       builds Wave R4 whole-function atomic {@link Tier4FusedMacroFunction}s.</li>
  *   <li>Custom third-party {@link CommandFunction} implementations fall back cleanly to
  *       {@link FunctionSourceCapture} + {@link McFunctionParser}.</li>
  * </ul>
  */
 public final class Mc121FunctionLifter {
-
-    private static final TemplateCommandParser TEMPLATE_PARSER = new TemplateCommandParser();
 
     // Reflection fallbacks ONLY for non-Mixin JUnit environments
     private static final Field F_BUILD_INPUT = findField(BuildContexts.class, "commandInput");
@@ -123,7 +122,7 @@ public final class Mc121FunctionLifter {
         return new BrigadierToIrLifter().liftFunction(fnId, entries, unpacker, opts);
     }
 
-    /** Lifts a Vanilla {@link MacroFunction} using pre-parsed plain entries + {@link TemplateCommandParser}. */
+    /** Lifts a Vanilla {@link MacroFunction} using pre-parsed plain entries + Packrat Tier-4 macro slots. */
     @SuppressWarnings("unchecked")
     public static IrFunction liftMacroFunction(
             ResourceId fnId,
@@ -162,20 +161,8 @@ public final class Mc121FunctionLifter {
             }
             StringTemplate st = macroEntry.template();
             String rawTemplate = reconstructTemplateString(st);
-            CommandSourceStack effectiveCompileSource =
-                    macroEntry.compilationContext() != null ? macroEntry.compilationContext() : compileSource;
-
-            Optional<TemplateContextChain<CommandSourceStack>> parsed = (dispatcher != null)
-                    ? TEMPLATE_PARSER.parse(dispatcher, rawTemplate, effectiveCompileSource, baseUnpacker)
-                    : Optional.empty();
-            if (parsed.isPresent()) {
-                TemplateContextChain<CommandSourceStack> tc = parsed.get();
-                Mc121ArgUnpacker.indexTemplateChainSlices(tc, slices);
-                entries.add(new BrigadierToIrLifter.FunctionEntry.TemplateCommand<>(tc, rawTemplate, lineNo++));
-            } else {
-                entries.add(new BrigadierToIrLifter.FunctionEntry.DynamicMacroLine<>(
-                        rawTemplate, st.variables(), lineNo++));
-            }
+            entries.add(new BrigadierToIrLifter.FunctionEntry.DynamicMacroLine<>(
+                    rawTemplate, st.variables(), lineNo++));
         }
 
         Mc121ArgUnpacker unpacker = baseUnpacker.withSliceIndex(slices);
@@ -209,6 +196,73 @@ public final class Mc121FunctionLifter {
             }
         }
         return lifted;
+    }
+
+    /**
+     * Builds a Wave R4 whole-function atomic {@link Tier4FusedMacroFunction} from a live Vanilla
+     * {@link MacroFunction}, preserving exact source order of static {@code PlainTextEntry}s and
+     * dynamic {@code MacroEntry}s. Returns {@code null} if the function has no dynamic lines or
+     * contains unrecognized custom entries.
+     */
+    @Nullable
+    public static Tier4FusedMacroFunction<CommandSourceStack> buildTier4FusedMacroFunction(
+            ResourceId fnId,
+            MacroFunction<CommandSourceStack> mf,
+            BrigadierIncrementalMacroEngine<CommandSourceStack> engine,
+            BrigadierToIrLifter.LiftOptions liftOpts,
+            IrPhase2Compiler phase2Compiler
+    ) {
+        List<?> rawEntries = getMacroEntries(mf);
+        List<String> declaredParams = getMacroParameters(mf);
+        if (rawEntries == null || rawEntries.isEmpty() || declaredParams == null) {
+            return null;
+        }
+        List<Tier4FusedMacroFunction.FunctionLine<CommandSourceStack>> fnLines = new ArrayList<>(rawEntries.size());
+        int lineNo = 1;
+        int dynamicCount = 0;
+        for (Object rawEntry : rawEntries) {
+            UnboundEntryAction<CommandSourceStack> plainAction = extractPlainTextEntryAction(rawEntry);
+            if (plainAction != null) {
+                BuildContextsExtract extracted = extractBuildContexts(plainAction);
+                if (extracted == null) {
+                    return null;
+                }
+                fnLines.add(new Tier4FusedMacroFunction.FunctionLine.PlainLine<>(
+                        extracted.chain(), plainAction, extracted.commandInput(), lineNo++));
+                continue;
+            }
+            MacroEntryExtract macroEntry = extractMacroEntry(rawEntry);
+            if (macroEntry == null) {
+                return null;
+            }
+            String rawTemplate = reconstructTemplateString(macroEntry.template());
+            String normalized = normalizeTemplateLine(rawTemplate);
+            if (normalized == null) {
+                return null;
+            }
+            fnLines.add(new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(
+                    StringTemplateParser.parse(normalized), normalized, lineNo++));
+            dynamicCount++;
+        }
+        if (dynamicCount == 0) {
+            return null;
+        }
+        return new Tier4FusedMacroFunction<>(fnId, engine, fnLines, declaredParams, liftOpts, phase2Compiler);
+    }
+
+    @Nullable
+    private static String normalizeTemplateLine(@Nullable String rawTemplate) {
+        if (rawTemplate == null || !rawTemplate.contains("$(")) {
+            return null;
+        }
+        String s = rawTemplate.trim();
+        if (s.startsWith("$")) {
+            s = s.substring(1).trim();
+        }
+        if (s.startsWith("/")) {
+            s = s.substring(1).trim();
+        }
+        return (s.isEmpty() || !s.contains("$(")) ? null : s;
     }
 
     /** Reconstructs the exact macro template text from a Vanilla {@link StringTemplate}. */

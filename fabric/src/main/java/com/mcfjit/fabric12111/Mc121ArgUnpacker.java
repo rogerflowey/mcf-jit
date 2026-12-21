@@ -8,7 +8,6 @@ import com.mcfjit.fabric12111.mixin.AccessorWorldCoordinate;
 import com.mcfjit.fabric12111.mixin.AccessorWorldCoordinates;
 import com.mcfjit.frontend.ArgSpanKind;
 import com.mcfjit.frontend.McArgUnpacker;
-import com.mcfjit.frontend.template.TemplateContextChain;
 import com.mcfjit.ir.model.AnchorKind;
 import com.mcfjit.ir.model.BlockMatcher;
 import com.mcfjit.ir.model.CompiledPath;
@@ -166,31 +165,6 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
                 }
             }
             cur = cur.nextStage();
-        }
-    }
-
-    /** Populates {@code out} with {@code staticArgValue -> rawSlice} from every stage of a {@link TemplateContextChain}. */
-    public static <S> void indexTemplateChainSlices(TemplateContextChain<S> chain, IdentityHashMap<Object, String> out) {
-        String raw = chain.rawTemplate();
-        for (TemplateContextChain.TemplateStage<S> mod : chain.modifierStages()) {
-            indexTemplateStageSlices(mod, raw, out);
-        }
-        indexTemplateStageSlices(chain.executableStage(), raw, out);
-    }
-
-    private static <S> void indexTemplateStageSlices(
-            TemplateContextChain.TemplateStage<S> stage, String raw, IdentityHashMap<Object, String> out
-    ) {
-        for (ParsedCommandNode<S> pn : stage.nodes()) {
-            if (pn.getNode() instanceof ArgumentCommandNode<S, ?> argNode) {
-                ParsedArgument<S, ?> pa = stage.staticArg(argNode.getName());
-                if (pa != null && pa.getResult() != null) {
-                    String slice = sliceRange(raw, pn.getRange());
-                    if (slice != null) {
-                        out.put(pa.getResult(), slice);
-                    }
-                }
-            }
         }
     }
 

@@ -6,9 +6,13 @@ import com.mcfjit.frontend.TestBrigadierFixture.TestStrTag;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter.LiftOptions;
 import com.mcfjit.frontend.lift.OperandEffectDeriver;
-import com.mcfjit.frontend.template.PolymorphicMacroCache;
-import com.mcfjit.frontend.template.TemplateCommandParser;
-import com.mcfjit.frontend.template.TemplateContextChain;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
+import com.mcfjit.frontend.packrat.PackratEngineConfig;
+import com.mcfjit.frontend.packrat.TestPackratArgumentBindings;
+import com.mcfjit.frontend.packrat.brigadier.ArgumentGrammarRegistry;
+import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler;
+import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor.ExtractedSpine;
+import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
 import com.mcfjit.ir.analysis.EffectSummary;
 import com.mcfjit.ir.analysis.EntityEffect;
 import com.mcfjit.ir.analysis.StorageEffect;
@@ -40,8 +44,8 @@ import static org.junit.jupiter.api.Assertions.*;
  *   <li>A-P1-03: Eager store-target capture fail-closed for selected score/non-self entity stores</li>
  *   <li>A-P1-04: {@code execute positioned <pos>} resets {@code CTX_ANCHOR} to {@code FEET}</li>
  *   <li>A-P1-05: Terminal {@code execute if data storage/entity} emits exact count queries</li>
- *   <li>A-P1-06: Sibling literal precedence collision detection in {@link TemplateCommandParser}</li>
- *   <li>A-P1-07: Permission cache key + runtime {@code canUse(source)} enforcement in {@link PolymorphicMacroCache} / {@link TemplateContextChain}</li>
+ *   <li>A-P1-06: Sibling literal precedence collision guard in Packrat Tier-4 extraction</li>
+ *   <li>A-P1-07: Permission cache key + runtime {@code canUse(source)} enforcement in Packrat Tier-4</li>
  *   <li>A-P1-08: {@code execute unless score} with {@code ScoreHolder.Selected} fails closed to Vanilla</li>
  * </ul>
  */
@@ -50,14 +54,12 @@ final class CodexP1FrontendRegressionTest {
     private static final ResultConsumer<TestSource> NOOP_CONSUMER = (ctx, success, result) -> {};
 
     private TestBrigadierFixture fx;
-    private TemplateCommandParser templateParser;
     private BrigadierToIrLifter lifter;
     private TestSource compileSource;
 
     @BeforeEach
     void setUp() {
         fx = new TestBrigadierFixture();
-        templateParser = new TemplateCommandParser();
         lifter = new BrigadierToIrLifter();
         compileSource = new TestSource("compile", new ArrayList<>());
     }
@@ -327,7 +329,7 @@ final class CodexP1FrontendRegressionTest {
     }
 
     // =========================================================================
-    // A-P1-06: Sibling literal precedence collision in TemplateCommandParser
+    // A-P1-06: Sibling literal precedence collision guard in Packrat Tier-4
     // =========================================================================
 
     @Test
@@ -345,48 +347,68 @@ final class CodexP1FrontendRegressionTest {
                 .then(RequiredArgumentBuilder.<TestSource, String>argument("msg", StringArgumentType.greedyString())
                         .executes(c -> { c.getSource().log.add("greedy_arg:" + StringArgumentType.getString(c, "msg")); return 1; })));
 
-        // a) `demo list` vs `demo <word>` with `demo $(value)`
-        assertTrue(templateParser.parse(disp, "demo $(value)", compileSource, fx.unpacker).isEmpty(),
-                "demo $(value) MUST NOT parse parametrically when <word> collides with sibling literal `list`");
-        assertEquals(List.of("value"),
-                templateParser.findStructuralVariables(disp, "demo $(value)", compileSource, fx.unpacker),
-                "findStructuralVariables MUST report ['value'] on literal/argument collision");
+        BrigadierIncrementalMacroEngine<TestSource> customEngine = BrigadierIncrementalMacroEngine.create(
+                disp, ArgumentGrammarRegistry.createDefault(), fx.unpacker, PackratEngineConfig.DEFAULT);
 
-        PolymorphicMacroCache<TestSource> cache = PolymorphicMacroCache
-                .createAuto(disp, "demo $(value)", compileSource, fx.unpacker, templateParser, 8)
-                .orElseThrow();
-        assertEquals(List.of("value"), cache.structuralVariables());
-
+        // a) `demo list` vs `demo <word>` with `demo $(value)`:
+        //    Packrat routes 'list' -> literal `list`, 'other' -> `<word>`, AND Phase-1 guard on `<word>`
+        //    hoists sibling literal exclusion for `list` so it NEVER misroutes 'list' into `<word>`!
+        var demoLine = customEngine.compileLine("demo $(value)");
         List<String> log = new ArrayList<>();
         TestSource src = new TestSource("runner", log);
 
-        ContextChain<TestSource> listChain = cache.instantiate(src, Map.of("value", new TestStrTag("list")), fx.unpacker);
-        assertNotNull(listChain, "PolymorphicMacroCache must specialize `demo list` cleanly");
-        listChain.executeAll(src, NOOP_CONSUMER);
+        var listRes = demoLine.instantiate(src, Map.of("value", new TestStrTag("list")));
+        assertTrue(listRes.succeeded());
+        listRes.chain().executeAll(src, NOOP_CONSUMER);
 
-        ContextChain<TestSource> otherChain = cache.instantiate(src, Map.of("value", new TestStrTag("other")), fx.unpacker);
-        assertNotNull(otherChain, "PolymorphicMacroCache must specialize `demo other` cleanly");
-        otherChain.executeAll(src, NOOP_CONSUMER);
+        var otherRes = demoLine.instantiate(src, Map.of("value", new TestStrTag("other")));
+        assertTrue(otherRes.succeeded());
+        otherRes.chain().executeAll(src, NOOP_CONSUMER);
 
         assertEquals(List.of("literal:list", "arg:other"), log,
-                "PolymorphicMacroCache must route 'list' to literal `list` and 'other' to `<word>`");
+                "Packrat engine must route 'list' to literal `list` and 'other' to `<word>`");
+
+        ExtractedSpine<TestSource> wordSpine = TestPackratArgumentBindings.extractSampleSpine(
+                customEngine, "demo $(value)", Map.of("value", "other"), compileSource, 0);
+        assertNotNull(wordSpine);
+        var compiledWordGuard = FusedMacroGuardCompiler.compileGuard(
+                FusedMacroGuardCompiler.LineSpec.identity(wordSpine.template(), wordSpine.guardPlan()),
+                fx.unpacker, customEngine.maxRedirectDepth());
+        assertTrue(compiledWordGuard.guard().validateAndExtract(
+                src, fx.unpacker.permissionCacheKey(src), new Object[]{new TestStrTag("other")}, new Object[compiledWordGuard.totalHoles()], null));
+        assertFalse(compiledWordGuard.guard().validateAndExtract(
+                src, fx.unpacker.permissionCacheKey(src), new Object[]{new TestStrTag("list")}, new Object[compiledWordGuard.totalHoles()], null),
+                "Phase-1 guard on demo <word> MUST reject colliding sibling literal 'list'!");
 
         // Same for greedyString colliding with literal `list`
-        assertTrue(templateParser.parse(disp, "demo_greedy $(value)", compileSource, fx.unpacker).isEmpty());
-        assertEquals(List.of("value"),
-                templateParser.findStructuralVariables(disp, "demo_greedy $(value)", compileSource, fx.unpacker));
+        ExtractedSpine<TestSource> greedySpine = TestPackratArgumentBindings.extractSampleSpine(
+                customEngine, "demo_greedy $(value)", Map.of("value", "other msg"), compileSource, 0);
+        assertNotNull(greedySpine);
+        var compiledGreedyGuard = FusedMacroGuardCompiler.compileGuard(
+                FusedMacroGuardCompiler.LineSpec.identity(greedySpine.template(), greedySpine.guardPlan()),
+                fx.unpacker, customEngine.maxRedirectDepth());
+        assertFalse(compiledGreedyGuard.guard().validateAndExtract(
+                src, fx.unpacker.permissionCacheKey(src), new Object[]{new TestStrTag("list")}, new Object[compiledGreedyGuard.totalHoles()], null),
+                "Phase-1 guard on demo_greedy <msg> MUST reject colliding sibling literal 'list'!");
 
-        // b) Non-colliding sibling literals STILL parse parametrically!
-        assertTrue(templateParser.parse(fx.dispatcher, "return $(val)", compileSource, fx.unpacker).isPresent(),
-                "return $(val) MUST stay parametric (IntegerArgumentType rejects literals fail/run)");
-        assertTrue(templateParser.parse(fx.dispatcher, "execute positioned $(x) $(y) $(z) run say ok", compileSource, fx.unpacker).isPresent(),
-                "execute positioned $(x) $(y) $(z) MUST stay parametric (coords rejects literals as/over)");
-        assertTrue(templateParser.parse(fx.dispatcher, "teleport @s ~ ~ ~ $(yaw) $(pitch)", compileSource, fx.unpacker).isPresent(),
-                "teleport @s ~ ~ ~ $(yaw) $(pitch) MUST stay parametric (rot rejects literal facing)");
+        // b) Non-colliding sibling literals STILL extract cleanly into Tier-4!
+        BrigadierIncrementalMacroEngine<TestSource> fxEngine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        assertNotNull(TestPackratArgumentBindings.extractSampleSpine(
+                fxEngine, "return $(val)", Map.of("val", "7"), compileSource, 0),
+                "return $(val) MUST extract cleanly (IntegerArgumentType rejects literals fail/run)");
+        assertNotNull(TestPackratArgumentBindings.extractSampleSpine(
+                fxEngine, "execute positioned $(x) $(y) $(z) run say ok",
+                Map.of("x", "1", "y", "2", "z", "3"), compileSource, 0),
+                "execute positioned $(x) $(y) $(z) MUST extract cleanly");
+        assertNotNull(TestPackratArgumentBindings.extractSampleSpine(
+                fxEngine, "teleport @s ~ ~ ~ $(yaw) $(pitch)",
+                Map.of("yaw", "10", "pitch", "20"), compileSource, 0),
+                "teleport @s ~ ~ ~ $(yaw) $(pitch) MUST extract cleanly");
     }
 
     // =========================================================================
-    // A-P1-07: Permission cache key + TemplateContextChain.instantiate canUse()
+    // A-P1-07: Permission cache key + Packrat Tier-4 canUse(source) isolation
     // =========================================================================
 
     @Test
@@ -406,25 +428,25 @@ final class CodexP1FrontendRegressionTest {
                 .then(RequiredArgumentBuilder.<PermSource, Integer>argument("v", IntegerArgumentType.integer())
                         .executes(c -> { c.getSource().log.add("secret:" + IntegerArgumentType.getInteger(c, "v")); return 1; })));
 
-        // 1. Default McArgUnpacker (permissionCacheKey returns null -> same class key for both instances):
-        //    TemplateContextChain.instantiate MUST STILL reject level-0 source via node.canUse(source)!
-        PolymorphicMacroCache<PermSource> defaultKeyCache = new PolymorphicMacroCache<>(
-                disp, "$(cmd) $(v)", List.of("cmd"), templateParser, 8);
+        // 1. Default McArgUnpacker (permissionCacheKey returns null -> same scope for both instances):
+        //    Packrat engine + Tier-4 Phase-1 guard MUST STILL reject level-0 source via node.canUse(source)!
+        BrigadierIncrementalMacroEngine<PermSource> defaultEngine = BrigadierIncrementalMacroEngine.create(
+                disp, ArgumentGrammarRegistry.createDefault(), fx.unpacker, PackratEngineConfig.DEFAULT);
+        var defaultLine = defaultEngine.compileLine("$(cmd) $(v)");
         PermSource level2 = new PermSource(2, new ArrayList<>());
         PermSource level0 = new PermSource(0, new ArrayList<>());
 
-        ContextChain<PermSource> opChain = defaultKeyCache.instantiate(
-                level2, Map.of("cmd", new TestStrTag("secret"), "v", new TestNumTag(7)), fx.unpacker);
-        assertNotNull(opChain);
-        opChain.executeAll(level2, (c, s, r) -> {});
+        var opRes = defaultLine.instantiate(level2, Map.of("cmd", new TestStrTag("secret"), "v", new TestNumTag(7)));
+        assertTrue(opRes.succeeded());
+        opRes.chain().executeAll(level2, (c, s, r) -> {});
         assertEquals(List.of("secret:7"), level2.log);
 
-        ContextChain<PermSource> deniedChain = defaultKeyCache.instantiate(
-                level0, Map.of("cmd", new TestStrTag("secret"), "v", new TestNumTag(7)), fx.unpacker);
-        assertNull(deniedChain, "Default 3-arg instantiate MUST NEVER reuse level-2 chain for level-0 source of same class!");
+        var deniedRes = defaultLine.instantiate(level0, Map.of("cmd", new TestStrTag("secret"), "v", new TestNumTag(7)));
+        assertFalse(deniedRes.succeeded(),
+                "Packrat MUST NEVER reuse level-2 parse/cache for level-0 source of same class!");
         assertTrue(level0.log.isEmpty());
 
-        // 2. McArgUnpacker overriding permissionCacheKey(source) partitions cache by permission level
+        // 2. McArgUnpacker overriding permissionCacheKey(source) partitions scopes by permission level
         //    so level-0 calling first does NOT poison level-2, AND level-2 is NEVER reused for level-0!
         McArgUnpacker permAwareUnpacker = new McArgUnpacker() {
             @Override public Object permissionCacheKey(Object source) {
@@ -458,29 +480,37 @@ final class CodexP1FrontendRegressionTest {
             @Override public String stringifyVanillaTag(Object v) { return fx.unpacker.stringifyVanillaTag(v); }
         };
 
-        PolymorphicMacroCache<PermSource> permCache = new PolymorphicMacroCache<>(
-                disp, "$(cmd) $(v)", List.of("cmd"), templateParser, 8);
-        assertNull(permCache.instantiate(level0, Map.of("cmd", new TestStrTag("secret"), "v", new TestNumTag(1)), permAwareUnpacker));
-        ContextChain<PermSource> opAfterDenied = permCache.instantiate(
-                level2, Map.of("cmd", new TestStrTag("secret"), "v", new TestNumTag(9)), permAwareUnpacker);
-        assertNotNull(opAfterDenied, "level-0 negative entry must NOT poison level-2 when permissionCacheKey distinguishes levels");
-        opAfterDenied.executeAll(level2, (c, s, r) -> {});
+        BrigadierIncrementalMacroEngine<PermSource> permEngine = BrigadierIncrementalMacroEngine.create(
+                disp, ArgumentGrammarRegistry.createDefault(), permAwareUnpacker, PackratEngineConfig.DEFAULT);
+        var permLine = permEngine.compileLine("$(cmd) $(v)");
+        assertFalse(permLine.instantiate(level0, Map.of("cmd", new TestStrTag("secret"), "v", new TestNumTag(1))).succeeded());
+        var opAfterDenied = permLine.instantiate(level2, Map.of("cmd", new TestStrTag("secret"), "v", new TestNumTag(9)));
+        assertTrue(opAfterDenied.succeeded(),
+                "level-0 negative attempt must NOT poison level-2 when permissionCacheKey distinguishes levels");
+        opAfterDenied.chain().executeAll(level2, (c, s, r) -> {});
         assertEquals(List.of("secret:7", "secret:9"), level2.log);
-        assertNull(permCache.instantiate(level0, Map.of("cmd", new TestStrTag("secret"), "v", new TestNumTag(9)), permAwareUnpacker));
+        assertFalse(permLine.instantiate(level0, Map.of("cmd", new TestStrTag("secret"), "v", new TestNumTag(9))).succeeded());
 
-        // 3. Direct TemplateContextChain.instantiate MUST check canUse(source) on modifier stages too!
+        // 3. Tier-4 Phase-1 guard MUST check canUse(source) on modifier/redirect stage nodes too!
         disp.register(LiteralArgumentBuilder.<PermSource>literal("sudo")
                 .requires(s -> s.permLevel >= 2)
                 .redirect(disp.getRoot(), CommandContext::getSource));
         disp.register(LiteralArgumentBuilder.<PermSource>literal("ping")
                 .then(RequiredArgumentBuilder.<PermSource, Integer>argument("n", IntegerArgumentType.integer())
                         .executes(c -> { c.getSource().log.add("ping:" + IntegerArgumentType.getInteger(c, "n")); return 1; })));
-        TemplateContextChain<PermSource> modChain = templateParser
-                .parse(disp, "sudo ping $(n)", level2, fx.unpacker)
-                .orElseThrow();
-        assertNotNull(modChain.instantiate(level2, Map.of("n", new TestNumTag(3)), fx.unpacker));
-        assertNull(modChain.instantiate(level0, Map.of("n", new TestNumTag(3)), fx.unpacker),
-                "TemplateContextChain.instantiate MUST reject unauthorized source on modifier stage nodes!");
+        BrigadierIncrementalMacroEngine<PermSource> sudoEngine = BrigadierIncrementalMacroEngine.create(
+                disp, ArgumentGrammarRegistry.createDefault(), fx.unpacker, PackratEngineConfig.DEFAULT);
+        ExtractedSpine<PermSource> modSpine = TestPackratArgumentBindings.extractSampleSpine(
+                sudoEngine, "sudo ping $(n)", Map.of("n", "3"), level2, 0);
+        assertNotNull(modSpine);
+        var modGuard = FusedMacroGuardCompiler.compileGuard(
+                FusedMacroGuardCompiler.LineSpec.identity(modSpine.template(), modSpine.guardPlan()),
+                fx.unpacker, sudoEngine.maxRedirectDepth());
+        assertTrue(modGuard.guard().validateAndExtract(
+                level2, fx.unpacker.permissionCacheKey(level2), new Object[]{new TestNumTag(3)}, new Object[modGuard.totalHoles()], null));
+        assertFalse(modGuard.guard().validateAndExtract(
+                level0, fx.unpacker.permissionCacheKey(level0), new Object[]{new TestNumTag(3)}, new Object[modGuard.totalHoles()], null),
+                "Tier-4 Phase-1 guard MUST reject unauthorized source on modifier stage nodes!");
     }
 
     // =========================================================================
@@ -623,16 +653,16 @@ final class CodexP1FrontendRegressionTest {
                     return method.invoke(fx.unpacker, args);
                 });
 
-        TemplateCommandParser parser = new TemplateCommandParser();
-        TemplateContextChain<TestSource> chain = parser.parse(disp, "addscore $(v)", compileSource, unwrappingUnpacker)
-                .orElseThrow();
-        List<com.mcfjit.frontend.template.ArgBinder<TestSource>> binders = chain.executableStage().dynamicBinders();
-        assertEquals(1, binders.size());
-        com.mcfjit.frontend.template.ArgBinder.IntBinder<TestSource> ib = assertInstanceOf(
-                com.mcfjit.frontend.template.ArgBinder.IntBinder.class, binders.get(0));
-        assertEquals("v", ib.varName());
-        assertEquals(0, ib.min());
-        assertEquals(100, ib.max());
+        BrigadierIncrementalMacroEngine<TestSource> unwrapEngine = BrigadierIncrementalMacroEngine.create(
+                disp, ArgumentGrammarRegistry.createDefault(), unwrappingUnpacker, PackratEngineConfig.DEFAULT);
+        ExtractedSpine<TestSource> spine = TestPackratArgumentBindings.extractSampleSpine(
+                unwrapEngine, "addscore $(v)", Map.of("v", "42"), compileSource, 0);
+        assertNotNull(spine);
+        var holes = spine.guardPlan().holes();
+        assertEquals(1, holes.size());
+        assertEquals(com.mcfjit.frontend.packrat.fusion.SpineHoleSpec.HoleKind.INT, holes.get(0).kind());
+        assertEquals(0L, holes.get(0).minIntOrLong());
+        assertEquals(100L, holes.get(0).maxIntOrLong());
     }
 
     // ---- Helpers ----

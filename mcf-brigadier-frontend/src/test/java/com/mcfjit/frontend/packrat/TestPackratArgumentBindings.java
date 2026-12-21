@@ -19,19 +19,28 @@ import com.mcfjit.frontend.TestBrigadierFixture.TestVec2;
 import com.mcfjit.frontend.TestBrigadierFixture.TestVec2Arg;
 import com.mcfjit.frontend.packrat.brigadier.ArgumentGrammarRegistry;
 import com.mcfjit.frontend.packrat.brigadier.CommandTrackedInput;
+import com.mcfjit.frontend.packrat.brigadier.ParsedChainResult;
+import com.mcfjit.frontend.packrat.brigadier.ProjectedCommandGrammar;
 import com.mcfjit.frontend.packrat.core.Atom;
 import com.mcfjit.frontend.packrat.core.Dictionary;
+import com.mcfjit.frontend.packrat.core.IncrementalParseState;
 import com.mcfjit.frontend.packrat.core.NamedRule;
 import com.mcfjit.frontend.packrat.core.Rule;
 import com.mcfjit.frontend.packrat.core.StringTerms;
 import com.mcfjit.frontend.packrat.core.Term;
+import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.ScalarPackratGrammars;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
+import com.mcfjit.frontend.packrat.jit.SpineIr;
+import com.mcfjit.frontend.packrat.jit.SpineIrBuilder;
+import com.mcfjit.frontend.packrat.macro.TemplateEditBuilder;
+import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.ScoreArithKind;
 import com.mcfjit.ir.model.ScoreRange;
 import com.mojang.brigadier.arguments.ArgumentType;
 
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.Supplier;
 
@@ -67,6 +76,41 @@ public final class TestPackratArgumentBindings {
     public static ArgumentGrammarRegistry createFixtureRegistry(TestBrigadierFixture fx) {
         Objects.requireNonNull(fx, "fx");
         return ArgumentGrammarRegistry.createDefault().register(new FixtureArgumentRuleFactory());
+    }
+
+    /**
+     * Parses a sample expansion of {@code templateBody} through {@code engine} and extracts a
+     * stabilized {@link SpineStageExtractor.ExtractedSpine} ready for {@link com.mcfjit.frontend.lift.BrigadierToIrLifter}.
+     */
+    public static <S> SpineStageExtractor.ExtractedSpine<S> extractSampleSpine(
+            BrigadierIncrementalMacroEngine<S> engine,
+            String templateBody,
+            Map<String, String> sampleValues,
+            S sampleSource,
+            int holeOffset
+    ) {
+        StringTemplateParser.ParsedTemplate tpl = StringTemplateParser.parse(templateBody);
+        TemplateEditBuilder.ExpansionResult exp = TemplateEditBuilder.expandInitial(tpl, sampleValues);
+        if (exp == null) {
+            throw new AssertionError("Sample expansion failed for: " + templateBody);
+        }
+        ProjectedCommandGrammar<S> pg = engine.projectedGrammar();
+        Object permKey = engine.unpacker() != null && sampleSource != null
+                ? engine.unpacker().permissionCacheKey(sampleSource)
+                : null;
+        CommandTrackedInput<S> input = new CommandTrackedInput<>(
+                exp.expandedText(), sampleSource, permKey, engine.maxRedirectDepth());
+        IncrementalParseState<CommandTrackedInput<S>> state = new IncrementalParseState<>(input, true);
+        ParsedChainResult<S> parsed = pg.grammar().parse(state);
+        if (parsed == null) {
+            throw new AssertionError("Sample parse failed for: " + exp.expandedText());
+        }
+        SpineIr.SpinePlan plan = SpineIrBuilder.build(
+                pg.grammar(), state.trace(), state.memoTable(), exp, engine.config().maxSpineNodes());
+        if (plan == null) {
+            throw new AssertionError("SpineIrBuilder returned null for: " + templateBody);
+        }
+        return SpineStageExtractor.extract(plan, tpl, exp, engine.unpacker(), sampleSource, holeOffset);
     }
 
     private static final class FixtureArgumentRuleFactory implements ArgumentGrammarRegistry.ArgumentRuleFactory {

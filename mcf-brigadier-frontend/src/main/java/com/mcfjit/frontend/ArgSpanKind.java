@@ -1,8 +1,8 @@
 package com.mcfjit.frontend;
 
 /**
- * Coarse argument span grammar classification used by {@code TemplateCommandParser}
- * to collapse 100+ Minecraft commands down to ~15 argument parsing rules (ADR-1).
+ * Coarse argument span grammar classification used by the unified Packrat macro frontend
+ * to classify Minecraft Brigadier argument types (ADR-1).
  * <p>
  * Version adapters map each version-specific {@code net.minecraft.commands.arguments.*}
  * {@code ArgumentType} class to one of these span kinds via

@@ -4,8 +4,9 @@ import com.mcfjit.frontend.TestBrigadierFixture.TestSource;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter.FunctionEntry;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter.LiftOptions;
-import com.mcfjit.frontend.template.TemplateCommandParser;
-import com.mcfjit.frontend.template.TemplateContextChain;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
+import com.mcfjit.frontend.packrat.TestPackratArgumentBindings;
+import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor.ExtractedSpine;
 import com.mcfjit.ir.interp.MockEntity;
 import com.mcfjit.ir.interp.MockWorld;
 import com.mcfjit.ir.interp.VanillaReferenceInterpreter;
@@ -16,6 +17,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -35,14 +37,15 @@ import static org.junit.jupiter.api.Assertions.*;
 final class Wave1FrontendFixesTest {
 
     private TestBrigadierFixture fx;
-    private TemplateCommandParser templateParser;
+    private BrigadierIncrementalMacroEngine<TestSource> engine;
     private BrigadierToIrLifter lifter;
     private TestSource compileSource;
 
     @BeforeEach
     void setUp() {
         fx = new TestBrigadierFixture();
-        templateParser = new TemplateCommandParser();
+        engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
         lifter = new BrigadierToIrLifter();
         compileSource = new TestSource("compile", new ArrayList<>());
     }
@@ -223,54 +226,40 @@ final class Wave1FrontendFixesTest {
     }
 
     @Test
-    void liftFunctionPreservesStrictParamTypeAcrossFallbackAndDynamicLines() {
-        TemplateContextChain<TestSource> sayLine = templateParser
-                .parse(fx.dispatcher, "say value is $(x)", compileSource, fx.unpacker)
-                .orElseThrow();
-        TemplateContextChain<TestSource> intLine = templateParser
-                .parse(fx.dispatcher, "scoreboard players set #a obj $(x)", compileSource, fx.unpacker)
-                .orElseThrow();
-        TemplateContextChain<TestSource> doubleLine = templateParser
-                .parse(fx.dispatcher, "teleport @s ~$(x) ~ ~", compileSource, fx.unpacker)
-                .orElseThrow();
-        TemplateContextChain<TestSource> floatLine = templateParser
-                .parse(fx.dispatcher, "rotate @s ~$(y) ~0", compileSource, fx.unpacker)
-                .orElseThrow();
-        TemplateContextChain<TestSource> doubleLineY = templateParser
-                .parse(fx.dispatcher, "teleport @s ~$(y) ~ ~", compileSource, fx.unpacker)
-                .orElseThrow();
+    void liftFunctionPreservesStrictParamTypeAcrossExtractedSpinesAndDynamicLines() {
+        ExtractedSpine<TestSource> sayLine = TestPackratArgumentBindings.extractSampleSpine(
+                engine, "say value is $(x)", Map.of("x", "5"), compileSource, 0);
+        ExtractedSpine<TestSource> intLine = TestPackratArgumentBindings.extractSampleSpine(
+                engine, "scoreboard players set #a obj $(x)", Map.of("x", "5"), compileSource, 0);
+        ExtractedSpine<TestSource> doubleLine = TestPackratArgumentBindings.extractSampleSpine(
+                engine, "teleport @s ~$(x) ~ ~", Map.of("x", "1.5"), compileSource, 0);
+        ExtractedSpine<TestSource> floatLine = TestPackratArgumentBindings.extractSampleSpine(
+                engine, "rotate @s ~$(y) ~0", Map.of("y", "10"), compileSource, 0);
 
-        // Order 1: fallback ANY (`say`) BEFORE strict INT -> MUST narrow to INT!
-        IrFunction fn1 = lifter.liftFunction(ResourceId.of("wave1", "any_then_int"),
-                List.of(
-                        new FunctionEntry.TemplateCommand<>(sayLine, sayLine.rawTemplate(), 1),
-                        new FunctionEntry.TemplateCommand<>(intLine, intLine.rawTemplate(), 2)
-                ), fx.unpacker, LiftOptions.DEFAULT);
-        assertEquals(FunctionKind.STRUCTURED_MACRO, fn1.kind());
-        assertEquals(List.of(new MacroParamSchema("x", MacroParamSchema.MacroParamType.INT)), fn1.params());
+        // Extracted spines infer exact strict hole types (INT / DOUBLE / FLOAT / ANY)
+        IrFunction intFn = lifter.liftExtractedSpine(
+                ResourceId.of("wave1", "int_spine"), intLine, 1, fx.unpacker, LiftOptions.DEFAULT).irFunction();
+        assertEquals(FunctionKind.STRUCTURED_MACRO, intFn.kind());
+        assertEquals(List.of(new MacroParamSchema("__hole_0", MacroParamSchema.MacroParamType.INT)), intFn.params());
 
-        // Order 2: strict INT BEFORE fallback ANY (`say`) AND DynamicMacroLine -> MUST NEVER overwrite INT with ANY!
-        IrFunction fn2 = lifter.liftFunction(ResourceId.of("wave1", "int_then_any_and_dyn"),
-                List.of(
-                        new FunctionEntry.TemplateCommand<>(intLine, intLine.rawTemplate(), 1),
-                        new FunctionEntry.TemplateCommand<>(sayLine, sayLine.rawTemplate(), 2),
-                        new FunctionEntry.DynamicMacroLine<>("say dyn $(x)", List.of("x"), 3)
-                ), fx.unpacker, LiftOptions.DEFAULT);
-        assertEquals(FunctionKind.STRUCTURED_MACRO, fn2.kind());
-        assertEquals(List.of(new MacroParamSchema("x", MacroParamSchema.MacroParamType.INT)), fn2.params());
+        IrFunction dblFn = lifter.liftExtractedSpine(
+                ResourceId.of("wave1", "dbl_spine"), doubleLine, 2, fx.unpacker, LiftOptions.DEFAULT).irFunction();
+        assertEquals(List.of(new MacroParamSchema("__hole_0", MacroParamSchema.MacroParamType.DOUBLE)), dblFn.params());
 
-        // DOUBLE + FLOAT -> FLOAT; DOUBLE + INT -> INT
-        IrFunction fn3 = lifter.liftFunction(ResourceId.of("wave1", "numeric_narrow"),
-                List.of(
-                        new FunctionEntry.TemplateCommand<>(doubleLine, doubleLine.rawTemplate(), 1),
-                        new FunctionEntry.TemplateCommand<>(intLine, intLine.rawTemplate(), 2),
-                        new FunctionEntry.TemplateCommand<>(doubleLineY, doubleLineY.rawTemplate(), 3),
-                        new FunctionEntry.TemplateCommand<>(floatLine, floatLine.rawTemplate(), 4)
-                ), fx.unpacker, LiftOptions.DEFAULT);
-        assertEquals(FunctionKind.STRUCTURED_MACRO, fn3.kind());
-        assertEquals(List.of(
-                new MacroParamSchema("x", MacroParamSchema.MacroParamType.INT),
-                new MacroParamSchema("y", MacroParamSchema.MacroParamType.FLOAT)
-        ), fn3.params());
+        IrFunction fltFn = lifter.liftExtractedSpine(
+                ResourceId.of("wave1", "flt_spine"), floatLine, 3, fx.unpacker, LiftOptions.DEFAULT).irFunction();
+        assertEquals(List.of(new MacroParamSchema("__hole_0", MacroParamSchema.MacroParamType.FLOAT)), fltFn.params());
+
+        IrFunction sayFn = lifter.liftExtractedSpine(
+                ResourceId.of("wave1", "say_spine"), sayLine, 4, fx.unpacker, LiftOptions.DEFAULT).irFunction();
+        assertEquals(FunctionKind.STRUCTURED_MACRO, sayFn.kind());
+        assertEquals(1, sayFn.params().size());
+
+        // Dynamic macro lines in liftFunction preserve STRUCTURED_MACRO kind & declared parameter ordering
+        IrFunction dynFn = lifter.liftFunction(ResourceId.of("wave1", "dyn_fn"),
+                List.of(new FunctionEntry.DynamicMacroLine<>("say dyn $(x)", List.of("x"), 1)),
+                fx.unpacker, LiftOptions.DEFAULT);
+        assertEquals(FunctionKind.STRUCTURED_MACRO, dynFn.kind());
+        assertEquals(List.of(new MacroParamSchema("x", MacroParamSchema.MacroParamType.ANY)), dynFn.params());
     }
 }

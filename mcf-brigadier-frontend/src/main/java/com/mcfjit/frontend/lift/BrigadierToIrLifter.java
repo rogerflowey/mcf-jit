@@ -9,8 +9,6 @@ import com.mcfjit.frontend.packrat.fusion.SpineHoleSpec;
 import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor;
 import com.mcfjit.frontend.packrat.fusion.SpineStageView;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
-import com.mcfjit.frontend.template.ArgBinder;
-import com.mcfjit.frontend.template.TemplateContextChain;
 import com.mcfjit.ir.analysis.EffectSummary;
 import com.mcfjit.ir.model.AnchorKind;
 import com.mcfjit.ir.model.BlockMatcher;
@@ -49,7 +47,6 @@ import com.mcfjit.ir.model.ValueType;
 import com.mcfjit.ir.parser.PredicateLowerer;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.context.ContextChain;
-import com.mojang.brigadier.context.ParsedArgument;
 import com.mojang.brigadier.context.ParsedCommandNode;
 import com.mojang.brigadier.context.StringRange;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
@@ -67,7 +64,7 @@ import java.util.function.Function;
 
 /**
  * Unified Brigadier-to-Orthogonal-IR-v2 lifter consuming BOTH plain Vanilla {@link ContextChain}s
- * AND macro {@link TemplateContextChain}s produced by {@code TemplateCommandParser} (ADR-1 &amp; ADR-2).
+ * AND Packrat {@link SpineStageView}s produced by {@link SpineStageExtractor} (ADR-1 &amp; ADR-2).
  * <p>
  * Key architectural guarantees:
  * <ul>
@@ -109,7 +106,6 @@ public final class BrigadierToIrLifter {
     /** Function entry item for {@link #liftFunction(ResourceId, List, McArgUnpacker, LiftOptions)}. */
     public sealed interface FunctionEntry<S> permits
             FunctionEntry.PlainCommand,
-            FunctionEntry.TemplateCommand,
             FunctionEntry.DynamicMacroLine {
 
         int sourceLine();
@@ -127,18 +123,7 @@ public final class BrigadierToIrLifter {
             }
         }
 
-        record TemplateCommand<S>(
-                TemplateContextChain<S> templateChain,
-                String rawText,
-                int sourceLine
-        ) implements FunctionEntry<S> {
-            public TemplateCommand {
-                Objects.requireNonNull(templateChain, "templateChain");
-                Objects.requireNonNull(rawText, "rawText");
-            }
-        }
-
-        /** Raw macro line that could not be parsed by {@code TemplateCommandParser} (e.g. structural macro). */
+        /** Dynamic macro line executed via the lock-free Packrat Tier-4 pipeline at runtime. */
         record DynamicMacroLine<S>(
                 String rawText,
                 List<String> lineVars,
@@ -147,6 +132,35 @@ public final class BrigadierToIrLifter {
             public DynamicMacroLine {
                 Objects.requireNonNull(rawText, "rawText");
                 lineVars = List.copyOf(lineVars == null ? List.of() : lineVars);
+            }
+        }
+    }
+
+    /** Mixed static + stabilized dynamic Packrat entry for Wave R4 whole-function atomic Tier-4 lifting. */
+    public sealed interface MixedFunctionEntry<S> permits
+            MixedFunctionEntry.Plain,
+            MixedFunctionEntry.DynamicSpine {
+
+        int sourceLine();
+
+        record Plain<S>(
+                ContextChain<S> chain,
+                Object originalUnboundAction,
+                String rawText,
+                int sourceLine
+        ) implements MixedFunctionEntry<S> {
+            public Plain {
+                Objects.requireNonNull(chain, "chain");
+                Objects.requireNonNull(rawText, "rawText");
+            }
+        }
+
+        record DynamicSpine<S>(
+                SpineStageExtractor.ExtractedSpine<S> spine,
+                int sourceLine
+        ) implements MixedFunctionEntry<S> {
+            public DynamicSpine {
+                Objects.requireNonNull(spine, "spine");
             }
         }
     }
@@ -179,62 +193,7 @@ public final class BrigadierToIrLifter {
         LiftCtx<S> lctx = new LiftCtx<>(unpacker, opts, ignoredParams, false, originalUnboundAction, chain, raw, sourceLine, null, null);
         List<IrOp> lifted = liftStageSequence(views, 0, false, false, lctx);
         if (lifted == null) {
-            return Region.of(makeWholeChainFallback(lctx, rawStages, null));
-        }
-        return new Region(lifted);
-    }
-
-    /** Lifts a single macro {@link TemplateContextChain} into an IR v2 {@link Region}. */
-    public <S> Region liftTemplateCommand(
-            TemplateContextChain<S> templateChain,
-            int sourceLine,
-            McArgUnpacker unpacker,
-            LiftOptions options,
-            Map<String, MacroParamSchema.MacroParamType> inferredParamTypes
-    ) {
-        return liftTemplateCommandInternal(templateChain, sourceLine, unpacker, options, inferredParamTypes, null);
-    }
-
-    private <S> Region liftTemplateCommandInternal(
-            TemplateContextChain<S> templateChain,
-            int sourceLine,
-            McArgUnpacker unpacker,
-            LiftOptions options,
-            Map<String, MacroParamSchema.MacroParamType> inferredParamTypes,
-            boolean[] conflictFlag
-    ) {
-        Objects.requireNonNull(templateChain, "templateChain");
-        Objects.requireNonNull(unpacker, "unpacker");
-        LiftOptions opts = options == null ? LiftOptions.DEFAULT : options;
-        Map<String, MacroParamSchema.MacroParamType> params =
-                inferredParamTypes != null ? inferredParamTypes : new LinkedHashMap<>();
-
-        List<StageView<S>> views = new ArrayList<>(templateChain.totalStageCount());
-        for (TemplateContextChain.TemplateStage<S> mod : templateChain.modifierStages()) {
-            views.add(StageView.ofTemplate(mod, templateChain.rawTemplate()));
-        }
-        views.add(StageView.ofTemplate(templateChain.executableStage(), templateChain.rawTemplate()));
-
-        boolean[] localConflict = new boolean[1];
-        LiftCtx<S> lctx = new LiftCtx<>(unpacker, opts, new LinkedHashMap<>(), true, null,
-                templateChain, templateChain.rawTemplate(), sourceLine, localConflict, null);
-        List<IrOp> lifted = liftStageSequence(views, 0, false, false, lctx);
-        if (lifted == null) {
-            for (String v : templateChain.referencedVariables()) {
-                mergeParamType(params, v, MacroParamSchema.MacroParamType.ANY, conflictFlag);
-            }
-            return Region.of(makeWholeChainFallback(lctx, null, templateChain));
-        }
-        if (localConflict[0] && conflictFlag != null) {
-            conflictFlag[0] = true;
-        }
-        for (var e : lctx.paramTypes().entrySet()) {
-            mergeParamType(params, e.getKey(), e.getValue(), conflictFlag);
-        }
-        for (String v : templateChain.referencedVariables()) {
-            if (!lctx.paramTypes().containsKey(v)) {
-                mergeParamType(params, v, MacroParamSchema.MacroParamType.ANY, conflictFlag);
-            }
+            return Region.of(makeWholeChainFallback(lctx, rawStages));
         }
         return new Region(lifted);
     }
@@ -392,6 +351,81 @@ public final class BrigadierToIrLifter {
         return new LiftedSpineIr(fn, fullyNative, true, promotedDirectHoles);
     }
 
+    /**
+     * Wave R4 whole-function atomic Tier-4 lifter: lifts an entire mixed static + stabilized
+     * dynamic {@code .mcfunction} (preserving exact source order) into ONE single {@link IrFunction}
+     * enabling cross-line {@code Mem2Reg}, {@code DSE}, {@code CSE}, and {@code LICM} while
+     * hoisting all dynamic lines' guards into Phase 1.
+     */
+    public <S> LiftedSpineIr liftMixedSpineFunction(
+            ResourceId fnId,
+            List<MixedFunctionEntry<S>> entries,
+            List<SpineHoleSpec> globalHoles,
+            McArgUnpacker unpacker,
+            LiftOptions options
+    ) {
+        Objects.requireNonNull(fnId, "fnId");
+        Objects.requireNonNull(entries, "entries");
+        Objects.requireNonNull(globalHoles, "globalHoles");
+        Objects.requireNonNull(unpacker, "unpacker");
+        LiftOptions opts = options == null ? LiftOptions.DEFAULT : options;
+        if (entries.isEmpty()) {
+            return null;
+        }
+
+        List<IrOp> allOps = new ArrayList<>();
+        List<String> rawLines = new ArrayList<>(entries.size());
+        Map<String, MacroParamSchema.MacroParamType> inferred = new LinkedHashMap<>();
+        boolean[] conflict = new boolean[1];
+        Set<Integer> promotedDirectHoles = new LinkedHashSet<>();
+
+        for (MixedFunctionEntry<S> entry : entries) {
+            if (entry instanceof MixedFunctionEntry.Plain<S> plain) {
+                rawLines.add(plain.rawText());
+                Region r = liftPlainCommand(
+                        plain.chain(), plain.originalUnboundAction(), plain.rawText(),
+                        plain.sourceLine(), unpacker, opts);
+                allOps.addAll(r.ops());
+            } else if (entry instanceof MixedFunctionEntry.DynamicSpine<S> dyn) {
+                SpineStageExtractor.ExtractedSpine<S> line = dyn.spine();
+                rawLines.add("$" + line.template().rawTemplate());
+                List<StageView<S>> views = new ArrayList<>(line.stages().size());
+                for (SpineStageView<S> sv : line.stages()) {
+                    views.add(StageView.ofSpine(sv));
+                }
+                LiftCtx<S> lctx = new LiftCtx<>(
+                        unpacker, opts, inferred, true, null,
+                        line, line.template().rawTemplate(), dyn.sourceLine(), conflict, promotedDirectHoles
+                );
+                List<IrOp> lifted = liftStageSequence(views, 0, false, false, lctx);
+                if (lifted == null || lifted.isEmpty()) {
+                    return null;
+                }
+                allOps.addAll(lifted);
+            }
+        }
+
+        List<MacroParamSchema> schemas = new ArrayList<>(globalHoles.size());
+        for (SpineHoleSpec h : globalHoles) {
+            MacroParamSchema.MacroParamType t = promotedDirectHoles.contains(h.holeIndex())
+                    ? MacroParamSchema.MacroParamType.ANY
+                    : inferred.getOrDefault(h.syntheticParamName(), h.toMacroParamType());
+            schemas.add(new MacroParamSchema(h.syntheticParamName(), t));
+        }
+
+        boolean fullyNative = !containsFallbackOp(allOps);
+        IrFunction fn = new IrFunction(
+                fnId,
+                FunctionKind.STRUCTURED_MACRO,
+                schemas,
+                new Region(allOps),
+                ConstPool.EMPTY,
+                "packrat-fn/" + fnId.namespace() + "/" + fnId.path(),
+                rawLines
+        );
+        return new LiftedSpineIr(fn, fullyNative, !allOps.isEmpty(), promotedDirectHoles);
+    }
+
     private static boolean containsFallbackOp(List<IrOp> ops) {
         for (IrOp op : ops) {
             if (op instanceof IrOp.Intrinsic intr
@@ -435,17 +469,6 @@ public final class BrigadierToIrLifter {
                 Region r = liftPlainCommand(pc.chain(), pc.originalUnboundAction(), pc.rawText(),
                         pc.sourceLine(), unpacker, opts);
                 if (!r.isEmpty()) hasStructuredOp = true;
-                allOps.addAll(r.ops());
-            } else if (entry instanceof FunctionEntry.TemplateCommand<S> tc) {
-                hasMacro = true;
-                rawLines.add("$" + tc.rawText());
-                Region r = liftTemplateCommandInternal(
-                        tc.templateChain(), tc.sourceLine(), unpacker, opts, paramTypes, hasParamTypeConflict);
-                for (IrOp op : r.ops()) {
-                    if (!(op instanceof IrOp.Intrinsic intr && intr.desc().equals(FrontendOps.TEMPLATE_ACTION))) {
-                        hasStructuredOp = true;
-                    }
-                }
                 allOps.addAll(r.ops());
             } else if (entry instanceof FunctionEntry.DynamicMacroLine<S> dl) {
                 hasMacro = true;
@@ -511,7 +534,7 @@ public final class BrigadierToIrLifter {
         return false;
     }
 
-    // ---- Uniform Stage View (Unifies Plain CommandContext & Macro TemplateStage) ----
+    // ---- Uniform Stage View (Unifies Plain CommandContext & Packrat SpineStageView) ----
 
     private interface StageView<S> {
         List<ParsedCommandNode<S>> nodes();
@@ -519,12 +542,11 @@ public final class BrigadierToIrLifter {
         boolean isTemplate();
         boolean isStaticArg(String argName);
         Object staticArgValue(String argName);
-        ArgBinder<S> dynamicBinder(String argName);
+        SpineHoleSpec dynamicHole(String argName);
         default CoordExpr dynamicCoordExpr(String argName) { return null; }
         default RotExpr dynamicRotExpr(String argName) { return null; }
         default NbtValueExpr dynamicNbtExpr(String argName) { return null; }
         CommandContext<S> plainContextOrNull();
-        TemplateContextChain.TemplateStage<S> templateStageOrNull();
         default CommandContext<S> frozenSpineLeafContextOrNull() { return null; }
         default SpineStageView<S> spineStageViewOrNull() { return null; }
 
@@ -544,12 +566,11 @@ public final class BrigadierToIrLifter {
                 @Override public boolean isTemplate() { return true; }
                 @Override public boolean isStaticArg(String argName) { return sv.isStaticArg(argName); }
                 @Override public Object staticArgValue(String argName) { return sv.staticArgValue(argName); }
-                @Override public ArgBinder<S> dynamicBinder(String argName) { return sv.dynamicBinder(argName); }
+                @Override public SpineHoleSpec dynamicHole(String argName) { return sv.dynamicHole(argName); }
                 @Override public CoordExpr dynamicCoordExpr(String argName) { return sv.dynamicCoordExpr(argName); }
                 @Override public RotExpr dynamicRotExpr(String argName) { return sv.dynamicRotExpr(argName); }
                 @Override public NbtValueExpr dynamicNbtExpr(String argName) { return sv.dynamicNbtExpr(argName); }
                 @Override public CommandContext<S> plainContextOrNull() { return null; }
-                @Override public TemplateContextChain.TemplateStage<S> templateStageOrNull() { return null; }
                 @Override public CommandContext<S> frozenSpineLeafContextOrNull() { return sv.frozenLeafContextOrNull(); }
                 @Override public SpineStageView<S> spineStageViewOrNull() { return sv; }
             };
@@ -562,25 +583,8 @@ public final class BrigadierToIrLifter {
                 @Override public boolean isTemplate() { return false; }
                 @Override public boolean isStaticArg(String argName) { return safeGetPlainArg(ctx, argName) != null; }
                 @Override public Object staticArgValue(String argName) { return safeGetPlainArg(ctx, argName); }
-                @Override public ArgBinder<S> dynamicBinder(String argName) { return null; }
+                @Override public SpineHoleSpec dynamicHole(String argName) { return null; }
                 @Override public CommandContext<S> plainContextOrNull() { return ctx; }
-                @Override public TemplateContextChain.TemplateStage<S> templateStageOrNull() { return null; }
-            };
-        }
-
-        static <S> StageView<S> ofTemplate(TemplateContextChain.TemplateStage<S> stage, String rawTemplate) {
-            return new StageView<>() {
-                @Override public List<ParsedCommandNode<S>> nodes() { return stage.nodes(); }
-                @Override public String rawInput() { return rawTemplate; }
-                @Override public boolean isTemplate() { return true; }
-                @Override public boolean isStaticArg(String argName) { return stage.isStaticArg(argName); }
-                @Override public Object staticArgValue(String argName) {
-                    ParsedArgument<S, ?> pa = stage.staticArg(argName);
-                    return pa != null ? pa.getResult() : null;
-                }
-                @Override public ArgBinder<S> dynamicBinder(String argName) { return stage.dynamicBinder(argName); }
-                @Override public CommandContext<S> plainContextOrNull() { return null; }
-                @Override public TemplateContextChain.TemplateStage<S> templateStageOrNull() { return stage; }
             };
         }
     }
@@ -2288,17 +2292,14 @@ public final class BrigadierToIrLifter {
 
     private <S> IrOp makeWholeChainFallback(
             LiftCtx<S> ctx,
-            List<CommandContext<S>> plainStages,
-            TemplateContextChain<S> templateChain
+            List<CommandContext<S>> plainStages
     ) {
-        OperandEffectDeriver.DerivedEffect derived = ctx.isTemplate()
-                ? OperandEffectDeriver.deriveForTemplate(templateChain, ctx.unpacker(), false)
-                : OperandEffectDeriver.deriveForPlain(plainStages, ctx.rawCommand(), ctx.unpacker(), false);
-        VanillaCommandPayload payload = ctx.isTemplate()
-                ? VanillaCommandPayload.forTemplate(templateChain, ctx.rawCommand())
-                : VanillaCommandPayload.forPlain(ctx.originalUnboundAction(), ctx.topChainOrTemplate(), ctx.rawCommand());
+        OperandEffectDeriver.DerivedEffect derived =
+                OperandEffectDeriver.deriveForPlain(plainStages, ctx.rawCommand(), ctx.unpacker(), false);
+        VanillaCommandPayload payload =
+                VanillaCommandPayload.forPlain(ctx.originalUnboundAction(), ctx.topChainOrTemplate(), ctx.rawCommand());
         return new IrOp.Intrinsic(
-                ctx.isTemplate() ? FrontendOps.TEMPLATE_ACTION : FrontendOps.VANILLA_ACTION,
+                FrontendOps.VANILLA_ACTION,
                 List.of(Expr.Const.ofObj(payload),
                         Expr.Const.ofBool(derived.invalidatesBlockCache()),
                         Expr.Const.ofObj(derived.summary())),
@@ -2375,29 +2376,7 @@ public final class BrigadierToIrLifter {
                     -1, ctx.line());
         }
         if (leafStage.isTemplate()) {
-            TemplateContextChain.TemplateStage<S> ts = leafStage.templateStageOrNull();
-            if (ts == null || ts.command() == null) return null;
-            String fullInput = leafStage.rawInput();
-            StringRange sr = ts.range();
-            if (sr == null || sr.getStart() < 0 || sr.getEnd() > fullInput.length() || sr.getStart() > sr.getEnd()) {
-                return null;
-            }
-            String leafRaw = fullInput.substring(sr.getStart(), sr.getEnd());
-            TemplateContextChain.TemplateStage<S> rebasedStage = ts.rebaseToRangeStart();
-            TemplateContextChain<S> leafChain = new TemplateContextChain<>(
-                    List.of(), rebasedStage, leafRaw,
-                    com.mcfjit.frontend.template.StringTemplateParser.parse(leafRaw));
-            for (String v : leafChain.referencedVariables()) {
-                recordParamType(ctx, v, MacroParamSchema.MacroParamType.ANY);
-            }
-            OperandEffectDeriver.DerivedEffect derived =
-                    OperandEffectDeriver.deriveForTemplate(leafChain, leafRaw, ctx.unpacker(), selfNonPlayer);
-            VanillaCommandPayload payload = VanillaCommandPayload.forTemplate(leafChain, leafRaw);
-            return new IrOp.Intrinsic(FrontendOps.TEMPLATE_ACTION,
-                    List.of(Expr.Const.ofObj(payload),
-                            Expr.Const.ofBool(derived.invalidatesBlockCache()),
-                            Expr.Const.ofObj(derived.summary())),
-                    -1, ctx.line());
+            return null;
         } else {
             CommandContext<S> cc = leafStage.plainContextOrNull();
             if (cc == null || cc.getCommand() == null) return null;
@@ -2685,22 +2664,14 @@ public final class BrigadierToIrLifter {
         return (name != null && st.isStaticArg(name)) ? st.staticArgValue(name) : null;
     }
 
-    private static <S> ArgBinder<S> dynamicBinderOf(StageView<S> st, ParsedCommandNode<S> pn) {
+    private static <S> SpineHoleSpec dynamicHoleOf(StageView<S> st, ParsedCommandNode<S> pn) {
         String name = argNameOf(pn);
-        return name != null ? st.dynamicBinder(name) : null;
+        return name != null ? st.dynamicHole(name) : null;
     }
 
     private static <S> String pureMacroVarName(StageView<S> st, ParsedCommandNode<S> pn) {
-        ArgBinder<S> binder = dynamicBinderOf(st, pn);
-        if (binder == null) return null;
-        String slice = binder.rawTemplateSlice();
-        if (slice != null && slice.startsWith("$(") && slice.endsWith(")") && binder.referencedVars().size() == 1) {
-            String inner = slice.substring(2, slice.length() - 1);
-            if (inner.equals(binder.referencedVars().get(0))) {
-                return inner;
-            }
-        }
-        return null;
+        SpineHoleSpec hole = dynamicHoleOf(st, pn);
+        return hole != null ? hole.syntheticParamName() : null;
     }
 
     /**
@@ -2759,19 +2730,15 @@ public final class BrigadierToIrLifter {
         mergeParamType(ctx.paramTypes(), varName, type, ctx.paramTypeConflict());
     }
 
-    private static boolean isUnprefixedDynamic(ArgBinder.AxisSpec axis) {
-        return axis.isDynamic() && !axis.relative() && !axis.local();
-    }
-
     private <S> Expr liftIntArg(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
         Object sv = staticArgValue(st, pn);
         if (sv instanceof Number n) {
             return Expr.Const.ofInt(n.intValue());
         }
-        ArgBinder<S> binder = dynamicBinderOf(st, pn);
-        if (binder instanceof ArgBinder.IntBinder<S> ib) {
-            recordParamType(ctx, ib.varName(), MacroParamSchema.MacroParamType.INT);
-            return new Expr.MacroArg(ib.varName(), ValueType.INT);
+        SpineHoleSpec hole = dynamicHoleOf(st, pn);
+        if (hole != null && hole.kind() == SpineHoleSpec.HoleKind.INT) {
+            recordParamType(ctx, hole.syntheticParamName(), MacroParamSchema.MacroParamType.INT);
+            return new Expr.MacroArg(hole.syntheticParamName(), ValueType.INT);
         }
         return null;
     }
@@ -2781,10 +2748,10 @@ public final class BrigadierToIrLifter {
         if (sv instanceof Number n) {
             return Expr.Const.ofDouble(n.doubleValue());
         }
-        ArgBinder<S> binder = dynamicBinderOf(st, pn);
-        if (binder instanceof ArgBinder.DoubleBinder<S> db) {
-            recordParamType(ctx, db.varName(), MacroParamSchema.MacroParamType.DOUBLE);
-            return new Expr.MacroArg(db.varName(), ValueType.DOUBLE);
+        SpineHoleSpec hole = dynamicHoleOf(st, pn);
+        if (hole != null && hole.kind() == SpineHoleSpec.HoleKind.DOUBLE) {
+            recordParamType(ctx, hole.syntheticParamName(), MacroParamSchema.MacroParamType.DOUBLE);
+            return new Expr.MacroArg(hole.syntheticParamName(), ValueType.DOUBLE);
         }
         return null;
     }
@@ -2802,19 +2769,6 @@ public final class BrigadierToIrLifter {
                 return spineCoord;
             }
         }
-        ArgBinder<S> binder = dynamicBinderOf(st, pn);
-        if (binder instanceof ArgBinder.Vec3CoordsBinder<S> vb) {
-            // Unprefixed `$(x)` can receive relative/local strings (`~5`, `^2`) or dotless centered integers at runtime ->
-            // fail closed to TEMPLATE_ACTION so Vec3CoordsBinder handles relativity & centering cleanly!
-            if (isUnprefixedDynamic(vb.x()) || isUnprefixedDynamic(vb.y()) || isUnprefixedDynamic(vb.z())) {
-                return null;
-            }
-            return new CoordExpr(
-                    axisToCoordComponent(vb.x(), ctx),
-                    axisToCoordComponent(vb.y(), ctx),
-                    axisToCoordComponent(vb.z(), ctx)
-            );
-        }
         return null;
     }
 
@@ -2822,17 +2776,6 @@ public final class BrigadierToIrLifter {
         if (coord.x().isMacro()) recordParamType(ctx, coord.x().macroParam(), MacroParamSchema.MacroParamType.DOUBLE);
         if (coord.y().isMacro()) recordParamType(ctx, coord.y().macroParam(), MacroParamSchema.MacroParamType.DOUBLE);
         if (coord.z().isMacro()) recordParamType(ctx, coord.z().macroParam(), MacroParamSchema.MacroParamType.DOUBLE);
-    }
-
-    private <S> CoordExpr.CoordComponent axisToCoordComponent(ArgBinder.AxisSpec axis, LiftCtx<S> ctx) {
-        CoordExpr.CoordKind kind = axis.local()
-                ? CoordExpr.CoordKind.LOCAL
-                : (axis.relative() ? CoordExpr.CoordKind.RELATIVE : CoordExpr.CoordKind.ABSOLUTE);
-        if (axis.isDynamic()) {
-            recordParamType(ctx, axis.varName(), MacroParamSchema.MacroParamType.DOUBLE);
-            return CoordExpr.CoordComponent.macro(kind, axis.varName());
-        }
-        return new CoordExpr.CoordComponent(axis.staticValue(), kind, null);
     }
 
     private <S> RotExpr liftRotArg(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
@@ -2853,25 +2796,7 @@ public final class BrigadierToIrLifter {
                 return spineRot;
             }
         }
-        ArgBinder<S> binder = dynamicBinderOf(st, pn);
-        if (binder instanceof ArgBinder.Vec2OrRotBinder<S> rb && rb.isRotation()) {
-            if (isUnprefixedDynamic(rb.first()) || isUnprefixedDynamic(rb.second())) {
-                return null;
-            }
-            return new RotExpr(
-                    axisToRotComponent(rb.first(), ctx),
-                    axisToRotComponent(rb.second(), ctx)
-            );
-        }
         return null;
-    }
-
-    private <S> RotExpr.RotComponent axisToRotComponent(ArgBinder.AxisSpec axis, LiftCtx<S> ctx) {
-        if (axis.isDynamic()) {
-            recordParamType(ctx, axis.varName(), MacroParamSchema.MacroParamType.FLOAT);
-            return RotExpr.RotComponent.macro(axis.relative(), axis.varName());
-        }
-        return new RotExpr.RotComponent((float) axis.staticValue(), axis.relative(), null);
     }
 
     private <S> EntityRef liftEntityRefArg(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
@@ -2910,11 +2835,6 @@ public final class BrigadierToIrLifter {
                 recordNbtExprParamTypes(spineNbt, ctx);
                 return spineNbt;
             }
-        }
-        ArgBinder<S> binder = dynamicBinderOf(st, pn);
-        if (binder instanceof ArgBinder.CompoundTagBinder<S> cb) {
-            recordParamType(ctx, cb.varName(), MacroParamSchema.MacroParamType.NBT);
-            return new NbtValueExpr.MacroParam(cb.varName());
         }
         return null;
     }
@@ -3133,10 +3053,6 @@ public final class BrigadierToIrLifter {
         CommandContext<S> cc = st.plainContextOrNull();
         if (cc != null) {
             return sliceStageRange(cc.getInput(), cc.getRange());
-        }
-        TemplateContextChain.TemplateStage<S> ts = st.templateStageOrNull();
-        if (ts != null) {
-            return sliceStageRange(st.rawInput(), ts.range());
         }
         List<ParsedCommandNode<S>> nodes = st.nodes();
         if (!nodes.isEmpty()) {

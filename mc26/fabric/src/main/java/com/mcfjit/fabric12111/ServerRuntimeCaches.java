@@ -3,8 +3,8 @@ package com.mcfjit.fabric12111;
 import com.mcfjit.frontend.VanillaCommandPayload;
 import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
 import com.mcfjit.frontend.packrat.PackratEngineConfig;
+import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction;
 import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
-import com.mcfjit.frontend.template.PolymorphicMacroCache;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mcfjit.ir.model.BlockMatcher;
 import com.mcfjit.ir.model.CommandCacheSlot;
@@ -95,10 +95,9 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> opaqueCommands = new BoundedReadCache<>(4096);
     final BoundedReadCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> macroCommands = new BoundedReadCache<>(4096);
     final BoundedReadCache<String, CommandDispatchRuntimeOps.ParsedDataGetEntity> dataGetEntity = new BoundedReadCache<>(2048);
-    final BoundedReadCache<String, Optional<PolymorphicMacroCache<?>>> polyMacroCaches = new BoundedReadCache<>(512);
     final BoundedReadCache<Object, Tier4FusedMacroLine<Object>> packratTier4Lines = new BoundedReadCache<>(512);
+    final BoundedReadCache<ResourceId, Optional<Tier4FusedMacroFunction<Object>>> packratTier4Functions = new BoundedReadCache<>(256);
     final BoundedReadCache<MacroTemplateSlot, MacroInlineCache> macroSiteCaches = new BoundedReadCache<>(2048);
-    final BoundedReadCache<Object, CommandDispatchRuntimeOps.TemplateSiteCache> templateSiteCaches = new BoundedReadCache<>(2048);
     final BoundedReadCache<VanillaCommandPayload, CommandDispatchRuntimeOps.LinkedVanillaAction> actionMetaCache = new BoundedReadCache<>(2048);
     final BoundedReadCache<CommandCacheSlot, CommandDispatchRuntimeOps.CachedCommandEntry> cmdSlotCache = new BoundedReadCache<>(2048);
 
@@ -131,6 +130,7 @@ final class ServerRuntimeCaches {
             this.packratEngine = eng;
             this.packratEngineDispatcher = dispatcher;
             this.packratTier4Lines.clear();
+            this.packratTier4Functions.clear();
             return eng;
         }
     }
@@ -260,6 +260,7 @@ final class ServerRuntimeCaches {
         }
         tlScoreCache.remove();
         packratTier4Lines.clear();
+        packratTier4Functions.clear();
     }
 
     /** Clears all reload-sensitive caches on {@code /reload} while preserving reload-invariant value caches. */
@@ -279,14 +280,13 @@ final class ServerRuntimeCaches {
         opaqueCommands.clear();
         macroCommands.clear();
         dataGetEntity.clear();
-        polyMacroCaches.clear();
         packratTier4Lines.clear();
+        packratTier4Functions.clear();
         synchronized (packratEngineLock) {
             packratEngine = null;
             packratEngineDispatcher = null;
         }
         macroSiteCaches.clear();
-        templateSiteCaches.clear();
         actionMetaCache.clear();
         cmdSlotCache.clear();
         clearPredicateCaches();

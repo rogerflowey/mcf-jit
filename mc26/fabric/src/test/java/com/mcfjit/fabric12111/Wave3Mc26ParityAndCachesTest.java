@@ -4,8 +4,15 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mcfjit.frontend.ArgSpanKind;
 import com.mcfjit.frontend.McArgUnpacker;
-import com.mcfjit.frontend.template.PolymorphicMacroCache;
-import com.mcfjit.frontend.template.TemplateCommandParser;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
+import com.mcfjit.frontend.packrat.PackratEngineConfig;
+import com.mcfjit.frontend.packrat.brigadier.CommandTrackedInput;
+import com.mcfjit.frontend.packrat.core.IncrementalParseState;
+import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
+import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor;
+import com.mcfjit.frontend.packrat.jit.SpineIrBuilder;
+import com.mcfjit.frontend.packrat.macro.TemplateEditBuilder;
+import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.parser.McFunctionParser;
@@ -542,7 +549,7 @@ class Wave3Mc26ParityAndCachesTest {
 
     // =========================================================================
     // 4. P1-18 — WaypointArgument, PermissionKey, deriveSourceFromBase, borrowState forkLimit,
-    //            drainEntryOnContext newTopCommands, toParseSource, PolymorphicMacroCache in invokeTemplateAction
+    //            drainEntryOnContext newTopCommands, toParseSource, Packrat Blueprint in invokeTemplateAction
     // =========================================================================
 
     @Test
@@ -658,32 +665,45 @@ class Wave3Mc26ParityAndCachesTest {
         //assertSame(headlessCss, parseSrc);
         //? }
 
-        // 4F. P1-3 / MC26-H2: invokeTemplateAction supports direct PolymorphicMacroCache dispatch
+        // 4F. P1-3 / MC26-H2: invokeTemplateAction supports direct Packrat ParameterizedChainBlueprint dispatch
         AtomicInteger polyHits = new AtomicInteger(0);
-        CommandDispatcher<CommandSourceStack> disp = new CommandDispatcher<>();
-        disp.register(LiteralArgumentBuilder.<CommandSourceStack>literal("polycmd")
-                .then(LiteralArgumentBuilder.<CommandSourceStack>literal("add")
-                        .then(RequiredArgumentBuilder.<CommandSourceStack, Integer>argument("v", IntegerArgumentType.integer())
+        CommandDispatcher<Object> disp = new CommandDispatcher<>();
+        disp.register(LiteralArgumentBuilder.<Object>literal("polycmd")
+                .then(LiteralArgumentBuilder.<Object>literal("add")
+                        .then(RequiredArgumentBuilder.<Object, Integer>argument("v", IntegerArgumentType.integer())
                                 .executes(c -> {
                                     int v = IntegerArgumentType.getInteger(c, "v");
                                     polyHits.addAndGet(v);
                                     return v;
                                 }))));
         CommandSourceStack polyCss = makeBaseSource(lvl, srv, null, LevelBasedPermissionSet.OWNER, true, "Poly");
-        PolymorphicMacroCache<CommandSourceStack> poly = PolymorphicMacroCache.createAuto(
-                disp, "polycmd $(op) $(v)", polyCss, Mc26ArgUnpacker.DEFAULT, new TemplateCommandParser(), 16).orElseThrow();
+        Object polyParseSrc = CommandDispatchRuntimeOps.toParseSource(mgr, lvl, polyCss);
+        BrigadierIncrementalMacroEngine<Object> engine = BrigadierIncrementalMacroEngine.create(
+                disp, McPackratArgumentBindings.createRegistry(), Mc26ArgUnpacker.DEFAULT, PackratEngineConfig.DEFAULT);
+        var tpl = StringTemplateParser.parse("polycmd $(op) $(v)");
+        var exp = TemplateEditBuilder.expandInitial(tpl, Map.of("op", "add", "v", "1"));
+        assertNotNull(exp);
+        var pstate = new IncrementalParseState<>(new CommandTrackedInput<>(
+                exp.expandedText(), polyParseSrc, Mc26ArgUnpacker.DEFAULT.permissionCacheKey(polyParseSrc), engine.maxRedirectDepth()), true);
+        assertNotNull(engine.projectedGrammar().grammar().parse(pstate));
+        var plan = SpineIrBuilder.build(engine.projectedGrammar().grammar(), pstate.trace(), pstate.memoTable(), exp);
+        assertNotNull(plan);
+        var extracted = SpineStageExtractor.extract(plan, tpl, exp, Mc26ArgUnpacker.DEFAULT, polyParseSrc);
+        assertNotNull(extracted);
+        ParameterizedChainBlueprint<Object> bp = ParameterizedChainBlueprint.tryCreate(extracted.stages());
+        assertNotNull(bp);
         JitExecState polyState = new JitExecState();
         polyState.reset(100, 100, false);
         polyState.baseSource = polyCss;
         polyState.runtimeHost = mgr;
-        CommandDispatchRuntimeOps.invokeTemplateAction(polyState, lvl, poly, false, new Object[]{"add", 19}, List.of("op", "v"));
+        CommandDispatchRuntimeOps.invokeTemplateAction(polyState, lvl, bp, false, new Object[]{19}, List.of("v"));
         assertTrue(polyState.lastSuccess);
         assertEquals(19, polyState.lastResult);
         assertEquals(19, polyHits.get());
     }
 
     // =========================================================================
-    // 5. MC26-H2 — LinkedMacroSlot 32-Entry MacroInlineCache Before PolymorphicMacroCache & Perms Isolation
+    // 5. MC26-H2 — LinkedMacroSlot 32-Entry MacroInlineCache Before Packrat Tier-4 & Perms Isolation
     // =========================================================================
 
     @Test

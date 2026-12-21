@@ -38,6 +38,7 @@ import com.mcfjit.frontend.packrat.fusion.SpineGuardSpec;
 import com.mcfjit.frontend.packrat.fusion.SpineHoleSpec;
 import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor;
 import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor.ExtractedSpine;
+import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction;
 import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
@@ -2363,5 +2364,180 @@ class FusedSpineIrCompilerTest {
                 StringTerms.charsWhile(c -> c == 'a', 1, unguardedRec)
         ), scope -> scope.getOrThrow(unguardedRec));
         assertEquals(FirstCharSpaceAnalyzer.ALWAYS_POSSIBLE, FirstCharSpaceAnalyzer.analyze(unguardedFwd));
+    }
+
+    // =========================================================================
+    // Wave R4: Whole-Function Atomic Tier4FusedMacroFunction
+    // =========================================================================
+
+    @Test
+    void waveR4WholeFunctionAtomicMixedStaticAndDynamicPromotionRollbackMegamorphicAndPermIsolation()
+            throws CommandSyntaxException {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        PackratEngineConfig cfg = new PackratEngineConfig(16, 2, 4, 16, 8, 256, 128);
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker, cfg);
+        TestSource src = new TestSource("atomic", new ArrayList<>());
+
+        // 1. Mixed 5-line static + dynamic macro function (2 PlainLines + 3 DynamicLines)
+        ContextChain<TestSource> plain1 = fx.parsePlain("scoreboard players set #base obj 10");
+        ContextChain<TestSource> plain3 = fx.parsePlain("scoreboard players add #base obj 5");
+        List<Tier4FusedMacroFunction.FunctionLine<TestSource>> fnLines = List.of(
+                new Tier4FusedMacroFunction.FunctionLine.PlainLine<>(plain1, null, "scoreboard players set #base obj 10", 1),
+                new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(
+                        StringTemplateParser.parse("scoreboard players $(op) #base obj $(a)"),
+                        "scoreboard players $(op) #base obj $(a)", 2),
+                new Tier4FusedMacroFunction.FunctionLine.PlainLine<>(plain3, null, "scoreboard players add #base obj 5", 3),
+                new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(
+                        StringTemplateParser.parse("scoreboard players add #base obj $(b)"),
+                        "scoreboard players add #base obj $(b)", 4),
+                new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(
+                        StringTemplateParser.parse("scoreboard players add #base obj $(c)"),
+                        "scoreboard players add #base obj $(c)", 5)
+        );
+
+        List<IrFunction> compiledIrs = new ArrayList<>();
+        Tier4FusedMacroFunction<TestSource> fusedFn = new Tier4FusedMacroFunction<>(
+                ResourceId.of("r4", "mixed_atomic"),
+                engine,
+                fnLines,
+                List.of("op", "a", "b", "c"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT,
+                capturingPhase2Compiler(compiledIrs)
+        );
+
+        // Warmup with promotionThreshold=2 via single-parse atomic fallback
+        for (int i = 1; i <= 2; i++) {
+            Map<String, Object> argMap = Map.of("op", "add", "a", i, "b", i * 10, "c", i * 100);
+            Object[] raw = new Object[]{"add", i, i * 10, i * 100};
+            var eval = fusedFn.instantiateAndLearnFallback(src, raw, argMap);
+            assertTrue(eval.succeeded(), "Atomic warmup call " + i + " must succeed");
+            assertEquals(5, eval.chains().size());
+        }
+
+        assertEquals(1, compiledIrs.size(), "Whole mixed 5-line function must compile into ONE IrFunction");
+        assertEquals(1, fusedFn.stats().compiledShapes());
+        assertEquals(1, fusedFn.stats().compiledZeroStringifyShapes(),
+                "Whole mixed function must compile in Mode-1 zero-stringify fast path");
+        assertEquals(5, compiledIrs.get(0).body().ops().size(),
+                "Compiled IrFunction must contain all 5 lines (2 static + 3 dynamic) in exact source order");
+
+        // Lock-free whole-function Tier-4 execution extracts all 3 dynamic holes in one shot!
+        Phase2Capture cap = new Phase2Capture();
+        assertTrue(fusedFn.tryExecuteFused(
+                src, new Object[]{"add", 7, 8, 9},
+                cap, null, null, 0, 64, 0, 0f, 0f, 0));
+        assertEquals(1, cap.callCount);
+        assertArrayEquals(new Object[]{7, 8, 9}, cap.lastHoles);
+        assertEquals(1L, fusedFn.stats().tier4Hits());
+
+        // 2. All-or-nothing atomic rollback: line 5 fails guard (injection/type mismatch) ->
+        //    ZERO Phase-2 calls (lines 1-4 NEVER run!), AND atomic fallback reports failedLineIndex == 4!
+        assertFalse(fusedFn.tryExecuteFused(
+                src, new Object[]{"add", 7, 8, "9 run say pwned"},
+                cap, null, null, 0, 64, 0, 0f, 0f, 0));
+        assertEquals(1, cap.callCount, "Atomic guard failure on line 5 MUST prevent lines 1-4 from running!");
+        assertTrue(fusedFn.stats().tier4Deopts() > 0);
+
+        var badAtomic = fusedFn.instantiateAndLearnFallback(
+                src,
+                new Object[]{"add", 7, 8, "9 run say pwned"},
+                Map.of("op", "add", "a", 7, "b", 8, "c", "9 run say pwned"));
+        assertFalse(badAtomic.succeeded(), "Atomic fallback must fail when line 5 is invalid");
+        assertEquals(4, badAtomic.failedLineIndex(), "Must pinpoint failing line index 4");
+        assertTrue(badAtomic.chains().isEmpty(), "Failed atomic fallback must return ZERO executable chains");
+
+        // 3. Megamorphic line isolation: dynamic command head exceeding maxShapesPerLine (4) halts discovery!
+        CommandDispatcher<TestSource> megaDisp = new CommandDispatcher<>();
+        for (int k = 0; k < 8; k++) {
+            final int id = k;
+            megaDisp.register(LiteralArgumentBuilder.<TestSource>literal("cmd" + k)
+                    .then(RequiredArgumentBuilder.<TestSource, Integer>argument("v", IntegerArgumentType.integer())
+                            .executes(c -> id)));
+        }
+        BrigadierIncrementalMacroEngine<TestSource> megaEngine = BrigadierIncrementalMacroEngine.create(
+                megaDisp, ArgumentGrammarRegistry.createDefault(), fx.unpacker, cfg);
+        Tier4FusedMacroFunction<TestSource> megaFn = new Tier4FusedMacroFunction<>(
+                ResourceId.of("r4", "megamorphic"),
+                megaEngine,
+                List.of(new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(
+                        StringTemplateParser.parse("$(cmd) $(v)"), "$(cmd) $(v)", 1)),
+                List.of("cmd", "v"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT,
+                capturingPhase2Compiler(new ArrayList<>())
+        );
+        for (int k = 0; k < 6; k++) {
+            Object[] raw = new Object[]{"cmd" + k, k};
+            assertTrue(megaFn.observeAndLearnFromRawArgs(src, raw) || !megaFn.needsDiscovery(src));
+        }
+        assertTrue(megaFn.stats().hasMegamorphicLine(),
+                "Exceeding maxShapesPerLine distinct line shapes MUST mark function megamorphic");
+        assertFalse(megaFn.needsDiscovery(src),
+                "Megamorphic function MUST halt whole-function discovery cleanly");
+
+        // 4. Multi-permission scope isolation: admin-compiled whole function NEVER fires for guest!
+        record PermSrc(int level) {}
+        CommandDispatcher<PermSrc> permDisp = new CommandDispatcher<>();
+        permDisp.register(LiteralArgumentBuilder.<PermSrc>literal("scoreboard")
+                .requires(p -> p.level() >= 2)
+                .then(LiteralArgumentBuilder.<PermSrc>literal("players")
+                        .then(LiteralArgumentBuilder.<PermSrc>literal("add")
+                                .then(RequiredArgumentBuilder.<PermSrc, String>argument("targets", StringArgumentType.word())
+                                        .then(RequiredArgumentBuilder.<PermSrc, String>argument("objective", StringArgumentType.word())
+                                                .then(RequiredArgumentBuilder.<PermSrc, Integer>argument("score", IntegerArgumentType.integer())
+                                                        .executes(c -> 1)))))));
+        McArgUnpacker permUnpacker = new McArgUnpacker() {
+            @Override public Object permissionCacheKey(Object s) { return s instanceof PermSrc ps ? ps.level() : null; }
+            @Override public ArgSpanKind classifyArgumentType(ArgumentType<?> t) { return fx.unpacker.classifyArgumentType(t); }
+            @Override public CoordExpr unpackCoordinates(Object v) { return fx.unpacker.unpackCoordinates(v); }
+            @Override public com.mcfjit.ir.model.RotExpr unpackRotation(Object v) { return fx.unpacker.unpackRotation(v); }
+            @Override public com.mcfjit.ir.model.SelectorPlan unpackEntitySelector(Object v) { return fx.unpacker.unpackEntitySelector(v); }
+            @Override public com.mcfjit.ir.model.ScoreHolder unpackScoreHolders(Object v) { return fx.unpacker.unpackScoreHolders(v); }
+            @Override public com.mcfjit.ir.model.ScoreRange unpackIntRange(Object v) { return fx.unpacker.unpackIntRange(v); }
+            @Override public NbtValue unpackNbtTag(Object v) { return fx.unpacker.unpackNbtTag(v); }
+            @Override public com.mcfjit.ir.model.CompiledPath unpackNbtPath(Object v) { return fx.unpacker.unpackNbtPath(v); }
+            @Override public com.mcfjit.ir.model.BlockMatcher unpackBlockMatcher(Object v) { return fx.unpacker.unpackBlockMatcher(v); }
+            @Override public ResourceId unpackResourceId(Object v) { return fx.unpacker.unpackResourceId(v); }
+            @Override public int unpackSwizzle(Object v) { return fx.unpacker.unpackSwizzle(v); }
+            @Override public com.mcfjit.ir.model.ScoreArithKind unpackScoreOp(Object v) { return fx.unpacker.unpackScoreOp(v); }
+            @Override public PredicatePayload unpackPredicateToJson(Object v) { return fx.unpacker.unpackPredicateToJson(v); }
+            @Override public Object makeVec3Coordinates(double x, boolean rx, double y, boolean ry, double z, boolean rz, boolean loc) {
+                return fx.unpacker.makeVec3Coordinates(x, rx, y, ry, z, rz, loc);
+            }
+            @Override public Object makeVec2Coordinates(double x, boolean rx, double z, boolean rz) {
+                return fx.unpacker.makeVec2Coordinates(x, rx, z, rz);
+            }
+            @Override public Object makeRotation(float yaw, boolean ry, float pitch, boolean rp) {
+                return fx.unpacker.makeRotation(yaw, ry, pitch, rp);
+            }
+            @Override public Number unwrapNumericTag(Object v) { return fx.unpacker.unwrapNumericTag(v); }
+            @Override public String unwrapStringTag(Object v) { return fx.unpacker.unwrapStringTag(v); }
+            @Override public Object copyCompoundTag(Object v) { return fx.unpacker.copyCompoundTag(v); }
+            @Override public String stringifyVanillaTag(Object v) { return fx.unpacker.stringifyVanillaTag(v); }
+        };
+        BrigadierIncrementalMacroEngine<PermSrc> permEngine = BrigadierIncrementalMacroEngine.create(
+                permDisp, ArgumentGrammarRegistry.createDefault(), permUnpacker, cfg);
+        Tier4FusedMacroFunction<PermSrc> permFn = new Tier4FusedMacroFunction<>(
+                ResourceId.of("r4", "perm_isolated"),
+                permEngine,
+                List.of(new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(
+                        StringTemplateParser.parse("scoreboard players add p1 obj $(v)"),
+                        "scoreboard players add p1 obj $(v)", 1)),
+                List.of("v"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT,
+                capturingPhase2Compiler(new ArrayList<>())
+        );
+        PermSrc admin = new PermSrc(4);
+        PermSrc guest = new PermSrc(0);
+        assertTrue(permFn.observeAndLearnFromRawArgs(admin, new Object[]{1}));
+        assertTrue(permFn.observeAndLearnFromRawArgs(admin, new Object[]{2}));
+        assertEquals(1, permFn.stats().compiledShapes());
+
+        Phase2Capture permCap = new Phase2Capture();
+        assertTrue(permFn.tryExecuteFused(admin, new Object[]{10}, permCap, null, null, 0, 64, 0, 0f, 0f, 0));
+        assertEquals(1, permCap.callCount);
+        assertFalse(permFn.tryExecuteFused(guest, new Object[]{10}, permCap, null, null, 0, 64, 0, 0f, 0f, 0),
+                "Guest (level 0) MUST NEVER hit admin's compiled Tier4FusedMacroFunction shape!");
+        assertEquals(1, permCap.callCount);
     }
 }

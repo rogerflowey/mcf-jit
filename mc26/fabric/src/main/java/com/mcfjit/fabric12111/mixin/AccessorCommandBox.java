@@ -8,7 +8,7 @@ import org.spongepowered.asm.mixin.gen.Accessor;
 
 /**
  * Exposes the live read-only Brigadier {@link CommandDispatcher} inside MC 26.4+ {@link CommandBox} /
- * {@link net.minecraft.commands.ParseBox} for {@code TemplateCommandParser} (ADR-1).
+ * {@link net.minecraft.commands.ParseBox} for the unified Packrat macro frontend (ADR-1).
  */
 @Mixin(CommandBox.class)
 public interface AccessorCommandBox {

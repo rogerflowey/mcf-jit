@@ -1,9 +1,15 @@
 package com.mcfjit.fabric12111;
 
 import com.mcfjit.frontend.FrontendOps;
+import com.mcfjit.frontend.lift.BrigadierToIrLifter;
 import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
 import com.mcfjit.frontend.packrat.PackratEngineConfig;
+import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction;
 import com.mcfjit.frontend.packrat.macro.ExecutionTier;
+import com.mcfjit.frontend.template.StringTemplateParser;
+import com.mcfjit.ir.model.ObjectiveKind;
+import com.mcfjit.ir.model.ResourceId;
+import com.mcfjit.jit.abi.JitExecState;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.StringReader;
 import com.mojang.brigadier.arguments.ArgumentType;
@@ -38,16 +44,22 @@ import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.dedicated.DedicatedServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.permissions.LevelBasedPermissionSet;
 import net.minecraft.world.phys.Vec2;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.scores.Objective;
+import net.minecraft.world.scores.ScoreHolder;
+import net.minecraft.world.scores.criteria.ObjectiveCriteria;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import sun.misc.Unsafe;
 
 import java.lang.reflect.Field;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -149,6 +161,14 @@ class PackratTier4FabricIntegrationTest {
         CommandDispatcher<Object> d = new CommandDispatcher<>();
         d.register(LiteralArgumentBuilder.<Object>literal("scoreboard")
                 .then(LiteralArgumentBuilder.<Object>literal("players")
+                        .then(LiteralArgumentBuilder.<Object>literal("set")
+                                .then(RequiredArgumentBuilder.<Object, ScoreHolderArgument.Result>argument(
+                                                "targets", ScoreHolderArgument.scoreHolders())
+                                        .then(RequiredArgumentBuilder.<Object, String>argument(
+                                                        "objective", ObjectiveArgument.objective())
+                                                .then(RequiredArgumentBuilder.<Object, Integer>argument(
+                                                                "score", IntegerArgumentType.integer())
+                                                        .executes(ctx -> IntegerArgumentType.getInteger(ctx, "score"))))))
                         .then(LiteralArgumentBuilder.<Object>literal("add")
                                 .then(RequiredArgumentBuilder.<Object, ScoreHolderArgument.Result>argument(
                                                 "targets", ScoreHolderArgument.scoreHolders())
@@ -252,6 +272,114 @@ class PackratTier4FabricIntegrationTest {
             assertSame(cachedEngine, mgr.caches().getOrCreatePackratEngine(dispatcher, unpacker));
             mgr.caches().clearOnReload();
             assertNotSame(cachedEngine, mgr.caches().getOrCreatePackratEngine(dispatcher, unpacker));
+        } finally {
+            ServerJitManager.shutdown(srv);
+        }
+    }
+
+    private static final class ScoreStubServer extends DedicatedServer {
+        ServerScoreboard sb;
+        ScoreStubServer() {
+            //? if >=26.3 {
+            super(null, null, null, null, null, null, null, null, null, null);
+            //? } else {
+            //super(null, null, null, null, null, null, null, null);
+            //? }
+        }
+        @Override public ServerScoreboard getScoreboard() { return sb; }
+    }
+
+    private static final class ScoreStubLevel extends ServerLevel {
+        MinecraftServer srv;
+        ServerScoreboard sb;
+        ScoreStubLevel() {
+            //? if >=26.4 {
+            super(null, null, null, null, null, null, List.of(), false);
+            //? } else {
+            //super(null, null, null, null, null, null, false, 0L, List.of(), false);
+            //? }
+        }
+        @Override public MinecraftServer getServer() { return srv; }
+        @Override public ServerScoreboard getScoreboard() { return sb; }
+    }
+
+    @Test
+    void waveR4WholeFunctionAtomicMixedMacroExecutesSingleClassUnboxedAndRollsBackOnGuardFailure() {
+        ScoreStubServer srv = alloc(ScoreStubServer.class);
+        ServerScoreboard sb = new ServerScoreboard(srv) {
+            @Override public void onPlayerRemoved(ScoreHolder holder) {}
+            @Override public void onPlayerScoreRemoved(ScoreHolder holder, Objective obj) {}
+        };
+        Objective ptsObj = sb.addObjective("pts", ObjectiveCriteria.DUMMY,
+                Component.literal("pts"), ObjectiveCriteria.RenderType.INTEGER, false, null);
+        srv.sb = sb;
+
+        ScoreStubLevel level = alloc(ScoreStubLevel.class);
+        level.srv = srv;
+        level.sb = sb;
+
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+        try {
+            CommandDispatcher<Object> dispatcher = buildMc26Dispatcher(new CustomModArg(), new AtomicReference<>());
+            Object admin = makeParseSource(true);
+            Object guest = makeParseSource(false);
+
+            var plainParse = dispatcher.parse("scoreboard players set #base pts 10", admin);
+            var plainChain = com.mojang.brigadier.context.ContextChain.tryFlatten(
+                    plainParse.getContext().build("scoreboard players set #base pts 10")).orElseThrow();
+
+            PackratEngineConfig fastCfg = PackratEngineConfig.DEFAULT;
+            BrigadierIncrementalMacroEngine<Object> engine = BrigadierIncrementalMacroEngine.create(
+                    dispatcher, McPackratArgumentBindings.createRegistry(), Mc26ArgUnpacker.DEFAULT, fastCfg);
+
+            Tier4FusedMacroFunction<Object> wholeFn = new Tier4FusedMacroFunction<>(
+                    ResourceId.of("wave4", "mc26_atomic"),
+                    engine,
+                    List.of(
+                            new Tier4FusedMacroFunction.FunctionLine.PlainLine<>(
+                                    plainChain, null, "scoreboard players set #base pts 10", 1),
+                            new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(
+                                    StringTemplateParser.parse("scoreboard players $(op) #base pts $(a)"),
+                                    "scoreboard players $(op) #base pts $(a)", 2),
+                            new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(
+                                    StringTemplateParser.parse("scoreboard players add #base pts $(b)"),
+                                    "scoreboard players add #base pts $(b)", 3)
+                    ),
+                    List.of("op", "a", "b"),
+                    new BrigadierToIrLifter.LiftOptions(Map.of("pts", ObjectiveKind.DUMMY), null, null),
+                    mgr.tier4FusedCompiler()
+            );
+
+            // Warmup -> promotes whole 3-line function into ONE Wave R3 single-class unboxed HiddenClass!
+            assertTrue(wholeFn.observeAndLearnFromRawArgs(admin, new Object[]{"add", 1, 2}));
+            assertTrue(wholeFn.observeAndLearnFromRawArgs(admin, new Object[]{"add", 3, 4}));
+            assertEquals(1, wholeFn.stats().compiledShapes());
+            assertEquals(1, wholeFn.stats().compiledZeroStringifyShapes());
+
+            JitExecState state = new JitExecState();
+            state.runtimeHost = mgr;
+            state.remainingQuota = 10_000;
+
+            // 1. Whole-function Tier-4 execution mutates real MC 26 ServerScoreboard across all 3 lines: 10 + 20 + 12 = 42!
+            sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#base"), ptsObj).set(999);
+            assertTrue(wholeFn.tryExecuteFused(
+                    admin, new Object[]{"add", 20, 12},
+                    state, level, null, 0.0, 64.0, 0.0, 0f, 0f, 0));
+            assertEquals(42, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#base"), ptsObj).value());
+            assertEquals(1L, wholeFn.stats().tier4Hits());
+
+            // 2. Atomic rollback on line-3 injection: line-1 `set #base 10` NEVER runs!
+            sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#base"), ptsObj).set(888);
+            assertFalse(wholeFn.tryExecuteFused(
+                    admin, new Object[]{"add", 20, "12 run say pwned"},
+                    state, level, null, 0.0, 64.0, 0.0, 0f, 0f, 0));
+            assertEquals(888, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#base"), ptsObj).value());
+
+            // 3. Permission isolation: guest MUST NOT hit admin's compiled whole-function HiddenClass!
+            assertFalse(wholeFn.tryExecuteFused(
+                    guest, new Object[]{"add", 1, 2},
+                    state, level, null, 0.0, 64.0, 0.0, 0f, 0f, 0));
+            assertEquals(888, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#base"), ptsObj).value());
         } finally {
             ServerJitManager.shutdown(srv);
         }

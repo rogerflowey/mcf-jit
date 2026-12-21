@@ -4,15 +4,14 @@ import java.util.Objects;
 
 /**
  * Compile-time payload embedded via {@code ConstantDynamic} on fail-closed Vanilla and
- * parametric-template command fallbacks (ADR-1 &amp; ADR-2).
+ * Packrat command fallbacks.
  * <p>
- * Preserves the exact Vanilla parsed artifact ({@code UnboundEntryAction} / {@code ContextChain} /
- * {@code TemplateContextChain}) so fallback execution never re-parses static commands and
- * never drops modifiers or version-specific trailing arguments.
+ * Preserves the exact Vanilla parsed artifact ({@code UnboundEntryAction} / {@code ContextChain})
+ * so fallback execution never re-parses static commands and never drops modifiers or
+ * version-specific trailing arguments.
  *
  * @param originalUnboundAction  optional Vanilla {@code UnboundEntryAction} (from {@code PlainTextFunction}), or {@code null}
- * @param contextChainOrTemplate the {@code ContextChain<S>} (for plain commands) or {@code TemplateContextChain<S>}
- *                               (for parametric macro commands), or {@code null} for raw string fallback
+ * @param contextChainOrTemplate the {@code ContextChain<S>} (for plain commands) or template payload, or {@code null}
  * @param rawCommand             original command source text (for diagnostics &amp; single-call Vanilla fallback)
  * @param isTemplate             {@code true} when backed by a macro template rather than a static command
  */

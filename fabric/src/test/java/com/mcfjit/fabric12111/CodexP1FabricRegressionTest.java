@@ -1,8 +1,8 @@
 package com.mcfjit.fabric12111;
 
 import com.mcfjit.frontend.FrontendOps;
-import com.mcfjit.frontend.template.PolymorphicMacroCache;
-import com.mcfjit.frontend.template.TemplateContextChain;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
+import com.mcfjit.frontend.packrat.PackratEngineConfig;
 import com.mcfjit.ir.model.CompiledPath;
 import com.mcfjit.ir.model.ConstPool;
 import com.mcfjit.ir.model.EntityRef;
@@ -75,7 +75,7 @@ import static org.junit.jupiter.api.Assertions.*;
  *       100% {@link RuntimeBridgeContract} verification.</li>
  *   <li><b>A-P1-07</b>: {@link Mc121ArgUnpacker#permissionCacheKey(Object)} distinguishes
  *       permission levels across MC 1.21.1–1.21.11 and prevents cross-permission
- *       {@link PolymorphicMacroCache} poisoning.</li>
+ *       Packrat macro cache poisoning.</li>
  *   <li><b>B-P1-01</b>: Compiled macro dispatch reads authoritative schemas from
  *       {@link TieredCallSiteRuntime#compiledMacroParams(ResourceId)} even after LRU cache eviction,
  *       and fails closed to {@link ExecOutcome#PRE_EXEC_FALLBACK} when schema is genuinely missing.</li>
@@ -262,7 +262,7 @@ class CodexP1FabricRegressionTest {
     // =========================================================================
 
     @Test
-    void aP1_07_permissionCacheKeyDistinguishesAllPermissionLevelsAndIsolatesPolymorphicMacroCache() {
+    void aP1_07_permissionCacheKeyDistinguishesAllPermissionLevelsAndIsolatesPackratMacroCache() {
         MinecraftServer server = newStubServer();
         Mc121ArgUnpacker unpacker = new Mc121ArgUnpacker();
 
@@ -297,7 +297,7 @@ class CodexP1FabricRegressionTest {
                 "NO_PERMISSIONS and ALL_PERMISSIONS MUST produce distinct cache keys on 1.21.11+");
         //? }
 
-        // End-to-end PolymorphicMacroCache isolation: op source caches restricted branch; lvl0 must NOT reuse it!
+        // End-to-end Packrat isolation: op source caches restricted branch; lvl0 must NOT reuse it!
         CommandDispatcher<CommandSourceStack> dispatcher = new CommandDispatcher<>();
         dispatcher.register(
                 LiteralArgumentBuilder.<CommandSourceStack>literal("restricted")
@@ -316,18 +316,14 @@ class CodexP1FabricRegressionTest {
                                         .executes(ctx -> IntegerArgumentType.getInteger(ctx, "n"))))
         );
 
-        PolymorphicMacroCache<CommandSourceStack> poly = PolymorphicMacroCache
-                .createAuto(dispatcher, "restricted $(op) $(n)", lvl2, unpacker)
-                .orElseThrow(() -> new AssertionError("Expected structural PolymorphicMacroCache for $(op)"));
+        BrigadierIncrementalMacroEngine<CommandSourceStack> engine = BrigadierIncrementalMacroEngine.create(
+                dispatcher, McPackratArgumentBindings.createRegistry(), unpacker, PackratEngineConfig.DEFAULT);
+        var line = engine.compileLine("restricted $(op) $(n)");
 
         Map<String, Object> adminArgs = Map.of("op", "admin_op", "n", 7);
-        Optional<TemplateContextChain<CommandSourceStack>> privileged =
-                poly.lookupOrSpecialize(adminArgs, lvl2, unpacker);
-        assertTrue(privileged.isPresent(), "Privileged source must specialize admin_op");
-
-        Optional<TemplateContextChain<CommandSourceStack>> unprivileged =
-                poly.lookupOrSpecialize(adminArgs, lvl0, unpacker);
-        assertTrue(unprivileged.isEmpty(),
+        assertTrue(line.instantiate(lvl2, adminArgs).succeeded(),
+                "Privileged source must specialize admin_op");
+        assertFalse(line.instantiate(lvl0, adminArgs).succeeded(),
                 "Unprivileged source MUST NOT hit privileged source's cached admin_op specialization!");
     }
 

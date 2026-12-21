@@ -967,8 +967,33 @@ class Mc26AuditFixesRegressionTest {
         //? }
 
         // Build MacroFunction with declared parameters ["first", "second", "unused"]
-        // where line 1 references $(second) with a static EntitySelector @e[tag=boss]
-        // and line 2 references $(first), leaving "unused" unreferenced!
+        // including a PlainTextEntry with static EntitySelector @e[tag=boss] and MacroEntries
+        // referencing $(second) and $(first), leaving "unused" unreferenced!
+        //? if >=26.3 {
+        CommandSourceStack css = new CommandSourceStack(CommandSource.NULL, Vec3.ZERO, Vec2.ZERO, level,
+                LevelBasedPermissionSet.OWNER, Component.literal("Test"), server);
+        //? } else {
+        //CommandSourceStack css = new CommandSourceStack(CommandSource.NULL, Vec3.ZERO, Vec2.ZERO, level,
+        //        LevelBasedPermissionSet.OWNER, "Test", Component.literal("Test"), server, null);
+        //? }
+        //? if >=26.4 {
+        Object parseSrc = new net.minecraft.commands.ParseContext.Simple(
+                css.permissions(),
+                server.reloadableHolder.lookup(),
+                net.minecraft.world.flag.FeatureFlags.VANILLA_SET,
+                net.minecraft.commands.arguments.ValidationWrapper.Provider.IMMEDIATE);
+        var parsedPlain = ((CommandDispatcher<Object>) (CommandDispatcher<?>) dispatcher)
+                .parse("execute as @e[tag=boss] run scoreboard players set @s pts 1", parseSrc);
+        //? } else {
+        //var parsedPlain = dispatcher.parse("execute as @e[tag=boss] run scoreboard players set @s pts 1", css);
+        //? }
+        var plainChain = (ContextChain<CommandSourceStack>) (ContextChain<?>) ContextChain.tryFlatten(
+                parsedPlain.getContext().build("execute as @e[tag=boss] run scoreboard players set @s pts 1")).orElseThrow();
+        var plainAction = new BuildContexts.Unbound<>("execute as @e[tag=boss] run scoreboard players set @s pts 1", plainChain);
+        Class<?> plainEntryCls = Class.forName("net.minecraft.commands.functions.MacroFunction$PlainTextEntry");
+        Object entry0 = alloc(plainEntryCls);
+        setField(entry0, plainEntryCls, "compiledAction", plainAction);
+
         Class<?> macroEntryCls = Class.forName("net.minecraft.commands.functions.MacroFunction$MacroEntry");
         Object entry1 = alloc(macroEntryCls);
         setField(entry1, macroEntryCls, "template",
@@ -980,12 +1005,12 @@ class Mc26AuditFixesRegressionTest {
         MacroFunction<CommandSourceStack> mf = alloc(MacroFunction.class);
         setField(mf, MacroFunction.class, "id", Identifier.fromNamespaceAndPath("demo", "ordered_macro"));
         setField(mf, MacroFunction.class, "parameters", List.of("first", "second", "unused"));
-        setField(mf, MacroFunction.class, "entries", List.of(entry1, entry2));
+        setField(mf, MacroFunction.class, "entries", List.of(entry0, entry1, entry2));
 
         BrigadierToIrLifter.LiftOptions opts = new BrigadierToIrLifter.LiftOptions(
                 Map.of("pts", ObjectiveKind.DUMMY), null, com.mcfjit.frontend.predicate.JsonPredicateLowerer.DEFAULT);
         IrFunction lifted = Mc26FunctionLifter.liftMacroFunction(
-                ResourceId.parse("demo:ordered_macro"), mf, server, Mc26ArgUnpacker.DEFAULT, opts, null);
+                ResourceId.parse("demo:ordered_macro"), mf, server, Mc26ArgUnpacker.DEFAULT, opts);
 
         assertNotNull(lifted);
         assertEquals(FunctionKind.STRUCTURED_MACRO, lifted.kind());
@@ -993,13 +1018,13 @@ class Mc26AuditFixesRegressionTest {
         assertEquals(List.of("first", "second", "unused"), paramNames,
                 "P1-4: Lifted MacroFunction MUST align parameter order and completeness with MacroFunction.parameters!");
 
-        // Verify TemplateCommand selector capture preserved `@e[tag=boss]` on the ExecuteAs op!
+        // Verify PlainTextEntry selector capture preserved `@e[tag=boss]` on the ExecuteAs op!
         List<SelectorPlan> capturedPlans = new ArrayList<>();
         collectSelectorPlans(lifted.body(), capturedPlans);
         assertTrue(capturedPlans.stream().anyMatch(p ->
                         p.base() == SelectorPlan.SelectorBase.ALL_ENTITIES
                                 && p.requiredTags().contains("boss")),
-                "P1-4: TemplateCommand selector capture MUST preserve @e[tag=boss], got: " + capturedPlans);
+                "P1-4: PlainTextEntry selector capture MUST preserve @e[tag=boss], got: " + capturedPlans);
     }
 
     private static void collectSelectorPlans(Region region, List<SelectorPlan> out) {

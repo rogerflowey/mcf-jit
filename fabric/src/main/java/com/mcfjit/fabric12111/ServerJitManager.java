@@ -4,9 +4,12 @@ import com.google.gson.JsonElement;
 import com.mcfjit.fabric12111.mixin.AccessorExecutionContext;
 import com.mcfjit.frontend.FrontendOps;
 import com.mcfjit.frontend.McArgUnpacker;
+import com.mcfjit.frontend.lift.BrigadierToIrLifter;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroInvoker;
 import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
+import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
 import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
@@ -469,6 +472,46 @@ public final class ServerJitManager implements AutoCloseable {
     /** Returns the Wave R3 single-class unboxed Parse+IR fused compiler for this server manager. */
     IrPhase2Compiler tier4FusedCompiler() {
         return tier4FusedCompiler;
+    }
+
+    /** Lazily builds and caches a Wave R4 whole-function atomic {@link Tier4FusedMacroFunction} for {@code fnId}. */
+    @Nullable
+    Tier4FusedMacroFunction<CommandSourceStack> getOrCreateTier4MacroFunction(ResourceId fnId) {
+        if (isClosed() || fnId == null) {
+            return null;
+        }
+        Optional<Tier4FusedMacroFunction<CommandSourceStack>> cached = caches.packratTier4Functions.get(fnId);
+        if (cached != null) {
+            return cached.orElse(null);
+        }
+        Optional<Tier4FusedMacroFunction<CommandSourceStack>> built = caches.packratTier4Functions.computeIfAbsent(fnId, id -> {
+            ServerGeneration gen = this.activeGeneration;
+            if (gen == null || gen.library == null || server == null) {
+                return Optional.empty();
+            }
+            Optional<CommandFunction<CommandSourceStack>> optFn = gen.library.getFunction(caches.toMcId(id));
+            if (optFn.isEmpty() || !(optFn.get() instanceof MacroFunction<CommandSourceStack> mf)) {
+                return Optional.empty();
+            }
+            CommandDispatcher<CommandSourceStack> dispatcher = server.getCommands() != null
+                    ? server.getCommands().getDispatcher() : null;
+            if (dispatcher == null) {
+                return Optional.empty();
+            }
+            try {
+                BrigadierIncrementalMacroEngine<CommandSourceStack> engine =
+                        caches.getOrCreatePackratEngine(dispatcher, new Mc121ArgUnpacker());
+                BrigadierToIrLifter.LiftOptions liftOpts = new BrigadierToIrLifter.LiftOptions(
+                        snapshotObjectiveKinds(), this::resolvePredicate, JsonPredicateLowerer.DEFAULT);
+                return Optional.ofNullable(Mc121FunctionLifter.buildTier4FusedMacroFunction(
+                        id, mf, engine, liftOpts, tier4FusedCompiler));
+            } catch (VirtualMachineError vme) {
+                throw vme;
+            } catch (Throwable ignored) {
+                return Optional.empty();
+            }
+        });
+        return built != null ? built.orElse(null) : null;
     }
 
     @Nullable
@@ -993,11 +1036,31 @@ public final class ServerJitManager implements AutoCloseable {
                         return ExecOutcome.PRE_EXEC_FALLBACK;
                     }
                 }
-                outcome = args != null
-                        ? runtime.tryExecuteMacroPrevalidated(
-                                fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, args)
-                        : runtime.tryExecuteMacro(
-                                fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, null);
+                // Wave R4 Whole-Function Atomic Tier-4 Fast Path: validates ALL dynamic lines in Phase 1
+                // before executing line 1 and runs all static + dynamic lines in ONE single-class HiddenClass!
+                if (args != null) {
+                    Tier4FusedMacroFunction<CommandSourceStack> fnTier4 = getOrCreateTier4MacroFunction(fnId);
+                    if (fnTier4 != null) {
+                        if (fnTier4.tryExecuteFused(
+                                source, args, state, level, executor,
+                                pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags)) {
+                            recordPackratTier4Hit();
+                            outcome = ExecOutcome.EXECUTED_OK;
+                        } else {
+                            if (fnTier4.needsDiscovery(source)) {
+                                fnTier4.observeAndLearnFromRawArgs(source, args);
+                            }
+                            outcome = runtime.tryExecuteMacroPrevalidated(
+                                    fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, args);
+                        }
+                    } else {
+                        outcome = runtime.tryExecuteMacroPrevalidated(
+                                fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, args);
+                    }
+                } else {
+                    outcome = runtime.tryExecuteMacro(
+                            fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, null);
+                }
             } else {
                 outcome = runtime.tryExecute(
                         fnId, state, level, executor, pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags);

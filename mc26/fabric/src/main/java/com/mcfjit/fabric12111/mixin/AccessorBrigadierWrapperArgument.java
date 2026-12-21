@@ -10,7 +10,7 @@ import org.spongepowered.asm.mixin.gen.Accessor;
  * Exposes the underlying Brigadier {@link ArgumentType} wrapped by MC 26.4+
  * {@link BrigadierWrapperArgument} ({@code IntegerArgument}, {@code DoubleArgument},
  * {@code FloatArgument}, {@code LongArgument}, {@code BooleanArgument}, {@code StringArgument})
- * so {@code TemplateCommandParser} &amp; {@code ArgSpanScanner} emit zero-reparse typed binders
+ * so the Packrat Tier-4 frontend emits zero-reparse unboxed extractors
  * and native IR macro lifting (ADR-1).
  */
 @Mixin(BrigadierWrapperArgument.class)

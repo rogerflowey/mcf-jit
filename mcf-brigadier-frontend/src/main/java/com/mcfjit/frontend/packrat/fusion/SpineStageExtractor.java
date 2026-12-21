@@ -29,7 +29,6 @@ import com.mcfjit.frontend.packrat.jit.SpineIr.SpinePlan;
 import com.mcfjit.frontend.packrat.jit.SpineIr.StaticSliceGuard;
 import com.mcfjit.frontend.packrat.jit.SpineIr.WrappedActionNode;
 import com.mcfjit.frontend.packrat.macro.TemplateEditBuilder;
-import com.mcfjit.frontend.template.ArgBinder;
 import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.CoordExpr;
 import com.mcfjit.ir.model.NbtValue;
@@ -499,8 +498,7 @@ public final class SpineStageExtractor {
                         it.getMinimum(), it.getMaximum(), 0.0, 0.0,
                         false, false, false, false, hl.startAnchor(), hl.endAnchor()
                 );
-                currentStage.dynamicBinders.put(argName, new ArgBinder.IntBinder<>(
-                        argName, argStart, argEnd, hole.syntheticParamName(), it.getMinimum(), it.getMaximum()));
+                currentStage.dynamicHoles.put(argName, hole);
                 currentStage.dynamicArgSlots.put(argName, new SpineStageView.DirectHoleSlot(argName, sampleRange, hole.holeIndex()));
                 return true;
             }
@@ -510,8 +508,7 @@ public final class SpineStageExtractor {
                         lt.getMinimum(), lt.getMaximum(), 0.0, 0.0,
                         false, false, false, false, hl.startAnchor(), hl.endAnchor()
                 );
-                currentStage.dynamicBinders.put(argName, new ArgBinder.LongBinder<>(
-                        argName, argStart, argEnd, hole.syntheticParamName(), lt.getMinimum(), lt.getMaximum()));
+                currentStage.dynamicHoles.put(argName, hole);
                 currentStage.dynamicArgSlots.put(argName, new SpineStageView.DirectHoleSlot(argName, sampleRange, hole.holeIndex()));
                 return true;
             }
@@ -521,8 +518,7 @@ public final class SpineStageExtractor {
                         0L, 0L, dt.getMinimum(), dt.getMaximum(),
                         false, false, false, false, hl.startAnchor(), hl.endAnchor()
                 );
-                currentStage.dynamicBinders.put(argName, new ArgBinder.DoubleBinder<>(
-                        argName, argStart, argEnd, hole.syntheticParamName(), dt.getMinimum(), dt.getMaximum()));
+                currentStage.dynamicHoles.put(argName, hole);
                 currentStage.dynamicArgSlots.put(argName, new SpineStageView.DirectHoleSlot(argName, sampleRange, hole.holeIndex()));
                 return true;
             }
@@ -532,8 +528,7 @@ public final class SpineStageExtractor {
                         0L, 0L, ft.getMinimum(), ft.getMaximum(),
                         false, false, false, false, hl.startAnchor(), hl.endAnchor()
                 );
-                currentStage.dynamicBinders.put(argName, new ArgBinder.FloatBinder<>(
-                        argName, argStart, argEnd, hole.syntheticParamName(), ft.getMinimum(), ft.getMaximum()));
+                currentStage.dynamicHoles.put(argName, hole);
                 currentStage.dynamicArgSlots.put(argName, new SpineStageView.DirectHoleSlot(argName, sampleRange, hole.holeIndex()));
                 return true;
             }
@@ -543,8 +538,7 @@ public final class SpineStageExtractor {
                         0L, 0L, 0.0, 0.0,
                         false, false, false, false, hl.startAnchor(), hl.endAnchor()
                 );
-                currentStage.dynamicBinders.put(argName, new ArgBinder.BoolBinder<>(
-                        argName, argStart, argEnd, hole.syntheticParamName()));
+                currentStage.dynamicHoles.put(argName, hole);
                 currentStage.dynamicArgSlots.put(argName, new SpineStageView.DirectHoleSlot(argName, sampleRange, hole.holeIndex()));
                 return true;
             }
@@ -562,13 +556,7 @@ public final class SpineStageExtractor {
                 if (!hole.supportsDirectUnbox()) {
                     zeroStringifySafe = false;
                 }
-                if (st.getType() == StringArgumentType.StringType.SINGLE_WORD) {
-                    currentStage.dynamicBinders.put(argName, new ArgBinder.WordBinder<>(
-                            argName, argStart, argEnd, hole.syntheticParamName()));
-                } else {
-                    currentStage.dynamicBinders.put(argName, new ArgBinder.QuotableStringBinder<>(
-                            argName, argStart, argEnd, hole.syntheticParamName()));
-                }
+                currentStage.dynamicHoles.put(argName, hole);
                 currentStage.dynamicArgSlots.put(argName, new SpineStageView.DirectHoleSlot(argName, sampleRange, hole.holeIndex()));
                 return true;
             }
@@ -585,8 +573,7 @@ public final class SpineStageExtractor {
                 if (!hole.supportsDirectUnbox()) {
                     zeroStringifySafe = false;
                 }
-                currentStage.dynamicBinders.put(argName, new ArgBinder.WordBinder<>(
-                        argName, argStart, argEnd, hole.syntheticParamName()));
+                currentStage.dynamicHoles.put(argName, hole);
                 currentStage.dynamicArgSlots.put(argName, new SpineStageView.TextReparseHoleSlot(
                         argName, sampleRange, hole.holeIndex(), rawType));
                 return true;
@@ -689,8 +676,7 @@ public final class SpineStageExtractor {
             if (!hole.supportsDirectUnbox()) {
                 zeroStringifySafe = false;
             }
-            currentStage.dynamicBinders.put(argName, new ArgBinder.WordBinder<>(
-                    argName, argStart, argEnd, hole.syntheticParamName()));
+            currentStage.dynamicHoles.put(argName, hole);
             currentStage.dynamicArgSlots.put(argName, new SpineStageView.TextReparseHoleSlot(
                     argName, new StringRange(argStart, argEnd), hole.holeIndex(), argNode.getType()));
             return true;
@@ -1500,7 +1486,7 @@ public final class SpineStageExtractor {
         RedirectModifier<S> redirectModifier;
         boolean forks;
         final Map<String, Object> staticArgs = new LinkedHashMap<>();
-        final Map<String, ArgBinder<S>> dynamicBinders = new LinkedHashMap<>();
+        final Map<String, SpineHoleSpec> dynamicHoles = new LinkedHashMap<>();
         final Map<String, CoordExpr> dynamicCoords = new LinkedHashMap<>();
         final Map<String, RotExpr> dynamicRots = new LinkedHashMap<>();
         final Map<String, NbtValueExpr> dynamicNbts = new LinkedHashMap<>();
@@ -1543,7 +1529,7 @@ public final class SpineStageExtractor {
                     redirectModifier,
                     forks,
                     staticArgs,
-                    dynamicBinders,
+                    dynamicHoles,
                     dynamicCoords,
                     dynamicRots,
                     dynamicNbts,

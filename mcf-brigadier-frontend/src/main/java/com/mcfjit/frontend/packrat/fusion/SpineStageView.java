@@ -1,7 +1,6 @@
 package com.mcfjit.frontend.packrat.fusion;
 
 import com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule;
-import com.mcfjit.frontend.template.ArgBinder;
 import com.mcfjit.ir.model.CoordExpr;
 import com.mcfjit.ir.model.NbtValueExpr;
 import com.mcfjit.ir.model.RotExpr;
@@ -117,7 +116,7 @@ public final class SpineStageView<S> {
     private final RedirectModifier<S> redirectModifier;
     private final boolean forks;
     private final Map<String, Object> staticArgs;
-    private final Map<String, ArgBinder<S>> dynamicBinders;
+    private final Map<String, SpineHoleSpec> dynamicHoles;
     private final Map<String, CoordExpr> dynamicCoords;
     private final Map<String, RotExpr> dynamicRots;
     private final Map<String, NbtValueExpr> dynamicNbts;
@@ -130,7 +129,7 @@ public final class SpineStageView<S> {
             String sampleExpandedInput,
             StringRange stageRange,
             Map<String, Object> staticArgs,
-            Map<String, ArgBinder<S>> dynamicBinders,
+            Map<String, SpineHoleSpec> dynamicHoles,
             Map<String, CoordExpr> dynamicCoords,
             Map<String, RotExpr> dynamicRots,
             Map<String, NbtValueExpr> dynamicNbts,
@@ -139,7 +138,7 @@ public final class SpineStageView<S> {
         this(
                 nodes, sampleExpandedInput, stageRange,
                 null, null, null, false,
-                staticArgs, dynamicBinders, dynamicCoords, dynamicRots, dynamicNbts,
+                staticArgs, dynamicHoles, dynamicCoords, dynamicRots, dynamicNbts,
                 Map.of(), frozenLeafContextOrNull
         );
     }
@@ -153,7 +152,7 @@ public final class SpineStageView<S> {
             RedirectModifier<S> redirectModifier,
             boolean forks,
             Map<String, Object> staticArgs,
-            Map<String, ArgBinder<S>> dynamicBinders,
+            Map<String, SpineHoleSpec> dynamicHoles,
             Map<String, CoordExpr> dynamicCoords,
             Map<String, RotExpr> dynamicRots,
             Map<String, NbtValueExpr> dynamicNbts,
@@ -168,7 +167,7 @@ public final class SpineStageView<S> {
         this.redirectModifier = redirectModifier;
         this.forks = forks;
         this.staticArgs = Map.copyOf(Objects.requireNonNull(staticArgs, "staticArgs"));
-        this.dynamicBinders = Map.copyOf(Objects.requireNonNull(dynamicBinders, "dynamicBinders"));
+        this.dynamicHoles = Map.copyOf(Objects.requireNonNull(dynamicHoles, "dynamicHoles"));
         this.dynamicCoords = Map.copyOf(Objects.requireNonNull(dynamicCoords, "dynamicCoords"));
         this.dynamicRots = Map.copyOf(Objects.requireNonNull(dynamicRots, "dynamicRots"));
         this.dynamicNbts = Map.copyOf(Objects.requireNonNull(dynamicNbts, "dynamicNbts"));
@@ -189,7 +188,7 @@ public final class SpineStageView<S> {
     }
     /** Raw static arg map (preserving {@link OpaqueArgumentRule#NULL_PARSED_VALUE} for non-null map invariants). */
     public Map<String, Object> rawStaticArgs() { return staticArgs; }
-    public ArgBinder<S> dynamicBinder(String argName) { return dynamicBinders.get(argName); }
+    public SpineHoleSpec dynamicHole(String argName) { return dynamicHoles.get(argName); }
     public CoordExpr dynamicCoordExpr(String argName) { return dynamicCoords.get(argName); }
     public RotExpr dynamicRotExpr(String argName) { return dynamicRots.get(argName); }
     public NbtValueExpr dynamicNbtExpr(String argName) { return dynamicNbts.get(argName); }

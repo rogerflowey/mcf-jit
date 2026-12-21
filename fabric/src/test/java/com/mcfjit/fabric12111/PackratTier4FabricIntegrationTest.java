@@ -490,4 +490,97 @@ class PackratTier4FabricIntegrationTest {
         assertEquals(0, mhInvokes.get(), "Wave R3 single-class HiddenClass MUST have ZERO MethodHandle calls!");
         assertEquals(0, intBoxings.get(), "Wave R3 unboxed scoreboard HiddenClass MUST have ZERO Integer.valueOf boxing!");
     }
+
+    @Test
+    void waveR4WholeFunctionAtomicMixedMacroCompilesSingleClassUnboxedAndRollsBackOnGuardFailure() {
+        MinecraftServer srv = newStubServer();
+        CustomModArg modArg = new CustomModArg();
+        CommandDispatcher<CommandSourceStack> dispatcher =
+                buildRealMcDispatcher(modArg, new AtomicReference<>(), new AtomicInteger());
+        attachDispatcherToServer(srv, dispatcher);
+
+        ServerScoreboard sb = new ServerScoreboard(srv) {
+            @Override public void onPlayerRemoved(ScoreHolder holder) {}
+            @Override public void onPlayerScoreRemoved(ScoreHolder holder, Objective obj) {}
+        };
+        Objective ptsObj = sb.addObjective("pts", ObjectiveCriteria.DUMMY, Component.literal("pts"),
+                ObjectiveCriteria.RenderType.INTEGER, false, null);
+
+        FabricAuditFixesRegressionTest.UnloadedGuardServerLevel level =
+                alloc(FabricAuditFixesRegressionTest.UnloadedGuardServerLevel.class);
+        level.stubServer = srv;
+        level.stubScoreboard = sb;
+        setField(level, ServerLevel.class, "server", srv);
+        //? if <1.21.2 {
+        //setField(level, net.minecraft.world.level.Level.class, "profiler",
+        //        (java.util.function.Supplier<?>) () -> net.minecraft.util.profiling.InactiveProfiler.INSTANCE);
+        //? }
+        setField(srv, MinecraftServer.class, "scoreboard", sb);
+
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+        CommandSourceStack admin = makeSource(level, srv, true);
+        CommandSourceStack guest = makeSource(level, srv, false);
+
+        // Build real Vanilla MacroFunction with 1 static line + 2 dynamic lines
+        var macroFn = (net.minecraft.commands.functions.MacroFunction<CommandSourceStack>)
+                net.minecraft.commands.functions.CommandFunction.fromLines(
+                        McIds.fromNamespaceAndPath("wave4", "atomic_fn"),
+                        dispatcher,
+                        admin,
+                        List.of(
+                                "scoreboard players set #base pts 10",
+                                "$scoreboard players $(op) #base pts $(a)",
+                                "$scoreboard players add #base pts $(b)"
+                        )
+                );
+
+        PackratEngineConfig fastCfg = PackratEngineConfig.DEFAULT;
+        Mc121ArgUnpacker unpacker = new Mc121ArgUnpacker();
+        BrigadierIncrementalMacroEngine<CommandSourceStack> engine = BrigadierIncrementalMacroEngine.create(
+                dispatcher, McPackratArgumentBindings.createRegistry(), unpacker, fastCfg);
+        BrigadierToIrLifter.LiftOptions liftOpts = new BrigadierToIrLifter.LiftOptions(
+                mgr.snapshotObjectiveKinds(), null, null);
+
+        com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction<CommandSourceStack> wholeFn =
+                Mc121FunctionLifter.buildTier4FusedMacroFunction(
+                        com.mcfjit.ir.model.ResourceId.of("wave4", "atomic_fn"),
+                        macroFn, engine, liftOpts, mgr.tier4FusedCompiler());
+        assertNotNull(wholeFn, "buildTier4FusedMacroFunction must build whole-function controller");
+
+        // Warmup (2 observations -> compiles whole 3-line function into ONE Wave R3 single-class unboxed HiddenClass!)
+        assertTrue(wholeFn.observeAndLearnFromRawArgs(admin, new Object[]{"add", 1, 2}));
+        assertTrue(wholeFn.observeAndLearnFromRawArgs(admin, new Object[]{"add", 3, 4}));
+        assertEquals(1, wholeFn.stats().compiledShapes());
+        assertEquals(1, wholeFn.stats().compiledZeroStringifyShapes());
+
+        JitExecState state = new JitExecState();
+        state.runtimeHost = mgr;
+        state.baseSource = admin;
+        state.remainingQuota = 10_000;
+
+        // 1. Whole-function Tier-4 execution mutates real ServerScoreboard across all 3 lines: 10 + 15 + 25 = 50!
+        sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#base"), ptsObj).set(999);
+        assertTrue(wholeFn.tryExecuteFused(
+                admin, new Object[]{"add", 15, 25},
+                state, level, null, 0.0, 64.0, 0.0, 0f, 0f, 0));
+        assertEquals(50, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#base"), ptsObj).value(),
+                "Whole-function Tier-4 single-class HiddenClass must execute all 3 lines accurately!");
+        assertEquals(1L, wholeFn.stats().tier4Hits());
+
+        // 2. Atomic all-or-nothing rollback: injection on line 3 deopts BEFORE line 1 (`set #base 10`) runs!
+        sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#base"), ptsObj).set(777);
+        assertFalse(wholeFn.tryExecuteFused(
+                admin, new Object[]{"add", 15, "25 run say pwned"},
+                state, level, null, 0.0, 64.0, 0.0, 0f, 0f, 0),
+                "Line-3 injection MUST fail Phase-1 guard");
+        assertEquals(777, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#base"), ptsObj).value(),
+                "Line-1 `set #base 10` and line-2 `add 15` MUST NOT have run on line-3 guard failure!");
+
+        // 3. Permission isolation: guest (perm 0) MUST NOT hit admin's compiled whole-function HiddenClass!
+        assertFalse(wholeFn.tryExecuteFused(
+                guest, new Object[]{"add", 1, 2},
+                state, level, null, 0.0, 64.0, 0.0, 0f, 0f, 0),
+                "Guest MUST NOT hit admin's whole-function Tier-4 shape!");
+        assertEquals(777, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#base"), ptsObj).value());
+    }
 }

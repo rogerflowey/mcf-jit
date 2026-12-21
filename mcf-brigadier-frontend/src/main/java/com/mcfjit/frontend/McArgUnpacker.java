@@ -73,8 +73,8 @@ public interface McArgUnpacker {
 
     /**
      * Classifies a Brigadier / Minecraft {@link ArgumentType} into an {@link ArgSpanKind}
-     * for {@code TemplateCommandParser}. Built-in Brigadier scalar/string types are also
-     * handled directly by the parser; unknown or modded types should return {@link ArgSpanKind#UNKNOWN}.
+     * for the Packrat macro frontend. Built-in Brigadier scalar/string types are also
+     * handled directly; unknown or modded types should return {@link ArgSpanKind#UNKNOWN}.
      */
     ArgSpanKind classifyArgumentType(ArgumentType<?> type);
 
@@ -84,9 +84,9 @@ public interface McArgUnpacker {
      * {@link ArgumentType}s ({@code IntegerArgumentType}, {@code DoubleArgumentType},
      * {@code StringArgumentType}, etc.) inside MC-specific wrapper types.
      * <p>
-     * Returning the underlying Brigadier {@link ArgumentType} unlocks zero-reparse typed
-     * {@code ArgBinder} fast paths ({@code IntBinder}, {@code DoubleBinder}, ...) and native IR
-     * macro lifting while keeping the original {@code ArgumentType} for fallback parsing.
+     * Returning the underlying Brigadier {@link ArgumentType} unlocks zero-reparse unboxed
+     * Packrat Tier-4 extraction and native IR macro lifting while keeping the original
+     * {@code ArgumentType} for fallback parsing.
      */
     default ArgumentType<?> unwrapBrigadierArgumentType(ArgumentType<?> type) {
         return type;
@@ -297,7 +297,7 @@ public interface McArgUnpacker {
 
     /**
      * Returns a stable cache key capturing the command permission scope of {@code source}
-     * (e.g. Minecraft's {@code CommandSourceStack} permission level) for {@code PolymorphicMacroCache},
+     * (e.g. Minecraft's {@code CommandSourceStack} permission level) for Tier-4 Packrat caches,
      * or {@code null} if unavailable.
      */
     default Object permissionCacheKey(Object source) {

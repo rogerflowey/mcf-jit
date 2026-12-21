@@ -5,11 +5,13 @@ import com.mcfjit.fabric12111.mixin.AccessorExecutionContext;
 import com.mcfjit.fabric12111.mixin.AccessorMacroFunction;
 import com.mcfjit.frontend.FrontendOps;
 import com.mcfjit.frontend.McArgUnpacker;
+import com.mcfjit.frontend.lift.BrigadierToIrLifter;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroInvoker;
 import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
+import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
-import com.mcfjit.frontend.template.PolymorphicMacroCache;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.BridgeDomain;
 import com.mcfjit.jit.abi.JitExecState;
@@ -160,7 +162,6 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             Map<Identifier, List<String>> rawSources,
             BoundedReadCache<ResourceId, Optional<IrFunction>> rawIrCache,
             BoundedReadCache<ResourceId, List<MacroParamSchema>> macroParamSchemas,
-            BoundedReadCache<String, PolymorphicMacroCache<?>> polyMacroCaches,
             @Nullable HolderGetter.Provider reloadableRegistries,
             @Nullable RegistryOps<JsonElement> predicateJsonOps,
             BoundedReadCache<ResourceId, Optional<JsonPredicateLowerer.ResolvedPredicate>> predicateCache,
@@ -173,7 +174,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     /**
      * Per-generation cache of MC 26.4+ immutable {@code ParseContext} instances, avoiding the
      * expensive {@code reloadableRegistries().lookup().filterFeatures(...)} registry rebuild on
-     * every {@code invokeTemplateAction} / {@code PolymorphicMacroCache} / command / item-predicate parse.
+     * every {@code invokeTemplateAction} / Packrat Tier-4 / command / item-predicate parse.
      */
     private static final class ParseContextCache {
         private final BoundedReadCache<ParseContextKey, Object> map = new BoundedReadCache<>(64);
@@ -465,7 +466,6 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 genId, null, Map.of(),
                 new BoundedReadCache<>(2048),
                 new BoundedReadCache<>(1024),
-                new BoundedReadCache<>(512),
                 null, null,
                 new BoundedReadCache<>(1024),
                 unpacker,
@@ -531,6 +531,47 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     /** Returns the Wave R3 single-class unboxed Parse+IR fused compiler for this server manager. */
     IrPhase2Compiler tier4FusedCompiler() {
         return tier4FusedCompiler;
+    }
+
+    /** Lazily builds and caches a Wave R4 whole-function atomic {@link Tier4FusedMacroFunction} for {@code fnId}. */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    @Nullable
+    Tier4FusedMacroFunction<Object> getOrCreateTier4MacroFunction(ResourceId fnId) {
+        if (isClosed() || fnId == null) {
+            return null;
+        }
+        Optional<Tier4FusedMacroFunction<Object>> cached = caches.packratTier4Functions.get(fnId);
+        if (cached != null) {
+            return cached.orElse(null);
+        }
+        Optional<Tier4FusedMacroFunction<Object>> built = caches.packratTier4Functions.computeIfAbsent(fnId, id -> {
+            ServerGeneration gen = this.activeGeneration;
+            if (gen == null || gen.library() == null || server == null) {
+                return Optional.empty();
+            }
+            Optional<CommandFunction<CommandSourceStack>> optFn = gen.library().getFunction(toIdentifier(id));
+            if (optFn.isEmpty() || !(optFn.get() instanceof MacroFunction<CommandSourceStack> mf)) {
+                return Optional.empty();
+            }
+            com.mojang.brigadier.CommandDispatcher<Object> dispatcher =
+                    (com.mojang.brigadier.CommandDispatcher<Object>) Mc26FunctionLifter.extractLiveDispatcher(server);
+            if (dispatcher == null) {
+                return Optional.empty();
+            }
+            try {
+                BrigadierIncrementalMacroEngine<Object> engine =
+                        caches.getOrCreatePackratEngine(dispatcher, activeArgUnpacker());
+                BrigadierToIrLifter.LiftOptions liftOpts = new BrigadierToIrLifter.LiftOptions(
+                        snapshotObjectiveKinds(), this::resolvePredicateElement, JsonPredicateLowerer.DEFAULT);
+                return Optional.ofNullable(Mc26FunctionLifter.buildTier4FusedMacroFunction(
+                        id, mf, engine, liftOpts, tier4FusedCompiler));
+            } catch (VirtualMachineError vme) {
+                throw vme;
+            } catch (Throwable ignored) {
+                return Optional.empty();
+            }
+        });
+        return built != null ? built.orElse(null) : null;
     }
 
     @Nullable
@@ -711,7 +752,6 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                 nextGenId, newLibrary, snappedSources,
                 new BoundedReadCache<>(2048),
                 new BoundedReadCache<>(1024),
-                new BoundedReadCache<>(512),
                 regLookup, predOps,
                 new BoundedReadCache<>(1024),
                 unpacker,
@@ -784,7 +824,6 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         if (gen != null) {
             gen.rawIrCache().clear();
             gen.macroParamSchemas().clear();
-            gen.polyMacroCaches().clear();
             gen.predicateCache().clear();
         }
         this.activeGeneration = createEmptyGeneration(generationSeq.incrementAndGet(), null);
@@ -1016,11 +1055,31 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                         return ExecOutcome.PRE_EXEC_FALLBACK;
                     }
                 }
-                outcome = args != null
-                        ? runtime.tryExecuteMacroPrevalidated(fnId, state, level, executor,
-                                pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, args)
-                        : runtime.tryExecuteMacro(fnId, state, level, executor,
-                                pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, null);
+                // Wave R4 Whole-Function Atomic Tier-4 Fast Path
+                if (args != null) {
+                    Tier4FusedMacroFunction<Object> fnTier4 = getOrCreateTier4MacroFunction(fnId);
+                    Object parseSource = fnTier4 != null ? cachedParseContext(source) : null;
+                    if (fnTier4 != null && parseSource != null) {
+                        if (fnTier4.tryExecuteFused(
+                                parseSource, args, state, level, executor,
+                                pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags)) {
+                            recordPackratTier4Hit();
+                            outcome = ExecOutcome.EXECUTED_OK;
+                        } else {
+                            if (fnTier4.needsDiscovery(parseSource)) {
+                                fnTier4.observeAndLearnFromRawArgs(parseSource, args);
+                            }
+                            outcome = runtime.tryExecuteMacroPrevalidated(fnId, state, level, executor,
+                                    pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, args);
+                        }
+                    } else {
+                        outcome = runtime.tryExecuteMacroPrevalidated(fnId, state, level, executor,
+                                pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, args);
+                    }
+                } else {
+                    outcome = runtime.tryExecuteMacro(fnId, state, level, executor,
+                            pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags, null);
+                }
             } else {
                 outcome = runtime.tryExecute(fnId, state, level, executor,
                         pos.x, pos.y, pos.z, rot.y, rot.x, ctxFlags);
@@ -1671,8 +1730,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         // Lift strictly with neutral Map.of() so cached raw IR NEVER bakes transient ScoreSlot.isDummy assumptions!
         // Authoritative objective kinds live exclusively on each compilation's IrPack snapshot.
         IrFunction lifted = Mc26FunctionLifter.liftCommandFunction(
-                fnId, mcFn, fallbackLines, server, gen.argUnpacker(), Map.of(),
-                predResolver, gen.polyMacroCaches()::put);
+                fnId, mcFn, fallbackLines, server, gen.argUnpacker(), Map.of(), predResolver);
         gen.rawIrCache().put(fnId, Optional.ofNullable(lifted));
         if (lifted != null && lifted.kind() == FunctionKind.STRUCTURED_MACRO && !lifted.params().isEmpty()) {
             gen.macroParamSchemas().put(fnId, lifted.params());
@@ -1817,12 +1875,6 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             }
         });
         return resolved.orElse(null);
-    }
-
-    @Nullable
-    PolymorphicMacroCache<?> lookupPolymorphicMacroCache(String rawTemplate) {
-        if (rawTemplate == null) return null;
-        return activeGeneration.polyMacroCaches().get(rawTemplate);
     }
 
     Mc26ArgUnpacker activeArgUnpacker() {

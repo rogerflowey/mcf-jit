@@ -8,10 +8,11 @@ import net.minecraft.commands.ParseContext;
 //? }
 import com.mcfjit.fabric12111.mixin.AccessorMacroFunction;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
+import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
+import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
-import com.mcfjit.frontend.template.PolymorphicMacroCache;
-import com.mcfjit.frontend.template.TemplateCommandParser;
-import com.mcfjit.frontend.template.TemplateContextChain;
+import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.FunctionKind;
 import com.mcfjit.ir.model.IrFunction;
 import com.mcfjit.ir.model.MacroParamSchema;
@@ -50,15 +51,12 @@ import java.util.function.Function;
 /**
  * Unified MC 26.x Brigadier function lifter consuming Vanilla's already-parsed
  * {@link PlainTextFunction#entries()} and {@link MacroFunction} entries via
- * {@link BrigadierToIrLifter}, {@link TemplateCommandParser}, and {@link PolymorphicMacroCache}
- * (ADR-1 &amp; ADR-8).
+ * {@link BrigadierToIrLifter} and Wave R4 whole-function atomic {@link Tier4FusedMacroFunction}.
  * <p>
  * Falls back to {@link FunctionSourceCapture} + {@link McFunctionParser} ONLY when a custom
  * non-Vanilla {@link CommandFunction} implementation is encountered.
  */
 public final class Mc26FunctionLifter {
-
-    private static final TemplateCommandParser TEMPLATE_PARSER = new TemplateCommandParser();
 
     private Mc26FunctionLifter() {}
 
@@ -75,8 +73,7 @@ public final class Mc26FunctionLifter {
             @Nullable MinecraftServer server,
             Mc26ArgUnpacker unpacker,
             Map<String, ObjectiveKind> objKinds,
-            @Nullable Function<ResourceId, JsonPredicateLowerer.ResolvedPredicate> predicateResolver,
-            @Nullable BiConsumer<String, PolymorphicMacroCache<?>> polyMacroRegistrar
+            @Nullable Function<ResourceId, JsonPredicateLowerer.ResolvedPredicate> predicateResolver
     ) {
         BrigadierToIrLifter.LiftOptions opts = new BrigadierToIrLifter.LiftOptions(
                 objKinds, predicateResolver, JsonPredicateLowerer.DEFAULT);
@@ -85,7 +82,7 @@ public final class Mc26FunctionLifter {
             return liftPlainTextFunction(fnId, ptf, unpacker, opts);
         }
         if (mcFn instanceof MacroFunction<CommandSourceStack> mf) {
-            return liftMacroFunction(fnId, mf, server, unpacker, opts, polyMacroRegistrar);
+            return liftMacroFunction(fnId, mf, server, unpacker, opts);
         }
         // Safe fallback for custom/non-Vanilla CommandFunction implementations (or headless tests)
         if (capturedFallbackLines != null) {
@@ -182,52 +179,10 @@ public final class Mc26FunctionLifter {
         return out;
     }
 
-    private static IdentityHashMap<EntitySelector, String> captureSelectorsFromTemplateChain(
-            TemplateContextChain<?> chain,
-            @Nullable IdentityHashMap<EntitySelector, String> out
-    ) {
-        String raw = chain.rawTemplate();
-        if (raw == null) return out;
-        for (TemplateContextChain.TemplateStage<?> mod : chain.modifierStages()) {
-            out = captureSelectorsFromTemplateStage(mod, raw, out);
-        }
-        return captureSelectorsFromTemplateStage(chain.executableStage(), raw, out);
-    }
-
-    private static IdentityHashMap<EntitySelector, String> captureSelectorsFromTemplateStage(
-            TemplateContextChain.TemplateStage<?> stage,
-            String raw,
-            @Nullable IdentityHashMap<EntitySelector, String> out
-    ) {
-        for (ParsedCommandNode<?> pn : stage.nodes()) {
-            if (!(pn.getNode() instanceof ArgumentCommandNode<?, ?> an)) continue;
-            ParsedArgument<?, ?> pa = stage.staticArg(an.getName());
-            if (pa == null) continue;
-            Object val = pa.getResult();
-            EntitySelector es = null;
-            if (val instanceof EntitySelector direct) {
-                es = direct;
-            } else if (val instanceof ScoreHolderArgument.SelectorResult sr) {
-                es = Mc26ArgUnpacker.extractSelectorFromScoreHolderResult(sr);
-            }
-            if (es == null) continue;
-            StringRange range = pn.getRange();
-            if (range == null || range.getStart() < 0 || range.getEnd() > raw.length() || range.getStart() > range.getEnd()) {
-                continue;
-            }
-            String slice = range.get(raw);
-            if (slice == null || slice.isEmpty()) continue;
-            if (out == null) out = new IdentityHashMap<>();
-            out.put(es, slice);
-        }
-        return out;
-    }
-
     /**
      * Lifts a Vanilla {@link MacroFunction} via its {@code PlainTextEntry}s (pre-parsed
-     * {@link ContextChain}s) and {@code MacroEntry}s ({@link TemplateCommandParser} +
-     * {@link PolymorphicMacroCache} for structural macros, falling back cleanly to
-     * {@link BrigadierToIrLifter.FunctionEntry.DynamicMacroLine} when ambiguous/unrecognized).
+     * {@link ContextChain}s) and {@code MacroEntry}s ({@link BrigadierToIrLifter.FunctionEntry.DynamicMacroLine}
+     * executed through the lock-free Packrat Tier-4 pipeline).
      */
     @SuppressWarnings({"unchecked", "rawtypes"})
     public static IrFunction liftMacroFunction(
@@ -235,16 +190,13 @@ public final class Mc26FunctionLifter {
             MacroFunction<CommandSourceStack> mf,
             @Nullable MinecraftServer server,
             Mc26ArgUnpacker unpacker,
-            BrigadierToIrLifter.LiftOptions opts,
-            @Nullable BiConsumer<String, PolymorphicMacroCache<?>> polyMacroRegistrar
+            BrigadierToIrLifter.LiftOptions opts
     ) {
         List<?> rawEntries = extractMacroEntries(mf);
         List<String> declaredParams = ServerJitManager.getMacroParameters(mf);
         if (rawEntries == null) {
             return null;
         }
-        CommandDispatcher<?> dispatcher = extractLiveDispatcher(server);
-        Object compileSource = createCompileSource(server);
 
         List<BrigadierToIrLifter.FunctionEntry<Object>> entries = new ArrayList<>(rawEntries.size());
         IdentityHashMap<EntitySelector, String> capturedSelectors = null;
@@ -275,30 +227,7 @@ public final class Mc26FunctionLifter {
                 return null;
             }
             String rawTemplate = reconstructRawTemplate(st);
-            //? if <26.4 {
-            //Object entryCtx = extractMacroEntryCompilationContext(rawEntry);
-            //Object effectiveCompileSource = entryCtx != null ? entryCtx : compileSource;
-            //? } else {
-            Object effectiveCompileSource = compileSource;
-            //? }
-            Optional<TemplateContextChain<Object>> parsed = Optional.empty();
-            if (dispatcher != null) {
-                parsed = ((TemplateCommandParser) TEMPLATE_PARSER).parse(
-                        (CommandDispatcher<Object>) dispatcher, rawTemplate, effectiveCompileSource, unpacker);
-            }
-            if (parsed.isPresent()) {
-                TemplateContextChain<Object> tc = parsed.get();
-                capturedSelectors = captureSelectorsFromTemplateChain(tc, capturedSelectors);
-                entries.add(new BrigadierToIrLifter.FunctionEntry.TemplateCommand<>(tc, rawTemplate, line));
-            } else {
-                // Structural / keyword macro: register bounded PolymorphicMacroCache if structural var exists
-                if (dispatcher != null && polyMacroRegistrar != null) {
-                    Optional<PolymorphicMacroCache<Object>> poly = PolymorphicMacroCache.createAuto(
-                            (CommandDispatcher<Object>) dispatcher, rawTemplate, effectiveCompileSource, unpacker);
-                    poly.ifPresent(cache -> polyMacroRegistrar.accept(rawTemplate, cache));
-                }
-                entries.add(new BrigadierToIrLifter.FunctionEntry.DynamicMacroLine<>(rawTemplate, st.variables(), line));
-            }
+            entries.add(new BrigadierToIrLifter.FunctionEntry.DynamicMacroLine<>(rawTemplate, st.variables(), line));
             line++;
         }
         IrFunction lifted;
@@ -339,6 +268,78 @@ public final class Mc26FunctionLifter {
             }
         }
         return lifted;
+    }
+
+    /**
+     * Builds a Wave R4 whole-function atomic {@link Tier4FusedMacroFunction} from a live MC 26.x
+     * Vanilla {@link MacroFunction}, preserving exact source order of static and dynamic entries.
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    @Nullable
+    public static Tier4FusedMacroFunction<Object> buildTier4FusedMacroFunction(
+            ResourceId fnId,
+            MacroFunction<CommandSourceStack> mf,
+            BrigadierIncrementalMacroEngine<Object> engine,
+            BrigadierToIrLifter.LiftOptions liftOpts,
+            IrPhase2Compiler phase2Compiler
+    ) {
+        List<?> rawEntries = extractMacroEntries(mf);
+        List<String> declaredParams = ServerJitManager.getMacroParameters(mf);
+        if (rawEntries == null || rawEntries.isEmpty() || declaredParams == null) {
+            return null;
+        }
+        List<Tier4FusedMacroFunction.FunctionLine<Object>> fnLines = new ArrayList<>(rawEntries.size());
+        int line = 1;
+        int dynamicCount = 0;
+        for (Object rawEntry : rawEntries) {
+            UnboundEntryAction<?> plainAction = extractPlainEntryAction(rawEntry);
+            if (plainAction != null) {
+                ContextChain<Object> chain = (ContextChain<Object>) (ContextChain<?>) extractContextChain(plainAction);
+                if (chain == null) {
+                    return null;
+                }
+                String rawInput = extractCommandInput(plainAction);
+                if (rawInput == null && chain.getTopContext() != null) {
+                    rawInput = chain.getTopContext().getInput();
+                }
+                if (rawInput == null) {
+                    return null;
+                }
+                fnLines.add(new Tier4FusedMacroFunction.FunctionLine.PlainLine<>(chain, plainAction, rawInput, line++));
+                continue;
+            }
+            StringTemplate st = extractMacroEntryTemplate(rawEntry);
+            if (st == null) {
+                return null;
+            }
+            String rawTemplate = reconstructRawTemplate(st);
+            String normalized = normalizeTemplateLine(rawTemplate);
+            if (normalized == null) {
+                return null;
+            }
+            fnLines.add(new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(
+                    StringTemplateParser.parse(normalized), normalized, line++));
+            dynamicCount++;
+        }
+        if (dynamicCount == 0) {
+            return null;
+        }
+        return new Tier4FusedMacroFunction<>(fnId, engine, fnLines, declaredParams, liftOpts, phase2Compiler);
+    }
+
+    @Nullable
+    private static String normalizeTemplateLine(@Nullable String rawTemplate) {
+        if (rawTemplate == null || !rawTemplate.contains("$(")) {
+            return null;
+        }
+        String s = rawTemplate.trim();
+        if (s.startsWith("$")) {
+            s = s.substring(1).trim();
+        }
+        if (s.startsWith("/")) {
+            s = s.substring(1).trim();
+        }
+        return (s.isEmpty() || !s.contains("$(")) ? null : s;
     }
 
     /**
