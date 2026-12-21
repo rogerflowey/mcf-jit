@@ -34,6 +34,10 @@ public record RelativeParsedArg<S>(String name, int relStart, int relEnd, Object
     }
 
     public ParsedArgument<S, Object> materialize(int stageAbsStart) {
-        return new ParsedArgument<>(stageAbsStart + relStart, stageAbsStart + relEnd, value);
+        return new ParsedArgument<>(
+                stageAbsStart + relStart,
+                stageAbsStart + relEnd,
+                OpaqueArgumentRule.unwrapNullSentinel(value)
+        );
     }
 }

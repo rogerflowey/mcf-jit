@@ -2,6 +2,7 @@ package com.mcfjit.frontend.lift;
 
 import com.mcfjit.frontend.ArgSpanKind;
 import com.mcfjit.frontend.McArgUnpacker;
+import com.mcfjit.frontend.packrat.fusion.SpineStageView;
 import com.mcfjit.frontend.template.ArgBinder;
 import com.mcfjit.frontend.template.TemplateContextChain;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
@@ -118,6 +119,60 @@ public final class OperandEffectDeriver {
         }
         OperandScan scan = scanTemplateStage(chain.executableStage(), unpacker);
         return classifyRootCommand(scan, rawLeafCommand, true, selfGuaranteedNonPlayer);
+    }
+
+    /**
+     * Derives an operand-informed {@link EffectSummary} for a stabilized Packrat
+     * {@link SpineStageView} suffix bridged via {@code ParameterizedChainBlueprint}.
+     * Multi-stage non-alias suffixes strictly fail closed to {@link EffectSummary#OPAQUE_BARRIER}.
+     */
+    public static <S> DerivedEffect deriveForSpineSuffix(
+            List<SpineStageView<S>> suffixStages,
+            String rawSuffixCommand,
+            McArgUnpacker unpacker,
+            boolean selfGuaranteedNonPlayer
+    ) {
+        if (suffixStages == null || suffixStages.isEmpty()) {
+            return new DerivedEffect(EffectSummary.OPAQUE_BARRIER, true);
+        }
+        if (suffixStages.size() == 2 && isSimpleSpineAliasRedirect(suffixStages.get(0))) {
+            OperandScan scan = scanSpineStage(suffixStages.get(1), unpacker);
+            scan.rootLiteral = ((LiteralCommandNode<S>) suffixStages.get(0).nodes().get(0).getNode()).getLiteral();
+            return classifyRootCommand(scan, rawSuffixCommand, true, selfGuaranteedNonPlayer);
+        }
+        if (suffixStages.size() > 1) {
+            return new DerivedEffect(EffectSummary.OPAQUE_BARRIER, true);
+        }
+        OperandScan scan = scanSpineStage(suffixStages.get(0), unpacker);
+        return classifyRootCommand(scan, rawSuffixCommand, true, selfGuaranteedNonPlayer);
+    }
+
+    private static <S> boolean isSimpleSpineAliasRedirect(SpineStageView<S> st) {
+        return st.redirectModifier() == null
+                && !st.forks()
+                && st.nodes().size() == 1
+                && st.nodes().get(0).getNode() instanceof LiteralCommandNode<S>;
+    }
+
+    private static <S> OperandScan scanSpineStage(SpineStageView<S> stage, McArgUnpacker unpacker) {
+        OperandScan scan = new OperandScan();
+        List<ParsedCommandNode<S>> nodes = stage.nodes();
+        for (int i = 0; i < nodes.size(); i++) {
+            ParsedCommandNode<S> pn = nodes.get(i);
+            if (pn.getNode() instanceof LiteralCommandNode<S> lit) {
+                String name = lit.getLiteral();
+                if (i == 0) scan.rootLiteral = name;
+                scan.literals.add(name);
+            } else if (pn.getNode() instanceof ArgumentCommandNode<S, ?> argNode) {
+                String argName = argNode.getName();
+                if (stage.isStaticArg(argName)) {
+                    inspectStaticArg(stage.staticArgValue(argName), argNode, unpacker, scan);
+                } else {
+                    inspectDynamicArg(stage.dynamicBinder(argName), argNode, unpacker, scan);
+                }
+            }
+        }
+        return scan;
     }
 
     private static <S> boolean isSimpleAliasRedirect(CommandContext<S> ctx) {

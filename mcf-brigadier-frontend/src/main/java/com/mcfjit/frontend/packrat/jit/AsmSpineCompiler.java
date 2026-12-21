@@ -664,10 +664,10 @@ public final class AsmSpineCompiler<S extends TrackedInput, T> implements SpineC
                 }
             }
 
-            // If last step is a redirect, evaluate its redirected tail BEFORE assembling stage arrays!
+            // If last step is a redirect with a non-null tail, evaluate its redirected tail BEFORE assembling stage arrays!
             SpineNode lastStep = chain.get(m - 1);
-            boolean endsInRedirect = (lastStep instanceof BrigadierLiteralStep bl && bl.isRedirect())
-                    || (lastStep instanceof BrigadierArgStep ba && ba.isRedirect());
+            boolean endsInRedirect = (lastStep instanceof BrigadierLiteralStep bl && bl.isRedirect() && bl.nextNode() != null)
+                    || (lastStep instanceof BrigadierArgStep ba && ba.isRedirect() && ba.nextNode() != null);
             int tailLocal = -1;
             if (endsInRedirect) {
                 SpineNode redirectTarget = (lastStep instanceof BrigadierLiteralStep bl)

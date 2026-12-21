@@ -6,6 +6,7 @@ import com.mcfjit.frontend.VanillaCommandPayload;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
 import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
 import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
+import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
 import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
 import com.mcfjit.frontend.packrat.macro.ExecutionTier;
 import com.mcfjit.frontend.template.PolymorphicMacroCache;
@@ -677,6 +678,26 @@ public final class CommandDispatchRuntimeOps {
             }
             ServerLevel execLevel = resolveMaterializedLevel(state, level);
             List<String> fnParams = fnParamNamesObj instanceof List<?> l ? (List<String>) l : List.of();
+
+            if (templateObj instanceof ParameterizedChainBlueprint<?> rawBp) {
+                ServerJitManager mgr = ServerJitManager.resolveFromState(state, execLevel);
+                Mc26ArgUnpacker unpacker = mgr != null ? mgr.activeArgUnpacker() : Mc26ArgUnpacker.forLevel(execLevel);
+                Entity exec = (Entity) state.matExecutor;
+                CommandSourceStack probeCss = getOrMaterializeDirectCss(state, execLevel, exec);
+                Object parseSource = toParseSource(mgr, execLevel, probeCss);
+                ContextChain<CommandSourceStack> chain = parseSource != null
+                        ? (ContextChain<CommandSourceStack>) (ContextChain<?>)
+                                ((ParameterizedChainBlueprint<Object>) rawBp).instantiate(parseSource, macroArgs, unpacker)
+                        : null;
+                if (chain != null) {
+                    executeInstantiatedChain(state, execLevel, rawBp.trimmedSampleInput(), chain);
+                    if (mgr != null) mgr.recordMacroTemplateFastDispatch();
+                    return;
+                }
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
 
             PolymorphicMacroCache<?> rawPoly = templateObj instanceof PolymorphicMacroCache<?> p ? p
                     : (templateObj instanceof VanillaCommandPayload vp

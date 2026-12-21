@@ -1163,6 +1163,11 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         //? }
     }
 
+    @Override
+    public Object packNbtValue(NbtValue value) {
+        return value != null ? NbtRuntimeOps.irNbtToMcTag(value) : null;
+    }
+
     // ---- Internal Helpers ----
 
     private static final class ProbeScore implements ScoreAccess {

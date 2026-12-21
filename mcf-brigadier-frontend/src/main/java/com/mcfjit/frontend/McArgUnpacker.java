@@ -286,6 +286,16 @@ public interface McArgUnpacker {
     }
 
     /**
+     * Converts an IR {@link NbtValue} back into the live Minecraft {@code Tag} object (used by
+     * {@link com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint} to materialize partially-static
+     * SNBT compounds/lists directly into Brigadier contexts without SNBT text re-parsing).
+     * Defaults to identity for Minecraft-free unit tests.
+     */
+    default Object packNbtValue(NbtValue value) {
+        return value;
+    }
+
+    /**
      * Returns a stable cache key capturing the command permission scope of {@code source}
      * (e.g. Minecraft's {@code CommandSourceStack} permission level) for {@code PolymorphicMacroCache},
      * or {@code null} if unavailable.

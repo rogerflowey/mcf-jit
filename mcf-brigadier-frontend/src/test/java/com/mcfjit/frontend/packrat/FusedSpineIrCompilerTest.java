@@ -30,6 +30,7 @@ import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.LineSpec;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroInvoker;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroRuntimeHelper;
 import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
+import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
 import com.mcfjit.frontend.packrat.fusion.SpineGuardSpec;
 import com.mcfjit.frontend.packrat.fusion.SpineHoleSpec;
 import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor;
@@ -62,6 +63,7 @@ import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.builder.RequiredArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.context.ContextChain;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.util.CheckClassAdapter;
@@ -82,6 +84,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -1023,10 +1026,19 @@ class FusedSpineIrCompilerTest {
         Phase2Capture cap = new Phase2Capture();
         int asmHits = 0;
 
-        // Run 40 calls with stable custom="flux_capacitor" and varying val
+        // Run 40 calls with stable custom="flux_capacitor" and varying val:
+        // With Universal PARSED_VALUE + Mode-1 Isolated Single-Var Parse + ParameterizedChainBlueprint,
+        // even arbitrary third-party modded commands promote cleanly to Tier-4 Mode-1 with 1-entry caching!
+        int t4Hits = 0;
         for (int i = 0; i < 40; i++) {
             Object[] raw = {"flux_capacitor", i};
-            assertFalse(modTier4.tryExecuteFused(src, raw, cap, null, null, 0, 0, 0, 0, 0, 0));
+            if (modTier4.tryExecuteFused(src, raw, cap, null, null, 0, 0, 0, 0, 0, 0)) {
+                t4Hits++;
+                assertEquals(2, cap.lastHoles.length);
+                assertEquals(new TestBrigadierFixture.TestUnknownValue("flux_capacitor"), cap.lastHoles[0]);
+                assertEquals(i, cap.lastHoles[1]);
+                continue;
+            }
             LineEvalResult<TestSource> res = modTier4.evaluateAndLearnFallback(
                     src, raw, Map.of("custom", "flux_capacitor", "val", i));
             assertTrue(res.succeeded());
@@ -1035,33 +1047,42 @@ class FusedSpineIrCompilerTest {
             }
         }
 
-        // Tier 4 declined cleanly with 0 shapes and 0 Phase-2 invocations
-        assertEquals(0, modTier4.stats().compiledTier4Shapes());
-        assertEquals(0, phase2Attempts.get());
-        assertEquals(0, cap.callCount);
-        // Only Tier-3 ASM Spine consumed 1 global slot (Tier-4 did NOT leak a global slot!)
-        assertEquals(1, engine.globalCompiledSpineCount());
-        assertTrue(asmHits >= 35, "Expected Tier-3 ASM_COMPILED_SPINE hits for modcmd, got " + asmHits);
+        // Promoted to Tier-4 Mode-1 zero-stringify (non-native ParameterizedChainBlueprint)
+        assertEquals(1, modTier4.stats().compiledTier4Shapes());
+        assertEquals(1, modTier4.stats().compiledZeroStringifyShapes(),
+                "Single-var delimited modded arg MUST promote to Mode-1 isolated parse");
+        assertEquals(1, phase2Attempts.get());
+        assertTrue(t4Hits >= 35, "Expected Tier-4 Mode-1 hits for modcmd, got " + t4Hits);
 
-        // After discovery budget exhausts on declined shape, subsequent calls incur ZERO extra TestUnknownModArg parses!
-        int parseCallsAfterBudget = fx.unknownModArg.parseCalls.get();
+        // Once promoted to Tier-4 Mode-1, 1-entry HoleSliceCache incurs ZERO extra TestUnknownModArg parses
+        // when $(custom) stays unchanged while $(val) varies!
+        int parseCallsAfterWarmup = fx.unknownModArg.parseCalls.get();
         for (int i = 100; i < 120; i++) {
-            LineEvalResult<TestSource> res = modTier4.evaluateAndLearnFallback(
-                    src, new Object[]{"flux_capacitor", i}, Map.of("custom", "flux_capacitor", "val", i));
-            assertTrue(res.succeeded());
-            assertEquals(ExecutionTier.ASM_COMPILED_SPINE, res.tier());
+            assertTrue(modTier4.tryExecuteFused(
+                    src, new Object[]{"flux_capacitor", i}, cap, null, null, 0, 0, 0, 0, 0, 0));
+            assertEquals(new TestBrigadierFixture.TestUnknownValue("flux_capacitor"), cap.lastHoles[0]);
+            assertEquals(i, cap.lastHoles[1]);
         }
-        assertEquals(parseCallsAfterBudget, fx.unknownModArg.parseCalls.get(),
-                "Once Tier-4 stops probing declined modded shape, unchanged $(custom) MUST incur 0 extra mod parses!");
+        assertEquals(parseCallsAfterWarmup, fx.unknownModArg.parseCalls.get(),
+                "Mode-1 1-entry HoleSliceCache MUST incur 0 extra mod parses when $(custom) is unchanged!");
 
-        // Also verify `modcmd static_tok $(val)` (static modded arg + dynamic int) declines cleanly in BrigadierToIrLifter!
+        // Space injection inside $(custom) MUST fail isolated boundary check and deopt cleanly!
+        assertFalse(modTier4.tryExecuteFused(
+                src, new Object[]{"flux_capacitor extra", 1}, cap, null, null, 0, 0, 0, 0, 0, 0),
+                "Space injection in Mode-1 isolated PARSED_VALUE hole MUST deopt!");
+
+        // Also verify `modcmd static_tok $(val)` lifts via ParameterizedChainBlueprint (fullyNative == false)
+        // and instantiates a live ContextChain whose command executes with exact arguments!
         ExtractedSpine<TestSource> staticModEx = extractSampleSpine(
                 engine, "modcmd static_tok $(val)", Map.of("val", "5"), src, 0);
         assertNotNull(staticModEx);
-        assertNull(new BrigadierToIrLifter().liftExtractedSpine(
+        assertTrue(staticModEx.guardPlan().supportsZeroStringifyFastPath());
+        BrigadierToIrLifter.LiftedSpineIr staticModLifted = new BrigadierToIrLifter().liftExtractedSpine(
                 new ResourceId("test", "mod_static"), staticModEx, 1, fx.unpacker,
-                BrigadierToIrLifter.LiftOptions.DEFAULT),
-                "Unrecognized modded leaf command MUST decline IR lifting cleanly");
+                BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(staticModLifted, "Modded leaf command MUST bridge via ParameterizedChainBlueprint");
+        assertFalse(staticModLifted.fullyNative(), "Bridged modded leaf MUST mark fullyNative == false");
+        assertTrue(staticModLifted.hasAnyLiftedOp());
     }
 
     // =========================================================================
@@ -1200,16 +1221,17 @@ class FusedSpineIrCompilerTest {
         BrigadierIncrementalMacroEngine<TestSource> capEngine = BrigadierIncrementalMacroEngine.create(
                 fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker, capCfg);
 
-        // Modded line first: declines without leaking any global slot!
-        Tier4FusedMacroLine<TestSource> modLine = new Tier4FusedMacroLine<>(
-                capEngine, StringTemplateParser.parse("modcmd $(custom) $(val)"), List.of("custom", "val"),
+        // Unanchored dynamic command-head line first: declines Tier-4 extraction without leaking any global slot!
+        Tier4FusedMacroLine<TestSource> declinedLine = new Tier4FusedMacroLine<>(
+                capEngine, StringTemplateParser.parse("$(fullcmd)"), List.of("fullcmd"),
                 BrigadierToIrLifter.LiftOptions.DEFAULT, capturingPhase2Compiler(null));
         for (int i = 1; i <= 3; i++) {
-            assertTrue(modLine.evaluateAndLearnFallback(
-                    src, new Object[]{"flux", i}, Map.of("custom", "flux", "val", i)).succeeded());
+            assertTrue(declinedLine.evaluateAndLearnFallback(
+                    src, new Object[]{"scoreboard players set @s pts " + i},
+                    Map.of("fullcmd", "scoreboard players set @s pts " + i)).succeeded());
         }
         assertEquals(0, capEngine.globalCompiledSpineCount(),
-                "Declined modded line MUST NOT leak global compiled spine slots");
+                "Declined unanchored dynamic-head line MUST NOT leak global compiled spine slots");
 
         // Now warm up 3 distinct polymorphic ops ("set", "add", "remove") on a 2-slot cap
         Tier4FusedMacroLine<TestSource> capLine = new Tier4FusedMacroLine<>(
@@ -1618,9 +1640,10 @@ class FusedSpineIrCompilerTest {
                                 int vanillaVal = vanilla.getTopContext().getArgument("value", Integer.class);
                                 assertEquals(vanillaVal, cap.lastHoles[0], "return int hole mismatch for " + expanded);
                             } else {
-                                // Promoted literal branch ("fail") has 0 holes
-                                assertEquals("return fail", expanded);
-                                assertEquals(2, permLvl, "Permission-gated `return fail` MUST require level 2");
+                                // Promoted literal branch ("fail" or custom literal "999") has 0 holes
+                                assertTrue("return fail".equals(expanded) || "return 999".equals(expanded),
+                                        "Unexpected 0-hole promoted return command: " + expanded);
+                                assertEquals(2, permLvl, "Permission-gated `" + expanded + "` MUST require level 2");
                             }
                         } else {
                             LineEvalResult<FuzzSource> fb = t5Ret.evaluateAndLearnFallback(src, raw, argMap);
@@ -1898,5 +1921,203 @@ class FusedSpineIrCompilerTest {
                 tier4NsOp, vanillaNsOp / Math.max(1.0, tier4NsOp), tier3NsOp / Math.max(1.0, tier4NsOp),
                 cap.benchSink
         );
+    }
+
+    // =========================================================================
+    // 11. Universal Type-Erased Partial Evaluation + Bug Regression Suite
+    // =========================================================================
+
+    @Test
+    void opaqueNullSentinelTerminalExecuteIfBoundaryCrossAndBlueprintBridgeSoundness() throws Exception {
+        // A. OpaqueArgumentRule returning legitimate null (mirrors MC 1.21.11 ResourceOrIdArgument
+        //    with empty registry lookup) MUST succeed in Packrat, materialize real null, and bridge cleanly!
+        ArgumentType<Object> nullableArg = reader -> {
+            int s = reader.getCursor();
+            while (reader.canRead() && reader.peek() != ' ') reader.skip();
+            if (reader.getCursor() == s) {
+                throw CommandSyntaxException.BUILT_IN_EXCEPTIONS.dispatcherExpectedArgumentSeparator()
+                        .createWithContext(reader);
+            }
+            return null; // Legitimate Brigadier null parsed result!
+        };
+
+        // B. Boundary-peeking argument: peeks 1 char past terminating ' ' (tests IsolatedVarTrackedInput soundness!)
+        ArgumentType<String> peekingArg = reader -> {
+            int s = reader.getCursor();
+            while (reader.canRead() && reader.peek() != ' ') reader.skip();
+            if (reader.getCursor() == s) {
+                throw CommandSyntaxException.BUILT_IN_EXCEPTIONS.dispatcherExpectedArgumentSeparator()
+                        .createWithContext(reader);
+            }
+            String word = reader.getString().substring(s, reader.getCursor());
+            if (reader.canRead(2) && reader.peek(1) == '!') {
+                // Intentionally peeks past the single terminating space into next segment!
+                return word + "_BANG";
+            }
+            return word;
+        };
+
+        CommandDispatcher<TestSource> d = new CommandDispatcher<>();
+        AtomicReference<Object> capturedNullArg = new AtomicReference<>("UNSET");
+        d.register(LiteralArgumentBuilder.<TestSource>literal("lootmod")
+                .then(RequiredArgumentBuilder.<TestSource, Object>argument("ref", nullableArg)
+                        .executes(c -> {
+                            try {
+                                capturedNullArg.set(c.getArgument("ref", Object.class));
+                            } catch (NullPointerException expectedForNullParsedArg) {
+                                // Brigadier's CommandContext.getArgument invokes result.getClass() when result == null!
+                                capturedNullArg.set(null);
+                            }
+                            return 7;
+                        })));
+        d.register(LiteralArgumentBuilder.<TestSource>literal("peekcmd")
+                .then(RequiredArgumentBuilder.<TestSource, String>argument("tok", peekingArg)
+                        .then(LiteralArgumentBuilder.<TestSource>literal("!end").executes(c -> 1))
+                        .then(LiteralArgumentBuilder.<TestSource>literal("end").executes(c -> 2))));
+
+        // C. Terminal `execute if` WITHOUT `run` (redirect node that ALSO has a terminal command!)
+        var execRoot = d.register(LiteralArgumentBuilder.<TestSource>literal("execute"));
+        d.register(LiteralArgumentBuilder.<TestSource>literal("execute")
+                .then(LiteralArgumentBuilder.<TestSource>literal("if")
+                        .then(LiteralArgumentBuilder.<TestSource>literal("entity")
+                                .then(RequiredArgumentBuilder.<TestSource, TestBrigadierFixture.TestSelector>argument(
+                                                "target", new TestBrigadierFixture.TestEntityArg())
+                                        .redirect(execRoot)
+                                        .executes(c -> 1)))));
+
+        // D. Partial-composite non-native leaf command (`summon` with Vec3 + 50-key SNBT)
+        AtomicReference<Object> capturedCoords = new AtomicReference<>();
+        AtomicReference<Object> capturedNbt = new AtomicReference<>();
+        d.register(LiteralArgumentBuilder.<TestSource>literal("summon")
+                .then(LiteralArgumentBuilder.<TestSource>literal("pig")
+                        .then(RequiredArgumentBuilder.<TestSource, TestCoords>argument("pos", new TestCoordsArg())
+                                .then(RequiredArgumentBuilder.<TestSource, Object>argument(
+                                                "nbt", new TestBrigadierFixture.TestCompoundOnlyArg())
+                                        .executes(c -> {
+                                            capturedCoords.set(c.getArgument("pos", Object.class));
+                                            capturedNbt.set(c.getArgument("nbt", Object.class));
+                                            return 1;
+                                        })))));
+
+        TestBrigadierFixture helperFx = new TestBrigadierFixture();
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                d, TestPackratArgumentBindings.createFixtureRegistry(helperFx), helperFx.unpacker);
+        TestSource src = new TestSource("op", new ArrayList<>());
+
+        // 1. Verify OpaqueArgumentRule legitimate null parses cleanly across Packrat + Tier-3 + Tier-4 Blueprint!
+        var nullLine = engine.compileLine("lootmod $(r)");
+        for (int i = 0; i < 4; i++) {
+            LineEvalResult<TestSource> r = nullLine.instantiate(src, Map.of("r", "demo:loot_" + i));
+            assertTrue(r.succeeded(), "Packrat MUST accept legitimate null from ArgumentType.parse");
+            // Exact Brigadier parity: CommandContext.getArgument throws NPE on null result (NOT IllegalArgumentException!)
+            assertThrows(NullPointerException.class,
+                    () -> r.chain().getTopContext().getArgument("ref", Object.class),
+                    "Materialized ParsedArgument MUST unwrap NULL_PARSED_VALUE back to real null");
+        }
+        ExtractedSpine<TestSource> nullEx = extractSampleSpine(engine, "lootmod $(r)", Map.of("r", "demo:loot_0"), src, 0);
+        assertNotNull(nullEx);
+        assertTrue(nullEx.guardPlan().supportsZeroStringifyFastPath());
+        BrigadierToIrLifter.LiftedSpineIr nullLifted = new BrigadierToIrLifter().liftExtractedSpine(
+                new ResourceId("test", "null_bp"), nullEx, 1, helperFx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(nullLifted);
+        IrOp.Intrinsic nullIntr = (IrOp.Intrinsic) nullLifted.irFunction().body().ops().getFirst();
+        @SuppressWarnings("unchecked")
+        ParameterizedChainBlueprint<TestSource> nullBp =
+                (ParameterizedChainBlueprint<TestSource>) ((Expr.Const) nullIntr.args().getFirst()).value();
+        var nullGuard = FusedMacroGuardCompiler.<TestSource>compileGuard(
+                FusedMacroGuardCompiler.LineSpec.identity(nullEx.template(), nullEx.guardPlan()),
+                helperFx.unpacker, 16);
+        Object[] nullHoles = new Object[1];
+        assertTrue(nullGuard.guard().validateAndExtract(
+                src, null, new Object[]{"demo:other"}, nullHoles, IncrementalParseState.createReusable()));
+        ContextChain<TestSource> nullChain = nullBp.instantiate(src, nullHoles, helperFx.unpacker);
+        assertNotNull(nullChain);
+        assertEquals(7, nullChain.getTopContext().getCommand().run(nullChain.getTopContext()));
+        assertNull(capturedNullArg.get(), "Blueprint MUST pass real null to Command.run");
+
+        // 2. Verify boundary-peeking ArgumentType triggers crossedBoundary and soundly deopts Mode-1!
+        ExtractedSpine<TestSource> peekEx = extractSampleSpine(engine, "peekcmd $(t) !end", Map.of("t", "abc"), src, 0);
+        assertNotNull(peekEx);
+        assertTrue(peekEx.guardPlan().supportsZeroStringifyFastPath());
+        var peekGuard = FusedMacroGuardCompiler.<TestSource>compileGuard(
+                FusedMacroGuardCompiler.LineSpec.identity(peekEx.template(), peekEx.guardPlan()),
+                helperFx.unpacker, 16);
+        Object[] peekHoles = new Object[1];
+        assertFalse(peekGuard.guard().validateAndExtract(
+                src, null, new Object[]{"abc"}, peekHoles, IncrementalParseState.createReusable()),
+                "ArgumentType peeking past terminating ' ' MUST trip crossedBoundary and deopt Mode-1!");
+
+        // 3. Verify terminal `execute if entity $(e)` (redirect node WITH terminal command, NO `run`)
+        //    executes cleanly in Tier-3 ASM Spine with ZERO NPE AND promotes to Tier-4 Mode-1!
+        var termExecLine = engine.compileLine("execute if entity $(e)");
+        int termAsmHits = 0;
+        String[] termSels = {"@s", "@a", "@p", "@e[tag=a]", "@e[tag=b]", "@e[tag=c]"};
+        for (int i = 0; i < termSels.length; i++) {
+            LineEvalResult<TestSource> r = termExecLine.instantiate(src, Map.of("e", termSels[i]));
+            assertTrue(r.succeeded(), "Terminal execute if MUST succeed at iter " + i);
+            if (r.tier() == ExecutionTier.ASM_COMPILED_SPINE) termAsmHits++;
+        }
+        assertTrue(termAsmHits >= 2, "Terminal execute if MUST execute on Tier-3 ASM Spine without NPE");
+        ExtractedSpine<TestSource> termEx = extractSampleSpine(
+                engine, "execute if entity $(e)", Map.of("e", "@s"), src, 0);
+        assertNotNull(termEx);
+        assertTrue(termEx.guardPlan().supportsZeroStringifyFastPath(),
+                "Single-var delimited entity selector MUST promote to Mode-1 isolated parse");
+
+        // 4. Verify ParameterizedChainBlueprint materializes partial-composite Vec3 + SNBT directly!
+        String summonTpl = "summon pig ~$(dx) ~1 ~$(dz) {a:1,b:2,hot:$(v)}";
+        ExtractedSpine<TestSource> sumEx = extractSampleSpine(
+                engine, summonTpl, Map.of("dx", "3.5", "dz", "-2", "v", "99"), src, 0);
+        assertNotNull(sumEx);
+        assertTrue(sumEx.guardPlan().supportsZeroStringifyFastPath(),
+                "Partial Vec3 + partial SNBT inside non-native summon MUST be Mode-1!");
+        BrigadierToIrLifter.LiftedSpineIr sumLifted = new BrigadierToIrLifter().liftExtractedSpine(
+                new ResourceId("test", "summon_bp"), sumEx, 1, helperFx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(sumLifted);
+        assertFalse(sumLifted.fullyNative());
+        IrOp.Intrinsic sumIntr = (IrOp.Intrinsic) sumLifted.irFunction().body().ops().getFirst();
+        @SuppressWarnings("unchecked")
+        ParameterizedChainBlueprint<TestSource> sumBp =
+                (ParameterizedChainBlueprint<TestSource>) ((Expr.Const) sumIntr.args().getFirst()).value();
+        var sumGuard = FusedMacroGuardCompiler.<TestSource>compileGuard(
+                FusedMacroGuardCompiler.LineSpec.identity(sumEx.template(), sumEx.guardPlan()),
+                helperFx.unpacker, 16);
+        Object[] sumHoles = new Object[sumEx.guardPlan().holes().size()];
+        assertTrue(sumGuard.guard().validateAndExtract(
+                src, null, new Object[]{12.25, -4.5, 777}, sumHoles, IncrementalParseState.createReusable()));
+        ContextChain<TestSource> sumChain = sumBp.instantiate(src, sumHoles, helperFx.unpacker);
+        assertNotNull(sumChain);
+        assertEquals(1, sumChain.getTopContext().getCommand().run(sumChain.getTopContext()));
+        TestCoords tc = (TestCoords) capturedCoords.get();
+        assertEquals(12.25, tc.x(), 1e-9);
+        assertEquals(1.0, tc.y(), 1e-9);
+        assertEquals(-4.5, tc.z(), 1e-9);
+        assertTrue(tc.relX() && tc.relY() && tc.relZ());
+        NbtValue.NbtCompound cmp = (NbtValue.NbtCompound) capturedNbt.get();
+        assertEquals(new NbtValue.NbtInt(777), cmp.entries().get("hot"));
+        assertEquals(new NbtValue.NbtInt(1), cmp.entries().get("a"));
+
+        // 5. Verify Mode-1 IsolatedVarTrackedInput accepts positiveLookahead(' ') on whole-var
+        //    WrappedActionNode (e.g. `summon pig $(pos) {a:1}` with pos="~1 ~2 ~3") while still
+        //    rejecting trailing-token injection (`"~1 ~2 ~3 extra"`)!
+        ExtractedSpine<TestSource> wholePosEx = extractSampleSpine(
+                engine, "summon pig $(pos) {a:1}", Map.of("pos", "~1 ~2 ~3"), src, 0);
+        assertNotNull(wholePosEx);
+        assertTrue(wholePosEx.guardPlan().supportsZeroStringifyFastPath(),
+                "Single-var delimited whole Vec3 MUST be Mode-1 isolated parse");
+        var wholePosGuard = FusedMacroGuardCompiler.<TestSource>compileGuard(
+                FusedMacroGuardCompiler.LineSpec.identity(wholePosEx.template(), wholePosEx.guardPlan()),
+                helperFx.unpacker, 16);
+        Object[] wholePosHoles = new Object[1];
+        assertTrue(wholePosGuard.guard().validateAndExtract(
+                src, null, new Object[]{"~4 ~5 ~6"}, wholePosHoles, IncrementalParseState.createReusable()),
+                "positiveLookahead(' ') on virtual trailing space MUST pass without tripping crossedBoundary");
+        TestCoords wtc = (TestCoords) wholePosHoles[0];
+        assertEquals(4.0, wtc.x(), 1e-9);
+        assertEquals(5.0, wtc.y(), 1e-9);
+        assertEquals(6.0, wtc.z(), 1e-9);
+        assertFalse(wholePosGuard.guard().validateAndExtract(
+                src, null, new Object[]{"~4 ~5 ~6 extra"}, wholePosHoles, IncrementalParseState.createReusable()),
+                "Trailing-token injection in whole-var Vec3 MUST fail cursor == varLen and deopt!");
     }
 }

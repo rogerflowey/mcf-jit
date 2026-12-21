@@ -19,6 +19,25 @@ import java.util.Objects;
  */
 public final class OpaqueArgumentRule<S> implements Rule<CommandTrackedInput<S>, Object> {
 
+    /**
+     * Sentinel representing a legitimate {@code null} return value from
+     * {@link ArgumentType#parse(com.mojang.brigadier.StringReader, Object)} (for example, MC 1.21.11
+     * {@code ResourceOrIdArgument} when an optional registry lookup is absent). Packrat rules reserve
+     * raw Java {@code null} exclusively for parse failure; this sentinel is unwrapped back to
+     * {@code null} at Brigadier {@link com.mojang.brigadier.context.ParsedArgument} materialization.
+     */
+    public static final Object NULL_PARSED_VALUE = new Object() {
+        @Override
+        public String toString() {
+            return "<NULL_PARSED_VALUE>";
+        }
+    };
+
+    /** Unwraps {@link #NULL_PARSED_VALUE} back to raw {@code null} for Brigadier contexts. */
+    public static Object unwrapNullSentinel(Object value) {
+        return value == NULL_PARSED_VALUE ? null : value;
+    }
+
     private final ArgumentType<?> argumentType;
     private final boolean strictGetStringTaint;
 
@@ -51,15 +70,11 @@ public final class OpaqueArgumentRule<S> implements Rule<CommandTrackedInput<S>,
             input.setCursor(start);
             return null;
         }
-        if (value == null) {
-            input.setCursor(start);
-            return null;
-        }
         // Verify Brigadier argument delimiter (EOF or ' ') so examinedLength always covers it.
         if (input.canRead() && input.peek() != ' ') {
             input.setCursor(start);
             return null;
         }
-        return value;
+        return value != null ? value : NULL_PARSED_VALUE;
     }
 }

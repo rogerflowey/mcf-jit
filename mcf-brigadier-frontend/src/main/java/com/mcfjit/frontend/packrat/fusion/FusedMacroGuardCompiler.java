@@ -78,6 +78,8 @@ public final class FusedMacroGuardCompiler {
     private static final String ARG_NODE_DESC = Type.getDescriptor(ArgumentCommandNode.class);
     private static final String NAMED_RULE_DESC = Type.getDescriptor(NamedRule.class);
     private static final String HOLE_SPEC_DESC = Type.getDescriptor(SpineHoleSpec.class);
+    private static final String HOLE_CACHE_INTERNAL = Type.getInternalName(SpineRuntimeHelper.HoleSliceCache.class);
+    private static final String HOLE_CACHE_ARRAY_DESC = "[" + Type.getDescriptor(SpineRuntimeHelper.HoleSliceCache.class);
     private static final String SPINE_NODE_DESC = Type.getDescriptor(SpineIr.SpineNode.class);
     private static final String SPACE_CAP_DESC = Type.getDescriptor(FirstCharSpaceAnalyzer.SpaceMatchCapability.class);
     private static final String MAP_DESC = Type.getDescriptor(Map.class);
@@ -268,6 +270,8 @@ public final class FusedMacroGuardCompiler {
         private final MethodHandle phase2Handle;
         private final int totalHoles;
         private final boolean allZeroStringify;
+        private final int isolatedCacheCount;
+        private int nextIsolatedCacheIdx = 0;
 
         private final List<Object> constants = new ArrayList<>();
         private final IdentityHashMap<Object, Integer> constantIds = new IdentityHashMap<>();
@@ -287,23 +291,38 @@ public final class FusedMacroGuardCompiler {
             this.maxRedirectDepth = maxRedirectDepth;
             this.phase2Handle = phase2Handle;
             int holes = 0;
+            int isoCaches = 0;
             boolean allZero = true;
             for (LineSpec line : lines) {
+                boolean lineZero = line.guardPlan().supportsZeroStringifyFastPath();
+                if (!lineZero) {
+                    allZero = false;
+                }
                 for (SpineHoleSpec h : line.guardPlan().holes()) {
                     holes = Math.max(holes, h.holeIndex() + 1);
-                }
-                if (!line.guardPlan().supportsZeroStringifyFastPath()) {
-                    allZero = false;
+                    if (lineZero && isIsolatedDirectHole(h)) {
+                        isoCaches++;
+                    }
                 }
             }
             this.totalHoles = holes;
             this.allZeroStringify = allZero;
+            this.isolatedCacheCount = isoCaches;
+        }
+
+        private static boolean isIsolatedDirectHole(SpineHoleSpec h) {
+            return switch (h.kind()) {
+                case PARSED_VALUE, ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT, GREEDY_STRING ->
+                        h.supportsDirectIsolatedParse();
+                default -> false;
+            };
         }
 
         byte[] emitGuardClass() {
             ClassWriter cw = new SafeFusedClassWriter();
             cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object",
                     new String[]{GUARD_IFACE});
+            emitIsolatedCacheField(cw);
             emitCtor(cw);
 
             MethodVisitor mv = cw.visitMethod(ACC_PUBLIC, "validateAndExtract", GUARD_METHOD_DESC, null, null);
@@ -332,6 +351,7 @@ public final class FusedMacroGuardCompiler {
             ClassWriter cw = new SafeFusedClassWriter();
             cw.visit(V21, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, className, null, "java/lang/Object",
                     new String[]{INVOKER_IFACE});
+            emitIsolatedCacheField(cw);
             emitCtor(cw);
 
             MethodVisitor mv = cw.visitMethod(ACC_PUBLIC, "tryExecute", INVOKER_METHOD_DESC, null, null);
@@ -382,13 +402,26 @@ public final class FusedMacroGuardCompiler {
             return cw.toByteArray();
         }
 
+        private void emitIsolatedCacheField(ClassWriter cw) {
+            if (isolatedCacheCount > 0) {
+                cw.visitField(ACC_PRIVATE | ACC_FINAL, "isolatedCaches", HOLE_CACHE_ARRAY_DESC, null, null)
+                        .visitEnd();
+            }
+        }
+
         private void emitCtor(ClassWriter cw) {
             MethodVisitor mv = cw.visitMethod(ACC_PUBLIC, "<init>", "()V", null, null);
             mv.visitCode();
             mv.visitVarInsn(ALOAD, 0);
             mv.visitMethodInsn(INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+            if (isolatedCacheCount > 0) {
+                mv.visitVarInsn(ALOAD, 0);
+                emitIntConst(mv, isolatedCacheCount);
+                mv.visitTypeInsn(ANEWARRAY, HOLE_CACHE_INTERNAL);
+                mv.visitFieldInsn(PUTFIELD, className, "isolatedCaches", HOLE_CACHE_ARRAY_DESC);
+            }
             mv.visitInsn(RETURN);
-            mv.visitMaxs(1, 1);
+            mv.visitMaxs(0, 0);
             mv.visitEnd();
         }
 
@@ -419,7 +452,7 @@ public final class FusedMacroGuardCompiler {
 
             for (LineSpec line : lines) {
                 if (line.guardPlan().supportsZeroStringifyFastPath()) {
-                    emitLineMode1ZeroStringify(mv, line, localSource, localRawArgs, localHoleOut, deoptLabel);
+                    emitLineMode1ZeroStringify(mv, line, localSource, localPermKey, localRawArgs, localHoleOut, localState, deoptLabel);
                 } else {
                     emitLineMode2Anchored(mv, line, localSource, localPermKey, localRawArgs, localHoleOut, localState, deoptLabel);
                 }
@@ -432,8 +465,10 @@ public final class FusedMacroGuardCompiler {
                 MethodVisitor mv,
                 LineSpec line,
                 int localSource,
+                int localPermKey,
                 int localRawArgs,
                 int localHoleOut,
+                int localState,
                 Label deoptLabel
         ) {
             SpineGuardSpec.LineGuardPlan gp = line.guardPlan();
@@ -554,13 +589,13 @@ public final class FusedMacroGuardCompiler {
                 }
             }
 
-            // 4. Directly unbox every dynamic hole into holeOut[hole.holeIndex()]
+            // 4. Directly unbox (or isolated-parse) every dynamic hole into holeOut[hole.holeIndex()]
             for (SpineHoleSpec hole : gp.holes()) {
                 int callerSlot = varToSlot[hole.exactVarIndex()];
                 mv.visitVarInsn(ALOAD, localRawArgs);
                 emitIntConst(mv, callerSlot);
                 mv.visitInsn(AALOAD);
-                emitDirectHoleExtraction(mv, hole);
+                emitDirectHoleExtraction(mv, hole, localSource, localPermKey, localState);
                 int valLoc = allocLocal();
                 mv.visitVarInsn(ASTORE, valLoc);
                 mv.visitVarInsn(ALOAD, valLoc);
@@ -572,7 +607,13 @@ public final class FusedMacroGuardCompiler {
             }
         }
 
-        private void emitDirectHoleExtraction(MethodVisitor mv, SpineHoleSpec hole) {
+        private void emitDirectHoleExtraction(
+                MethodVisitor mv,
+                SpineHoleSpec hole,
+                int localSource,
+                int localPermKey,
+                int localState
+        ) {
             switch (hole.kind()) {
                 case INT -> {
                     emitIntConst(mv, (int) hole.minIntOrLong());
@@ -639,6 +680,25 @@ public final class FusedMacroGuardCompiler {
                     emitLoadUnpacker(mv);
                     mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractNbtValueHole",
                             "(" + OBJ_DESC + "Z" + UNPACKER_DESC + ")" + OBJ_DESC, false);
+                }
+                case PARSED_VALUE, ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT, GREEDY_STRING -> {
+                    if (!hole.supportsDirectIsolatedParse()) {
+                        throw new IllegalStateException("Non-isolated hole in Mode-1: " + hole.kind());
+                    }
+                    int cacheIdx = nextIsolatedCacheIdx++;
+                    emitLoadConst(mv, hole, HOLE_SPEC_DESC);
+                    mv.visitVarInsn(ALOAD, localSource);
+                    mv.visitVarInsn(ALOAD, localPermKey);
+                    emitIntConst(mv, maxRedirectDepth);
+                    mv.visitVarInsn(ALOAD, localState);
+                    emitLoadUnpacker(mv);
+                    mv.visitVarInsn(ALOAD, 0);
+                    mv.visitFieldInsn(GETFIELD, className, "isolatedCaches", HOLE_CACHE_ARRAY_DESC);
+                    emitIntConst(mv, cacheIdx);
+                    mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractIsolatedHole",
+                            "(" + OBJ_DESC + HOLE_SPEC_DESC + OBJ_DESC + OBJ_DESC + "I"
+                                    + STATE_DESC + UNPACKER_DESC + HOLE_CACHE_ARRAY_DESC + "I)" + OBJ_DESC,
+                            false);
                 }
                 default -> throw new IllegalStateException("Unsupported direct hole kind: " + hole.kind());
             }

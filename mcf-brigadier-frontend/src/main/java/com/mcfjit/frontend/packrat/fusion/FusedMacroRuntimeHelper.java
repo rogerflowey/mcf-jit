@@ -2,6 +2,7 @@ package com.mcfjit.frontend.packrat.fusion;
 
 import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.frontend.packrat.brigadier.CommandTrackedInput;
+import com.mcfjit.frontend.packrat.brigadier.IsolatedVarTrackedInput;
 import com.mcfjit.frontend.packrat.core.IncrementalParseState;
 import com.mcfjit.frontend.packrat.core.NamedRule;
 import com.mcfjit.frontend.packrat.core.Rule;
@@ -543,6 +544,74 @@ public final class FusedMacroRuntimeHelper {
         return null;
     }
 
+    /**
+     * Mode-1 zero-whole-line-stringify boundary-aware isolated single-variable parser with 1-entry
+     * slice caching. Works universally for ALL Vanilla and third-party modded {@code ArgumentType}s
+     * ({@code PARSED_VALUE}, {@code ENTITY_TARGET_TEXT}, {@code SCORE_HOLDER_TEXT}, {@code GREEDY_STRING}).
+     * <p>
+     * Returns {@code null} (zero-side-effect deopt) if the variable is empty, fails to parse, fails
+     * to consume 100% of {@code varStr}, or probes past the terminating delimiter ({@code ' '} / EOF).
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public static Object extractIsolatedHole(
+            Object raw,
+            SpineHoleSpec hole,
+            Object source,
+            Object permissionKey,
+            int maxRedirectDepth,
+            IncrementalParseState state,
+            McArgUnpacker unpacker,
+            SpineRuntimeHelper.HoleSliceCache[] cacheArr,
+            int cacheIdx
+    ) {
+        if (raw == null) {
+            return null;
+        }
+        String varStr = unwrapString(raw, unpacker);
+        if (varStr == null) {
+            varStr = stringify(raw, unpacker);
+        }
+        if (varStr == null || varStr.isEmpty()) {
+            return null;
+        }
+        if (cacheArr != null) {
+            SpineRuntimeHelper.HoleSliceCache cached = cacheArr[cacheIdx];
+            if (cached != null && varStr.equals(cached.slice())) {
+                return cached.value();
+            }
+        }
+
+        IncrementalParseState st = state != null ? state : IncrementalParseState.createReusable();
+        IsolatedVarTrackedInput isolated = new IsolatedVarTrackedInput(
+                varStr, hole.isolatedHasTrailingSpace(), source, permissionKey, maxRedirectDepth);
+        st.resetUnmemoized(isolated);
+
+        SpineIr.SpineNode srcNode = hole.sourceNode();
+        Object parsed;
+        if (srcNode instanceof SpineIr.HoleLeaf hl) {
+            parsed = hl.rule().value().parse(st);
+        } else if (srcNode instanceof SpineIr.WrappedActionNode wa) {
+            parsed = wa.rule().parse(st);
+        } else {
+            return null;
+        }
+
+        if (parsed == null || isolated.crossedBoundary() || isolated.cursor() != isolated.varLength()) {
+            return null;
+        }
+
+        Object outVal = switch (hole.kind()) {
+            case ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT -> varStr;
+            case GREEDY_STRING -> (parsed instanceof String s) ? s : null;
+            case PARSED_VALUE -> parsed;
+            default -> null;
+        };
+        if (outVal != null && cacheArr != null) {
+            cacheArr[cacheIdx] = new SpineRuntimeHelper.HoleSliceCache(varStr, outVal);
+        }
+        return outVal;
+    }
+
     // =========================================================================
     // 3. Mode-2 Universal Anchored Template Expansion & Hole Evaluation
     // =========================================================================
@@ -703,6 +772,7 @@ public final class FusedMacroRuntimeHelper {
                 if (s < 0 || e > rawLen || e < s) yield null;
                 yield input.rawText().substring(s, e);
             }
+            case PARSED_VALUE -> rawParsed;
         };
     }
 

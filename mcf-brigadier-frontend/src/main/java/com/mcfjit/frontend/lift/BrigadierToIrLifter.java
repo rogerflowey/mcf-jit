@@ -3,6 +3,7 @@ package com.mcfjit.frontend.lift;
 import com.mcfjit.frontend.FrontendOps;
 import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.frontend.VanillaCommandPayload;
+import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
 import com.mcfjit.frontend.packrat.fusion.SpineHoleSpec;
 import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor;
 import com.mcfjit.frontend.packrat.fusion.SpineStageView;
@@ -503,6 +504,7 @@ public final class BrigadierToIrLifter {
         CommandContext<S> plainContextOrNull();
         TemplateContextChain.TemplateStage<S> templateStageOrNull();
         default CommandContext<S> frozenSpineLeafContextOrNull() { return null; }
+        default SpineStageView<S> spineStageViewOrNull() { return null; }
 
         default String sliceOf(ParsedCommandNode<S> pn) {
             StringRange r = pn.getRange();
@@ -527,6 +529,7 @@ public final class BrigadierToIrLifter {
                 @Override public CommandContext<S> plainContextOrNull() { return null; }
                 @Override public TemplateContextChain.TemplateStage<S> templateStageOrNull() { return null; }
                 @Override public CommandContext<S> frozenSpineLeafContextOrNull() { return sv.frozenLeafContextOrNull(); }
+                @Override public SpineStageView<S> spineStageViewOrNull() { return sv; }
             };
         }
 
@@ -627,14 +630,25 @@ public final class BrigadierToIrLifter {
         // 3. Vanilla alias redirects (e.g. `tp` -> `teleport` literal node): Stage 0 is `[Literal("tp")]`,
         //    Stage 1 holds `[targets, location, ...]` with rootNode == Literal("teleport")!
         if ("tp".equals(head) && nodes.size() == 1 && startIdx + 1 == stages.size() - 1) {
-            return liftTeleport(stages.get(startIdx + 1), 0, ctx);
+            List<IrOp> tpOps = liftTeleport(stages.get(startIdx + 1), 0, ctx);
+            if (tpOps != null) {
+                return tpOps;
+            }
+            IrOp suffixFallback = makeSpineSuffixFallback(stages, startIdx, selfNonPlayer, ctx);
+            return suffixFallback != null ? List.of(suffixFallback) : null;
         }
 
-        // 4. Single terminal leaf stage (must be the final stage; unexpected trailing redirect stages fail closed!)
+        // 4. Single terminal leaf stage (or multi-stage spine alias/redirect suffix bridged via ParameterizedChainBlueprint)
         if (startIdx != stages.size() - 1) {
-            return null;
+            IrOp suffixFallback = makeSpineSuffixFallback(stages, startIdx, selfNonPlayer, ctx);
+            return suffixFallback != null ? List.of(suffixFallback) : null;
         }
-        return liftLeafStage(first, head, selfNonPlayer, insideCaptureResult, ctx);
+        List<IrOp> leaf = liftLeafStage(first, head, selfNonPlayer, insideCaptureResult, ctx);
+        if (leaf != null) {
+            return leaf;
+        }
+        IrOp spineFallback = makeSpineSuffixFallback(stages, startIdx, selfNonPlayer, ctx);
+        return spineFallback != null ? List.of(spineFallback) : null;
     }
 
     private <S> List<IrOp> liftExecuteChain(
@@ -673,8 +687,11 @@ public final class BrigadierToIrLifter {
                     leafOps = sub;
                 } else {
                     // Leaf command is non-hot / modded -> lift all enclosing `execute` modifiers and
-                    // fail-closed ONLY the leaf command if it's a single executable stage!
-                    if (sIdx + 1 == stages.size() - 1) {
+                    // bridge the suffix (single-stage OR multi-stage spine suffix)!
+                    IrOp spineSuffix = makeSpineSuffixFallback(stages, sIdx + 1, curSelfNonPlayer, ctx);
+                    if (spineSuffix != null) {
+                        leafOps = List.of(spineSuffix);
+                    } else if (sIdx + 1 == stages.size() - 1) {
                         IrOp leafFallback = makeLeafStageFallback(stages.get(sIdx + 1), curSelfNonPlayer, ctx);
                         if (leafFallback == null) return null;
                         leafOps = List.of(leafFallback);
@@ -689,6 +706,14 @@ public final class BrigadierToIrLifter {
             boolean isTerminalStage = (sIdx == stages.size() - 1);
             ExecuteClauseResult clause = liftExecuteClause(st, nIdx, curSelfNonPlayer, isTerminalStage, ctx);
             if (clause == null) {
+                // For stabilized Packrat spines, bridge ONLY the unlifted execute suffix via
+                // ParameterizedChainBlueprint while keeping all already-lifted prefix frames as native IR!
+                IrOp spineSuffix = makeSpineSuffixFallback(stages, sIdx, curSelfNonPlayer, ctx);
+                if (spineSuffix != null) {
+                    leafOps = List.of(spineSuffix);
+                    sIdx = stages.size();
+                    break;
+                }
                 // Fail-closed on the ENTIRE execute chain so NO modifier is ever silently dropped!
                 return null;
             }
@@ -2252,6 +2277,60 @@ public final class BrigadierToIrLifter {
         return new IrOp.Intrinsic(
                 ctx.isTemplate() ? FrontendOps.TEMPLATE_ACTION : FrontendOps.VANILLA_ACTION,
                 List.of(Expr.Const.ofObj(payload),
+                        Expr.Const.ofBool(derived.invalidatesBlockCache()),
+                        Expr.Const.ofObj(derived.summary())),
+                -1, ctx.line());
+    }
+
+    /**
+     * Bridges an unlifted stabilized Packrat {@link SpineStageView} suffix (single leaf or
+     * multi-stage redirect/execute suffix) into {@link FrontendOps#VANILLA_ACTION} (when frozen)
+     * or {@link FrontendOps#TEMPLATE_ACTION} backed by {@link ParameterizedChainBlueprint} (when
+     * dynamic holes are present) — zero re-parsing and zero full-line string assembly.
+     */
+    private <S> IrOp makeSpineSuffixFallback(
+            List<StageView<S>> stages,
+            int startIdx,
+            boolean selfNonPlayer,
+            LiftCtx<S> ctx
+    ) {
+        if (startIdx < 0 || startIdx >= stages.size()) {
+            return null;
+        }
+        List<SpineStageView<S>> suffix = new ArrayList<>(stages.size() - startIdx);
+        for (int i = startIdx; i < stages.size(); i++) {
+            SpineStageView<S> sv = stages.get(i).spineStageViewOrNull();
+            if (sv == null) {
+                return null;
+            }
+            suffix.add(sv);
+        }
+        // Single frozen static leaf -> preserve ultra-fast zero-overhead VANILLA_ACTION path!
+        if (suffix.size() == 1) {
+            SpineStageView<S> only = suffix.getFirst();
+            CommandContext<S> frozenCtx = only.frozenLeafContextOrNull();
+            if (frozenCtx != null && frozenCtx.getCommand() != null && only.dynamicArgSlots().isEmpty()) {
+                ContextChain<S> leafChain = new ContextChain<>(List.of(), frozenCtx);
+                String leafRaw = sliceStageRange(frozenCtx.getInput(), frozenCtx.getRange());
+                OperandEffectDeriver.DerivedEffect derived =
+                        OperandEffectDeriver.deriveForPlain(List.of(frozenCtx), leafRaw, ctx.unpacker(), selfNonPlayer);
+                VanillaCommandPayload payload = VanillaCommandPayload.forPlain(null, leafChain, leafRaw);
+                return new IrOp.Intrinsic(FrontendOps.VANILLA_ACTION,
+                        List.of(Expr.Const.ofObj(payload),
+                                Expr.Const.ofBool(derived.invalidatesBlockCache()),
+                                Expr.Const.ofObj(derived.summary())),
+                        -1, ctx.line());
+            }
+        }
+        ParameterizedChainBlueprint<S> blueprint = ParameterizedChainBlueprint.tryCreate(suffix);
+        if (blueprint == null) {
+            return null;
+        }
+        OperandEffectDeriver.DerivedEffect derived = OperandEffectDeriver.deriveForSpineSuffix(
+                suffix, blueprint.trimmedSampleInput(), ctx.unpacker(), selfNonPlayer);
+        return new IrOp.Intrinsic(
+                FrontendOps.TEMPLATE_ACTION,
+                List.of(Expr.Const.ofObj(blueprint),
                         Expr.Const.ofBool(derived.invalidatesBlockCache()),
                         Expr.Const.ofObj(derived.summary())),
                 -1, ctx.line());

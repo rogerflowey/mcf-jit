@@ -6,6 +6,7 @@ import com.mcfjit.frontend.VanillaCommandPayload;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
 import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
 import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
+import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
 import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
 import com.mcfjit.frontend.packrat.macro.ExecutionTier;
 import com.mcfjit.frontend.template.PolymorphicMacroCache;
@@ -690,6 +691,26 @@ public final class CommandDispatchRuntimeOps {
         List<String> fnParams = (fnParamNamesObj instanceof List<?> l) ? (List<String>) l : List.of();
 
         try {
+            if (templateObj instanceof ParameterizedChainBlueprint<?> rawBp) {
+                ParameterizedChainBlueprint<CommandSourceStack> bp =
+                        (ParameterizedChainBlueprint<CommandSourceStack>) rawBp;
+                StepFrameState step = getStepFrameState(state);
+                CommandSourceStack css = materializeSourceForStep(state, execLevel, step.cmdCallback);
+                ContextChain<CommandSourceStack> chain = bp.instantiate(css, macroArgs, DEFAULT_UNPACKER);
+                if (chain != null) {
+                    String cmdInput = bp.trimmedSampleInput();
+                    if (!tryExecuteDirectLeafChain(state, execLevel, chain, cmdInput)) {
+                        executeContextChainOnSharedCtx(state, execLevel, cmdInput, chain);
+                    }
+                    ServerJitManager mgr = ServerJitManager.resolve(state, execLevel);
+                    if (mgr != null) mgr.recordMacroTemplateFastDispatch();
+                    return;
+                }
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+
             if (templateObj instanceof PolymorphicMacroCache<?> rawPoly) {
                 PolymorphicMacroCache<CommandSourceStack> poly = (PolymorphicMacroCache<CommandSourceStack>) rawPoly;
                 MacroArgMapView argMap = new MacroArgMapView(fnParams, macroArgs);

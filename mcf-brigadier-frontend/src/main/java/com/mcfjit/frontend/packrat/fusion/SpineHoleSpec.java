@@ -35,7 +35,13 @@ public final class SpineHoleSpec {
         /** Entity selector or player/UUID target string passed to {@code EntityRef.MacroEntity}. */
         ENTITY_TARGET_TEXT,
         /** Score holder string passed to {@code ScoreHolder.MacroHolder}. */
-        SCORE_HOLDER_TEXT
+        SCORE_HOLDER_TEXT,
+        /**
+         * Universal type-erased Brigadier/modded argument value parsed in Phase 1 directly into
+         * its exact Brigadier Java object (or {@link com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule#NULL_PARSED_VALUE})
+         * via {@link #sourceNode()}. Works for 100% of Vanilla and third-party modded {@code ArgumentType}s.
+         */
+        PARSED_VALUE
     }
 
     private final int holeIndex;
@@ -58,6 +64,10 @@ public final class SpineHoleSpec {
     private final boolean intCoords;
     private final PosAnchor startAnchor;
     private final PosAnchor endAnchor;
+    /** True iff this hole can run boundary-aware Mode-1 isolated single-var parsing without expanding the full line. */
+    private final boolean supportsDirectIsolatedParse;
+    /** For Mode-1 isolated parsing: {@code true} if {@code seg[v + 1]} starts with {@code ' '}, {@code false} for EOF. */
+    private final boolean isolatedHasTrailingSpace;
 
     public SpineHoleSpec(
             int holeIndex,
@@ -76,6 +86,34 @@ public final class SpineHoleSpec {
             boolean intCoords,
             PosAnchor startAnchor,
             PosAnchor endAnchor
+    ) {
+        this(
+                holeIndex, kind, sourceNode, exactVarIndex, exactVarName, staticPrefixChar,
+                minIntOrLong, maxIntOrLong, minDouble, maxDouble,
+                expectedRelative, expectedLocal, centerCorrect, intCoords,
+                startAnchor, endAnchor, false, false
+        );
+    }
+
+    public SpineHoleSpec(
+            int holeIndex,
+            HoleKind kind,
+            SpineIr.SpineNode sourceNode,
+            int exactVarIndex,
+            String exactVarName,
+            char staticPrefixChar,
+            long minIntOrLong,
+            long maxIntOrLong,
+            double minDouble,
+            double maxDouble,
+            boolean expectedRelative,
+            boolean expectedLocal,
+            boolean centerCorrect,
+            boolean intCoords,
+            PosAnchor startAnchor,
+            PosAnchor endAnchor,
+            boolean supportsDirectIsolatedParse,
+            boolean isolatedHasTrailingSpace
     ) {
         if (holeIndex < 0) {
             throw new IllegalArgumentException("holeIndex must be >= 0, got " + holeIndex);
@@ -97,6 +135,8 @@ public final class SpineHoleSpec {
         this.intCoords = intCoords;
         this.startAnchor = startAnchor;
         this.endAnchor = endAnchor;
+        this.supportsDirectIsolatedParse = supportsDirectIsolatedParse;
+        this.isolatedHasTrailingSpace = isolatedHasTrailingSpace;
     }
 
     public int holeIndex() { return holeIndex; }
@@ -116,12 +156,14 @@ public final class SpineHoleSpec {
     public boolean intCoords() { return intCoords; }
     public PosAnchor startAnchor() { return startAnchor; }
     public PosAnchor endAnchor() { return endAnchor; }
+    public boolean supportsDirectIsolatedParse() { return supportsDirectIsolatedParse; }
+    public boolean isolatedHasTrailingSpace() { return isolatedHasTrailingSpace; }
 
     public boolean hasExactVarSlot() {
         return exactVarIndex >= 0 && exactVarName != null;
     }
 
-    /** Whether this hole supports Mode-1 zero-stringify direct unboxing from {@code rawMacroArgs}. */
+    /** Whether this hole supports Mode-1 zero-whole-line-stringify extraction from {@code rawMacroArgs}. */
     public boolean supportsDirectUnbox() {
         if (!hasExactVarSlot()) {
             return false;
@@ -129,7 +171,8 @@ public final class SpineHoleSpec {
         return switch (kind) {
             case INT, LONG, DOUBLE, FLOAT, BOOL, SINGLE_WORD, QUOTABLE_STRING,
                  COORD_AXIS, ROT_AXIS, NBT_NUMBER, NBT_VALUE, NBT_COMPOUND -> true;
-            case GREEDY_STRING, ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT -> false;
+            case GREEDY_STRING, ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT, PARSED_VALUE ->
+                    supportsDirectIsolatedParse;
         };
     }
 
@@ -142,6 +185,7 @@ public final class SpineHoleSpec {
             case NBT_VALUE, NBT_NUMBER, NBT_COMPOUND -> MacroParamSchema.MacroParamType.NBT;
             case BOOL, SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
                  ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT -> MacroParamSchema.MacroParamType.STRING;
+            case PARSED_VALUE -> MacroParamSchema.MacroParamType.ANY;
         };
     }
 

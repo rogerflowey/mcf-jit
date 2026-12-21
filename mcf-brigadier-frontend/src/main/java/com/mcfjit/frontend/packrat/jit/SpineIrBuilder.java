@@ -257,7 +257,7 @@ public final class SpineIrBuilder {
                     expectedLiteral,
                     startAnchor,
                     endAnchor,
-                    branch.isRedirect(),
+                    false,
                     null,
                     chain,
                     mustBeEmptyVars
@@ -490,7 +490,7 @@ public final class SpineIrBuilder {
                 earlierUsable,
                 argValueNode,
                 nextNode,
-                chosen.isRedirect(),
+                nextNode != null && chosen.isRedirect(),
                 startAnchor,
                 argEndAnchor,
                 mustBeEmptyVars

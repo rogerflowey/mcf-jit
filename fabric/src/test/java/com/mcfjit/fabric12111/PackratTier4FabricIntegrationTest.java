@@ -398,17 +398,29 @@ class PackratTier4FabricIntegrationTest {
         assertEquals(scorePreInj, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("p1"), ptsObj).value(),
                 "Low-perm guest MUST NOT mutate scoreboard!");
 
-        // Modded command runs cleanly through Tier-3 ASM Spine!
+        // Modded command with custom opaque ArgumentType + partial SNBT promotes all the way to Tier-4 Mode-1
+        // via Universal PARSED_VALUE + ParameterizedChainBlueprint (zero full-line stringify + 1-entry cache)!
         state.baseSource = admin;
+        long tier4PreMod = mgr.packratTier4Hits();
         List<String> modParams = List.of("h", "v");
         MacroTemplateSlot modSlot = new MacroTemplateSlot("mymod_cmd $(h) {a:1,b:2,hot:$(v)}", modParams);
         for (int i = 1; i <= 12; i++) {
             CommandDispatchRuntimeOps.invokeMacroTemplateLine(
                     state, level, modSlot, modParams, new Object[]{"@mod", i}, modParams);
         }
-        assertTrue(mgr.packratTier3Hits() > 0, "Modded command should promote to Tier-3 ASM Spine");
+        assertTrue(mgr.packratTier4Hits() > tier4PreMod,
+                "Modded command with single-var opaque arg + partial SNBT MUST promote to Tier-4 Fused!");
         assertNotNull(lastModTag.get());
         assertEquals(12, NbtRuntimeOps.tagInt((IntTag) lastModTag.get().get("hot")));
+        // Verify 1-entry HoleSliceCache incurs ZERO extra CustomModArg.parse calls while $(h) stays "@mod"
+        int modParsesStable = modArg.parseCalls.get();
+        for (int i = 20; i <= 30; i++) {
+            CommandDispatchRuntimeOps.invokeMacroTemplateLine(
+                    state, level, modSlot, modParams, new Object[]{"@mod", i}, modParams);
+        }
+        assertEquals(modParsesStable, modArg.parseCalls.get(),
+                "Tier-4 Mode-1 HoleSliceCache MUST avoid re-parsing unchanged CustomModArg!");
+        assertEquals(30, NbtRuntimeOps.tagInt((IntTag) lastModTag.get().get("hot")));
 
         // /reload and scoreboard assumption invalidation cleanly evict Tier-4 caches!
         ServerRuntimeCaches caches = mgr.caches();
