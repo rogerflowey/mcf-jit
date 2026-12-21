@@ -17,6 +17,16 @@ import java.util.Map;
  */
 public final class TagDevirtualizePass implements IrPass {
 
+    private final boolean strictQuota;
+
+    public TagDevirtualizePass() {
+        this(false);
+    }
+
+    public TagDevirtualizePass(boolean strictQuota) {
+        this.strictQuota = strictQuota;
+    }
+
     @Override
     public String name() {
         return "TagDevirtualize";
@@ -32,7 +42,7 @@ public final class TagDevirtualizePass implements IrPass {
         if (targetId != null) {
             IrFunction fn = pack.function(targetId);
             if (fn == null || fn.kind() == FunctionKind.DYNAMIC_MACRO) return pack;
-            Region transformed = transformRegion(fn.body(), pack);
+            Region transformed = transformRegion(fn.body(), pack, strictQuota);
             if (transformed.equals(fn.body())) return pack;
             Map<ResourceId, IrFunction> out = new LinkedHashMap<>(pack.functions());
             out.put(targetId, fn.withBody(transformed));
@@ -46,7 +56,7 @@ public final class TagDevirtualizePass implements IrPass {
                 out.put(e.getKey(), fn);
                 continue;
             }
-            Region transformed = transformRegion(fn.body(), pack);
+            Region transformed = transformRegion(fn.body(), pack, strictQuota);
             if (!transformed.equals(fn.body())) {
                 anyChanged = true;
                 out.put(e.getKey(), fn.withBody(transformed));
@@ -57,23 +67,23 @@ public final class TagDevirtualizePass implements IrPass {
         return anyChanged ? pack.withFunctions(out) : pack;
     }
 
-    private static Region transformRegion(Region region, IrPack pack) {
+    private static Region transformRegion(Region region, IrPack pack, boolean strictQuota) {
         List<IrOp> ops = new ArrayList<>(region.ops().size());
         for (IrOp op : region.ops()) {
             if (op instanceof IrOp.Call call && call.target() instanceof Callee.Tag ct) {
-                if (pack.isTagUnresolved(ct.tagId())) {
+                if (!pack.isTagKnown(ct.tagId())) {
                     ops.add(call);
                     continue;
                 }
                 List<ResourceId> targets = pack.tagTargets(ct.tagId());
                 if (targets.size() == 1) {
                     ops.add(new IrOp.Call(new Callee.Direct(targets.get(0)), List.of(), call.callSiteId(), call.sourceLine()));
-                } else if (targets.size() > 1) {
+                } else if (targets.size() > 1 || strictQuota) {
                     ops.add(call);
                 }
                 continue;
             }
-            ops.add(op.mapRegions(r -> transformRegion(r, pack)));
+            ops.add(op.mapRegions(r -> transformRegion(r, pack, strictQuota)));
         }
         return new Region(ops);
     }

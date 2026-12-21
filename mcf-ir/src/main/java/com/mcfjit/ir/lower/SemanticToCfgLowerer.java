@@ -681,11 +681,32 @@ public final class SemanticToCfgLowerer {
                     int elseBlock = newBlock();
                     int mergeBlock = newBlock();
 
-                    emit(new LoweredInst.CondBranch(g.cond(), thenBlock, elseBlock, terminalGuard && needResult, line));
+                    boolean isBlocksMatch = g.cond() instanceof Expr.Query q && q.desc().equals(OpRegistry.BLOCKS_MATCH);
+                    StateLoc.Local blocksCountLoc = null;
+                    if (isBlocksMatch) {
+                        // P1-35 contract: >= 0 succeeds with result = matchedCount (including 0 for all-air masked),
+                        // -1 mismatches, <= -2 errors (fails).
+                        int tmpId = allocSyntheticLocal(ValueType.INT);
+                        blocksCountLoc = new StateLoc.Local(tmpId, ValueType.INT);
+                        emit(new LoweredInst.WriteStateInst(blocksCountLoc, g.cond(), -1, false, line));
+                        Expr geZero = new Expr.Binary(Expr.BinaryOp.GE,
+                                new Expr.Load(blocksCountLoc, ValueType.INT), Expr.Const.ofInt(0), ValueType.BOOL);
+                        emit(new LoweredInst.CondBranch(geZero, thenBlock, elseBlock, false, line));
+                    } else {
+                        emit(new LoweredInst.CondBranch(g.cond(), thenBlock, elseBlock, terminalGuard && needResult, line));
+                    }
 
                     setCurrent(thenBlock);
                     if (terminalGuard) {
-                        if (needResult) emitStoreCommits(line);
+                        if (needResult) {
+                            if (blocksCountLoc != null) {
+                                int capId = allocSyntheticLocal(ValueType.INT);
+                                StateLoc.Local capLoc = new StateLoc.Local(capId, ValueType.INT);
+                                emit(new LoweredInst.WriteStateInst(capLoc,
+                                        new Expr.Load(blocksCountLoc, ValueType.INT), -1, true, line));
+                            }
+                            emitStoreCommits(line);
+                        }
                         emit(new LoweredInst.Jump(mergeBlock, line));
                     } else {
                         lowerRegion(g.thenBody(), insideReturnRun);
@@ -737,6 +758,10 @@ public final class SemanticToCfgLowerer {
                         lowerRegion(sw.defaultBody(), insideReturnRun);
                         if (!isTerminated()) emit(new LoweredInst.Jump(mergeBlock, line));
                     } else {
+                        if (needResult) {
+                            emit(new LoweredInst.SetLastResult(false, 0, line));
+                            emitStoreCommits(line);
+                        }
                         emit(new LoweredInst.Jump(mergeBlock, line));
                     }
 

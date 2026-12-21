@@ -21,6 +21,16 @@ import java.util.Set;
  */
 public final class SelectorCanonicalizePass implements IrPass {
 
+    private final boolean strictQuota;
+
+    public SelectorCanonicalizePass() {
+        this(false);
+    }
+
+    public SelectorCanonicalizePass(boolean strictQuota) {
+        this.strictQuota = strictQuota;
+    }
+
     @Override
     public String name() {
         return "SelectorCanonicalize";
@@ -36,7 +46,7 @@ public final class SelectorCanonicalizePass implements IrPass {
         if (targetId != null) {
             IrFunction fn = pack.function(targetId);
             if (fn == null || fn.kind() == FunctionKind.DYNAMIC_MACRO) return pack;
-            Region transformed = transformRegion(fn.body(), false, false, pack);
+            Region transformed = transformRegion(fn.body(), false, false, strictQuota, pack);
             if (transformed.equals(fn.body())) return pack;
             Map<ResourceId, IrFunction> out = new LinkedHashMap<>(pack.functions());
             out.put(targetId, fn.withBody(transformed));
@@ -50,7 +60,7 @@ public final class SelectorCanonicalizePass implements IrPass {
                 out.put(e.getKey(), fn);
                 continue;
             }
-            Region transformed = transformRegion(fn.body(), false, false, pack);
+            Region transformed = transformRegion(fn.body(), false, false, strictQuota, pack);
             if (!transformed.equals(fn.body())) {
                 anyChanged = true;
                 out.put(e.getKey(), fn.withBody(transformed));
@@ -65,9 +75,10 @@ public final class SelectorCanonicalizePass implements IrPass {
             Region region,
             boolean executorKnownPresent,
             boolean insideCapture,
+            boolean strictQuota,
             IrPack pack
     ) {
-        return transformRegion(region, executorKnownPresent, -1, insideCapture, pack);
+        return transformRegion(region, executorKnownPresent, -1, insideCapture, strictQuota, pack);
     }
 
     private static Region transformRegion(
@@ -75,13 +86,14 @@ public final class SelectorCanonicalizePass implements IrPass {
             boolean executorKnownPresent,
             int knownNonNullElemLocal,
             boolean insideCapture,
+            boolean strictQuota,
             IrPack pack
     ) {
         List<IrOp> out = new ArrayList<>(region.ops().size());
         boolean curExecKnown = executorKnownPresent;
         int curElemLocal = knownNonNullElemLocal;
         for (IrOp op : region.ops()) {
-            transformOp(op, curExecKnown, insideCapture, pack, out);
+            transformOp(op, curExecKnown, insideCapture, strictQuota, pack, out);
             if (op instanceof IrOp.WriteState ws) {
                 if (ws.target().equals(StateLoc.CTX_EXECUTOR)) {
                     if (curElemLocal >= 0 && isSelfExecutorCopy(ws, curElemLocal)) {
@@ -103,6 +115,7 @@ public final class SelectorCanonicalizePass implements IrPass {
             IrOp op,
             boolean executorKnownPresent,
             boolean insideCapture,
+            boolean strictQuota,
             IrPack pack,
             List<IrOp> out
     ) {
@@ -115,7 +128,7 @@ public final class SelectorCanonicalizePass implements IrPass {
             boolean bodyExecutorKnownPresent = executorKnownPresent
                     || (f.relation() == null && f.selector().isSelfOnly())
                     || bodyUnconditionallyBindsExecutor(f.body(), f.elemLocal());
-            Region body = transformRegion(f.body(), bodyExecutorKnownPresent, f.elemLocal(), insideCapture, pack);
+            Region body = transformRegion(f.body(), bodyExecutorKnownPresent, f.elemLocal(), insideCapture, strictQuota, pack);
             // Redundant `as @s` inside a scope where executor is already guaranteed non-null.
             // Preserve Ctx isolation & entity identity: only eliminate when body writes no StateLoc.Ctx
             // other than the self-assignment `CTX_EXECUTOR = Load(elemLocal)`, never redefines elemLocal,
@@ -128,16 +141,16 @@ public final class SelectorCanonicalizePass implements IrPass {
             }
             out.add(new IrOp.ForEachEntity(f.selector(), f.relation(), f.elemLocal(), body, f.sourceLine()));
         } else if (op instanceof IrOp.CaptureResult cr) {
-            Region body = transformRegion(cr.body(), executorKnownPresent, true, pack);
+            Region body = transformRegion(cr.body(), executorKnownPresent, true, strictQuota, pack);
             out.add(new IrOp.CaptureResult(cr.mode(), cr.sink(), cr.numericType(), cr.scale(), body, cr.sourceLine()));
         } else if (op instanceof IrOp.Return r) {
             Region runR = r.isRunWrapper()
-                    ? transformRegion(r.runBody(), executorKnownPresent, true, pack)
+                    ? transformRegion(r.runBody(), executorKnownPresent, true, strictQuota, pack)
                     : Region.EMPTY;
             out.add(new IrOp.Return(r.value(), r.isFail(), r.isRunWrapper(), runR, r.sourceLine()));
         } else if (op instanceof IrOp.If g) {
-            Region thenR = transformRegion(g.thenBody(), executorKnownPresent, insideCapture, pack);
-            Region elseR = transformRegion(g.elseBody(), executorKnownPresent, insideCapture, pack);
+            Region thenR = transformRegion(g.thenBody(), executorKnownPresent, insideCapture, strictQuota, pack);
+            Region elseR = transformRegion(g.elseBody(), executorKnownPresent, insideCapture, strictQuota, pack);
             Expr cond = g.cond();
             boolean negated = false;
             if (cond instanceof Expr.Unary u && u.op() == Expr.UnaryOp.NOT) {
@@ -181,7 +194,10 @@ public final class SelectorCanonicalizePass implements IrPass {
             // Lift `tp @s[scores={obj=N}] ...` -> `If(ScoreMatches(@s, obj, N), [tp @s ...])` for SwitchFormationPass!
             // Skip inside CaptureResult / Return.runBody so execute store observes failure result (0), and set
             // countsQuota=false on the outer synthetic If so inner ENTITY_TELEPORT does not double-count quota!
-            if (!insideCapture
+            // Under strictQuota, `tp @s[scores={obj=N}]` MUST still consume 1 command quota even when
+            // the score guard does not match; lifting into `If(countsQuota=false, [tp @s])` would skip quota!
+            if (!strictQuota
+                    && !insideCapture
                     && intr.desc().equals(OpRegistry.ENTITY_TELEPORT)
                     && !intr.args().isEmpty()
                     && intr.args().get(0) instanceof Expr.Const c
@@ -198,7 +214,7 @@ public final class SelectorCanonicalizePass implements IrPass {
             }
             out.add(intr);
         } else {
-            out.add(op.mapRegions(r -> transformRegion(r, executorKnownPresent, insideCapture, pack)));
+            out.add(op.mapRegions(r -> transformRegion(r, executorKnownPresent, insideCapture, strictQuota, pack)));
         }
     }
 

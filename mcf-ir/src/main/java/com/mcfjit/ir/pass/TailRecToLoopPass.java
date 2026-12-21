@@ -4,9 +4,11 @@ import com.mcfjit.ir.analysis.AnalysisManager;
 import com.mcfjit.ir.model.*;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Generic self-tail-recursion to structured {@link IrOp.Loop} pass.
@@ -26,6 +28,16 @@ public final class TailRecToLoopPass implements IrPass {
      */
     public static final int MAX_LOOP_BODY_OPS = 400;
 
+    private final boolean strictQuota;
+
+    public TailRecToLoopPass() {
+        this(false);
+    }
+
+    public TailRecToLoopPass(boolean strictQuota) {
+        this.strictQuota = strictQuota;
+    }
+
     @Override
     public String name() {
         return "TailRecToLoop";
@@ -38,6 +50,9 @@ public final class TailRecToLoopPass implements IrPass {
 
     @Override
     public IrPack runOnFunction(IrPack pack, ResourceId targetId, AnalysisManager analyses) {
+        if (strictQuota) {
+            return pack;
+        }
         if (targetId != null) {
             IrFunction fn = pack.function(targetId);
             if (fn == null || fn.kind() != FunctionKind.PLAIN) return pack;
@@ -70,12 +85,14 @@ public final class TailRecToLoopPass implements IrPass {
         // Case 1: last op is a tail self-call (optionally guarded by Ifs and Ctx mutations)
         int tailIdx = ops.size() - 1;
         IrOp trailingReturn = null;
-        TailResult tr = tryRewriteTailChain(ops.get(tailIdx), fn.id());
+        Set<Integer> outerUsedLocals = collectOuterUsedLocals(ops, tailIdx);
+        TailResult tr = tryRewriteTailChain(ops.get(tailIdx), fn.id(), outerUsedLocals);
 
         // Case 2: penultimate op is a propagating (`return run`) self-call followed by fallback `Return`
         if (tr == null && ops.size() >= 2
                 && ops.get(ops.size() - 1) instanceof IrOp.Return ret && !ret.isRunWrapper()) {
-            TailResult candidate = tryRewriteTailChain(ops.get(ops.size() - 2), fn.id());
+            Set<Integer> case2OuterUsed = collectOuterUsedLocals(ops, ops.size() - 2);
+            TailResult candidate = tryRewriteTailChain(ops.get(ops.size() - 2), fn.id(), case2OuterUsed);
             if (candidate != null && candidate.propagateReturn()) {
                 tr = candidate;
                 tailIdx = ops.size() - 2;
@@ -159,7 +176,22 @@ public final class TailRecToLoopPass implements IrPass {
         return max;
     }
 
-    private record TailResult(List<IrOp> rewrittenTailOps, boolean propagateReturn, int tailQuotaCost) {}
+    private record TailResult(
+            List<IrOp> rewrittenTailOps,
+            boolean propagateReturn,
+            int tailQuotaCost,
+            boolean alwaysContinues
+    ) {}
+
+    private static Set<Integer> collectOuterUsedLocals(List<IrOp> ops, int excludedIdx) {
+        Set<Integer> used = new HashSet<>();
+        for (int i = 0; i < ops.size(); i++) {
+            if (i != excludedIdx) {
+                IrTraversal.collectUsedLocals(Region.of(ops.get(i)), used);
+            }
+        }
+        return used;
+    }
 
     /**
      * Recognizes a tail self-call chain composed solely of:
@@ -171,30 +203,30 @@ public final class TailRecToLoopPass implements IrPass {
      * </ul>
      * Strictly rejects any intervening {@link IrOp.ForEachEntity} or {@link IrOp.CaptureResult}.
      */
-    private static TailResult tryRewriteTailChain(IrOp op, ResourceId selfId) {
+    private static TailResult tryRewriteTailChain(IrOp op, ResourceId selfId, Set<Integer> outerUsedLocals) {
         if (op instanceof IrOp.Call call
                 && call.target() instanceof Callee.Direct d
                 && d.target().equals(selfId)) {
-            return new TailResult(List.of(new IrOp.LoopControl(IrOp.ControlKind.CONTINUE, true, call.sourceLine())), false, 1);
+            return new TailResult(List.of(new IrOp.LoopControl(IrOp.ControlKind.CONTINUE, true, call.sourceLine())), false, 1, true);
         }
         if (op instanceof IrOp.Return r && r.isRunWrapper()
                 && r.runBody().ops().size() == 1
                 && r.runBody().ops().get(0) instanceof IrOp.Call call
                 && call.target() instanceof Callee.Direct d
                 && d.target().equals(selfId)) {
-            return new TailResult(List.of(new IrOp.LoopControl(IrOp.ControlKind.CONTINUE, true, r.sourceLine())), true, 1);
+            return new TailResult(List.of(new IrOp.LoopControl(IrOp.ControlKind.CONTINUE, true, r.sourceLine())), true, 1, true);
         }
         if (op instanceof IrOp.If g && g.elseBody().isEmpty() && !g.thenBody().isEmpty()) {
-            TailResult inner = tryRewriteTailRegion(g.thenBody().ops(), selfId);
+            TailResult inner = tryRewriteTailRegion(g.thenBody().ops(), selfId, outerUsedLocals);
             if (inner == null) return null;
             IrOp.If rewrittenIf = new IrOp.If(g.cond(), new Region(inner.rewrittenTailOps()), Region.EMPTY, g.countsQuota(), g.sourceLine());
-            return new TailResult(List.of(rewrittenIf), inner.propagateReturn(), inner.tailQuotaCost() + (g.countsQuota() ? 1 : 0));
+            return new TailResult(List.of(rewrittenIf), inner.propagateReturn(), inner.tailQuotaCost() + (g.countsQuota() ? 1 : 0), false);
         }
         return null;
     }
 
-    private static TailResult tryRewriteTailRegion(List<IrOp> ops, ResourceId selfId) {
-        // Allow prefix of pure Local/Ctx writes, followed by 1 tail chain op, followed by trailing Ctx restores (dropped!)
+    private static TailResult tryRewriteTailRegion(List<IrOp> ops, ResourceId selfId, Set<Integer> outerUsedLocals) {
+        // Allow prefix of pure Local/Ctx writes, followed by 1 tail chain op, followed by trailing Ctx restores
         int callIdx = -1;
         for (int i = 0; i < ops.size(); i++) {
             IrOp cur = ops.get(i);
@@ -204,23 +236,33 @@ public final class TailRecToLoopPass implements IrPass {
         }
         if (callIdx < 0) return null;
 
-        // Every op AFTER callIdx must be a pure Ctx restore (which is safely dropped on tail continue!)
+        // Every op AFTER callIdx must be a pure Ctx restore
         for (int i = callIdx + 1; i < ops.size(); i++) {
             if (!isCtxRestore(ops.get(i))) return null;
         }
 
-        TailResult inner = tryRewriteTailChain(ops.get(callIdx), selfId);
+        TailResult inner = tryRewriteTailChain(ops.get(callIdx), selfId, outerUsedLocals);
         if (inner == null) return null;
 
-        // Keep prefix Ctx/Local writes (drop dead save-only Local reads whose only use was the dropped restores!)
+        // Only drop trailing Ctx restores when `inner` UNCONDITIONALLY executes CONTINUE (unreachable restores!).
+        // When `inner` is conditional (e.g. inner `If`), keep trailing restores so fallthrough paths
+        // (such as Case-2 fallback `Return`) never observe mutated Ctx!
+        boolean dropTrailingRestores = inner.alwaysContinues();
         List<IrOp> kept = new ArrayList<>();
         for (int i = 0; i < callIdx; i++) {
             IrOp prefix = ops.get(i);
-            if (isSaveLocalForDroppedRestore(prefix, ops, callIdx + 1)) continue;
+            if (dropTrailingRestores && isSaveLocalOnlyForDroppedRestore(prefix, i, ops, callIdx, outerUsedLocals)) {
+                continue;
+            }
             kept.add(prefix);
         }
         kept.addAll(inner.rewrittenTailOps());
-        return new TailResult(kept, inner.propagateReturn(), inner.tailQuotaCost());
+        if (!dropTrailingRestores) {
+            for (int i = callIdx + 1; i < ops.size(); i++) {
+                kept.add(ops.get(i));
+            }
+        }
+        return new TailResult(kept, inner.propagateReturn(), inner.tailQuotaCost(), inner.alwaysContinues());
     }
 
     private static boolean isPureLocalOrCtxWrite(IrOp op) {
@@ -237,18 +279,38 @@ public final class TailRecToLoopPass implements IrPass {
                 && ld.loc() instanceof StateLoc.Local;
     }
 
-    private static boolean isSaveLocalForDroppedRestore(IrOp prefix, List<IrOp> ops, int restoreStart) {
+    private static boolean isSaveLocalOnlyForDroppedRestore(
+            IrOp prefix,
+            int prefixIdx,
+            List<IrOp> ops,
+            int callIdx,
+            Set<Integer> outerUsedLocals
+    ) {
         if (!(prefix instanceof IrOp.WriteState ws) || !(ws.target() instanceof StateLoc.Local saved)) {
             return false;
         }
-        for (int i = restoreStart; i < ops.size(); i++) {
+        if (outerUsedLocals.contains(saved.id())) {
+            return false;
+        }
+        // Must be used by at least one dropped restore after callIdx
+        boolean usedInRestore = false;
+        for (int i = callIdx + 1; i < ops.size(); i++) {
             if (ops.get(i) instanceof IrOp.WriteState rw
                     && rw.value() instanceof Expr.Load ld
                     && ld.loc() instanceof StateLoc.Local rl
                     && rl.id() == saved.id()) {
-                return true;
+                usedInRestore = true;
+                break;
             }
         }
-        return false;
+        if (!usedInRestore) {
+            return false;
+        }
+        // Must NOT be read by any intervening prefix op or inside ops[callIdx]!
+        Set<Integer> usedBeforeRestore = new HashSet<>();
+        for (int i = prefixIdx + 1; i <= callIdx; i++) {
+            IrTraversal.collectUsedLocals(Region.of(ops.get(i)), usedBeforeRestore);
+        }
+        return !usedBeforeRestore.contains(saved.id());
     }
 }

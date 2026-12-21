@@ -88,13 +88,13 @@ final class CfgInstEffects {
         return switch (target) {
             case Callee.Direct d -> ea.functionEffect(d.target());
             case Callee.Tag t -> {
-                if (pack == null || pack.isTagUnresolved(t.tagId())) yield EffectSummary.OPAQUE_BARRIER;
+                if (pack == null || !pack.isTagKnown(t.tagId())) yield EffectSummary.OPAQUE_BARRIER;
                 EffectSummary acc = EffectSummary.PURE;
                 for (ResourceId tid : pack.tagTargets(t.tagId())) acc = acc.merge(ea.functionEffect(tid));
                 yield acc;
             }
             case Callee.TagMacro tm -> {
-                if (pack == null || pack.isTagUnresolved(tm.tagId())) yield EffectSummary.OPAQUE_BARRIER;
+                if (pack == null || !pack.isTagKnown(tm.tagId())) yield EffectSummary.OPAQUE_BARRIER;
                 List<ResourceId> targets = pack.tagTargets(tm.tagId());
                 EffectSummary acc = targets.isEmpty() ? EffectSummary.OPAQUE_BARRIER : EffectSummary.PURE;
                 for (ResourceId tid : targets) acc = acc.merge(ea.functionEffect(tid));
@@ -304,7 +304,7 @@ final class CfgInstEffects {
                 int callNeed = liveness == null ? ContextLivenessAnalysis.BIT_ALL : switch (ci.target()) {
                     case Callee.Direct d -> liveness.fineLiveInMask(d.target());
                     case Callee.Tag t -> {
-                        if (pack == null || pack.isTagUnresolved(t.tagId())) yield ContextLivenessAnalysis.BIT_ALL;
+                        if (pack == null || !pack.isTagKnown(t.tagId())) yield ContextLivenessAnalysis.BIT_ALL;
                         int acc = 0;
                         for (ResourceId tid : pack.tagTargets(t.tagId())) acc |= liveness.fineLiveInMask(tid);
                         yield acc;

@@ -851,6 +851,12 @@ public final class Mem2RegAndDsePass implements IrPass {
             }
             return ld;
         }
+        if (expr instanceof Expr.Query q && q.desc().equals(OpRegistry.ENTITY_LEVEL)
+                && q.args().size() == 1
+                && q.args().get(0) instanceof Expr.Load ld
+                && ld.loc().equals(StateLoc.CTX_EXECUTOR)) {
+            return expr;
+        }
         return expr.mapChildren(child -> substituteKnown(child, known, pack));
     }
 

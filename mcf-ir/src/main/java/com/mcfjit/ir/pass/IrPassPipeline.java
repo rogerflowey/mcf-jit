@@ -90,14 +90,14 @@ public final class IrPassPipeline {
         List<IrPass> list = new ArrayList<>();
         IrPass postMem2Reg = null;
 
-        if (options.tagDevirtualize()) list.add(new TagDevirtualizePass());
+        if (options.tagDevirtualize()) list.add(new TagDevirtualizePass(strictQuota));
         if (options.functionInline()) list.add(new FunctionInlinePass(strictQuota));
-        if (options.selectorCanonicalize()) list.add(new SelectorCanonicalizePass());
+        if (options.selectorCanonicalize()) list.add(new SelectorCanonicalizePass(strictQuota));
         if (options.mem2RegAndDse()) list.add(new Mem2RegAndDsePass(strictQuota));
-        if (options.conditionCostReorder()) list.add(new ConditionCostReorderPass());
-        if (options.switchFormation()) list.add(new SwitchFormationPass());
-        if (options.tailRecToLoop()) list.add(new TailRecToLoopPass());
-        if (options.forEachFusion()) list.add(new ForEachFusionPass());
+        if (options.conditionCostReorder()) list.add(new ConditionCostReorderPass(strictQuota));
+        if (options.switchFormation()) list.add(new SwitchFormationPass(strictQuota));
+        if (options.tailRecToLoop()) list.add(new TailRecToLoopPass(strictQuota));
+        if (options.forEachFusion()) list.add(new ForEachFusionPass(strictQuota));
         if (options.redundantFenceElim()) list.add(new RedundantFenceElimPass());
         // Post-fusion / post-fence-elim Mem2Reg+DSE cleans up duplicate Ctx writes & overwritten EntityFields
         // (skipped automatically in run() when TailRec/ForEachFusion/RedundantFenceElim made zero edits!)

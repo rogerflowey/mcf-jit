@@ -294,7 +294,7 @@ public final class ContextLivenessAnalysis {
                 int callNeed = switch (call.target()) {
                     case Callee.Direct d -> fnLive.getOrDefault(d.target(), BIT_ALL);
                     case Callee.Tag t -> {
-                        if (pack.isTagUnresolved(t.tagId())) {
+                        if (!pack.isTagKnown(t.tagId())) {
                             yield BIT_ALL;
                         }
                         int acc = 0;

@@ -258,21 +258,8 @@ public record CompiledPath(List<PathSegment> segments, String rawPath) {
         }
         String expanded = expandRawPathForFallback(macroArgs, paramNames, stringifier);
         if (expanded == null || expanded.isEmpty()) return null;
-        // Reject unquoted whitespace/control chars (textual token injection cannot be parsed as a pure path)
-        boolean inQuote = false;
-        char q = 0;
-        for (int i = 0; i < expanded.length(); i++) {
-            char c = expanded.charAt(i);
-            if (inQuote) {
-                if (c == '\\' && i + 1 < expanded.length()) { i++; continue; }
-                if (c == q) inQuote = false;
-            } else {
-                if (c == '"' || c == '\'') { inQuote = true; q = c; }
-                else if (c <= ' ') return null;
-            }
-        }
         try {
-            return CompiledPath.parse(expanded);
+            return CompiledPath.parseStrict(expanded);
         } catch (RuntimeException ex) {
             return null;
         }
@@ -476,6 +463,163 @@ public record CompiledPath(List<PathSegment> segments, String rawPath) {
             }
         }
         return segs.isEmpty() ? null : new CompiledPath(segs, s);
+    }
+
+    /**
+     * Strictly parses a Vanilla NBT path matching {@code NbtPathArgument.parse}: rejects unclosed quotes,
+     * trailing junk after quotes/brackets/braces, leading/trailing/consecutive dots ({@code .a}, {@code a.},
+     * {@code a..b}, {@code a.[0]}), unmatched delimiters ({@code a]b}, {@code a}b}), embedded quotes/whitespace
+     * in unquoted keys, and invalid filter/index syntax.
+     */
+    public static CompiledPath parseStrict(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            throw new IllegalArgumentException("Empty NBT path");
+        }
+        // Reject leading/trailing whitespace or control characters (textual injection guard)
+        for (int k = 0; k < raw.length(); k++) {
+            char ch = raw.charAt(k);
+            if (ch == '\n' || ch == '\r' || ch == '\0') {
+                throw new IllegalArgumentException("Illegal control char in NBT path: " + raw);
+            }
+        }
+        if (raw.charAt(0) <= ' ' || raw.charAt(raw.length() - 1) <= ' ') {
+            throw new IllegalArgumentException("Leading/trailing whitespace in NBT path: " + raw);
+        }
+        if (raw.equals("{}")) {
+            return ROOT;
+        }
+        List<PathSegment> segs = new ArrayList<>();
+        int i = 0;
+        int n = raw.length();
+        boolean expectFieldAfterDot = false;
+        boolean lastWasField = false;
+
+        while (i < n) {
+            char c = raw.charAt(i);
+            if (c == '.') {
+                if (segs.isEmpty() || expectFieldAfterDot || i + 1 >= n) {
+                    throw new IllegalArgumentException("Invalid '.' in NBT path: " + raw);
+                }
+                i++;
+                expectFieldAfterDot = true;
+                lastWasField = false;
+                continue;
+            }
+            if (c == '[') {
+                if (expectFieldAfterDot) {
+                    throw new IllegalArgumentException("Unexpected '[' after '.' in NBT path: " + raw);
+                }
+                int close = findMatching(raw, i, '[', ']');
+                String inner = raw.substring(i + 1, close).trim();
+                if (inner.isEmpty()) {
+                    segs.add(new PathSegment.AllElements());
+                } else if (inner.startsWith("{")) {
+                    NbtValue parsed = NbtValue.parseSnbt(inner);
+                    if (!(parsed instanceof NbtValue.NbtCompound cmp)) {
+                        throw new IllegalArgumentException("Expected compound filter in NBT path: " + raw);
+                    }
+                    segs.add(new PathSegment.FilteredList(cmp.entries()));
+                } else {
+                    if (!isStrictSignedInt(inner)) {
+                        throw new IllegalArgumentException("Invalid array index '" + inner + "' in NBT path: " + raw);
+                    }
+                    segs.add(new PathSegment.Index(Integer.parseInt(inner)));
+                }
+                i = close + 1;
+                lastWasField = false;
+                if (i < n && raw.charAt(i) != '.' && raw.charAt(i) != '[') {
+                    throw new IllegalArgumentException("Unexpected trailing char after ']' in NBT path: " + raw);
+                }
+            } else if (c == '{') {
+                if (expectFieldAfterDot || (!segs.isEmpty() && !lastWasField)) {
+                    throw new IllegalArgumentException("Unexpected '{' in NBT path: " + raw);
+                }
+                int close = findMatching(raw, i, '{', '}');
+                NbtValue parsed = NbtValue.parseSnbt(raw.substring(i, close + 1));
+                if (!(parsed instanceof NbtValue.NbtCompound cmp)) {
+                    throw new IllegalArgumentException("Expected compound filter in NBT path: " + raw);
+                }
+                segs.add(new PathSegment.FilteredCompound(cmp.entries()));
+                i = close + 1;
+                lastWasField = false;
+                if (i < n && raw.charAt(i) != '.' && raw.charAt(i) != '[') {
+                    throw new IllegalArgumentException("Unexpected trailing char after '}' in NBT path: " + raw);
+                }
+            } else if (c == '"' || c == '\'') {
+                if (!segs.isEmpty() && !expectFieldAfterDot) {
+                    throw new IllegalArgumentException("Missing '.' before quoted key in NBT path: " + raw);
+                }
+                char q = c;
+                i++;
+                StringBuilder sb = new StringBuilder();
+                boolean closed = false;
+                while (i < n) {
+                    char ch = raw.charAt(i);
+                    if (ch == q) {
+                        i++;
+                        closed = true;
+                        break;
+                    }
+                    if (ch == '\\') {
+                        if (i + 1 >= n) {
+                            throw new IllegalArgumentException("Dangling escape in NBT path: " + raw);
+                        }
+                        i++;
+                        sb.append(raw.charAt(i++));
+                        continue;
+                    }
+                    sb.append(ch);
+                    i++;
+                }
+                if (!closed) {
+                    throw new IllegalArgumentException("Unclosed quote in NBT path: " + raw);
+                }
+                segs.add(new PathSegment.FieldKey(sb.toString()));
+                expectFieldAfterDot = false;
+                lastWasField = true;
+                if (i < n && raw.charAt(i) != '.' && raw.charAt(i) != '[' && raw.charAt(i) != '{') {
+                    throw new IllegalArgumentException("Unexpected trailing char after quoted key in NBT path: " + raw);
+                }
+            } else {
+                if (!segs.isEmpty() && !expectFieldAfterDot) {
+                    throw new IllegalArgumentException("Missing '.' before key in NBT path: " + raw);
+                }
+                int start = i;
+                while (i < n) {
+                    char ch = raw.charAt(i);
+                    if (ch == '.' || ch == '[' || ch == '{') break;
+                    if (ch <= ' ' || ch == ']' || ch == '}' || ch == '"' || ch == '\'') {
+                        throw new IllegalArgumentException("Illegal character '" + ch + "' in NBT path: " + raw);
+                    }
+                    i++;
+                }
+                if (i == start) {
+                    throw new IllegalArgumentException("Empty key in NBT path: " + raw);
+                }
+                segs.add(new PathSegment.FieldKey(raw.substring(start, i)));
+                expectFieldAfterDot = false;
+                lastWasField = true;
+            }
+        }
+        if (expectFieldAfterDot || segs.isEmpty()) {
+            throw new IllegalArgumentException("Incomplete NBT path: " + raw);
+        }
+        return new CompiledPath(segs, raw);
+    }
+
+    private static boolean isStrictSignedInt(String s) {
+        int len = s.length();
+        if (len == 0) return false;
+        int idx = 0;
+        if (s.charAt(0) == '-') {
+            if (len == 1) return false;
+            idx = 1;
+        }
+        for (; idx < len; idx++) {
+            char c = s.charAt(idx);
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
     }
 
     public static CompiledPath parse(String raw) {

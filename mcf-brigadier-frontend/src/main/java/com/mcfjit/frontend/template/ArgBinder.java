@@ -5,7 +5,10 @@ import com.mojang.brigadier.StringReader;
 import com.mojang.brigadier.arguments.ArgumentType;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 
+import java.text.DecimalFormat;
+import java.text.DecimalFormatSymbols;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -536,7 +539,7 @@ public sealed interface ArgBinder<S> permits
                     if (requireInt && !isValidIntCoordNumber(n, d, isIntNum)) {
                         return null;
                     }
-                    vals[i] = (centerThisAxis && !a.relative() && isIntNum) ? (d + 0.5) : d;
+                    vals[i] = (centerThisAxis && !a.relative() && shouldCenterNumericAxis(n, d, isIntNum)) ? (d + 0.5) : d;
                     rels[i] = a.relative();
                     continue;
                 }
@@ -577,7 +580,7 @@ public sealed interface ArgBinder<S> permits
                     if (requireInt && !isValidIntCoordNumber(n, d, isIntNum)) {
                         return null;
                     }
-                    vals[i] = (centerThisAxis && !a.relative() && isIntNum) ? (d + 0.5) : d;
+                    vals[i] = (centerThisAxis && !a.relative() && shouldCenterNumericAxis(n, d, isIntNum)) ? (d + 0.5) : d;
                     rels[i] = a.relative();
                     continue;
                 }
@@ -671,7 +674,7 @@ public sealed interface ArgBinder<S> permits
                     if (requireInt && !isValidIntCoordNumber(n, d, isIntNum)) {
                         return null;
                     }
-                    vals[i] = (centerThisAxis && !a.relative() && isIntNum) ? (d + 0.5) : d;
+                    vals[i] = (centerThisAxis && !a.relative() && shouldCenterNumericAxis(n, d, isIntNum)) ? (d + 0.5) : d;
                     rels[i] = a.relative();
                     continue;
                 }
@@ -714,7 +717,7 @@ public sealed interface ArgBinder<S> permits
                     if (requireInt && !isValidIntCoordNumber(n, d, isIntNum)) {
                         return null;
                     }
-                    vals[i] = (centerThisAxis && !a.relative() && isIntNum) ? (d + 0.5) : d;
+                    vals[i] = (centerThisAxis && !a.relative() && shouldCenterNumericAxis(n, d, isIntNum)) ? (d + 0.5) : d;
                     rels[i] = a.relative();
                     continue;
                 }
@@ -1310,6 +1313,23 @@ public sealed interface ArgBinder<S> permits
 
     private static boolean isIntegerNumber(Number n) {
         return n instanceof Byte || n instanceof Short || n instanceof Integer || n instanceof Long;
+    }
+
+    /**
+     * Returns {@code true} iff Vanilla {@code MacroFunction.stringify} produces a decimal string with NO
+     * {@code '.'} character for {@code n} — matching {@code WorldCoordinate.parseDouble}'s {@code +0.5}
+     * block-centering rule for whole-valued {@code FloatTag}/{@code DoubleTag} macro arguments (e.g.
+     * {@code 10.0d} &rarr; {@code "10"} &rarr; {@code 10.5}).
+     */
+    private static boolean shouldCenterNumericAxis(Number n, double d, boolean isIntNum) {
+        if (isIntNum) return true;
+        double rounded = Math.rint(d);
+        if (d == rounded) return true;
+        if (Math.abs(d - rounded) >= 1e-14) return false;
+        DecimalFormat df = new DecimalFormat("#", DecimalFormatSymbols.getInstance(Locale.ROOT));
+        df.setMaximumFractionDigits(15);
+        String formatted = (n instanceof Float f) ? df.format(f.floatValue()) : df.format(d);
+        return formatted.indexOf('.') < 0;
     }
 
     private static boolean isValidIntCoordNumber(Number n, double d, boolean isIntNum) {

@@ -54,6 +54,17 @@ public sealed interface NbtValue permits
         return 0;
     }
 
+    default long asLong() {
+        if (this instanceof NbtByte b) return b.value();
+        if (this instanceof NbtShort s) return s.value();
+        if (this instanceof NbtInt i) return i.value();
+        if (this instanceof NbtLong l) return l.value();
+        if (this instanceof NbtFloat f) return (long) f.value();
+        if (this instanceof NbtDouble d) return (long) d.value();
+        if (this instanceof NbtString s) return Long.parseLong(s.value());
+        return 0L;
+    }
+
     default boolean asBoolean() {
         return asInt() != 0;
     }
@@ -202,14 +213,38 @@ public sealed interface NbtValue permits
 
     final class NbtList implements NbtValue {
         private final ArrayList<NbtValue> elements;
+        private final char typedArrayKind; // 0 = regular list, 'B' = byte array [B;], 'L' = long array [L;]
 
         public NbtList() {
             this.elements = new ArrayList<>();
+            this.typedArrayKind = 0;
         }
 
         public NbtList(List<NbtValue> elements) {
             this.elements = new ArrayList<>(elements);
+            this.typedArrayKind = 0;
         }
+
+        private NbtList(List<NbtValue> elements, char typedArrayKind) {
+            this.elements = new ArrayList<>(elements);
+            this.typedArrayKind = typedArrayKind;
+        }
+
+        public static NbtList byteArray(byte[] values) {
+            List<NbtValue> elems = new ArrayList<>(values.length);
+            for (byte b : values) elems.add(new NbtByte(b));
+            return new NbtList(elems, 'B');
+        }
+
+        public static NbtList longArray(long[] values) {
+            List<NbtValue> elems = new ArrayList<>(values.length);
+            for (long l : values) elems.add(new NbtLong(l));
+            return new NbtList(elems, 'L');
+        }
+
+        public boolean isByteArray() { return typedArrayKind == 'B'; }
+        public boolean isLongArray() { return typedArrayKind == 'L'; }
+        public char typedArrayKind() { return typedArrayKind; }
 
         public List<NbtValue> elements() {
             return Collections.unmodifiableList(elements);
@@ -233,7 +268,7 @@ public sealed interface NbtValue permits
 
         @Override
         public NbtList deepCopy() {
-            NbtList copy = new NbtList();
+            NbtList copy = new NbtList(List.of(), typedArrayKind);
             for (NbtValue v : elements) {
                 copy.elements.add(v.deepCopy());
             }
@@ -244,16 +279,21 @@ public sealed interface NbtValue permits
         public boolean equals(Object o) {
             if (this == o) return true;
             if (!(o instanceof NbtList other)) return false;
-            return Objects.equals(this.elements, other.elements);
+            return this.typedArrayKind == other.typedArrayKind
+                    && Objects.equals(this.elements, other.elements);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hashCode(elements);
+            return Objects.hash(typedArrayKind, elements);
         }
 
         @Override
         public String toString() {
+            if (typedArrayKind != 0) {
+                String inner = elements.toString();
+                return "[" + typedArrayKind + ";" + inner.substring(1);
+            }
             return elements.toString();
         }
     }
@@ -335,8 +375,10 @@ public sealed interface NbtValue permits
     }
 
     final class SnbtParser {
+        static final int MAX_DEPTH = 512;
         private final String s;
         int pos;
+        private int depth;
 
         SnbtParser(String s) {
             this.s = Objects.requireNonNull(s);
@@ -361,78 +403,118 @@ public sealed interface NbtValue permits
         }
 
         NbtCompound parseCompound() {
-            expect('{');
-            NbtCompound cmp = new NbtCompound();
-            skipWs();
-            if (!eof() && peek() == '}') {
-                pos++;
-                return cmp;
+            if (++depth > MAX_DEPTH) {
+                throw new IllegalArgumentException("SNBT nesting depth exceeds " + MAX_DEPTH);
             }
-            while (!eof()) {
+            try {
+                expect('{');
+                NbtCompound cmp = new NbtCompound();
                 skipWs();
-                String key = (peek() == '"' || peek() == '\'') ? parseQuotedString() : parseUnquotedKey();
-                skipWs();
-                expect(':');
-                NbtValue val = parseValue();
-                cmp.put(key, val);
-                skipWs();
-                if (!eof() && peek() == ',') {
+                if (!eof() && peek() == '}') {
                     pos++;
-                    skipWs();
-                    if (!eof() && peek() == '}') { pos++; break; }
-                } else {
-                    expect('}');
-                    break;
+                    return cmp;
                 }
-            }
-            return cmp;
-        }
-
-        NbtValue parseListOrArray() {
-            expect('[');
-            skipWs();
-            if (pos + 1 < s.length() && s.charAt(pos + 1) == ';' && (peek() == 'I' || peek() == 'B' || peek() == 'L')) {
-                char kind = peek();
-                pos += 2;
-                List<Integer> ints = new ArrayList<>();
-                skipWs();
-                if (!eof() && peek() == ']') { pos++; return new NbtIntArray(new int[0]); }
-                while (!eof()) {
-                    NbtValue v = parseValue();
-                    ints.add(v.asInt());
+                while (true) {
+                    skipWs();
+                    if (eof()) throw new IllegalArgumentException("Unterminated compound in SNBT: " + s);
+                    String key = (peek() == '"' || peek() == '\'') ? parseQuotedString() : parseUnquotedKey();
+                    skipWs();
+                    expect(':');
+                    NbtValue val = parseValue();
+                    cmp.put(key, val);
                     skipWs();
                     if (!eof() && peek() == ',') {
                         pos++;
+                        skipWs();
+                        if (!eof() && peek() == '}') { pos++; break; }
+                    } else {
+                        expect('}');
+                        break;
+                    }
+                }
+                return cmp;
+            } finally {
+                depth--;
+            }
+        }
+
+        NbtValue parseListOrArray() {
+            if (++depth > MAX_DEPTH) {
+                throw new IllegalArgumentException("SNBT nesting depth exceeds " + MAX_DEPTH);
+            }
+            try {
+                expect('[');
+                skipWs();
+                if (pos + 1 < s.length() && s.charAt(pos + 1) == ';' && (peek() == 'I' || peek() == 'B' || peek() == 'L')) {
+                    char kind = peek();
+                    pos += 2;
+                    skipWs();
+                    if (!eof() && peek() == ']') {
+                        pos++;
+                        return switch (kind) {
+                            case 'I' -> new NbtIntArray(new int[0]);
+                            case 'B' -> NbtList.byteArray(new byte[0]);
+                            case 'L' -> NbtList.longArray(new long[0]);
+                            default -> throw new IllegalStateException();
+                        };
+                    }
+                    List<NbtValue> rawElems = new ArrayList<>();
+                    while (true) {
+                        skipWs();
+                        if (eof()) throw new IllegalArgumentException("Unterminated typed array in SNBT: " + s);
+                        rawElems.add(parseValue());
+                        skipWs();
+                        if (!eof() && peek() == ',') {
+                            pos++;
+                            skipWs();
+                            if (!eof() && peek() == ']') { pos++; break; }
+                        } else {
+                            expect(']');
+                            break;
+                        }
+                    }
+                    return switch (kind) {
+                        case 'I' -> {
+                            int[] arr = new int[rawElems.size()];
+                            for (int i = 0; i < rawElems.size(); i++) arr[i] = rawElems.get(i).asInt();
+                            yield new NbtIntArray(arr);
+                        }
+                        case 'B' -> {
+                            byte[] arr = new byte[rawElems.size()];
+                            for (int i = 0; i < rawElems.size(); i++) arr[i] = (byte) rawElems.get(i).asLong();
+                            yield NbtList.byteArray(arr);
+                        }
+                        case 'L' -> {
+                            long[] arr = new long[rawElems.size()];
+                            for (int i = 0; i < rawElems.size(); i++) arr[i] = rawElems.get(i).asLong();
+                            yield NbtList.longArray(arr);
+                        }
+                        default -> throw new IllegalStateException();
+                    };
+                }
+                NbtList list = new NbtList();
+                if (!eof() && peek() == ']') {
+                    pos++;
+                    return list;
+                }
+                while (true) {
+                    skipWs();
+                    if (eof()) throw new IllegalArgumentException("Unterminated list in SNBT: " + s);
+                    list.add(parseValue());
+                    skipWs();
+                    if (!eof() && peek() == ',') {
+                        pos++;
+                        skipWs();
+                        if (!eof() && peek() == ']') { pos++; break; }
                     } else {
                         expect(']');
                         break;
                     }
                 }
-                if (kind == 'I') {
-                    return new NbtIntArray(ints.stream().mapToInt(Integer::intValue).toArray());
-                }
-                NbtList list = new NbtList();
-                for (int i : ints) list.add(new NbtInt(i));
                 return list;
+            } finally {
+                depth--;
             }
-            NbtList list = new NbtList();
-            if (!eof() && peek() == ']') {
-                pos++;
-                return list;
-            }
-            while (!eof()) {
-                list.add(parseValue());
-                skipWs();
-                if (!eof() && peek() == ',') {
-                    pos++;
-                    skipWs();
-                    if (!eof() && peek() == ']') { pos++; break; }
-                } else {
-                    expect(']');
-                    break;
-                }
-            }
-            return list;
         }
 
         String parseQuotedString() {

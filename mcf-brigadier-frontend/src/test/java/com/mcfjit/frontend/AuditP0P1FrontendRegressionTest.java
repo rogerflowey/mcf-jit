@@ -428,12 +428,12 @@ final class AuditP0P1FrontendRegressionTest {
 
     @Test
     void jsonPredicateLowererFixesCanSeeSkyAuthoritativeSnapshotAndSaturatingRounding() {
-        // 1. can_see_sky: false MUST guard with CHUNK_LOADED so unloaded chunks return false!
+        // 1. can_see_sky: false MUST guard with POS_LOADED_IN_BOUNDS so unloaded/out-of-bounds positions return false!
         var skyRes = JsonPredicateLowerer.DEFAULT.lower(JsonParser.parseString(
                 "{\"condition\":\"minecraft:location_check\",\"predicate\":{\"can_see_sky\":false}}"));
         assertTrue(skyRes.fullyNative());
-        assertTrue(exprContainsOp(skyRes.expr(), OpRegistry.CHUNK_LOADED),
-                "can_see_sky must be guarded by CHUNK_LOADED");
+        assertTrue(exprContainsOp(skyRes.expr(), OpRegistry.POS_LOADED_IN_BOUNDS),
+                "can_see_sky must be guarded by POS_LOADED_IN_BOUNDS");
         assertTrue(exprContainsOp(skyRes.expr(), OpRegistry.PRED_CAN_SEE_SKY));
 
         // 2. isDummyObjective honors IrPack.AUTHORITATIVE_SNAPSHOT_KEY!

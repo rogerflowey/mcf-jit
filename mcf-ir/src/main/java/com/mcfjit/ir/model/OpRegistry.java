@@ -440,11 +440,12 @@ public final class OpRegistry {
             .build());
 
     /**
-     * Explicit-level chunk-loaded check used by {@code entity_properties.predicate.location} ({@code can_see_sky})
-     * so chunk loading is queried against {@code entity.level()} instead of caller's {@code L_LEVEL} (P1-11).
+     * Explicit-level in-bounds loaded check ({@code level.isLoaded(pos)}) used by
+     * {@code entity_properties.predicate.location} ({@code can_see_sky}) so vertical build bounds
+     * and chunk presence are queried against {@code entity.level()} instead of caller's {@code L_LEVEL}.
      * {@code args = [level (LEVEL), x (DOUBLE), y (DOUBLE), z (DOUBLE)] -> BOOL}.
      */
-    public static final OpDesc LEVEL_CHUNK_LOADED = register(OpDesc.builder("query.level_chunk_loaded", "isChunkLoaded")
+    public static final OpDesc LEVEL_CHUNK_LOADED = register(OpDesc.builder("query.level_chunk_loaded", "isPosLoaded")
             .category(OpCategory.QUERY)
             .returnType(ValueType.BOOL)
             .argKinds(ArgKind.LEVEL, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE)
@@ -532,7 +533,8 @@ public final class OpRegistry {
             .returnType(ValueType.INT)
             .argKinds(ArgKind.CONST_OBJ, ArgKind.CONST_OBJ)
             .needsLevel(true).countsQuota(false).queryCost(15)
-            .effect(EffectSummary.PURE)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    false, false, false, false, true, false, true))
             .build());
 
     // ---- 6. Non-Mutating Visual/Audio, Hybrid Macro Template, and Opaque World Action ----
@@ -1292,7 +1294,7 @@ public final class OpRegistry {
             .returnType(ValueType.BOOL)
             .argKinds(ArgKind.FLOAT)
             .needsLevel(true).countsQuota(false).queryCost(3)
-            .effect(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     false, false, false, false, false, false, true))
             .build());
 
@@ -1492,8 +1494,14 @@ public final class OpRegistry {
             .returnType(ValueType.LEVEL)
             .argKinds(ArgKind.ENTITY)
             .needsLevel(true).countsQuota(false).queryCost(1)
-            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
-                    EntityEffect.readFields(-1L, EntityFieldId.ALL_POS_MASK, false), false, false, false, false))
+            .effectFn((args, pack) -> {
+                boolean isSelfOnly = args != null && args.size() == 1
+                        && args.get(0) instanceof Expr.Load ld
+                        && ld.loc().equals(StateLoc.CTX_EXECUTOR);
+                return new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                        EntityEffect.readFields(-1L, EntityFieldId.ALL_POS_MASK, !isSelfOnly),
+                        false, false, false, false);
+            })
             .build());
 
     /**
@@ -1512,15 +1520,22 @@ public final class OpRegistry {
     /**
      * Returns the Y anchor offset for local coordinates ({@code ^lx ^ly ^lz}):
      * {@code anchorBit == EYES && executor != null ? executor.getEyeHeight() : 0.0}.
+     * Reads entity dimensions/scale/pose ({@code ATTRIBUTES | PASSENGERS | ACTIVE_EFFECTS}) so it is
+     * never hoisted across {@code attribute @s minecraft:scale}, riding, or entity NBT mutations.
      * {@code args = [anchorBit (INT)] -> DOUBLE} with {@code needsExecutor = true}.
      */
     public static final OpDesc ANCHOR_EYE_OFFSET = register(OpDesc.builder("query.anchor_eye_offset", "entityEyeHeight")
-            .category(OpCategory.PURE_FUNC)
+            .category(OpCategory.QUERY)
             .returnType(ValueType.DOUBLE)
             .argKinds(ArgKind.INT)
             .needsExecutor(true).countsQuota(false).queryCost(1)
             .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
-                    EntityEffect.NONE, false, false, false, false))
+                    EntityEffect.readFields(-1L,
+                            EntityFieldId.ATTRIBUTES.bitMask()
+                                    | EntityFieldId.PASSENGERS.bitMask()
+                                    | EntityFieldId.ACTIVE_EFFECTS.bitMask(),
+                            false),
+                    false, false, false, false))
             .build());
 
     private static EffectSummary scoreHolderCheckEffect(ScoreHolder holder, String obj, IrPack pack) {

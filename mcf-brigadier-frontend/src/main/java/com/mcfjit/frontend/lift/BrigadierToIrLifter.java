@@ -787,6 +787,7 @@ public final class BrigadierToIrLifter {
 
         Expr cond;
         boolean triStateInt = false;
+        boolean blocksTriState = false;
         Expr loadedGuard = null;
 
         switch (condKind) {
@@ -904,7 +905,7 @@ public final class BrigadierToIrLifter {
                 cond = new Expr.Query(OpRegistry.BLOCKS_MATCH, List.of(
                         s[0], s[1], s[2], e[0], e[1], e[2], d[0], d[1], d[2],
                         Expr.Const.ofBool("masked".equals(scanMode))));
-                triStateInt = true;
+                blocksTriState = true;
             }
             case "data" -> {
                 if (nodes.size() != cIdx + 4) return null;
@@ -1038,6 +1039,14 @@ public final class BrigadierToIrLifter {
             }
         }
 
+        if (blocksTriState) {
+            if (negated) {
+                Expr eqMismatch = Expr.eq(cond, Expr.Const.ofInt(-1));
+                return body -> Region.of(new IrOp.If(eqMismatch, body, Region.EMPTY, true, line));
+            }
+            Expr geZero = new Expr.Binary(Expr.BinaryOp.GE, cond, Expr.Const.ofInt(0), ValueType.BOOL);
+            return body -> Region.of(new IrOp.If(body.isEmpty() ? cond : geZero, body, Region.EMPTY, true, line));
+        }
         final Expr finalCond;
         if (triStateInt) {
             finalCond = negated ? Expr.eq(cond, Expr.Const.ofInt(0)) : cond;

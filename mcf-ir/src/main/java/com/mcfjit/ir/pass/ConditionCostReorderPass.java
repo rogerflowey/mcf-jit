@@ -19,6 +19,16 @@ import java.util.Map;
  */
 public final class ConditionCostReorderPass implements IrPass {
 
+    private final boolean strictQuota;
+
+    public ConditionCostReorderPass() {
+        this(false);
+    }
+
+    public ConditionCostReorderPass(boolean strictQuota) {
+        this.strictQuota = strictQuota;
+    }
+
     @Override
     public String name() {
         return "ConditionCostReorder";
@@ -36,6 +46,9 @@ public final class ConditionCostReorderPass implements IrPass {
 
     @Override
     public IrPack runOnFunction(IrPack pack, ResourceId targetId, AnalysisManager analyses) {
+        if (strictQuota) {
+            return pack;
+        }
         if (targetId != null) {
             IrFunction fn = pack.function(targetId);
             if (fn == null || fn.kind() == FunctionKind.DYNAMIC_MACRO || !containsIf(fn.body())) {

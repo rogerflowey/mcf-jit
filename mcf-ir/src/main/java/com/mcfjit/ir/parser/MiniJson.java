@@ -11,8 +11,11 @@ import java.util.Map;
  */
 final class MiniJson {
 
+    static final int MAX_DEPTH = 512;
+
     private final String s;
     private int pos;
+    private int depth;
 
     private MiniJson(String s) {
         this.s = s;
@@ -23,6 +26,9 @@ final class MiniJson {
         MiniJson p = new MiniJson(json);
         Object val = p.parseValue();
         p.skipWs();
+        if (p.pos < p.s.length()) {
+            throw new IllegalArgumentException("Trailing JSON content at pos " + p.pos);
+        }
         return val;
     }
 
@@ -46,50 +52,67 @@ final class MiniJson {
     }
 
     private Map<String, Object> parseObject() {
-        pos++; // '{'
-        Map<String, Object> map = new LinkedHashMap<>();
-        skipWs();
-        if (pos < s.length() && s.charAt(pos) == '}') {
-            pos++;
-            return map;
+        if (++depth > MAX_DEPTH) {
+            throw new IllegalArgumentException("JSON nesting depth exceeds " + MAX_DEPTH);
         }
-        while (pos < s.length()) {
+        try {
+            pos++; // '{'
+            Map<String, Object> map = new LinkedHashMap<>();
             skipWs();
-            String key = parseString();
-            skipWs();
-            expect(':');
-            Object val = parseValue();
-            map.put(key, val);
-            skipWs();
-            if (pos < s.length() && s.charAt(pos) == ',') {
+            if (pos < s.length() && s.charAt(pos) == '}') {
                 pos++;
-            } else {
-                expect('}');
-                break;
+                return map;
             }
+            while (true) {
+                skipWs();
+                if (pos >= s.length()) throw new IllegalArgumentException("Unterminated JSON object at pos " + pos);
+                String key = parseString();
+                skipWs();
+                expect(':');
+                Object val = parseValue();
+                map.put(key, val);
+                skipWs();
+                if (pos < s.length() && s.charAt(pos) == ',') {
+                    pos++;
+                } else {
+                    expect('}');
+                    break;
+                }
+            }
+            return map;
+        } finally {
+            depth--;
         }
-        return map;
     }
 
     private List<Object> parseArray() {
-        pos++; // '['
-        List<Object> list = new ArrayList<>();
-        skipWs();
-        if (pos < s.length() && s.charAt(pos) == ']') {
-            pos++;
-            return list;
+        if (++depth > MAX_DEPTH) {
+            throw new IllegalArgumentException("JSON nesting depth exceeds " + MAX_DEPTH);
         }
-        while (pos < s.length()) {
-            list.add(parseValue());
+        try {
+            pos++; // '['
+            List<Object> list = new ArrayList<>();
             skipWs();
-            if (pos < s.length() && s.charAt(pos) == ',') {
+            if (pos < s.length() && s.charAt(pos) == ']') {
                 pos++;
-            } else {
-                expect(']');
-                break;
+                return list;
             }
+            while (true) {
+                skipWs();
+                if (pos >= s.length()) throw new IllegalArgumentException("Unterminated JSON array at pos " + pos);
+                list.add(parseValue());
+                skipWs();
+                if (pos < s.length() && s.charAt(pos) == ',') {
+                    pos++;
+                } else {
+                    expect(']');
+                    break;
+                }
+            }
+            return list;
+        } finally {
+            depth--;
         }
-        return list;
     }
 
     private String parseString() {

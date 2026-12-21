@@ -217,8 +217,16 @@ public final class VanillaReferenceInterpreter {
         world = ctx.level;
         if (op instanceof IrOp.If g) {
             if (g.countsQuota() && !consumeQuota(frame)) return;
-            int count = evalCondCount(g.cond(), world, ctx, macroArgs);
-            boolean matched = count > 0;
+            int count;
+            boolean matched;
+            if (g.cond() instanceof Expr.Query q && q.desc().equals(OpRegistry.BLOCKS_MATCH)) {
+                // P1-35 contract: >= 0 is match (including 0 for all-air masked), -1 mismatch, <= -2 error
+                count = toInt(evalExpr(g.cond(), world, ctx, macroArgs));
+                matched = count >= 0;
+            } else {
+                count = evalCondCount(g.cond(), world, ctx, macroArgs);
+                matched = count > 0;
+            }
             boolean terminal = g.thenBody().isEmpty() && g.elseBody().isEmpty();
             if (terminal) {
                 if (ctx.callback != null) {
@@ -236,7 +244,7 @@ public final class VanillaReferenceInterpreter {
         } else if (op instanceof IrOp.Switch sw) {
             if (!consumeQuota(frame)) return;
             int val = toInt(evalExpr(sw.scrutinee(), world, ctx, macroArgs));
-            Region chosen = sw.defaultBody();
+            Region chosen = null;
             int lo = 0, hi = sw.cases().size() - 1;
             while (lo <= hi) {
                 int mid = (lo + hi) >>> 1;
@@ -250,7 +258,13 @@ public final class VanillaReferenceInterpreter {
                     hi = mid - 1;
                 }
             }
-            execRegion(chosen, world, ctx, macroArgs, frame);
+            if (chosen != null) {
+                execRegion(chosen, world, ctx, macroArgs, frame);
+            } else if (!sw.defaultBody().isEmpty()) {
+                execRegion(sw.defaultBody(), world, ctx, macroArgs, frame);
+            } else if (ctx.callback != null) {
+                ctx.callback.onResult(false, 0);
+            }
         } else if (op instanceof IrOp.Loop l) {
             int iter = 0;
             while (!frame.hasReturned && frame.remainingQuota > 0) {

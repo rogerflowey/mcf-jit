@@ -644,7 +644,7 @@ public final class EffectAnalyzer {
         EffectSummary acc = switch (call.target()) {
             case Callee.Direct d -> fnMap.getOrDefault(d.target(), EffectSummary.OPAQUE_BARRIER);
             case Callee.Tag ct -> {
-                if (pack.isTagUnresolved(ct.tagId())) {
+                if (!pack.isTagKnown(ct.tagId())) {
                     yield EffectSummary.OPAQUE_BARRIER;
                 }
                 List<ResourceId> targets = pack.tagTargets(ct.tagId());
@@ -655,7 +655,7 @@ public final class EffectAnalyzer {
                 yield tagAcc;
             }
             case Callee.TagMacro tm -> {
-                if (pack.isTagUnresolved(tm.tagId())) {
+                if (!pack.isTagKnown(tm.tagId())) {
                     yield EffectSummary.OPAQUE_BARRIER;
                 }
                 List<ResourceId> targets = pack.tagTargets(tm.tagId());
@@ -730,7 +730,7 @@ public final class EffectAnalyzer {
     public static EffectSummary analyzePredicate(PredExpr pred, IrPack pack) {
         return switch (pred) {
             case PredExpr.RandomChance ignored -> new EffectSummary(
-                    0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     false, false, false, false, false, false, true);
             case PredExpr.Inverted inv -> analyzePredicate(inv.term(), pack);
             case PredExpr.AllOf a -> {

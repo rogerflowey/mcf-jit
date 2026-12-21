@@ -844,6 +844,10 @@ public final class FunctionInlinePass implements IrPass {
                     cleanSaved = mergedClean != null ? mergedClean : new HashMap<>();
                 }
                 case IrOp.Loop l -> {
+                    // Pre-invalidate any local written anywhere in the loop body BEFORE analyzing the body,
+                    // so a saved Ctx local mutated before CONTINUE cannot falsely appear clean on subsequent iterations!
+                    Set<Integer> writtenLocals = collectWrittenLocals(l.body());
+                    cleanSaved.keySet().removeAll(writtenLocals);
                     // Reject any Return inside an inner Loop (LoopControl(BREAK) would target the inner Loop!)
                     EnumSet<StateLoc.CtxSlot> escapeDirty = EnumSet.noneOf(StateLoc.CtxSlot.class);
                     RegionCtxOutcome bodyOut = checkRegionSafety(
@@ -854,18 +858,17 @@ public final class FunctionInlinePass implements IrPass {
                     if (!bodyOut.alwaysExits()) {
                         nextDirty.addAll(bodyOut.dirtyCtx());
                     }
-                    // Conservative invalidation of any local written inside the loop body
-                    Set<Integer> writtenLocals = collectWrittenLocals(l.body());
-                    cleanSaved.keySet().removeAll(writtenLocals);
                     dirty = nextDirty;
                 }
                 case IrOp.ForEachEntity f -> {
+                    // Pre-invalidate locals written inside the ForEachEntity body (including elemLocal)
+                    // BEFORE checking the body, since iterations share StateLoc.Local!
+                    cleanSaved.remove(f.elemLocal());
+                    cleanSaved.keySet().removeAll(collectWrittenLocals(f.body()));
                     // ForEachEntity automatically saves/restores ALL mutated Ctx slots on loop exit,
                     // but a Return inside ForEachEntity CANNOT be lowered to LoopControl(BREAK)!
                     checkRegionSafety(f.body(), true, 0, cleanSaved, dirty, null, acc);
                     if (acc.unsafe) return new RegionCtxOutcome(true, dirty, cleanSaved);
-                    cleanSaved.remove(f.elemLocal());
-                    cleanSaved.keySet().removeAll(collectWrittenLocals(f.body()));
                 }
                 case IrOp.CaptureResult cr -> {
                     // Return inside CaptureResult cannot cross CaptureResult as LoopControl(BREAK).

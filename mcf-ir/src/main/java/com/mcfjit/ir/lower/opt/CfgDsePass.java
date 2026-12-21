@@ -611,7 +611,8 @@ public final class CfgDsePass {
                         int pIdx = fn.promotedIndexOf(ss);
                         if (pIdx >= 0) liveProm &= ~(1L << pIdx);
                     }
-                    if (ii.desc().isFence() || eff.blocksFence(ALL_ENTITY_DIRTY)) {
+                    if (ii.desc().isFence() || eff.blocksFence(ALL_ENTITY_DIRTY)
+                            || eff.mayReturn() || mayTriggerOpaqueReturn(ii.desc())) {
                         overwrittenEntityMasks.clear();
                     }
                 } else if (inst instanceof LoweredInst.StoreCommit sc) {
@@ -1045,7 +1046,10 @@ public final class CfgDsePass {
             case LoweredInst.ExitInst ignored -> { kill.set(0, trackedScores.length); gen.clear(); }
             case LoweredInst.QuotaCheck ignored -> { kill.set(0, trackedScores.length); gen.clear(); }
             case LoweredInst.IntrinsicInst ii -> {
-                if (eff.opaqueWorldBarrier() || eff.scores().readsAnyScore() || eff.scores().writesAnyScore()) {
+                if (eff.mayReturn() || mayTriggerOpaqueReturn(ii.desc())) {
+                    kill.set(0, trackedScores.length);
+                    gen.clear();
+                } else if (eff.opaqueWorldBarrier() || eff.scores().readsAnyScore() || eff.scores().writesAnyScore()) {
                     killConflictingInSummary(eff, trackedScores, trackedKeys, kill, gen, ii.captureResult());
                 }
             }
@@ -1074,7 +1078,7 @@ public final class CfgDsePass {
     ) {
         if (eff == null) return;
         ScoreEffect se = eff.scores();
-        if (eff.opaqueWorldBarrier() || se.dummyReadAll() || se.dummyWriteAll()
+        if (eff.opaqueWorldBarrier() || eff.mayReturn() || se.dummyReadAll() || se.dummyWriteAll()
                 || se.criterionReadAll() || se.criterionWriteAll()) {
             kill.set(0, trackedScores.length);
             gen.clear();
@@ -1126,7 +1130,9 @@ public final class CfgDsePass {
             case LoweredInst.ExitInst ignored -> mustOverwritten.clear();
             case LoweredInst.QuotaCheck ignored -> mustOverwritten.clear();
             case LoweredInst.IntrinsicInst ii -> {
-                if (eff.opaqueWorldBarrier() || eff.scores().readsAnyScore() || eff.scores().writesAnyScore()) {
+                if (eff.mayReturn() || mayTriggerOpaqueReturn(ii.desc())) {
+                    mustOverwritten.clear();
+                } else if (eff.opaqueWorldBarrier() || eff.scores().readsAnyScore() || eff.scores().writesAnyScore()) {
                     removeConflictingScoresBitSet(eff, trackedScores, trackedKeys, mustOverwritten, ii.captureResult());
                 }
             }
@@ -1154,7 +1160,7 @@ public final class CfgDsePass {
     ) {
         if (mustOverwritten.isEmpty() || eff == null) return;
         ScoreEffect se = eff.scores();
-        if (eff.opaqueWorldBarrier() || se.dummyReadAll() || se.dummyWriteAll()
+        if (eff.opaqueWorldBarrier() || eff.mayReturn() || se.dummyReadAll() || se.dummyWriteAll()
                 || se.criterionReadAll() || se.criterionWriteAll()) {
             mustOverwritten.clear();
             return;
