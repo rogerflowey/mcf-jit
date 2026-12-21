@@ -899,6 +899,46 @@ class FunctionInlinePassTest {
         assertEquals(5, w.getScore("#p", "s"));
     }
 
+    // ---- Test 17: Bytecode-size budget prevents bloating a compact caller past C2 single-method threshold ----
+
+    @Test
+    void bytecodeSizeBudgetCapsCallerExpansionBelowSingleMethodOutliningCliff() {
+        // Each helper has ~14 heavy ops (well under 28/48 op cap, ~1,100-1,400 estimated bytes).
+        // A dispatcher calling 8 such helpers would stay under 256 IR ops if unconstrained by bytecode size,
+        // blowing up past 5,500 B into multi-region outlining!
+        McFunctionParser.PackSourceBuilder b = new McFunctionParser.PackSourceBuilder().dummyObjective("s");
+        StringBuilder dispatch = new StringBuilder();
+        for (int h = 0; h < 8; h++) {
+            StringBuilder helper = new StringBuilder();
+            for (int k = 0; k < 6; k++) {
+                helper.append("execute if score #flag_").append(h).append(" s matches ").append(k)
+                        .append(" run setblock ~").append(k).append(" ~ ~ minecraft:stone\n");
+            }
+            helper.append("scoreboard players add #done_").append(h).append(" s 1\n");
+            b.function("ns:heavy_" + h, helper.toString());
+            dispatch.append("execute if score #en_").append(h).append(" s matches 1.. run function ns:heavy_").append(h).append("\n");
+        }
+        b.function("ns:dispatch", dispatch.toString());
+
+        IrPack raw = b.build();
+        IrPack opt = new FunctionInlinePass().run(raw);
+        IrVerifier.assertValid(opt);
+
+        IrFunction optDispatch = opt.function(ResourceId.parse("ns:dispatch"));
+        int estBytes = FunctionInlinePass.estimateRegionBytes(optDispatch.body());
+        assertTrue(estBytes <= FunctionInlinePass.DEFAULT_MAX_CALLER_BYTES,
+                "Inlined dispatcher estimated bytecode size must stay <= DEFAULT_MAX_CALLER_BYTES ("
+                        + FunctionInlinePass.DEFAULT_MAX_CALLER_BYTES + "), got: " + estBytes);
+        assertTrue(countOps(optDispatch.body(), IrOp.Call.class) > 0,
+                "Bytecode budget must stop inlining before all 8 heavy helpers bloat the dispatcher");
+        assertDifferentialParity(raw, opt, ResourceId.parse("ns:dispatch"), w -> {
+            w.setScore("#en_0", "s", 1);
+            w.setScore("#en_7", "s", 1);
+            w.setScore("#flag_0", "s", 2);
+            w.setScore("#flag_7", "s", 4);
+        });
+    }
+
     // ---- Helpers ----
 
     @FunctionalInterface

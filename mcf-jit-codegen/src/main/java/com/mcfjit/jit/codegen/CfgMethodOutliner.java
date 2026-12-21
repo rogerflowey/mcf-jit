@@ -1893,15 +1893,15 @@ final class CfgMethodOutliner {
         if (inst instanceof LoweredInst.IntrinsicInst ii) {
             int argBytes = 0;
             for (Expr a : ii.args()) argBytes += estimateExprBytes(a);
-            return 48 + argBytes;
+            return 64 + argBytes;
         }
-        if (inst instanceof LoweredInst.StoreCommit) return 36;
-        if (inst instanceof LoweredInst.CondBranch cb) return 30 + estimateExprBytes(cb.cond());
+        if (inst instanceof LoweredInst.StoreCommit) return 42;
+        if (inst instanceof LoweredInst.CondBranch cb) return 32 + estimateExprBytes(cb.cond());
         if (inst instanceof LoweredInst.SwitchInst sw) return 32 + sw.keys().length * 10 + estimateExprBytes(sw.scrutinee());
-        if (inst instanceof LoweredInst.ForkLoopBegin) return 70;
-        if (inst instanceof LoweredInst.ForkLoopNext) return 56;
-        if (inst instanceof LoweredInst.CallInst ci) return 60 + ci.args().size() * 24;
-        if (inst instanceof LoweredInst.ReturnInst ri) return 32 + estimateExprBytes(ri.value());
+        if (inst instanceof LoweredInst.ForkLoopBegin) return 76;
+        if (inst instanceof LoweredInst.ForkLoopNext) return 58;
+        if (inst instanceof LoweredInst.CallInst ci) return 84 + ci.args().size() * 24;
+        if (inst instanceof LoweredInst.ReturnInst ri) return 34 + estimateExprBytes(ri.value());
         return 16;
     }
 

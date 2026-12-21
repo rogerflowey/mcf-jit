@@ -1498,10 +1498,12 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             oldGenId = oldGen.generationId();
             oldSp = oldGen.switchPoint();
             SwitchPoint.invalidateAll(new SwitchPoint[]{oldSp});
-            assumptionInvalidationCount.incrementAndGet();
-            compiledCount.set(0);
+            int prevCompiled = compiledCount.getAndSet(0);
 
-            resetSlotsUnderLock(oldGen.provider(), newSp, false);
+            int invalidatedCompiledSlots = resetSlotsUnderLock(oldGen.provider(), newSp, false);
+            if (prevCompiled > 0 || invalidatedCompiledSlots > 0) {
+                assumptionInvalidationCount.incrementAndGet();
+            }
             objectiveChangeStamp.clear();
             this.activeGeneration = new CompilationGeneration<>(
                     newGenId, newSp, oldGen.provider(), oldGen.fallbackInvoker());
@@ -1510,13 +1512,17 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         listener.onAssumptionInvalidated(oldGenId, newGenId, effectiveReason);
     }
 
-    private void resetSlotsUnderLock(LazyFunctionProvider provider, SwitchPoint newSp, boolean pruneMissing) {
+    private int resetSlotsUnderLock(LazyFunctionProvider provider, SwitchPoint newSp, boolean pruneMissing) {
         List<MutableCallSite> toSync = new ArrayList<>();
+        int invalidatedCompiled = 0;
 
         var plainIt = plainSlots.entrySet().iterator();
         while (plainIt.hasNext()) {
             var e = plainIt.next();
             FunctionSlot slot = e.getValue();
+            if (slot.compiledState != null) {
+                invalidatedCompiled++;
+            }
             slot.activeCompileToken = compileTokenSeq.incrementAndGet();
             slot.compiledState = null;
             slot.failedGeneration = -1L;
@@ -1537,6 +1543,9 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         while (macroIt.hasNext()) {
             var e = macroIt.next();
             FunctionSlot slot = e.getValue();
+            if (slot.compiledState != null) {
+                invalidatedCompiled++;
+            }
             slot.activeCompileToken = compileTokenSeq.incrementAndGet();
             slot.compiledState = null;
             slot.failedGeneration = -1L;
@@ -1569,6 +1578,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         if (!toSync.isEmpty()) {
             MutableCallSite.syncAll(toSync.toArray(new MutableCallSite[0]));
         }
+        return invalidatedCompiled;
     }
 
     // ---- Compiler Executor & Queue Draining ----

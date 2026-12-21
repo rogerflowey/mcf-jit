@@ -339,6 +339,105 @@ class NbtAndPredicatePerfC45Test {
     }
 
     @Test
+    void simplePathInPlaceWritesPreserveSiblingIdentityAndRollbackOnFailedDeepPaths() {
+        InMemoryCommandStorage storage = alloc(InMemoryCommandStorage.class);
+        storage.data = new HashMap<>();
+        MinecraftServer srv = newStubServer(storage);
+        StubLevel level = newStubLevel(srv, Level.OVERWORLD);
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+
+        ResourceId sid = ResourceId.parse("c45:inplace");
+        Identifier mcSid = mgr.caches().toMcId(sid);
+        CompoundTag liveRoot = new CompoundTag();
+        CompoundTag sibling = new CompoundTag();
+        sibling.putString("payload", "do_not_copy");
+        liveRoot.put("sibling", sibling);
+        liveRoot.putInt("scalar", 5);
+        ListTag multiSrc = new ListTag();
+        multiSrc.add(IntTag.valueOf(1));
+        multiSrc.add(IntTag.valueOf(2));
+        liveRoot.put("src_list", multiSrc);
+        storage.set(mcSid, liveRoot);
+
+        JitExecState st = new JitExecState();
+        st.reset(100, 100, false);
+
+        // 1. Simple-path SET, MERGE, APPEND, REMOVE, and commitStoreSink MUST mutate in-place
+        // without copying unrelated sibling CompoundTag entries (pointer identity preserved!)
+        NbtRuntimeOps.storageAccess(st, level, null, 0, 0, 0,
+                sid, CompiledPath.parse("hot.a.b"), StorageOpKind.SET.ordinal(),
+                new NbtValueExpr.Literal(new NbtValue.NbtInt(11)), 0.0, null, List.of());
+        assertTrue(st.lastSuccess);
+        assertSame(liveRoot, storage.get(mcSid));
+        assertSame(sibling, storage.get(mcSid).get("sibling"), "Simple-path SET must not copy sibling");
+
+        NbtRuntimeOps.storageAccess(st, level, null, 0, 0, 0,
+                sid, CompiledPath.parse("hot.a"), StorageOpKind.MERGE.ordinal(),
+                new NbtValueExpr.Literal(new NbtValue.NbtCompound(Map.of("c", new NbtValue.NbtInt(22)))),
+                0.0, null, List.of());
+        assertTrue(st.lastSuccess);
+        assertSame(sibling, storage.get(mcSid).get("sibling"), "Simple-path MERGE must not copy sibling");
+
+        NbtRuntimeOps.storageAccess(st, level, null, 0, 0, 0,
+                sid, CompiledPath.parse("hot.items"), StorageOpKind.APPEND.ordinal(),
+                new NbtValueExpr.Literal(new NbtValue.NbtInt(33)), 0.0, null, List.of());
+        assertTrue(st.lastSuccess);
+        assertSame(sibling, storage.get(mcSid).get("sibling"), "Simple-path APPEND must not copy sibling");
+
+        NbtRuntimeOps.commitStoreSink(level, null, 0, 0, 0,
+                new StateLoc.Storage(sid, CompiledPath.parse("hot.stored")),
+                NumericType.INT, 1.0, 44);
+        assertEquals(IntTag.valueOf(44), ((CompoundTag) liveRoot.get("hot")).get("stored"));
+        assertSame(sibling, storage.get(mcSid).get("sibling"), "commitStoreSink must not copy sibling");
+
+        NbtRuntimeOps.storageAccess(st, level, null, 0, 0, 0,
+                sid, CompiledPath.parse("hot.stored"), StorageOpKind.REMOVE.ordinal(),
+                null, 0.0, null, List.of());
+        assertTrue(st.lastSuccess);
+        assertSame(sibling, storage.get(mcSid).get("sibling"), "Simple-path REMOVE must not copy sibling");
+
+        // 2. Failing multi-segment writes through missing intermediate keys MUST leave liveRoot 100% untouched!
+        CompoundTag snapshotBeforeFailures = liveRoot.copy();
+
+        NbtRuntimeOps.storageAccess(st, level, null, 0, 0, 0,
+                sid, CompiledPath.parse("a.b.c[5]"), StorageOpKind.SET.ordinal(),
+                new NbtValueExpr.Literal(new NbtValue.NbtInt(1)), 0.0, null, List.of());
+        assertFalse(st.lastSuccess);
+        assertFalse(liveRoot.contains("a"));
+
+        NbtRuntimeOps.storageAccess(st, level, null, 0, 0, 0,
+                sid, CompiledPath.parse("a.b.x"), StorageOpKind.INSERT.ordinal(),
+                new NbtValueExpr.Literal(new NbtValue.NbtInt(1)), 2.0, null, List.of());
+        assertFalse(st.lastSuccess);
+        assertFalse(liveRoot.contains("a"));
+
+        assertFalse(NbtRuntimeOps.modifyMcTagPathAll(level, liveRoot, CompiledPath.parse("a.b.x"),
+                StorageOpKind.INSERT, List.of(IntTag.valueOf(1), IntTag.valueOf(2)), 2, true));
+        assertFalse(liveRoot.contains("a"));
+
+        NbtRuntimeOps.storageAccess(st, level, null, 0, 0, 0,
+                sid, CompiledPath.parse("a.b.c"), StorageOpKind.MERGE.ordinal(),
+                new NbtValueExpr.Literal(new NbtValue.NbtInt(7)), 0.0, null, List.of());
+        assertFalse(st.lastSuccess);
+        NbtRuntimeOps.storageAccess(st, level, null, 0, 0, 0,
+                sid, CompiledPath.parse("a.b.c"), StorageOpKind.MERGE.ordinal(),
+                new NbtValueExpr.Literal(new NbtValue.NbtCompound(Map.of())), 0.0, null, List.of());
+        assertFalse(st.lastSuccess);
+
+        NbtRuntimeOps.storageAccess(st, level, null, 0, 0, 0,
+                sid, CompiledPath.parse("scalar.sub.leaf"), StorageOpKind.SET.ordinal(),
+                new NbtValueExpr.Literal(new NbtValue.NbtInt(9)), 0.0, null, List.of());
+        assertFalse(st.lastSuccess);
+        NbtRuntimeOps.commitStoreSink(level, null, 0, 0, 0,
+                new StateLoc.Storage(sid, CompiledPath.parse("a.b.c[5]")),
+                NumericType.INT, 1.0, 99);
+
+        assertEquals(snapshotBeforeFailures, liveRoot,
+                "All failing multi-segment writes MUST leave liveRoot 100% unmodified");
+        assertSame(sibling, liveRoot.get("sibling"));
+    }
+
+    @Test
     void stringifyMacroArgFastPathMatchesDecimalFormatBitForBit() {
         DecimalFormat df = new DecimalFormat("#", DecimalFormatSymbols.getInstance(Locale.ROOT));
         df.setMaximumFractionDigits(15);

@@ -1126,6 +1126,40 @@ public class TieredCallSiteRuntimeTest {
     }
 
     @Test
+    void invalidateAssumptionWithZeroCompiledFunctionsInvalidatesSwitchPointWithoutBumpingDeopts() {
+        IrPack pack = new McFunctionParser.PackSourceBuilder()
+                .dummyObjective("s")
+                .function("demo:fn", "scoreboard players set #x s 1\n")
+                .build();
+        RuntimeConfig cfg = RuntimeConfig.builder(RuntimeAbiSpec.forMock())
+                .tier1Threshold(10)
+                .build();
+        try (TieredCallSiteRuntime<MockWorld, MockEntity> rt = new TieredCallSiteRuntime<>(
+                cfg, LazyFunctionProvider.fromStaticPack(pack),
+                (id, isMacro, st, l, e, x, y, z, yaw, p, fl, ma) -> {})) {
+            assertEquals(0, rt.compiledCount());
+            SwitchPoint sp0 = rt.currentSwitchPoint();
+            long gen0 = rt.reloadGeneration();
+
+            // Startup scoreboard load before any function compiles: MUST still invalidate SwitchPoint & advance gen,
+            // while keeping deopts == 0!
+            rt.invalidateAssumption("scoreboard_loaded");
+            assertTrue(sp0.hasBeenInvalidated(), "SwitchPoint must still be invalidated on assumption reset");
+            assertTrue(rt.reloadGeneration() > gen0, "Generation must advance on assumption reset");
+            assertEquals(0, rt.assumptionInvalidationCount(),
+                    "invalidateAssumption with 0 compiled functions MUST NOT inflate deopts counter");
+
+            // Once a function IS compiled, invalidateAssumption MUST increment deopts to 1!
+            rt.compileNow(ResourceId.parse("demo:fn"), false);
+            assertEquals(1, rt.compiledCount());
+            rt.invalidateAssumption("scoreboard_objective_changed");
+            assertEquals(0, rt.compiledCount());
+            assertEquals(1, rt.assumptionInvalidationCount(),
+                    "invalidateAssumption with compiled functions MUST increment deopts counter");
+        }
+    }
+
+    @Test
     void requestAsyncCompileSubmitsNonBlockingBackgroundCompilation() throws Exception {
         IrPack pack = new McFunctionParser.PackSourceBuilder()
                 .dummyObjective("s")
