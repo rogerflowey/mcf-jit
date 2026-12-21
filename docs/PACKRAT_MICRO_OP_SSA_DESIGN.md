@@ -191,9 +191,9 @@ To maximize throughput without creating merge conflicts between parallel writers
 
 ---
 
-## 5. Implementation Status & Commit Log
+## 5. Implementation Status, Consolidation & Final Verification
 
-All 6 phases (Phases 0–5) are **COMPLETE** on branch `exp/incremental-packrat` with strict MC 1.21.x ↔ MC 26.x parity, zero `net.minecraft.*` imports in core modules (`:mcf-ir`, `:mcf-brigadier-frontend`, `:mcf-jit-codegen`, `:mcf-jit-runtime`), and zero new `IrOp` variants (all semantics expressed inside the existing 10 fixed `IrOp`s + `OpRegistry`).
+All phases (Phases 0–5), 3-way deep audit consolidation/hardening (`645c19c`), and real-pack final performance polish (`0b95881`) are **COMPLETE** on branch `exp/incremental-packrat` with strict MC 1.21.x ↔ MC 26.x parity, **0 `net.minecraft.*` imports** across all 4 core modules (`:mcf-ir`, `:mcf-brigadier-frontend`, `:mcf-jit-codegen`, `:mcf-jit-runtime`), and **10 fixed `IrOp`s**.
 
 ### Phase Commit Log (`backup/packrat-r4..HEAD`)
 
@@ -201,39 +201,63 @@ All 6 phases (Phases 0–5) are **COMPLETE** on branch `exp/incremental-packrat`
 |---|---|---|
 | **Design Doc** | `bb962ab` | Added `docs/PACKRAT_MICRO_OP_SSA_DESIGN.md` architecture & phased roadmap |
 | **Phase 0: Base Convergence** | `0c9ffb3` | Converged `exp/incremental-packrat` onto `main` (`v0.4.0-alpha.5` @ `626ce64`), absorbing Phase-C perf (`c1`/`c23`/`c45`), `datapack-turbo`, `mcf-jit-runtime`, and Wave 2/3 P0/P1 fixes across MC 1.21.x & 26.x |
-| **Phase 1: Infrastructure** | `c2681b2` | Added `OpDesc.ArgKind.OBJECT`, eliminated whole-function `requiresBoxedMacroArgsArray` boxing cliff via site-local boxing, added mutable-tag copy guard on `LocalHoleCache`, wired `ParameterizedChainBlueprint` onto Phase-C CSS/direct-leaf bypass, moved `EarlierUsableArgGuard`/`DynamicIgnoredNodeGuard` to `LocalSpanSpec`, and added `LiftedArg` |
-| **Phase 2: Domain 1** | `6e5e1d0` | Added 17 Scoreboard/Function/Scalar/Dimension SSA micro-ops, refactored composable `ScalarPackratGrammars` (`resourceId`, `scoreRange`, `doubleRange`, `swizzle`), bound `FunctionArgument`/`DimensionArgument`/`ResourceArgument`/`ResourceOrTagArgument`/`RangeArgument.Floats`, and lifted dynamic scoreboard, function & inline macro arguments |
-| **Phase 3: Domain 2** | `f02e938` | Added 15 NBT & dynamic `NbtPath` SSA micro-ops, implemented `NbtPathPackratGrammar` + Mojang `NbtPath` `Node[]` splicing, and completed `SnbtPackratGrammar` (dynamic compound keys, `[I;]/[B;]/[L;]` typed arrays, quoted-string interpolation) |
-| **Phase 4: Domain 3** | `82a1935` | Added 11 plain-`Entity` SSA & dynamic selector micro-ops, implemented hybrid `EntitySelectorPackratGrammar` + `OpaqueSelectorOptionRule` delegating cold/modded options to `EntitySelectorOptions`, wired `StaticSelectorHints`, `EntityIndex` dynamic bucket intersection, and sound IR Filter Pushdown |
-| **Phase 5: Productionization** | *(this commit)* | Added `BoundedReadCache.snapshotValues()`, `ServerJitManager.Tier4TelemetrySnapshot` / `formatTier4StatsSummary()` / `packratTier4Deopts()` & `/mcfjit stats` Tier-4 telemetry line across `:fabric` & `mc26/:fabric`; fixed MC `1.21.8` Stonecutter `EntitySelectorParser.allowSelectors(src)` parity in `McPackratArgumentBindings`; verified 7-version Stonecutter compilation & targeted integration tests |
+| **Phase 1: Infrastructure** | `c2681b2` | Added `OpDesc.ArgKind.OBJECT`, eliminated whole-function `requiresBoxedMacroArgsArray` boxing cliff via lazy `$boxMacroArgs`, added mutable-tag copy guard on `LocalHoleCache`, wired `ParameterizedChainBlueprint` onto Phase-C CSS/direct-leaf bypass, moved `EarlierUsableArgGuard`/`DynamicIgnoredNodeGuard` to `LocalSpanSpec`, and added `LiftedArg` |
+| **Phase 2: Domain 1** | `6e5e1d0` | Added Scoreboard/Function/Scalar/Dimension SSA micro-ops, refactored composable `ScalarPackratGrammars`, bound `FunctionArgument`/`DimensionArgument`/`ResourceArgument`/`ResourceOrTagArgument`/`RangeArgument.Floats`, and lifted dynamic scoreboard, function & inline macro arguments |
+| **Phase 3: Domain 2** | `f02e938` | Added NBT & `NbtPathPackratGrammar` SSA micro-ops and SNBT dialect completion |
+| **Phase 4: Domain 3** | `82a1935` | Explored hybrid `EntitySelectorPackratGrammar` & IR Filter Pushdown *(subsequently rolled back cleanly in `645c19c` after audit + real-pack A/B)* |
+| **Phase 5: Parity & Telemetry** | `b2b48a4` | Added `BoundedReadCache.snapshotValues()`, `ServerJitManager.Tier4TelemetrySnapshot` / `/mcfjit stats` Tier-4 telemetry across `:fabric` & `mc26/:fabric`, and MC `1.21.8` `allowSelectors(src)` parity |
+| **Frontend Test Sync** | `085b4a0` | Updated 3 pre-Phase-4 frontend test expectations |
+| **Tier-4 CSE Fix** | `f86117e` | Enabled Layer-2 CFG GVN/CSE (`new SemanticToCfgLowerer(true, true, true)`) in Tier-4 compilation across `:fabric` & `mc26/:fabric` |
+| **Live Microbench** | `9c5ff39` | Added `PackratMicroOpSsaBenchmarkTest` (W1–W6 live MC 1.21.11 microbenchmarks: 15×–76× vs Vanilla) |
+| **Hardening & Subtraction** | `645c19c` | **Net `-6,336` lines**: rolled back brittle `EntitySelectorPackratGrammar` / IR Filter Pushdown / `NbtPathSplicer` private reflection / dynamic `execute store` / NBT write over-reaches; added bimodal direct fallback (`!needsDiscovery` drops Tier-2 Packrat & releases `MemoTable`); fixed all 10 P0/P1 audit findings (`C1`–`C8`) and wired whole-function Tier-4 onto ALL JIT→JIT calls + single-parse zero-throwaway warmup (`B1`–`B4`) |
+| **Real-Pack Perf Polish** | `0b95881` | Eliminated per-call `new CommandSourceStack` via `CachedFnComp` + `JitExecState` perm cache + `FunctionSlot` cached Tier-4 handle; completed `safeCachedArgValue` immutable allowlist (`BlockPredicateArgument.Result` etc.); lifted dynamic `if/unless block` via `PARSED_VALUE`, `execute as/at $(uuid)` & AJ bone `RESOLVE_ENTITY_NAME`, static-affix `RESOURCE_PATH`/`QUOTED_NBT_PATH_KEY` direct unbox (`...frames/$(frame)`, `"$(id)"`, `"k_$(idx)"`) |
 
-### Implemented Micro-Op Inventory (`OpRegistry`: 43 new SSA micro-ops, 135 total ops)
+### Final Hardened Micro-Op Inventory (`OpRegistry`: 116 total = 92 base + 24 Packrat SSA micro-ops)
 
 - **Domain 1 — Scoreboard, Function, Scalar/Range/ResourceId & Dimension (17 ops)**:
-  `score.resolve_objective`, `score.resolve_holder`, `score.get_dyn`, `score.mutate_dyn`, `score.op_dyn`, `query.score_matches_dyn`, `query.score_compare_dyn`, `score.store_dyn`, `range.make_int`, `range.make_double`, `id.compose`, `fn.resolve`, `fn.invoke_resolved`, `query.call_function_dyn`, `entity.tag_modify_dyn`, `query.resolve_level_dyn`, `query.level_matches_dim_dyn`
-- **Domain 2 — NBT Navigation, Mutation & Dynamic `NbtPath` (15 ops)**:
-  `nbt.storage_root`, `nbt.entity_root`, `nbt.block_root`, `nbt.get_key`, `nbt.get_index`, `nbt.tag_to_scaled_int`, `nbt.tag_exists`, `nbt.storage_put_key`, `nbt.storage_remove_key`, `nbt.apply_path_read`, `nbt.apply_path_exists`, `nbt.apply_path_modify`, `nbt.store_dyn`, `nbt.path_push`, `nbt.build_path_dyn`
-- **Domain 3 — Plain-Entity SSA & Dynamic Selectors (11 ops)**:
-  `entity.resolve_dyn`, `entity.teleport_local`, `entity.rotate_local`, `entity.tag_local`, `entity.has_tag_local`, `entity.in_distance_local`, `entity.matches_name_local`, `selector.with_clause`, `selector.select_dyn`, `selector.has_any_dyn`, `selector.count_dyn`
+  `score.resolve_objective`, `score.resolve_holder`, `score.get_dyn`, `score.mutate_dyn`, `score.op_dyn`, `query.score_matches_dyn`, `query.score_compare_dyn`, `range.make_int`, `range.make_double`, `id.compose`, `fn.resolve`, `fn.invoke_resolved`, `fn.invoke_resolved_with_data`, `query.call_function_dyn`, `entity.tag_modify_dyn`, `query.resolve_level_dyn`, `query.level_matches_dim_dyn`
+- **Domain 2 — Read-Only NBT Navigation & Cross-Line Prefix CSE (6 ops)**:
+  `nbt.storage_root`, `nbt.entity_root`, `nbt.get_key`, `nbt.get_index`, `nbt.tag_to_scaled_int`, `nbt.tag_exists`
+- **Domain 3 — Unboxed Single-Entity Lookup (1 op)**:
+  `entity.resolve_name`
 
-### Implemented Packrat Grammar Inventory (`com.mcfjit.frontend.packrat.grammar`)
+*(Deliberate non-goals removed in `645c19c`: `EntitySelectorPackratGrammar`, IR Filter Pushdown, `NbtPathSplicer` private reflection, dynamic `execute store`, dynamic NBT write/complex ops, dynamic SNBT compound keys, and loose typed arrays.)*
+
+### Final Packrat Grammar Inventory (`com.mcfjit.frontend.packrat.grammar`)
 
 1. `CoordsPackratGrammar` — `Vec3`, `BlockPos`, `Vec2`, `Rotation`
 2. `ScalarPackratGrammars` — composable `resourceId`, `scoreRange`, `doubleRange`, `swizzle`, typed scalar atoms
-3. `SnbtPackratGrammar` — compounds (including dynamic keys), lists, typed arrays (`[I;]/[B;]/[L;]`), quoted-string interpolation
-4. `NbtPathPackratGrammar` — root/key/index/`[]`/`{filter}` segments reusing `SnbtPackratGrammar` + `Node[]` splicing
-5. `EntitySelectorPackratGrammar` — hybrid `@p/@r/@a/@e/@s/@n` shell + 8 hot options + `OpaqueSelectorOptionRule` delegating cold/modded options to `EntitySelectorOptions`
-6. `GrammarSupport` — shared zero-alloc Packrat parsing primitives
+3. `SnbtPackratGrammar` — version-aware dialect (`LEGACY_1_21_1` vs `SNBT_2`), compounds, lists, typed arrays, quoted-string interpolation
+4. `NbtPathPackratGrammar` — Brigadier-strict read-only & single-key dynamic `NbtPath` navigation reusing `SnbtPackratGrammar`
+5. `GrammarSupport` — shared zero-alloc Packrat parsing primitives
 
-### 7-Version Stonecutter & Targeted Verification Matrix
+### Final 7-Version Full Test Suite (`0b95881`)
 
-| Target | Toolchain | `compileJava` | `compileTestJava` | `PackratTier4FabricIntegrationTest` |
-|---|---|---|---|---|
-| Core (`:mcf-ir`, `:mcf-brigadier-frontend`, `:mcf-jit-codegen`, `:mcf-jit-runtime`, `:datapack-turbo-common`) | JDK 21 | PASS | — | Zero `net.minecraft.*` imports verified |
-| `:fabric:1.21.1` | JDK 21 | PASS | PASS | — |
-| `:fabric:1.21.4` | JDK 21 | PASS | PASS | — |
-| `:fabric:1.21.8` | JDK 21 | PASS | PASS | Fixed `EntitySelectorParser.allowSelectors(src)` |
-| `:fabric:1.21.11` | JDK 21 | PASS | PASS | **8/8 PASSED** (incl. ABI reflection & Phase 5 telemetry) |
-| `mc26/:fabric:26.1.2` | JDK 25 | PASS | PASS | — |
-| `mc26/:fabric:26.3` | JDK 25 | PASS | PASS | — |
-| `mc26/:fabric:26.4.1` | JDK 25 | PASS | PASS | **7/7 PASSED** (incl. ABI reflection & Phase 5 telemetry) |
+| Target | Toolchain | Full Test Result |
+|---|---|---|
+| Core (`:mcf-ir`, `:mcf-brigadier-frontend`, `:mcf-jit-codegen`, `:mcf-jit-runtime`, `:datapack-turbo-common`) + `:datapack-turbo:chiseledTest` + `:fabric:chiseledTest` (`1.21.1`, `1.21.4`, `1.21.8`, `1.21.11`) | JDK 21 | **1,235 / 1,235 PASS** (0 fail, 0 skip; 0 `net.minecraft.*` in core 4 modules) |
+| `mc26/` `:datapack-turbo:chiseledTest` + `:fabric:chiseledTest` (`26.1.2`, `26.3`, `26.4.1`) | JDK 25 | **593 / 593 PASS** (0 fail, 0 skip) |
+| **Total 7-Version Matrix** | JDK 21 + 25 | **1,828 / 1,828 PASS** |
+
+### Final 9 Real-Pack Paired A/B Benchmark (MC `1.21.11`, Sequential, 0% Contention)
+
+- **Correctness**: **9 / 9 packs 100% Bit-Exact parity** vs both Vanilla & `main` (`626ce64`), **0 runtime errors**, **0 `mcf-jit` WARN/ERROR**.
+- **Steady-State Speedup vs Vanilla (9-pack geomean)**: **8.59×**.
+
+| Pack | Vanilla (mspt) | `main` (`626ce64`) med / last | Pre (`9c5ff39`) med | Mid (`645c19c`) med | **Final (`0b95881`) med / last** | Final vs `main` (last) | Parity & Errs |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| `stellarity_aj` | 11.13 | 0.33 / 0.30 | 0.80 | 0.76 | **0.48 / 0.41** (27.1× vs Van) | +0.11 mspt | 100% / 0 |
+| `bookshelf_suite` | 6.49 | 1.03 / 0.88 | 1.27 | 1.64 | **1.24 / 1.22** (5.3× vs Van) | +0.34 mspt | 100% / 0 |
+| `mcfjit_microbench` | 9.15 | 0.88 / 0.88 | 0.79 | 0.88 | **0.75 / 0.73** (12.5× vs Van) | **-17.0%** | 100% / 0 |
+| `guns_plus_plus` | 10.28 | 0.79 / 0.78 | 0.89 | 0.84 | **0.77 / 0.74** (13.9× vs Van) | **-5.1%** | 100% / 0 |
+| `pool_nn` | 9.96 | 0.41 / 0.37 | 0.43 | 0.42 | **0.47 / 0.39** (25.5× vs Van) | +0.02 mspt | 100% / 0 |
+| `shingeki_titans` | 4.78 | 0.85 / 0.71 | 1.99 | 1.03 | **1.14 / 0.93** (5.1× vs Van) | +0.22 mspt | 100% / 0 |
+| `dungeons_taverns` | 3.11 | 0.47 / 0.39 | 0.51 | 0.45 | **0.49 / 0.38** (8.2× vs Van) | **-2.6%** | 100% / 0 |
+| `more_mobs` | 3.78 | 2.28 / 2.18 | 2.14 | 2.12 | **2.21 / 2.06** (1.8× vs Van) | **-5.5%** | 100% / 0 |
+| `animated_doors` | 2.66 | 2.57 / 0.57 | 3.05 | 3.53 | **2.62 / 0.52** (5.1× vs Van) | **-8.8%** | 100% / 0 |
+
+### Stage 1b / Post-Merge Follow-ups (Tracked)
+1. **Async off-thread Tier-4 HiddenClass compilation** + Phase-1 cross-line hole dedup (eliminates `stellarity_aj` / `shingeki_titans` warmup spike).
+2. **Preserve real `fnId` / `TailRecToLoopPass` on recursive Tier-4 macros** (recovers the +0.34 mspt tail-recursion gap on `bookshelf_suite` `bs.raycast:recurse/1/next`).
+3. **SNBT pure structural splitter + `SnbtHostOps<Tag>` leaf freezing** (delegates all static SNBT leaves to Mojang's `TagParser`/`SnbtGrammar` once at compile time for zero future MC dialect drift).
+4. **`OpDesc.Builder` `QUERY` fail-closed default effect** & retiring legacy `3e80dbf` `macroArgs[]` remnants.
