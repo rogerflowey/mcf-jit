@@ -3,6 +3,11 @@ package com.mcfjit.fabric12111;
 import com.mcfjit.fabric12111.mixin.AccessorCommands;
 import com.mcfjit.fabric12111.mixin.AccessorExecutionContext;
 import com.mcfjit.frontend.VanillaCommandPayload;
+import com.mcfjit.frontend.lift.BrigadierToIrLifter;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
+import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
+import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
+import com.mcfjit.frontend.packrat.macro.ExecutionTier;
 import com.mcfjit.frontend.template.PolymorphicMacroCache;
 import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.frontend.template.TemplateCommandParser;
@@ -1550,6 +1555,11 @@ public final class CommandDispatchRuntimeOps {
                         executeMacroPayload(state, execLevel, hit);
                         return;
                     }
+                    if (slot.kind() != MacroTemplateSlot.TemplateKind.FUNCTION_CALL
+                            && slot.kind() != MacroTemplateSlot.TemplateKind.DATA_GET_ENTITY
+                            && tryExecutePolymorphicMacro(state, execLevel, slot.rawTemplate(), macroArgs, fnParams)) {
+                        return;
+                    }
                     String expanded = slot.expand(macroArgs, NbtRuntimeOps::stringifyMacroArg);
                     Object payload = resolveMacroPayload(state, execLevel, slot.kind(), expanded);
                     if (payload != null) {
@@ -1570,6 +1580,11 @@ public final class CommandDispatchRuntimeOps {
                     Object hit = cache.lookup2(a0, a1, curPerm);
                     if (hit != null) {
                         executeMacroPayload(state, execLevel, hit);
+                        return;
+                    }
+                    if (slot.kind() != MacroTemplateSlot.TemplateKind.FUNCTION_CALL
+                            && slot.kind() != MacroTemplateSlot.TemplateKind.DATA_GET_ENTITY
+                            && tryExecutePolymorphicMacro(state, execLevel, slot.rawTemplate(), macroArgs, fnParams)) {
                         return;
                     }
                     String expanded = slot.expand(macroArgs, NbtRuntimeOps::stringifyMacroArg);
@@ -1604,6 +1619,8 @@ public final class CommandDispatchRuntimeOps {
         executeMacroPayload(state, execLevel, payload);
     }
 
+    private record PackratLineCacheKey(String normalizedTemplate, List<String> fnParams) {}
+
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static boolean tryExecutePolymorphicMacro(
             JitExecState state,
@@ -1615,55 +1632,117 @@ public final class CommandDispatchRuntimeOps {
         if (execLevel == null || execLevel.getServer() == null || rawTemplate == null || !rawTemplate.contains("$(")) {
             return false;
         }
-        ServerJitManager mgr = ServerJitManager.resolveFromState(state, execLevel);
-        PolymorphicMacroCache<?> poly = mgr != null ? mgr.lookupPolymorphicMacroCache(rawTemplate) : null;
-        if (poly == null) {
-            ServerRuntimeCaches caches = ServerRuntimeCaches.forState(state, execLevel);
-            MinecraftServer server = execLevel.getServer();
-            Optional<PolymorphicMacroCache<?>> optPoly = caches.polyMacroCaches.get(rawTemplate);
-            if (optPoly == null) {
-                Mc26ArgUnpacker unpacker = mgr != null ? mgr.activeArgUnpacker() : Mc26ArgUnpacker.forLevel(execLevel);
-                optPoly = caches.polyMacroCaches.computeIfAbsent(rawTemplate, tpl -> {
-                    try {
-                        CommandDispatcher<Object> dispatcher =
-                                (CommandDispatcher<Object>) (CommandDispatcher<?>) Mc26FunctionLifter.extractLiveDispatcher(server);
-                        Object compileSrc = Mc26FunctionLifter.createCompileSource(server);
-                        if (dispatcher == null || compileSrc == null) {
-                            return Optional.empty();
-                        }
-                        Optional<PolymorphicMacroCache<Object>> created = PolymorphicMacroCache.createAuto(
-                                dispatcher, tpl, compileSrc, unpacker, POLY_TEMPLATE_PARSER,
-                                PolymorphicMacroCache.DEFAULT_MAX_ENTRIES);
-                        return created.map(c -> (PolymorphicMacroCache<?>) c);
-                    } catch (VirtualMachineError vme) {
-                        throw vme;
-                    } catch (Throwable ignored) {
-                        return Optional.empty();
-                    }
-                });
-            }
-            if (optPoly == null || optPoly.isEmpty()) {
-                return false;
-            }
-            poly = optPoly.get();
+        String normalized = trimOptionalPrefix(rawTemplate.trim());
+        if (normalized.startsWith("$")) {
+            normalized = trimOptionalPrefix(normalized.substring(1).trim());
         }
-        MacroParamMapView argMap = new MacroParamMapView(fnParams, macroArgs);
+        if (normalized.isEmpty() || !normalized.contains("$(")) {
+            return false;
+        }
+
+        ServerJitManager mgr = ServerJitManager.resolveFromState(state, execLevel);
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forState(state, execLevel);
+        MinecraftServer server = execLevel.getServer();
+        CommandDispatcher<?> dispatcher;
+        try {
+            dispatcher = Mc26FunctionLifter.extractLiveDispatcher(server);
+        } catch (NullPointerException ignored) {
+            return false;
+        }
+        if (dispatcher == null) {
+            return false;
+        }
         Mc26ArgUnpacker unpacker = mgr != null ? mgr.activeArgUnpacker() : Mc26ArgUnpacker.forLevel(execLevel);
-        Entity exec = (Entity) state.matExecutor;
-        CommandSourceStack probeCss = getOrMaterializeDirectCss(state, execLevel, exec);
-        Object parseSource = toParseSource(mgr, execLevel, probeCss);
+
+        CommandSourceStack permCss = null;
+        if (state != null && state.baseSource instanceof CommandSourceStack base) {
+            permCss = base;
+        } else {
+            Entity exec = state != null ? (Entity) state.matExecutor : null;
+            permCss = getOrMaterializeDirectCss(state, execLevel, exec);
+        }
+        Object parseSource;
+        try {
+            parseSource = toParseSource(mgr, execLevel, permCss);
+        } catch (NullPointerException ignored) {
+            return false;
+        }
         if (parseSource == null) {
             return false;
         }
-        ContextChain<CommandSourceStack> chain = (ContextChain<CommandSourceStack>) (ContextChain<?>)
-                ((PolymorphicMacroCache<Object>) poly).instantiate(parseSource, argMap, unpacker);
-        if (chain == null) {
-            return false;
+
+        List<String> safeFnParams = fnParams != null ? fnParams : List.of();
+        PackratLineCacheKey lineKey = new PackratLineCacheKey(normalized, safeFnParams);
+        final String finalNormalized = normalized;
+        Tier4FusedMacroLine<Object> tier4Line = caches.packratTier4Lines.get(lineKey);
+        if (tier4Line == null) {
+            tier4Line = caches.packratTier4Lines.computeIfAbsent(lineKey, cacheKey -> {
+                try {
+                    BrigadierIncrementalMacroEngine<Object> engine =
+                            caches.getOrCreatePackratEngine(dispatcher, unpacker);
+                    BrigadierToIrLifter.LiftOptions liftOpts = mgr != null
+                            ? new BrigadierToIrLifter.LiftOptions(
+                                    mgr.snapshotObjectiveKinds(),
+                                    mgr::resolvePredicateElement,
+                                    com.mcfjit.frontend.predicate.JsonPredicateLowerer.DEFAULT)
+                            : BrigadierToIrLifter.LiftOptions.DEFAULT;
+                    IrPhase2Compiler phase2 = mgr != null ? mgr::compileTier4Phase2 : null;
+                    return new Tier4FusedMacroLine<>(
+                            engine,
+                            StringTemplateParser.parse(finalNormalized),
+                            safeFnParams,
+                            liftOpts,
+                            phase2
+                    );
+                } catch (VirtualMachineError vme) {
+                    throw vme;
+                } catch (Throwable ignored) {
+                    return null;
+                }
+            });
         }
-        executeInstantiatedChain(state, execLevel, trimOptionalPrefix(rawTemplate.trim()), chain);
-        state.invalidateBlockCache();
-        if (mgr != null) mgr.recordMacroTemplateFastDispatch();
-        return true;
+
+        if (tier4Line != null) {
+            // Tier 4: Direct Phase-1 Guard ASM -> Phase-2 Native IR-ASM
+            if (state != null && tier4Line.tryExecuteFused(
+                    parseSource,
+                    macroArgs,
+                    state,
+                    execLevel,
+                    (Entity) state.matExecutor,
+                    state.matX,
+                    state.matY,
+                    state.matZ,
+                    state.matYaw,
+                    state.matPitch,
+                    state.matAnchor)) {
+                if (mgr != null) {
+                    mgr.recordPackratTier4Hit();
+                    mgr.recordMacroTemplateFastDispatch();
+                }
+                return true;
+            }
+
+            // Tier 3 / 2 / 1: Universal ASM Spine / Zero-Alloc Frontier Packrat + Tier-4 shape learning
+            MacroParamMapView argMap = new MacroParamMapView(safeFnParams, macroArgs);
+            BrigadierIncrementalMacroEngine.LineEvalResult<Object> res =
+                    tier4Line.evaluateAndLearnFallback(parseSource, macroArgs, argMap);
+            if (res.succeeded()) {
+                ContextChain<CommandSourceStack> chain =
+                        (ContextChain<CommandSourceStack>) (ContextChain<?>) res.chain();
+                String cmdInput = res.expandedText() != null ? res.expandedText() : normalized;
+                executeInstantiatedChain(state, execLevel, cmdInput, chain);
+                state.invalidateBlockCache();
+                if (mgr != null) {
+                    if (res.tier() == ExecutionTier.ASM_COMPILED_SPINE) {
+                        mgr.recordPackratTier3Hit();
+                    }
+                    mgr.recordMacroTemplateFastDispatch();
+                }
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Object resolveMacroPayload(

@@ -387,8 +387,11 @@ public final class TestBrigadierFixture {
     }
 
     public static final class TestUnknownModArg implements ArgumentType<TestUnknownValue> {
+        public final AtomicInteger parseCalls = new AtomicInteger();
+
         @Override
         public TestUnknownValue parse(StringReader r) throws CommandSyntaxException {
+            parseCalls.incrementAndGet();
             String tok = readWordNonSpace(r);
             if (tok.isEmpty() || tok.contains("$(")) throw ERR.createWithContext(r);
             return new TestUnknownValue(tok);
@@ -580,6 +583,7 @@ public final class TestBrigadierFixture {
     public final TestRotArg rotArg = new TestRotArg();
     public final TestCompoundOnlyArg compoundArg = new TestCompoundOnlyArg();
     public final TestNbtArg nbtArg = new TestNbtArg();
+    public final TestUnknownModArg unknownModArg = new TestUnknownModArg();
 
     public TestBrigadierFixture() {
         registerAll();
@@ -852,7 +856,7 @@ public final class TestBrigadierFixture {
                 })));
 
         dispatcher.register(literal("modcmd")
-                .then(argument("custom", new TestUnknownModArg())
+                .then(argument("custom", unknownModArg)
                         .then(argument("val", IntegerArgumentType.integer()).executes(ctx -> {
                             ctx.getSource().log.add("modcmd:" + ctx.getArgument("custom", TestUnknownValue.class).text()
                                     + ":" + IntegerArgumentType.getInteger(ctx, "val"));

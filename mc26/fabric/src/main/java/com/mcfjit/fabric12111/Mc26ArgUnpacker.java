@@ -179,7 +179,7 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
 
     // ---- 1. ArgumentType Span Classification ----
 
-    private static Object unwrapArgumentType(ArgumentType<?> type) {
+    static Object unwrapArgumentType(ArgumentType<?> type) {
         //? if >=26.4 {
         if (type instanceof SerializableArgument.BrigadierWrapper<?> wrapper) {
             return wrapper.argument();

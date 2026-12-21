@@ -42,20 +42,20 @@ final class Wave2CFabricEntityFieldAndTeleportTest {
     private final List<MinecraftServer> serversToClean = new ArrayList<>();
 
     static final class InMemoryCommandStorage extends CommandStorage {
-        Map<Identifier, CompoundTag> data;
+        Map<net.minecraft.resources.Identifier, CompoundTag> data;
 
         InMemoryCommandStorage() {
             super(null);
         }
 
         @Override
-        public CompoundTag get(Identifier id) {
+        public CompoundTag get(net.minecraft.resources.Identifier id) {
             CompoundTag found = data.get(id);
             return found != null ? found : new CompoundTag();
         }
 
         @Override
-        public void set(Identifier id, CompoundTag tag) {
+        public void set(net.minecraft.resources.Identifier id, CompoundTag tag) {
             data.put(id, tag);
         }
     }

@@ -4,6 +4,9 @@ import com.google.gson.JsonElement;
 import com.mcfjit.fabric12111.mixin.AccessorExecutionContext;
 import com.mcfjit.frontend.FrontendOps;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
+import com.mcfjit.ir.analysis.ContextLivenessAnalysis;
+import com.mcfjit.ir.analysis.EffectAnalyzer;
+import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.pass.IrPassPipeline;
 import com.mcfjit.jit.abi.BridgeDomain;
@@ -325,6 +328,8 @@ public final class ServerJitManager implements AutoCloseable {
     private final AtomicLong tier0VanillaInvocations = new AtomicLong(0);
     private final AtomicLong opaqueFallbackCount = new AtomicLong(0);
     private final AtomicLong macroTemplateFastDispatches = new AtomicLong(0);
+    private final AtomicLong packratTier4Hits = new AtomicLong(0);
+    private final AtomicLong packratTier3Hits = new AtomicLong(0);
     private final AtomicLong objectiveSnapshotCount = new AtomicLong(0);
     private final AtomicLong objectiveSnapshotEpoch = new AtomicLong(0);
     private volatile CachedObjectiveSnapshot cachedObjectiveSnapshot;
@@ -429,9 +434,61 @@ public final class ServerJitManager implements AutoCloseable {
     public long tier0VanillaInvocations() { return tier0VanillaInvocations.get(); }
     public long opaqueFallbackCount() { return opaqueFallbackCount.get(); }
     public long macroTemplateFastDispatches() { return macroTemplateFastDispatches.get(); }
+    public long packratTier4Hits() { return packratTier4Hits.get(); }
+    public long packratTier3Hits() { return packratTier3Hits.get(); }
     public long objectiveSnapshotCount() { return objectiveSnapshotCount.get(); }
     public void recordOpaqueFallback() { opaqueFallbackCount.incrementAndGet(); }
     public void recordMacroTemplateFastDispatch() { macroTemplateFastDispatches.incrementAndGet(); }
+    public void recordPackratTier4Hit() { packratTier4Hits.incrementAndGet(); }
+    public void recordPackratTier3Hit() { packratTier3Hits.incrementAndGet(); }
+
+    /**
+     * Compiles a Tier-4 stabilized Packrat spine {@link IrFunction} into a Phase-2 hidden-class
+     * {@link MethodHandle} using the exact production IR pipeline, {@link McfBytecodeCompiler},
+     * {@link TieredCallSiteRuntime} call-site resolver, and {@code constPoolLinker}.
+     */
+    @Nullable
+    MethodHandle compileTier4Phase2(IrFunction irFn) {
+        if (isClosed() || irFn == null) {
+            return null;
+        }
+        try {
+            Map<String, ObjectiveKind> objKinds = snapshotObjectiveKinds();
+            IrPack.Builder pb = IrPack.builder();
+            for (var e : objKinds.entrySet()) {
+                pb.objectiveKind(e.getKey(), e.getValue());
+            }
+            pb.addFunction(irFn);
+            IrPack rawPack = pb.build();
+            IrPack optPack = IrPassPipeline.structuralOnly().run(rawPack);
+            IrFunction optFn = optPack.function(irFn.id());
+            if (optFn == null) {
+                return null;
+            }
+
+            EffectAnalyzer effects = new EffectAnalyzer(optPack);
+            ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(optPack, effects);
+            SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true);
+            McfBytecodeCompiler compiler = new McfBytecodeCompiler(ABI, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES);
+            McfBytecodeCompiler.CompiledArtifact art = compiler.compileFunction(
+                    optFn, optPack, lowerer, effects, liveness, runtime);
+            ConstPool linkedPool = art.constPool().map(entry -> {
+                Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
+                if (linked != entry) return linked;
+                linked = SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry);
+                if (linked != entry) return linked;
+                return EntityRuntimeOps.linkConstPoolEntry(this.caches, entry);
+            });
+            HiddenClassLoader.LoadedClass loaded = HiddenClassLoader.defineHidden(
+                    art.bytecode(), linkedPool, art.entryMethodName(), ABI.macroMethodType());
+            return loaded.entryHandle();
+        } catch (VirtualMachineError vme) {
+            throw vme;
+        } catch (Throwable t) {
+            LOGGER.debug("Tier-4 Phase-2 compilation declined for {}: {}", irFn.id(), t.toString());
+            return null;
+        }
+    }
 
     public boolean awaitPendingCompilations(long timeoutMillis) throws InterruptedException {
         return runtime.awaitPendingCompilations(timeoutMillis);

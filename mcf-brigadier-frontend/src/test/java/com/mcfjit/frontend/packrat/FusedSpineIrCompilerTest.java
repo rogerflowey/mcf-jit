@@ -1,0 +1,1737 @@
+package com.mcfjit.frontend.packrat;
+
+import com.mcfjit.frontend.ArgSpanKind;
+import com.mcfjit.frontend.FrontendOps;
+import com.mcfjit.frontend.McArgUnpacker;
+import com.mcfjit.frontend.TestBrigadierFixture;
+import com.mcfjit.frontend.TestBrigadierFixture.TestCoords;
+import com.mcfjit.frontend.TestBrigadierFixture.TestCoordsArg;
+import com.mcfjit.frontend.TestBrigadierFixture.TestMcArgUnpacker;
+import com.mcfjit.frontend.TestBrigadierFixture.TestNumTag;
+import com.mcfjit.frontend.TestBrigadierFixture.TestRot;
+import com.mcfjit.frontend.TestBrigadierFixture.TestSource;
+import com.mcfjit.frontend.lift.BrigadierToIrLifter;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine.CompiledMacroLine;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine.LineEvalResult;
+import com.mcfjit.frontend.packrat.brigadier.ArgumentGrammarRegistry;
+import com.mcfjit.frontend.packrat.brigadier.CommandTrackedInput;
+import com.mcfjit.frontend.packrat.brigadier.ParsedChainResult;
+import com.mcfjit.frontend.packrat.brigadier.ProjectedCommandGrammar;
+import com.mcfjit.frontend.packrat.core.IncrementalParseState;
+import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler;
+import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.CompiledGuardArtifact;
+import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.CompiledInvokerArtifact;
+import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.LineSpec;
+import com.mcfjit.frontend.packrat.fusion.FusedMacroInvoker;
+import com.mcfjit.frontend.packrat.fusion.FusedMacroRuntimeHelper;
+import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
+import com.mcfjit.frontend.packrat.fusion.SpineHoleSpec;
+import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor;
+import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor.ExtractedSpine;
+import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
+import com.mcfjit.frontend.packrat.jit.SpineIr;
+import com.mcfjit.frontend.packrat.jit.SpineIrBuilder;
+import com.mcfjit.frontend.packrat.macro.ExecutionTier;
+import com.mcfjit.frontend.packrat.macro.TemplateEditBuilder;
+import com.mcfjit.frontend.template.StringTemplateParser;
+import com.mcfjit.ir.model.CoordExpr;
+import com.mcfjit.ir.model.Expr;
+import com.mcfjit.ir.model.IrFunction;
+import com.mcfjit.ir.model.IrOp;
+import com.mcfjit.ir.model.NbtValue;
+import com.mcfjit.ir.model.NbtValueExpr;
+import com.mcfjit.ir.model.OpRegistry;
+import com.mcfjit.ir.model.Region;
+import com.mcfjit.ir.model.ResourceId;
+import com.mcfjit.ir.model.StateLoc;
+import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.ParseResults;
+import com.mojang.brigadier.arguments.ArgumentType;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+import com.mojang.brigadier.builder.RequiredArgumentBuilder;
+import com.mojang.brigadier.context.CommandContext;
+import com.mojang.brigadier.context.ContextChain;
+import org.junit.jupiter.api.Test;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.util.CheckClassAdapter;
+
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Comprehensive verification suite for Phase-1/Phase-2 Parse-ASM <-> IR-ASM Fusion
+ * ({@code com.mcfjit.frontend.packrat.fusion.*}, {@link BrigadierToIrLifter#liftExtractedSpine},
+ * {@link BrigadierToIrLifter#liftExtractedSpineFunction}, and {@link PackratEngineConfig}).
+ * <p>
+ * Strictly zero {@code net.minecraft.*} imports.
+ */
+class FusedSpineIrCompilerTest {
+
+    // =========================================================================
+    // Phase-2 Test Callbacks & Bytecode Verification Helpers
+    // =========================================================================
+
+    private static final class Phase2Capture {
+        int callCount;
+        Object[] lastHoles;
+        IrFunction lastIr;
+        long benchSink;
+    }
+
+    private static final MethodHandle CAPTURE_PHASE2_MH;
+    private static final MethodHandle BENCH_PHASE2_MH;
+
+    static {
+        try {
+            MethodHandles.Lookup l = MethodHandles.lookup();
+            CAPTURE_PHASE2_MH = l.findStatic(
+                    FusedSpineIrCompilerTest.class,
+                    "capturePhase2",
+                    MethodType.methodType(
+                            void.class,
+                            IrFunction.class,
+                            Object.class, Object.class, Object.class,
+                            double.class, double.class, double.class,
+                            float.class, float.class, int.class,
+                            Object[].class
+                    )
+            );
+            BENCH_PHASE2_MH = l.findStatic(
+                    FusedSpineIrCompilerTest.class,
+                    "benchPhase2",
+                    FusedMacroInvoker.PHASE2_METHOD_TYPE
+            );
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    private static void capturePhase2(
+            IrFunction ir,
+            Object execState,
+            Object level,
+            Object executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            Object[] holeArgs
+    ) {
+        if (execState instanceof Phase2Capture cap) {
+            cap.callCount++;
+            cap.lastIr = ir;
+            cap.lastHoles = holeArgs == null ? null : holeArgs.clone();
+        }
+    }
+
+    private static void benchPhase2(
+            Object execState,
+            Object level,
+            Object executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            Object[] holeArgs
+    ) {
+        Phase2Capture cap = (Phase2Capture) execState;
+        cap.callCount++;
+        long acc = cap.benchSink + ctxFlags;
+        if (holeArgs != null && holeArgs.length > 0 && holeArgs[0] != null) {
+            acc += holeArgs[0].hashCode();
+        }
+        cap.benchSink = acc;
+    }
+
+    private static IrPhase2Compiler capturingPhase2Compiler(List<IrFunction> compiledOut) {
+        return irFn -> {
+            if (compiledOut != null) {
+                compiledOut.add(irFn);
+            }
+            return CAPTURE_PHASE2_MH.bindTo(irFn);
+        };
+    }
+
+    private static void verifyBytecode(byte[] bytecode, String label) {
+        assertNotNull(bytecode, "Bytecode must be non-null for " + label);
+        assertTrue(bytecode.length > 0, "Bytecode must be non-empty for " + label);
+        StringWriter sw = new StringWriter();
+        PrintWriter pw = new PrintWriter(sw);
+        CheckClassAdapter.verify(new ClassReader(bytecode), FusedMacroGuardCompiler.class.getClassLoader(), false, pw);
+        pw.flush();
+        String out = sw.toString().trim();
+        assertTrue(out.isEmpty(), "CheckClassAdapter verification failed for " + label + ":\n" + out);
+    }
+
+    private static <S> ExtractedSpine<S> extractSampleSpine(
+            BrigadierIncrementalMacroEngine<S> engine,
+            String templateBody,
+            Map<String, String> sampleValues,
+            S sampleSource,
+            int holeOffset
+    ) {
+        StringTemplateParser.ParsedTemplate tpl = StringTemplateParser.parse(templateBody);
+        TemplateEditBuilder.ExpansionResult exp = TemplateEditBuilder.expandInitial(tpl, sampleValues);
+        assertNotNull(exp, "Sample expansion failed for: " + templateBody);
+
+        ProjectedCommandGrammar<S> pg = engine.projectedGrammar();
+        Object permKey = engine.unpacker() != null && sampleSource != null
+                ? engine.unpacker().permissionCacheKey(sampleSource)
+                : null;
+        CommandTrackedInput<S> input = new CommandTrackedInput<>(
+                exp.expandedText(), sampleSource, permKey, engine.maxRedirectDepth());
+        IncrementalParseState<CommandTrackedInput<S>> state = new IncrementalParseState<>(input, true);
+        ParsedChainResult<S> parsed = pg.grammar().parse(state);
+        assertNotNull(parsed, "Sample parse failed for: " + exp.expandedText());
+
+        SpineIr.SpinePlan plan = SpineIrBuilder.build(
+                pg.grammar(), state.trace(), state.memoTable(), exp, engine.config().maxSpineNodes());
+        assertNotNull(plan, "SpineIrBuilder returned null for: " + templateBody);
+
+        return SpineStageExtractor.extract(plan, tpl, exp, engine.unpacker(), sampleSource, holeOffset);
+    }
+
+    private static boolean containsOp(Region region, Predicate<IrOp> pred) {
+        for (IrOp op : region.ops()) {
+            if (pred.test(op)) {
+                return true;
+            }
+            for (Region child : op.childRegions()) {
+                if (containsOp(child, pred)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static List<IrOp> collectOps(Region region, Predicate<IrOp> pred) {
+        List<IrOp> out = new ArrayList<>();
+        collectOpsInto(region, pred, out);
+        return out;
+    }
+
+    private static void collectOpsInto(Region region, Predicate<IrOp> pred, List<IrOp> out) {
+        for (IrOp op : region.ops()) {
+            if (pred.test(op)) {
+                out.add(op);
+            }
+            for (Region child : op.childRegions()) {
+                collectOpsInto(child, pred, out);
+            }
+        }
+    }
+
+    private static NbtValueExpr findFirstNbtExpr(Region region) {
+        for (IrOp op : collectOps(region, IrOp.Intrinsic.class::isInstance)) {
+            IrOp.Intrinsic intr = (IrOp.Intrinsic) op;
+            for (Expr arg : intr.args()) {
+                if (arg instanceof Expr.Const c && c.value() instanceof NbtValueExpr nve) {
+                    return nve;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static <S> ContextChain<S> vanillaParse(CommandDispatcher<S> dispatcher, String expanded, S source) {
+        ParseResults<S> pr = dispatcher.parse(expanded, source);
+        if (pr.getReader().canRead() || !pr.getExceptions().isEmpty()) {
+            return null;
+        }
+        return ContextChain.tryFlatten(pr.getContext().build(expanded)).orElse(null);
+    }
+
+    private static String buildFiftyKeySnbtTemplate() {
+        StringBuilder sb = new StringBuilder("data merge storage ns:db {");
+        for (int k = 0; k < 49; k++) {
+            sb.append('k').append(k).append(':').append(k).append(',');
+        }
+        sb.append("hot:$(v)}");
+        return sb.toString();
+    }
+
+    private static String expandForOracle(
+            StringTemplateParser.ParsedTemplate tpl,
+            Map<String, Object> args,
+            McArgUnpacker unpacker
+    ) {
+        List<String> vars = tpl.variables();
+        List<String> segs = tpl.segments();
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < vars.size(); i++) {
+            sb.append(segs.get(i));
+            Object raw = args.get(vars.get(i));
+            if (raw == null) {
+                return null;
+            }
+            sb.append(unpacker != null ? unpacker.stringifyVanillaTag(raw) : String.valueOf(raw));
+        }
+        sb.append(segs.get(vars.size()));
+        return sb.toString();
+    }
+
+    // =========================================================================
+    // 1. CheckClassAdapter.verify on Mode-1, Mode-2, and Multi-Line Guard+Invoker
+    // =========================================================================
+
+    @Test
+    void checkClassAdapterVerifiesMode1Mode2AndMultiLineGuardAndInvokerBytecode() {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        TestSource src = new TestSource("verify", new ArrayList<>());
+        MethodHandle stubPhase2 = CAPTURE_PHASE2_MH.bindTo(null);
+
+        // 1a. Mode-1 Zero-Stringify: structural scoreboard macro
+        String sbTpl = "execute as @e[type=armor_stand] run scoreboard players $(op) @s pts $(val)";
+        ExtractedSpine<TestSource> sbEx = extractSampleSpine(
+                engine, sbTpl, Map.of("op", "add", "val", "10"), src, 0);
+        assertNotNull(sbEx);
+        assertTrue(sbEx.guardPlan().supportsZeroStringifyFastPath(),
+                "Expected Mode-1 zero-stringify for structural scoreboard macro");
+
+        LineSpec sbSpec = LineSpec.identity(sbEx.template(), sbEx.guardPlan());
+        CompiledGuardArtifact<TestSource> sbGuard =
+                FusedMacroGuardCompiler.compileGuard(sbSpec, fx.unpacker, engine.maxRedirectDepth());
+        CompiledInvokerArtifact<TestSource> sbInvoker =
+                FusedMacroGuardCompiler.compileInvoker(sbSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(sbGuard.bytecode(), "Mode-1 Scoreboard FusedMacroGuard");
+        verifyBytecode(sbInvoker.bytecode(), "Mode-1 Scoreboard FusedMacroInvoker");
+        assertTrue(sbGuard.guard().getClass().isHidden());
+        assertTrue(sbInvoker.invoker().getClass().isHidden());
+        assertTrue(sbGuard.allLinesZeroStringify());
+        assertTrue(sbInvoker.allLinesZeroStringify());
+        assertEquals(1, sbGuard.totalHoles());
+
+        // 1b. Mode-1 Zero-Stringify: 50-key partially-static SNBT
+        String snbtTpl = buildFiftyKeySnbtTemplate();
+        ExtractedSpine<TestSource> snbtEx = extractSampleSpine(
+                engine, snbtTpl, Map.of("v", "42"), src, 0);
+        assertNotNull(snbtEx);
+        assertTrue(snbtEx.guardPlan().supportsZeroStringifyFastPath(),
+                "Expected Mode-1 zero-stringify for 50-key SNBT with numeric $(v)");
+
+        LineSpec snbtSpec = LineSpec.identity(snbtEx.template(), snbtEx.guardPlan());
+        CompiledGuardArtifact<TestSource> snbtGuard =
+                FusedMacroGuardCompiler.compileGuard(snbtSpec, fx.unpacker, engine.maxRedirectDepth());
+        CompiledInvokerArtifact<TestSource> snbtInvoker =
+                FusedMacroGuardCompiler.compileInvoker(snbtSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(snbtGuard.bytecode(), "Mode-1 50-key SNBT FusedMacroGuard");
+        verifyBytecode(snbtInvoker.bytecode(), "Mode-1 50-key SNBT FusedMacroInvoker");
+        assertTrue(snbtGuard.allLinesZeroStringify());
+        assertTrue(snbtInvoker.allLinesZeroStringify());
+
+        // 1c. Mode-1 Zero-Stringify with 0 holes: hybrid `execute $(mod) @e[...] run say hello`
+        String hybridTpl = "execute $(mod) @e[type=armor_stand] run say hello";
+        ExtractedSpine<TestSource> hybridEx = extractSampleSpine(
+                engine, hybridTpl, Map.of("mod", "as"), src, 0);
+        assertNotNull(hybridEx);
+        assertTrue(hybridEx.guardPlan().supportsZeroStringifyFastPath());
+        assertEquals(0, hybridEx.guardPlan().holes().size());
+        LineSpec hybridSpec = LineSpec.identity(hybridEx.template(), hybridEx.guardPlan());
+        CompiledGuardArtifact<TestSource> hybridGuard =
+                FusedMacroGuardCompiler.compileGuard(hybridSpec, fx.unpacker, engine.maxRedirectDepth());
+        CompiledInvokerArtifact<TestSource> hybridInvoker =
+                FusedMacroGuardCompiler.compileInvoker(hybridSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(hybridGuard.bytecode(), "Mode-1 Zero-Hole Hybrid FusedMacroGuard");
+        verifyBytecode(hybridInvoker.bytecode(), "Mode-1 Zero-Hole Hybrid FusedMacroInvoker");
+        assertEquals(0, hybridInvoker.totalHoles());
+
+        // 1d. Mode-2 Anchored: `tp @s $(x) $(y) $(z)` (has EarlierUsableArgGuard + NegativeRuleGuard)
+        String tpTpl = "tp @s $(x) $(y) $(z)";
+        ExtractedSpine<TestSource> tpEx = extractSampleSpine(
+                engine, tpTpl, Map.of("x", "10", "y", "64", "z", "-5"), src, 0);
+        assertNotNull(tpEx);
+        assertFalse(tpEx.guardPlan().supportsZeroStringifyFastPath(),
+                "Expected Mode-2 anchored for tp coords");
+
+        LineSpec tpSpec = LineSpec.identity(tpEx.template(), tpEx.guardPlan());
+        CompiledGuardArtifact<TestSource> tpGuard =
+                FusedMacroGuardCompiler.compileGuard(tpSpec, fx.unpacker, engine.maxRedirectDepth());
+        CompiledInvokerArtifact<TestSource> tpInvoker =
+                FusedMacroGuardCompiler.compileInvoker(tpSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(tpGuard.bytecode(), "Mode-2 Anchored Coords FusedMacroGuard");
+        verifyBytecode(tpInvoker.bytecode(), "Mode-2 Anchored Coords FusedMacroInvoker");
+        assertFalse(tpGuard.allLinesZeroStringify());
+        assertFalse(tpInvoker.allLinesZeroStringify());
+        assertEquals(3, tpInvoker.totalHoles());
+
+        // 1e. Multi-line atomic (mixed Mode-1 + Mode-2 lines!)
+        List<String> fnParams = List.of("op", "val", "x", "y", "z", "v");
+        ExtractedSpine<TestSource> l0 = extractSampleSpine(
+                engine, sbTpl, Map.of("op", "add", "val", "10"), src, 0);
+        ExtractedSpine<TestSource> l1 = extractSampleSpine(
+                engine, tpTpl, Map.of("x", "10", "y", "64", "z", "-5"), src, l0.guardPlan().holes().size());
+        ExtractedSpine<TestSource> l2 = extractSampleSpine(
+                engine, snbtTpl, Map.of("v", "42"), src,
+                l0.guardPlan().holes().size() + l1.guardPlan().holes().size());
+        List<LineSpec> multiSpecs = List.of(
+                LineSpec.mappedToParams(l0.template(), l0.guardPlan(), fnParams),
+                LineSpec.mappedToParams(l1.template(), l1.guardPlan(), fnParams),
+                LineSpec.mappedToParams(l2.template(), l2.guardPlan(), fnParams)
+        );
+        CompiledGuardArtifact<TestSource> multiGuard =
+                FusedMacroGuardCompiler.compileMultiLineGuard(multiSpecs, fx.unpacker, engine.maxRedirectDepth());
+        CompiledInvokerArtifact<TestSource> multiInvoker =
+                FusedMacroGuardCompiler.compileMultiLineInvoker(multiSpecs, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(multiGuard.bytecode(), "Multi-Line Mixed Mode-1+Mode-2 FusedMacroGuard");
+        verifyBytecode(multiInvoker.bytecode(), "Multi-Line Mixed Mode-1+Mode-2 FusedMacroInvoker");
+        assertTrue(multiGuard.guard().getClass().isHidden());
+        assertTrue(multiInvoker.invoker().getClass().isHidden());
+        assertEquals(5, multiGuard.totalHoles());
+        assertEquals(5, multiInvoker.totalHoles());
+    }
+
+    // =========================================================================
+    // 2. Structural Macro: execute + scoreboard players $(op) ... $(val)
+    // =========================================================================
+
+    @Test
+    void structuralScoreboardMacroMode1PolymorphicDirectUnboxingAndAdversarialDeopts() {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        // Also add a permission-gated & range-bounded scoreboard-like command for permission + range checks
+        final class PermSrc {
+            final int level;
+            final List<String> log = new ArrayList<>();
+            PermSrc(int level) { this.level = level; }
+        }
+        CommandDispatcher<PermSrc> permDisp = new CommandDispatcher<>();
+        permDisp.register(LiteralArgumentBuilder.<PermSrc>literal("scoreboard")
+                .requires(s -> s.level >= 2)
+                .then(LiteralArgumentBuilder.<PermSrc>literal("players")
+                        .then(LiteralArgumentBuilder.<PermSrc>literal("set")
+                                .then(RequiredArgumentBuilder.<PermSrc, TestBrigadierFixture.TestScoreHolder>argument(
+                                                "targets", new TestBrigadierFixture.TestScoreHolderArg())
+                                        .then(RequiredArgumentBuilder.<PermSrc, String>argument(
+                                                        "objective", StringArgumentType.word())
+                                                .then(RequiredArgumentBuilder.<PermSrc, Integer>argument(
+                                                                "score", IntegerArgumentType.integer(-100, 100))
+                                                        .executes(c -> IntegerArgumentType.getInteger(c, "score"))))))));
+
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        TestSource src = new TestSource("runner", new ArrayList<>());
+        String tplBody = "execute as @e[type=armor_stand] run scoreboard players $(op) @s pts $(val)";
+
+        // 2a. Verify IR lifting structure for "add", "set", "remove"
+        for (String op : List.of("add", "set", "remove")) {
+            ExtractedSpine<TestSource> extracted = extractSampleSpine(
+                    engine, tplBody, Map.of("op", op, "val", "7"), src, 0);
+            assertNotNull(extracted, "Extraction failed for op=" + op);
+            assertTrue(extracted.guardPlan().supportsZeroStringifyFastPath(),
+                    "Expected Mode-1 zero-stringify for op=" + op);
+            assertEquals(1, extracted.guardPlan().holes().size());
+            assertEquals(SpineHoleSpec.HoleKind.INT, extracted.guardPlan().holes().getFirst().kind());
+
+            BrigadierToIrLifter.LiftedSpineIr lifted = new BrigadierToIrLifter().liftExtractedSpine(
+                    new ResourceId("test", "sb_" + op), extracted, 1, fx.unpacker,
+                    BrigadierToIrLifter.LiftOptions.DEFAULT);
+            assertNotNull(lifted, "IR lift failed for op=" + op);
+            assertTrue(lifted.fullyNative(), "Expected fullyNative IR for op=" + op);
+            assertTrue(lifted.hasAnyLiftedOp());
+            assertTrue(containsOp(lifted.irFunction().body(), IrOp.ForEachEntity.class::isInstance),
+                    "Expected ForEachEntity in lifted IR for op=" + op);
+            assertTrue(containsOp(lifted.irFunction().body(),
+                    o -> o instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Score),
+                    "Expected StateLoc.Score WriteState in lifted IR for op=" + op);
+        }
+
+        // 2b. End-to-end polymorphic promotion across "add", "set", "remove" via Tier4FusedMacroLine
+        List<IrFunction> compiledIrs = new ArrayList<>();
+        Tier4FusedMacroLine<TestSource> tier4 = new Tier4FusedMacroLine<>(
+                engine,
+                StringTemplateParser.parse(tplBody),
+                List.of("op", "val"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT,
+                capturingPhase2Compiler(compiledIrs)
+        );
+        Phase2Capture cap = new Phase2Capture();
+
+        // Warm up all 3 polymorphic shapes (promotionThreshold=2)
+        for (String op : List.of("add", "set", "remove")) {
+            for (int i = 1; i <= 2; i++) {
+                Object[] raw = {op, i};
+                assertFalse(tier4.tryExecuteFused(src, raw, cap, null, null, 0, 0, 0, 0, 0, 0));
+                LineEvalResult<TestSource> fb = tier4.evaluateAndLearnFallback(src, raw, Map.of("op", op, "val", i));
+                assertTrue(fb.succeeded());
+            }
+        }
+        assertEquals(3, tier4.stats().compiledTier4Shapes());
+        assertEquals(3, tier4.stats().compiledZeroStringifyShapes());
+        assertEquals(3, compiledIrs.size());
+        assertEquals(0, cap.callCount);
+
+        // Direct Integer, TestNumTag, and String unboxing across all 3 shapes!
+        Object[][] validCases = {
+                {"add", Integer.valueOf(42), 42},
+                {"set", new TestNumTag(-17), -17},
+                {"remove", "99", 99},
+                {"add", Integer.valueOf(0), 0},
+                {"set", Integer.valueOf(Integer.MAX_VALUE), Integer.MAX_VALUE},
+                {"remove", Integer.valueOf(Integer.MIN_VALUE), Integer.MIN_VALUE}
+        };
+        for (Object[] tc : validCases) {
+            int before = cap.callCount;
+            assertTrue(tier4.tryExecuteFused(
+                    src, new Object[]{tc[0], tc[1]}, cap, null, null, 0, 0, 0, 0, 0, 0),
+                    "Expected Tier-4 hit for " + Arrays.toString(tc));
+            assertEquals(before + 1, cap.callCount);
+            assertArrayEquals(new Object[]{tc[2]}, cap.lastHoles);
+        }
+
+        // Clean zero-side-effect deopts on adversarial injections, overflow, unknown op, missing var!
+        Object[][] deoptCases = {
+                {"add", "5 run say hi"},
+                {"add extra", 5},
+                {"set", "2147483648"},     // int32 overflow
+                {"set", "-2147483649"},    // int32 underflow
+                {"set", "12.5"},           // non-integer
+                {"set", ""},               // empty string
+                {"set", null},             // missing variable
+                {null, 10},                // missing op
+                {"get", 10},               // unpromoted op
+                {"add", " 5"},             // leading whitespace
+                {"add", "5 "}              // trailing whitespace
+        };
+        int callsBeforeDeopts = cap.callCount;
+        for (Object[] bad : deoptCases) {
+            assertFalse(tier4.tryExecuteFused(src, bad, cap, null, null, 0, 0, 0, 0, 0, 0),
+                    "Expected clean deopt for " + Arrays.toString(bad));
+        }
+        assertEquals(callsBeforeDeopts, cap.callCount,
+                "Deopts MUST NOT invoke Phase-2 (zero side effects)");
+
+        // 2c. Bounded range (-100..100) AND canUse(source) permission denial deopts!
+        BrigadierIncrementalMacroEngine<PermSrc> permEngine = BrigadierIncrementalMacroEngine.create(
+                permDisp, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        Tier4FusedMacroLine<PermSrc> permTier4 = new Tier4FusedMacroLine<>(
+                permEngine,
+                StringTemplateParser.parse("scoreboard players set @s pts $(val)"),
+                List.of("val"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT,
+                capturingPhase2Compiler(null)
+        );
+        PermSrc opSrc = new PermSrc(2);
+        PermSrc guestSrc = new PermSrc(0);
+        for (int i = 1; i <= 2; i++) {
+            assertTrue(permTier4.evaluateAndLearnFallback(opSrc, new Object[]{i}, Map.of("val", i)).succeeded());
+        }
+        assertEquals(1, permTier4.stats().compiledZeroStringifyShapes());
+
+        Phase2Capture permCap = new Phase2Capture();
+        assertTrue(permTier4.tryExecuteFused(opSrc, new Object[]{100}, permCap, null, null, 0, 0, 0, 0, 0, 0));
+        assertEquals(1, permCap.callCount);
+        assertArrayEquals(new Object[]{100}, permCap.lastHoles);
+
+        // Out-of-range (101 and -101) -> clean deopt
+        assertFalse(permTier4.tryExecuteFused(opSrc, new Object[]{101}, permCap, null, null, 0, 0, 0, 0, 0, 0));
+        assertFalse(permTier4.tryExecuteFused(opSrc, new Object[]{-101}, permCap, null, null, 0, 0, 0, 0, 0, 0));
+        // Permission denial (guestSrc level=0, coarse permKey == null!) -> clean deopt!
+        assertFalse(permTier4.tryExecuteFused(guestSrc, new Object[]{50}, permCap, null, null, 0, 0, 0, 0, 0, 0));
+        assertEquals(1, permCap.callCount, "Range violations and permission denials MUST NOT invoke Phase-2");
+    }
+
+    // =========================================================================
+    // 3. 50-Key Partially-Static SNBT (`NbtValueExpr.MacroTemplateCompound` + Mode-1 NBT_NUMBER)
+    // =========================================================================
+
+    @Test
+    void fiftyKeyPartiallyStaticSnbtLiftsMacroTemplateCompoundAndUsesMode1NbtNumberFastPath() {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        TestSource src = new TestSource("runner", new ArrayList<>());
+        String snbtTpl = buildFiftyKeySnbtTemplate();
+
+        // 3a. Verify SpineStageExtractor + BrigadierToIrLifter produce MacroTemplateCompound(49 Literals + 1 MacroParam)
+        ExtractedSpine<TestSource> extracted = extractSampleSpine(engine, snbtTpl, Map.of("v", "10"), src, 0);
+        assertNotNull(extracted);
+        assertTrue(extracted.guardPlan().supportsZeroStringifyFastPath(),
+                "50-key SNBT with numeric $(v) MUST qualify for Mode-1 Zero-Stringify");
+        assertEquals(1, extracted.guardPlan().holes().size());
+        assertEquals(SpineHoleSpec.HoleKind.NBT_NUMBER, extracted.guardPlan().holes().getFirst().kind());
+        assertEquals("__hole_0", extracted.guardPlan().holes().getFirst().syntheticParamName());
+
+        BrigadierToIrLifter.LiftedSpineIr lifted = new BrigadierToIrLifter().liftExtractedSpine(
+                new ResourceId("test", "snbt50"), extracted, 1, fx.unpacker,
+                BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(lifted);
+        assertTrue(lifted.fullyNative());
+        assertTrue(lifted.hasAnyLiftedOp());
+
+        // Find the MacroTemplateCompound embedded in the lifted STORAGE_OP Intrinsic
+        NbtValueExpr.MacroTemplateCompound foundCompound = null;
+        for (IrOp op : collectOps(lifted.irFunction().body(), IrOp.Intrinsic.class::isInstance)) {
+            IrOp.Intrinsic intr = (IrOp.Intrinsic) op;
+            for (Expr arg : intr.args()) {
+                if (arg instanceof Expr.Const c && c.value() instanceof NbtValueExpr.MacroTemplateCompound mtc) {
+                    foundCompound = mtc;
+                }
+            }
+        }
+        assertNotNull(foundCompound, "Expected NbtValueExpr.MacroTemplateCompound in lifted IR");
+        assertEquals(50, foundCompound.entries().size());
+        int frozenLiterals = 0;
+        for (int k = 0; k < 49; k++) {
+            NbtValueExpr entry = foundCompound.entries().get("k" + k);
+            assertInstanceOf(NbtValueExpr.Literal.class, entry, "Expected frozen Literal for k" + k);
+            assertEquals(new NbtValue.NbtInt(k), ((NbtValueExpr.Literal) entry).value());
+            frozenLiterals++;
+        }
+        assertEquals(49, frozenLiterals);
+        NbtValueExpr hotExpr = foundCompound.entries().get("hot");
+        assertInstanceOf(NbtValueExpr.MacroParam.class, hotExpr);
+        assertEquals("__hole_0", ((NbtValueExpr.MacroParam) hotExpr).paramName());
+
+        // 3b. End-to-end Tier4FusedMacroLine: Mode-1 fast path for Integer/Double/String numbers + clean deopt on shape switches
+        Tier4FusedMacroLine<TestSource> tier4 = new Tier4FusedMacroLine<>(
+                engine,
+                StringTemplateParser.parse(snbtTpl),
+                List.of("v"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT,
+                capturingPhase2Compiler(null)
+        );
+        for (int i = 1; i <= 2; i++) {
+            assertTrue(tier4.evaluateAndLearnFallback(src, new Object[]{i}, Map.of("v", i)).succeeded());
+        }
+        assertEquals(1, tier4.stats().compiledTier4Shapes());
+        assertEquals(1, tier4.stats().compiledZeroStringifyShapes());
+
+        Phase2Capture cap = new Phase2Capture();
+        Object[][] numberCases = {
+                {Integer.valueOf(42), new NbtValue.NbtInt(42)},
+                {Double.valueOf(3.5), new NbtValue.NbtDouble(3.5)},
+                {Double.valueOf(5.0), new NbtValue.NbtInt(5)}, // Vanilla DecimalFormat("#") parity
+                {new TestNumTag(-12), new NbtValue.NbtInt(-12)},
+                {"123", new NbtValue.NbtInt(123)},
+                {"-7.25", new NbtValue.NbtDouble(-7.25)},
+                {"12.5f", new NbtValue.NbtFloat(12.5f)},
+                {"99L", new NbtValue.NbtLong(99L)},
+                {"true", new NbtValue.NbtByte((byte) 1)},
+                {Boolean.FALSE, new NbtValue.NbtByte((byte) 0)}
+        };
+        for (Object[] tc : numberCases) {
+            int before = cap.callCount;
+            assertTrue(tier4.tryExecuteFused(src, new Object[]{tc[0]}, cap, null, null, 0, 0, 0, 0, 0, 0),
+                    "Expected Mode-1 NBT_NUMBER hit for " + tc[0]);
+            assertEquals(before + 1, cap.callCount);
+            assertArrayEquals(new Object[]{tc[1]}, cap.lastHoles);
+        }
+
+        // Clean zero-side-effect deopts when $(v) changes type or injects extra SNBT keys/whitespace
+        Object[] deoptValues = {
+                "{nested:1}",
+                "42, injected:1",
+                "[1,2,3]",
+                "\"hello\"",
+                " 42",
+                "42 ",
+                "42} bad",
+                "",
+                null
+        };
+        int callsBefore = cap.callCount;
+        for (Object bad : deoptValues) {
+            assertFalse(tier4.tryExecuteFused(src, new Object[]{bad}, cap, null, null, 0, 0, 0, 0, 0, 0),
+                    "Expected clean deopt for v=" + bad);
+        }
+        assertEquals(callsBefore, cap.callCount, "Deopts MUST NOT invoke Phase-2");
+
+        // Verify fallback handles "{nested:1}" and "42, injected:1" identically to Vanilla
+        for (String validNonNum : List.of("{nested:1}", "42, injected:1")) {
+            LineEvalResult<TestSource> fb = tier4.evaluateAndLearnFallback(
+                    src, new Object[]{validNonNum}, Map.of("v", validNonNum));
+            assertTrue(fb.succeeded(), "Fallback MUST succeed for valid SNBT v=" + validNonNum);
+            assertNotNull(vanillaParse(fx.dispatcher, fb.expandedText(), src));
+        }
+    }
+
+    // =========================================================================
+    // 4. Prefixed & Unprefixed Coordinates + Rotation, Relativity Flip, centerCorrect, intCoords, Polymorphism
+    // =========================================================================
+
+    @Test
+    void coordinatesAndRotationNativeLiftRelativityFlipCenterCorrectIntCoordsAndPolymorphicShapes() {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        // Register two extra test commands on a custom dispatcher using dedicated coords args for centerCorrect & intCoords
+        TestCoordsArg centeredCoordsArg = new TestCoordsArg();
+        TestCoordsArg intBlockPosArg = new TestCoordsArg();
+        fx.dispatcher.register(LiteralArgumentBuilder.<TestSource>literal("tp_centered")
+                .then(RequiredArgumentBuilder.<TestSource, TestCoords>argument("location", centeredCoordsArg)
+                        .executes(c -> 1)));
+        fx.dispatcher.register(LiteralArgumentBuilder.<TestSource>literal("setblock_int")
+                .then(RequiredArgumentBuilder.<TestSource, TestCoords>argument("pos", intBlockPosArg)
+                        .executes(c -> 1)));
+
+        McArgUnpacker customUnpacker = new McArgUnpacker() {
+            private final TestMcArgUnpacker d = fx.unpacker;
+            @Override public ArgSpanKind classifyArgumentType(ArgumentType<?> t) { return d.classifyArgumentType(t); }
+            @Override public boolean isRotationArgumentType(ArgumentType<?> t) { return d.isRotationArgumentType(t); }
+            @Override public boolean isCompoundTagOnlyType(ArgumentType<?> t) { return d.isCompoundTagOnlyType(t); }
+            @Override public boolean requiresCenterCorrect(ArgumentType<?> t) { return t == centeredCoordsArg; }
+            @Override public boolean isIntCoordsArgumentType(ArgumentType<?> t) { return t == intBlockPosArg; }
+            @Override public CoordExpr unpackCoordinates(Object v) { return d.unpackCoordinates(v); }
+            @Override public com.mcfjit.ir.model.RotExpr unpackRotation(Object v) { return d.unpackRotation(v); }
+            @Override public com.mcfjit.ir.model.SelectorPlan unpackEntitySelector(Object v) { return d.unpackEntitySelector(v); }
+            @Override public com.mcfjit.ir.model.ScoreHolder unpackScoreHolders(Object v) { return d.unpackScoreHolders(v); }
+            @Override public com.mcfjit.ir.model.ScoreRange unpackIntRange(Object v) { return d.unpackIntRange(v); }
+            @Override public NbtValue unpackNbtTag(Object v) { return d.unpackNbtTag(v); }
+            @Override public com.mcfjit.ir.model.CompiledPath unpackNbtPath(Object v) { return d.unpackNbtPath(v); }
+            @Override public com.mcfjit.ir.model.BlockMatcher unpackBlockMatcher(Object v) { return d.unpackBlockMatcher(v); }
+            @Override public ResourceId unpackResourceId(Object v) { return d.unpackResourceId(v); }
+            @Override public int unpackSwizzle(Object v) { return d.unpackSwizzle(v); }
+            @Override public com.mcfjit.ir.model.ScoreArithKind unpackScoreOp(Object v) { return d.unpackScoreOp(v); }
+            @Override public PredicatePayload unpackPredicateToJson(Object v) { return d.unpackPredicateToJson(v); }
+            @Override public Object makeVec3Coordinates(double x, boolean rx, double y, boolean ry, double z, boolean rz, boolean l) {
+                return d.makeVec3Coordinates(x, rx, y, ry, z, rz, l);
+            }
+            @Override public Object makeVec2Coordinates(double x, boolean rx, double z, boolean rz) {
+                return d.makeVec2Coordinates(x, rx, z, rz);
+            }
+            @Override public Object makeRotation(float y, boolean ry, float p, boolean rp) {
+                return d.makeRotation(y, ry, p, rp);
+            }
+            @Override public Number unwrapNumericTag(Object v) { return d.unwrapNumericTag(v); }
+            @Override public String unwrapStringTag(Object v) { return d.unwrapStringTag(v); }
+            @Override public Object copyCompoundTag(Object v) { return d.copyCompoundTag(v); }
+            @Override public String stringifyVanillaTag(Object v) { return d.stringifyVanillaTag(v); }
+        };
+
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), customUnpacker);
+        TestSource src = new TestSource("runner", new ArrayList<>());
+
+        // 4a. Prefixed coords `tp @s ~$(dx) ~ ~$(dz)` -> native IR ENTITY_TELEPORT + exact hole extraction
+        String prefixedTp = "tp @s ~$(dx) ~ ~$(dz)";
+        ExtractedSpine<TestSource> preEx = extractSampleSpine(engine, prefixedTp, Map.of("dx", "5", "dz", "-3"), src, 0);
+        assertNotNull(preEx);
+        BrigadierToIrLifter.LiftedSpineIr preLifted = new BrigadierToIrLifter().liftExtractedSpine(
+                new ResourceId("test", "tp_prefixed"), preEx, 1, customUnpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(preLifted);
+        assertTrue(preLifted.fullyNative());
+        assertTrue(containsOp(preLifted.irFunction().body(),
+                o -> o instanceof IrOp.Intrinsic intr && intr.desc().equals(OpRegistry.ENTITY_TELEPORT)));
+
+        Tier4FusedMacroLine<TestSource> preTier4 = new Tier4FusedMacroLine<>(
+                engine, StringTemplateParser.parse(prefixedTp), List.of("dx", "dz"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT, capturingPhase2Compiler(null));
+        for (int i = 1; i <= 2; i++) {
+            assertTrue(preTier4.evaluateAndLearnFallback(src, new Object[]{i, -i}, Map.of("dx", i, "dz", -i)).succeeded());
+        }
+        Phase2Capture cap = new Phase2Capture();
+        assertTrue(preTier4.tryExecuteFused(src, new Object[]{2.5, ""}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        assertArrayEquals(new Object[]{2.5, 0.0}, cap.lastHoles);
+        // Double-tilde injection `~~5` -> clean deopt!
+        assertFalse(preTier4.tryExecuteFused(src, new Object[]{"~5", "0"}, cap, null, null, 0, 0, 0, 0, 0, 0));
+
+        // 4b. Duplicate variable in Mode-2 anchored template (`tp @s ~$(dx) ~$(dx) ~$(dz)`) - regression test!
+        String dupTp = "tp @s ~$(dx) ~$(dx) ~$(dz)";
+        Tier4FusedMacroLine<TestSource> dupTier4 = new Tier4FusedMacroLine<>(
+                engine, StringTemplateParser.parse(dupTp), List.of("dx", "dz"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT, capturingPhase2Compiler(null));
+        for (int i = 1; i <= 2; i++) {
+            assertTrue(dupTier4.evaluateAndLearnFallback(
+                    src, new Object[]{i, i + 10}, Map.of("dx", i, "dz", i + 10)).succeeded());
+        }
+        assertTrue(dupTier4.tryExecuteFused(src, new Object[]{3.0, 99.0}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        assertArrayEquals(new Object[]{3.0, 3.0, 99.0}, cap.lastHoles,
+                "Duplicate variable $(dx) MUST NOT corrupt subsequent $(dz) in Mode-2 expansion!");
+
+        // 4c. Unprefixed coords `tp @s $(x) $(y) $(z)`: guarded relativity flip ("~5" vs "10.5") + polymorphic shapes!
+        String unprefixedTp = "tp @s $(x) $(y) $(z)";
+        List<IrFunction> tpIrs = new ArrayList<>();
+        Tier4FusedMacroLine<TestSource> tpTier4 = new Tier4FusedMacroLine<>(
+                engine, StringTemplateParser.parse(unprefixedTp), List.of("x", "y", "z"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT, capturingPhase2Compiler(tpIrs));
+        // Promote Shape 1: (ABSOLUTE, ABSOLUTE, ABSOLUTE)
+        for (int i = 1; i <= 2; i++) {
+            assertTrue(tpTier4.evaluateAndLearnFallback(
+                    src, new Object[]{"10.5", "64", "-5"}, Map.of("x", "10.5", "y", "64", "z", "-5")).succeeded());
+        }
+        assertEquals(1, tpTier4.stats().compiledTier4Shapes());
+        assertTrue(tpTier4.tryExecuteFused(src, new Object[]{"10.5", "64", "-5"}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        assertArrayEquals(new Object[]{10.5, 64.0, -5.0}, cap.lastHoles);
+
+        // Guarded relativity flip: switching x from "10.5" to "~5" MUST deopt Shape 1 cleanly!
+        int beforeFlip = cap.callCount;
+        assertFalse(tpTier4.tryExecuteFused(src, new Object[]{"~5", "64", "-5"}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        assertEquals(beforeFlip, cap.callCount);
+
+        // Promote Shape 2: (RELATIVE, ABSOLUTE, ABSOLUTE) and Shape 3: (LOCAL, LOCAL, LOCAL)
+        for (int i = 1; i <= 2; i++) {
+            assertTrue(tpTier4.evaluateAndLearnFallback(
+                    src, new Object[]{"~5", "64", "-5"}, Map.of("x", "~5", "y", "64", "z", "-5")).succeeded());
+        }
+        for (int i = 1; i <= 2; i++) {
+            assertTrue(tpTier4.evaluateAndLearnFallback(
+                    src, new Object[]{"^1", "^2", "^3.5"}, Map.of("x", "^1", "y", "^2", "z", "^3.5")).succeeded());
+        }
+        assertEquals(3, tpTier4.stats().compiledTier4Shapes(),
+                "Expected 3 polymorphic Tier-4 shapes: ABS, REL-X, and LOCAL");
+
+        // All 3 shapes now execute directly on Tier 4 with exact values!
+        assertTrue(tpTier4.tryExecuteFused(src, new Object[]{"10.5", "64", "-5"}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        assertArrayEquals(new Object[]{10.5, 64.0, -5.0}, cap.lastHoles);
+        assertTrue(tpTier4.tryExecuteFused(src, new Object[]{"~5", "70", "-1"}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        assertArrayEquals(new Object[]{5.0, 70.0, -1.0}, cap.lastHoles);
+        assertTrue(tpTier4.tryExecuteFused(src, new Object[]{"^0.5", "^", "^-2"}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        assertArrayEquals(new Object[]{0.5, 0.0, -2.0}, cap.lastHoles);
+        // Mixing local ^ and world ~ MUST deopt cleanly!
+        assertFalse(tpTier4.tryExecuteFused(src, new Object[]{"^1", "~2", "^3"}, cap, null, null, 0, 0, 0, 0, 0, 0));
+
+        // 4d. Rotation `rotate @s $(yaw) $(pitch)`: native IR ENTITY_ROTATE + polymorphic ABS/REL shapes!
+        String rotTpl = "rotate @s $(yaw) $(pitch)";
+        ExtractedSpine<TestSource> rotEx = extractSampleSpine(engine, rotTpl, Map.of("yaw", "90", "pitch", "0"), src, 0);
+        assertNotNull(rotEx);
+        BrigadierToIrLifter.LiftedSpineIr rotLifted = new BrigadierToIrLifter().liftExtractedSpine(
+                new ResourceId("test", "rot_abs"), rotEx, 1, customUnpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(rotLifted);
+        assertTrue(rotLifted.fullyNative());
+        assertTrue(containsOp(rotLifted.irFunction().body(),
+                o -> o instanceof IrOp.Intrinsic intr && intr.desc().equals(OpRegistry.ENTITY_ROTATE)));
+
+        Tier4FusedMacroLine<TestSource> rotTier4 = new Tier4FusedMacroLine<>(
+                engine, StringTemplateParser.parse(rotTpl), List.of("yaw", "pitch"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT, capturingPhase2Compiler(null));
+        for (int i = 1; i <= 2; i++) {
+            assertTrue(rotTier4.evaluateAndLearnFallback(src, new Object[]{"90", "-45"}, Map.of("yaw", "90", "pitch", "-45")).succeeded());
+        }
+        for (int i = 1; i <= 2; i++) {
+            assertTrue(rotTier4.evaluateAndLearnFallback(src, new Object[]{"~15", "~-5"}, Map.of("yaw", "~15", "pitch", "~-5")).succeeded());
+        }
+        assertEquals(2, rotTier4.stats().compiledTier4Shapes());
+        assertTrue(rotTier4.tryExecuteFused(src, new Object[]{"180", "30.5"}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        assertArrayEquals(new Object[]{180.0f, 30.5f}, cap.lastHoles);
+        assertTrue(rotTier4.tryExecuteFused(src, new Object[]{"~-10", "~"}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        assertArrayEquals(new Object[]{-10.0f, 0.0f}, cap.lastHoles);
+        // Sibling literal "facing" shadowing guard -> clean deopt!
+        assertFalse(rotTier4.tryExecuteFused(src, new Object[]{"facing", "0 0 0"}, cap, null, null, 0, 0, 0, 0, 0, 0));
+
+        // 4e. centerCorrect on dotless integers (X & Z centered +0.5, Y NEVER centered, dotted "10.0" NOT centered)
+        ExtractedSpine<TestSource> centerEx = extractSampleSpine(
+                engine, "tp_centered $(x) $(y) $(z)", Map.of("x", "10", "y", "64", "z", "-5"), src, 0);
+        assertNotNull(centerEx);
+        CompiledGuardArtifact<TestSource> centerGuard = FusedMacroGuardCompiler.compileGuard(
+                LineSpec.identity(centerEx.template(), centerEx.guardPlan()), customUnpacker, engine.maxRedirectDepth());
+        verifyBytecode(centerGuard.bytecode(), "centerCorrect Guard");
+        IncrementalParseState<CommandTrackedInput<TestSource>> st = IncrementalParseState.createReusable();
+        Object[] holesOut = new Object[3];
+        // Dotless strings -> X=+0.5, Y unchanged, Z=+0.5
+        assertTrue(centerGuard.guard().validateAndExtract(src, null, new Object[]{"10", "64", "-5"}, holesOut, st));
+        assertArrayEquals(new Object[]{10.5, 64.0, -4.5}, holesOut);
+        // Dotted strings -> NOT centered!
+        assertTrue(centerGuard.guard().validateAndExtract(src, null, new Object[]{"10.0", "64.0", "-5.0"}, holesOut, st));
+        assertArrayEquals(new Object[]{10.0, 64.0, -5.0}, holesOut);
+        // Direct Mode-1 helper centerCorrect parity check
+        assertEquals(10.5, FusedMacroRuntimeHelper.extractCoordAxisHole(
+                Integer.valueOf(10), '\0', false, false, true, false, customUnpacker));
+        assertEquals(10.5, FusedMacroRuntimeHelper.extractCoordAxisHole(
+                "10", '\0', false, false, true, false, customUnpacker));
+        assertEquals(10.0, FusedMacroRuntimeHelper.extractCoordAxisHole(
+                "10.0", '\0', false, false, true, false, customUnpacker));
+        assertEquals(10.5, FusedMacroRuntimeHelper.extractCoordAxisHole(
+                10.5, '\0', false, false, true, false, customUnpacker));
+
+        // 4f. intCoords rejection on decimals (world coords reject decimals; local ^ allows decimals!)
+        ExtractedSpine<TestSource> intWorldEx = extractSampleSpine(
+                engine, "setblock_int $(x) $(y) $(z)", Map.of("x", "10", "y", "64", "z", "-5"), src, 0);
+        assertNotNull(intWorldEx);
+        CompiledGuardArtifact<TestSource> intWorldGuard = FusedMacroGuardCompiler.compileGuard(
+                LineSpec.identity(intWorldEx.template(), intWorldEx.guardPlan()), customUnpacker, engine.maxRedirectDepth());
+        verifyBytecode(intWorldGuard.bytecode(), "intCoords World Guard");
+        assertTrue(intWorldGuard.guard().validateAndExtract(src, null, new Object[]{"10", "64", "-5"}, holesOut, st));
+        assertArrayEquals(new Object[]{10.0, 64.0, -5.0}, holesOut);
+        // Decimal rejected in Mode 2!
+        assertFalse(intWorldGuard.guard().validateAndExtract(src, null, new Object[]{"10.5", "64", "-5"}, holesOut, st));
+        assertFalse(intWorldGuard.guard().validateAndExtract(src, null, new Object[]{"10.0", "64", "-5"}, holesOut, st));
+        // Decimal rejected in Mode-1 direct helper too!
+        assertNull(FusedMacroRuntimeHelper.extractCoordAxisHole(
+                "10.5", '\0', false, false, false, true, customUnpacker));
+        assertNull(FusedMacroRuntimeHelper.extractCoordAxisHole(
+                Double.valueOf(10.5), '\0', false, false, false, true, customUnpacker));
+        assertNull(FusedMacroRuntimeHelper.extractCoordAxisHole(
+                "5.5", '~', true, false, false, true, customUnpacker));
+        // Local `^` coords ALLOW decimals even when intCoords == true!
+        assertEquals(5.5, FusedMacroRuntimeHelper.extractCoordAxisHole(
+                "5.5", '^', false, true, false, true, customUnpacker));
+        ExtractedSpine<TestSource> intLocalEx = extractSampleSpine(
+                engine, "setblock_int ^$(x) ^$(y) ^$(z)", Map.of("x", "1.5", "y", "2", "z", "3.25"), src, 0);
+        assertNotNull(intLocalEx);
+        CompiledGuardArtifact<TestSource> intLocalGuard = FusedMacroGuardCompiler.compileGuard(
+                LineSpec.identity(intLocalEx.template(), intLocalEx.guardPlan()), customUnpacker, engine.maxRedirectDepth());
+        verifyBytecode(intLocalGuard.bytecode(), "intCoords Local Guard");
+        assertTrue(intLocalGuard.guard().validateAndExtract(src, null, new Object[]{"1.5", "2.25", "-0.5"}, holesOut, st));
+        assertArrayEquals(new Object[]{1.5, 2.25, -0.5}, holesOut);
+    }
+
+    // =========================================================================
+    // 5. Hybrid `execute` + Frozen Non-Hot Leaf (`VANILLA_ACTION`)
+    // =========================================================================
+
+    @Test
+    void hybridExecuteWithFrozenNonHotLeafLiftsExecuteNativelyAndFallsBackLeafToVanillaAction() {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        TestSource src = new TestSource("runner", new ArrayList<>());
+        String hybridTpl = "execute $(mod) @e[type=armor_stand] run say hello";
+
+        ExtractedSpine<TestSource> extracted = extractSampleSpine(engine, hybridTpl, Map.of("mod", "as"), src, 0);
+        assertNotNull(extracted);
+        assertTrue(extracted.guardPlan().supportsZeroStringifyFastPath());
+        assertTrue(extracted.guardPlan().holes().isEmpty());
+
+        BrigadierToIrLifter.LiftedSpineIr lifted = new BrigadierToIrLifter().liftExtractedSpine(
+                new ResourceId("test", "hybrid_say"), extracted, 1, fx.unpacker,
+                BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(lifted);
+        assertTrue(lifted.hasAnyLiftedOp(), "Hybrid execute MUST have lifted ops");
+        assertFalse(lifted.fullyNative(), "Frozen non-hot `say` leaf MUST mark fullyNative == false");
+        assertTrue(containsOp(lifted.irFunction().body(), IrOp.ForEachEntity.class::isInstance),
+                "Expected native ForEachEntity wrapper for `execute as`");
+        assertTrue(containsOp(lifted.irFunction().body(),
+                o -> o instanceof IrOp.Intrinsic intr && intr.desc().equals(FrontendOps.VANILLA_ACTION)),
+                "Expected FrontendOps.VANILLA_ACTION for frozen `say hello` leaf");
+
+        // End-to-end Tier4FusedMacroLine with polymorphic "as" & "at"
+        Tier4FusedMacroLine<TestSource> tier4 = new Tier4FusedMacroLine<>(
+                engine, StringTemplateParser.parse(hybridTpl), List.of("mod"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT, capturingPhase2Compiler(null));
+        for (String mod : List.of("as", "at")) {
+            for (int i = 0; i < 2; i++) {
+                assertTrue(tier4.evaluateAndLearnFallback(src, new Object[]{mod}, Map.of("mod", mod)).succeeded());
+            }
+        }
+        assertEquals(2, tier4.stats().compiledTier4Shapes());
+        assertEquals(2, tier4.stats().compiledZeroStringifyShapes());
+
+        Phase2Capture cap = new Phase2Capture();
+        assertTrue(tier4.tryExecuteFused(src, new Object[]{"as"}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        assertTrue(tier4.tryExecuteFused(src, new Object[]{"at"}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        assertEquals(2, cap.callCount);
+        assertEquals(0, cap.lastHoles.length);
+        assertFalse(tier4.tryExecuteFused(src, new Object[]{"as extra"}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        assertFalse(tier4.tryExecuteFused(src, new Object[]{"if"}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        assertEquals(2, cap.callCount);
+    }
+
+    // =========================================================================
+    // 6. Modded / Non-Hot Command (`TestUnknownModArg`): Tier 4 Declines Boundedly, Tier 3 Succeeds!
+    // =========================================================================
+
+    @Test
+    void moddedUnknownArgumentDeclinesTier4WithinBoundedBudgetWhileTier3AsmSpineSucceeds() {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker,
+                PackratEngineConfig.DEFAULT.withMaxGlobalCompiledSpines(4));
+        TestSource src = new TestSource("runner", new ArrayList<>());
+        AtomicInteger phase2Attempts = new AtomicInteger();
+
+        Tier4FusedMacroLine<TestSource> modTier4 = new Tier4FusedMacroLine<>(
+                engine,
+                StringTemplateParser.parse("modcmd $(custom) $(val)"),
+                List.of("custom", "val"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT,
+                ir -> {
+                    phase2Attempts.incrementAndGet();
+                    return CAPTURE_PHASE2_MH.bindTo(ir);
+                }
+        );
+
+        fx.unknownModArg.parseCalls.set(0);
+        Phase2Capture cap = new Phase2Capture();
+        int asmHits = 0;
+
+        // Run 40 calls with stable custom="flux_capacitor" and varying val
+        for (int i = 0; i < 40; i++) {
+            Object[] raw = {"flux_capacitor", i};
+            assertFalse(modTier4.tryExecuteFused(src, raw, cap, null, null, 0, 0, 0, 0, 0, 0));
+            LineEvalResult<TestSource> res = modTier4.evaluateAndLearnFallback(
+                    src, raw, Map.of("custom", "flux_capacitor", "val", i));
+            assertTrue(res.succeeded());
+            if (res.tier() == ExecutionTier.ASM_COMPILED_SPINE) {
+                asmHits++;
+            }
+        }
+
+        // Tier 4 declined cleanly with 0 shapes and 0 Phase-2 invocations
+        assertEquals(0, modTier4.stats().compiledTier4Shapes());
+        assertEquals(0, phase2Attempts.get());
+        assertEquals(0, cap.callCount);
+        // Only Tier-3 ASM Spine consumed 1 global slot (Tier-4 did NOT leak a global slot!)
+        assertEquals(1, engine.globalCompiledSpineCount());
+        assertTrue(asmHits >= 35, "Expected Tier-3 ASM_COMPILED_SPINE hits for modcmd, got " + asmHits);
+
+        // After discovery budget exhausts on declined shape, subsequent calls incur ZERO extra TestUnknownModArg parses!
+        int parseCallsAfterBudget = fx.unknownModArg.parseCalls.get();
+        for (int i = 100; i < 120; i++) {
+            LineEvalResult<TestSource> res = modTier4.evaluateAndLearnFallback(
+                    src, new Object[]{"flux_capacitor", i}, Map.of("custom", "flux_capacitor", "val", i));
+            assertTrue(res.succeeded());
+            assertEquals(ExecutionTier.ASM_COMPILED_SPINE, res.tier());
+        }
+        assertEquals(parseCallsAfterBudget, fx.unknownModArg.parseCalls.get(),
+                "Once Tier-4 stops probing declined modded shape, unchanged $(custom) MUST incur 0 extra mod parses!");
+
+        // Also verify `modcmd static_tok $(val)` (static modded arg + dynamic int) declines cleanly in BrigadierToIrLifter!
+        ExtractedSpine<TestSource> staticModEx = extractSampleSpine(
+                engine, "modcmd static_tok $(val)", Map.of("val", "5"), src, 0);
+        assertNotNull(staticModEx);
+        assertNull(new BrigadierToIrLifter().liftExtractedSpine(
+                new ResourceId("test", "mod_static"), staticModEx, 1, fx.unpacker,
+                BrigadierToIrLifter.LiftOptions.DEFAULT),
+                "Unrecognized modded leaf command MUST decline IR lifting cleanly");
+    }
+
+    // =========================================================================
+    // 7. Multi-Line Atomic MacroFunction Fusion (100% Zero-Rollback Atomicity)
+    // =========================================================================
+
+    @Test
+    void multiLineAtomicMacroFunctionFusesThreeLinesAndAbortsWithZeroSideEffectsWhenLine3Fails() {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        TestSource src = new TestSource("runner", new ArrayList<>());
+
+        List<String> fnParams = List.of("op", "val", "dx", "dz", "v");
+        String line1Tpl = "execute as @e[type=armor_stand] run scoreboard players $(op) @s pts $(val)";
+        String line2Tpl = "tp @s ~$(dx) ~ ~$(dz)";
+        String line3Tpl = buildFiftyKeySnbtTemplate();
+
+        ExtractedSpine<TestSource> ex1 = extractSampleSpine(
+                engine, line1Tpl, Map.of("op", "add", "val", "5"), src, 0);
+        int off2 = ex1.guardPlan().holes().size();
+        ExtractedSpine<TestSource> ex2 = extractSampleSpine(
+                engine, line2Tpl, Map.of("dx", "1", "dz", "-2"), src, off2);
+        int off3 = off2 + ex2.guardPlan().holes().size();
+        ExtractedSpine<TestSource> ex3 = extractSampleSpine(
+                engine, line3Tpl, Map.of("v", "10"), src, off3);
+
+        List<SpineHoleSpec> globalHoles = new ArrayList<>();
+        globalHoles.addAll(ex1.guardPlan().holes());
+        globalHoles.addAll(ex2.guardPlan().holes());
+        globalHoles.addAll(ex3.guardPlan().holes());
+        assertEquals(4, globalHoles.size());
+        for (int i = 0; i < globalHoles.size(); i++) {
+            assertEquals(i, globalHoles.get(i).holeIndex());
+            assertEquals("__hole_" + i, globalHoles.get(i).syntheticParamName());
+        }
+
+        // Lift all 3 lines into ONE unified IrFunction!
+        BrigadierToIrLifter.LiftedSpineIr liftedFn = new BrigadierToIrLifter().liftExtractedSpineFunction(
+                new ResourceId("test", "atomic_3line"),
+                List.of(ex1, ex2, ex3),
+                globalHoles,
+                fx.unpacker,
+                BrigadierToIrLifter.LiftOptions.DEFAULT
+        );
+        assertNotNull(liftedFn);
+        assertTrue(liftedFn.fullyNative());
+        assertTrue(liftedFn.hasAnyLiftedOp());
+        assertEquals(4, liftedFn.irFunction().params().size());
+        assertTrue(containsOp(liftedFn.irFunction().body(), IrOp.ForEachEntity.class::isInstance));
+        assertTrue(containsOp(liftedFn.irFunction().body(),
+                o -> o instanceof IrOp.Intrinsic intr && intr.desc().equals(OpRegistry.ENTITY_TELEPORT)));
+        assertTrue(containsOp(liftedFn.irFunction().body(),
+                o -> o instanceof IrOp.Intrinsic intr && intr.desc().equals(OpRegistry.STORAGE_ACCESS)));
+
+        List<LineSpec> lineSpecs = List.of(
+                LineSpec.mappedToParams(ex1.template(), ex1.guardPlan(), fnParams),
+                LineSpec.mappedToParams(ex2.template(), ex2.guardPlan(), fnParams),
+                LineSpec.mappedToParams(ex3.template(), ex3.guardPlan(), fnParams)
+        );
+        CompiledInvokerArtifact<TestSource> invArt = FusedMacroGuardCompiler.compileMultiLineInvoker(
+                lineSpecs, CAPTURE_PHASE2_MH.bindTo(liftedFn.irFunction()), fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(invArt.bytecode(), "Atomic 3-Line FusedMacroInvoker");
+        assertEquals(4, invArt.totalHoles());
+
+        IncrementalParseState<CommandTrackedInput<TestSource>> reusable = IncrementalParseState.createReusable();
+        Phase2Capture cap = new Phase2Capture();
+
+        // Happy path: all 3 lines pass -> Phase-2 invoked ONCE with all 4 extracted holes!
+        assertTrue(invArt.invoker().tryExecute(
+                src, null, new Object[]{"add", 15, 2.5, -1.5, 42}, reusable,
+                cap, null, null, 0, 0, 0, 0, 0, 0));
+        assertEquals(1, cap.callCount);
+        assertArrayEquals(new Object[]{15, 2.5, -1.5, new NbtValue.NbtInt(42)}, cap.lastHoles);
+
+        // Atomic failure on Line 3 (Lines 1 & 2 are completely valid, Line 3 injects or switches type or is null):
+        // Phase-2 callback count MUST remain 1 (ZERO partial execution of Line 1 or Line 2)!
+        Object[][] line3Failures = {
+                {"add", 15, 2.5, -1.5, "42, injected:1"},
+                {"add", 15, 2.5, -1.5, "{nested:1}"},
+                {"add", 15, 2.5, -1.5, "bad}"},
+                {"add", 15, 2.5, -1.5, null}
+        };
+        for (Object[] bad : line3Failures) {
+            assertFalse(invArt.invoker().tryExecute(
+                    src, null, bad, reusable, cap, null, null, 0, 0, 0, 0, 0, 0),
+                    "Line 3 failure MUST abort entire multi-line invoker for " + Arrays.toString(bad));
+        }
+        assertEquals(1, cap.callCount, "100% atomic zero-rollback: Phase-2 MUST NOT run when Line 3 fails!");
+
+        // Also test fresh Phase2Capture starting at 0: line 3 fails -> count stays strictly 0!
+        Phase2Capture zeroCap = new Phase2Capture();
+        assertFalse(invArt.invoker().tryExecute(
+                src, null, new Object[]{"add", 15, 2.5, -1.5, "42, injected:1"}, reusable,
+                zeroCap, null, null, 0, 0, 0, 0, 0, 0));
+        assertEquals(0, zeroCap.callCount);
+    }
+
+    // =========================================================================
+    // 8. Production Guardrails: promotionThreshold, maxGlobalCompiledSpines, Thread-Safety
+    // =========================================================================
+
+    @Test
+    void productionGuardrailsEnforcePromotionThresholdGlobalCapAndThreadSafety() throws Exception {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        TestSource src = new TestSource("runner", new ArrayList<>());
+
+        // 8a. PackratEngineConfig.withPromotionThreshold(5)
+        PackratEngineConfig threshCfg = PackratEngineConfig.DEFAULT.withPromotionThreshold(5);
+        assertEquals(5, threshCfg.promotionThreshold());
+        BrigadierIncrementalMacroEngine<TestSource> threshEngine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker, threshCfg);
+        Tier4FusedMacroLine<TestSource> threshLine = new Tier4FusedMacroLine<>(
+                threshEngine,
+                StringTemplateParser.parse("scoreboard players set @s pts $(val)"),
+                List.of("val"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT,
+                capturingPhase2Compiler(null)
+        );
+        // Observations 1..4 MUST NOT promote
+        for (int i = 1; i <= 4; i++) {
+            assertTrue(threshLine.evaluateAndLearnFallback(src, new Object[]{i}, Map.of("val", i)).succeeded());
+            assertEquals(0, threshLine.stats().compiledTier4Shapes(),
+                    "Should NOT promote before threshold=5 (at observation " + i + ")");
+        }
+        // Observation 5 promotes!
+        assertTrue(threshLine.evaluateAndLearnFallback(src, new Object[]{5}, Map.of("val", 5)).succeeded());
+        assertEquals(1, threshLine.stats().compiledTier4Shapes(), "Should promote on observation #5");
+
+        // 8b. PackratEngineConfig.withMaxGlobalCompiledSpines(2) cap enforcement
+        // Disable Tier 3 ASM spine so all 2 global slots go strictly to Tier 4 shapes for crisp cap accounting,
+        // and verify a declined modded line does NOT leak a slot!
+        PackratEngineConfig capCfg = PackratEngineConfig.DEFAULT
+                .withEnableAsmSpine(false)
+                .withMaxGlobalCompiledSpines(2);
+        BrigadierIncrementalMacroEngine<TestSource> capEngine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker, capCfg);
+
+        // Modded line first: declines without leaking any global slot!
+        Tier4FusedMacroLine<TestSource> modLine = new Tier4FusedMacroLine<>(
+                capEngine, StringTemplateParser.parse("modcmd $(custom) $(val)"), List.of("custom", "val"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT, capturingPhase2Compiler(null));
+        for (int i = 1; i <= 3; i++) {
+            assertTrue(modLine.evaluateAndLearnFallback(
+                    src, new Object[]{"flux", i}, Map.of("custom", "flux", "val", i)).succeeded());
+        }
+        assertEquals(0, capEngine.globalCompiledSpineCount(),
+                "Declined modded line MUST NOT leak global compiled spine slots");
+
+        // Now warm up 3 distinct polymorphic ops ("set", "add", "remove") on a 2-slot cap
+        Tier4FusedMacroLine<TestSource> capLine = new Tier4FusedMacroLine<>(
+                capEngine, StringTemplateParser.parse("scoreboard players $(op) @s pts $(val)"), List.of("op", "val"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT, capturingPhase2Compiler(null));
+        for (String op : List.of("set", "add", "remove")) {
+            for (int i = 1; i <= 2; i++) {
+                assertTrue(capLine.evaluateAndLearnFallback(
+                        src, new Object[]{op, i}, Map.of("op", op, "val", i)).succeeded());
+            }
+        }
+        assertEquals(2, capEngine.globalCompiledSpineCount(),
+                "Global compiled spines MUST be strictly capped at maxGlobalCompiledSpines=2");
+        assertEquals(2, capLine.stats().compiledTier4Shapes(),
+                "Only 2 Tier-4 shapes may compile under maxGlobalCompiledSpines=2");
+
+        // Also verify combined Tier-3 + Tier-4 cap when enableAsmSpine=true and maxGlobalCompiledSpines=2
+        PackratEngineConfig combinedCapCfg = PackratEngineConfig.DEFAULT
+                .withEnableAsmSpine(true)
+                .withMaxGlobalCompiledSpines(2);
+        BrigadierIncrementalMacroEngine<TestSource> combinedEngine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker, combinedCapCfg);
+        Tier4FusedMacroLine<TestSource> combinedLine = new Tier4FusedMacroLine<>(
+                combinedEngine, StringTemplateParser.parse("scoreboard players $(op) @s pts $(val)"), List.of("op", "val"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT, capturingPhase2Compiler(null));
+        for (String op : List.of("set", "add", "remove")) {
+            for (int i = 1; i <= 3; i++) {
+                assertTrue(combinedLine.evaluateAndLearnFallback(
+                        src, new Object[]{op, i}, Map.of("op", op, "val", i)).succeeded());
+            }
+        }
+        assertTrue(combinedEngine.globalCompiledSpineCount() <= 2,
+                "Combined Tier-3 + Tier-4 global spines MUST never exceed cap=2, got "
+                        + combinedEngine.globalCompiledSpineCount());
+
+        // 8c. Thread-safety smoke test across 6 threads on shared Tier4FusedMacroLine (Mode-1 + Mode-2)
+        BrigadierIncrementalMacroEngine<TestSource> mtEngine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        Tier4FusedMacroLine<TestSource> sharedMode1 = new Tier4FusedMacroLine<>(
+                mtEngine,
+                StringTemplateParser.parse("execute as @e[type=armor_stand] run scoreboard players $(op) @s pts $(val)"),
+                List.of("op", "val"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT,
+                capturingPhase2Compiler(null)
+        );
+        Tier4FusedMacroLine<TestSource> sharedMode2 = new Tier4FusedMacroLine<>(
+                mtEngine,
+                StringTemplateParser.parse("tp @s $(x) $(y) $(z)"),
+                List.of("x", "y", "z"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT,
+                capturingPhase2Compiler(null)
+        );
+
+        int threads = 6;
+        int itersPerThread = 120;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            List<Callable<Integer>> tasks = new ArrayList<>();
+            String[] ops = {"add", "set", "remove"};
+            for (int t = 0; t < threads; t++) {
+                final int tid = t;
+                tasks.add(() -> {
+                    TestSource localSrc = new TestSource("t" + tid, new ArrayList<>());
+                    Phase2Capture localCap = new Phase2Capture();
+                    int hits = 0;
+                    for (int i = 0; i < itersPerThread; i++) {
+                        String op = ops[(tid + i) % ops.length];
+                        int val = tid * 1000 + i;
+                        Object[] args1 = {op, val};
+                        if (sharedMode1.tryExecuteFused(localSrc, args1, localCap, null, null, 0, 0, 0, 0, 0, 0)) {
+                            assertEquals(val, localCap.lastHoles[0]);
+                            hits++;
+                        } else {
+                            LineEvalResult<TestSource> r = sharedMode1.evaluateAndLearnFallback(
+                                    localSrc, args1, Map.of("op", op, "val", val));
+                            assertTrue(r.succeeded());
+                        }
+
+                        String xStr = (i % 2 == 0) ? String.valueOf(tid + i) : ("~" + (i % 7));
+                        Object[] args2 = {xStr, "64", String.valueOf(-i)};
+                        if (sharedMode2.tryExecuteFused(localSrc, args2, localCap, null, null, 0, 0, 0, 0, 0, 0)) {
+                            double expectedX = xStr.startsWith("~")
+                                    ? Double.parseDouble(xStr.substring(1))
+                                    : Double.parseDouble(xStr);
+                            assertEquals(expectedX, (Double) localCap.lastHoles[0], 1e-9);
+                            assertEquals(64.0, (Double) localCap.lastHoles[1], 1e-9);
+                            assertEquals((double) -i, (Double) localCap.lastHoles[2], 1e-9);
+                            hits++;
+                        } else {
+                            LineEvalResult<TestSource> r = sharedMode2.evaluateAndLearnFallback(
+                                    localSrc, args2, Map.of("x", xStr, "y", "64", "z", String.valueOf(-i)));
+                            assertTrue(r.succeeded());
+                        }
+                    }
+                    sharedMode1.stats();
+                    sharedMode2.stats();
+                    return hits;
+                });
+            }
+            int totalHits = 0;
+            for (Future<Integer> fut : pool.invokeAll(tasks)) {
+                totalHits += fut.get();
+            }
+            assertTrue(totalHits > 1000, "Expected strong concurrent Tier-4 hit rate, got " + totalHits);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    // =========================================================================
+    // 9. Randomized Adversarial Differential Fuzz Test (>= 1,500 Iterations)
+    //    Checking 100% Vanilla Parity, Exact Extracted Hole Values, & Permission Isolation
+    // =========================================================================
+
+    @Test
+    void randomizedAdversarialDifferentialFuzz2000IterationsMaintainsExactParityHolesAndPermissionIsolation() {
+        final class FuzzSource {
+            final int permLevel;
+            final List<String> log;
+            FuzzSource(int permLevel, List<String> log) {
+                this.permLevel = permLevel;
+                this.log = log;
+            }
+        }
+
+        // Build a rich dispatcher with permission-gated commands, sibling literal shadowing, SNBT, coords, rot, scoreboard
+        CommandDispatcher<FuzzSource> disp = new CommandDispatcher<>();
+        TestCoordsArg coordsArg = new TestCoordsArg();
+        TestBrigadierFixture.TestRotArg rotArg = new TestBrigadierFixture.TestRotArg();
+        TestBrigadierFixture.TestCompoundOnlyArg compoundArg = new TestBrigadierFixture.TestCompoundOnlyArg();
+
+        LiteralArgumentBuilder<FuzzSource> sbPlayers = LiteralArgumentBuilder.<FuzzSource>literal("players");
+        for (String op : List.of("add", "set", "remove")) {
+            sbPlayers.then(LiteralArgumentBuilder.<FuzzSource>literal(op)
+                    .requires(s -> !op.equals("remove") || s.permLevel >= 2)
+                    .then(RequiredArgumentBuilder.<FuzzSource, TestBrigadierFixture.TestScoreHolder>argument(
+                                    "targets", new TestBrigadierFixture.TestScoreHolderArg())
+                            .then(RequiredArgumentBuilder.<FuzzSource, String>argument(
+                                            "objective", StringArgumentType.word())
+                                    .then(RequiredArgumentBuilder.<FuzzSource, Integer>argument(
+                                                    "score", IntegerArgumentType.integer(-500, 500))
+                                            .executes(c -> IntegerArgumentType.getInteger(c, "score"))))));
+        }
+        disp.register(LiteralArgumentBuilder.<FuzzSource>literal("scoreboard").then(sbPlayers));
+
+        disp.register(LiteralArgumentBuilder.<FuzzSource>literal("data")
+                .then(LiteralArgumentBuilder.<FuzzSource>literal("merge")
+                        .then(LiteralArgumentBuilder.<FuzzSource>literal("storage")
+                                .then(RequiredArgumentBuilder.<FuzzSource, TestBrigadierFixture.TestResRef>argument(
+                                                "target", new TestBrigadierFixture.TestResourceArg())
+                                        .then(RequiredArgumentBuilder.<FuzzSource, Object>argument("nbt", compoundArg)
+                                                .executes(c -> 1))))));
+
+        com.mojang.brigadier.tree.LiteralCommandNode<FuzzSource> tpNode = disp.register(
+                LiteralArgumentBuilder.<FuzzSource>literal("teleport")
+                        .then(RequiredArgumentBuilder.<FuzzSource, TestBrigadierFixture.TestSelector>argument(
+                                        "targets", new TestBrigadierFixture.TestEntityArg())
+                                .then(RequiredArgumentBuilder.<FuzzSource, TestCoords>argument("location", coordsArg)
+                                        .executes(c -> 1))));
+        disp.register(LiteralArgumentBuilder.<FuzzSource>literal("tp").redirect(tpNode));
+
+        disp.register(LiteralArgumentBuilder.<FuzzSource>literal("rotate")
+                .then(RequiredArgumentBuilder.<FuzzSource, TestBrigadierFixture.TestSelector>argument(
+                                "target", new TestBrigadierFixture.TestEntityArg())
+                        .then(RequiredArgumentBuilder.<FuzzSource, TestRot>argument("rotation", rotArg)
+                                .executes(c -> 1))
+                        .then(LiteralArgumentBuilder.<FuzzSource>literal("facing")
+                                .requires(s -> s.permLevel >= 2)
+                                .then(RequiredArgumentBuilder.<FuzzSource, TestCoords>argument(
+                                                "facingLocation", coordsArg)
+                                        .executes(c -> 1)))));
+
+        // Literal shadowing + permission-gated command: `return $(val)` with sibling literals "fail" & "999" (requires level >= 2)
+        disp.register(LiteralArgumentBuilder.<FuzzSource>literal("return")
+                .then(LiteralArgumentBuilder.<FuzzSource>literal("fail")
+                        .requires(s -> s.permLevel >= 2)
+                        .executes(c -> 0))
+                .then(LiteralArgumentBuilder.<FuzzSource>literal("999")
+                        .requires(s -> s.permLevel >= 2)
+                        .executes(c -> 999))
+                .then(RequiredArgumentBuilder.<FuzzSource, Integer>argument(
+                                "value", IntegerArgumentType.integer(-500, 1000))
+                        .executes(c -> IntegerArgumentType.getInteger(c, "value"))));
+
+        TestBrigadierFixture helperFx = new TestBrigadierFixture();
+        // Test BOTH coarse permissionCacheKey == null (default on TestMcArgUnpacker) AND fine permission key!
+        McArgUnpacker coarseUnpacker = helperFx.unpacker;
+        McArgUnpacker fineUnpacker = new McArgUnpacker() {
+            private final TestMcArgUnpacker d = helperFx.unpacker;
+            @Override public Object permissionCacheKey(Object s) { return s instanceof FuzzSource fs ? fs.permLevel : null; }
+            @Override public ArgSpanKind classifyArgumentType(ArgumentType<?> t) { return d.classifyArgumentType(t); }
+            @Override public boolean isRotationArgumentType(ArgumentType<?> t) { return d.isRotationArgumentType(t); }
+            @Override public boolean isCompoundTagOnlyType(ArgumentType<?> t) { return d.isCompoundTagOnlyType(t); }
+            @Override public CoordExpr unpackCoordinates(Object v) { return d.unpackCoordinates(v); }
+            @Override public com.mcfjit.ir.model.RotExpr unpackRotation(Object v) { return d.unpackRotation(v); }
+            @Override public com.mcfjit.ir.model.SelectorPlan unpackEntitySelector(Object v) { return d.unpackEntitySelector(v); }
+            @Override public com.mcfjit.ir.model.ScoreHolder unpackScoreHolders(Object v) { return d.unpackScoreHolders(v); }
+            @Override public com.mcfjit.ir.model.ScoreRange unpackIntRange(Object v) { return d.unpackIntRange(v); }
+            @Override public NbtValue unpackNbtTag(Object v) { return d.unpackNbtTag(v); }
+            @Override public com.mcfjit.ir.model.CompiledPath unpackNbtPath(Object v) { return d.unpackNbtPath(v); }
+            @Override public com.mcfjit.ir.model.BlockMatcher unpackBlockMatcher(Object v) { return d.unpackBlockMatcher(v); }
+            @Override public ResourceId unpackResourceId(Object v) { return d.unpackResourceId(v); }
+            @Override public int unpackSwizzle(Object v) { return d.unpackSwizzle(v); }
+            @Override public com.mcfjit.ir.model.ScoreArithKind unpackScoreOp(Object v) { return d.unpackScoreOp(v); }
+            @Override public PredicatePayload unpackPredicateToJson(Object v) { return d.unpackPredicateToJson(v); }
+            @Override public Object makeVec3Coordinates(double x, boolean rx, double y, boolean ry, double z, boolean rz, boolean l) {
+                return d.makeVec3Coordinates(x, rx, y, ry, z, rz, l);
+            }
+            @Override public Object makeVec2Coordinates(double x, boolean rx, double z, boolean rz) {
+                return d.makeVec2Coordinates(x, rx, z, rz);
+            }
+            @Override public Object makeRotation(float y, boolean ry, float p, boolean rp) {
+                return d.makeRotation(y, ry, p, rp);
+            }
+            @Override public Number unwrapNumericTag(Object v) { return d.unwrapNumericTag(v); }
+            @Override public String unwrapStringTag(Object v) { return d.unwrapStringTag(v); }
+            @Override public Object copyCompoundTag(Object v) { return d.copyCompoundTag(v); }
+            @Override public String stringifyVanillaTag(Object v) { return d.stringifyVanillaTag(v); }
+        };
+
+        ArgumentGrammarRegistry reg = TestPackratArgumentBindings.createFixtureRegistry(helperFx);
+        Random rng = new Random(0xF05E_2026L);
+
+        Object[] opPool = {"add", "set", "remove", "remove", "add extra", "get", "", null};
+        Object[] intPool = {
+                0, 1, -42, 500, -500, 501, -501, new TestNumTag(77),
+                "12", "-99", "5 run say hi", "12.5", " 5", "5 ", "2147483648", "", null
+        };
+        Object[] snbtValPool = {
+                0, 42, -7, Double.valueOf(3.5), new TestNumTag(19),
+                "15", "-3.25", "9.5f", "100L", "true", "false",
+                "{nested:1}", "42, injected:1", "[1,2]", "\"str\"", "plain_word",
+                " 42", "42 ", "42} bad", "{unclosed", "\"unterminated", null
+        };
+        String[] coordPool = {
+                "0", "10", "-5.5", "12.25", "~", "~5", "~-3.5", "^1", "^-2.5",
+                "1 2", "bad", "~~5", "", "10 extra"
+        };
+        String[] rotPool = {
+                "0", "90", "-45.5", "~", "~15", "~-10.5", "facing", "facing 0 0 0", "^1", "bad", ""
+        };
+        Object[] returnPool = {
+                0, 1, 42, -99, 500, 999, "999", "fail", "fail extra", "999 extra",
+                1001, -501, new TestNumTag(17), "5 run say hi", "", null
+        };
+
+        int totalIterations = 0;
+        long totalTier4Hits = 0;
+
+        for (McArgUnpacker unpacker : List.of(coarseUnpacker, fineUnpacker)) {
+            BrigadierIncrementalMacroEngine<FuzzSource> engine =
+                    BrigadierIncrementalMacroEngine.create(disp, reg, unpacker);
+
+            Tier4FusedMacroLine<FuzzSource> t1Sb = new Tier4FusedMacroLine<>(
+                    engine, StringTemplateParser.parse("scoreboard players $(op) @s pts $(val)"),
+                    List.of("op", "val"), BrigadierToIrLifter.LiftOptions.DEFAULT, capturingPhase2Compiler(null));
+            Tier4FusedMacroLine<FuzzSource> t2Snbt = new Tier4FusedMacroLine<>(
+                    engine, StringTemplateParser.parse(buildFiftyKeySnbtTemplate()),
+                    List.of("v"), BrigadierToIrLifter.LiftOptions.DEFAULT, capturingPhase2Compiler(null));
+            Tier4FusedMacroLine<FuzzSource> t3Tp = new Tier4FusedMacroLine<>(
+                    engine, StringTemplateParser.parse("tp @s $(x) $(y) $(z)"),
+                    List.of("x", "y", "z"), BrigadierToIrLifter.LiftOptions.DEFAULT, capturingPhase2Compiler(null));
+            Tier4FusedMacroLine<FuzzSource> t4Rot = new Tier4FusedMacroLine<>(
+                    engine, StringTemplateParser.parse("rotate @s $(yaw) $(pitch)"),
+                    List.of("yaw", "pitch"), BrigadierToIrLifter.LiftOptions.DEFAULT, capturingPhase2Compiler(null));
+            Tier4FusedMacroLine<FuzzSource> t5Ret = new Tier4FusedMacroLine<>(
+                    engine, StringTemplateParser.parse("return $(val)"),
+                    List.of("val"), BrigadierToIrLifter.LiftOptions.DEFAULT, capturingPhase2Compiler(null));
+
+            Phase2Capture cap = new Phase2Capture();
+
+            // 1,000 iterations per unpacker = 2,000 total adversarial differential iterations!
+            for (int iter = 0; iter < 1000; iter++) {
+                totalIterations++;
+                int permLvl = rng.nextBoolean() ? 2 : 0;
+                FuzzSource src = new FuzzSource(permLvl, new ArrayList<>());
+                int which = iter % 5;
+
+                switch (which) {
+                    case 0 -> {
+                        Object op = opPool[rng.nextInt(opPool.length)];
+                        Object val = intPool[rng.nextInt(intPool.length)];
+                        Object[] raw = {op, val};
+                        Map<String, Object> argMap = new LinkedHashMap<>();
+                        if (op != null) argMap.put("op", op);
+                        if (val != null) argMap.put("val", val);
+                        String expanded = expandForOracle(t1Sb.template(), argMap, unpacker);
+                        ContextChain<FuzzSource> vanilla = expanded != null ? vanillaParse(disp, expanded, src) : null;
+
+                        boolean hit = t1Sb.tryExecuteFused(src, raw, cap, null, null, 0, 0, 0, 0, 0, 0);
+                        if (hit) {
+                            totalTier4Hits++;
+                            assertNotNull(vanilla, "Tier-4 MUST NOT succeed when Vanilla fails! expanded=" + expanded
+                                    + " perm=" + permLvl);
+                            int vanillaScore = vanilla.getTopContext().getArgument("score", Integer.class);
+                            assertEquals(vanillaScore, cap.lastHoles[0], "Extracted INT hole mismatch for " + expanded);
+                        } else {
+                            LineEvalResult<FuzzSource> fb = t1Sb.evaluateAndLearnFallback(src, raw, argMap);
+                            assertEquals(vanilla != null, fb.succeeded(),
+                                    "Fallback parity mismatch for [" + expanded + "] perm=" + permLvl);
+                        }
+                    }
+                    case 1 -> {
+                        Object v = snbtValPool[rng.nextInt(snbtValPool.length)];
+                        Object[] raw = {v};
+                        Map<String, Object> argMap = new LinkedHashMap<>();
+                        if (v != null) argMap.put("v", v);
+                        String expanded = expandForOracle(t2Snbt.template(), argMap, unpacker);
+                        ContextChain<FuzzSource> vanilla = expanded != null ? vanillaParse(disp, expanded, src) : null;
+
+                        boolean hit = t2Snbt.tryExecuteFused(src, raw, cap, null, null, 0, 0, 0, 0, 0, 0);
+                        if (hit) {
+                            totalTier4Hits++;
+                            assertNotNull(vanilla, "Tier-4 SNBT MUST NOT succeed when Vanilla fails! expanded=" + expanded);
+                            NbtValue.NbtCompound vanillaCmp =
+                                    (NbtValue.NbtCompound) vanilla.getTopContext().getArgument("nbt", Object.class);
+                            NbtValueExpr irNbtExpr = findFirstNbtExpr(cap.lastIr.body());
+                            assertNotNull(irNbtExpr, "Expected NbtValueExpr in lifted SNBT IR");
+                            if (irNbtExpr instanceof NbtValueExpr.MacroTemplateCompound mtc) {
+                                NbtValue.NbtCompound rebuilt = new NbtValue.NbtCompound();
+                                for (var entry : mtc.entries().entrySet()) {
+                                    if (entry.getValue() instanceof NbtValueExpr.Literal lit) {
+                                        rebuilt.put(entry.getKey(), lit.value());
+                                    } else if (entry.getValue() instanceof NbtValueExpr.MacroParam mp) {
+                                        int hIdx = Integer.parseInt(mp.paramName().substring("__hole_".length()));
+                                        rebuilt.put(entry.getKey(), (NbtValue) cap.lastHoles[hIdx]);
+                                    } else {
+                                        fail("Unexpected NbtValueExpr entry: " + entry.getValue());
+                                    }
+                                }
+                                assertEquals(vanillaCmp, rebuilt,
+                                        "Reconstructed MacroTemplateCompound mismatch for v=" + v);
+                            } else if (irNbtExpr instanceof NbtValueExpr.MacroParam) {
+                                assertEquals(vanillaCmp, cap.lastHoles[0],
+                                        "Whole-compound NBT hole mismatch for v=" + v);
+                            } else {
+                                fail("Unexpected SNBT IR expr: " + irNbtExpr);
+                            }
+                        } else {
+                            LineEvalResult<FuzzSource> fb = t2Snbt.evaluateAndLearnFallback(src, raw, argMap);
+                            assertEquals(vanilla != null, fb.succeeded(),
+                                    "SNBT fallback parity mismatch for v=" + v);
+                        }
+                    }
+                    case 2 -> {
+                        String x = coordPool[rng.nextInt(coordPool.length)];
+                        String y = coordPool[rng.nextInt(coordPool.length)];
+                        String z = coordPool[rng.nextInt(coordPool.length)];
+                        Object[] raw = {x, y, z};
+                        Map<String, Object> argMap = Map.of("x", x, "y", y, "z", z);
+                        String expanded = expandForOracle(t3Tp.template(), argMap, unpacker);
+                        ContextChain<FuzzSource> vanilla = vanillaParse(disp, expanded, src);
+
+                        boolean hit = t3Tp.tryExecuteFused(src, raw, cap, null, null, 0, 0, 0, 0, 0, 0);
+                        if (hit) {
+                            totalTier4Hits++;
+                            assertNotNull(vanilla, "Tier-4 tp MUST NOT succeed when Vanilla fails! expanded=" + expanded);
+                            CommandContext<FuzzSource> leafCtx = vanilla.nextStage() != null
+                                    ? vanilla.nextStage().getTopContext()
+                                    : vanilla.getTopContext();
+                            TestCoords vc = leafCtx.getArgument("location", TestCoords.class);
+                            assertEquals(vc.x(), (Double) cap.lastHoles[0], 1e-9, "X mismatch for " + expanded);
+                            assertEquals(vc.y(), (Double) cap.lastHoles[1], 1e-9, "Y mismatch for " + expanded);
+                            assertEquals(vc.z(), (Double) cap.lastHoles[2], 1e-9, "Z mismatch for " + expanded);
+                        } else {
+                            LineEvalResult<FuzzSource> fb = t3Tp.evaluateAndLearnFallback(src, raw, argMap);
+                            assertEquals(vanilla != null, fb.succeeded(),
+                                    "tp fallback parity mismatch for [" + expanded + "]");
+                        }
+                    }
+                    case 3 -> {
+                        String yaw = rotPool[rng.nextInt(rotPool.length)];
+                        String pitch = rotPool[rng.nextInt(rotPool.length)];
+                        Object[] raw = {yaw, pitch};
+                        Map<String, Object> argMap = Map.of("yaw", yaw, "pitch", pitch);
+                        String expanded = expandForOracle(t4Rot.template(), argMap, unpacker);
+                        ContextChain<FuzzSource> vanilla = vanillaParse(disp, expanded, src);
+
+                        boolean hit = t4Rot.tryExecuteFused(src, raw, cap, null, null, 0, 0, 0, 0, 0, 0);
+                        if (hit) {
+                            totalTier4Hits++;
+                            assertNotNull(vanilla, "Tier-4 rotate MUST NOT succeed when Vanilla fails! expanded=" + expanded);
+                            TestRot vr = vanilla.getTopContext().getArgument("rotation", TestRot.class);
+                            assertEquals(vr.yaw(), (Float) cap.lastHoles[0], 1e-6f, "yaw mismatch for " + expanded);
+                            assertEquals(vr.pitch(), (Float) cap.lastHoles[1], 1e-6f, "pitch mismatch for " + expanded);
+                        } else {
+                            LineEvalResult<FuzzSource> fb = t4Rot.evaluateAndLearnFallback(src, raw, argMap);
+                            assertEquals(vanilla != null, fb.succeeded(),
+                                    "rotate fallback parity mismatch for [" + expanded + "] perm=" + permLvl);
+                        }
+                    }
+                    case 4 -> {
+                        Object val = returnPool[rng.nextInt(returnPool.length)];
+                        Object[] raw = {val};
+                        Map<String, Object> argMap = new LinkedHashMap<>();
+                        if (val != null) argMap.put("val", val);
+                        String expanded = expandForOracle(t5Ret.template(), argMap, unpacker);
+                        ContextChain<FuzzSource> vanilla = expanded != null ? vanillaParse(disp, expanded, src) : null;
+
+                        boolean hit = t5Ret.tryExecuteFused(src, raw, cap, null, null, 0, 0, 0, 0, 0, 0);
+                        if (hit) {
+                            totalTier4Hits++;
+                            assertNotNull(vanilla, "Tier-4 return MUST NOT succeed when Vanilla fails! expanded=" + expanded
+                                    + " perm=" + permLvl);
+                            if (cap.lastHoles.length == 1) {
+                                int vanillaVal = vanilla.getTopContext().getArgument("value", Integer.class);
+                                assertEquals(vanillaVal, cap.lastHoles[0], "return int hole mismatch for " + expanded);
+                            } else {
+                                // Promoted literal branch ("fail") has 0 holes
+                                assertEquals("return fail", expanded);
+                                assertEquals(2, permLvl, "Permission-gated `return fail` MUST require level 2");
+                            }
+                        } else {
+                            LineEvalResult<FuzzSource> fb = t5Ret.evaluateAndLearnFallback(src, raw, argMap);
+                            assertEquals(vanilla != null, fb.succeeded(),
+                                    "return fallback parity mismatch for [" + expanded + "] perm=" + permLvl);
+                        }
+                    }
+                    default -> fail("Unexpected template index");
+                }
+            }
+            assertTrue(t1Sb.stats().compiledTier4Shapes() >= 2 && t1Sb.stats().tier4Hits() > 0);
+            assertTrue(t2Snbt.stats().compiledTier4Shapes() >= 1 && t2Snbt.stats().tier4Hits() > 0);
+            assertTrue(t3Tp.stats().compiledTier4Shapes() >= 1 && t3Tp.stats().tier4Hits() > 0);
+            assertTrue(t4Rot.stats().compiledTier4Shapes() >= 1 && t4Rot.stats().tier4Hits() > 0);
+            assertTrue(t5Ret.stats().compiledTier4Shapes() >= 1 && t5Ret.stats().tier4Hits() > 0);
+        }
+
+        assertEquals(2000, totalIterations);
+        assertTrue(totalTier4Hits >= 400,
+                "Expected substantial Tier-4 fused hits across 2,000 fuzz iterations, got " + totalTier4Hits);
+    }
+
+    // =========================================================================
+    // 10. Microbenchmark: Vanilla dispatcher.parse vs Tier-3 ASM Spine vs Tier-4 Fused Invoker
+    // =========================================================================
+
+    @Test
+    void microbenchmarkVanillaVsTier3AsmSpineVsTier4FusedInvoker() {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        TestSource src = new TestSource("bench", new ArrayList<>());
+        IrPhase2Compiler fastPhase2 = ignoredIr -> BENCH_PHASE2_MH;
+
+        String sbTpl = "execute as @e[type=armor_stand] run scoreboard players $(op) @s pts $(val)";
+        String snbtTpl = buildFiftyKeySnbtTemplate();
+        String tpPreTpl = "tp @s ~$(dx) ~ ~$(dz)";
+        String tpUnpreTpl = "tp @s $(x) $(y) $(z)";
+
+        System.out.println("=== Tier-4 Fused Parse-ASM <-> IR-ASM Microbenchmark (ns/op) ===");
+        runBenchScenario(
+                "1. Structural Scoreboard (Mode-1 Zero-Stringify)",
+                fx, engine, src, fastPhase2, sbTpl, List.of("op", "val"),
+                i -> new Object[]{"add", i},
+                i -> Map.of("op", "add", "val", i),
+                i -> "execute as @e[type=armor_stand] run scoreboard players add @s pts " + i
+        );
+        runBenchScenario(
+                "2. 50-Key Partially-Static SNBT (Mode-1 NBT_NUMBER)",
+                fx, engine, src, fastPhase2, snbtTpl, List.of("v"),
+                i -> new Object[]{i},
+                i -> Map.of("v", i),
+                new java.util.function.IntFunction<>() {
+                    final String prefix = snbtTpl.substring(0, snbtTpl.indexOf("$(v)"));
+                    final String suffix = snbtTpl.substring(snbtTpl.indexOf("$(v)") + 4);
+                    @Override public String apply(int i) { return prefix + i + suffix; }
+                }
+        );
+        runBenchScenario(
+                "3a. Prefixed Coords `tp @s ~$(dx) ~ ~$(dz)` (Mode-2 Anchored)",
+                fx, engine, src, fastPhase2, tpPreTpl, List.of("dx", "dz"),
+                i -> new Object[]{i, -i},
+                i -> Map.of("dx", i, "dz", -i),
+                i -> "tp @s ~" + i + " ~ ~" + (-i)
+        );
+        runBenchScenario(
+                "3b. Unprefixed Coords `tp @s $(x) $(y) $(z)` (Mode-2 Anchored)",
+                fx, engine, src, fastPhase2, tpUnpreTpl, List.of("x", "y", "z"),
+                i -> new Object[]{i, 64, -i},
+                i -> Map.of("x", i, "y", 64, "z", -i),
+                i -> "tp @s " + i + " 64 " + (-i)
+        );
+    }
+
+    private static void runBenchScenario(
+            String label,
+            TestBrigadierFixture fx,
+            BrigadierIncrementalMacroEngine<TestSource> engine,
+            TestSource src,
+            IrPhase2Compiler fastPhase2,
+            String templateBody,
+            List<String> paramNames,
+            java.util.function.IntFunction<Object[]> rawArgsGen,
+            java.util.function.IntFunction<Map<String, Object>> mapArgsGen,
+            java.util.function.IntFunction<String> expandedGen
+    ) {
+        final int warmup = 4_000;
+        final int measure = 25_000;
+
+        CompiledMacroLine<TestSource> tier3Line = engine.compileLine(templateBody);
+        Tier4FusedMacroLine<TestSource> tier4Line = new Tier4FusedMacroLine<>(
+                engine, StringTemplateParser.parse(templateBody), paramNames,
+                BrigadierToIrLifter.LiftOptions.DEFAULT, fastPhase2);
+
+        // Pre-promote Tier-3 and Tier-4
+        for (int i = 1; i <= 3; i++) {
+            assertTrue(tier3Line.instantiate(src, mapArgsGen.apply(i)).succeeded());
+            assertTrue(tier4Line.evaluateAndLearnFallback(src, rawArgsGen.apply(i), mapArgsGen.apply(i)).succeeded());
+        }
+        assertTrue(tier4Line.stats().compiledTier4Shapes() >= 1, "Expected Tier-4 promotion for " + label);
+
+        // Pre-allocate argument rings so measurement reflects parse/guard/dispatch overhead cleanly
+        final int ringSize = 256;
+        Object[][] rawRing = new Object[ringSize][];
+        @SuppressWarnings("unchecked")
+        Map<String, Object>[] mapRing = new Map[ringSize];
+        String[] expRing = new String[ringSize];
+        for (int i = 0; i < ringSize; i++) {
+            int val = (i % 128) + 1;
+            rawRing[i] = rawArgsGen.apply(val);
+            mapRing[i] = mapArgsGen.apply(val);
+            expRing[i] = expandedGen.apply(val);
+        }
+
+        // Warmup all 3 tiers
+        Phase2Capture cap = new Phase2Capture();
+        long sink = 0;
+        for (int i = 0; i < warmup; i++) {
+            int idx = i & (ringSize - 1);
+            ContextChain<TestSource> vc = vanillaParse(fx.dispatcher, expRing[idx], src);
+            if (vc != null) sink++;
+            LineEvalResult<TestSource> t3 = tier3Line.instantiate(src, mapRing[idx]);
+            if (t3.succeeded()) sink++;
+            if (tier4Line.tryExecuteFused(src, rawRing[idx], cap, null, null, 0, 0, 0, 0, 0, 0)) sink++;
+        }
+        assertTrue(sink > 0);
+
+        // Measure Vanilla dispatcher.parse
+        long t0 = System.nanoTime();
+        int vOk = 0;
+        for (int i = 0; i < measure; i++) {
+            if (vanillaParse(fx.dispatcher, expRing[i & (ringSize - 1)], src) != null) {
+                vOk++;
+            }
+        }
+        long vanillaNs = System.nanoTime() - t0;
+
+        // Measure Tier-3 ASM Spine
+        long t1 = System.nanoTime();
+        int t3Ok = 0;
+        for (int i = 0; i < measure; i++) {
+            if (tier3Line.instantiate(src, mapRing[i & (ringSize - 1)]).succeeded()) {
+                t3Ok++;
+            }
+        }
+        long tier3Ns = System.nanoTime() - t1;
+
+        // Measure Tier-4 Fused Invoker
+        cap.callCount = 0;
+        long t2 = System.nanoTime();
+        int t4Ok = 0;
+        for (int i = 0; i < measure; i++) {
+            if (tier4Line.tryExecuteFused(src, rawRing[i & (ringSize - 1)], cap, null, null, 0, 0, 0, 0, 0, 0)) {
+                t4Ok++;
+            }
+        }
+        long tier4Ns = System.nanoTime() - t2;
+
+        assertEquals(measure, vOk);
+        assertEquals(measure, t3Ok);
+        assertEquals(measure, t4Ok);
+        assertEquals(measure, cap.callCount);
+
+        double vanillaNsOp = (double) vanillaNs / measure;
+        double tier3NsOp = (double) tier3Ns / measure;
+        double tier4NsOp = (double) tier4Ns / measure;
+        System.out.printf(
+                "  %-62s | Vanilla: %7.1f ns/op | Tier-3 ASM: %7.1f ns/op (%.2fx) | Tier-4 Fused: %6.1f ns/op (%.2fx vs Vanilla, %.2fx vs T3) | sink=%d%n",
+                label,
+                vanillaNsOp,
+                tier3NsOp, vanillaNsOp / Math.max(1.0, tier3NsOp),
+                tier4NsOp, vanillaNsOp / Math.max(1.0, tier4NsOp), tier3NsOp / Math.max(1.0, tier4NsOp),
+                cap.benchSink
+        );
+    }
+}

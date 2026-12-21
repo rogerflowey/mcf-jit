@@ -361,6 +361,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     private final AtomicLong tier0VanillaInvocations = new AtomicLong(0);
     private final AtomicLong opaqueFallbackCount = new AtomicLong(0);
     private final AtomicLong macroTemplateFastDispatches = new AtomicLong(0);
+    private final AtomicLong packratTier4Hits = new AtomicLong(0);
+    private final AtomicLong packratTier3Hits = new AtomicLong(0);
     private final AtomicLong objectiveSnapshotCount = new AtomicLong(0);
     private final AtomicLong objectiveSnapshotEpoch = new AtomicLong(0);
     private volatile CachedObjectiveSnapshot cachedObjectiveSnapshot;
@@ -499,9 +501,57 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
     public long tier0VanillaInvocations() { return tier0VanillaInvocations.get(); }
     public long opaqueFallbackCount() { return opaqueFallbackCount.get(); }
     public long macroTemplateFastDispatches() { return macroTemplateFastDispatches.get(); }
+    public long packratTier4Hits() { return packratTier4Hits.get(); }
+    public long packratTier3Hits() { return packratTier3Hits.get(); }
     public long objectiveSnapshotCount() { return objectiveSnapshotCount.get(); }
     public void recordOpaqueFallback() { opaqueFallbackCount.incrementAndGet(); }
     public void recordMacroTemplateFastDispatch() { macroTemplateFastDispatches.incrementAndGet(); }
+    public void recordPackratTier4Hit() { packratTier4Hits.incrementAndGet(); }
+    public void recordPackratTier3Hit() { packratTier3Hits.incrementAndGet(); }
+
+    @Nullable
+    java.lang.invoke.MethodHandle compileTier4Phase2(IrFunction irFn) {
+        if (isClosed() || irFn == null) {
+            return null;
+        }
+        try {
+            Map<String, ObjectiveKind> objKinds = snapshotObjectiveKinds();
+            IrPack.Builder pb = IrPack.builder();
+            for (var e : objKinds.entrySet()) {
+                pb.objectiveKind(e.getKey(), e.getValue());
+            }
+            pb.addFunction(irFn);
+            IrPack rawPack = pb.build();
+            IrPack optPack = com.mcfjit.ir.pass.IrPassPipeline.structuralOnly().run(rawPack);
+            IrFunction optFn = optPack.function(irFn.id());
+            if (optFn == null) {
+                return null;
+            }
+            com.mcfjit.ir.analysis.EffectAnalyzer effects = new com.mcfjit.ir.analysis.EffectAnalyzer(optPack);
+            com.mcfjit.ir.analysis.ContextLivenessAnalysis liveness = new com.mcfjit.ir.analysis.ContextLivenessAnalysis(optPack, effects);
+            com.mcfjit.ir.lower.SemanticToCfgLowerer lowerer = new com.mcfjit.ir.lower.SemanticToCfgLowerer(true);
+            com.mcfjit.jit.codegen.McfBytecodeCompiler compiler =
+                    new com.mcfjit.jit.codegen.McfBytecodeCompiler(ABI, com.mcfjit.jit.codegen.McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES);
+            com.mcfjit.jit.codegen.McfBytecodeCompiler.CompiledArtifact art = compiler.compileFunction(
+                    optFn, optPack, lowerer, effects, liveness, runtime);
+            ConstPool linkedPool = art.constPool().map(entry -> {
+                Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
+                if (linked != entry) return linked;
+                linked = SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry);
+                if (linked != entry) return linked;
+                return EntityRuntimeOps.linkConstPoolEntry(this.caches, entry);
+            });
+            com.mcfjit.jit.codegen.HiddenClassLoader.LoadedClass loaded =
+                    com.mcfjit.jit.codegen.HiddenClassLoader.defineHidden(
+                            art.bytecode(), linkedPool, art.entryMethodName(), ABI.macroMethodType());
+            return loaded.entryHandle();
+        } catch (VirtualMachineError vme) {
+            throw vme;
+        } catch (Throwable t) {
+            LOGGER.debug("Tier-4 Phase-2 compilation declined for {}: {}", irFn.id(), t.toString());
+            return null;
+        }
+    }
 
     public boolean awaitPendingCompilations(long timeoutMillis) throws InterruptedException {
         return runtime.awaitPendingCompilations(timeoutMillis);
@@ -1720,7 +1770,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         return server != null ? snapshotObjectiveKinds() : Map.of();
     }
 
-    private Map<String, ObjectiveKind> snapshotObjectiveKinds() {
+    Map<String, ObjectiveKind> snapshotObjectiveKinds() {
         objectiveSnapshotCount.incrementAndGet();
         if (server == null || server.getScoreboard() == null) {
             return Map.of();

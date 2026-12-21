@@ -1,0 +1,419 @@
+package com.mcfjit.fabric12111;
+
+import com.mcfjit.frontend.FrontendOps;
+import com.mcfjit.frontend.lift.BrigadierToIrLifter;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
+import com.mcfjit.frontend.packrat.PackratEngineConfig;
+import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
+import com.mcfjit.frontend.packrat.macro.ExecutionTier;
+import com.mcfjit.frontend.template.StringTemplateParser;
+import com.mcfjit.ir.model.MacroTemplateSlot;
+import com.mcfjit.jit.abi.JitExecState;
+import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.StringReader;
+import com.mojang.brigadier.arguments.ArgumentType;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import net.minecraft.SharedConstants;
+import net.minecraft.commands.CommandSource;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
+import net.minecraft.commands.arguments.CompoundTagArgument;
+import net.minecraft.commands.arguments.NbtTagArgument;
+import net.minecraft.commands.arguments.ObjectiveArgument;
+import net.minecraft.commands.arguments.RangeArgument;
+import net.minecraft.commands.arguments.ScoreHolderArgument;
+import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
+import net.minecraft.commands.arguments.coordinates.RotationArgument;
+import net.minecraft.commands.arguments.coordinates.SwizzleArgument;
+import net.minecraft.commands.arguments.coordinates.Vec3Argument;
+import net.minecraft.nbt.ByteArrayTag;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.IntTag;
+import net.minecraft.nbt.LongArrayTag;
+import net.minecraft.nbt.Tag;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.ServerScoreboard;
+import net.minecraft.server.dedicated.DedicatedServer;
+import net.minecraft.server.level.ServerLevel;
+//? if >=1.21.11 {
+import net.minecraft.server.permissions.LevelBasedPermissionSet;
+//? }
+import net.minecraft.world.phys.Vec2;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.scores.Objective;
+import net.minecraft.world.scores.ReadOnlyScoreInfo;
+import net.minecraft.world.scores.ScoreHolder;
+import net.minecraft.world.scores.criteria.ObjectiveCriteria;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import sun.misc.Unsafe;
+
+import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Live Minecraft 1.21.1–1.21.11 integration tests for {@link McPackratArgumentBindings},
+ * {@link Tier4FusedMacroLine} + {@link ServerJitManager#compileTier4Phase2} (real
+ * {@code McfBytecodeCompiler} Phase-2 IR-ASM), Tier-3 ASM Spine for modded commands,
+ * permission isolation, injection rollback safety, and {@code /reload} cache eviction.
+ */
+class PackratTier4FabricIntegrationTest {
+
+    private static Unsafe UNSAFE;
+    private final List<MinecraftServer> serversToClean = new ArrayList<>();
+
+    private static final class CustomModArg implements ArgumentType<String> {
+        final AtomicInteger parseCalls = new AtomicInteger();
+
+        @Override
+        public String parse(StringReader reader) throws CommandSyntaxException {
+            parseCalls.incrementAndGet();
+            int start = reader.getCursor();
+            if (!reader.canRead() || reader.peek() != '@') {
+                throw CommandSyntaxException.BUILT_IN_EXCEPTIONS.dispatcherExpectedArgumentSeparator()
+                        .createWithContext(reader);
+            }
+            while (reader.canRead() && reader.peek() != ' ') {
+                reader.skip();
+            }
+            return "MOD:" + reader.getString().substring(start, reader.getCursor());
+        }
+    }
+
+    @BeforeAll
+    static void init() throws Exception {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        FrontendOps.ensureRegistered();
+        Field f = Unsafe.class.getDeclaredField("theUnsafe");
+        f.setAccessible(true);
+        UNSAFE = (Unsafe) f.get(null);
+    }
+
+    @AfterEach
+    void cleanup() {
+        for (MinecraftServer s : serversToClean) {
+            ServerJitManager.shutdown(s);
+        }
+        serversToClean.clear();
+        ServerJitManager.shutdown(null);
+    }
+
+    private MinecraftServer newStubServer() {
+        MinecraftServer s = alloc(DedicatedServer.class);
+        serversToClean.add(s);
+        return s;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> T alloc(Class<T> cls) {
+        try {
+            return (T) UNSAFE.allocateInstance(cls);
+        } catch (InstantiationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static void setField(Object target, Class<?> declaring, String name, Object value) {
+        try {
+            Field f = declaring.getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(target, value);
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static CommandSourceStack makeSource(
+            ServerLevel level, MinecraftServer server, boolean highPerm
+    ) {
+        return new CommandSourceStack(
+                CommandSource.NULL,
+                new Vec3(1.0, 64.0, -2.0),
+                new Vec2(15.0f, 90.0f),
+                level,
+                //? if >=1.21.11 {
+                highPerm ? LevelBasedPermissionSet.OWNER : LevelBasedPermissionSet.ALL,
+                //? } else {
+                //highPerm ? 4 : 0,
+                //? }
+                highPerm ? "Admin" : "Guest",
+                Component.literal(highPerm ? "Admin" : "Guest"),
+                server,
+                null
+        );
+    }
+
+    private static boolean hasPerm2(CommandSourceStack css) {
+        //? if >=1.21.11 {
+        return css.permissions().hasPermission(net.minecraft.server.permissions.Permissions.COMMANDS_GAMEMASTER);
+        //? } else {
+        //return css.hasPermission(2);
+        //? }
+    }
+
+    private static void attachDispatcherToServer(MinecraftServer srv, CommandDispatcher<CommandSourceStack> dispatcher) {
+        net.minecraft.commands.Commands fakeCommands = alloc(net.minecraft.commands.Commands.class);
+        setField(fakeCommands, net.minecraft.commands.Commands.class, "dispatcher", dispatcher);
+        net.minecraft.server.ServerFunctionManager fakeFnMgr = alloc(net.minecraft.server.ServerFunctionManager.class);
+        setField(fakeFnMgr, net.minecraft.server.ServerFunctionManager.class, "server", srv);
+        try {
+            var resourcesField = MinecraftServer.class.getDeclaredField("resources");
+            resourcesField.setAccessible(true);
+            Object reloadableResources = alloc(net.minecraft.server.ReloadableServerResources.class);
+            setField(reloadableResources, net.minecraft.server.ReloadableServerResources.class, "commands", fakeCommands);
+            var ctor = resourcesField.getType().getDeclaredConstructors()[0];
+            ctor.setAccessible(true);
+            Object[] ctorArgs = new Object[ctor.getParameterCount()];
+            Class<?>[] ptypes = ctor.getParameterTypes();
+            for (int i = 0; i < ptypes.length; i++) {
+                if (ptypes[i].equals(net.minecraft.server.ReloadableServerResources.class)) {
+                    ctorArgs[i] = reloadableResources;
+                }
+            }
+            resourcesField.set(srv, ctor.newInstance(ctorArgs));
+            setField(srv, MinecraftServer.class, "functionManager", fakeFnMgr);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static CommandDispatcher<CommandSourceStack> buildRealMcDispatcher(
+            CustomModArg modArg,
+            AtomicReference<CompoundTag> lastModTag,
+            AtomicInteger modCalls
+    ) {
+        CommandDispatcher<CommandSourceStack> d = new CommandDispatcher<>();
+        d.register(Commands.literal("scoreboard")
+                .requires(PackratTier4FabricIntegrationTest::hasPerm2)
+                .then(Commands.literal("players")
+                        .then(Commands.literal("set")
+                                .then(Commands.argument("targets", ScoreHolderArgument.scoreHolders())
+                                        .then(Commands.argument("objective", ObjectiveArgument.objective())
+                                                .then(Commands.argument("score", IntegerArgumentType.integer())
+                                                        .executes(ctx -> IntegerArgumentType.getInteger(ctx, "score"))))))
+                        .then(Commands.literal("add")
+                                .then(Commands.argument("targets", ScoreHolderArgument.scoreHolders())
+                                        .then(Commands.argument("objective", ObjectiveArgument.objective())
+                                                .then(Commands.argument("score", IntegerArgumentType.integer(0))
+                                                        .executes(ctx -> IntegerArgumentType.getInteger(ctx, "score"))))))
+                        .then(Commands.literal("remove")
+                                .then(Commands.argument("targets", ScoreHolderArgument.scoreHolders())
+                                        .then(Commands.argument("objective", ObjectiveArgument.objective())
+                                                .then(Commands.argument("score", IntegerArgumentType.integer(0))
+                                                        .executes(ctx -> IntegerArgumentType.getInteger(ctx, "score"))))))));
+
+        d.register(Commands.literal("data")
+                .requires(PackratTier4FabricIntegrationTest::hasPerm2)
+                .then(Commands.literal("merge")
+                        .then(Commands.literal("storage")
+                                .then(Commands.argument("target", net.minecraft.commands.arguments.IdentifierArgument.id())
+                                        .then(Commands.argument("nbt", CompoundTagArgument.compoundTag())
+                                                .executes(ctx -> 1))))));
+
+        d.register(Commands.literal("probe")
+                .then(Commands.literal("nbt")
+                        .then(Commands.argument("v", NbtTagArgument.nbtTag()).executes(ctx -> 1)))
+                .then(Commands.literal("pos")
+                        .then(Commands.argument("p", Vec3Argument.vec3()).executes(ctx -> 1)))
+                .then(Commands.literal("bpos")
+                        .then(Commands.argument("p", BlockPosArgument.blockPos()).executes(ctx -> 1)))
+                .then(Commands.literal("rot")
+                        .then(Commands.argument("r", RotationArgument.rotation()).executes(ctx -> 1)))
+                .then(Commands.literal("range")
+                        .then(Commands.argument("r", RangeArgument.intRange()).executes(ctx -> 1)))
+                .then(Commands.literal("swiz")
+                        .then(Commands.argument("s", SwizzleArgument.swizzle()).executes(ctx -> 1))));
+
+        d.register(Commands.literal("mymod_cmd")
+                .then(Commands.argument("handle", modArg)
+                        .then(Commands.argument("payload", CompoundTagArgument.compoundTag())
+                                .executes(ctx -> {
+                                    lastModTag.set(CompoundTagArgument.getCompoundTag(ctx, "payload"));
+                                    return modCalls.incrementAndGet();
+                                }))));
+        return d;
+    }
+
+    @Test
+    void mcPackratBindingsPreserveSnbtFiftyKeyReuseTypedArraysCoordsAndModArgs() {
+        CustomModArg modArg = new CustomModArg();
+        CommandDispatcher<CommandSourceStack> dispatcher =
+                buildRealMcDispatcher(modArg, new AtomicReference<>(), new AtomicInteger());
+        Mc121ArgUnpacker unpacker = new Mc121ArgUnpacker();
+        BrigadierIncrementalMacroEngine<CommandSourceStack> engine = BrigadierIncrementalMacroEngine.create(
+                dispatcher, McPackratArgumentBindings.createRegistry(), unpacker, PackratEngineConfig.DEFAULT);
+        CommandSourceStack admin = makeSource(null, null, true);
+
+        // 1. 50-key SNBT compound edit promotes to Tier-3 ASM Spine & preserves exact CompoundTag values
+        StringBuilder sb = new StringBuilder("mymod_cmd $(h) {");
+        for (int i = 0; i < 49; i++) {
+            sb.append("k").append(i).append(':').append(i).append(',');
+        }
+        sb.append("hot:$(v)}");
+        var line = engine.compileLine(sb.toString());
+
+        for (int i = 0; i < 8; i++) {
+            var res = line.instantiate(admin, Map.of("h", "@tok", "v", i));
+            assertTrue(res.succeeded());
+            CompoundTag tag = res.chain().getTopContext().getArgument("payload", CompoundTag.class);
+            assertEquals(50, tag.size());
+            assertEquals(i, NbtRuntimeOps.tagInt((IntTag) tag.get("hot")));
+            assertEquals(48, NbtRuntimeOps.tagInt((IntTag) tag.get("k48")));
+        }
+        var stats = line.statsFor(admin);
+        assertTrue(stats.asmSpineHits() > 0, "Expected Tier-3 ASM Spine hits for 50-key SNBT mod command");
+        // Unchanged opaque mod arg should NOT be re-parsed on Tier-3 hits (1-entry slice cache)!
+        int parsesBefore = modArg.parseCalls.get();
+        var hit = line.instantiate(admin, Map.of("h", "@tok", "v", 999));
+        assertTrue(hit.succeeded());
+        assertEquals(ExecutionTier.ASM_COMPILED_SPINE, hit.tier());
+        assertEquals(parsesBefore, modArg.parseCalls.get(), "Opaque mod arg should reuse cached slice on Tier-3 hit");
+
+        // 2. ByteArrayTag [B;...] & LongArrayTag [L;...] preserve exact MC tag types via Vanilla fallback!
+        var nbtLine = engine.compileLine("probe nbt $(v)");
+        var byteArr = nbtLine.instantiate(admin, Map.of("v", "[B;1b,2b,3b]"));
+        assertTrue(byteArr.succeeded());
+        Tag bTag = byteArr.chain().getTopContext().getArgument("v", Tag.class);
+        assertInstanceOf(ByteArrayTag.class, bTag);
+        assertArrayEquals(new byte[]{1, 2, 3}, ((ByteArrayTag) bTag).getAsByteArray());
+
+        var longArr = nbtLine.instantiate(admin, Map.of("v", "[L;10L,20L]"));
+        assertTrue(longArr.succeeded());
+        Tag lTag = longArr.chain().getTopContext().getArgument("v", Tag.class);
+        assertInstanceOf(LongArrayTag.class, lTag);
+        assertArrayEquals(new long[]{10L, 20L}, ((LongArrayTag) lTag).getAsLongArray());
+
+        // 3. BlockPos rejects decimals, Vec3 centers dotless integers, Swizzle & Range work cleanly
+        var bposLine = engine.compileLine("probe bpos $(x) 64 0");
+        assertTrue(bposLine.instantiate(admin, Map.of("x", 10)).succeeded());
+        assertFalse(bposLine.instantiate(admin, Map.of("x", "10.5")).succeeded(), "BlockPos must reject decimals");
+        assertTrue(engine.compileLine("probe rot ~$(y) 0").instantiate(admin, Map.of("y", 45)).succeeded());
+        assertTrue(engine.compileLine("probe range $(r)").instantiate(admin, Map.of("r", "1..10")).succeeded());
+        assertTrue(engine.compileLine("probe swiz $(s)").instantiate(admin, Map.of("s", "xz")).succeeded());
+    }
+
+    @Test
+    void endToEndTier4FusedScoreboardMacroMutatesRealScoreboardAndGuardsInjectionAndPermissions() {
+        MinecraftServer srv = newStubServer();
+        CustomModArg modArg = new CustomModArg();
+        AtomicReference<CompoundTag> lastModTag = new AtomicReference<>();
+        AtomicInteger modCalls = new AtomicInteger();
+        CommandDispatcher<CommandSourceStack> dispatcher = buildRealMcDispatcher(modArg, lastModTag, modCalls);
+        attachDispatcherToServer(srv, dispatcher);
+
+        ServerScoreboard sb = new ServerScoreboard(srv) {
+            @Override public void onPlayerRemoved(ScoreHolder holder) {}
+            @Override public void onPlayerScoreRemoved(ScoreHolder holder, Objective obj) {}
+        };
+        Objective ptsObj = sb.addObjective("pts", ObjectiveCriteria.DUMMY, Component.literal("pts"),
+                ObjectiveCriteria.RenderType.INTEGER, false, null);
+
+        FabricAuditFixesRegressionTest.UnloadedGuardServerLevel level =
+                alloc(FabricAuditFixesRegressionTest.UnloadedGuardServerLevel.class);
+        level.stubServer = srv;
+        level.stubScoreboard = sb;
+        setField(level, ServerLevel.class, "server", srv);
+        //? if <1.21.2 {
+        //setField(level, net.minecraft.world.level.Level.class, "profiler",
+        //        (java.util.function.Supplier<?>) () -> net.minecraft.util.profiling.InactiveProfiler.INSTANCE);
+        //? }
+        setField(srv, MinecraftServer.class, "scoreboard", sb);
+
+        ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+        CommandSourceStack admin = makeSource(level, srv, true);
+        CommandSourceStack guest = makeSource(level, srv, false);
+
+        JitExecState state = new JitExecState();
+        state.runtimeHost = mgr;
+        state.baseSource = admin;
+        state.remainingQuota = 10_000;
+        state.matExecutor = null;
+        state.matX = 0.0;
+        state.matY = 64.0;
+        state.matZ = 0.0;
+        state.matYaw = 0f;
+        state.matPitch = 0f;
+        state.matAnchor = 0;
+
+        // Structural scoreboard macro with 2 variables (`op`, `val`): promotes to Tier-4 Fused IR-ASM!
+        List<String> fnParams = List.of("op", "val");
+        MacroTemplateSlot slot = new MacroTemplateSlot("scoreboard players $(op) p1 pts $(val)", fnParams);
+
+        // First set p1 = 0 so subsequent adds have exact deterministic baseline
+        sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("p1"), ptsObj).set(0);
+
+        // Drive past PRODUCTION promotionThreshold (8) with distinct high-cardinality values so Tier 4 compiles!
+        int expectedSum = 0;
+        for (int i = 1; i <= 15; i++) {
+            CommandDispatchRuntimeOps.invokeMacroTemplateLine(
+                    state, level, slot, fnParams, new Object[]{"add", i}, fnParams);
+            expectedSum += i;
+            if (mgr.packratTier4Hits() == 0) {
+                // While warming up via Tier-3/2, stub command in test dispatcher only returns score without mutating sb,
+                // so sync expectedSum to actual scoreboard until Tier-4 native IR-ASM takes over!
+                ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("p1"), ptsObj);
+                expectedSum = info != null ? info.value() : 0;
+            }
+        }
+
+        assertTrue(mgr.packratTier4Hits() > 0, "Expected Tier-4 Fused Parse+IR ASM hits after warmup!");
+
+        // Now verify Tier-4 Fused IR-ASM directly mutates real ServerScoreboard accurately!
+        long tier4Before = mgr.packratTier4Hits();
+        int scoreBefore = sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("p1"), ptsObj).value();
+        CommandDispatchRuntimeOps.invokeMacroTemplateLine(
+                state, level, slot, fnParams, new Object[]{"add", 100}, fnParams);
+        CommandDispatchRuntimeOps.invokeMacroTemplateLine(
+                state, level, slot, fnParams, new Object[]{"add", 23}, fnParams);
+        assertEquals(tier4Before + 2, mgr.packratTier4Hits(), "Both calls must hit Tier-4 Fused IR-ASM");
+        assertEquals(scoreBefore + 123, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("p1"), ptsObj).value(),
+                "Tier-4 Fused IR-ASM must directly update real ServerScoreboard!");
+
+        // Injection attack MUST fail Phase-1 guard with ZERO scoreboard side effects!
+        long hitsPreInj = mgr.packratTier4Hits();
+        int scorePreInj = sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("p1"), ptsObj).value();
+        CommandDispatchRuntimeOps.invokeMacroTemplateLine(
+                state, level, slot, fnParams, new Object[]{"add", "50 run say pwned"}, fnParams);
+        assertEquals(hitsPreInj, mgr.packratTier4Hits(), "Injection MUST deopt out of Tier-4 Fused");
+        assertEquals(scorePreInj, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("p1"), ptsObj).value(),
+                "Injection MUST NOT mutate scoreboard!");
+
+        // Permission isolation: guest (perm 0) MUST NOT hit admin's compiled Tier-4 shape!
+        state.baseSource = guest;
+        CommandDispatchRuntimeOps.invokeMacroTemplateLine(
+                state, level, slot, fnParams, new Object[]{"add", 500}, fnParams);
+        assertEquals(hitsPreInj, mgr.packratTier4Hits(), "Low-perm guest MUST NOT hit admin Tier-4 shape");
+        assertEquals(scorePreInj, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("p1"), ptsObj).value(),
+                "Low-perm guest MUST NOT mutate scoreboard!");
+
+        // Modded command runs cleanly through Tier-3 ASM Spine!
+        state.baseSource = admin;
+        List<String> modParams = List.of("h", "v");
+        MacroTemplateSlot modSlot = new MacroTemplateSlot("mymod_cmd $(h) {a:1,b:2,hot:$(v)}", modParams);
+        for (int i = 1; i <= 12; i++) {
+            CommandDispatchRuntimeOps.invokeMacroTemplateLine(
+                    state, level, modSlot, modParams, new Object[]{"@mod", i}, modParams);
+        }
+        assertTrue(mgr.packratTier3Hits() > 0, "Modded command should promote to Tier-3 ASM Spine");
+        assertNotNull(lastModTag.get());
+        assertEquals(12, NbtRuntimeOps.tagInt((IntTag) lastModTag.get().get("hot")));
+
+        // /reload and scoreboard assumption invalidation cleanly evict Tier-4 caches!
+        ServerRuntimeCaches caches = mgr.caches();
+        assertTrue(caches.packratTier4Lines.size() > 0);
+        caches.clearScoreCache();
+        assertEquals(0, caches.packratTier4Lines.size(), "Scoreboard assumption clear must evict Tier-4 lines");
+    }
+}
