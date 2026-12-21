@@ -950,7 +950,7 @@ public final class CommandDispatchRuntimeOps {
             return true;
         }
 
-        if (lta.leafMode == LEAF_WATERMARK && !isTracerActive(state)) {
+        if (lta.leafMode == LEAF_WATERMARK && !isTracerActive(state) && hasExecutionContextAvailable(state)) {
             if (!state.strictQuota && state.remainingQuota <= 0) {
                 state.lastSuccess = false;
                 state.lastResult = 0;
@@ -1174,8 +1174,8 @@ public final class CommandDispatchRuntimeOps {
         if (targetObj instanceof Callee.Tag tagCallee) {
             List<ResourceId> targets = mgr.resolveTagTargetIdsPublic(tagCallee.tagId());
             boolean anyRet = false;
-            boolean lastSucc = false;
-            int lastVal = 0;
+            boolean anySucc = false;
+            int sumVal = 0;
             for (int i = 0; i < targets.size(); i++) {
                 if (state.remainingQuota <= 0) break;
                 state.hasReturned = false;
@@ -1185,13 +1185,13 @@ public final class CommandDispatchRuntimeOps {
                         x, y, z, yaw, pitch, ctxFlags);
                 if (state.hasReturned) {
                     anyRet = true;
-                    lastSucc = state.returnSuccess;
-                    lastVal = state.returnValue;
+                    anySucc |= state.returnSuccess;
+                    sumVal += state.returnValue;
                 }
             }
             state.hasReturned = anyRet;
-            state.returnSuccess = anyRet && lastSucc;
-            state.returnValue = anyRet ? lastVal : 0;
+            state.returnSuccess = anyRet && anySucc;
+            state.returnValue = anyRet ? sumVal : 0;
             return;
         }
 
@@ -2033,6 +2033,13 @@ public final class CommandDispatchRuntimeOps {
      * {@code summon}, {@code tp}, {@code kill}, {@code recipe}, {@code advancement}, and modded leaves).
      */
     @SuppressWarnings("unchecked")
+    private static boolean hasExecutionContextAvailable(JitExecState state) {
+        ThreadLocal<ExecutionContext<CommandSourceStack>> tl = getCurrentExecutionContextThreadLocal();
+        if (tl == null) return false;
+        return tl.get() != null || (state != null && state.executionContext instanceof ExecutionContext<?>);
+    }
+
+    @SuppressWarnings("unchecked")
     private static void executeWatermarkDirectLeaf(
             JitExecState state,
             ServerLevel execLevel,
@@ -2053,6 +2060,21 @@ public final class CommandDispatchRuntimeOps {
                 tl.set(mounted);
                 mountedHere = true;
             }
+        }
+        // P1-30: NEVER execute watermark-class commands raw without a mounted ExecutionContext —
+        // otherwise advancement reward functions run synchronously mid-loop and bypass quota!
+        if (mounted == null || tl == null) {
+            if (mountedHere && tl != null) {
+                tl.set(prevMounted);
+            }
+            if (fallbackUnbound != null) {
+                executeUnboundActionOnSharedContext(state, execLevel, fallbackUnbound);
+            } else if (chain != null) {
+                executeChainOnSharedContext(state, execLevel, trimmedCmd, chain);
+            } else {
+                executeChainOnSharedContext(state, execLevel, trimmedCmd, new ContextChain<>(List.of(), topCtx));
+            }
+            return;
         }
         if (mounted != null && mounted.tracer() != null) {
             if (mountedHere) {

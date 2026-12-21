@@ -761,9 +761,9 @@ class NbtAndPredicatePerfC45Test {
         assertEquals(nonAirCount, matchedMasked);
         assertEquals(0, level.getBlockEntityCalls.get());
 
-        // Mismatch in destination across chunk boundary -> returns 0!
+        // Mismatch in destination across chunk boundary -> returns -1 (P1-35 contract)!
         worldBlocks.put(new BlockPos(33, 17, 3), Blocks.DIRT.defaultBlockState());
-        assertEquals(0, BlockRuntimeOps.checkBlocksRegion(level, 14, 14, 0, 17, 17, 3, 30, 14, 0, false));
+        assertEquals(-1, BlockRuntimeOps.checkBlocksRegion(level, 14, 14, 0, 17, 17, 3, 30, 14, 0, false));
         worldBlocks.put(new BlockPos(33, 17, 3), worldBlocks.get(new BlockPos(17, 17, 3)));
 
         // BlockEntity block (CHEST -> hasBlockEntity() == true): MUST invoke getBlockEntity()!
@@ -771,9 +771,9 @@ class NbtAndPredicatePerfC45Test {
         BlockPos dstChest = new BlockPos(31, 15, 1);
         worldBlocks.put(srcChest, Blocks.CHEST.defaultBlockState());
         worldBlocks.put(dstChest, Blocks.CHEST.defaultBlockState());
-        // Source has a BE, destination has null BE -> MUST detect mismatch and return 0!
+        // Source has a BE, destination has null BE -> MUST detect mismatch and return -1!
         level.blockEntities.put(srcChest, alloc(ChestBlockEntity.class));
-        assertEquals(0, BlockRuntimeOps.checkBlocksRegion(level, 14, 14, 0, 17, 17, 3, 30, 14, 0, false));
+        assertEquals(-1, BlockRuntimeOps.checkBlocksRegion(level, 14, 14, 0, 17, 17, 3, 30, 14, 0, false));
         assertTrue(level.getBlockEntityCalls.get() >= 2,
                 "checkBlocksRegion MUST call getBlockEntity() when sState.hasBlockEntity() is true");
     }

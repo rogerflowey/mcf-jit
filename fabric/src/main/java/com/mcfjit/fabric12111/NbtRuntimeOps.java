@@ -2306,11 +2306,8 @@ public final class NbtRuntimeOps {
     }
 
     static void listAddTag(ListTag list, Tag v) {
-        //? if >=1.21.5 {
-        list.addAndUnwrap(v);
-        //? } else {
-        //list.add(v);
-        //? }
+        // M23: NEVER call ListTag.addAndUnwrap(v) on >=1.21.5 — it corrupts [{"": "hello"}] into ["hello"]!
+        list.add(v);
     }
 
     static int toInt(Object v) {

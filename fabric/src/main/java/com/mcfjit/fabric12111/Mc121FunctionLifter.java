@@ -110,6 +110,7 @@ public final class Mc121FunctionLifter {
 
         int lineNo = 1;
         for (UnboundEntryAction<CommandSourceStack> uea : rawEntries) {
+            if (Thread.currentThread().isInterrupted()) return null;
             BuildContextsExtract extracted = extractBuildContexts(uea);
             if (extracted == null) {
                 return null; // Custom/synthetic non-BuildContexts entry -> fail closed to Vanilla!
@@ -148,6 +149,7 @@ public final class Mc121FunctionLifter {
 
         int lineNo = 1;
         for (Object rawEntry : rawEntries) {
+            if (Thread.currentThread().isInterrupted()) return null;
             UnboundEntryAction<CommandSourceStack> plainAction = extractPlainTextEntryAction(rawEntry);
             if (plainAction != null) {
                 BuildContextsExtract extracted = extractBuildContexts(plainAction);

@@ -240,7 +240,8 @@ class FabricAuditFixesRegressionTest {
         assertSame(OpRegistry.ANNOTATED_OPAQUE_CMD, giveOp.desc());
         assertEquals("give @s minecraft:diamond[max_stack_size=1] 101",
                 ((Expr.Const) giveOp.args().get(0)).value());
-        assertEquals(Boolean.FALSE, ((Expr.Const) giveOp.args().get(1)).value());
+        // P1-07: callback-capable /give can trigger advancement rewards that mutate blocks, so it invalidates block cache
+        assertEquals(Boolean.TRUE, ((Expr.Const) giveOp.args().get(1)).value());
         EffectSummary giveEff = assertInstanceOf(EffectSummary.class, ((Expr.Const) giveOp.args().get(2)).value());
         assertFalse(giveEff.opaqueWorldBarrier());
         assertSame(ScoreEffect.ALL, giveEff.scores());

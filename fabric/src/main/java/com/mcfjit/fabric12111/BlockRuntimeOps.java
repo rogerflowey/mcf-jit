@@ -48,6 +48,7 @@ import net.minecraft.world.level.levelgen.Heightmap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 
 /**
@@ -195,8 +196,25 @@ public final class BlockRuntimeOps {
     }
 
     /**
+     * Monotonic counter bumped whenever any chunk unloads (e.g. {@code forceload remove} or chunk
+     * ticket expiry) so 16&sup3; {@link LevelChunkSection} caches invalidate immediately mid-tick (P1-39).
+     */
+    private static final AtomicLong CHUNK_UNLOAD_EPOCH = new AtomicLong(0);
+
+    static void onChunkUnload() {
+        CHUNK_UNLOAD_EPOCH.incrementAndGet();
+    }
+
+    static long chunkUnloadEpoch() {
+        return CHUNK_UNLOAD_EPOCH.get();
+    }
+
+    private record CachedSectionEntry(LevelChunk chunk, LevelChunkSection section, long unloadEpoch) {}
+
+    /**
      * Intra-{@link LevelChunkSection} 16&sup3; block state cache in {@link JitExecState}.
-     * Preserves exact Vanilla {@code Level.isLoaded} horizontal/vertical bounds and unloaded-chunk checks.
+     * Preserves exact Vanilla {@code Level.isLoaded} horizontal/vertical bounds, mid-tick chunk
+     * unload invalidation (P1-39), and exact air subtypes ({@code cave_air}/{@code void_air}).
      */
     static BlockState getBlockStateCached(JitExecState state, ServerLevel level, int bx, int by, int bz) {
         if (bx < -30000000 || bx >= 30000000 || bz < -30000000 || bz >= 30000000 || level.isOutsideBuildHeight(by)) {
@@ -205,15 +223,24 @@ public final class BlockRuntimeOps {
         int secX = bx >> 4;
         int secY = by >> 4;
         int secZ = bz >> 4;
+        long unloadEpoch = CHUNK_UNLOAD_EPOCH.get();
         if (state != null && state.cachedChunkLevel == level
                 && state.cachedSecX == secX && state.cachedSecY == secY && state.cachedSecZ == secZ) {
-            LevelChunkSection sec = (LevelChunkSection) state.cachedChunkSection;
-            return sec.hasOnlyAir() ? Blocks.AIR.defaultBlockState() : sec.getBlockState(bx & 15, by & 15, bz & 15);
+            Object cached = state.cachedChunkSection;
+            if (cached instanceof CachedSectionEntry entry) {
+                if (entry.unloadEpoch == unloadEpoch
+                        && entry.chunk.getFullStatus() != FullChunkStatus.INACCESSIBLE) {
+                    return entry.section.getBlockState(bx & 15, by & 15, bz & 15);
+                }
+                state.invalidateBlockCache();
+            } else if (cached instanceof LevelChunkSection sec) {
+                return sec.getBlockState(bx & 15, by & 15, bz & 15);
+            }
         }
         var chunkSource = level.getChunkSource();
         if (chunkSource == null) return null;
         LevelChunk chunk = chunkSource.getChunkNow(secX, secZ);
-        if (chunk == null) return null;
+        if (chunk == null || chunk.getFullStatus() == FullChunkStatus.INACCESSIBLE) return null;
         if (level.isDebug()) {
             BlockPos.MutableBlockPos pos = TL_MUTABLE_POS.get();
             pos.set(bx, by, bz);
@@ -230,9 +257,9 @@ public final class BlockRuntimeOps {
             state.cachedSecX = secX;
             state.cachedSecY = secY;
             state.cachedSecZ = secZ;
-            state.cachedChunkSection = sec;
+            state.cachedChunkSection = new CachedSectionEntry(chunk, sec, unloadEpoch);
         }
-        return sec.hasOnlyAir() ? Blocks.AIR.defaultBlockState() : sec.getBlockState(bx & 15, by & 15, bz & 15);
+        return sec.getBlockState(bx & 15, by & 15, bz & 15);
     }
 
     static boolean matchesResolvedBlock(BlockState blockState, ResolvedBlockMatcher rbm) {
@@ -412,6 +439,14 @@ public final class BlockRuntimeOps {
         return keyOpt != null && keyOpt.isPresent() && holder.is(keyOpt.get());
     }
 
+    /**
+     * Vanilla {@code ExecuteCommand.checkRegions} parity (P1-35):
+     * <ul>
+     *   <li>{@code >= 0}: matched block count ({@code 0} = all-{@code minecraft:air} {@code masked} match)</li>
+     *   <li>{@code -1}: mismatch (block states, block entity presence/components/custom NBT differ)</li>
+     *   <li>{@code -2}: error (unloaded chunk or volume {@code > 32768})</li>
+     * </ul>
+     */
     public static int checkBlocksRegion(
             ServerLevel level,
             double sx1, double sy1, double sz1,
@@ -427,12 +462,8 @@ public final class BlockRuntimeOps {
         int ox = Mth.floor(dx), oy = Mth.floor(dy), oz = Mth.floor(dz);
         int spanX = maxX - minX + 1, spanY = maxY - minY + 1, spanZ = maxZ - minZ + 1;
         long vol = (long) spanX * (long) spanY * (long) spanZ;
-        //? if >=1.21.11 {
-        int maxVol = level.getGameRules().get(GameRules.MAX_BLOCK_MODIFICATIONS);
-        //? } else {
-        //int maxVol = level.getGameRules().getInt(GameRules.RULE_COMMAND_MODIFICATION_BLOCK_LIMIT);
-        //? }
-        if (vol > maxVol) return -1;
+        // Vanilla ExecuteCommand.checkRegions uses a hardcoded 32768 limit (NOT MAX_BLOCK_MODIFICATIONS)!
+        if (vol > 32768L) return -2;
 
         BlockPos srcMin = new BlockPos(minX, minY, minZ);
         BlockPos srcMax = new BlockPos(maxX, maxY, maxZ);
@@ -442,7 +473,7 @@ public final class BlockRuntimeOps {
                 || !isPosLoaded(level, dstMin) || !isPosLoaded(level, dstMax)
                 || !level.hasChunksAt(srcMin, srcMax)
                 || !level.hasChunksAt(dstMin, dstMax)) {
-            return -1;
+            return -2;
         }
 
         var chunkSource = level.getChunkSource();
@@ -473,32 +504,12 @@ public final class BlockRuntimeOps {
                         sSec = (secIdx >= 0 && secIdx < sections.length) ? sections[secIdx] : null;
                         sSecY = ssy;
                     }
-                    boolean sOnlyAir = sSec != null && sSec.hasOnlyAir();
-                    if (masked && sOnlyAir) {
-                        continue;
-                    }
                     int dsy = dyCoord >> 4;
                     if (dChunk != null && dsy != dSecY) {
                         int secIdx = dChunk.getSectionIndex(dyCoord);
                         LevelChunkSection[] sections = dChunk.getSections();
                         dSec = (secIdx >= 0 && secIdx < sections.length) ? sections[secIdx] : null;
                         dSecY = dsy;
-                    }
-                    if (!masked && sOnlyAir) {
-                        if (useSections && !dChunkLoaded) {
-                            dChunk = (dcx == scx && dcz == scz) ? sChunk : chunkSource.getChunkNow(dcx, dcz);
-                            dChunkLoaded = true;
-                            if (dChunk != null) {
-                                int secIdx = dChunk.getSectionIndex(dyCoord);
-                                LevelChunkSection[] sections = dChunk.getSections();
-                                dSec = (secIdx >= 0 && secIdx < sections.length) ? sections[secIdx] : null;
-                                dSecY = dsy;
-                            }
-                        }
-                        if (dSec != null && dSec.hasOnlyAir()) {
-                            matched += (zEnd - z0) * (xEnd - x0);
-                            continue;
-                        }
                     }
                     for (int z = z0; z < zEnd; z++) {
                         int sz = minZ + z;
@@ -508,14 +519,14 @@ public final class BlockRuntimeOps {
                             int dxCoord = ox + x;
                             BlockState sState;
                             if (sSec != null) {
-                                sState = sOnlyAir
-                                        ? Blocks.AIR.defaultBlockState()
-                                        : sSec.getBlockState(sx & 15, sy & 15, sz & 15);
+                                // Never shortcut via hasOnlyAir() — cave_air/void_air are NOT Blocks.AIR!
+                                sState = sSec.getBlockState(sx & 15, sy & 15, sz & 15);
                             } else {
                                 sPos.set(sx, sy, sz);
                                 sState = level.getBlockState(sPos);
                             }
-                            if (masked && sState.isAir()) continue;
+                            // Vanilla ExecuteCommand.checkRegions checks exact Blocks.AIR (NOT isAir()!)
+                            if (masked && sState.is(Blocks.AIR)) continue;
                             BlockState dState;
                             if (useSections) {
                                 if (!dChunkLoaded) {
@@ -529,9 +540,7 @@ public final class BlockRuntimeOps {
                                     }
                                 }
                                 if (dSec != null) {
-                                    dState = dSec.hasOnlyAir()
-                                            ? Blocks.AIR.defaultBlockState()
-                                            : dSec.getBlockState(dxCoord & 15, dyCoord & 15, dzCoord & 15);
+                                    dState = dSec.getBlockState(dxCoord & 15, dyCoord & 15, dzCoord & 15);
                                 } else {
                                     dPos.set(dxCoord, dyCoord, dzCoord);
                                     dState = level.getBlockState(dPos);
@@ -540,17 +549,18 @@ public final class BlockRuntimeOps {
                                 dPos.set(dxCoord, dyCoord, dzCoord);
                                 dState = level.getBlockState(dPos);
                             }
-                            if (!sState.equals(dState)) return 0;
+                            if (!sState.equals(dState)) return -1;
                             if (sState.hasBlockEntity()) {
                                 sPos.set(sx, sy, sz);
                                 dPos.set(dxCoord, dyCoord, dzCoord);
                                 BlockEntity sBe = level.getBlockEntity(sPos);
                                 BlockEntity dBe = level.getBlockEntity(dPos);
                                 if (sBe != null || dBe != null) {
-                                    if (sBe == null || dBe == null) return 0;
+                                    if (sBe == null || dBe == null) return -1;
+                                    if (!Objects.equals(sBe.components(), dBe.components())) return -1;
                                     CompoundTag sTag = sBe.saveCustomOnly(level.registryAccess());
                                     CompoundTag dTag = dBe.saveCustomOnly(level.registryAccess());
-                                    if (!sTag.equals(dTag)) return 0;
+                                    if (!Objects.equals(sTag, dTag)) return -1;
                                 }
                             }
                             matched++;

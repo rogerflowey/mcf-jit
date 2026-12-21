@@ -145,7 +145,7 @@ public final class MacroInlineCache {
         if (megamorphic) {
             return;
         }
-        int m = ++misses;
+        int m = misses < Integer.MAX_VALUE ? ++misses : misses;
         if (m >= MEGAMORPHIC_MISS_THRESHOLD && (long) m * 2L > (long) hits + (long) m) {
             megamorphic = true;
             Arrays.fill(table, null);
@@ -156,6 +156,7 @@ public final class MacroInlineCache {
 
     /** Looks up a 0-argument cached payload (strictly matching {@code permsKey}). */
     public Object lookup0(Object permsKey) {
+        if (megamorphic) return null;
         Entry e0 = table[0];
         if (e0 != null && e0.k0 == ZERO_ARG_KEY && Objects.equals(e0.permsKey, permsKey)) {
             return e0.payload;
@@ -169,11 +170,13 @@ public final class MacroInlineCache {
 
     /** Caches a 0-argument payload in set 0 (2-way MRU). */
     public void put0(Object permsKey, Object payload) {
+        if (megamorphic) return;
         putIntoSet(0, new Entry(ZERO_ARG_KEY, null, null, permsKey, payload));
     }
 
     /** Looks up a 1-argument cached payload (strictly matching {@code k0} and {@code permsKey}). */
     public Object lookup1(Object k0, Object permsKey) {
+        if (megamorphic) return null;
         int base = (mix32(k0.hashCode()) & MASK) << 1;
         Entry e0 = table[base];
         if (e0 != null && e0.k1 == null && e0.kMulti == null
@@ -192,12 +195,14 @@ public final class MacroInlineCache {
 
     /** Caches a 1-argument payload in {@code bucket1(k0)} (2-way MRU). */
     public void put1(Object k0, Object permsKey, Object payload) {
+        if (megamorphic) return;
         int set = mix32(k0.hashCode()) & MASK;
         putIntoSet(set, new Entry(k0, null, null, permsKey, payload));
     }
 
     /** Looks up a 2-argument cached payload (strictly matching {@code k0}, {@code k1}, and {@code permsKey}). */
     public Object lookup2(Object k0, Object k1, Object permsKey) {
+        if (megamorphic) return null;
         int base = (mix32(k0.hashCode() * 31 + k1.hashCode()) & MASK) << 1;
         Entry e0 = table[base];
         if (e0 != null && e0.k1 != null && e0.kMulti == null
@@ -216,6 +221,7 @@ public final class MacroInlineCache {
 
     /** Caches a 2-argument payload in {@code bucket2(k0, k1)} (2-way MRU). */
     public void put2(Object k0, Object k1, Object permsKey, Object payload) {
+        if (megamorphic) return;
         int set = mix32(k0.hashCode() * 31 + k1.hashCode()) & MASK;
         putIntoSet(set, new Entry(k0, k1, null, permsKey, payload));
     }
@@ -225,6 +231,7 @@ public final class MacroInlineCache {
      * {@code slot.paramSlot(i)} (strictly matching all elements and {@code permsKey}).
      */
     public Object lookupTuple(MacroTemplateSlot slot, Object[] macroArgs, Object permsKey) {
+        if (megamorphic) return null;
         int pCount = slot.paramCount();
         int h = 1;
         for (int i = 0; i < pCount; i++) {
@@ -248,6 +255,7 @@ public final class MacroInlineCache {
 
     /** Snapshots the N-argument key tuple from {@code macroArgs} via {@code slot} and caches {@code payload}. */
     public void putTuple(MacroTemplateSlot slot, Object[] macroArgs, Object permsKey, Object payload) {
+        if (megamorphic) return;
         int pCount = slot.paramCount();
         Object[] keyTuple = new Object[pCount];
         int h = 1;
@@ -261,6 +269,7 @@ public final class MacroInlineCache {
 
     /** General array-based N-argument tuple lookup (strictly matching {@code keys} and {@code permsKey}). */
     public Object lookupTuple(Object[] keys, Object permsKey) {
+        if (megamorphic) return null;
         int base = bucketTuple(keys) << 1;
         Entry e0 = table[base];
         if (e0 != null && e0.kMulti != null
@@ -279,6 +288,7 @@ public final class MacroInlineCache {
 
     /** General array-based N-argument tuple insert (defensively copies {@code keys}). */
     public void putTuple(Object[] keys, Object permsKey, Object payload) {
+        if (megamorphic) return;
         Object[] copy = keys.clone();
         putIntoSet(bucketTuple(copy), new Entry(null, null, copy, permsKey, payload));
     }
@@ -292,6 +302,9 @@ public final class MacroInlineCache {
     }
 
     private void putIntoSet(int set, Entry entry) {
+        if (megamorphic) {
+            return;
+        }
         int base = set << 1;
         Entry e0 = table[base];
         if (e0 == null || sameKey(e0, entry)) {

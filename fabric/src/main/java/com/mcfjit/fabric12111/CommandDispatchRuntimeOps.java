@@ -926,7 +926,7 @@ public final class CommandDispatchRuntimeOps {
             return true;
         }
 
-        if (lta.leafMode == LEAF_WATERMARK && !isTracerActive(state)) {
+        if (lta.leafMode == LEAF_WATERMARK && !isTracerActive(state) && hasExecutionContextAvailable(state)) {
             if (!state.strictQuota && state.remainingQuota <= 0) {
                 state.lastSuccess = false;
                 state.lastResult = 0;
@@ -1097,8 +1097,8 @@ public final class CommandDispatchRuntimeOps {
         if (targetObj instanceof Callee.Tag tagCallee) {
             List<ResourceId> targets = mgr.resolveTagTargetIds(tagCallee.tagId());
             boolean anyRet = false;
-            boolean lastRetSucc = false;
-            int lastRetVal = 0;
+            boolean anyRetSucc = false;
+            int sumRetVal = 0;
             for (int i = 0; i < targets.size(); i++) {
                 if (state.remainingQuota <= 0) break;
                 state.hasReturned = false;
@@ -1109,13 +1109,13 @@ public final class CommandDispatchRuntimeOps {
                         state, execLevel, exec, x, y, z, yaw, pitch, ctxFlags);
                 if (state.hasReturned) {
                     anyRet = true;
-                    lastRetSucc = state.returnSuccess;
-                    lastRetVal = state.returnValue;
+                    anyRetSucc |= state.returnSuccess;
+                    sumRetVal += state.returnValue;
                 }
             }
             state.hasReturned = anyRet;
-            state.returnSuccess = anyRet && lastRetSucc;
-            state.returnValue = anyRet ? lastRetVal : 0;
+            state.returnSuccess = anyRet && anyRetSucc;
+            state.returnValue = anyRet ? sumRetVal : 0;
             return;
         }
 
@@ -1974,6 +1974,13 @@ public final class CommandDispatchRuntimeOps {
      * if an outer {@link ExecutionContext} is mounted and {@code leafCmd.run} queues advancement rewards
      * or sub-functions above watermark, drains those entries strictly down to the watermark immediately!
      */
+    @SuppressWarnings("unchecked")
+    private static boolean hasExecutionContextAvailable(JitExecState state) {
+        ThreadLocal<ExecutionContext<CommandSourceStack>> tl = getCurrentExecutionContextThreadLocal();
+        if (tl == null) return false;
+        return tl.get() != null || (state != null && state.executionContext instanceof ExecutionContext<?>);
+    }
+
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static void executeWatermarkDirectLeaf(
             JitExecState state,
@@ -1995,6 +2002,22 @@ public final class CommandDispatchRuntimeOps {
                 tl.set(mounted);
                 mountedHere = true;
             }
+        }
+        // P1-30: NEVER execute watermark-class commands (give/effect/damage/advancement/tp/kill) raw
+        // without a mounted ExecutionContext — otherwise advancement reward functions run synchronously
+        // mid-loop and bypass the caller's command quota. Delegate cleanly to the shared-context path!
+        if (mounted == null || tl == null) {
+            if (mountedHere && tl != null) {
+                tl.set(prevMounted);
+            }
+            if (fallbackUnbound != null) {
+                executeUnboundActionOnSharedCtx(state, execLevel, fallbackUnbound);
+            } else if (chain != null) {
+                executeContextChainOnSharedCtx(state, execLevel, trimmedCmd, chain);
+            } else {
+                executeContextChainOnSharedCtx(state, execLevel, trimmedCmd, new ContextChain<>(List.of(), topCtx));
+            }
+            return;
         }
         if (mounted != null && mounted.tracer() != null) {
             if (mountedHere) {
@@ -2762,7 +2785,14 @@ public final class CommandDispatchRuntimeOps {
         //? if >=1.21.2 {
         return new ExecutionContext<>(maxSeq, maxForks, Profiler.get());
         //? } else {
-        //return new ExecutionContext<>(maxSeq, maxForks, level != null ? level.getProfiler() : InactiveProfiler.INSTANCE);
+        //net.minecraft.util.profiling.ProfilerFiller prof = InactiveProfiler.INSTANCE;
+        //if (level != null) {
+        //    try {
+        //        net.minecraft.util.profiling.ProfilerFiller lp = level.getProfiler();
+        //        if (lp != null) prof = lp;
+        //    } catch (NullPointerException ignored) {}
+        //}
+        //return new ExecutionContext<>(maxSeq, maxForks, prof);
         //? }
     }
 

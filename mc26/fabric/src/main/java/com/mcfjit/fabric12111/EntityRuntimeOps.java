@@ -38,12 +38,14 @@ import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.PathfinderMob;
+import net.minecraft.world.entity.Relative;
 import net.minecraft.world.entity.SlotAccess;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.SlotRange;
 import net.minecraft.world.inventory.SlotRanges;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.portal.TeleportTransition;
 import net.minecraft.world.level.storage.TagValueInput;
 import net.minecraft.world.level.storage.TagValueOutput;
 import net.minecraft.world.level.storage.ValueInput;
@@ -91,6 +93,23 @@ public final class EntityRuntimeOps {
 
     // ---- Decoupled Entity Field Reads / Writes & Sync Fences ----
 
+    private static boolean hasPassengersSafe(Entity e) {
+        List<Entity> p = e.getPassengers();
+        return p != null && !p.isEmpty();
+    }
+
+    private static int countSaveablePassengers(Entity e) {
+        List<Entity> p = e.getPassengers();
+        if (p == null || p.isEmpty()) return 0;
+        int count = 0;
+        for (int i = 0; i < p.size(); i++) {
+            Entity child = p.get(i);
+            if (child == null || child instanceof ServerPlayer) continue;
+            count++;
+        }
+        return count;
+    }
+
     @SuppressWarnings("unchecked")
     public static int readEntityField(
             JitExecState state,
@@ -111,50 +130,153 @@ public final class EntityRuntimeOps {
             return 0;
         }
         EntityFieldId field = (EntityFieldId) fieldIdObj;
-        double raw = switch (field) {
-            case POS_X -> target.getX();
-            case POS_Y -> target.getY();
-            case POS_Z -> target.getZ();
-            case POS_XYZ -> 3.0;
-            case ROT_YAW -> target.getYRot();
-            case ROT_PITCH -> target.getXRot();
-            case ROT_YP -> 2.0;
-            case MOTION_X -> target.getDeltaMovement().x;
-            case MOTION_Y -> target.getDeltaMovement().y;
-            case MOTION_Z -> target.getDeltaMovement().z;
-            case MOTION_XYZ -> 3.0;
-            case HEALTH -> (target instanceof LivingEntity le) ? le.getHealth() : 0.0;
-            case ABSORPTION -> (target instanceof LivingEntity le) ? le.getAbsorptionAmount() : 0.0;
-            case DISPLAY_INTERPOLATION -> (target instanceof Display d) ? ((InvokerDisplay) d).mcfjit$getTransformationInterpolationDuration() : 0.0;
-            case DISPLAY_START_INTERPOLATION -> (target instanceof Display d) ? ((InvokerDisplay) d).mcfjit$getTransformationInterpolationDelay() : 0.0;
-            case DISPLAY_VIEW_RANGE -> (target instanceof Display d) ? ((InvokerDisplay) d).mcfjit$getViewRange() : 0.0;
-            case DISPLAY_BRIGHTNESS -> (target instanceof Display d && ((InvokerDisplay) d).mcfjit$getBrightnessOverride() != null)
-                    ? ((InvokerDisplay) d).mcfjit$getBrightnessOverride().pack() : 0.0;
-            case NO_GRAVITY -> target.isNoGravity() ? 1.0 : 0.0;
+        boolean present = true;
+        double raw;
+        switch (field) {
+            case POS_X -> {
+                Entity v = target.getVehicle();
+                raw = (v != null) ? v.getX() : target.getX();
+            }
+            case POS_Y -> raw = target.getY();
+            case POS_Z -> {
+                Entity v = target.getVehicle();
+                raw = (v != null) ? v.getZ() : target.getZ();
+            }
+            case POS_XYZ -> raw = 3.0;
+            case ROT_YAW -> raw = target.getYRot();
+            case ROT_PITCH -> raw = target.getXRot();
+            case ROT_YP -> raw = 2.0;
+            case MOTION_X -> raw = target.getDeltaMovement().x;
+            case MOTION_Y -> raw = target.getDeltaMovement().y;
+            case MOTION_Z -> raw = target.getDeltaMovement().z;
+            case MOTION_XYZ -> raw = 3.0;
+            case HEALTH -> {
+                if (target instanceof LivingEntity le) {
+                    raw = le.getHealth();
+                } else {
+                    present = false;
+                    raw = 0.0;
+                }
+            }
+            case ABSORPTION -> {
+                if (target instanceof LivingEntity le) {
+                    raw = le.getAbsorptionAmount();
+                } else {
+                    present = false;
+                    raw = 0.0;
+                }
+            }
+            case DISPLAY_INTERPOLATION -> {
+                if (target instanceof Display d) {
+                    raw = ((InvokerDisplay) d).mcfjit$getTransformationInterpolationDuration();
+                } else {
+                    present = false;
+                    raw = 0.0;
+                }
+            }
+            case DISPLAY_START_INTERPOLATION -> {
+                // Vanilla Display.addAdditionalSaveData never serializes write-only `start_interpolation`.
+                present = false;
+                raw = 0.0;
+            }
+            case DISPLAY_VIEW_RANGE -> {
+                if (target instanceof Display d) {
+                    raw = ((InvokerDisplay) d).mcfjit$getViewRange();
+                } else {
+                    present = false;
+                    raw = 0.0;
+                }
+            }
+            case DISPLAY_BRIGHTNESS -> {
+                // Vanilla Display serializes `brightness` via storeNullable as {block, sky} CompoundTag (size 2).
+                if (target instanceof Display d && ((InvokerDisplay) d).mcfjit$getBrightnessOverride() != null) {
+                    raw = 2.0;
+                } else {
+                    present = false;
+                    raw = 0.0;
+                }
+            }
+            case NO_GRAVITY -> {
+                if (target.isNoGravity()) {
+                    raw = 1.0;
+                } else {
+                    present = false;
+                    raw = 0.0;
+                }
+            }
             //? if >=26.3 {
-            case INVULNERABLE -> target.isPermanentlyInvulnerable() ? 1.0 : 0.0;
+            case INVULNERABLE -> raw = target.isPermanentlyInvulnerable() ? 1.0 : 0.0;
             //? } else {
-            //case INVULNERABLE -> target.isInvulnerable() ? 1.0 : 0.0;
+            //case INVULNERABLE -> raw = target.isInvulnerable() ? 1.0 : 0.0;
             //? }
-            case SILENT -> target.isSilent() ? 1.0 : 0.0;
-            case GLOWING -> target.hasGlowingTag() ? 1.0 : 0.0;
-            case ON_FIRE -> target.getRemainingFireTicks();
-            case CUSTOM_NAME_VISIBLE -> target.isCustomNameVisible() ? 1.0 : 0.0;
-            case TAGS -> target.entityTags().size();
-            case PASSENGERS -> target.getPassengers().size();
-            case ON_GROUND -> target.onGround() ? 1.0 : 0.0;
-            case AIR -> target.getAirSupply();
-            case FALL_DISTANCE -> (float) target.fallDistance;
-            case SELECTED_ITEM_SLOT -> (target instanceof Player p) ? p.getInventory().getSelectedSlot() : 0.0;
-            case NO_AI -> (target instanceof Mob m && m.isNoAi()) ? 1.0 : 0.0;
-            default -> 0.0;
-        };
-        if ((field == EntityFieldId.HEALTH || field == EntityFieldId.ABSORPTION) && !(target instanceof LivingEntity)
-                || (field == EntityFieldId.NO_AI && !(target instanceof Mob))
-                || (field == EntityFieldId.SELECTED_ITEM_SLOT && !(target instanceof Player))
-                || ((field == EntityFieldId.DISPLAY_INTERPOLATION || field == EntityFieldId.DISPLAY_START_INTERPOLATION
-                        || field == EntityFieldId.DISPLAY_VIEW_RANGE || field == EntityFieldId.DISPLAY_BRIGHTNESS)
-                        && !(target instanceof Display))) {
+            case SILENT -> {
+                if (target.isSilent()) {
+                    raw = 1.0;
+                } else {
+                    present = false;
+                    raw = 0.0;
+                }
+            }
+            case GLOWING -> {
+                if (target.hasGlowingTag()) {
+                    raw = 1.0;
+                } else {
+                    present = false;
+                    raw = 0.0;
+                }
+            }
+            case ON_FIRE -> raw = target.getRemainingFireTicks();
+            case CUSTOM_NAME_VISIBLE -> {
+                if (target.isCustomNameVisible()) {
+                    raw = 1.0;
+                } else {
+                    present = false;
+                    raw = 0.0;
+                }
+            }
+            case TAGS -> {
+                Set<String> tags = target.entityTags();
+                if (tags != null && !tags.isEmpty()) {
+                    raw = tags.size();
+                } else {
+                    present = false;
+                    raw = 0.0;
+                }
+            }
+            case PASSENGERS -> {
+                int count = countSaveablePassengers(target);
+                if (count > 0) {
+                    raw = count;
+                } else {
+                    present = false;
+                    raw = 0.0;
+                }
+            }
+            case ON_GROUND -> raw = target.onGround() ? 1.0 : 0.0;
+            case AIR -> raw = target.getAirSupply();
+            case FALL_DISTANCE -> raw = target.fallDistance;
+            case SELECTED_ITEM_SLOT -> {
+                if (target instanceof Player p) {
+                    raw = p.getInventory().getSelectedSlot();
+                } else {
+                    present = false;
+                    raw = 0.0;
+                }
+            }
+            case NO_AI -> {
+                if (target instanceof Mob m && m.isNoAi()) {
+                    raw = 1.0;
+                } else {
+                    present = false;
+                    raw = 0.0;
+                }
+            }
+            default -> {
+                present = false;
+                raw = 0.0;
+            }
+        }
+        if (!present) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return 0;
@@ -707,18 +829,37 @@ public final class EntityRuntimeOps {
     static boolean teleportEntityInternal(
             Entity target, ServerLevel level, double tx, double ty, double tz, float yaw, float pitch
     ) {
-        return target.teleportTo(level, tx, ty, tz, Set.of(), yaw, pitch, true);
+        return teleportEntityReturningMoved(target, level, tx, ty, tz, yaw, pitch, false) != null;
+    }
+
+    @Nullable
+    static Entity teleportEntityReturningMoved(
+            Entity target, ServerLevel level, double tx, double ty, double tz,
+            float yaw, float pitch, boolean preserveRotation
+    ) {
+        if (target == null || target.isRemoved()) {
+            return null;
+        }
+        Set<Relative> relatives = preserveRotation ? Relative.ROTATION : Set.of();
+        float effYaw = preserveRotation ? 0.0f : yaw;
+        float effPitch = preserveRotation ? 0.0f : pitch;
+        if (target instanceof ServerPlayer) {
+            return target.teleportTo(level, tx, ty, tz, relatives, effYaw, effPitch, true) ? target : null;
+        }
+        return target.teleport(new TeleportTransition(
+                level, new Vec3(tx, ty, tz), Vec3.ZERO, effYaw, effPitch, relatives, TeleportTransition.DO_NOTHING));
     }
 
     static void applyPostTeleportState(Entity target) {
+        if (target == null || target.isRemoved()) return;
         if (!(target instanceof LivingEntity le) || !le.isFallFlying()) {
             Vec3 dm = target.getDeltaMovement();
-            if (dm.y != 0.0) {
+            if (dm != null && dm.y != 0.0) {
                 target.setDeltaMovement(dm.x, 0.0, dm.z);
             }
             target.setOnGround(true);
         }
-        if (target instanceof PathfinderMob mob) {
+        if (target instanceof PathfinderMob mob && mob.getNavigation() != null) {
             mob.getNavigation().stop();
         }
     }
@@ -746,10 +887,15 @@ public final class EntityRuntimeOps {
         int succeeded = 0;
         for (int i = 0; i < targets.size(); i++) {
             Entity target = targets.get(i);
+            if (target == null || target.isRemoved()) {
+                continue;
+            }
             float yaw = Mth.wrapDegrees(hasRot ? tyaw : target.getYRot());
             float pitch = Math.clamp(Mth.wrapDegrees(hasRot ? tpitch : target.getXRot()), -90.0f, 90.0f);
-            if (target instanceof ServerPlayer || target.level() != level) {
-                if (!teleportEntityInternal(target, level, tx, ty, tz, yaw, pitch)) {
+            Entity moved;
+            if (target instanceof ServerPlayer || target.level() != level || hasPassengersSafe(target)) {
+                moved = teleportEntityReturningMoved(target, level, tx, ty, tz, yaw, pitch, !hasRot);
+                if (moved == null) {
                     continue;
                 }
             } else {
@@ -760,8 +906,9 @@ public final class EntityRuntimeOps {
                     target.setXRot(pitch);
                     target.setYHeadRot(yaw);
                 }
+                moved = target;
             }
-            applyPostTeleportState(target);
+            applyPostTeleportState(moved);
             succeeded++;
         }
         state.lastSuccess = succeeded > 0;
@@ -792,16 +939,20 @@ public final class EntityRuntimeOps {
         int succeeded = 0;
         for (int i = 0; i < srcs.size(); i++) {
             Entity s = srcs.get(i);
-            if (s instanceof ServerPlayer || s.level() != dstLevel) {
-                if (!teleportEntityInternal(s, dstLevel, dx, dy, dz, yaw, pitch)) continue;
+            if (s == null || s.isRemoved()) continue;
+            Entity moved;
+            if (s instanceof ServerPlayer || s.level() != dstLevel || hasPassengersSafe(s)) {
+                moved = teleportEntityReturningMoved(s, dstLevel, dx, dy, dz, yaw, pitch, false);
+                if (moved == null) continue;
             } else {
                 s.stopRiding();
                 s.setPos(dx, dy, dz);
                 s.setYRot(yaw);
                 s.setXRot(pitch);
                 s.setYHeadRot(yaw);
+                moved = s;
             }
-            applyPostTeleportState(s);
+            applyPostTeleportState(moved);
             succeeded++;
         }
         state.lastSuccess = succeeded > 0;
@@ -840,21 +991,30 @@ public final class EntityRuntimeOps {
         int succeeded = 0;
         for (int i = 0; i < srcs.size(); i++) {
             Entity s = srcs.get(i);
-            if (s instanceof ServerPlayer || s.level() != level) {
-                if (!teleportEntityInternal(s, level, tx, ty, tz,
-                        Mth.wrapDegrees(s.getYRot()), Math.clamp(Mth.wrapDegrees(s.getXRot()), -90.0f, 90.0f))) {
+            if (s == null || s.isRemoved()) continue;
+            Entity moved;
+            if (s instanceof ServerPlayer || s.level() != level || hasPassengersSafe(s)) {
+                moved = teleportEntityReturningMoved(s, level, tx, ty, tz,
+                        Mth.wrapDegrees(s.getYRot()),
+                        Math.clamp(Mth.wrapDegrees(s.getXRot()), -90.0f, 90.0f),
+                        true);
+                if (moved == null) {
                     continue;
                 }
             } else {
                 s.stopRiding();
                 s.setPos(tx, ty, tz);
+                moved = s;
             }
-            if (isEnt && s instanceof ServerPlayer sp) {
-                sp.lookAt(srcAnchor, faceEnt, tgtAnchor);
-            } else {
-                s.lookAt(srcAnchor, targetVec);
+            // P1-36: Apply lookAt & post-teleport state to the NEW entity in `level` (never the discarded cross-dim entity!)
+            if (!moved.isRemoved()) {
+                if (isEnt && moved instanceof ServerPlayer sp) {
+                    sp.lookAt(srcAnchor, faceEnt, tgtAnchor);
+                } else {
+                    moved.lookAt(srcAnchor, targetVec);
+                }
+                applyPostTeleportState(moved);
             }
-            applyPostTeleportState(s);
             succeeded++;
         }
         state.lastSuccess = succeeded > 0;

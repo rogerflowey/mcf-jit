@@ -42,13 +42,16 @@ public final class BoundedIdentityCache<K, V> {
         }
     }
 
+    private record Snapshot(Table current, Table previous) {}
+
     private final int maxCapacity;
     private final int genCapacity;
     private final int initialTableCap;
     private final int maxTableCap;
     private final Object writeLock = new Object();
-    private volatile Table current;
-    private volatile Table previous;
+    private volatile Snapshot state;
+    private volatile long prevRemoveSeq;
+    private volatile long clearSeq;
     private volatile long rotations;
 
     public BoundedIdentityCache(int maxCapacity) {
@@ -59,8 +62,7 @@ public final class BoundedIdentityCache<K, V> {
         this.genCapacity = Math.max(1, maxCapacity >>> 1);
         this.maxTableCap = ceilPow2(Math.max(MIN_TABLE_CAP, this.genCapacity * 2L));
         this.initialTableCap = Math.min(this.maxTableCap, 32);
-        this.current = new Table(this.initialTableCap);
-        this.previous = null;
+        this.state = new Snapshot(new Table(this.initialTableCap), null);
     }
 
     public int maxCapacity() {
@@ -69,19 +71,40 @@ public final class BoundedIdentityCache<K, V> {
 
     /**
      * Lock-free, write-free identity lookup. Never calls {@code key.hashCode()} or
-     * {@code key.equals(Object)}.
+     * {@code key.equals(Object)}, and never returns a spurious {@code null} miss during
+     * concurrent {@link #put}, {@link #computeIfAbsent}, or {@link #getPromoting} promotions.
      */
     public V get(K key) {
         if (key == null) {
             return null;
         }
         int hash = mix(System.identityHashCode(key));
-        V v = lookup(current, key, hash);
-        if (v != null) {
-            return v;
+        for (int attempt = 0; attempt < 8; attempt++) {
+            long seq0 = this.prevRemoveSeq;
+            Snapshot snap = this.state;
+            V v = lookup(snap.current, key, hash);
+            if (v != null) {
+                return v;
+            }
+            Table prev = snap.previous;
+            if (prev != null) {
+                v = lookup(prev, key, hash);
+                if (v != null) {
+                    return v;
+                }
+            }
+            if (this.prevRemoveSeq == seq0 && this.state == snap) {
+                return null;
+            }
         }
-        Table prev = previous;
-        return prev != null ? lookup(prev, key, hash) : null;
+        synchronized (writeLock) {
+            Snapshot snap = this.state;
+            V v = lookup(snap.current, key, hash);
+            if (v != null) {
+                return v;
+            }
+            return snap.previous != null ? lookup(snap.previous, key, hash) : null;
+        }
     }
 
     /**
@@ -96,20 +119,31 @@ public final class BoundedIdentityCache<K, V> {
             return null;
         }
         int hash = mix(System.identityHashCode(key));
-        V v = lookup(current, key, hash);
-        if (v != null) {
-            return v;
-        }
-        Table prev = previous;
-        if (prev == null) {
-            return null;
-        }
-        v = lookup(prev, key, hash);
-        if (v == null) {
-            return null;
+        Table foundPrev = null;
+        V foundVal = null;
+        for (int attempt = 0; attempt < 8; attempt++) {
+            long seq0 = this.prevRemoveSeq;
+            Snapshot snap = this.state;
+            V v = lookup(snap.current, key, hash);
+            if (v != null) {
+                return v;
+            }
+            Table prev = snap.previous;
+            if (prev != null) {
+                v = lookup(prev, key, hash);
+                if (v != null) {
+                    foundPrev = prev;
+                    foundVal = v;
+                    break;
+                }
+            }
+            if (this.prevRemoveSeq == seq0 && this.state == snap) {
+                return null;
+            }
         }
         synchronized (writeLock) {
-            Table cur = current;
+            Snapshot snap = this.state;
+            Table cur = snap.current;
             int idx = findSlot(cur, key, hash);
             if (idx >= 0) {
                 Object curVal = cur.vals[idx];
@@ -117,26 +151,29 @@ public final class BoundedIdentityCache<K, V> {
                     return (V) curVal;
                 }
             }
-            Table curPrev = previous;
-            if (curPrev != prev) {
-                return v;
+            Table curPrev = snap.previous;
+            if (curPrev == null) {
+                return foundVal;
+            }
+            if (foundPrev != null && curPrev != foundPrev) {
+                return foundVal;
             }
             int prevIdx = findSlot(curPrev, key, hash);
             if (prevIdx < 0) {
-                return v;
+                return foundVal;
             }
             Object livePrevVal = curPrev.vals[prevIdx];
             if (livePrevVal == REMOVED) {
-                return v;
+                return foundVal;
             }
-            if (idx >= 0) {
+            if (idx >= 0 && cur.liveCount < genCapacity) {
                 OBJ_ARRAY_VH.setRelease(cur.vals, idx, livePrevVal);
                 cur.liveCount++;
             } else {
-                cur = ensureCapacityForInsert(cur);
-                insertNew(cur, key, livePrevVal, hash);
+                insertOrRotate(snap, key, livePrevVal, hash);
             }
-            if (previous == curPrev) {
+            if (this.state.previous == curPrev) {
+                this.prevRemoveSeq = this.prevRemoveSeq + 1L;
                 OBJ_ARRAY_VH.setRelease(curPrev.vals, prevIdx, REMOVED);
                 curPrev.liveCount--;
             }
@@ -150,27 +187,33 @@ public final class BoundedIdentityCache<K, V> {
         Objects.requireNonNull(value, "value");
         int hash = mix(System.identityHashCode(key));
         synchronized (writeLock) {
-            Table cur = current;
+            Snapshot snap = this.state;
+            Table cur = snap.current;
+            Table prev = snap.previous;
             int idx = findSlot(cur, key, hash);
             if (idx >= 0) {
                 Object prevVal = cur.vals[idx];
-                OBJ_ARRAY_VH.setRelease(cur.vals, idx, value);
-                if (prevVal == REMOVED) {
-                    cur.liveCount++;
-                    return removeFromTable(previous, key, hash);
+                if (prevVal != REMOVED) {
+                    OBJ_ARRAY_VH.setRelease(cur.vals, idx, value);
+                    removeFromPrevious(prev, key, hash);
+                    return (V) prevVal;
                 }
-                removeFromTable(previous, key, hash);
-                return (V) prevVal;
+                if (cur.liveCount < genCapacity) {
+                    OBJ_ARRAY_VH.setRelease(cur.vals, idx, value);
+                    cur.liveCount++;
+                    return removeFromPrevious(prev, key, hash);
+                }
             }
-            cur = ensureCapacityForInsert(cur);
-            insertNew(cur, key, value, hash);
-            return removeFromTable(previous, key, hash);
+            insertOrRotate(snap, key, value, hash);
+            return removeFromPrevious(prev, key, hash);
         }
     }
 
     /**
-     * Lock-free identity hit path; computes {@code mappingFunction} outside any lock on miss
-     * and bounds insertion by rotating generations when {@code current} reaches its budget.
+     * Lock-free identity hit path; computes {@code mappingFunction} outside any lock on miss,
+     * validates {@code clearSeq} under {@code writeLock} so pre-clear computations never pollute
+     * a freshly cleared cache, checks live {@code previous} entries before inserting, and bounds
+     * insertion by rotating generations when {@code current} reaches its budget.
      */
     @SuppressWarnings("unchecked")
     public V computeIfAbsent(K key, Function<? super K, ? extends V> mappingFunction) {
@@ -180,27 +223,52 @@ public final class BoundedIdentityCache<K, V> {
         if (existing != null) {
             return existing;
         }
+        long startClearSeq = this.clearSeq;
         V computed = mappingFunction.apply(key);
         if (computed == null) {
             return null;
         }
         int hash = mix(System.identityHashCode(key));
         synchronized (writeLock) {
-            Table cur = current;
+            if (this.clearSeq != startClearSeq) {
+                return computed;
+            }
+            Snapshot snap = this.state;
+            Table cur = snap.current;
+            Table prev = snap.previous;
             int idx = findSlot(cur, key, hash);
             if (idx >= 0) {
                 Object curVal = cur.vals[idx];
                 if (curVal != REMOVED) {
                     return (V) curVal;
                 }
+            }
+            if (prev != null) {
+                int prevIdx = findSlot(prev, key, hash);
+                if (prevIdx >= 0) {
+                    Object livePrevVal = prev.vals[prevIdx];
+                    if (livePrevVal != REMOVED) {
+                        if (idx >= 0 && cur.liveCount < genCapacity) {
+                            OBJ_ARRAY_VH.setRelease(cur.vals, idx, livePrevVal);
+                            cur.liveCount++;
+                        } else {
+                            insertOrRotate(snap, key, livePrevVal, hash);
+                        }
+                        if (this.state.previous == prev) {
+                            this.prevRemoveSeq = this.prevRemoveSeq + 1L;
+                            OBJ_ARRAY_VH.setRelease(prev.vals, prevIdx, REMOVED);
+                            prev.liveCount--;
+                        }
+                        return (V) livePrevVal;
+                    }
+                }
+            }
+            if (idx >= 0 && cur.liveCount < genCapacity) {
                 OBJ_ARRAY_VH.setRelease(cur.vals, idx, computed);
                 cur.liveCount++;
-                removeFromTable(previous, key, hash);
                 return computed;
             }
-            cur = ensureCapacityForInsert(cur);
-            insertNew(cur, key, computed, hash);
-            removeFromTable(previous, key, hash);
+            insertOrRotate(snap, key, computed, hash);
             return computed;
         }
     }
@@ -210,23 +278,25 @@ public final class BoundedIdentityCache<K, V> {
         Objects.requireNonNull(key, "key");
         int hash = mix(System.identityHashCode(key));
         synchronized (writeLock) {
-            V removed = removeFromTable(current, key, hash);
-            V prevRemoved = removeFromTable(previous, key, hash);
+            Snapshot snap = this.state;
+            V removed = removeFromTable(snap.current, key, hash);
+            V prevRemoved = removeFromTable(snap.previous, key, hash);
             return removed != null ? removed : prevRemoved;
         }
     }
 
     public void clear() {
         synchronized (writeLock) {
-            current = new Table(initialTableCap);
-            previous = null;
+            clearSeq++;
+            this.state = new Snapshot(new Table(initialTableCap), null);
         }
     }
 
     public int size() {
         synchronized (writeLock) {
-            int s = current.liveCount;
-            Table prev = previous;
+            Snapshot snap = this.state;
+            int s = snap.current.liveCount;
+            Table prev = snap.previous;
             return prev != null ? s + prev.liveCount : s;
         }
     }
@@ -273,23 +343,47 @@ public final class BoundedIdentityCache<K, V> {
         }
     }
 
-    private Table ensureCapacityForInsert(Table cur) {
+    private void insertOrRotate(Snapshot snap, Object key, Object value, int hash) {
+        Table cur = snap.current;
         if (cur.liveCount >= genCapacity) {
             Table next = new Table(initialTableCap);
-            previous = (maxCapacity == 1) ? null : cur;
-            current = next;
+            insertNew(next, key, value, hash);
+            Table newPrev = (maxCapacity == 1) ? null : cur;
+            this.state = new Snapshot(next, newPrev);
             rotations++;
-            return next;
+            return;
         }
         if (cur.usedSlots >= cur.growThreshold) {
             int nextCap = cur.keys.length < maxTableCap
                     ? Math.min(maxTableCap, cur.keys.length << 1)
                     : maxTableCap;
             Table rehashed = rehashLive(cur, nextCap);
-            current = rehashed;
-            return rehashed;
+            insertNew(rehashed, key, value, hash);
+            this.state = new Snapshot(rehashed, snap.previous);
+            return;
         }
-        return cur;
+        insertNew(cur, key, value, hash);
+    }
+
+    @SuppressWarnings("unchecked")
+    private <V> V removeFromPrevious(Table prev, Object key, int hash) {
+        if (prev == null) {
+            return null;
+        }
+        int idx = findSlot(prev, key, hash);
+        if (idx < 0) {
+            return null;
+        }
+        Object prevVal = prev.vals[idx];
+        if (prevVal == REMOVED) {
+            return null;
+        }
+        // Bump prevRemoveSeq BEFORE tombstoning so lock-free get() transitioning from current -> previous
+        // always observes seq change and retries against current instead of returning a spurious null.
+        this.prevRemoveSeq = this.prevRemoveSeq + 1L;
+        OBJ_ARRAY_VH.setRelease(prev.vals, idx, REMOVED);
+        prev.liveCount--;
+        return (V) prevVal;
     }
 
     private static Table rehashLive(Table old, int newCap) {

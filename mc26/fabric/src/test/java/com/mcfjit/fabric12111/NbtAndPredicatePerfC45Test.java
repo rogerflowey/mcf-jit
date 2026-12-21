@@ -734,7 +734,7 @@ class NbtAndPredicatePerfC45Test {
         assertEquals(0, level.getBlockEntityCalls.get());
 
         worldBlocks.put(new BlockPos(33, 17, 3), Blocks.DIRT.defaultBlockState());
-        assertEquals(0, BlockRuntimeOps.checkBlocksRegion(level, 14, 14, 0, 17, 17, 3, 30, 14, 0, false));
+        assertEquals(-1, BlockRuntimeOps.checkBlocksRegion(level, 14, 14, 0, 17, 17, 3, 30, 14, 0, false));
         worldBlocks.put(new BlockPos(33, 17, 3), worldBlocks.get(new BlockPos(17, 17, 3)));
 
         BlockPos srcChest = new BlockPos(15, 15, 1);
@@ -742,7 +742,7 @@ class NbtAndPredicatePerfC45Test {
         worldBlocks.put(srcChest, Blocks.CHEST.defaultBlockState());
         worldBlocks.put(dstChest, Blocks.CHEST.defaultBlockState());
         level.blockEntities.put(srcChest, alloc(ChestBlockEntity.class));
-        assertEquals(0, BlockRuntimeOps.checkBlocksRegion(level, 14, 14, 0, 17, 17, 3, 30, 14, 0, false));
+        assertEquals(-1, BlockRuntimeOps.checkBlocksRegion(level, 14, 14, 0, 17, 17, 3, 30, 14, 0, false));
         assertTrue(level.getBlockEntityCalls.get() >= 2,
                 "checkBlocksRegion MUST call getBlockEntity() when sState.hasBlockEntity() is true");
     }

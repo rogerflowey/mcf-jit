@@ -122,6 +122,7 @@ public final class Mc26FunctionLifter {
         IdentityHashMap<EntitySelector, String> capturedSelectors = null;
         int line = 1;
         for (UnboundEntryAction<CommandSourceStack> action : rawEntries) {
+            if (Thread.currentThread().isInterrupted()) return null;
             ContextChain<CommandSourceStack> chain = extractContextChain(action);
             if (chain == null) {
                 // Fail closed: custom/non-BuildContexts UnboundEntryAction must NEVER be dropped!
@@ -251,6 +252,7 @@ public final class Mc26FunctionLifter {
         IdentityHashMap<EntitySelector, String> capturedSelectors = null;
         int line = 1;
         for (Object rawEntry : rawEntries) {
+            if (Thread.currentThread().isInterrupted()) return null;
             UnboundEntryAction<?> plainAction = extractPlainEntryAction(rawEntry);
             if (plainAction != null) {
                 ContextChain<Object> chain = (ContextChain<Object>) (ContextChain<?>) extractContextChain(plainAction);

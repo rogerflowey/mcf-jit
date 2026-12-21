@@ -3,9 +3,11 @@ package com.mcfjit.fabric12111.mixin;
 import com.mcfjit.fabric12111.ServerJitManager;
 import com.mcfjit.runtime.ExecOutcome;
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import net.minecraft.commands.CommandResultCallback;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.ExecutionCommandSource;
+import net.minecraft.commands.FunctionInstantiationException;
 import net.minecraft.commands.execution.ExecutionControl;
 import net.minecraft.commands.execution.tasks.CallFunction;
 import net.minecraft.commands.functions.CommandFunction;
@@ -76,17 +78,25 @@ public abstract class MixinFunctionCommand {
             CommandResultCallback returnValueConsumer,
             boolean isReturn
     ) {
-        if (!ServerJitManager.hasAllRequiredMacroParams(mcFn, arguments)) {
-            if (returnValueConsumer != null) returnValueConsumer.onFailure();
-            return;
-        }
+        // P1-33: Preserve exact Vanilla FunctionInstantiationException feedback via css.handleError
+        // and NEVER double-fire returnValueConsumer.onFailure() when isReturn == true (FallthroughTask
+        // is already queued by FunctionCommand.queueFunctionsAsReturn to invoke frame.returnFailure()).
         try {
             InstantiatedFunction<CommandSourceStack> inst = mcFn.instantiate(arguments, cssDispatcher);
             new CallFunction<>(inst, returnValueConsumer, isReturn).execute(css, execCtx, frame);
+        } catch (FunctionInstantiationException e) {
+            CommandSyntaxException cse = FunctionCommand.ERROR_FUNCTION_INSTANTATION_FAILURE
+                    .create(mcFn.id(), e.messageComponent());
+            css.handleError(cse, false, execCtx.tracer());
+            if (!isReturn && returnValueConsumer != null) {
+                returnValueConsumer.onFailure();
+            }
         } catch (VirtualMachineError vme) {
             throw vme;
         } catch (Throwable ignored) {
-            if (returnValueConsumer != null) returnValueConsumer.onFailure();
+            if (!isReturn && returnValueConsumer != null) {
+                returnValueConsumer.onFailure();
+            }
         }
     }
 }

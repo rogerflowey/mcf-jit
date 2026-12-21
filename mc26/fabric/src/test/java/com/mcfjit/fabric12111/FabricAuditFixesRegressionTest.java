@@ -196,7 +196,7 @@ class FabricAuditFixesRegressionTest {
     void annotatedGiveAndGameplayCommandsPreserveExactEffectsAndBlockCache() {
         McFunctionParser parser = new McFunctionParser();
 
-        // /give MUST lift to ANNOTATED_OPAQUE_CMD (callback-capable, does NOT invalidate block cache)
+        // /give MUST lift to ANNOTATED_OPAQUE_CMD (callback-capable -> invalidates block cache per P1-07)
         IrFunction giveFn = parser.parseFunction(
                 ResourceId.parse("demo:annotated_give"),
                 "give @s minecraft:diamond[max_stack_size=1] 101");
@@ -204,8 +204,8 @@ class FabricAuditFixesRegressionTest {
         assertSame(OpRegistry.ANNOTATED_OPAQUE_CMD, giveOp.desc());
         assertEquals("give @s minecraft:diamond[max_stack_size=1] 101",
                 ((Expr.Const) giveOp.args().get(0)).value());
-        assertEquals(Boolean.FALSE, ((Expr.Const) giveOp.args().get(1)).value(),
-                "/give must not invalidate the 16^3 block section cache");
+        assertEquals(Boolean.TRUE, ((Expr.Const) giveOp.args().get(1)).value(),
+                "Callback-capable /give must invalidate the 16^3 block section cache");
         EffectSummary giveEff = assertInstanceOf(EffectSummary.class, ((Expr.Const) giveOp.args().get(2)).value());
         assertFalse(giveEff.opaqueWorldBarrier());
         assertSame(ScoreEffect.ALL, giveEff.scores(), "Callback-capable /give must flush/reload scores");

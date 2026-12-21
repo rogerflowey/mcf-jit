@@ -920,7 +920,7 @@ class Wave3Mc26ParityAndCachesTest {
         // Mark source (0,0,0) loaded, leave destination (500,0,500) unloaded!
         overworld.loadedBlockKeys.add(BlockPos.asLong(0, 0, 0));
         int cmpRes = BlockRuntimeOps.checkBlocksRegion(overworld, 0, 0, 0, 0, 0, 0, 500, 0, 500, true);
-        assertEquals(-1, cmpRes, "checkBlocksRegion(masked=true) MUST return -1 when destination chunk is unloaded");
+        assertEquals(-2, cmpRes, "checkBlocksRegion(masked=true) MUST return -2 (error) when destination chunk is unloaded");
         assertEquals(0, overworld.blockStateAccesses.get(),
                 "Unloaded destination in checkBlocksRegion MUST NOT touch getBlockState()");
 

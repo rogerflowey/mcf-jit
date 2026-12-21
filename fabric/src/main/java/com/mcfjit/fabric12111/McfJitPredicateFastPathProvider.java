@@ -33,8 +33,11 @@ import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
 import java.lang.invoke.MethodHandle;
+import java.lang.ref.WeakReference;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
@@ -93,7 +96,8 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
         int depth;
         int lastBlockCacheTick = Integer.MIN_VALUE;
         long lastClearEpoch = Long.MIN_VALUE;
-        Object lastProvider;
+        long lastChunkUnloadEpoch = Long.MIN_VALUE;
+        WeakReference<McfJitPredicateFastPathProvider> lastProviderRef;
     }
 
     private static final ThreadLocal<ThreadSlot> TL_STATE = ThreadLocal.withInitial(ThreadSlot::new);
@@ -121,6 +125,7 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     private final ServerJitManager owner;
     private final PredicateBytecodeCompiler compiler;
     private final BoundedIdentityCache<LootItemCondition, ConditionSlot> cache;
+    private final Set<WeakReference<ThreadSlot>> touchedThreadSlots = ConcurrentHashMap.newKeySet();
     private final AtomicIntegerArray admissionSketch = new AtomicIntegerArray(ADMISSION_SKETCH_LEN);
     private final AtomicInteger coldMissCounter = new AtomicInteger(0);
 
@@ -177,9 +182,18 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
     public void clearCaches() {
         cache.clear();
         clearAdmissionSketch();
+        for (WeakReference<ThreadSlot> ref : touchedThreadSlots) {
+            ThreadSlot ts = ref.get();
+            if (ts != null && ts.depth <= 0) {
+                ts.state.invalidateBlockCache();
+                ts.lastProviderRef = null;
+            }
+        }
+        touchedThreadSlots.clear();
         ThreadSlot ts = TL_STATE.get();
         if (ts != null) {
             ts.state.scrub();
+            ts.lastProviderRef = null;
         }
         TL_STATE.remove();
         reloadClearCount.incrementAndGet();
@@ -294,18 +308,30 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
         MinecraftServer srv = level.getServer();
         int tick = (srv != null) ? srv.getTickCount() : Integer.MIN_VALUE;
         long clearEpoch = this.reloadClearCount.get();
+        long chunkUnloadEpoch = BlockRuntimeOps.chunkUnloadEpoch();
+        Thread srvThread = srv != null ? srv.getRunningThread() : null;
+        boolean onNonServerThread = (srv == null) || (srvThread != null && srvThread != Thread.currentThread());
 
         ThreadSlot tlSlot = TL_STATE.get();
         JitExecState execState = tlSlot.state;
-        if (srv == null || tlSlot.depth > 0
-                || tlSlot.lastProvider != this
+        McfJitPredicateFastPathProvider prevProv =
+                tlSlot.lastProviderRef != null ? tlSlot.lastProviderRef.get() : null;
+        if (onNonServerThread || tlSlot.depth > 0
+                || prevProv != this
                 || tlSlot.lastClearEpoch != clearEpoch
+                || tlSlot.lastChunkUnloadEpoch != chunkUnloadEpoch
                 || tlSlot.lastBlockCacheTick != tick
                 || execState.cachedChunkLevel != level) {
             execState.invalidateBlockCache();
-            tlSlot.lastProvider = this;
-            tlSlot.lastClearEpoch = clearEpoch;
-            tlSlot.lastBlockCacheTick = tick;
+            if (!onNonServerThread) {
+                if (prevProv != this) {
+                    tlSlot.lastProviderRef = new WeakReference<>(this);
+                    touchedThreadSlots.add(new WeakReference<>(tlSlot));
+                }
+                tlSlot.lastClearEpoch = clearEpoch;
+                tlSlot.lastChunkUnloadEpoch = chunkUnloadEpoch;
+                tlSlot.lastBlockCacheTick = tick;
+            }
         }
 
         Object prevLootContext = execState.lootContext;
@@ -329,10 +355,13 @@ public final class McfJitPredicateFastPathProvider implements PredicateFastPathS
             tlSlot.depth--;
             if (tlSlot.depth <= 0) {
                 tlSlot.depth = 0;
-                if (srv != null) {
+                if (!onNonServerThread) {
                     execState.scrubPredicateKeepingBlockCache();
                 } else {
+                    // P1-39: Non-server threads MUST NEVER retain ServerLevel/MinecraftServer/provider refs!
                     execState.scrub();
+                    tlSlot.lastProviderRef = null;
+                    TL_STATE.remove();
                 }
             } else {
                 execState.lootContext = prevLootContext;

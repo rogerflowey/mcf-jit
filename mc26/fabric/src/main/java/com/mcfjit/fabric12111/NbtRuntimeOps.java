@@ -2034,7 +2034,8 @@ public final class NbtRuntimeOps {
                 for (NbtValueExpr el : l.elements()) {
                     Tag v = evalMcNbtExpr(el, level, exec, x, y, z, macroArgs, paramNames);
                     if (v == null) yield null;
-                    list.addAndUnwrap(v);
+                    // M23: NEVER use ListTag.addAndUnwrap — it corrupts [{"": "hello"}] into ["hello"]!
+                    list.add(v);
                 }
                 yield list;
             }
@@ -2067,7 +2068,8 @@ public final class NbtRuntimeOps {
             case NbtValue.NbtList l -> {
                 ListTag lt = new ListTag();
                 for (NbtValue el : l.elements()) {
-                    lt.addAndUnwrap(irNbtToMcTag(el));
+                    // M23: NEVER use ListTag.addAndUnwrap — it corrupts [{"": "hello"}] into ["hello"]!
+                    lt.add(irNbtToMcTag(el));
                 }
                 yield lt;
             }
