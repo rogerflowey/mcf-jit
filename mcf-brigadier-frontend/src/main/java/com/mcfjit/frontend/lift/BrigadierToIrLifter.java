@@ -8,6 +8,7 @@ import com.mcfjit.frontend.packrat.fusion.SpineGuardSpec;
 import com.mcfjit.frontend.packrat.fusion.SpineHoleSpec;
 import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor;
 import com.mcfjit.frontend.packrat.fusion.SpineStageView;
+import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
 import com.mcfjit.ir.analysis.EffectSummary;
 import com.mcfjit.ir.model.AnchorKind;
@@ -27,6 +28,7 @@ import com.mcfjit.ir.model.IrFunction;
 import com.mcfjit.ir.model.IrOp;
 import com.mcfjit.ir.model.IrPack;
 import com.mcfjit.ir.model.MacroParamSchema;
+import com.mcfjit.ir.model.NbtPathChain;
 import com.mcfjit.ir.model.NbtValue;
 import com.mcfjit.ir.model.NbtValueExpr;
 import com.mcfjit.ir.model.NumericType;
@@ -552,6 +554,7 @@ public final class BrigadierToIrLifter {
         default SpineStageView.DynamicResourceIdSlot dynamicResourceId(String argName) { return null; }
         default SpineStageView.DynamicScoreRangeSlot dynamicScoreRange(String argName) { return null; }
         default SpineStageView.DynamicDoubleRangeSlot dynamicDoubleRange(String argName) { return null; }
+        default SpineStageView.DynamicNbtPathSlot dynamicNbtPath(String argName) { return null; }
         CommandContext<S> plainContextOrNull();
         default CommandContext<S> frozenSpineLeafContextOrNull() { return null; }
         default SpineStageView<S> spineStageViewOrNull() { return null; }
@@ -579,6 +582,7 @@ public final class BrigadierToIrLifter {
                 @Override public SpineStageView.DynamicResourceIdSlot dynamicResourceId(String argName) { return sv.dynamicResourceId(argName); }
                 @Override public SpineStageView.DynamicScoreRangeSlot dynamicScoreRange(String argName) { return sv.dynamicScoreRange(argName); }
                 @Override public SpineStageView.DynamicDoubleRangeSlot dynamicDoubleRange(String argName) { return sv.dynamicDoubleRange(argName); }
+                @Override public SpineStageView.DynamicNbtPathSlot dynamicNbtPath(String argName) { return sv.dynamicNbtPath(argName); }
                 @Override public CommandContext<S> plainContextOrNull() { return null; }
                 @Override public CommandContext<S> frozenSpineLeafContextOrNull() { return sv.frozenLeafContextOrNull(); }
                 @Override public SpineStageView<S> spineStageViewOrNull() { return sv; }
@@ -1189,34 +1193,69 @@ public final class BrigadierToIrLifter {
                 if (kind == null) return null;
                 switch (kind) {
                     case "storage" -> {
-                        ResourceId ns = unpackStaticResourceId(st, nodes.get(cIdx + 2), ctx);
-                        CompiledPath path = liftNbtPathArg(st, nodes.get(cIdx + 3), ctx);
-                        if (ns == null || path == null) return null;
-                        cond = (isTerminal && !negated)
-                                ? new Expr.Query(OpRegistry.STORAGE_DATA_COUNT,
-                                        List.of(Expr.Const.ofObj(ns), Expr.Const.ofObj(path)))
-                                : new Expr.HasState(new StateLoc.Storage(ns, path));
+                        ResourceId staticNs = unpackStaticResourceId(st, nodes.get(cIdx + 2), ctx);
+                        CompiledPath staticPath = liftNbtPathArg(st, nodes.get(cIdx + 3), ctx);
+                        if (staticNs != null && staticPath != null) {
+                            cond = (isTerminal && !negated)
+                                    ? new Expr.Query(OpRegistry.STORAGE_DATA_COUNT,
+                                            List.of(Expr.Const.ofObj(staticNs), Expr.Const.ofObj(staticPath)))
+                                    : new Expr.HasState(new StateLoc.Storage(staticNs, staticPath));
+                        } else {
+                            Expr nsObj = liftResourceIdObjArg(st, nodes.get(cIdx + 2), false, ctx);
+                            LiftedNbtPath dynPath = liftDynamicNbtPath(st, nodes.get(cIdx + 3), ctx);
+                            if (nsObj == null || dynPath == null) return null;
+                            if (dynPath.isSimpleKeyIndexChain()) {
+                                Expr root = new Expr.Query(OpRegistry.NBT_STORAGE_ROOT, List.of(nsObj));
+                                Expr leaf = buildSimpleNavExpr(root, dynPath, ctx);
+                                cond = new Expr.Query(OpRegistry.NBT_TAG_EXISTS, List.of(leaf));
+                            } else {
+                                Expr pathObj = buildDynamicPathObjExpr(dynPath, ctx);
+                                if (pathObj == null) return null;
+                                cond = new Expr.Query(OpRegistry.NBT_APPLY_PATH_EXISTS,
+                                        List.of(Expr.Const.ofInt(0), nsObj, pathObj));
+                            }
+                        }
                     }
                     case "entity" -> {
-                        EntityRef ref = liftEntityRefArg(st, nodes.get(cIdx + 2), ctx);
-                        CompiledPath path = liftNbtPathArg(st, nodes.get(cIdx + 3), ctx);
-                        if (ref == null || path == null) return null;
-                        if (isTerminal || negated) {
-                            cond = new Expr.Query(OpRegistry.ENTITY_DATA_COUNT,
-                                    List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(path)));
-                            triStateInt = true;
+                        EntityRef staticRef = liftEntityRefArg(st, nodes.get(cIdx + 2), ctx);
+                        CompiledPath staticPath = liftNbtPathArg(st, nodes.get(cIdx + 3), ctx);
+                        if (staticRef != null && staticPath != null) {
+                            if (isTerminal || negated) {
+                                cond = new Expr.Query(OpRegistry.ENTITY_DATA_COUNT,
+                                        List.of(Expr.Const.ofObj(staticRef), Expr.Const.ofObj(staticPath)));
+                                triStateInt = true;
+                            } else {
+                                cond = new Expr.HasState(new StateLoc.EntityPath(staticRef, staticPath));
+                            }
                         } else {
-                            cond = new Expr.HasState(new StateLoc.EntityPath(ref, path));
+                            Expr targetObj = liftEntityTargetObjArg(st, nodes.get(cIdx + 2), ctx);
+                            LiftedNbtPath dynPath = liftDynamicNbtPath(st, nodes.get(cIdx + 3), ctx);
+                            if (targetObj == null || dynPath == null) return null;
+                            Expr pathObj = buildDynamicPathObjExpr(dynPath, ctx);
+                            if (pathObj == null) return null;
+                            cond = new Expr.Query(OpRegistry.NBT_APPLY_PATH_EXISTS,
+                                    List.of(Expr.Const.ofInt(1), targetObj, pathObj));
+                            triStateInt = true;
                         }
                     }
                     case "block" -> {
                         CoordExpr pos = liftCoordArg(st, nodes.get(cIdx + 2), ctx);
-                        CompiledPath path = unpackStaticNbtPath(st, nodes.get(cIdx + 3), ctx);
-                        if (pos == null || path == null) return null;
+                        if (pos == null) return null;
                         Expr[] xyz = coordToExprs(pos);
-                        cond = new Expr.Query(OpRegistry.BLOCK_DATA_EXISTS,
-                                List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(path)));
-                        triStateInt = true;
+                        CompiledPath staticPath = unpackStaticNbtPath(st, nodes.get(cIdx + 3), ctx);
+                        if (staticPath != null) {
+                            cond = new Expr.Query(OpRegistry.BLOCK_DATA_EXISTS,
+                                    List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(staticPath)));
+                            triStateInt = true;
+                        } else {
+                            LiftedNbtPath dynPath = liftDynamicNbtPath(st, nodes.get(cIdx + 3), ctx);
+                            if (dynPath == null) return null;
+                            Expr pathObj = buildDynamicPathObjExpr(dynPath, ctx);
+                            if (pathObj == null) return null;
+                            cond = new Expr.Query(OpRegistry.NBT_APPLY_PATH_EXISTS,
+                                    List.of(Expr.Const.ofInt(2), new Expr.Vec3(xyz[0], xyz[1], xyz[2]), pathObj));
+                            triStateInt = true;
+                        }
                     }
                     default -> { return null; }
                 }
@@ -1419,70 +1458,163 @@ public final class BrigadierToIrLifter {
             }
             case "storage" -> {
                 if (nodes.size() != sIdx + 6) return null;
-                ResourceId ns = unpackStaticResourceId(st, nodes.get(sIdx + 2), ctx);
-                CompiledPath path = liftNbtPathArg(st, nodes.get(sIdx + 3), ctx);
+                ResourceId staticNs = unpackStaticResourceId(st, nodes.get(sIdx + 2), ctx);
+                CompiledPath staticPath = liftNbtPathArg(st, nodes.get(sIdx + 3), ctx);
                 String typeLit = literalAt(nodes, sIdx + 4);
-                Double sc = unpackStaticDouble(st, nodes.get(sIdx + 5));
-                if (ns == null || path == null || typeLit == null || sc == null) return null;
+                Double staticSc = unpackStaticDouble(st, nodes.get(sIdx + 5));
+                if (typeLit == null) return null;
                 numType = parseNumericType(typeLit);
                 if (numType == null) return null;
-                scale = sc;
-                sink = new StateLoc.Storage(ns, path);
+                if (staticNs != null && staticPath != null && staticSc != null) {
+                    scale = staticSc;
+                    sink = new StateLoc.Storage(staticNs, staticPath);
+                } else {
+                    Expr nsObj = liftResourceIdObjArg(st, nodes.get(sIdx + 2), false, ctx);
+                    LiftedNbtPath dynPath = liftDynamicNbtPath(st, nodes.get(sIdx + 3), ctx);
+                    Expr scaleExpr = liftDoubleArg(st, nodes.get(sIdx + 5), ctx);
+                    if (nsObj == null || dynPath == null || scaleExpr == null) return null;
+                    Expr pathObj = buildDynamicPathObjExpr(dynPath, ctx);
+                    if (pathObj == null) return null;
+                    final NumericType fNum = numType;
+                    final int line = ctx.line();
+                    return body -> {
+                        int valLocal = localSeq.getAndIncrement();
+                        StateLoc.Local valLoc = new StateLoc.Local(valLocal, ValueType.INT);
+                        IrOp capture = new IrOp.CaptureResult(mode, valLoc, NumericType.INT, 1.0, body, line);
+                        IrOp commitDyn = new IrOp.Intrinsic(
+                                OpRegistry.NBT_STORE_DYN,
+                                List.of(Expr.Const.ofInt(0), nsObj, pathObj,
+                                        Expr.Const.ofInt(fNum.ordinal()), scaleExpr,
+                                        new Expr.Load(valLoc, ValueType.INT)),
+                                -1, line);
+                        return Region.of(capture, commitDyn);
+                    };
+                }
             }
             case "entity" -> {
                 if (nodes.size() != sIdx + 6) return null;
                 SelectorPlan sel = unpackStaticSelector(st, nodes.get(sIdx + 2), ctx);
-                CompiledPath path = unpackStaticNbtPath(st, nodes.get(sIdx + 3), ctx);
+                CompiledPath staticPath = unpackStaticNbtPath(st, nodes.get(sIdx + 3), ctx);
                 String typeLit = literalAt(nodes, sIdx + 4);
-                Double sc = unpackStaticDouble(st, nodes.get(sIdx + 5));
-                if (sel == null || path == null || typeLit == null || sc == null) return null;
+                Double staticSc = unpackStaticDouble(st, nodes.get(sIdx + 5));
+                if (typeLit == null) return null;
                 numType = parseNumericType(typeLit);
                 if (numType == null) return null;
-                scale = sc;
-                EntityFieldId fieldId = EntityFieldId.fromNbtPath(path.rawPath());
-                if (sel.isSelfOnly()) {
-                    EntityRef ref = EntityRef.fromSelector(sel);
-                    sink = (fieldId != null && isDirectScalarEntityField(fieldId))
-                            ? new StateLoc.EntityField(ref, fieldId)
-                            : new StateLoc.EntityPath(ref, path);
-                } else if (sel.isSingleEntity()) {
-                    // Eagerly resolve single entity target BEFORE child runs (matching Vanilla EntityArgument.getEntity!).
-                    final int targetLocal = localSeq.getAndIncrement();
-                    final EntityRef selRef = EntityRef.fromSelector(sel);
-                    final EntityRef localRef = new EntityRef.EntityLocal(
-                            targetLocal, sel.base() == SelectorPlan.SelectorBase.SELF);
-                    final StateLoc localSink = (fieldId != null && isDirectScalarEntityField(fieldId))
-                            ? new StateLoc.EntityField(localRef, fieldId)
-                            : new StateLoc.EntityPath(localRef, path);
-                    final NumericType fNum = numType;
-                    final double fScale = scale;
-                    final int line = ctx.line();
-                    return body -> {
-                        IrOp resolve = new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY,
-                                List.of(Expr.Const.ofObj(selRef)), targetLocal, line);
-                        Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL,
-                                new Expr.Load(new StateLoc.Local(targetLocal, ValueType.ENTITY), ValueType.ENTITY),
-                                ValueType.BOOL);
-                        return Region.of(resolve, new IrOp.If(notNull,
-                                Region.of(new IrOp.CaptureResult(mode, localSink, fNum, fScale, body, line)),
-                                Region.EMPTY, false, line));
-                    };
+                if (sel != null && staticPath != null && staticSc != null) {
+                    scale = staticSc;
+                    EntityFieldId fieldId = EntityFieldId.fromNbtPath(staticPath.rawPath());
+                    if (sel.isSelfOnly()) {
+                        EntityRef ref = EntityRef.fromSelector(sel);
+                        sink = (fieldId != null && isDirectScalarEntityField(fieldId))
+                                ? new StateLoc.EntityField(ref, fieldId)
+                                : new StateLoc.EntityPath(ref, staticPath);
+                    } else if (sel.isSingleEntity()) {
+                        // Eagerly resolve single entity target BEFORE child runs (matching Vanilla EntityArgument.getEntity!).
+                        final int targetLocal = localSeq.getAndIncrement();
+                        final EntityRef selRef = EntityRef.fromSelector(sel);
+                        final EntityRef localRef = new EntityRef.EntityLocal(
+                                targetLocal, sel.base() == SelectorPlan.SelectorBase.SELF);
+                        final StateLoc localSink = (fieldId != null && isDirectScalarEntityField(fieldId))
+                                ? new StateLoc.EntityField(localRef, fieldId)
+                                : new StateLoc.EntityPath(localRef, staticPath);
+                        final NumericType fNum = numType;
+                        final double fScale = scale;
+                        final int line = ctx.line();
+                        return body -> {
+                            IrOp resolve = new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY,
+                                    List.of(Expr.Const.ofObj(selRef)), targetLocal, line);
+                            Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL,
+                                    new Expr.Load(new StateLoc.Local(targetLocal, ValueType.ENTITY), ValueType.ENTITY),
+                                    ValueType.BOOL);
+                            return Region.of(resolve, new IrOp.If(notNull,
+                                    Region.of(new IrOp.CaptureResult(mode, localSink, fNum, fScale, body, line)),
+                                    Region.EMPTY, false, line));
+                        };
+                    } else {
+                        return null;
+                    }
                 } else {
+                    if (sel != null && !sel.isSingleEntity()) return null;
+                    LiftedNbtPath dynPath = liftDynamicNbtPath(st, nodes.get(sIdx + 3), ctx);
+                    Expr scaleExpr = liftDoubleArg(st, nodes.get(sIdx + 5), ctx);
+                    if (dynPath == null || scaleExpr == null) return null;
+                    Expr pathObj = buildDynamicPathObjExpr(dynPath, ctx);
+                    if (pathObj == null) return null;
+                    final NumericType fNum = numType;
+                    final int line = ctx.line();
+                    if (sel != null && sel.isSelfOnly()) {
+                        return body -> {
+                            int valLocal = localSeq.getAndIncrement();
+                            StateLoc.Local valLoc = new StateLoc.Local(valLocal, ValueType.INT);
+                            IrOp capture = new IrOp.CaptureResult(mode, valLoc, NumericType.INT, 1.0, body, line);
+                            IrOp commitDyn = new IrOp.Intrinsic(
+                                    OpRegistry.NBT_STORE_DYN,
+                                    List.of(Expr.Const.ofInt(1), Expr.Const.ofObj(EntityRef.SELF), pathObj,
+                                            Expr.Const.ofInt(fNum.ordinal()), scaleExpr,
+                                            new Expr.Load(valLoc, ValueType.INT)),
+                                    -1, line);
+                            return Region.of(capture, commitDyn);
+                        };
+                    }
+                    if (sel != null && sel.isSingleEntity()) {
+                        final int targetLocal = localSeq.getAndIncrement();
+                        final EntityRef selRef = EntityRef.fromSelector(sel);
+                        return body -> {
+                            IrOp resolve = new IrOp.Intrinsic(OpRegistry.RESOLVE_ENTITY,
+                                    List.of(Expr.Const.ofObj(selRef)), targetLocal, line);
+                            StateLoc.Local entLoc = new StateLoc.Local(targetLocal, ValueType.ENTITY);
+                            Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL,
+                                    new Expr.Load(entLoc, ValueType.ENTITY), ValueType.BOOL);
+                            int valLocal = localSeq.getAndIncrement();
+                            StateLoc.Local valLoc = new StateLoc.Local(valLocal, ValueType.INT);
+                            IrOp capture = new IrOp.CaptureResult(mode, valLoc, NumericType.INT, 1.0, body, line);
+                            IrOp commitDyn = new IrOp.Intrinsic(
+                                    OpRegistry.NBT_STORE_DYN,
+                                    List.of(Expr.Const.ofInt(1), new Expr.Load(entLoc, ValueType.ENTITY), pathObj,
+                                            Expr.Const.ofInt(fNum.ordinal()), scaleExpr,
+                                            new Expr.Load(valLoc, ValueType.INT)),
+                                    -1, line);
+                            return Region.of(resolve, new IrOp.If(notNull, Region.of(capture, commitDyn), Region.EMPTY, false, line));
+                        };
+                    }
                     return null;
                 }
             }
             case "block" -> {
                 if (nodes.size() != sIdx + 6) return null;
                 CoordExpr pos = liftCoordArg(st, nodes.get(sIdx + 2), ctx);
-                CompiledPath path = unpackStaticNbtPath(st, nodes.get(sIdx + 3), ctx);
+                CompiledPath staticPath = unpackStaticNbtPath(st, nodes.get(sIdx + 3), ctx);
                 String typeLit = literalAt(nodes, sIdx + 4);
-                Double sc = unpackStaticDouble(st, nodes.get(sIdx + 5));
-                if (pos == null || pos.isPureLocal() || pos.usesMacro()
-                        || path == null || typeLit == null || sc == null) return null;
+                Double staticSc = unpackStaticDouble(st, nodes.get(sIdx + 5));
+                if (pos == null || typeLit == null) return null;
                 numType = parseNumericType(typeLit);
                 if (numType == null) return null;
-                scale = sc;
-                sink = new StateLoc.BlockPath(pos, path);
+                if (!pos.isPureLocal() && !pos.usesMacro() && staticPath != null && staticSc != null) {
+                    scale = staticSc;
+                    sink = new StateLoc.BlockPath(pos, staticPath);
+                } else {
+                    LiftedNbtPath dynPath = liftDynamicNbtPath(st, nodes.get(sIdx + 3), ctx);
+                    Expr scaleExpr = liftDoubleArg(st, nodes.get(sIdx + 5), ctx);
+                    if (dynPath == null || scaleExpr == null) return null;
+                    Expr pathObj = buildDynamicPathObjExpr(dynPath, ctx);
+                    if (pathObj == null) return null;
+                    Expr[] xyz = coordToExprs(pos);
+                    Expr posVec = new Expr.Vec3(xyz[0], xyz[1], xyz[2]);
+                    final NumericType fNum = numType;
+                    final int line = ctx.line();
+                    return body -> {
+                        int valLocal = localSeq.getAndIncrement();
+                        StateLoc.Local valLoc = new StateLoc.Local(valLocal, ValueType.INT);
+                        IrOp capture = new IrOp.CaptureResult(mode, valLoc, NumericType.INT, 1.0, body, line);
+                        IrOp commitDyn = new IrOp.Intrinsic(
+                                OpRegistry.NBT_STORE_DYN,
+                                List.of(Expr.Const.ofInt(2), posVec, pathObj,
+                                        Expr.Const.ofInt(fNum.ordinal()), scaleExpr,
+                                        new Expr.Load(valLoc, ValueType.INT)),
+                                -1, line);
+                        return Region.of(capture, commitDyn);
+                    };
+                }
             }
             case "bossbar" -> {
                 if (nodes.size() != sIdx + 4) return null;
@@ -1877,52 +2009,127 @@ public final class BrigadierToIrLifter {
 
     private <S> List<IrOp> liftDataStorage(StageView<S> st, String action, int line, LiftCtx<S> ctx) {
         List<ParsedCommandNode<S>> nodes = st.nodes();
-        Object nsOrTpl = liftStorageTargetArg(st, nodes.get(3), ctx);
-        if (nsOrTpl == null) return null;
+        ResourceId staticNs = unpackStaticResourceId(st, nodes.get(3), ctx);
 
         return switch (action) {
             case "get" -> {
                 if (nodes.size() == 4) {
-                    yield List.of(storageOp(nsOrTpl, CompiledPath.ROOT, StorageOpKind.GET, NbtValueExpr.NONE, Expr.Const.ofDouble(1.0), line));
+                    if (staticNs != null) {
+                        yield List.of(storageOp(staticNs, CompiledPath.ROOT, StorageOpKind.GET, NbtValueExpr.NONE, Expr.Const.ofDouble(1.0), line));
+                    }
+                    Expr nsObj = liftResourceIdObjArg(st, nodes.get(3), false, ctx);
+                    if (nsObj == null) yield null;
+                    Expr root = new Expr.Query(OpRegistry.NBT_STORAGE_ROOT, List.of(nsObj));
+                    yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_TAG_TO_SCALED_INT,
+                            List.of(root, Expr.Const.ofDouble(1.0), Expr.FALSE), -1, line));
                 }
                 if (nodes.size() == 5 || nodes.size() == 6) {
-                    CompiledPath path = liftNbtPathArg(st, nodes.get(4), ctx);
-                    if (path == null) yield null;
-                    Expr scaleExpr = nodes.size() == 6
+                    boolean hasScale = nodes.size() == 6;
+                    Expr scaleExpr = hasScale
                             ? liftDoubleArg(st, nodes.get(5), ctx)
                             : Expr.Const.ofDouble(1.0);
                     if (scaleExpr == null) yield null;
-                    yield List.of(storageOp(nsOrTpl, path, StorageOpKind.GET, NbtValueExpr.NONE, scaleExpr, line));
+                    CompiledPath staticPath = liftNbtPathArg(st, nodes.get(4), ctx);
+                    if (staticNs != null && staticPath != null) {
+                        yield List.of(storageOp(staticNs, staticPath, StorageOpKind.GET, NbtValueExpr.NONE, scaleExpr, line));
+                    }
+                    Expr nsObj = liftResourceIdObjArg(st, nodes.get(3), false, ctx);
+                    LiftedNbtPath dynPath = liftDynamicNbtPath(st, nodes.get(4), ctx);
+                    if (nsObj == null || dynPath == null) yield null;
+                    if (dynPath.isSimpleKeyIndexChain()) {
+                        Expr root = new Expr.Query(OpRegistry.NBT_STORAGE_ROOT, List.of(nsObj));
+                        Expr leaf = buildSimpleNavExpr(root, dynPath, ctx);
+                        yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_TAG_TO_SCALED_INT,
+                                List.of(leaf, scaleExpr, Expr.Const.ofBool(hasScale)), -1, line));
+                    }
+                    Expr pathObj = buildDynamicPathObjExpr(dynPath, ctx);
+                    if (pathObj == null) yield null;
+                    yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_APPLY_PATH_READ,
+                            List.of(Expr.Const.ofInt(0), nsObj, pathObj, scaleExpr, Expr.Const.ofBool(hasScale)),
+                            -1, line));
                 }
                 yield null;
             }
             case "remove" -> {
                 if (nodes.size() != 5) yield null;
-                CompiledPath path = liftNbtPathArg(st, nodes.get(4), ctx);
-                if (path == null) yield null;
-                yield List.of(storageOp(nsOrTpl, path, StorageOpKind.REMOVE, NbtValueExpr.NONE, Expr.Const.ofDouble(1.0), line));
+                CompiledPath staticPath = liftNbtPathArg(st, nodes.get(4), ctx);
+                if (staticNs != null && staticPath != null) {
+                    yield List.of(storageOp(staticNs, staticPath, StorageOpKind.REMOVE, NbtValueExpr.NONE, Expr.Const.ofDouble(1.0), line));
+                }
+                Expr nsObj = liftResourceIdObjArg(st, nodes.get(3), false, ctx);
+                LiftedNbtPath dynPath = liftDynamicNbtPath(st, nodes.get(4), ctx);
+                if (nsObj == null || dynPath == null) yield null;
+                if (dynPath.isSimpleKeyIndexChain() && dynPath.segmentCount() >= 1) {
+                    Expr lastKey = extractFieldKeyAt(dynPath, dynPath.segmentCount() - 1, ctx);
+                    if (lastKey != null) {
+                        Expr root = new Expr.Query(OpRegistry.NBT_STORAGE_ROOT, List.of(nsObj));
+                        Expr parent = buildSimpleNavPrefixExpr(root, dynPath, dynPath.segmentCount() - 1, ctx);
+                        yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_STORAGE_REMOVE_KEY,
+                                List.of(nsObj, parent, lastKey), -1, line));
+                    }
+                }
+                Expr pathObj = buildDynamicPathObjExpr(dynPath, ctx);
+                if (pathObj == null) yield null;
+                yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_APPLY_PATH_MODIFY,
+                        List.of(Expr.Const.ofInt(0), nsObj, pathObj,
+                                Expr.Const.ofInt(StorageOpKind.REMOVE.ordinal()), Expr.ZERO_INT,
+                                new Expr.Const(null, ValueType.OBJECT)),
+                        -1, line));
             }
             case "merge" -> {
                 if (nodes.size() != 5) yield null;
                 NbtValueExpr val = liftNbtValueArg(st, nodes.get(4), ctx);
                 if (val == null) yield null;
-                yield List.of(storageOp(nsOrTpl, CompiledPath.ROOT, StorageOpKind.MERGE, val, Expr.Const.ofDouble(1.0), line));
+                if (staticNs != null) {
+                    yield List.of(storageOp(staticNs, CompiledPath.ROOT, StorageOpKind.MERGE, val, Expr.Const.ofDouble(1.0), line));
+                }
+                Expr nsObj = liftResourceIdObjArg(st, nodes.get(3), false, ctx);
+                if (nsObj == null) yield null;
+                Expr valObj = nbtValueToSingleTagExpr(val, ctx);
+                if (valObj == null) yield null;
+                yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_APPLY_PATH_MODIFY,
+                        List.of(Expr.Const.ofInt(0), nsObj, Expr.Const.ofObj(CompiledPath.ROOT),
+                                Expr.Const.ofInt(StorageOpKind.MERGE.ordinal()), Expr.ZERO_INT, valObj),
+                        -1, line));
             }
             case "modify" -> {
                 if (nodes.size() < 7) yield null;
-                CompiledPath path = liftNbtPathArg(st, nodes.get(4), ctx);
-                if (path == null) yield null;
+                CompiledPath staticPath = liftNbtPathArg(st, nodes.get(4), ctx);
                 ModifySpec mod = liftModifySpec(st, 5, ctx);
                 if (mod == null) yield null;
-                Expr scaleOrIdx;
-                if (mod.kind() == StorageOpKind.INSERT) {
-                    scaleOrIdx = (mod.insertIdx() instanceof Expr.Const c)
-                            ? Expr.Const.ofDouble(c.asInt())
-                            : new Expr.Unary(Expr.UnaryOp.TO_DOUBLE, mod.insertIdx(), ValueType.DOUBLE);
-                } else {
-                    scaleOrIdx = Expr.Const.ofDouble(1.0);
+                if (staticNs != null && staticPath != null) {
+                    Expr scaleOrIdx;
+                    if (mod.kind() == StorageOpKind.INSERT) {
+                        scaleOrIdx = (mod.insertIdx() instanceof Expr.Const c)
+                                ? Expr.Const.ofDouble(c.asInt())
+                                : new Expr.Unary(Expr.UnaryOp.TO_DOUBLE, mod.insertIdx(), ValueType.DOUBLE);
+                    } else {
+                        scaleOrIdx = Expr.Const.ofDouble(1.0);
+                    }
+                    yield List.of(storageOp(staticNs, staticPath, mod.kind(), mod.source(), scaleOrIdx, line));
                 }
-                yield List.of(storageOp(nsOrTpl, path, mod.kind(), mod.source(), scaleOrIdx, line));
+                Expr nsObj = liftResourceIdObjArg(st, nodes.get(3), false, ctx);
+                LiftedNbtPath dynPath = liftDynamicNbtPath(st, nodes.get(4), ctx);
+                if (nsObj == null || dynPath == null) yield null;
+                if (mod.kind() != StorageOpKind.SET && mayProduceMultipleTags(mod.source())) {
+                    yield null;
+                }
+                Expr srcValObj = nbtValueToSingleTagExpr(mod.source(), ctx);
+                if (srcValObj == null) yield null;
+                if (mod.kind() == StorageOpKind.SET && dynPath.isSimpleKeyIndexChain() && dynPath.segmentCount() == 1) {
+                    Expr singleKey = extractFieldKeyAt(dynPath, 0, ctx);
+                    if (singleKey != null) {
+                        Expr root = new Expr.Query(OpRegistry.NBT_STORAGE_ROOT, List.of(nsObj));
+                        yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_STORAGE_PUT_KEY,
+                                List.of(nsObj, root, singleKey, srcValObj), -1, line));
+                    }
+                }
+                Expr pathObj = buildDynamicPathObjExpr(dynPath, ctx);
+                if (pathObj == null) yield null;
+                yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_APPLY_PATH_MODIFY,
+                        List.of(Expr.Const.ofInt(0), nsObj, pathObj,
+                                Expr.Const.ofInt(mod.kind().ordinal()), mod.insertIdx(), srcValObj),
+                        -1, line));
             }
             default -> null;
         };
@@ -1931,86 +2138,134 @@ public final class BrigadierToIrLifter {
     private <S> List<IrOp> liftDataEntity(StageView<S> st, String action, int line, boolean insideCaptureResult, LiftCtx<S> ctx) {
         List<ParsedCommandNode<S>> nodes = st.nodes();
         EntityRef ref = liftEntityRefArg(st, nodes.get(3), ctx);
-        if (ref == null) return null;
+        Expr dynTargetObj = ref == null ? liftEntityTargetObjArg(st, nodes.get(3), ctx) : null;
+        if (ref == null && dynTargetObj == null) return null;
+        Expr targetObj = ref != null ? Expr.Const.ofObj(ref) : dynTargetObj;
 
         return switch (action) {
             case "get" -> {
                 if (nodes.size() == 4) {
-                    yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_GET,
-                            List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(CompiledPath.ROOT),
-                                    Expr.FALSE, Expr.Const.ofDouble(1.0)), -1, line));
+                    if (ref != null) {
+                        yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_GET,
+                                List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(CompiledPath.ROOT),
+                                        Expr.FALSE, Expr.Const.ofDouble(1.0)), -1, line));
+                    }
+                    yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_APPLY_PATH_READ,
+                            List.of(Expr.Const.ofInt(1), targetObj, Expr.Const.ofObj(CompiledPath.ROOT),
+                                    Expr.Const.ofDouble(1.0), Expr.FALSE), -1, line));
                 }
                 if (nodes.size() == 5 || nodes.size() == 6) {
-                    CompiledPath path = liftNbtPathArg(st, nodes.get(4), ctx);
-                    if (path == null) yield null;
                     boolean hasScale = nodes.size() == 6;
-                    if (!path.hasDynamicSegments()) {
-                        EntityFieldId field = EntityFieldId.fromNbtPath(path.rawPath());
-                        boolean eligibleFastRead = field != null
-                                && (isDirectScalarEntityField(field) || (!hasScale && isDirectListLengthEntityField(field)));
-                        if (eligibleFastRead) {
-                            Expr scaleExpr = hasScale ? liftDoubleArg(st, nodes.get(5), ctx) : Expr.Const.ofDouble(1.0);
-                            if (scaleExpr != null) {
+                    Expr scaleExpr = hasScale ? liftDoubleArg(st, nodes.get(5), ctx) : Expr.Const.ofDouble(1.0);
+                    if (scaleExpr == null) yield null;
+                    CompiledPath staticPath = liftNbtPathArg(st, nodes.get(4), ctx);
+                    if (ref != null && staticPath != null) {
+                        if (!staticPath.hasDynamicSegments()) {
+                            EntityFieldId field = EntityFieldId.fromNbtPath(staticPath.rawPath());
+                            boolean eligibleFastRead = field != null
+                                    && (isDirectScalarEntityField(field) || (!hasScale && isDirectListLengthEntityField(field)));
+                            if (eligibleFastRead) {
                                 yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_FIELD_READ,
                                         List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(field), scaleExpr),
                                         localSeq.getAndIncrement(), line));
                             }
                         }
+                        yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_GET,
+                                List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(staticPath),
+                                        Expr.Const.ofBool(hasScale), scaleExpr), -1, line));
                     }
-                    Expr scaleExpr = hasScale ? liftDoubleArg(st, nodes.get(5), ctx) : Expr.Const.ofDouble(1.0);
-                    if (scaleExpr == null) yield null;
-                    yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_GET,
-                            List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(path),
-                                    Expr.Const.ofBool(hasScale), scaleExpr), -1, line));
+                    LiftedNbtPath dynPath = liftDynamicNbtPath(st, nodes.get(4), ctx);
+                    if (dynPath == null) yield null;
+                    if (ref instanceof EntityRef.Self && dynPath.isSimpleKeyIndexChain()) {
+                        Expr root = new Expr.Query(OpRegistry.NBT_ENTITY_ROOT,
+                                List.of(new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY)));
+                        Expr leaf = buildSimpleNavExpr(root, dynPath, ctx);
+                        yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_TAG_TO_SCALED_INT,
+                                List.of(leaf, scaleExpr, Expr.Const.ofBool(hasScale)), -1, line));
+                    }
+                    Expr pathObj = buildDynamicPathObjExpr(dynPath, ctx);
+                    if (pathObj == null) yield null;
+                    yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_APPLY_PATH_READ,
+                            List.of(Expr.Const.ofInt(1), targetObj, pathObj, scaleExpr, Expr.Const.ofBool(hasScale)),
+                            -1, line));
                 }
                 yield null;
             }
             case "remove" -> {
                 if (nodes.size() != 5) yield null;
-                CompiledPath path = liftNbtPathArg(st, nodes.get(4), ctx);
-                if (path == null) yield null;
-                yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_REMOVE,
-                        List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(path)), -1, line));
+                CompiledPath staticPath = liftNbtPathArg(st, nodes.get(4), ctx);
+                if (ref != null && staticPath != null) {
+                    yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_REMOVE,
+                            List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(staticPath)), -1, line));
+                }
+                LiftedNbtPath dynPath = liftDynamicNbtPath(st, nodes.get(4), ctx);
+                if (dynPath == null) yield null;
+                Expr pathObj = buildDynamicPathObjExpr(dynPath, ctx);
+                if (pathObj == null) yield null;
+                yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_APPLY_PATH_MODIFY,
+                        List.of(Expr.Const.ofInt(1), targetObj, pathObj,
+                                Expr.Const.ofInt(StorageOpKind.REMOVE.ordinal()), Expr.ZERO_INT,
+                                new Expr.Const(null, ValueType.OBJECT)), -1, line));
             }
             case "merge" -> {
                 if (nodes.size() != 5) yield null;
                 NbtValueExpr val = liftNbtValueArg(st, nodes.get(4), ctx);
                 if (val == null) yield null;
-                List<IrOp> directWrites = liftEntityMergeCompound(ref, val, ctx, line, insideCaptureResult);
-                if (directWrites != null && !directWrites.isEmpty()) yield directWrites;
-                yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_MODIFY,
-                        List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(CompiledPath.ROOT),
-                                Expr.Const.ofInt(StorageOpKind.MERGE.ordinal()), Expr.ZERO_INT,
-                                Expr.Const.ofObj(val)), -1, line));
+                if (ref != null) {
+                    List<IrOp> directWrites = liftEntityMergeCompound(ref, val, ctx, line, insideCaptureResult);
+                    if (directWrites != null && !directWrites.isEmpty()) yield directWrites;
+                    yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_MODIFY,
+                            List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(CompiledPath.ROOT),
+                                    Expr.Const.ofInt(StorageOpKind.MERGE.ordinal()), Expr.ZERO_INT,
+                                    Expr.Const.ofObj(val)), -1, line));
+                }
+                Expr valObj = nbtValueToSingleTagExpr(val, ctx);
+                if (valObj == null) yield null;
+                yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_APPLY_PATH_MODIFY,
+                        List.of(Expr.Const.ofInt(1), targetObj, Expr.Const.ofObj(CompiledPath.ROOT),
+                                Expr.Const.ofInt(StorageOpKind.MERGE.ordinal()), Expr.ZERO_INT, valObj), -1, line));
             }
             case "modify" -> {
                 if (nodes.size() < 7) yield null;
-                CompiledPath path = liftNbtPathArg(st, nodes.get(4), ctx);
-                if (path == null) yield null;
                 ModifySpec mod = liftModifySpec(st, 5, ctx);
                 if (mod == null) yield null;
-                // `data modify entity <target> {} merge value <compound>` === `data merge entity`!
-                if (!path.hasDynamicSegments() && "{}".equals(path.rawPath()) && mod.kind() == StorageOpKind.MERGE) {
-                    List<IrOp> directWrites = liftEntityMergeCompound(ref, mod.source(), ctx, line, insideCaptureResult);
-                    if (directWrites != null && !directWrites.isEmpty()) yield directWrites;
-                }
-                // Direct EntityFieldId fast-path for `set` (enables LoopFusionPass + EntityBatchingPass zero-NBT writes!)
-                if (!path.hasDynamicSegments()) {
-                    EntityFieldId field = EntityFieldId.fromNbtPath(path.rawPath());
-                    if (mod.kind() == StorageOpKind.SET && isDirectWritableEntityField(path.rawPath(), field)) {
-                        Expr valExpr = liftDirectEntityFieldSource(field, mod.source(), ctx);
-                        if (valExpr != null) {
-                            yield List.of(
-                                    new IrOp.WriteState(new StateLoc.EntityField(ref, field), valExpr, true, line),
-                                    new IrOp.Intrinsic(OpRegistry.ENTITY_SYNC, List.of(Expr.Const.ofObj(ref)), -1, line)
-                            );
+                CompiledPath staticPath = liftNbtPathArg(st, nodes.get(4), ctx);
+                if (ref != null && staticPath != null) {
+                    // `data modify entity <target> {} merge value <compound>` === `data merge entity`!
+                    if (!staticPath.hasDynamicSegments() && "{}".equals(staticPath.rawPath()) && mod.kind() == StorageOpKind.MERGE) {
+                        List<IrOp> directWrites = liftEntityMergeCompound(ref, mod.source(), ctx, line, insideCaptureResult);
+                        if (directWrites != null && !directWrites.isEmpty()) yield directWrites;
+                    }
+                    // Direct EntityFieldId fast-path for `set` (enables LoopFusionPass + EntityBatchingPass zero-NBT writes!)
+                    if (!staticPath.hasDynamicSegments()) {
+                        EntityFieldId field = EntityFieldId.fromNbtPath(staticPath.rawPath());
+                        if (mod.kind() == StorageOpKind.SET && isDirectWritableEntityField(staticPath.rawPath(), field)) {
+                            Expr valExpr = liftDirectEntityFieldSource(field, mod.source(), ctx);
+                            if (valExpr != null) {
+                                yield List.of(
+                                        new IrOp.WriteState(new StateLoc.EntityField(ref, field), valExpr, true, line),
+                                        new IrOp.Intrinsic(OpRegistry.ENTITY_SYNC, List.of(Expr.Const.ofObj(ref)), -1, line)
+                                );
+                            }
                         }
                     }
+                    yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_MODIFY,
+                            List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(staticPath),
+                                    Expr.Const.ofInt(mod.kind().ordinal()), mod.insertIdx(),
+                                    Expr.Const.ofObj(mod.source())), -1, line));
                 }
-                yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_MODIFY,
-                        List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(path),
-                                Expr.Const.ofInt(mod.kind().ordinal()), mod.insertIdx(),
-                                Expr.Const.ofObj(mod.source())), -1, line));
+                LiftedNbtPath dynPath = liftDynamicNbtPath(st, nodes.get(4), ctx);
+                if (dynPath == null) yield null;
+                if (mod.kind() != StorageOpKind.SET && mayProduceMultipleTags(mod.source())) {
+                    yield null;
+                }
+                Expr srcValObj = nbtValueToSingleTagExpr(mod.source(), ctx);
+                if (srcValObj == null) yield null;
+                Expr pathObj = buildDynamicPathObjExpr(dynPath, ctx);
+                if (pathObj == null) yield null;
+                yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_APPLY_PATH_MODIFY,
+                        List.of(Expr.Const.ofInt(1), targetObj, pathObj,
+                                Expr.Const.ofInt(mod.kind().ordinal()), mod.insertIdx(), srcValObj), -1, line));
             }
             default -> null;
         };
@@ -2050,6 +2305,9 @@ public final class BrigadierToIrLifter {
                 pairs.add(Map.entry(EntityFieldId.CUSTOM_MERGE, Expr.Const.ofNbt(residual)));
             }
         } else if (expr instanceof NbtValueExpr.MacroTemplateCompound cmp) {
+            if (cmp.hasDynamicKeys()) {
+                return null;
+            }
             NbtValue.NbtCompound residualLit = new NbtValue.NbtCompound();
             Map<String, NbtValueExpr> residualMacro = new LinkedHashMap<>();
             boolean hasMacroResidual = false;
@@ -2147,6 +2405,9 @@ public final class BrigadierToIrLifter {
         if (expr instanceof NbtValueExpr.MacroTemplateCompound mc) {
             return new Expr.NbtTemplate(mc);
         }
+        if (expr instanceof NbtValueExpr.MacroTemplateTypedArray ta) {
+            return new Expr.NbtTemplate(ta);
+        }
         return null;
     }
 
@@ -2202,23 +2463,46 @@ public final class BrigadierToIrLifter {
                                     Expr.FALSE, Expr.Const.ofDouble(1.0)), -1, line));
                 }
                 if (nodes.size() == 5 || nodes.size() == 6) {
-                    CompiledPath path = unpackStaticNbtPath(st, nodes.get(4), ctx);
-                    if (path == null) yield null;
                     boolean hasScale = nodes.size() == 6;
                     Expr scaleExpr = hasScale ? liftDoubleArg(st, nodes.get(5), ctx) : Expr.Const.ofDouble(1.0);
                     if (scaleExpr == null) yield null;
-                    yield List.of(new IrOp.Intrinsic(OpRegistry.BLOCK_DATA_GET,
-                            List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(path),
-                                    Expr.Const.ofBool(hasScale), scaleExpr), -1, line));
+                    CompiledPath staticPath = unpackStaticNbtPath(st, nodes.get(4), ctx);
+                    if (staticPath != null) {
+                        yield List.of(new IrOp.Intrinsic(OpRegistry.BLOCK_DATA_GET,
+                                List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(staticPath),
+                                        Expr.Const.ofBool(hasScale), scaleExpr), -1, line));
+                    }
+                    LiftedNbtPath dynPath = liftDynamicNbtPath(st, nodes.get(4), ctx);
+                    if (dynPath == null) yield null;
+                    if (dynPath.isSimpleKeyIndexChain()) {
+                        Expr root = new Expr.Query(OpRegistry.NBT_BLOCK_ROOT, List.of(xyz[0], xyz[1], xyz[2]));
+                        Expr leaf = buildSimpleNavExpr(root, dynPath, ctx);
+                        yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_TAG_TO_SCALED_INT,
+                                List.of(leaf, scaleExpr, Expr.Const.ofBool(hasScale)), -1, line));
+                    }
+                    Expr pathObj = buildDynamicPathObjExpr(dynPath, ctx);
+                    if (pathObj == null) yield null;
+                    yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_APPLY_PATH_READ,
+                            List.of(Expr.Const.ofInt(2), new Expr.Vec3(xyz[0], xyz[1], xyz[2]), pathObj,
+                                    scaleExpr, Expr.Const.ofBool(hasScale)), -1, line));
                 }
                 yield null;
             }
             case "remove" -> {
                 if (nodes.size() != 5) yield null;
-                CompiledPath path = unpackStaticNbtPath(st, nodes.get(4), ctx);
-                if (path == null) yield null;
-                yield List.of(new IrOp.Intrinsic(OpRegistry.BLOCK_DATA_REMOVE,
-                        List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(path)), -1, line));
+                CompiledPath staticPath = unpackStaticNbtPath(st, nodes.get(4), ctx);
+                if (staticPath != null) {
+                    yield List.of(new IrOp.Intrinsic(OpRegistry.BLOCK_DATA_REMOVE,
+                            List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(staticPath)), -1, line));
+                }
+                LiftedNbtPath dynPath = liftDynamicNbtPath(st, nodes.get(4), ctx);
+                if (dynPath == null) yield null;
+                Expr pathObj = buildDynamicPathObjExpr(dynPath, ctx);
+                if (pathObj == null) yield null;
+                yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_APPLY_PATH_MODIFY,
+                        List.of(Expr.Const.ofInt(2), new Expr.Vec3(xyz[0], xyz[1], xyz[2]), pathObj,
+                                Expr.Const.ofInt(StorageOpKind.REMOVE.ordinal()), Expr.ZERO_INT,
+                                new Expr.Const(null, ValueType.OBJECT)), -1, line));
             }
             case "merge" -> {
                 if (nodes.size() != 5) yield null;
@@ -2231,14 +2515,27 @@ public final class BrigadierToIrLifter {
             }
             case "modify" -> {
                 if (nodes.size() < 7) yield null;
-                CompiledPath path = unpackStaticNbtPath(st, nodes.get(4), ctx);
-                if (path == null) yield null;
                 ModifySpec mod = liftModifySpec(st, 5, ctx);
                 if (mod == null) yield null;
-                yield List.of(new IrOp.Intrinsic(OpRegistry.BLOCK_DATA_MODIFY,
-                        List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(path),
-                                Expr.Const.ofInt(mod.kind().ordinal()), mod.insertIdx(),
-                                Expr.Const.ofObj(mod.source())), -1, line));
+                CompiledPath staticPath = unpackStaticNbtPath(st, nodes.get(4), ctx);
+                if (staticPath != null) {
+                    yield List.of(new IrOp.Intrinsic(OpRegistry.BLOCK_DATA_MODIFY,
+                            List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(staticPath),
+                                    Expr.Const.ofInt(mod.kind().ordinal()), mod.insertIdx(),
+                                    Expr.Const.ofObj(mod.source())), -1, line));
+                }
+                LiftedNbtPath dynPath = liftDynamicNbtPath(st, nodes.get(4), ctx);
+                if (dynPath == null) yield null;
+                if (mod.kind() != StorageOpKind.SET && mayProduceMultipleTags(mod.source())) {
+                    yield null;
+                }
+                Expr srcValObj = nbtValueToSingleTagExpr(mod.source(), ctx);
+                if (srcValObj == null) yield null;
+                Expr pathObj = buildDynamicPathObjExpr(dynPath, ctx);
+                if (pathObj == null) yield null;
+                yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_APPLY_PATH_MODIFY,
+                        List.of(Expr.Const.ofInt(2), new Expr.Vec3(xyz[0], xyz[1], xyz[2]), pathObj,
+                                Expr.Const.ofInt(mod.kind().ordinal()), mod.insertIdx(), srcValObj), -1, line));
             }
             default -> null;
         };
@@ -2373,6 +2670,12 @@ public final class BrigadierToIrLifter {
                 }
                 NbtValueExpr valExpr = liftNbtValueArg(st, nodes.get(2), ctx);
                 if (valExpr instanceof NbtValueExpr.MacroTemplateCompound mtc) {
+                    if (mtc.hasDynamicKeys()) {
+                        Object targetConst = ref.isTag() ? ("#" + ref.id()) : ref.id();
+                        Expr resolved = new Expr.Query(OpRegistry.FN_RESOLVE, List.of(Expr.Const.ofObj(targetConst)));
+                        return List.of(new IrOp.Intrinsic(OpRegistry.FN_INVOKE_RESOLVED,
+                                List.of(resolved, new Expr.NbtTemplate(mtc)), -1, line));
+                    }
                     List<String> argNames = new ArrayList<>(mtc.entries().size());
                     List<Expr> argVals = new ArrayList<>(mtc.entries().size());
                     for (var e : mtc.entries().entrySet()) {
@@ -3199,11 +3502,57 @@ public final class BrigadierToIrLifter {
         if (argName != null) {
             NbtValueExpr spineNbt = st.dynamicNbtExpr(argName);
             if (spineNbt != null) {
-                recordNbtExprParamTypes(spineNbt, ctx);
-                return spineNbt;
+                NbtValueExpr canonical = canonicalizeNbtExpr(spineNbt, ctx);
+                recordNbtExprParamTypes(canonical, ctx);
+                return canonical;
             }
         }
         return null;
+    }
+
+    private static <S> NbtValueExpr canonicalizeNbtExpr(NbtValueExpr expr, LiftCtx<S> ctx) {
+        if (expr instanceof NbtValueExpr.MacroParam mp) {
+            String canon = canonicalHoleName(mp.paramName(), ctx);
+            return canon.equals(mp.paramName()) ? mp : new NbtValueExpr.MacroParam(canon, mp.numericHint());
+        }
+        if (expr instanceof NbtValueExpr.MacroTemplateCompound cmp) {
+            boolean changed = false;
+            Map<String, NbtValueExpr> entries = new LinkedHashMap<>(cmp.entries().size());
+            for (var e : cmp.entries().entrySet()) {
+                NbtValueExpr mapped = canonicalizeNbtExpr(e.getValue(), ctx);
+                if (mapped != e.getValue()) changed = true;
+                entries.put(e.getKey(), mapped);
+            }
+            List<NbtValueExpr.DynamicEntry> dynEntries = new ArrayList<>(cmp.dynamicEntries().size());
+            for (NbtValueExpr.DynamicEntry de : cmp.dynamicEntries()) {
+                String canonKey = canonicalHoleName(de.keyParamName(), ctx);
+                NbtValueExpr mappedVal = canonicalizeNbtExpr(de.value(), ctx);
+                if (!canonKey.equals(de.keyParamName()) || mappedVal != de.value()) changed = true;
+                dynEntries.add(new NbtValueExpr.DynamicEntry(canonKey, mappedVal));
+            }
+            return changed ? new NbtValueExpr.MacroTemplateCompound(entries, dynEntries) : cmp;
+        }
+        if (expr instanceof NbtValueExpr.MacroTemplateList list) {
+            boolean changed = false;
+            List<NbtValueExpr> elems = new ArrayList<>(list.elements().size());
+            for (NbtValueExpr v : list.elements()) {
+                NbtValueExpr mapped = canonicalizeNbtExpr(v, ctx);
+                if (mapped != v) changed = true;
+                elems.add(mapped);
+            }
+            return changed ? new NbtValueExpr.MacroTemplateList(elems) : list;
+        }
+        if (expr instanceof NbtValueExpr.MacroTemplateTypedArray arr) {
+            boolean changed = false;
+            List<NbtValueExpr> elems = new ArrayList<>(arr.elements().size());
+            for (NbtValueExpr v : arr.elements()) {
+                NbtValueExpr mapped = canonicalizeNbtExpr(v, ctx);
+                if (mapped != v) changed = true;
+                elems.add(mapped);
+            }
+            return changed ? new NbtValueExpr.MacroTemplateTypedArray(arr.kind(), elems) : arr;
+        }
+        return expr;
     }
 
     private static <S> void recordNbtExprParamTypes(NbtValueExpr expr, LiftCtx<S> ctx) {
@@ -3213,8 +3562,16 @@ public final class BrigadierToIrLifter {
             for (NbtValueExpr v : cmp.entries().values()) {
                 recordNbtExprParamTypes(v, ctx);
             }
+            for (NbtValueExpr.DynamicEntry de : cmp.dynamicEntries()) {
+                recordParamType(ctx, de.keyParamName(), MacroParamSchema.MacroParamType.STRING);
+                recordNbtExprParamTypes(de.value(), ctx);
+            }
         } else if (expr instanceof NbtValueExpr.MacroTemplateList list) {
             for (NbtValueExpr v : list.elements()) {
+                recordNbtExprParamTypes(v, ctx);
+            }
+        } else if (expr instanceof NbtValueExpr.MacroTemplateTypedArray arr) {
+            for (NbtValueExpr v : arr.elements()) {
                 recordNbtExprParamTypes(v, ctx);
             }
         }
@@ -3440,7 +3797,8 @@ public final class BrigadierToIrLifter {
     private static String canonicalRuleIdentity(SpineHoleSpec h) {
         return switch (h.kind()) {
             case INT, LONG, DOUBLE, FLOAT, BOOL, SINGLE_WORD, QUOTABLE_STRING,
-                 RESOURCE_NAMESPACE, RESOURCE_PATH, SCORE_HOLDER_TEXT, ENTITY_TARGET_TEXT -> h.kind().name();
+                 RESOURCE_NAMESPACE, RESOURCE_PATH, SCORE_HOLDER_TEXT, ENTITY_TARGET_TEXT,
+                 NBT_PATH_KEY -> h.kind().name();
             case PARSED_VALUE -> {
                 var sn = h.sourceNode();
                 if (sn instanceof com.mcfjit.frontend.packrat.jit.SpineIr.HoleLeaf hl) {
@@ -3648,10 +4006,226 @@ public final class BrigadierToIrLifter {
         if (expr instanceof NbtValueExpr.MacroParam mp) {
             return new Expr.MacroArg(canonicalHoleName(mp.paramName(), ctx), ValueType.OBJECT);
         }
-        if (expr instanceof NbtValueExpr.MacroTemplateCompound || expr instanceof NbtValueExpr.MacroTemplateList) {
+        if (expr instanceof NbtValueExpr.MacroTemplateCompound
+                || expr instanceof NbtValueExpr.MacroTemplateList
+                || expr instanceof NbtValueExpr.MacroTemplateTypedArray) {
             return new Expr.NbtTemplate(expr);
         }
         return null;
+    }
+
+    // ---- Phase 3 Domain-2 Dynamic NBT Path Lifting Helpers ----
+
+    private record LiftedNbtPath(
+            CompiledPath staticPath,
+            SpineStageView.DynamicNbtPathSlot dynamicSlot,
+            Expr opaquePathExpr
+    ) {
+        boolean isSimpleKeyIndexChain() {
+            if (staticPath != null) {
+                if (staticPath.isEmpty()) return false;
+                for (CompiledPath.PathSegment seg : staticPath.segments()) {
+                    if (!(seg instanceof CompiledPath.PathSegment.FieldKey)
+                            && !(seg instanceof CompiledPath.PathSegment.Index)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            return dynamicSlot != null && dynamicSlot.isSimpleKeyOrIndexChain();
+        }
+
+        int segmentCount() {
+            if (staticPath != null) return staticPath.segments().size();
+            if (dynamicSlot != null) return dynamicSlot.segments().size();
+            return 0;
+        }
+    }
+
+    private <S> LiftedNbtPath liftDynamicNbtPath(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
+        CompiledPath staticPath = unpackStaticNbtPath(st, pn, ctx);
+        if (staticPath != null) {
+            return new LiftedNbtPath(staticPath, null, null);
+        }
+        String argName = argNameOf(pn);
+        if (argName != null) {
+            SpineStageView.DynamicNbtPathSlot slot = st.dynamicNbtPath(argName);
+            if (slot != null && !slot.segments().isEmpty()) {
+                for (SpineStageView.DynamicNbtPathSlot.SegmentExpr seg : slot.segments()) {
+                    if (seg instanceof SpineStageView.DynamicNbtPathSlot.DynamicFieldKeySeg fk
+                            && fk.keyExpr() instanceof Expr.MacroArg ma) {
+                        recordParamType(ctx, ma.paramName(), MacroParamSchema.MacroParamType.STRING);
+                    } else if (seg instanceof SpineStageView.DynamicNbtPathSlot.DynamicIndexSeg idx
+                            && idx.indexExpr() instanceof Expr.MacroArg ma) {
+                        recordParamType(ctx, ma.paramName(), MacroParamSchema.MacroParamType.INT);
+                    } else if (seg instanceof SpineStageView.DynamicNbtPathSlot.DynamicMatchObjectSeg mo) {
+                        if (mo.keyExpr() instanceof Expr.MacroArg ma) {
+                            recordParamType(ctx, ma.paramName(), MacroParamSchema.MacroParamType.STRING);
+                        }
+                        recordNbtExprParamTypes(canonicalizeNbtExpr(mo.filterExpr(), ctx), ctx);
+                    } else if (seg instanceof SpineStageView.DynamicNbtPathSlot.DynamicMatchElementSeg me) {
+                        recordNbtExprParamTypes(canonicalizeNbtExpr(me.filterExpr(), ctx), ctx);
+                    } else if (seg instanceof SpineStageView.DynamicNbtPathSlot.DynamicRootFilterSeg rf) {
+                        recordNbtExprParamTypes(canonicalizeNbtExpr(rf.filterExpr(), ctx), ctx);
+                    }
+                }
+                return new LiftedNbtPath(null, slot, null);
+            }
+        }
+        SpineHoleSpec hole = dynamicHoleOf(st, pn);
+        if (hole != null && (hole.kind() == SpineHoleSpec.HoleKind.PARSED_VALUE
+                || hole.kind() == SpineHoleSpec.HoleKind.NBT_PATH_KEY
+                || hole.kind() == SpineHoleSpec.HoleKind.SINGLE_WORD)) {
+            String name = canonicalHoleName(hole.syntheticParamName(), ctx);
+            recordParamType(ctx, hole.syntheticParamName(), hole.toMacroParamType());
+            return new LiftedNbtPath(null, null, new Expr.MacroArg(name, ValueType.OBJECT));
+        }
+        return null;
+    }
+
+    private <S> Expr buildSimpleNavExpr(Expr rootExpr, LiftedNbtPath path, LiftCtx<S> ctx) {
+        return buildSimpleNavPrefixExpr(rootExpr, path, path.segmentCount(), ctx);
+    }
+
+    private <S> Expr buildSimpleNavPrefixExpr(Expr rootExpr, LiftedNbtPath path, int count, LiftCtx<S> ctx) {
+        Expr cur = rootExpr;
+        if (path.staticPath() != null) {
+            List<CompiledPath.PathSegment> segs = path.staticPath().segments();
+            for (int i = 0; i < count; i++) {
+                CompiledPath.PathSegment seg = segs.get(i);
+                if (seg instanceof CompiledPath.PathSegment.FieldKey fk) {
+                    cur = new Expr.Query(OpRegistry.NBT_GET_KEY, List.of(cur, Expr.Const.ofString(fk.key())));
+                } else if (seg instanceof CompiledPath.PathSegment.Index idx) {
+                    cur = new Expr.Query(OpRegistry.NBT_GET_INDEX, List.of(cur, Expr.Const.ofInt(idx.index())));
+                }
+            }
+            return cur;
+        }
+        List<SpineStageView.DynamicNbtPathSlot.SegmentExpr> segs = path.dynamicSlot().segments();
+        for (int i = 0; i < count; i++) {
+            SpineStageView.DynamicNbtPathSlot.SegmentExpr seg = segs.get(i);
+            if (seg instanceof SpineStageView.DynamicNbtPathSlot.StaticSeg ss) {
+                if (ss.segment() instanceof NbtPathPackratGrammar.PathSegment.FieldKey fk) {
+                    cur = new Expr.Query(OpRegistry.NBT_GET_KEY, List.of(cur, Expr.Const.ofString(fk.key())));
+                } else if (ss.segment() instanceof NbtPathPackratGrammar.PathSegment.IndexedElement ie) {
+                    cur = new Expr.Query(OpRegistry.NBT_GET_INDEX, List.of(cur, Expr.Const.ofInt(ie.index())));
+                }
+            } else if (seg instanceof SpineStageView.DynamicNbtPathSlot.DynamicFieldKeySeg fk) {
+                cur = new Expr.Query(OpRegistry.NBT_GET_KEY, List.of(cur, canonicalizeExpr(fk.keyExpr(), ctx)));
+            } else if (seg instanceof SpineStageView.DynamicNbtPathSlot.DynamicIndexSeg idx) {
+                cur = new Expr.Query(OpRegistry.NBT_GET_INDEX, List.of(cur, canonicalizeExpr(idx.indexExpr(), ctx)));
+            }
+        }
+        return cur;
+    }
+
+    private <S> Expr extractFieldKeyAt(LiftedNbtPath path, int idx, LiftCtx<S> ctx) {
+        if (idx < 0 || idx >= path.segmentCount()) return null;
+        if (path.staticPath() != null) {
+            return path.staticPath().segments().get(idx) instanceof CompiledPath.PathSegment.FieldKey fk
+                    ? Expr.Const.ofString(fk.key()) : null;
+        }
+        if (path.dynamicSlot() != null) {
+            var seg = path.dynamicSlot().segments().get(idx);
+            if (seg instanceof SpineStageView.DynamicNbtPathSlot.StaticSeg ss
+                    && ss.segment() instanceof NbtPathPackratGrammar.PathSegment.FieldKey fk) {
+                return Expr.Const.ofString(fk.key());
+            }
+            if (seg instanceof SpineStageView.DynamicNbtPathSlot.DynamicFieldKeySeg fk) {
+                return canonicalizeExpr(fk.keyExpr(), ctx);
+            }
+        }
+        return null;
+    }
+
+    private <S> Expr buildDynamicPathObjExpr(LiftedNbtPath path, LiftCtx<S> ctx) {
+        if (path.staticPath() != null) {
+            return Expr.Const.ofObj(path.staticPath());
+        }
+        if (path.opaquePathExpr() != null) {
+            return path.opaquePathExpr();
+        }
+        SpineStageView.DynamicNbtPathSlot slot = path.dynamicSlot();
+        if (slot == null || slot.segments().isEmpty()) {
+            return null;
+        }
+        Expr nullObj = new Expr.Const(null, ValueType.OBJECT);
+        Expr chain = nullObj;
+        for (SpineStageView.DynamicNbtPathSlot.SegmentExpr seg : slot.segments()) {
+            if (seg instanceof SpineStageView.DynamicNbtPathSlot.StaticSeg ss) {
+                NbtPathChain.StaticSegment staticSeg = toStaticChainSegment(ss.segment());
+                chain = new Expr.Query(OpRegistry.NBT_PATH_PUSH,
+                        List.of(chain, Expr.Const.ofInt(NbtPathChain.SEG_STATIC),
+                                Expr.Const.ofObj(staticSeg), nullObj));
+            } else if (seg instanceof SpineStageView.DynamicNbtPathSlot.DynamicFieldKeySeg fk) {
+                chain = new Expr.Query(OpRegistry.NBT_PATH_PUSH,
+                        List.of(chain, Expr.Const.ofInt(NbtPathChain.SEG_FIELD_KEY),
+                                canonicalizeExpr(fk.keyExpr(), ctx), Expr.Const.ofBool(fk.quoted())));
+            } else if (seg instanceof SpineStageView.DynamicNbtPathSlot.DynamicIndexSeg idx) {
+                chain = new Expr.Query(OpRegistry.NBT_PATH_PUSH,
+                        List.of(chain, Expr.Const.ofInt(NbtPathChain.SEG_INDEX),
+                                canonicalizeExpr(idx.indexExpr(), ctx), nullObj));
+            } else if (seg instanceof SpineStageView.DynamicNbtPathSlot.DynamicMatchObjectSeg mo) {
+                Expr filterObj = nbtValueToSingleTagExpr(canonicalizeNbtExpr(mo.filterExpr(), ctx), ctx);
+                if (filterObj == null) return null;
+                chain = new Expr.Query(OpRegistry.NBT_PATH_PUSH,
+                        List.of(chain, Expr.Const.ofInt(NbtPathChain.SEG_MATCH_OBJECT),
+                                canonicalizeExpr(mo.keyExpr(), ctx), filterObj));
+            } else if (seg instanceof SpineStageView.DynamicNbtPathSlot.DynamicMatchElementSeg me) {
+                Expr filterObj = nbtValueToSingleTagExpr(canonicalizeNbtExpr(me.filterExpr(), ctx), ctx);
+                if (filterObj == null) return null;
+                chain = new Expr.Query(OpRegistry.NBT_PATH_PUSH,
+                        List.of(chain, Expr.Const.ofInt(NbtPathChain.SEG_MATCH_ELEMENT),
+                                filterObj, nullObj));
+            } else if (seg instanceof SpineStageView.DynamicNbtPathSlot.DynamicRootFilterSeg rf) {
+                Expr filterObj = nbtValueToSingleTagExpr(canonicalizeNbtExpr(rf.filterExpr(), ctx), ctx);
+                if (filterObj == null) return null;
+                chain = new Expr.Query(OpRegistry.NBT_PATH_PUSH,
+                        List.of(chain, Expr.Const.ofInt(NbtPathChain.SEG_ROOT_FILTER),
+                                filterObj, nullObj));
+            } else {
+                return null;
+            }
+        }
+        return new Expr.Query(OpRegistry.NBT_BUILD_PATH_DYN, List.of(chain));
+    }
+
+    private static NbtPathChain.StaticSegment toStaticChainSegment(NbtPathPackratGrammar.PathSegment seg) {
+        return switch (seg) {
+            case NbtPathPackratGrammar.PathSegment.FieldKey fk -> NbtPathChain.StaticSegment.fieldKey(fk.key(), fk.quoted());
+            case NbtPathPackratGrammar.PathSegment.IndexedElement ie -> NbtPathChain.StaticSegment.index(ie.index());
+            case NbtPathPackratGrammar.PathSegment.AllElements ignored -> NbtPathChain.StaticSegment.allElements();
+            case NbtPathPackratGrammar.PathSegment.RootFilter rf -> NbtPathChain.StaticSegment.rootFilter(rf.filter());
+            case NbtPathPackratGrammar.PathSegment.MatchObject mo -> NbtPathChain.StaticSegment.matchObject(mo.key(), mo.quoted(), mo.filter());
+            case NbtPathPackratGrammar.PathSegment.MatchElement me -> NbtPathChain.StaticSegment.matchElement(me.filter());
+        };
+    }
+
+    private <S> Expr nbtValueToSingleTagExpr(NbtValueExpr expr, LiftCtx<S> ctx) {
+        if (expr == null || expr instanceof NbtValueExpr.None) {
+            return null;
+        }
+        if (expr instanceof NbtValueExpr.MacroParam mp && mp.numericHint() == null) {
+            return new Expr.NbtTemplate(new NbtValueExpr.MacroParam(canonicalHoleName(mp.paramName(), ctx)));
+        }
+        return new Expr.NbtTemplate(canonicalizeNbtExpr(expr, ctx));
+    }
+
+    private static boolean mayProduceMultipleTags(NbtValueExpr expr) {
+        CompiledPath p = switch (expr) {
+            case NbtValueExpr.FromStorage fs -> fs.path();
+            case NbtValueExpr.FromEntity fe -> fe.path();
+            case NbtValueExpr.FromBlock fb -> fb.path();
+            default -> null;
+        };
+        if (p == null || p.isEmpty()) return false;
+        for (CompiledPath.PathSegment seg : p.segments()) {
+            if (!(seg instanceof CompiledPath.PathSegment.FieldKey)
+                    && !(seg instanceof CompiledPath.PathSegment.Index)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private <S> Expr nbtExprToCompoundArgExpr(NbtValueExpr expr, LiftCtx<S> ctx) {

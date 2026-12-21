@@ -445,11 +445,17 @@ public final class SemanticToCfgLowerer {
             case NbtValueExpr.MacroTemplateCompound c -> {
                 long m = 0L;
                 for (NbtValueExpr v : c.entries().values()) m |= collectNbtScoreReadsMask(v, promoted, promotedMap, pack);
+                for (NbtValueExpr.DynamicEntry de : c.dynamicEntries()) m |= collectNbtScoreReadsMask(de.value(), promoted, promotedMap, pack);
                 yield m;
             }
             case NbtValueExpr.MacroTemplateList l -> {
                 long m = 0L;
                 for (NbtValueExpr v : l.elements()) m |= collectNbtScoreReadsMask(v, promoted, promotedMap, pack);
+                yield m;
+            }
+            case NbtValueExpr.MacroTemplateTypedArray ta -> {
+                long m = 0L;
+                for (NbtValueExpr v : ta.elements()) m |= collectNbtScoreReadsMask(v, promoted, promotedMap, pack);
                 yield m;
             }
             case NbtValueExpr.FromEntity fe -> EffectAnalyzer.entityRefResolutionEffect(fe.target()).scoreFlushMask(promoted, pack);

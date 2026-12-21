@@ -1729,6 +1729,13 @@ public final class VanillaReferenceInterpreter {
                 NbtValue v = evalNbtExpr(e.getValue(), world, ctx, macroArgs);
                 if (v != null) cmp.put(e.getKey(), v);
             }
+            for (NbtValueExpr.DynamicEntry de : c.dynamicEntries()) {
+                Object rawKey = macroArgs.get(de.keyParamName());
+                if (rawKey == null) return null;
+                String k = rawKey instanceof NbtValue nv ? nv.asString() : String.valueOf(rawKey);
+                NbtValue v = evalNbtExpr(de.value(), world, ctx, macroArgs);
+                if (v != null) cmp.put(k, v);
+            }
             return cmp;
         }
         if (expr instanceof NbtValueExpr.MacroTemplateList l) {
@@ -1738,6 +1745,36 @@ public final class VanillaReferenceInterpreter {
                 if (v != null) list.add(v);
             }
             return list;
+        }
+        if (expr instanceof NbtValueExpr.MacroTemplateTypedArray ta) {
+            List<NbtValue> elems = new ArrayList<>(ta.elements().size());
+            for (NbtValueExpr el : ta.elements()) {
+                NbtValue v = evalNbtExpr(el, world, ctx, macroArgs);
+                if (v == null || !v.isNumeric()) return null;
+                elems.add(v);
+            }
+            return switch (ta.kind()) {
+                case 'B' -> {
+                    byte[] arr = new byte[elems.size()];
+                    for (int i = 0; i < elems.size(); i++) {
+                        int iv = elems.get(i).asInt();
+                        if (iv < Byte.MIN_VALUE || iv > Byte.MAX_VALUE) yield null;
+                        arr[i] = (byte) iv;
+                    }
+                    yield NbtValue.NbtList.byteArray(arr);
+                }
+                case 'I' -> {
+                    int[] arr = new int[elems.size()];
+                    for (int i = 0; i < elems.size(); i++) arr[i] = elems.get(i).asInt();
+                    yield new NbtValue.NbtIntArray(arr);
+                }
+                case 'L' -> {
+                    long[] arr = new long[elems.size()];
+                    for (int i = 0; i < elems.size(); i++) arr[i] = elems.get(i).asLong();
+                    yield NbtValue.NbtList.longArray(arr);
+                }
+                default -> null;
+            };
         }
         return null;
     }

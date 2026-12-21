@@ -342,6 +342,21 @@ public final class RuntimeBridgeContract {
         m.put("block.data_get", BridgeDomain.NBT);
         m.put("block.data_modify", BridgeDomain.NBT);
         m.put("block.data_remove", BridgeDomain.NBT);
+        m.put("nbt.storage_root", BridgeDomain.NBT);
+        m.put("nbt.entity_root", BridgeDomain.NBT);
+        m.put("nbt.block_root", BridgeDomain.NBT);
+        m.put("nbt.get_key", BridgeDomain.NBT);
+        m.put("nbt.get_index", BridgeDomain.NBT);
+        m.put("nbt.tag_to_scaled_int", BridgeDomain.NBT);
+        m.put("nbt.tag_exists", BridgeDomain.NBT);
+        m.put("nbt.storage_put_key", BridgeDomain.NBT);
+        m.put("nbt.storage_remove_key", BridgeDomain.NBT);
+        m.put("nbt.apply_path_read", BridgeDomain.NBT);
+        m.put("nbt.apply_path_exists", BridgeDomain.NBT);
+        m.put("nbt.apply_path_modify", BridgeDomain.NBT);
+        m.put("nbt.store_dyn", BridgeDomain.NBT);
+        m.put("nbt.path_push", BridgeDomain.NBT);
+        m.put("nbt.build_path_dyn", BridgeDomain.NBT);
 
         // COMMAND
         m.put("query.call_function", BridgeDomain.COMMAND);

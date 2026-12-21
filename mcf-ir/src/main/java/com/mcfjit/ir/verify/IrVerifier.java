@@ -416,9 +416,13 @@ public final class IrVerifier {
             }
             case NbtValueExpr.MacroTemplateCompound c -> {
                 for (NbtValueExpr v : c.entries().values()) verifyNbtExpr(v, scope, localTypes, defEntityLocals, violations);
+                for (NbtValueExpr.DynamicEntry de : c.dynamicEntries()) verifyNbtExpr(de.value(), scope, localTypes, defEntityLocals, violations);
             }
             case NbtValueExpr.MacroTemplateList l -> {
                 for (NbtValueExpr v : l.elements()) verifyNbtExpr(v, scope, localTypes, defEntityLocals, violations);
+            }
+            case NbtValueExpr.MacroTemplateTypedArray ta -> {
+                for (NbtValueExpr v : ta.elements()) verifyNbtExpr(v, scope, localTypes, defEntityLocals, violations);
             }
             case NbtValueExpr.Literal ignored -> {}
             case NbtValueExpr.FromStorage ignored -> {}

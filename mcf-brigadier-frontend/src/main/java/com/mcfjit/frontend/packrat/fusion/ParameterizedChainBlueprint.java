@@ -4,6 +4,7 @@ import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule;
 import com.mcfjit.ir.model.CoordExpr;
 import com.mcfjit.ir.model.Expr;
+import com.mcfjit.ir.model.NbtPathChain;
 import com.mcfjit.ir.model.NbtValue;
 import com.mcfjit.ir.model.NbtValueExpr;
 import com.mcfjit.ir.model.RotExpr;
@@ -413,7 +414,8 @@ public final class ParameterizedChainBlueprint<S> {
             NbtAssembler,
             ResourceIdAssembler,
             ScoreRangeAssembler,
-            DoubleRangeAssembler {
+            DoubleRangeAssembler,
+            NbtPathAssembler {
         String argName();
         StringRange sampleRange();
         /** Returns assembled Brigadier argument object (or {@link OpaqueArgumentRule#NULL_PARSED_VALUE}); {@code null} signals failure. */
@@ -581,7 +583,8 @@ public final class ParameterizedChainBlueprint<S> {
         }
     }
 
-    private sealed interface CompiledNbt permits NbtLitNode, NbtParamNode, NbtCompoundNode, NbtListNode {
+    private sealed interface CompiledNbt permits
+            NbtLitNode, NbtParamNode, NbtCompoundNode, NbtListNode, NbtTypedArrayNode {
         NbtValue evalToIr(Object[] holeValues, McArgUnpacker unpacker);
     }
 
@@ -600,14 +603,29 @@ public final class ParameterizedChainBlueprint<S> {
         }
     }
 
-    private record NbtCompoundNode(String[] keys, CompiledNbt[] vals) implements CompiledNbt {
+    private record NbtCompoundNode(
+            String[] keys,
+            CompiledNbt[] vals,
+            int[] dynKeyHoles,
+            CompiledNbt[] dynVals
+    ) implements CompiledNbt {
         @Override
         public NbtValue evalToIr(Object[] holeValues, McArgUnpacker unpacker) {
-            Map<String, NbtValue> map = new LinkedHashMap<>(Math.max(4, keys.length * 2));
+            Map<String, NbtValue> map = new LinkedHashMap<>(Math.max(4, (keys.length + dynKeyHoles.length) * 2));
             for (int i = 0; i < keys.length; i++) {
                 NbtValue v = vals[i].evalToIr(holeValues, unpacker);
                 if (v == null) return null;
                 map.put(keys[i], v);
+            }
+            for (int i = 0; i < dynKeyHoles.length; i++) {
+                int kh = dynKeyHoles[i];
+                if (holeValues == null || kh < 0 || kh >= holeValues.length || holeValues[kh] == null) return null;
+                Object rawK = holeValues[kh];
+                String k = (rawK instanceof String s) ? s : (unpacker != null ? unpacker.stringifyVanillaTag(rawK) : String.valueOf(rawK));
+                if (k == null) return null;
+                NbtValue v = dynVals[i].evalToIr(holeValues, unpacker);
+                if (v == null) return null;
+                map.put(k, v);
             }
             return new NbtValue.NbtCompound(map);
         }
@@ -623,6 +641,40 @@ public final class ParameterizedChainBlueprint<S> {
                 list.add(v);
             }
             return new NbtValue.NbtList(list);
+        }
+    }
+
+    private record NbtTypedArrayNode(char kind, CompiledNbt[] elems) implements CompiledNbt {
+        @Override
+        public NbtValue evalToIr(Object[] holeValues, McArgUnpacker unpacker) {
+            List<NbtValue> vals = new ArrayList<>(elems.length);
+            for (int i = 0; i < elems.length; i++) {
+                NbtValue v = elems[i].evalToIr(holeValues, unpacker);
+                if (v == null || !v.isNumeric()) return null;
+                vals.add(v);
+            }
+            return switch (kind) {
+                case 'B' -> {
+                    byte[] arr = new byte[vals.size()];
+                    for (int i = 0; i < vals.size(); i++) {
+                        int iv = vals.get(i).asInt();
+                        if (iv < Byte.MIN_VALUE || iv > Byte.MAX_VALUE) yield null;
+                        arr[i] = (byte) iv;
+                    }
+                    yield NbtValue.NbtList.byteArray(arr);
+                }
+                case 'I' -> {
+                    int[] arr = new int[vals.size()];
+                    for (int i = 0; i < vals.size(); i++) arr[i] = vals.get(i).asInt();
+                    yield new NbtValue.NbtIntArray(arr);
+                }
+                case 'L' -> {
+                    long[] arr = new long[vals.size()];
+                    for (int i = 0; i < vals.size(); i++) arr[i] = vals.get(i).asLong();
+                    yield NbtValue.NbtList.longArray(arr);
+                }
+                default -> null;
+            };
         }
     }
 
@@ -747,6 +799,9 @@ public final class ParameterizedChainBlueprint<S> {
                     drs.hasMin(), staticMin, minHole,
                     drs.hasMax(), staticMax, maxHole,
                     drs.argType());
+        }
+        if (slot instanceof SpineStageView.DynamicNbtPathSlot nps) {
+            return NbtPathAssembler.tryCompile(nps);
         }
         return null;
     }
@@ -972,6 +1027,141 @@ public final class ParameterizedChainBlueprint<S> {
         }
     }
 
+    private static final class NbtPathAssembler<S> implements DynamicSlotAssembler<S> {
+        private record CompiledSeg(
+                int kind,
+                NbtPathChain.StaticSegment staticSeg,
+                String staticKey,
+                int keyHole,
+                int indexHole,
+                boolean quoted,
+                CompiledNbt filter
+        ) {}
+
+        private final String argName;
+        private final StringRange sampleRange;
+        private final CompiledSeg[] segs;
+        private final ArgumentType<?> argType;
+
+        private NbtPathAssembler(String argName, StringRange sampleRange, CompiledSeg[] segs, ArgumentType<?> argType) {
+            this.argName = argName;
+            this.sampleRange = sampleRange;
+            this.segs = segs;
+            this.argType = argType;
+        }
+
+        static <S> NbtPathAssembler<S> tryCompile(SpineStageView.DynamicNbtPathSlot slot) {
+            List<SpineStageView.DynamicNbtPathSlot.SegmentExpr> rawSegs = slot.segments();
+            CompiledSeg[] compiled = new CompiledSeg[rawSegs.size()];
+            for (int i = 0; i < rawSegs.size(); i++) {
+                SpineStageView.DynamicNbtPathSlot.SegmentExpr seg = rawSegs.get(i);
+                switch (seg) {
+                    case SpineStageView.DynamicNbtPathSlot.StaticSeg ss -> compiled[i] = new CompiledSeg(
+                            NbtPathChain.SEG_STATIC, ss.segment().toStaticChainSegment(), null, -1, -1, false, null);
+                    case SpineStageView.DynamicNbtPathSlot.DynamicFieldKeySeg fk -> {
+                        String sk = (fk.keyExpr() instanceof Expr.Const c) ? String.valueOf(c.value()) : null;
+                        int kh = (fk.keyExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+                        if (sk == null && kh < 0) return null;
+                        compiled[i] = new CompiledSeg(NbtPathChain.SEG_FIELD_KEY, null, sk, kh, -1, fk.quoted(), null);
+                    }
+                    case SpineStageView.DynamicNbtPathSlot.DynamicIndexSeg idx -> {
+                        int ih = (idx.indexExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+                        if (ih < 0) return null;
+                        compiled[i] = new CompiledSeg(NbtPathChain.SEG_INDEX, null, null, -1, ih, false, null);
+                    }
+                    case SpineStageView.DynamicNbtPathSlot.DynamicMatchObjectSeg mo -> {
+                        String sk = (mo.keyExpr() instanceof Expr.Const c) ? String.valueOf(c.value()) : null;
+                        int kh = (mo.keyExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+                        CompiledNbt flt = compileNbtExpr(mo.filterExpr());
+                        if ((sk == null && kh < 0) || flt == null) return null;
+                        compiled[i] = new CompiledSeg(NbtPathChain.SEG_MATCH_OBJECT, null, sk, kh, -1, mo.quoted(), flt);
+                    }
+                    case SpineStageView.DynamicNbtPathSlot.DynamicMatchElementSeg me -> {
+                        CompiledNbt flt = compileNbtExpr(me.filterExpr());
+                        if (flt == null) return null;
+                        compiled[i] = new CompiledSeg(NbtPathChain.SEG_MATCH_ELEMENT, null, null, -1, -1, false, flt);
+                    }
+                    case SpineStageView.DynamicNbtPathSlot.DynamicRootFilterSeg rf -> {
+                        CompiledNbt flt = compileNbtExpr(rf.filterExpr());
+                        if (flt == null) return null;
+                        compiled[i] = new CompiledSeg(NbtPathChain.SEG_ROOT_FILTER, null, null, -1, -1, false, flt);
+                    }
+                }
+            }
+            return new NbtPathAssembler<>(slot.argName(), slot.sampleRange(), compiled, slot.argType());
+        }
+
+        @Override public String argName() { return argName; }
+        @Override public StringRange sampleRange() { return sampleRange; }
+
+        @Override
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        public Object assemble(S source, Object[] holeValues, McArgUnpacker unpacker) {
+            NbtPathChain.Node chain = null;
+            for (CompiledSeg s : segs) {
+                switch (s.kind) {
+                    case NbtPathChain.SEG_STATIC -> chain = new NbtPathChain.Node(chain, NbtPathChain.SEG_STATIC, s.staticSeg, null);
+                    case NbtPathChain.SEG_FIELD_KEY -> {
+                        String k = resolveKey(s, holeValues);
+                        if (k == null) return null;
+                        chain = new NbtPathChain.Node(chain, NbtPathChain.SEG_FIELD_KEY, k, null);
+                    }
+                    case NbtPathChain.SEG_INDEX -> {
+                        if (holeValues == null || s.indexHole < 0 || s.indexHole >= holeValues.length
+                                || !(holeValues[s.indexHole] instanceof Number num)) {
+                            return null;
+                        }
+                        chain = new NbtPathChain.Node(chain, NbtPathChain.SEG_INDEX, num.intValue(), null);
+                    }
+                    case NbtPathChain.SEG_MATCH_OBJECT -> {
+                        String k = resolveKey(s, holeValues);
+                        NbtValue flt = s.filter.evalToIr(holeValues, unpacker);
+                        if (k == null || !(flt instanceof NbtValue.NbtCompound cmp)) return null;
+                        chain = new NbtPathChain.Node(chain, NbtPathChain.SEG_MATCH_OBJECT, k, cmp);
+                    }
+                    case NbtPathChain.SEG_MATCH_ELEMENT -> {
+                        NbtValue flt = s.filter.evalToIr(holeValues, unpacker);
+                        if (!(flt instanceof NbtValue.NbtCompound cmp)) return null;
+                        chain = new NbtPathChain.Node(chain, NbtPathChain.SEG_MATCH_ELEMENT, cmp, null);
+                    }
+                    case NbtPathChain.SEG_ROOT_FILTER -> {
+                        NbtValue flt = s.filter.evalToIr(holeValues, unpacker);
+                        if (!(flt instanceof NbtValue.NbtCompound cmp)) return null;
+                        chain = new NbtPathChain.Node(chain, NbtPathChain.SEG_ROOT_FILTER, cmp, null);
+                    }
+                    default -> {
+                        return null;
+                    }
+                }
+            }
+            if (unpacker != null) {
+                Object spliced = unpacker.buildNbtPath(chain);
+                if (spliced != null) {
+                    return spliced;
+                }
+            }
+            com.mcfjit.ir.model.CompiledPath cp = NbtPathChain.toCompiledPath(chain);
+            if (cp == null) return null;
+            try {
+                StringReader reader = new StringReader(cp.rawPath());
+                Object parsed = ((ArgumentType) argType).parse(reader, source);
+                if (reader.canRead()) return null;
+                return parsed != null ? parsed : OpaqueArgumentRule.NULL_PARSED_VALUE;
+            } catch (CommandSyntaxException | RuntimeException e) {
+                return null;
+            }
+        }
+
+        private static String resolveKey(CompiledSeg s, Object[] holeValues) {
+            if (s.staticKey != null) return s.staticKey;
+            if (holeValues == null || s.keyHole < 0 || s.keyHole >= holeValues.length
+                    || !(holeValues[s.keyHole] instanceof String str)) {
+                return null;
+            }
+            return str;
+        }
+    }
+
     private static CompiledNbt compileNbtExpr(NbtValueExpr expr) {
         if (expr instanceof NbtValueExpr.Literal lit) {
             return new NbtLitNode(lit.value());
@@ -991,7 +1181,18 @@ public final class ParameterizedChainBlueprint<S> {
                 if (vals[i] == null) return null;
                 i++;
             }
-            return new NbtCompoundNode(keys, vals);
+            int dn = cmp.dynamicEntries().size();
+            int[] dynKeyHoles = new int[dn];
+            CompiledNbt[] dynVals = new CompiledNbt[dn];
+            for (int j = 0; j < dn; j++) {
+                NbtValueExpr.DynamicEntry de = cmp.dynamicEntries().get(j);
+                int kh = parseHoleIndex(de.keyParamName());
+                CompiledNbt dv = compileNbtExpr(de.value());
+                if (kh < 0 || dv == null) return null;
+                dynKeyHoles[j] = kh;
+                dynVals[j] = dv;
+            }
+            return new NbtCompoundNode(keys, vals, dynKeyHoles, dynVals);
         }
         if (expr instanceof NbtValueExpr.MacroTemplateList list) {
             int n = list.elements().size();
@@ -1001,6 +1202,15 @@ public final class ParameterizedChainBlueprint<S> {
                 if (elems[i] == null) return null;
             }
             return new NbtListNode(elems);
+        }
+        if (expr instanceof NbtValueExpr.MacroTemplateTypedArray ta) {
+            int n = ta.elements().size();
+            CompiledNbt[] elems = new CompiledNbt[n];
+            for (int i = 0; i < n; i++) {
+                elems[i] = compileNbtExpr(ta.elements().get(i));
+                if (elems[i] == null) return null;
+            }
+            return new NbtTypedArrayNode(ta.kind(), elems);
         }
         return null;
     }

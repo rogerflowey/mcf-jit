@@ -7,6 +7,8 @@ import com.mcfjit.frontend.TestBrigadierFixture.TestCoords;
 import com.mcfjit.frontend.TestBrigadierFixture.TestCoordsArg;
 import com.mcfjit.frontend.TestBrigadierFixture.TestIntRangeArg;
 import com.mcfjit.frontend.TestBrigadierFixture.TestNbtArg;
+import com.mcfjit.frontend.TestBrigadierFixture.TestNbtPath;
+import com.mcfjit.frontend.TestBrigadierFixture.TestNbtPathArg;
 import com.mcfjit.frontend.TestBrigadierFixture.TestResRef;
 import com.mcfjit.frontend.TestBrigadierFixture.TestResourceArg;
 import com.mcfjit.frontend.TestBrigadierFixture.TestRot;
@@ -30,6 +32,7 @@ import com.mcfjit.frontend.packrat.core.StringTerms;
 import com.mcfjit.frontend.packrat.core.Term;
 import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
+import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.ScalarPackratGrammars;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
 import com.mcfjit.frontend.packrat.jit.SpineIr;
@@ -58,6 +61,7 @@ public final class TestPackratArgumentBindings {
 
     private static final Atom<Object> FIXTURE_NBT_VALUE = Atom.of("fixture:nbt_value");
     private static final Atom<Object> FIXTURE_NBT_COMPOUND = Atom.of("fixture:nbt_compound");
+    private static final Atom<Object> FIXTURE_NBT_PATH = Atom.of("fixture:nbt_path");
     private static final Atom<Object> FIXTURE_COORDS = Atom.of("fixture:vec3");
     private static final Atom<Object> FIXTURE_ROT = Atom.of("fixture:rot");
     private static final Atom<Object> FIXTURE_VEC2 = Atom.of("fixture:vec2");
@@ -137,6 +141,26 @@ public final class TestPackratArgumentBindings {
                     return Rule.fromTermWithSlice(
                             Term.sequence(Term.named(snbt.compoundRule()), argDelimiter()),
                             (scope, raw) -> raw.contains("$(") ? null : scope.getOrThrow(SnbtPackratGrammar.SNBT_COMPOUND)
+                    );
+                });
+            }
+
+            if (argType instanceof TestNbtPathArg) {
+                return getOrPut(dict, FIXTURE_NBT_PATH, () -> {
+                    NbtPathPackratGrammar.NbtPathRules<CommandTrackedInput<S>> nbtPath =
+                            NbtPathPackratGrammar.install(dict);
+                    return Rule.fromTermWithSlice(
+                            Term.sequence(Term.named(nbtPath.pathRule()), argDelimiter()),
+                            (scope, raw) -> {
+                                if (raw.contains("$(")) return null;
+                                // Match TestNbtPathArg: reject bare integers so optional path before start/end ints works
+                                if (raw.chars().allMatch(c -> c == '-' || (c >= '0' && c <= '9'))) {
+                                    return null;
+                                }
+                                NbtPathPackratGrammar.ParsedNbtPath parsed =
+                                        scope.getOrThrow(NbtPathPackratGrammar.NBT_PATH);
+                                return new TestNbtPath(parsed.toCompiledPath());
+                            }
                     );
                 });
             }

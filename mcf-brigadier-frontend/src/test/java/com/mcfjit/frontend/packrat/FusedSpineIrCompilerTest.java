@@ -3052,4 +3052,135 @@ class FusedSpineIrCompilerTest {
                 op -> op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Score),
                 "Static holder + static objective MUST keep emitting static StateLoc.Score for Mem2Reg!");
     }
+
+    // =========================================================================
+    // Phase 3 Domain 2: NBT Navigation/Construction Micro-Ops, NbtPathPackratGrammar & SNBT Completion
+    // =========================================================================
+
+    @Test
+    void phase3Domain2NbtMicroOpsPathSplicingAndSnbtCompletionLiftNativelyInMode1() {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        BrigadierToIrLifter lifter = new BrigadierToIrLifter();
+        TestSource src = new TestSource("p3", new ArrayList<>());
+
+        // 1. Simple dynamic key chain `data get storage ns:db players.$(uuid).hp` ->
+        //    Mode-1 NBT_PATH_KEY + native nbt.storage_root -> nbt.get_key -> nbt.tag_to_scaled_int (NOT TEMPLATE_ACTION_CMD!)
+        String getDynTpl = "data get storage ns:db players.$(uuid).hp";
+        ExtractedSpine<TestSource> getEx = extractSampleSpine(engine, getDynTpl, Map.of("uuid", "alice"), src, 0);
+        assertNotNull(getEx);
+        assertTrue(getEx.guardPlan().supportsZeroStringifyFastPath(),
+                "Simple dynamic NBT path `players.$(uuid).hp` MUST stay Mode-1 zero-stringify!");
+        assertEquals(1, getEx.guardPlan().holes().size());
+        assertEquals(SpineHoleSpec.HoleKind.NBT_PATH_KEY, getEx.guardPlan().holes().getFirst().kind());
+
+        BrigadierToIrLifter.LiftedSpineIr getLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p3", "get_dyn"), getEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(getLifted);
+        assertTrue(getLifted.fullyNative(), "`data get storage ns:db players.$(uuid).hp` MUST lift natively!");
+        assertTrue(containsOp(getLifted.irFunction().body(),
+                op -> op instanceof IrOp.Intrinsic intr && intr.desc().equals(OpRegistry.NBT_TAG_TO_SCALED_INT)),
+                "Expected NBT_TAG_TO_SCALED_INT over chained NBT_STORAGE_ROOT / NBT_GET_KEY!");
+        CompiledGuardArtifact<TestSource> getGuard = FusedMacroGuardCompiler.compileGuard(
+                LineSpec.identity(getEx.template(), getEx.guardPlan()), fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(getGuard.bytecode(), "Phase3 Dynamic NBT_PATH_KEY Guard");
+        Object[] gOut = new Object[getGuard.totalHoles()];
+        assertTrue(getGuard.guard().validateAndExtract(src, null, new Object[]{"bob_42"}, gOut, null));
+        assertEquals("bob_42", gOut[0]);
+        assertFalse(getGuard.guard().validateAndExtract(src, null, new Object[]{"bad.dot"}, gOut, null),
+                "Unquoted NBT_PATH_KEY guard MUST reject dots/brackets/spaces!");
+        assertFalse(getGuard.guard().validateAndExtract(src, null, new Object[]{"bad[0]"}, gOut, null));
+        assertFalse(getGuard.guard().validateAndExtract(src, null, new Object[]{""}, gOut, null));
+
+        // 2. Dynamic storage ID + dynamic array index: `execute if data storage ns:$(db) arr[$(i)] run scoreboard players set #ok s 1`
+        String ifDataTpl = "execute if data storage ns:$(db) arr[$(i)] run scoreboard players set #ok s 1";
+        ExtractedSpine<TestSource> ifEx = extractSampleSpine(engine, ifDataTpl, Map.of("db", "main", "i", "2"), src, 0);
+        assertNotNull(ifEx);
+        assertTrue(ifEx.guardPlan().supportsZeroStringifyFastPath(),
+                "`execute if data storage ns:$(db) arr[$(i)]` MUST stay Mode-1 zero-stringify!");
+        BrigadierToIrLifter.LiftedSpineIr ifLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p3", "if_data_dyn"), ifEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(ifLifted);
+        assertTrue(ifLifted.fullyNative(), "`execute if data storage ns:$(db) arr[$(i)]` MUST lift natively!");
+        assertTrue(containsOp(ifLifted.irFunction().body(),
+                op -> op instanceof IrOp.If iff
+                        && iff.cond() instanceof Expr.Query q
+                        && q.desc().equals(OpRegistry.NBT_TAG_EXISTS)),
+                "Expected NBT_TAG_EXISTS over NBT_GET_INDEX(NBT_GET_KEY(NBT_STORAGE_ROOT(ID_COMPOSE(...))))!");
+
+        // 3. SNBT completion: dynamic compound key + typed array + quoted-string interpolation + frozen static sibling!
+        String snbtCompTpl = "data modify storage ns:db root set value {$(k): [I; $(a), 2], msg: \"hi $(name)!\", staticKey: 99}";
+        ExtractedSpine<TestSource> snbtEx = extractSampleSpine(
+                engine, snbtCompTpl, Map.of("k", "scores", "a", "10", "name", "Steve"), src, 0);
+        assertNotNull(snbtEx);
+        assertTrue(snbtEx.guardPlan().supportsZeroStringifyFastPath(),
+                "Dynamic key + typed array + quoted-string interpolation SNBT MUST stay Mode-1!");
+        BrigadierToIrLifter.LiftedSpineIr snbtLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p3", "snbt_complete"), snbtEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(snbtLifted);
+        assertTrue(snbtLifted.fullyNative(), "SNBT completion command MUST lift natively!");
+
+        NbtValueExpr.MacroTemplateCompound foundCmp = null;
+        for (IrOp op : collectOps(snbtLifted.irFunction().body(), IrOp.Intrinsic.class::isInstance)) {
+            IrOp.Intrinsic intr = (IrOp.Intrinsic) op;
+            for (Expr arg : intr.args()) {
+                if (arg instanceof Expr.Const c && c.value() instanceof NbtValueExpr.MacroTemplateCompound mtc) {
+                    foundCmp = mtc;
+                }
+            }
+        }
+        assertNotNull(foundCmp, "Expected MacroTemplateCompound in lifted STORAGE_ACCESS");
+        assertEquals(new NbtValueExpr.Literal(new NbtValue.NbtInt(99)), foundCmp.entries().get("staticKey"),
+                "Untouched sibling `staticKey: 99` MUST stay frozen as Literal!");
+        assertInstanceOf(NbtValueExpr.MacroParam.class, foundCmp.entries().get("msg"),
+                "Quoted string interpolation `\"hi $(name)!\"` MUST decompose to localized MacroParam!");
+        assertTrue(foundCmp.hasDynamicKeys());
+        assertEquals(1, foundCmp.dynamicEntries().size());
+        assertInstanceOf(NbtValueExpr.MacroTemplateTypedArray.class, foundCmp.dynamicEntries().getFirst().value(),
+                "`[I; $(a), 2]` MUST decompose to MacroTemplateTypedArray!");
+        var ta = (NbtValueExpr.MacroTemplateTypedArray) foundCmp.dynamicEntries().getFirst().value();
+        assertEquals('I', ta.kind());
+        assertEquals(2, ta.elements().size());
+        assertInstanceOf(NbtValueExpr.MacroParam.class, ta.elements().get(0));
+        assertEquals(new NbtValueExpr.Literal(new NbtValue.NbtInt(2)), ta.elements().get(1));
+
+        // 4. Complex dynamic paths with `{filter}`: `players.$(uuid).stats{hp:100}` & `items[{id:"$(id)"}]`
+        String complexGetTpl = "data get storage ns:db players.$(uuid).stats{hp:100}";
+        ExtractedSpine<TestSource> cgEx = extractSampleSpine(engine, complexGetTpl, Map.of("uuid", "alice"), src, 0);
+        assertNotNull(cgEx);
+        assertTrue(cgEx.guardPlan().supportsZeroStringifyFastPath());
+        BrigadierToIrLifter.LiftedSpineIr cgLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p3", "complex_get"), cgEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(cgLifted);
+        assertTrue(cgLifted.fullyNative(), "Complex `{filter}` dynamic path MUST lift natively via NBT_APPLY_PATH_READ!");
+        assertTrue(containsOp(cgLifted.irFunction().body(),
+                op -> op instanceof IrOp.Intrinsic intr && intr.desc().equals(OpRegistry.NBT_APPLY_PATH_READ)));
+
+        String filterListTpl = "execute if data storage ns:db items[{id:\"$(id)\"}] run scoreboard players set #ok s 1";
+        ExtractedSpine<TestSource> flEx = extractSampleSpine(engine, filterListTpl, Map.of("id", "diamond"), src, 0);
+        assertNotNull(flEx);
+        assertTrue(flEx.guardPlan().supportsZeroStringifyFastPath(),
+                "`items[{id:\"$(id)\"}]` MUST stay Mode-1 zero-stringify!");
+        BrigadierToIrLifter.LiftedSpineIr flLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p3", "filter_list"), flEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(flLifted);
+        assertTrue(flLifted.fullyNative(), "`items[{id:\"$(id)\"}]` MUST lift natively via NBT_APPLY_PATH_EXISTS!");
+        assertTrue(containsOp(flLifted.irFunction().body(),
+                op -> op instanceof IrOp.If iff
+                        && iff.cond() instanceof Expr.Query q
+                        && q.desc().equals(OpRegistry.NBT_APPLY_PATH_EXISTS)));
+
+        // 5. Static storage path MUST keep emitting exact existing static STORAGE_ACCESS (zero static regression!)
+        String staticGetTpl = "data get storage ns:db players.hp";
+        var staticParse = fx.dispatcher.parse(staticGetTpl, src);
+        var staticChain = ContextChain.tryFlatten(staticParse.getContext().build(staticGetTpl)).orElseThrow();
+        Region staticRegion = lifter.liftPlainCommand(
+                staticChain, null, staticGetTpl, 1, fx.unpacker,
+                BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(staticRegion);
+        assertTrue(containsOp(staticRegion,
+                op -> op instanceof IrOp.Intrinsic intr && intr.desc().equals(OpRegistry.STORAGE_ACCESS)),
+                "Static `data get storage ns:db players.hp` MUST keep emitting static STORAGE_ACCESS!");
+    }
 }

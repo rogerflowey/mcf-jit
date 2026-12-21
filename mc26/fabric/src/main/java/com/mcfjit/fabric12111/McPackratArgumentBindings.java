@@ -15,6 +15,7 @@ import com.mcfjit.frontend.packrat.core.Rule;
 import com.mcfjit.frontend.packrat.core.StringTerms;
 import com.mcfjit.frontend.packrat.core.Term;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
+import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.ScalarPackratGrammars;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
 import com.mcfjit.ir.model.DoubleRange;
@@ -26,6 +27,7 @@ import com.mojang.brigadier.arguments.ArgumentType;
 import net.minecraft.commands.arguments.CompoundTagArgument;
 import net.minecraft.commands.arguments.DimensionArgument;
 import net.minecraft.commands.arguments.IdentifierArgument;
+import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.commands.arguments.NbtTagArgument;
 import net.minecraft.commands.arguments.RangeArgument;
 import net.minecraft.commands.arguments.item.FunctionArgument;
@@ -60,6 +62,7 @@ final class McPackratArgumentBindings {
 
     private static final Atom<Object> MC_COMPOUND_TAG = Atom.of("mc26:compound_tag");
     private static final Atom<Object> MC_NBT_TAG = Atom.of("mc26:nbt_tag");
+    private static final Atom<Object> MC_NBT_PATH = Atom.of("mc26:nbt_path");
     private static final Atom<Object> MC_VEC3_CENTER = Atom.of("mc26:vec3_center");
     private static final Atom<Object> MC_VEC3_RAW = Atom.of("mc26:vec3_raw");
     private static final Atom<Object> MC_BLOCK_POS = Atom.of("mc26:block_pos");
@@ -97,12 +100,9 @@ final class McPackratArgumentBindings {
             if (effective instanceof CompoundTagArgument) {
                 return getOrPut(dict, MC_COMPOUND_TAG, () -> {
                     SnbtPackratGrammar.SnbtRules<CommandTrackedInput<S>> snbt = SnbtPackratGrammar.install(dict);
-                    return Rule.fromTermWithSlice(
+                    return Rule.fromTerm(
                             Term.sequence(Term.named(snbt.compoundRule()), argDelimiter()),
-                            (scope, raw) -> {
-                                if (containsUnsupportedTypedArray(raw)) {
-                                    return parseCompoundViaVanilla(raw);
-                                }
+                            scope -> {
                                 NbtValue.NbtCompound cmp = scope.getOrThrow(SnbtPackratGrammar.SNBT_COMPOUND);
                                 Tag tag = NbtRuntimeOps.irNbtToMcTag(cmp);
                                 return (tag instanceof CompoundTag) ? tag : null;
@@ -114,14 +114,26 @@ final class McPackratArgumentBindings {
             if (effective instanceof NbtTagArgument) {
                 return getOrPut(dict, MC_NBT_TAG, () -> {
                     SnbtPackratGrammar.SnbtRules<CommandTrackedInput<S>> snbt = SnbtPackratGrammar.install(dict);
-                    return Rule.fromTermWithSlice(
+                    return Rule.fromTerm(
                             Term.sequence(Term.named(snbt.valueRule()), argDelimiter()),
-                            (scope, raw) -> {
-                                if (containsUnsupportedTypedArray(raw)) {
-                                    return parseTagViaVanilla(raw);
-                                }
+                            scope -> {
                                 NbtValue val = scope.getOrThrow(SnbtPackratGrammar.SNBT_VALUE);
                                 return NbtRuntimeOps.irNbtToMcTag(val);
+                            }
+                    );
+                });
+            }
+
+            if (effective instanceof NbtPathArgument) {
+                return getOrPut(dict, MC_NBT_PATH, () -> {
+                    NbtPathPackratGrammar.NbtPathRules<CommandTrackedInput<S>> nbtPath =
+                            NbtPathPackratGrammar.install(dict);
+                    return Rule.fromTermWithSlice(
+                            Term.sequence(Term.named(nbtPath.pathRule()), argDelimiter()),
+                            (scope, raw) -> {
+                                NbtPathPackratGrammar.ParsedNbtPath parsed =
+                                        scope.getOrThrow(NbtPathPackratGrammar.NBT_PATH);
+                                return NbtRuntimeOps.parsedPathToMcNbtPath(parsed, raw);
                             }
                     );
                 });
@@ -360,26 +372,6 @@ final class McPackratArgumentBindings {
         if ((mask & StateLoc.ALIGN_Y) != 0) set.add(Direction.Axis.Y);
         if ((mask & StateLoc.ALIGN_Z) != 0) set.add(Direction.Axis.Z);
         return set.isEmpty() ? null : set;
-    }
-
-    private static boolean containsUnsupportedTypedArray(String raw) {
-        return raw.contains("[B;") || raw.contains("[L;");
-    }
-
-    private static Object parseCompoundViaVanilla(String raw) {
-        try {
-            return NbtRuntimeOps.parseCompoundTag(raw);
-        } catch (Exception ignored) {
-            return null;
-        }
-    }
-
-    private static Object parseTagViaVanilla(String raw) {
-        try {
-            return NbtRuntimeOps.parseAnyTag(raw);
-        } catch (Exception ignored) {
-            return null;
-        }
     }
 
     private static <S> Term<CommandTrackedInput<S>> argDelimiter() {

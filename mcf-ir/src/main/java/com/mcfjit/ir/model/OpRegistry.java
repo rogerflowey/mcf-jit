@@ -1846,6 +1846,282 @@ public final class OpRegistry {
             .effect(EffectSummary.PURE)
             .build());
 
+    // ---- 12. Phase 3 Domain-2 Micro-Ops (NBT Navigation, Construction & Dynamic Paths) ----
+
+    private static final EffectSummary NBT_READ_NAV_EFFECT = new EffectSummary(
+            0, 0, ScoreEffect.NONE, StorageEffect.READ_ALL, EntityEffect.READ_ALL,
+            true, false, false, false);
+
+    private static EffectSummary nbtDynamicTargetReadEffect(List<Expr> args) {
+        Integer kind = constArg(args, 0, Integer.class);
+        if (kind != null) {
+            if (kind == 0) {
+                ResourceId ns = constArg(args, 1, ResourceId.class);
+                StorageEffect ste = ns != null ? StorageEffect.read(ns, CompiledPath.ROOT) : StorageEffect.READ_ALL;
+                return new EffectSummary(0, 0, ScoreEffect.NONE, ste, EntityEffect.NONE,
+                        false, false, false, false);
+            }
+            if (kind == 1) {
+                return new EffectSummary(
+                        StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
+                        ScoreEffect.READ_ALL, StorageEffect.NONE, EntityEffect.READ_ALL,
+                        false, false, false, false);
+            }
+            if (kind == 2) {
+                return new EffectSummary(StateLoc.CTX_DIM_MASK, 0,
+                        ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                        true, false, false, false);
+            }
+        }
+        return new EffectSummary(
+                StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
+                ScoreEffect.READ_ALL, StorageEffect.READ_ALL, EntityEffect.READ_ALL,
+                true, false, false, false);
+    }
+
+    private static EffectSummary nbtDynamicTargetWriteEffect(List<Expr> args) {
+        Integer kind = constArg(args, 0, Integer.class);
+        if (kind != null) {
+            if (kind == 0) {
+                ResourceId ns = constArg(args, 1, ResourceId.class);
+                StorageEffect ste = ns != null
+                        ? StorageEffect.read(ns, CompiledPath.ROOT).merge(StorageEffect.write(ns, CompiledPath.ROOT))
+                        : StorageEffect.ALL;
+                return new EffectSummary(0, 0, ScoreEffect.NONE, ste, EntityEffect.NONE,
+                        false, false, false, false);
+            }
+            if (kind == 1) {
+                EntityEffect ee = EntityEffect.READ_ALL.merge(EntityEffect.writeFieldsAndAllTags(-1L, -1L, true));
+                return new EffectSummary(
+                        StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
+                        ScoreEffect.READ_ALL, StorageEffect.NONE, ee,
+                        false, false, false, false);
+            }
+            if (kind == 2) {
+                return new EffectSummary(StateLoc.CTX_DIM_MASK, 0,
+                        ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                        true, true, false, false);
+            }
+        }
+        return EffectSummary.OPAQUE_BARRIER;
+    }
+
+    /**
+     * Resolves a command storage root compound tag (read-only view for navigation; CSE-able across reads!).
+     * {@code args = [storageIdObj (OBJECT)] -> OBJECT}.
+     */
+    public static final OpDesc NBT_STORAGE_ROOT = register(OpDesc.builder("nbt.storage_root", "getStorageRoot")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.OBJECT)
+            .argKinds(ArgKind.OBJECT)
+            .needsLevel(true).countsQuota(false).producesResult(false).queryCost(10)
+            .effectFn((args, pack) -> {
+                ResourceId ns = constArg(args, 0, ResourceId.class);
+                StorageEffect ste = ns != null ? StorageEffect.read(ns, CompiledPath.ROOT) : StorageEffect.READ_ALL;
+                return new EffectSummary(0, 0, ScoreEffect.NONE, ste, EntityEffect.NONE,
+                        false, false, false, false);
+            })
+            .build());
+
+    /**
+     * Reads an entity's NBT snapshot once for multi-field navigation (CSE-able across reads!).
+     * {@code args = [target (ENTITY)] -> OBJECT}.
+     */
+    public static final OpDesc NBT_ENTITY_ROOT = register(OpDesc.builder("nbt.entity_root", "getEntityRoot")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.OBJECT)
+            .argKinds(ArgKind.ENTITY)
+            .needsLevel(true).countsQuota(false).producesResult(false).queryCost(40)
+            .effect(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.READ_ALL,
+                    false, false, false, false))
+            .build());
+
+    /**
+     * Reads a block entity's NBT snapshot at {@code (x, y, z)} (returns {@code null} if unloaded or not a block entity).
+     * {@code args = [x (DOUBLE), y (DOUBLE), z (DOUBLE)] -> OBJECT}.
+     */
+    public static final OpDesc NBT_BLOCK_ROOT = register(OpDesc.builder("nbt.block_root", "getBlockRoot")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.OBJECT)
+            .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE)
+            .needsLevel(true).countsQuota(false).producesResult(false).queryCost(35)
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    true, false, false, false))
+            .build());
+
+    /**
+     * Zero-allocation direct compound key lookup ({@code CompoundTag.get(key)} or {@code null});
+     * CSE-able across consecutive reads &amp; score writes while respecting storage/entity/block writes.
+     * {@code args = [parentTag (OBJECT), key (STRING)] -> OBJECT}.
+     */
+    public static final OpDesc NBT_GET_KEY = register(OpDesc.builder("nbt.get_key", "nbtGetKey")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.OBJECT)
+            .argKinds(ArgKind.OBJECT, ArgKind.STRING)
+            .countsQuota(false).producesResult(false).queryCost(3)
+            .effect(NBT_READ_NAV_EFFECT)
+            .build());
+
+    /**
+     * Direct list/array indexed lookup supporting Vanilla negative indices ({@code idx < 0 ? size + idx : idx}).
+     * {@code args = [parentTag (OBJECT), index (INT)] -> OBJECT}.
+     */
+    public static final OpDesc NBT_GET_INDEX = register(OpDesc.builder("nbt.get_index", "nbtGetIndex")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.OBJECT)
+            .argKinds(ArgKind.OBJECT, ArgKind.INT)
+            .countsQuota(false).producesResult(false).queryCost(3)
+            .effect(NBT_READ_NAV_EFFECT)
+            .build());
+
+    /**
+     * Terminal {@code data get} scaling &amp; result/success capture over an already-navigated tag:
+     * returns scaled int (or collection/string/compound length when {@code !hasScale}) and updates
+     * {@code state.lastSuccess}/{@code state.lastResult}. Read-only effect so it never blocks prefix CSE!
+     * {@code args = [tagOrNull (OBJECT), scale (DOUBLE), hasScale (BOOL)] -> INT}.
+     */
+    public static final OpDesc NBT_TAG_TO_SCALED_INT = register(OpDesc.builder("nbt.tag_to_scaled_int", "nbtTagToScaledInt")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.OBJECT, ArgKind.DOUBLE, ArgKind.BOOL)
+            .needsState(true).countsQuota(true).producesResult(true)
+            .effect(NBT_READ_NAV_EFFECT)
+            .build());
+
+    /**
+     * Pure non-null / non-EndTag existence check for simple dynamic key/index {@code execute if/unless data}.
+     * {@code args = [tagOrNull (OBJECT)] -> BOOL}.
+     */
+    public static final OpDesc NBT_TAG_EXISTS = register(OpDesc.builder("nbt.tag_exists", "nbtTagExists")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.OBJECT)
+            .countsQuota(false).producesResult(false).queryCost(1)
+            .effect(EffectSummary.PURE)
+            .build());
+
+    /**
+     * Fast direct storage compound key set ({@code set value}) with exact Vanilla unchanged-value
+     * failure detection and storage persistence.
+     * {@code args = [storageId (OBJECT), parentCompound (OBJECT), key (STRING), valTag (OBJECT)] -> VOID}.
+     */
+    public static final OpDesc NBT_STORAGE_PUT_KEY = register(OpDesc.builder("nbt.storage_put_key", "nbtStoragePutKey")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.STRING, ArgKind.OBJECT)
+            .needsState(true).needsLevel(true).countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                ResourceId ns = constArg(args, 0, ResourceId.class);
+                StorageEffect ste = ns != null
+                        ? StorageEffect.read(ns, CompiledPath.ROOT).merge(StorageEffect.write(ns, CompiledPath.ROOT))
+                        : StorageEffect.ALL;
+                return new EffectSummary(0, 0, ScoreEffect.NONE, ste, EntityEffect.NONE,
+                        false, false, false, false);
+            })
+            .build());
+
+    /**
+     * Fast direct storage compound key removal with exact Vanilla absent-key failure detection.
+     * {@code args = [storageId (OBJECT), parentCompound (OBJECT), key (STRING)] -> VOID}.
+     */
+    public static final OpDesc NBT_STORAGE_REMOVE_KEY = register(OpDesc.builder("nbt.storage_remove_key", "nbtStorageRemoveKey")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.STRING)
+            .needsState(true).needsLevel(true).countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                ResourceId ns = constArg(args, 0, ResourceId.class);
+                StorageEffect ste = ns != null
+                        ? StorageEffect.read(ns, CompiledPath.ROOT).merge(StorageEffect.write(ns, CompiledPath.ROOT))
+                        : StorageEffect.ALL;
+                return new EffectSummary(0, 0, ScoreEffect.NONE, ste, EntityEffect.NONE,
+                        false, false, false, false);
+            })
+            .build());
+
+    /**
+     * Atomic {@code data get} for dynamic targets or complex dynamic {@code NbtPath}s ({@code []}, {@code {filter}}).
+     * {@code targetKind}: {@code 0 = storage}, {@code 1 = entity}, {@code 2 = block}.
+     * {@code args = [targetKind (INT), targetObj (OBJECT), nbtPathObj (OBJECT), scale (DOUBLE), hasScale (BOOL)] -> INT}.
+     */
+    public static final OpDesc NBT_APPLY_PATH_READ = register(OpDesc.builder("nbt.apply_path_read", "nbtApplyPathRead")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.INT, ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.DOUBLE, ArgKind.BOOL)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> nbtDynamicTargetReadEffect(args))
+            .build());
+
+    /**
+     * Atomic {@code execute if/unless data} match count for dynamic targets or complex dynamic {@code NbtPath}s:
+     * returns {@code -1} on entity/block target error (missing/multi entity, unloaded/non-BE block),
+     * {@code 0} when absent, or {@code >= 1} exact match count.
+     * {@code args = [targetKind (INT), targetObj (OBJECT), nbtPathObj (OBJECT)] -> INT}.
+     */
+    public static final OpDesc NBT_APPLY_PATH_EXISTS = register(OpDesc.builder("nbt.apply_path_exists", "nbtApplyPathExists")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.INT, ArgKind.OBJECT, ArgKind.OBJECT)
+            .needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(false).producesResult(false).queryCost(30)
+            .effectFn((args, pack) -> nbtDynamicTargetReadEffect(args))
+            .build());
+
+    /**
+     * Atomic {@code data modify / merge / remove} for dynamic targets or complex dynamic {@code NbtPath}s.
+     * {@code opOrd = StorageOpKind.ordinal()}.
+     * {@code args = [targetKind (INT), targetObj (OBJECT), nbtPathObj (OBJECT), opOrd (INT), insertIdx (INT), srcValOrTag (OBJECT)] -> VOID}.
+     */
+    public static final OpDesc NBT_APPLY_PATH_MODIFY = register(OpDesc.builder("nbt.apply_path_modify", "nbtApplyPathModify")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.INT, ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.INT, ArgKind.INT, ArgKind.OBJECT)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> nbtDynamicTargetWriteEffect(args))
+            .build());
+
+    /**
+     * Dynamic {@code execute store (result|success) (storage|entity|block) ...} commit sink:
+     * writes scaled boxed numeric tag without clobbering {@code state.lastSuccess}/{@code state.lastResult}.
+     * {@code args = [targetKind (INT), targetObj (OBJECT), nbtPathObj (OBJECT), numTypeOrd (INT), scale (DOUBLE), intVal (INT)] -> VOID}.
+     */
+    public static final OpDesc NBT_STORE_DYN = register(OpDesc.builder("nbt.store_dyn", "nbtStoreDyn")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.INT, ArgKind.OBJECT, ArgKind.OBJECT, ArgKind.INT, ArgKind.DOUBLE, ArgKind.INT)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(false).producesResult(false)
+            .effectFn((args, pack) -> nbtDynamicTargetWriteEffect(args))
+            .build());
+
+    /**
+     * Pure persistent segment-chain builder step ({@link NbtPathChain.Node}) feeding {@link #NBT_BUILD_PATH_DYN}.
+     * {@code args = [prevNodeOrNull (OBJECT), segKind (INT), primary (OBJECT), secondary (OBJECT)] -> OBJECT}.
+     */
+    public static final OpDesc NBT_PATH_PUSH = register(OpDesc.builder("nbt.path_push", "nbtPathPush")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.OBJECT)
+            .argKinds(ArgKind.OBJECT, ArgKind.INT, ArgKind.OBJECT, ArgKind.OBJECT)
+            .countsQuota(false).producesResult(false).queryCost(1)
+            .effect(EffectSummary.PURE)
+            .build());
+
+    /**
+     * Pure {@code Node[]} splicer converting an {@link NbtPathChain.Node} chain into a live
+     * Mojang {@code NbtPathArgument.NbtPath} (or {@link CompiledPath} in MC-free runtimes),
+     * reusing pre-linked static {@code NbtPathArgument.Node} instances. CSE-able across lines!
+     * {@code args = [pathChainTail (OBJECT)] -> OBJECT}.
+     */
+    public static final OpDesc NBT_BUILD_PATH_DYN = register(OpDesc.builder("nbt.build_path_dyn", "buildDynamicNbtPath")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.OBJECT)
+            .argKinds(ArgKind.OBJECT)
+            .countsQuota(false).producesResult(false).queryCost(3)
+            .effect(EffectSummary.PURE)
+            .build());
+
     private static boolean scoreCheckUsesRandomSelector(List<Expr> args) {
         for (Expr a : args) {
             if (a instanceof Expr.Const c && c.value() instanceof ScoreHolder.Selected sel

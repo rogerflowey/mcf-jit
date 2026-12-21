@@ -828,11 +828,17 @@ public final class EffectAnalyzer {
             case NbtValueExpr.MacroTemplateCompound c -> {
                 EffectSummary acc = EffectSummary.PURE;
                 for (NbtValueExpr v : c.entries().values()) acc = acc.merge(analyzeNbtExpr(v, pack));
+                for (NbtValueExpr.DynamicEntry de : c.dynamicEntries()) acc = acc.merge(analyzeNbtExpr(de.value(), pack));
                 yield acc;
             }
             case NbtValueExpr.MacroTemplateList l -> {
                 EffectSummary acc = EffectSummary.PURE;
                 for (NbtValueExpr v : l.elements()) acc = acc.merge(analyzeNbtExpr(v, pack));
+                yield acc;
+            }
+            case NbtValueExpr.MacroTemplateTypedArray ta -> {
+                EffectSummary acc = EffectSummary.PURE;
+                for (NbtValueExpr v : ta.elements()) acc = acc.merge(analyzeNbtExpr(v, pack));
                 yield acc;
             }
         };

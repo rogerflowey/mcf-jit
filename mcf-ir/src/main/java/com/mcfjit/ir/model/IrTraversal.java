@@ -107,9 +107,13 @@ public final class IrTraversal {
             case NbtValueExpr.MacroParam ignored -> {}
             case NbtValueExpr.MacroTemplateCompound c -> {
                 for (NbtValueExpr v : c.entries().values()) forEachNbtExpr(v, visitor);
+                for (NbtValueExpr.DynamicEntry de : c.dynamicEntries()) forEachNbtExpr(de.value(), visitor);
             }
             case NbtValueExpr.MacroTemplateList l -> {
                 for (NbtValueExpr v : l.elements()) forEachNbtExpr(v, visitor);
+            }
+            case NbtValueExpr.MacroTemplateTypedArray ta -> {
+                for (NbtValueExpr v : ta.elements()) forEachNbtExpr(v, visitor);
             }
             case NbtValueExpr.None ignored -> {}
         }
@@ -179,6 +183,7 @@ public final class IrTraversal {
                 case NbtValueExpr.MacroParam ignored -> {}
                 case NbtValueExpr.MacroTemplateCompound ignored -> {}
                 case NbtValueExpr.MacroTemplateList ignored -> {}
+                case NbtValueExpr.MacroTemplateTypedArray ignored -> {}
                 case NbtValueExpr.None ignored -> {}
             }
         });
@@ -291,6 +296,7 @@ public final class IrTraversal {
                 case NbtValueExpr.MacroParam ignored -> {}
                 case NbtValueExpr.MacroTemplateCompound ignored -> {}
                 case NbtValueExpr.MacroTemplateList ignored -> {}
+                case NbtValueExpr.MacroTemplateTypedArray ignored -> {}
                 case NbtValueExpr.None ignored -> {}
             }
         });
@@ -401,6 +407,7 @@ public final class IrTraversal {
                 case NbtValueExpr.MacroParam ignored -> {}
                 case NbtValueExpr.MacroTemplateCompound ignored -> {}
                 case NbtValueExpr.MacroTemplateList ignored -> {}
+                case NbtValueExpr.MacroTemplateTypedArray ignored -> {}
                 case NbtValueExpr.None ignored -> {}
             }
         });
@@ -570,10 +577,17 @@ public final class IrTraversal {
                 for (var e : c.entries().entrySet()) {
                     next.put(e.getKey(), renameNbtExpr(e.getValue(), fromId, toId));
                 }
-                yield new NbtValueExpr.MacroTemplateCompound(next);
+                List<NbtValueExpr.DynamicEntry> nextDyn = c.dynamicEntries().isEmpty()
+                        ? List.of()
+                        : c.dynamicEntries().stream()
+                                .map(de -> new NbtValueExpr.DynamicEntry(de.keyParamName(), renameNbtExpr(de.value(), fromId, toId)))
+                                .toList();
+                yield new NbtValueExpr.MacroTemplateCompound(next, nextDyn);
             }
             case NbtValueExpr.MacroTemplateList l -> new NbtValueExpr.MacroTemplateList(
                     l.elements().stream().map(e -> renameNbtExpr(e, fromId, toId)).toList());
+            case NbtValueExpr.MacroTemplateTypedArray ta -> new NbtValueExpr.MacroTemplateTypedArray(
+                    ta.kind(), ta.elements().stream().map(e -> renameNbtExpr(e, fromId, toId)).toList());
         };
     }
 
@@ -760,10 +774,17 @@ public final class IrTraversal {
                 for (var e : c.entries().entrySet()) {
                     next.put(e.getKey(), replaceEntityLocalWithSelfNbt(e.getValue(), elemLocal));
                 }
-                yield new NbtValueExpr.MacroTemplateCompound(next);
+                List<NbtValueExpr.DynamicEntry> nextDyn = c.dynamicEntries().isEmpty()
+                        ? List.of()
+                        : c.dynamicEntries().stream()
+                                .map(de -> new NbtValueExpr.DynamicEntry(de.keyParamName(), replaceEntityLocalWithSelfNbt(de.value(), elemLocal)))
+                                .toList();
+                yield new NbtValueExpr.MacroTemplateCompound(next, nextDyn);
             }
             case NbtValueExpr.MacroTemplateList l -> new NbtValueExpr.MacroTemplateList(
                     l.elements().stream().map(e -> replaceEntityLocalWithSelfNbt(e, elemLocal)).toList());
+            case NbtValueExpr.MacroTemplateTypedArray ta -> new NbtValueExpr.MacroTemplateTypedArray(
+                    ta.kind(), ta.elements().stream().map(e -> replaceEntityLocalWithSelfNbt(e, elemLocal)).toList());
         };
     }
 

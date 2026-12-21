@@ -208,7 +208,7 @@ public final class FusedMacroGuardCompiler {
                 case FLOAT, ROT_AXIS -> ValueType.FLOAT;
                 case SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
                      ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT,
-                     RESOURCE_NAMESPACE, RESOURCE_PATH -> ValueType.STRING;
+                     RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY -> ValueType.STRING;
                 case LONG, NBT_NUMBER, NBT_VALUE, NBT_COMPOUND, PARSED_VALUE -> ValueType.OBJECT;
             };
         }
@@ -1022,6 +1022,17 @@ public final class FusedMacroGuardCompiler {
                             return;
                         }
                     }
+                    case NBT_PATH_KEY -> {
+                        if (targetType == ValueType.STRING) {
+                            emitLoadUnpacker(mv);
+                            mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractNbtPathKeyHole",
+                                    "(" + OBJ_DESC + UNPACKER_DESC + ")" + STRING_DESC, false);
+                            mv.visitVarInsn(ASTORE, targetLocal);
+                            mv.visitVarInsn(ALOAD, targetLocal);
+                            emitJump(mv, IFNULL, deoptLabel);
+                            return;
+                        }
+                    }
                     default -> {
                     }
                 }
@@ -1142,6 +1153,11 @@ public final class FusedMacroGuardCompiler {
                     case RESOURCE_PATH -> {
                         emitLoadUnpacker(mv);
                         mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractResourcePathHole",
+                                "(" + OBJ_DESC + UNPACKER_DESC + ")" + STRING_DESC, false);
+                    }
+                    case NBT_PATH_KEY -> {
+                        emitLoadUnpacker(mv);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "extractNbtPathKeyHole",
                                 "(" + OBJ_DESC + UNPACKER_DESC + ")" + STRING_DESC, false);
                     }
                     case COORD_AXIS -> {

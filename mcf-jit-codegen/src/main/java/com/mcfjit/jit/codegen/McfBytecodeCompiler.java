@@ -972,6 +972,9 @@ public final class McfBytecodeCompiler {
             return payloadNeedsMacroArray(fb.path());
         }
         if (payload instanceof NbtValueExpr.MacroTemplateCompound c) {
+            if (c.hasDynamicKeys()) {
+                return true;
+            }
             for (NbtValueExpr v : c.entries().values()) {
                 if (payloadNeedsMacroArray(v)) {
                     return true;
@@ -981,6 +984,14 @@ public final class McfBytecodeCompiler {
         }
         if (payload instanceof NbtValueExpr.MacroTemplateList l) {
             for (NbtValueExpr v : l.elements()) {
+                if (payloadNeedsMacroArray(v)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (payload instanceof NbtValueExpr.MacroTemplateTypedArray ta) {
+            for (NbtValueExpr v : ta.elements()) {
                 if (payloadNeedsMacroArray(v)) {
                     return true;
                 }
@@ -4342,8 +4353,11 @@ public final class McfBytecodeCompiler {
             if (fe.target() instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
         } else if (expr instanceof NbtValueExpr.MacroTemplateCompound c) {
             for (NbtValueExpr v : c.entries().values()) collectNbtExprLocals(v, out);
+            for (NbtValueExpr.DynamicEntry de : c.dynamicEntries()) collectNbtExprLocals(de.value(), out);
         } else if (expr instanceof NbtValueExpr.MacroTemplateList l) {
             for (NbtValueExpr v : l.elements()) collectNbtExprLocals(v, out);
+        } else if (expr instanceof NbtValueExpr.MacroTemplateTypedArray ta) {
+            for (NbtValueExpr v : ta.elements()) collectNbtExprLocals(v, out);
         }
     }
 

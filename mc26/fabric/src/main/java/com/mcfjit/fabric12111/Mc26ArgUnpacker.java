@@ -1171,6 +1171,11 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
         return value != null ? NbtRuntimeOps.irNbtToMcTag(value) : null;
     }
 
+    @Override
+    public Object buildNbtPath(Object pathChainTail) {
+        return NbtRuntimeOps.buildDynamicNbtPath(pathChainTail);
+    }
+
     // ---- Lightweight ProbeScore & Cached Reflection Handles for Non-Mixin Unit Tests ----
 
     private static final class ProbeScore implements ScoreAccess {

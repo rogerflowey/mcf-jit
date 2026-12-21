@@ -296,6 +296,17 @@ public interface McArgUnpacker {
     }
 
     /**
+     * Optional fast-path {@code NbtPathArgument.NbtPath} constructor/splicer accepting a
+     * {@link com.mcfjit.ir.model.NbtPathChain.Node} tail (used by
+     * {@link com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint} when materializing
+     * partially-static {@code DynamicNbtPathSlot}s for non-native commands without re-parsing).
+     * Returning {@code null} falls back to {@code ArgumentType.parse(StringReader)}.
+     */
+    default Object buildNbtPath(Object pathChainTail) {
+        return null;
+    }
+
+    /**
      * Returns a stable cache key capturing the command permission scope of {@code source}
      * (e.g. Minecraft's {@code CommandSourceStack} permission level) for Tier-4 Packrat caches,
      * or {@code null} if unavailable.

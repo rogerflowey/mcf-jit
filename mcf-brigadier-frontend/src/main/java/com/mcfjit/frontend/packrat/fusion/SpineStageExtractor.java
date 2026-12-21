@@ -10,6 +10,7 @@ import com.mcfjit.frontend.packrat.brigadier.RelativeStage;
 import com.mcfjit.frontend.packrat.core.Atom;
 import com.mcfjit.frontend.packrat.core.Rule;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
+import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.ScalarPackratGrammars;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
 import com.mcfjit.frontend.packrat.jit.FirstCharSpaceAnalyzer;
@@ -749,10 +750,11 @@ public final class SpineStageExtractor {
                 return false;
             }
 
-            // 3. Partial SNBT (`SNBT_COMPOUND`, `SNBT_LIST`, `SNBT_VALUE`)
+            // 3. Partial SNBT (`SNBT_COMPOUND`, `SNBT_LIST`, `SNBT_TYPED_ARRAY`, `SNBT_VALUE`)
             if (spanKind == ArgSpanKind.COMPOUND_OR_NBT
                     && (SnbtPackratGrammar.SNBT_COMPOUND.name().equals(ruleName)
                             || SnbtPackratGrammar.SNBT_LIST.name().equals(ruleName)
+                            || SnbtPackratGrammar.SNBT_TYPED_ARRAY.name().equals(ruleName)
                             || SnbtPackratGrammar.SNBT_VALUE.name().equals(ruleName))) {
                 int savedGuards = guards.size();
                 int savedHoles = holes.size();
@@ -844,6 +846,32 @@ public final class SpineStageExtractor {
                 return false;
             }
 
+            // 7. Partial NbtPath (`players.$(uuid).stats{hp:100}`, `arr[$(i)].val`, `items[{id:"$(id)"}]`)
+            if (NbtPathPackratGrammar.NBT_PATH.name().equals(ruleName)) {
+                // Keep whole-variable `$(path)` on polymorphic PARSED_VALUE (LocalSpanSpec + cache)
+                // so arbitrary path shapes ("a", "a.b[0]", "x{f:1}") all hit ONE shape without deopting.
+                if (findExactVarSlot(target.startAnchor(), target.endAnchor()) >= 0) {
+                    return false;
+                }
+                int savedGuards = guards.size();
+                int savedHoles = holes.size();
+                boolean savedZero = zeroStringifySafe;
+                SpineStageView.DynamicNbtPathSlot pathSlot = decomposePartialNbtPath(
+                        argName, new StringRange(argStart, argEnd), rawType, target);
+                if (pathSlot != null) {
+                    for (WrappedActionNode w : wrapperChain) {
+                        hoistWrappedNodeGuards(w);
+                    }
+                    hoistWrappedNodeGuards(target);
+                    currentStage.dynamicArgSlots.put(argName, pathSlot);
+                    return true;
+                }
+                truncateList(guards, savedGuards);
+                truncateList(holes, savedHoles);
+                zeroStringifySafe = savedZero;
+                return false;
+            }
+
             return false;
         }
 
@@ -856,11 +884,13 @@ public final class SpineStageExtractor {
                         || CoordsPackratGrammar.ROTATION.name().equals(name)
                         || SnbtPackratGrammar.SNBT_COMPOUND.name().equals(name)
                         || SnbtPackratGrammar.SNBT_LIST.name().equals(name)
+                        || SnbtPackratGrammar.SNBT_TYPED_ARRAY.name().equals(name)
                         || SnbtPackratGrammar.SNBT_VALUE.name().equals(name)
                         || ScalarPackratGrammars.RESOURCE_ID.name().equals(name)
                         || ScalarPackratGrammars.RESOURCE_OR_TAG.name().equals(name)
                         || ScalarPackratGrammars.SCORE_RANGE.name().equals(name)
-                        || ScalarPackratGrammars.DOUBLE_RANGE.name().equals(name)) {
+                        || ScalarPackratGrammars.DOUBLE_RANGE.name().equals(name)
+                        || NbtPathPackratGrammar.NBT_PATH.name().equals(name)) {
                     return cur;
                 }
                 if (cur.bindings().size() == 1
@@ -1148,16 +1178,41 @@ public final class SpineStageExtractor {
                         return new NbtValueExpr.MacroParam(hole.syntheticParamName());
                     }
                     if ((SnbtPackratGrammar.SNBT_COMPOUND.name().equals(atomName)
-                            || SnbtPackratGrammar.SNBT_LIST.name().equals(atomName))
+                            || SnbtPackratGrammar.SNBT_LIST.name().equals(atomName)
+                            || SnbtPackratGrammar.SNBT_TYPED_ARRAY.name().equals(atomName))
                             && wholeExactVar < 0) {
-                        // Has static sibling structure in the template (e.g. `{a:1, hot:$(v)}` or `[1, $(v)]`):
-                        // decompose into MacroTemplateCompound / MacroTemplateList!
+                        // Has static sibling structure in the template (e.g. `{a:1, hot:$(v)}`, `[1, $(v)]`,
+                        // or `[I; $(a), 2]`): decompose into MacroTemplateCompound / List / TypedArray!
                         hoistWrappedNodeGuards(wa);
                         return decomposePartialSnbt(sb.valueNode());
                     }
+                    if (SnbtPackratGrammar.SNBT_QUOTED_STRING.name().equals(atomName)
+                            && wholeExactVar < 0
+                            && sb.valueNode() instanceof HoleLeaf qHl
+                            && qHl.startAnchor() != null
+                            && qHl.endAnchor() != null
+                            && qHl.maxLookaheadAnchor() != null) {
+                        // Quoted-string interpolation (`"hello $(name)!"` / `"$(k)"`) with static outer quotes:
+                        // localize strictly to the SNBT_QUOTED_STRING rule via LocalSpanSpec so sibling
+                        // compound keys freeze as Literals and the whole line stays Mode-1!
+                        hoistWrappedNodeGuards(wa);
+                        addEmptyVarsGuard(qHl.mustBeEmptyVars());
+                        SpineHoleSpec hole = addHole(
+                                SpineHoleSpec.HoleKind.NBT_VALUE,
+                                qHl,
+                                -1, null, '\0',
+                                0L, 0L, 0.0, 0.0,
+                                false, false, false, false,
+                                qHl.startAnchor(), qHl.endAnchor()
+                        );
+                        if (!hole.supportsDirectUnbox()) {
+                            zeroStringifySafe = false;
+                        }
+                        return new NbtValueExpr.MacroParam(hole.syntheticParamName());
+                    }
                     // Whole-variable compound/list (e.g. `{i:$(props)}`), or quoted/unquoted string
-                    // (e.g. `"$(module)"`), or typed array -> bind full `snbt:value` rule as polymorphic
-                    // NBT_VALUE hole (no preGuards needed since `snbt:value` runs all PEG alternatives!).
+                    // -> bind full `snbt:value` rule as polymorphic NBT_VALUE hole (no preGuards needed
+                    // since `snbt:value` runs all PEG alternatives!).
                     addEmptyVarsGuard(wa.mustBeEmptyVars());
                     String wholeExactVarName = wholeExactVar >= 0 ? templateVars.get(wholeExactVar) : null;
                     SpineHoleSpec hole = addHole(
@@ -1176,10 +1231,12 @@ public final class SpineStageExtractor {
                 return null;
             }
 
-            // `snbt:compound` -> decompose FixedListBinding into NbtValueExpr.MacroTemplateCompound!
+            // `snbt:compound` -> decompose FixedListBinding into NbtValueExpr.MacroTemplateCompound
+            // (supporting BOTH static keys and dynamic compound keys `{$(k): 1, staticKey: 2}`!)
             if (SnbtPackratGrammar.SNBT_COMPOUND.name().equals(ruleName)) {
                 hoistWrappedNodeGuards(wa);
                 Map<String, NbtValueExpr> entries = new LinkedHashMap<>();
+                List<NbtValueExpr.DynamicEntry> dynamicEntries = new ArrayList<>();
                 for (ScopeBinding b : wa.bindings()) {
                     if (b instanceof MarkerBinding mb && mb.constantValue() instanceof List<?> rawEntries) {
                         for (Object o : rawEntries) {
@@ -1197,11 +1254,15 @@ public final class SpineStageExtractor {
                         for (int i = 0; i < templateArr.length; i++) {
                             if (dPos < dynIndices.length && dynIndices[dPos] == i) {
                                 SpineNode entryNode = dynNodes.get(dPos++);
-                                Map.Entry<String, NbtValueExpr> dynEntry = decomposeCompoundEntry(entryNode);
+                                CompoundEntryDecomp dynEntry = decomposeCompoundEntry(entryNode);
                                 if (dynEntry == null) {
                                     return null;
                                 }
-                                entries.put(dynEntry.getKey(), dynEntry.getValue());
+                                if (dynEntry.staticKey != null) {
+                                    entries.put(dynEntry.staticKey, dynEntry.value);
+                                } else {
+                                    dynamicEntries.add(new NbtValueExpr.DynamicEntry(dynEntry.dynKeyParam, dynEntry.value));
+                                }
                             } else {
                                 Object o = templateArr[i];
                                 if (!(o instanceof Map.Entry<?, ?> me) || !(me.getKey() instanceof String k)
@@ -1215,7 +1276,49 @@ public final class SpineStageExtractor {
                         return null;
                     }
                 }
-                return new NbtValueExpr.MacroTemplateCompound(entries);
+                return new NbtValueExpr.MacroTemplateCompound(entries, dynamicEntries);
+            }
+
+            // `snbt:typed_array` -> decompose `[I; $(a), 2]`, `[B; ...]`, `[L; ...]` into MacroTemplateTypedArray!
+            if (SnbtPackratGrammar.SNBT_TYPED_ARRAY.name().equals(ruleName)) {
+                hoistWrappedNodeGuards(wa);
+                Character arrayKind = null;
+                List<NbtValueExpr> elements = new ArrayList<>();
+                for (ScopeBinding b : wa.bindings()) {
+                    if (b instanceof MarkerBinding mb && "snbt:array_kind".equals(mb.atom().name())) {
+                        if (mb.constantValue() instanceof Character ch) {
+                            arrayKind = ch;
+                        } else {
+                            return null;
+                        }
+                    } else if (b instanceof MarkerBinding mb && mb.constantValue() instanceof List<?> rawElems) {
+                        for (Object o : rawElems) {
+                            if (!(o instanceof NbtValue nv)) return null;
+                            elements.add(new NbtValueExpr.Literal(nv));
+                        }
+                    } else if (b instanceof FixedListBinding flb) {
+                        Object[] templateArr = flb.frozenTemplateArray();
+                        int[] dynIndices = flb.dynamicSlotIndices();
+                        List<SpineNode> dynNodes = flb.dynamicElementNodes();
+                        int dPos = 0;
+                        for (int i = 0; i < templateArr.length; i++) {
+                            if (dPos < dynIndices.length && dynIndices[dPos] == i) {
+                                NbtValueExpr elExpr = decomposeTypedArrayElement(dynNodes.get(dPos++));
+                                if (elExpr == null) return null;
+                                elements.add(elExpr);
+                            } else {
+                                if (!(templateArr[i] instanceof NbtValue nv)) return null;
+                                elements.add(new NbtValueExpr.Literal(nv));
+                            }
+                        }
+                    } else {
+                        return null;
+                    }
+                }
+                if (arrayKind == null) {
+                    return null;
+                }
+                return new NbtValueExpr.MacroTemplateTypedArray(arrayKind, elements);
             }
 
             // `snbt:list` -> decompose FixedListBinding into NbtValueExpr.MacroTemplateList!
@@ -1253,12 +1356,15 @@ public final class SpineStageExtractor {
             return null;
         }
 
-        private Map.Entry<String, NbtValueExpr> decomposeCompoundEntry(SpineNode entryNode) {
+        private record CompoundEntryDecomp(String staticKey, String dynKeyParam, NbtValueExpr value) {}
+
+        private CompoundEntryDecomp decomposeCompoundEntry(SpineNode entryNode) {
             if (!(entryNode instanceof WrappedActionNode entryWa)
                     || !SnbtPackratGrammar.SNBT_COMPOUND_ENTRY.name().equals(entryWa.ruleName().name())) {
                 return null;
             }
             String frozenKey = null;
+            SpineNode dynKeyNode = null;
             SpineNode valueNode = null;
             for (ScopeBinding b : entryWa.bindings()) {
                 if (b instanceof SingleBinding sb) {
@@ -1266,23 +1372,347 @@ public final class SpineStageExtractor {
                         if (sb.valueNode() instanceof FrozenConst fc && fc.value() instanceof String k) {
                             frozenKey = k;
                         } else {
-                            // Dynamic compound key cannot be represented in MacroTemplateCompound -> fail closed
-                            return null;
+                            dynKeyNode = sb.valueNode();
                         }
                     } else if (SnbtPackratGrammar.SNBT_VALUE.name().equals(sb.atom().name())) {
                         valueNode = sb.valueNode();
                     }
                 }
             }
-            if (frozenKey == null || valueNode == null) {
+            if ((frozenKey == null && dynKeyNode == null) || valueNode == null) {
                 return null;
             }
             hoistWrappedNodeGuards(entryWa);
+            String dynKeyParam = null;
+            if (dynKeyNode != null) {
+                dynKeyParam = decomposeDynamicSnbtKey(dynKeyNode);
+                if (dynKeyParam == null) {
+                    return null;
+                }
+            }
             NbtValueExpr valExpr = decomposePartialSnbt(valueNode);
             if (valExpr == null) {
                 return null;
             }
-            return Map.entry(frozenKey, valExpr);
+            return new CompoundEntryDecomp(frozenKey, dynKeyParam, valExpr);
+        }
+
+        private String decomposeDynamicSnbtKey(SpineNode keyNode) {
+            if (keyNode instanceof WrappedActionNode keyWa
+                    && SnbtPackratGrammar.SNBT_KEY.name().equals(keyWa.ruleName().name())
+                    && keyWa.bindings().size() == 1
+                    && keyWa.bindings().getFirst() instanceof SingleBinding sb
+                    && sb.valueNode() instanceof HoleLeaf hl
+                    && hl.startAnchor() != null
+                    && hl.endAnchor() != null
+                    && hl.maxLookaheadAnchor() != null) {
+                String childRule = hl.rule().name().name();
+                hoistWrappedNodeGuards(keyWa);
+                addEmptyVarsGuard(hl.mustBeEmptyVars());
+                if (SnbtPackratGrammar.SNBT_UNQUOTED_STRING.name().equals(childRule)) {
+                    int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
+                    String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                    SpineHoleSpec hole = addHole(
+                            SpineHoleSpec.HoleKind.SINGLE_WORD, hl, exactVar, exactVarName, '\0',
+                            0L, 0L, 0.0, 0.0, false, false, false, false,
+                            hl.startAnchor(), hl.endAnchor()
+                    );
+                    if (!hole.supportsDirectUnbox()) {
+                        zeroStringifySafe = false;
+                    }
+                    return hole.syntheticParamName();
+                }
+                if (SnbtPackratGrammar.SNBT_QUOTED_STRING.name().equals(childRule)) {
+                    SpineHoleSpec hole = addHole(
+                            SpineHoleSpec.HoleKind.QUOTABLE_STRING, hl, -1, null, '\0',
+                            0L, 0L, 0.0, 0.0, false, false, false, false,
+                            hl.startAnchor(), hl.endAnchor()
+                    );
+                    if (!hole.supportsDirectUnbox()) {
+                        zeroStringifySafe = false;
+                    }
+                    return hole.syntheticParamName();
+                }
+            }
+            if (keyNode instanceof HoleLeaf hl
+                    && hl.startAnchor() != null
+                    && hl.endAnchor() != null
+                    && hl.maxLookaheadAnchor() != null) {
+                addEmptyVarsGuard(hl.mustBeEmptyVars());
+                SpineHoleSpec hole = addHole(
+                        SpineHoleSpec.HoleKind.QUOTABLE_STRING, hl, -1, null, '\0',
+                        0L, 0L, 0.0, 0.0, false, false, false, false,
+                        hl.startAnchor(), hl.endAnchor()
+                );
+                if (!hole.supportsDirectUnbox()) {
+                    zeroStringifySafe = false;
+                }
+                return hole.syntheticParamName();
+            }
+            return null;
+        }
+
+        private NbtValueExpr decomposeTypedArrayElement(SpineNode elNode) {
+            if (elNode instanceof FrozenConst fc && fc.value() instanceof NbtValue nv) {
+                return new NbtValueExpr.Literal(nv);
+            }
+            if (elNode instanceof HoleLeaf hl
+                    && hl.startAnchor() != null
+                    && hl.endAnchor() != null
+                    && hl.maxLookaheadAnchor() != null) {
+                addEmptyVarsGuard(hl.mustBeEmptyVars());
+                int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
+                String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                SpineHoleSpec hole = addHole(
+                        SpineHoleSpec.HoleKind.NBT_NUMBER, hl, exactVar, exactVarName, '\0',
+                        0L, 0L, 0.0, 0.0, false, false, false, false,
+                        hl.startAnchor(), hl.endAnchor()
+                );
+                if (!hole.supportsDirectUnbox()) {
+                    zeroStringifySafe = false;
+                }
+                return new NbtValueExpr.MacroParam(hole.syntheticParamName());
+            }
+            return null;
+        }
+
+        private SpineStageView.DynamicNbtPathSlot decomposePartialNbtPath(
+                String argName,
+                StringRange sampleRange,
+                ArgumentType<?> rawType,
+                WrappedActionNode pathWa
+        ) {
+            SpineNode firstNode = null;
+            ScopeBinding tailBinding = null;
+            for (ScopeBinding b : pathWa.bindings()) {
+                if (b instanceof SingleBinding sb && NbtPathPackratGrammar.NBT_PATH_FIRST_SEGMENT.name().equals(sb.atom().name())) {
+                    firstNode = sb.valueNode();
+                } else if (b instanceof MarkerBinding mb && NbtPathPackratGrammar.TAIL_SEGMENTS.name().equals(mb.atom().name())) {
+                    tailBinding = mb;
+                } else if (b instanceof FixedListBinding flb && NbtPathPackratGrammar.TAIL_SEGMENTS.name().equals(flb.listAtom().name())) {
+                    tailBinding = flb;
+                } else {
+                    return null;
+                }
+            }
+            if (firstNode == null) {
+                return null;
+            }
+            List<SpineStageView.DynamicNbtPathSlot.SegmentExpr> segs = new ArrayList<>();
+            boolean anyDynamic = false;
+
+            SpineStageView.DynamicNbtPathSlot.SegmentExpr firstSeg = decomposeNbtPathSegment(firstNode);
+            if (firstSeg == null) {
+                return null;
+            }
+            if (!(firstSeg instanceof SpineStageView.DynamicNbtPathSlot.StaticSeg)) {
+                anyDynamic = true;
+            }
+            segs.add(firstSeg);
+
+            if (tailBinding instanceof MarkerBinding mb && mb.constantValue() instanceof List<?> rawList) {
+                for (Object o : rawList) {
+                    if (!(o instanceof NbtPathPackratGrammar.PathSegment ps)) {
+                        return null;
+                    }
+                    segs.add(new SpineStageView.DynamicNbtPathSlot.StaticSeg(ps));
+                }
+            } else if (tailBinding instanceof FixedListBinding flb) {
+                Object[] templateArr = flb.frozenTemplateArray();
+                int[] dynIndices = flb.dynamicSlotIndices();
+                List<SpineNode> dynNodes = flb.dynamicElementNodes();
+                int dPos = 0;
+                for (int i = 0; i < templateArr.length; i++) {
+                    if (dPos < dynIndices.length && dynIndices[dPos] == i) {
+                        SpineStageView.DynamicNbtPathSlot.SegmentExpr seg = decomposeNbtPathSegment(dynNodes.get(dPos++));
+                        if (seg == null) {
+                            return null;
+                        }
+                        if (!(seg instanceof SpineStageView.DynamicNbtPathSlot.StaticSeg)) {
+                            anyDynamic = true;
+                        }
+                        segs.add(seg);
+                    } else {
+                        if (!(templateArr[i] instanceof NbtPathPackratGrammar.PathSegment ps)) {
+                            return null;
+                        }
+                        segs.add(new SpineStageView.DynamicNbtPathSlot.StaticSeg(ps));
+                    }
+                }
+            } else if (tailBinding != null) {
+                return null;
+            }
+
+            if (!anyDynamic) {
+                return null;
+            }
+            return new SpineStageView.DynamicNbtPathSlot(argName, sampleRange, segs, rawType);
+        }
+
+        private SpineStageView.DynamicNbtPathSlot.SegmentExpr decomposeNbtPathSegment(SpineNode segNode) {
+            if (segNode instanceof FrozenConst fc && fc.value() instanceof NbtPathPackratGrammar.PathSegment ps) {
+                return new SpineStageView.DynamicNbtPathSlot.StaticSeg(ps);
+            }
+            if (!(segNode instanceof WrappedActionNode wa)) {
+                return null;
+            }
+            String ruleName = wa.ruleName().name();
+
+            if (NbtPathPackratGrammar.NBT_PATH_FIRST_SEGMENT.name().equals(ruleName)) {
+                if (wa.bindings().size() != 1 || !(wa.bindings().getFirst() instanceof SingleBinding sb)) {
+                    return null;
+                }
+                hoistWrappedNodeGuards(wa);
+                String an = sb.atom().name();
+                if (NbtPathPackratGrammar.ROOT_FILTER_COMPOUND.name().equals(an)) {
+                    NbtValueExpr filterExpr = decomposePartialSnbt(sb.valueNode());
+                    if (filterExpr == null) return null;
+                    if (filterExpr instanceof NbtValueExpr.Literal lit && lit.value() instanceof NbtValue.NbtCompound cmp) {
+                        return new SpineStageView.DynamicNbtPathSlot.StaticSeg(new NbtPathPackratGrammar.PathSegment.RootFilter(cmp));
+                    }
+                    return new SpineStageView.DynamicNbtPathSlot.DynamicRootFilterSeg(filterExpr);
+                }
+                return decomposeNbtPathSegment(sb.valueNode());
+            }
+
+            if (NbtPathPackratGrammar.NBT_PATH_SEGMENT.name().equals(ruleName)) {
+                if (wa.bindings().size() != 1 || !(wa.bindings().getFirst() instanceof SingleBinding sb)) {
+                    return null;
+                }
+                hoistWrappedNodeGuards(wa);
+                return decomposeNbtPathSegment(sb.valueNode());
+            }
+
+            if (NbtPathPackratGrammar.NBT_PATH_BRACKET.name().equals(ruleName)) {
+                if (wa.bindings().size() != 1 || !(wa.bindings().getFirst() instanceof SingleBinding sb)) {
+                    return null;
+                }
+                hoistWrappedNodeGuards(wa);
+                String an = sb.atom().name();
+                if (NbtPathPackratGrammar.FILTER_COMPOUND.name().equals(an)) {
+                    NbtValueExpr filterExpr = decomposePartialSnbt(sb.valueNode());
+                    if (filterExpr == null) return null;
+                    if (filterExpr instanceof NbtValueExpr.Literal lit && lit.value() instanceof NbtValue.NbtCompound cmp) {
+                        return new SpineStageView.DynamicNbtPathSlot.StaticSeg(new NbtPathPackratGrammar.PathSegment.MatchElement(cmp));
+                    }
+                    return new SpineStageView.DynamicNbtPathSlot.DynamicMatchElementSeg(filterExpr);
+                }
+                if (NbtPathPackratGrammar.NBT_PATH_ALL_ELEMENTS.name().equals(an)) {
+                    return new SpineStageView.DynamicNbtPathSlot.StaticSeg(new NbtPathPackratGrammar.PathSegment.AllElements());
+                }
+                if (NbtPathPackratGrammar.NBT_PATH_INDEX.name().equals(an)) {
+                    SpineNode idxNode = sb.valueNode();
+                    if (idxNode instanceof FrozenConst fc && fc.value() instanceof Integer iv) {
+                        return new SpineStageView.DynamicNbtPathSlot.StaticSeg(new NbtPathPackratGrammar.PathSegment.IndexedElement(iv));
+                    }
+                    if (idxNode instanceof HoleLeaf hl
+                            && hl.startAnchor() != null
+                            && hl.endAnchor() != null
+                            && hl.maxLookaheadAnchor() != null) {
+                        addEmptyVarsGuard(hl.mustBeEmptyVars());
+                        int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
+                        String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                        SpineHoleSpec hole = addHole(
+                                SpineHoleSpec.HoleKind.INT, hl, exactVar, exactVarName, '\0',
+                                Integer.MIN_VALUE, Integer.MAX_VALUE, 0.0, 0.0,
+                                false, false, false, false,
+                                hl.startAnchor(), hl.endAnchor()
+                        );
+                        if (!hole.supportsDirectUnbox()) {
+                            zeroStringifySafe = false;
+                        }
+                        return new SpineStageView.DynamicNbtPathSlot.DynamicIndexSeg(
+                                new Expr.MacroArg(hole.syntheticParamName(), ValueType.INT));
+                    }
+                }
+                return null;
+            }
+
+            if (NbtPathPackratGrammar.NBT_PATH_FIELD_SEG.name().equals(ruleName)) {
+                SpineNode keyNode = null;
+                SpineNode filterNode = null;
+                for (ScopeBinding b : wa.bindings()) {
+                    if (!(b instanceof SingleBinding sb)) return null;
+                    String an = sb.atom().name();
+                    if (NbtPathPackratGrammar.NBT_PATH_KEY.name().equals(an)) {
+                        keyNode = sb.valueNode();
+                    } else if (NbtPathPackratGrammar.FILTER_COMPOUND.name().equals(an)) {
+                        filterNode = sb.valueNode();
+                    }
+                }
+                if (keyNode == null) return null;
+                hoistWrappedNodeGuards(wa);
+                PathKeyDecomp keyDecomp = decomposeNbtPathKey(keyNode);
+                if (keyDecomp == null) return null;
+                if (filterNode == null) {
+                    if (keyDecomp.staticKey != null) {
+                        return new SpineStageView.DynamicNbtPathSlot.StaticSeg(
+                                new NbtPathPackratGrammar.PathSegment.FieldKey(keyDecomp.staticKey, keyDecomp.quoted));
+                    }
+                    return new SpineStageView.DynamicNbtPathSlot.DynamicFieldKeySeg(keyDecomp.keyExpr, keyDecomp.quoted);
+                }
+                NbtValueExpr filterExpr = decomposePartialSnbt(filterNode);
+                if (filterExpr == null) return null;
+                if (keyDecomp.staticKey != null
+                        && filterExpr instanceof NbtValueExpr.Literal lit
+                        && lit.value() instanceof NbtValue.NbtCompound cmp) {
+                    return new SpineStageView.DynamicNbtPathSlot.StaticSeg(
+                            new NbtPathPackratGrammar.PathSegment.MatchObject(keyDecomp.staticKey, keyDecomp.quoted, cmp));
+                }
+                return new SpineStageView.DynamicNbtPathSlot.DynamicMatchObjectSeg(
+                        keyDecomp.keyExpr, keyDecomp.quoted, filterExpr);
+            }
+
+            return null;
+        }
+
+        private record PathKeyDecomp(String staticKey, Expr keyExpr, boolean quoted) {}
+
+        private PathKeyDecomp decomposeNbtPathKey(SpineNode keyNode) {
+            if (keyNode instanceof FrozenConst fc && fc.value() instanceof NbtPathPackratGrammar.ParsedKey pk) {
+                return new PathKeyDecomp(pk.key(), Expr.Const.ofString(pk.key()), pk.quoted());
+            }
+            if (keyNode instanceof WrappedActionNode keyWa
+                    && NbtPathPackratGrammar.NBT_PATH_KEY.name().equals(keyWa.ruleName().name())
+                    && keyWa.bindings().size() == 1
+                    && keyWa.bindings().getFirst() instanceof SingleBinding sb) {
+                hoistWrappedNodeGuards(keyWa);
+                String an = sb.atom().name();
+                SpineNode val = sb.valueNode();
+                boolean quoted = NbtPathPackratGrammar.KEY_QUOTED.name().equals(an);
+                if (val instanceof FrozenConst fc && fc.value() instanceof String s) {
+                    return new PathKeyDecomp(s, Expr.Const.ofString(s), quoted);
+                }
+                if (val instanceof HoleLeaf hl
+                        && hl.startAnchor() != null
+                        && hl.endAnchor() != null
+                        && hl.maxLookaheadAnchor() != null) {
+                    addEmptyVarsGuard(hl.mustBeEmptyVars());
+                    if (quoted) {
+                        SpineHoleSpec hole = addHole(
+                                SpineHoleSpec.HoleKind.QUOTABLE_STRING, hl, -1, null, '\0',
+                                0L, 0L, 0.0, 0.0, false, false, false, false,
+                                hl.startAnchor(), hl.endAnchor()
+                        );
+                        if (!hole.supportsDirectUnbox()) {
+                            zeroStringifySafe = false;
+                        }
+                        return new PathKeyDecomp(null, new Expr.MacroArg(hole.syntheticParamName(), ValueType.STRING), true);
+                    }
+                    int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
+                    String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                    SpineHoleSpec hole = addHole(
+                            SpineHoleSpec.HoleKind.NBT_PATH_KEY, hl, exactVar, exactVarName, '\0',
+                            0L, 0L, 0.0, 0.0, false, false, false, false,
+                            hl.startAnchor(), hl.endAnchor()
+                    );
+                    if (!hole.supportsDirectUnbox()) {
+                        zeroStringifySafe = false;
+                    }
+                    return new PathKeyDecomp(null, new Expr.MacroArg(hole.syntheticParamName(), ValueType.STRING), false);
+                }
+            }
+            return null;
         }
 
         private SpineStageView.DynamicResourceIdSlot decomposePartialResourceId(

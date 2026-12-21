@@ -760,6 +760,26 @@ public final class FusedMacroRuntimeHelper {
         return s;
     }
 
+    /** Mode-1 zero-stringify validator for unquoted NBT path key segments ({@code [^\s"'.,\[\]{}]+}). */
+    public static String extractNbtPathKeyHole(Object raw, McArgUnpacker unpacker) {
+        if (raw == null) {
+            return null;
+        }
+        String s = unwrapString(raw, unpacker);
+        if (s == null && unwrapNumber(raw, unpacker) != null) {
+            s = stringify(raw, unpacker);
+        }
+        if (s == null || s.isEmpty()) {
+            return null;
+        }
+        for (int i = 0, n = s.length(); i < n; i++) {
+            if (!com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar.isUnquotedKeyChar(s.charAt(i))) {
+                return null;
+            }
+        }
+        return s;
+    }
+
     /** Post-hole Phase-1 order check for boxed {@link SpineGuardSpec.RangeOrderGuard}. */
     public static boolean isValidRangeOrder(Object loObj, Object hiObj, boolean isDouble) {
         if (!(loObj instanceof Number lo) || !(hiObj instanceof Number hi)) {
@@ -1146,7 +1166,7 @@ public final class FusedMacroRuntimeHelper {
             case FLOAT -> (rawParsed instanceof Float f) ? f : null;
             case BOOL -> (rawParsed instanceof Boolean b) ? b : null;
             case SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
-                 RESOURCE_NAMESPACE, RESOURCE_PATH -> (rawParsed instanceof String s) ? s : null;
+                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY -> (rawParsed instanceof String s) ? s : null;
             case COORD_AXIS -> {
                 if (!(rawParsed instanceof CoordsPackratGrammar.SingleCoord sc)) yield null;
                 if (sc.relative() != hole.expectedRelative() || sc.local() != hole.expectedLocal()) yield null;
@@ -1168,6 +1188,11 @@ public final class FusedMacroRuntimeHelper {
                         yield null;
                     }
                     yield nv;
+                }
+                // Localized SNBT_QUOTED_STRING interpolation hole returns String -> wrap as NbtString so
+                // evalMcNbtExpr NEVER re-parses the already-unescaped string contents as SNBT!
+                if (hole.kind() == SpineHoleSpec.HoleKind.NBT_VALUE && rawParsed instanceof String s) {
+                    yield new NbtValue.NbtString(s);
                 }
                 if (unpacker != null) {
                     NbtValue unpacked = unpacker.unpackNbtTag(rawParsed);
@@ -1303,7 +1328,7 @@ public final class FusedMacroRuntimeHelper {
             case FLOAT -> (rawParsed instanceof Float f) ? f : null;
             case BOOL -> (rawParsed instanceof Boolean b) ? b : null;
             case SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
-                 RESOURCE_NAMESPACE, RESOURCE_PATH -> (rawParsed instanceof String s) ? s : null;
+                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY -> (rawParsed instanceof String s) ? s : null;
             case COORD_AXIS -> {
                 if (!(rawParsed instanceof CoordsPackratGrammar.SingleCoord sc)) yield null;
                 if (sc.relative() != hole.expectedRelative() || sc.local() != hole.expectedLocal()) yield null;
@@ -1325,6 +1350,11 @@ public final class FusedMacroRuntimeHelper {
                         yield null;
                     }
                     yield nv;
+                }
+                // Localized SNBT_QUOTED_STRING interpolation hole returns String -> wrap as NbtString so
+                // evalMcNbtExpr NEVER re-parses the already-unescaped string contents as SNBT!
+                if (hole.kind() == SpineHoleSpec.HoleKind.NBT_VALUE && rawParsed instanceof String s) {
+                    yield new NbtValue.NbtString(s);
                 }
                 if (unpacker != null) {
                     NbtValue unpacked = unpacker.unpackNbtTag(rawParsed);

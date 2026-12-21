@@ -17,6 +17,7 @@ import com.mcfjit.jit.abi.RuntimeBridgeContract;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.StringReader;
 import com.mojang.brigadier.arguments.ArgumentType;
+import com.mojang.brigadier.arguments.DoubleArgumentType;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.builder.RequiredArgumentBuilder;
@@ -34,6 +35,7 @@ import net.minecraft.commands.arguments.ValidationWrapper;
 import net.minecraft.commands.arguments.CompoundTagArgument;
 import net.minecraft.commands.arguments.DimensionArgument;
 import net.minecraft.commands.arguments.IdentifierArgument;
+import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.commands.arguments.NbtTagArgument;
 import net.minecraft.commands.arguments.ObjectiveArgument;
 import net.minecraft.commands.arguments.OperationArgument;
@@ -50,9 +52,12 @@ import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.ByteArrayTag;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.IntArrayTag;
 import net.minecraft.nbt.IntTag;
 import net.minecraft.nbt.LongArrayTag;
+import net.minecraft.nbt.StringTag;
 import net.minecraft.nbt.Tag;
+import net.minecraft.world.level.storage.CommandStorage;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.Bootstrap;
@@ -73,6 +78,7 @@ import org.junit.jupiter.api.Test;
 import sun.misc.Unsafe;
 
 import java.lang.reflect.Field;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -303,6 +309,7 @@ class PackratTier4FabricIntegrationTest {
 
     private static final class ScoreStubServer extends DedicatedServer {
         ServerScoreboard sb;
+        CommandStorage storage;
         ScoreStubServer() {
             //? if >=26.3 {
             super(null, null, null, null, null, null, null, null, null, null);
@@ -311,6 +318,7 @@ class PackratTier4FabricIntegrationTest {
             //? }
         }
         @Override public ServerScoreboard getScoreboard() { return sb; }
+        @Override public CommandStorage getCommandStorage() { return storage; }
     }
 
     private static final class ScoreStubLevel extends ServerLevel {
@@ -891,6 +899,243 @@ class PackratTier4FabricIntegrationTest {
             assertTrue(staticMacroCallLine.tryExecuteFused(adminParseSrc, new Object[]{123}, state, level, null, 0, 64, 0, 0f, 0f, 0));
             assertEquals(123, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#x_got"), staticOut).value());
             assertEquals(42, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#y_got"), staticOut).value());
+        } finally {
+            ServerJitManager.shutdown(srv);
+        }
+    }
+
+    private static final class Phase3CommandStorage extends CommandStorage {
+        Map<Identifier, CompoundTag> map;
+
+        Phase3CommandStorage() {
+            super(null);
+        }
+
+        @Override
+        public CompoundTag get(Identifier id) {
+            CompoundTag found = map.get(id);
+            return found != null ? found : new CompoundTag();
+        }
+
+        @Override
+        public void set(Identifier id, CompoundTag tag) {
+            map.put(id, tag);
+        }
+    }
+
+    @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void phase3Domain2NbtMicroOpsPathSplicingAndSnbtCompletion() throws Exception {
+        // 1. Reflection ABI verification covering ALL 15 new Phase 3 NBT micro-ops!
+        assertDoesNotThrow(() -> RuntimeBridgeContract.verifyImplementation(
+                ServerJitManager.ABI, ServerJitManager.DOMAIN_CLASSES));
+
+        ScoreStubServer srv = alloc(ScoreStubServer.class);
+        try {
+            Phase3CommandStorage storage = alloc(Phase3CommandStorage.class);
+            storage.map = new HashMap<>();
+            srv.storage = storage;
+
+            ServerScoreboard sb = new ServerScoreboard(srv) {
+                @Override public void onPlayerRemoved(ScoreHolder holder) {}
+                @Override public void onPlayerScoreRemoved(ScoreHolder holder, Objective obj) {}
+            };
+            Objective outObj = sb.addObjective("out", ObjectiveCriteria.DUMMY, Component.literal("out"),
+                    ObjectiveCriteria.RenderType.INTEGER, false, null);
+            srv.sb = sb;
+
+            ScoreStubLevel level = alloc(ScoreStubLevel.class);
+            level.srv = srv;
+            level.sb = sb;
+
+            CommandDispatcher<Object> dispatcher = buildMc26Dispatcher(new CustomModArg(), new AtomicReference<>());
+            dispatcher.register(LiteralArgumentBuilder.<Object>literal("data")
+                    .then(LiteralArgumentBuilder.<Object>literal("get")
+                            .then(LiteralArgumentBuilder.<Object>literal("storage")
+                                    .then(RequiredArgumentBuilder.<Object, Object>argument(
+                                                    "source", (ArgumentType<Object>) (ArgumentType<?>) IdentifierArgument.id())
+                                            .executes(c -> 1)
+                                            .then(RequiredArgumentBuilder.<Object, Object>argument(
+                                                            "path", (ArgumentType<Object>) (ArgumentType<?>) NbtPathArgument.nbtPath())
+                                                    .executes(c -> 1)
+                                                    .then(RequiredArgumentBuilder.<Object, Double>argument("scale", DoubleArgumentType.doubleArg())
+                                                            .executes(c -> 1))))))
+                    .then(LiteralArgumentBuilder.<Object>literal("modify")
+                            .then(LiteralArgumentBuilder.<Object>literal("storage")
+                                    .then(RequiredArgumentBuilder.<Object, Object>argument(
+                                                    "target", (ArgumentType<Object>) (ArgumentType<?>) IdentifierArgument.id())
+                                            .then(RequiredArgumentBuilder.<Object, Object>argument(
+                                                            "targetPath", (ArgumentType<Object>) (ArgumentType<?>) NbtPathArgument.nbtPath())
+                                                    .then(LiteralArgumentBuilder.<Object>literal("set")
+                                                            .then(LiteralArgumentBuilder.<Object>literal("value")
+                                                                    .then(RequiredArgumentBuilder.<Object, Tag>argument("value", NbtTagArgument.nbtTag())
+                                                                            .executes(c -> 1)))))))));
+            var execRoot = dispatcher.register(LiteralArgumentBuilder.<Object>literal("execute"));
+            dispatcher.register(LiteralArgumentBuilder.<Object>literal("execute")
+                    .then(LiteralArgumentBuilder.<Object>literal("run").redirect(dispatcher.getRoot()))
+                    .then(LiteralArgumentBuilder.<Object>literal("store")
+                            .then(LiteralArgumentBuilder.<Object>literal("result")
+                                    .then(LiteralArgumentBuilder.<Object>literal("score")
+                                            .then(RequiredArgumentBuilder.<Object, Object>argument(
+                                                            "targets", (ArgumentType<Object>) (ArgumentType<?>) ScoreHolderArgument.scoreHolders())
+                                                    .then(RequiredArgumentBuilder.<Object, String>argument("objective", ObjectiveArgument.objective())
+                                                            .redirect(execRoot))))))
+                    .then(LiteralArgumentBuilder.<Object>literal("if")
+                            .then(LiteralArgumentBuilder.<Object>literal("data")
+                                    .then(LiteralArgumentBuilder.<Object>literal("storage")
+                                            .then(RequiredArgumentBuilder.<Object, Object>argument(
+                                                            "source", (ArgumentType<Object>) (ArgumentType<?>) IdentifierArgument.id())
+                                                    .then(RequiredArgumentBuilder.<Object, Object>argument(
+                                                                    "path", (ArgumentType<Object>) (ArgumentType<?>) NbtPathArgument.nbtPath())
+                                                            .fork(execRoot, ctx -> List.of(ctx.getSource()))
+                                                            .executes(ctx -> 1)))))));
+            dispatcher.register(LiteralArgumentBuilder.<Object>literal("p3path")
+                    .then(RequiredArgumentBuilder.<Object, Object>argument(
+                            "p", (ArgumentType<Object>) (ArgumentType<?>) NbtPathArgument.nbtPath()).executes(c -> 1)));
+
+            Object adminParseSrc = makeParseSource(true);
+            //? if >=26.3 {
+            CommandSourceStack adminCss = new CommandSourceStack(
+                    CommandSource.NULL,
+                    new Vec3(1.0, 64.0, -2.0),
+                    new Vec2(15.0f, 90.0f),
+                    level,
+                    LevelBasedPermissionSet.OWNER,
+                    Component.literal("Admin"),
+                    null
+            );
+            //? } else {
+            //CommandSourceStack adminCss = new CommandSourceStack(
+            //        CommandSource.NULL,
+            //        new Vec3(1.0, 64.0, -2.0),
+            //        new Vec2(15.0f, 90.0f),
+            //        level,
+            //        LevelBasedPermissionSet.OWNER,
+            //        "Admin",
+            //        Component.literal("Admin"),
+            //        srv,
+            //        null
+            //);
+            //? }
+
+            ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+            Mc26ArgUnpacker unpacker = Mc26ArgUnpacker.DEFAULT;
+            BrigadierIncrementalMacroEngine<Object> engine = BrigadierIncrementalMacroEngine.create(
+                    dispatcher, McPackratArgumentBindings.createRegistry(), unpacker, PackratEngineConfig.DEFAULT);
+            BrigadierToIrLifter.LiftOptions liftOpts = new BrigadierToIrLifter.LiftOptions(
+                    Map.of("out", ObjectiveKind.DUMMY), null, null);
+
+            // 2. Verify NbtPathArgument Packrat binding matches Vanilla NbtPathArgument.nbtPath().parse(...) across complex paths!
+            CompoundTag probeRoot = NbtRuntimeOps.parseCompoundTag(
+                    "{r:1, a:{f:2, x:99}, items:[{k:\"v\", v:10}, {k:\"w\", v:20}], \"a.b\":7}");
+            for (String pathStr : List.of("a.x", "\"a.b\"", "items[0].v", "items[-1].v", "items[]", "{r:1}.a{f:2}.x", "items[{k:\"v\"}].v")) {
+                var eval = engine.compileLine("p3path " + pathStr).instantiate(adminParseSrc, Map.of());
+                assertTrue(eval.succeeded(), "Packrat NbtPath binding MUST succeed for: " + pathStr);
+                NbtPathArgument.NbtPath packratPath = eval.chain().getTopContext().getArgument("p", NbtPathArgument.NbtPath.class);
+                NbtPathArgument.NbtPath vanillaPath = NbtPathArgument.nbtPath().parse(new StringReader(pathStr));
+                assertEquals(vanillaPath.asString(), packratPath.asString(), "Exact asString() parity for " + pathStr);
+                assertEquals(vanillaPath.get(probeRoot), packratPath.get(probeRoot), "Exact get(root) parity for " + pathStr);
+            }
+
+            // Seed live CommandStorage `ns:db`
+            Identifier dbId = Identifier.fromNamespaceAndPath("ns", "db");
+            storage.set(dbId, NbtRuntimeOps.parseCompoundTag(
+                    "{players:{alice:{hp:120,mp:45,atk:18,stats:{hp:100,rank:7}},bob:{hp:80,mp:90,atk:30,stats:{hp:50,rank:2}}},"
+                            + "items:[{id:\"sword\",dmg:12},{id:\"bow\",dmg:9}],arr:[10,20,30]}"));
+
+            JitExecState state = new JitExecState();
+            state.runtimeHost = mgr;
+            state.baseSource = adminCss;
+            state.remainingQuota = 5000;
+
+            // 3. 3-line dynamic NBT prefix reads (`players.$(uuid).hp/.mp/.atk`) in Tier-4 Mode-1 whole-function HiddenClass!
+            String r1 = "execute store result score #hp out run data get storage ns:db players.$(uuid).hp";
+            String r2 = "execute store result score #mp out run data get storage ns:db players.$(uuid).mp";
+            String r3 = "execute store result score #atk out run data get storage ns:db players.$(uuid).atk";
+            Tier4FusedMacroFunction<Object> prefixReadFn = new Tier4FusedMacroFunction<>(
+                    ResourceId.of("p3", "prefix_reads"),
+                    engine,
+                    List.of(
+                            new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(StringTemplateParser.parse(r1), r1, 1),
+                            new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(StringTemplateParser.parse(r2), r2, 2),
+                            new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(StringTemplateParser.parse(r3), r3, 3)
+                    ),
+                    List.of("uuid"),
+                    liftOpts,
+                    mgr.tier4FusedCompiler()
+            );
+            for (int i = 0; i < 2; i++) {
+                assertTrue(prefixReadFn.observeAndLearnFromRawArgs(adminParseSrc, new Object[]{"alice"}));
+            }
+            assertEquals(1, prefixReadFn.stats().compiledZeroStringifyShapes(),
+                    "3-line dynamic NBT prefix reads MUST compile in Tier-4 Mode-1 unboxed!");
+
+            assertTrue(prefixReadFn.tryExecuteFused(adminParseSrc, new Object[]{"alice"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertEquals(120, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#hp"), outObj).value());
+            assertEquals(45, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#mp"), outObj).value());
+            assertEquals(18, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#atk"), outObj).value());
+
+            assertTrue(prefixReadFn.tryExecuteFused(adminParseSrc, new Object[]{"bob"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertEquals(80, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#hp"), outObj).value());
+            assertEquals(90, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#mp"), outObj).value());
+            assertEquals(30, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#atk"), outObj).value());
+
+            // 4. Complex `{filter}` / `[]` dynamic path `Node[]` splicing!
+            Tier4FusedMacroLine<Object> filterObjLine = new Tier4FusedMacroLine<>(
+                    engine,
+                    StringTemplateParser.parse("execute store result score #rank out run data get storage ns:db players.$(uuid).stats{hp:100}.rank"),
+                    List.of("uuid"), liftOpts, mgr.tier4FusedCompiler());
+            for (int i = 0; i < 2; i++) {
+                assertTrue(filterObjLine.evaluateAndLearnFallback(adminParseSrc, new Object[]{"alice"}, Map.of("uuid", "alice")).succeeded());
+            }
+            assertEquals(1, filterObjLine.stats().compiledZeroStringifyShapes());
+            assertTrue(filterObjLine.tryExecuteFused(adminParseSrc, new Object[]{"alice"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertEquals(7, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#rank"), outObj).value());
+            assertTrue(filterObjLine.tryExecuteFused(adminParseSrc, new Object[]{"bob"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertEquals(0, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#rank"), outObj).value());
+
+            Tier4FusedMacroLine<Object> filterElemLine = new Tier4FusedMacroLine<>(
+                    engine,
+                    StringTemplateParser.parse("execute store result score #dmg out run data get storage ns:db items[{id:\"$(id)\"}].dmg"),
+                    List.of("id"), liftOpts, mgr.tier4FusedCompiler());
+            for (int i = 0; i < 2; i++) {
+                assertTrue(filterElemLine.evaluateAndLearnFallback(adminParseSrc, new Object[]{"sword"}, Map.of("id", "sword")).succeeded());
+            }
+            assertEquals(1, filterElemLine.stats().compiledZeroStringifyShapes());
+            assertTrue(filterElemLine.tryExecuteFused(adminParseSrc, new Object[]{"bow"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertEquals(9, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#dmg"), outObj).value());
+
+            // 5. SNBT Completion: dynamic compound keys, typed arrays `[I;]/[B;]/[L;]`, and quoted-string interpolation!
+            Tier4FusedMacroLine<Object> snbtLine = new Tier4FusedMacroLine<>(
+                    engine,
+                    StringTemplateParser.parse(
+                            "data modify storage ns:db out set value {$(k): 1, staticKey: 2, ia: [I; $(a), 2], ba: [B; 1b, $(b)], la: [L; $(c), 20L], msg: \"hello $(name)!\"}"),
+                    List.of("k", "a", "b", "c", "name"), liftOpts, mgr.tier4FusedCompiler());
+            for (int i = 0; i < 2; i++) {
+                assertTrue(snbtLine.evaluateAndLearnFallback(
+                        adminParseSrc,
+                        new Object[]{"dynKey", 10, "3b", "100L", "Alice"},
+                        Map.of("k", "dynKey", "a", 10, "b", "3b", "c", "100L", "name", "Alice")).succeeded());
+            }
+            assertEquals(1, snbtLine.stats().compiledZeroStringifyShapes(),
+                    "Dynamic keys + typed arrays [I;]/[B;]/[L;] + quoted-string interpolation MUST compile in Tier-4 Mode-1!");
+            assertTrue(snbtLine.tryExecuteFused(
+                    adminParseSrc, new Object[]{"custom_k", 42, "7b", "500L", "Steve"},
+                    state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertTrue(state.lastSuccess);
+
+            CompoundTag outTag = (CompoundTag) storage.get(dbId).get("out");
+            assertNotNull(outTag);
+            assertEquals(1, outTag.getIntOr("custom_k", 0));
+            assertEquals(2, outTag.getIntOr("staticKey", 0));
+            assertInstanceOf(IntArrayTag.class, outTag.get("ia"));
+            assertArrayEquals(new int[]{42, 2}, ((IntArrayTag) outTag.get("ia")).getAsIntArray());
+            assertInstanceOf(ByteArrayTag.class, outTag.get("ba"));
+            assertArrayEquals(new byte[]{1, 7}, ((ByteArrayTag) outTag.get("ba")).getAsByteArray());
+            assertInstanceOf(LongArrayTag.class, outTag.get("la"));
+            assertArrayEquals(new long[]{500L, 20L}, ((LongArrayTag) outTag.get("la")).getAsLongArray());
+            assertInstanceOf(StringTag.class, outTag.get("msg"));
+            assertEquals("hello Steve!", ((StringTag) outTag.get("msg")).value());
         } finally {
             ServerJitManager.shutdown(srv);
         }

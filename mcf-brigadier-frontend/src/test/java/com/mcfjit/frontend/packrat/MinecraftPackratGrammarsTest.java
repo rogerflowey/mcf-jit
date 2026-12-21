@@ -10,6 +10,7 @@ import com.mcfjit.frontend.packrat.core.TextEdit;
 import com.mcfjit.frontend.packrat.core.TrackedInput;
 import com.mcfjit.frontend.packrat.core.TrackingStringReader;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
+import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.ScalarPackratGrammars;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
 import com.mcfjit.ir.model.BlockMatcher;
@@ -626,5 +627,160 @@ class MinecraftPackratGrammarsTest {
         assertEquals(DoubleRange.between(0.5, 99.75), dr1.value());
         assertTrue(hasReusedNode(dr1.trace(), dblBoundId, 0),
                 "Lower DOUBLE_RANGE_BOUND ('0.5') MUST be memo-reused when upper bound edits!");
+    }
+
+    // =========================================================================
+    // Phase 3: NbtPathPackratGrammar (all 6 segments + incremental reuse) & SNBT completion
+    // =========================================================================
+
+    @Test
+    void phase3NbtPathGrammarAllSixSegmentsRejectionAndIncrementalReuse() {
+        Grammar<TrackedInput, NbtPathPackratGrammar.ParsedNbtPath> pathG =
+                NbtPathPackratGrammar.createGrammar();
+
+        // 1. Simple unquoted + quoted field keys
+        var pSimple = parseOnce(pathG, "a.b");
+        assertNotNull(pSimple);
+        assertEquals(List.of(
+                new NbtPathPackratGrammar.PathSegment.FieldKey("a", false),
+                new NbtPathPackratGrammar.PathSegment.FieldKey("b", false)
+        ), pSimple.segments());
+
+        var pQuoted = parseOnce(pathG, "\"a.b\".'c d'");
+        assertNotNull(pQuoted);
+        assertEquals(List.of(
+                new NbtPathPackratGrammar.PathSegment.FieldKey("a.b", true),
+                new NbtPathPackratGrammar.PathSegment.FieldKey("c d", true)
+        ), pQuoted.segments());
+
+        // 2. Indexed elements (positive & negative) and all-elements []
+        var pIdx = parseOnce(pathG, "a[0][-1][].b");
+        assertNotNull(pIdx);
+        assertEquals(List.of(
+                new NbtPathPackratGrammar.PathSegment.FieldKey("a", false),
+                new NbtPathPackratGrammar.PathSegment.IndexedElement(0),
+                new NbtPathPackratGrammar.PathSegment.IndexedElement(-1),
+                new NbtPathPackratGrammar.PathSegment.AllElements(),
+                new NbtPathPackratGrammar.PathSegment.FieldKey("b", false)
+        ), pIdx.segments());
+
+        // 3. RootFilter, MatchObject, MatchElement combined: `{r:1}.a{f:2}[{k:"v"}]`
+        var pComplex = parseOnce(pathG, "{r:1}.a{f:2}[{k:\"v\"}]");
+        assertNotNull(pComplex);
+        assertEquals(3, pComplex.segments().size());
+        assertInstanceOf(NbtPathPackratGrammar.PathSegment.RootFilter.class, pComplex.segments().get(0));
+        assertInstanceOf(NbtPathPackratGrammar.PathSegment.MatchObject.class, pComplex.segments().get(1));
+        assertInstanceOf(NbtPathPackratGrammar.PathSegment.MatchElement.class, pComplex.segments().get(2));
+        var rf = (NbtPathPackratGrammar.PathSegment.RootFilter) pComplex.segments().get(0);
+        var mo = (NbtPathPackratGrammar.PathSegment.MatchObject) pComplex.segments().get(1);
+        var me = (NbtPathPackratGrammar.PathSegment.MatchElement) pComplex.segments().get(2);
+        assertEquals(new NbtValue.NbtInt(1), rf.filter().get("r"));
+        assertEquals("a", mo.key());
+        assertEquals(new NbtValue.NbtInt(2), mo.filter().get("f"));
+        assertEquals(new NbtValue.NbtString("v"), me.filter().get("k"));
+
+        // Leading bracket `[0].x` is valid in Vanilla
+        var pLeadBracket = parseOnce(pathG, "[0].x");
+        assertNotNull(pLeadBracket);
+        assertEquals(2, pLeadBracket.segments().size());
+        assertEquals(new NbtPathPackratGrammar.PathSegment.IndexedElement(0), pLeadBracket.segments().get(0));
+
+        // 4. Reject invalid paths
+        for (String bad : List.of("", ".", "a.", ".a", "a..b", "a[", "a[abc]", "{a:1}{b:2}", "a[0]b", "a{x:1}b")) {
+            assertNull(parseOnce(pathG, bad), "Invalid NBT path MUST be rejected: '" + bad + "'");
+        }
+
+        // 5. Incremental cross-edit memo reuse on `players.<uuid>.stats{hp:100}`:
+        //    Editing <uuid> MUST reuse BOTH `players` (via NBT_PATH_FIRST_SEGMENT) AND `.stats{hp:100}` (via NBT_PATH_SEGMENT)!
+        int firstSegRuleId = pathG.rules().getOrThrow(NbtPathPackratGrammar.NBT_PATH_FIRST_SEGMENT).ruleId();
+        int segRuleId = pathG.rules().getOrThrow(NbtPathPackratGrammar.NBT_PATH_SEGMENT).ruleId();
+        int cmpRuleId = pathG.rules().getOrThrow(SnbtPackratGrammar.SNBT_COMPOUND).ruleId();
+        IncrementalSession<TrackedInput, NbtPathPackratGrammar.ParsedNbtPath> session =
+                new IncrementalSession<>(pathG, true);
+
+        String p0 = "players.alice.stats{hp:100}";
+        String p1 = "players.bob_42.stats{hp:100}";
+        ParseResult<NbtPathPackratGrammar.ParsedNbtPath> r0 = session.parseInitial(new TrackingStringReader(p0));
+        assertTrue(r0.succeeded());
+        assertEquals(3, r0.value().segments().size());
+
+        int editStart = p0.indexOf("alice");
+        ParseResult<NbtPathPackratGrammar.ParsedNbtPath> r1 = session.parseIncremental(
+                new TrackingStringReader(p1),
+                List.of(TextEdit.replace(editStart, editStart + "alice".length(), "bob_42"))
+        );
+        assertTrue(r1.succeeded());
+        assertEquals(parseOnce(pathG, p1), r1.value());
+        assertTrue(hasReusedNode(r1.trace(), firstSegRuleId, 0),
+                "`players` leading segment (NBT_PATH_FIRST_SEGMENT) MUST be memo-reused when uuid changes!");
+        assertTrue(hasReusedNode(r1.trace(), segRuleId, p1.indexOf(".stats{hp:100}")),
+                "`.stats{hp:100}` trailing segment (NBT_PATH_SEGMENT) MUST be shifted & memo-reused when uuid changes!");
+        assertTrue(r1.stats().crossEditReuseHits() >= 2,
+                "Expected crossEditReuseHits >= 2, got " + r1.stats());
+
+        // Editing inside `{hp:100}` -> `{hp:250}` reuses `players` AND `.bob_42`!
+        String p2 = "players.bob_42.stats{hp:250}";
+        int hpStart = p1.indexOf("100");
+        ParseResult<NbtPathPackratGrammar.ParsedNbtPath> r2 = session.parseIncremental(
+                new TrackingStringReader(p2),
+                List.of(TextEdit.replace(hpStart, hpStart + 3, "250"))
+        );
+        assertTrue(r2.succeeded());
+        assertEquals(parseOnce(pathG, p2), r2.value());
+        assertTrue(hasReusedNode(r2.trace(), firstSegRuleId, 0));
+        assertTrue(hasReusedNode(r2.trace(), segRuleId, p2.indexOf(".bob_42")));
+        assertFalse(hasReusedNode(r2.trace(), cmpRuleId, p2.indexOf("{hp:250}")));
+    }
+
+    @Test
+    void phase3SnbtTypedArraysDynamicKeysAndQuotedStrings() {
+        Grammar<TrackedInput, NbtValue> valG = SnbtPackratGrammar.createValueGrammar();
+        Grammar<TrackedInput, NbtValue.NbtCompound> cmpG = SnbtPackratGrammar.createCompoundGrammar();
+
+        // Byte array with explicit suffix + booleans (`true`/`false`)
+        NbtValue ba = parseOnce(valG, "[B; 1b, true, false, -5b]");
+        assertInstanceOf(NbtValue.NbtList.class, ba);
+        NbtValue.NbtList baList = (NbtValue.NbtList) ba;
+        assertTrue(baList.isByteArray());
+        assertEquals(4, baList.size());
+        assertEquals(1, baList.get(0).asInt());
+        assertEquals(1, baList.get(1).asInt());
+        assertEquals(0, baList.get(2).asInt());
+        assertEquals(-5, baList.get(3).asInt());
+
+        // Int array and Long array
+        NbtValue ia = parseOnce(valG, "[I; 10, -20, 30]");
+        assertEquals(new NbtValue.NbtIntArray(new int[]{10, -20, 30}), ia);
+
+        NbtValue la = parseOnce(valG, "[L; 100L, -200L, 300]");
+        assertInstanceOf(NbtValue.NbtList.class, la);
+        NbtValue.NbtList laList = (NbtValue.NbtList) la;
+        assertTrue(laList.isLongArray());
+        assertEquals(List.of(100L, -200L, 300L), laList.elements().stream().map(NbtValue::asLong).toList());
+
+        // Reject out-of-range byte or string inside typed array
+        assertNull(parseOnce(valG, "[B; 200]"));
+        assertNull(parseOnce(valG, "[I; \"bad\"]"));
+        assertNull(parseOnce(valG, "[L; 1.5]"));
+
+        // Incremental edit on dynamic compound key & quoted string interpolation preserves sibling entries
+        int entryRuleId = cmpG.rules().getOrThrow(SnbtPackratGrammar.SNBT_COMPOUND_ENTRY).ruleId();
+        IncrementalSession<TrackedInput, NbtValue.NbtCompound> session = new IncrementalSession<>(cmpG, true);
+        String s0 = "{dynKey: 1, msg: \"hello Alice!\", staticKey: 2}";
+        String s1 = "{otherKey: 1, msg: \"hello Bob!\", staticKey: 2}";
+        assertTrue(session.parseInitial(new TrackingStringReader(s0)).succeeded());
+        ParseResult<NbtValue.NbtCompound> r1 = session.parseIncremental(
+                new TrackingStringReader(s1),
+                List.of(
+                        TextEdit.replace(s0.indexOf("dynKey"), s0.indexOf("dynKey") + 6, "otherKey"),
+                        TextEdit.replace(s0.indexOf("Alice"), s0.indexOf("Alice") + 5, "Bob")
+                )
+        );
+        assertTrue(r1.succeeded());
+        assertEquals(new NbtValue.NbtString("hello Bob!"), r1.value().get("msg"));
+        assertEquals(new NbtValue.NbtInt(1), r1.value().get("otherKey"));
+        assertEquals(new NbtValue.NbtInt(2), r1.value().get("staticKey"));
+        assertTrue(hasReusedNode(r1.trace(), entryRuleId, s1.indexOf("staticKey: 2")),
+                "`staticKey: 2` sibling MUST be memo-reused across dynamic key + quoted string edits!");
     }
 }

@@ -1178,6 +1178,11 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     }
     //? }
 
+    @Override
+    public Object buildNbtPath(Object pathChainTail) {
+        return NbtRuntimeOps.buildDynamicNbtPath(pathChainTail);
+    }
+
     // ---- Internal Helpers ----
 
     private static final class ProbeScore implements ScoreAccess {

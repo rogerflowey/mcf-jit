@@ -8,10 +8,12 @@ import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.parser.McFunctionParser;
 import com.mcfjit.jit.codegen.TieredJitEngine;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -1490,7 +1492,17 @@ public final class MockRuntimeOps {
             NbtValue.NbtCompound cmp = new NbtValue.NbtCompound();
             for (var e : c.entries().entrySet()) {
                 NbtValue v = evalNbtExpr(e.getValue(), level, exec, x, y, z, macroArgs, paramNames);
-                if (v != null) cmp.put(e.getKey(), v);
+                if (v == null) return null;
+                cmp.put(e.getKey(), v);
+            }
+            for (NbtValueExpr.DynamicEntry de : c.dynamicEntries()) {
+                int idx = paramNames.indexOf(de.keyParamName());
+                Object rawKey = (macroArgs != null && idx >= 0 && idx < macroArgs.length) ? macroArgs[idx] : null;
+                if (rawKey == null) return null;
+                String k = rawKey instanceof NbtValue nv ? nv.asString() : String.valueOf(rawKey);
+                NbtValue v = evalNbtExpr(de.value(), level, exec, x, y, z, macroArgs, paramNames);
+                if (v == null) return null;
+                cmp.put(k, v);
             }
             return cmp;
         }
@@ -1498,9 +1510,40 @@ public final class MockRuntimeOps {
             NbtValue.NbtList list = new NbtValue.NbtList();
             for (NbtValueExpr el : l.elements()) {
                 NbtValue v = evalNbtExpr(el, level, exec, x, y, z, macroArgs, paramNames);
-                if (v != null) list.add(v);
+                if (v == null) return null;
+                list.add(v);
             }
             return list;
+        }
+        if (expr instanceof NbtValueExpr.MacroTemplateTypedArray ta) {
+            List<NbtValue> elems = new ArrayList<>(ta.elements().size());
+            for (NbtValueExpr el : ta.elements()) {
+                NbtValue v = evalNbtExpr(el, level, exec, x, y, z, macroArgs, paramNames);
+                if (v == null || !v.isNumeric()) return null;
+                elems.add(v);
+            }
+            return switch (ta.kind()) {
+                case 'B' -> {
+                    byte[] arr = new byte[elems.size()];
+                    for (int i = 0; i < elems.size(); i++) {
+                        int iv = elems.get(i).asInt();
+                        if (iv < Byte.MIN_VALUE || iv > Byte.MAX_VALUE) yield null;
+                        arr[i] = (byte) iv;
+                    }
+                    yield NbtValue.NbtList.byteArray(arr);
+                }
+                case 'I' -> {
+                    int[] arr = new int[elems.size()];
+                    for (int i = 0; i < elems.size(); i++) arr[i] = elems.get(i).asInt();
+                    yield new NbtValue.NbtIntArray(arr);
+                }
+                case 'L' -> {
+                    long[] arr = new long[elems.size()];
+                    for (int i = 0; i < elems.size(); i++) arr[i] = elems.get(i).asLong();
+                    yield NbtValue.NbtList.longArray(arr);
+                }
+                default -> null;
+            };
         }
         return null;
     }
@@ -2845,5 +2888,355 @@ public final class MockRuntimeOps {
             }
         }
         return dimStr.equals(level.dimensionId());
+    }
+
+    // ---- Phase 3 Domain-2 Micro-Ops (NBT Navigation, Construction & Dynamic Paths) ----
+
+    private static ResourceId resolveMockStorageIdObj(Object storageIdObj) {
+        if (storageIdObj instanceof ResourceId rid) return rid;
+        if (storageIdObj instanceof String s && !s.isEmpty() && !s.startsWith("#")) {
+            try {
+                return ResourceId.parse(s);
+            } catch (RuntimeException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static CompiledPath resolveMockPathObj(Object pathObj) {
+        if (pathObj == null) return CompiledPath.ROOT;
+        if (pathObj instanceof CompiledPath cp) return cp;
+        if (pathObj instanceof NbtPathChain.Node node) return NbtPathChain.toCompiledPath(node);
+        if (pathObj instanceof String s) {
+            if (s.isEmpty() || "{}".equals(s)) return CompiledPath.ROOT;
+            try {
+                return CompiledPath.parseStrict(s);
+            } catch (RuntimeException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static MockEntity resolveMockSingleEntityObj(
+            Object targetObj, MockWorld level, MockEntity exec, double x, double y, double z
+    ) {
+        if (targetObj instanceof MockEntity e) return e.alive() ? e : null;
+        if (targetObj instanceof EntityRef ref) {
+            return resolveEntityRef(ref, level, exec, x, y, z, null, List.of());
+        }
+        if (targetObj instanceof SelectorPlan sp) {
+            List<MockEntity> found = level.selectEntities(sp, exec, x, y, z, false);
+            return found.size() == 1 ? found.get(0) : null;
+        }
+        if (targetObj instanceof String s && !s.isEmpty()) {
+            if ("@s".equals(s)) return exec != null && exec.alive() ? exec : null;
+            try {
+                SelectorPlan sp = SelectorPlan.parse(s);
+                List<MockEntity> found = level.selectEntities(sp, exec, x, y, z, false);
+                return found.size() == 1 ? found.get(0) : null;
+            } catch (RuntimeException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static int[] resolveMockBlockPosObj(Object targetObj, double x, double y, double z) {
+        if (targetObj instanceof double[] arr && arr.length >= 3) {
+            return new int[]{(int) Math.floor(arr[0]), (int) Math.floor(arr[1]), (int) Math.floor(arr[2])};
+        }
+        if (targetObj instanceof CoordExpr ce) {
+            return evalCoordBlockPos(ce, x, y, z);
+        }
+        return null;
+    }
+
+    public static Object getStorageRoot(MockWorld level, Object storageIdObj) {
+        if (level == null) return null;
+        ResourceId rid = resolveMockStorageIdObj(storageIdObj);
+        if (rid == null) return null;
+        return level.getOrCreateStorage(rid);
+    }
+
+    public static Object getEntityRoot(MockWorld level, MockEntity target) {
+        if (level == null || target == null || !target.alive()) return null;
+        return target.customData();
+    }
+
+    public static Object getBlockRoot(MockWorld level, double x, double y, double z) {
+        if (level == null) return null;
+        return level.getBlockData((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
+    }
+
+    public static Object nbtGetKey(Object parentTag, String key) {
+        if (!(parentTag instanceof NbtValue.NbtCompound cmp) || key == null) return null;
+        return cmp.get(key);
+    }
+
+    public static Object nbtGetIndex(Object parentTag, int index) {
+        if (parentTag instanceof NbtValue.NbtList list) {
+            int size = list.size();
+            int pos = index < 0 ? size + index : index;
+            return (pos >= 0 && pos < size) ? list.get(pos) : null;
+        }
+        if (parentTag instanceof NbtValue.NbtIntArray arr) {
+            int[] vals = arr.values();
+            int pos = index < 0 ? vals.length + index : index;
+            return (pos >= 0 && pos < vals.length) ? new NbtValue.NbtInt(vals[pos]) : null;
+        }
+        if (parentTag instanceof NbtValue.NbtDoubleArray arr) {
+            double[] vals = arr.values();
+            int pos = index < 0 ? vals.length + index : index;
+            return (pos >= 0 && pos < vals.length) ? new NbtValue.NbtDouble(vals[pos]) : null;
+        }
+        return null;
+    }
+
+    public static int nbtTagToScaledInt(JitExecState state, Object tagOrNull, double scale, boolean hasScale) {
+        if (!(tagOrNull instanceof NbtValue nv)) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return 0;
+        }
+        if (hasScale && !nv.isNumeric()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return 0;
+        }
+        int res = nv.dataGetResult(hasScale ? scale : 1.0);
+        state.lastSuccess = true;
+        state.lastResult = res;
+        return res;
+    }
+
+    public static boolean nbtTagExists(Object tagOrNull) {
+        return tagOrNull instanceof NbtValue;
+    }
+
+    public static void nbtStoragePutKey(
+            JitExecState state,
+            MockWorld level,
+            Object storageIdObj,
+            Object parentCompound,
+            String key,
+            Object valTag
+    ) {
+        ResourceId rid = resolveMockStorageIdObj(storageIdObj);
+        if (level == null || rid == null || !(parentCompound instanceof NbtValue.NbtCompound cmp)
+                || key == null || valTag == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        NbtValue nv = toNbt(valTag);
+        NbtValue prev = cmp.get(key);
+        if (Objects.equals(prev, nv)) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        cmp.put(key, nv.deepCopy());
+        state.lastSuccess = true;
+        state.lastResult = 1;
+    }
+
+    public static void nbtStorageRemoveKey(
+            JitExecState state,
+            MockWorld level,
+            Object storageIdObj,
+            Object parentCompound,
+            String key
+    ) {
+        ResourceId rid = resolveMockStorageIdObj(storageIdObj);
+        if (level == null || rid == null || !(parentCompound instanceof NbtValue.NbtCompound cmp) || key == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        boolean removed = cmp.remove(key) != null;
+        state.lastSuccess = removed;
+        state.lastResult = removed ? 1 : 0;
+    }
+
+    public static int nbtApplyPathRead(
+            JitExecState state,
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            int targetKind,
+            Object targetObj,
+            Object nbtPathObj,
+            double scale,
+            boolean hasScale
+    ) {
+        if (level == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return 0;
+        }
+        CompiledPath path = resolveMockPathObj(nbtPathObj);
+        if (path == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return 0;
+        }
+        NbtValue found = null;
+        if (targetKind == 0) {
+            ResourceId rid = resolveMockStorageIdObj(targetObj);
+            if (rid != null) {
+                found = path.isEmpty() ? level.getOrCreateStorage(rid) : level.getStoragePath(rid, path);
+            }
+        } else if (targetKind == 1) {
+            MockEntity e = resolveMockSingleEntityObj(targetObj, level, exec, x, y, z);
+            if (e != null) {
+                found = path.isEmpty() ? e.customData() : e.readEntityPath(path);
+            }
+        } else if (targetKind == 2) {
+            int[] pos = resolveMockBlockPosObj(targetObj, x, y, z);
+            if (pos != null) {
+                NbtValue.NbtCompound b = level.getBlockData(pos[0], pos[1], pos[2]);
+                if (b != null) {
+                    found = path.isEmpty() ? b : MockWorld.readPath(b, path);
+                }
+            }
+        }
+        return nbtTagToScaledInt(state, found, scale, hasScale);
+    }
+
+    public static int nbtApplyPathExists(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            int targetKind,
+            Object targetObj,
+            Object nbtPathObj
+    ) {
+        if (level == null) return targetKind == 0 ? 0 : -1;
+        CompiledPath path = resolveMockPathObj(nbtPathObj);
+        if (path == null) return targetKind == 0 ? 0 : -1;
+        if (targetKind == 0) {
+            ResourceId rid = resolveMockStorageIdObj(targetObj);
+            return rid == null ? 0 : level.countStoragePath(rid, path);
+        }
+        if (targetKind == 1) {
+            MockEntity e = resolveMockSingleEntityObj(targetObj, level, exec, x, y, z);
+            return e == null ? -1 : e.countEntityPath(path);
+        }
+        if (targetKind == 2) {
+            int[] pos = resolveMockBlockPosObj(targetObj, x, y, z);
+            if (pos == null) return -1;
+            NbtValue.NbtCompound b = level.getBlockData(pos[0], pos[1], pos[2]);
+            if (b == null) return -1;
+            return MockWorld.readPath(b, path) != null ? 1 : 0;
+        }
+        return -1;
+    }
+
+    public static void nbtApplyPathModify(
+            JitExecState state,
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            int targetKind,
+            Object targetObj,
+            Object nbtPathObj,
+            int opOrd,
+            int insertIdx,
+            Object srcValOrTag
+    ) {
+        if (level == null || opOrd < 0 || opOrd >= StorageOpKind.values().length) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        CompiledPath path = resolveMockPathObj(nbtPathObj);
+        if (path == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        StorageOpKind op = StorageOpKind.values()[opOrd];
+        NbtValue val = (op == StorageOpKind.REMOVE) ? null : (srcValOrTag == null ? null : toNbt(srcValOrTag));
+        if (op != StorageOpKind.REMOVE && val == null) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        boolean ok = false;
+        if (targetKind == 0) {
+            ResourceId rid = resolveMockStorageIdObj(targetObj);
+            if (rid != null) {
+                ok = level.modifyStoragePath(rid, path, op, val, insertIdx);
+            }
+        } else if (targetKind == 1) {
+            MockEntity e = resolveMockSingleEntityObj(targetObj, level, exec, x, y, z);
+            if (e != null && !"minecraft:player".equals(e.type())) {
+                ok = (op == StorageOpKind.REMOVE)
+                        ? MockWorld.removeCompoundPath(e.customData(), path)
+                        : MockWorld.writeCompoundPath(e.customData(), path, val.deepCopy(), op, insertIdx);
+                if (ok) e.markDirtySync();
+            }
+        } else if (targetKind == 2) {
+            int[] pos = resolveMockBlockPosObj(targetObj, x, y, z);
+            if (pos != null) {
+                NbtValue.NbtCompound b = level.getBlockData(pos[0], pos[1], pos[2]);
+                if (b != null) {
+                    ok = (op == StorageOpKind.REMOVE)
+                            ? MockWorld.removeCompoundPath(b, path)
+                            : MockWorld.writeCompoundPath(b, path, val.deepCopy(), op, insertIdx);
+                }
+            }
+        }
+        state.lastSuccess = ok;
+        state.lastResult = ok ? 1 : 0;
+    }
+
+    public static void nbtStoreDyn(
+            JitExecState state,
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            int targetKind,
+            Object targetObj,
+            Object nbtPathObj,
+            int numTypeOrd,
+            double scale,
+            int intVal
+    ) {
+        if (level == null || numTypeOrd < 0 || numTypeOrd >= NumericType.values().length) return;
+        CompiledPath path = resolveMockPathObj(nbtPathObj);
+        if (path == null) return;
+        NbtValue boxed = NumericType.values()[numTypeOrd].boxScaled(intVal, scale);
+        if (targetKind == 0) {
+            ResourceId rid = resolveMockStorageIdObj(targetObj);
+            if (rid != null) level.setStoragePath(rid, path, boxed);
+        } else if (targetKind == 1) {
+            MockEntity e = resolveMockSingleEntityObj(targetObj, level, exec, x, y, z);
+            if (e != null && !"minecraft:player".equals(e.type())) {
+                MockWorld.writeCompoundPath(e.customData(), path, boxed, StorageOpKind.SET, 0);
+                e.markDirtySync();
+            }
+        } else if (targetKind == 2) {
+            int[] pos = resolveMockBlockPosObj(targetObj, x, y, z);
+            if (pos != null) {
+                NbtValue.NbtCompound b = level.getOrCreateBlockData(pos[0], pos[1], pos[2]);
+                MockWorld.writeCompoundPath(b, path, boxed, StorageOpKind.SET, 0);
+            }
+        }
+    }
+
+    public static Object nbtPathPush(Object prevNodeOrNull, int segKind, Object primary, Object secondary) {
+        return new NbtPathChain.Node(
+                prevNodeOrNull instanceof NbtPathChain.Node p ? p : null,
+                segKind, primary, secondary);
+    }
+
+    public static Object buildDynamicNbtPath(Object pathChainTail) {
+        if (pathChainTail instanceof NbtPathChain.Node node) {
+            return NbtPathChain.toCompiledPath(node);
+        }
+        return resolveMockPathObj(pathChainTail);
     }
 }

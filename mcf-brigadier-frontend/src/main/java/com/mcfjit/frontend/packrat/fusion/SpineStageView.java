@@ -1,6 +1,7 @@
 package com.mcfjit.frontend.packrat.fusion;
 
 import com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule;
+import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.ir.model.CoordExpr;
 import com.mcfjit.ir.model.Expr;
 import com.mcfjit.ir.model.NbtValueExpr;
@@ -39,7 +40,8 @@ public final class SpineStageView<S> {
             NbtHoleSlot,
             DynamicResourceIdSlot,
             DynamicScoreRangeSlot,
-            DynamicDoubleRangeSlot {
+            DynamicDoubleRangeSlot,
+            DynamicNbtPathSlot {
         String argName();
         StringRange sampleRange();
     }
@@ -174,6 +176,76 @@ public final class SpineStageView<S> {
         }
     }
 
+    /**
+     * Partially-static NBT path decomposed by {@link NbtPathPackratGrammar} (e.g.
+     * {@code players.$(uuid).stats{hp:100}}, {@code arr[$(i)].val}, {@code items[{id:"$(id)"}]}).
+     */
+    public record DynamicNbtPathSlot(
+            String argName,
+            StringRange sampleRange,
+            List<SegmentExpr> segments,
+            ArgumentType<?> argType
+    ) implements DynamicArgSlot {
+        public DynamicNbtPathSlot {
+            Objects.requireNonNull(argName, "argName");
+            Objects.requireNonNull(sampleRange, "sampleRange");
+            segments = List.copyOf(Objects.requireNonNull(segments, "segments"));
+            Objects.requireNonNull(argType, "argType");
+        }
+
+        public sealed interface SegmentExpr permits
+                StaticSeg,
+                DynamicFieldKeySeg,
+                DynamicIndexSeg,
+                DynamicMatchObjectSeg,
+                DynamicMatchElementSeg,
+                DynamicRootFilterSeg {
+        }
+
+        public record StaticSeg(NbtPathPackratGrammar.PathSegment segment) implements SegmentExpr {
+            public StaticSeg { Objects.requireNonNull(segment, "segment"); }
+        }
+
+        public record DynamicFieldKeySeg(Expr keyExpr, boolean quoted) implements SegmentExpr {
+            public DynamicFieldKeySeg { Objects.requireNonNull(keyExpr, "keyExpr"); }
+        }
+
+        public record DynamicIndexSeg(Expr indexExpr) implements SegmentExpr {
+            public DynamicIndexSeg { Objects.requireNonNull(indexExpr, "indexExpr"); }
+        }
+
+        public record DynamicMatchObjectSeg(Expr keyExpr, boolean quoted, NbtValueExpr filterExpr) implements SegmentExpr {
+            public DynamicMatchObjectSeg {
+                Objects.requireNonNull(keyExpr, "keyExpr");
+                Objects.requireNonNull(filterExpr, "filterExpr");
+            }
+        }
+
+        public record DynamicMatchElementSeg(NbtValueExpr filterExpr) implements SegmentExpr {
+            public DynamicMatchElementSeg { Objects.requireNonNull(filterExpr, "filterExpr"); }
+        }
+
+        public record DynamicRootFilterSeg(NbtValueExpr filterExpr) implements SegmentExpr {
+            public DynamicRootFilterSeg { Objects.requireNonNull(filterExpr, "filterExpr"); }
+        }
+
+        /** True iff every segment is a static or dynamic FieldKey or IndexedElement (no {@code []} / {@code {filter}}). */
+        public boolean isSimpleKeyOrIndexChain() {
+            if (segments.isEmpty()) return false;
+            for (SegmentExpr seg : segments) {
+                if (seg instanceof StaticSeg ss) {
+                    if (!(ss.segment() instanceof NbtPathPackratGrammar.PathSegment.FieldKey)
+                            && !(ss.segment() instanceof NbtPathPackratGrammar.PathSegment.IndexedElement)) {
+                        return false;
+                    }
+                } else if (!(seg instanceof DynamicFieldKeySeg) && !(seg instanceof DynamicIndexSeg)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
     private final List<ParsedCommandNode<S>> nodes;
     private final String sampleExpandedInput;
     private final StringRange stageRange;
@@ -268,6 +340,9 @@ public final class SpineStageView<S> {
     }
     public DynamicDoubleRangeSlot dynamicDoubleRange(String argName) {
         return dynamicArgSlots.get(argName) instanceof DynamicDoubleRangeSlot s ? s : null;
+    }
+    public DynamicNbtPathSlot dynamicNbtPath(String argName) {
+        return dynamicArgSlots.get(argName) instanceof DynamicNbtPathSlot s ? s : null;
     }
     public CommandContext<S> frozenLeafContextOrNull() { return frozenLeafContextOrNull; }
 }

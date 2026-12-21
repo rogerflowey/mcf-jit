@@ -996,11 +996,17 @@ public final class CfgDsePass {
             case NbtValueExpr.MacroTemplateCompound c -> {
                 long m = 0L;
                 for (NbtValueExpr v : c.entries().values()) m |= collectNbtPromotedReads(v, fn);
+                for (NbtValueExpr.DynamicEntry de : c.dynamicEntries()) m |= collectNbtPromotedReads(de.value(), fn);
                 yield m;
             }
             case NbtValueExpr.MacroTemplateList l -> {
                 long m = 0L;
                 for (NbtValueExpr v : l.elements()) m |= collectNbtPromotedReads(v, fn);
+                yield m;
+            }
+            case NbtValueExpr.MacroTemplateTypedArray ta -> {
+                long m = 0L;
+                for (NbtValueExpr v : ta.elements()) m |= collectNbtPromotedReads(v, fn);
                 yield m;
             }
             case NbtValueExpr.Literal ignored -> 0L;

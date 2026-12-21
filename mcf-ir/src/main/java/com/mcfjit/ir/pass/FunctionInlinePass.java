@@ -1158,7 +1158,17 @@ public final class FunctionInlinePass implements IrPass {
                     if (mv != e.getValue()) ch = true;
                     next.put(e.getKey(), mv);
                 }
-                yield ch ? new NbtValueExpr.MacroTemplateCompound(next) : c;
+                List<NbtValueExpr.DynamicEntry> nextDyn = c.dynamicEntries();
+                if (!c.dynamicEntries().isEmpty()) {
+                    List<NbtValueExpr.DynamicEntry> dynList = new ArrayList<>(c.dynamicEntries().size());
+                    for (NbtValueExpr.DynamicEntry de : c.dynamicEntries()) {
+                        NbtValueExpr mv = remapNbtExpr(de.value(), localOffset, constIdMap);
+                        if (mv != de.value()) ch = true;
+                        dynList.add(new NbtValueExpr.DynamicEntry(de.keyParamName(), mv));
+                    }
+                    nextDyn = dynList;
+                }
+                yield ch ? new NbtValueExpr.MacroTemplateCompound(next, nextDyn) : c;
             }
             case NbtValueExpr.MacroTemplateList l -> {
                 boolean ch = false;
@@ -1169,6 +1179,16 @@ public final class FunctionInlinePass implements IrPass {
                     next.add(mv);
                 }
                 yield ch ? new NbtValueExpr.MacroTemplateList(next) : l;
+            }
+            case NbtValueExpr.MacroTemplateTypedArray ta -> {
+                boolean ch = false;
+                List<NbtValueExpr> next = new ArrayList<>(ta.elements().size());
+                for (NbtValueExpr elem : ta.elements()) {
+                    NbtValueExpr mv = remapNbtExpr(elem, localOffset, constIdMap);
+                    if (mv != elem) ch = true;
+                    next.add(mv);
+                }
+                yield ch ? new NbtValueExpr.MacroTemplateTypedArray(ta.kind(), next) : ta;
             }
         };
     }
