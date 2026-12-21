@@ -206,6 +206,19 @@ public final class FirstCharSpaceAnalyzer {
             if (rule instanceof Rule.WrappedTerm<?, ?> wt) {
                 return analyzeTerm(wt.child());
             }
+            if (rule instanceof Rule.FirstCharRule<?, ?> fcr) {
+                char[] cs = deduplicateAndSort(fcr.firstChars());
+                boolean any = cs.length > MAX_FINITE_FIRST_CHARS;
+                SpaceMatchCapability cap;
+                if (!fcr.mayContainSpace()) {
+                    cap = NEVER_CONTAINS_SPACE;
+                } else if (any) {
+                    cap = ALWAYS_POSSIBLE;
+                } else {
+                    cap = new OnlyIfFirstCharIn(cs);
+                }
+                return new RuleSummary(false, any, any ? new char[0] : cs, cap);
+            }
             if (rule instanceof StringTerms.CharsWhileRule<?> cw) {
                 boolean canSpace = cw.predicate().test(' ');
                 if (!canSpace) {

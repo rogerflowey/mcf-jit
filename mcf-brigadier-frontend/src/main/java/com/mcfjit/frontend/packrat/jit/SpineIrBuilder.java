@@ -347,18 +347,58 @@ public final class SpineIrBuilder {
                 boolean skipGuard = false;
                 if (!argAttempt.succeeded()) {
                     MemoEntry failEntry = memoTable.get(argAttempt.startPos(), argAttempt.ruleId());
-                    if (failEntry != null
-                            && TemplateInvariantFrontier.locateSegment(
-                                    failEntry, varStarts, varEnds, segStarts, inputLength) >= 0) {
-                        skipGuard = true;
+                    if (failEntry != null) {
+                        int failSeg = TemplateInvariantFrontier.locateSegment(
+                                failEntry, varStarts, varEnds, segStarts, inputLength);
+                        if (failSeg >= 0
+                                && (startAnchor == null || startAnchor.isEofPlusOne() || startAnchor.segIdx() == failSeg)) {
+                            skipGuard = true;
+                        }
                     }
                 } else {
                     // Earlier argRule succeeded; check if earlier.nextRule() was also attempted and failed
+                    DerivationNode nextAttempt = null;
                     if (earlier.nextRule() != null
                             && ci < children.size()
                             && children.get(ci).ruleId() == earlier.nextRule().ruleId()
                             && children.get(ci).startPos() == argAttempt.endPos() + 1) {
-                        ci++;
+                        nextAttempt = children.get(ci++);
+                    }
+                    // Grammar-agnostic Template-Invariant Frontier elimination:
+                    // If `argAttempt` is Template-Invariant inside static segment `argInvSeg` (aligned
+                    // with this step's `startAnchor`) AND `argAttempt.endPos()` lies strictly before the
+                    // end of `argInvSeg` (so the delimiter char immediately after `argAttempt` is also
+                    // static inside `argInvSeg`), then on EVERY possible variable assignment `argAttempt`
+                    // consumes the exact same prefix and stops at the exact same static non-EOF character:
+                    //   1. If that static char != ' ', Brigadier always rejects the branch immediately.
+                    //   2. If that static char == ' ' and `earlier` is a terminal non-redirect branch,
+                    //      Brigadier can never reach EOF on this branch.
+                    //   3. If that static char == ' ', non-redirect, and `nextAttempt` failed inside the
+                    //      exact same static segment `argInvSeg`, `nextAttempt` unconditionally fails too.
+                    MemoEntry argEntry = memoTable.get(argAttempt.startPos(), argAttempt.ruleId());
+                    int argInvSeg = argEntry != null
+                            ? TemplateInvariantFrontier.locateSegment(
+                                    argEntry, varStarts, varEnds, segStarts, inputLength)
+                            : -1;
+                    if (argInvSeg >= 0
+                            && startAnchor != null
+                            && !startAnchor.isEofPlusOne()
+                            && startAnchor.segIdx() == argInvSeg
+                            && argAttempt.endPos() >= segStarts[argInvSeg]
+                            && argAttempt.endPos() < PosAnchor.segEnd(argInvSeg, varStarts, inputLength)) {
+                        char afterChar = expandedText.charAt(argAttempt.endPos());
+                        if (afterChar != ' ') {
+                            skipGuard = true;
+                        } else if (!earlier.isRedirect() && earlier.nextRule() == null) {
+                            skipGuard = true;
+                        } else if (!earlier.isRedirect() && nextAttempt != null && !nextAttempt.succeeded()) {
+                            MemoEntry nextFailEntry = memoTable.get(nextAttempt.startPos(), nextAttempt.ruleId());
+                            if (nextFailEntry != null
+                                    && TemplateInvariantFrontier.locateSegment(
+                                            nextFailEntry, varStarts, varEnds, segStarts, inputLength) == argInvSeg) {
+                                skipGuard = true;
+                            }
+                        }
                     }
                 }
                 if (!skipGuard) {

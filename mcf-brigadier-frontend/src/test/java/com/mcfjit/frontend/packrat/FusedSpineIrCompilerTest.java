@@ -17,7 +17,12 @@ import com.mcfjit.frontend.packrat.brigadier.ArgumentGrammarRegistry;
 import com.mcfjit.frontend.packrat.brigadier.CommandTrackedInput;
 import com.mcfjit.frontend.packrat.brigadier.ParsedChainResult;
 import com.mcfjit.frontend.packrat.brigadier.ProjectedCommandGrammar;
+import com.mcfjit.frontend.packrat.core.Atom;
+import com.mcfjit.frontend.packrat.core.Dictionary;
 import com.mcfjit.frontend.packrat.core.IncrementalParseState;
+import com.mcfjit.frontend.packrat.core.NamedRule;
+import com.mcfjit.frontend.packrat.core.Rule;
+import com.mcfjit.frontend.packrat.core.TrackedInput;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.CompiledGuardArtifact;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.CompiledInvokerArtifact;
@@ -25,10 +30,14 @@ import com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.LineSpec;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroInvoker;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroRuntimeHelper;
 import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
+import com.mcfjit.frontend.packrat.fusion.SpineGuardSpec;
 import com.mcfjit.frontend.packrat.fusion.SpineHoleSpec;
 import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor;
 import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor.ExtractedSpine;
 import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
+import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
+import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
+import com.mcfjit.frontend.packrat.jit.FirstCharSpaceAnalyzer;
 import com.mcfjit.frontend.packrat.jit.SpineIr;
 import com.mcfjit.frontend.packrat.jit.SpineIrBuilder;
 import com.mcfjit.frontend.packrat.macro.ExecutionTier;
@@ -355,31 +364,61 @@ class FusedSpineIrCompilerTest {
         verifyBytecode(hybridInvoker.bytecode(), "Mode-1 Zero-Hole Hybrid FusedMacroInvoker");
         assertEquals(0, hybridInvoker.totalHoles());
 
-        // 1d. Mode-2 Anchored: `tp @s $(x) $(y) $(z)` (has EarlierUsableArgGuard + NegativeRuleGuard)
+        // 1d. Mode-1 Zero-Stringify: `tp @s $(x) $(y) $(z)` & `tp @s ~$(dx) ~ ~$(dz)` & `rotate @s $(yaw) $(pitch)`
+        // (via grammar-agnostic TemplateInvariantFrontier + FirstCharRule Mode-1 boundary guards!)
         String tpTpl = "tp @s $(x) $(y) $(z)";
         ExtractedSpine<TestSource> tpEx = extractSampleSpine(
                 engine, tpTpl, Map.of("x", "10", "y", "64", "z", "-5"), src, 0);
         assertNotNull(tpEx);
-        assertFalse(tpEx.guardPlan().supportsZeroStringifyFastPath(),
-                "Expected Mode-2 anchored for tp coords");
-
+        assertTrue(tpEx.guardPlan().supportsZeroStringifyFastPath(),
+                "Expected Mode-1 zero-stringify for `tp @s $(x) $(y) $(z)`");
         LineSpec tpSpec = LineSpec.identity(tpEx.template(), tpEx.guardPlan());
         CompiledGuardArtifact<TestSource> tpGuard =
                 FusedMacroGuardCompiler.compileGuard(tpSpec, fx.unpacker, engine.maxRedirectDepth());
         CompiledInvokerArtifact<TestSource> tpInvoker =
                 FusedMacroGuardCompiler.compileInvoker(tpSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
-        verifyBytecode(tpGuard.bytecode(), "Mode-2 Anchored Coords FusedMacroGuard");
-        verifyBytecode(tpInvoker.bytecode(), "Mode-2 Anchored Coords FusedMacroInvoker");
-        assertFalse(tpGuard.allLinesZeroStringify());
-        assertFalse(tpInvoker.allLinesZeroStringify());
+        verifyBytecode(tpGuard.bytecode(), "Mode-1 Unprefixed Coords FusedMacroGuard");
+        verifyBytecode(tpInvoker.bytecode(), "Mode-1 Unprefixed Coords FusedMacroInvoker");
+        assertTrue(tpGuard.allLinesZeroStringify());
+        assertTrue(tpInvoker.allLinesZeroStringify());
         assertEquals(3, tpInvoker.totalHoles());
 
-        // 1e. Multi-line atomic (mixed Mode-1 + Mode-2 lines!)
-        List<String> fnParams = List.of("op", "val", "x", "y", "z", "v");
+        String tpPreTpl = "tp @s ~$(dx) ~ ~$(dz)";
+        ExtractedSpine<TestSource> tpPreEx = extractSampleSpine(
+                engine, tpPreTpl, Map.of("dx", "5", "dz", "-3"), src, 0);
+        assertNotNull(tpPreEx);
+        assertTrue(tpPreEx.guardPlan().supportsZeroStringifyFastPath(),
+                "Expected Mode-1 zero-stringify for `tp @s ~$(dx) ~ ~$(dz)`");
+        LineSpec tpPreSpec = LineSpec.identity(tpPreEx.template(), tpPreEx.guardPlan());
+        verifyBytecode(
+                FusedMacroGuardCompiler.compileInvoker(tpPreSpec, stubPhase2, fx.unpacker, engine.maxRedirectDepth()).bytecode(),
+                "Mode-1 Prefixed Coords FusedMacroInvoker");
+
+        // 1e. Mode-2 Anchored: `tp $(target) $(x) $(y) $(z)` (dynamic entity target -> EarlierUsableArgGuard + ENTITY_TARGET_TEXT)
+        String tpDynTargetTpl = "tp $(target) $(x) $(y) $(z)";
+        ExtractedSpine<TestSource> tpMode2Ex = extractSampleSpine(
+                engine, tpDynTargetTpl, Map.of("target", "@s", "x", "10", "y", "64", "z", "-5"), src, 0);
+        assertNotNull(tpMode2Ex);
+        assertFalse(tpMode2Ex.guardPlan().supportsZeroStringifyFastPath(),
+                "Expected Mode-2 anchored for dynamic-target tp");
+        LineSpec tpMode2Spec = LineSpec.identity(tpMode2Ex.template(), tpMode2Ex.guardPlan());
+        CompiledGuardArtifact<TestSource> tpMode2Guard =
+                FusedMacroGuardCompiler.compileGuard(tpMode2Spec, fx.unpacker, engine.maxRedirectDepth());
+        CompiledInvokerArtifact<TestSource> tpMode2Invoker =
+                FusedMacroGuardCompiler.compileInvoker(tpMode2Spec, stubPhase2, fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(tpMode2Guard.bytecode(), "Mode-2 Anchored Dynamic-Target Coords FusedMacroGuard");
+        verifyBytecode(tpMode2Invoker.bytecode(), "Mode-2 Anchored Dynamic-Target Coords FusedMacroInvoker");
+        assertFalse(tpMode2Guard.allLinesZeroStringify());
+        assertFalse(tpMode2Invoker.allLinesZeroStringify());
+        assertEquals(4, tpMode2Invoker.totalHoles());
+
+        // 1f. Multi-line atomic (mixed Mode-1 + Mode-2 lines!)
+        List<String> fnParams = List.of("op", "val", "target", "x", "y", "z", "v");
         ExtractedSpine<TestSource> l0 = extractSampleSpine(
                 engine, sbTpl, Map.of("op", "add", "val", "10"), src, 0);
         ExtractedSpine<TestSource> l1 = extractSampleSpine(
-                engine, tpTpl, Map.of("x", "10", "y", "64", "z", "-5"), src, l0.guardPlan().holes().size());
+                engine, tpDynTargetTpl, Map.of("target", "@s", "x", "10", "y", "64", "z", "-5"),
+                src, l0.guardPlan().holes().size());
         ExtractedSpine<TestSource> l2 = extractSampleSpine(
                 engine, snbtTpl, Map.of("v", "42"), src,
                 l0.guardPlan().holes().size() + l1.guardPlan().holes().size());
@@ -396,8 +435,9 @@ class FusedSpineIrCompilerTest {
         verifyBytecode(multiInvoker.bytecode(), "Multi-Line Mixed Mode-1+Mode-2 FusedMacroInvoker");
         assertTrue(multiGuard.guard().getClass().isHidden());
         assertTrue(multiInvoker.invoker().getClass().isHidden());
-        assertEquals(5, multiGuard.totalHoles());
-        assertEquals(5, multiInvoker.totalHoles());
+        assertFalse(multiGuard.allLinesZeroStringify());
+        assertEquals(6, multiGuard.totalHoles());
+        assertEquals(6, multiInvoker.totalHoles());
     }
 
     // =========================================================================
@@ -719,10 +759,12 @@ class FusedSpineIrCompilerTest {
                 fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), customUnpacker);
         TestSource src = new TestSource("runner", new ArrayList<>());
 
-        // 4a. Prefixed coords `tp @s ~$(dx) ~ ~$(dz)` -> native IR ENTITY_TELEPORT + exact hole extraction
+        // 4a. Prefixed coords `tp @s ~$(dx) ~ ~$(dz)` -> Mode-1 native IR ENTITY_TELEPORT + exact hole extraction
         String prefixedTp = "tp @s ~$(dx) ~ ~$(dz)";
         ExtractedSpine<TestSource> preEx = extractSampleSpine(engine, prefixedTp, Map.of("dx", "5", "dz", "-3"), src, 0);
         assertNotNull(preEx);
+        assertTrue(preEx.guardPlan().supportsZeroStringifyFastPath(),
+                "Expected Mode-1 zero-stringify for prefixed coords `tp @s ~$(dx) ~ ~$(dz)`");
         BrigadierToIrLifter.LiftedSpineIr preLifted = new BrigadierToIrLifter().liftExtractedSpine(
                 new ResourceId("test", "tp_prefixed"), preEx, 1, customUnpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
         assertNotNull(preLifted);
@@ -736,13 +778,14 @@ class FusedSpineIrCompilerTest {
         for (int i = 1; i <= 2; i++) {
             assertTrue(preTier4.evaluateAndLearnFallback(src, new Object[]{i, -i}, Map.of("dx", i, "dz", -i)).succeeded());
         }
+        assertEquals(1, preTier4.stats().compiledZeroStringifyShapes());
         Phase2Capture cap = new Phase2Capture();
         assertTrue(preTier4.tryExecuteFused(src, new Object[]{2.5, ""}, cap, null, null, 0, 0, 0, 0, 0, 0));
         assertArrayEquals(new Object[]{2.5, 0.0}, cap.lastHoles);
         // Double-tilde injection `~~5` -> clean deopt!
         assertFalse(preTier4.tryExecuteFused(src, new Object[]{"~5", "0"}, cap, null, null, 0, 0, 0, 0, 0, 0));
 
-        // 4b. Duplicate variable in Mode-2 anchored template (`tp @s ~$(dx) ~$(dx) ~$(dz)`) - regression test!
+        // 4b. Duplicate variable in both Mode-1 (`tp @s ~$(dx) ~$(dx) ~$(dz)`) AND Mode-2 (`tp $(t) ~$(dx) ~$(dx) ~$(dz)`)!
         String dupTp = "tp @s ~$(dx) ~$(dx) ~$(dz)";
         Tier4FusedMacroLine<TestSource> dupTier4 = new Tier4FusedMacroLine<>(
                 engine, StringTemplateParser.parse(dupTp), List.of("dx", "dz"),
@@ -751,8 +794,22 @@ class FusedSpineIrCompilerTest {
             assertTrue(dupTier4.evaluateAndLearnFallback(
                     src, new Object[]{i, i + 10}, Map.of("dx", i, "dz", i + 10)).succeeded());
         }
+        assertEquals(1, dupTier4.stats().compiledZeroStringifyShapes());
         assertTrue(dupTier4.tryExecuteFused(src, new Object[]{3.0, 99.0}, cap, null, null, 0, 0, 0, 0, 0, 0));
         assertArrayEquals(new Object[]{3.0, 3.0, 99.0}, cap.lastHoles,
+                "Duplicate variable $(dx) MUST NOT corrupt subsequent $(dz) in Mode-1!");
+
+        String dupMode2Tp = "tp $(t) ~$(dx) ~$(dx) ~$(dz)";
+        Tier4FusedMacroLine<TestSource> dupMode2Tier4 = new Tier4FusedMacroLine<>(
+                engine, StringTemplateParser.parse(dupMode2Tp), List.of("t", "dx", "dz"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT, capturingPhase2Compiler(null));
+        for (int i = 1; i <= 2; i++) {
+            assertTrue(dupMode2Tier4.evaluateAndLearnFallback(
+                    src, new Object[]{"@s", i, i + 10}, Map.of("t", "@s", "dx", i, "dz", i + 10)).succeeded());
+        }
+        assertEquals(0, dupMode2Tier4.stats().compiledZeroStringifyShapes());
+        assertTrue(dupMode2Tier4.tryExecuteFused(src, new Object[]{"@s", 3.0, 99.0}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        assertArrayEquals(new Object[]{"@s", 3.0, 3.0, 99.0}, cap.lastHoles,
                 "Duplicate variable $(dx) MUST NOT corrupt subsequent $(dz) in Mode-2 expansion!");
 
         // 4c. Unprefixed coords `tp @s $(x) $(y) $(z)`: guarded relativity flip ("~5" vs "10.5") + polymorphic shapes!
@@ -786,6 +843,8 @@ class FusedSpineIrCompilerTest {
         }
         assertEquals(3, tpTier4.stats().compiledTier4Shapes(),
                 "Expected 3 polymorphic Tier-4 shapes: ABS, REL-X, and LOCAL");
+        assertEquals(3, tpTier4.stats().compiledZeroStringifyShapes(),
+                "Expected ALL 3 polymorphic unprefixed coord shapes to compile to Mode-1 zero-stringify!");
 
         // All 3 shapes now execute directly on Tier 4 with exact values!
         assertTrue(tpTier4.tryExecuteFused(src, new Object[]{"10.5", "64", "-5"}, cap, null, null, 0, 0, 0, 0, 0, 0));
@@ -797,10 +856,12 @@ class FusedSpineIrCompilerTest {
         // Mixing local ^ and world ~ MUST deopt cleanly!
         assertFalse(tpTier4.tryExecuteFused(src, new Object[]{"^1", "~2", "^3"}, cap, null, null, 0, 0, 0, 0, 0, 0));
 
-        // 4d. Rotation `rotate @s $(yaw) $(pitch)`: native IR ENTITY_ROTATE + polymorphic ABS/REL shapes!
+        // 4d. Rotation `rotate @s $(yaw) $(pitch)`: Mode-1 native IR ENTITY_ROTATE + polymorphic ABS/REL shapes!
         String rotTpl = "rotate @s $(yaw) $(pitch)";
         ExtractedSpine<TestSource> rotEx = extractSampleSpine(engine, rotTpl, Map.of("yaw", "90", "pitch", "0"), src, 0);
         assertNotNull(rotEx);
+        assertTrue(rotEx.guardPlan().supportsZeroStringifyFastPath(),
+                "Expected Mode-1 zero-stringify for `rotate @s $(yaw) $(pitch)`");
         BrigadierToIrLifter.LiftedSpineIr rotLifted = new BrigadierToIrLifter().liftExtractedSpine(
                 new ResourceId("test", "rot_abs"), rotEx, 1, customUnpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
         assertNotNull(rotLifted);
@@ -818,6 +879,7 @@ class FusedSpineIrCompilerTest {
             assertTrue(rotTier4.evaluateAndLearnFallback(src, new Object[]{"~15", "~-5"}, Map.of("yaw", "~15", "pitch", "~-5")).succeeded());
         }
         assertEquals(2, rotTier4.stats().compiledTier4Shapes());
+        assertEquals(2, rotTier4.stats().compiledZeroStringifyShapes());
         assertTrue(rotTier4.tryExecuteFused(src, new Object[]{"180", "30.5"}, cap, null, null, 0, 0, 0, 0, 0, 0));
         assertArrayEquals(new Object[]{180.0f, 30.5f}, cap.lastHoles);
         assertTrue(rotTier4.tryExecuteFused(src, new Object[]{"~-10", "~"}, cap, null, null, 0, 0, 0, 0, 0, 0));
@@ -1582,6 +1644,104 @@ class FusedSpineIrCompilerTest {
     }
 
     // =========================================================================
+    // 9b. Grammar-Agnostic FirstCharRule, Frontier Elimination & Boundary Guard Soundness
+    // =========================================================================
+
+    @Test
+    void grammarAgnosticFirstCharAndFrontierGuardSoundness() {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        TestSource src = new TestSource("soundness", new ArrayList<>());
+
+        // 1. Verify FirstCharSpaceAnalyzer derives exact firstChars from Rule.FirstCharRule universally
+        Dictionary<TrackedInput> dict = new Dictionary<>();
+        CoordsPackratGrammar.CoordsRules<TrackedInput> cRules = CoordsPackratGrammar.install(dict);
+        SnbtPackratGrammar.SnbtRules<TrackedInput> sRules = SnbtPackratGrammar.install(dict);
+        assertArrayEquals(new char[]{'^'}, FirstCharSpaceAnalyzer.possibleFirstChars(cRules.caretCoordRule()));
+        assertEquals(FirstCharSpaceAnalyzer.NEVER_CONTAINS_SPACE, FirstCharSpaceAnalyzer.analyze(cRules.caretCoordRule()));
+        assertArrayEquals(new char[]{'"', '\''}, FirstCharSpaceAnalyzer.possibleFirstChars(sRules.quotedStringRule()));
+        assertEquals(FirstCharSpaceAnalyzer.onlyIfFirstCharIn('"', '\''),
+                FirstCharSpaceAnalyzer.analyze(sRules.quotedStringRule()));
+
+        // Brand-new custom Rule.startingWith rule is analyzed automatically with zero grammar registration
+        NamedRule<TrackedInput, String> customAtBang = dict.put(
+                Atom.of("test:custom_at_bang"),
+                Rule.startingWith(new char[]{'!', '@'}, false, st -> {
+                    st.input().skip();
+                    return "ok";
+                })
+        );
+        assertArrayEquals(new char[]{'!', '@'}, FirstCharSpaceAnalyzer.possibleFirstChars(customAtBang));
+        assertEquals(FirstCharSpaceAnalyzer.NEVER_CONTAINS_SPACE, FirstCharSpaceAnalyzer.analyze(customAtBang));
+
+        // 2. Static-@s frontier guard elimination vs dynamic target vs suffix-touching boundary
+        ExtractedSpine<TestSource> staticTp = extractSampleSpine(
+                engine, "tp @s ~$(dx) ~ ~$(dz)", Map.of("dx", "5", "dz", "-3"), src, 0);
+        assertNotNull(staticTp);
+        assertTrue(staticTp.guardPlan().supportsZeroStringifyFastPath());
+        assertTrue(staticTp.guardPlan().guards().stream().noneMatch(SpineGuardSpec.EarlierUsableArgGuard.class::isInstance),
+                "Static `@s ` before ~$(dx) MUST eliminate EarlierUsableArgGuard via TemplateInvariantFrontier");
+
+        ExtractedSpine<TestSource> dynTargetTp = extractSampleSpine(
+                engine, "tp $(target) ~$(dx) ~ ~$(dz)", Map.of("target", "@s", "dx", "5", "dz", "-3"), src, 0);
+        assertNotNull(dynTargetTp);
+        assertFalse(dynTargetTp.guardPlan().supportsZeroStringifyFastPath());
+
+        ExtractedSpine<TestSource> suffixTp = extractSampleSpine(
+                engine, "tp @s$(suf) ~$(dx) ~ ~$(dz)", Map.of("suf", "", "dx", "5", "dz", "-3"), src, 0);
+        assertNotNull(suffixTp);
+        assertFalse(suffixTp.guardPlan().supportsZeroStringifyFastPath(),
+                "Variable $(suf) touching `@s` end boundary MUST NOT eliminate EarlierUsableArgGuard");
+
+        // 3. Direct runtime helper edge cases: NaN/Infinity, empty vars, EOF, adjacent vars (-2)
+        char[] forbidNI = new char[]{'I', 'N'};
+        assertTrue(FusedMacroRuntimeHelper.firstCharNotIn(42, forbidNI, ' ', false, fx.unpacker));
+        assertTrue(FusedMacroRuntimeHelper.firstCharNotIn(3.5, forbidNI, ' ', false, fx.unpacker));
+        assertFalse(FusedMacroRuntimeHelper.firstCharNotIn(Double.NaN, forbidNI, ' ', false, fx.unpacker),
+                "Double.NaN stringifies to 'NaN' starting with 'N' and MUST NOT bypass forbidden {'I','N'}!");
+        assertFalse(FusedMacroRuntimeHelper.firstCharNotIn(Double.POSITIVE_INFINITY, forbidNI, ' ', false, fx.unpacker),
+                "Double.POSITIVE_INFINITY stringifies to 'Infinity' starting with 'I' and MUST NOT bypass forbidden {'I','N'}!");
+        assertFalse(FusedMacroRuntimeHelper.firstCharNotIn(Float.NaN, forbidNI, ' ', false, fx.unpacker));
+
+        // Empty variable boundary semantics
+        char[] forbidCaret = new char[]{'^'};
+        assertTrue(FusedMacroRuntimeHelper.firstCharNotIn("", forbidCaret, ' ', false, fx.unpacker));
+        assertFalse(FusedMacroRuntimeHelper.firstCharNotIn("", forbidCaret, '^', false, fx.unpacker));
+        assertTrue(FusedMacroRuntimeHelper.firstCharNotIn("", forbidCaret, -1, false, fx.unpacker)); // EOF passes
+        assertFalse(FusedMacroRuntimeHelper.firstCharNotIn("", forbidCaret, -2, false, fx.unpacker)); // adjacent var deopts!
+
+        assertTrue(FusedMacroRuntimeHelper.firstCharNotWhitespace(42, '}', fx.unpacker));
+        assertTrue(FusedMacroRuntimeHelper.firstCharNotWhitespace("", '}', fx.unpacker));
+        assertFalse(FusedMacroRuntimeHelper.firstCharNotWhitespace("", ' ', fx.unpacker));
+        assertTrue(FusedMacroRuntimeHelper.firstCharNotWhitespace("", -1, fx.unpacker)); // EOF passes
+        assertFalse(FusedMacroRuntimeHelper.firstCharNotWhitespace("", -2, fx.unpacker)); // adjacent var deopts!
+        assertFalse(FusedMacroRuntimeHelper.firstCharNotWhitespace(" 42", '}', fx.unpacker));
+
+        // 4. End-to-end adjacent variable soundness: `tp @s $(a)$(b) 64 0` and `data merge storage ns:db {hot:$(a)$(b)}`
+        Tier4FusedMacroLine<TestSource> adjTp = new Tier4FusedMacroLine<>(
+                engine, StringTemplateParser.parse("tp @s $(a)$(b) 64 0"), List.of("a", "b"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT, capturingPhase2Compiler(null));
+        for (int i = 0; i < 2; i++) {
+            assertTrue(adjTp.evaluateAndLearnFallback(src, new Object[]{"10", ""}, Map.of("a", "10", "b", "")).succeeded());
+        }
+        Phase2Capture cap = new Phase2Capture();
+        assertTrue(adjTp.tryExecuteFused(src, new Object[]{"15", ""}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        assertArrayEquals(new Object[]{15.0}, cap.lastHoles);
+        // Empty `a` with adjacent `b` MUST deopt cleanly (cannot bypass caret guard via `a="", b="^1"`)!
+        assertFalse(adjTp.tryExecuteFused(src, new Object[]{"", "^1"}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        // Non-empty `b` MUST deopt cleanly (mustBeEmptyVars guard)!
+        assertFalse(adjTp.tryExecuteFused(src, new Object[]{"15", "0"}, cap, null, null, 0, 0, 0, 0, 0, 0));
+
+        // 5. Prefixed rotation `rotate @s ~$(yaw) ~$(pitch)` statically disjoint from sibling literal "facing" -> Mode-1!
+        ExtractedSpine<TestSource> preRotEx = extractSampleSpine(
+                engine, "rotate @s ~$(yaw) ~$(pitch)", Map.of("yaw", "15", "pitch", "-5"), src, 0);
+        assertNotNull(preRotEx);
+        assertTrue(preRotEx.guardPlan().supportsZeroStringifyFastPath(),
+                "Expected Mode-1 zero-stringify for prefixed rotation `rotate @s ~$(yaw) ~$(pitch)`");
+    }
+
+    // =========================================================================
     // 10. Microbenchmark: Vanilla dispatcher.parse vs Tier-3 ASM Spine vs Tier-4 Fused Invoker
     // =========================================================================
 
@@ -1601,14 +1761,14 @@ class FusedSpineIrCompilerTest {
         System.out.println("=== Tier-4 Fused Parse-ASM <-> IR-ASM Microbenchmark (ns/op) ===");
         runBenchScenario(
                 "1. Structural Scoreboard (Mode-1 Zero-Stringify)",
-                fx, engine, src, fastPhase2, sbTpl, List.of("op", "val"),
+                fx, engine, src, fastPhase2, sbTpl, List.of("op", "val"), true,
                 i -> new Object[]{"add", i},
                 i -> Map.of("op", "add", "val", i),
                 i -> "execute as @e[type=armor_stand] run scoreboard players add @s pts " + i
         );
         runBenchScenario(
                 "2. 50-Key Partially-Static SNBT (Mode-1 NBT_NUMBER)",
-                fx, engine, src, fastPhase2, snbtTpl, List.of("v"),
+                fx, engine, src, fastPhase2, snbtTpl, List.of("v"), true,
                 i -> new Object[]{i},
                 i -> Map.of("v", i),
                 new java.util.function.IntFunction<>() {
@@ -1618,15 +1778,15 @@ class FusedSpineIrCompilerTest {
                 }
         );
         runBenchScenario(
-                "3a. Prefixed Coords `tp @s ~$(dx) ~ ~$(dz)` (Mode-2 Anchored)",
-                fx, engine, src, fastPhase2, tpPreTpl, List.of("dx", "dz"),
+                "3a. Prefixed Coords `tp @s ~$(dx) ~ ~$(dz)` (Mode-1)",
+                fx, engine, src, fastPhase2, tpPreTpl, List.of("dx", "dz"), true,
                 i -> new Object[]{i, -i},
                 i -> Map.of("dx", i, "dz", -i),
                 i -> "tp @s ~" + i + " ~ ~" + (-i)
         );
         runBenchScenario(
-                "3b. Unprefixed Coords `tp @s $(x) $(y) $(z)` (Mode-2 Anchored)",
-                fx, engine, src, fastPhase2, tpUnpreTpl, List.of("x", "y", "z"),
+                "3b. Unprefixed Coords `tp @s $(x) $(y) $(z)` (Mode-1)",
+                fx, engine, src, fastPhase2, tpUnpreTpl, List.of("x", "y", "z"), true,
                 i -> new Object[]{i, 64, -i},
                 i -> Map.of("x", i, "y", 64, "z", -i),
                 i -> "tp @s " + i + " 64 " + (-i)
@@ -1641,6 +1801,7 @@ class FusedSpineIrCompilerTest {
             IrPhase2Compiler fastPhase2,
             String templateBody,
             List<String> paramNames,
+            boolean expectMode1,
             java.util.function.IntFunction<Object[]> rawArgsGen,
             java.util.function.IntFunction<Map<String, Object>> mapArgsGen,
             java.util.function.IntFunction<String> expandedGen
@@ -1659,6 +1820,10 @@ class FusedSpineIrCompilerTest {
             assertTrue(tier4Line.evaluateAndLearnFallback(src, rawArgsGen.apply(i), mapArgsGen.apply(i)).succeeded());
         }
         assertTrue(tier4Line.stats().compiledTier4Shapes() >= 1, "Expected Tier-4 promotion for " + label);
+        if (expectMode1) {
+            assertTrue(tier4Line.stats().compiledZeroStringifyShapes() >= 1,
+                    "Expected Mode-1 zero-stringify promotion for " + label);
+        }
 
         // Pre-allocate argument rings so measurement reflects parse/guard/dispatch overhead cleanly
         final int ringSize = 256;

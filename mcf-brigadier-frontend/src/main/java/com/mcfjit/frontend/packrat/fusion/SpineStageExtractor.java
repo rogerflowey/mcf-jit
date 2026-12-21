@@ -289,16 +289,22 @@ public final class SpineStageExtractor {
                 // Sibling literal precedence guard
                 Map<String, ?> litBranches = ba.nodeRule().literalBranches();
                 if (ba.tokenTouchesVar() && !litBranches.isEmpty()) {
-                    int exactVar = findExactVarSlot(ba.startAnchor(), ba.argEndAnchor());
-                    String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
-                    guards.add(new SpineGuardSpec.SiblingLiteralExclusionGuard(
-                            ba.startAnchor(),
-                            litBranches,
-                            exactVar,
-                            exactVarName
-                    ));
-                    if (exactVar < 0) {
-                        zeroStringifySafe = false;
+                    boolean staticallyDisjoint = isSiblingLiteralStaticallyDisjoint(ba.startAnchor(), litBranches);
+                    if (!staticallyDisjoint) {
+                        int exactVar = findExactVarSlot(ba.startAnchor(), ba.argEndAnchor());
+                        if (exactVar < 0) {
+                            exactVar = findSpaceOrEofDelimitedVarStart(ba.startAnchor());
+                        }
+                        String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                        guards.add(new SpineGuardSpec.SiblingLiteralExclusionGuard(
+                                ba.startAnchor(),
+                                litBranches,
+                                exactVar,
+                                exactVarName
+                        ));
+                        if (exactVar < 0) {
+                            zeroStringifySafe = false;
+                        }
                     }
                 }
 
@@ -925,35 +931,33 @@ public final class SpineStageExtractor {
             }
 
             String ruleName = wa.ruleName().name();
-            // `snbt:value` alternative wrapper -> unwrap single active branch
+            // `snbt:value` alternative wrapper -> ALWAYS hoist all guards universally, then unwrap active branch
             if (SnbtPackratGrammar.SNBT_VALUE.name().equals(ruleName)) {
                 if (wa.bindings().size() == 1 && wa.bindings().getFirst() instanceof SingleBinding sb) {
+                    hoistWrappedNodeGuards(wa);
                     String atomName = sb.atom().name();
                     if (SnbtPackratGrammar.SNBT_NUMBER_OR_BOOL.name().equals(atomName)
-                            && sb.valueNode() instanceof HoleLeaf numHl
-                            && numHl.startAnchor() != null
-                            && numHl.endAnchor() != null
-                            && numHl.maxLookaheadAnchor() != null) {
-                        int exactVar = findExactVarSlot(numHl.startAnchor(), numHl.endAnchor());
-                        if (exactVar >= 0 && isPureSnbtValuePrefixGuardSet(wa)) {
-                            // A strict SNBT numeric/boolean literal NEVER starts with '{', '[', '"', '\''
-                            // so Mode-1 direct unboxing satisfies all 4 earlier-alternative guards soundly!
-                            addEmptyVarsGuard(wa.mustBeEmptyVars());
-                            addEmptyVarsGuard(numHl.mustBeEmptyVars());
-                            SpineHoleSpec hole = addHole(
-                                    SpineHoleSpec.HoleKind.NBT_NUMBER,
-                                    numHl,
-                                    exactVar,
-                                    templateVars.get(exactVar),
-                                    '\0',
-                                    0L, 0L, 0.0, 0.0,
-                                    false, false, false, false,
-                                    numHl.startAnchor(), numHl.endAnchor()
-                            );
-                            return new NbtValueExpr.MacroParam(hole.syntheticParamName());
+                            && sb.valueNode() instanceof HoleLeaf numHl) {
+                        if (numHl.startAnchor() == null
+                                || numHl.endAnchor() == null
+                                || numHl.maxLookaheadAnchor() == null) {
+                            return null;
                         }
+                        addEmptyVarsGuard(numHl.mustBeEmptyVars());
+                        int exactVar = findExactVarSlot(numHl.startAnchor(), numHl.endAnchor());
+                        String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                        SpineHoleSpec hole = addHole(
+                                SpineHoleSpec.HoleKind.NBT_NUMBER,
+                                numHl,
+                                exactVar,
+                                exactVarName,
+                                '\0',
+                                0L, 0L, 0.0, 0.0,
+                                false, false, false, false,
+                                numHl.startAnchor(), numHl.endAnchor()
+                        );
+                        return new NbtValueExpr.MacroParam(hole.syntheticParamName());
                     }
-                    hoistWrappedNodeGuards(wa);
                     if (SnbtPackratGrammar.SNBT_COMPOUND.name().equals(atomName)
                             || SnbtPackratGrammar.SNBT_LIST.name().equals(atomName)
                             || SnbtPackratGrammar.SNBT_NUMBER_OR_BOOL.name().equals(atomName)) {
@@ -1018,7 +1022,7 @@ public final class SpineStageExtractor {
 
             // `snbt:list` -> decompose FixedListBinding into NbtValueExpr.MacroTemplateList!
             if (SnbtPackratGrammar.SNBT_LIST.name().equals(ruleName)) {
-                int holesBefore = holes.size();
+                hoistWrappedNodeGuards(wa);
                 List<NbtValueExpr> elements = new ArrayList<>();
                 for (ScopeBinding b : wa.bindings()) {
                     if (b instanceof MarkerBinding mb && mb.constantValue() instanceof List<?> rawElems) {
@@ -1045,7 +1049,6 @@ public final class SpineStageExtractor {
                         return null;
                     }
                 }
-                hoistWrappedNodeGuardsSkippingSubsumedNotWhitespace(wa, holesBefore);
                 return new NbtValueExpr.MacroTemplateList(elements);
             }
 
@@ -1076,88 +1079,142 @@ public final class SpineStageExtractor {
             if (frozenKey == null || valueNode == null) {
                 return null;
             }
-            int holesBefore = holes.size();
+            hoistWrappedNodeGuards(entryWa);
             NbtValueExpr valExpr = decomposePartialSnbt(valueNode);
             if (valExpr == null) {
                 return null;
             }
-            hoistWrappedNodeGuardsSkippingSubsumedNotWhitespace(entryWa, holesBefore);
             return Map.entry(frozenKey, valExpr);
         }
 
-        // ---- Guard & Anchor Utilities ----
+        // ---- Guard & Anchor Utilities (100% Grammar-Agnostic) ----
 
-        private boolean isPureSnbtValuePrefixGuardSet(WrappedActionNode wa) {
-            if (!wa.staticGuards().isEmpty()) {
-                return false;
+        private void hoistWrappedNodeGuards(WrappedActionNode wa) {
+            addEmptyVarsGuard(wa.mustBeEmptyVars());
+            for (NegativeRuleGuard ng : wa.preGuards()) {
+                char[] firstChars = FirstCharSpaceAnalyzer.possibleFirstChars(ng.rule());
+                PosAnchor anchor = ng.startAnchor();
+                if (firstChars != null && anchor != null && !anchor.isEofPlusOne()) {
+                    int sIdx = anchor.segIdx();
+                    int locOff = anchor.localOffset();
+                    String seg = templateSegments.get(sIdx);
+                    if (locOff < seg.length()) {
+                        if (!containsChar(firstChars, seg.charAt(locOff))) {
+                            // Statically impossible for `ng.rule()` to match at this static char.
+                            continue;
+                        }
+                    } else if (locOff == seg.length() && sIdx < templateVars.size()) {
+                        // Variable boundary with finite non-nullable first-char set -> Mode-1 eligible!
+                        guards.add(new SpineGuardSpec.NegativeRuleGuardEntry(
+                                ng, sIdx, firstChars, computeEmptyNextChar(sIdx)));
+                        continue;
+                    }
+                }
+                guards.add(new SpineGuardSpec.NegativeRuleGuardEntry(ng, -1, null, -2));
+                zeroStringifySafe = false;
+            }
+            for (StaticSliceGuard sg : wa.staticGuards()) {
+                PosAnchor anchor = sg.startAnchor();
+                if (sg.requireNotWhitespace() && anchor != null && !anchor.isEofPlusOne()) {
+                    int sIdx = anchor.segIdx();
+                    int locOff = anchor.localOffset();
+                    String seg = templateSegments.get(sIdx);
+                    if (locOff < seg.length()) {
+                        if (!Character.isWhitespace(seg.charAt(locOff))) {
+                            // Statically non-whitespace char inside static template segment.
+                            continue;
+                        }
+                    } else if (locOff == seg.length() && sIdx < templateVars.size()) {
+                        // Variable boundary non-whitespace guard -> Mode-1 eligible!
+                        guards.add(new SpineGuardSpec.StaticSliceGuardEntry(
+                                sg, sIdx, computeEmptyNextChar(sIdx)));
+                        continue;
+                    }
+                }
+                guards.add(new SpineGuardSpec.StaticSliceGuardEntry(sg, -1, -2));
+                zeroStringifySafe = false;
             }
             for (SpineNode ign : wa.ignoredChildren()) {
                 if (!(ign instanceof FrozenConst)) {
-                    return false;
+                    guards.add(new SpineGuardSpec.DynamicIgnoredNodeGuard(ign));
+                    zeroStringifySafe = false;
                 }
             }
-            for (NegativeRuleGuard ng : wa.preGuards()) {
-                String rn = ng.rule().name().name();
-                if (!SnbtPackratGrammar.SNBT_COMPOUND.name().equals(rn)
-                        && !SnbtPackratGrammar.SNBT_TYPED_ARRAY.name().equals(rn)
-                        && !SnbtPackratGrammar.SNBT_LIST.name().equals(rn)
-                        && !SnbtPackratGrammar.SNBT_QUOTED_STRING.name().equals(rn)) {
+        }
+
+        /**
+         * Determines what character sits at the start of variable slot {@code varIdx} if that
+         * variable expands to {@code ""}:
+         * <ul>
+         *   <li>{@code >= 0}: concrete compile-time char {@code seg[varIdx + 1].charAt(0)}</li>
+         *   <li>{@code -1}: EOF (trailing segment is empty and {@code varIdx} is the last variable)</li>
+         *   <li>{@code -2}: adjacent variable {@code $(varIdx+1)} follows immediately (fail-closed deopt on empty)</li>
+         * </ul>
+         */
+        private int computeEmptyNextChar(int varIdx) {
+            String nextSeg = templateSegments.get(varIdx + 1);
+            if (!nextSeg.isEmpty()) {
+                return nextSeg.charAt(0);
+            }
+            return (varIdx == templateVars.size() - 1) ? -1 : -2;
+        }
+
+        private static boolean containsChar(char[] chars, char target) {
+            for (int i = 0; i < chars.length; i++) {
+                if (chars[i] == target) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * Returns {@code true} iff {@code startAnchor} starts inside static text (before any space)
+         * whose static prefix cannot match the beginning of ANY key in {@code litBranches}.
+         */
+        private boolean isSiblingLiteralStaticallyDisjoint(PosAnchor startAnchor, Map<String, ?> litBranches) {
+            if (startAnchor == null || startAnchor.isEofPlusOne()) {
+                return false;
+            }
+            int sIdx = startAnchor.segIdx();
+            int locOff = startAnchor.localOffset();
+            String seg = templateSegments.get(sIdx);
+            if (locOff >= seg.length()) {
+                return false;
+            }
+            if (seg.indexOf(' ', locOff) >= 0) {
+                return false;
+            }
+            String staticPrefix = seg.substring(locOff);
+            for (String litKey : litBranches.keySet()) {
+                if (litKey.startsWith(staticPrefix)) {
                     return false;
                 }
             }
             return true;
         }
 
-        private void hoistWrappedNodeGuards(WrappedActionNode wa) {
-            addEmptyVarsGuard(wa.mustBeEmptyVars());
-            for (NegativeRuleGuard ng : wa.preGuards()) {
-                guards.add(new SpineGuardSpec.NegativeRuleGuardEntry(ng));
-                zeroStringifySafe = false;
+        /**
+         * Returns variable index {@code v} iff {@code startAnchor} sits at the exact start of
+         * {@code $(var_v)} AND {@code seg[v + 1]} starts with {@code ' '} or sits at EOF, meaning
+         * the space-delimited first word at {@code startAnchor} is determined solely by {@code $(var_v)}.
+         */
+        private int findSpaceOrEofDelimitedVarStart(PosAnchor startAnchor) {
+            if (startAnchor == null || startAnchor.isEofPlusOne()) {
+                return -1;
             }
-            for (StaticSliceGuard sg : wa.staticGuards()) {
-                guards.add(new SpineGuardSpec.StaticSliceGuardEntry(sg));
-                zeroStringifySafe = false;
+            int v = startAnchor.segIdx();
+            if (v < 0 || v >= templateVars.size()) {
+                return -1;
             }
-            for (SpineNode ign : wa.ignoredChildren()) {
-                if (!(ign instanceof FrozenConst)) {
-                    guards.add(new SpineGuardSpec.DynamicIgnoredNodeGuard(ign));
-                    zeroStringifySafe = false;
-                }
+            if (startAnchor.localOffset() != templateSegments.get(v).length()) {
+                return -1;
             }
-        }
-
-        private void hoistWrappedNodeGuardsSkippingSubsumedNotWhitespace(WrappedActionNode wa, int holesStartIdx) {
-            addEmptyVarsGuard(wa.mustBeEmptyVars());
-            for (NegativeRuleGuard ng : wa.preGuards()) {
-                guards.add(new SpineGuardSpec.NegativeRuleGuardEntry(ng));
-                zeroStringifySafe = false;
+            String nextSeg = templateSegments.get(v + 1);
+            if (nextSeg.isEmpty()) {
+                return (v == templateVars.size() - 1) ? v : -1;
             }
-            for (StaticSliceGuard sg : wa.staticGuards()) {
-                if (sg.requireNotWhitespace() && isSubsumedByNonWhitespaceHole(sg.startAnchor(), holesStartIdx)) {
-                    continue;
-                }
-                guards.add(new SpineGuardSpec.StaticSliceGuardEntry(sg));
-                zeroStringifySafe = false;
-            }
-            for (SpineNode ign : wa.ignoredChildren()) {
-                if (!(ign instanceof FrozenConst)) {
-                    guards.add(new SpineGuardSpec.DynamicIgnoredNodeGuard(ign));
-                    zeroStringifySafe = false;
-                }
-            }
-        }
-
-        private boolean isSubsumedByNonWhitespaceHole(PosAnchor anchor, int holesStartIdx) {
-            if (anchor == null) {
-                return false;
-            }
-            for (int i = holesStartIdx, n = holes.size(); i < n; i++) {
-                SpineHoleSpec h = holes.get(i);
-                if (h.kind() == SpineHoleSpec.HoleKind.NBT_NUMBER && anchor.equals(h.startAnchor())) {
-                    return true;
-                }
-            }
-            return false;
+            return nextSeg.charAt(0) == ' ' ? v : -1;
         }
 
         private void addEmptyVarsGuard(int[] emptyVars) {

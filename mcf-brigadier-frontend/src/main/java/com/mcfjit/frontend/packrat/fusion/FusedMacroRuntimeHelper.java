@@ -84,10 +84,25 @@ public final class FusedMacroRuntimeHelper {
             Map<String, ?> literalBranches,
             McArgUnpacker unpacker
     ) {
+        return matchesAnySiblingLiteralArg(raw, literalBranches, true, unpacker);
+    }
+
+    public static boolean matchesAnySiblingLiteralArg(
+            Object raw,
+            Map<String, ?> literalBranches,
+            boolean anyLiteralStartsWithDigitOrMinus,
+            McArgUnpacker unpacker
+    ) {
         if (raw == null) {
             return true; // fail closed -> deopt
         }
-        String s = stringify(raw, unpacker);
+        if (!anyLiteralStartsWithDigitOrMinus && isFiniteUnboxedOrTagNumber(raw, unpacker)) {
+            return false;
+        }
+        String s = unwrapString(raw, unpacker);
+        if (s == null) {
+            s = stringify(raw, unpacker);
+        }
         if (s == null) {
             return true;
         }
@@ -101,10 +116,25 @@ public final class FusedMacroRuntimeHelper {
             String singleLiteral,
             McArgUnpacker unpacker
     ) {
+        return matchesSingleSiblingLiteralArg(raw, singleLiteral, true, unpacker);
+    }
+
+    public static boolean matchesSingleSiblingLiteralArg(
+            Object raw,
+            String singleLiteral,
+            boolean literalStartsWithDigitOrMinus,
+            McArgUnpacker unpacker
+    ) {
         if (raw == null) {
             return true;
         }
-        String s = stringify(raw, unpacker);
+        if (!literalStartsWithDigitOrMinus && isFiniteUnboxedOrTagNumber(raw, unpacker)) {
+            return false;
+        }
+        String s = unwrapString(raw, unpacker);
+        if (s == null) {
+            s = stringify(raw, unpacker);
+        }
         if (s == null) {
             return true;
         }
@@ -113,6 +143,96 @@ public final class FusedMacroRuntimeHelper {
             return singleLiteral.equals(s);
         }
         return sp == singleLiteral.length() && s.regionMatches(0, singleLiteral, 0, sp);
+    }
+
+    /**
+     * Mode-1 zero-stringify variable-boundary negative-rule guard: returns {@code true} iff the
+     * character sitting at the start of the variable slot is mathematically guaranteed NOT to belong
+     * to {@code forbidden} (or sits at EOF for a non-nullable rule).
+     *
+     * @param emptyNextChar {@code >= 0} = concrete char from {@code seg[v+1]},
+     *                      {@code -1} = EOF (safe for non-nullable rules),
+     *                      {@code -2} = adjacent variable (fail-closed deopt on empty string).
+     */
+    public static boolean firstCharNotIn(
+            Object raw,
+            char[] forbidden,
+            int emptyNextChar,
+            boolean forbiddenHasDigitOrMinus,
+            McArgUnpacker unpacker
+    ) {
+        if (raw == null) {
+            return false;
+        }
+        if (!forbiddenHasDigitOrMinus && isFiniteUnboxedOrTagNumber(raw, unpacker)) {
+            return true;
+        }
+        String s = unwrapString(raw, unpacker);
+        if (s == null) {
+            s = stringify(raw, unpacker);
+            if (s == null) {
+                return false;
+            }
+        }
+        char c;
+        if (s.isEmpty()) {
+            if (emptyNextChar == -1) {
+                return true; // EOF -> non-nullable rule cannot match
+            }
+            if (emptyNextChar < 0) {
+                return false; // adjacent variable -> fail-closed deopt
+            }
+            c = (char) emptyNextChar;
+        } else {
+            c = s.charAt(0);
+        }
+        if (forbidden.length == 1) {
+            return c != forbidden[0];
+        }
+        for (int i = 0; i < forbidden.length; i++) {
+            if (forbidden[i] == c) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Mode-1 zero-stringify variable-boundary non-whitespace guard: returns {@code true} iff the
+     * character sitting at the start of the variable slot is at EOF or NOT whitespace.
+     *
+     * @param emptyNextChar {@code >= 0} = concrete char from {@code seg[v+1]},
+     *                      {@code -1} = EOF (passes, matching {@link SpineRuntimeHelper#isNotWhitespaceAt}),
+     *                      {@code -2} = adjacent variable (fail-closed deopt on empty string).
+     */
+    public static boolean firstCharNotWhitespace(
+            Object raw,
+            int emptyNextChar,
+            McArgUnpacker unpacker
+    ) {
+        if (raw == null) {
+            return false;
+        }
+        if (raw instanceof Number || (unpacker != null && unpacker.unwrapNumericTag(raw) != null)) {
+            return true;
+        }
+        String s = unwrapString(raw, unpacker);
+        if (s == null) {
+            s = stringify(raw, unpacker);
+            if (s == null) {
+                return false;
+            }
+        }
+        if (s.isEmpty()) {
+            if (emptyNextChar == -1) {
+                return true;
+            }
+            if (emptyNextChar < 0) {
+                return false;
+            }
+            return !Character.isWhitespace((char) emptyNextChar);
+        }
+        return !Character.isWhitespace(s.charAt(0));
     }
 
     // =========================================================================
@@ -674,6 +794,20 @@ public final class FusedMacroRuntimeHelper {
     // =========================================================================
     // 4. Strict Lexical & Numeric Validation Utilities
     // =========================================================================
+
+    private static boolean isFiniteUnboxedOrTagNumber(Object raw, McArgUnpacker unpacker) {
+        Number n = unwrapNumber(raw, unpacker);
+        if (n == null) {
+            return false;
+        }
+        if (n instanceof Double d) {
+            return Double.isFinite(d);
+        }
+        if (n instanceof Float f) {
+            return Float.isFinite(f);
+        }
+        return true;
+    }
 
     private static Number unwrapNumber(Object raw, McArgUnpacker unpacker) {
         if (raw instanceof Number n) return n;

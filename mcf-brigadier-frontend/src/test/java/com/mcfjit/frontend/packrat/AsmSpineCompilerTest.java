@@ -425,7 +425,7 @@ class AsmSpineCompilerTest {
                 b instanceof FixedListBinding flb && flb.frozenTemplateArray().length == 4
                         && flb.dynamicSlotIndices().length == 1));
 
-        // 2e. Simple coords `tp @s $(x) $(y) $(z)` (BrigadierLiteralStep + BrigadierArgStep + EarlierArgGuard + Vec3)
+        // 2e. Simple coords `tp @s $(x) $(y) $(z)` (static `@s ` eliminates EarlierArgGuard via TemplateInvariantFrontier!)
         var coordsArt = compileAndVerifyArtifact(
                 pg.grammar(),
                 "tp @s $(x) $(y) $(z)",
@@ -435,11 +435,24 @@ class AsmSpineCompilerTest {
         );
         assertTrue(containsNode(coordsArt.plan().root(), BrigadierLiteralStep.class::isInstance));
         assertTrue(containsNode(coordsArt.plan().root(), n ->
+                n instanceof BrigadierArgStep ba && ba.earlierUsableGuards().isEmpty()));
+        assertTrue(containsNode(coordsArt.plan().root(), WrappedActionNode.class::isInstance));
+
+        // 2e-dyn. Dynamic-target coords `tp $(target) $(x) $(y) $(z)` (exercises EarlierArgGuard + SpaceMatchCapability!)
+        var dynCoordsArt = compileAndVerifyArtifact(
+                pg.grammar(),
+                "tp $(target) $(x) $(y) $(z)",
+                Map.of("target", "@s", "x", "10", "y", "64", "z", "-5"),
+                inputFn,
+                "Dynamic-target coords tp"
+        );
+        assertTrue(containsNode(dynCoordsArt.plan().root(), BrigadierLiteralStep.class::isInstance));
+        assertTrue(containsNode(dynCoordsArt.plan().root(), n ->
                 n instanceof BrigadierArgStep ba && !ba.earlierUsableGuards().isEmpty()
                         && ba.earlierUsableGuards().stream().anyMatch(g ->
                                 g.spaceCap().equals(FirstCharSpaceAnalyzer.onlyIfFirstCharIn('@'))
                                         && g.onlyNeedsCheckIfReachesEof())));
-        assertTrue(containsNode(coordsArt.plan().root(), WrappedActionNode.class::isInstance));
+        assertTrue(containsNode(dynCoordsArt.plan().root(), WrappedActionNode.class::isInstance));
 
         // 2f. Deep `execute $(cond) run <heavy_suffix>` across all 4 condition shapes!
         String execTpl = "execute $(cond) run data modify storage ns:db Items[{id:\"minecraft:stone\",Count:1b}].tag.arr[0].x set value {a:1,b:2,c:3,d:4}";

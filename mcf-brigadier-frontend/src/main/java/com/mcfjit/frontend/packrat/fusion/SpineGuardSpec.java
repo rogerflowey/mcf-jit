@@ -61,17 +61,53 @@ public final class SpineGuardSpec {
         }
     }
 
-    /** Verifies an anchored static substring or non-whitespace constraint inside a {@code WrappedActionNode}. */
-    public record StaticSliceGuardEntry(SpineIr.StaticSliceGuard guard) implements Guard {
+    /**
+     * Verifies an anchored static substring or non-whitespace constraint inside a {@code WrappedActionNode}.
+     * When {@code directVarIndex >= 0} and {@code guard.requireNotWhitespace()}, Mode-1 checks the
+     * leading character directly on {@code rawMacroArgs[varToSlot[directVarIndex]]} without template expansion
+     * (using {@code emptyNextChar}: {@code >= 0} = concrete char from {@code seg[v+1]}, {@code -1} = EOF,
+     * {@code -2} = adjacent variable → fail-closed deopt on empty string).
+     */
+    public record StaticSliceGuardEntry(
+            SpineIr.StaticSliceGuard guard,
+            int directVarIndex,
+            int emptyNextChar
+    ) implements Guard {
         public StaticSliceGuardEntry {
             Objects.requireNonNull(guard, "guard");
         }
+
+        public boolean supportsDirectNotWhitespaceCheck() {
+            return directVarIndex >= 0 && guard.requireNotWhitespace();
+        }
     }
 
-    /** Verifies an earlier failed PEG alternative rule still fails at its anchor. */
-    public record NegativeRuleGuardEntry(SpineIr.NegativeRuleGuard guard) implements Guard {
+    /**
+     * Verifies an earlier failed PEG alternative rule still fails at its anchor.
+     * When {@code directVarIndex >= 0} and {@code directFirstChars != null} (derived universally from
+     * {@link com.mcfjit.frontend.packrat.jit.FirstCharSpaceAnalyzer#possibleFirstChars}), Mode-1
+     * checks the leading character directly on {@code rawMacroArgs[varToSlot[directVarIndex]]}.
+     */
+    public record NegativeRuleGuardEntry(
+            SpineIr.NegativeRuleGuard guard,
+            int directVarIndex,
+            char[] directFirstChars,
+            int emptyNextChar
+    ) implements Guard {
         public NegativeRuleGuardEntry {
             Objects.requireNonNull(guard, "guard");
+            if (directFirstChars != null) {
+                directFirstChars = directFirstChars.clone();
+            }
+        }
+
+        @Override
+        public char[] directFirstChars() {
+            return directFirstChars == null ? null : directFirstChars.clone();
+        }
+
+        public boolean supportsDirectFirstCharCheck() {
+            return directVarIndex >= 0 && directFirstChars != null && directFirstChars.length > 0;
         }
     }
 

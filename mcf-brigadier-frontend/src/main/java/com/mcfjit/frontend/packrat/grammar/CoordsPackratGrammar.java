@@ -369,7 +369,7 @@ public final class CoordsPackratGrammar {
     }
 
     private static <S extends TrackedInput> Rule<S, SingleCoord> caretCoordRule() {
-        return state -> {
+        return Rule.startingWith(new char[]{'^'}, false, state -> {
             S input = state.input();
             int start = input.cursor();
             if (!input.consumeChar('^')) {
@@ -384,6 +384,6 @@ public final class CoordsPackratGrammar {
                 return null;
             }
             return new SingleCoord(num.value(), false, true, num.hasDecimal());
-        };
+        });
     }
 }

@@ -284,7 +284,7 @@ public final class SnbtPackratGrammar {
      * {@code \f}, {@code \s}, {@code \xHH}, and 4-digit hex unicode escapes).
      */
     private static <S extends TrackedInput> Rule<S, String> snbtQuotedStringRule() {
-        return state -> {
+        return Rule.startingWith(new char[]{'"', '\''}, true, state -> {
             S input = state.input();
             if (!input.canRead()) {
                 return null;
@@ -341,7 +341,7 @@ public final class SnbtPackratGrammar {
             }
             input.setCursor(start);
             return null;
-        };
+        });
     }
 
     private static int readHexEscape(TrackedInput input, int count) {

@@ -25,10 +25,14 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.objectweb.asm.Opcodes.*;
@@ -447,7 +451,22 @@ public final class FusedMacroGuardCompiler {
                 }
             }
 
-            // 2. Emit all hoisted Phase-1 guards directly over rawMacroArgs[] & source
+            // 2. Pre-coalesce Mode-1 negative-rule first-char guards sharing (directVarIndex, emptyNextChar)
+            Map<Long, char[]> mergedNegFirstChars = new LinkedHashMap<>();
+            for (SpineGuardSpec.Guard g : gp.guards()) {
+                if (g instanceof SpineGuardSpec.NegativeRuleGuardEntry nge) {
+                    if (!nge.supportsDirectFirstCharCheck()) {
+                        throw new IllegalStateException("Non-direct NegativeRuleGuardEntry in Mode-1: " + nge);
+                    }
+                    long key = packVarBoundaryKey(nge.directVarIndex(), nge.emptyNextChar());
+                    char[] prev = mergedNegFirstChars.get(key);
+                    char[] next = nge.directFirstChars();
+                    mergedNegFirstChars.put(key, prev == null ? next : unionCharsSorted(prev, next));
+                }
+            }
+            Set<Long> emittedNotWhitespace = new HashSet<>();
+
+            // 3. Emit all hoisted Phase-1 guards directly over rawMacroArgs[] & source
             for (SpineGuardSpec.Guard g : gp.guards()) {
                 if (g instanceof SpineGuardSpec.NodePermissionGuard pg) {
                     mv.visitVarInsn(ALOAD, localSource);
@@ -481,26 +500,61 @@ public final class FusedMacroGuardCompiler {
                             "(" + OBJ_DESC + STRING_DESC + UNPACKER_DESC + ")Z", false);
                     emitJump(mv, IFEQ, deoptLabel);
                 } else if (g instanceof SpineGuardSpec.SiblingLiteralExclusionGuard sleg) {
+                    boolean anyDigitOrMinus = anyLiteralStartsWithDigitOrMinus(sleg.literalBranches().keySet());
                     mv.visitVarInsn(ALOAD, localRawArgs);
                     emitIntConst(mv, varToSlot[sleg.exactVarIndex()]);
                     mv.visitInsn(AALOAD);
                     if (sleg.literalBranches().size() == 1) {
                         String only = sleg.literalBranches().keySet().iterator().next();
                         mv.visitLdcInsn(only);
+                        emitIntConst(mv, anyDigitOrMinus ? 1 : 0);
                         emitLoadUnpacker(mv);
                         mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "matchesSingleSiblingLiteralArg",
-                                "(" + OBJ_DESC + STRING_DESC + UNPACKER_DESC + ")Z", false);
+                                "(" + OBJ_DESC + STRING_DESC + "Z" + UNPACKER_DESC + ")Z", false);
                     } else {
                         emitLoadConst(mv, sleg.literalBranches(), MAP_DESC);
+                        emitIntConst(mv, anyDigitOrMinus ? 1 : 0);
                         emitLoadUnpacker(mv);
                         mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "matchesAnySiblingLiteralArg",
-                                "(" + OBJ_DESC + MAP_DESC + UNPACKER_DESC + ")Z", false);
+                                "(" + OBJ_DESC + MAP_DESC + "Z" + UNPACKER_DESC + ")Z", false);
                     }
                     emitJump(mv, IFNE, deoptLabel);
+                } else if (g instanceof SpineGuardSpec.NegativeRuleGuardEntry nge) {
+                    long key = packVarBoundaryKey(nge.directVarIndex(), nge.emptyNextChar());
+                    char[] merged = mergedNegFirstChars.remove(key);
+                    if (merged != null) {
+                        mv.visitVarInsn(ALOAD, localRawArgs);
+                        emitIntConst(mv, varToSlot[nge.directVarIndex()]);
+                        mv.visitInsn(AALOAD);
+                        emitLoadConst(mv, merged, "[C");
+                        emitIntConst(mv, nge.emptyNextChar());
+                        emitIntConst(mv, containsDigitOrMinus(merged) ? 1 : 0);
+                        emitLoadUnpacker(mv);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "firstCharNotIn",
+                                "(" + OBJ_DESC + "[CIZ" + UNPACKER_DESC + ")Z", false);
+                        emitJump(mv, IFEQ, deoptLabel);
+                    }
+                } else if (g instanceof SpineGuardSpec.StaticSliceGuardEntry sge) {
+                    if (!sge.supportsDirectNotWhitespaceCheck()) {
+                        throw new IllegalStateException("Non-direct StaticSliceGuardEntry in Mode-1: " + sge);
+                    }
+                    long key = packVarBoundaryKey(sge.directVarIndex(), sge.emptyNextChar());
+                    if (emittedNotWhitespace.add(key)) {
+                        mv.visitVarInsn(ALOAD, localRawArgs);
+                        emitIntConst(mv, varToSlot[sge.directVarIndex()]);
+                        mv.visitInsn(AALOAD);
+                        emitIntConst(mv, sge.emptyNextChar());
+                        emitLoadUnpacker(mv);
+                        mv.visitMethodInsn(INVOKESTATIC, HELPER_INTERNAL, "firstCharNotWhitespace",
+                                "(" + OBJ_DESC + "I" + UNPACKER_DESC + ")Z", false);
+                        emitJump(mv, IFEQ, deoptLabel);
+                    }
+                } else {
+                    throw new IllegalStateException("Unsupported guard in Mode-1 zero-stringify emitter: " + g);
                 }
             }
 
-            // 3. Directly unbox every dynamic hole into holeOut[hole.holeIndex()]
+            // 4. Directly unbox every dynamic hole into holeOut[hole.holeIndex()]
             for (SpineHoleSpec hole : gp.holes()) {
                 int callerSlot = varToSlot[hole.exactVarIndex()];
                 mv.visitVarInsn(ALOAD, localRawArgs);
@@ -850,6 +904,46 @@ public final class FusedMacroGuardCompiler {
             } else {
                 mv.visitLdcInsn(v);
             }
+        }
+
+        private static long packVarBoundaryKey(int varIdx, int emptyNextChar) {
+            return (((long) varIdx) << 32) | (emptyNextChar & 0xFFFFFFFFL);
+        }
+
+        private static char[] unionCharsSorted(char[] a, char[] b) {
+            char[] combined = new char[a.length + b.length];
+            System.arraycopy(a, 0, combined, 0, a.length);
+            System.arraycopy(b, 0, combined, a.length, b.length);
+            Arrays.sort(combined);
+            int unique = 0;
+            for (int i = 0; i < combined.length; i++) {
+                if (i == 0 || combined[i] != combined[i - 1]) {
+                    combined[unique++] = combined[i];
+                }
+            }
+            return unique == combined.length ? combined : Arrays.copyOf(combined, unique);
+        }
+
+        private static boolean containsDigitOrMinus(char[] chars) {
+            for (int i = 0; i < chars.length; i++) {
+                char c = chars[i];
+                if (c == '-' || (c >= '0' && c <= '9')) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static boolean anyLiteralStartsWithDigitOrMinus(Set<String> keys) {
+            for (String k : keys) {
+                if (!k.isEmpty()) {
+                    char c = k.charAt(0);
+                    if (c == '-' || (c >= '0' && c <= '9')) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         private static int maxOf(int[] arr) {

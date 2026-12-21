@@ -1,5 +1,6 @@
 package com.mcfjit.frontend.packrat.core;
 
+import java.util.Arrays;
 import java.util.Objects;
 
 /**
@@ -26,6 +27,21 @@ public interface Rule<S, T> {
         return new WrappedTerm<>(Objects.requireNonNull(action, "action"), Objects.requireNonNull(child, "child"));
     }
 
+    /**
+     * Wraps a procedural {@code delegate} rule with a sound-by-construction leading-character
+     * precondition: {@link FirstCharRule#parse} itself rejects any input that does not begin with
+     * one of {@code firstChars} before invoking {@code delegate}. Static analyzers such as
+     * {@code FirstCharSpaceAnalyzer} can therefore read {@code firstChars} and
+     * {@code mayContainSpace} universally without hardcoding rule names.
+     */
+    static <S extends TrackedInput, T> Rule<S, T> startingWith(
+            char[] firstChars,
+            boolean mayContainSpace,
+            Rule<S, T> delegate
+    ) {
+        return new FirstCharRule<>(firstChars, mayContainSpace, Objects.requireNonNull(delegate, "delegate"));
+    }
+
     @FunctionalInterface
     interface RuleAction<S, T> {
         T run(ParseState<S> state);
@@ -48,6 +64,62 @@ public interface Rule<S, T> {
         @Override
         default T run(ParseState<S> state) {
             throw new UnsupportedOperationException("SliceRuleAction must be invoked with raw slice");
+        }
+    }
+
+    record FirstCharRule<S extends TrackedInput, T>(
+            char[] firstChars,
+            boolean mayContainSpace,
+            Rule<S, T> delegate
+    ) implements Rule<S, T> {
+        public FirstCharRule {
+            Objects.requireNonNull(firstChars, "firstChars");
+            Objects.requireNonNull(delegate, "delegate");
+            if (firstChars.length == 0) {
+                throw new IllegalArgumentException("firstChars must not be empty");
+            }
+            firstChars = firstChars.clone();
+        }
+
+        @Override
+        public char[] firstChars() {
+            return firstChars.clone();
+        }
+
+        @Override
+        public T parse(ParseState<S> state) {
+            S input = state.input();
+            if (!input.canRead()) {
+                return null;
+            }
+            char c = input.peek();
+            boolean ok = false;
+            for (int i = 0; i < firstChars.length; i++) {
+                if (firstChars[i] == c) {
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok) {
+                return null;
+            }
+            return delegate.parse(state);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return this == o || (o instanceof FirstCharRule<?, ?> other
+                    && mayContainSpace == other.mayContainSpace
+                    && Arrays.equals(firstChars, other.firstChars)
+                    && delegate.equals(other.delegate));
+        }
+
+        @Override
+        public int hashCode() {
+            int h = Arrays.hashCode(firstChars);
+            h = 31 * h + Boolean.hashCode(mayContainSpace);
+            h = 31 * h + delegate.hashCode();
+            return h;
         }
     }
 
