@@ -278,6 +278,22 @@ public interface McArgUnpacker {
     }
 
     /**
+     * Returns {@code true} if an {@link ArgSpanKind#ENTITY_SELECTOR} argument type restricts targets
+     * to a single entity/player (e.g. {@code EntityArgument.entity()} / {@code EntityArgument.player()}).
+     */
+    default boolean isSingleEntityArgumentType(ArgumentType<?> type) {
+        return false;
+    }
+
+    /**
+     * Returns {@code true} if an {@link ArgSpanKind#ENTITY_SELECTOR} argument type restricts targets
+     * to players only (e.g. {@code EntityArgument.player()} / {@code EntityArgument.players()}).
+     */
+    default boolean isPlayersOnlyEntityArgumentType(ArgumentType<?> type) {
+        return false;
+    }
+
+    /**
      * Returns a defensive copy of any Vanilla {@code Tag} (for general {@code NbtTagArgument} direct binding),
      * defaulting to {@link #copyCompoundTag(Object)}.
      */

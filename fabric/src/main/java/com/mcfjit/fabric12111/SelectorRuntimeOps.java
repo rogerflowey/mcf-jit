@@ -1,7 +1,12 @@
 package com.mcfjit.fabric12111;
 
+import com.mcfjit.frontend.McArgUnpacker;
+import com.mcfjit.ir.model.DoubleRange;
+import com.mcfjit.ir.model.DynamicSelectorSpec;
 import com.mcfjit.ir.model.EntityRef;
 import com.mcfjit.ir.model.EntityRelation;
+import com.mcfjit.ir.model.NbtValue;
+import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.model.ScoreRange;
 import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.turbo.TurboConfig;
@@ -10,6 +15,7 @@ import com.mcfjit.turbo.api.EntityIndexAccess;
 import com.mcfjit.turbo.api.EntityIndexRegistry;
 import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
 import com.mojang.brigadier.StringReader;
+import net.minecraft.advancements.criterion.MinMaxBounds;
 import net.minecraft.commands.CommandResultCallback;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.selector.EntitySelector;
@@ -752,6 +758,11 @@ public final class SelectorRuntimeOps {
         } catch (Exception e) {
             return null;
         }
+        return compileFastNbtFilterFromCompound(cmp, negated);
+    }
+
+    private static FastNbtFilter compileFastNbtFilterFromCompound(CompoundTag cmp, boolean negated) {
+        if (cmp == null) return null;
         if (cmp.isEmpty()) return new FastNbtFilter(negated, e -> true);
 
         List<Predicate<Entity>> checks = new ArrayList<>(cmp.size());
@@ -3002,8 +3013,8 @@ public final class SelectorRuntimeOps {
             case EntityRef.Self ignored -> exec;
             case EntityRef.EntityLocal ignored -> exec;
             case EntityRef.SingleSelector ss -> selectSingleEntity(level, exec, x, y, z, ss.selector());
-            case EntityRef.MacroEntity me -> resolveMacroSingleEntity(
-                    level, exec, x, y, z, resolveMacroEntityTarget(me, macroArgs, paramNames));
+            case EntityRef.MacroEntity me -> resolveMacroSingleEntityObj(
+                    level, exec, x, y, z, resolveMacroEntityArgRaw(me, macroArgs, paramNames));
         };
     }
 
@@ -3018,10 +3029,44 @@ public final class SelectorRuntimeOps {
             return selectEntitiesTyped(level, exec, x, y, z, ss.selector(), true);
         }
         if (ref instanceof EntityRef.MacroEntity me) {
-            return resolveMacroEntities(level, exec, x, y, z, resolveMacroEntityTarget(me, macroArgs, paramNames));
+            return resolveMacroEntitiesObj(level, exec, x, y, z, resolveMacroEntityArgRaw(me, macroArgs, paramNames));
         }
         Entity e = resolveEntityRef(ref, level, exec, x, y, z, macroArgs, paramNames);
         return e == null ? List.of() : List.of(e);
+    }
+
+    private static Object resolveMacroEntityArgRaw(
+            EntityRef.MacroEntity me, Object[] macroArgs, List<String> paramNames
+    ) {
+        int idx = paramNames != null ? paramNames.indexOf(me.paramName()) : -1;
+        if (macroArgs == null || idx < 0 || idx >= macroArgs.length) {
+            return null;
+        }
+        return macroArgs[idx];
+    }
+
+    private static Entity resolveMacroSingleEntityObj(
+            ServerLevel level, Entity exec, double x, double y, double z, Object rawArg
+    ) {
+        if (rawArg == null) return null;
+        if (rawArg instanceof Entity || rawArg instanceof EntitySelector
+                || rawArg instanceof DynamicSelectorSpec || rawArg instanceof SelectorPlan
+                || rawArg instanceof EntityRef) {
+            return resolveSingleEntityDyn(level, exec, x, y, z, rawArg);
+        }
+        return resolveMacroSingleEntity(level, exec, x, y, z, NbtRuntimeOps.stringifyMacroArg(rawArg));
+    }
+
+    private static List<Entity> resolveMacroEntitiesObj(
+            ServerLevel level, Entity exec, double x, double y, double z, Object rawArg
+    ) {
+        if (rawArg == null) return List.of();
+        if (rawArg instanceof Entity || rawArg instanceof EntitySelector
+                || rawArg instanceof DynamicSelectorSpec || rawArg instanceof SelectorPlan
+                || rawArg instanceof EntityRef) {
+            return selectEntitiesDynTyped(level, exec, x, y, z, rawArg, true);
+        }
+        return resolveMacroEntities(level, exec, x, y, z, NbtRuntimeOps.stringifyMacroArg(rawArg));
     }
 
     private static String resolveMacroEntityTarget(
@@ -3193,5 +3238,471 @@ public final class SelectorRuntimeOps {
                 yield l == null ? List.of() : List.of(l);
             }
         };
+    }
+
+    // === PHASE 4 DOMAIN 3: DYNAMIC SELECTOR SSA MICRO-OPS & ENTITYINDEX BUCKETS ===
+
+    /**
+     * Pure persistent clause builder backing {@link com.mcfjit.ir.model.OpRegistry#SELECTOR_WITH_CLAUSE}.
+     * Chains dynamic clauses onto a link-time compiled {@link CompiledSelector}, {@link SelectorPlan},
+     * or prior {@link DynamicSelectorSpec} with zero {@code Object[]} allocation.
+     */
+    public static Object selectorWithClause(Object baseObj, int clauseKind, Object value, boolean negated) {
+        return DynamicSelectorSpec.withClause(baseObj, clauseKind, value, negated);
+    }
+
+    /**
+     * Evaluates a dynamic selector ({@link DynamicSelectorSpec}, {@link EntitySelector}, {@link SelectorPlan},
+     * {@link EntityRef}, {@link Entity}, or {@code String}) directly through {@link EntityIndexAccess}
+     * dynamic bucket intersection and spatial AABB pruning.
+     */
+    public static Object selectEntitiesDyn(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object selectorSpecObj,
+            boolean snapshot
+    ) {
+        return selectEntitiesDynTyped(level, exec, x, y, z, selectorSpecObj, snapshot);
+    }
+
+    static List<Entity> selectEntitiesDynTyped(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object selectorSpecObj,
+            boolean snapshot
+    ) {
+        if (level == null || selectorSpecObj == null) return List.of();
+        if (selectorSpecObj instanceof Entity e) {
+            return e.isRemoved() ? List.of() : List.of(e);
+        }
+        if (selectorSpecObj instanceof EntityRef || selectorSpecObj instanceof LinkedSingleSelectorRef) {
+            return resolveEntitiesObj(selectorSpecObj, level, exec, x, y, z, null, List.of());
+        }
+        CompiledSelector cs = resolveDynamicCompiledSelector(level, selectorSpecObj);
+        if (cs == null) return List.of();
+        return selectEntitiesCompiled(level, exec, x, y, z, cs, snapshot);
+    }
+
+    /**
+     * O(1) short-circuiting existence check via {@link EntityIndexAccess} dynamic bucket intersection
+     * (used by {@code execute if/unless entity @e[tag=$(t), distance=..$(r)]}).
+     */
+    public static boolean hasAnyEntityDyn(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object selectorSpecObj
+    ) {
+        if (level == null || selectorSpecObj == null) return false;
+        if (selectorSpecObj instanceof Entity e) {
+            return !e.isRemoved();
+        }
+        if (selectorSpecObj instanceof EntityRef.Self || selectorSpecObj instanceof EntityRef.EntityLocal) {
+            return exec != null && !exec.isRemoved();
+        }
+        if (selectorSpecObj instanceof LinkedSingleSelectorRef linked) {
+            return hasAnyEntity(level, exec, x, y, z, linked.compiled());
+        }
+        if (selectorSpecObj instanceof EntityRef.SingleSelector ss) {
+            return hasAnyEntity(level, exec, x, y, z, ss.selector());
+        }
+        CompiledSelector cs = resolveDynamicCompiledSelector(level, selectorSpecObj);
+        if (cs == null) return false;
+        return hasAnyEntity(level, exec, x, y, z, cs);
+    }
+
+    /**
+     * Indexed match count via {@link EntityIndexAccess} dynamic bucket intersection
+     * (used when {@code execute store result ... if entity <dynSel>} observes the exact count).
+     */
+    public static int countEntitiesDyn(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object selectorSpecObj
+    ) {
+        if (level == null || selectorSpecObj == null) return 0;
+        if (selectorSpecObj instanceof Entity e) {
+            return e.isRemoved() ? 0 : 1;
+        }
+        if (selectorSpecObj instanceof EntityRef.Self || selectorSpecObj instanceof EntityRef.EntityLocal) {
+            return (exec != null && !exec.isRemoved()) ? 1 : 0;
+        }
+        if (selectorSpecObj instanceof LinkedSingleSelectorRef linked) {
+            return countEntities(level, exec, x, y, z, linked.compiled());
+        }
+        if (selectorSpecObj instanceof EntityRef.SingleSelector ss) {
+            return countEntities(level, exec, x, y, z, ss.selector());
+        }
+        CompiledSelector cs = resolveDynamicCompiledSelector(level, selectorSpecObj);
+        if (cs == null) return 0;
+        return countEntities(level, exec, x, y, z, cs);
+    }
+
+    /**
+     * Resolves a single {@link Entity} from any dynamic selector / target representation with exact
+     * Vanilla single-entity semantics (returns {@code null} on 0 or &gt;1 matches).
+     */
+    static Entity resolveSingleEntityDyn(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object targetObj
+    ) {
+        if (level == null || targetObj == null) return null;
+        if (targetObj instanceof Entity e) {
+            return e.isRemoved() ? null : e;
+        }
+        if (targetObj instanceof EntityRef.Self || targetObj instanceof EntityRef.EntityLocal) {
+            return exec;
+        }
+        if (targetObj instanceof LinkedSingleSelectorRef linked) {
+            return selectSingleFromCompiledStrict(level, exec, x, y, z, linked.compiled());
+        }
+        if (targetObj instanceof EntityRef.SingleSelector ss) {
+            return selectSingleFromCompiledStrict(level, exec, x, y, z, compileSelector(level, ss.selector()));
+        }
+        if (targetObj instanceof EntityRef ref) {
+            return resolveEntityRef(ref, level, exec, x, y, z, null, List.of());
+        }
+        CompiledSelector cs = resolveDynamicCompiledSelector(level, targetObj);
+        if (cs == null) return null;
+        return selectSingleFromCompiledStrict(level, exec, x, y, z, cs);
+    }
+
+    private static Entity selectSingleFromCompiledStrict(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            CompiledSelector cs
+    ) {
+        if (cs.effectiveLimit == 1
+                || cs.plan.base() == SelectorPlan.SelectorBase.SELF
+                || cs.plan.base() == SelectorPlan.SelectorBase.NAMED_ENTITY) {
+            return selectSingleEntityCompiled(level, exec, x, y, z, cs);
+        }
+        List<Entity> found = selectEntitiesCompiled(level, exec, x, y, z, cs, false);
+        return found.size() == 1 ? found.get(0) : null;
+    }
+
+    private static CompiledSelector resolveDynamicCompiledSelector(ServerLevel level, Object specObj) {
+        if (specObj instanceof CompiledSelector cs) return cs;
+        if (specObj instanceof SelectorPlan plan) return compileSelector(level, plan);
+        if (specObj instanceof DynamicSelectorSpec spec) return compileDynamicSpec(level, spec);
+        if (specObj instanceof EntitySelector es) {
+            if (es instanceof RawSelectorAccess rsa) {
+                String raw = rsa.mcfjit$getRawSelector();
+                if (raw != null && !raw.isEmpty()) {
+                    try {
+                        return compileSelector(level, SelectorPlan.parse(raw));
+                    } catch (RuntimeException ignored) {
+                    }
+                }
+            }
+            return wrapVanillaSelector(es, "@e");
+        }
+        if (specObj instanceof String s) {
+            if (s.isEmpty()) return null;
+            if ("@s".equals(s)) return compileSelector(level, SelectorPlan.SELF);
+            for (int i = 0, n = s.length(); i < n; i++) {
+                char c = s.charAt(i);
+                if (c == '\n' || c == '\r' || c == '\0') return null;
+            }
+            if (s.startsWith("@")) {
+                try {
+                    StringReader reader = new StringReader(s);
+                    EntitySelector es = new EntitySelectorParser(reader, true).parse();
+                    if (reader.canRead()) return null;
+                    try {
+                        SelectorPlan plan = SelectorPlan.parse(s);
+                        return buildCompiledSelector(ServerRuntimeCaches.forLevel(level), plan);
+                    } catch (RuntimeException ignored) {
+                        return wrapVanillaSelector(es, s);
+                    }
+                } catch (Exception ignored) {
+                    return null;
+                }
+            }
+            try {
+                return buildCompiledSelector(ServerRuntimeCaches.forLevel(level), SelectorPlan.parse(s));
+            } catch (RuntimeException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static CompiledSelector wrapVanillaSelector(EntitySelector es, String rawText) {
+        SelectorPlan fallbackPlan;
+        try {
+            fallbackPlan = SelectorPlan.parse(rawText);
+        } catch (RuntimeException ignored) {
+            fallbackPlan = SelectorPlan.parse("@e");
+        }
+        return new CompiledSelector(fallbackPlan, false, es.isWorldLimited(), null, List.of(),
+                List.of(), List.of(), false, false,
+                false, null, List.of(),
+                false, 0xF,
+                false, null, false, List.of(),
+                false, 0f, 0f, false, 0f, 0f,
+                false, 0, false, 0, false, 0,
+                false, 0, 0, 0, 0, 0, 0,
+                List.of(), List.of(), es);
+    }
+
+    /**
+     * Overlays dynamic clauses directly onto a pre-compiled static base {@link CompiledSelector}
+     * without formatting/re-parsing selector text so dynamic {@code tag=$(t)}, {@code type=$(type)},
+     * and {@code distance=..$(r)} execute directly on {@link EntityIndexAccess} dynamic buckets
+     * and spatial AABB pruning.
+     */
+    static CompiledSelector compileDynamicSpec(ServerLevel level, DynamicSelectorSpec spec) {
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forLevel(level);
+        CompiledSelector baseCs;
+        if (spec.rawBase() instanceof CompiledSelector cs) {
+            baseCs = cs;
+        } else if (spec.basePlan() != null) {
+            baseCs = compileSelector(caches, spec.basePlan());
+        } else if (spec.rawBase() instanceof SelectorPlan sp) {
+            baseCs = compileSelector(caches, sp);
+        } else if (spec.rawBase() != null) {
+            baseCs = resolveDynamicCompiledSelector(level, spec.rawBase());
+        } else {
+            baseCs = compileSelector(caches, SelectorPlan.parse("@e"));
+        }
+        if (baseCs == null) return null;
+        if (!spec.hasClauses()) return baseCs;
+
+        if (!baseCs.fastPath) {
+            return compileDynamicSpecVanillaFallback(caches, baseCs, spec);
+        }
+
+        SelectorPlan basePlan = baseCs.plan;
+        EntityType<?> positiveType = baseCs.positiveType;
+        boolean hasPositiveType = positiveType != null;
+        List<EntityType<?>> excludedTypes = baseCs.excludedTypes;
+        List<TagKey<EntityType<?>>> positiveTypeTags = baseCs.positiveTypeTags;
+        List<TagKey<EntityType<?>>> excludedTypeTags = baseCs.excludedTypeTags;
+        Set<String> reqTags = null;
+        Set<String> excTags = null;
+        boolean requireNoTags = baseCs.requireNoTags;
+        boolean requireAnyTag = baseCs.requireAnyTag;
+        boolean hasPositiveName = baseCs.hasPositiveName;
+        String positiveName = baseCs.positiveName;
+        List<String> excludedNames = baseCs.excludedNames;
+        Double minDist = basePlan.minDistance();
+        Double maxDist = basePlan.maxDistance();
+        boolean hasDist = (minDist != null || maxDist != null);
+        Integer limit = basePlan.limit();
+        Map<String, ScoreRange> scores = null;
+        List<FastNbtFilter> nbtFilters = baseCs.nbtFilters;
+        int extraFlags = basePlan.extraFilterFlags();
+        boolean worldLimited = baseCs.worldLimited;
+        String entityTypeName = basePlan.entityType();
+        boolean entityTypeNegated = basePlan.entityTypeNegated();
+
+        List<DynamicSelectorSpec.Clause> clauses = spec.clauses();
+        for (int i = 0; i < clauses.size(); i++) {
+            DynamicSelectorSpec.Clause c = clauses.get(i);
+            switch (c.kind()) {
+                case DynamicSelectorSpec.CLAUSE_TAG -> {
+                    if (c.value() == null) return null;
+                    String tag = String.valueOf(c.value());
+                    if (tag.isEmpty()) {
+                        if (c.negated()) requireAnyTag = true;
+                        else requireNoTags = true;
+                        extraFlags |= SelectorPlan.FILTER_ANY_TAG;
+                    } else if (c.negated()) {
+                        if (excTags == null) excTags = new LinkedHashSet<>(basePlan.excludedTags());
+                        excTags.add(tag);
+                    } else {
+                        if (reqTags == null) reqTags = new LinkedHashSet<>(basePlan.requiredTags());
+                        reqTags.add(tag);
+                    }
+                }
+                case DynamicSelectorSpec.CLAUSE_DISTANCE_RANGE -> {
+                    if (hasDist) return null;
+                    Double lo;
+                    Double hi;
+                    if (c.value() instanceof DoubleRange dr) {
+                        lo = dr.min();
+                        hi = dr.max();
+                    } else if (c.value() instanceof MinMaxBounds.Doubles dbls) {
+                        lo = dbls.min().orElse(null);
+                        hi = dbls.max().orElse(null);
+                    } else {
+                        return null;
+                    }
+                    if ((lo == null && hi == null)
+                            || (lo != null && (lo < 0.0 || !Double.isFinite(lo)))
+                            || (hi != null && (hi < 0.0 || !Double.isFinite(hi)))
+                            || (lo != null && hi != null && lo > hi)) {
+                        return null;
+                    }
+                    minDist = lo;
+                    maxDist = hi;
+                    hasDist = true;
+                    worldLimited = true;
+                }
+                case DynamicSelectorSpec.CLAUSE_TYPE -> {
+                    if (basePlan.base() == SelectorPlan.SelectorBase.ALL_PLAYERS
+                            || basePlan.base() == SelectorPlan.SelectorBase.NEAREST_PLAYER
+                            || basePlan.base() == SelectorPlan.SelectorBase.RANDOM_PLAYER) {
+                        return null;
+                    }
+                    String rawType = extractRawTypeString(c.value());
+                    if (rawType == null || rawType.isEmpty()) return null;
+                    if (rawType.startsWith("#")) {
+                        if (hasPositiveType) return null;
+                        var tid = caches.parseMcIdCached(rawType.substring(1).trim());
+                        if (tid == null) return null;
+                        TagKey<EntityType<?>> tk = TagKey.create(Registries.ENTITY_TYPE, tid);
+                        if (c.negated()) {
+                            if (excludedTypeTags == baseCs.excludedTypeTags) excludedTypeTags = new ArrayList<>(baseCs.excludedTypeTags);
+                            excludedTypeTags.add(tk);
+                        } else {
+                            if (positiveTypeTags == baseCs.positiveTypeTags) positiveTypeTags = new ArrayList<>(baseCs.positiveTypeTags);
+                            positiveTypeTags.add(tk);
+                        }
+                    } else if (c.negated()) {
+                        if (hasPositiveType) return null;
+                        String norm = SelectorPlan.normalizeEntityType(rawType);
+                        var tid = caches.parseMcIdCached(norm);
+                        EntityType<?> et = tid != null ? BuiltInRegistries.ENTITY_TYPE.getOptional(tid).orElse(null) : null;
+                        if (et == null) return null;
+                        if (excludedTypes == baseCs.excludedTypes) excludedTypes = new ArrayList<>(baseCs.excludedTypes);
+                        excludedTypes.add(et);
+                    } else {
+                        if (hasPositiveType || !excludedTypes.isEmpty()
+                                || !positiveTypeTags.isEmpty() || !excludedTypeTags.isEmpty()) {
+                            return null;
+                        }
+                        String norm = SelectorPlan.normalizeEntityType(rawType);
+                        var tid = caches.parseMcIdCached(norm);
+                        EntityType<?> et = tid != null ? BuiltInRegistries.ENTITY_TYPE.getOptional(tid).orElse(null) : null;
+                        if (et == null) return null;
+                        hasPositiveType = true;
+                        positiveType = et;
+                        entityTypeName = norm;
+                        entityTypeNegated = false;
+                    }
+                }
+                case DynamicSelectorSpec.CLAUSE_NAME -> {
+                    if (c.value() == null) return null;
+                    String name = String.valueOf(c.value());
+                    if (c.negated()) {
+                        if (hasPositiveName) return null;
+                        if (excludedNames == baseCs.excludedNames) excludedNames = new ArrayList<>(baseCs.excludedNames);
+                        excludedNames.add(name);
+                    } else {
+                        if (hasPositiveName || !excludedNames.isEmpty()) return null;
+                        hasPositiveName = true;
+                        positiveName = name;
+                    }
+                }
+                case DynamicSelectorSpec.CLAUSE_LIMIT -> {
+                    if (!(c.value() instanceof Number num)) return null;
+                    int lim = num.intValue();
+                    if (lim < 1) return null;
+                    limit = lim;
+                }
+                case DynamicSelectorSpec.CLAUSE_NBT -> {
+                    FastNbtFilter f = compileDynamicNbtClause(c.value(), c.negated());
+                    if (f == null) return null;
+                    if (nbtFilters == baseCs.nbtFilters) nbtFilters = new ArrayList<>(baseCs.nbtFilters);
+                    nbtFilters.add(f);
+                    extraFlags |= SelectorPlan.FILTER_NBT;
+                }
+                case DynamicSelectorSpec.CLAUSE_SCORE_RANGE -> {
+                    if (!(c.value() instanceof DynamicSelectorSpec.ScoreClause sc)) return null;
+                    if (scores == null) scores = new LinkedHashMap<>(basePlan.scoreFilters());
+                    scores.put(sc.objective(), sc.range());
+                }
+                case DynamicSelectorSpec.CLAUSE_RAW_TEXT -> {
+                    return compileDynamicSpecVanillaFallback(caches, baseCs, spec);
+                }
+                default -> {
+                    return null;
+                }
+            }
+        }
+
+        SelectorPlan mergedPlan = new SelectorPlan(
+                basePlan.base(),
+                entityTypeName,
+                entityTypeNegated,
+                reqTags != null ? reqTags : basePlan.requiredTags(),
+                excTags != null ? excTags : basePlan.excludedTags(),
+                minDist,
+                maxDist,
+                limit,
+                basePlan.sort(),
+                scores != null ? scores : basePlan.scoreFilters(),
+                basePlan.namedTarget(),
+                basePlan.rawSelector(),
+                extraFlags
+        );
+        return new CompiledSelector(
+                mergedPlan, true, worldLimited,
+                positiveType, excludedTypes,
+                positiveTypeTags, excludedTypeTags,
+                requireNoTags, requireAnyTag,
+                hasPositiveName, positiveName, excludedNames,
+                baseCs.hasGamemodeFilter, baseCs.gamemodeAllowedMask,
+                baseCs.hasPositiveTeam, baseCs.positiveTeam, baseCs.requireAnyTeam, baseCs.excludedTeams,
+                baseCs.hasRotX, baseCs.rotXMin, baseCs.rotXMax,
+                baseCs.hasRotY, baseCs.rotYMin, baseCs.rotYMax,
+                baseCs.hasSelX, baseCs.selX, baseCs.hasSelY, baseCs.selY, baseCs.hasSelZ, baseCs.selZ,
+                baseCs.hasDeltaBox, baseCs.boxMinX, baseCs.boxMinY, baseCs.boxMinZ,
+                baseCs.boxMaxX, baseCs.boxMaxY, baseCs.boxMaxZ,
+                nbtFilters, baseCs.predicateFilters, null);
+    }
+
+    private static CompiledSelector compileDynamicSpecVanillaFallback(
+            ServerRuntimeCaches caches,
+            CompiledSelector baseCs,
+            DynamicSelectorSpec spec
+    ) {
+        DynamicSelectorSpec planSpec = spec.basePlan() != null
+                ? spec
+                : rebindToBasePlan(baseCs.plan, spec);
+        SelectorPlan merged = planSpec.toSelectorPlanOrNull();
+        if (merged == null) return null;
+        return buildCompiledSelector(caches, merged);
+    }
+
+    private static DynamicSelectorSpec rebindToBasePlan(SelectorPlan basePlan, DynamicSelectorSpec spec) {
+        DynamicSelectorSpec cur = DynamicSelectorSpec.fromBase(basePlan);
+        for (DynamicSelectorSpec.Clause c : spec.clauses()) {
+            cur = DynamicSelectorSpec.withClause(cur, c.kind(), c.value(), c.negated());
+        }
+        return cur;
+    }
+
+    private static String extractRawTypeString(Object val) {
+        if (val == null) return null;
+        if (val instanceof ResourceId rid) return rid.toString();
+        if (val instanceof McArgUnpacker.ResourceRef ref) {
+            return ref.isTag() ? ("#" + ref.id()) : ref.id().toString();
+        }
+        if (val instanceof String s) return s;
+        return val.toString();
+    }
+
+    private static FastNbtFilter compileDynamicNbtClause(Object val, boolean negated) {
+        if (val == null) return null;
+        if (val instanceof CompoundTag ct) {
+            return compileFastNbtFilterFromCompound(ct, negated);
+        }
+        if (val instanceof NbtValue.NbtCompound nc) {
+            Tag mcTag = NbtRuntimeOps.irNbtToMcTag(nc);
+            return (mcTag instanceof CompoundTag ct) ? compileFastNbtFilterFromCompound(ct, negated) : null;
+        }
+        if (val instanceof String s) {
+            return tryCompileFastNbtFilter(negated ? ("!" + s) : s);
+        }
+        return null;
     }
 }

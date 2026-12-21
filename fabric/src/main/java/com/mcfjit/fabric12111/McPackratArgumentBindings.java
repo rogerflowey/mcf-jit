@@ -3,6 +3,7 @@ package com.mcfjit.fabric12111;
 import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.frontend.packrat.brigadier.ArgumentGrammarRegistry;
 import com.mcfjit.frontend.packrat.brigadier.CommandTrackedInput;
+import com.mcfjit.frontend.packrat.brigadier.ScopedBrigadierReader;
 import com.mcfjit.frontend.packrat.core.Atom;
 import com.mcfjit.frontend.packrat.core.Dictionary;
 import com.mcfjit.frontend.packrat.core.NamedRule;
@@ -10,6 +11,7 @@ import com.mcfjit.frontend.packrat.core.Rule;
 import com.mcfjit.frontend.packrat.core.StringTerms;
 import com.mcfjit.frontend.packrat.core.Term;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
+import com.mcfjit.frontend.packrat.grammar.EntitySelectorPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.ScalarPackratGrammars;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
@@ -22,10 +24,14 @@ import com.mojang.brigadier.arguments.ArgumentType;
 import net.minecraft.advancements.criterion.MinMaxBounds;
 import net.minecraft.commands.arguments.CompoundTagArgument;
 import net.minecraft.commands.arguments.DimensionArgument;
+import net.minecraft.commands.arguments.EntityArgument;
 import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.commands.arguments.NbtTagArgument;
 import net.minecraft.commands.arguments.RangeArgument;
 import net.minecraft.commands.arguments.item.FunctionArgument;
+import net.minecraft.commands.arguments.selector.EntitySelector;
+import net.minecraft.commands.arguments.selector.EntitySelectorParser;
+import net.minecraft.commands.arguments.selector.options.EntitySelectorOptions;
 import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
 import net.minecraft.commands.arguments.coordinates.ColumnPosArgument;
 import net.minecraft.commands.arguments.coordinates.RotationArgument;
@@ -69,6 +75,10 @@ final class McPackratArgumentBindings {
     private static final Atom<Object> MC_IDENTIFIER = Atom.of("mc:identifier");
     private static final Atom<Object> MC_DIMENSION = Atom.of("mc:dimension");
     private static final Atom<Object> MC_FUNCTION = Atom.of("mc:function");
+    private static final Atom<Object> MC_ENTITY_SINGLE = Atom.of("mc:entity_single");
+    private static final Atom<Object> MC_ENTITY_MULTI = Atom.of("mc:entity_multi");
+    private static final Atom<Object> MC_PLAYER_SINGLE = Atom.of("mc:player_single");
+    private static final Atom<Object> MC_PLAYER_MULTI = Atom.of("mc:player_multi");
 
     private McPackratArgumentBindings() {
     }
@@ -304,7 +314,98 @@ final class McPackratArgumentBindings {
                 });
             }
 
+            if (argType instanceof EntityArgument ea) {
+                boolean single = unpacker != null
+                        ? unpacker.isSingleEntityArgumentType(argType)
+                        : probeEntityArgSingle(ea);
+                boolean playersOnly = unpacker != null
+                        ? unpacker.isPlayersOnlyEntityArgumentType(argType)
+                        : probeEntityArgPlayersOnly(ea);
+                Atom<Object> atom = single
+                        ? (playersOnly ? MC_PLAYER_SINGLE : MC_ENTITY_SINGLE)
+                        : (playersOnly ? MC_PLAYER_MULTI : MC_ENTITY_MULTI);
+                return getOrPut(dict, atom, () -> {
+                    EntitySelectorPackratGrammar.EntitySelectorRules<CommandTrackedInput<S>> selRules =
+                            EntitySelectorPackratGrammar.install(
+                                    dict,
+                                    McPackratArgumentBindings::parseMcSelectorOption,
+                                    McPackratArgumentBindings::sourceAllowsSelectors);
+                    return Rule.fromTermWithSlice(
+                            Term.sequence(Term.named(selRules.selectorRule()), argDelimiter()),
+                            (scope, raw) -> {
+                                if (scope.get(EntitySelectorPackratGrammar.ENTITY_SELECTOR) == null) {
+                                    return null;
+                                }
+                                return parseEntitySelectorViaVanilla(ea, raw);
+                            }
+                    );
+                });
+            }
+
             return null;
+        }
+    }
+
+    private static <S> boolean sourceAllowsSelectors(CommandTrackedInput<S> input) {
+        Object src = input.source();
+        if (src == null) return true;
+        //? if >=1.21.11 {
+        return EntitySelectorParser.allowSelectors(src);
+        //? } else {
+        //return !(src instanceof net.minecraft.commands.SharedSuggestionProvider ssp) || ssp.hasPermission(2);
+        //? }
+    }
+
+    private static <S> Object parseMcSelectorOption(
+            CommandTrackedInput<S> input,
+            String optionName,
+            Object source
+    ) {
+        int start = input.cursor();
+        ScopedBrigadierReader scoped = new ScopedBrigadierReader(input);
+        try {
+            EntitySelectorParser parser = new EntitySelectorParser(scoped, true);
+            EntitySelectorOptions.Modifier modifier = EntitySelectorOptions.get(parser, optionName, start);
+            modifier.handle(parser);
+            input.setCursor(scoped.getCursor());
+            return input.substring(start, input.cursor());
+        } catch (Exception ignored) {
+            input.setCursor(start);
+            return null;
+        }
+    }
+
+    private static EntitySelector parseEntitySelectorViaVanilla(EntityArgument ea, String raw) {
+        try {
+            StringReader reader = new StringReader(raw);
+            EntitySelector parsed = ea.parse(reader);
+            if (reader.canRead() || parsed == null) {
+                return null;
+            }
+            if (parsed instanceof RawSelectorAccess rsa && rsa.mcfjit$getRawSelector() == null) {
+                rsa.mcfjit$setRawSelector(raw);
+            }
+            return parsed;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static boolean probeEntityArgSingle(EntityArgument ea) {
+        try {
+            ea.parse(new StringReader("@a"));
+            return false;
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    private static boolean probeEntityArgPlayersOnly(EntityArgument ea) {
+        try {
+            ea.parse(new StringReader("@e[limit=1]"));
+            return false;
+        } catch (Exception ignored) {
+            return true;
         }
     }
 

@@ -301,6 +301,28 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         return type instanceof ColumnPosArgument || type instanceof BlockPosArgument;
     }
 
+    @Override
+    public boolean isSingleEntityArgumentType(ArgumentType<?> type) {
+        if (!(type instanceof EntityArgument ea)) return false;
+        try {
+            ea.parse(new com.mojang.brigadier.StringReader("@a"));
+            return false;
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    @Override
+    public boolean isPlayersOnlyEntityArgumentType(ArgumentType<?> type) {
+        if (!(type instanceof EntityArgument ea)) return false;
+        try {
+            ea.parse(new com.mojang.brigadier.StringReader("@e[limit=1]"));
+            return false;
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
     // ---- 2. Typed Argument Extractors ----
 
     @Override

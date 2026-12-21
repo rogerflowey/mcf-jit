@@ -1212,6 +1212,8 @@ public final class EntityRuntimeOps {
             targets = SelectorRuntimeOps.resolveEntitiesObj(targetObj, level, exec, x, y, z, null, List.of());
         } else if (targetObj instanceof SelectorPlan plan) {
             targets = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, plan, true);
+        } else if (targetObj instanceof DynamicSelectorSpec) {
+            targets = SelectorRuntimeOps.selectEntitiesDynTyped(level, exec, x, y, z, targetObj, true);
         } else if (targetObj instanceof Entity e) {
             targets = List.of(e);
         } else if (targetObj instanceof EntitySelector es) {
@@ -1254,6 +1256,152 @@ public final class EntityRuntimeOps {
         }
         state.lastSuccess = changed > 0;
         state.lastResult = changed;
+    }
+
+    // === PHASE 4 DOMAIN 3: PLAIN-ENTITY SSA LOCAL MICRO-OPS ===
+
+    public static Entity resolveEntityDyn(
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object selectorOrTarget
+    ) {
+        return SelectorRuntimeOps.resolveSingleEntityDyn(level, exec, x, y, z, selectorOrTarget);
+    }
+
+    public static void teleportEntityLocal(
+            JitExecState state,
+            ServerLevel level,
+            Entity target,
+            double tx, double ty, double tz,
+            float tyaw, float tpitch,
+            boolean hasRot
+    ) {
+        if (target == null || target.isRemoved() || level == null
+                || !Level.isInSpawnableBounds(BlockPos.containing(tx, ty, tz))) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        float yaw = Mth.wrapDegrees(hasRot ? tyaw : target.getYRot());
+        float pitch = Math.clamp(Mth.wrapDegrees(hasRot ? tpitch : target.getXRot()), -90.0f, 90.0f);
+        Entity moved;
+        if (target instanceof ServerPlayer || target.level() != level || hasPassengersSafe(target)) {
+            moved = teleportEntityReturningMoved(target, level, tx, ty, tz, yaw, pitch, !hasRot);
+            if (moved == null) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+        } else {
+            target.stopRiding();
+            target.setPos(tx, ty, tz);
+            if (hasRot) {
+                target.setYRot(yaw);
+                target.setXRot(pitch);
+                target.setYHeadRot(yaw);
+            }
+            moved = target;
+        }
+        applyPostTeleportState(moved);
+        state.lastSuccess = true;
+        state.lastResult = 1;
+    }
+
+    public static void rotateEntityLocal(
+            JitExecState state,
+            Entity target,
+            float yaw, float pitch,
+            boolean yawRel, boolean pitchRel
+    ) {
+        if (target == null || target.isRemoved()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        //? if >=1.21.9 {
+        if (target instanceof ServerPlayer) {
+            float yArg = yawRel ? (yaw - target.getYRot()) : yaw;
+            float xArg = pitchRel ? (pitch - target.getXRot()) : pitch;
+            target.forceSetRotation(yArg, yawRel, xArg, pitchRel);
+        } else {
+            float newYaw = yawRel ? (target.getYRot() + (yaw - target.getYRot())) : yaw;
+            float newPitch = pitchRel ? (target.getXRot() + (pitch - target.getXRot())) : pitch;
+            target.setYRot(newYaw);
+            target.setYHeadRot(newYaw);
+            target.setXRot(newPitch);
+            target.setOldRot();
+        }
+        //? } else if >=1.21.2 {
+        //float newYaw = yawRel ? (target.getYRot() + (yaw - target.getYRot())) : yaw;
+        //float newPitch = pitchRel ? (target.getXRot() + (pitch - target.getXRot())) : pitch;
+        //if (target instanceof ServerPlayer) {
+        //    target.forceSetRotation(newYaw, newPitch);
+        //} else {
+        //    target.setYRot(newYaw);
+        //    target.setYHeadRot(newYaw);
+        //    target.setXRot(newPitch);
+        //    target.setOldRot();
+        //}
+        //? } else {
+        //float newYaw = yawRel ? (target.getYRot() + (yaw - target.getYRot())) : yaw;
+        //float newPitch = pitchRel ? (target.getXRot() + (pitch - target.getXRot())) : pitch;
+        //if (target instanceof ServerPlayer) {
+        //    if (target.level() instanceof ServerLevel sl) {
+        //        target.teleportTo(sl, target.getX(), target.getY(), target.getZ(), Set.of(), newYaw, newPitch);
+        //    }
+        //} else {
+        //    target.setYRot(newYaw);
+        //    target.setYHeadRot(newYaw);
+        //    target.setXRot(newPitch);
+        //    target.yRotO = newYaw;
+        //    target.xRotO = newPitch;
+        //}
+        //? }
+        state.lastSuccess = true;
+        state.lastResult = 1;
+    }
+
+    public static void modifyTagLocal(JitExecState state, Entity target, String tag, boolean add) {
+        if (target == null || target.isRemoved() || tag == null || tag.isEmpty()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        boolean ok = add ? target.addTag(tag) : target.removeTag(tag);
+        state.lastSuccess = ok;
+        state.lastResult = ok ? 1 : 0;
+    }
+
+    public static boolean entityHasTagLocal(Entity target, String tag) {
+        if (target == null || tag == null) return false;
+        Set<String> tags = target.getTags();
+        return tag.isEmpty() ? tags.isEmpty() : tags.contains(tag);
+    }
+
+    public static boolean entityInDistanceLocal(
+            double x, double y, double z,
+            Entity target,
+            double minDist, double maxDist,
+            boolean hasMin, boolean hasMax
+    ) {
+        if (target == null) return false;
+        if ((hasMin && (minDist < 0.0 || Double.isNaN(minDist)))
+                || (hasMax && (maxDist < 0.0 || Double.isNaN(maxDist)))
+                || (hasMin && hasMax && minDist > maxDist)) {
+            return false;
+        }
+        double dSq = target.distanceToSqr(x, y, z);
+        if (hasMin && dSq < minDist * minDist) return false;
+        if (hasMax && dSq > maxDist * maxDist) return false;
+        return true;
+    }
+
+    public static boolean entityMatchesNameLocal(Entity target, String name, boolean negated) {
+        if (target == null || name == null) return false;
+        String ename = target.getName() != null ? target.getName().getString() : "";
+        boolean eq = ename.equals(name);
+        return negated ? !eq : eq;
     }
 
     public static boolean entityDataExists(

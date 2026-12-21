@@ -10,6 +10,7 @@ import com.mcfjit.frontend.packrat.brigadier.RelativeStage;
 import com.mcfjit.frontend.packrat.core.Atom;
 import com.mcfjit.frontend.packrat.core.Rule;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
+import com.mcfjit.frontend.packrat.grammar.EntitySelectorPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.ScalarPackratGrammars;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
@@ -37,6 +38,7 @@ import com.mcfjit.ir.model.Expr;
 import com.mcfjit.ir.model.NbtValue;
 import com.mcfjit.ir.model.NbtValueExpr;
 import com.mcfjit.ir.model.RotExpr;
+import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.ir.model.ValueType;
 import com.mojang.brigadier.Command;
 import com.mojang.brigadier.RedirectModifier;
@@ -872,6 +874,33 @@ public final class SpineStageExtractor {
                 return false;
             }
 
+            // 8. Partial EntitySelector (`@e[type=zombie, tag=$(t), distance=..$(r)]`, `@e[nbt={40 keys}, tag=$(t)]`)
+            if (EntitySelectorPackratGrammar.ENTITY_SELECTOR.name().equals(ruleName)
+                    && spanKind == ArgSpanKind.ENTITY_SELECTOR) {
+                // Keep whole-variable `$(target)` on polymorphic text/parsed target hole so "@s",
+                // "@p", "Steve", and "@e[tag=foo]" all hit ONE shape without deopting.
+                if (findExactVarSlot(target.startAnchor(), target.endAnchor()) >= 0) {
+                    return false;
+                }
+                int savedGuards = guards.size();
+                int savedHoles = holes.size();
+                boolean savedZero = zeroStringifySafe;
+                SpineStageView.DynamicSelectorSlot selSlot = decomposePartialEntitySelector(
+                        argName, new StringRange(argStart, argEnd), rawType, target);
+                if (selSlot != null) {
+                    for (WrappedActionNode w : wrapperChain) {
+                        hoistWrappedNodeGuards(w);
+                    }
+                    hoistWrappedNodeGuards(target);
+                    currentStage.dynamicArgSlots.put(argName, selSlot);
+                    return true;
+                }
+                truncateList(guards, savedGuards);
+                truncateList(holes, savedHoles);
+                zeroStringifySafe = savedZero;
+                return false;
+            }
+
             return false;
         }
 
@@ -890,7 +919,8 @@ public final class SpineStageExtractor {
                         || ScalarPackratGrammars.RESOURCE_OR_TAG.name().equals(name)
                         || ScalarPackratGrammars.SCORE_RANGE.name().equals(name)
                         || ScalarPackratGrammars.DOUBLE_RANGE.name().equals(name)
-                        || NbtPathPackratGrammar.NBT_PATH.name().equals(name)) {
+                        || NbtPathPackratGrammar.NBT_PATH.name().equals(name)
+                        || EntitySelectorPackratGrammar.ENTITY_SELECTOR.name().equals(name)) {
                     return cur;
                 }
                 if (cur.bindings().size() == 1
@@ -1909,6 +1939,17 @@ public final class SpineStageExtractor {
                 ArgumentType<?> rawType,
                 WrappedActionNode rangeWa
         ) {
+            return decomposePartialDoubleRange(argName, sampleRange, rawType, rangeWa, false);
+        }
+
+        private SpineStageView.DynamicDoubleRangeSlot decomposePartialDoubleRange(
+                String argName,
+                StringRange sampleRange,
+                ArgumentType<?> rawType,
+                WrappedActionNode rangeWa,
+                boolean disallowNegative
+        ) {
+            double floorMin = disallowNegative ? 0.0 : -Double.MAX_VALUE;
             SpineNode minNode = null;
             SpineNode maxNode = null;
             boolean hasDots = false;
@@ -1944,7 +1985,7 @@ public final class SpineStageExtractor {
                 String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
                 SpineHoleSpec hole = addHole(
                         SpineHoleSpec.HoleKind.DOUBLE, hl, exactVar, exactVarName, '\0',
-                        0L, 0L, -Double.MAX_VALUE, Double.MAX_VALUE,
+                        0L, 0L, floorMin, Double.MAX_VALUE,
                         false, false, false, false, hl.startAnchor(), hl.endAnchor()
                 );
                 Expr boundExpr = new Expr.MacroArg(hole.syntheticParamName(), ValueType.DOUBLE);
@@ -1959,6 +2000,9 @@ public final class SpineStageExtractor {
             Double staticMax = (maxNode instanceof FrozenConst fc && fc.value() instanceof Double dv) ? dv : null;
             if ((minNode != null && staticMin == null && !(minNode instanceof HoleLeaf))
                     || (maxNode != null && staticMax == null && !(maxNode instanceof HoleLeaf))) {
+                return null;
+            }
+            if (disallowNegative && ((staticMin != null && staticMin < 0.0) || (staticMax != null && staticMax < 0.0))) {
                 return null;
             }
 
@@ -1976,7 +2020,7 @@ public final class SpineStageExtractor {
                 double upperCap = staticMax != null ? staticMax : Double.MAX_VALUE;
                 minHole = addHole(
                         SpineHoleSpec.HoleKind.DOUBLE, hl, exactVar, exactVarName, '\0',
-                        0L, 0L, -Double.MAX_VALUE, upperCap,
+                        0L, 0L, floorMin, upperCap,
                         false, false, false, false, hl.startAnchor(), hl.endAnchor()
                 );
                 minExpr = new Expr.MacroArg(minHole.syntheticParamName(), ValueType.DOUBLE);
@@ -1993,7 +2037,7 @@ public final class SpineStageExtractor {
                 addEmptyVarsGuard(hl.mustBeEmptyVars());
                 int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
                 String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
-                double lowerCap = staticMin != null ? staticMin : -Double.MAX_VALUE;
+                double lowerCap = staticMin != null ? Math.max(floorMin, staticMin) : floorMin;
                 maxHole = addHole(
                         SpineHoleSpec.HoleKind.DOUBLE, hl, exactVar, exactVarName, '\0',
                         0L, 0L, lowerCap, Double.MAX_VALUE,
@@ -2010,6 +2054,590 @@ public final class SpineStageExtractor {
             }
             return new SpineStageView.DynamicDoubleRangeSlot(
                     argName, sampleRange, minExpr, maxExpr, minExpr != null, maxExpr != null, rawType);
+        }
+
+        private SpineStageView.DynamicSelectorSlot decomposePartialEntitySelector(
+                String argName,
+                StringRange sampleRange,
+                ArgumentType<?> rawType,
+                WrappedActionNode selWa
+        ) {
+            if (selWa.bindings().size() != 1 || !(selWa.bindings().getFirst() instanceof SingleBinding outerSb)) {
+                return null;
+            }
+            if (!EntitySelectorPackratGrammar.SELECTOR_AT.name().equals(outerSb.atom().name())
+                    || !(outerSb.valueNode() instanceof WrappedActionNode atWa)) {
+                return null;
+            }
+            hoistWrappedNodeGuards(atWa);
+
+            Character selectorKind = null;
+            SpineNode optsBlockNode = null;
+            for (ScopeBinding b : atWa.bindings()) {
+                if (!(b instanceof SingleBinding sb)) return null;
+                String an = sb.atom().name();
+                if (EntitySelectorPackratGrammar.SELECTOR_KIND.name().equals(an)) {
+                    if (sb.valueNode() instanceof FrozenConst fc && fc.value() instanceof Character ch) {
+                        selectorKind = ch;
+                    } else {
+                        return null; // dynamic `@$(kind)` stays polymorphic
+                    }
+                } else if (EntitySelectorPackratGrammar.SELECTOR_OPTIONS_BLOCK.name().equals(an)) {
+                    optsBlockNode = sb.valueNode();
+                }
+            }
+            if (selectorKind == null || !(optsBlockNode instanceof WrappedActionNode blockWa)) {
+                return null;
+            }
+            hoistWrappedNodeGuards(blockWa);
+
+            List<EntitySelectorPackratGrammar.SelectorOption> staticOpts = new ArrayList<>();
+            List<SpineStageView.DynamicSelectorSlot.DynamicClause> dynClauses = new ArrayList<>();
+
+            for (ScopeBinding b : blockWa.bindings()) {
+                if (b instanceof MarkerBinding mb && mb.constantValue() instanceof List<?> rawList) {
+                    for (Object o : rawList) {
+                        if (!(o instanceof EntitySelectorPackratGrammar.SelectorOption so)) return null;
+                        staticOpts.add(so);
+                    }
+                } else if (b instanceof FixedListBinding flb) {
+                    Object[] templateArr = flb.frozenTemplateArray();
+                    int[] dynIndices = flb.dynamicSlotIndices();
+                    List<SpineNode> dynNodes = flb.dynamicElementNodes();
+                    int dPos = 0;
+                    for (int i = 0; i < templateArr.length; i++) {
+                        if (dPos < dynIndices.length && dynIndices[dPos] == i) {
+                            if (!decomposeSelectorOptionNode(
+                                    argName, sampleRange, rawType, dynNodes.get(dPos++), staticOpts, dynClauses)) {
+                                return null;
+                            }
+                        } else {
+                            if (!(templateArr[i] instanceof EntitySelectorPackratGrammar.SelectorOption so)) {
+                                return null;
+                            }
+                            staticOpts.add(so);
+                        }
+                    }
+                } else {
+                    return null;
+                }
+            }
+
+            if (dynClauses.isEmpty()) {
+                return null;
+            }
+
+            EntitySelectorPackratGrammar.ParsedSelector.AtSelector staticBaseAst =
+                    new EntitySelectorPackratGrammar.ParsedSelector.AtSelector(selectorKind, staticOpts);
+            SelectorPlan staticBasePlan;
+            try {
+                staticBasePlan = staticBaseAst.toSelectorPlan();
+            } catch (RuntimeException ex) {
+                return null;
+            }
+
+            EntitySelectorPackratGrammar.StaticSelectorHints baseHints = staticBaseAst.toStaticHints();
+            String staticPosType = baseHints.staticPositiveType();
+            boolean hasLimit = baseHints.hasLimit();
+            Integer staticLimit = baseHints.staticLimit();
+            String sortKind = baseHints.sortKind();
+            boolean hasNbt = baseHints.hasNbt();
+            boolean hasScores = baseHints.hasScores();
+            boolean hasPredOrCold = baseHints.hasPredicateOrColdOption();
+            boolean hasOriginOverride = baseHints.hasStaticOriginOverride();
+            boolean readsPos = baseHints.readsPosition();
+            boolean readsRot = baseHints.readsRotation();
+            boolean readsTags = baseHints.readsTags();
+            boolean allDynPureFilters = true;
+
+            for (SpineStageView.DynamicSelectorSlot.DynamicClause dc : dynClauses) {
+                switch (dc) {
+                    case SpineStageView.DynamicSelectorSlot.TagClause ignored -> readsTags = true;
+                    case SpineStageView.DynamicSelectorSlot.DistanceClause ignored -> readsPos = true;
+                    case SpineStageView.DynamicSelectorSlot.TypeClause ignored -> {
+                        allDynPureFilters = false;
+                        // Dynamic type overrides/widens static type unless static positive type already pinned it
+                        if (staticPosType == null && (selectorKind == 'r')) {
+                            staticPosType = null;
+                        }
+                    }
+                    case SpineStageView.DynamicSelectorSlot.NameClause ignored -> {}
+                    case SpineStageView.DynamicSelectorSlot.LimitClause ignored -> {
+                        hasLimit = true;
+                        staticLimit = null;
+                        allDynPureFilters = false;
+                    }
+                    case SpineStageView.DynamicSelectorSlot.NbtClause ignored -> {
+                        hasNbt = true;
+                        readsTags = true;
+                        allDynPureFilters = false;
+                    }
+                    case SpineStageView.DynamicSelectorSlot.ScoreClause ignored -> hasScores = true;
+                    case SpineStageView.DynamicSelectorSlot.CoordClause cc -> {
+                        readsPos = true;
+                        if ("x".equals(cc.axis()) || "y".equals(cc.axis()) || "z".equals(cc.axis())) {
+                            hasOriginOverride = true;
+                        }
+                        allDynPureFilters = false;
+                    }
+                    case SpineStageView.DynamicSelectorSlot.RawClause rc -> {
+                        hasPredOrCold = true;
+                        if ("x_rotation".equals(rc.optionName()) || "y_rotation".equals(rc.optionName())) {
+                            readsRot = true;
+                        }
+                        allDynPureFilters = false;
+                    }
+                }
+            }
+
+            // Fail closed on playersOnly / single EntityArgument when dynamic clauses could violate constraints
+            // (for example, dynamic `type=$(t)` on `playersOnly` or dynamic `limit=$(lim)` on `single`)
+            if (unpacker.isPlayersOnlyEntityArgumentType(rawType)
+                    && (selectorKind == 'e' || selectorKind == 'n')) {
+                // `EntityArgument.player()` / `players()` rejects `@e` / `@n` unless type is player!
+                return null;
+            }
+            if (unpacker.isSingleEntityArgumentType(rawType)
+                    && selectorKind != 's' && selectorKind != 'p' && selectorKind != 'r' && selectorKind != 'n'
+                    && (staticLimit == null || staticLimit != 1)) {
+                return null;
+            }
+
+            EntitySelectorPackratGrammar.StaticSelectorHints mergedHints =
+                    new EntitySelectorPackratGrammar.StaticSelectorHints(
+                            selectorKind,
+                            staticPosType,
+                            baseHints.staticTags(),
+                            false,
+                            hasLimit,
+                            staticLimit,
+                            sortKind,
+                            hasNbt,
+                            hasScores,
+                            hasPredOrCold,
+                            allDynPureFilters,
+                            hasOriginOverride,
+                            readsPos,
+                            readsRot,
+                            readsTags
+                    );
+
+            return new SpineStageView.DynamicSelectorSlot(
+                    argName, sampleRange, selectorKind, staticBasePlan, dynClauses, mergedHints, rawType);
+        }
+
+        private boolean decomposeSelectorOptionNode(
+                String argName,
+                StringRange sampleRange,
+                ArgumentType<?> rawType,
+                SpineNode optNode,
+                List<EntitySelectorPackratGrammar.SelectorOption> staticOptsOut,
+                List<SpineStageView.DynamicSelectorSlot.DynamicClause> dynClausesOut
+        ) {
+            if (optNode instanceof FrozenConst fc && fc.value() instanceof EntitySelectorPackratGrammar.SelectorOption so) {
+                staticOptsOut.add(so);
+                return true;
+            }
+            if (!(optNode instanceof WrappedActionNode optWa)) {
+                return false;
+            }
+            // Unwrap outer SELECTOR_OPTION alternative wrapper
+            WrappedActionNode inner = optWa;
+            if (EntitySelectorPackratGrammar.SELECTOR_OPTION.name().equals(optWa.ruleName().name())) {
+                if (optWa.bindings().size() != 1 || !(optWa.bindings().getFirst() instanceof SingleBinding sb)) {
+                    return false;
+                }
+                hoistWrappedNodeGuards(optWa);
+                if (sb.valueNode() instanceof FrozenConst fc
+                        && fc.value() instanceof EntitySelectorPackratGrammar.SelectorOption so) {
+                    staticOptsOut.add(so);
+                    return true;
+                }
+                if (sb.valueNode() instanceof WrappedActionNode w) {
+                    inner = w;
+                } else if (sb.valueNode() instanceof HoleLeaf hl
+                        && EntitySelectorPackratGrammar.OPT_OPAQUE.name().equals(hl.rule().name().name())) {
+                    return decomposeOpaqueSelectorOptionHole(hl, dynClausesOut);
+                } else {
+                    return false;
+                }
+            }
+
+            String optRuleName = inner.ruleName().name();
+            if (EntitySelectorPackratGrammar.OPT_TAG.name().equals(optRuleName)) {
+                hoistWrappedNodeGuards(inner);
+                boolean neg = false;
+                SpineNode valNode = null;
+                for (ScopeBinding b : inner.bindings()) {
+                    if (!(b instanceof SingleBinding sb)) return false;
+                    if (EntitySelectorPackratGrammar.OPT_NEGATED.name().equals(sb.atom().name())) {
+                        if (sb.valueNode() instanceof FrozenConst fc && Boolean.TRUE.equals(fc.value())) {
+                            neg = true;
+                        } else {
+                            return false;
+                        }
+                    } else if (EntitySelectorPackratGrammar.SELECTOR_TAG_VALUE.name().equals(sb.atom().name())) {
+                        valNode = sb.valueNode();
+                    }
+                }
+                if (valNode instanceof FrozenConst fc && fc.value() instanceof String s) {
+                    staticOptsOut.add(new EntitySelectorPackratGrammar.SelectorOption.TagOpt(s, neg));
+                    return true;
+                }
+                if (valNode instanceof HoleLeaf hl
+                        && hl.startAnchor() != null && hl.endAnchor() != null && hl.maxLookaheadAnchor() != null) {
+                    addEmptyVarsGuard(hl.mustBeEmptyVars());
+                    int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
+                    String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                    SpineHoleSpec hole = addHole(
+                            SpineHoleSpec.HoleKind.SELECTOR_TAG, hl, exactVar, exactVarName, '\0',
+                            0L, 0L, 0.0, 0.0, false, false, false, false,
+                            hl.startAnchor(), hl.endAnchor()
+                    );
+                    if (!hole.supportsDirectUnbox()) zeroStringifySafe = false;
+                    dynClausesOut.add(new SpineStageView.DynamicSelectorSlot.TagClause(
+                            new Expr.MacroArg(hole.syntheticParamName(), ValueType.STRING), neg));
+                    return true;
+                }
+                return false;
+            }
+
+            if (EntitySelectorPackratGrammar.OPT_DISTANCE.name().equals(optRuleName)) {
+                hoistWrappedNodeGuards(inner);
+                SpineNode rangeNode = null;
+                for (ScopeBinding b : inner.bindings()) {
+                    if (b instanceof SingleBinding sb
+                            && ScalarPackratGrammars.DOUBLE_RANGE.name().equals(sb.atom().name())) {
+                        rangeNode = sb.valueNode();
+                    }
+                }
+                if (rangeNode instanceof FrozenConst fc && fc.value() instanceof com.mcfjit.ir.model.DoubleRange dr) {
+                    staticOptsOut.add(new EntitySelectorPackratGrammar.SelectorOption.DistanceOpt(dr));
+                    return true;
+                }
+                if (rangeNode instanceof WrappedActionNode rangeWa) {
+                    SpineStageView.DynamicDoubleRangeSlot drs =
+                            decomposePartialDoubleRange(argName, sampleRange, rawType, rangeWa, true);
+                    if (drs == null) return false;
+                    hoistWrappedNodeGuards(rangeWa);
+                    dynClausesOut.add(new SpineStageView.DynamicSelectorSlot.DistanceClause(
+                            drs.minExpr(), drs.maxExpr(), drs.hasMin(), drs.hasMax()));
+                    return true;
+                }
+                return false;
+            }
+
+            if (EntitySelectorPackratGrammar.OPT_TYPE.name().equals(optRuleName)) {
+                hoistWrappedNodeGuards(inner);
+                boolean neg = false;
+                SpineNode resNode = null;
+                for (ScopeBinding b : inner.bindings()) {
+                    if (!(b instanceof SingleBinding sb)) return false;
+                    if (EntitySelectorPackratGrammar.OPT_NEGATED.name().equals(sb.atom().name())) {
+                        if (sb.valueNode() instanceof FrozenConst fc && Boolean.TRUE.equals(fc.value())) {
+                            neg = true;
+                        } else {
+                            return false;
+                        }
+                    } else if (ScalarPackratGrammars.RESOURCE_OR_TAG.name().equals(sb.atom().name())) {
+                        resNode = sb.valueNode();
+                    }
+                }
+                if (resNode instanceof FrozenConst fc
+                        && fc.value() instanceof ScalarPackratGrammars.ParsedResourceId pr) {
+                    staticOptsOut.add(new EntitySelectorPackratGrammar.SelectorOption.TypeOpt(pr, neg));
+                    return true;
+                }
+                if (resNode instanceof WrappedActionNode resWa) {
+                    SpineStageView.DynamicResourceIdSlot rs =
+                            decomposePartialResourceId(argName, sampleRange, rawType, resWa);
+                    if (rs == null) return false;
+                    hoistWrappedNodeGuards(resWa);
+                    dynClausesOut.add(new SpineStageView.DynamicSelectorSlot.TypeClause(
+                            rs.nsExpr(), rs.pathExpr(), rs.isTag(), neg));
+                    return true;
+                }
+                return false;
+            }
+
+            if (EntitySelectorPackratGrammar.OPT_LIMIT.name().equals(optRuleName)) {
+                hoistWrappedNodeGuards(inner);
+                SpineNode limNode = null;
+                for (ScopeBinding b : inner.bindings()) {
+                    if (b instanceof SingleBinding sb
+                            && EntitySelectorPackratGrammar.SELECTOR_POSITIVE_INT.name().equals(sb.atom().name())) {
+                        limNode = sb.valueNode();
+                    }
+                }
+                if (limNode instanceof FrozenConst fc && fc.value() instanceof Integer iv) {
+                    staticOptsOut.add(new EntitySelectorPackratGrammar.SelectorOption.LimitOpt(iv));
+                    return true;
+                }
+                if (limNode instanceof HoleLeaf hl
+                        && hl.startAnchor() != null && hl.endAnchor() != null && hl.maxLookaheadAnchor() != null) {
+                    addEmptyVarsGuard(hl.mustBeEmptyVars());
+                    int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
+                    String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                    SpineHoleSpec hole = addHole(
+                            SpineHoleSpec.HoleKind.INT, hl, exactVar, exactVarName, '\0',
+                            1L, Integer.MAX_VALUE, 0.0, 0.0, false, false, false, false,
+                            hl.startAnchor(), hl.endAnchor()
+                    );
+                    if (!hole.supportsDirectUnbox()) zeroStringifySafe = false;
+                    dynClausesOut.add(new SpineStageView.DynamicSelectorSlot.LimitClause(
+                            new Expr.MacroArg(hole.syntheticParamName(), ValueType.INT)));
+                    return true;
+                }
+                return false;
+            }
+
+            if (EntitySelectorPackratGrammar.OPT_NAME.name().equals(optRuleName)) {
+                hoistWrappedNodeGuards(inner);
+                boolean neg = false;
+                SpineNode nameNode = null;
+                for (ScopeBinding b : inner.bindings()) {
+                    if (!(b instanceof SingleBinding sb)) return false;
+                    if (EntitySelectorPackratGrammar.OPT_NEGATED.name().equals(sb.atom().name())) {
+                        if (sb.valueNode() instanceof FrozenConst fc && Boolean.TRUE.equals(fc.value())) {
+                            neg = true;
+                        } else {
+                            return false;
+                        }
+                    } else if (EntitySelectorPackratGrammar.SELECTOR_NAME_VALUE.name().equals(sb.atom().name())) {
+                        nameNode = sb.valueNode();
+                    }
+                }
+                if (nameNode instanceof FrozenConst fc
+                        && fc.value() instanceof EntitySelectorPackratGrammar.ParsedName pn) {
+                    staticOptsOut.add(new EntitySelectorPackratGrammar.SelectorOption.NameOpt(pn, neg));
+                    return true;
+                }
+                if (nameNode instanceof WrappedActionNode nameWa
+                        && nameWa.bindings().size() == 1
+                        && nameWa.bindings().getFirst() instanceof SingleBinding sb
+                        && sb.valueNode() instanceof HoleLeaf hl
+                        && hl.startAnchor() != null && hl.endAnchor() != null && hl.maxLookaheadAnchor() != null) {
+                    hoistWrappedNodeGuards(nameWa);
+                    addEmptyVarsGuard(hl.mustBeEmptyVars());
+                    boolean quoted = EntitySelectorPackratGrammar.SELECTOR_NAME_QUOTED.name().equals(sb.atom().name());
+                    int exactVar = quoted ? -1 : findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
+                    String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                    SpineHoleSpec hole = addHole(
+                            quoted ? SpineHoleSpec.HoleKind.QUOTABLE_STRING : SpineHoleSpec.HoleKind.SELECTOR_TAG,
+                            hl, exactVar, exactVarName, '\0',
+                            0L, 0L, 0.0, 0.0, false, false, false, false,
+                            hl.startAnchor(), hl.endAnchor()
+                    );
+                    if (!hole.supportsDirectUnbox()) zeroStringifySafe = false;
+                    dynClausesOut.add(new SpineStageView.DynamicSelectorSlot.NameClause(
+                            new Expr.MacroArg(hole.syntheticParamName(), ValueType.STRING), neg));
+                    return true;
+                }
+                return false;
+            }
+
+            if (EntitySelectorPackratGrammar.OPT_NBT.name().equals(optRuleName)) {
+                hoistWrappedNodeGuards(inner);
+                boolean neg = false;
+                SpineNode nbtNode = null;
+                for (ScopeBinding b : inner.bindings()) {
+                    if (!(b instanceof SingleBinding sb)) return false;
+                    if (EntitySelectorPackratGrammar.OPT_NEGATED.name().equals(sb.atom().name())) {
+                        if (sb.valueNode() instanceof FrozenConst fc && Boolean.TRUE.equals(fc.value())) {
+                            neg = true;
+                        } else {
+                            return false;
+                        }
+                    } else if (SnbtPackratGrammar.SNBT_COMPOUND.name().equals(sb.atom().name())) {
+                        nbtNode = sb.valueNode();
+                    }
+                }
+                if (nbtNode == null) return false;
+                NbtValueExpr nbtExpr = decomposePartialSnbt(nbtNode);
+                if (nbtExpr == null) return false;
+                if (nbtExpr instanceof NbtValueExpr.Literal lit
+                        && lit.value() instanceof NbtValue.NbtCompound cmp) {
+                    staticOptsOut.add(new EntitySelectorPackratGrammar.SelectorOption.NbtOpt(cmp, neg));
+                    return true;
+                }
+                dynClausesOut.add(new SpineStageView.DynamicSelectorSlot.NbtClause(nbtExpr, neg));
+                return true;
+            }
+
+            if (EntitySelectorPackratGrammar.OPT_SCORES.name().equals(optRuleName)) {
+                hoistWrappedNodeGuards(inner);
+                List<EntitySelectorPackratGrammar.ScoreEntry> staticScoreEntries = new ArrayList<>();
+                for (ScopeBinding b : inner.bindings()) {
+                    if (b instanceof MarkerBinding mb && mb.constantValue() instanceof List<?> rawEntries) {
+                        for (Object o : rawEntries) {
+                            if (!(o instanceof EntitySelectorPackratGrammar.ScoreEntry se)) return false;
+                            staticScoreEntries.add(se);
+                        }
+                    } else if (b instanceof FixedListBinding flb) {
+                        Object[] arr = flb.frozenTemplateArray();
+                        int[] dynIdx = flb.dynamicSlotIndices();
+                        List<SpineNode> dynNodes = flb.dynamicElementNodes();
+                        int dp = 0;
+                        for (int i = 0; i < arr.length; i++) {
+                            if (dp < dynIdx.length && dynIdx[dp] == i) {
+                                if (!decomposeSelectorScoreEntry(
+                                        argName, sampleRange, rawType, dynNodes.get(dp++),
+                                        staticScoreEntries, dynClausesOut)) {
+                                    return false;
+                                }
+                            } else {
+                                if (!(arr[i] instanceof EntitySelectorPackratGrammar.ScoreEntry se)) return false;
+                                staticScoreEntries.add(se);
+                            }
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                if (!staticScoreEntries.isEmpty()) {
+                    staticOptsOut.add(new EntitySelectorPackratGrammar.SelectorOption.ScoresOpt(staticScoreEntries));
+                }
+                return true;
+            }
+
+            if (EntitySelectorPackratGrammar.OPT_COORD.name().equals(optRuleName)) {
+                hoistWrappedNodeGuards(inner);
+                String axis = null;
+                SpineNode valNode = null;
+                for (ScopeBinding b : inner.bindings()) {
+                    if (b instanceof MarkerBinding mb
+                            && EntitySelectorPackratGrammar.SELECTOR_COORD_KEY.name().equals(mb.atom().name())
+                            && mb.constantValue() instanceof String ax) {
+                        axis = ax;
+                    } else if (b instanceof SingleBinding sb
+                            && EntitySelectorPackratGrammar.SELECTOR_DOUBLE.name().equals(sb.atom().name())) {
+                        valNode = sb.valueNode();
+                    }
+                }
+                if (axis == null || valNode == null) return false;
+                if (valNode instanceof FrozenConst fc && fc.value() instanceof Double dv) {
+                    staticOptsOut.add(new EntitySelectorPackratGrammar.SelectorOption.CoordOpt(axis, dv));
+                    return true;
+                }
+                if (valNode instanceof HoleLeaf hl
+                        && hl.startAnchor() != null && hl.endAnchor() != null && hl.maxLookaheadAnchor() != null) {
+                    addEmptyVarsGuard(hl.mustBeEmptyVars());
+                    int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
+                    String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                    SpineHoleSpec hole = addHole(
+                            SpineHoleSpec.HoleKind.DOUBLE, hl, exactVar, exactVarName, '\0',
+                            0L, 0L, -Double.MAX_VALUE, Double.MAX_VALUE,
+                            false, false, false, false, hl.startAnchor(), hl.endAnchor()
+                    );
+                    if (!hole.supportsDirectUnbox()) zeroStringifySafe = false;
+                    dynClausesOut.add(new SpineStageView.DynamicSelectorSlot.CoordClause(
+                            axis, new Expr.MacroArg(hole.syntheticParamName(), ValueType.DOUBLE)));
+                    return true;
+                }
+                return false;
+            }
+
+            return false;
+        }
+
+        private boolean decomposeSelectorScoreEntry(
+                String argName,
+                StringRange sampleRange,
+                ArgumentType<?> rawType,
+                SpineNode entryNode,
+                List<EntitySelectorPackratGrammar.ScoreEntry> staticEntriesOut,
+                List<SpineStageView.DynamicSelectorSlot.DynamicClause> dynClausesOut
+        ) {
+            if (entryNode instanceof FrozenConst fc
+                    && fc.value() instanceof EntitySelectorPackratGrammar.ScoreEntry se) {
+                staticEntriesOut.add(se);
+                return true;
+            }
+            if (!(entryNode instanceof WrappedActionNode entryWa)
+                    || !EntitySelectorPackratGrammar.OPT_SCORE_ENTRY.name().equals(entryWa.ruleName().name())) {
+                return false;
+            }
+            hoistWrappedNodeGuards(entryWa);
+            SpineNode objNode = null;
+            SpineNode rangeNode = null;
+            for (ScopeBinding b : entryWa.bindings()) {
+                if (!(b instanceof SingleBinding sb)) return false;
+                String an = sb.atom().name();
+                if (EntitySelectorPackratGrammar.SCORE_OBJECTIVE.name().equals(an)) {
+                    objNode = sb.valueNode();
+                } else if (ScalarPackratGrammars.SCORE_RANGE.name().equals(an)) {
+                    rangeNode = sb.valueNode();
+                }
+            }
+            if (objNode == null || rangeNode == null) return false;
+
+            Expr objExpr;
+            String staticObj = null;
+            if (objNode instanceof FrozenConst fc && fc.value() instanceof String s) {
+                staticObj = s;
+                objExpr = Expr.Const.ofString(s);
+            } else if (objNode instanceof HoleLeaf hl
+                    && hl.startAnchor() != null && hl.endAnchor() != null && hl.maxLookaheadAnchor() != null) {
+                addEmptyVarsGuard(hl.mustBeEmptyVars());
+                int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
+                String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
+                SpineHoleSpec hole = addHole(
+                        SpineHoleSpec.HoleKind.SINGLE_WORD, hl, exactVar, exactVarName, '\0',
+                        0L, 0L, 0.0, 0.0, false, false, false, false, hl.startAnchor(), hl.endAnchor()
+                );
+                if (!hole.supportsDirectUnbox()) zeroStringifySafe = false;
+                objExpr = new Expr.MacroArg(hole.syntheticParamName(), ValueType.STRING);
+            } else {
+                return false;
+            }
+
+            if (rangeNode instanceof FrozenConst fc && fc.value() instanceof com.mcfjit.ir.model.ScoreRange sr) {
+                if (staticObj != null) {
+                    staticEntriesOut.add(new EntitySelectorPackratGrammar.ScoreEntry(staticObj, sr));
+                    return true;
+                }
+                Expr minE = sr.min() != null ? Expr.Const.ofInt(sr.min()) : null;
+                Expr maxE = sr.max() != null ? Expr.Const.ofInt(sr.max()) : null;
+                dynClausesOut.add(new SpineStageView.DynamicSelectorSlot.ScoreClause(
+                        objExpr, minE, maxE, minE != null, maxE != null));
+                return true;
+            }
+            if (rangeNode instanceof WrappedActionNode rangeWa) {
+                SpineStageView.DynamicScoreRangeSlot srs =
+                        decomposePartialScoreRange(argName, sampleRange, rawType, rangeWa);
+                if (srs == null) return false;
+                hoistWrappedNodeGuards(rangeWa);
+                dynClausesOut.add(new SpineStageView.DynamicSelectorSlot.ScoreClause(
+                        objExpr, srs.minExpr(), srs.maxExpr(), srs.hasMin(), srs.hasMax()));
+                return true;
+            }
+            return false;
+        }
+
+        private boolean decomposeOpaqueSelectorOptionHole(
+                HoleLeaf hl,
+                List<SpineStageView.DynamicSelectorSlot.DynamicClause> dynClausesOut
+        ) {
+            if (hl.startAnchor() == null || hl.endAnchor() == null || hl.maxLookaheadAnchor() == null) {
+                return false;
+            }
+            int s = hl.startAnchor().resolve(segStarts, sampleLen);
+            int e = hl.endAnchor().resolve(segStarts, sampleLen);
+            if (s < 0 || e > sampleLen || e <= s) return false;
+            String slice = sampleText.substring(s, e);
+            int eq = slice.indexOf('=');
+            if (eq <= 0) return false;
+            String optName = slice.substring(0, eq).trim();
+            addEmptyVarsGuard(hl.mustBeEmptyVars());
+            SpineHoleSpec hole = addHole(
+                    SpineHoleSpec.HoleKind.PARSED_VALUE, hl, -1, null, '\0',
+                    0L, 0L, 0.0, 0.0, false, false, false, false,
+                    hl.startAnchor(), hl.endAnchor()
+            );
+            if (!hole.supportsDirectUnbox()) zeroStringifySafe = false;
+            dynClausesOut.add(new SpineStageView.DynamicSelectorSlot.RawClause(
+                    optName, new Expr.MacroArg(hole.syntheticParamName(), ValueType.OBJECT)));
+            return true;
         }
 
         /**

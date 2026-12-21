@@ -3,6 +3,7 @@ package com.mcfjit.frontend.lift;
 import com.mcfjit.frontend.ArgSpanKind;
 import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.frontend.packrat.fusion.SpineStageView;
+import com.mcfjit.frontend.packrat.grammar.EntitySelectorPackratGrammar;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
 import com.mcfjit.ir.analysis.EffectSummary;
 import com.mcfjit.ir.analysis.EntityEffect;
@@ -162,6 +163,7 @@ public final class OperandEffectDeriver {
         String rootLiteral;
         final List<String> literals = new ArrayList<>();
         final List<SelectorPlan> selectors = new ArrayList<>();
+        final List<EntitySelectorPackratGrammar.StaticSelectorHints> dynamicSelectorHints = new ArrayList<>();
         final List<ResourceId> resourceIds = new ArrayList<>();
         final List<NbtValue> nbtValues = new ArrayList<>();
         EffectSummary readEffect = EffectSummary.PURE;
@@ -287,6 +289,13 @@ public final class OperandEffectDeriver {
             scan.hasDynamicNbt = true;
             return;
         }
+        SpineStageView.DynamicSelectorSlot dynSel = stage.dynamicSelector(argName);
+        if (dynSel != null) {
+            EntitySelectorPackratGrammar.StaticSelectorHints hints = dynSel.hints();
+            scan.dynamicSelectorHints.add(hints);
+            scan.readEffect = scan.readEffect.merge(hints.toRefinedReadEffect());
+            return;
+        }
         ArgSpanKind kind = unpacker != null ? unpacker.classifyArgumentType(argNode.getType()) : ArgSpanKind.UNKNOWN;
         if (kind == ArgSpanKind.ENTITY_SELECTOR) {
             scan.hasDynamicUnknownSelector = true;
@@ -374,7 +383,7 @@ public final class OperandEffectDeriver {
                 yield new DerivedEffect(eff.merge(scan.readEffect), false);
             }
             case "gamemode" -> {
-                boolean nonSelf = scan.hasDynamicUnknownSelector || anyNonSelf(scan.selectors);
+                boolean nonSelf = scan.hasDynamicUnknownSelector || anyNonSelf(scan.selectors, scan.dynamicSelectorHints);
                 EffectSummary eff = new EffectSummary(
                         StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
                         EntityEffect.writeFields(PLAYER_TYPE_MASK, EntityFieldId.GAMEMODE.bitMask(), nonSelf),
@@ -383,7 +392,7 @@ public final class OperandEffectDeriver {
             }
             case "xp", "experience" -> {
                 boolean isQuery = scan.literals.contains("query");
-                boolean nonSelf = scan.hasDynamicUnknownSelector || anyNonSelf(scan.selectors);
+                boolean nonSelf = scan.hasDynamicUnknownSelector || anyNonSelf(scan.selectors, scan.dynamicSelectorHints);
                 EntityEffect ee = isQuery
                         ? EntityEffect.readFields(PLAYER_TYPE_MASK, EntityFieldId.XP.bitMask(), nonSelf)
                         : EntityEffect.writeFields(PLAYER_TYPE_MASK, EntityFieldId.XP.bitMask(), nonSelf);
@@ -397,8 +406,8 @@ public final class OperandEffectDeriver {
             }
             case "attribute" -> {
                 boolean isQuery = scan.literals.contains("get");
-                long tMask = combinedTypeMask(scan.selectors, scan.hasDynamicUnknownSelector);
-                boolean nonSelf = scan.hasDynamicUnknownSelector || anyNonSelf(scan.selectors);
+                long tMask = combinedTypeMask(scan.selectors, scan.dynamicSelectorHints, scan.hasDynamicUnknownSelector);
+                boolean nonSelf = scan.hasDynamicUnknownSelector || anyNonSelf(scan.selectors, scan.dynamicSelectorHints);
                 long attrWriteFields = EntityFieldId.ATTRIBUTES.bitMask()
                         | EntityFieldId.HEALTH.bitMask()
                         | EntityFieldId.ABSORPTION.bitMask();
@@ -411,9 +420,21 @@ public final class OperandEffectDeriver {
                 yield new DerivedEffect(eff.merge(scan.readEffect), false);
             }
             case "enchant" -> {
-                long tMask = combinedTypeMask(scan.selectors, scan.hasDynamicUnknownSelector);
-                boolean nonSelf = scan.hasDynamicUnknownSelector || anyNonSelf(scan.selectors);
+                long tMask = combinedTypeMask(scan.selectors, scan.dynamicSelectorHints, scan.hasDynamicUnknownSelector);
+                boolean nonSelf = scan.hasDynamicUnknownSelector || anyNonSelf(scan.selectors, scan.dynamicSelectorHints);
                 EntityEffect ee = EntityEffect.writeFields(tMask, EntityFieldId.EQUIPMENT.bitMask(), nonSelf);
+                EffectSummary eff = new EffectSummary(
+                        StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                        false, false, false, false);
+                yield new DerivedEffect(eff.merge(scan.readEffect), false);
+            }
+            case "tag" -> {
+                boolean isList = scan.literals.contains("list");
+                long tMask = combinedTypeMask(scan.selectors, scan.dynamicSelectorHints, scan.hasDynamicUnknownSelector);
+                boolean nonSelf = scan.hasDynamicUnknownSelector || anyNonSelf(scan.selectors, scan.dynamicSelectorHints);
+                EntityEffect ee = isList
+                        ? EntityEffect.readSelector(tMask, Set.of(), true, 0L, nonSelf)
+                        : EntityEffect.writeFieldsAndAllTags(tMask, 0L, nonSelf);
                 EffectSummary eff = new EffectSummary(
                         StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
                         false, false, false, false);
@@ -441,7 +462,7 @@ public final class OperandEffectDeriver {
             case "advancement" -> {
                 // ONLY `advancement revoke` is non-barrier; `grant` can fire reward functions!
                 if (scan.literals.size() >= 2 && "revoke".equals(scan.literals.get(1))) {
-                    boolean nonSelf = scan.hasDynamicUnknownSelector || anyNonSelf(scan.selectors);
+                    boolean nonSelf = scan.hasDynamicUnknownSelector || anyNonSelf(scan.selectors, scan.dynamicSelectorHints);
                     EffectSummary eff = new EffectSummary(
                             StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
                             EntityEffect.writeFields(PLAYER_TYPE_MASK, EntityFieldId.CUSTOM_MERGE.singleBit(), nonSelf),
@@ -457,13 +478,14 @@ public final class OperandEffectDeriver {
                 boolean canKill = !isClear && (scan.hasDynamicResource || scan.resourceIds.isEmpty()
                         || scan.resourceIds.stream().anyMatch(id ->
                                 id.path().contains("instant_damage") || id.path().contains("instant_health")));
-                boolean nonPlayer = !scan.hasDynamicUnknownSelector && allSelectorsNonPlayer(scan.selectors, selfGuaranteedNonPlayer);
+                boolean nonPlayer = !scan.hasDynamicUnknownSelector
+                        && allSelectorsNonPlayer(scan.selectors, scan.dynamicSelectorHints, selfGuaranteedNonPlayer);
                 int ctxMask = scan.readEffect.ctxReadMask() | StateLoc.CTX_EXECUTOR_MASK;
                 if (canKill || !nonPlayer) {
                     yield new DerivedEffect(EffectSummary.callbackCapable(ctxMask), true);
                 }
-                long tMask = combinedTypeMask(scan.selectors, false);
-                boolean nonSelf = anyNonSelf(scan.selectors);
+                long tMask = combinedTypeMask(scan.selectors, scan.dynamicSelectorHints, false);
+                boolean nonSelf = anyNonSelf(scan.selectors, scan.dynamicSelectorHints);
                 long effectWriteFields = EntityFieldId.ACTIVE_EFFECTS.bitMask()
                         | EntityFieldId.ATTRIBUTES.bitMask()
                         | EntityFieldId.HEALTH.bitMask()
@@ -492,13 +514,14 @@ public final class OperandEffectDeriver {
                                     true, true, true);
                     yield new DerivedEffect(eff.merge(scan.readEffect), false);
                 }
-                boolean nonPlayer = !scan.hasDynamicUnknownSelector && allSelectorsNonPlayer(scan.selectors, selfGuaranteedNonPlayer);
+                boolean nonPlayer = !scan.hasDynamicUnknownSelector
+                        && allSelectorsNonPlayer(scan.selectors, scan.dynamicSelectorHints, selfGuaranteedNonPlayer);
                 int ctxMask = scan.readEffect.ctxReadMask() | StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK;
                 if (!nonPlayer) {
                     yield new DerivedEffect(EffectSummary.callbackCapable(ctxMask), true);
                 }
-                long tMask = combinedTypeMask(scan.selectors, false);
-                boolean nonSelf = anyNonSelf(scan.selectors);
+                long tMask = combinedTypeMask(scan.selectors, scan.dynamicSelectorHints, false);
+                boolean nonSelf = anyNonSelf(scan.selectors, scan.dynamicSelectorHints);
                 EntityEffect writeEquip = EntityEffect.writeFields(tMask, EntityFieldId.EQUIPMENT.bitMask(), nonSelf);
                 EffectSummary eff = isStrictReplace
                         ? new EffectSummary(ctxMask, 0, ScoreEffect.NONE, StorageEffect.NONE, writeEquip,
@@ -511,7 +534,8 @@ public final class OperandEffectDeriver {
             }
             case "ride" -> {
                 boolean isMount = scan.literals.contains("mount");
-                boolean nonPlayer = !scan.hasDynamicUnknownSelector && allSelectorsNonPlayer(scan.selectors, selfGuaranteedNonPlayer);
+                boolean nonPlayer = !scan.hasDynamicUnknownSelector
+                        && allSelectorsNonPlayer(scan.selectors, scan.dynamicSelectorHints, selfGuaranteedNonPlayer);
                 int ctxMask = scan.readEffect.ctxReadMask() | StateLoc.CTX_EXECUTOR_MASK;
                 if (isMount && !nonPlayer) {
                     yield new DerivedEffect(EffectSummary.callbackCapable(ctxMask), true);
@@ -536,30 +560,54 @@ public final class OperandEffectDeriver {
         };
     }
 
-    private static boolean anyNonSelf(List<SelectorPlan> selectors) {
+    private static boolean anyNonSelf(
+            List<SelectorPlan> selectors,
+            List<EntitySelectorPackratGrammar.StaticSelectorHints> hints
+    ) {
         for (SelectorPlan sel : selectors) {
             if (!sel.isSelfOnly()) return true;
+        }
+        for (EntitySelectorPackratGrammar.StaticSelectorHints h : hints) {
+            if (!h.isSelfOnly()) return true;
         }
         return false;
     }
 
-    private static long combinedTypeMask(List<SelectorPlan> selectors, boolean hasUnknown) {
-        if (hasUnknown || selectors.isEmpty()) return -1L;
+    private static long combinedTypeMask(
+            List<SelectorPlan> selectors,
+            List<EntitySelectorPackratGrammar.StaticSelectorHints> hints,
+            boolean hasUnknown
+    ) {
+        if (hasUnknown || (selectors.isEmpty() && hints.isEmpty())) return -1L;
         long mask = 0L;
         for (SelectorPlan sel : selectors) {
             mask |= sel.entityTypeMask();
         }
+        for (EntitySelectorPackratGrammar.StaticSelectorHints h : hints) {
+            mask |= h.entityTypeMask();
+        }
         return mask == 0L ? -1L : mask;
     }
 
-    private static boolean allSelectorsNonPlayer(List<SelectorPlan> selectors, boolean selfGuaranteedNonPlayer) {
-        if (selectors.isEmpty()) {
+    private static boolean allSelectorsNonPlayer(
+            List<SelectorPlan> selectors,
+            List<EntitySelectorPackratGrammar.StaticSelectorHints> hints,
+            boolean selfGuaranteedNonPlayer
+    ) {
+        if (selectors.isEmpty() && hints.isEmpty()) {
             return selfGuaranteedNonPlayer;
         }
         for (SelectorPlan sel : selectors) {
             if (sel.isSelfOnly()) {
                 if (!selfGuaranteedNonPlayer) return false;
             } else if (EffectAnalyzer.canBePlayer(EntityRef.fromSelector(sel))) {
+                return false;
+            }
+        }
+        for (EntitySelectorPackratGrammar.StaticSelectorHints h : hints) {
+            if (h.isSelfOnly()) {
+                if (!selfGuaranteedNonPlayer) return false;
+            } else if (!h.isGuaranteedNonPlayer()) {
                 return false;
             }
         }

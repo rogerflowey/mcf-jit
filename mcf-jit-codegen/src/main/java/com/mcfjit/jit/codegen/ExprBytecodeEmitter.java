@@ -224,6 +224,12 @@ public final class ExprBytecodeEmitter {
                 mv.visitJumpInsn(GOTO, onFalse);
                 return;
             }
+            if (q.desc().equals(OpRegistry.SELECTOR_COUNT_DYN) && !q.args().isEmpty()) {
+                emitGenericOpDescCall(c, OpRegistry.SELECTOR_HAS_ANY_DYN, q.args());
+                mv.visitJumpInsn(IFNE, onTrue);
+                mv.visitJumpInsn(GOTO, onFalse);
+                return;
+            }
             emitGenericOpDescCall(c, q.desc(), q.args());
             switch (q.type()) {
                 case INT -> { mv.visitJumpInsn(IFGT, onTrue); mv.visitJumpInsn(GOTO, onFalse); }

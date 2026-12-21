@@ -8,6 +8,7 @@ import com.mcfjit.frontend.packrat.fusion.SpineGuardSpec;
 import com.mcfjit.frontend.packrat.fusion.SpineHoleSpec;
 import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor;
 import com.mcfjit.frontend.packrat.fusion.SpineStageView;
+import com.mcfjit.frontend.packrat.grammar.EntitySelectorPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
 import com.mcfjit.ir.analysis.EffectSummary;
@@ -19,6 +20,7 @@ import com.mcfjit.ir.model.CompiledPath;
 import com.mcfjit.ir.model.ConstPool;
 import com.mcfjit.ir.model.CoordExpr;
 import com.mcfjit.ir.model.DoubleRange;
+import com.mcfjit.ir.model.DynamicSelectorSpec;
 import com.mcfjit.ir.model.EntityFieldId;
 import com.mcfjit.ir.model.EntityRef;
 import com.mcfjit.ir.model.EntityRelation;
@@ -555,6 +557,7 @@ public final class BrigadierToIrLifter {
         default SpineStageView.DynamicScoreRangeSlot dynamicScoreRange(String argName) { return null; }
         default SpineStageView.DynamicDoubleRangeSlot dynamicDoubleRange(String argName) { return null; }
         default SpineStageView.DynamicNbtPathSlot dynamicNbtPath(String argName) { return null; }
+        default SpineStageView.DynamicSelectorSlot dynamicSelector(String argName) { return null; }
         CommandContext<S> plainContextOrNull();
         default CommandContext<S> frozenSpineLeafContextOrNull() { return null; }
         default SpineStageView<S> spineStageViewOrNull() { return null; }
@@ -583,6 +586,7 @@ public final class BrigadierToIrLifter {
                 @Override public SpineStageView.DynamicScoreRangeSlot dynamicScoreRange(String argName) { return sv.dynamicScoreRange(argName); }
                 @Override public SpineStageView.DynamicDoubleRangeSlot dynamicDoubleRange(String argName) { return sv.dynamicDoubleRange(argName); }
                 @Override public SpineStageView.DynamicNbtPathSlot dynamicNbtPath(String argName) { return sv.dynamicNbtPath(argName); }
+                @Override public SpineStageView.DynamicSelectorSlot dynamicSelector(String argName) { return sv.dynamicSelector(argName); }
                 @Override public CommandContext<S> plainContextOrNull() { return null; }
                 @Override public CommandContext<S> frozenSpineLeafContextOrNull() { return sv.frozenLeafContextOrNull(); }
                 @Override public SpineStageView<S> spineStageViewOrNull() { return sv; }
@@ -793,25 +797,127 @@ public final class BrigadierToIrLifter {
             case "as" -> {
                 if (nodes.size() != nIdx + 2) yield null;
                 SelectorPlan sel = unpackStaticSelector(st, nodes.get(nIdx + 1), ctx);
-                if (sel == null) yield null;
-                boolean nextNonPlayer = isSelectorGuaranteedNonPlayer(sel);
-                int elemLocal = localSeq.getAndIncrement();
-                FrameWrapper w = body -> {
-                    List<IrOp> inner = new ArrayList<>(body.ops().size() + 1);
-                    inner.add(new IrOp.WriteState(StateLoc.CTX_EXECUTOR,
-                            new Expr.Load(new StateLoc.Local(elemLocal, ValueType.ENTITY), ValueType.ENTITY),
-                            false, line));
-                    inner.addAll(body.ops());
-                    return Region.of(new IrOp.ForEachEntity(sel, null, elemLocal, new Region(inner), line));
-                };
-                yield new ExecuteClauseResult(w, nextNonPlayer);
+                if (sel != null) {
+                    boolean nextNonPlayer = isSelectorGuaranteedNonPlayer(sel);
+                    int elemLocal = localSeq.getAndIncrement();
+                    FrameWrapper w = body -> {
+                        List<IrOp> inner = new ArrayList<>(body.ops().size() + 1);
+                        inner.add(new IrOp.WriteState(StateLoc.CTX_EXECUTOR,
+                                new Expr.Load(new StateLoc.Local(elemLocal, ValueType.ENTITY), ValueType.ENTITY),
+                                false, line));
+                        inner.addAll(body.ops());
+                        return Region.of(new IrOp.ForEachEntity(sel, null, elemLocal, new Region(inner), line));
+                    };
+                    yield new ExecuteClauseResult(w, nextNonPlayer);
+                }
+                SpineStageView.DynamicSelectorSlot dynSel = dynamicSelectorOf(st, nodes.get(nIdx + 1));
+                if (dynSel != null) {
+                    boolean nextNonPlayer = dynSel.hints().isGuaranteedNonPlayer();
+                    // 1. Sound IR Filter Pushdown: `!hasLimit && sort != random && !hasPredicateOrColdOption`
+                    if (dynSel.canPushdownAllDynamicClauses()) {
+                        int elemLocal = localSeq.getAndIncrement();
+                        Expr elemLoad = new Expr.Load(new StateLoc.Local(elemLocal, ValueType.ENTITY), ValueType.ENTITY);
+                        Expr pushedFilter = buildPushedDownFilterExpr(dynSel, elemLoad, ctx);
+                        if (pushedFilter != null) {
+                            FrameWrapper w = body -> {
+                                List<IrOp> inner = new ArrayList<>(body.ops().size() + 1);
+                                inner.add(new IrOp.WriteState(StateLoc.CTX_EXECUTOR, elemLoad, false, line));
+                                inner.addAll(body.ops());
+                                Region filtered = Region.of(new IrOp.If(
+                                        pushedFilter, new Region(inner), Region.EMPTY, false, line));
+                                return Region.of(new IrOp.ForEachEntity(
+                                        dynSel.staticBasePlan(), null, elemLocal, filtered, line));
+                            };
+                            yield new ExecuteClauseResult(w, nextNonPlayer);
+                        }
+                    }
+                    // 2. Non-pushdown single-entity dynamic selector (e.g. `limit=1`, `@p`, `@r`, `@n`):
+                    //    never push down across limit/random/nearest; resolve single Entity SSA local directly!
+                    if (dynSel.hints().isGuaranteedSingle()) {
+                        Expr specExpr = buildDynamicSelectorSpecExpr(dynSel, ctx);
+                        if (specExpr != null) {
+                            int elemLocal = localSeq.getAndIncrement();
+                            Expr elemLoad = new Expr.Load(new StateLoc.Local(elemLocal, ValueType.ENTITY), ValueType.ENTITY);
+                            FrameWrapper w = body -> {
+                                IrOp resolve = new IrOp.Intrinsic(OpRegistry.ENTITY_RESOLVE_DYN,
+                                        List.of(specExpr), elemLocal, line);
+                                Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL, elemLoad, ValueType.BOOL);
+                                List<IrOp> inner = new ArrayList<>(body.ops().size() + 1);
+                                inner.add(new IrOp.WriteState(StateLoc.CTX_EXECUTOR, elemLoad, false, line));
+                                inner.addAll(body.ops());
+                                return Region.of(resolve, new IrOp.If(notNull, new Region(inner), Region.EMPTY, false, line));
+                            };
+                            yield new ExecuteClauseResult(w, nextNonPlayer);
+                        }
+                    }
+                }
+                yield null;
             }
             case "at" -> {
                 if (nodes.size() != nIdx + 2) yield null;
                 SelectorPlan sel = unpackStaticSelector(st, nodes.get(nIdx + 1), ctx);
-                if (sel == null) yield null;
-                FrameWrapper w = buildAtWrapper(sel, line);
-                yield new ExecuteClauseResult(w, curSelfNonPlayer);
+                if (sel != null) {
+                    FrameWrapper w = buildAtWrapper(sel, line);
+                    yield new ExecuteClauseResult(w, curSelfNonPlayer);
+                }
+                SpineStageView.DynamicSelectorSlot dynSel = dynamicSelectorOf(st, nodes.get(nIdx + 1));
+                if (dynSel != null) {
+                    if (dynSel.canPushdownAllDynamicClauses()) {
+                        int elemLocal = localSeq.getAndIncrement();
+                        EntityRef eRef = new EntityRef.EntityLocal(elemLocal, false);
+                        Expr elemLoad = new Expr.Load(new StateLoc.Local(elemLocal, ValueType.ENTITY), ValueType.ENTITY);
+                        Expr pushedFilter = buildPushedDownFilterExpr(dynSel, elemLoad, ctx);
+                        if (pushedFilter != null) {
+                            Expr entLvl = new Expr.Query(OpRegistry.ENTITY_LEVEL, List.of(elemLoad));
+                            FrameWrapper w = body -> {
+                                Region atBody = wrapCtxWrites(
+                                        List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z,
+                                                StateLoc.CTX_YAW, StateLoc.CTX_PITCH, StateLoc.CTX_DIM),
+                                        List.of(
+                                                new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_X), ValueType.DOUBLE),
+                                                new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Y), ValueType.DOUBLE),
+                                                new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Z), ValueType.DOUBLE),
+                                                new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_YAW), ValueType.FLOAT),
+                                                new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_PITCH), ValueType.FLOAT),
+                                                entLvl
+                                        ), body, line);
+                                Region filtered = Region.of(new IrOp.If(
+                                        pushedFilter, atBody, Region.EMPTY, false, line));
+                                return Region.of(new IrOp.ForEachEntity(
+                                        dynSel.staticBasePlan(), null, elemLocal, filtered, line));
+                            };
+                            yield new ExecuteClauseResult(w, curSelfNonPlayer);
+                        }
+                    }
+                    if (dynSel.hints().isGuaranteedSingle()) {
+                        Expr specExpr = buildDynamicSelectorSpecExpr(dynSel, ctx);
+                        if (specExpr != null) {
+                            int elemLocal = localSeq.getAndIncrement();
+                            EntityRef eRef = new EntityRef.EntityLocal(elemLocal, false);
+                            Expr elemLoad = new Expr.Load(new StateLoc.Local(elemLocal, ValueType.ENTITY), ValueType.ENTITY);
+                            Expr entLvl = new Expr.Query(OpRegistry.ENTITY_LEVEL, List.of(elemLoad));
+                            FrameWrapper w = body -> {
+                                IrOp resolve = new IrOp.Intrinsic(OpRegistry.ENTITY_RESOLVE_DYN,
+                                        List.of(specExpr), elemLocal, line);
+                                Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL, elemLoad, ValueType.BOOL);
+                                Region guarded = wrapCtxWrites(
+                                        List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z,
+                                                StateLoc.CTX_YAW, StateLoc.CTX_PITCH, StateLoc.CTX_DIM),
+                                        List.of(
+                                                new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_X), ValueType.DOUBLE),
+                                                new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Y), ValueType.DOUBLE),
+                                                new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.POS_Z), ValueType.DOUBLE),
+                                                new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_YAW), ValueType.FLOAT),
+                                                new Expr.Load(new StateLoc.EntityField(eRef, EntityFieldId.ROT_PITCH), ValueType.FLOAT),
+                                                entLvl
+                                        ), body, line);
+                                return Region.of(resolve, new IrOp.If(notNull, guarded, Region.EMPTY, false, line));
+                            };
+                            yield new ExecuteClauseResult(w, curSelfNonPlayer);
+                        }
+                    }
+                }
+                yield null;
             }
             case "on" -> {
                 if (nodes.size() != nIdx + 2) yield null;
@@ -1135,8 +1241,15 @@ public final class BrigadierToIrLifter {
             case "entity" -> {
                 if (nodes.size() != cIdx + 2) return null;
                 SelectorPlan sel = unpackStaticSelector(st, nodes.get(cIdx + 1), ctx);
-                if (sel == null) return null;
-                cond = new Expr.Query(OpRegistry.ENTITY_COUNT, List.of(Expr.Const.ofObj(sel)));
+                if (sel != null) {
+                    cond = new Expr.Query(OpRegistry.ENTITY_COUNT, List.of(Expr.Const.ofObj(sel)));
+                } else {
+                    Expr dynSelObj = liftEntityTargetObjArg(st, nodes.get(cIdx + 1), ctx);
+                    if (dynSelObj == null) return null;
+                    cond = (isTerminal && !negated)
+                            ? new Expr.Query(OpRegistry.SELECTOR_COUNT_DYN, List.of(dynSelObj))
+                            : new Expr.Query(OpRegistry.SELECTOR_HAS_ANY_DYN, List.of(dynSelObj));
+                }
             }
             case "block" -> {
                 if (nodes.size() != cIdx + 3) return null;
@@ -1851,6 +1964,14 @@ public final class BrigadierToIrLifter {
         if (targetObj == null || tagExpr == null) {
             return null;
         }
+        // Single-entity dynamic selector -> direct plain-Entity SSA path (ENTITY_RESOLVE_DYN -> ENTITY_TAG_LOCAL)
+        SpineStageView.DynamicSelectorSlot dynSlot = sel == null ? dynamicSelectorOf(st, nodes.get(1)) : null;
+        if (dynSlot != null && dynSlot.hints().isGuaranteedSingle()) {
+            Expr entExpr = new Expr.Query(OpRegistry.ENTITY_RESOLVE_DYN, List.of(targetObj));
+            return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_TAG_LOCAL,
+                    List.of(entExpr, tagExpr, Expr.Const.ofBool("add".equals(action))),
+                    -1, ctx.line()));
+        }
         return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_TAG_MODIFY_DYN,
                 List.of(targetObj, tagExpr, Expr.Const.ofBool("add".equals(action))),
                 -1, ctx.line()));
@@ -1892,31 +2013,50 @@ public final class BrigadierToIrLifter {
         }
         if (argCount == 2) {
             EntityRef src = liftEntityRefArg(st, nodes.get(baseIdx), ctx);
-            if (src == null) return null;
             CoordExpr pos = liftCoordArg(st, nodes.get(baseIdx + 1), ctx);
-            if (pos != null) {
-                Expr[] xyz = coordToExprs(pos);
-                return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_TELEPORT,
-                        List.of(Expr.Const.ofObj(src), xyz[0], xyz[1], xyz[2],
-                                Expr.ZERO_FLT, Expr.ZERO_FLT, Expr.FALSE), -1, line));
+            if (src != null) {
+                if (pos != null) {
+                    Expr[] xyz = coordToExprs(pos);
+                    return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_TELEPORT,
+                            List.of(Expr.Const.ofObj(src), xyz[0], xyz[1], xyz[2],
+                                    Expr.ZERO_FLT, Expr.ZERO_FLT, Expr.FALSE), -1, line));
+                }
+                EntityRef dst = liftEntityRefArg(st, nodes.get(baseIdx + 1), ctx);
+                if (dst != null) {
+                    return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_TELEPORT_TO_ENTITY,
+                            List.of(Expr.Const.ofObj(src), Expr.Const.ofObj(dst)), -1, line));
+                }
+                return null;
             }
-            EntityRef dst = liftEntityRefArg(st, nodes.get(baseIdx + 1), ctx);
-            if (dst != null) {
-                return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_TELEPORT_TO_ENTITY,
-                        List.of(Expr.Const.ofObj(src), Expr.Const.ofObj(dst)), -1, line));
+            if (pos != null) {
+                Expr singleEnt = liftGuaranteedSingleDynamicEntityExpr(st, nodes.get(baseIdx), ctx);
+                if (singleEnt != null) {
+                    Expr[] xyz = coordToExprs(pos);
+                    return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_TELEPORT_LOCAL,
+                            List.of(singleEnt, xyz[0], xyz[1], xyz[2],
+                                    Expr.ZERO_FLT, Expr.ZERO_FLT, Expr.FALSE), -1, line));
+                }
             }
             return null;
         }
         if (argCount == 3) {
             // `tp <targets> <location> <rotation>`
-            EntityRef src = liftEntityRefArg(st, nodes.get(baseIdx), ctx);
             CoordExpr pos = liftCoordArg(st, nodes.get(baseIdx + 1), ctx);
             RotExpr rot = liftRotArg(st, nodes.get(baseIdx + 2), ctx);
-            if (src == null || pos == null || rot == null) return null;
+            if (pos == null || rot == null) return null;
+            EntityRef src = liftEntityRefArg(st, nodes.get(baseIdx), ctx);
             Expr[] xyz = coordToExprs(pos);
             Expr[] yp = rotToExprs(rot);
-            return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_TELEPORT,
-                    List.of(Expr.Const.ofObj(src), xyz[0], xyz[1], xyz[2], yp[0], yp[1], Expr.TRUE), -1, line));
+            if (src != null) {
+                return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_TELEPORT,
+                        List.of(Expr.Const.ofObj(src), xyz[0], xyz[1], xyz[2], yp[0], yp[1], Expr.TRUE), -1, line));
+            }
+            Expr singleEnt = liftGuaranteedSingleDynamicEntityExpr(st, nodes.get(baseIdx), ctx);
+            if (singleEnt != null) {
+                return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_TELEPORT_LOCAL,
+                        List.of(singleEnt, xyz[0], xyz[1], xyz[2], yp[0], yp[1], Expr.TRUE), -1, line));
+            }
+            return null;
         }
         if (argCount >= 4 && isLiteral(nodes.get(baseIdx + 2), "facing")) {
             EntityRef src = liftEntityRefArg(st, nodes.get(baseIdx), ctx);
@@ -1952,9 +2092,23 @@ public final class BrigadierToIrLifter {
     private <S> List<IrOp> liftRotate(StageView<S> st, LiftCtx<S> ctx) {
         List<ParsedCommandNode<S>> nodes = st.nodes();
         if (nodes.size() < 3) return null;
+        int line = ctx.line();
+        SelectorPlan staticSel = unpackStaticSelector(st, nodes.get(1), ctx);
+        if (staticSel == null && nodes.size() == 3) {
+            // Dynamic single-entity target (`rotate <dynTarget> <yaw> <pitch>`): plain-Entity SSA path!
+            Expr dynTargetObj = liftEntityTargetObjArg(st, nodes.get(1), ctx);
+            RotExpr rot = liftRotArg(st, nodes.get(2), ctx);
+            if (dynTargetObj != null && rot != null) {
+                Expr entExpr = new Expr.Query(OpRegistry.ENTITY_RESOLVE_DYN, List.of(dynTargetObj));
+                Expr[] yp = rotToExprs(rot);
+                return List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_ROTATE_LOCAL,
+                        List.of(entExpr, yp[0], yp[1],
+                                Expr.Const.ofBool(rot.yaw().relative()), Expr.Const.ofBool(rot.pitch().relative())),
+                        -1, line));
+            }
+        }
         EntityRef ref = liftEntityRefArg(st, nodes.get(1), ctx);
         if (ref == null) return null;
-        int line = ctx.line();
 
         if (nodes.size() == 3) {
             RotExpr rot = liftRotArg(st, nodes.get(2), ctx);
@@ -2179,6 +2333,13 @@ public final class BrigadierToIrLifter {
                     if (ref instanceof EntityRef.Self && dynPath.isSimpleKeyIndexChain()) {
                         Expr root = new Expr.Query(OpRegistry.NBT_ENTITY_ROOT,
                                 List.of(new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY)));
+                        Expr leaf = buildSimpleNavExpr(root, dynPath, ctx);
+                        yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_TAG_TO_SCALED_INT,
+                                List.of(leaf, scaleExpr, Expr.Const.ofBool(hasScale)), -1, line));
+                    }
+                    if (dynTargetObj != null && dynPath.isSimpleKeyIndexChain()) {
+                        Expr entExpr = new Expr.Query(OpRegistry.ENTITY_RESOLVE_DYN, List.of(dynTargetObj));
+                        Expr root = new Expr.Query(OpRegistry.NBT_ENTITY_ROOT, List.of(entExpr));
                         Expr leaf = buildSimpleNavExpr(root, dynPath, ctx);
                         yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_TAG_TO_SCALED_INT,
                                 List.of(leaf, scaleExpr, Expr.Const.ofBool(hasScale)), -1, line));
@@ -3798,7 +3959,7 @@ public final class BrigadierToIrLifter {
         return switch (h.kind()) {
             case INT, LONG, DOUBLE, FLOAT, BOOL, SINGLE_WORD, QUOTABLE_STRING,
                  RESOURCE_NAMESPACE, RESOURCE_PATH, SCORE_HOLDER_TEXT, ENTITY_TARGET_TEXT,
-                 NBT_PATH_KEY -> h.kind().name();
+                 NBT_PATH_KEY, SELECTOR_TAG -> h.kind().name();
             case PARSED_VALUE -> {
                 var sn = h.sourceNode();
                 if (sn instanceof com.mcfjit.frontend.packrat.jit.SpineIr.HoleLeaf hl) {
@@ -3988,6 +4149,10 @@ public final class BrigadierToIrLifter {
         if (sel != null) {
             return Expr.Const.ofObj(EntityRef.fromSelector(sel));
         }
+        SpineStageView.DynamicSelectorSlot dynSlot = dynamicSelectorOf(st, pn);
+        if (dynSlot != null) {
+            return buildDynamicSelectorSpecExpr(dynSlot, ctx);
+        }
         SpineHoleSpec hole = dynamicHoleOf(st, pn);
         if (hole != null && (hole.kind() == SpineHoleSpec.HoleKind.ENTITY_TARGET_TEXT
                 || hole.kind() == SpineHoleSpec.HoleKind.PARSED_VALUE
@@ -3997,6 +4162,168 @@ public final class BrigadierToIrLifter {
             return new Expr.MacroArg(name, ValueType.OBJECT);
         }
         return null;
+    }
+
+    // ---- Phase 4 Domain-3 Dynamic Entity Selector & Filter Pushdown Helpers ----
+
+    private <S> SpineStageView.DynamicSelectorSlot dynamicSelectorOf(StageView<S> st, ParsedCommandNode<S> pn) {
+        String argName = argNameOf(pn);
+        return argName != null ? st.dynamicSelector(argName) : null;
+    }
+
+    private <S> Expr liftGuaranteedSingleDynamicEntityExpr(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
+        SpineStageView.DynamicSelectorSlot dynSlot = dynamicSelectorOf(st, pn);
+        if (dynSlot != null && dynSlot.hints().isGuaranteedSingle()) {
+            Expr specExpr = buildDynamicSelectorSpecExpr(dynSlot, ctx);
+            return specExpr != null ? new Expr.Query(OpRegistry.ENTITY_RESOLVE_DYN, List.of(specExpr)) : null;
+        }
+        if (pn.getNode() instanceof ArgumentCommandNode<S, ?> argNode
+                && ctx.unpacker().isSingleEntityArgumentType(argNode.getType())) {
+            Expr targetObj = liftEntityTargetObjArg(st, pn, ctx);
+            return targetObj != null ? new Expr.Query(OpRegistry.ENTITY_RESOLVE_DYN, List.of(targetObj)) : null;
+        }
+        return null;
+    }
+
+    private <S> Expr buildDynamicSelectorSpecExpr(SpineStageView.DynamicSelectorSlot slot, LiftCtx<S> ctx) {
+        Expr cur = Expr.Const.ofObj(slot.staticBasePlan());
+        for (SpineStageView.DynamicSelectorSlot.DynamicClause dc : slot.dynamicClauses()) {
+            switch (dc) {
+                case SpineStageView.DynamicSelectorSlot.TagClause tc -> {
+                    Expr tagE = canonicalizeAndRecordExpr(tc.tagExpr(), MacroParamSchema.MacroParamType.STRING, ctx);
+                    cur = new Expr.Query(OpRegistry.SELECTOR_WITH_CLAUSE,
+                            List.of(cur, Expr.Const.ofInt(DynamicSelectorSpec.CLAUSE_TAG), tagE, Expr.Const.ofBool(tc.negated())));
+                }
+                case SpineStageView.DynamicSelectorSlot.DistanceClause dist -> {
+                    Expr lo = dist.hasMin()
+                            ? canonicalizeAndRecordExpr(dist.minExpr(), MacroParamSchema.MacroParamType.DOUBLE, ctx)
+                            : Expr.ZERO_DBL;
+                    Expr hi = dist.hasMax()
+                            ? canonicalizeAndRecordExpr(dist.maxExpr(), MacroParamSchema.MacroParamType.DOUBLE, ctx)
+                            : Expr.ZERO_DBL;
+                    Expr rng = new Expr.Query(OpRegistry.RANGE_MAKE_DOUBLE,
+                            List.of(lo, Expr.Const.ofBool(dist.hasMin()), hi, Expr.Const.ofBool(dist.hasMax())));
+                    cur = new Expr.Query(OpRegistry.SELECTOR_WITH_CLAUSE,
+                            List.of(cur, Expr.Const.ofInt(DynamicSelectorSpec.CLAUSE_DISTANCE_RANGE), rng, Expr.FALSE));
+                }
+                case SpineStageView.DynamicSelectorSlot.TypeClause ty -> {
+                    Expr ns = canonicalizeAndRecordExpr(ty.nsExpr(), MacroParamSchema.MacroParamType.STRING, ctx);
+                    Expr path = canonicalizeAndRecordExpr(ty.pathExpr(), MacroParamSchema.MacroParamType.STRING, ctx);
+                    Expr composed = new Expr.Query(OpRegistry.ID_COMPOSE,
+                            List.of(ns, path, Expr.Const.ofBool(ty.isTag())));
+                    cur = new Expr.Query(OpRegistry.SELECTOR_WITH_CLAUSE,
+                            List.of(cur, Expr.Const.ofInt(DynamicSelectorSpec.CLAUSE_TYPE), composed, Expr.Const.ofBool(ty.negated())));
+                }
+                case SpineStageView.DynamicSelectorSlot.NameClause nc -> {
+                    Expr nameE = canonicalizeAndRecordExpr(nc.nameExpr(), MacroParamSchema.MacroParamType.STRING, ctx);
+                    cur = new Expr.Query(OpRegistry.SELECTOR_WITH_CLAUSE,
+                            List.of(cur, Expr.Const.ofInt(DynamicSelectorSpec.CLAUSE_NAME), nameE, Expr.Const.ofBool(nc.negated())));
+                }
+                case SpineStageView.DynamicSelectorSlot.LimitClause lc -> {
+                    Expr limE = canonicalizeAndRecordExpr(lc.limitExpr(), MacroParamSchema.MacroParamType.INT, ctx);
+                    cur = new Expr.Query(OpRegistry.SELECTOR_WITH_CLAUSE,
+                            List.of(cur, Expr.Const.ofInt(DynamicSelectorSpec.CLAUSE_LIMIT), limE, Expr.FALSE));
+                }
+                case SpineStageView.DynamicSelectorSlot.NbtClause nbt -> {
+                    NbtValueExpr canonNbt = canonicalizeNbtExpr(nbt.nbtExpr(), ctx);
+                    recordNbtExprParamTypes(canonNbt, ctx);
+                    Expr valObj = nbtValueToSingleTagExpr(canonNbt, ctx);
+                    if (valObj == null) return null;
+                    cur = new Expr.Query(OpRegistry.SELECTOR_WITH_CLAUSE,
+                            List.of(cur, Expr.Const.ofInt(DynamicSelectorSpec.CLAUSE_NBT), valObj, Expr.Const.ofBool(nbt.negated())));
+                }
+                case SpineStageView.DynamicSelectorSlot.ScoreClause sc -> {
+                    Expr objE = canonicalizeAndRecordExpr(sc.objectiveExpr(), MacroParamSchema.MacroParamType.STRING, ctx);
+                    Expr lo = sc.hasMin()
+                            ? canonicalizeAndRecordExpr(sc.minExpr(), MacroParamSchema.MacroParamType.INT, ctx)
+                            : Expr.ZERO_INT;
+                    Expr hi = sc.hasMax()
+                            ? canonicalizeAndRecordExpr(sc.maxExpr(), MacroParamSchema.MacroParamType.INT, ctx)
+                            : Expr.ZERO_INT;
+                    Expr rng = new Expr.Query(OpRegistry.RANGE_MAKE_INT,
+                            List.of(lo, Expr.Const.ofBool(sc.hasMin()), hi, Expr.Const.ofBool(sc.hasMax())));
+                    cur = new Expr.Query(OpRegistry.SELECTOR_WITH_CLAUSE,
+                            List.of(cur, Expr.Const.ofInt(DynamicSelectorSpec.CLAUSE_SCORE_OBJ), objE, Expr.FALSE));
+                    cur = new Expr.Query(OpRegistry.SELECTOR_WITH_CLAUSE,
+                            List.of(cur, Expr.Const.ofInt(DynamicSelectorSpec.CLAUSE_SCORE_RANGE), rng, Expr.FALSE));
+                }
+                case SpineStageView.DynamicSelectorSlot.CoordClause ignored -> {
+                    return null;
+                }
+                case SpineStageView.DynamicSelectorSlot.RawClause ignored -> {
+                    return null;
+                }
+            }
+        }
+        return cur;
+    }
+
+    private <S> Expr buildPushedDownFilterExpr(
+            SpineStageView.DynamicSelectorSlot slot,
+            Expr elemExpr,
+            LiftCtx<S> ctx
+    ) {
+        Expr combined = null;
+        for (SpineStageView.DynamicSelectorSlot.DynamicClause dc : slot.dynamicClauses()) {
+            Expr clauseCond = switch (dc) {
+                case SpineStageView.DynamicSelectorSlot.TagClause tc -> {
+                    Expr tagE = canonicalizeAndRecordExpr(tc.tagExpr(), MacroParamSchema.MacroParamType.STRING, ctx);
+                    Expr hasTag = new Expr.Query(OpRegistry.ENTITY_HAS_TAG_LOCAL, List.of(elemExpr, tagE));
+                    yield tc.negated() ? Expr.not(hasTag) : hasTag;
+                }
+                case SpineStageView.DynamicSelectorSlot.DistanceClause dist -> {
+                    if (slot.hints().hasStaticOriginOverride()) yield null;
+                    Expr lo = dist.hasMin()
+                            ? canonicalizeAndRecordExpr(dist.minExpr(), MacroParamSchema.MacroParamType.DOUBLE, ctx)
+                            : Expr.ZERO_DBL;
+                    Expr hi = dist.hasMax()
+                            ? canonicalizeAndRecordExpr(dist.maxExpr(), MacroParamSchema.MacroParamType.DOUBLE, ctx)
+                            : Expr.ZERO_DBL;
+                    yield new Expr.Query(OpRegistry.ENTITY_IN_DISTANCE_LOCAL,
+                            List.of(elemExpr, lo, hi,
+                                    Expr.Const.ofBool(dist.hasMin()), Expr.Const.ofBool(dist.hasMax())));
+                }
+                case SpineStageView.DynamicSelectorSlot.NameClause nc -> {
+                    Expr nameE = canonicalizeAndRecordExpr(nc.nameExpr(), MacroParamSchema.MacroParamType.STRING, ctx);
+                    yield new Expr.Query(OpRegistry.ENTITY_MATCHES_NAME_LOCAL,
+                            List.of(elemExpr, nameE, Expr.Const.ofBool(nc.negated())));
+                }
+                case SpineStageView.DynamicSelectorSlot.ScoreClause sc -> {
+                    Expr objE = canonicalizeAndRecordExpr(sc.objectiveExpr(), MacroParamSchema.MacroParamType.STRING, ctx);
+                    Expr lo = sc.hasMin()
+                            ? canonicalizeAndRecordExpr(sc.minExpr(), MacroParamSchema.MacroParamType.INT, ctx)
+                            : Expr.ZERO_INT;
+                    Expr hi = sc.hasMax()
+                            ? canonicalizeAndRecordExpr(sc.maxExpr(), MacroParamSchema.MacroParamType.INT, ctx)
+                            : Expr.ZERO_INT;
+                    Expr objHandle = new Expr.Query(OpRegistry.SCORE_RESOLVE_OBJECTIVE, List.of(objE));
+                    Expr rangeObj = new Expr.Query(OpRegistry.RANGE_MAKE_INT,
+                            List.of(lo, Expr.Const.ofBool(sc.hasMin()), hi, Expr.Const.ofBool(sc.hasMax())));
+                    Expr tri = new Expr.Query(OpRegistry.QUERY_SCORE_MATCHES_DYN,
+                            List.of(elemExpr, objHandle, rangeObj));
+                    yield Expr.eq(tri, Expr.Const.ofInt(1));
+                }
+                default -> null;
+            };
+            if (clauseCond == null) {
+                return null;
+            }
+            combined = (combined == null) ? clauseCond : Expr.and(combined, clauseCond);
+        }
+        return combined;
+    }
+
+    private <S> Expr canonicalizeAndRecordExpr(
+            Expr expr,
+            MacroParamSchema.MacroParamType paramType,
+            LiftCtx<S> ctx
+    ) {
+        if (expr instanceof Expr.MacroArg ma) {
+            recordParamType(ctx, ma.paramName(), paramType);
+            String canon = canonicalHoleName(ma.paramName(), ctx);
+            return canon.equals(ma.paramName()) ? ma : new Expr.MacroArg(canon, ma.type());
+        }
+        return expr;
     }
 
     private <S> Expr nbtExprToCallArgExpr(NbtValueExpr expr, LiftCtx<S> ctx) {

@@ -415,7 +415,8 @@ public final class ParameterizedChainBlueprint<S> {
             ResourceIdAssembler,
             ScoreRangeAssembler,
             DoubleRangeAssembler,
-            NbtPathAssembler {
+            NbtPathAssembler,
+            DynamicSelectorAssembler {
         String argName();
         StringRange sampleRange();
         /** Returns assembled Brigadier argument object (or {@link OpaqueArgumentRule#NULL_PARSED_VALUE}); {@code null} signals failure. */
@@ -803,6 +804,9 @@ public final class ParameterizedChainBlueprint<S> {
         if (slot instanceof SpineStageView.DynamicNbtPathSlot nps) {
             return NbtPathAssembler.tryCompile(nps);
         }
+        if (slot instanceof SpineStageView.DynamicSelectorSlot dss) {
+            return DynamicSelectorAssembler.tryCompile(dss);
+        }
         return null;
     }
 
@@ -1159,6 +1163,293 @@ public final class ParameterizedChainBlueprint<S> {
                 return null;
             }
             return str;
+        }
+    }
+
+    private static final class DynamicSelectorAssembler<S> implements DynamicSlotAssembler<S> {
+        private record CacheEntry(String text, Object parsed) {}
+
+        private sealed interface CompiledClause permits
+                CTag, CDistance, CType, CName, CLimit, CNbt, CScore, CCoord, CRaw {
+            boolean appendTo(StringBuilder sb, Object[] holeValues, McArgUnpacker unpacker);
+        }
+
+        private record CTag(String staticVal, int holeIdx, boolean negated) implements CompiledClause {
+            @Override public boolean appendTo(StringBuilder sb, Object[] hv, McArgUnpacker u) {
+                String v = staticVal != null ? staticVal : stringHole(hv, holeIdx);
+                if (v == null) return false;
+                sb.append("tag=").append(negated ? "!" : "").append(v);
+                return true;
+            }
+        }
+
+        private record CDistance(boolean hasMin, Double staticMin, int minHole,
+                                 boolean hasMax, Double staticMax, int maxHole) implements CompiledClause {
+            @Override public boolean appendTo(StringBuilder sb, Object[] hv, McArgUnpacker u) {
+                Double lo = hasMin ? (staticMin != null ? staticMin : doubleHole(hv, minHole)) : null;
+                Double hi = hasMax ? (staticMax != null ? staticMax : doubleHole(hv, maxHole)) : null;
+                if ((hasMin && lo == null) || (hasMax && hi == null)) return false;
+                if ((lo != null && (lo < 0.0 || !Double.isFinite(lo)))
+                        || (hi != null && (hi < 0.0 || !Double.isFinite(hi)))) return false;
+                if (lo != null && hi != null && lo > hi) return false;
+                sb.append("distance=");
+                if (lo != null && hi != null && lo.equals(hi) && minHole == maxHole && minHole >= 0) {
+                    sb.append(lo);
+                } else {
+                    if (lo != null) sb.append(lo);
+                    sb.append("..");
+                    if (hi != null) sb.append(hi);
+                }
+                return true;
+            }
+        }
+
+        private record CType(String staticNs, int nsHole, String staticPath, int pathHole,
+                             boolean isTag, boolean negated) implements CompiledClause {
+            @Override public boolean appendTo(StringBuilder sb, Object[] hv, McArgUnpacker u) {
+                String ns = staticNs != null ? staticNs : stringHole(hv, nsHole);
+                String path = staticPath != null ? staticPath : stringHole(hv, pathHole);
+                if (ns == null || path == null) return false;
+                sb.append("type=").append(negated ? "!" : "").append(isTag ? "#" : "").append(ns).append(':').append(path);
+                return true;
+            }
+        }
+
+        private record CName(String staticVal, int holeIdx, boolean negated) implements CompiledClause {
+            @Override public boolean appendTo(StringBuilder sb, Object[] hv, McArgUnpacker u) {
+                String v = staticVal != null ? staticVal : stringHole(hv, holeIdx);
+                if (v == null) return false;
+                sb.append("name=").append(negated ? "!" : "");
+                appendQuotedName(sb, v);
+                return true;
+            }
+        }
+
+        private record CLimit(int holeIdx) implements CompiledClause {
+            @Override public boolean appendTo(StringBuilder sb, Object[] hv, McArgUnpacker u) {
+                Integer v = intHole(hv, holeIdx);
+                if (v == null || v < 1) return false;
+                sb.append("limit=").append(v);
+                return true;
+            }
+        }
+
+        private record CNbt(CompiledNbt nbt, boolean negated) implements CompiledClause {
+            @Override public boolean appendTo(StringBuilder sb, Object[] hv, McArgUnpacker u) {
+                NbtValue nv = nbt.evalToIr(hv, u);
+                if (!(nv instanceof NbtValue.NbtCompound cmp)) return false;
+                sb.append("nbt=").append(negated ? "!" : "").append(cmp.toSnbt());
+                return true;
+            }
+        }
+
+        private record CScore(String staticObj, int objHole,
+                              boolean hasMin, Integer staticMin, int minHole,
+                              boolean hasMax, Integer staticMax, int maxHole) implements CompiledClause {
+            @Override public boolean appendTo(StringBuilder sb, Object[] hv, McArgUnpacker u) {
+                String obj = staticObj != null ? staticObj : stringHole(hv, objHole);
+                if (obj == null || obj.isEmpty()) return false;
+                Integer lo = hasMin ? (staticMin != null ? staticMin : intHole(hv, minHole)) : null;
+                Integer hi = hasMax ? (staticMax != null ? staticMax : intHole(hv, maxHole)) : null;
+                if ((hasMin && lo == null) || (hasMax && hi == null)) return false;
+                if (lo != null && hi != null && lo > hi) return false;
+                sb.append("scores={").append(obj).append('=');
+                if (lo != null && hi != null && lo.equals(hi) && minHole == maxHole && minHole >= 0) {
+                    sb.append(lo);
+                } else {
+                    if (lo != null) sb.append(lo);
+                    sb.append("..");
+                    if (hi != null) sb.append(hi);
+                }
+                sb.append('}');
+                return true;
+            }
+        }
+
+        private record CCoord(String axis, int holeIdx) implements CompiledClause {
+            @Override public boolean appendTo(StringBuilder sb, Object[] hv, McArgUnpacker u) {
+                Double v = doubleHole(hv, holeIdx);
+                if (v == null || !Double.isFinite(v)) return false;
+                sb.append(axis).append('=').append(v);
+                return true;
+            }
+        }
+
+        private record CRaw(String optionName, int holeIdx) implements CompiledClause {
+            @Override public boolean appendTo(StringBuilder sb, Object[] hv, McArgUnpacker u) {
+                if (hv == null || holeIdx < 0 || holeIdx >= hv.length || hv[holeIdx] == null) return false;
+                Object raw = hv[holeIdx];
+                if (raw instanceof com.mcfjit.frontend.packrat.grammar.EntitySelectorPackratGrammar.SelectorOption.OpaqueOpt oo) {
+                    sb.append(oo.format());
+                    return true;
+                }
+                sb.append(optionName).append('=').append(raw);
+                return true;
+            }
+        }
+
+        private final String argName;
+        private final StringRange sampleRange;
+        private final String baseRaw;
+        private final CompiledClause[] clauses;
+        private final ArgumentType<?> argType;
+        private volatile CacheEntry cache;
+
+        private DynamicSelectorAssembler(
+                String argName, StringRange sampleRange, String baseRaw,
+                CompiledClause[] clauses, ArgumentType<?> argType
+        ) {
+            this.argName = argName;
+            this.sampleRange = sampleRange;
+            this.baseRaw = baseRaw;
+            this.clauses = clauses;
+            this.argType = argType;
+        }
+
+        static <S> DynamicSelectorAssembler<S> tryCompile(SpineStageView.DynamicSelectorSlot slot) {
+            List<SpineStageView.DynamicSelectorSlot.DynamicClause> rawClauses = slot.dynamicClauses();
+            CompiledClause[] out = new CompiledClause[rawClauses.size()];
+            for (int i = 0; i < rawClauses.size(); i++) {
+                SpineStageView.DynamicSelectorSlot.DynamicClause dc = rawClauses.get(i);
+                CompiledClause cc = switch (dc) {
+                    case SpineStageView.DynamicSelectorSlot.TagClause tc -> {
+                        String sv = (tc.tagExpr() instanceof Expr.Const c) ? String.valueOf(c.value()) : null;
+                        int h = (tc.tagExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+                        yield (sv != null || h >= 0) ? new CTag(sv, h, tc.negated()) : null;
+                    }
+                    case SpineStageView.DynamicSelectorSlot.DistanceClause dist -> {
+                        Double sMin = (dist.hasMin() && dist.minExpr() instanceof Expr.Const c) ? c.asDouble() : null;
+                        int hMin = (dist.hasMin() && dist.minExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+                        Double sMax = (dist.hasMax() && dist.maxExpr() instanceof Expr.Const c) ? c.asDouble() : null;
+                        int hMax = (dist.hasMax() && dist.maxExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+                        if ((dist.hasMin() && sMin == null && hMin < 0) || (dist.hasMax() && sMax == null && hMax < 0)) yield null;
+                        yield new CDistance(dist.hasMin(), sMin, hMin, dist.hasMax(), sMax, hMax);
+                    }
+                    case SpineStageView.DynamicSelectorSlot.TypeClause ty -> {
+                        String sNs = (ty.nsExpr() instanceof Expr.Const c) ? String.valueOf(c.value()) : null;
+                        int hNs = (ty.nsExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+                        String sP = (ty.pathExpr() instanceof Expr.Const c) ? String.valueOf(c.value()) : null;
+                        int hP = (ty.pathExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+                        if ((sNs == null && hNs < 0) || (sP == null && hP < 0)) yield null;
+                        yield new CType(sNs, hNs, sP, hP, ty.isTag(), ty.negated());
+                    }
+                    case SpineStageView.DynamicSelectorSlot.NameClause nc -> {
+                        String sv = (nc.nameExpr() instanceof Expr.Const c) ? String.valueOf(c.value()) : null;
+                        int h = (nc.nameExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+                        yield (sv != null || h >= 0) ? new CName(sv, h, nc.negated()) : null;
+                    }
+                    case SpineStageView.DynamicSelectorSlot.LimitClause lc -> {
+                        int h = (lc.limitExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+                        yield h >= 0 ? new CLimit(h) : null;
+                    }
+                    case SpineStageView.DynamicSelectorSlot.NbtClause nbt -> {
+                        CompiledNbt cn = compileNbtExpr(nbt.nbtExpr());
+                        yield cn != null ? new CNbt(cn, nbt.negated()) : null;
+                    }
+                    case SpineStageView.DynamicSelectorSlot.ScoreClause sc -> {
+                        String sObj = (sc.objectiveExpr() instanceof Expr.Const c) ? String.valueOf(c.value()) : null;
+                        int hObj = (sc.objectiveExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+                        Integer sMin = (sc.hasMin() && sc.minExpr() instanceof Expr.Const c) ? c.asInt() : null;
+                        int hMin = (sc.hasMin() && sc.minExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+                        Integer sMax = (sc.hasMax() && sc.maxExpr() instanceof Expr.Const c) ? c.asInt() : null;
+                        int hMax = (sc.hasMax() && sc.maxExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+                        if ((sObj == null && hObj < 0)
+                                || (sc.hasMin() && sMin == null && hMin < 0)
+                                || (sc.hasMax() && sMax == null && hMax < 0)) yield null;
+                        yield new CScore(sObj, hObj, sc.hasMin(), sMin, hMin, sc.hasMax(), sMax, hMax);
+                    }
+                    case SpineStageView.DynamicSelectorSlot.CoordClause cc2 -> {
+                        int h = (cc2.valueExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+                        yield h >= 0 ? new CCoord(cc2.axis(), h) : null;
+                    }
+                    case SpineStageView.DynamicSelectorSlot.RawClause rc -> {
+                        int h = (rc.rawValueExpr() instanceof Expr.MacroArg ma) ? parseHoleIndex(ma.paramName()) : -1;
+                        yield h >= 0 ? new CRaw(rc.optionName(), h) : null;
+                    }
+                };
+                if (cc == null) return null;
+                out[i] = cc;
+            }
+            return new DynamicSelectorAssembler<>(
+                    slot.argName(), slot.sampleRange(), slot.staticBasePlan().rawSelector(), out, slot.argType());
+        }
+
+        @Override public String argName() { return argName; }
+        @Override public StringRange sampleRange() { return sampleRange; }
+
+        @Override
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        public Object assemble(S source, Object[] holeValues, McArgUnpacker unpacker) {
+            StringBuilder suffix = new StringBuilder(32);
+            for (int i = 0; i < clauses.length; i++) {
+                if (i > 0) suffix.append(',');
+                if (!clauses[i].appendTo(suffix, holeValues, unpacker)) {
+                    return null;
+                }
+            }
+            String full;
+            if (baseRaw.endsWith("]")) {
+                int open = baseRaw.indexOf('[');
+                String inner = baseRaw.substring(open + 1, baseRaw.length() - 1).trim();
+                full = inner.isEmpty()
+                        ? baseRaw.substring(0, open + 1) + suffix + "]"
+                        : baseRaw.substring(0, baseRaw.length() - 1) + "," + suffix + "]";
+            } else {
+                full = baseRaw + "[" + suffix + "]";
+            }
+            CacheEntry c = cache;
+            if (c != null && full.equals(c.text())) {
+                return c.parsed();
+            }
+            try {
+                StringReader reader = new StringReader(full);
+                Object parsed = ((ArgumentType) argType).parse(reader, source);
+                if (reader.canRead()) return null;
+                Object stored = parsed != null ? parsed : OpaqueArgumentRule.NULL_PARSED_VALUE;
+                cache = new CacheEntry(full, stored);
+                return stored;
+            } catch (CommandSyntaxException | RuntimeException e) {
+                return null;
+            }
+        }
+
+        private static String stringHole(Object[] hv, int idx) {
+            return (hv != null && idx >= 0 && idx < hv.length && hv[idx] instanceof String s) ? s : null;
+        }
+
+        private static Integer intHole(Object[] hv, int idx) {
+            return (hv != null && idx >= 0 && idx < hv.length && hv[idx] instanceof Number n) ? n.intValue() : null;
+        }
+
+        private static Double doubleHole(Object[] hv, int idx) {
+            return (hv != null && idx >= 0 && idx < hv.length && hv[idx] instanceof Number n) ? n.doubleValue() : null;
+        }
+
+        private static void appendQuotedName(StringBuilder sb, String s) {
+            if (s.isEmpty()) {
+                sb.append("\"\"");
+                return;
+            }
+            boolean clean = true;
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                        || c == '_' || c == '-' || c == '.' || c == '+')) {
+                    clean = false;
+                    break;
+                }
+            }
+            if (clean) {
+                sb.append(s);
+                return;
+            }
+            sb.append('"');
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c == '\\' || c == '"') sb.append('\\');
+                sb.append(c);
+            }
+            sb.append('"');
         }
     }
 

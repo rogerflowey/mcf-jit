@@ -69,6 +69,95 @@ public sealed interface NbtValue permits
         return asInt() != 0;
     }
 
+    /** Formats this NBT value as canonical Vanilla SNBT. */
+    default String toSnbt() {
+        StringBuilder sb = new StringBuilder();
+        appendSnbt(sb);
+        return sb.toString();
+    }
+
+    default void appendSnbt(StringBuilder sb) {
+        switch (this) {
+            case NbtByte b -> sb.append(b.value()).append('b');
+            case NbtShort s -> sb.append(s.value()).append('s');
+            case NbtInt i -> sb.append(i.value());
+            case NbtLong l -> sb.append(l.value()).append('L');
+            case NbtFloat f -> sb.append(f.value()).append('f');
+            case NbtDouble d -> sb.append(d.value()).append('d');
+            case NbtString s -> appendQuotedSnbt(sb, s.value());
+            case NbtCompound c -> {
+                sb.append('{');
+                boolean first = true;
+                for (Map.Entry<String, NbtValue> e : c.entries().entrySet()) {
+                    if (!first) sb.append(',');
+                    first = false;
+                    appendKeySnbt(sb, e.getKey());
+                    sb.append(':');
+                    e.getValue().appendSnbt(sb);
+                }
+                sb.append('}');
+            }
+            case NbtList l -> {
+                sb.append('[');
+                if (l.isByteArray()) sb.append("B;");
+                else if (l.isLongArray()) sb.append("L;");
+                List<NbtValue> elems = l.elements();
+                for (int i = 0; i < elems.size(); i++) {
+                    if (i > 0) sb.append(',');
+                    elems.get(i).appendSnbt(sb);
+                }
+                sb.append(']');
+            }
+            case NbtIntArray ia -> {
+                sb.append("[I;");
+                int[] vals = ia.values();
+                for (int i = 0; i < vals.length; i++) {
+                    if (i > 0) sb.append(',');
+                    sb.append(vals[i]);
+                }
+                sb.append(']');
+            }
+            case NbtDoubleArray da -> {
+                sb.append('[');
+                double[] vals = da.values();
+                for (int i = 0; i < vals.length; i++) {
+                    if (i > 0) sb.append(',');
+                    sb.append(vals[i]).append('d');
+                }
+                sb.append(']');
+            }
+        }
+    }
+
+    private static void appendKeySnbt(StringBuilder sb, String key) {
+        if (!key.isEmpty()) {
+            boolean simple = true;
+            for (int i = 0; i < key.length(); i++) {
+                char c = key.charAt(i);
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                        || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '+' || c == '-')) {
+                    simple = false;
+                    break;
+                }
+            }
+            if (simple) {
+                sb.append(key);
+                return;
+            }
+        }
+        appendQuotedSnbt(sb, key);
+    }
+
+    private static void appendQuotedSnbt(StringBuilder sb, String s) {
+        sb.append('"');
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\\' || c == '"') sb.append('\\');
+            sb.append(c);
+        }
+        sb.append('"');
+    }
+
     default String asString() {
         if (this instanceof NbtString s) return s.value();
         if (this instanceof NbtByte b) return Byte.toString(b.value());

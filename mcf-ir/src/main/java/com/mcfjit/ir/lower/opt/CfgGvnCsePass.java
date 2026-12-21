@@ -682,7 +682,7 @@ public final class CfgGvnCsePass {
         if (expr == null) return false;
         return switch (expr) {
             case Expr.Query q -> {
-                if (q.desc().equals(OpRegistry.ENTITY_COUNT)) yield true;
+                if (q.desc().equals(OpRegistry.ENTITY_COUNT) || q.desc().equals(OpRegistry.SELECTOR_COUNT_DYN)) yield true;
                 for (Expr a : q.args()) if (containsEntityCount(a)) yield true;
                 yield false;
             }

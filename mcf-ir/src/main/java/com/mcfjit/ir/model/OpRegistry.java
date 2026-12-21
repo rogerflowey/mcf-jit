@@ -2122,6 +2122,239 @@ public final class OpRegistry {
             .effect(EffectSummary.PURE)
             .build());
 
+    // ---- 13. Phase 4 Domain-3 Micro-Ops (Plain-Entity SSA & Dynamic Selector Buckets) ----
+
+    private static final EffectSummary DYNAMIC_SELECTOR_QUERY_EFFECT = new EffectSummary(
+            StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_ROT_MASK
+                    | StateLoc.CTX_DIM_MASK | StateLoc.CTX_ANCHOR_MASK,
+            0,
+            ScoreEffect.READ_ALL,
+            StorageEffect.READ_ALL,
+            EntityEffect.READ_ALL,
+            true, false, false, false,
+            true, false, false,
+            true, false, false);
+
+    private static final EffectSummary DYNAMIC_SELECTOR_QUERY_RNG_EFFECT = new EffectSummary(
+            StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_ROT_MASK
+                    | StateLoc.CTX_DIM_MASK | StateLoc.CTX_ANCHOR_MASK,
+            0,
+            ScoreEffect.READ_ALL,
+            StorageEffect.READ_ALL,
+            EntityEffect.READ_ALL,
+            true, false, false, false,
+            true, false, true,
+            true, false, false);
+
+    /**
+     * Resolves a single {@code Entity} SSA local from a {@link DynamicSelectorSpec}, pre-parsed
+     * {@code EntitySelector}, {@link EntityRef}, or {@code String} target (returns {@code null}
+     * on 0 or &gt;1 matches — exact Vanilla single-entity semantics).
+     * {@code args = [selectorOrTarget (OBJECT)] -> ENTITY}.
+     */
+    public static final OpDesc ENTITY_RESOLVE_DYN = register(OpDesc.builder("entity.resolve_dyn", "resolveEntityDyn")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.ENTITY)
+            .argKinds(ArgKind.OBJECT)
+            .needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(false).producesResult(false).queryCost(20)
+            .effectFn((args, pack) -> {
+                EntityRef ref = constArg(args, 0, EntityRef.class);
+                if (ref != null) return EffectAnalyzer.entityRefResolutionEffect(ref);
+                SelectorPlan sp = constArg(args, 0, SelectorPlan.class);
+                if (sp != null) return EffectAnalyzer.selectorReadEffect(sp);
+                return DYNAMIC_SELECTOR_QUERY_EFFECT;
+            })
+            .build());
+
+    /**
+     * Directly teleports a resolved {@code Entity} SSA local with ZERO selector re-lookup.
+     * {@code args = [target (ENTITY), x (DOUBLE), y (DOUBLE), z (DOUBLE), yaw (FLOAT), pitch (FLOAT), hasRot (BOOL)] -> VOID}.
+     */
+    public static final OpDesc ENTITY_TELEPORT_LOCAL = register(OpDesc.builder("entity.teleport_local", "teleportEntityLocal")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.ENTITY, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE,
+                    ArgKind.FLOAT, ArgKind.FLOAT, ArgKind.BOOL)
+            .needsState(true).needsLevel(true)
+            .countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                Boolean hasRot = constArg(args, 6, Boolean.class);
+                long fMask = EntityFieldId.ALL_POS_MASK | (Boolean.TRUE.equals(hasRot) ? EntityFieldId.ALL_ROT_MASK : 0L);
+                boolean isSelf = args != null && !args.isEmpty()
+                        && args.get(0) instanceof Expr.Load ld && ld.loc().equals(StateLoc.CTX_EXECUTOR);
+                EntityEffect ee = EntityEffect.writeFields(-1L, fMask, !isSelf);
+                return new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                        false, false, false, false);
+            })
+            .build());
+
+    /**
+     * Directly rotates a resolved {@code Entity} SSA local with ZERO selector re-lookup.
+     * {@code args = [target (ENTITY), yaw (FLOAT), pitch (FLOAT), yawRel (BOOL), pitchRel (BOOL)] -> VOID}.
+     */
+    public static final OpDesc ENTITY_ROTATE_LOCAL = register(OpDesc.builder("entity.rotate_local", "rotateEntityLocal")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.ENTITY, ArgKind.FLOAT, ArgKind.FLOAT, ArgKind.BOOL, ArgKind.BOOL)
+            .needsState(true)
+            .countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                boolean isSelf = args != null && !args.isEmpty()
+                        && args.get(0) instanceof Expr.Load ld && ld.loc().equals(StateLoc.CTX_EXECUTOR);
+                EntityEffect ee = EntityEffect.writeFields(-1L, EntityFieldId.ALL_ROT_MASK, !isSelf);
+                return new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                        false, false, false, false);
+            })
+            .build());
+
+    /**
+     * Directly adds or removes a dynamic {@code tag} on a resolved {@code Entity} SSA local.
+     * {@code args = [target (ENTITY), tag (STRING), add (BOOL)] -> VOID}.
+     */
+    public static final OpDesc ENTITY_TAG_LOCAL = register(OpDesc.builder("entity.tag_local", "modifyTagLocal")
+            .category(OpCategory.ACTION)
+            .returnType(ValueType.VOID)
+            .argKinds(ArgKind.ENTITY, ArgKind.STRING, ArgKind.BOOL)
+            .needsState(true)
+            .countsQuota(true).producesResult(true)
+            .effectFn((args, pack) -> {
+                boolean isSelf = args != null && !args.isEmpty()
+                        && args.get(0) instanceof Expr.Load ld && ld.loc().equals(StateLoc.CTX_EXECUTOR);
+                String tag = constArg(args, 1, String.class);
+                EntityEffect ee = (tag != null && !tag.isEmpty())
+                        ? EntityEffect.writeTag(-1L, tag, !isSelf)
+                        : EntityEffect.writeFieldsAndAllTags(-1L, 0L, !isSelf);
+                return new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                        false, false, false, false);
+            })
+            .build());
+
+    /**
+     * O(1) {@code entity.getTags().contains(tag)} (or {@code isEmpty()} when {@code tag.isEmpty()})
+     * check on a resolved {@code Entity} SSA local, used by IR Filter Pushdown for dynamic {@code tag=$(t)}.
+     * {@code args = [target (ENTITY), tag (STRING)] -> BOOL}.
+     */
+    public static final OpDesc ENTITY_HAS_TAG_LOCAL = register(OpDesc.builder("entity.has_tag_local", "entityHasTagLocal")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.ENTITY, ArgKind.STRING)
+            .countsQuota(false).producesResult(false).queryCost(2)
+            .effectFn((args, pack) -> {
+                boolean isSelf = args != null && !args.isEmpty()
+                        && args.get(0) instanceof Expr.Load ld && ld.loc().equals(StateLoc.CTX_EXECUTOR);
+                String tag = constArg(args, 1, String.class);
+                EntityEffect ee = (tag != null && !tag.isEmpty())
+                        ? EntityEffect.readSelector(-1L, Set.of(tag), false, 0L, !isSelf)
+                        : EntityEffect.readSelector(-1L, Set.of(), true, 0L, !isSelf);
+                return new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                        false, false, false, false);
+            })
+            .build());
+
+    /**
+     * O(1) squared-distance range check against current {@code (x, y, z)} context on an {@code Entity}
+     * SSA local, used by IR Filter Pushdown for dynamic {@code distance=$(lo)..$(hi)}.
+     * {@code args = [target (ENTITY), minDist (DOUBLE), maxDist (DOUBLE), hasMin (BOOL), hasMax (BOOL)] -> BOOL}.
+     */
+    public static final OpDesc ENTITY_IN_DISTANCE_LOCAL = register(OpDesc.builder("entity.in_distance_local", "entityInDistanceLocal")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.ENTITY, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.BOOL, ArgKind.BOOL)
+            .needsPos(true)
+            .countsQuota(false).producesResult(false).queryCost(2)
+            .effectFn((args, pack) -> {
+                boolean isSelf = args != null && !args.isEmpty()
+                        && args.get(0) instanceof Expr.Load ld && ld.loc().equals(StateLoc.CTX_EXECUTOR);
+                EntityEffect ee = EntityEffect.readFields(-1L, EntityFieldId.ALL_POS_MASK, !isSelf);
+                return new EffectSummary(StateLoc.CTX_POS_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                        false, false, false, false);
+            })
+            .build());
+
+    /**
+     * O(1) {@code entity.getName().getString().equals(name)} (with {@code negated} flag) check on an
+     * {@code Entity} SSA local, used by IR Filter Pushdown for dynamic {@code name=$(n)}.
+     * {@code args = [target (ENTITY), name (STRING), negated (BOOL)] -> BOOL}.
+     */
+    public static final OpDesc ENTITY_MATCHES_NAME_LOCAL = register(OpDesc.builder("entity.matches_name_local", "entityMatchesNameLocal")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.ENTITY, ArgKind.STRING, ArgKind.BOOL)
+            .countsQuota(false).producesResult(false).queryCost(2)
+            .effectFn((args, pack) -> {
+                boolean isSelf = args != null && !args.isEmpty()
+                        && args.get(0) instanceof Expr.Load ld && ld.loc().equals(StateLoc.CTX_EXECUTOR);
+                EntityEffect ee = EntityEffect.readFields(-1L, -1L, !isSelf);
+                return new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                        false, false, false, false);
+            })
+            .build());
+
+    /**
+     * Pure persistent dynamic-selector clause builder chaining one dynamic clause onto a static
+     * {@link SelectorPlan} base or prior {@link DynamicSelectorSpec}. Zero {@code Object[]} varargs!
+     * {@code args = [base (OBJECT), clauseKind (INT), value (OBJECT), negated (BOOL)] -> OBJECT}.
+     */
+    public static final OpDesc SELECTOR_WITH_CLAUSE = register(OpDesc.builder("selector.with_clause", "selectorWithClause")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.OBJECT)
+            .argKinds(ArgKind.OBJECT, ArgKind.INT, ArgKind.OBJECT, ArgKind.BOOL)
+            .countsQuota(false).producesResult(false).queryCost(2)
+            .effect(EffectSummary.PURE)
+            .build());
+
+    /**
+     * Evaluates a {@link DynamicSelectorSpec} (or live {@code EntitySelector} / {@code String})
+     * via {@code EntityIndexAccess} dynamic bucket intersection and spatial AABB pruning.
+     * {@code args = [selectorSpec (OBJECT), snapshot (BOOL)] -> OBJECT (List<Entity>)}.
+     */
+    public static final OpDesc SELECTOR_SELECT_DYN = register(OpDesc.builder("selector.select_dyn", "selectEntitiesDyn")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.OBJECT)
+            .argKinds(ArgKind.OBJECT, ArgKind.BOOL)
+            .needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(false).producesResult(false).queryCost(60)
+            .effectFn((args, pack) -> {
+                SelectorPlan sp = constArg(args, 0, SelectorPlan.class);
+                return sp != null ? EffectAnalyzer.selectorReadEffect(sp) : DYNAMIC_SELECTOR_QUERY_RNG_EFFECT;
+            })
+            .build());
+
+    /**
+     * O(1) short-circuiting existence check via {@code EntityIndexAccess} dynamic bucket intersection
+     * (used by {@code execute if/unless entity @e[tag=$(t), ...]}).
+     * {@code args = [selectorSpec (OBJECT)] -> BOOL}.
+     */
+    public static final OpDesc SELECTOR_HAS_ANY_DYN = register(OpDesc.builder("selector.has_any_dyn", "hasAnyEntityDyn")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.OBJECT)
+            .needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(false).producesResult(false).queryCost(40)
+            .effectFn((args, pack) -> {
+                SelectorPlan sp = constArg(args, 0, SelectorPlan.class);
+                return sp != null ? EffectAnalyzer.selectorReadEffect(sp) : DYNAMIC_SELECTOR_QUERY_EFFECT;
+            })
+            .build());
+
+    /**
+     * Indexed entity match count via {@code EntityIndexAccess} dynamic bucket intersection
+     * (used when {@code execute store result ... if entity @e[tag=$(t)]} observes the exact count).
+     * {@code args = [selectorSpec (OBJECT)] -> INT}.
+     */
+    public static final OpDesc SELECTOR_COUNT_DYN = register(OpDesc.builder("selector.count_dyn", "countEntitiesDyn")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.INT)
+            .argKinds(ArgKind.OBJECT)
+            .needsLevel(true).needsExecutor(true).needsPos(true)
+            .countsQuota(false).producesResult(false).queryCost(60)
+            .effectFn((args, pack) -> {
+                SelectorPlan sp = constArg(args, 0, SelectorPlan.class);
+                return sp != null ? EffectAnalyzer.selectorReadEffect(sp) : DYNAMIC_SELECTOR_QUERY_EFFECT;
+            })
+            .build());
+
     private static boolean scoreCheckUsesRandomSelector(List<Expr> args) {
         for (Expr a : args) {
             if (a instanceof Expr.Const c && c.value() instanceof ScoreHolder.Selected sel

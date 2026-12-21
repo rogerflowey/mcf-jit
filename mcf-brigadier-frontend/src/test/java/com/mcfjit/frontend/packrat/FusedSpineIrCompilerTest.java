@@ -11,6 +11,7 @@ import com.mcfjit.frontend.TestBrigadierFixture.TestNumTag;
 import com.mcfjit.frontend.TestBrigadierFixture.TestRot;
 import com.mcfjit.frontend.TestBrigadierFixture.TestSource;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
+import com.mcfjit.frontend.lift.OperandEffectDeriver;
 import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine.CompiledMacroLine;
 import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine.LineEvalResult;
 import com.mcfjit.frontend.packrat.brigadier.ArgumentGrammarRegistry;
@@ -83,6 +84,7 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.Random;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -3182,5 +3184,201 @@ class FusedSpineIrCompilerTest {
         assertTrue(containsOp(staticRegion,
                 op -> op instanceof IrOp.Intrinsic intr && intr.desc().equals(OpRegistry.STORAGE_ACCESS)),
                 "Static `data get storage ns:db players.hp` MUST keep emitting static STORAGE_ACCESS!");
+    }
+
+    // =========================================================================
+    // Phase 4 Domain 3: Entity SSA Micro-Ops, Hybrid Selector Grammar, Filter Pushdown & Effect Hints
+    // =========================================================================
+
+    @Test
+    void phase4Domain3EntitySelectorFilterPushdownDynamicQueriesAndStaticHintsEffects() {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        BrigadierToIrLifter lifter = new BrigadierToIrLifter();
+        TestSource src = new TestSource("p4", new ArrayList<>());
+
+        // 1. IR Filter Pushdown: `execute as @e[type=zombie, tag=$(t)] run tp @s ~ ~1 ~`
+        //    MUST lift to ForEachEntity(@e[type=zombie]) + If(ENTITY_HAS_TAG_LOCAL(elem, %t)) in Mode-1!
+        String pushdownTpl = "execute as @e[type=zombie, tag=$(t)] run tp @s ~ ~1 ~";
+        ExtractedSpine<TestSource> pdEx = extractSampleSpine(engine, pushdownTpl, Map.of("t", "boss"), src, 0);
+        assertNotNull(pdEx);
+        assertTrue(pdEx.guardPlan().supportsZeroStringifyFastPath(),
+                "`execute as @e[type=zombie, tag=$(t)] run tp @s ~ ~1 ~` MUST stay Mode-1 zero-stringify!");
+        assertEquals(1, pdEx.guardPlan().holes().size());
+        assertEquals(SpineHoleSpec.HoleKind.SELECTOR_TAG, pdEx.guardPlan().holes().getFirst().kind());
+
+        var pdSlot = pdEx.stages().getFirst().dynamicSelector("targets");
+        assertNotNull(pdSlot, "Expected DynamicSelectorSlot on `execute as` targets");
+        assertTrue(pdSlot.hints().filterPushdownEligible());
+        assertTrue(pdSlot.canPushdownAllDynamicClauses());
+
+        BrigadierToIrLifter.LiftedSpineIr pdLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p4", "pushdown_tag"), pdEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(pdLifted);
+        assertTrue(pdLifted.fullyNative(), "Filter-pushdown command MUST lift 100% natively!");
+
+        List<IrOp> forEachOps = collectOps(pdLifted.irFunction().body(), IrOp.ForEachEntity.class::isInstance);
+        assertEquals(1, forEachOps.size(), "Expected static base ForEachEntity(@e[type=zombie])");
+        IrOp.ForEachEntity fe = (IrOp.ForEachEntity) forEachOps.getFirst();
+        assertEquals("minecraft:zombie", fe.selector().entityType());
+        assertTrue(fe.selector().requiredTags().isEmpty(), "Dynamic tag MUST NOT be baked into static base plan!");
+        assertTrue(containsOp(fe.body(), op -> op instanceof IrOp.If iff
+                        && iff.cond() instanceof Expr.Query q
+                        && q.desc().equals(OpRegistry.ENTITY_HAS_TAG_LOCAL)),
+                "Expected pushed-down IrOp.If(ENTITY_HAS_TAG_LOCAL) inside ForEachEntity body!");
+
+        // Phase-1 Mode-1 SELECTOR_TAG guard: allows unquoted tags & empty string, rejects spaces/brackets!
+        CompiledGuardArtifact<TestSource> pdGuard = FusedMacroGuardCompiler.compileGuard(
+                LineSpec.identity(pdEx.template(), pdEx.guardPlan()), fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(pdGuard.bytecode(), "Phase4 Filter Pushdown SELECTOR_TAG Guard");
+        Object[] pdOut = new Object[pdGuard.totalHoles()];
+        assertTrue(pdGuard.guard().validateAndExtract(src, null, new Object[]{"boss_1"}, pdOut, null));
+        assertEquals("boss_1", pdOut[0]);
+        assertTrue(pdGuard.guard().validateAndExtract(src, null, new Object[]{""}, pdOut, null),
+                "Empty tag (`tag=`) MUST be accepted by SELECTOR_TAG hole guard");
+        assertFalse(pdGuard.guard().validateAndExtract(src, null, new Object[]{"bad space"}, pdOut, null));
+        assertFalse(pdGuard.guard().validateAndExtract(src, null, new Object[]{"bad]inject"}, pdOut, null));
+
+        // 2. Multi-clause pushdown (`distance=..$(r)` + `name=$(n)`) emits ENTITY_IN_DISTANCE_LOCAL + ENTITY_MATCHES_NAME_LOCAL
+        String multiPdTpl = "execute as @e[type=zombie, distance=..$(r), name=$(n)] run tp @s ~ ~1 ~";
+        ExtractedSpine<TestSource> mpdEx = extractSampleSpine(
+                engine, multiPdTpl, Map.of("r", "10.5", "n", "Boss"), src, 0);
+        assertNotNull(mpdEx);
+        assertTrue(mpdEx.guardPlan().supportsZeroStringifyFastPath());
+        BrigadierToIrLifter.LiftedSpineIr mpdLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p4", "pushdown_multi"), mpdEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(mpdLifted);
+        assertTrue(mpdLifted.fullyNative());
+        assertTrue(containsOp(mpdLifted.irFunction().body(), op -> op instanceof IrOp.If iff
+                && containsQuery(iff.cond(), OpRegistry.ENTITY_IN_DISTANCE_LOCAL)));
+        assertTrue(containsOp(mpdLifted.irFunction().body(), op -> op instanceof IrOp.If iff
+                && containsQuery(iff.cond(), OpRegistry.ENTITY_MATCHES_NAME_LOCAL)));
+
+        // 3. `execute if entity @e[type=zombie, tag=$(t), distance=..$(r)] run ...` -> SELECTOR_HAS_ANY_DYN!
+        String ifEntTpl = "execute if entity @e[type=zombie, tag=$(t), distance=..$(r)] run scoreboard players set #hit s 1";
+        ExtractedSpine<TestSource> ifEntEx = extractSampleSpine(
+                engine, ifEntTpl, Map.of("t", "boss", "r", "12"), src, 0);
+        assertNotNull(ifEntEx);
+        assertTrue(ifEntEx.guardPlan().supportsZeroStringifyFastPath());
+        BrigadierToIrLifter.LiftedSpineIr ifEntLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p4", "if_ent_dyn"), ifEntEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(ifEntLifted);
+        assertTrue(ifEntLifted.fullyNative());
+        assertTrue(containsOp(ifEntLifted.irFunction().body(), op -> op instanceof IrOp.If iff
+                        && iff.cond() instanceof Expr.Query q
+                        && q.desc().equals(OpRegistry.SELECTOR_HAS_ANY_DYN)
+                        && containsQuery(q, OpRegistry.SELECTOR_WITH_CLAUSE)),
+                "Expected SELECTOR_HAS_ANY_DYN over chained SELECTOR_WITH_CLAUSE!");
+
+        // Terminal `execute store result score #cnt s run execute if entity @e[type=zombie, tag=$(t)]` -> SELECTOR_COUNT_DYN!
+        String cntEntTpl = "execute store result score #cnt s run execute if entity @e[type=zombie, tag=$(t)]";
+        ExtractedSpine<TestSource> cntEntEx = extractSampleSpine(
+                engine, cntEntTpl, Map.of("t", "boss"), src, 0);
+        assertNotNull(cntEntEx);
+        assertTrue(cntEntEx.guardPlan().supportsZeroStringifyFastPath());
+        BrigadierToIrLifter.LiftedSpineIr cntEntLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p4", "cnt_ent_dyn"), cntEntEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(cntEntLifted);
+        assertTrue(cntEntLifted.fullyNative());
+        assertTrue(containsOp(cntEntLifted.irFunction().body(), op ->
+                        (op instanceof IrOp.WriteState ws && containsQuery(ws.value(), OpRegistry.SELECTOR_COUNT_DYN))
+                        || (op instanceof IrOp.If iff && containsQuery(iff.cond(), OpRegistry.SELECTOR_COUNT_DYN))
+                        || (op instanceof IrOp.Intrinsic intr && intr.args().stream().anyMatch(a -> containsQuery(a, OpRegistry.SELECTOR_COUNT_DYN)))),
+                "Terminal `execute if entity <dynSel>` MUST emit SELECTOR_COUNT_DYN for exact count capture!");
+
+        // 4. `tp $(target) ~ ~$(dy) ~` (multi-target safe Mode-1 native!) AND
+        //    `tp @e[type=zombie, tag=$(t), limit=1] ~ ~$(dy) ~` -> ENTITY_RESOLVE_DYN + ENTITY_TELEPORT_LOCAL!
+        String tpDynTpl = "tp $(target) ~ ~$(dy) ~";
+        ExtractedSpine<TestSource> tpDynEx = extractSampleSpine(
+                engine, tpDynTpl, Map.of("target", "@p", "dy", "1.5"), src, 0);
+        assertNotNull(tpDynEx);
+        assertTrue(tpDynEx.guardPlan().supportsZeroStringifyFastPath());
+        BrigadierToIrLifter.LiftedSpineIr tpDynLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p4", "tp_dyn"), tpDynEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(tpDynLifted);
+        assertTrue(tpDynLifted.fullyNative(), "`tp $(target) ~ ~$(dy) ~` MUST lift natively in Mode-1!");
+
+        String tpSingleDynTpl = "tp @e[type=zombie, tag=$(t), limit=1] ~ ~$(dy) ~";
+        ExtractedSpine<TestSource> tpSingleEx = extractSampleSpine(
+                engine, tpSingleDynTpl, Map.of("t", "boss", "dy", "1.5"), src, 0);
+        assertNotNull(tpSingleEx);
+        assertTrue(tpSingleEx.guardPlan().supportsZeroStringifyFastPath());
+        BrigadierToIrLifter.LiftedSpineIr tpSingleLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p4", "tp_single_dyn"), tpSingleEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(tpSingleLifted);
+        assertTrue(tpSingleLifted.fullyNative());
+        assertTrue(containsOp(tpSingleLifted.irFunction().body(), op -> op instanceof IrOp.Intrinsic intr
+                        && intr.desc().equals(OpRegistry.ENTITY_TELEPORT_LOCAL)
+                        && containsQuery(intr.args().getFirst(), OpRegistry.ENTITY_RESOLVE_DYN)),
+                "`tp @e[type=zombie, tag=$(t), limit=1] ~ ~$(dy) ~` MUST lift to ENTITY_RESOLVE_DYN -> ENTITY_TELEPORT_LOCAL!");
+
+        // 5. Soundness: `limit=1` MUST NOT unsoundly push down `tag=$(t)` inside `ForEachEntity(@e[type=zombie, limit=1])`!
+        String limTpl = "execute as @e[type=zombie, tag=$(t), limit=1] run tp @s ~ ~1 ~";
+        ExtractedSpine<TestSource> limEx = extractSampleSpine(engine, limTpl, Map.of("t", "boss"), src, 0);
+        assertNotNull(limEx);
+        assertTrue(limEx.guardPlan().supportsZeroStringifyFastPath());
+        var limSlot = limEx.stages().getFirst().dynamicSelector("targets");
+        assertNotNull(limSlot);
+        assertFalse(limSlot.hints().filterPushdownEligible(),
+                "`limit=1` selector MUST NEVER be marked filterPushdownEligible!");
+        BrigadierToIrLifter.LiftedSpineIr limLifted = lifter.liftExtractedSpine(
+                ResourceId.of("p4", "limit_no_pushdown"), limEx, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(limLifted);
+        assertTrue(limLifted.fullyNative());
+        assertFalse(containsOp(limLifted.irFunction().body(), IrOp.ForEachEntity.class::isInstance),
+                "`limit=1` dynamic selector MUST NOT emit ForEachEntity with pushed-down filter!");
+        assertTrue(containsOp(limLifted.irFunction().body(), op -> op instanceof IrOp.Intrinsic intr
+                        && intr.desc().equals(OpRegistry.ENTITY_RESOLVE_DYN)
+                        && containsQuery(intr.args().getFirst(), OpRegistry.SELECTOR_WITH_CLAUSE)),
+                "`limit=1` dynamic selector MUST resolve via ENTITY_RESOLVE_DYN(SELECTOR_WITH_CLAUSE)!");
+
+        // Also verify `sort=random` sets filterPushdownEligible == false!
+        String rndTpl = "execute as @e[type=zombie, tag=$(t), sort=random] run tp @s ~ ~1 ~";
+        ExtractedSpine<TestSource> rndEx = extractSampleSpine(engine, rndTpl, Map.of("t", "boss"), src, 0);
+        assertNotNull(rndEx);
+        assertFalse(rndEx.stages().getFirst().dynamicSelector("targets").hints().filterPushdownEligible(),
+                "`sort=random` MUST NOT be filterPushdownEligible!");
+
+        // 6. OperandEffectDeriver StaticSelectorHints refinement:
+        //    `tag @e[type=zombie, tag=$(t)] add foo` derives narrowed EntityEffect typeMask for zombie ONLY (NOT -1L),
+        //    omits ScoreEffect.READ_ALL, and sets usesRng == false!
+        ExtractedSpine<TestSource> tagHintEx = extractSampleSpine(
+                engine, "tag @e[type=zombie, tag=$(t)] add foo", Map.of("t", "boss"), src, 0);
+        assertNotNull(tagHintEx);
+        var derivedEff = OperandEffectDeriver.deriveForSpineSuffix(
+                tagHintEx.stages(), "tag @e[type=zombie, tag=$(t)] add foo", fx.unpacker, false).summary();
+        assertFalse(derivedEff.usesRng(), "`@e[type=zombie, tag=$(t)]` MUST NOT taint usesRng!");
+        assertEquals(com.mcfjit.ir.analysis.ScoreEffect.NONE, derivedEff.scores(),
+                "`@e[type=zombie, tag=$(t)]` without `scores=` MUST NOT merge ScoreEffect.READ_ALL!");
+        assertEquals(com.mcfjit.ir.model.SelectorPlan.typeBit("minecraft:zombie"), derivedEff.entities().readTypeMask(),
+                "StaticSelectorHints MUST narrow EntityEffect readTypeMask to minecraft:zombie!");
+
+        // 7. Zero regression on purely static selector: exact existing ForEachEntity(@e[type=zombie,tag=boss])
+        String staticSelCmd = "execute as @e[type=zombie,tag=boss] run tp @s ~ ~1 ~";
+        var stParse = fx.dispatcher.parse(staticSelCmd, src);
+        var stChain = ContextChain.tryFlatten(stParse.getContext().build(staticSelCmd)).orElseThrow();
+        Region stRegion = lifter.liftPlainCommand(
+                stChain, null, staticSelCmd, 1, fx.unpacker, BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(stRegion);
+        List<IrOp> stFeOps = collectOps(stRegion, IrOp.ForEachEntity.class::isInstance);
+        assertEquals(1, stFeOps.size());
+        assertEquals(Set.of("boss"), ((IrOp.ForEachEntity) stFeOps.getFirst()).selector().requiredTags());
+        assertFalse(containsOp(stRegion, op -> op instanceof IrOp.If));
+    }
+
+    private static boolean containsQuery(Expr expr, com.mcfjit.ir.model.OpDesc desc) {
+        if (expr == null) return false;
+        if (expr instanceof Expr.Query q) {
+            if (q.desc().equals(desc)) return true;
+            for (Expr a : q.args()) {
+                if (containsQuery(a, desc)) return true;
+            }
+            return false;
+        }
+        if (expr instanceof Expr.Unary u) return containsQuery(u.operand(), desc);
+        if (expr instanceof Expr.Binary b) return containsQuery(b.lhs(), desc) || containsQuery(b.rhs(), desc);
+        if (expr instanceof Expr.InRange ir) return containsQuery(ir.value(), desc);
+        return false;
     }
 }

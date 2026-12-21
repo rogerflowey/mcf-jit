@@ -10,6 +10,7 @@ import com.mcfjit.frontend.packrat.core.TextEdit;
 import com.mcfjit.frontend.packrat.core.TrackedInput;
 import com.mcfjit.frontend.packrat.core.TrackingStringReader;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
+import com.mcfjit.frontend.packrat.grammar.EntitySelectorPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.ScalarPackratGrammars;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
@@ -782,5 +783,138 @@ class MinecraftPackratGrammarsTest {
         assertEquals(new NbtValue.NbtInt(2), r1.value().get("staticKey"));
         assertTrue(hasReusedNode(r1.trace(), entryRuleId, s1.indexOf("staticKey: 2")),
                 "`staticKey: 2` sibling MUST be memo-reused across dynamic key + quoted string edits!");
+    }
+
+    // =========================================================================
+    // Phase 4: Hybrid EntitySelectorPackratGrammar (hot + cold options & 40-key NBT memo reuse)
+    // =========================================================================
+
+    @Test
+    void phase4EntitySelectorPackratGrammarHotColdOptionsValidationAndIncrementalMemoReuse() {
+        List<String> delegatedOptions = new java.util.ArrayList<>();
+        EntitySelectorPackratGrammar.SelectorOptionFallback<TrackedInput> spyFallback = (input, optionName, source) -> {
+            delegatedOptions.add(optionName);
+            if ("reject_me".equals(optionName)) {
+                return null;
+            }
+            return EntitySelectorPackratGrammar.defaultBalancedOptionFallback().parseOptionValue(input, optionName, source);
+        };
+        Grammar<TrackedInput, EntitySelectorPackratGrammar.ParsedSelector> selG =
+                EntitySelectorPackratGrammar.createGrammar(spyFallback);
+
+        // 1. All 9 hot options parsed natively (ZERO fallback delegation!)
+        String hotSel = "@e[nbt={Custom:1,Pos:[1.0d,2.0d,3.0d]}, tag=boss, distance=..12.5, type=zombie, "
+                + "scores={s=1..5,t=..10}, limit=3, sort=nearest, name=\"Big Boss\", x=1.5, dy=4]";
+        EntitySelectorPackratGrammar.ParsedSelector parsed = parseOnce(selG, hotSel);
+        assertInstanceOf(EntitySelectorPackratGrammar.ParsedSelector.AtSelector.class, parsed);
+        assertTrue(delegatedOptions.isEmpty(), "Hot options MUST NOT delegate to OpaqueSelectorOptionRule!");
+        var at = (EntitySelectorPackratGrammar.ParsedSelector.AtSelector) parsed;
+        assertEquals('e', at.kind());
+        assertEquals(10, at.options().size());
+        SelectorPlan plan = at.toSelectorPlan();
+        assertEquals("minecraft:zombie", plan.entityType());
+        assertEquals(Set.of("boss"), plan.requiredTags());
+        assertEquals(12.5, plan.maxDistance());
+        assertEquals(3, plan.limit());
+        assertEquals(SelectorPlan.SelectorSort.NEAREST, plan.sort());
+        assertEquals(ScoreRange.between(1, 5), plan.scoreFilters().get("s"));
+
+        // StaticSelectorHints soundness
+        EntitySelectorPackratGrammar.StaticSelectorHints hints = at.toStaticHints();
+        assertEquals('e', hints.selectorKind());
+        assertEquals("minecraft:zombie", hints.staticPositiveType());
+        assertEquals(List.of("boss"), hints.staticTags());
+        assertTrue(hints.hasLimit());
+        assertEquals("nearest", hints.sortKind());
+        assertTrue(hints.hasNbt());
+        assertTrue(hints.hasScores());
+        assertFalse(hints.hasPredicateOrColdOption());
+        assertFalse(hints.filterPushdownEligible(), "limit=3 selector MUST NOT be filterPushdownEligible!");
+
+        // Pushdown-eligible static selector hints
+        var pureHints = parseOnce(selG, "@e[type=zombie, tag=boss]").toStaticHints();
+        assertTrue(pureHints.filterPushdownEligible());
+        assertFalse(parseOnce(selG, "@e[type=zombie, sort=random]").toStaticHints().filterPushdownEligible());
+        assertFalse(parseOnce(selG, "@p[tag=boss]").toStaticHints().filterPushdownEligible());
+        assertFalse(parseOnce(selG, "@n[tag=boss]").toStaticHints().filterPushdownEligible());
+        assertFalse(parseOnce(selG, "@r[tag=boss]").toStaticHints().filterPushdownEligible());
+
+        // 2. Plain player name, quoted name, and UUID targets
+        var pName = parseOnce(selG, "Steve");
+        assertInstanceOf(EntitySelectorPackratGrammar.ParsedSelector.PlayerOrUuid.class, pName);
+        assertEquals("Steve", ((EntitySelectorPackratGrammar.ParsedSelector.PlayerOrUuid) pName).raw());
+        assertFalse(((EntitySelectorPackratGrammar.ParsedSelector.PlayerOrUuid) pName).isUuid());
+
+        var pUuid = parseOnce(selG, "123e4567-e89b-12d3-a456-426614174000");
+        assertInstanceOf(EntitySelectorPackratGrammar.ParsedSelector.PlayerOrUuid.class, pUuid);
+        assertTrue(((EntitySelectorPackratGrammar.ParsedSelector.PlayerOrUuid) pUuid).isUuid());
+
+        // 3. Cold & third-party modded options delegate cleanly to OpaqueSelectorOptionRule
+        delegatedOptions.clear();
+        var coldSel = parseOnce(selG, "@e[type=zombie, gamemode=survival, x_rotation=-45..45, mod_opt={k:1,v:[a,b]}]");
+        assertNotNull(coldSel);
+        assertEquals(List.of("gamemode", "x_rotation", "mod_opt"), delegatedOptions);
+        assertTrue(coldSel.toStaticHints().hasPredicateOrColdOption());
+        assertFalse(coldSel.toStaticHints().filterPushdownEligible(),
+                "Selector with cold/modded options MUST NOT be filterPushdownEligible!");
+        assertNull(parseOnce(selG, "@e[reject_me=1]"), "Failing fallback MUST reject selector cleanly!");
+
+        // 4. Reject malformed selectors (exact Vanilla parity)
+        for (String bad : List.of(
+                "@x", "@entity", "@e[", "@e[type=zombie", "@e[distance=-1]", "@e[distance=10..5]",
+                "@e[limit=0]", "@e[limit=-3]", "@e[sort=bogus]", "@e[type=BadUpper]",
+                "@e[scores={s=10..5}]", "a_player_name_longer_than_16_chars", "")) {
+            assertNull(parseOnce(selG, bad), "Malformed selector MUST be rejected: '" + bad + "'");
+        }
+
+        // 5. Quantitative incremental memo reuse: editing `tag=alpha` -> `tag=beta` MUST reuse 100% of a 40-key `nbt={...}` clause!
+        StringBuilder nbt40 = new StringBuilder("{");
+        for (int i = 0; i < 40; i++) {
+            if (i > 0) nbt40.append(',');
+            nbt40.append("k").append(i).append(':').append(i);
+        }
+        nbt40.append('}');
+        String s0 = "@e[nbt=" + nbt40 + ", tag=alpha]";
+        String s1 = "@e[nbt=" + nbt40 + ", tag=beta]";
+
+        int optRuleId = selG.rules().getOrThrow(EntitySelectorPackratGrammar.SELECTOR_OPTION).ruleId();
+        int nbtOptRuleId = selG.rules().getOrThrow(EntitySelectorPackratGrammar.OPT_NBT).ruleId();
+        int cmpRuleId = selG.rules().getOrThrow(SnbtPackratGrammar.SNBT_COMPOUND).ruleId();
+        int entryRuleId = selG.rules().getOrThrow(SnbtPackratGrammar.SNBT_COMPOUND_ENTRY).ruleId();
+
+        IncrementalSession<TrackedInput, EntitySelectorPackratGrammar.ParsedSelector> session =
+                new IncrementalSession<>(selG, true);
+        ParseResult<EntitySelectorPackratGrammar.ParsedSelector> r0 =
+                session.parseInitial(new TrackingStringReader(s0));
+        assertTrue(r0.succeeded());
+
+        int editStart = s0.indexOf("alpha");
+        ParseResult<EntitySelectorPackratGrammar.ParsedSelector> r1 = session.parseIncremental(
+                new TrackingStringReader(s1),
+                List.of(TextEdit.replace(editStart, editStart + "alpha".length(), "beta")));
+        assertTrue(r1.succeeded());
+        assertEquals(Set.of("beta"), r1.value().toSelectorPlan().requiredTags());
+
+        int nbtClauseStart = s1.indexOf("nbt=");
+        assertTrue(hasReusedNode(r1.trace(), optRuleId, nbtClauseStart)
+                        || hasReusedNode(r1.trace(), nbtOptRuleId, nbtClauseStart)
+                        || hasReusedNode(r1.trace(), cmpRuleId, s1.indexOf('{')),
+                "Entire 40-key `nbt={...}` clause MUST be memo-reused in O(1) when editing sibling `tag=`!");
+        assertEquals(0, countFreshNodesForRule(r1.trace(), entryRuleId),
+                "ZERO of the 40 SNBT compound entries may be re-parsed when editing sibling `tag=`!");
+    }
+
+    private static int countFreshNodesForRule(DerivationNode node, int ruleId) {
+        if (node == null) {
+            return 0;
+        }
+        if (node.reusedFromPrevious()) {
+            return 0;
+        }
+        int count = (node.ruleId() == ruleId && node.succeeded()) ? 1 : 0;
+        for (DerivationNode child : node.children()) {
+            count += countFreshNodesForRule(child, ruleId);
+        }
+        return count;
     }
 }

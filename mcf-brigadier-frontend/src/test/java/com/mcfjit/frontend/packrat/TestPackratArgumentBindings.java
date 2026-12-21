@@ -5,6 +5,7 @@ import com.mcfjit.frontend.TestBrigadierFixture;
 import com.mcfjit.frontend.TestBrigadierFixture.TestCompoundOnlyArg;
 import com.mcfjit.frontend.TestBrigadierFixture.TestCoords;
 import com.mcfjit.frontend.TestBrigadierFixture.TestCoordsArg;
+import com.mcfjit.frontend.TestBrigadierFixture.TestEntityArg;
 import com.mcfjit.frontend.TestBrigadierFixture.TestIntRangeArg;
 import com.mcfjit.frontend.TestBrigadierFixture.TestNbtArg;
 import com.mcfjit.frontend.TestBrigadierFixture.TestNbtPath;
@@ -15,6 +16,7 @@ import com.mcfjit.frontend.TestBrigadierFixture.TestRot;
 import com.mcfjit.frontend.TestBrigadierFixture.TestRotArg;
 import com.mcfjit.frontend.TestBrigadierFixture.TestScoreOp;
 import com.mcfjit.frontend.TestBrigadierFixture.TestScoreOpArg;
+import com.mcfjit.frontend.TestBrigadierFixture.TestSelector;
 import com.mcfjit.frontend.TestBrigadierFixture.TestSwizzle;
 import com.mcfjit.frontend.TestBrigadierFixture.TestSwizzleArg;
 import com.mcfjit.frontend.TestBrigadierFixture.TestVec2;
@@ -32,6 +34,7 @@ import com.mcfjit.frontend.packrat.core.StringTerms;
 import com.mcfjit.frontend.packrat.core.Term;
 import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
+import com.mcfjit.frontend.packrat.grammar.EntitySelectorPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.ScalarPackratGrammars;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
@@ -62,6 +65,7 @@ public final class TestPackratArgumentBindings {
     private static final Atom<Object> FIXTURE_NBT_VALUE = Atom.of("fixture:nbt_value");
     private static final Atom<Object> FIXTURE_NBT_COMPOUND = Atom.of("fixture:nbt_compound");
     private static final Atom<Object> FIXTURE_NBT_PATH = Atom.of("fixture:nbt_path");
+    private static final Atom<Object> FIXTURE_ENTITY_SELECTOR = Atom.of("fixture:entity_selector");
     private static final Atom<Object> FIXTURE_COORDS = Atom.of("fixture:vec3");
     private static final Atom<Object> FIXTURE_ROT = Atom.of("fixture:rot");
     private static final Atom<Object> FIXTURE_VEC2 = Atom.of("fixture:vec2");
@@ -160,6 +164,22 @@ public final class TestPackratArgumentBindings {
                                 NbtPathPackratGrammar.ParsedNbtPath parsed =
                                         scope.getOrThrow(NbtPathPackratGrammar.NBT_PATH);
                                 return new TestNbtPath(parsed.toCompiledPath());
+                            }
+                    );
+                });
+            }
+
+            if (argType instanceof TestEntityArg) {
+                return getOrPut(dict, FIXTURE_ENTITY_SELECTOR, () -> {
+                    EntitySelectorPackratGrammar.EntitySelectorRules<CommandTrackedInput<S>> sel =
+                            EntitySelectorPackratGrammar.install(dict);
+                    return Rule.fromTermWithSlice(
+                            Term.sequence(Term.named(sel.selectorRule()), argDelimiter()),
+                            (scope, raw) -> {
+                                if (raw.contains("$(")) return null;
+                                EntitySelectorPackratGrammar.ParsedSelector parsed =
+                                        scope.getOrThrow(EntitySelectorPackratGrammar.ENTITY_SELECTOR);
+                                return new TestSelector(parsed.toSelectorPlan());
                             }
                     );
                 });

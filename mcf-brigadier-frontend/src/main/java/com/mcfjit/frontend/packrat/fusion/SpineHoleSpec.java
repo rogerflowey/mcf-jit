@@ -42,6 +42,8 @@ public final class SpineHoleSpec {
         RESOURCE_PATH,
         /** Validated unquoted NBT path key segment ({@code [^\s"'.,\[\]{}]+}). */
         NBT_PATH_KEY,
+        /** Validated unquoted selector tag/name word ({@code [0-9A-Za-z_.+-]*}, empty allowed for {@code tag=}). */
+        SELECTOR_TAG,
         /**
          * Universal type-erased Brigadier/modded argument value parsed in Phase 1 directly into
          * its exact Brigadier Java object (or {@link com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule#NULL_PARSED_VALUE})
@@ -159,7 +161,7 @@ public final class SpineHoleSpec {
         return switch (kind) {
             case INT, LONG, DOUBLE, FLOAT, BOOL, SINGLE_WORD, QUOTABLE_STRING,
                  COORD_AXIS, ROT_AXIS, NBT_NUMBER,
-                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY -> true;
+                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY, SELECTOR_TAG -> true;
             default -> false;
         };
     }
@@ -192,7 +194,7 @@ public final class SpineHoleSpec {
             case NBT_VALUE, NBT_NUMBER, NBT_COMPOUND -> MacroParamSchema.MacroParamType.NBT;
             case BOOL, SINGLE_WORD, QUOTABLE_STRING, GREEDY_STRING,
                  ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT,
-                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY -> MacroParamSchema.MacroParamType.STRING;
+                 RESOURCE_NAMESPACE, RESOURCE_PATH, NBT_PATH_KEY, SELECTOR_TAG -> MacroParamSchema.MacroParamType.STRING;
             case PARSED_VALUE -> MacroParamSchema.MacroParamType.ANY;
         };
     }

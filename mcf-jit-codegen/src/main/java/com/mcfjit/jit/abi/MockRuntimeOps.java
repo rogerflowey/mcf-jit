@@ -2355,6 +2355,12 @@ public final class MockRuntimeOps {
             }
             return null;
         }
+        if (rawHolderObj instanceof DynamicSelectorSpec spec) {
+            SelectorPlan plan = spec.toSelectorPlanOrNull();
+            if (plan == null) return List.of();
+            return level.selectEntities(plan, exec, x, y, z, true)
+                    .stream().map(MockEntity::name).toList();
+        }
         if (rawHolderObj instanceof SelectorPlan plan) {
             return level.selectEntities(plan, exec, x, y, z, true)
                     .stream().map(MockEntity::name).toList();
@@ -2839,7 +2845,9 @@ public final class MockRuntimeOps {
             return;
         }
         List<MockEntity> targets;
-        if (targetObj instanceof EntityRef ref) {
+        if (targetObj instanceof DynamicSelectorSpec spec) {
+            targets = selectEntitiesDynTyped(level, exec, x, y, z, spec, true);
+        } else if (targetObj instanceof EntityRef ref) {
             targets = resolveEntities(ref, level, exec, x, y, z, null, List.of());
         } else if (targetObj instanceof SelectorPlan plan) {
             targets = level.selectEntities(plan, exec, x, y, z, true);
@@ -2922,25 +2930,7 @@ public final class MockRuntimeOps {
     private static MockEntity resolveMockSingleEntityObj(
             Object targetObj, MockWorld level, MockEntity exec, double x, double y, double z
     ) {
-        if (targetObj instanceof MockEntity e) return e.alive() ? e : null;
-        if (targetObj instanceof EntityRef ref) {
-            return resolveEntityRef(ref, level, exec, x, y, z, null, List.of());
-        }
-        if (targetObj instanceof SelectorPlan sp) {
-            List<MockEntity> found = level.selectEntities(sp, exec, x, y, z, false);
-            return found.size() == 1 ? found.get(0) : null;
-        }
-        if (targetObj instanceof String s && !s.isEmpty()) {
-            if ("@s".equals(s)) return exec != null && exec.alive() ? exec : null;
-            try {
-                SelectorPlan sp = SelectorPlan.parse(s);
-                List<MockEntity> found = level.selectEntities(sp, exec, x, y, z, false);
-                return found.size() == 1 ? found.get(0) : null;
-            } catch (RuntimeException ignored) {
-                return null;
-            }
-        }
-        return null;
+        return resolveEntityDyn(level, exec, x, y, z, targetObj);
     }
 
     private static int[] resolveMockBlockPosObj(Object targetObj, double x, double y, double z) {
@@ -3238,5 +3228,177 @@ public final class MockRuntimeOps {
             return NbtPathChain.toCompiledPath(node);
         }
         return resolveMockPathObj(pathChainTail);
+    }
+
+    // ---- Phase 4 Domain-3 Micro-Ops (Plain-Entity SSA & Dynamic Selector Buckets) ----
+
+    public static Object selectorWithClause(Object baseObj, int clauseKind, Object value, boolean negated) {
+        return DynamicSelectorSpec.withClause(baseObj, clauseKind, value, negated);
+    }
+
+    private static List<MockEntity> selectEntitiesDynTyped(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object selectorSpecObj,
+            boolean snapshot
+    ) {
+        if (level == null || selectorSpecObj == null) return List.of();
+        if (selectorSpecObj instanceof DynamicSelectorSpec spec) {
+            SelectorPlan plan = spec.toSelectorPlanOrNull();
+            return plan == null ? List.of() : level.selectEntities(plan, exec, x, y, z, snapshot);
+        }
+        if (selectorSpecObj instanceof SelectorPlan plan) {
+            return level.selectEntities(plan, exec, x, y, z, snapshot);
+        }
+        if (selectorSpecObj instanceof EntityRef ref) {
+            return resolveEntities(ref, level, exec, x, y, z, null, List.of());
+        }
+        if (selectorSpecObj instanceof MockEntity e) {
+            return e.alive() ? List.of(e) : List.of();
+        }
+        if (selectorSpecObj instanceof String s && !s.isEmpty()) {
+            if ("@s".equals(s)) return (exec != null && exec.alive()) ? List.of(exec) : List.of();
+            try {
+                return level.selectEntities(SelectorPlan.parse(s), exec, x, y, z, snapshot);
+            } catch (RuntimeException ignored) {
+                return List.of();
+            }
+        }
+        return List.of();
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static Object selectEntitiesDyn(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object selectorSpecObj,
+            boolean snapshot
+    ) {
+        return selectEntitiesDynTyped(level, exec, x, y, z, selectorSpecObj, snapshot);
+    }
+
+    public static boolean hasAnyEntityDyn(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object selectorSpecObj
+    ) {
+        return !selectEntitiesDynTyped(level, exec, x, y, z, selectorSpecObj, false).isEmpty();
+    }
+
+    public static int countEntitiesDyn(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object selectorSpecObj
+    ) {
+        return selectEntitiesDynTyped(level, exec, x, y, z, selectorSpecObj, false).size();
+    }
+
+    public static MockEntity resolveEntityDyn(
+            MockWorld level,
+            MockEntity exec,
+            double x, double y, double z,
+            Object targetObj
+    ) {
+        if (level == null || targetObj == null) return null;
+        if (targetObj instanceof MockEntity e) return e.alive() ? e : null;
+        if (targetObj instanceof EntityRef ref) {
+            List<MockEntity> found = resolveEntities(ref, level, exec, x, y, z, null, List.of());
+            return found.size() == 1 ? found.get(0) : null;
+        }
+        List<MockEntity> found = selectEntitiesDynTyped(level, exec, x, y, z, targetObj, false);
+        return found.size() == 1 ? found.get(0) : null;
+    }
+
+    public static void teleportEntityLocal(
+            JitExecState state,
+            MockWorld level,
+            MockEntity target,
+            double tx, double ty, double tz,
+            float yaw, float pitch,
+            boolean hasRot
+    ) {
+        if (level == null || target == null || !target.alive()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        target.setPos(tx, ty, tz);
+        if (hasRot) {
+            target.setRot(yaw, pitch);
+        }
+        target.markDirtySync();
+        state.lastSuccess = true;
+        state.lastResult = 1;
+    }
+
+    public static void rotateEntityLocal(
+            JitExecState state,
+            MockEntity target,
+            float yaw, float pitch,
+            boolean yawRel, boolean pitchRel
+    ) {
+        if (target == null || !target.alive()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        float ny = yawRel ? (target.yaw() + (yaw - target.yaw())) : yaw;
+        float np = pitchRel ? (target.pitch() + (pitch - target.pitch())) : pitch;
+        target.setRot(ny, np);
+        state.lastSuccess = true;
+        state.lastResult = 1;
+    }
+
+    public static void modifyTagLocal(
+            JitExecState state,
+            MockEntity target,
+            String tag,
+            boolean add
+    ) {
+        if (target == null || !target.alive() || tag == null || tag.isEmpty()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        boolean changed = add ? target.addTagDirect(tag) : target.removeTagDirect(tag);
+        state.lastSuccess = changed;
+        state.lastResult = changed ? 1 : 0;
+    }
+
+    public static boolean entityHasTagLocal(MockEntity target, String tag) {
+        if (target == null || !target.alive() || tag == null) return false;
+        if (tag.isEmpty()) return target.tags().isEmpty();
+        return target.tags().contains(tag);
+    }
+
+    public static boolean entityInDistanceLocal(
+            double x, double y, double z,
+            MockEntity target,
+            double minDist, double maxDist,
+            boolean hasMin, boolean hasMax
+    ) {
+        if (target == null || !target.alive()) return false;
+        if ((hasMin && (minDist < 0.0 || !Double.isFinite(minDist)))
+                || (hasMax && (maxDist < 0.0 || !Double.isFinite(maxDist)))) {
+            return false;
+        }
+        if (hasMin && hasMax && minDist > maxDist) return false;
+        double dx = target.x() - x;
+        double dy = target.y() - y;
+        double dz = target.z() - z;
+        double distSq = dx * dx + dy * dy + dz * dz;
+        if (hasMin && distSq < minDist * minDist) return false;
+        if (hasMax && distSq > maxDist * maxDist) return false;
+        return true;
+    }
+
+    public static boolean entityMatchesNameLocal(MockEntity target, String name, boolean negated) {
+        if (target == null || !target.alive() || name == null) return false;
+        boolean eq = target.name().equals(name);
+        return negated ? !eq : eq;
     }
 }

@@ -37,7 +37,9 @@ import com.mojang.brigadier.tree.CommandNode;
 import com.mojang.brigadier.tree.LiteralCommandNode;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -58,6 +60,7 @@ public final class SpineIrBuilder {
 
     private final Grammar<?, ?> grammar;
     private final MemoTable memoTable;
+    private final DerivationNode rootTrace;
     private final String expandedText;
     private final int inputLength;
     private final int[] segStarts;
@@ -65,17 +68,20 @@ public final class SpineIrBuilder {
     private final int[] varEnds;
     private final int maxSpineNodes;
 
+    private Map<Long, DerivationNode> expandedNodesByKey;
     private int nodeCount;
     private int holeCount;
     private int frozenCount;
 
     private SpineIrBuilder(
             Grammar<?, ?> grammar,
+            DerivationNode rootTrace,
             MemoTable memoTable,
             TemplateEditBuilder.ExpansionResult expansion,
             int maxSpineNodes
     ) {
         this.grammar = grammar;
+        this.rootTrace = rootTrace;
         this.memoTable = memoTable;
         this.expandedText = expansion.expandedText();
         this.inputLength = expandedText.length();
@@ -83,6 +89,31 @@ public final class SpineIrBuilder {
         this.varStarts = expansion.varStarts();
         this.varEnds = expansion.varEnds();
         this.maxSpineNodes = maxSpineNodes;
+    }
+
+    private DerivationNode resolveSameParseExpanded(DerivationNode node) {
+        if (node == null || !node.children().isEmpty() || node.reusedFromPrevious()) {
+            return node;
+        }
+        if (expandedNodesByKey == null) {
+            expandedNodesByKey = new HashMap<>();
+            indexExpandedNodes(rootTrace, expandedNodesByKey);
+        }
+        DerivationNode expanded = expandedNodesByKey.get((((long) node.startPos()) << 32) | (node.ruleId() & 0xFFFFFFFFL));
+        return expanded != null ? expanded : node;
+    }
+
+    private static void indexExpandedNodes(DerivationNode cur, Map<Long, DerivationNode> map) {
+        if (cur == null) {
+            return;
+        }
+        if (cur.succeeded() && !cur.children().isEmpty()) {
+            long key = (((long) cur.startPos()) << 32) | (cur.ruleId() & 0xFFFFFFFFL);
+            map.putIfAbsent(key, cur);
+        }
+        for (DerivationNode child : cur.children()) {
+            indexExpandedNodes(child, map);
+        }
     }
 
     public static <S extends TrackedInput, T> SpinePlan build(
@@ -112,7 +143,7 @@ public final class SpineIrBuilder {
             return null;
         }
 
-        SpineIrBuilder builder = new SpineIrBuilder(grammar, memoTable, expansion, maxSpineNodes);
+        SpineIrBuilder builder = new SpineIrBuilder(grammar, trace, memoTable, expansion, maxSpineNodes);
         SpineNode root = builder.compileNode(trace, false);
         if (root == null || builder.nodeCount > maxSpineNodes) {
             return null;
@@ -152,6 +183,13 @@ public final class SpineIrBuilder {
 
         NamedRule<?, ?> namedRule = grammar.rules().ruleById(node.ruleId());
         Rule<?, ?> ruleImpl = namedRule.value();
+
+        // Recover full child derivation subtree on intra-parse Packrat memo hits (e.g. overlapping
+        // Brigadier branches such as `tp <destination>` vs `tp <targets> <location>`) without re-parsing.
+        if (node.children().isEmpty() && !node.reusedFromPrevious()
+                && (ruleImpl instanceof Rule.WrappedTerm<?, ?> || ruleImpl instanceof ProjectedNodeRule<?>)) {
+            node = resolveSameParseExpanded(node);
+        }
 
         // 2. Projected Brigadier CommandNode rule
         if (ruleImpl instanceof ProjectedNodeRule<?> nodeRule) {

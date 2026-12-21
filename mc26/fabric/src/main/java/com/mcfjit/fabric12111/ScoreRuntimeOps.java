@@ -7,6 +7,7 @@ import net.minecraft.advancements.predicates.MinMaxBounds;
 //? }
 import com.mcfjit.ir.model.CompareOp;
 import com.mcfjit.ir.model.DoubleRange;
+import com.mcfjit.ir.model.DynamicSelectorSpec;
 import com.mcfjit.ir.model.Expr;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.model.ScoreArithKind;
@@ -1271,6 +1272,11 @@ public final class ScoreRuntimeOps {
         }
         if (rawHolderObj instanceof SelectorPlan plan) {
             List<Entity> ents = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, plan, true);
+            if (ents.isEmpty()) return null;
+            return ents.size() == 1 ? ents.get(0) : new ArrayList<ScoreHolder>(ents);
+        }
+        if (rawHolderObj instanceof DynamicSelectorSpec) {
+            List<Entity> ents = SelectorRuntimeOps.selectEntitiesDynTyped(level, exec, x, y, z, rawHolderObj, true);
             if (ents.isEmpty()) return null;
             return ents.size() == 1 ? ents.get(0) : new ArrayList<ScoreHolder>(ents);
         }

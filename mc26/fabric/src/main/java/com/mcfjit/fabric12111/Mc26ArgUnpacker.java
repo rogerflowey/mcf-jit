@@ -6,6 +6,7 @@ import com.mcfjit.fabric12111.mixin.AccessorScoreHolderSelectorResult;
 //? if >=26.4 {
 import com.mcfjit.fabric12111.mixin.AccessorBrigadierWrapperArgument;
 import com.mcfjit.fabric12111.mixin.AccessorValidationWrapper;
+import net.minecraft.commands.ParseContext;
 import net.minecraft.commands.arguments.BooleanArgument;
 import net.minecraft.commands.arguments.BrigadierWrapperArgument;
 import net.minecraft.commands.arguments.ContextFloatProviderArgument;
@@ -23,6 +24,11 @@ import net.minecraft.commands.arguments.PatternStringArgument;
 import net.minecraft.commands.arguments.SerializableArgument;
 import net.minecraft.commands.arguments.StringArgument;
 import net.minecraft.commands.arguments.ValidationWrapper;
+import net.minecraft.core.HolderGetter;
+import net.minecraft.util.context.ContextKeySet;
+import net.minecraft.world.flag.FeatureFlagSet;
+import net.minecraft.world.flag.FeatureFlags;
+import net.minecraft.world.level.storage.loot.Validatable;
 //? } else {
 //import net.minecraft.commands.arguments.ResourceKeyArgument;
 //import net.minecraft.commands.arguments.ResourceOrTagKeyArgument;
@@ -140,6 +146,37 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
             List.of(net.minecraft.world.scores.ScoreHolder.forNameOnly("*__mcfjit_wildcard__*"));
     private static final Vec3 PROBE_POS_A = new Vec3(1.0, 2.0, 3.0);
     private static final Vec3 PROBE_POS_B = new Vec3(4.0, 5.0, 6.0);
+
+    //? if >=26.4 {
+    /** Minimal {@link ParseContext} allowing selectors for {@link EntityArgument} parsing/probing. */
+    static final ParseContext ALLOW_SELECTORS_PARSE_CTX = new ParseContext() {
+        @Override
+        public boolean allowsSelectors() {
+            return true;
+        }
+
+        @Override
+        public PermissionSet permissions() {
+            return LevelBasedPermissionSet.GAMEMASTER;
+        }
+
+        @Override
+        public HolderGetter.Provider holderGetters() {
+            return null;
+        }
+
+        @Override
+        public FeatureFlagSet enabledFeatures() {
+            return FeatureFlags.VANILLA_SET;
+        }
+
+        @Override
+        public <T extends Validatable> ValidationWrapper<T> getOrCreateValidationWrapper(
+                Holder<T> holder, ContextKeySet keySet) {
+            return null;
+        }
+    };
+    //? }
 
     /**
      * Scoped fallback table mapping {@link EntitySelector} instances to their exact Brigadier
@@ -381,6 +418,40 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
         if (type == null) return false;
         Object unwrapped = unwrapArgumentType(type);
         return unwrapped instanceof ColumnPosArgument || unwrapped instanceof BlockPosArgument;
+    }
+
+    @Override
+    public boolean isSingleEntityArgumentType(ArgumentType<?> type) {
+        if (type == null) return false;
+        Object unwrapped = unwrapArgumentType(type);
+        if (!(unwrapped instanceof EntityArgument ea)) return false;
+        try {
+            //? if >=26.4 {
+            ea.parse(new com.mojang.brigadier.StringReader("@a"), ALLOW_SELECTORS_PARSE_CTX);
+            //? } else {
+            //ea.parse(new com.mojang.brigadier.StringReader("@a"));
+            //? }
+            return false;
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    @Override
+    public boolean isPlayersOnlyEntityArgumentType(ArgumentType<?> type) {
+        if (type == null) return false;
+        Object unwrapped = unwrapArgumentType(type);
+        if (!(unwrapped instanceof EntityArgument ea)) return false;
+        try {
+            //? if >=26.4 {
+            ea.parse(new com.mojang.brigadier.StringReader("@e[limit=1]"), ALLOW_SELECTORS_PARSE_CTX);
+            //? } else {
+            //ea.parse(new com.mojang.brigadier.StringReader("@e[limit=1]"));
+            //? }
+            return false;
+        } catch (Exception ignored) {
+            return true;
+        }
     }
 
     // ---- 2. Typed Argument Extractors ----

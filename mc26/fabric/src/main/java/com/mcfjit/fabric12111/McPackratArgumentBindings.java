@@ -8,6 +8,7 @@ import net.minecraft.advancements.predicates.MinMaxBounds;
 import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.frontend.packrat.brigadier.ArgumentGrammarRegistry;
 import com.mcfjit.frontend.packrat.brigadier.CommandTrackedInput;
+import com.mcfjit.frontend.packrat.brigadier.ScopedBrigadierReader;
 import com.mcfjit.frontend.packrat.core.Atom;
 import com.mcfjit.frontend.packrat.core.Dictionary;
 import com.mcfjit.frontend.packrat.core.NamedRule;
@@ -15,6 +16,7 @@ import com.mcfjit.frontend.packrat.core.Rule;
 import com.mcfjit.frontend.packrat.core.StringTerms;
 import com.mcfjit.frontend.packrat.core.Term;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
+import com.mcfjit.frontend.packrat.grammar.EntitySelectorPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.ScalarPackratGrammars;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
@@ -26,11 +28,15 @@ import com.mojang.brigadier.StringReader;
 import com.mojang.brigadier.arguments.ArgumentType;
 import net.minecraft.commands.arguments.CompoundTagArgument;
 import net.minecraft.commands.arguments.DimensionArgument;
+import net.minecraft.commands.arguments.EntityArgument;
 import net.minecraft.commands.arguments.IdentifierArgument;
 import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.commands.arguments.NbtTagArgument;
 import net.minecraft.commands.arguments.RangeArgument;
 import net.minecraft.commands.arguments.item.FunctionArgument;
+import net.minecraft.commands.arguments.selector.EntitySelector;
+import net.minecraft.commands.arguments.selector.EntitySelectorParser;
+import net.minecraft.commands.arguments.selector.options.EntitySelectorOptions;
 import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
 import net.minecraft.commands.arguments.coordinates.ColumnPosArgument;
 import net.minecraft.commands.arguments.coordinates.RotationArgument;
@@ -39,8 +45,11 @@ import net.minecraft.commands.arguments.coordinates.Vec2Argument;
 import net.minecraft.commands.arguments.coordinates.Vec3Argument;
 import net.minecraft.core.Direction;
 //? if >=26.4 {
+import net.minecraft.commands.ParseContext;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.permissions.PermissionSetSupplier;
+import net.minecraft.server.permissions.Permissions;
 //? }
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
@@ -76,6 +85,10 @@ final class McPackratArgumentBindings {
     private static final Atom<Object> MC_IDENTIFIER = Atom.of("mc26:identifier");
     private static final Atom<Object> MC_DIMENSION = Atom.of("mc26:dimension");
     private static final Atom<Object> MC_FUNCTION = Atom.of("mc26:function");
+    private static final Atom<Object> MC_ENTITY_SINGLE = Atom.of("mc26:entity_single");
+    private static final Atom<Object> MC_ENTITY_MULTI = Atom.of("mc26:entity_multi");
+    private static final Atom<Object> MC_PLAYER_SINGLE = Atom.of("mc26:player_single");
+    private static final Atom<Object> MC_PLAYER_MULTI = Atom.of("mc26:player_multi");
 
     private McPackratArgumentBindings() {
     }
@@ -322,7 +335,116 @@ final class McPackratArgumentBindings {
                 });
             }
 
+            if (effective instanceof EntityArgument ea) {
+                boolean single = unpacker != null
+                        ? unpacker.isSingleEntityArgumentType(argType)
+                        : probeEntityArgSingle(ea);
+                boolean playersOnly = unpacker != null
+                        ? unpacker.isPlayersOnlyEntityArgumentType(argType)
+                        : probeEntityArgPlayersOnly(ea);
+                Atom<Object> atom = single
+                        ? (playersOnly ? MC_PLAYER_SINGLE : MC_ENTITY_SINGLE)
+                        : (playersOnly ? MC_PLAYER_MULTI : MC_ENTITY_MULTI);
+                return getOrPut(dict, atom, () -> {
+                    EntitySelectorPackratGrammar.EntitySelectorRules<CommandTrackedInput<S>> selRules =
+                            EntitySelectorPackratGrammar.install(
+                                    dict,
+                                    McPackratArgumentBindings::parseMcSelectorOption,
+                                    McPackratArgumentBindings::sourceAllowsSelectors);
+                    return Rule.fromTermWithSlice(
+                            Term.sequence(Term.named(selRules.selectorRule()), argDelimiter()),
+                            (scope, raw) -> {
+                                if (scope.get(EntitySelectorPackratGrammar.ENTITY_SELECTOR) == null) {
+                                    return null;
+                                }
+                                return parseEntitySelectorViaVanilla(ea, raw);
+                            }
+                    );
+                });
+            }
+
             return null;
+        }
+    }
+
+    private static <S> boolean sourceAllowsSelectors(CommandTrackedInput<S> input) {
+        Object src = input.source();
+        if (src == null) return true;
+        //? if >=26.4 {
+        if (src instanceof ParseContext pc) {
+            return pc.allowsSelectors();
+        }
+        if (src instanceof PermissionSetSupplier pss) {
+            return pss.permissions().hasPermission(Permissions.COMMANDS_ENTITY_SELECTORS);
+        }
+        return true;
+        //? } else {
+        //return EntitySelectorParser.allowSelectors(src);
+        //? }
+    }
+
+    private static <S> Object parseMcSelectorOption(
+            CommandTrackedInput<S> input,
+            String optionName,
+            Object source
+    ) {
+        int start = input.cursor();
+        ScopedBrigadierReader scoped = new ScopedBrigadierReader(input);
+        try {
+            EntitySelectorParser parser = new EntitySelectorParser(scoped, true);
+            EntitySelectorOptions.Modifier modifier = EntitySelectorOptions.get(parser, optionName, start);
+            modifier.handle(parser);
+            input.setCursor(scoped.getCursor());
+            return input.substring(start, input.cursor());
+        } catch (Exception ignored) {
+            input.setCursor(start);
+            return null;
+        }
+    }
+
+    private static EntitySelector parseEntitySelectorViaVanilla(EntityArgument ea, String raw) {
+        try {
+            StringReader reader = new StringReader(raw);
+            //? if >=26.4 {
+            EntitySelector parsed = ea.parse(reader, Mc26ArgUnpacker.ALLOW_SELECTORS_PARSE_CTX);
+            //? } else {
+            //EntitySelector parsed = ea.parse(reader);
+            //? }
+            if (reader.canRead() || parsed == null) {
+                return null;
+            }
+            if (parsed instanceof RawSelectorAccess rsa && rsa.mcfjit$getRawSelector() == null) {
+                rsa.mcfjit$setRawSelector(raw);
+            }
+            return parsed;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static boolean probeEntityArgSingle(EntityArgument ea) {
+        try {
+            //? if >=26.4 {
+            ea.parse(new StringReader("@a"), Mc26ArgUnpacker.ALLOW_SELECTORS_PARSE_CTX);
+            //? } else {
+            //ea.parse(new StringReader("@a"));
+            //? }
+            return false;
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    private static boolean probeEntityArgPlayersOnly(EntityArgument ea) {
+        try {
+            //? if >=26.4 {
+            ea.parse(new StringReader("@e[limit=1]"), Mc26ArgUnpacker.ALLOW_SELECTORS_PARSE_CTX);
+            //? } else {
+            //ea.parse(new StringReader("@e[limit=1]"));
+            //? }
+            return false;
+        } catch (Exception ignored) {
+            return true;
         }
     }
 

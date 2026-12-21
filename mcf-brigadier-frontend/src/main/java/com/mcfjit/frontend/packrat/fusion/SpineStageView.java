@@ -1,11 +1,13 @@
 package com.mcfjit.frontend.packrat.fusion;
 
 import com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule;
+import com.mcfjit.frontend.packrat.grammar.EntitySelectorPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.ir.model.CoordExpr;
 import com.mcfjit.ir.model.Expr;
 import com.mcfjit.ir.model.NbtValueExpr;
 import com.mcfjit.ir.model.RotExpr;
+import com.mcfjit.ir.model.SelectorPlan;
 import com.mojang.brigadier.Command;
 import com.mojang.brigadier.RedirectModifier;
 import com.mojang.brigadier.arguments.ArgumentType;
@@ -41,7 +43,8 @@ public final class SpineStageView<S> {
             DynamicResourceIdSlot,
             DynamicScoreRangeSlot,
             DynamicDoubleRangeSlot,
-            DynamicNbtPathSlot {
+            DynamicNbtPathSlot,
+            DynamicSelectorSlot {
         String argName();
         StringRange sampleRange();
     }
@@ -246,6 +249,113 @@ public final class SpineStageView<S> {
         }
     }
 
+    /**
+     * Partially-static entity selector decomposed by {@link EntitySelectorPackratGrammar} (e.g.
+     * {@code @e[type=zombie, tag=$(t), distance=..$(r)]}, {@code @e[nbt={40 keys}, tag=$(t)]}),
+     * keeping all static options frozen in {@link #staticBasePlan()} + {@link #hints()} while
+     * exposing ONLY dynamic clauses as SSA expressions.
+     */
+    public record DynamicSelectorSlot(
+            String argName,
+            StringRange sampleRange,
+            char selectorKind,
+            SelectorPlan staticBasePlan,
+            List<DynamicClause> dynamicClauses,
+            EntitySelectorPackratGrammar.StaticSelectorHints hints,
+            ArgumentType<?> argType
+    ) implements DynamicArgSlot {
+        public DynamicSelectorSlot {
+            Objects.requireNonNull(argName, "argName");
+            Objects.requireNonNull(sampleRange, "sampleRange");
+            Objects.requireNonNull(staticBasePlan, "staticBasePlan");
+            dynamicClauses = List.copyOf(Objects.requireNonNull(dynamicClauses, "dynamicClauses"));
+            Objects.requireNonNull(hints, "hints");
+            Objects.requireNonNull(argType, "argType");
+        }
+
+        public sealed interface DynamicClause permits
+                TagClause,
+                DistanceClause,
+                TypeClause,
+                NameClause,
+                LimitClause,
+                NbtClause,
+                ScoreClause,
+                CoordClause,
+                RawClause {
+        }
+
+        public record TagClause(Expr tagExpr, boolean negated) implements DynamicClause {
+            public TagClause { Objects.requireNonNull(tagExpr, "tagExpr"); }
+        }
+
+        public record DistanceClause(Expr minExpr, Expr maxExpr, boolean hasMin, boolean hasMax) implements DynamicClause {
+        }
+
+        public record TypeClause(Expr nsExpr, Expr pathExpr, boolean isTag, boolean negated) implements DynamicClause {
+            public TypeClause {
+                Objects.requireNonNull(nsExpr, "nsExpr");
+                Objects.requireNonNull(pathExpr, "pathExpr");
+            }
+        }
+
+        public record NameClause(Expr nameExpr, boolean negated) implements DynamicClause {
+            public NameClause { Objects.requireNonNull(nameExpr, "nameExpr"); }
+        }
+
+        public record LimitClause(Expr limitExpr) implements DynamicClause {
+            public LimitClause { Objects.requireNonNull(limitExpr, "limitExpr"); }
+        }
+
+        public record NbtClause(NbtValueExpr nbtExpr, boolean negated) implements DynamicClause {
+            public NbtClause { Objects.requireNonNull(nbtExpr, "nbtExpr"); }
+        }
+
+        public record ScoreClause(Expr objectiveExpr, Expr minExpr, Expr maxExpr, boolean hasMin, boolean hasMax) implements DynamicClause {
+            public ScoreClause { Objects.requireNonNull(objectiveExpr, "objectiveExpr"); }
+        }
+
+        public record CoordClause(String axis, Expr valueExpr) implements DynamicClause {
+            public CoordClause {
+                Objects.requireNonNull(axis, "axis");
+                Objects.requireNonNull(valueExpr, "valueExpr");
+            }
+        }
+
+        public record RawClause(String optionName, Expr rawValueExpr) implements DynamicClause {
+            public RawClause {
+                Objects.requireNonNull(optionName, "optionName");
+                Objects.requireNonNull(rawValueExpr, "rawValueExpr");
+            }
+        }
+
+        /**
+         * Returns {@code true} iff IR Filter Pushdown is 100% sound for this dynamic selector:
+         * static hints satisfy {@link EntitySelectorPackratGrammar.StaticSelectorHints#filterPushdownEligible()}
+         * AND every dynamic clause is a pure post-filter ({@code tag}, {@code distance} without static
+         * origin override, {@code name}, or {@code scores}).
+         */
+        public boolean canPushdownAllDynamicClauses() {
+            if (!hints.filterPushdownEligible() || dynamicClauses.isEmpty()) {
+                return false;
+            }
+            for (DynamicClause c : dynamicClauses) {
+                switch (c) {
+                    case TagClause ignored -> {}
+                    case DistanceClause ignored -> {
+                        if (hints.hasStaticOriginOverride()) return false;
+                    }
+                    case NameClause ignored -> {}
+                    case ScoreClause ignored -> {}
+                    default -> {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+    }
+
     private final List<ParsedCommandNode<S>> nodes;
     private final String sampleExpandedInput;
     private final StringRange stageRange;
@@ -343,6 +453,9 @@ public final class SpineStageView<S> {
     }
     public DynamicNbtPathSlot dynamicNbtPath(String argName) {
         return dynamicArgSlots.get(argName) instanceof DynamicNbtPathSlot s ? s : null;
+    }
+    public DynamicSelectorSlot dynamicSelector(String argName) {
+        return dynamicArgSlots.get(argName) instanceof DynamicSelectorSlot s ? s : null;
     }
     public CommandContext<S> frozenLeafContextOrNull() { return frozenLeafContextOrNull; }
 }

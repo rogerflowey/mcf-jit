@@ -288,6 +288,10 @@ public final class RuntimeBridgeContract {
         // SELECTOR
         m.put("entity.resolve", BridgeDomain.SELECTOR);
         m.put("query.entity_count", BridgeDomain.SELECTOR);
+        m.put("selector.with_clause", BridgeDomain.SELECTOR);
+        m.put("selector.select_dyn", BridgeDomain.SELECTOR);
+        m.put("selector.has_any_dyn", BridgeDomain.SELECTOR);
+        m.put("selector.count_dyn", BridgeDomain.SELECTOR);
 
         // ENTITY
         m.put("entity.sync", BridgeDomain.ENTITY);
@@ -310,6 +314,13 @@ public final class RuntimeBridgeContract {
         m.put("query.entity_level", BridgeDomain.ENTITY);
         m.put("query.anchor_eye_offset", BridgeDomain.ENTITY);
         m.put("entity.tag_modify_dyn", BridgeDomain.ENTITY);
+        m.put("entity.resolve_dyn", BridgeDomain.ENTITY);
+        m.put("entity.teleport_local", BridgeDomain.ENTITY);
+        m.put("entity.rotate_local", BridgeDomain.ENTITY);
+        m.put("entity.tag_local", BridgeDomain.ENTITY);
+        m.put("entity.has_tag_local", BridgeDomain.ENTITY);
+        m.put("entity.in_distance_local", BridgeDomain.ENTITY);
+        m.put("entity.matches_name_local", BridgeDomain.ENTITY);
 
         // BLOCK
         m.put("query.block_matches", BridgeDomain.BLOCK);

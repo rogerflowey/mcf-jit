@@ -19,6 +19,7 @@ import com.mojang.brigadier.StringReader;
 import com.mojang.brigadier.arguments.ArgumentType;
 import com.mojang.brigadier.arguments.DoubleArgumentType;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.builder.RequiredArgumentBuilder;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
@@ -34,6 +35,7 @@ import net.minecraft.commands.arguments.ValidationWrapper;
 //? }
 import net.minecraft.commands.arguments.CompoundTagArgument;
 import net.minecraft.commands.arguments.DimensionArgument;
+import net.minecraft.commands.arguments.EntityArgument;
 import net.minecraft.commands.arguments.IdentifierArgument;
 import net.minecraft.commands.arguments.NbtPathArgument;
 import net.minecraft.commands.arguments.NbtTagArgument;
@@ -1136,6 +1138,243 @@ class PackratTier4FabricIntegrationTest {
             assertArrayEquals(new long[]{500L, 20L}, ((LongArrayTag) outTag.get("la")).getAsLongArray());
             assertInstanceOf(StringTag.class, outTag.get("msg"));
             assertEquals("hello Steve!", ((StringTag) outTag.get("msg")).value());
+        } finally {
+            ServerJitManager.shutdown(srv);
+        }
+    }
+
+    private static net.minecraft.world.entity.Entity phase4StubEntity(
+            net.minecraft.world.entity.EntityType<?> type,
+            ServerLevel level,
+            int id,
+            double x, double y, double z,
+            String... tags
+    ) {
+        net.minecraft.world.entity.Entity e = alloc(net.minecraft.world.entity.Marker.class);
+        java.util.UUID uuid = new java.util.UUID(0L, 90_000L + id);
+        setField(e, net.minecraft.world.entity.Entity.class, "id", 90_000 + id);
+        setField(e, net.minecraft.world.entity.Entity.class, "uuid", uuid);
+        setField(e, net.minecraft.world.entity.Entity.class, "stringUUID", uuid.toString());
+        setField(e, net.minecraft.world.entity.Entity.class, "type", type);
+        setField(e, net.minecraft.world.entity.Entity.class, "level", level);
+        setField(e, net.minecraft.world.entity.Entity.class, "tags",
+                new java.util.LinkedHashSet<>(java.util.Arrays.asList(tags)));
+        setField(e, net.minecraft.world.entity.Entity.class, "position", new Vec3(x, y, z));
+        setField(e, net.minecraft.world.entity.Entity.class, "bb",
+                new net.minecraft.world.phys.AABB(x - 0.3, y, z - 0.3, x + 0.3, y + 1.95, z + 0.3));
+        return e;
+    }
+
+    @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void phase4Domain3EntitySelectorAbiBindingsDynamicBucketsAndFilterPushdown() throws Exception {
+        // 1. Reflection ABI verification covering ALL 11 new Phase 4 Entity & Selector micro-ops!
+        assertDoesNotThrow(() -> RuntimeBridgeContract.verifyImplementation(
+                ServerJitManager.ABI, ServerJitManager.DOMAIN_CLASSES));
+
+        SelectorPerfScalingTest.StubTurboServer srv = alloc(SelectorPerfScalingTest.StubTurboServer.class);
+        srv.stubLevels = new java.util.ArrayList<>();
+        try {
+            ServerScoreboard sb = new ServerScoreboard(srv) {
+                @Override public void onPlayerRemoved(ScoreHolder holder) {}
+                @Override public void onPlayerScoreRemoved(ScoreHolder holder, Objective obj) {}
+            };
+            Objective outObj = sb.addObjective("out", ObjectiveCriteria.DUMMY, Component.literal("out"),
+                    ObjectiveCriteria.RenderType.INTEGER, false, null);
+
+            SelectorPerfScalingTest.SpatialStubLevel level = alloc(SelectorPerfScalingTest.SpatialStubLevel.class);
+            level.stubServer = srv;
+            level.scoreboard = sb;
+            level.entities = new java.util.ArrayList<>();
+            level.entityIndex = new com.mcfjit.turbo.entity.ServerLevelEntityIndex();
+            level.indexActive = true;
+            srv.stubLevels.add(level);
+
+            CommandDispatcher<Object> dispatcher = buildMc26Dispatcher(new CustomModArg(), new AtomicReference<>());
+            var execRoot = dispatcher.register(LiteralArgumentBuilder.<Object>literal("execute"));
+            dispatcher.register(LiteralArgumentBuilder.<Object>literal("execute")
+                    .then(LiteralArgumentBuilder.<Object>literal("run").redirect(dispatcher.getRoot()))
+                    .then(LiteralArgumentBuilder.<Object>literal("as")
+                            .then(RequiredArgumentBuilder.<Object, Object>argument(
+                                            "targets", (ArgumentType<Object>) (ArgumentType<?>) EntityArgument.entities())
+                                    .fork(execRoot, ctx -> List.of(ctx.getSource()))))
+                    .then(LiteralArgumentBuilder.<Object>literal("store")
+                            .then(LiteralArgumentBuilder.<Object>literal("result")
+                                    .then(LiteralArgumentBuilder.<Object>literal("score")
+                                            .then(RequiredArgumentBuilder.<Object, Object>argument(
+                                                            "targets", (ArgumentType<Object>) (ArgumentType<?>) ScoreHolderArgument.scoreHolders())
+                                                    .then(RequiredArgumentBuilder.<Object, String>argument("objective", ObjectiveArgument.objective())
+                                                            .redirect(execRoot))))))
+                    .then(LiteralArgumentBuilder.<Object>literal("if")
+                            .then(LiteralArgumentBuilder.<Object>literal("entity")
+                                    .then(RequiredArgumentBuilder.<Object, Object>argument(
+                                                    "entities", (ArgumentType<Object>) (ArgumentType<?>) EntityArgument.entities())
+                                            .fork(execRoot, ctx -> List.of(ctx.getSource()))
+                                            .executes(ctx -> 1)))));
+            dispatcher.register(LiteralArgumentBuilder.<Object>literal("tag")
+                    .then(RequiredArgumentBuilder.<Object, Object>argument(
+                                    "targets", (ArgumentType<Object>) (ArgumentType<?>) EntityArgument.entities())
+                            .then(LiteralArgumentBuilder.<Object>literal("add")
+                                    .then(RequiredArgumentBuilder.<Object, String>argument("name", StringArgumentType.word()).executes(c -> 1)))
+                            .then(LiteralArgumentBuilder.<Object>literal("remove")
+                                    .then(RequiredArgumentBuilder.<Object, String>argument("name", StringArgumentType.word()).executes(c -> 1)))));
+            dispatcher.register(LiteralArgumentBuilder.<Object>literal("p4sel")
+                    .then(LiteralArgumentBuilder.<Object>literal("ent").then(RequiredArgumentBuilder.<Object, Object>argument(
+                            "t", (ArgumentType<Object>) (ArgumentType<?>) EntityArgument.entity()).executes(c -> 1)))
+                    .then(LiteralArgumentBuilder.<Object>literal("ents").then(RequiredArgumentBuilder.<Object, Object>argument(
+                            "t", (ArgumentType<Object>) (ArgumentType<?>) EntityArgument.entities()).executes(c -> 1)))
+                    .then(LiteralArgumentBuilder.<Object>literal("pl").then(RequiredArgumentBuilder.<Object, Object>argument(
+                            "t", (ArgumentType<Object>) (ArgumentType<?>) EntityArgument.player()).executes(c -> 1)))
+                    .then(LiteralArgumentBuilder.<Object>literal("pls").then(RequiredArgumentBuilder.<Object, Object>argument(
+                            "t", (ArgumentType<Object>) (ArgumentType<?>) EntityArgument.players()).executes(c -> 1))));
+
+            Object adminParseSrc = makeParseSource(true);
+            //? if >=26.3 {
+            CommandSourceStack adminCss = new CommandSourceStack(
+                    CommandSource.NULL,
+                    new Vec3(0.0, 64.0, 0.0),
+                    new Vec2(0.0f, 0.0f),
+                    level,
+                    LevelBasedPermissionSet.OWNER,
+                    Component.literal("Admin"),
+                    null
+            );
+            //? } else {
+            //CommandSourceStack adminCss = new CommandSourceStack(
+            //        CommandSource.NULL,
+            //        new Vec3(0.0, 64.0, 0.0),
+            //        new Vec2(0.0f, 0.0f),
+            //        level,
+            //        LevelBasedPermissionSet.OWNER,
+            //        "Admin",
+            //        Component.literal("Admin"),
+            //        srv,
+            //        null
+            //);
+            //? }
+
+            ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+            Mc26ArgUnpacker unpacker = Mc26ArgUnpacker.DEFAULT;
+            BrigadierIncrementalMacroEngine<Object> engine = BrigadierIncrementalMacroEngine.create(
+                    dispatcher, McPackratArgumentBindings.createRegistry(), unpacker, PackratEngineConfig.DEFAULT);
+            BrigadierToIrLifter.LiftOptions liftOpts = new BrigadierToIrLifter.LiftOptions(
+                    Map.of("out", ObjectiveKind.DUMMY), null, null);
+
+            // 2. EntityArgument Packrat binding parity across hot options, cold Mojang EntitySelectorOptions,
+            //    AND single/playersOnly rejections!
+            for (String validCmd : List.of(
+                    "p4sel ents @e[type=zombie,tag=boss,distance=..10,limit=2,sort=nearest,name=\"Boss\",nbt={OnGround:1b},scores={out=1..5}]",
+                    "p4sel ents @e[gamemode=survival,level=5..,predicate=foo:bar,x_rotation=-45..45,team=red]",
+                    "p4sel ent @e[type=zombie,limit=1]",
+                    "p4sel ent Steve",
+                    "p4sel ent 123e4567-e89b-12d3-a456-426614174000",
+                    "p4sel pl @p[gamemode=creative]",
+                    "p4sel pls @a[level=..30]"
+            )) {
+                var eval = engine.compileLine(validCmd).instantiate(adminParseSrc, Map.of());
+                assertTrue(eval.succeeded(), "Packrat EntityArgument binding MUST accept: " + validCmd);
+                var vanilla = dispatcher.parse(validCmd, adminParseSrc);
+                assertFalse(vanilla.getReader().canRead());
+                assertTrue(vanilla.getExceptions().isEmpty());
+            }
+            for (String invalidCmd : List.of(
+                    "p4sel ent @a",
+                    "p4sel ent @e[type=zombie]",
+                    "p4sel pl @e[limit=1]",
+                    "p4sel pls @e[type=zombie]",
+                    "p4sel ents @e[distance=-1]",
+                    "p4sel ents @e[limit=0]",
+                    "p4sel ents @e[sort=bogus]",
+                    "p4sel ents @e[gamemode=bogus]",
+                    "p4sel ents @e[unknown_opt=1]"
+            )) {
+                var eval = engine.compileLine(invalidCmd).instantiate(adminParseSrc, Map.of());
+                assertFalse(eval.succeeded(), "Packrat EntityArgument binding MUST reject: " + invalidCmd);
+            }
+
+            // Seed indexed world with zombies (boss near, boss far, minion near) + skeleton (boss near)
+            //? if >=26.3 {
+            net.minecraft.world.entity.EntityType<?> zombieType = net.minecraft.world.entity.EntityTypes.ZOMBIE;
+            net.minecraft.world.entity.EntityType<?> skeletonType = net.minecraft.world.entity.EntityTypes.SKELETON;
+            //? } else {
+            //net.minecraft.world.entity.EntityType<?> zombieType = net.minecraft.world.entity.EntityType.ZOMBIE;
+            //net.minecraft.world.entity.EntityType<?> skeletonType = net.minecraft.world.entity.EntityType.SKELETON;
+            //? }
+            var zBossNear = phase4StubEntity(zombieType, level, 1, 3.0, 64.0, 4.0, "boss");
+            var zBossFar = phase4StubEntity(zombieType, level, 2, 40.0, 64.0, 0.0, "boss");
+            var zMinionNear = phase4StubEntity(zombieType, level, 3, 1.0, 64.0, 0.0, "minion");
+            var skelBossNear = phase4StubEntity(skeletonType, level, 4, 1.0, 64.0, 0.0, "boss");
+            for (var e : List.of(zBossNear, zBossFar, zMinionNear, skelBossNear)) {
+                level.entities.add(e);
+                level.entityIndex.onEntityAdded(e);
+            }
+
+            JitExecState state = new JitExecState();
+            state.runtimeHost = mgr;
+            state.baseSource = adminCss;
+            state.remainingQuota = 5000;
+
+            // 3. Dynamic EntityIndexAccess bucket intersection: `execute if entity @e[type=zombie, tag=$(t), distance=..$(r)]`
+            Tier4FusedMacroLine<Object> dynIfEntLine = new Tier4FusedMacroLine<>(
+                    engine,
+                    StringTemplateParser.parse("execute if entity @e[type=zombie, tag=$(t), distance=..$(r)] run scoreboard players set #hit out 1"),
+                    List.of("t", "r"), liftOpts, mgr.tier4FusedCompiler());
+            for (int i = 0; i < 2; i++) {
+                assertTrue(dynIfEntLine.evaluateAndLearnFallback(adminParseSrc, new Object[]{"boss", 10.0}, Map.of("t", "boss", "r", 10.0)).succeeded());
+            }
+            assertEquals(1, dynIfEntLine.stats().compiledZeroStringifyShapes(),
+                    "Dynamic `execute if entity @e[type=zombie, tag=$(t), distance=..$(r)]` MUST compile in Mode-1!");
+
+            level.resetCounters();
+            sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#hit"), outObj).set(0);
+            assertTrue(dynIfEntLine.tryExecuteFused(adminParseSrc, new Object[]{"boss", 10.0}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertEquals(1, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#hit"), outObj).value());
+            assertEquals(0, level.fullScanCalls, "Dynamic `type=zombie, tag=$(t)` MUST hit EntityIndexAccess buckets (ZERO full scans)!");
+
+            sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#hit"), outObj).set(0);
+            assertTrue(dynIfEntLine.tryExecuteFused(adminParseSrc, new Object[]{"boss", 2.0}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertEquals(0, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#hit"), outObj).value());
+            assertEquals(0, level.fullScanCalls);
+
+            sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#hit"), outObj).set(0);
+            assertTrue(dynIfEntLine.tryExecuteFused(adminParseSrc, new Object[]{"ghost", 100.0}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertEquals(0, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#hit"), outObj).value());
+            assertEquals(0, level.fullScanCalls);
+
+            // 4. IR Filter Pushdown end-to-end: `execute as @e[type=zombie, tag=$(t)] run tag @s add matched`
+            Tier4FusedMacroLine<Object> pushdownLine = new Tier4FusedMacroLine<>(
+                    engine,
+                    StringTemplateParser.parse("execute as @e[type=zombie, tag=$(t)] run tag @s add matched"),
+                    List.of("t"), liftOpts, mgr.tier4FusedCompiler());
+            for (int i = 0; i < 2; i++) {
+                assertTrue(pushdownLine.evaluateAndLearnFallback(adminParseSrc, new Object[]{"boss"}, Map.of("t", "boss")).succeeded());
+            }
+            assertEquals(1, pushdownLine.stats().compiledZeroStringifyShapes(),
+                    "IR Filter Pushdown `execute as @e[type=zombie, tag=$(t)] run tag @s add matched` MUST compile in Mode-1!");
+
+            level.resetCounters();
+            assertTrue(pushdownLine.tryExecuteFused(adminParseSrc, new Object[]{"boss"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            assertEquals(0, level.fullScanCalls, "Filter Pushdown static base `@e[type=zombie]` MUST use EntityIndexAccess (ZERO full scans)!");
+            assertTrue(zBossNear.entityTags().contains("matched"), "Matching zombie zBossNear MUST receive tag `matched`");
+            assertTrue(zBossFar.entityTags().contains("matched"), "Matching zombie zBossFar MUST receive tag `matched`");
+            assertFalse(zMinionNear.entityTags().contains("matched"), "Non-matching minion zombie MUST NOT be mutated");
+            assertFalse(skelBossNear.entityTags().contains("matched"), "Skeleton with tag `boss` MUST NOT be mutated");
+
+            // 5. Soundness: `limit=1` non-pushdown dynamic selector mutates at most ONE matching zombie!
+            Tier4FusedMacroLine<Object> limitOneLine = new Tier4FusedMacroLine<>(
+                    engine,
+                    StringTemplateParser.parse("execute as @e[type=zombie, tag=$(t), limit=1] run tag @s add single_hit"),
+                    List.of("t"), liftOpts, mgr.tier4FusedCompiler());
+            for (int i = 0; i < 2; i++) {
+                assertTrue(limitOneLine.evaluateAndLearnFallback(adminParseSrc, new Object[]{"boss"}, Map.of("t", "boss")).succeeded());
+            }
+            assertEquals(1, limitOneLine.stats().compiledZeroStringifyShapes());
+            level.resetCounters();
+            assertTrue(limitOneLine.tryExecuteFused(adminParseSrc, new Object[]{"boss"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+            int singleHits = (zBossNear.entityTags().contains("single_hit") ? 1 : 0)
+                    + (zBossFar.entityTags().contains("single_hit") ? 1 : 0);
+            assertEquals(1, singleHits, "`limit=1` dynamic selector MUST mutate EXACTLY 1 matching zombie!");
+            assertEquals(0, level.fullScanCalls);
         } finally {
             ServerJitManager.shutdown(srv);
         }

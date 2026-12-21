@@ -3050,6 +3050,9 @@ public final class NbtRuntimeOps {
             List<Entity> found = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, plan, true);
             return found.size() == 1 ? found.get(0) : null;
         }
+        if (targetObj instanceof DynamicSelectorSpec) {
+            return SelectorRuntimeOps.resolveSingleEntityDyn(level, exec, x, y, z, targetObj);
+        }
         if (targetObj instanceof EntitySelector es) {
             try {
                 CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
