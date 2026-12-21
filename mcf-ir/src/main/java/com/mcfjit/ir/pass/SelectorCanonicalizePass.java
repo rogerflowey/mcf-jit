@@ -67,9 +67,34 @@ public final class SelectorCanonicalizePass implements IrPass {
             boolean insideCapture,
             IrPack pack
     ) {
+        return transformRegion(region, executorKnownPresent, -1, insideCapture, pack);
+    }
+
+    private static Region transformRegion(
+            Region region,
+            boolean executorKnownPresent,
+            int knownNonNullElemLocal,
+            boolean insideCapture,
+            IrPack pack
+    ) {
         List<IrOp> out = new ArrayList<>(region.ops().size());
+        boolean curExecKnown = executorKnownPresent;
+        int curElemLocal = knownNonNullElemLocal;
         for (IrOp op : region.ops()) {
-            transformOp(op, executorKnownPresent, insideCapture, pack, out);
+            transformOp(op, curExecKnown, insideCapture, pack, out);
+            if (op instanceof IrOp.WriteState ws) {
+                if (ws.target().equals(StateLoc.CTX_EXECUTOR)) {
+                    if (curElemLocal >= 0 && isSelfExecutorCopy(ws, curElemLocal)) {
+                        curExecKnown = true;
+                    } else if (!(ws.value() instanceof Expr.Load ld && ld.loc().equals(StateLoc.CTX_EXECUTOR))) {
+                        curExecKnown = false;
+                    }
+                } else if (ws.target() instanceof StateLoc.Local l && l.id() == curElemLocal) {
+                    curElemLocal = -1;
+                }
+            } else if (op instanceof IrOp.Intrinsic intr && intr.dstLocal() == curElemLocal) {
+                curElemLocal = -1;
+            }
         }
         return new Region(out);
     }
@@ -82,7 +107,15 @@ public final class SelectorCanonicalizePass implements IrPass {
             List<IrOp> out
     ) {
         if (op instanceof IrOp.ForEachEntity f) {
-            Region body = transformRegion(f.body(), true, insideCapture, pack);
+            // Only treat executor as known non-null inside the loop body if:
+            //  - outer executor is already known non-null, OR
+            //  - the loop itself iterates `@s` (which matches 0 entities when executor == null), OR
+            //  - the body unconditionally binds CTX_EXECUTOR = Load(elemLocal) before any other op.
+            // Multi-entity `at @e` / `positioned as @e` / `rotated as @e` / `facing entity @e` do NOT bind `@s`!
+            boolean bodyExecutorKnownPresent = executorKnownPresent
+                    || (f.relation() == null && f.selector().isSelfOnly())
+                    || bodyUnconditionallyBindsExecutor(f.body(), f.elemLocal());
+            Region body = transformRegion(f.body(), bodyExecutorKnownPresent, f.elemLocal(), insideCapture, pack);
             // Redundant `as @s` inside a scope where executor is already guaranteed non-null.
             // Preserve Ctx isolation & entity identity: only eliminate when body writes no StateLoc.Ctx
             // other than the self-assignment `CTX_EXECUTOR = Load(elemLocal)`, never redefines elemLocal,
@@ -198,6 +231,25 @@ public final class SelectorCanonicalizePass implements IrPass {
             }
         }
         return true;
+    }
+
+    private static boolean bodyUnconditionallyBindsExecutor(Region body, int elemLocal) {
+        for (IrOp op : body.ops()) {
+            if (op instanceof IrOp.WriteState ws) {
+                if (ws.target().equals(StateLoc.CTX_EXECUTOR)) {
+                    return isSelfExecutorCopy(ws, elemLocal);
+                }
+                if (ws.target() instanceof StateLoc.Local l && l.id() == elemLocal) {
+                    return false;
+                }
+                if (!(ws.target() instanceof StateLoc.Ctx || ws.target() instanceof StateLoc.Local)) {
+                    return false;
+                }
+                continue;
+            }
+            return false;
+        }
+        return false;
     }
 
     private static boolean isSelfExecutorCopy(IrOp.WriteState ws, int elemLocal) {

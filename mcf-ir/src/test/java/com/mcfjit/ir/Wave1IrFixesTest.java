@@ -186,8 +186,10 @@ final class Wave1IrFixesTest {
                                 List.of(new Expr.Load(new StateLoc.Local(2, ValueType.ENTITY), ValueType.ENTITY))),
                         false, 4)
         ), 2);
+        IrOp.WriteState bindOuterExec = new IrOp.WriteState(
+                StateLoc.CTX_EXECUTOR, new Expr.Load(new StateLoc.Local(1, ValueType.ENTITY), ValueType.ENTITY), false, 1);
         IrOp.ForEachEntity outer1 = new IrOp.ForEachEntity(SelectorPlan.parse("@e[type=armor_stand]"), null, 1,
-                Region.of(innerClean), 1);
+                Region.of(bindOuterExec, innerClean), 1);
         IrFunction fnClean = new IrFunction(ResourceId.of("wave1", "self_inline_rewrite"), FunctionKind.PLAIN, List.of(),
                 Region.of(outer1), ConstPool.EMPTY);
 
@@ -198,7 +200,7 @@ final class Wave1IrFixesTest {
                 new IrOp.WriteState(StateLoc.CTX_X, Expr.Const.ofDouble(99.0), false, 3)
         ), 2);
         IrOp.ForEachEntity outer2 = new IrOp.ForEachEntity(SelectorPlan.parse("@e[type=armor_stand]"), null, 1,
-                Region.of(innerMutCtx), 1);
+                Region.of(bindOuterExec, innerMutCtx), 1);
         IrFunction fnCtx = new IrFunction(ResourceId.of("wave1", "self_ctx_isolated"), FunctionKind.PLAIN, List.of(),
                 Region.of(outer2), ConstPool.EMPTY);
 
@@ -210,17 +212,17 @@ final class Wave1IrFixesTest {
         IrOp.ForEachEntity optOuter1 = assertInstanceOf(IrOp.ForEachEntity.class, opt.function(fnClean.id()).body().ops().get(0));
         assertFalse(optOuter1.body().ops().stream().anyMatch(op -> op instanceof IrOp.ForEachEntity),
                 "Clean redundant ForEachEntity(@s) should be eliminated");
-        IrOp.WriteState efWrite = assertInstanceOf(IrOp.WriteState.class, optOuter1.body().ops().get(0));
+        IrOp.WriteState efWrite = assertInstanceOf(IrOp.WriteState.class, optOuter1.body().ops().get(1));
         assertEquals(EntityRef.SELF, ((StateLoc.EntityField) efWrite.target()).entity(),
                 "EntityLocal(2) MUST be rewritten to EntityRef.SELF");
-        IrOp.WriteState dimWrite = assertInstanceOf(IrOp.WriteState.class, optOuter1.body().ops().get(1));
+        IrOp.WriteState dimWrite = assertInstanceOf(IrOp.WriteState.class, optOuter1.body().ops().get(2));
         Expr.Query dimQ = assertInstanceOf(Expr.Query.class, dimWrite.value());
         assertEquals(new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY), dimQ.args().get(0),
                 "Load(Local(2)) MUST be rewritten to Load(CTX_EXECUTOR)");
 
         // Verify Case 2: inner ForEachEntity preserved because body writes StateLoc.CTX_X!
         IrOp.ForEachEntity optOuter2 = assertInstanceOf(IrOp.ForEachEntity.class, opt.function(fnCtx.id()).body().ops().get(0));
-        assertInstanceOf(IrOp.ForEachEntity.class, optOuter2.body().ops().get(0),
+        assertInstanceOf(IrOp.ForEachEntity.class, optOuter2.body().ops().get(1),
                 "ForEachEntity(@s) whose body writes StateLoc.Ctx MUST be preserved for Ctx isolation");
     }
 

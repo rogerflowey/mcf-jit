@@ -13,9 +13,11 @@ import com.mcfjit.ir.pass.Mem2RegAndDsePass;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Lowers an optimized Orthogonal IR v2 {@link IrFunction} into a Layer-2 {@link LoweredFunction} CFG:
@@ -450,6 +452,7 @@ public final class SemanticToCfgLowerer {
 
         final List<List<LoweredInst>> blocks = new ArrayList<>();
         final Deque<ActiveStore> activeStores = new ArrayDeque<>();
+        final Deque<List<ActiveStore>> detachedReturnRunStores = new ArrayDeque<>();
         final Deque<LoopTarget> loopStack = new ArrayDeque<>();
         final Map<Integer, ValueType> localTypes = new LinkedHashMap<>();
 
@@ -463,6 +466,7 @@ public final class SemanticToCfgLowerer {
         int currentBlock = -1;
         int exitBlockId = -1;
         int nextLoopId = 0;
+        int nextSyntheticLocalId = 0;
         boolean containsOpaqueBarrier = false;
 
         int acquireCtxSaveSlot() {
@@ -501,6 +505,35 @@ public final class SemanticToCfgLowerer {
             this.snapshots = snapshots;
             this.enableSnapshotElimination = enableSnapshotElimination;
             this.strictQuota = strictQuota;
+            this.nextSyntheticLocalId = findMaxLocalId(fn.body()) + 1;
+        }
+
+        private static int findMaxLocalId(Region region) {
+            int max = -1;
+            for (IrOp op : region.ops()) {
+                if (op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Local l) {
+                    max = Math.max(max, l.id());
+                } else if (op instanceof IrOp.Intrinsic intr && intr.dstLocal() >= 0) {
+                    max = Math.max(max, intr.dstLocal());
+                } else if (op instanceof IrOp.ForEachEntity f) {
+                    max = Math.max(max, f.elemLocal());
+                }
+                for (Region child : op.childRegions()) {
+                    max = Math.max(max, findMaxLocalId(child));
+                }
+            }
+            Set<Integer> used = new HashSet<>();
+            IrTraversal.collectUsedLocals(region, used);
+            for (int id : used) {
+                max = Math.max(max, id);
+            }
+            return max;
+        }
+
+        int allocSyntheticLocal(ValueType type) {
+            int id = nextSyntheticLocalId++;
+            recordLocal(id, type);
+            return id;
         }
 
         void recordLocal(int id, ValueType type) {
@@ -591,8 +624,21 @@ public final class SemanticToCfgLowerer {
         }
 
         void emitStoreCommits(int line) {
-            for (ActiveStore s : activeStores) {
+            emitStoreCommitList(activeStores, line);
+        }
+
+        void emitStoreCommitList(Iterable<ActiveStore> stores, int line) {
+            for (ActiveStore s : stores) {
+                long flushMask = 0L;
+                long reloadMask = 0L;
+                if (s.promotedIdx() < 0 && !promoted.isEmpty()) {
+                    EffectSummary sinkEff = s.sink().writeEffect(pack);
+                    flushMask = sinkEff.scoreFlushMask(promoted, pack);
+                    reloadMask = sinkEff.scoreReloadMask(promoted, pack);
+                }
+                emitFlushMask(flushMask, line);
                 emit(new LoweredInst.StoreCommit(s.mode(), s.sink(), s.numType(), s.scale(), s.promotedIdx(), s.boundCtxSaveSlot(), line));
+                emitLoadMask(reloadMask, line);
             }
         }
 
@@ -701,7 +747,7 @@ public final class SemanticToCfgLowerer {
                     int headerBlock = newBlock();
                     int exitBlock = newBlock();
 
-                    emit(new LoweredInst.LoopMarkIter(loopId, true, line));
+                    emit(new LoweredInst.LoopMarkIter(loopId, true, l.propagateReturn(), exitBlock, line));
                     emit(new LoweredInst.Jump(headerBlock, line));
 
                     setCurrent(headerBlock);
@@ -724,7 +770,7 @@ public final class SemanticToCfgLowerer {
                         emit(new LoweredInst.QuotaCheck(1, exitBlockId, true, false, line));
                     }
                     if (lc.kind() == IrOp.ControlKind.CONTINUE) {
-                        emit(new LoweredInst.LoopMarkIter(target.loopId(), false, line));
+                        emit(new LoweredInst.LoopMarkIter(target.loopId(), false, target.propagateReturn(), target.exitBlockId(), line));
                         emit(new LoweredInst.Jump(target.headerBlockId(), line));
                     } else {
                         emit(new LoweredInst.Jump(target.exitBlockId(), line));
@@ -742,21 +788,49 @@ public final class SemanticToCfgLowerer {
                     int nonPropId = nonProp != null ? nonProp.loopId() : -1;
                     int nonPropExit = nonProp != null ? nonProp.exitBlockId() : exitBlockId;
                     if (r.isRunWrapper()) {
+                        // Detach outer activeStores during runBody so inner ops/failures do not fire
+                        // outer store callbacks prematurely; commit once right before ReturnInst.
+                        List<ActiveStore> savedStores = activeStores.isEmpty() ? List.of() : new ArrayList<>(activeStores);
+                        activeStores.clear();
+                        if (!savedStores.isEmpty()) {
+                            detachedReturnRunStores.push(savedStores);
+                        }
                         emit(new LoweredInst.SetLastResult(false, 0, line));
                         lowerRegion(r.runBody(), true);
+                        if (!savedStores.isEmpty()) {
+                            detachedReturnRunStores.pop();
+                            for (int k = savedStores.size() - 1; k >= 0; k--) {
+                                activeStores.push(savedStores.get(k));
+                            }
+                        }
                         if (!isTerminated()) {
+                            if (!activeStores.isEmpty()) {
+                                emitStoreCommits(line);
+                            }
                             emit(new LoweredInst.ReturnInst(null, false, true, nonPropId, nonPropExit, exitBlockId, line));
                         }
                     } else {
-                        if (!activeStores.isEmpty()) {
+                        Expr retVal = r.value();
+                        boolean hasAnyStores = !activeStores.isEmpty() || !detachedReturnRunStores.isEmpty();
+                        if (hasAnyStores) {
                             if (r.isFail()) {
                                 emit(new LoweredInst.SetLastResult(false, 0, line));
-                            } else if (r.value() instanceof Expr.Const c) {
+                            } else if (retVal instanceof Expr.Const c) {
                                 emit(new LoweredInst.SetLastResult(true, c.asInt(), line));
+                            } else if (retVal != null) {
+                                int tmpId = allocSyntheticLocal(ValueType.INT);
+                                StateLoc.Local tmpLoc = new StateLoc.Local(tmpId, ValueType.INT);
+                                emit(new LoweredInst.WriteStateInst(tmpLoc, retVal, -1, true, line));
+                                retVal = new Expr.Load(tmpLoc, ValueType.INT);
+                            } else {
+                                emit(new LoweredInst.SetLastResult(true, 0, line));
                             }
                             emitStoreCommits(line);
+                            for (List<ActiveStore> detached : detachedReturnRunStores) {
+                                emitStoreCommitList(detached, line);
+                            }
                         }
-                        emit(new LoweredInst.ReturnInst(r.value(), r.isFail(), false, nonPropId, nonPropExit, exitBlockId, line));
+                        emit(new LoweredInst.ReturnInst(retVal, r.isFail(), false, nonPropId, nonPropExit, exitBlockId, line));
                     }
                 }
                 case IrOp.ForEachEntity f -> {
@@ -913,7 +987,7 @@ public final class SemanticToCfgLowerer {
                     emit(new LoweredInst.CallInst(call.target(), call.args(), call.callSiteId(),
                             desc, prepacked, needResult, exitBlockId, line));
                     emitLoadMask(reloadMask, line);
-                    if (needResult) emitCalleeReturnCommit(line);
+                    if (needResult) emitCalleeReturnCommit(line, insideReturnRun);
                 }
                 case IrOp.Intrinsic intr -> {
                     for (Expr a : intr.args()) recordExprLocals(a);
@@ -974,7 +1048,7 @@ public final class SemanticToCfgLowerer {
             return true;
         }
 
-        private void emitCalleeReturnCommit(int line) {
+        private void emitCalleeReturnCommit(int line, boolean insideReturnRun) {
             int retBlock = newBlock();
             int noRetBlock = newBlock();
             int mergeBlock = newBlock();
@@ -982,6 +1056,9 @@ public final class SemanticToCfgLowerer {
 
             setCurrent(retBlock);
             emitStoreCommits(line);
+            if (!insideReturnRun) {
+                emit(new LoweredInst.QuotaCheck(0, exitBlockId, false, true, line));
+            }
             emit(new LoweredInst.Jump(mergeBlock, line));
 
             setCurrent(noRetBlock);

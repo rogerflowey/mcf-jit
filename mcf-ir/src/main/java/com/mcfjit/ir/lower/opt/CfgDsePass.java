@@ -536,7 +536,7 @@ public final class CfgDsePass {
 
                     if (ws.target() instanceof StateLoc.Local l) {
                         int lbit = localToBit.get(l.id());
-                        if (!liveLoc.get(lbit) && pureVal) {
+                        if (!ws.captureResult() && !liveLoc.get(lbit) && pureVal) {
                             drop[j] = true;
                             blockDropped++;
                             continue;
@@ -573,6 +573,7 @@ public final class CfgDsePass {
                     } else if (ws.target() instanceof StateLoc.EntityField ef) {
                         boolean trackable = isTrackableEntityRef(ef.entity());
                         boolean fullOverwrite = !ef.field().isPartialMerge();
+                        boolean guaranteedOverwrite = fullOverwrite && ef.field().isGuaranteedOverwriteValue(ws.value());
                         long fieldBits = ef.field().bitMask();
                         Long laterMask = trackable ? overwrittenEntityMasks.get(ef.entity()) : null;
                         if (trackable && !ws.captureResult() && fullOverwrite && pureVal
@@ -581,10 +582,10 @@ public final class CfgDsePass {
                             blockDropped++;
                             continue;
                         }
-                        if (trackable && !ws.captureResult() && fullOverwrite) {
+                        if (trackable && !ws.captureResult() && guaranteedOverwrite) {
                             overwrittenEntityMasks.merge(ef.entity(), fieldBits, (a, c2) -> a | c2);
                         }
-                        if (!trackable || !fullOverwrite
+                        if (!trackable || !fullOverwrite || ws.captureResult()
                                 || valEff.blocksFence(ALL_ENTITY_DIRTY)
                                 || eff.blocksFence(ALL_ENTITY_DIRTY)) {
                             overwrittenEntityMasks.clear();

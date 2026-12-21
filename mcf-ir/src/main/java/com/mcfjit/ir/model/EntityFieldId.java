@@ -109,6 +109,65 @@ public enum EntityFieldId {
     }
 
     /**
+     * Returns {@code true} iff writing {@code val} to this entity field is guaranteed to be
+     * non-null and type-valid at runtime (cannot silently no-op in {@code applyEntityFieldWrite}
+     * due to a missing/null storage or entity source or wrong NBT container shape).
+     */
+    public boolean isGuaranteedOverwriteValue(Expr val) {
+        if (val == null || isPartialMerge()) return false;
+        return switch (this) {
+            case POS_X, POS_Y, POS_Z, MOTION_X, MOTION_Y, MOTION_Z,
+                 ROT_YAW, ROT_PITCH, HEALTH, ABSORPTION, FALL_DISTANCE, DISPLAY_VIEW_RANGE,
+                 AIR, ON_FIRE, DISPLAY_INTERPOLATION, DISPLAY_START_INTERPOLATION, DISPLAY_BRIGHTNESS,
+                 NO_GRAVITY, INVULNERABLE, SILENT, GLOWING, ON_GROUND, NO_AI, CUSTOM_NAME_VISIBLE ->
+                    isGuaranteedNonNullScalar(val);
+            case POS_XYZ, MOTION_XYZ ->
+                    val instanceof Expr.Vec3
+                            || (val instanceof Expr.Const c && ((c.value() instanceof double[] d && d.length == 3)
+                                    || (c.value() instanceof NbtValue.NbtList nl && nl.size() == 3)));
+            case ROT_YP ->
+                    val instanceof Expr.Const c && ((c.value() instanceof double[] d && d.length == 2)
+                            || (c.value() instanceof float[] f && f.length == 2)
+                            || (c.value() instanceof NbtValue.NbtList nl && nl.size() == 2));
+            case TAGS ->
+                    val instanceof Expr.Const c && c.value() instanceof NbtValue.NbtList;
+            default -> false;
+        };
+    }
+
+    private static boolean isGuaranteedNonNullScalar(Expr val) {
+        return switch (val) {
+            case Expr.Const c -> c.value() instanceof Number
+                    || c.value() instanceof Boolean
+                    || (c.value() instanceof NbtValue nv && nv.isNumeric());
+            case Expr.Unary ignored -> true;
+            case Expr.Binary ignored -> true;
+            case Expr.InRange ignored -> true;
+            case Expr.LocalDir ignored -> true;
+            case Expr.HasState ignored -> true;
+            case Expr.Load ld -> {
+                if (ld.loc() instanceof StateLoc.Local l) {
+                    ValueType lt = l.type();
+                    yield lt == ValueType.INT || lt == ValueType.BOOL
+                            || lt == ValueType.DOUBLE || lt == ValueType.FLOAT;
+                }
+                if (ld.loc() instanceof StateLoc.Ctx c) {
+                    yield c.slot() != StateLoc.CtxSlot.EXECUTOR && c.slot() != StateLoc.CtxSlot.DIM;
+                }
+                yield ld.loc() instanceof StateLoc.Score;
+            }
+            case Expr.Query q -> {
+                ValueType qt = q.type();
+                yield qt == ValueType.INT || qt == ValueType.BOOL
+                        || qt == ValueType.DOUBLE || qt == ValueType.FLOAT;
+            }
+            case Expr.MacroArg ignored -> false;
+            case Expr.Vec3 ignored -> false;
+            case Expr.NbtTemplate ignored -> false;
+        };
+    }
+
+    /**
      * Maps a canonical NBT path string (e.g. {@code "Pos"}, {@code "Pos[0]"},
      * {@code "transformation"}, {@code "interpolation_duration"}) to an {@link EntityFieldId},
      * or returns {@code null} if unrecognized.

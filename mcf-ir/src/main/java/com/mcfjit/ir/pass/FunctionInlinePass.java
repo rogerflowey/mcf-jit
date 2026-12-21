@@ -2,6 +2,7 @@ package com.mcfjit.ir.pass;
 
 import com.mcfjit.ir.analysis.AnalysisManager;
 import com.mcfjit.ir.analysis.CallGraph;
+import com.mcfjit.ir.analysis.EffectSummary;
 import com.mcfjit.ir.model.*;
 
 import java.util.ArrayDeque;
@@ -734,6 +735,17 @@ public final class FunctionInlinePass implements IrPass {
                     }
                 }
                 case IrOp.Intrinsic intr -> {
+                    OpDesc desc = intr.desc();
+                    EffectSummary eff = desc.computeEffect(intr.args(), null);
+                    if (desc.equals(OpRegistry.OPAQUE_ACTION)
+                            || desc.equals(OpRegistry.VANILLA_ACTION_CMD)
+                            || desc.equals(OpRegistry.MACRO_TEMPLATE_LINE)
+                            || desc.equals(OpRegistry.TEMPLATE_ACTION_CMD)
+                            || eff.opaqueWorldBarrier()
+                            || eff.mayReturn()) {
+                        acc.unsafe = true;
+                        return new RegionCtxOutcome(true, dirty, cleanSaved);
+                    }
                     if (intr.dstLocal() >= 0) {
                         cleanSaved.remove(intr.dstLocal());
                     }

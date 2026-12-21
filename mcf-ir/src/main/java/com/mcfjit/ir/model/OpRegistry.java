@@ -12,6 +12,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -1381,7 +1382,7 @@ public final class OpRegistry {
             .argKinds(ArgKind.STRING)
             .needsExecutor(true).countsQuota(false).queryCost(20)
             .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
-                    EntityEffect.readFields(-1L, -1L, false), false, false, false, false))
+                    EntityEffect.readSelector(-1L, Set.of(), true, -1L, false), false, false, false, false))
             .build());
 
     /** Exact float-cast origin-to-entity distance check matching Vanilla {@code DistancePredicate.matches}. */

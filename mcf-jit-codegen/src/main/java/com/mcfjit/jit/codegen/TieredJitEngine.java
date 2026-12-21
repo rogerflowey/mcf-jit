@@ -204,16 +204,30 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
         this.tier1Threshold = Math.max(1, tier1Threshold);
         this.verifyBytecodeOnCompile = verifyBytecodeOnCompile;
         this.asyncCompileOpThreshold = Math.max(0, asyncCompileOpThreshold);
-        this.activeGeneration = buildGeneration(pack, new SwitchPoint());
+        PreparedGeneration prepared = prepareGeneration(pack);
+        synchronized (installLock) {
+            this.activeGeneration = new PackGeneration(
+                    generationSeq.incrementAndGet(),
+                    prepared.raw(), prepared.opt(), prepared.effects(),
+                    prepared.liveness(), prepared.snapshots(), new SwitchPoint());
+        }
     }
 
-    private PackGeneration buildGeneration(IrPack pack, SwitchPoint switchPoint) {
+    private record PreparedGeneration(
+            IrPack raw,
+            IrPack opt,
+            EffectAnalyzer effects,
+            ContextLivenessAnalysis liveness,
+            SelectorAliasAnalysis.SnapshotAnalysis snapshots
+    ) {}
+
+    private PreparedGeneration prepareGeneration(IrPack pack) {
         IrPack raw = Objects.requireNonNull(pack, "pack");
         IrPack opt = pipeline.run(raw);
         EffectAnalyzer effects = new EffectAnalyzer(opt);
         ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(opt, effects);
         SelectorAliasAnalysis.SnapshotAnalysis snapshots = SelectorAliasAnalysis.analyzeSnapshots(opt, effects);
-        return new PackGeneration(generationSeq.incrementAndGet(), raw, opt, effects, liveness, snapshots, switchPoint);
+        return new PreparedGeneration(raw, opt, effects, liveness, snapshots);
     }
 
     public IrPack rawPack() { return activeGeneration.rawPack(); }
@@ -341,11 +355,11 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
         }
     }
 
-    private void drainStaleQueuedCompiles(long minKeepGenerationId) {
+    private void drainStaleQueuedCompiles(long activeGenerationId) {
         List<Runnable> drained = new ArrayList<>();
         compileQueue.drainTo(drained);
         for (Runnable r : drained) {
-            if (r instanceof QueuedCompileTask task && task.generationId < minKeepGenerationId) {
+            if (r instanceof QueuedCompileTask task && task.generationId != activeGenerationId) {
                 asyncCompilesDiscarded.incrementAndGet();
                 finishPendingAsync();
             } else if (!compileQueue.offer(r)) {
@@ -647,9 +661,13 @@ public final class TieredJitEngine implements CallSiteResolver, AutoCloseable {
      */
     public void reload(IrPack newPack) {
         SwitchPoint newSp = new SwitchPoint();
-        PackGeneration newGen = buildGeneration(newPack, newSp);
+        PreparedGeneration prepared = prepareGeneration(newPack);
         SwitchPoint oldSp;
         synchronized (installLock) {
+            long newGenId = generationSeq.incrementAndGet();
+            PackGeneration newGen = new PackGeneration(
+                    newGenId, prepared.raw(), prepared.opt(), prepared.effects(),
+                    prepared.liveness(), prepared.snapshots(), newSp);
             oldSp = this.activeGeneration.switchPoint();
             this.activeGeneration = newGen;
             reloadCount.incrementAndGet();

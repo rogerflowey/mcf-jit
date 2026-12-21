@@ -1133,6 +1133,7 @@ final class CfgMethodOutliner {
                     mustDef[b].or(w);
                 }
                 if (inst instanceof LoweredInst.QuotaCheck
+                        || (inst instanceof LoweredInst.CallInst ci && ci.bailoutBlockId() >= 0)
                         || (inst instanceof LoweredInst.IntrinsicInst ii
                         && McfBytecodeCompiler.mayTriggerOpaqueReturn(ii.desc()))) {
                     seenEarlyExit = true;
@@ -1615,6 +1616,8 @@ final class CfgMethodOutliner {
             for (LoweredInst inst : lf.blocks().get(b).instructions()) {
                 if (inst instanceof LoweredInst.QuotaCheck qc) {
                     set.add(qc.bailoutBlockId());
+                } else if (inst instanceof LoweredInst.CallInst ci) {
+                    if (ci.bailoutBlockId() >= 0) set.add(ci.bailoutBlockId());
                 } else if (inst instanceof LoweredInst.CondBranch cb) {
                     set.add(cb.trueBlockId());
                     set.add(cb.falseBlockId());
