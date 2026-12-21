@@ -1,11 +1,13 @@
 package com.mcfjit.turbo.common;
 
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
- * Server-scoped runtime context encapsulating per-server {@link TurboConfigState} and
- * {@link TurboStatsCollector} (ADR-7).
+ * Server-scoped runtime context encapsulating per-server {@link TurboConfigState},
+ * {@link TurboStatsCollector}, and per-server advancement trigger shared states (ADR-7, P0-14).
  * <p>
  * Each {@code MinecraftServer} owns its own {@link TurboServerContext} instance. Callers with a
  * server/context reference SHOULD resolve config and stats directly via {@link #config()},
@@ -13,9 +15,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * or {@link #statsOf(TurboServerContext)}, falling back to {@link #active()} ONLY when no server
  * instance is available. When a server starts, it is bound as the active fallback context via
  * {@link #bindActive(TurboServerContext)}; when it stops, {@link #close()} resets its transient
- * stats and {@link #unbindActive(TurboServerContext)} atomically replaces the active pointer with a
- * fresh detached context only if it still points to this instance, so overlapping servers or
- * singleplayer world switches never leak feature toggles or counters across worlds.
+ * stats, drops all server-scoped trigger shared states, and {@link #unbindActive(TurboServerContext)}
+ * atomically replaces the active pointer with a fresh detached context only if it still points to
+ * this instance, so overlapping servers or singleplayer world switches never leak feature toggles,
+ * counters, or trigger indices across worlds.
  */
 public final class TurboServerContext implements AutoCloseable {
 
@@ -24,6 +27,7 @@ public final class TurboServerContext implements AutoCloseable {
 
     private final TurboConfigState config = new TurboConfigState();
     private final TurboStatsCollector stats = new TurboStatsCollector();
+    private final ConcurrentHashMap<Object, Object> triggerStates = new ConcurrentHashMap<>();
     private volatile boolean closed = false;
 
     public TurboServerContext() {
@@ -35,6 +39,44 @@ public final class TurboServerContext implements AutoCloseable {
 
     public TurboStatsCollector stats() {
         return stats;
+    }
+
+    /**
+     * Retrieves or creates a server-scoped shared state associated with {@code indexKey}
+     * (e.g. a {@code TriggerIndex} singleton attached to {@code CriteriaTriggers}).
+     */
+    @SuppressWarnings("unchecked")
+    public <S> S getOrCreateTriggerState(Object indexKey, Supplier<S> factory) {
+        Objects.requireNonNull(indexKey, "indexKey");
+        Objects.requireNonNull(factory, "factory");
+        Object existing = triggerStates.get(indexKey);
+        if (existing != null) {
+            return (S) existing;
+        }
+        return (S) triggerStates.computeIfAbsent(indexKey, k -> Objects.requireNonNull(factory.get(), "triggerState"));
+    }
+
+    /**
+     * Returns the server-scoped shared state currently associated with {@code indexKey}, or {@code null}.
+     */
+    @SuppressWarnings("unchecked")
+    public <S> S getTriggerState(Object indexKey) {
+        return indexKey == null ? null : (S) triggerStates.get(indexKey);
+    }
+
+    /**
+     * Removes and returns the server-scoped shared state associated with {@code indexKey}, or {@code null}.
+     */
+    @SuppressWarnings("unchecked")
+    public <S> S removeTriggerState(Object indexKey) {
+        return indexKey == null ? null : (S) triggerStates.remove(indexKey);
+    }
+
+    /**
+     * Removes all server-scoped trigger shared states from this context.
+     */
+    public void clearTriggerStates() {
+        triggerStates.clear();
     }
 
     public boolean isClosed() {
@@ -53,6 +95,7 @@ public final class TurboServerContext implements AutoCloseable {
         if (!closed) {
             closed = true;
             stats.reset();
+            triggerStates.clear();
         }
         unbindActive(this);
     }

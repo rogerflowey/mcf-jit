@@ -33,8 +33,6 @@ import java.util.Optional;
  */
 public final class RecipeCraftedTriggerIndex extends McTriggerIndex<RecipeCraftedTrigger.TriggerInstance> {
 
-    private final SharedState shared = new SharedState();
-
     public RecipeCraftedTriggerIndex(String name) {
         super(name);
     }
@@ -43,21 +41,21 @@ public final class RecipeCraftedTriggerIndex extends McTriggerIndex<RecipeCrafte
     protected PlayerBucketBase<CriterionTrigger.Listener<RecipeCraftedTrigger.TriggerInstance>> createBucket(
             PlayerAdvancements player
     ) {
-        return new PlayerBucket(shared);
+        return new PlayerBucket(resolveSharedState(player, SharedState::new));
     }
 
     @Override
     public void clear() {
         super.clear();
-        shared.clear();
+        clearAllSharedStates();
     }
 
     int staticAnalysisCount() {
-        return shared.registry.staticAnalysisCount();
+        return totalStaticAnalysisCount();
     }
 
     int sharedActiveEntryCount() {
-        return shared.registry.activeEntryCount();
+        return totalSharedActiveEntryCount();
     }
 
     public boolean dispatch(
@@ -79,6 +77,7 @@ public final class RecipeCraftedTriggerIndex extends McTriggerIndex<RecipeCrafte
             return !hasUnindexedVanillaListeners(pa);
         }
 
+        SharedState shared = bucket.shared;
         DenseIdList recipeBucket = shared.byRecipe.rawBucket(recipeId);
         DenseIdList wild = shared.wildcardIds;
 
@@ -150,6 +149,7 @@ public final class RecipeCraftedTriggerIndex extends McTriggerIndex<RecipeCrafte
     ) {
         PlayerBucket bucket = getBucket(pa);
         if (bucket == null || bucket.isEmpty()) return List.of();
+        SharedState shared = bucket.shared;
         BitSet active = bucket.activeCriteria;
         Object[] listeners = shared.registry.rawListeners();
         List<CriterionTrigger.Listener<RecipeCraftedTrigger.TriggerInstance>> out = new ArrayList<>();
@@ -187,7 +187,7 @@ public final class RecipeCraftedTriggerIndex extends McTriggerIndex<RecipeCrafte
         }
     }
 
-    private static final class SharedState {
+    private static final class SharedState implements ServerSharedState {
         final SharedCriterionRegistry<
                 CriterionKey<RecipeCraftedTrigger.TriggerInstance>,
                 CriterionTrigger.Listener<RecipeCraftedTrigger.TriggerInstance>,
@@ -198,6 +198,22 @@ public final class RecipeCraftedTriggerIndex extends McTriggerIndex<RecipeCrafte
         //final SharedHolderSetIndex<net.minecraft.resources.Identifier> byRecipe = SharedHolderSetIndex.equalityKeyed();
         //? }
         final DenseIdList wildcardIds = new DenseIdList();
+
+        @Override
+        public int staticAnalysisCount() {
+            return registry.staticAnalysisCount();
+        }
+
+        @Override
+        public int sharedActiveEntryCount() {
+            return registry.activeEntryCount();
+        }
+
+        @Override
+        public synchronized void clear() {
+            registry.clear();
+            resetEmpty();
+        }
 
         synchronized int lookupId(CriterionKey<RecipeCraftedTrigger.TriggerInstance> key) {
             return registry.lookupId(key);
@@ -212,11 +228,6 @@ public final class RecipeCraftedTriggerIndex extends McTriggerIndex<RecipeCrafte
 
         synchronized void release(int id) {
             registry.release(id, this::evictStatic, this::resetEmpty);
-        }
-
-        synchronized void clear() {
-            registry.clear();
-            resetEmpty();
         }
 
         @Nullable

@@ -6,40 +6,43 @@ import java.util.Arrays;
  * Compact primitive {@code int[]} posting list of dense criterion IDs preserving deterministic
  * insertion order with ZERO boxing and ZERO iterator allocation on hot-path dispatch.
  * <p>
- * Array reference and logical size are {@code volatile} so hot-path readers can iterate
- * {@code rawArray()} up to {@code size()} without taking locks.
+ * Publishes an immutable, exact-sized {@code volatile int[]} snapshot on every write
+ * (copy-on-write) so lock-free readers calling {@link #rawArray()} observe a consistent snapshot
+ * that is never shifted or mutated in place.
  */
 public final class DenseIdList {
 
     private static final int[] EMPTY = new int[0];
 
     private volatile int[] data = EMPTY;
-    private volatile int size;
 
     public int size() {
-        return size;
+        return this.data.length;
     }
 
     public boolean isEmpty() {
-        return size == 0;
+        return this.data.length == 0;
     }
 
     public int get(int index) {
-        return data[index];
+        int[] arr = this.data;
+        if (index < 0 || index >= arr.length) {
+            throw new IndexOutOfBoundsException("Index " + index + " out of bounds for length " + arr.length);
+        }
+        return arr[index];
     }
 
     /**
-     * Returns the underlying backing array for zero-allocation indexed loops.
-     * Callers MUST NOT mutate the returned array and MUST bound iteration by {@code Math.min(size, arr.length)}.
+     * Returns an immutable exact-sized snapshot array for zero-allocation indexed loops.
+     * Callers MUST NOT mutate the returned array; its {@code length} is the exact logical size.
      */
     public int[] rawArray() {
-        return data;
+        return this.data;
     }
 
     public boolean contains(int id) {
         int[] arr = this.data;
-        int n = Math.min(this.size, arr.length);
-        for (int i = 0; i < n; i++) {
+        for (int i = 0, n = arr.length; i < n; i++) {
             if (arr[i] == id) {
                 return true;
             }
@@ -47,50 +50,53 @@ public final class DenseIdList {
         return false;
     }
 
-    public boolean add(int id) {
+    public synchronized boolean add(int id) {
         int[] arr = this.data;
-        int n = this.size;
+        int n = arr.length;
         for (int i = 0; i < n; i++) {
             if (arr[i] == id) {
                 return false;
             }
         }
-        addUnchecked(id);
+        int[] next = Arrays.copyOf(arr, n + 1);
+        next[n] = id;
+        this.data = next;
         return true;
     }
 
-    public void addUnchecked(int id) {
+    public synchronized void addUnchecked(int id) {
         int[] arr = this.data;
-        int n = this.size;
-        if (n == arr.length) {
-            int newCap = arr.length == 0 ? 4 : arr.length << 1;
-            arr = Arrays.copyOf(arr, newCap);
-            arr[n] = id;
-            this.data = arr;
-            this.size = n + 1;
-        } else {
-            arr[n] = id;
-            this.size = n + 1;
-        }
+        int n = arr.length;
+        int[] next = Arrays.copyOf(arr, n + 1);
+        next[n] = id;
+        this.data = next;
     }
 
-    public boolean remove(int id) {
+    public synchronized boolean remove(int id) {
         int[] arr = this.data;
-        int n = this.size;
+        int n = arr.length;
         for (int i = 0; i < n; i++) {
             if (arr[i] == id) {
-                int moved = n - i - 1;
-                if (moved > 0) {
-                    System.arraycopy(arr, i + 1, arr, i, moved);
+                if (n == 1) {
+                    this.data = EMPTY;
+                } else {
+                    int[] next = new int[n - 1];
+                    if (i > 0) {
+                        System.arraycopy(arr, 0, next, 0, i);
+                    }
+                    int tail = n - i - 1;
+                    if (tail > 0) {
+                        System.arraycopy(arr, i + 1, next, i, tail);
+                    }
+                    this.data = next;
                 }
-                this.size = n - 1;
                 return true;
             }
         }
         return false;
     }
 
-    public void clear() {
-        this.size = 0;
+    public synchronized void clear() {
+        this.data = EMPTY;
     }
 }

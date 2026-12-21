@@ -1,5 +1,7 @@
 package com.mcfjit.turbo.common;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -22,6 +24,7 @@ public final class TurboStatsCollector {
     private static final int MAX_TRACKED_TRIGGERS = 256;
     private static final int MAX_GLOBAL_SLOTS = 512;
     private static final int STRIDE = 3; // [calls, totalListeners, candidateListeners]
+    private static final VarHandle STRING_ARRAY_VH = MethodHandles.arrayElementVarHandle(String[].class);
 
     private static final ConcurrentHashMap<String, Integer> NAME_TO_SLOT = new ConcurrentHashMap<>(32);
     private static final String[] SLOT_NAMES = new String[MAX_GLOBAL_SLOTS];
@@ -48,16 +51,16 @@ public final class TurboStatsCollector {
     private long nbtUnfilteredFallbacks;
 
     // Ordinal-indexed flat [calls, totalListeners, candidateListeners] table for zero-map hot-path recording
-    private long[] slotStats = new long[32 * STRIDE];
-    private int maxWrittenSlot = -1;
+    private volatile long[] slotStats = new long[32 * STRIDE];
+    private volatile int maxWrittenSlot = -1;
 
     // Overflow fallback only if >MAX_GLOBAL_SLOTS distinct trigger names are created in one JVM
-    private ConcurrentHashMap<String, TriggerStat> overflowPerTrigger;
+    private volatile ConcurrentHashMap<String, TriggerStat> overflowPerTrigger;
 
     public static final class TriggerStat {
-        public long calls;
-        public long totalListeners;
-        public long candidateListeners;
+        public volatile long calls;
+        public volatile long totalListeners;
+        public volatile long candidateListeners;
     }
 
     /**
@@ -84,7 +87,7 @@ public final class TurboStatsCollector {
             if (slot >= MAX_GLOBAL_SLOTS) {
                 return -1;
             }
-            SLOT_NAMES[slot] = triggerName;
+            STRING_ARRAY_VH.setRelease(SLOT_NAMES, slot, triggerName);
             NEXT_SLOT.set(slot + 1);
             NAME_TO_SLOT.put(triggerName, slot);
             return slot;
@@ -115,19 +118,20 @@ public final class TurboStatsCollector {
         advTriggerCalls++;
         advTotalListeners += totalListeners;
         advCandidateListeners += candidateListeners;
-        if (triggerSlot >= 0) {
+        if (triggerSlot >= 0 && triggerSlot < MAX_GLOBAL_SLOTS) {
             recordSlot(triggerSlot, totalListeners, candidateListeners);
         }
     }
 
     /**
-     * Zero-lookup ordinal fast path with automatic fallback to {@code triggerName} if {@code triggerSlot < 0}.
+     * Zero-lookup ordinal fast path with automatic fallback to {@code triggerName} if
+     * {@code triggerSlot} is outside {@code [0, 512)}.
      */
     public void recordTriggerDispatch(int triggerSlot, String triggerName, int totalListeners, int candidateListeners) {
         advTriggerCalls++;
         advTotalListeners += totalListeners;
         advCandidateListeners += candidateListeners;
-        if (triggerSlot >= 0) {
+        if (triggerSlot >= 0 && triggerSlot < MAX_GLOBAL_SLOTS) {
             recordSlot(triggerSlot, totalListeners, candidateListeners);
         } else if (triggerName != null) {
             recordOverflow(triggerName, totalListeners, candidateListeners);
@@ -140,7 +144,7 @@ public final class TurboStatsCollector {
         advCandidateListeners += candidateListeners;
         if (triggerName != null) {
             int slot = registerTriggerSlot(triggerName);
-            if (slot >= 0) {
+            if (slot >= 0 && slot < MAX_GLOBAL_SLOTS) {
                 recordSlot(slot, totalListeners, candidateListeners);
             } else {
                 recordOverflow(triggerName, totalListeners, candidateListeners);
@@ -149,6 +153,9 @@ public final class TurboStatsCollector {
     }
 
     private void recordSlot(int slot, int totalListeners, int candidateListeners) {
+        if (slot < 0 || slot >= MAX_GLOBAL_SLOTS) {
+            return;
+        }
         int base = slot * STRIDE;
         long[] arr = this.slotStats;
         if (base + 2 >= arr.length) {
@@ -163,10 +170,12 @@ public final class TurboStatsCollector {
     }
 
     private long[] growSlotStats(int minLength) {
+        int capLimit = MAX_GLOBAL_SLOTS * STRIDE;
         int newLen = this.slotStats.length;
-        while (newLen < minLength) {
+        while (newLen < minLength && newLen < capLimit) {
             newLen <<= 1;
         }
+        newLen = Math.min(Math.max(newLen, minLength), capLimit);
         long[] grown = Arrays.copyOf(this.slotStats, newLen);
         this.slotStats = grown;
         return grown;
@@ -175,8 +184,13 @@ public final class TurboStatsCollector {
     private void recordOverflow(String triggerName, int totalListeners, int candidateListeners) {
         ConcurrentHashMap<String, TriggerStat> map = this.overflowPerTrigger;
         if (map == null) {
-            map = new ConcurrentHashMap<>();
-            this.overflowPerTrigger = map;
+            synchronized (this) {
+                map = this.overflowPerTrigger;
+                if (map == null) {
+                    map = new ConcurrentHashMap<>();
+                    this.overflowPerTrigger = map;
+                }
+            }
         }
         TriggerStat stat = map.get(triggerName);
         if (stat == null && map.size() < MAX_TRACKED_TRIGGERS) {
@@ -232,13 +246,14 @@ public final class TurboStatsCollector {
 
     public Map<String, long[]> perTriggerSnapshot() {
         TreeMap<String, long[]> sorted = new TreeMap<>();
+        int maxSlot = this.maxWrittenSlot;
         long[] arr = this.slotStats;
-        int limit = Math.min(this.maxWrittenSlot, (arr.length / STRIDE) - 1);
+        int limit = Math.min(Math.min(maxSlot, (arr.length / STRIDE) - 1), SLOT_NAMES.length - 1);
         for (int slot = 0; slot <= limit; slot++) {
             int base = slot * STRIDE;
             long calls = arr[base];
             if (calls > 0) {
-                String name = SLOT_NAMES[slot];
+                String name = (String) STRING_ARRAY_VH.getAcquire(SLOT_NAMES, slot);
                 if (name != null) {
                     sorted.put(name, new long[]{calls, arr[base + 1], arr[base + 2]});
                 }

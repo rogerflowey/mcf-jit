@@ -29,29 +29,27 @@ import java.util.Optional;
  */
 public final class ConsumeItemTriggerIndex extends McTriggerIndex<ConsumeItemTrigger.TriggerInstance> {
 
-    private final SharedState shared = new SharedState();
-
     public ConsumeItemTriggerIndex(String name) {
         super(name);
     }
 
     @Override
     protected PlayerBucketBase<TriggerEntry<ConsumeItemTrigger.TriggerInstance>> createBucket(PlayerAdvancements player) {
-        return new PlayerBucket(shared);
+        return new PlayerBucket(resolveSharedState(player, SharedState::new));
     }
 
     @Override
     public void clear() {
         super.clear();
-        shared.clear();
+        clearAllSharedStates();
     }
 
     int staticAnalysisCount() {
-        return shared.registry.staticAnalysisCount();
+        return totalStaticAnalysisCount();
     }
 
     int sharedActiveEntryCount() {
-        return shared.registry.activeEntryCount();
+        return totalSharedActiveEntryCount();
     }
 
     public boolean dispatch(ServerPlayer player, ItemStack stack) {
@@ -65,6 +63,7 @@ public final class ConsumeItemTriggerIndex extends McTriggerIndex<ConsumeItemTri
             return !hasUnindexedVanillaListeners(pa);
         }
 
+        SharedState shared = bucket.shared;
         if (shared.byItem.hasPending()) {
             shared.tryResolvePendingTags();
         }
@@ -140,6 +139,7 @@ public final class ConsumeItemTriggerIndex extends McTriggerIndex<ConsumeItemTri
     ) {
         PlayerBucket bucket = getBucket(pa);
         if (bucket == null || bucket.isEmpty()) return List.of();
+        SharedState shared = bucket.shared;
         if (shared.byItem.hasPending()) {
             shared.tryResolvePendingTags();
         }
@@ -188,13 +188,29 @@ public final class ConsumeItemTriggerIndex extends McTriggerIndex<ConsumeItemTri
         }
     }
 
-    private static final class SharedState {
+    private static final class SharedState implements ServerSharedState {
         final SharedCriterionRegistry<
                 CriterionKey<ConsumeItemTrigger.TriggerInstance>,
                 TriggerEntry<ConsumeItemTrigger.TriggerInstance>,
                 StaticCriterion> registry = new SharedCriterionRegistry<>();
         final SharedHolderSetIndex<Item> byItem = SharedHolderSetIndex.identityKeyed();
         final DenseIdList wildcardIds = new DenseIdList();
+
+        @Override
+        public int staticAnalysisCount() {
+            return registry.staticAnalysisCount();
+        }
+
+        @Override
+        public int sharedActiveEntryCount() {
+            return registry.activeEntryCount();
+        }
+
+        @Override
+        public synchronized void clear() {
+            registry.clear();
+            resetEmpty();
+        }
 
         synchronized int lookupId(CriterionKey<ConsumeItemTrigger.TriggerInstance> key) {
             return registry.lookupId(key);
@@ -220,11 +236,6 @@ public final class ConsumeItemTriggerIndex extends McTriggerIndex<ConsumeItemTri
                     wildcardIds.addUnchecked(id);
                 }
             });
-        }
-
-        synchronized void clear() {
-            registry.clear();
-            resetEmpty();
         }
 
         @Nullable

@@ -359,6 +359,199 @@ class CodexP1TurboRegressionTest {
         assertTrue(TurboConfig.isNbtFilterEnabled(serverB));
     }
 
+    // =========================================================================
+    // 3. P0-14 — Per-MinecraftServer SharedState isolation & concurrent dispatch
+    // =========================================================================
+
+    @Test
+    void p0_14_triggerSharedStateIsScopedPerMinecraftServerAndTornDownCleanlyOnStop() throws Exception {
+        StubTurboServer serverA = newTurboServer();
+        StubTurboServer serverB = newTurboServer();
+        StubIndexedServerLevel levelA = newIndexedLevel(serverA);
+        StubIndexedServerLevel levelB = newIndexedLevel(serverB);
+        ServerPlayer playerA = newStubPlayer(serverA, levelA, true);
+        ServerPlayer playerB = newStubPlayer(serverB, levelB, true);
+
+        InventoryChangeTriggerIndex invIdx = new InventoryChangeTriggerIndex("test_inv_p0_14");
+        PlayerTriggerIndex locIdx = new PlayerTriggerIndex("test_loc_p0_14");
+        ConsumeItemTriggerIndex consumeIdx = new ConsumeItemTriggerIndex("test_consume_p0_14");
+        AdvancementIndexRegistry.registerForTest(invIdx);
+        AdvancementIndexRegistry.registerForTest(locIdx);
+        AdvancementIndexRegistry.registerForTest(consumeIdx);
+
+        try {
+            var invL = listener(new InventoryChangeTrigger.TriggerInstance(
+                    Optional.empty(), InventoryChangeTrigger.TriggerInstance.Slots.ANY, List.of(itemPred(Items.DIAMOND))
+            ), "has_diamond");
+            var locL = listener(new PlayerTrigger.TriggerInstance(Optional.empty()), "tick_any");
+            var consumeL = listener(new ConsumeItemTrigger.TriggerInstance(
+                    Optional.empty(), Optional.of(itemPred(Items.APPLE))), "eat_apple");
+
+            invIdx.addListener(playerA.getAdvancements(), invL);
+            invIdx.addListener(playerB.getAdvancements(), invL);
+            locIdx.addListener(playerA.getAdvancements(), locL);
+            locIdx.addListener(playerB.getAdvancements(), locL);
+            consumeIdx.addListener(playerA.getAdvancements(), consumeL);
+            consumeIdx.addListener(playerB.getAdvancements(), consumeL);
+
+            // Each server MUST own a completely distinct SharedState anchored on its TurboServerContext
+            Object invStateA = serverA.turboCtx.getTriggerState(invIdx);
+            Object invStateB = serverB.turboCtx.getTriggerState(invIdx);
+            assertNotNull(invStateA);
+            assertNotNull(invStateB);
+            assertNotSame(invStateA, invStateB, "Server A and Server B MUST NOT share InventoryChangeTrigger SharedState");
+
+            assertNotSame(serverA.turboCtx.getTriggerState(locIdx), serverB.turboCtx.getTriggerState(locIdx));
+            assertNotSame(serverA.turboCtx.getTriggerState(consumeIdx), serverB.turboCtx.getTriggerState(consumeIdx));
+
+            // Concurrent multi-server stress: Server A dispatches while Server B mutates its own SharedState
+            java.util.concurrent.atomic.AtomicReference<Throwable> err = new java.util.concurrent.atomic.AtomicReference<>();
+            Thread tA = new Thread(() -> {
+                try {
+                    for (int i = 0; i < 400; i++) {
+                        invIdx.dispatch(playerA, null, new ItemStack(Items.DIRT));
+                        consumeIdx.dispatch(playerA, new ItemStack(Items.BREAD));
+                    }
+                } catch (Throwable t) {
+                    err.set(t);
+                }
+            });
+            Thread tB = new Thread(() -> {
+                try {
+                    for (int i = 0; i < 200; i++) {
+                        var dynL = listener(new InventoryChangeTrigger.TriggerInstance(
+                                Optional.empty(), InventoryChangeTrigger.TriggerInstance.Slots.ANY,
+                                List.of(itemPred(Items.EMERALD))
+                        ), "dyn_" + i);
+                        invIdx.addListener(playerB.getAdvancements(), dynL);
+                        invIdx.removeListener(playerB.getAdvancements(), dynL);
+                    }
+                } catch (Throwable t) {
+                    err.set(t);
+                }
+            });
+            tA.start();
+            tB.start();
+            tA.join(5000);
+            tB.join(5000);
+            assertNull(err.get(), "Concurrent per-server dispatch/mutation must not race: " + err.get());
+
+            // Stopping Server A removes and clears ONLY Server A's SharedState; Server B stays intact!
+            AdvancementIndexRegistry.onServerStopped(serverA);
+            assertNull(serverA.turboCtx.getTriggerState(invIdx), "Stopped Server A must release its SharedState");
+            assertNull(serverA.turboCtx.getTriggerState(locIdx));
+            assertNull(serverA.turboCtx.getTriggerState(consumeIdx));
+            assertSame(invStateB, serverB.turboCtx.getTriggerState(invIdx),
+                    "Stopping Server A must leave Server B's SharedState completely intact");
+            assertEquals(1, invIdx.sharedActiveEntryCount());
+            assertTrue(invIdx.dispatch(playerB, null, new ItemStack(Items.DIRT)));
+        } finally {
+            AdvancementIndexRegistry.unregisterForTest(invIdx);
+            AdvancementIndexRegistry.unregisterForTest(locIdx);
+            AdvancementIndexRegistry.unregisterForTest(consumeIdx);
+            invIdx.clear();
+            locIdx.clear();
+            consumeIdx.clear();
+        }
+    }
+
+    // =========================================================================
+    // 4. P1-47 — Multi-item InventoryChangeTrigger grants after silent armor/offhand equip
+    // =========================================================================
+
+    @Test
+    void p1_47_multiItemInventoryChangeGrantsAfterDispenserOrItemReplaceArmorEquipAndUnrelatedMove() {
+        StubTurboServer server = newTurboServer();
+        StubIndexedServerLevel level = newIndexedLevel(server);
+        ServerPlayer player = alloc(ServerPlayer.class);
+        RecordingPlayerAdvancements pa = alloc(RecordingPlayerAdvancements.class);
+        pa.awarded = new ArrayList<>();
+        setField(pa, PlayerAdvancements.class, "playerList", server.getPlayerList());
+        setField(pa, PlayerAdvancements.class, "player", player);
+        setField(player, ServerPlayer.class, "advancements", pa);
+        setField(player, Entity.class, "level", level);
+
+        StubInventory inv = alloc(StubInventory.class);
+        inv.slots = new ItemStack[41];
+        Arrays.fill(inv.slots, ItemStack.EMPTY);
+        inv.slots[0] = new ItemStack(Items.COBBLESTONE, 16);
+
+        InventoryChangeTriggerIndex invIdx = new InventoryChangeTriggerIndex("test_inv_p1_47");
+        var armorMulti = listener(new InventoryChangeTrigger.TriggerInstance(
+                Optional.empty(),
+                InventoryChangeTrigger.TriggerInstance.Slots.ANY,
+                List.of(itemPred(Items.DIAMOND_HELMET), itemPred(Items.DIAMOND_CHESTPLATE))
+        ), "diamond_armor_pair");
+        var singleDiamond = listener(new InventoryChangeTrigger.TriggerInstance(
+                Optional.empty(),
+                InventoryChangeTrigger.TriggerInstance.Slots.ANY,
+                List.of(itemPred(Items.DIAMOND))
+        ), "single_diamond");
+
+        invIdx.addListener(pa, armorMulti);
+        invIdx.addListener(pa, singleDiamond);
+
+        // 1. Initial unrelated cobblestone move (previously cleared one-shot pendingInitialMultiItemScan!)
+        assertTrue(invIdx.dispatch(player, inv, new ItemStack(Items.COBBLESTONE)));
+        assertTrue(pa.awarded.isEmpty());
+        // Verify zero wasted candidate evaluations when inventory lacks both DIAMOND and anchor armor!
+        assertEquals(0, server.turboCtx.stats().advCandidateListeners(),
+                "Unrelated cobblestone inventory with no matching anchor must evaluate 0 candidates");
+
+        // 2. Simulate dispenser / `/item replace` equipping armor into slots 38 & 39 while a chest is open
+        //    (NO InventoryChangeTrigger.trigger fired for the armor slots!)
+        inv.slots[39] = new ItemStack(Items.DIAMOND_HELMET);
+        inv.slots[38] = new ItemStack(Items.DIAMOND_CHESTPLATE);
+
+        // 3. Player moves unrelated cobblestone inside the chest -> Vanilla scans all 41 slots and grants!
+        assertTrue(invIdx.dispatch(player, inv, new ItemStack(Items.COBBLESTONE)));
+        assertEquals(List.of("diamond_armor_pair"), pa.awarded,
+                "P1-47: Multi-item InventoryChangeTrigger MUST grant after silent armor equip + unrelated move");
+
+        // 4. Duplicate anchor stacks (two helmets) MUST NOT double-grant the multi-item criterion
+        pa.awarded.clear();
+        inv.slots[1] = new ItemStack(Items.DIAMOND_HELMET);
+        assertTrue(invIdx.dispatch(player, inv, new ItemStack(Items.COBBLESTONE)));
+        assertEquals(List.of("diamond_armor_pair"), pa.awarded,
+                "Duplicate anchor stacks in inventory must award multi-item criterion exactly once");
+    }
+
+    private static final class RecordingPlayerAdvancements extends PlayerAdvancements {
+        List<String> awarded;
+
+        RecordingPlayerAdvancements() {
+            super(null, null, null, null, null);
+        }
+
+        @Override
+        public boolean award(AdvancementHolder advancement, String criterionKey) {
+            awarded.add(criterionKey);
+            return true;
+        }
+    }
+
+    private static final class StubInventory extends net.minecraft.world.entity.player.Inventory {
+        ItemStack[] slots;
+
+        StubInventory() {
+            //? if >=1.21.5 {
+            super(null, null);
+            //? } else {
+            //super(null);
+            //? }
+        }
+
+        @Override
+        public int getContainerSize() {
+            return slots.length;
+        }
+
+        @Override
+        public ItemStack getItem(int slot) {
+            return slots[slot];
+        }
+    }
+
     private static Entity stubMarker(String... tags) {
         Entity e = alloc(Marker.class);
         setField(e, Entity.class, "type", EntityType.MARKER);

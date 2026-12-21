@@ -34,37 +34,51 @@ import java.util.function.Consumer;
 public abstract class MixinPlayerAdvancements implements IndexedPlayerAdvancements {
 
     @Unique
+    private final Object dpturbo$bucketLock = new Object();
+
+    @Unique
     @Nullable
-    private IdentityHashMap<Object, Object> dpturbo$triggerBuckets;
+    private volatile IdentityHashMap<Object, Object> dpturbo$triggerBuckets;
 
     @Override
     @Nullable
     public Object dpturbo$getTriggerBucket(Object indexKey) {
-        return this.dpturbo$triggerBuckets == null ? null : this.dpturbo$triggerBuckets.get(indexKey);
+        IdentityHashMap<Object, Object> map = this.dpturbo$triggerBuckets;
+        return map == null ? null : map.get(indexKey);
     }
 
     @Override
     public void dpturbo$putTriggerBucket(Object indexKey, Object bucket) {
-        if (this.dpturbo$triggerBuckets == null) {
-            this.dpturbo$triggerBuckets = new IdentityHashMap<>(8);
+        synchronized (this.dpturbo$bucketLock) {
+            IdentityHashMap<Object, Object> prev = this.dpturbo$triggerBuckets;
+            IdentityHashMap<Object, Object> next = prev == null
+                    ? new IdentityHashMap<>(8)
+                    : new IdentityHashMap<>(prev);
+            next.put(indexKey, bucket);
+            this.dpturbo$triggerBuckets = next;
         }
-        this.dpturbo$triggerBuckets.put(indexKey, bucket);
     }
 
     @Override
     public void dpturbo$removeTriggerBucket(Object indexKey) {
-        if (this.dpturbo$triggerBuckets != null) {
-            this.dpturbo$triggerBuckets.remove(indexKey);
-            if (this.dpturbo$triggerBuckets.isEmpty()) {
+        synchronized (this.dpturbo$bucketLock) {
+            IdentityHashMap<Object, Object> prev = this.dpturbo$triggerBuckets;
+            if (prev == null || !prev.containsKey(indexKey)) {
+                return;
+            }
+            if (prev.size() == 1) {
                 this.dpturbo$triggerBuckets = null;
+            } else {
+                IdentityHashMap<Object, Object> next = new IdentityHashMap<>(prev);
+                next.remove(indexKey);
+                this.dpturbo$triggerBuckets = next;
             }
         }
     }
 
     @Override
     public void dpturbo$clearAllTriggerBuckets() {
-        if (this.dpturbo$triggerBuckets != null) {
-            this.dpturbo$triggerBuckets.clear();
+        synchronized (this.dpturbo$bucketLock) {
             this.dpturbo$triggerBuckets = null;
         }
     }

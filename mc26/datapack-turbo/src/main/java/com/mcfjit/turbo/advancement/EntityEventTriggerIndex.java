@@ -43,30 +43,30 @@ public final class EntityEventTriggerIndex<T extends SimpleCriterionTrigger.Simp
         public static final ExtractedConstraint NONE = new ExtractedConstraint(null, null);
     }
 
-    private final SharedState<T> shared;
+    private final Function<T, ExtractedConstraint> extractor;
 
     public EntityEventTriggerIndex(String name, Function<T, ExtractedConstraint> extractor) {
         super(name);
-        this.shared = new SharedState<>(extractor);
+        this.extractor = extractor;
     }
 
     @Override
     protected PlayerBucketBase<TriggerEntry<T>> createBucket(PlayerAdvancements player) {
-        return new PlayerBucket<>(shared);
+        return new PlayerBucket<>(resolveSharedState(player, () -> new SharedState<>(extractor)));
     }
 
     @Override
     public void clear() {
         super.clear();
-        shared.clear();
+        clearAllSharedStates();
     }
 
     int staticAnalysisCount() {
-        return shared.registry.staticAnalysisCount();
+        return totalStaticAnalysisCount();
     }
 
     int sharedActiveEntryCount() {
-        return shared.registry.activeEntryCount();
+        return totalSharedActiveEntryCount();
     }
 
     /**
@@ -92,6 +92,7 @@ public final class EntityEventTriggerIndex<T extends SimpleCriterionTrigger.Simp
             return hasUnindexedVanillaListeners(pa) ? -1 : 0;
         }
 
+        SharedState<T> shared = bucket.shared;
         if (shared.hasPending()) {
             shared.tryResolvePendingTags();
         }
@@ -127,6 +128,7 @@ public final class EntityEventTriggerIndex<T extends SimpleCriterionTrigger.Simp
             return;
         }
 
+        SharedState<T> shared = bucket.shared;
         BitSet active = bucket.activeCriteria;
         Object[] metas = shared.registry.rawMetadata();
         DenseIdList etBucket = shared.byEntityType.rawBucket(entityType);
@@ -220,6 +222,7 @@ public final class EntityEventTriggerIndex<T extends SimpleCriterionTrigger.Simp
     ) {
         PlayerBucket<T> bucket = getBucket(pa);
         if (bucket == null || bucket.isEmpty()) return List.of();
+        SharedState<T> shared = bucket.shared;
         if (shared.hasPending()) {
             shared.tryResolvePendingTags();
         }
@@ -285,7 +288,7 @@ public final class EntityEventTriggerIndex<T extends SimpleCriterionTrigger.Simp
         }
     }
 
-    private static final class SharedState<T extends SimpleCriterionTrigger.SimpleInstance> {
+    private static final class SharedState<T extends SimpleCriterionTrigger.SimpleInstance> implements ServerSharedState {
         final Function<T, ExtractedConstraint> extractor;
         final SharedCriterionRegistry<CriterionKey<T>, TriggerEntry<T>, StaticCriterion<T>> registry =
                 new SharedCriterionRegistry<>();
@@ -295,6 +298,22 @@ public final class EntityEventTriggerIndex<T extends SimpleCriterionTrigger.Simp
 
         SharedState(Function<T, ExtractedConstraint> extractor) {
             this.extractor = extractor;
+        }
+
+        @Override
+        public int staticAnalysisCount() {
+            return registry.staticAnalysisCount();
+        }
+
+        @Override
+        public int sharedActiveEntryCount() {
+            return registry.activeEntryCount();
+        }
+
+        @Override
+        public synchronized void clear() {
+            registry.clear();
+            resetEmpty();
         }
 
         boolean hasPending() {
@@ -332,11 +351,6 @@ public final class EntityEventTriggerIndex<T extends SimpleCriterionTrigger.Simp
                     }
                 });
             }
-        }
-
-        synchronized void clear() {
-            registry.clear();
-            resetEmpty();
         }
 
         @Nullable

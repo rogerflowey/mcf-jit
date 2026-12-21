@@ -3,7 +3,9 @@ package com.mcfjit.turbo.advancement;
 import com.mcfjit.turbo.common.IndexCoverageSnapshot;
 import net.minecraft.advancements.triggers.SimpleCriterionTrigger;
 import net.minecraft.resources.Identifier;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.PlayerAdvancements;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.function.Predicate;
 
@@ -22,6 +24,9 @@ public interface TriggerIndex<T extends SimpleCriterionTrigger.SimpleInstance> {
     void removeAllListeners(PlayerAdvancements playerAdvancements);
 
     default void clearMatching(Predicate<? super PlayerAdvancements> ownerPredicate) {
+    }
+
+    default void onServerStopped(@Nullable MinecraftServer server) {
     }
 
     default void clear() {

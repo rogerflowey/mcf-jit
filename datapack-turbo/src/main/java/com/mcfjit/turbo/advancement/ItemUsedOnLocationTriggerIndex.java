@@ -42,8 +42,6 @@ public final class ItemUsedOnLocationTriggerIndex
     private static final byte KIND_TOOL = 2;
     private static final byte KIND_WILDCARD = 3;
 
-    private final SharedState shared = new SharedState();
-
     public ItemUsedOnLocationTriggerIndex(String name) {
         super(name);
     }
@@ -52,21 +50,21 @@ public final class ItemUsedOnLocationTriggerIndex
     protected PlayerBucketBase<CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>> createBucket(
             PlayerAdvancements player
     ) {
-        return new PlayerBucket(shared);
+        return new PlayerBucket(resolveSharedState(player, SharedState::new));
     }
 
     @Override
     public void clear() {
         super.clear();
-        shared.clear();
+        clearAllSharedStates();
     }
 
     int staticAnalysisCount() {
-        return shared.registry.staticAnalysisCount();
+        return totalStaticAnalysisCount();
     }
 
     int sharedActiveEntryCount() {
-        return shared.registry.activeEntryCount();
+        return totalSharedActiveEntryCount();
     }
 
     public boolean dispatch(ServerPlayer player, BlockPos pos, ItemStack stack) {
@@ -80,6 +78,7 @@ public final class ItemUsedOnLocationTriggerIndex
             return !hasUnindexedVanillaListeners(pa);
         }
 
+        SharedState shared = bucket.shared;
         if (shared.hasPending()) {
             shared.tryResolvePendingTags();
         }
@@ -183,6 +182,7 @@ public final class ItemUsedOnLocationTriggerIndex
     ) {
         PlayerBucket bucket = getBucket(pa);
         if (bucket == null || bucket.isEmpty()) return List.of();
+        SharedState shared = bucket.shared;
         if (shared.hasPending()) {
             shared.tryResolvePendingTags();
         }
@@ -251,7 +251,7 @@ public final class ItemUsedOnLocationTriggerIndex
         }
     }
 
-    private static final class SharedState {
+    private static final class SharedState implements ServerSharedState {
         final SharedCriterionRegistry<
                 CriterionKey<ItemUsedOnLocationTrigger.TriggerInstance>,
                 CriterionTrigger.Listener<ItemUsedOnLocationTrigger.TriggerInstance>,
@@ -259,6 +259,22 @@ public final class ItemUsedOnLocationTriggerIndex
         final SharedHolderSetIndex<Block> byBlock = SharedHolderSetIndex.identityKeyed();
         final SharedHolderSetIndex<Item> byToolItem = SharedHolderSetIndex.identityKeyed();
         final DenseIdList wildcardIds = new DenseIdList();
+
+        @Override
+        public int staticAnalysisCount() {
+            return registry.staticAnalysisCount();
+        }
+
+        @Override
+        public int sharedActiveEntryCount() {
+            return registry.activeEntryCount();
+        }
+
+        @Override
+        public synchronized void clear() {
+            registry.clear();
+            resetEmpty();
+        }
 
         boolean hasPending() {
             return byBlock.hasPending() || byToolItem.hasPending();
@@ -298,11 +314,6 @@ public final class ItemUsedOnLocationTriggerIndex
                     }
                 });
             }
-        }
-
-        synchronized void clear() {
-            registry.clear();
-            resetEmpty();
         }
 
         @Nullable

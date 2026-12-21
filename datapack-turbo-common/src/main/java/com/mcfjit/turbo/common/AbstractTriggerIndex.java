@@ -190,11 +190,15 @@ public abstract class AbstractTriggerIndex<T, P, L> {
             return existing;
         }
         B created = (B) createBucket(player);
-        store.put(player, this, created);
         synchronized (trackedPlayers) {
+            B raced = (B) store.get(player, this);
+            if (raced != null) {
+                return raced;
+            }
+            store.put(player, this, created);
             trackedPlayers.add(player);
+            return created;
         }
-        return created;
     }
 
     public void addListener(P player, L listener) {
@@ -209,9 +213,11 @@ public abstract class AbstractTriggerIndex<T, P, L> {
         if (bucket != null) {
             bucket.remove(listener);
             if (bucket.isEmpty()) {
-                store.remove(player, this);
                 synchronized (trackedPlayers) {
-                    trackedPlayers.remove(player);
+                    if (store.get(player, this) == bucket && bucket.isEmpty()) {
+                        store.remove(player, this);
+                        trackedPlayers.remove(player);
+                    }
                 }
             }
         }
@@ -266,10 +272,13 @@ public abstract class AbstractTriggerIndex<T, P, L> {
             P player = snapshot.get(i);
             if (player != null) {
                 PlayerBucketBase<L> bucket = getBucket(player);
-                if (bucket != null) {
-                    bucket.clear();
+                try {
+                    if (bucket != null) {
+                        bucket.clear();
+                    }
+                } finally {
+                    store.remove(player, this);
                 }
-                store.remove(player, this);
                 onOwnerCleared(player);
             }
         }
@@ -277,12 +286,15 @@ public abstract class AbstractTriggerIndex<T, P, L> {
 
     private void clearOwnerBucket(P player) {
         PlayerBucketBase<L> bucket = getBucket(player);
-        if (bucket != null) {
-            bucket.clear();
-        }
-        store.remove(player, this);
-        synchronized (trackedPlayers) {
-            trackedPlayers.remove(player);
+        try {
+            if (bucket != null) {
+                bucket.clear();
+            }
+        } finally {
+            synchronized (trackedPlayers) {
+                store.remove(player, this);
+                trackedPlayers.remove(player);
+            }
         }
         onOwnerCleared(player);
     }
