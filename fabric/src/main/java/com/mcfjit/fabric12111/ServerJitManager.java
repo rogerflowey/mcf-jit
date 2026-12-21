@@ -762,7 +762,7 @@ public final class ServerJitManager implements AutoCloseable {
             FusedMacroPrologueSpec prologueSpec = adaptPhase1Emitter(p1, writeBackLastResultToState);
             EffectAnalyzer effects = new EffectAnalyzer(optPack);
             ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(optPack, effects);
-            SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true);
+            SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true, true, true);
             McfBytecodeCompiler compiler = new McfBytecodeCompiler(ABI, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES);
             return compiler.compileFusedMacro(optFn, optPack, lowerer, effects, liveness, runtime, prologueSpec);
         } catch (VirtualMachineError vme) {
@@ -852,7 +852,7 @@ public final class ServerJitManager implements AutoCloseable {
 
             EffectAnalyzer effects = new EffectAnalyzer(optPack);
             ContextLivenessAnalysis liveness = new ContextLivenessAnalysis(optPack, effects);
-            SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true);
+            SemanticToCfgLowerer lowerer = new SemanticToCfgLowerer(true, true, true);
             McfBytecodeCompiler compiler = new McfBytecodeCompiler(ABI, McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES);
             McfBytecodeCompiler.CompiledArtifact art = compiler.compileFunction(
                     optFn, optPack, lowerer, effects, liveness, runtime);
