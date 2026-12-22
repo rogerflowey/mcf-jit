@@ -1,5 +1,7 @@
 package com.mcfjit.frontend.packrat;
 
+import com.mcfjit.frontend.TestBrigadierFixture;
+import com.mcfjit.frontend.lift.BrigadierToIrLifter;
 import com.mcfjit.frontend.packrat.core.DerivationNode;
 import com.mcfjit.frontend.packrat.core.Dictionary;
 import com.mcfjit.frontend.packrat.core.Grammar;
@@ -9,15 +11,26 @@ import com.mcfjit.frontend.packrat.core.ParseResult;
 import com.mcfjit.frontend.packrat.core.TextEdit;
 import com.mcfjit.frontend.packrat.core.TrackedInput;
 import com.mcfjit.frontend.packrat.core.TrackingStringReader;
+import com.mcfjit.frontend.packrat.fusion.FusedMacroInvoker;
+import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
+import com.mcfjit.frontend.packrat.fusion.SpineHoleSpec;
+import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor;
+import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.ScalarPackratGrammars;
+import com.mcfjit.frontend.packrat.grammar.SnbtHostOps;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
+import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.BlockMatcher;
 import com.mcfjit.ir.model.CompiledPath;
 import com.mcfjit.ir.model.CoordExpr;
 import com.mcfjit.ir.model.DoubleRange;
+import com.mcfjit.ir.model.Expr;
+import com.mcfjit.ir.model.IrOp;
 import com.mcfjit.ir.model.NbtValue;
+import com.mcfjit.ir.model.NbtValueExpr;
+import com.mcfjit.ir.model.Region;
 import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.model.RotExpr;
 import com.mcfjit.ir.model.ScoreArithKind;
@@ -25,9 +38,14 @@ import com.mcfjit.ir.model.ScoreRange;
 import com.mcfjit.ir.model.StateLoc;
 import org.junit.jupiter.api.Test;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -823,22 +841,53 @@ class MinecraftPackratGrammarsTest {
     }
 
     @Test
-    void snbtDialectsRejectSnbt2NumericPrefixedUnquotedAndEnforceLegacyEscapes() {
-        // SNBT_2 (MC >= 1.21.5 / 26.x): unquoted strings CANNOT start with [0-9+-.], so hex/binary/underscore/unsigned
-        // literals fail Packrat and fall back cleanly to Vanilla SnbtGrammar (NEVER mis-parsed as StringTag!)
+    void snbtDialectsSupportSnbt2ViaHostOpsAndEnforceLegacyRules() {
+        // SNBT_2 (MC >= 1.21.5 / 26.x via SnbtHostOps.STANDALONE_SNBT2):
+        // Parses modern SNBT directly (hex, binary, underscores, unsigned byte, uuid/bool builtins,
+        // heterogeneous lists, unicode escapes) while STILL rejecting invalid numeric-prefixed unquoted strings!
         Grammar<TrackedInput, NbtValue> snbt2Val = SnbtPackratGrammar.createValueGrammar(SnbtPackratGrammar.Dialect.SNBT_2);
         Grammar<TrackedInput, NbtValue.NbtCompound> snbt2Cmp = SnbtPackratGrammar.createCompoundGrammar(SnbtPackratGrammar.Dialect.SNBT_2);
-        for (String special : List.of("0xFF", "0b1010", "1_000", "200ub", "-0x10", "+foo", ".5foo")) {
-            assertNull(parseOnce(snbt2Val, special),
-                    "SNBT_2 dialect MUST reject '" + special + "' so Vanilla SnbtGrammar parses it (not StringTag)!");
-            assertNull(parseOnce(snbt2Cmp, "{v:" + special + "}"),
-                    "SNBT_2 compound MUST reject '{v:" + special + "}' for Vanilla fallback!");
+
+        assertEquals(new NbtValue.NbtInt(255), parseOnce(snbt2Val, "0xFF"));
+        assertEquals(new NbtValue.NbtInt(10), parseOnce(snbt2Val, "0b1010"));
+        assertEquals(new NbtValue.NbtInt(1000), parseOnce(snbt2Val, "1_000"));
+        assertEquals(new NbtValue.NbtByte((byte) 200), parseOnce(snbt2Val, "200ub"));
+        assertEquals(new NbtValue.NbtInt(-16), parseOnce(snbt2Val, "-0x10si"));
+        assertEquals(NbtValue.NbtByte.of(true), parseOnce(snbt2Val, "bool(1)"));
+        assertEquals(NbtValue.NbtByte.of(false), parseOnce(snbt2Val, "bool(0)"));
+        UUID expectedUuid = UUID.fromString("12345678-1234-1234-1234-1234567890ab");
+        assertEquals(
+                new NbtValue.NbtIntArray(new int[]{
+                        (int) (expectedUuid.getMostSignificantBits() >>> 32),
+                        (int) expectedUuid.getMostSignificantBits(),
+                        (int) (expectedUuid.getLeastSignificantBits() >>> 32),
+                        (int) expectedUuid.getLeastSignificantBits()
+                }),
+                parseOnce(snbt2Val, "uuid(\"12345678-1234-1234-1234-1234567890ab\")")
+        );
+        assertEquals(
+                new NbtValue.NbtList(List.of(
+                        new NbtValue.NbtInt(1),
+                        new NbtValue.NbtString("a"),
+                        new NbtValue.NbtFloat(2.5f))),
+                parseOnce(snbt2Val, "[1, \"a\", 2.5f]")
+        );
+        assertEquals(new NbtValue.NbtString("AB A"),
+                parseOnce(snbt2Val, "\"\\x41\\u0042 \\N{LATIN CAPITAL LETTER A}\""));
+        assertEquals(new NbtValue.NbtInt(255), parseOnce(snbt2Cmp, "{v:0xFF}").get("v"));
+
+        // Invalid numeric-prefixed unquoted strings and unsigned negatives MUST still be rejected!
+        for (String bad : List.of("+foo", ".5foo", "123abc", "128b", "-0x10", "01", "unknown_op(1)")) {
+            assertNull(parseOnce(snbt2Val, bad),
+                    "SNBT_2 MUST reject invalid numeric/builtin token: '" + bad + "'");
+            assertNull(parseOnce(snbt2Cmp, "{v:" + bad + "}"),
+                    "SNBT_2 compound MUST reject invalid value '{v:" + bad + "}'");
         }
         assertEquals(new NbtValue.NbtInt(42), parseOnce(snbt2Val, "42"));
         assertEquals(new NbtValue.NbtString("hello_world"), parseOnce(snbt2Val, "hello_world"));
         assertEquals(new NbtValue.NbtString("0xFF"), parseOnce(snbt2Val, "\"0xFF\""));
 
-        // LEGACY_1_21_1 (MC < 1.21.5 TagParser): strict Brigadier escapes only (rejects newline, tab, unicode escapes)
+        // LEGACY_1_21_1 (MC < 1.21.5 TagParser): strict Brigadier escapes, homogeneous lists, strict typed arrays
         Grammar<TrackedInput, NbtValue> legacyVal = SnbtPackratGrammar.createValueGrammar(SnbtPackratGrammar.Dialect.LEGACY_1_21_1);
         assertNull(parseOnce(legacyVal, "\"line1\\nline2\""), "LEGACY_1_21_1 MUST reject \\n escape!");
         assertNull(parseOnce(legacyVal, "\"\\u0041\""), "LEGACY_1_21_1 MUST reject \\u escape!");
@@ -847,5 +896,304 @@ class MinecraftPackratGrammarsTest {
         assertNotNull(parseOnce(legacyVal, "[B; 1b, true]"));
         assertNull(parseOnce(legacyVal, "[L; 1]"), "LEGACY_1_21_1 MUST require long suffix inside [L; ...]");
         assertNotNull(parseOnce(legacyVal, "[L; 1L]"));
+        assertNull(parseOnce(legacyVal, "[1, \"a\"]"), "LEGACY_1_21_1 MUST reject heterogeneous lists!");
+        assertNull(parseOnce(legacyVal, "uuid(\"12345678-1234-1234-1234-1234567890ab\")"),
+                "LEGACY_1_21_1 MUST reject builtin operations!");
+        assertEquals(new NbtValue.NbtString("0xFF"), parseOnce(legacyVal, "0xFF"));
+        assertEquals(new NbtValue.NbtString("200ub"), parseOnce(legacyVal, "200ub"));
+        // Empty compound key rejected on both dialects
+        assertNull(parseOnce(snbt2Cmp, "{\"\":1}"));
+        assertNull(parseOnce(SnbtPackratGrammar.createCompoundGrammar(SnbtPackratGrammar.Dialect.LEGACY_1_21_1), "{\"\":1}"));
+    }
+
+    // =========================================================================
+    // Stage 1b-2: Pure Structural Splitter + SnbtHostOps Compile-Time Freezing
+    // =========================================================================
+
+    private static final class CountingSnbtHostOps implements SnbtHostOps {
+        private final SnbtHostOps delegate;
+        final AtomicInteger leafCalls = new AtomicInteger();
+        final AtomicInteger quotedCalls = new AtomicInteger();
+        final AtomicInteger arrayElemCalls = new AtomicInteger();
+        final AtomicInteger listBuildCalls = new AtomicInteger();
+        final AtomicInteger arrayBuildCalls = new AtomicInteger();
+        private final boolean allowTrailingCommas;
+
+        CountingSnbtHostOps(SnbtHostOps delegate) {
+            this(delegate, delegate.allowsTrailingCommas());
+        }
+
+        CountingSnbtHostOps(SnbtHostOps delegate, boolean allowTrailingCommas) {
+            this.delegate = delegate;
+            this.allowTrailingCommas = allowTrailingCommas;
+        }
+
+        int totalLeafAndStringCalls() {
+            return leafCalls.get() + quotedCalls.get() + arrayElemCalls.get();
+        }
+
+        void resetCounts() {
+            leafCalls.set(0);
+            quotedCalls.set(0);
+            arrayElemCalls.set(0);
+            listBuildCalls.set(0);
+            arrayBuildCalls.set(0);
+        }
+
+        @Override
+        public NbtValue parseLeaf(String rawSlice) {
+            leafCalls.incrementAndGet();
+            return delegate.parseLeaf(rawSlice);
+        }
+
+        @Override
+        public NbtValue parseQuotedString(String rawQuotedSlice) {
+            quotedCalls.incrementAndGet();
+            return delegate.parseQuotedString(rawQuotedSlice);
+        }
+
+        @Override
+        public NbtValue parseTypedArrayElement(char arrayType, String rawSlice) {
+            arrayElemCalls.incrementAndGet();
+            return delegate.parseTypedArrayElement(arrayType, rawSlice);
+        }
+
+        @Override
+        public NbtValue buildList(List<NbtValue> elements) {
+            listBuildCalls.incrementAndGet();
+            return delegate.buildList(elements);
+        }
+
+        @Override
+        public NbtValue buildTypedArray(char arrayType, List<NbtValue> elements) {
+            arrayBuildCalls.incrementAndGet();
+            return delegate.buildTypedArray(arrayType, elements);
+        }
+
+        @Override
+        public boolean supportsBuiltinOps() {
+            return delegate.supportsBuiltinOps();
+        }
+
+        @Override
+        public boolean allowsTrailingCommas() {
+            return allowTrailingCommas;
+        }
+
+        @Override
+        public boolean allowsEmptyCompoundKey() {
+            return delegate.allowsEmptyCompoundKey();
+        }
+
+        @Override
+        public boolean allowsTypedArrayHeaderWhitespace() {
+            return delegate.allowsTypedArrayHeaderWhitespace();
+        }
+    }
+
+    @Test
+    void hostOpsFreezesLeavesOncePerStaticSiblingPreserves49Of50ReuseAndZeroTier4SteadyStateCalls() {
+        // 1. Quantitative 49/50 sibling memoization: editing 1 of 50 entries invokes hostOps.parseLeaf ONLY ONCE!
+        CountingSnbtHostOps countingOps = new CountingSnbtHostOps(SnbtHostOps.STANDALONE_SNBT2);
+        Grammar<TrackedInput, NbtValue.NbtCompound> cmpGrammar = SnbtPackratGrammar.createCompoundGrammar(countingOps);
+        int entryRuleId = cmpGrammar.rules().getOrThrow(SnbtPackratGrammar.SNBT_COMPOUND_ENTRY).ruleId();
+
+        StringBuilder sb0 = new StringBuilder("{");
+        StringBuilder sb1 = new StringBuilder("{");
+        for (int i = 0; i < 50; i++) {
+            if (i > 0) {
+                sb0.append(',');
+                sb1.append(',');
+            }
+            String v0 = (i == 0) ? "0xFF"
+                    : (i == 1) ? "uuid(\"12345678-1234-1234-1234-1234567890ab\")"
+                    : (i == 25) ? "100"
+                    : Integer.toString(i);
+            String v1 = (i == 25) ? "0xBEEF" : v0;
+            sb0.append('k').append(i).append(':').append(v0);
+            sb1.append('k').append(i).append(':').append(v1);
+        }
+        sb0.append('}');
+        sb1.append('}');
+        String initial = sb0.toString();
+        String edited = sb1.toString();
+
+        IncrementalSession<TrackedInput, NbtValue.NbtCompound> session = new IncrementalSession<>(cmpGrammar, true);
+        ParseResult<NbtValue.NbtCompound> r0 = session.parseInitial(new TrackingStringReader(initial));
+        assertTrue(r0.succeeded());
+        assertEquals(new NbtValue.NbtInt(255), r0.value().get("k0"));
+        assertInstanceOf(NbtValue.NbtIntArray.class, r0.value().get("k1"));
+        assertEquals(50, countingOps.leafCalls.get(),
+                "Initial 50-key parse MUST call hostOps.parseLeaf exactly once per static leaf");
+
+        countingOps.resetCounts();
+        int editStart = initial.indexOf("k25:100") + 4;
+        ParseResult<NbtValue.NbtCompound> r1 = session.parseIncremental(
+                new TrackingStringReader(edited),
+                List.of(TextEdit.replace(editStart, editStart + 3, "0xBEEF"))
+        );
+        assertTrue(r1.succeeded());
+        assertEquals(new NbtValue.NbtInt(0xBEEF), r1.value().get("k25"));
+        assertEquals(new NbtValue.NbtInt(255), r1.value().get("k0"));
+        assertEquals(49, countReusedNodesForRule(r1.trace(), entryRuleId),
+                "49/50 untouched compound entries MUST be memo-reused!");
+        assertEquals(1, countingOps.leafCalls.get(),
+                "Incremental edit of 1 leaf MUST invoke hostOps.parseLeaf ONLY ONCE (0 times for 49 reused siblings)!");
+
+        // 2. End-to-end Tier-4 compilation with modern SNBT static leaves + dynamic hole:
+        //    `hostOps` runs during compile/learn ONLY, and ZERO times on Tier-4 steady-state execution!
+        CountingSnbtHostOps tier4HostOps = new CountingSnbtHostOps(SnbtHostOps.STANDALONE_SNBT2);
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        BrigadierIncrementalMacroEngine<TestBrigadierFixture.TestSource> engine =
+                BrigadierIncrementalMacroEngine.create(
+                        fx.dispatcher,
+                        TestPackratArgumentBindings.createFixtureRegistry(fx, tier4HostOps),
+                        fx.unpacker
+                );
+        TestBrigadierFixture.TestSource src = new TestBrigadierFixture.TestSource("runner", new ArrayList<>());
+        String tpl = "data modify storage ns:db root set value "
+                + "{k0: 0xFF, k1: uuid(\"12345678-1234-1234-1234-1234567890ab\"), "
+                + "k2: \"fixed\\u0041\", arr: [B; 1, 200ub], hetero: [1, \"a\"], dyn: $(v)}";
+
+        SpineStageExtractor.ExtractedSpine<TestBrigadierFixture.TestSource> extracted =
+                TestPackratArgumentBindings.extractSampleSpine(engine, tpl, Map.of("v", "42"), src, 0);
+        assertNotNull(extracted);
+        assertTrue(extracted.guardPlan().supportsZeroStringifyFastPath());
+        assertEquals(1, extracted.guardPlan().holes().size());
+        assertEquals(SpineHoleSpec.HoleKind.NBT_NUMBER, extracted.guardPlan().holes().getFirst().kind());
+
+        BrigadierToIrLifter.LiftedSpineIr lifted = new BrigadierToIrLifter().liftExtractedSpine(
+                ResourceId.of("test", "hostops_t4"), extracted, 1, fx.unpacker,
+                BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(lifted);
+        assertTrue(lifted.fullyNative());
+
+        NbtValueExpr.MacroTemplateCompound mtc = findMacroTemplateCompound(lifted.irFunction().body());
+        assertNotNull(mtc, "Expected MacroTemplateCompound with frozen host-parsed leaves!");
+        assertEquals(new NbtValueExpr.Literal(new NbtValue.NbtInt(255)), mtc.entries().get("k0"));
+        assertInstanceOf(NbtValueExpr.Literal.class, mtc.entries().get("k1"));
+        assertInstanceOf(NbtValue.NbtIntArray.class, ((NbtValueExpr.Literal) mtc.entries().get("k1")).value());
+        assertEquals(new NbtValueExpr.Literal(new NbtValue.NbtString("fixedA")), mtc.entries().get("k2"));
+        assertEquals(new NbtValueExpr.Literal(NbtValue.NbtList.byteArray(new byte[]{1, (byte) 200})),
+                mtc.entries().get("arr"));
+        assertEquals(
+                new NbtValueExpr.Literal(new NbtValue.NbtList(List.of(
+                        new NbtValue.NbtInt(1), new NbtValue.NbtString("a")))),
+                mtc.entries().get("hetero"));
+        assertInstanceOf(NbtValueExpr.MacroParam.class, mtc.entries().get("dyn"));
+
+        AtomicInteger phase2Calls = new AtomicInteger();
+        Object[][] lastCapturedHoles = new Object[1][];
+        MethodHandle captureMh;
+        try {
+            captureMh = MethodHandles.lookup().findStatic(
+                    MinecraftPackratGrammarsTest.class,
+                    "capturePhase2Call",
+                    FusedMacroInvoker.PHASE2_METHOD_TYPE.insertParameterTypes(0, AtomicInteger.class, Object[][].class)
+            ).bindTo(phase2Calls).bindTo(lastCapturedHoles);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+        IrPhase2Compiler captureCompiler = irFn -> captureMh;
+
+        Tier4FusedMacroLine<TestBrigadierFixture.TestSource> tier4 = new Tier4FusedMacroLine<>(
+                engine,
+                StringTemplateParser.parse(tpl),
+                List.of("v"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT,
+                captureCompiler
+        );
+        for (int i = 1; i <= 2; i++) {
+            assertTrue(tier4.evaluateAndLearnFallback(src, new Object[]{i}, Map.of("v", i)).succeeded());
+        }
+        assertEquals(1, tier4.stats().compiledZeroStringifyShapes());
+        assertTrue(tier4HostOps.totalLeafAndStringCalls() > 0, "Compile/learn phase must delegate to SnbtHostOps");
+
+        // Steady-state Tier-4 execution: ZERO hostOps calls across 100 distinct inputs!
+        tier4HostOps.resetCounts();
+        for (int i = 0; i < 100; i++) {
+            assertTrue(tier4.tryExecuteFused(src, new Object[]{i}, null, null, null, 0, 0, 0, 0, 0, 0));
+            assertArrayEquals(new Object[]{new NbtValue.NbtInt(i)}, lastCapturedHoles[0]);
+        }
+        assertEquals(100, phase2Calls.get());
+        assertEquals(0, tier4HostOps.totalLeafAndStringCalls(),
+                "Tier-4 steady-state execution MUST invoke SnbtHostOps ZERO times!");
+        assertEquals(0, tier4HostOps.listBuildCalls.get());
+        assertEquals(0, tier4HostOps.arrayBuildCalls.get());
+
+        // 3. Quoted-string interpolation `"hello $(name)"` + nested list/compound + NbtPath passthrough + trailing comma flag
+        String interpTpl = "data modify storage ns:db root set value {msg: \"hello $(name)!\", xs: [0x10, $(x)], nested: {flag: bool(1)}}";
+        var interpEx = TestPackratArgumentBindings.extractSampleSpine(
+                engine, interpTpl, Map.of("name", "Alex", "x", "7"), src, 0);
+        assertNotNull(interpEx);
+        assertTrue(interpEx.guardPlan().supportsZeroStringifyFastPath());
+        var interpLifted = new BrigadierToIrLifter().liftExtractedSpine(
+                ResourceId.of("test", "hostops_interp"), interpEx, 1, fx.unpacker,
+                BrigadierToIrLifter.LiftOptions.DEFAULT);
+        assertNotNull(interpLifted);
+        NbtValueExpr.MacroTemplateCompound interpMtc = findMacroTemplateCompound(interpLifted.irFunction().body());
+        assertNotNull(interpMtc);
+        assertInstanceOf(NbtValueExpr.MacroParam.class, interpMtc.entries().get("msg"));
+        assertInstanceOf(NbtValueExpr.MacroTemplateList.class, interpMtc.entries().get("xs"));
+        var xsList = (NbtValueExpr.MacroTemplateList) interpMtc.entries().get("xs");
+        assertEquals(new NbtValueExpr.Literal(new NbtValue.NbtInt(16)), xsList.elements().get(0));
+        assertInstanceOf(NbtValueExpr.MacroParam.class, xsList.elements().get(1));
+
+        // NbtPathPackratGrammar passes custom SnbtHostOps into `{filter}` compounds!
+        CountingSnbtHostOps pathHostOps = new CountingSnbtHostOps(SnbtHostOps.STANDALONE_SNBT2);
+        Grammar<TrackedInput, NbtPathPackratGrammar.ParsedNbtPath> pathG =
+                NbtPathPackratGrammar.createGrammar(pathHostOps);
+        var parsedPath = parseOnce(pathG, "items[{id: \"stone\", count: 0x10, active: bool(1)}].name");
+        assertNotNull(parsedPath);
+        var matchEl = assertInstanceOf(NbtPathPackratGrammar.PathSegment.MatchElement.class, parsedPath.segments().get(1));
+        assertEquals(new NbtValue.NbtString("stone"), matchEl.filter().get("id"));
+        assertEquals(new NbtValue.NbtInt(16), matchEl.filter().get("count"));
+        assertEquals(NbtValue.NbtByte.of(true), matchEl.filter().get("active"));
+        assertEquals(2, pathHostOps.leafCalls.get());
+        assertEquals(1, pathHostOps.quotedCalls.get());
+
+        // `allowsTrailingCommas() == false` host cleanly rejects trailing commas in compounds, lists, typed arrays
+        CountingSnbtHostOps noTrailing = new CountingSnbtHostOps(SnbtHostOps.STANDALONE_SNBT2, false);
+        Grammar<TrackedInput, NbtValue> noTrailingG = SnbtPackratGrammar.createValueGrammar(noTrailing);
+        assertNotNull(parseOnce(noTrailingG, "{a:1,b:2}"));
+        assertNull(parseOnce(noTrailingG, "{a:1,}"), "Host with allowsTrailingCommas=false MUST reject {a:1,}");
+        assertNull(parseOnce(noTrailingG, "[1,]"), "Host with allowsTrailingCommas=false MUST reject [1,]");
+        assertNull(parseOnce(noTrailingG, "[I; 1,]"), "Host with allowsTrailingCommas=false MUST reject [I; 1,]");
+    }
+
+    private static void capturePhase2Call(
+            AtomicInteger callCount,
+            Object[][] lastHolesOut,
+            Object execState,
+            Object level,
+            Object executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            Object[] holeArgs
+    ) {
+        callCount.incrementAndGet();
+        lastHolesOut[0] = holeArgs == null ? null : holeArgs.clone();
+    }
+
+    private static NbtValueExpr.MacroTemplateCompound findMacroTemplateCompound(Region region) {
+        for (IrOp op : region.ops()) {
+            if (op instanceof IrOp.Intrinsic intr) {
+                for (Expr arg : intr.args()) {
+                    if (arg instanceof Expr.Const c && c.value() instanceof NbtValueExpr.MacroTemplateCompound mtc) {
+                        return mtc;
+                    }
+                }
+            }
+            if (op instanceof IrOp.If iff) {
+                NbtValueExpr.MacroTemplateCompound t = findMacroTemplateCompound(iff.thenBody());
+                if (t != null) return t;
+                if (iff.elseBody() != null) {
+                    NbtValueExpr.MacroTemplateCompound e = findMacroTemplateCompound(iff.elseBody());
+                    if (e != null) return e;
+                }
+            }
+        }
+        return null;
     }
 }

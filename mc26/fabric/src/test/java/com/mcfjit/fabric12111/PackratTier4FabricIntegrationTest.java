@@ -2378,4 +2378,193 @@ class PackratTier4FabricIntegrationTest {
             ServerJitManager.shutdown(srv);
         }
     }
+
+    // =========================================================================
+    // Stage 1b-2: Live Mojang MC 26.x TagParser Bit-for-Bit Parity + Tier-4 Leaf Freezing
+    // =========================================================================
+
+    @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void stage1b2SnbtPureSplitterMcSnbtHostOpsBitForBitMojangParityAndZeroHotPathCalls() throws Exception {
+        var valGrammar = com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar
+                .createValueGrammar(McSnbtHostOps.INSTANCE);
+        var cmpGrammar = com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar
+                .createCompoundGrammar(McSnbtHostOps.INSTANCE);
+
+        // 1. Exhaustive SNBT corpus compared bit-for-bit against live MC 26.x Mojang TagParser
+        List<String> cases = List.of(
+                "1b", "-128B", "2s", "3", "4L", "1.5f", "2.5d", ".5", "true", "false",
+                "\"str\"", "'str'", "\"\"", "\"a\\\"b\\\\c\"", "'a\\'b\\\\c'", "unquoted",
+                "{}", "[]", "[B;]", "[I;]", "[L;]",
+                "{a:1b,b:2s,c:3,d:4L,e:1.5f,f:2.5d,g:true,h:false,i:\"str\",j:'str',k:unquoted}",
+                "{a:1,}", "[1,2,3,]", "[I; 1, -2, 3,]", "[B; 1b, -1b]", "[L; 10L, -20L]",
+                "{nested:{list:[{id:\"minecraft:stone\",Count:1b}],arr:[I;10,20]}}",
+                "0xFF", "0b1010", "1_000", "200ub", "-0x10si",
+                "[1, \"a\", 2.5f]",
+                "[[1, \"a\"], {k: 0xFF}]",
+                "uuid(\"12345678-1234-1234-1234-1234567890ab\")",
+                "bool(1)", "bool(0)", "bool(true)",
+                "\"\\u0041\\x42\"", "\"line1\\nline2\"", "\"\\N{LATIN CAPITAL LETTER A}\"",
+                "[B; 1, 200u, 200ub]", "[B; true]", "[B; 1i]", "[B; 200]",
+                "[I; 1b, 2s, 3, 0xFF]", "[L; 1, 2b, 3s, 4L]",
+                "-0x10", "01", "128b", "+foo", ".5foo", "unknown_op(1)",
+                "{\"\":1}", "{a:1", "[1,2", "{,}", "[,]", "\"unterminated", "\"bad\\q\""
+        );
+
+        for (String snbt : cases) {
+            Tag vanillaTag = null;
+            boolean vanillaOk = false;
+            try {
+                vanillaTag = NbtRuntimeOps.parseAnyTag(snbt);
+                vanillaOk = (vanillaTag != null);
+            } catch (Exception ignored) {
+                vanillaOk = false;
+            }
+
+            com.mcfjit.ir.model.NbtValue parsed = valGrammar.parse(
+                    new com.mcfjit.frontend.packrat.core.IncrementalParseState<>(
+                            new com.mcfjit.frontend.packrat.core.TrackingStringReader(snbt)));
+            Tag packratTag = parsed != null ? NbtRuntimeOps.irNbtToMcTag(parsed) : null;
+
+            assertEquals(vanillaOk, packratTag != null,
+                    "Acceptance mismatch vs live MC 26.x Mojang TagParser for SNBT: " + snbt);
+            if (vanillaOk) {
+                assertEquals(vanillaTag, packratTag,
+                        "Bit-for-bit Tag mismatch vs live MC 26.x Mojang TagParser for SNBT: " + snbt);
+                assertEquals(vanillaTag.toString(), packratTag.toString(),
+                        "Canonical SNBT mismatch vs live MC 26.x Mojang TagParser for SNBT: " + snbt);
+            }
+        }
+
+        // Verify trailing comma + 0xFF directly via compound grammar
+        var trailingCmp = cmpGrammar.parse(new com.mcfjit.frontend.packrat.core.IncrementalParseState<>(
+                new com.mcfjit.frontend.packrat.core.TrackingStringReader("{a: 0xFF,}")));
+        assertNotNull(trailingCmp);
+        assertEquals(NbtRuntimeOps.parseCompoundTag("{a: 0xFF,}"), NbtRuntimeOps.irNbtToMcTag(trailingCmp));
+
+        // 2. End-to-end Tier-4 compilation on MC 26.x:
+        //    `{k0: 0xFF, k1: uuid("..."), hetero: [1, "a", 2.5f], k2: $(dyn)}` freezes static leaves ONCE
+        //    at compile time via McSnbtHostOps and executes on Tier-4 steady-state with ZERO McSnbtHostOps calls!
+        ScoreStubServer srv = alloc(ScoreStubServer.class);
+        try {
+            Phase3CommandStorage storage = alloc(Phase3CommandStorage.class);
+            storage.map = new HashMap<>();
+            srv.storage = storage;
+            ServerScoreboard sb = new ServerScoreboard(srv) {
+                @Override public void onPlayerRemoved(ScoreHolder holder) {}
+                @Override public void onPlayerScoreRemoved(ScoreHolder holder, Objective obj) {}
+            };
+            srv.sb = sb;
+            ScoreStubLevel level = alloc(ScoreStubLevel.class);
+            level.srv = srv;
+            level.sb = sb;
+
+            CommandDispatcher<Object> dispatcher = new CommandDispatcher<>();
+            dispatcher.register(LiteralArgumentBuilder.<Object>literal("data")
+                    .then(LiteralArgumentBuilder.<Object>literal("modify")
+                            .then(LiteralArgumentBuilder.<Object>literal("storage")
+                                    .then(RequiredArgumentBuilder.<Object, Object>argument(
+                                                    "target", (ArgumentType<Object>) (ArgumentType<?>) IdentifierArgument.id())
+                                            .then(RequiredArgumentBuilder.<Object, Object>argument(
+                                                            "targetPath", (ArgumentType<Object>) (ArgumentType<?>) NbtPathArgument.nbtPath())
+                                                    .then(LiteralArgumentBuilder.<Object>literal("set")
+                                                            .then(LiteralArgumentBuilder.<Object>literal("value")
+                                                                    .then(RequiredArgumentBuilder.<Object, Tag>argument("value", NbtTagArgument.nbtTag())
+                                                                            .executes(c -> 1)))))))));
+
+            AtomicInteger hostLeafCalls = new AtomicInteger();
+            AtomicInteger hostQuotedCalls = new AtomicInteger();
+            com.mcfjit.frontend.packrat.grammar.SnbtHostOps spyHostOps = new com.mcfjit.frontend.packrat.grammar.SnbtHostOps() {
+                @Override public com.mcfjit.ir.model.NbtValue parseLeaf(String s) {
+                    hostLeafCalls.incrementAndGet();
+                    return McSnbtHostOps.INSTANCE.parseLeaf(s);
+                }
+                @Override public com.mcfjit.ir.model.NbtValue parseQuotedString(String s) {
+                    hostQuotedCalls.incrementAndGet();
+                    return McSnbtHostOps.INSTANCE.parseQuotedString(s);
+                }
+                @Override public com.mcfjit.ir.model.NbtValue parseTypedArrayElement(char t, String s) {
+                    hostLeafCalls.incrementAndGet();
+                    return McSnbtHostOps.INSTANCE.parseTypedArrayElement(t, s);
+                }
+                @Override public com.mcfjit.ir.model.NbtValue buildList(List<com.mcfjit.ir.model.NbtValue> el) {
+                    return McSnbtHostOps.INSTANCE.buildList(el);
+                }
+                @Override public com.mcfjit.ir.model.NbtValue buildTypedArray(char t, List<com.mcfjit.ir.model.NbtValue> el) {
+                    return McSnbtHostOps.INSTANCE.buildTypedArray(t, el);
+                }
+                @Override public boolean supportsBuiltinOps() { return McSnbtHostOps.INSTANCE.supportsBuiltinOps(); }
+                @Override public boolean allowsTrailingCommas() { return McSnbtHostOps.INSTANCE.allowsTrailingCommas(); }
+                @Override public boolean allowsEmptyCompoundKey() { return McSnbtHostOps.INSTANCE.allowsEmptyCompoundKey(); }
+                @Override public boolean allowsTypedArrayHeaderWhitespace() {
+                    return McSnbtHostOps.INSTANCE.allowsTypedArrayHeaderWhitespace();
+                }
+            };
+
+            ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+            Object adminParseSrc = makeParseSource(true);
+            //? if >=26.3 {
+            CommandSourceStack adminCss = new CommandSourceStack(
+                    CommandSource.NULL,
+                    new Vec3(1.0, 64.0, -2.0),
+                    new Vec2(15.0f, 90.0f),
+                    level,
+                    LevelBasedPermissionSet.OWNER,
+                    Component.literal("Admin"),
+                    null
+            );
+            //? } else {
+            //CommandSourceStack adminCss = new CommandSourceStack(
+            //        CommandSource.NULL,
+            //        new Vec3(1.0, 64.0, -2.0),
+            //        new Vec2(15.0f, 90.0f),
+            //        level,
+            //        LevelBasedPermissionSet.OWNER,
+            //        "Admin",
+            //        Component.literal("Admin"),
+            //        srv,
+            //        null
+            //);
+            //? }
+            Mc26ArgUnpacker unpacker = Mc26ArgUnpacker.DEFAULT;
+            BrigadierIncrementalMacroEngine<Object> engine = BrigadierIncrementalMacroEngine.create(
+                    dispatcher, McPackratArgumentBindings.createRegistry(spyHostOps), unpacker, PackratEngineConfig.DEFAULT);
+            BrigadierToIrLifter.LiftOptions liftOpts = new BrigadierToIrLifter.LiftOptions(Map.of(), null, null);
+
+            String tpl = "data modify storage ns:db out set value "
+                    + "{k0: 0xFF, k1: uuid(\"12345678-1234-1234-1234-1234567890ab\"), "
+                    + "hetero: [1, \"a\", 2.5f], k2: $(dyn)}";
+            Tier4FusedMacroLine<Object> tier4 = new Tier4FusedMacroLine<>(
+                    engine, StringTemplateParser.parse(tpl), List.of("dyn"), liftOpts, mgr.tier4FusedCompiler());
+            for (int i = 1; i <= 2; i++) {
+                assertTrue(tier4.evaluateAndLearnFallback(adminParseSrc, new Object[]{i}, Map.of("dyn", i)).succeeded());
+            }
+            assertEquals(1, tier4.stats().compiledZeroStringifyShapes(),
+                    "MC 26.x modern SNBT compound with 0xFF + uuid(...) + heterogeneous list + $(dyn) MUST compile to Tier-4 Mode-1!");
+            assertTrue(hostLeafCalls.get() > 0, "Compile/learn phase must freeze static leaves via McSnbtHostOps");
+
+            hostLeafCalls.set(0);
+            hostQuotedCalls.set(0);
+            JitExecState state = new JitExecState();
+            state.runtimeHost = mgr;
+            state.baseSource = adminCss;
+            state.remainingQuota = 5000;
+            Identifier dbId = Identifier.fromNamespaceAndPath("ns", "db");
+
+            for (int dynVal : new int[]{7, 42, -99}) {
+                assertTrue(tier4.tryExecuteFused(
+                        adminParseSrc, new Object[]{dynVal}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+                assertTrue(state.lastSuccess);
+                CompoundTag expected = NbtRuntimeOps.parseCompoundTag(
+                        "{k0: 0xFF, k1: uuid(\"12345678-1234-1234-1234-1234567890ab\"), "
+                                + "hetero: [1, \"a\", 2.5f], k2: " + dynVal + "}");
+                assertEquals(expected, storage.get(dbId).get("out"),
+                        "MC 26.x Tier-4 compiled storage output MUST match live Mojang TagParser bit-for-bit!");
+            }
+            assertEquals(0, hostLeafCalls.get(), "Tier-4 steady-state execution MUST call McSnbtHostOps.parseLeaf 0 times!");
+            assertEquals(0, hostQuotedCalls.get(), "Tier-4 steady-state execution MUST call McSnbtHostOps.parseQuotedString 0 times!");
+        } finally {
+            ServerJitManager.shutdown(srv);
+        }
+    }
 }

@@ -34,6 +34,7 @@ import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.ScalarPackratGrammars;
+import com.mcfjit.frontend.packrat.grammar.SnbtHostOps;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
 import com.mcfjit.frontend.packrat.jit.SpineIr;
 import com.mcfjit.frontend.packrat.jit.SpineIrBuilder;
@@ -78,8 +79,17 @@ public final class TestPackratArgumentBindings {
      * fine-grained declarative Packrat rules for {@link TestBrigadierFixture}'s custom argument types.
      */
     public static ArgumentGrammarRegistry createFixtureRegistry(TestBrigadierFixture fx) {
+        return createFixtureRegistry(fx, SnbtHostOps.STANDALONE_COMPAT);
+    }
+
+    /**
+     * Creates an {@link ArgumentGrammarRegistry} using a custom {@link SnbtHostOps} for SNBT and
+     * NBT path filter compounds (used to test compile-time leaf freezing and zero steady-state calls).
+     */
+    public static ArgumentGrammarRegistry createFixtureRegistry(TestBrigadierFixture fx, SnbtHostOps snbtHostOps) {
         Objects.requireNonNull(fx, "fx");
-        return ArgumentGrammarRegistry.createDefault().register(new FixtureArgumentRuleFactory());
+        Objects.requireNonNull(snbtHostOps, "snbtHostOps");
+        return ArgumentGrammarRegistry.createDefault().register(new FixtureArgumentRuleFactory(snbtHostOps));
     }
 
     /**
@@ -119,6 +129,12 @@ public final class TestPackratArgumentBindings {
 
     private static final class FixtureArgumentRuleFactory implements ArgumentGrammarRegistry.ArgumentRuleFactory {
 
+        private final SnbtHostOps snbtHostOps;
+
+        FixtureArgumentRuleFactory(SnbtHostOps snbtHostOps) {
+            this.snbtHostOps = snbtHostOps;
+        }
+
         @Override
         public <S> NamedRule<CommandTrackedInput<S>, Object> createRule(
                 Dictionary<CommandTrackedInput<S>> dict,
@@ -127,7 +143,8 @@ public final class TestPackratArgumentBindings {
         ) {
             if (argType instanceof TestNbtArg) {
                 return getOrPut(dict, FIXTURE_NBT_VALUE, () -> {
-                    SnbtPackratGrammar.SnbtRules<CommandTrackedInput<S>> snbt = SnbtPackratGrammar.install(dict);
+                    SnbtPackratGrammar.SnbtRules<CommandTrackedInput<S>> snbt =
+                            SnbtPackratGrammar.install(dict, snbtHostOps);
                     return Rule.fromTermWithSlice(
                             Term.sequence(Term.named(snbt.valueRule()), argDelimiter()),
                             (scope, raw) -> raw.contains("$(") ? null : scope.getOrThrow(SnbtPackratGrammar.SNBT_VALUE)
@@ -137,7 +154,8 @@ public final class TestPackratArgumentBindings {
 
             if (argType instanceof TestCompoundOnlyArg) {
                 return getOrPut(dict, FIXTURE_NBT_COMPOUND, () -> {
-                    SnbtPackratGrammar.SnbtRules<CommandTrackedInput<S>> snbt = SnbtPackratGrammar.install(dict);
+                    SnbtPackratGrammar.SnbtRules<CommandTrackedInput<S>> snbt =
+                            SnbtPackratGrammar.install(dict, snbtHostOps);
                     return Rule.fromTermWithSlice(
                             Term.sequence(Term.named(snbt.compoundRule()), argDelimiter()),
                             (scope, raw) -> raw.contains("$(") ? null : scope.getOrThrow(SnbtPackratGrammar.SNBT_COMPOUND)
@@ -148,7 +166,7 @@ public final class TestPackratArgumentBindings {
             if (argType instanceof TestNbtPathArg) {
                 return getOrPut(dict, FIXTURE_NBT_PATH, () -> {
                     NbtPathPackratGrammar.NbtPathRules<CommandTrackedInput<S>> nbtPath =
-                            NbtPathPackratGrammar.install(dict);
+                            NbtPathPackratGrammar.install(dict, snbtHostOps);
                     return Rule.fromTermWithSlice(
                             Term.sequence(Term.named(nbtPath.pathRule()), argDelimiter()),
                             (scope, raw) -> {

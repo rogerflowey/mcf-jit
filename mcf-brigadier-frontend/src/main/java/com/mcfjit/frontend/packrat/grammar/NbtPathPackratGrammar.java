@@ -171,10 +171,10 @@ public final class NbtPathPackratGrammar {
 
     /**
      * Installs (idempotently) all NBT path rules into {@code dict}, reusing
-     * {@link SnbtPackratGrammar#install(Dictionary)} for quoted keys and {@code {filter}} compounds.
+     * {@link SnbtPackratGrammar#install(Dictionary)} for {@code {filter}} compounds.
      */
     public static <S extends TrackedInput> NbtPathRules<S> install(Dictionary<S> dict) {
-        return install(dict, SnbtPackratGrammar.Dialect.COMPAT);
+        return install(dict, SnbtHostOps.STANDALONE_COMPAT);
     }
 
     /**
@@ -185,8 +185,19 @@ public final class NbtPathPackratGrammar {
             Dictionary<S> dict,
             SnbtPackratGrammar.Dialect snbtDialect
     ) {
+        return install(dict, SnbtPackratGrammar.hostOpsForDialect(Objects.requireNonNull(snbtDialect, "snbtDialect")));
+    }
+
+    /**
+     * Installs (idempotently) all NBT path rules into {@code dict}, ensuring embedded SNBT
+     * {@code {filter}} compounds use the specified {@link SnbtHostOps}.
+     */
+    public static <S extends TrackedInput> NbtPathRules<S> install(
+            Dictionary<S> dict,
+            SnbtHostOps hostOps
+    ) {
         Objects.requireNonNull(dict, "dict");
-        Objects.requireNonNull(snbtDialect, "snbtDialect");
+        Objects.requireNonNull(hostOps, "hostOps");
         if (GrammarSupport.isBound(dict, NBT_PATH)) {
             return new NbtPathRules<>(
                     dict.getOrThrow(NBT_PATH),
@@ -200,7 +211,7 @@ public final class NbtPathPackratGrammar {
             );
         }
 
-        SnbtPackratGrammar.SnbtRules<S> snbt = SnbtPackratGrammar.install(dict, snbtDialect);
+        SnbtPackratGrammar.SnbtRules<S> snbt = SnbtPackratGrammar.install(dict, hostOps);
 
         NamedRule<S, String> quotedKeyRule = dict.put(NBT_PATH_QUOTED_KEY, nbtPathQuotedStringRule());
         NamedRule<S, String> unquotedKeyRule = dict.put(
@@ -350,8 +361,13 @@ public final class NbtPathPackratGrammar {
 
     /** Creates a standalone full-input grammar for an NBT path (rejects trailing garbage or trailing {@code .}). */
     public static <S extends TrackedInput> Grammar<S, ParsedNbtPath> createGrammar() {
+        return createGrammar(SnbtHostOps.STANDALONE_COMPAT);
+    }
+
+    /** Creates a standalone full-input grammar for an NBT path backed by {@code hostOps} for {@code {filter}} compounds. */
+    public static <S extends TrackedInput> Grammar<S, ParsedNbtPath> createGrammar(SnbtHostOps hostOps) {
         Dictionary<S> dict = new Dictionary<>();
-        NbtPathRules<S> rules = install(dict);
+        NbtPathRules<S> rules = install(dict, hostOps);
         NamedRule<S, ParsedNbtPath> top = dict.put(
                 TOP_NBT_PATH,
                 Term.sequence(

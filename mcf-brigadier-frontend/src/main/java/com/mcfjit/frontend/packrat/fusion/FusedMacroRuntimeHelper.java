@@ -1847,7 +1847,7 @@ public final class FusedMacroRuntimeHelper {
         }
         boolean hasDot = numStr.indexOf('.') >= 0;
         if (suffix == 'b' || suffix == 's' || suffix == 'l') {
-            if (hasDot || !isStrictBrigadierInt(numStr)) return null;
+            if (hasDot || !isStrictBrigadierInt(numStr) || hasLeadingZeroInt(numStr)) return null;
             try {
                 long lv = Long.parseLong(numStr);
                 return switch (suffix) {
@@ -1878,7 +1878,7 @@ public final class FusedMacroRuntimeHelper {
                 return null;
             }
         }
-        if (!isStrictBrigadierInt(numStr)) return null;
+        if (!isStrictBrigadierInt(numStr) || hasLeadingZeroInt(numStr)) return null;
         try {
             long lv = Long.parseLong(numStr);
             return (lv >= Integer.MIN_VALUE && lv <= Integer.MAX_VALUE)
@@ -1886,5 +1886,10 @@ public final class FusedMacroRuntimeHelper {
         } catch (NumberFormatException ignored) {
             return null;
         }
+    }
+
+    private static boolean hasLeadingZeroInt(String numStr) {
+        int start = (!numStr.isEmpty() && numStr.charAt(0) == '-') ? 1 : 0;
+        return numStr.length() - start > 1 && numStr.charAt(start) == '0';
     }
 }

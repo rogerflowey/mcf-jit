@@ -1165,28 +1165,30 @@ public final class SpineStageExtractor {
                 if (wa.bindings().size() == 1 && wa.bindings().getFirst() instanceof SingleBinding sb) {
                     String atomName = sb.atom().name();
                     int wholeExactVar = findExactVarSlot(wa.startAnchor(), wa.endAnchor());
-                    if (SnbtPackratGrammar.SNBT_NUMBER_OR_BOOL.name().equals(atomName)
-                            && sb.valueNode() instanceof HoleLeaf numHl) {
-                        if (numHl.startAnchor() == null
-                                || numHl.endAnchor() == null
-                                || numHl.maxLookaheadAnchor() == null) {
+                    if (SnbtPackratGrammar.SNBT_LEAF.name().equals(atomName)
+                            && sb.valueNode() instanceof HoleLeaf leafHl) {
+                        if (leafHl.startAnchor() == null
+                                || leafHl.endAnchor() == null
+                                || leafHl.maxLookaheadAnchor() == null) {
                             return null;
                         }
-                        hoistWrappedNodeGuards(wa);
-                        addEmptyVarsGuard(numHl.mustBeEmptyVars());
-                        int exactVar = findExactVarSlot(numHl.startAnchor(), numHl.endAnchor());
-                        String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
-                        SpineHoleSpec hole = addHole(
-                                SpineHoleSpec.HoleKind.NBT_NUMBER,
-                                numHl,
-                                exactVar,
-                                exactVarName,
-                                '\0',
-                                0L, 0L, 0.0, 0.0,
-                                false, false, false, false,
-                                numHl.startAnchor(), numHl.endAnchor()
-                        );
-                        return new NbtValueExpr.MacroParam(hole.syntheticParamName());
+                        int exactVar = findExactVarSlot(leafHl.startAnchor(), leafHl.endAnchor());
+                        if (exactVar >= 0 && isSampleStrictSnbtNumberOrBool(leafHl.startAnchor(), leafHl.endAnchor())) {
+                            hoistWrappedNodeGuards(wa);
+                            addEmptyVarsGuard(leafHl.mustBeEmptyVars());
+                            String exactVarName = templateVars.get(exactVar);
+                            SpineHoleSpec hole = addHole(
+                                    SpineHoleSpec.HoleKind.NBT_NUMBER,
+                                    leafHl,
+                                    exactVar,
+                                    exactVarName,
+                                    '\0',
+                                    0L, 0L, 0.0, 0.0,
+                                    false, false, false, false,
+                                    leafHl.startAnchor(), leafHl.endAnchor()
+                            );
+                            return new NbtValueExpr.MacroParam(hole.syntheticParamName());
+                        }
                     }
                     if ((SnbtPackratGrammar.SNBT_COMPOUND.name().equals(atomName)
                             || SnbtPackratGrammar.SNBT_LIST.name().equals(atomName))
@@ -1348,6 +1350,19 @@ public final class SpineStageExtractor {
                 return null;
             }
             return Map.entry(frozenKey, valExpr);
+        }
+
+        private boolean isSampleStrictSnbtNumberOrBool(PosAnchor startAnchor, PosAnchor endAnchor) {
+            if (startAnchor == null || endAnchor == null) {
+                return false;
+            }
+            int s = startAnchor.resolve(segStarts, sampleLen);
+            int e = endAnchor.resolve(segStarts, sampleLen);
+            if (s < 0 || e > sampleLen || e <= s) {
+                return false;
+            }
+            String sampleSlice = sampleText.substring(s, e);
+            return FusedMacroRuntimeHelper.extractNbtNumberHole(sampleSlice, null) != null;
         }
 
         private SpineStageView.DynamicNbtPathSlot decomposePartialNbtPath(

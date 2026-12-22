@@ -18,6 +18,7 @@ import com.mcfjit.frontend.packrat.core.Term;
 import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.frontend.packrat.grammar.ScalarPackratGrammars;
+import com.mcfjit.frontend.packrat.grammar.SnbtHostOps;
 import com.mcfjit.frontend.packrat.grammar.SnbtPackratGrammar;
 import com.mcfjit.ir.model.DoubleRange;
 import com.mcfjit.ir.model.NbtValue;
@@ -85,10 +86,20 @@ final class McPackratArgumentBindings {
     }
 
     static ArgumentGrammarRegistry createRegistry() {
-        return ArgumentGrammarRegistry.createDefault().register(new Mc26ArgumentRuleFactory());
+        return createRegistry(McSnbtHostOps.INSTANCE);
+    }
+
+    static ArgumentGrammarRegistry createRegistry(SnbtHostOps snbtHostOps) {
+        return ArgumentGrammarRegistry.createDefault().register(new Mc26ArgumentRuleFactory(snbtHostOps));
     }
 
     private static final class Mc26ArgumentRuleFactory implements ArgumentGrammarRegistry.ArgumentRuleFactory {
+
+        private final SnbtHostOps snbtHostOps;
+
+        Mc26ArgumentRuleFactory(SnbtHostOps snbtHostOps) {
+            this.snbtHostOps = snbtHostOps != null ? snbtHostOps : McSnbtHostOps.INSTANCE;
+        }
 
         @Override
         public <S> NamedRule<CommandTrackedInput<S>, Object> createRule(
@@ -106,7 +117,7 @@ final class McPackratArgumentBindings {
                     NamedRule<CommandTrackedInput<S>, Object> vanillaFallback = getOrPut(
                             dict, MC_COMPOUND_TAG_VANILLA, () -> new OpaqueArgumentRule<>(argType));
                     SnbtPackratGrammar.SnbtRules<CommandTrackedInput<S>> snbt =
-                            SnbtPackratGrammar.install(dict, SnbtPackratGrammar.Dialect.SNBT_2);
+                            SnbtPackratGrammar.install(dict, snbtHostOps);
                     return Rule.fromTerm(
                             Term.alternative(
                                     Term.sequence(Term.named(snbt.compoundRule()), argDelimiter()),
@@ -130,7 +141,7 @@ final class McPackratArgumentBindings {
                     NamedRule<CommandTrackedInput<S>, Object> vanillaFallback = getOrPut(
                             dict, MC_NBT_TAG_VANILLA, () -> new OpaqueArgumentRule<>(argType));
                     SnbtPackratGrammar.SnbtRules<CommandTrackedInput<S>> snbt =
-                            SnbtPackratGrammar.install(dict, SnbtPackratGrammar.Dialect.SNBT_2);
+                            SnbtPackratGrammar.install(dict, snbtHostOps);
                     return Rule.fromTerm(
                             Term.alternative(
                                     Term.sequence(Term.named(snbt.valueRule()), argDelimiter()),
@@ -151,7 +162,7 @@ final class McPackratArgumentBindings {
             if (effective instanceof NbtPathArgument) {
                 return getOrPut(dict, MC_NBT_PATH, () -> {
                     NbtPathPackratGrammar.NbtPathRules<CommandTrackedInput<S>> nbtPath =
-                            NbtPathPackratGrammar.install(dict, SnbtPackratGrammar.Dialect.SNBT_2);
+                            NbtPathPackratGrammar.install(dict, snbtHostOps);
                     return Rule.fromTermWithSlice(
                             Term.sequence(Term.named(nbtPath.pathRule()), argDelimiter()),
                             (scope, raw) -> {

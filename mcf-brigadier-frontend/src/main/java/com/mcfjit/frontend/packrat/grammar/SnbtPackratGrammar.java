@@ -15,25 +15,27 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * Pure-functional, fine-grained Packrat grammar for Minecraft SNBT mirroring Mojang's
- * {@code SnbtGrammar} on {@link Dictionary}, producing {@link NbtValue} instances.
+ * Pure structural Packrat splitter for Minecraft SNBT backed by {@link SnbtHostOps} compile-time
+ * leaf freezing.
  * <p>
- * Every compound entry ({@code key : value}), list element, typed-array element, string, and
- * numeric/boolean literal is an independently memoized {@link NamedRule}, enabling O(1) cross-edit
- * reuse of unchanged sibling entries when a macro edits a single field inside a large compound.
+ * Packrat splits ONLY container structure (compounds {@code {...}}, lists {@code [...]}, typed
+ * arrays {@code [B;...]}, {@code [I;...]}, {@code [L;...]}), quoted strings ({@code "..."} /
+ * {@code '...'}), and raw atomic leaf slices (including balanced {@code ident(...)} builtin calls
+ * when {@link SnbtHostOps#supportsBuiltinOps()} is enabled). Every static leaf and static quoted
+ * string is delegated ONCE at parse/compile time to {@link SnbtHostOps} and frozen inside Packrat's
+ * {@link com.mcfjit.frontend.packrat.core.MemoEntry} / Tier-4 {@code FrozenConst}.
+ * <p>
+ * Every compound entry ({@code key : value}), list element, typed-array element, quoted string,
+ * and atomic leaf is an independently memoized {@link NamedRule}, preserving O(1) cross-edit
+ * sibling reuse (e.g. 49/50 untouched compound entries) and Tier-4 partial-composite IR lifting
+ * ({@code MacroTemplateCompound}, {@code MacroTemplateList}, localized quoted-string interpolation,
+ * and unboxed {@code NBT_NUMBER} holes).
  */
 public final class SnbtPackratGrammar {
 
     /**
-     * SNBT syntax dialect:
-     * <ul>
-     *   <li>{@link #COMPAT} — standalone default (full escapes, permissive unquoted values &amp; typed arrays).</li>
-     *   <li>{@link #LEGACY_1_21_1} — MC &lt;1.21.5 ({@code TagParser}): Brigadier-strict {@code \\} / opening-quote escapes only;
-     *       {@code [B;]} requires byte suffixes and {@code [L;]} requires long suffixes.</li>
-     *   <li>{@link #SNBT_2} — MC &gt;=1.21.5 / 26.x ({@code SnbtGrammar}): unquoted string values cannot start with
-     *       {@code [0-9+-.]} so hex/binary/underscored/unsigned literals ({@code 0xFF}, {@code 0b1010}, {@code 1_000},
-     *       {@code 200ub}) are never mis-parsed as {@code StringTag} and fall back cleanly to Vanilla.</li>
-     * </ul>
+     * Standalone SNBT syntax dialect shorthand mapping onto built-in {@link SnbtHostOps}
+     * implementations (for Minecraft-free tests and callers without a live {@code TagParser}).
      */
     public enum Dialect {
         COMPAT,
@@ -48,10 +50,12 @@ public final class SnbtPackratGrammar {
     public static final Atom<NbtValue.NbtList> SNBT_LIST = Atom.of("snbt:list");
     public static final Atom<String> SNBT_KEY = Atom.of("snbt:key");
     public static final Atom<String> SNBT_QUOTED_STRING = Atom.of("snbt:quoted_string");
-    public static final Atom<String> SNBT_UNQUOTED_STRING = Atom.of("snbt:unquoted_string");
-    public static final Atom<NbtValue> SNBT_NUMBER_OR_BOOL = Atom.of("snbt:number_or_bool");
+    public static final Atom<NbtValue> SNBT_LEAF = Atom.of("snbt:leaf");
 
     private static final Atom<String> SNBT_UNQUOTED_KEY = Atom.of("snbt:unquoted_key");
+    private static final Atom<NbtValue> SNBT_BYTE_ARRAY_ELEM = Atom.of("snbt:byte_array_elem");
+    private static final Atom<NbtValue> SNBT_INT_ARRAY_ELEM = Atom.of("snbt:int_array_elem");
+    private static final Atom<NbtValue> SNBT_LONG_ARRAY_ELEM = Atom.of("snbt:long_array_elem");
     private static final Atom<List<Map.Entry<String, NbtValue>>> COMPOUND_ENTRIES = Atom.of("snbt:compound_entries");
     private static final Atom<List<NbtValue>> LIST_ELEMENTS = Atom.of("snbt:list_elements");
     private static final Atom<Character> ARRAY_KIND = Atom.of("snbt:array_kind");
@@ -71,27 +75,42 @@ public final class SnbtPackratGrammar {
             NamedRule<S, NbtValue.NbtList> listRule,
             NamedRule<S, String> keyRule,
             NamedRule<S, String> quotedStringRule,
-            NamedRule<S, String> unquotedStringRule,
-            NamedRule<S, NbtValue> numberOrBoolRule
+            NamedRule<S, NbtValue> leafRule
     ) {
     }
 
+    /** Maps a standalone {@link Dialect} to its corresponding zero-dependency {@link SnbtHostOps}. */
+    public static SnbtHostOps hostOpsForDialect(Dialect dialect) {
+        Objects.requireNonNull(dialect, "dialect");
+        return switch (dialect) {
+            case COMPAT -> SnbtHostOps.STANDALONE_COMPAT;
+            case LEGACY_1_21_1 -> SnbtHostOps.STANDALONE_LEGACY;
+            case SNBT_2 -> SnbtHostOps.STANDALONE_SNBT2;
+        };
+    }
+
     /**
-     * Installs (idempotently) all SNBT rules into {@code dict} and returns handles to them.
+     * Installs (idempotently) all SNBT rules using {@link SnbtHostOps#STANDALONE_COMPAT}.
      * Installed rules do not consume surrounding whitespace or EOF so they compose cleanly inside
      * parent grammars (selectors, NBT paths, block states, commands).
      */
     public static <S extends TrackedInput> SnbtRules<S> install(Dictionary<S> dict) {
-        return install(dict, Dialect.COMPAT);
+        return install(dict, SnbtHostOps.STANDALONE_COMPAT);
     }
 
     /**
-     * Installs (idempotently) all SNBT rules for the specified {@link Dialect} into {@code dict}
-     * and returns handles to them.
+     * Installs (idempotently) all SNBT rules for the specified standalone {@link Dialect}.
      */
     public static <S extends TrackedInput> SnbtRules<S> install(Dictionary<S> dict, Dialect dialect) {
+        return install(dict, hostOpsForDialect(dialect));
+    }
+
+    /**
+     * Installs (idempotently) all SNBT structural-splitter rules backed by {@code hostOps}.
+     */
+    public static <S extends TrackedInput> SnbtRules<S> install(Dictionary<S> dict, SnbtHostOps hostOps) {
         Objects.requireNonNull(dict, "dict");
-        Objects.requireNonNull(dialect, "dialect");
+        Objects.requireNonNull(hostOps, "hostOps");
         if (GrammarSupport.isBound(dict, SNBT_VALUE)) {
             return new SnbtRules<>(
                     dict.getOrThrow(SNBT_VALUE),
@@ -101,10 +120,13 @@ public final class SnbtPackratGrammar {
                     dict.getOrThrow(SNBT_LIST),
                     dict.getOrThrow(SNBT_KEY),
                     dict.getOrThrow(SNBT_QUOTED_STRING),
-                    dict.getOrThrow(SNBT_UNQUOTED_STRING),
-                    dict.getOrThrow(SNBT_NUMBER_OR_BOOL)
+                    dict.getOrThrow(SNBT_LEAF)
             );
         }
+
+        final boolean allowTrailingCommas = hostOps.allowsTrailingCommas();
+        final boolean allowEmptyKey = hostOps.allowsEmptyCompoundKey();
+        final boolean allowHeaderWs = hostOps.allowsTypedArrayHeaderWhitespace();
 
         NamedRule<S, NbtValue> valueFwd = dict.forward(SNBT_VALUE);
         NamedRule<S, NbtValue.NbtCompound> compoundFwd = dict.forward(SNBT_COMPOUND);
@@ -114,18 +136,19 @@ public final class SnbtPackratGrammar {
         Term<S> ws = StringTerms.whitespace();
         Term<S> commaSep = Term.sequence(ws, StringTerms.character(','), ws);
 
-        NamedRule<S, String> quotedStringRule = dict.put(SNBT_QUOTED_STRING, snbtQuotedStringRule(dialect));
+        NamedRule<S, String> quotedStringRule = dict.put(SNBT_QUOTED_STRING, snbtQuotedStringRule(hostOps));
         NamedRule<S, String> unquotedKeyRule = dict.put(
                 SNBT_UNQUOTED_KEY,
                 StringTerms.charsWhile(GrammarSupport::isUnquotedChar, 1)
         );
-        NamedRule<S, String> unquotedStringRule = dict.put(
-                SNBT_UNQUOTED_STRING,
-                dialect == Dialect.SNBT_2
-                        ? snbt2UnquotedValueRule()
-                        : StringTerms.charsWhile(GrammarSupport::isUnquotedChar, 1)
-        );
-        NamedRule<S, NbtValue> numberOrBoolRule = dict.put(SNBT_NUMBER_OR_BOOL, snbtNumberOrBoolRule());
+        NamedRule<S, NbtValue> leafRule = dict.put(SNBT_LEAF, snbtLeafRule(hostOps));
+
+        NamedRule<S, NbtValue> byteArrayElemRule = dict.put(
+                SNBT_BYTE_ARRAY_ELEM, snbtTypedArrayElementRule('B', hostOps));
+        NamedRule<S, NbtValue> intArrayElemRule = dict.put(
+                SNBT_INT_ARRAY_ELEM, snbtTypedArrayElementRule('I', hostOps));
+        NamedRule<S, NbtValue> longArrayElemRule = dict.put(
+                SNBT_LONG_ARRAY_ELEM, snbtTypedArrayElementRule('L', hostOps));
 
         NamedRule<S, String> keyRule = dict.put(
                 SNBT_KEY,
@@ -133,7 +156,10 @@ public final class SnbtPackratGrammar {
                         Term.named(quotedStringRule, SNBT_KEY),
                         Term.named(unquotedKeyRule, SNBT_KEY)
                 ),
-                scope -> scope.getOrThrow(SNBT_KEY)
+                scope -> {
+                    String key = scope.getOrThrow(SNBT_KEY);
+                    return (!allowEmptyKey && key.isEmpty()) ? null : key;
+                }
         );
 
         NamedRule<S, Map.Entry<String, NbtValue>> compoundEntryRule = dict.put(
@@ -153,7 +179,7 @@ public final class SnbtPackratGrammar {
                 Term.sequence(
                         StringTerms.character('{'),
                         ws,
-                        Term.repeatedWithSeparator(compoundEntryRule, COMPOUND_ENTRIES, commaSep, 0, true),
+                        Term.repeatedWithSeparator(compoundEntryRule, COMPOUND_ENTRIES, commaSep, 0, allowTrailingCommas),
                         ws,
                         StringTerms.character('}')
                 ),
@@ -166,23 +192,45 @@ public final class SnbtPackratGrammar {
                 }
         );
 
+        Term<S> headerWs = allowHeaderWs ? ws : Term.empty();
         NamedRule<S, NbtValue> typedArrayRule = dict.put(
                 SNBT_TYPED_ARRAY,
                 Term.sequence(
                         StringTerms.character('['),
-                        ws,
+                        headerWs,
                         Term.alternative(
-                                Term.sequence(StringTerms.character('B'), Term.marker(ARRAY_KIND, 'B')),
-                                Term.sequence(StringTerms.character('I'), Term.marker(ARRAY_KIND, 'I')),
-                                Term.sequence(StringTerms.character('L'), Term.marker(ARRAY_KIND, 'L'))
+                                Term.sequence(
+                                        StringTerms.character('B'),
+                                        headerWs,
+                                        StringTerms.character(';'),
+                                        ws,
+                                        Term.repeatedWithSeparator(
+                                                byteArrayElemRule, ARRAY_ELEMENTS, commaSep, 0, allowTrailingCommas),
+                                        Term.marker(ARRAY_KIND, 'B')
+                                ),
+                                Term.sequence(
+                                        StringTerms.character('I'),
+                                        headerWs,
+                                        StringTerms.character(';'),
+                                        ws,
+                                        Term.repeatedWithSeparator(
+                                                intArrayElemRule, ARRAY_ELEMENTS, commaSep, 0, allowTrailingCommas),
+                                        Term.marker(ARRAY_KIND, 'I')
+                                ),
+                                Term.sequence(
+                                        StringTerms.character('L'),
+                                        headerWs,
+                                        StringTerms.character(';'),
+                                        ws,
+                                        Term.repeatedWithSeparator(
+                                                longArrayElemRule, ARRAY_ELEMENTS, commaSep, 0, allowTrailingCommas),
+                                        Term.marker(ARRAY_KIND, 'L')
+                                )
                         ),
-                        StringTerms.character(';'),
-                        ws,
-                        Term.repeatedWithSeparator(numberOrBoolRule, ARRAY_ELEMENTS, commaSep, 0, true),
                         ws,
                         StringTerms.character(']')
                 ),
-                scope -> buildTypedArray(scope.getOrThrow(ARRAY_KIND), scope.getOrThrow(ARRAY_ELEMENTS), dialect)
+                scope -> hostOps.buildTypedArray(scope.getOrThrow(ARRAY_KIND), scope.getOrThrow(ARRAY_ELEMENTS))
         );
 
         NamedRule<S, NbtValue.NbtList> listRule = dict.put(
@@ -190,11 +238,14 @@ public final class SnbtPackratGrammar {
                 Term.sequence(
                         StringTerms.character('['),
                         ws,
-                        Term.repeatedWithSeparator(valueFwd, LIST_ELEMENTS, commaSep, 0, true),
+                        Term.repeatedWithSeparator(valueFwd, LIST_ELEMENTS, commaSep, 0, allowTrailingCommas),
                         ws,
                         StringTerms.character(']')
                 ),
-                scope -> new NbtValue.NbtList(scope.getOrThrow(LIST_ELEMENTS))
+                scope -> {
+                    NbtValue built = hostOps.buildList(scope.getOrThrow(LIST_ELEMENTS));
+                    return (built instanceof NbtValue.NbtList l && l.typedArrayKind() == 0) ? l : null;
+                }
         );
 
         NamedRule<S, NbtValue> valueRule = dict.put(
@@ -204,8 +255,7 @@ public final class SnbtPackratGrammar {
                         Term.named(typedArrayFwd, SNBT_TYPED_ARRAY),
                         Term.named(listFwd, SNBT_LIST),
                         Term.named(quotedStringRule, SNBT_QUOTED_STRING),
-                        Term.named(numberOrBoolRule, SNBT_NUMBER_OR_BOOL),
-                        Term.named(unquotedStringRule, SNBT_UNQUOTED_STRING)
+                        Term.named(leafRule, SNBT_LEAF)
                 ),
                 scope -> {
                     NbtValue.NbtCompound cmp = scope.get(SNBT_COMPOUND);
@@ -216,9 +266,7 @@ public final class SnbtPackratGrammar {
                     if (list != null) return list;
                     String q = scope.get(SNBT_QUOTED_STRING);
                     if (q != null) return new NbtValue.NbtString(q);
-                    NbtValue num = scope.get(SNBT_NUMBER_OR_BOOL);
-                    if (num != null) return num;
-                    return new NbtValue.NbtString(scope.getOrThrow(SNBT_UNQUOTED_STRING));
+                    return scope.getOrThrow(SNBT_LEAF);
                 }
         );
 
@@ -230,20 +278,24 @@ public final class SnbtPackratGrammar {
                 listRule,
                 keyRule,
                 quotedStringRule,
-                unquotedStringRule,
-                numberOrBoolRule
+                leafRule
         );
     }
 
     /** Creates a standalone full-input grammar for any SNBT {@link NbtValue}. */
     public static <S extends TrackedInput> Grammar<S, NbtValue> createValueGrammar() {
-        return createValueGrammar(Dialect.COMPAT);
+        return createValueGrammar(SnbtHostOps.STANDALONE_COMPAT);
     }
 
     /** Creates a standalone full-input grammar for any SNBT {@link NbtValue} using the given {@link Dialect}. */
     public static <S extends TrackedInput> Grammar<S, NbtValue> createValueGrammar(Dialect dialect) {
+        return createValueGrammar(hostOpsForDialect(dialect));
+    }
+
+    /** Creates a standalone full-input grammar for any SNBT {@link NbtValue} backed by {@code hostOps}. */
+    public static <S extends TrackedInput> Grammar<S, NbtValue> createValueGrammar(SnbtHostOps hostOps) {
         Dictionary<S> dict = new Dictionary<>();
-        SnbtRules<S> rules = install(dict, dialect);
+        SnbtRules<S> rules = install(dict, hostOps);
         NamedRule<S, NbtValue> top = dict.put(
                 TOP_VALUE,
                 Term.sequence(
@@ -259,13 +311,18 @@ public final class SnbtPackratGrammar {
 
     /** Creates a standalone full-input grammar specifically for an SNBT {@link NbtValue.NbtCompound}. */
     public static <S extends TrackedInput> Grammar<S, NbtValue.NbtCompound> createCompoundGrammar() {
-        return createCompoundGrammar(Dialect.COMPAT);
+        return createCompoundGrammar(SnbtHostOps.STANDALONE_COMPAT);
     }
 
     /** Creates a standalone full-input grammar for an SNBT {@link NbtValue.NbtCompound} using the given {@link Dialect}. */
     public static <S extends TrackedInput> Grammar<S, NbtValue.NbtCompound> createCompoundGrammar(Dialect dialect) {
+        return createCompoundGrammar(hostOpsForDialect(dialect));
+    }
+
+    /** Creates a standalone full-input grammar for an SNBT {@link NbtValue.NbtCompound} backed by {@code hostOps}. */
+    public static <S extends TrackedInput> Grammar<S, NbtValue.NbtCompound> createCompoundGrammar(SnbtHostOps hostOps) {
         Dictionary<S> dict = new Dictionary<>();
-        SnbtRules<S> rules = install(dict, dialect);
+        SnbtRules<S> rules = install(dict, hostOps);
         NamedRule<S, NbtValue.NbtCompound> top = dict.put(
                 TOP_COMPOUND,
                 Term.sequence(
@@ -279,82 +336,14 @@ public final class SnbtPackratGrammar {
         return new Grammar<>(dict, top);
     }
 
-    // ---- Rule Helpers ----
+    // ---- Pure Structural Scanners Delegating Leaf Freezing to SnbtHostOps ----
 
     /**
-     * SNBT 2.0 unquoted value rule: rejects tokens starting with {@code [0-9+-.]} so hex/binary/underscored/unsigned
-     * literals ({@code 0xFF}, {@code 0b1010}, {@code 1_000}, {@code 200ub}) are never mis-parsed as {@code NbtString}.
+     * Structurally frames a single- or double-quoted SNBT string (handling backslash escapes so
+     * escaped quotes do not terminate framing early) and delegates the raw slice to
+     * {@link SnbtHostOps#parseQuotedString(String)}.
      */
-    private static <S extends TrackedInput> Rule<S, String> snbt2UnquotedValueRule() {
-        return state -> {
-            S input = state.input();
-            if (!input.canRead()) {
-                return null;
-            }
-            char first = input.peek();
-            if ((first >= '0' && first <= '9') || first == '+' || first == '-' || first == '.'
-                    || !GrammarSupport.isUnquotedChar(first)) {
-                return null;
-            }
-            int start = input.cursor();
-            input.skip();
-            while (input.canRead() && GrammarSupport.isUnquotedChar(input.peek())) {
-                input.skip();
-            }
-            return input.substring(start, input.cursor());
-        };
-    }
-
-    private static NbtValue buildTypedArray(char kind, List<NbtValue> elements, Dialect dialect) {
-        boolean strictLegacy = (dialect == Dialect.LEGACY_1_21_1);
-        if (kind == 'I') {
-            int[] ints = new int[elements.size()];
-            for (int i = 0; i < elements.size(); i++) {
-                NbtValue el = elements.get(i);
-                if (el instanceof NbtValue.NbtInt ni) {
-                    ints[i] = ni.value();
-                } else {
-                    return null;
-                }
-            }
-            return new NbtValue.NbtIntArray(ints);
-        }
-        if (kind == 'B') {
-            byte[] bytes = new byte[elements.size()];
-            for (int i = 0; i < elements.size(); i++) {
-                NbtValue el = elements.get(i);
-                if (el instanceof NbtValue.NbtByte b) {
-                    bytes[i] = b.value();
-                } else if (!strictLegacy && el instanceof NbtValue.NbtInt ni
-                        && ni.value() >= Byte.MIN_VALUE && ni.value() <= Byte.MAX_VALUE) {
-                    bytes[i] = (byte) ni.value();
-                } else {
-                    return null;
-                }
-            }
-            return NbtValue.NbtList.byteArray(bytes);
-        }
-        // kind == 'L'
-        long[] longs = new long[elements.size()];
-        for (int i = 0; i < elements.size(); i++) {
-            NbtValue el = elements.get(i);
-            if (el instanceof NbtValue.NbtLong l) {
-                longs[i] = l.value();
-            } else if (!strictLegacy && el instanceof NbtValue.NbtInt ni) {
-                longs[i] = ni.value();
-            } else {
-                return null;
-            }
-        }
-        return NbtValue.NbtList.longArray(longs);
-    }
-
-    /**
-     * SNBT single- or double-quoted string with strict dialect escape validation.
-     * In {@link Dialect#LEGACY_1_21_1}, accepts ONLY {@code \\} and opening-quote escape ({@code \"} / {@code \'}).
-     */
-    private static <S extends TrackedInput> Rule<S, String> snbtQuotedStringRule(Dialect dialect) {
-        final boolean legacyEscapes = (dialect == Dialect.LEGACY_1_21_1);
+    private static <S extends TrackedInput> Rule<S, String> snbtQuotedStringRule(SnbtHostOps hostOps) {
         return Rule.startingWith(new char[]{'"', '\''}, true, state -> {
             S input = state.input();
             if (!input.canRead()) {
@@ -366,7 +355,6 @@ public final class SnbtPackratGrammar {
             }
             int start = input.cursor();
             input.skip();
-            StringBuilder sb = new StringBuilder();
             while (input.canRead()) {
                 char c = input.read();
                 if (c == '\\') {
@@ -374,49 +362,15 @@ public final class SnbtPackratGrammar {
                         input.setCursor(start);
                         return null;
                     }
-                    char esc = input.read();
-                    if (legacyEscapes) {
-                        if (esc == '\\' || esc == quote) {
-                            sb.append(esc);
-                        } else {
-                            input.setCursor(start);
-                            return null;
-                        }
-                        continue;
-                    }
-                    switch (esc) {
-                        case '\\', '"', '\'' -> sb.append(esc);
-                        case 'n' -> sb.append('\n');
-                        case 'r' -> sb.append('\r');
-                        case 't' -> sb.append('\t');
-                        case 'b' -> sb.append('\b');
-                        case 'f' -> sb.append('\f');
-                        case 's' -> sb.append(' ');
-                        case 'x' -> {
-                            int cp = readHexEscape(input, 2);
-                            if (cp < 0) {
-                                input.setCursor(start);
-                                return null;
-                            }
-                            sb.append((char) cp);
-                        }
-                        case 'u' -> {
-                            int cp = readHexEscape(input, 4);
-                            if (cp < 0) {
-                                input.setCursor(start);
-                                return null;
-                            }
-                            sb.append((char) cp);
-                        }
-                        default -> {
-                            input.setCursor(start);
-                            return null;
-                        }
-                    }
+                    input.skip();
                 } else if (c == quote) {
-                    return sb.toString();
-                } else {
-                    sb.append(c);
+                    String rawSlice = input.substring(start, input.cursor());
+                    NbtValue parsed = hostOps.parseQuotedString(rawSlice);
+                    if (parsed instanceof NbtValue.NbtString ns) {
+                        return ns.value();
+                    }
+                    input.setCursor(start);
+                    return null;
                 }
             }
             input.setCursor(start);
@@ -424,45 +378,21 @@ public final class SnbtPackratGrammar {
         });
     }
 
-    private static int readHexEscape(TrackedInput input, int count) {
-        int val = 0;
-        for (int i = 0; i < count; i++) {
-            if (!input.canRead()) {
-                return -1;
-            }
-            int d = GrammarSupport.hexDigit(input.read());
-            if (d < 0) {
-                return -1;
-            }
-            val = (val << 4) | d;
-        }
-        return val;
-    }
-
     /**
-     * Parses a strict SNBT numeric literal or boolean ({@code true}/{@code false}) bounded by a
-     * non-unquoted-string character. Out-of-range or malformed tokens return {@code null} so the
-     * grammar falls through to {@code unquotedString}.
+     * Structurally scans one raw atomic non-container, non-quoted leaf slice (plus balanced
+     * {@code (...)} builtin-operation arguments when {@link SnbtHostOps#supportsBuiltinOps()} is true)
+     * and delegates leaf parsing/freezing ONCE to {@link SnbtHostOps#parseLeaf(String)}.
      */
-    private static <S extends TrackedInput> Rule<S, NbtValue> snbtNumberOrBoolRule() {
+    private static <S extends TrackedInput> Rule<S, NbtValue> snbtLeafRule(SnbtHostOps hostOps) {
+        final boolean supportsBuiltins = hostOps.supportsBuiltinOps();
         return state -> {
             S input = state.input();
-            if (!input.canRead()) {
-                return null;
-            }
-            char first = input.peek();
-            if (!((first >= '0' && first <= '9')
-                    || first == '-' || first == '+' || first == '.'
-                    || first == 't' || first == 'f')) {
-                return null;
-            }
             int start = input.cursor();
-            while (input.canRead() && GrammarSupport.isUnquotedChar(input.peek())) {
-                input.skip();
+            String rawSlice = scanLeafSlice(input, supportsBuiltins);
+            if (rawSlice == null) {
+                return null;
             }
-            int end = input.cursor();
-            String token = input.substring(start, end);
-            NbtValue parsed = parseStrictNumberOrBool(token);
+            NbtValue parsed = hostOps.parseLeaf(rawSlice);
             if (parsed == null) {
                 input.setCursor(start);
                 return null;
@@ -471,122 +401,96 @@ public final class SnbtPackratGrammar {
         };
     }
 
-    private static NbtValue parseStrictNumberOrBool(String token) {
-        int len = token.length();
-        if (len == 0) {
-            return null;
-        }
-        if (token.equals("true")) {
-            return NbtValue.NbtByte.of(true);
-        }
-        if (token.equals("false")) {
-            return NbtValue.NbtByte.of(false);
-        }
-
-        char last = token.charAt(len - 1);
-        try {
-            if (last == 'b' || last == 'B') {
-                String body = token.substring(0, len - 1);
-                if (!isSignedIntLiteral(body)) return null;
-                return new NbtValue.NbtByte(Byte.parseByte(body));
+    /**
+     * Structurally scans one raw typed-array element slice and delegates to
+     * {@link SnbtHostOps#parseTypedArrayElement(char, String)}.
+     */
+    private static <S extends TrackedInput> Rule<S, NbtValue> snbtTypedArrayElementRule(
+            char arrayType,
+            SnbtHostOps hostOps
+    ) {
+        return state -> {
+            S input = state.input();
+            int start = input.cursor();
+            String rawSlice = scanLeafSlice(input, false);
+            if (rawSlice == null) {
+                return null;
             }
-            if (last == 's' || last == 'S') {
-                String body = token.substring(0, len - 1);
-                if (!isSignedIntLiteral(body)) return null;
-                return new NbtValue.NbtShort(Short.parseShort(body));
+            NbtValue parsed = hostOps.parseTypedArrayElement(arrayType, rawSlice);
+            if (parsed == null) {
+                input.setCursor(start);
+                return null;
             }
-            if (last == 'l' || last == 'L') {
-                String body = token.substring(0, len - 1);
-                if (!isSignedIntLiteral(body)) return null;
-                return new NbtValue.NbtLong(Long.parseLong(body));
-            }
-            if (last == 'f' || last == 'F') {
-                String body = token.substring(0, len - 1);
-                if (!isFloatBody(body, false)) return null;
-                float v = Float.parseFloat(body);
-                return Float.isFinite(v) ? new NbtValue.NbtFloat(v) : null;
-            }
-            if (last == 'd' || last == 'D') {
-                String body = token.substring(0, len - 1);
-                if (!isFloatBody(body, false)) return null;
-                double v = Double.parseDouble(body);
-                return Double.isFinite(v) ? new NbtValue.NbtDouble(v) : null;
-            }
-            if (isSignedIntLiteral(token)) {
-                return new NbtValue.NbtInt(Integer.parseInt(token));
-            }
-            if (isFloatBody(token, true)) {
-                double v = Double.parseDouble(token);
-                return Double.isFinite(v) ? new NbtValue.NbtDouble(v) : null;
-            }
-        } catch (NumberFormatException ignored) {
-            return null;
-        }
-        return null;
+            return parsed;
+        };
     }
 
-    private static boolean isSignedIntLiteral(String s) {
-        int len = s.length();
-        if (len == 0) return false;
-        int i = 0;
-        char c0 = s.charAt(0);
-        if (c0 == '+' || c0 == '-') {
-            i = 1;
-            if (i == len) return false;
+    /**
+     * Scans a raw atomic SNBT leaf token starting at {@code input.cursor()}:
+     * stops cleanly at structural delimiters ({@code ,}, {@code }}, {@code ]}, {@code :},
+     * whitespace, quotes, brackets) without splitting inside balanced {@code (...)} builtin calls
+     * (or quoted strings nested inside those parens) when {@code allowBuiltinCall} is true.
+     * Restores {@code input}'s cursor and returns {@code null} on empty or unterminated input.
+     */
+    private static String scanLeafSlice(TrackedInput input, boolean allowBuiltinCall) {
+        if (!input.canRead()) {
+            return null;
         }
-        for (; i < len; i++) {
-            char c = s.charAt(i);
-            if (c < '0' || c > '9') return false;
+        char first = input.peek();
+        if (!GrammarSupport.isUnquotedChar(first)) {
+            return null;
         }
-        return true;
+        int start = input.cursor();
+        input.skip();
+        while (input.canRead() && GrammarSupport.isUnquotedChar(input.peek())) {
+            input.skip();
+        }
+        if (allowBuiltinCall && input.canRead() && input.peek() == '(') {
+            if (!scanBalancedParens(input)) {
+                input.setCursor(start);
+                return null;
+            }
+        }
+        return input.substring(start, input.cursor());
     }
 
-    private static boolean isFloatBody(String s, boolean requireDotOrExp) {
-        int len = s.length();
-        if (len == 0) return false;
-        int i = 0;
-        char c0 = s.charAt(0);
-        if (c0 == '+' || c0 == '-') {
-            i = 1;
-            if (i == len) return false;
-        }
-        int intDigits = 0;
-        while (i < len && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
-            intDigits++;
-            i++;
-        }
-        boolean hasDot = false;
-        int fracDigits = 0;
-        if (i < len && s.charAt(i) == '.') {
-            hasDot = true;
-            i++;
-            while (i < len && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
-                fracDigits++;
-                i++;
+    /**
+     * Scans balanced {@code (...)} starting at {@code '('}, respecting single- and double-quoted
+     * strings with backslash escapes inside the parentheses so delimiters like {@code ')'} inside
+     * string arguments never prematurely terminate the call.
+     */
+    private static boolean scanBalancedParens(TrackedInput input) {
+        int depth = 0;
+        while (input.canRead()) {
+            char c = input.read();
+            if (c == '"' || c == '\'') {
+                if (!skipQuotedInParens(input, c)) {
+                    return false;
+                }
+            } else if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                depth--;
+                if (depth == 0) {
+                    return true;
+                }
             }
         }
-        if (intDigits == 0 && fracDigits == 0) {
-            return false;
-        }
-        boolean hasExp = false;
-        if (i < len && (s.charAt(i) == 'e' || s.charAt(i) == 'E')) {
-            hasExp = true;
-            i++;
-            if (i < len && (s.charAt(i) == '+' || s.charAt(i) == '-')) {
-                i++;
-            }
-            int expDigits = 0;
-            while (i < len && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
-                expDigits++;
-                i++;
-            }
-            if (expDigits == 0) {
-                return false;
+        return false;
+    }
+
+    private static boolean skipQuotedInParens(TrackedInput input, char quote) {
+        while (input.canRead()) {
+            char c = input.read();
+            if (c == '\\') {
+                if (!input.canRead()) {
+                    return false;
+                }
+                input.skip();
+            } else if (c == quote) {
+                return true;
             }
         }
-        if (i != len) {
-            return false;
-        }
-        return !requireDotOrExp || hasDot || hasExp;
+        return false;
     }
 }
