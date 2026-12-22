@@ -8,6 +8,7 @@ import com.mcfjit.ir.analysis.ScoreEffect;
 import com.mcfjit.ir.lower.BasicBlock;
 import com.mcfjit.ir.lower.LoweredFunction;
 import com.mcfjit.ir.lower.LoweredInst;
+import com.mcfjit.ir.lower.ShadowSpillPolicy;
 import com.mcfjit.ir.model.*;
 
 import java.util.ArrayDeque;
@@ -142,9 +143,16 @@ public final class CfgDsePass {
         }
 
         // 1. Forward may-be-dirty dataflow for promoted slots (exact 64-bit long bitmask, bailout-inclusive!)
+        //    Shadow-spill barrier SlotFlush/SlotLoad are conditional on callbackSeq drain -> MUST NOT clear mayDirty!
+        boolean[][] shadowSlotInsts = hasPromoted ? new boolean[n][] : null;
+        if (hasPromoted) {
+            for (int b : rpo) {
+                shadowSlotInsts[b] = ShadowSpillPolicy.markShadowSpillSlotInsts(fn.blocks().get(b).instructions());
+            }
+        }
         long[][] dirtyBeforeInst = null;
         if (hasPromoted) {
-            dirtyBeforeInst = computeMayDirtyBeforeInst(fn, cfg, rpo, instEffs, nonPropLoopExits);
+            dirtyBeforeInst = computeMayDirtyBeforeInst(fn, cfg, rpo, instEffs, nonPropLoopExits, shadowSlotInsts);
             if (dirtyBeforeInst == null) return fn; // Unconverged -> fail closed
         }
 
@@ -232,9 +240,12 @@ public final class CfgDsePass {
                     }
                 } else if (inst instanceof LoweredInst.SlotLoad sl) {
                     if (hasPromoted) {
-                        long pbit = 1L << sl.promotedIdx();
-                        pk |= pbit;
-                        pu &= ~pbit;
+                        boolean isShadow = shadowSlotInsts[b] != null && shadowSlotInsts[b][j];
+                        if (!isShadow) {
+                            long pbit = 1L << sl.promotedIdx();
+                            pk |= pbit;
+                            pu &= ~pbit;
+                        }
                     }
                 } else if (inst instanceof LoweredInst.SlotFlush sf) {
                     if (hasPromoted) {
@@ -499,7 +510,10 @@ public final class CfgDsePass {
                             blockDropped++;
                             continue;
                         }
-                        liveProm &= ~pbit;
+                        boolean isShadow = shadowSlotInsts[b] != null && shadowSlotInsts[b][j];
+                        if (!isShadow) {
+                            liveProm &= ~pbit;
+                        }
                     }
                     continue;
                 } else if (inst instanceof LoweredInst.CtxSave cs) {
@@ -682,7 +696,8 @@ public final class CfgDsePass {
             CfgGraph cfg,
             int[] rpo,
             EffectSummary[][] instEffs,
-            Set<Integer> nonPropLoopExits
+            Set<Integer> nonPropLoopExits,
+            boolean[][] shadowSlotInsts
     ) {
         int n = fn.blocks().size();
         int exitId = fn.exitBlockId();
@@ -693,12 +708,14 @@ public final class CfgDsePass {
         for (int b : rpo) {
             List<LoweredInst> insts = fn.blocks().get(b).instructions();
             EffectSummary[] effArr = instEffs[b];
+            boolean[] shadowArr = shadowSlotInsts != null ? shadowSlotInsts[b] : null;
             long clearMask = 0L;
             long setMask = 0L;
             Map<Integer, long[]> bailMap = null; // target -> [keepMask, setMask]
 
             for (int j = 0; j < insts.size(); j++) {
                 LoweredInst inst = insts.get(j);
+                boolean isShadow = shadowArr != null && shadowArr[j];
                 // Record bailout edges BEFORE inst modifies dirtyMask
                 if (inst instanceof LoweredInst.QuotaCheck qc) {
                     bailMap = addBailout(bailMap, qc.bailoutBlockId(), ~clearMask, setMask);
@@ -724,13 +741,17 @@ public final class CfgDsePass {
                     setMask |= bit;
                     clearMask &= ~bit;
                 } else if (inst instanceof LoweredInst.SlotLoad sl) {
-                    long bit = 1L << sl.promotedIdx();
-                    clearMask |= bit;
-                    setMask &= ~bit;
+                    if (!isShadow) {
+                        long bit = 1L << sl.promotedIdx();
+                        clearMask |= bit;
+                        setMask &= ~bit;
+                    }
                 } else if (inst instanceof LoweredInst.SlotFlush sf) {
-                    long bit = 1L << sf.promotedIdx();
-                    clearMask |= bit;
-                    setMask &= ~bit;
+                    if (!isShadow) {
+                        long bit = 1L << sf.promotedIdx();
+                        clearMask |= bit;
+                        setMask &= ~bit;
+                    }
                 } else if (inst instanceof LoweredInst.IntrinsicInst ii) {
                     String dname = ii.desc().name();
                     if (dname.equals("score.reset")) {
@@ -738,8 +759,14 @@ public final class CfgDsePass {
                             int pIdx = fn.promotedIndexOf(ss);
                             if (pIdx >= 0) {
                                 long bit = 1L << pIdx;
-                                clearMask |= bit;
-                                setMask &= ~bit;
+                                if (!ii.captureResult()) {
+                                    // Deferred promoted reset sets dirtyMask=1, presentMask=0
+                                    setMask |= bit;
+                                    clearMask &= ~bit;
+                                } else {
+                                    clearMask |= bit;
+                                    setMask &= ~bit;
+                                }
                             }
                         }
                     } else if (dname.equals("score.div") || dname.equals("score.mod") || dname.equals("score.swap")) {
@@ -821,12 +848,13 @@ public final class CfgDsePass {
         long[][] beforeInst = new long[n][];
         for (int b : rpo) {
             List<LoweredInst> insts = fn.blocks().get(b).instructions();
+            boolean[] shadowArr = shadowSlotInsts != null ? shadowSlotInsts[b] : null;
             int len = insts.size();
             long[] arr = new long[len];
             long cur = mayDirtyIn[b];
             for (int j = 0; j < len; j++) {
                 arr[j] = cur;
-                cur = stepMayDirty(insts.get(j), fn, cur);
+                cur = stepMayDirty(insts.get(j), fn, cur, shadowArr != null && shadowArr[j]);
             }
             beforeInst[b] = arr;
         }
@@ -855,7 +883,7 @@ public final class CfgDsePass {
                 || desc == OpRegistry.TEMPLATE_ACTION_CMD;
     }
 
-    private static long stepMayDirty(LoweredInst inst, LoweredFunction fn, long cur) {
+    private static long stepMayDirty(LoweredInst inst, LoweredFunction fn, long cur, boolean isShadow) {
         if (inst instanceof LoweredInst.WriteStateInst ws && ws.targetPromotedIdx() >= 0) {
             return cur | (1L << ws.targetPromotedIdx());
         }
@@ -863,17 +891,19 @@ public final class CfgDsePass {
             return cur | (1L << sc.promotedIdx());
         }
         if (inst instanceof LoweredInst.SlotLoad sl) {
-            return cur & ~(1L << sl.promotedIdx());
+            return isShadow ? cur : (cur & ~(1L << sl.promotedIdx()));
         }
         if (inst instanceof LoweredInst.SlotFlush sf) {
-            return cur & ~(1L << sf.promotedIdx());
+            return isShadow ? cur : (cur & ~(1L << sf.promotedIdx()));
         }
         if (inst instanceof LoweredInst.IntrinsicInst ii) {
             String dname = ii.desc().name();
             if (dname.equals("score.reset")) {
                 if (!ii.args().isEmpty() && ii.args().get(0) instanceof Expr.Const c && c.value() instanceof ScoreSlot ss) {
                     int pIdx = fn.promotedIndexOf(ss);
-                    if (pIdx >= 0) return cur & ~(1L << pIdx);
+                    if (pIdx >= 0) {
+                        return !ii.captureResult() ? (cur | (1L << pIdx)) : (cur & ~(1L << pIdx));
+                    }
                 }
             } else if (dname.equals("score.div") || dname.equals("score.mod") || dname.equals("score.swap")) {
                 for (Expr a : ii.args()) {

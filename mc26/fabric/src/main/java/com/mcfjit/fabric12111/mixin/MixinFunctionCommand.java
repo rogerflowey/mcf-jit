@@ -1,5 +1,6 @@
 package com.mcfjit.fabric12111.mixin;
 
+import com.mcfjit.fabric12111.ScoreRuntimeOps;
 import com.mcfjit.fabric12111.ServerJitManager;
 import com.mcfjit.runtime.ExecOutcome;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
@@ -42,6 +43,10 @@ public abstract class MixinFunctionCommand {
             CallbackInfo ci
     ) {
         if (!(source instanceof CommandSourceStack css)) return;
+        // Stage 3B: Drain any active Shadow Spill Frame before queuing/executing ANY /function call
+        if (css.getServer() != null) {
+            ScoreRuntimeOps.drainIfActive(css.getServer().getScoreboard());
+        }
         if (control.tracer() != null) return;
 
         ServerJitManager mgr = ServerJitManager.getIfPresent(css.getServer());
@@ -117,6 +122,9 @@ public abstract class MixinFunctionCommand {
     //        CallbackInfo ci
     //) {
     //    if (!(source instanceof CommandSourceStack css)) return;
+    //    if (css.getServer() != null) {
+    //        ScoreRuntimeOps.drainIfActive(css.getServer().getScoreboard());
+    //    }
     //    if (control.tracer() != null) return;
     //
     //    ServerJitManager mgr = ServerJitManager.getIfPresent(css.getServer());

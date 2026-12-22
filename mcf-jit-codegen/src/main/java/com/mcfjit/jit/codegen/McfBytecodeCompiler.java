@@ -9,11 +9,13 @@ import com.mcfjit.ir.lower.LoweredFunction;
 import com.mcfjit.ir.lower.LoweredInst;
 import com.mcfjit.ir.lower.PromotedSlot;
 import com.mcfjit.ir.lower.SemanticToCfgLowerer;
+import com.mcfjit.ir.lower.ShadowSpillPolicy;
 import com.mcfjit.ir.lower.opt.CfgSsaOptimizer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.pass.Mem2RegAndDsePass;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.abi.RuntimeBridgeContract;
+import com.mcfjit.jit.abi.ShadowSpillMeta;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Handle;
 import org.objectweb.asm.Label;
@@ -2760,6 +2762,25 @@ public final class McfBytecodeCompiler {
                 emittedAny = true;
             }
 
+            // Stage 3B: Lower contiguous [SlotFlush*] -> [CtxMaterialize?] -> barrierInst -> [SlotLoad*]
+            // windows using pooled zero-allocation Shadow Spill Frame + callbackSeq optimistic reload guard.
+            ShadowSpillPolicy.BarrierWindow win = (ctx.layout.dirtyMask >= 0
+                    && ctx.layout.presentMask >= 0
+                    && ctx.layout.shadowSeqLocal >= 0
+                    && ctx.layout.shadowBaseLocal >= 0)
+                    ? ShadowSpillPolicy.matchWindowAt(insts, i)
+                    : null;
+            if (win != null) {
+                emitShadowSpillBarrier(ctx, insts, win, lastEmittedLine);
+                emittedAny = true;
+                LoweredInst.IntrinsicInst bi = (LoweredInst.IntrinsicInst) insts.get(win.barrierIdx());
+                if (mayTriggerOpaqueReturn(bi.desc())) {
+                    pendingOpaqueReturn = true;
+                }
+                i = win.endExclusive() - 1;
+                continue;
+            }
+
             if (inst instanceof LoweredInst.Jump j && j.targetBlockId() == nextBlockId) {
                 continue; // Fallthrough jump elision!
             }
@@ -2977,17 +2998,187 @@ public final class McfBytecodeCompiler {
         mv.visitInsn(LCONST_0); mv.visitInsn(LCMP);
         mv.visitJumpInsn(IFEQ, skip);
 
-        mv.visitVarInsn(ALOAD, L_LEVEL);
-        ExprBytecodeEmitter.emitStringConst(c, ps.holderName());
-        ExprBytecodeEmitter.emitStringConst(c, ps.objective());
-        mv.visitVarInsn(ILOAD, c.layout.promotedSlot(idx));
-        RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.SET_NAMED_SCORE);
+        if (c.hasDeferredPromotedReset && c.layout.presentMask >= 0) {
+            Label doReset = new Label();
+            Label afterWrite = new Label();
+
+            mv.visitVarInsn(LLOAD, c.layout.presentMask);
+            mv.visitLdcInsn(bit); mv.visitInsn(LAND);
+            mv.visitInsn(LCONST_0); mv.visitInsn(LCMP);
+            mv.visitJumpInsn(IFEQ, doReset);
+
+            mv.visitVarInsn(ALOAD, L_LEVEL);
+            ExprBytecodeEmitter.emitStringConst(c, ps.holderName());
+            ExprBytecodeEmitter.emitStringConst(c, ps.objective());
+            mv.visitVarInsn(ILOAD, c.layout.promotedSlot(idx));
+            RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.SET_NAMED_SCORE);
+            mv.visitJumpInsn(GOTO, afterWrite);
+
+            mv.visitLabel(doReset);
+            mv.visitVarInsn(ALOAD, L_LEVEL);
+            ExprBytecodeEmitter.emitStringConst(c, ps.holderName());
+            ExprBytecodeEmitter.emitStringConst(c, ps.objective());
+            RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.RESET_NAMED_SCORE);
+            mv.visitInsn(POP);
+
+            mv.visitLabel(afterWrite);
+        } else {
+            mv.visitVarInsn(ALOAD, L_LEVEL);
+            ExprBytecodeEmitter.emitStringConst(c, ps.holderName());
+            ExprBytecodeEmitter.emitStringConst(c, ps.objective());
+            mv.visitVarInsn(ILOAD, c.layout.promotedSlot(idx));
+            RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.SET_NAMED_SCORE);
+        }
 
         mv.visitVarInsn(LLOAD, c.layout.dirtyMask);
         mv.visitLdcInsn(~bit); mv.visitInsn(LAND);
         mv.visitVarInsn(LSTORE, c.layout.dirtyMask);
 
         mv.visitLabel(skip);
+    }
+
+    /**
+     * Emits a Stage 3B Shadow Spill Frame around a contiguous barrier window
+     * {@code [SlotFlush*(F)] -> [CtxMaterialize?] -> barrierInst -> [SlotLoad*(R)]}:
+     * <ul>
+     *   <li>Fast path (no callback): zero Scoreboard writes mid-function, zero {@code SlotLoad}s,
+     *       {@code dirtyMask} and promoted JVM registers stay intact across the barrier.</li>
+     *   <li>Cold path (callback / external scoreboard access / drain): {@code MixinScoreboard} or
+     *       {@code MixinServerFunctionManager} flushes pending dirty values (and dirty resets) in exact
+     *       outer-to-inner WAW order and bumps {@code state.callbackSeq}; {@code endShadowSpill} returns
+     *       {@code true}, clearing {@code dirtyMask &= ~F} and executing {@code emitSlotLoad} for {@code R}.</li>
+     * </ul>
+     */
+    private void emitShadowSpillBarrier(
+            MethodEmitCtx c,
+            List<LoweredInst> insts,
+            ShadowSpillPolicy.BarrierWindow win,
+            int[] lastEmittedLine
+    ) {
+        MethodVisitor mv = c.mv;
+        String st = abi.execStateInternalName();
+        long flushMask = win.flushMask();
+        long reloadMask = win.reloadMask();
+
+        ShadowSpillMeta meta = ShadowSpillMeta.create(c.lf.promotedSlots(), flushMask, reloadMask);
+        int metaConstId = c.pool.add(meta);
+
+        // 1. int seqBefore = state.callbackSeq;
+        mv.visitVarInsn(ALOAD, L_STATE);
+        mv.visitFieldInsn(GETFIELD, st, "callbackSeq", "I");
+        mv.visitVarInsn(ISTORE, c.layout.shadowSeqLocal);
+
+        // 2. int base = beginShadowSpill(state, level, meta, dirtyMask & F, presentMask);
+        mv.visitVarInsn(ALOAD, L_STATE);
+        mv.visitVarInsn(ALOAD, L_LEVEL);
+        ExprBytecodeEmitter.emitConst(c, metaConstId, "Ljava/lang/Object;");
+        if (flushMask == 0L) {
+            mv.visitInsn(LCONST_0);
+        } else {
+            mv.visitVarInsn(LLOAD, c.layout.dirtyMask);
+            if (flushMask != -1L) {
+                mv.visitLdcInsn(flushMask);
+                mv.visitInsn(LAND);
+            }
+        }
+        mv.visitVarInsn(LLOAD, c.layout.presentMask);
+        RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.BEGIN_SHADOW_SPILL);
+        mv.visitVarInsn(ISTORE, c.layout.shadowBaseLocal);
+
+        // 3. Populate state.spillVals[off + j] when base >= 0 (off=base) or base == -4 (off=0 + spill$eager!)
+        if (flushMask != 0L) {
+            int[] flushIndices = meta.flushSlotIndices();
+            Label useZeroOff = new Label();
+            Label storeLoop = new Label();
+            Label afterSpillStore = new Label();
+
+            mv.visitVarInsn(ILOAD, c.layout.shadowBaseLocal);
+            mv.visitInsn(DUP);
+            mv.visitJumpInsn(IFLT, useZeroOff);
+            mv.visitVarInsn(ISTORE, c.layout.scratchInt0);
+            mv.visitJumpInsn(GOTO, storeLoop);
+
+            mv.visitLabel(useZeroOff);
+            ExprBytecodeEmitter.pushInt(mv, -4);
+            mv.visitJumpInsn(IF_ICMPNE, afterSpillStore);
+            mv.visitInsn(ICONST_0);
+            mv.visitVarInsn(ISTORE, c.layout.scratchInt0);
+
+            mv.visitLabel(storeLoop);
+            mv.visitVarInsn(ALOAD, L_STATE);
+            mv.visitFieldInsn(GETFIELD, st, "spillVals", "[I");
+            mv.visitVarInsn(ASTORE, c.layout.scratchRef0);
+            for (int j = 0; j < flushIndices.length; j++) {
+                mv.visitVarInsn(ALOAD, c.layout.scratchRef0);
+                mv.visitVarInsn(ILOAD, c.layout.scratchInt0);
+                if (j > 0) {
+                    ExprBytecodeEmitter.pushInt(mv, j);
+                    mv.visitInsn(IADD);
+                }
+                mv.visitVarInsn(ILOAD, c.layout.promotedSlot(flushIndices[j]));
+                mv.visitInsn(IASTORE);
+            }
+            // Fast path: base >= 0 -> done; cold eager fallback: base == -4 -> call shared spill$eager helper!
+            mv.visitVarInsn(ILOAD, c.layout.shadowBaseLocal);
+            mv.visitJumpInsn(IFGE, afterSpillStore);
+            mv.visitVarInsn(ALOAD, L_LEVEL);
+            mv.visitVarInsn(ALOAD, c.layout.scratchRef0);
+            ExprBytecodeEmitter.emitConst(c, metaConstId, "Ljava/lang/Object;");
+            mv.visitVarInsn(LLOAD, c.layout.dirtyMask);
+            if (flushMask != -1L) {
+                mv.visitLdcInsn(flushMask);
+                mv.visitInsn(LAND);
+            }
+            mv.visitVarInsn(LLOAD, c.layout.presentMask);
+            mv.visitMethodInsn(INVOKESTATIC, c.classState.className, "spill$eager", spillEagerHelperDesc(), false);
+            c.classState.needsSpillEagerHelper = true;
+
+            mv.visitLabel(afterSpillStore);
+        }
+
+        // 4. Optional CtxMaterialize + barrierInst
+        if (win.ctxMaterializeIdx() >= 0) {
+            LoweredInst cm = insts.get(win.ctxMaterializeIdx());
+            if (cm.sourceLine() > 0 && cm.sourceLine() != lastEmittedLine[0]) {
+                Label lineLbl = new Label();
+                mv.visitLabel(lineLbl);
+                mv.visitLineNumber(cm.sourceLine(), lineLbl);
+                lastEmittedLine[0] = cm.sourceLine();
+            }
+            emitCtxMaterialize(c);
+        }
+        LoweredInst barrierInst = insts.get(win.barrierIdx());
+        if (barrierInst.sourceLine() > 0 && barrierInst.sourceLine() != lastEmittedLine[0]) {
+            Label lineLbl = new Label();
+            mv.visitLabel(lineLbl);
+            mv.visitLineNumber(barrierInst.sourceLine(), lineLbl);
+            lastEmittedLine[0] = barrierInst.sourceLine();
+        }
+        emitInst(c, barrierInst);
+
+        // 5. if (endShadowSpill(state, level, seqBefore, base)) { dirtyMask &= ~F; emitSlotLoad(R); }
+        Label afterReload = new Label();
+        mv.visitVarInsn(ALOAD, L_STATE);
+        mv.visitVarInsn(ALOAD, L_LEVEL);
+        mv.visitVarInsn(ILOAD, c.layout.shadowSeqLocal);
+        mv.visitVarInsn(ILOAD, c.layout.shadowBaseLocal);
+        RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.END_SHADOW_SPILL);
+        mv.visitJumpInsn(IFEQ, afterReload);
+
+        if (flushMask != 0L) {
+            mv.visitVarInsn(LLOAD, c.layout.dirtyMask);
+            mv.visitLdcInsn(~flushMask);
+            mv.visitInsn(LAND);
+            mv.visitVarInsn(LSTORE, c.layout.dirtyMask);
+        }
+        long rm = reloadMask;
+        while (rm != 0L) {
+            int idx = Long.numberOfTrailingZeros(rm);
+            rm &= (rm - 1L);
+            emitSlotLoad(c, idx);
+        }
+
+        mv.visitLabel(afterReload);
     }
 
     private void emitMarkPromotedWritten(MethodEmitCtx c, int idx) {
@@ -3420,6 +3611,14 @@ public final class McfBytecodeCompiler {
                 mv.visitLabel(done);
             }
             case "score.reset" -> {
+                if (pIdx >= 0 && !ii.captureResult()) {
+                    // Stage 3B: Defer promoted reset (present=0, dirty=1, val=0); flushed as resetNamedScore on exit or spill drain!
+                    long bit = 1L << pIdx;
+                    mv.visitVarInsn(LLOAD, c.layout.presentMask); mv.visitLdcInsn(~bit); mv.visitInsn(LAND); mv.visitVarInsn(LSTORE, c.layout.presentMask);
+                    mv.visitVarInsn(LLOAD, c.layout.dirtyMask); mv.visitLdcInsn(bit); mv.visitInsn(LOR); mv.visitVarInsn(LSTORE, c.layout.dirtyMask);
+                    mv.visitInsn(ICONST_0); mv.visitVarInsn(ISTORE, c.layout.promotedSlot(pIdx));
+                    break;
+                }
                 if (pIdx >= 0) {
                     long bit = 1L << pIdx;
                     mv.visitVarInsn(LLOAD, c.layout.presentMask); mv.visitLdcInsn(~bit); mv.visitInsn(LAND); mv.visitVarInsn(LSTORE, c.layout.presentMask);
@@ -3940,23 +4139,138 @@ public final class McfBytecodeCompiler {
                 + "DDDFFI[Ljava/lang/Object;Ljava/lang/Object;)V";
     }
 
+    private String spillEagerHelperDesc() {
+        return "(" + abi.levelDesc() + "[ILjava/lang/Object;JJ)V";
+    }
+
+    static boolean hasDeferredPromotedReset(LoweredFunction lf) {
+        if (lf.promotedSlots().isEmpty()) return false;
+        for (BasicBlock b : lf.blocks()) {
+            for (LoweredInst inst : b.instructions()) {
+                if (inst instanceof LoweredInst.IntrinsicInst ii
+                        && !ii.captureResult()
+                        && "score.reset".equals(ii.desc().name())
+                        && !ii.args().isEmpty()
+                        && ii.args().get(0) instanceof Expr.Const con
+                        && con.value() instanceof ScoreSlot ss
+                        && lf.promotedIndexOf(ss) >= 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     void emitPendingClassHelpers(ClassWriter cw, ClassEmitState classState) {
-        if (!classState.needsCallFallback) return;
-        MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, "call$fb", callFallbackHelperDesc(), null, null);
+        if (classState.needsCallFallback) {
+            MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, "call$fb", callFallbackHelperDesc(), null, null);
+            mv.visitCode();
+            // Params: 0=state, 1=level, 2=exec, 3..4=x, 5..6=y, 7..8=z, 9=yaw, 10=pitch, 11=flags, 12=macroArgs, 13=target
+            mv.visitVarInsn(ALOAD, 0);
+            mv.visitVarInsn(ALOAD, 13);
+            mv.visitVarInsn(ALOAD, 1);
+            mv.visitVarInsn(ALOAD, 2);
+            mv.visitVarInsn(DLOAD, 3);
+            mv.visitVarInsn(DLOAD, 5);
+            mv.visitVarInsn(DLOAD, 7);
+            mv.visitVarInsn(FLOAD, 9);
+            mv.visitVarInsn(FLOAD, 10);
+            mv.visitVarInsn(ILOAD, 11);
+            mv.visitVarInsn(ALOAD, 12);
+            RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.INVOKE_HEAP_QUEUE_FALLBACK);
+            mv.visitInsn(RETURN);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
+        }
+        if (classState.needsSpillEagerHelper) {
+            emitSpillEagerHelper(cw);
+        }
+    }
+
+    private void emitSpillEagerHelper(ClassWriter cw) {
+        String metaOwner = Type.getInternalName(ShadowSpillMeta.class);
+        String psOwner = Type.getInternalName(PromotedSlot.class);
+        MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, "spill$eager", spillEagerHelperDesc(), null, null);
         mv.visitCode();
-        // Params: 0=state, 1=level, 2=exec, 3..4=x, 5..6=y, 7..8=z, 9=yaw, 10=pitch, 11=flags, 12=macroArgs, 13=target
+        // Params: 0=level, 1=int[] vals, 2=Object metaObj, 3..4=long dirty, 5..6=long present
+        // Locals: 7=PromotedSlot[] slots, 8=int[] indices, 9=int j, 10=int len, 11..12=long bit, 13=PromotedSlot ps
+        mv.visitVarInsn(ALOAD, 2);
+        mv.visitTypeInsn(CHECKCAST, metaOwner);
+        mv.visitInsn(DUP);
+        mv.visitMethodInsn(INVOKEVIRTUAL, metaOwner, "flushSlots", "()[L" + psOwner + ";", false);
+        mv.visitVarInsn(ASTORE, 7);
+        mv.visitMethodInsn(INVOKEVIRTUAL, metaOwner, "flushSlotIndices", "()[I", false);
+        mv.visitVarInsn(ASTORE, 8);
+
+        mv.visitVarInsn(ALOAD, 7);
+        mv.visitInsn(ARRAYLENGTH);
+        mv.visitVarInsn(ISTORE, 10);
+        mv.visitInsn(ICONST_0);
+        mv.visitVarInsn(ISTORE, 9);
+
+        Label loopHdr = new Label();
+        Label loopNext = new Label();
+        Label loopExit = new Label();
+
+        mv.visitLabel(loopHdr);
+        mv.visitVarInsn(ILOAD, 9);
+        mv.visitVarInsn(ILOAD, 10);
+        mv.visitJumpInsn(IF_ICMPGE, loopExit);
+
+        // long bit = 1L << indices[j];
+        mv.visitInsn(LCONST_1);
+        mv.visitVarInsn(ALOAD, 8);
+        mv.visitVarInsn(ILOAD, 9);
+        mv.visitInsn(IALOAD);
+        mv.visitInsn(LSHL);
+        mv.visitVarInsn(LSTORE, 11);
+
+        // if ((dirty & bit) == 0L) continue;
+        mv.visitVarInsn(LLOAD, 3);
+        mv.visitVarInsn(LLOAD, 11);
+        mv.visitInsn(LAND);
+        mv.visitInsn(LCONST_0);
+        mv.visitInsn(LCMP);
+        mv.visitJumpInsn(IFEQ, loopNext);
+
+        mv.visitVarInsn(ALOAD, 7);
+        mv.visitVarInsn(ILOAD, 9);
+        mv.visitInsn(AALOAD);
+        mv.visitVarInsn(ASTORE, 13);
+
+        Label doReset = new Label();
+        mv.visitVarInsn(LLOAD, 5);
+        mv.visitVarInsn(LLOAD, 11);
+        mv.visitInsn(LAND);
+        mv.visitInsn(LCONST_0);
+        mv.visitInsn(LCMP);
+        mv.visitJumpInsn(IFEQ, doReset);
+
         mv.visitVarInsn(ALOAD, 0);
         mv.visitVarInsn(ALOAD, 13);
+        mv.visitMethodInsn(INVOKEVIRTUAL, psOwner, "holderName", "()Ljava/lang/String;", false);
+        mv.visitVarInsn(ALOAD, 13);
+        mv.visitMethodInsn(INVOKEVIRTUAL, psOwner, "objective", "()Ljava/lang/String;", false);
         mv.visitVarInsn(ALOAD, 1);
-        mv.visitVarInsn(ALOAD, 2);
-        mv.visitVarInsn(DLOAD, 3);
-        mv.visitVarInsn(DLOAD, 5);
-        mv.visitVarInsn(DLOAD, 7);
-        mv.visitVarInsn(FLOAD, 9);
-        mv.visitVarInsn(FLOAD, 10);
-        mv.visitVarInsn(ILOAD, 11);
-        mv.visitVarInsn(ALOAD, 12);
-        RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.INVOKE_HEAP_QUEUE_FALLBACK);
+        mv.visitVarInsn(ILOAD, 9);
+        mv.visitInsn(IALOAD);
+        RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.SET_NAMED_SCORE);
+        mv.visitJumpInsn(GOTO, loopNext);
+
+        mv.visitLabel(doReset);
+        mv.visitVarInsn(ALOAD, 0);
+        mv.visitVarInsn(ALOAD, 13);
+        mv.visitMethodInsn(INVOKEVIRTUAL, psOwner, "holderName", "()Ljava/lang/String;", false);
+        mv.visitVarInsn(ALOAD, 13);
+        mv.visitMethodInsn(INVOKEVIRTUAL, psOwner, "objective", "()Ljava/lang/String;", false);
+        RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.RESET_NAMED_SCORE);
+        mv.visitInsn(POP);
+
+        mv.visitLabel(loopNext);
+        mv.visitIincInsn(9, 1);
+        mv.visitJumpInsn(GOTO, loopHdr);
+
+        mv.visitLabel(loopExit);
         mv.visitInsn(RETURN);
         mv.visitMaxs(0, 0);
         mv.visitEnd();
@@ -4429,6 +4743,7 @@ public final class McfBytecodeCompiler {
         final boolean needsLazyMacroArray;
         final String boxHelperDesc;
         final boolean writeBackLastResultOnExit;
+        final boolean hasDeferredPromotedReset;
 
         MethodEmitCtx(MethodVisitor mv, RuntimeAbiSpec abi, LoweredFunction lf, LocalLayout layout,
                       ConstPool.Builder pool, CallSiteResolver resolver, Label[] blockLabels,
@@ -4456,6 +4771,7 @@ public final class McfBytecodeCompiler {
             this.needsLazyMacroArray = needsLazyMacroArray;
             this.boxHelperDesc = boxHelperDesc;
             this.writeBackLastResultOnExit = writeBackLastResultOnExit;
+            this.hasDeferredPromotedReset = hasDeferredPromotedReset(lf);
         }
 
         @Override public MethodVisitor mv() { return mv; }
@@ -4533,6 +4849,8 @@ public final class McfBytecodeCompiler {
         final int scratchInt0;
         final int scratchInt1;
         final int scratchRef0;
+        final int shadowSeqLocal;
+        final int shadowBaseLocal;
         final int lazyMacroArgsSlot;
 
         LocalLayout(boolean isMacro, LoweredFunction lf, int extraIntParamIrLocal, int reservedExtraParamSlots) {
@@ -4581,6 +4899,13 @@ public final class McfBytecodeCompiler {
             this.scratchInt0 = next++;
             this.scratchInt1 = next++;
             this.scratchRef0 = next++;
+            if (pCount > 0) {
+                this.shadowSeqLocal = next++;
+                this.shadowBaseLocal = next++;
+            } else {
+                this.shadowSeqLocal = -1;
+                this.shadowBaseLocal = -1;
+            }
             this.lazyMacroArgsSlot = allocLazyMacroArgsSlot ? next++ : -1;
         }
 
@@ -4666,6 +4991,13 @@ public final class McfBytecodeCompiler {
             this.scratchInt0 = next++;
             this.scratchInt1 = next++;
             this.scratchRef0 = next++;
+            if (needDirtyMask || needPresentMask) {
+                this.shadowSeqLocal = next++;
+                this.shadowBaseLocal = next++;
+            } else {
+                this.shadowSeqLocal = -1;
+                this.shadowBaseLocal = -1;
+            }
             this.lazyMacroArgsSlot = -1;
         }
 

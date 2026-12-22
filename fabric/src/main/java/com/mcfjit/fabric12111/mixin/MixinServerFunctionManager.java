@@ -1,5 +1,6 @@
 package com.mcfjit.fabric12111.mixin;
 
+import com.mcfjit.fabric12111.ScoreRuntimeOps;
 import com.mcfjit.fabric12111.ServerJitManager;
 import com.mcfjit.runtime.ExecOutcome;
 import net.minecraft.commands.CommandSourceStack;
@@ -38,6 +39,15 @@ public abstract class MixinServerFunctionManager {
             CommandSourceStack source,
             CallbackInfo ci
     ) {
+        // Stage 3B Interceptor 1: Drain any active Shadow Spill Frame BEFORE even checking activeCtx
+        // so advancement rewards.function, 1.21+ enchantment run_function, modded callbacks, and cold
+        // Vanilla functions ALWAYS observe 100% up-to-date scores and bump callbackSeq!
+        if (this.server != null) {
+            ScoreRuntimeOps.drainIfActive(this.server.getScoreboard());
+        } else if (source != null && source.getServer() != null) {
+            ScoreRuntimeOps.drainIfActive(source.getServer().getScoreboard());
+        }
+
         // ADR-2 & ADR-3: When an ExecutionContext is ALREADY mounted (e.g. advancement reward triggered
         // mid-command, or /debug tracer active), NEVER interrupt synchronously! Let Vanilla queue the
         // function onto the active ExecutionContext so watermark drain runs it in exact Vanilla order.

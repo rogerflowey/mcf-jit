@@ -101,6 +101,24 @@ public final class RuntimeBridgeContract {
     public static final MethodSpec IS_OBJECTIVE_WRITABLE = register(BridgeDomain.SCORE, "isObjectiveWritable",
             abi -> "(" + abi.levelDesc() + "Ljava/lang/String;)Z");
 
+    /**
+     * Stage 3B Shadow Spill Frame prologue: pushes a zero-allocation shadow spill frame onto
+     * {@code state} and attaches {@code activeSpillState} on the scoreboard.
+     * Returns {@code >= 0} (base index in {@code state.spillVals} to populate), {@code -1}
+     * (frame pushed with 0 dirty slots, reload guard active), {@code -2} (depth overflow or
+     * non-mixin scoreboard eager-flush fallback), or {@code -3} (fast no-op: 0 dirty &amp; 0 reloads).
+     */
+    public static final MethodSpec BEGIN_SHADOW_SPILL = register(BridgeDomain.SCORE, "beginShadowSpill",
+            abi -> "(" + abi.execStateDesc() + abi.levelDesc() + "Ljava/lang/Object;JJ)I");
+
+    /**
+     * Stage 3B Shadow Spill Frame epilogue: checks {@code state.callbackSeq == seqBefore};
+     * on the fast path pops the shadow frame and returns {@code false} (skipping {@code dirtyMask}
+     * clearing and all {@code SlotLoad}s); on callback/drain returns {@code true}.
+     */
+    public static final MethodSpec END_SHADOW_SPILL = register(BridgeDomain.SCORE, "endShadowSpill",
+            abi -> "(" + abi.execStateDesc() + abi.levelDesc() + "II)Z");
+
     // ---- 2. SELECTOR Domain ----
 
     public static final MethodSpec SELECT_ENTITIES = register(BridgeDomain.SELECTOR, "selectEntities",

@@ -1,12 +1,14 @@
 package com.mcfjit.fabric12111.mixin;
 
 import com.mcfjit.fabric12111.CachedServerScoreboard;
+import com.mcfjit.fabric12111.ScoreRuntimeOps;
 import com.mcfjit.fabric12111.ServerJitManager;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerScoreboard;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.Score;
 import net.minecraft.world.scores.ScoreHolder;
+import net.minecraft.world.scores.Scoreboard;
 import net.minecraft.world.scores.ScoreboardSaveData;
 import net.minecraft.world.scores.criteria.ObjectiveCriteria;
 //? if <1.21.9 {
@@ -89,6 +91,7 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
 
     @Inject(method = "onObjectiveRemoved", at = @At("HEAD"))
     private void mcfjit$onObjectiveRemoved(Objective objective, CallbackInfo ci) {
+        ScoreRuntimeOps.drainIfActive((Scoreboard) (Object) this);
         this.mcfjit$objectiveGeneration++;
         ServerJitManager.invalidateScoreboardAssumptions(this.server, objective != null ? objective.getName() : null);
     }
@@ -106,6 +109,7 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
     //? if >=1.21.9 {
     @Inject(method = "load", at = @At("RETURN"))
     private void mcfjit$onLoad(ScoreboardSaveData.Packed packed, CallbackInfo ci) {
+        ScoreRuntimeOps.drainIfActive((Scoreboard) (Object) this);
         this.mcfjit$objectiveGeneration++;
         this.mcfjit$bumpNewHolderEpoch();
         ServerJitManager.invalidateScoreboardAssumptions(this.server, null);
@@ -119,6 +123,7 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
     //        ScoreboardSaveData.Packed packed,
     //        CallbackInfoReturnable<ScoreboardSaveData> cir
     //) {
+    //    ScoreRuntimeOps.drainIfActive((Scoreboard) (Object) this);
     //    this.mcfjit$objectiveGeneration++;
     //    this.mcfjit$bumpNewHolderEpoch();
     //    ServerJitManager.invalidateScoreboardAssumptions(this.server, null);
@@ -133,6 +138,7 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
     //        HolderLookup.Provider registries,
     //        CallbackInfoReturnable<ScoreboardSaveData> cir
     //) {
+    //    ScoreRuntimeOps.drainIfActive((Scoreboard) (Object) this);
     //    this.mcfjit$objectiveGeneration++;
     //    this.mcfjit$bumpNewHolderEpoch();
     //    ServerJitManager.invalidateScoreboardAssumptions(this.server, null);

@@ -491,6 +491,8 @@ public final class ServerJitManager implements AutoCloseable {
                     if (isClosed()) return entry;
                     Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
                     if (linked != entry) return linked;
+                    linked = ScoreRuntimeOps.linkConstPoolEntry(entry);
+                    if (linked != entry) return linked;
                     linked = SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry);
                     if (linked != entry) return linked;
                     linked = BlockRuntimeOps.linkConstPoolEntry(this.caches, entry);
@@ -1064,6 +1066,8 @@ public final class ServerJitManager implements AutoCloseable {
         return pool.map(entry -> {
             Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
             if (linked != entry) return linked;
+            linked = ScoreRuntimeOps.linkConstPoolEntry(entry);
+            if (linked != entry) return linked;
             linked = SelectorRuntimeOps.linkConstPoolEntry(this.caches, entry);
             if (linked != entry) return linked;
             linked = BlockRuntimeOps.linkConstPoolEntry(this.caches, entry);
@@ -1544,6 +1548,7 @@ public final class ServerJitManager implements AutoCloseable {
         if (boundArgs == null || state == null || level == null) {
             return null;
         }
+        ScoreRuntimeOps.drainIfActive(level.getScoreboard());
         Tier4FusedMacroFunction<CommandSourceStack> fnTier4 =
                 preResolvedFnTier4 != null ? preResolvedFnTier4 : getOrCreateTier4MacroFunction(fnId);
         if (fnTier4 == null) {
@@ -1640,6 +1645,9 @@ public final class ServerJitManager implements AutoCloseable {
             boolean deductEntryQuota
     ) {
         ServerLevel level = source.getLevel();
+        if (level != null) {
+            ScoreRuntimeOps.drainIfActive(level.getScoreboard());
+        }
         Entity executor = source.getEntity();
         Vec3 pos = source.getPosition();
         Vec2 rot = source.getRotation();
@@ -1732,6 +1740,9 @@ public final class ServerJitManager implements AutoCloseable {
             boolean propagateReturnToState
     ) {
         if (!isEnabled() || isClosed() || fnId == null || state == null) return ExecOutcome.PRE_EXEC_FALLBACK;
+        if (level != null) {
+            ScoreRuntimeOps.drainIfActive(level.getScoreboard());
+        }
         if (state.callDepth >= state.safeStackDepth) {
             return ExecOutcome.PRE_EXEC_FALLBACK;
         }
@@ -1928,6 +1939,9 @@ public final class ServerJitManager implements AutoCloseable {
     ) {
         if (!isEnabled() || isClosed() || targetIdStr == null || state == null) {
             return ExecOutcome.PRE_EXEC_FALLBACK;
+        }
+        if (level != null) {
+            ScoreRuntimeOps.drainIfActive(level.getScoreboard());
         }
         if (state.callDepth >= state.safeStackDepth) {
             return ExecOutcome.PRE_EXEC_FALLBACK;
@@ -2778,6 +2792,10 @@ public final class ServerJitManager implements AutoCloseable {
     }
 
     void releaseState(JitExecState state, @Nullable ExecutionContext<?> enclosingCtx) {
+        // Stage 3B exception-unwind safety: flush & detach any pending shadow spill frames FIRST
+        if (state.spillDepth > 0) {
+            ScoreRuntimeOps.drainPendingSpillsForState(state);
+        }
         ArrayDeque<ActiveFrame> stack = activeStack.get();
         ActiveFrame frame = stack.isEmpty() ? null : stack.pop();
 

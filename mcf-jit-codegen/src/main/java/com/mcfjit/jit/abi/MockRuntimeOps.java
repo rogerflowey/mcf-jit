@@ -3,6 +3,7 @@ package com.mcfjit.jit.abi;
 import com.mcfjit.ir.interp.MockEntity;
 import com.mcfjit.ir.interp.MockWorld;
 import com.mcfjit.ir.interp.VanillaReferenceInterpreter;
+import com.mcfjit.ir.lower.PromotedSlot;
 import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.ir.parser.McFunctionParser;
@@ -90,6 +91,238 @@ public final class MockRuntimeOps {
     public static int resetNamedScore(MockWorld level, String holder, String objective) {
         level.resetScore(holder, objective);
         return 1;
+    }
+
+    // ---- Stage 3B: Shadow Spill Frame + callbackSeq Optimistic Reload Guard (Mock World Parity) ----
+
+    private static final JitExecState.SpillDrainHook MOCK_DRAIN_HOOK = MockRuntimeOps::drainPendingSpillsForState;
+
+    private static final MockWorld.ShadowSpillInterceptor MOCK_SCORE_INTERCEPTOR = (world, objective) -> {
+        Object raw = world.getActiveSpillState();
+        if (!(raw instanceof JitExecState active)) {
+            return;
+        }
+        if (active.nonDummyActiveCount > 0 || objective == null || !world.isCriterionObjective(objective)) {
+            drainPendingSpills(world);
+        }
+    };
+
+    private static boolean hasNonDummyObjective(MockWorld level, ShadowSpillMeta meta) {
+        if (meta.staticHasNonDummy()) {
+            return true;
+        }
+        String[] objs = meta.allObjectives();
+        for (int i = 0; i < objs.length; i++) {
+            String o = objs[i];
+            if (level.isCriterionObjective(o) || level.isObjectiveMissing(o)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static int beginShadowSpill(
+            JitExecState state,
+            MockWorld level,
+            Object spillMetaObj,
+            long dirtyMaskF,
+            long presentMask
+    ) {
+        if (state == null || level == null || !(spillMetaObj instanceof ShadowSpillMeta meta)) {
+            if (state != null && spillMetaObj instanceof ShadowSpillMeta m && dirtyMaskF != 0L) {
+                state.ensureSpillValsCapacity(m.flushSlotCount());
+                return -4;
+            }
+            return -2;
+        }
+        if (dirtyMaskF == 0L && !meta.hasReloads()) {
+            return -3;
+        }
+        Object prevRaw = level.getActiveSpillState();
+        if (prevRaw != null && prevRaw != state) {
+            drainPendingSpills(level);
+            prevRaw = null;
+        }
+        int d = state.spillDepth;
+        if (d >= JitExecState.MAX_SHADOW_SPILL_DEPTH) {
+            drainPendingSpills(level);
+            if (dirtyMaskF != 0L) {
+                state.ensureSpillValsCapacity(meta.flushSlotCount());
+                return -4;
+            }
+            return -2;
+        }
+        int k = (dirtyMaskF != 0L) ? meta.flushSlotCount() : 0;
+        int base = (d == 0) ? 0 : (state.spillBases[d - 1] + state.spillCounts[d - 1]);
+        if (k > 0) {
+            state.ensureSpillValsCapacity(base + k);
+        }
+        boolean nonDummy = hasNonDummyObjective(level, meta);
+        state.spillSlotsMeta[d] = meta;
+        state.spillDirtyMasks[d] = dirtyMaskF;
+        state.spillPresentMasks[d] = presentMask;
+        state.spillBases[d] = base;
+        state.spillCounts[d] = k;
+        state.spillLevels[d] = level;
+        state.spillLevel = level;
+        state.spillPrevSentinels[d] = prevRaw;
+        state.spillHasNonDummy[d] = nonDummy;
+        if (nonDummy) {
+            state.nonDummyActiveCount++;
+        }
+        state.spillDepth = d + 1;
+        state.spillDrainHook = MOCK_DRAIN_HOOK;
+        level.setActiveSpillState(state);
+        level.setShadowSpillInterceptor(MOCK_SCORE_INTERCEPTOR);
+        return (dirtyMaskF != 0L) ? base : -1;
+    }
+
+    public static boolean endShadowSpill(
+            JitExecState state,
+            MockWorld level,
+            int seqBefore,
+            int base
+    ) {
+        if (base == -3) {
+            return false;
+        }
+        if (base == -2 || base == -4 || state == null) {
+            return true;
+        }
+        if (state.callbackSeq == seqBefore) {
+            int d = state.spillDepth - 1;
+            if (d >= 0) {
+                Object prev = state.spillPrevSentinels[d];
+                if (state.spillHasNonDummy[d]) {
+                    state.nonDummyActiveCount--;
+                }
+                state.spillSlotsMeta[d] = null;
+                state.spillDirtyMasks[d] = 0L;
+                state.spillPresentMasks[d] = 0L;
+                state.spillBases[d] = 0;
+                state.spillCounts[d] = 0;
+                state.spillPrevSentinels[d] = null;
+                state.spillLevels[d] = null;
+                state.spillHasNonDummy[d] = false;
+                state.spillDepth = d;
+                state.spillLevel = (d > 0) ? state.spillLevels[d - 1] : null;
+                if (level != null) {
+                    level.setActiveSpillState(prev);
+                    if (prev == null) {
+                        level.setShadowSpillInterceptor(null);
+                    }
+                }
+            }
+            return false;
+        }
+        if (state.spillDepth > 0) {
+            drainPendingSpillsForState(state);
+        }
+        return true;
+    }
+
+    public static void drainPendingSpills(MockWorld world) {
+        if (world == null) {
+            return;
+        }
+        Object raw = world.getActiveSpillState();
+        if (!(raw instanceof JitExecState st)) {
+            return;
+        }
+        drainStateFrames(world, st);
+    }
+
+    public static void drainPendingSpillsForState(JitExecState st) {
+        if (st == null || st.spillDepth <= 0) {
+            return;
+        }
+        MockWorld world = (st.spillLevel instanceof MockWorld mw) ? mw : null;
+        if (world == null) {
+            for (int d = st.spillDepth - 1; d >= 0; d--) {
+                if (st.spillLevels[d] instanceof MockWorld mw) {
+                    world = mw;
+                    break;
+                }
+            }
+        }
+        drainStateFrames(world, st);
+    }
+
+    private static void drainStateFrames(MockWorld world, JitExecState st) {
+        int savedDepth = st.spillDepth;
+        // Detach FIRST before touching MockWorld scoreboards (reentrancy-safe!)
+        if (world != null && world.getActiveSpillState() == st) {
+            world.setActiveSpillState(null);
+            world.setShadowSpillInterceptor(null);
+        }
+        st.spillDepth = 0;
+        st.nonDummyActiveCount = 0;
+        st.callbackSeq++;
+
+        if (savedDepth <= 0) {
+            st.spillLevel = null;
+            return;
+        }
+
+        Object[] metas = new Object[savedDepth];
+        long[] dirtyMasks = new long[savedDepth];
+        long[] presentMasks = new long[savedDepth];
+        int[] bases = new int[savedDepth];
+        Object[] levels = new Object[savedDepth];
+        int maxValEnd = 0;
+        for (int d = 0; d < savedDepth; d++) {
+            metas[d] = st.spillSlotsMeta[d];
+            dirtyMasks[d] = st.spillDirtyMasks[d];
+            presentMasks[d] = st.spillPresentMasks[d];
+            bases[d] = st.spillBases[d];
+            levels[d] = st.spillLevels[d];
+            int end = bases[d] + st.spillCounts[d];
+            if (end > maxValEnd) maxValEnd = end;
+
+            st.spillSlotsMeta[d] = null;
+            st.spillDirtyMasks[d] = 0L;
+            st.spillPresentMasks[d] = 0L;
+            st.spillBases[d] = 0;
+            st.spillCounts[d] = 0;
+            st.spillPrevSentinels[d] = null;
+            st.spillLevels[d] = null;
+            st.spillHasNonDummy[d] = false;
+        }
+        Object fallbackLevel = st.spillLevel;
+        st.spillLevel = null;
+
+        int[] valsCopy = null;
+        if (maxValEnd > 0) {
+            valsCopy = new int[maxValEnd];
+            System.arraycopy(st.spillVals, 0, valsCopy, 0, maxValEnd);
+        }
+
+        // Flush outer-to-inner (d = 0 .. savedDepth - 1) for exact WAW ordering!
+        for (int d = 0; d < savedDepth; d++) {
+            long dirty = dirtyMasks[d];
+            if (dirty == 0L) continue;
+            if (!(metas[d] instanceof ShadowSpillMeta meta)) continue;
+            MockWorld lvl = (levels[d] instanceof MockWorld mw)
+                    ? mw
+                    : (fallbackLevel instanceof MockWorld mw2 ? mw2 : world);
+            if (lvl == null) continue;
+
+            long present = presentMasks[d];
+            int base = bases[d];
+            PromotedSlot[] slots = meta.flushSlots();
+            int[] slotIndices = meta.flushSlotIndices();
+            for (int j = 0; j < slots.length; j++) {
+                long bit = 1L << slotIndices[j];
+                if ((dirty & bit) == 0L) continue;
+                PromotedSlot ps = slots[j];
+                if ((present & bit) != 0L) {
+                    int val = (valsCopy != null && base + j < valsCopy.length) ? valsCopy[base + j] : 0;
+                    setNamedScore(lvl, ps.holderName(), ps.objective(), val);
+                } else {
+                    resetNamedScore(lvl, ps.holderName(), ps.objective());
+                }
+            }
+        }
     }
 
     public static int getEntityScore(MockWorld level, MockEntity entity, String objective) {

@@ -24,6 +24,7 @@ final class ClassEmitState {
     final String className;
     final boolean useIndexedConstPool;
     boolean needsCallFallback;
+    boolean needsSpillEagerHelper;
     private HashSet<String> directLdcStrings;
 
     ClassEmitState(String className, boolean useIndexedConstPool) {

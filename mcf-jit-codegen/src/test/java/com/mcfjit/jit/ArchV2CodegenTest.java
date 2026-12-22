@@ -94,6 +94,12 @@ public class ArchV2CodegenTest {
             return MockRuntimeOps.checkScoreCompare(level, e, x, y, z, lh, lo, cmp, rh, ro);
         }
         public static boolean isObjectiveWritable(MockWorld level, String o) { return MockRuntimeOps.isObjectiveWritable(level, o); }
+        public static int beginShadowSpill(JitExecState s, MockWorld l, Object meta, long dirtyF, long present) {
+            return MockRuntimeOps.beginShadowSpill(s, l, meta, dirtyF, present);
+        }
+        public static boolean endShadowSpill(JitExecState s, MockWorld l, int seqBefore, int base) {
+            return MockRuntimeOps.endShadowSpill(s, l, seqBefore, base);
+        }
         public static void scoreOpComplex(JitExecState s, MockWorld l, MockEntity e, double x, double y, double z,
                                           Object d, int op, Object rhs, Object[] ma, Object pn) {
             MockRuntimeOps.scoreOpComplex(s, l, e, x, y, z, d, op, rhs, ma, pn);

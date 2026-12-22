@@ -3,6 +3,7 @@ package com.mcfjit.jit.codegen;
 import com.mcfjit.ir.lower.BasicBlock;
 import com.mcfjit.ir.lower.LoweredFunction;
 import com.mcfjit.ir.lower.LoweredInst;
+import com.mcfjit.ir.lower.ShadowSpillPolicy;
 import com.mcfjit.ir.lower.opt.CfgGraph;
 import com.mcfjit.ir.lower.opt.DominatorTree;
 import com.mcfjit.ir.lower.opt.NaturalLoops;
@@ -341,10 +342,11 @@ final class CfgMethodOutliner {
             }
         }
         boolean writeBackLastResult = prologueSpec != null && prologueSpec.writeBackLastResultToState();
-        // Guarantee dirtyMask + every mutated promoted slot lives in primSpill so exitBlock flushes cleanly
+        // Guarantee dirtyMask + presentMask + every mutated promoted slot lives in primSpill so exitBlock flushes cleanly
         boolean hasPromoted = !lf.promotedSlots().isEmpty();
         if (hasPromoted && allMayDef.get(u.dirtyMaskVar)) {
             spillSet.set(u.dirtyMaskVar);
+            spillSet.set(u.presentMaskVar);
             for (int p = 0; p < lf.promotedSlots().size(); p++) {
                 if (allMayDef.get(u.promotedVar(p))) {
                     spillSet.set(u.promotedVar(p));
@@ -590,6 +592,7 @@ final class CfgMethodOutliner {
                 BitSet toPack = (BitSet) liveness.liveIn[ext].clone();
                 if (ext == lf.exitBlockId() && !lf.promotedSlots().isEmpty()) {
                     toPack.set(u.dirtyMaskVar);
+                    toPack.set(u.presentMaskVar);
                     for (int p = 0; p < lf.promotedSlots().size(); p++) {
                         toPack.set(u.promotedVar(p));
                     }
@@ -773,8 +776,9 @@ final class CfgMethodOutliner {
     ) {
         MethodVisitor mv = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, "flush$promoted", flushHelperDesc, null, null);
         mv.visitCode();
-        // local 0 = Level, local 1 = long[] primSpill, local 2..3 = long dirtyMask
+        // local 0 = Level, local 1 = long[] primSpill, local 2..3 = long dirtyMask, local 4..5 = long presentMask
         int dmIdx = varToPrimSpillIdx[u.dirtyMaskVar];
+        int pmIdx = McfBytecodeCompiler.hasDeferredPromotedReset(lf) ? varToPrimSpillIdx[u.presentMaskVar] : -1;
         mv.visitVarInsn(ALOAD, 1);
         ExprBytecodeEmitter.pushInt(mv, dmIdx);
         mv.visitInsn(LALOAD);
@@ -785,6 +789,13 @@ final class CfgMethodOutliner {
         mv.visitInsn(LCONST_0);
         mv.visitInsn(LCMP);
         mv.visitJumpInsn(IFEQ, allClean);
+
+        if (pmIdx >= 0) {
+            mv.visitVarInsn(ALOAD, 1);
+            ExprBytecodeEmitter.pushInt(mv, pmIdx);
+            mv.visitInsn(LALOAD);
+            mv.visitVarInsn(LSTORE, 4);
+        }
 
         for (int p = 0; p < lf.promotedSlots().size(); p++) {
             int pIdx = varToPrimSpillIdx[u.promotedVar(p)];
@@ -799,14 +810,41 @@ final class CfgMethodOutliner {
             mv.visitInsn(LCMP);
             mv.visitJumpInsn(IFEQ, skip);
 
-            mv.visitVarInsn(ALOAD, 0);
-            ExprBytecodeEmitter.emitStringConst(mv, pool, classState, ps.holderName());
-            ExprBytecodeEmitter.emitStringConst(mv, pool, classState, ps.objective());
-            mv.visitVarInsn(ALOAD, 1);
-            ExprBytecodeEmitter.pushInt(mv, pIdx);
-            mv.visitInsn(LALOAD);
-            mv.visitInsn(L2I);
-            RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.SET_NAMED_SCORE);
+            if (pmIdx >= 0) {
+                Label doReset = new Label();
+                mv.visitVarInsn(LLOAD, 4);
+                mv.visitLdcInsn(bit);
+                mv.visitInsn(LAND);
+                mv.visitInsn(LCONST_0);
+                mv.visitInsn(LCMP);
+                mv.visitJumpInsn(IFEQ, doReset);
+
+                mv.visitVarInsn(ALOAD, 0);
+                ExprBytecodeEmitter.emitStringConst(mv, pool, classState, ps.holderName());
+                ExprBytecodeEmitter.emitStringConst(mv, pool, classState, ps.objective());
+                mv.visitVarInsn(ALOAD, 1);
+                ExprBytecodeEmitter.pushInt(mv, pIdx);
+                mv.visitInsn(LALOAD);
+                mv.visitInsn(L2I);
+                RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.SET_NAMED_SCORE);
+                mv.visitJumpInsn(GOTO, skip);
+
+                mv.visitLabel(doReset);
+                mv.visitVarInsn(ALOAD, 0);
+                ExprBytecodeEmitter.emitStringConst(mv, pool, classState, ps.holderName());
+                ExprBytecodeEmitter.emitStringConst(mv, pool, classState, ps.objective());
+                RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.RESET_NAMED_SCORE);
+                mv.visitInsn(POP);
+            } else {
+                mv.visitVarInsn(ALOAD, 0);
+                ExprBytecodeEmitter.emitStringConst(mv, pool, classState, ps.holderName());
+                ExprBytecodeEmitter.emitStringConst(mv, pool, classState, ps.objective());
+                mv.visitVarInsn(ALOAD, 1);
+                ExprBytecodeEmitter.pushInt(mv, pIdx);
+                mv.visitInsn(LALOAD);
+                mv.visitInsn(L2I);
+                RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.SET_NAMED_SCORE);
+            }
 
             mv.visitLabel(skip);
         }
@@ -1205,10 +1243,14 @@ final class CfgMethodOutliner {
             liveIn[b] = new BitSet(u.numVars);
 
             boolean seenEarlyExit = false;
-            for (LoweredInst inst : lf.blocks().get(b).instructions()) {
+            List<LoweredInst> blockInsts = lf.blocks().get(b).instructions();
+            boolean[] shadowSlots = hasPromoted ? ShadowSpillPolicy.markShadowSpillSlotInsts(blockInsts) : null;
+            for (int j = 0; j < blockInsts.size(); j++) {
+                LoweredInst inst = blockInsts.get(j);
+                boolean isShadow = shadowSlots != null && shadowSlots[j];
                 BitSet r = new BitSet(u.numVars);
                 BitSet w = new BitSet(u.numVars);
-                collectInstReadWrite(inst, b, nonPropMap, u, r, w);
+                collectInstReadWrite(inst, b, nonPropMap, u, r, w, isShadow);
 
                 allReads[b].or(r);
 
@@ -1217,7 +1259,7 @@ final class CfgMethodOutliner {
                 use[b].or(r);
 
                 mayDef[b].or(w);
-                if (!seenEarlyExit) {
+                if (!seenEarlyExit && !(isShadow && inst instanceof LoweredInst.SlotLoad)) {
                     mustDef[b].or(w);
                 }
                 if (inst instanceof LoweredInst.QuotaCheck
@@ -1228,10 +1270,11 @@ final class CfgMethodOutliner {
                 }
             }
 
-            // Guarantee dirtyMask and promoted slots stay live across all normal, return, and quota-bail
-            // paths reaching exitId so flush$promoted always flushes the exact latest dirty values.
+            // Guarantee dirtyMask, presentMask, and promoted slots stay live across all normal, return,
+            // and quota-bail paths reaching exitId so flush$promoted always flushes exact values & resets.
             if (b == exitId && hasPromoted) {
                 use[b].set(u.dirtyMaskVar);
+                use[b].set(u.presentMaskVar);
                 for (int p = 0; p < lf.promotedSlots().size(); p++) {
                     use[b].set(u.promotedVar(p));
                 }
@@ -1259,15 +1302,20 @@ final class CfgMethodOutliner {
     }
 
     private static void collectInstReadWrite(
-            LoweredInst inst, int blockId, Map<Integer, int[]> nonPropMap, StateUniverse u, BitSet r, BitSet w
+            LoweredInst inst, int blockId, Map<Integer, int[]> nonPropMap, StateUniverse u, BitSet r, BitSet w,
+            boolean isShadowSlotInst
     ) {
         if (inst instanceof LoweredInst.SlotLoad sl) {
             r.set(u.ctxDim);
             r.set(u.dirtyMaskVar); r.set(u.presentMaskVar);
+            if (isShadowSlotInst) {
+                // Conditional reload: on fast path SlotLoad is skipped, so pre-barrier value stays live!
+                r.set(u.promotedVar(sl.promotedIdx()));
+            }
             w.set(u.dirtyMaskVar); w.set(u.presentMaskVar); w.set(u.promotedVar(sl.promotedIdx()));
         } else if (inst instanceof LoweredInst.SlotFlush sf) {
             r.set(u.ctxDim);
-            r.set(u.dirtyMaskVar); r.set(u.promotedVar(sf.promotedIdx()));
+            r.set(u.dirtyMaskVar); r.set(u.presentMaskVar); r.set(u.promotedVar(sf.promotedIdx()));
             w.set(u.dirtyMaskVar);
         } else if (inst instanceof LoweredInst.CtxSave cs) {
             markCtxMask(cs.mask(), u, r, cs.saveSlot(), w, true);
@@ -1674,14 +1722,28 @@ final class CfgMethodOutliner {
     }
 
     /**
-     * Groups instructions into atomic spans so we never split between an {@code OPAQUE_ACTION} /
-     * {@code MACRO_TEMPLATE_LINE} and its immediately following {@code SlotLoad*} / {@code StoreCommit*}.
+     * Groups instructions into atomic spans so we never split inside a Stage 3B Shadow Spill Frame
+     * window ({@code [SlotFlush*] -> [CtxMaterialize?] -> barrierInst -> [SlotLoad*]}) or between an
+     * {@code OPAQUE_ACTION}/{@code MACRO_TEMPLATE_LINE} and its trailing {@code SlotLoad*}/{@code StoreCommit*}.
      */
     private static List<int[]> atomicInstGroups(List<LoweredInst> insts) {
         List<int[]> groups = new ArrayList<>();
         int i = 0;
         int n = insts.size();
         while (i < n) {
+            ShadowSpillPolicy.BarrierWindow w = ShadowSpillPolicy.matchWindowAt(insts, i);
+            if (w != null) {
+                int end = w.endExclusive();
+                if (insts.get(w.barrierIdx()) instanceof LoweredInst.IntrinsicInst ii
+                        && McfBytecodeCompiler.mayTriggerOpaqueReturn(ii.desc())) {
+                    while (end < n && insts.get(end) instanceof LoweredInst.StoreCommit) {
+                        end++;
+                    }
+                }
+                groups.add(new int[]{w.startIdx(), end});
+                i = end;
+                continue;
+            }
             int start = i;
             LoweredInst inst = insts.get(i++);
             if (inst instanceof LoweredInst.IntrinsicInst ii

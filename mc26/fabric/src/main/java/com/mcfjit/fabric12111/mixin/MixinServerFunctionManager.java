@@ -1,5 +1,6 @@
 package com.mcfjit.fabric12111.mixin;
 
+import com.mcfjit.fabric12111.ScoreRuntimeOps;
 import com.mcfjit.fabric12111.ServerJitManager;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.functions.CommandFunction;
@@ -33,7 +34,11 @@ public abstract class MixinServerFunctionManager {
             CallbackInfo ci
     ) {
         if (source == null) return;
-        if (ServerJitManager.tryExecuteServerFunctionManagerEntry(source.getServer(), function, source)) {
+        MinecraftServer srv = source.getServer();
+        if (srv != null) {
+            ScoreRuntimeOps.drainIfActive(srv.getScoreboard());
+        }
+        if (ServerJitManager.tryExecuteServerFunctionManagerEntry(srv, function, source)) {
             ci.cancel();
         }
     }
@@ -44,6 +49,10 @@ public abstract class MixinServerFunctionManager {
     //        CommandSourceStack source,
     //        CallbackInfo ci
     //) {
+    //    MinecraftServer srv = this.server != null ? this.server : (source != null ? source.getServer() : null);
+    //    if (srv != null) {
+    //        ScoreRuntimeOps.drainIfActive(srv.getScoreboard());
+    //    }
     //    if (ServerJitManager.tryExecuteServerFunctionManagerEntry(this.server, function, source)) {
     //        ci.cancel();
     //    }
