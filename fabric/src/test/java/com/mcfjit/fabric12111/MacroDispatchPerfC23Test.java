@@ -1,10 +1,8 @@
 package com.mcfjit.fabric12111;
 
 import com.mcfjit.frontend.VanillaCommandPayload;
-import com.mcfjit.frontend.template.PolymorphicMacroCache;
 import com.mcfjit.ir.model.MacroTemplateSlot;
 import com.mcfjit.jit.abi.JitExecState;
-import com.mcfjit.runtime.MacroInlineCache;
 import com.mojang.brigadier.Command;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.ParseResults;
@@ -67,7 +65,7 @@ import static org.junit.jupiter.api.Assertions.*;
  *   <li>Expanded {@code DIRECT_LEAF_SAFE_ROOTS} + watermark-guarded direct-leaf dispatch draining
  *       advancement-reward entries strictly above watermark</li>
  *   <li>Stage 1 {@code pCount == 1} &amp; {@code pCount == 2} macros entering per-callsite
- *       {@link PolymorphicMacroCache} / {@code TemplateContextChain} on {@link CommandDispatchRuntimeOps.LinkedMacroSlot}</li>
+ *       Packrat Tier-4 {@code Tier4FusedMacroLine} on {@link CommandDispatchRuntimeOps.LinkedMacroSlot}</li>
  *   <li>Zero {@code caches.macroCommands} pollution on megamorphic macro lines + negative sentinel caching</li>
  *   <li>Mutable {@link CompoundTag} defensive copy safety in {@link Mc121ArgUnpacker#safeCachedArgValue}</li>
  * </ol>
@@ -456,7 +454,7 @@ class MacroDispatchPerfC23Test {
         }
     }
 
-    // ---- 4. Stage 1 pCount==1/2 PolymorphicMacroCache + No macroCommands Pollution on Megamorphic Lines ----
+    // ---- 4. Packrat Tier-4 1/2-Param Macros + No macroCommands Pollution on Megamorphic Lines ----
 
     @Test
     void stage1Handles1And2ParamMacrosAndMegamorphicLinesNeverPolluteMacroCommands() {
@@ -470,7 +468,7 @@ class MacroDispatchPerfC23Test {
         AtomicInteger dynCount = new AtomicInteger();
 
         CommandDispatcher<CommandSourceStack> disp = new CommandDispatcher<>();
-        disp.register(Commands.literal("scoreboard")
+        disp.register(Commands.literal("custom_score")
                 .then(Commands.literal("players")
                         .then(Commands.literal("add")
                                 .then(Commands.argument("targets", ScoreHolderArgument.scoreHolders())
@@ -517,8 +515,8 @@ class MacroDispatchPerfC23Test {
         st.baseSource = gls;
         st.matLevel = lvl;
 
-        // 4a. 2-param `$scoreboard players $(op) @s obj $(val)` enters per-callsite Stage 1 PolymorphicMacroCache!
-        MacroTemplateSlot sbSlot = new MacroTemplateSlot("scoreboard players $(op) @s obj $(val)", List.of("op", "val"));
+        // 4a. 2-param `$custom_score players $(op) @s obj $(val)` enters per-callsite Packrat Tier-4 line!
+        MacroTemplateSlot sbSlot = new MacroTemplateSlot("custom_score players $(op) @s obj $(val)", List.of("op", "val"));
         CommandDispatchRuntimeOps.LinkedMacroSlot sbLinked =
                 (CommandDispatchRuntimeOps.LinkedMacroSlot) CommandDispatchRuntimeOps.linkConstPoolEntry(sbSlot);
         for (int i = 1; i <= 50; i++) {
@@ -528,14 +526,11 @@ class MacroDispatchPerfC23Test {
             assertEquals(i, st.lastResult);
         }
         assertEquals(1275, sbSum.get());
-        assertNotNull(sbLinked.site);
-        assertNotNull(sbLinked.site.polyCache, "2-param structural scoreboard macro MUST enter per-callsite PolymorphicMacroCache");
-        assertTrue(sbLinked.site.polyCache.hits() >= 49);
-        assertEquals(0, mgr.caches().polyMacroCaches.size(),
-                "LinkedMacroSlot MUST isolate its PolymorphicMacroCache per callsite, not global caches.polyMacroCaches");
-        assertEquals(0, mgr.caches().macroCommands.size(), "Factored macro MUST NOT pollute global caches.macroCommands");
+        assertNotNull(sbLinked.tier4Line, "2-param structural scoreboard macro MUST bind Packrat Tier-4 line on LinkedMacroSlot");
+        assertTrue(mgr.packratTier4Hits() > 0, "Repeated 2-param macro calls MUST promote and hit Packrat Tier-4");
+        assertEquals(0, mgr.caches().macroCommands.size(), "Packrat macro MUST NOT pollute global caches.macroCommands");
 
-        // 4b. 1-param `$particle flame ~ ~$(y) ~` enters per-callsite Stage 1 LinkedTemplateAction!
+        // 4b. 1-param `$particle flame ~ ~$(y) ~` enters per-callsite Packrat Tier-4 line!
         MacroTemplateSlot partSlot = new MacroTemplateSlot("particle flame ~ ~$(y) ~", List.of("y"));
         CommandDispatchRuntimeOps.LinkedMacroSlot partLinked =
                 (CommandDispatchRuntimeOps.LinkedMacroSlot) CommandDispatchRuntimeOps.linkConstPoolEntry(partSlot);
@@ -545,12 +540,10 @@ class MacroDispatchPerfC23Test {
             assertTrue(st.lastSuccess);
         }
         assertEquals(50, particleCount.get());
-        assertNotNull(partLinked.site);
-        assertNotNull(partLinked.site.directLta, "1-param particle macro MUST enter per-callsite Stage 1 LinkedTemplateAction");
-        assertNotNull(partLinked.site.directLta.tc);
-        assertEquals(0, mgr.caches().macroCommands.size(), "1-param factored macro MUST NOT pollute global caches.macroCommands");
+        assertNotNull(partLinked.tier4Line, "1-param particle macro MUST bind Packrat Tier-4 line on LinkedMacroSlot");
+        assertEquals(0, mgr.caches().macroCommands.size(), "1-param Packrat macro MUST NOT pollute global caches.macroCommands");
 
-        // 4c. Megamorphic `$$(raw)` bypasses PolymorphicMacroCache & NEVER pollutes caches.macroCommands!
+        // 4c. Megamorphic `$$(raw)` bypasses Packrat Tier-4 & NEVER pollutes caches.macroCommands!
         MacroTemplateSlot megaSlot = new MacroTemplateSlot("$(raw)", List.of("raw"));
         CommandDispatchRuntimeOps.LinkedMacroSlot megaLinked =
                 (CommandDispatchRuntimeOps.LinkedMacroSlot) CommandDispatchRuntimeOps.linkConstPoolEntry(megaSlot);
@@ -563,8 +556,8 @@ class MacroDispatchPerfC23Test {
         assertEquals(140, dynCount.get());
         assertEquals(0, mgr.caches().macroCommands.size(),
                 "Megamorphic bare $(raw) callsite MUST NOT pollute global caches.macroCommands!");
-        assertEquals(0, mgr.caches().polyMacroCaches.size(),
-                "Bare $(raw) MUST NOT pollute global caches.polyMacroCaches!");
+        assertNull(megaLinked.tier4Line,
+                "Bare $(raw) MUST NOT allocate a Tier-4 Packrat line!");
 
         // 4d. Broken macro line fails cleanly without polluting global caches
         MacroTemplateSlot brokenSlot = new MacroTemplateSlot("nonexistent_cmd_xyz $(x)", List.of("x"));

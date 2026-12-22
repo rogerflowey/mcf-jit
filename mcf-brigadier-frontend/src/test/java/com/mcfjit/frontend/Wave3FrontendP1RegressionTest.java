@@ -1,16 +1,13 @@
 package com.mcfjit.frontend;
 
 import com.google.gson.JsonParser;
-import com.mcfjit.frontend.TestBrigadierFixture.TestCoords;
 import com.mcfjit.frontend.TestBrigadierFixture.TestNumTag;
 import com.mcfjit.frontend.TestBrigadierFixture.TestSource;
-import com.mcfjit.frontend.TestBrigadierFixture.TestVec2;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter.LiftOptions;
 import com.mcfjit.frontend.lift.OperandEffectDeriver;
+import com.mcfjit.frontend.packrat.fusion.FusedMacroRuntimeHelper;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
-import com.mcfjit.frontend.template.ArgBinder;
-import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.analysis.EffectSummary;
 import com.mcfjit.ir.interp.MockWorld;
 import com.mcfjit.ir.interp.VanillaReferenceInterpreter;
@@ -52,86 +49,29 @@ final class Wave3FrontendP1RegressionTest {
     // ---- P1-01: Whole-valued FloatTag/DoubleTag block-centering (+0.5) ----
 
     @Test
-    void p1_01_vec3AndVec2BindersCenterWholeValuedDoubleAndFloatMacroArgs() {
-        var vec3Fallback = StringTemplateParser.parse("$(x) $(y) $(z)");
-        ArgBinder.Vec3CoordsBinder<TestSource> vec3 = new ArgBinder.Vec3CoordsBinder<>(
-                "pos", 0, 14, "$(x) $(y) $(z)",
-                ArgBinder.AxisSpec.dynamicAxis(false, false, "x"),
-                ArgBinder.AxisSpec.dynamicAxis(false, false, "y"),
-                ArgBinder.AxisSpec.dynamicAxis(false, false, "z"),
-                false, true, false,
-                StringArgumentType.greedyString(), vec3Fallback);
-
-        // Whole Double / Float -> Vanilla MacroFunction.stringify produces "10", "-5" (no '.') -> centered +0.5 on X/Z, NOT Y
-        TestCoords fromWhole = assertInstanceOf(TestCoords.class, vec3.bind(source, Map.of(
-                "x", new TestNumTag(10.0d),
-                "y", new TestNumTag(64.0d),
-                "z", new TestNumTag(-5.0f)
-        ), fx.unpacker));
-        assertEquals(10.5, fromWhole.x(), 1e-12, "Whole DoubleTag X must center +0.5 like Vanilla");
-        assertEquals(64.0, fromWhole.y(), 1e-12, "Y axis must NOT center");
-        assertEquals(-4.5, fromWhole.z(), 1e-12, "Whole FloatTag Z must center +0.5 like Vanilla");
-
-        // Indexed path must match Map path identically
-        int[] slots3 = vec3.resolveParamSlots(List.of("x", "y", "z"));
-        TestCoords fromWholeIdx = assertInstanceOf(TestCoords.class, vec3.bindIndexed(source, new Object[]{
-                new TestNumTag(10.0d), new TestNumTag(64.0d), new TestNumTag(-5.0f)
-        }, slots3, fx.unpacker));
-        assertEquals(fromWhole, fromWholeIdx);
+    void p1_01_packratCoordAxisExtractorCentersWholeValuedDoubleAndFloatMacroArgs() {
+        // Whole Double / Float -> Vanilla MacroFunction.stringify produces "10", "-5" (no '.') -> centered +0.5 when centerCorrect=true
+        assertEquals(10.5, FusedMacroRuntimeHelper.extractCoordAxisHoleUnboxed(
+                new TestNumTag(10.0d), '\0', false, false, true, false, fx.unpacker), 1e-12,
+                "Whole DoubleTag X must center +0.5 like Vanilla");
+        assertEquals(64.0, FusedMacroRuntimeHelper.extractCoordAxisHoleUnboxed(
+                new TestNumTag(64.0d), '\0', false, false, false, false, fx.unpacker), 1e-12,
+                "Y axis (centerCorrect=false) must NOT center");
+        assertEquals(-4.5, FusedMacroRuntimeHelper.extractCoordAxisHoleUnboxed(
+                new TestNumTag(-5.0f), '\0', false, false, true, false, fx.unpacker), 1e-12,
+                "Whole FloatTag Z must center +0.5 like Vanilla");
 
         // Fractional Double / Float -> Vanilla produces "10.25", "-5.5" (has '.') -> NOT centered
-        TestCoords fromFrac = assertInstanceOf(TestCoords.class, vec3.bind(source, Map.of(
-                "x", new TestNumTag(10.25d),
-                "y", new TestNumTag(64.0d),
-                "z", new TestNumTag(-5.5f)
-        ), fx.unpacker));
-        assertEquals(10.25, fromFrac.x(), 1e-12);
-        assertEquals(64.0, fromFrac.y(), 1e-12);
-        assertEquals(-5.5, fromFrac.z(), 1e-12);
+        assertEquals(10.25, FusedMacroRuntimeHelper.extractCoordAxisHoleUnboxed(
+                new TestNumTag(10.25d), '\0', false, false, true, false, fx.unpacker), 1e-12);
+        assertEquals(-5.5, FusedMacroRuntimeHelper.extractCoordAxisHoleUnboxed(
+                new TestNumTag(-5.5f), '\0', false, false, true, false, fx.unpacker), 1e-12);
 
-        // Relative axis must NOT center even on whole Double
-        ArgBinder.Vec3CoordsBinder<TestSource> relVec3 = new ArgBinder.Vec3CoordsBinder<>(
-                "pos", 0, 17, "~$(x) ~$(y) ~$(z)",
-                ArgBinder.AxisSpec.dynamicAxis(true, false, "x"),
-                ArgBinder.AxisSpec.dynamicAxis(true, false, "y"),
-                ArgBinder.AxisSpec.dynamicAxis(true, false, "z"),
-                false, true, false,
-                StringArgumentType.greedyString(), StringTemplateParser.parse("~$(x) ~$(y) ~$(z)"));
-        TestCoords relCoords = assertInstanceOf(TestCoords.class, relVec3.bind(source, Map.of(
-                "x", new TestNumTag(10.0d),
-                "y", new TestNumTag(2.0f),
-                "z", new TestNumTag(0.0d)
-        ), fx.unpacker));
-        assertEquals(10.0, relCoords.x(), 1e-12);
-        assertEquals(2.0, relCoords.y(), 1e-12);
-        assertEquals(0.0, relCoords.z(), 1e-12);
-
-        // Vec2OrRotBinder (non-rotation, centerCorrect=true): BOTH axes center on whole Double/Float
-        ArgBinder.Vec2OrRotBinder<TestSource> vec2 = new ArgBinder.Vec2OrRotBinder<>(
-                "pos", 0, 9, "$(x) $(z)",
-                ArgBinder.AxisSpec.dynamicAxis(false, false, "x"),
-                ArgBinder.AxisSpec.dynamicAxis(false, false, "z"),
-                false, true, false,
-                StringArgumentType.greedyString(), StringTemplateParser.parse("$(x) $(z)"));
-        TestVec2 v2Whole = assertInstanceOf(TestVec2.class, vec2.bind(source, Map.of(
-                "x", new TestNumTag(0.0d),
-                "z", new TestNumTag(12.0f)
-        ), fx.unpacker));
-        assertEquals(0.5, v2Whole.x(), 1e-12);
-        assertEquals(12.5, v2Whole.z(), 1e-12);
-
-        int[] slots2 = vec2.resolveParamSlots(List.of("x", "z"));
-        TestVec2 v2WholeIdx = assertInstanceOf(TestVec2.class, vec2.bindIndexed(source, new Object[]{
-                new TestNumTag(0.0d), new TestNumTag(12.0f)
-        }, slots2, fx.unpacker));
-        assertEquals(v2Whole, v2WholeIdx);
-
-        TestVec2 v2Frac = assertInstanceOf(TestVec2.class, vec2.bind(source, Map.of(
-                "x", new TestNumTag(0.25d),
-                "z", new TestNumTag(12.5f)
-        ), fx.unpacker));
-        assertEquals(0.25, v2Frac.x(), 1e-12);
-        assertEquals(12.5, v2Frac.z(), 1e-12);
+        // Relative axis must NOT center even on whole Double/Float
+        assertEquals(10.0, FusedMacroRuntimeHelper.extractCoordAxisHoleUnboxed(
+                new TestNumTag(10.0d), '~', true, false, true, false, fx.unpacker), 1e-12);
+        assertEquals(2.0, FusedMacroRuntimeHelper.extractCoordAxisHoleUnboxed(
+                new TestNumTag(2.0f), '~', true, false, true, false, fx.unpacker), 1e-12);
     }
 
     // ---- P1-03: LocationPredicate.can_see_sky uses POS_LOADED_IN_BOUNDS / isPosLoaded ----

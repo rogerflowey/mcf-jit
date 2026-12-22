@@ -73,8 +73,8 @@ public interface McArgUnpacker {
 
     /**
      * Classifies a Brigadier / Minecraft {@link ArgumentType} into an {@link ArgSpanKind}
-     * for {@code TemplateCommandParser}. Built-in Brigadier scalar/string types are also
-     * handled directly by the parser; unknown or modded types should return {@link ArgSpanKind#UNKNOWN}.
+     * for the Packrat macro frontend. Built-in Brigadier scalar/string types are also
+     * handled directly; unknown or modded types should return {@link ArgSpanKind#UNKNOWN}.
      */
     ArgSpanKind classifyArgumentType(ArgumentType<?> type);
 
@@ -84,9 +84,9 @@ public interface McArgUnpacker {
      * {@link ArgumentType}s ({@code IntegerArgumentType}, {@code DoubleArgumentType},
      * {@code StringArgumentType}, etc.) inside MC-specific wrapper types.
      * <p>
-     * Returning the underlying Brigadier {@link ArgumentType} unlocks zero-reparse typed
-     * {@code ArgBinder} fast paths ({@code IntBinder}, {@code DoubleBinder}, ...) and native IR
-     * macro lifting while keeping the original {@code ArgumentType} for fallback parsing.
+     * Returning the underlying Brigadier {@link ArgumentType} unlocks zero-reparse unboxed
+     * Packrat Tier-4 extraction and native IR macro lifting while keeping the original
+     * {@code ArgumentType} for fallback parsing.
      */
     default ArgumentType<?> unwrapBrigadierArgumentType(ArgumentType<?> type) {
         return type;
@@ -130,6 +130,14 @@ public interface McArgUnpacker {
      * (e.g. when a block predicate includes block-entity NBT that {@link #unpackBlockMatcher} declines).
      */
     default boolean isBlockPredicate(Object argValue) {
+        return false;
+    }
+
+    /**
+     * Returns {@code true} if {@code type} is a Vanilla {@code BlockPredicateArgument} whose parsed
+     * {@code PARSED_VALUE} holes can be evaluated directly via {@link com.mcfjit.ir.model.OpRegistry#BLOCK_PREDICATE_EVAL}.
+     */
+    default boolean isBlockPredicateArgumentType(ArgumentType<?> type) {
         return false;
     }
 
@@ -278,6 +286,30 @@ public interface McArgUnpacker {
     }
 
     /**
+     * Returns {@code true} if an {@link ArgSpanKind#ENTITY_SELECTOR} argument type restricts targets
+     * to a single entity/player (e.g. {@code EntityArgument.entity()} / {@code EntityArgument.player()}).
+     */
+    default boolean isSingleEntityArgumentType(ArgumentType<?> type) {
+        return false;
+    }
+
+    /**
+     * Returns {@code true} if an {@link ArgSpanKind#ENTITY_SELECTOR} argument type restricts targets
+     * to players only (e.g. {@code EntityArgument.player()} / {@code EntityArgument.players()} / {@code GameProfileArgument}).
+     */
+    default boolean isPlayersOnlyEntityArgumentType(ArgumentType<?> type) {
+        return false;
+    }
+
+    /**
+     * Returns {@code true} if {@code type} is a Vanilla {@code ScoreHolderArgument} (as opposed to
+     * {@code EntityArgument} / {@code GameProfileArgument}).
+     */
+    default boolean isScoreHolderArgumentType(ArgumentType<?> type) {
+        return false;
+    }
+
+    /**
      * Returns a defensive copy of any Vanilla {@code Tag} (for general {@code NbtTagArgument} direct binding),
      * defaulting to {@link #copyCompoundTag(Object)}.
      */
@@ -286,8 +318,18 @@ public interface McArgUnpacker {
     }
 
     /**
+     * Converts an IR {@link NbtValue} back into the live Minecraft {@code Tag} object (used by
+     * {@link com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint} to materialize partially-static
+     * SNBT compounds/lists directly into Brigadier contexts without SNBT text re-parsing).
+     * Defaults to identity for Minecraft-free unit tests.
+     */
+    default Object packNbtValue(NbtValue value) {
+        return value;
+    }
+
+    /**
      * Returns a stable cache key capturing the command permission scope of {@code source}
-     * (e.g. Minecraft's {@code CommandSourceStack} permission level) for {@code PolymorphicMacroCache},
+     * (e.g. Minecraft's {@code CommandSourceStack} permission level) for Tier-4 Packrat caches,
      * or {@code null} if unavailable.
      */
     default Object permissionCacheKey(Object source) {
@@ -307,6 +349,9 @@ public interface McArgUnpacker {
      * </ul>
      */
     default Object safeCachedArgValue(Object parsed) {
+        if (parsed instanceof NbtValue nv) {
+            return nv.deepCopy();
+        }
         return parsed;
     }
 }

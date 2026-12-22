@@ -1,0 +1,634 @@
+package com.mcfjit.frontend.packrat.fusion;
+
+import com.mcfjit.frontend.McArgUnpacker;
+import com.mcfjit.frontend.lift.BrigadierToIrLifter;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
+import com.mcfjit.frontend.packrat.PackratEngineConfig;
+import com.mcfjit.frontend.packrat.brigadier.CommandTrackedInput;
+import com.mcfjit.frontend.packrat.brigadier.ParsedChainResult;
+import com.mcfjit.frontend.packrat.brigadier.RelativeParsedNode;
+import com.mcfjit.frontend.packrat.core.DerivationNode;
+import com.mcfjit.frontend.packrat.core.Grammar;
+import com.mcfjit.frontend.packrat.core.IncrementalParseState;
+import com.mcfjit.frontend.packrat.core.MemoTable;
+import com.mcfjit.frontend.packrat.grammar.CoordsPackratGrammar;
+import com.mcfjit.frontend.packrat.jit.SpineIr;
+import com.mcfjit.frontend.packrat.jit.SpineIrBuilder;
+import com.mcfjit.frontend.packrat.macro.CompiledSpine;
+import com.mcfjit.frontend.packrat.macro.ExecutionTier;
+import com.mcfjit.frontend.packrat.macro.TemplateEditBuilder;
+import com.mcfjit.frontend.template.StringTemplateParser;
+import com.mcfjit.ir.model.ResourceId;
+
+import java.lang.invoke.MethodHandle;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
+
+/**
+ * Unified lock-free Tier-4 fused macro line controller combining:
+ * <ul>
+ *   <li><b>Lock-free Tier-4 Hot Path</b> ({@link #tryExecuteFused}): monomorphic permission fast
+ *       path + copy-on-write sorted {@code CompiledShape[]} + shared {@link ThreadLocal} reusable
+ *       parse state — ZERO {@code synchronized} locks, ZERO {@code LinkedHashMap} mutations, and
+ *       ZERO per-call {@code ContextChain} / Vanilla dispatch allocations!</li>
+ *   <li><b>Single-Parse Warmup &amp; Fallback</b> ({@link #evaluateAndLearnFallback}): forwards
+ *       the derivation trace directly from the active Tier-0/1/2 Packrat pass into Tier-4 shape
+ *       promotion (ZERO duplicate parse during warmup!).</li>
+ * </ul>
+ * Strictly permission-partitioned (bounded by {@link PackratEngineConfig#maxScopesPerLine()}),
+ * shape-bounded ({@link PackratEngineConfig#maxShapesPerLine()}), and globally capped
+ * ({@link PackratEngineConfig#maxGlobalCompiledSpines()}).
+ *
+ * @param <S> Brigadier command source type
+ */
+public final class Tier4FusedMacroLine<S> {
+
+    private static final AtomicLong SYNTHETIC_FN_SEQ = new AtomicLong(1);
+    private static final Object NULL_SCOPE_SENTINEL = new Object();
+
+    @SuppressWarnings("rawtypes")
+    private static final ThreadLocal<IncrementalParseState> THREAD_GUARD_STATE =
+            ThreadLocal.withInitial(IncrementalParseState::createReusable);
+
+    @SuppressWarnings("rawtypes")
+    private static final CompiledShape[] EMPTY_SHAPES = new CompiledShape[0];
+
+    /** Execution telemetry for this macro line. */
+    public record Tier4Stats(
+            long tier4Hits,
+            long tier4Deopts,
+            int compiledTier4Shapes,
+            int compiledZeroStringifyShapes,
+            int activeScopes
+    ) {
+    }
+
+    private final BrigadierIncrementalMacroEngine<S> engine;
+    private final StringTemplateParser.ParsedTemplate template;
+    private final List<String> callerParamNames;
+    private final int[] templateVarToCallerSlot;
+    private final BrigadierToIrLifter.LiftOptions liftOptions;
+    private final IrPhase2Compiler phase2Compiler;
+    private final BrigadierIncrementalMacroEngine.CompiledMacroLine<S> fallbackLine;
+
+    // Lock-free read state: monomorphic fast-path + bounded ConcurrentHashMap
+    private volatile ScopeState<S> fastScope;
+    private final ConcurrentHashMap<Object, ScopeState<S>> scopes = new ConcurrentHashMap<>();
+    private final Object writeLock = new Object();
+    private final LinkedHashMap<Object, ScopeState<S>> lruOrder;
+
+    private final LongAdder tier4Hits = new LongAdder();
+    private final LongAdder tier4Deopts = new LongAdder();
+
+    private static final class ScopeState<S> {
+        final Object cacheKey;
+        /** Copy-on-write array kept sorted with zero-full-line shapes BEFORE full-line shapes. */
+        @SuppressWarnings("unchecked")
+        volatile CompiledShape<S>[] shapes = EMPTY_SHAPES;
+        volatile CompiledShape<S> preferred;
+        volatile boolean fallbackReleased;
+
+        // Cold learning fields (mutated strictly under writeLock)
+        final Map<Long, Integer> shapeObservations = new LinkedHashMap<>();
+        final Map<Long, Boolean> declinedShapes = new LinkedHashMap<>();
+        int discoveryBudget;
+        int declinedAttempts;
+        long lastObservedFp;
+        boolean hasLastObservedFp;
+        String lastObservedText;
+
+        ScopeState(Object cacheKey, int initialBudget) {
+            this.cacheKey = cacheKey;
+            this.discoveryBudget = initialBudget;
+        }
+
+        boolean needsDiscovery(int maxShapes) {
+            return shapes.length < maxShapes && discoveryBudget > 0;
+        }
+    }
+
+    private record CompiledShape<S>(
+            long fingerprint,
+            FusedMacroInvoker<S> invoker,
+            boolean zeroStringify,
+            boolean fullyNative
+    ) {
+    }
+
+    public Tier4FusedMacroLine(
+            BrigadierIncrementalMacroEngine<S> engine,
+            StringTemplateParser.ParsedTemplate template,
+            List<String> callerParamNames,
+            BrigadierToIrLifter.LiftOptions liftOptions,
+            IrPhase2Compiler phase2Compiler
+    ) {
+        this.engine = Objects.requireNonNull(engine, "engine");
+        this.template = Objects.requireNonNull(template, "template");
+        this.callerParamNames = List.copyOf(Objects.requireNonNull(callerParamNames, "callerParamNames"));
+        this.liftOptions = liftOptions != null ? liftOptions : BrigadierToIrLifter.LiftOptions.DEFAULT;
+        this.phase2Compiler = phase2Compiler;
+        this.fallbackLine = engine.compileLine(template.rawTemplate());
+
+        List<String> vars = template.variables();
+        int[] map = new int[vars.size()];
+        boolean allMapped = true;
+        for (int i = 0; i < vars.size(); i++) {
+            int idx = this.callerParamNames.indexOf(vars.get(i));
+            if (idx < 0) {
+                allMapped = false;
+                break;
+            }
+            map[i] = idx;
+        }
+        this.templateVarToCallerSlot = allMapped ? map : null;
+
+        int maxScopes = engine.config().maxScopesPerLine();
+        this.lruOrder = new LinkedHashMap<>(Math.min(16, maxScopes * 2), 0.75f, true);
+    }
+
+    /**
+     * Lock-free Tier-4 hot path (Phase-1 Guard ASM → Phase-2 Native IR-ASM).
+     * <p>
+     * Performs ZERO locking, ZERO map writes, and ZERO {@code ContextChain} allocations on hits.
+     * Returns {@code false} (with ZERO side effects) when warming up or on guard deopt.
+     */
+    @SuppressWarnings("unchecked")
+    public boolean tryExecuteFused(
+            S source,
+            Object[] rawMacroArgs,
+            Object execState,
+            Object level,
+            Object executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags
+    ) {
+        if (phase2Compiler == null || templateVarToCallerSlot == null || rawMacroArgs == null) {
+            return false;
+        }
+        Object permKey = permissionKeyOf(source);
+        Object cacheKey = permKey != null ? permKey : NULL_SCOPE_SENTINEL;
+
+        ScopeState<S> scope = this.fastScope;
+        if (scope == null || (scope.cacheKey != cacheKey && !scope.cacheKey.equals(cacheKey))) {
+            scope = scopes.get(cacheKey);
+            if (scope == null) {
+                return false;
+            }
+            this.fastScope = scope;
+        }
+
+        CompiledShape<S>[] list = scope.shapes;
+        int n = list.length;
+        if (n == 0) {
+            return false;
+        }
+
+        IncrementalParseState<CommandTrackedInput<S>> guardState =
+                (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get();
+
+        // 1. Try preferred zero-full-line shape first (monomorphic 1-check fast path!)
+        CompiledShape<S> pref = scope.preferred;
+        if (pref != null && pref.zeroStringify()) {
+            if (pref.invoker().tryExecute(
+                    source, permKey, rawMacroArgs, guardState,
+                    execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
+                tier4Hits.increment();
+                return true;
+            }
+            tier4Deopts.increment();
+        }
+
+        // 2. Scan remaining zero-full-line shapes (kept at the front of the sorted CoW array)
+        int i = 0;
+        for (; i < n; i++) {
+            CompiledShape<S> cand = list[i];
+            if (!cand.zeroStringify()) {
+                break;
+            }
+            if (cand == pref) {
+                continue;
+            }
+            if (cand.invoker().tryExecute(
+                    source, permKey, rawMacroArgs, guardState,
+                    execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
+                scope.preferred = cand;
+                tier4Hits.increment();
+                return true;
+            }
+            tier4Deopts.increment();
+        }
+
+        // 3. Try preferred full-line shape, then any remaining full-line shapes
+        if (pref != null && !pref.zeroStringify()) {
+            if (pref.invoker().tryExecute(
+                    source, permKey, rawMacroArgs, guardState,
+                    execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
+                tier4Hits.increment();
+                return true;
+            }
+            tier4Deopts.increment();
+        }
+
+        for (; i < n; i++) {
+            CompiledShape<S> cand = list[i];
+            if (cand == pref) {
+                continue;
+            }
+            if (cand.invoker().tryExecute(
+                    source, permKey, rawMacroArgs, guardState,
+                    execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
+                scope.preferred = cand;
+                tier4Hits.increment();
+                return true;
+            }
+            tier4Deopts.increment();
+        }
+        return false;
+    }
+
+    /**
+     * Lock-free check whether {@code source}'s permission scope is still discovering shapes.
+     * Once {@code false}, callers should drop Tier-2 Packrat fallback (bimodal direct fallback)
+     * and call {@link #releaseFallbackState(Object)} to free any retained {@code MemoTable}.
+     */
+    public boolean needsDiscovery(S source) {
+        if (phase2Compiler == null || templateVarToCallerSlot == null || engine.unpacker() == null) {
+            return false;
+        }
+        Object permKey = permissionKeyOf(source);
+        Object cacheKey = permKey != null ? permKey : NULL_SCOPE_SENTINEL;
+        return checkNeedsDiscovery(cacheKey);
+    }
+
+    /** Releases retained Tier-2 Packrat {@code MemoTable} state for {@code source}'s scope (idempotent). */
+    public void releaseFallbackState(S source) {
+        Object permKey = permissionKeyOf(source);
+        Object cacheKey = permKey != null ? permKey : NULL_SCOPE_SENTINEL;
+        ScopeState<S> s = scopes.get(cacheKey);
+        if (s != null) {
+            if (!s.fallbackReleased) {
+                s.fallbackReleased = true;
+                fallbackLine.releaseScope(source);
+            }
+        } else if (phase2Compiler == null || templateVarToCallerSlot == null || engine.unpacker() == null) {
+            fallbackLine.releaseScope(source);
+        }
+    }
+
+    /**
+     * Single-parse fallback (Tier 2/1/0 Packrat) that forwards the active pass's derivation trace
+     * directly into Tier-4 shape promotion with ZERO duplicate parse!
+     */
+    public BrigadierIncrementalMacroEngine.LineEvalResult<S> evaluateAndLearnFallback(
+            S source,
+            Object[] rawMacroArgs,
+            Map<String, Object> macroArgMap
+    ) {
+        boolean canLearn = phase2Compiler != null
+                && templateVarToCallerSlot != null
+                && rawMacroArgs != null
+                && engine.unpacker() != null;
+        if (!canLearn) {
+            return fallbackLine.instantiate(source, macroArgMap);
+        }
+
+        Object permKey = permissionKeyOf(source);
+        Object cacheKey = permKey != null ? permKey : NULL_SCOPE_SENTINEL;
+        boolean shouldDiscover = checkNeedsDiscovery(cacheKey);
+        if (!shouldDiscover) {
+            return fallbackLine.instantiate(source, macroArgMap);
+        }
+
+        boolean[] traceDelivered = new boolean[1];
+        BrigadierIncrementalMacroEngine.LineEvalResult<S> res = fallbackLine.instantiateWithOptionalTrace(
+                source,
+                macroArgMap,
+                true,
+                (trace, memo, exp, parsed) -> {
+                    traceDelivered[0] = true;
+                    observeTracedPass(source, cacheKey, trace, memo, exp, parsed);
+                }
+        );
+
+        // If the line hit EXACT_CACHE_HIT with identical arguments during warmup, count that
+        // observation cleanly (only tracing once at promotion time if needed).
+        if (res.succeeded() && !traceDelivered[0] && res.tier() == ExecutionTier.EXACT_CACHE_HIT) {
+            observeExactRepeatForPromotion(source, permKey, cacheKey, rawMacroArgs, res.expandedText());
+        }
+        return res;
+    }
+
+    private boolean checkNeedsDiscovery(Object cacheKey) {
+        ScopeState<S> s = scopes.get(cacheKey);
+        return s == null || s.needsDiscovery(engine.config().maxShapesPerLine());
+    }
+
+    private ScopeState<S> getOrCreateScopeLocked(Object cacheKey) {
+        ScopeState<S> scope = lruOrder.get(cacheKey);
+        if (scope != null) {
+            return scope;
+        }
+        PackratEngineConfig cfg = engine.config();
+        int initialBudget = Math.max(32, cfg.maxShapesPerLine() * (cfg.promotionThreshold() + 2));
+        scope = new ScopeState<>(cacheKey, initialBudget);
+        lruOrder.put(cacheKey, scope);
+        scopes.put(cacheKey, scope);
+        if (lruOrder.size() > cfg.maxScopesPerLine()) {
+            Object eldestKey = lruOrder.keySet().iterator().next();
+            lruOrder.remove(eldestKey);
+            scopes.remove(eldestKey);
+            ScopeState<S> curFast = this.fastScope;
+            if (curFast != null && curFast.cacheKey.equals(eldestKey)) {
+                this.fastScope = null;
+            }
+        }
+        return scope;
+    }
+
+    private void observeTracedPass(
+            S source,
+            Object cacheKey,
+            DerivationNode trace,
+            MemoTable memo,
+            TemplateEditBuilder.ExpansionResult exp,
+            ParsedChainResult<S> parsed
+    ) {
+        if (trace == null || parsed == null) {
+            return;
+        }
+        synchronized (writeLock) {
+            PackratEngineConfig cfg = engine.config();
+            ScopeState<S> scope = getOrCreateScopeLocked(cacheKey);
+            if (!scope.needsDiscovery(cfg.maxShapesPerLine())) {
+                return;
+            }
+            if (scope.shapes.length == 0
+                    && !scope.declinedShapes.isEmpty()
+                    && scope.declinedAttempts >= cfg.maxShapesPerLine()) {
+                scope.discoveryBudget = 0;
+                if (!scope.fallbackReleased) {
+                    scope.fallbackReleased = true;
+                    fallbackLine.releaseScope(source);
+                }
+                return;
+            }
+            scope.discoveryBudget--;
+
+            long fp = computeTier4ShapeFingerprint(trace, memo, exp, parsed);
+            scope.lastObservedFp = fp;
+            scope.hasLastObservedFp = true;
+            scope.lastObservedText = exp.expandedText();
+
+            if (scope.declinedShapes.containsKey(fp)) {
+                scope.declinedAttempts++;
+                return;
+            }
+            for (CompiledShape<S> existing : scope.shapes) {
+                if (existing.fingerprint() == fp) {
+                    return;
+                }
+            }
+
+            int count = scope.shapeObservations.getOrDefault(fp, 0) + 1;
+            if (count < cfg.promotionThreshold()) {
+                if (scope.shapeObservations.size() < cfg.maxShapesPerLine() * 4) {
+                    scope.shapeObservations.put(fp, count);
+                }
+                return;
+            }
+            scope.shapeObservations.remove(fp);
+
+            compileAndPublishShapeLocked(source, scope, fp, trace, memo, exp);
+            if (!scope.needsDiscovery(cfg.maxShapesPerLine()) && !scope.fallbackReleased) {
+                scope.fallbackReleased = true;
+                fallbackLine.releaseScope(source);
+            }
+        }
+    }
+
+    private void observeExactRepeatForPromotion(
+            S source,
+            Object permKey,
+            Object cacheKey,
+            Object[] rawMacroArgs,
+            String expandedText
+    ) {
+        synchronized (writeLock) {
+            PackratEngineConfig cfg = engine.config();
+            ScopeState<S> scope = scopes.get(cacheKey);
+            if (scope == null || !scope.needsDiscovery(cfg.maxShapesPerLine()) || !scope.hasLastObservedFp) {
+                return;
+            }
+            if (!Objects.equals(expandedText, scope.lastObservedText)) {
+                return;
+            }
+            long fp = scope.lastObservedFp;
+            if (scope.declinedShapes.containsKey(fp)) {
+                scope.declinedAttempts++;
+                return;
+            }
+            for (CompiledShape<S> existing : scope.shapes) {
+                if (existing.fingerprint() == fp) {
+                    return;
+                }
+            }
+            int count = scope.shapeObservations.getOrDefault(fp, 0) + 1;
+            if (count < cfg.promotionThreshold()) {
+                scope.shapeObservations.put(fp, count);
+                return;
+            }
+            scope.shapeObservations.remove(fp);
+            scope.discoveryBudget--;
+
+            // Perform a single trace ONLY at the moment an exact-repeated hot shape hits threshold!
+            McArgUnpacker unpacker = engine.unpacker();
+            TemplateEditBuilder editBuilder = new TemplateEditBuilder(template);
+            TemplateEditBuilder.ExpansionResult exp = FusedMacroRuntimeHelper.expandTemplate(
+                    editBuilder, rawMacroArgs, templateVarToCallerSlot, unpacker);
+            if (exp == null || !exp.expandedText().equals(expandedText)) {
+                return;
+            }
+            Grammar<CommandTrackedInput<S>, ParsedChainResult<S>> grammar = engine.projectedGrammar().grammar();
+            CommandTrackedInput<S> input = new CommandTrackedInput<>(
+                    exp.expandedText(), source, permKey, engine.maxRedirectDepth());
+            MemoTable memo = new MemoTable(input.rawLength(), 0, 128);
+            IncrementalParseState<CommandTrackedInput<S>> traceState =
+                    new IncrementalParseState<>(input, memo, 0, 0, true);
+            ParsedChainResult<S> parsed = grammar.parse(traceState);
+            DerivationNode trace = traceState.trace();
+            if (parsed == null || trace == null) {
+                return;
+            }
+            compileAndPublishShapeLocked(source, scope, fp, trace, memo, exp);
+            if (!scope.needsDiscovery(cfg.maxShapesPerLine()) && !scope.fallbackReleased) {
+                scope.fallbackReleased = true;
+                fallbackLine.releaseScope(source);
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void compileAndPublishShapeLocked(
+            S source,
+            ScopeState<S> scope,
+            long fp,
+            DerivationNode trace,
+            MemoTable memo,
+            TemplateEditBuilder.ExpansionResult exp
+    ) {
+        PackratEngineConfig cfg = engine.config();
+        McArgUnpacker unpacker = engine.unpacker();
+        Grammar<CommandTrackedInput<S>, ParsedChainResult<S>> grammar = engine.projectedGrammar().grammar();
+
+        SpineIr.SpinePlan spinePlan = SpineIrBuilder.build(grammar, trace, memo, exp, cfg.maxSpineNodes());
+        if (spinePlan == null) {
+            scope.declinedShapes.put(fp, Boolean.TRUE);
+            scope.declinedAttempts++;
+            return;
+        }
+
+        SpineStageExtractor.ExtractedSpine<S> extracted =
+                SpineStageExtractor.extract(spinePlan, template, exp, unpacker, source);
+        if (extracted == null) {
+            scope.declinedShapes.put(fp, Boolean.TRUE);
+            scope.declinedAttempts++;
+            return;
+        }
+
+        ResourceId synthId = new ResourceId("mcfjit_tier4", "shape_" + SYNTHETIC_FN_SEQ.getAndIncrement());
+        BrigadierToIrLifter.LiftedSpineIr lifted =
+                new BrigadierToIrLifter().liftExtractedSpine(synthId, extracted, 1, unpacker, liftOptions);
+        if (lifted == null || !lifted.hasAnyLiftedOp()) {
+            scope.declinedShapes.put(fp, Boolean.TRUE);
+            scope.declinedAttempts++;
+            return;
+        }
+
+        if (!engine.tryReserveGlobalCompiledSpineSlot()) {
+            scope.declinedShapes.put(fp, Boolean.TRUE);
+            scope.declinedAttempts++;
+            return;
+        }
+
+        SpineGuardSpec.LineGuardPlan optimizedPlan = lifted.optimizeGuardPlan(extracted.guardPlan());
+        FusedMacroGuardCompiler.LineSpec lineSpec = new FusedMacroGuardCompiler.LineSpec(
+                template, optimizedPlan, templateVarToCallerSlot);
+        FusedMacroInvoker<S> invoker = phase2Compiler.compileFused(
+                List.of(lineSpec), lifted.irFunction(), unpacker, engine.maxRedirectDepth(), true);
+        if (invoker == null) {
+            scope.declinedShapes.put(fp, Boolean.TRUE);
+            scope.declinedAttempts++;
+            return;
+        }
+        CompiledShape<S> compiled = new CompiledShape<>(
+                fp, invoker, optimizedPlan.supportsZeroStringifyFastPath(), lifted.fullyNative());
+
+        // Publish into sorted CoW array (zero-full-line shapes first, full-line shapes after)
+        CompiledShape<S>[] prev = scope.shapes;
+        CompiledShape<S>[] next = Arrays.copyOf(prev, prev.length + 1);
+        if (compiled.zeroStringify()) {
+            // Insert before first non-zeroStringify shape
+            int insertAt = prev.length;
+            for (int i = 0; i < prev.length; i++) {
+                if (!prev[i].zeroStringify()) {
+                    insertAt = i;
+                    break;
+                }
+            }
+            System.arraycopy(prev, insertAt, next, insertAt + 1, prev.length - insertAt);
+            next[insertAt] = compiled;
+        } else {
+            next[prev.length] = compiled;
+        }
+        scope.shapes = next;
+        scope.preferred = compiled;
+        this.fastScope = scope;
+    }
+
+    private static final long FNV_PRIME = 0x100000001b3L;
+
+    /**
+     * Computes a Tier-4 semantic shape fingerprint refining {@link CompiledSpine#analyzeTrace} with:
+     * <ul>
+     *   <li>Matched Brigadier {@link com.mojang.brigadier.tree.CommandNode} identities.</li>
+     *   <li>Coordinate/rotation relativity &amp; locality flags.</li>
+     * </ul>
+     */
+    public static <S> long computeTier4ShapeFingerprint(
+            DerivationNode trace,
+            MemoTable memo,
+            TemplateEditBuilder.ExpansionResult exp,
+            ParsedChainResult<S> parsed
+    ) {
+        long h = CompiledSpine.analyzeTrace(trace, memo, exp).fingerprint();
+        for (ParsedChainResult<S> cur = parsed; cur != null; cur = cur.tail()) {
+            h = mixFp(h, 0x1337);
+            for (RelativeParsedNode<S> rn : cur.head().nodes()) {
+                h = mixFp(h, System.identityHashCode(rn.node()));
+            }
+        }
+        return mixCoordRelativityFlags(trace, h);
+    }
+
+    private static long mixCoordRelativityFlags(DerivationNode node, long h) {
+        if (node == null || !node.succeeded()) {
+            return h;
+        }
+        Object val = node.value();
+        if (val instanceof CoordsPackratGrammar.SingleCoord sc) {
+            int bits = (sc.relative() ? 2 : 0) | (sc.local() ? 1 : 0);
+            h = mixFp(h, 0xC00D00 | bits);
+        }
+        List<DerivationNode> children = node.children();
+        for (int i = 0, n = children.size(); i < n; i++) {
+            h = mixCoordRelativityFlags(children.get(i), h);
+        }
+        return h;
+    }
+
+    private static long mixFp(long h, int v) {
+        h ^= (v & 0xffffffffL);
+        return h * FNV_PRIME;
+    }
+
+    private Object permissionKeyOf(S source) {
+        McArgUnpacker u = engine.unpacker();
+        return (u != null && source != null) ? u.permissionCacheKey(source) : null;
+    }
+
+    public BrigadierIncrementalMacroEngine.CompiledMacroLine<S> fallbackLine() { return fallbackLine; }
+    public StringTemplateParser.ParsedTemplate template() { return template; }
+
+    public Tier4Stats stats() {
+        int totalShapes = 0;
+        int zeroStrShapes = 0;
+        int scopeCount = 0;
+        for (ScopeState<S> s : scopes.values()) {
+            scopeCount++;
+            CompiledShape<S>[] arr = s.shapes;
+            totalShapes += arr.length;
+            for (CompiledShape<S> c : arr) {
+                if (c.zeroStringify()) zeroStrShapes++;
+            }
+        }
+        return new Tier4Stats(tier4Hits.sum(), tier4Deopts.sum(), totalShapes, zeroStrShapes, scopeCount);
+    }
+
+    public void clear() {
+        synchronized (writeLock) {
+            scopes.clear();
+            lruOrder.clear();
+            fastScope = null;
+        }
+        fallbackLine.clear();
+        tier4Hits.reset();
+        tier4Deopts.reset();
+    }
+}

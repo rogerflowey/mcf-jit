@@ -1,8 +1,14 @@
 package com.mcfjit.fabric12111;
 
-import com.mcfjit.frontend.VanillaCommandPayload;
-import com.mcfjit.frontend.template.TemplateCommandParser;
-import com.mcfjit.frontend.template.TemplateContextChain;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
+import com.mcfjit.frontend.packrat.PackratEngineConfig;
+import com.mcfjit.frontend.packrat.brigadier.CommandTrackedInput;
+import com.mcfjit.frontend.packrat.core.IncrementalParseState;
+import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
+import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor;
+import com.mcfjit.frontend.packrat.jit.SpineIrBuilder;
+import com.mcfjit.frontend.packrat.macro.TemplateEditBuilder;
+import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
@@ -220,14 +226,23 @@ class ParametricMacroFabricIntegrationTest {
         CommandSourceStack baseSrc = CommandDispatchRuntimeOps.materializeSource(
                 null, level, null, 0, 64, 0, 0f, 0f, 0, CommandResultCallback.EMPTY);
 
-        TemplateContextChain<CommandSourceStack> tc = new TemplateCommandParser()
-                .parse(dispatcher, "particle $(n) $(tag)", baseSrc, new Mc121ArgUnpacker())
-                .orElseThrow();
-        VanillaCommandPayload payload = VanillaCommandPayload.forTemplate(tc, "particle $(n) $(tag)");
-        Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(payload);
-        CommandDispatchRuntimeOps.LinkedTemplateAction lta =
-                assertInstanceOf(CommandDispatchRuntimeOps.LinkedTemplateAction.class, linked);
-        assertTrue(lta.isDirectLeafSafe, "Single-stage particle template must take direct-leaf zero-ContextChain fast path");
+        Mc121ArgUnpacker unpacker = new Mc121ArgUnpacker();
+        BrigadierIncrementalMacroEngine<CommandSourceStack> engine = BrigadierIncrementalMacroEngine.create(
+                dispatcher, McPackratArgumentBindings.createRegistry(), unpacker, PackratEngineConfig.DEFAULT);
+        var tpl = StringTemplateParser.parse("particle $(n) $(tag)");
+        var exp = TemplateEditBuilder.expandInitial(tpl, Map.of("n", "1", "tag", "init"));
+        assertNotNull(exp);
+        var input = new CommandTrackedInput<>(
+                exp.expandedText(), baseSrc, unpacker.permissionCacheKey(baseSrc), engine.maxRedirectDepth());
+        var pstate = new IncrementalParseState<>(input, true);
+        assertNotNull(engine.projectedGrammar().grammar().parse(pstate));
+        var plan = SpineIrBuilder.build(
+                engine.projectedGrammar().grammar(), pstate.trace(), pstate.memoTable(), exp);
+        assertNotNull(plan);
+        var extracted = SpineStageExtractor.extract(plan, tpl, exp, unpacker, baseSrc);
+        assertNotNull(extracted);
+        ParameterizedChainBlueprint<CommandSourceStack> bp = ParameterizedChainBlueprint.tryCreate(extracted.stages());
+        assertNotNull(bp);
 
         JitExecState state = new JitExecState();
         state.reset(1000, 1000, false);
@@ -235,18 +250,18 @@ class ParametricMacroFabricIntegrationTest {
         state.runtimeHost = mgr;
         state.matLevel = level;
 
-        List<String> fnParams = List.of("unused", "n", "tag");
+        List<String> fnParams = List.of("__hole_0", "__hole_1");
         long fastBefore = mgr.macroTemplateFastDispatches();
         for (int i = 0; i < 150; i++) {
             CommandDispatchRuntimeOps.invokeTemplateAction(
-                    state, level, linked, false, new Object[]{"skip", i, "lbl_" + i}, fnParams);
+                    state, level, bp, false, new Object[]{i, "lbl_" + i}, fnParams);
             assertTrue(state.lastSuccess);
             assertEquals(i, state.lastResult);
             assertEquals(i + ":lbl_" + i, lastSeen.get());
         }
         assertEquals(150, callCount.get());
         assertEquals(fastBefore + 150, mgr.macroTemplateFastDispatches(),
-                "All 150 unique direct-leaf macro calls must execute on Layer-3 fast path without any value cache");
+                "All 150 unique direct-leaf macro calls must execute on Packrat Blueprint fast path without any value cache");
         assertEquals(850, state.remainingQuota);
     }
 

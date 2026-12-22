@@ -88,6 +88,12 @@ public final class JitExecState {
     public int cachedCssAnchor;
     public Object cachedCssCustomName;
 
+    // Cached effective permission parse source & normalized permission key (invalidated on fnComp/baseSource change or reset/scrub)
+    public Object cachedPermBaseRef;
+    public Object cachedFnCompRef;
+    public Object cachedEffectivePermSource;
+    public Object cachedEffectivePermKey;
+
     public JitExecState() {
         reset(65536, 65536, false);
     }
@@ -125,6 +131,13 @@ public final class JitExecState {
         this.cachedCssCustomName = null;
     }
 
+    public void invalidatePermCache() {
+        this.cachedPermBaseRef = null;
+        this.cachedFnCompRef = null;
+        this.cachedEffectivePermSource = null;
+        this.cachedEffectivePermKey = null;
+    }
+
     public void reset(int maxQuota, int maxForks, boolean strictQuota) {
         this.remainingQuota = maxQuota;
         this.remainingForks = maxForks;
@@ -149,6 +162,7 @@ public final class JitExecState {
         this.matAnchor = AnchorKind.FEET.flagBit();
         invalidateBlockCache();
         invalidateCssCache();
+        invalidatePermCache();
     }
 
     /**
@@ -198,6 +212,7 @@ public final class JitExecState {
         this.cachedCssAnchor = 0;
         invalidateBlockCache();
         invalidateCssCache();
+        invalidatePermCache();
     }
 
     /**
@@ -236,6 +251,7 @@ public final class JitExecState {
             this.reusableFrameControl = null;
         }
         invalidateCssCache();
+        invalidatePermCache();
     }
 
     /**

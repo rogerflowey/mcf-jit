@@ -37,7 +37,7 @@ public final class FrontendOps {
     public static final OpDesc VANILLA_ACTION = OpRegistry.VANILLA_ACTION_CMD;
 
     /**
-     * Parametric macro command delegated to its {@code TemplateContextChain} (with single-call
+     * Parametric macro command delegated to its Packrat {@code CompiledBlueprint} (with single-call
      * Vanilla {@code StringTemplate} fallback on injection guard trip) + operand-derived {@link EffectSummary} (ADR-1 &amp; ADR-2):
      * aliases {@link OpRegistry#TEMPLATE_ACTION_CMD}.
      */

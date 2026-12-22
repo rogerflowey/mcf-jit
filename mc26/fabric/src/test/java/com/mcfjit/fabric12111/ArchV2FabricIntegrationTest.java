@@ -3,10 +3,16 @@ package com.mcfjit.fabric12111;
 import com.mcfjit.frontend.ArgSpanKind;
 import com.mcfjit.frontend.VanillaCommandPayload;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
+import com.mcfjit.frontend.packrat.PackratEngineConfig;
+import com.mcfjit.frontend.packrat.brigadier.CommandTrackedInput;
+import com.mcfjit.frontend.packrat.core.IncrementalParseState;
+import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
+import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor;
+import com.mcfjit.frontend.packrat.jit.SpineIrBuilder;
+import com.mcfjit.frontend.packrat.macro.TemplateEditBuilder;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
-import com.mcfjit.frontend.template.PolymorphicMacroCache;
-import com.mcfjit.frontend.template.TemplateCommandParser;
-import com.mcfjit.frontend.template.TemplateContextChain;
+import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.runtime.ExecOutcome;
@@ -84,7 +90,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * <ol>
  *   <li>{@link Mc26ArgUnpacker} + {@link Mc26FunctionLifter} + {@link BrigadierToIrLifter} zero-reparse
  *       lifting of real MC 26.x {@link PlainTextFunction#entries()} + unknown/modded fail-closed</li>
- *   <li>{@link TemplateCommandParser} + {@link PolymorphicMacroCache} parametric &amp; structural macro lifting</li>
+ *   <li>Packrat Tier-4 parametric &amp; structural macro lifting on real MC 26.x commands</li>
  *   <li>{@link CommandDispatchRuntimeOps#invokeVanillaAction} + {@link CommandDispatchRuntimeOps#invokeTemplateAction}
  *       on shared {@link ExecutionContext} with watermark draining, reusable zero-alloc callbacks,
  *       injection-guard single-call fallback, and {@code baseSource} permission/name/silent preservation</li>
@@ -440,11 +446,33 @@ class ArchV2FabricIntegrationTest {
     }
 
     // =========================================================================
-    // 2. TemplateCommandParser + PolymorphicMacroCache on Real MC 26.x Commands
+    // 2. Packrat Tier-4 Parametric & Structural Macros on Real MC 26.x Commands
     // =========================================================================
 
+    private static <S> SpineStageExtractor.ExtractedSpine<S> extractMc26Spine(
+            CommandDispatcher<S> dispatcher,
+            String template,
+            Map<String, String> sample,
+            S parseSrc,
+            Mc26ArgUnpacker unpacker
+    ) {
+        BrigadierIncrementalMacroEngine<S> engine = BrigadierIncrementalMacroEngine.create(
+                dispatcher, McPackratArgumentBindings.createRegistry(), unpacker, PackratEngineConfig.DEFAULT);
+        var tpl = StringTemplateParser.parse(template);
+        var exp = TemplateEditBuilder.expandInitial(tpl, sample);
+        assertNotNull(exp);
+        var input = new CommandTrackedInput<>(
+                exp.expandedText(), parseSrc, unpacker.permissionCacheKey(parseSrc), engine.maxRedirectDepth());
+        var pstate = new IncrementalParseState<>(input, true);
+        assertNotNull(engine.projectedGrammar().grammar().parse(pstate));
+        var plan = SpineIrBuilder.build(
+                engine.projectedGrammar().grammar(), pstate.trace(), pstate.memoTable(), exp);
+        assertNotNull(plan);
+        return SpineStageExtractor.extract(plan, tpl, exp, unpacker, parseSrc);
+    }
+
     @Test
-    void templateCommandParserAndPolymorphicMacroCacheLiftParametricAndStructuralMc26Macros() {
+    void packratTier4LiftsParametricModdedAndStructuralMc26Macros() {
         Mc26ArgUnpacker unpacker = Mc26ArgUnpacker.DEFAULT;
         CommandSourceStack src = makeBaseSource(null, null, CommandSource.NULL, LevelBasedPermissionSet.GAMEMASTER, true, "Test");
         Object parseSrc = makeParseSource(src);
@@ -452,50 +480,34 @@ class ArchV2FabricIntegrationTest {
         AtomicInteger observedCount = new AtomicInteger(0);
         CommandDispatcher<Object> dispatcher = buildMc26Dispatcher(null, observedVal, observedCount);
 
-        TemplateCommandParser parser = new TemplateCommandParser();
+        // 1. Parametric macro: `mymod_action $(amt)` -> extracts & lifts into TEMPLATE_ACTION_CMD with ParameterizedChainBlueprint!
+        var paramSpine = extractMc26Spine(dispatcher, "mymod_action $(amt)", Map.of("amt", "10"), parseSrc, unpacker);
+        assertNotNull(paramSpine, "Parametric modded command with standard int arg must extract cleanly");
 
-        // 1. Parametric macro: `mymod_action $(amt)` -> parses into TemplateContextChain with 1 dynamic arg
-        Optional<TemplateContextChain<Object>> paramOpt =
-                parser.parse(dispatcher, "mymod_action $(amt)", parseSrc, unpacker);
-        assertTrue(paramOpt.isPresent(), "Parametric modded command with standard int arg must parse into TemplateContextChain");
-        TemplateContextChain<Object> paramChain = paramOpt.get();
-        assertEquals(List.of("amt"), paramChain.referencedVariables());
-
-        // Lift into IrFunction via BrigadierToIrLifter -> fails closed to TEMPLATE_ACTION_CMD with VanillaCommandPayload
-        IrFunction macroIr = new BrigadierToIrLifter().liftFunction(
+        var lifted = new BrigadierToIrLifter().liftExtractedSpine(
                 ResourceId.parse("demo:param_macro"),
-                List.of(new BrigadierToIrLifter.FunctionEntry.TemplateCommand<>(paramChain, "mymod_action $(amt)", 1)),
+                paramSpine,
+                1,
                 unpacker,
                 new BrigadierToIrLifter.LiftOptions(Map.of(), null, JsonPredicateLowerer.DEFAULT));
+        assertNotNull(lifted);
+        IrFunction macroIr = lifted.irFunction();
         assertEquals(FunctionKind.STRUCTURED_MACRO, macroIr.kind());
         IrOp.Intrinsic tmplIntr = assertInstanceOf(IrOp.Intrinsic.class, macroIr.body().ops().get(0));
         assertSame(OpRegistry.TEMPLATE_ACTION_CMD, tmplIntr.desc());
-        VanillaCommandPayload tmplPayload = assertInstanceOf(VanillaCommandPayload.class,
-                ((Expr.Const) tmplIntr.args().get(0)).value());
-        assertTrue(tmplPayload.isTemplate());
-        assertSame(paramChain, tmplPayload.contextChainOrTemplate());
+        assertInstanceOf(ParameterizedChainBlueprint.class, ((Expr.Const) tmplIntr.args().get(0)).value());
 
-        // 2. Unknown modded ArgumentType in macro template MUST fail closed (Optional.empty())
-        Optional<TemplateContextChain<Object>> unknownOpt =
-                parser.parse(dispatcher, "mymod_unknown $(tok)", parseSrc, unpacker);
-        assertTrue(unknownOpt.isEmpty(), "Unknown modded ArgumentType in macro template MUST fail closed");
+        // 2. Unknown modded ArgumentType in macro template STILL extracts universally via OpaqueArgumentRule + PARSED_VALUE!
+        var unknownSpine = extractMc26Spine(dispatcher, "mymod_unknown $(tok)", Map.of("tok", "abc"), parseSrc, unpacker);
+        assertNotNull(unknownSpine, "Universal Packrat OpaqueArgumentRule must handle modded ArgumentType cleanly");
 
-        // 3. Structural macro: `scoreboard players $(op) #x obj $(val)` -> PolymorphicMacroCache discovers `op`!
-        Optional<PolymorphicMacroCache<Object>> polyOpt = PolymorphicMacroCache.createAuto(
-                dispatcher, "scoreboard players $(op) #x obj $(val)", parseSrc, unpacker);
-        assertTrue(polyOpt.isPresent(), "PolymorphicMacroCache must discover structural keyword variable $(op)");
-        PolymorphicMacroCache<Object> poly = polyOpt.get();
-        assertEquals(List.of("op"), poly.structuralVariables());
-
-        // Specialize & instantiate for op="set" and op="add"
-        ContextChain<Object> setChain = poly.instantiate(parseSrc, Map.of("op", "set", "val", 25), unpacker);
-        assertNotNull(setChain);
-        ContextChain<Object> addChain = poly.instantiate(parseSrc, Map.of("op", "add", "val", 17), unpacker);
-        assertNotNull(addChain);
-        assertEquals(2, poly.size());
-        // Cache hit on second "set" call!
-        assertNotNull(poly.instantiate(parseSrc, Map.of("op", "set", "val", 99), unpacker));
-        assertEquals(1L, poly.hits());
+        // 3. Structural macro: `scoreboard players $(op) #x obj $(val)` -> specializes BOTH `set` and `add`!
+        BrigadierIncrementalMacroEngine<Object> engine = BrigadierIncrementalMacroEngine.create(
+                dispatcher, McPackratArgumentBindings.createRegistry(), unpacker, PackratEngineConfig.DEFAULT);
+        var structLine = engine.compileLine("scoreboard players $(op) #x obj $(val)");
+        assertTrue(structLine.instantiate(parseSrc, Map.of("op", "set", "val", 25)).succeeded());
+        assertTrue(structLine.instantiate(parseSrc, Map.of("op", "add", "val", 17)).succeeded());
+        assertTrue(structLine.instantiate(parseSrc, Map.of("op", "set", "val", 99)).succeeded());
     }
 
     // =========================================================================
@@ -565,14 +577,13 @@ class ArchV2FabricIntegrationTest {
         assertSame(cbAfterFirst, state.reusableResultCallback, "ReusableStepCallback MUST be reused without reallocation");
         assertSame(ctrlAfterFirst, state.reusableFrameControl, "ReusableReturnControl MUST be reused without reallocation");
 
-        // 2. invokeTemplateAction fast path (binds macro arg directly via TemplateContextChain)
-        TemplateContextChain<CommandSourceStack> tmplChain = new TemplateCommandParser()
-                .parse(dispatcher, "mymod_action $(amt)", baseSource, Mc26ArgUnpacker.DEFAULT)
-                .orElseThrow();
-        VanillaCommandPayload tmplPayload = VanillaCommandPayload.forTemplate(tmplChain, "mymod_action $(amt)");
+        // 2. invokeTemplateAction fast path (binds macro arg directly via Packrat ParameterizedChainBlueprint)
+        var tmplSpine = extractMc26Spine(dispatcher, "mymod_action $(amt)", Map.of("amt", "1"), baseSource, Mc26ArgUnpacker.DEFAULT);
+        ParameterizedChainBlueprint<CommandSourceStack> tmplBp = ParameterizedChainBlueprint.tryCreate(tmplSpine.stages());
+        assertNotNull(tmplBp);
 
         CommandDispatchRuntimeOps.invokeTemplateAction(
-                state, null, tmplPayload, false, new Object[]{456}, List.of("amt"));
+                state, null, tmplBp, false, new Object[]{456}, List.of("amt"));
 
         assertTrue(state.lastSuccess);
         assertEquals(456, state.lastResult);
@@ -582,11 +593,11 @@ class ArchV2FabricIntegrationTest {
         assertSame(cbAfterFirst, state.reusableResultCallback, "ReusableStepCallback MUST be reused without reallocation");
         assertSame(ctrlAfterFirst, state.reusableFrameControl, "ReusableReturnControl MUST be reused without reallocation");
 
-        // 3. invokeTemplateAction injection-guard trip ("999 extra_token") -> instantiate returns null cleanly!
+        // 3. invokeTemplateAction raw fallback with injection token ("999 extra_token") without live server fails closed cleanly!
         state.lastSuccess = true;
         state.lastResult = 999;
         CommandDispatchRuntimeOps.invokeTemplateAction(
-                state, null, tmplPayload, false, new Object[]{"999 extra_token"}, List.of("amt"));
+                state, null, "mymod_action $(amt)", false, new Object[]{"999 extra_token"}, List.of("amt"));
         assertFalse(state.lastSuccess, "Injection-guard fallback without live server fails closed cleanly");
         assertEquals(0, state.lastResult);
         assertEquals(4, observedCount.get(), "Injection-guard trip must NOT execute template with corrupted token");
@@ -908,11 +919,10 @@ class ArchV2FabricIntegrationTest {
                             })));
             CommandSourceStack baseSrc = makeBaseSource(
                     null, null, CommandSource.NULL, LevelBasedPermissionSet.OWNER, true, "FastTest");
-            TemplateContextChain<CommandSourceStack> tplChain = new TemplateCommandParser()
-                    .parse(fastDisp, "mymod_fast $(amt)", baseSrc, Mc26ArgUnpacker.DEFAULT)
-                    .orElseThrow();
-            Object linkedTpl = CommandDispatchRuntimeOps.linkConstPoolEntry(
-                    VanillaCommandPayload.forTemplate(tplChain, "mymod_fast $(amt)"));
+            var fastSpine = extractMc26Spine(fastDisp, "mymod_fast $(amt)", Map.of("amt", "1"), baseSrc, Mc26ArgUnpacker.DEFAULT);
+            ParameterizedChainBlueprint<CommandSourceStack> fastBp = ParameterizedChainBlueprint.tryCreate(fastSpine.stages());
+            assertNotNull(fastBp);
+            Object linkedTpl = CommandDispatchRuntimeOps.linkConstPoolEntry(fastBp);
             ExecutionContext<CommandSourceStack> fastCtx = new ExecutionContext<>(100, 100, InactiveProfiler.INSTANCE);
             JitExecState fastState = new JitExecState();
             fastState.reset(100, 100, false);

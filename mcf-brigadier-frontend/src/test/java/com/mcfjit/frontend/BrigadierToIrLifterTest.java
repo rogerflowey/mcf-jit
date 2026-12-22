@@ -3,10 +3,12 @@ package com.mcfjit.frontend;
 import com.mcfjit.frontend.TestBrigadierFixture.FakeLootCondition;
 import com.mcfjit.frontend.TestBrigadierFixture.TestSource;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
-import com.mcfjit.frontend.lift.BrigadierToIrLifter.FunctionEntry;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter.LiftOptions;
-import com.mcfjit.frontend.template.TemplateCommandParser;
-import com.mcfjit.frontend.template.TemplateContextChain;
+import com.mcfjit.frontend.lift.BrigadierToIrLifter.MixedFunctionEntry;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
+import com.mcfjit.frontend.packrat.TestPackratArgumentBindings;
+import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
+import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor.ExtractedSpine;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
 import com.mcfjit.ir.analysis.EffectSummary;
 import com.mcfjit.ir.model.*;
@@ -24,20 +26,21 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * Unified lifter tests for {@link BrigadierToIrLifter} covering BOTH plain Vanilla {@link ContextChain}s
- * and macro {@link TemplateContextChain}s, hot command lifting, fail-closed preservation, and
+ * and Packrat {@link ExtractedSpine}s, hot command lifting, fail-closed preservation, and
  * operand-derived {@link EffectSummary}.
  */
 final class BrigadierToIrLifterTest {
 
     private TestBrigadierFixture fx;
-    private TemplateCommandParser templateParser;
+    private BrigadierIncrementalMacroEngine<TestSource> engine;
     private BrigadierToIrLifter lifter;
     private TestSource compileSource;
 
     @BeforeEach
     void setUp() {
         fx = new TestBrigadierFixture();
-        templateParser = new TemplateCommandParser();
+        engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
         lifter = new BrigadierToIrLifter();
         compileSource = new TestSource("compile", new ArrayList<>());
     }
@@ -144,24 +147,25 @@ final class BrigadierToIrLifterTest {
             assertFalse(containsIntrinsic(r, FrontendOps.VANILLA_ACTION), "Unexpected fallback for: " + cmd);
         }
 
-        // Macro hot commands lifted directly from TemplateContextChain!
-        Map<String, MacroParamSchema.MacroParamType> params = new LinkedHashMap<>();
-        TemplateContextChain<TestSource> macroSb = templateParser
-                .parse(fx.dispatcher, "scoreboard players add @s obj $(delta)", compileSource, fx.unpacker)
-                .orElseThrow();
-        Region rSb = lifter.liftTemplateCommand(macroSb, 1, fx.unpacker, LiftOptions.DEFAULT, params);
-        IrOp.WriteState ws = assertInstanceOf(IrOp.WriteState.class, rSb.ops().get(0));
-        assertEquals(MacroParamSchema.MacroParamType.INT, params.get("delta"));
+        // Macro hot commands lifted directly from Packrat ExtractedSpine!
+        ExtractedSpine<TestSource> macroSb = TestPackratArgumentBindings.extractSampleSpine(
+                engine, "scoreboard players add @s obj $(delta)", Map.of("delta", "3"), compileSource, 0);
+        BrigadierToIrLifter.LiftedSpineIr rSb = lifter.liftExtractedSpine(
+                ResourceId.of("test", "macro_sb"), macroSb, 1, fx.unpacker, LiftOptions.DEFAULT);
+        assertNotNull(rSb);
+        IrOp.WriteState ws = assertInstanceOf(IrOp.WriteState.class, rSb.irFunction().body().ops().get(0));
+        assertEquals(MacroParamSchema.MacroParamType.INT, rSb.irFunction().params().get(0).type());
         assertInstanceOf(Expr.Binary.class, ws.value());
 
-        TemplateContextChain<TestSource> macroTp = templateParser
-                .parse(fx.dispatcher, "teleport @s ~$(dx) ~ ~$(dz)", compileSource, fx.unpacker)
-                .orElseThrow();
-        Region rTp = lifter.liftTemplateCommand(macroTp, 2, fx.unpacker, LiftOptions.DEFAULT, params);
-        IrOp.Intrinsic tpIntr = assertInstanceOf(IrOp.Intrinsic.class, rTp.ops().get(0));
+        ExtractedSpine<TestSource> macroTp = TestPackratArgumentBindings.extractSampleSpine(
+                engine, "teleport @s ~$(dx) ~ ~$(dz)", Map.of("dx", "1.5", "dz", "-2.5"), compileSource, 0);
+        BrigadierToIrLifter.LiftedSpineIr rTp = lifter.liftExtractedSpine(
+                ResourceId.of("test", "macro_tp"), macroTp, 2, fx.unpacker, LiftOptions.DEFAULT);
+        assertNotNull(rTp);
+        IrOp.Intrinsic tpIntr = assertInstanceOf(IrOp.Intrinsic.class, rTp.irFunction().body().ops().get(0));
         assertEquals(OpRegistry.ENTITY_TELEPORT, tpIntr.desc());
-        assertEquals(MacroParamSchema.MacroParamType.DOUBLE, params.get("dx"));
-        assertEquals(MacroParamSchema.MacroParamType.DOUBLE, params.get("dz"));
+        assertEquals(MacroParamSchema.MacroParamType.DOUBLE, rTp.irFunction().params().get(0).type());
+        assertEquals(MacroParamSchema.MacroParamType.DOUBLE, rTp.irFunction().params().get(1).type());
     }
 
     // ---- 2. Fail-Closed Preservation & Operand-Derived EffectSummary ----
@@ -249,38 +253,51 @@ final class BrigadierToIrLifterTest {
         assertFalse(leafEff.scores().writesAnyScore());
         assertFalse(leafEff.entities().spawnsEntities());
 
-        // Dynamic macro selector in execute -> whole-chain TEMPLATE_ACTION preserving TemplateContextChain!
-        TemplateContextChain<TestSource> macroChain = templateParser
-                .parse(fx.dispatcher, "execute as @e[tag=$(t)] run say hello $(name)", compileSource, fx.unpacker)
-                .orElseThrow();
-        Region mr = lifter.liftTemplateCommand(macroChain, 2, fx.unpacker, LiftOptions.DEFAULT, new LinkedHashMap<>());
-        IrOp.Intrinsic tIntr = assertInstanceOf(IrOp.Intrinsic.class, mr.ops().get(0));
+        // Dynamic entity selector in execute -> whole-chain TEMPLATE_ACTION preserving ParameterizedChainBlueprint!
+        ExtractedSpine<TestSource> macroSpine = TestPackratArgumentBindings.extractSampleSpine(
+                engine, "execute as @e[tag=$(t)] run say hello $(name)",
+                Map.of("t", "boss", "name", "Alex"), compileSource, 0);
+        BrigadierToIrLifter.LiftedSpineIr mr = lifter.liftExtractedSpine(
+                ResourceId.of("test", "dyn_exec"), macroSpine, 2, fx.unpacker, LiftOptions.DEFAULT);
+        assertNotNull(mr);
+        IrOp.Intrinsic dynIntr = assertInstanceOf(IrOp.Intrinsic.class, mr.irFunction().body().ops().get(0));
+        assertEquals(FrontendOps.TEMPLATE_ACTION, dynIntr.desc());
+        assertInstanceOf(ParameterizedChainBlueprint.class, ((Expr.Const) dynIntr.args().get(0)).value());
+
+        // Multi-entity dynamic selector (limit=2) -> whole-chain TEMPLATE_ACTION preserving ParameterizedChainBlueprint!
+        ExtractedSpine<TestSource> limitedSpine = TestPackratArgumentBindings.extractSampleSpine(
+                engine, "execute as @e[tag=$(t),limit=2] run say hello $(name)",
+                Map.of("t", "boss", "name", "Alex"), compileSource, 0);
+        BrigadierToIrLifter.LiftedSpineIr lmr = lifter.liftExtractedSpine(
+                ResourceId.of("test", "dyn_exec_limit"), limitedSpine, 3, fx.unpacker, LiftOptions.DEFAULT);
+        assertNotNull(lmr);
+        IrOp.Intrinsic tIntr = assertInstanceOf(IrOp.Intrinsic.class, lmr.irFunction().body().ops().get(0));
         assertEquals(FrontendOps.TEMPLATE_ACTION, tIntr.desc());
-        VanillaCommandPayload payload = (VanillaCommandPayload) ((Expr.Const) tIntr.args().get(0)).value();
-        assertTrue(payload.isTemplate());
-        assertSame(macroChain, payload.contextChainOrTemplate());
+        assertInstanceOf(ParameterizedChainBlueprint.class, ((Expr.Const) tIntr.args().get(0)).value());
     }
 
     @Test
     void liftFunctionProducesStructuredMacroIrFunctionCompatibleWithEffectAnalyzer() throws CommandSyntaxException {
-        TemplateContextChain<TestSource> m1 = templateParser
-                .parse(fx.dispatcher, "scoreboard players add #cnt obj $(step)", compileSource, fx.unpacker)
-                .orElseThrow();
+        ExtractedSpine<TestSource> m1 = TestPackratArgumentBindings.extractSampleSpine(
+                engine, "scoreboard players add #cnt obj $(step)", Map.of("step", "2"), compileSource, 0);
         ContextChain<TestSource> p2 = fx.parsePlain("particle minecraft:flame ~ ~1 ~ 0 0 0 0 1");
 
-        IrFunction fn = lifter.liftFunction(
+        BrigadierToIrLifter.LiftedSpineIr lifted = lifter.liftMixedSpineFunction(
                 ResourceId.of("demo", "mixed"),
                 List.of(
-                        new FunctionEntry.TemplateCommand<>(m1, m1.rawTemplate(), 1),
-                        new FunctionEntry.PlainCommand<>(p2, null, "particle minecraft:flame ~ ~1 ~ 0 0 0 0 1", 2)
+                        new MixedFunctionEntry.DynamicSpine<>(m1, 1),
+                        new MixedFunctionEntry.Plain<>(p2, null, "particle minecraft:flame ~ ~1 ~ 0 0 0 0 1", 2)
                 ),
+                m1.guardPlan().holes(),
                 fx.unpacker,
                 LiftOptions.DEFAULT
         );
+        assertNotNull(lifted);
+        IrFunction fn = lifted.irFunction();
 
         assertEquals(FunctionKind.STRUCTURED_MACRO, fn.kind());
         assertEquals(1, fn.params().size());
-        assertEquals("step", fn.params().get(0).name());
+        assertEquals("__hole_0", fn.params().get(0).name());
         assertEquals(MacroParamSchema.MacroParamType.INT, fn.params().get(0).type());
 
         IrPack pack = IrPack.builder().addFunction(fn).build();
@@ -297,10 +314,10 @@ final class BrigadierToIrLifterTest {
         IrOp.Intrinsic tpPlainOp = assertInstanceOf(IrOp.Intrinsic.class, tpPlain.ops().get(0));
         assertEquals(OpRegistry.ENTITY_TELEPORT, tpPlainOp.desc());
 
-        TemplateContextChain<TestSource> tpMacroChain = templateParser
-                .parse(fx.dispatcher, "tp @s ~$(dx) ~ ~$(dz)", compileSource, fx.unpacker)
-                .orElseThrow();
-        Region tpMacro = lifter.liftTemplateCommand(tpMacroChain, 2, fx.unpacker, LiftOptions.DEFAULT, new LinkedHashMap<>());
+        ExtractedSpine<TestSource> tpMacroSpine = TestPackratArgumentBindings.extractSampleSpine(
+                engine, "tp @s ~$(dx) ~ ~$(dz)", Map.of("dx", "1", "dz", "2"), compileSource, 0);
+        Region tpMacro = lifter.liftExtractedSpine(
+                ResourceId.of("test", "tp_alias"), tpMacroSpine, 2, fx.unpacker, LiftOptions.DEFAULT).irFunction().body();
         IrOp.Intrinsic tpMacroOp = assertInstanceOf(IrOp.Intrinsic.class, tpMacro.ops().get(0));
         assertEquals(OpRegistry.ENTITY_TELEPORT, tpMacroOp.desc());
 

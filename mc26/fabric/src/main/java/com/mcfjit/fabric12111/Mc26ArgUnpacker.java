@@ -6,6 +6,7 @@ import com.mcfjit.fabric12111.mixin.AccessorScoreHolderSelectorResult;
 //? if >=26.4 {
 import com.mcfjit.fabric12111.mixin.AccessorBrigadierWrapperArgument;
 import com.mcfjit.fabric12111.mixin.AccessorValidationWrapper;
+import net.minecraft.commands.ParseContext;
 import net.minecraft.commands.arguments.BooleanArgument;
 import net.minecraft.commands.arguments.BrigadierWrapperArgument;
 import net.minecraft.commands.arguments.ContextFloatProviderArgument;
@@ -23,6 +24,11 @@ import net.minecraft.commands.arguments.PatternStringArgument;
 import net.minecraft.commands.arguments.SerializableArgument;
 import net.minecraft.commands.arguments.StringArgument;
 import net.minecraft.commands.arguments.ValidationWrapper;
+import net.minecraft.core.HolderGetter;
+import net.minecraft.util.context.ContextKeySet;
+import net.minecraft.world.flag.FeatureFlagSet;
+import net.minecraft.world.flag.FeatureFlags;
+import net.minecraft.world.level.storage.loot.Validatable;
 //? } else {
 //import net.minecraft.commands.arguments.ResourceKeyArgument;
 //import net.minecraft.commands.arguments.ResourceOrTagKeyArgument;
@@ -37,6 +43,7 @@ import net.minecraft.commands.arguments.TeamColorArgument;
 //? }
 import com.mcfjit.frontend.ArgSpanKind;
 import com.mcfjit.frontend.McArgUnpacker;
+import com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule;
 import com.mcfjit.ir.model.*;
 import com.mojang.brigadier.arguments.ArgumentType;
 import com.mojang.serialization.DynamicOps;
@@ -82,6 +89,7 @@ import net.minecraft.commands.arguments.blocks.BlockPredicateArgument;
 import net.minecraft.commands.arguments.blocks.BlockStateArgument;
 import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
 import net.minecraft.commands.arguments.coordinates.ColumnPosArgument;
+import net.minecraft.commands.arguments.coordinates.Coordinates;
 import net.minecraft.commands.arguments.coordinates.LocalCoordinates;
 import net.minecraft.commands.arguments.coordinates.RotationArgument;
 import net.minecraft.commands.arguments.coordinates.SwizzleArgument;
@@ -91,6 +99,7 @@ import net.minecraft.commands.arguments.coordinates.WorldCoordinate;
 import net.minecraft.commands.arguments.coordinates.WorldCoordinates;
 import net.minecraft.commands.arguments.item.FunctionArgument;
 import net.minecraft.commands.arguments.item.ItemArgument;
+import net.minecraft.commands.arguments.item.ItemInput;
 import net.minecraft.commands.arguments.item.ItemPredicateArgument;
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.arguments.selector.EntitySelectorParser;
@@ -98,6 +107,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.HolderSet;
+import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.*;
 import net.minecraft.network.chat.Component;
@@ -111,6 +121,7 @@ import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.server.permissions.PermissionSetSupplier;
 import net.minecraft.server.permissions.PermissionSetUnion;
 import net.minecraft.tags.TagKey;
+import net.minecraft.world.inventory.SlotRange;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
@@ -118,6 +129,7 @@ import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.scores.ScoreAccess;
+import net.minecraft.world.scores.criteria.ObjectiveCriteria;
 import org.jetbrains.annotations.Nullable;
 
 import java.lang.reflect.Field;
@@ -140,6 +152,37 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
             List.of(net.minecraft.world.scores.ScoreHolder.forNameOnly("*__mcfjit_wildcard__*"));
     private static final Vec3 PROBE_POS_A = new Vec3(1.0, 2.0, 3.0);
     private static final Vec3 PROBE_POS_B = new Vec3(4.0, 5.0, 6.0);
+
+    //? if >=26.4 {
+    /** Minimal {@link ParseContext} allowing selectors for {@link EntityArgument} parsing/probing. */
+    static final ParseContext ALLOW_SELECTORS_PARSE_CTX = new ParseContext() {
+        @Override
+        public boolean allowsSelectors() {
+            return true;
+        }
+
+        @Override
+        public PermissionSet permissions() {
+            return LevelBasedPermissionSet.GAMEMASTER;
+        }
+
+        @Override
+        public HolderGetter.Provider holderGetters() {
+            return null;
+        }
+
+        @Override
+        public FeatureFlagSet enabledFeatures() {
+            return FeatureFlags.VANILLA_SET;
+        }
+
+        @Override
+        public <T extends Validatable> ValidationWrapper<T> getOrCreateValidationWrapper(
+                Holder<T> holder, ContextKeySet keySet) {
+            return null;
+        }
+    };
+    //? }
 
     /**
      * Scoped fallback table mapping {@link EntitySelector} instances to their exact Brigadier
@@ -179,7 +222,7 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
 
     // ---- 1. ArgumentType Span Classification ----
 
-    private static Object unwrapArgumentType(ArgumentType<?> type) {
+    static Object unwrapArgumentType(ArgumentType<?> type) {
         //? if >=26.4 {
         if (type instanceof SerializableArgument.BrigadierWrapper<?> wrapper) {
             return wrapper.argument();
@@ -381,6 +424,46 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
         if (type == null) return false;
         Object unwrapped = unwrapArgumentType(type);
         return unwrapped instanceof ColumnPosArgument || unwrapped instanceof BlockPosArgument;
+    }
+
+    @Override
+    public boolean isSingleEntityArgumentType(ArgumentType<?> type) {
+        if (type == null) return false;
+        Object unwrapped = unwrapArgumentType(type);
+        if (!(unwrapped instanceof EntityArgument ea)) return false;
+        try {
+            //? if >=26.4 {
+            ea.parse(new com.mojang.brigadier.StringReader("@a"), ALLOW_SELECTORS_PARSE_CTX);
+            //? } else {
+            //ea.parse(new com.mojang.brigadier.StringReader("@a"));
+            //? }
+            return false;
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    @Override
+    public boolean isPlayersOnlyEntityArgumentType(ArgumentType<?> type) {
+        if (type == null) return false;
+        Object unwrapped = unwrapArgumentType(type);
+        if (unwrapped instanceof GameProfileArgument) return true;
+        if (!(unwrapped instanceof EntityArgument ea)) return false;
+        try {
+            //? if >=26.4 {
+            ea.parse(new com.mojang.brigadier.StringReader("@e[limit=1]"), ALLOW_SELECTORS_PARSE_CTX);
+            //? } else {
+            //ea.parse(new com.mojang.brigadier.StringReader("@e[limit=1]"));
+            //? }
+            return false;
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    @Override
+    public boolean isScoreHolderArgumentType(ArgumentType<?> type) {
+        return type != null && unwrapArgumentType(type) instanceof ScoreHolderArgument;
     }
 
     // ---- 2. Typed Argument Extractors ----
@@ -736,6 +819,11 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
     @Override
     public boolean isBlockPredicate(Object argValue) {
         return argValue instanceof BlockPredicateArgument.Result;
+    }
+
+    @Override
+    public boolean isBlockPredicateArgumentType(ArgumentType<?> type) {
+        return type != null && unwrapArgumentType(type) instanceof BlockPredicateArgument;
     }
 
     @Override
@@ -1117,10 +1205,52 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
 
     @Override
     public Object safeCachedArgValue(Object parsed) {
-        if (parsed instanceof Tag t) {
-            return t.copy();
+        if (parsed == null) return null;
+        if (parsed instanceof Tag t) return t.copy();
+        if (parsed instanceof NbtValue nv) return nv.deepCopy();
+        if (parsed instanceof EnumSet<?> es) return es.clone();
+        if (parsed == OpaqueArgumentRule.NULL_PARSED_VALUE
+                || parsed instanceof String
+                || parsed instanceof Number
+                || parsed instanceof Boolean
+                || parsed instanceof Enum<?>
+                || parsed instanceof UUID
+                || parsed instanceof Identifier
+                || parsed instanceof ResourceKey<?>
+                || parsed instanceof Holder<?>
+                || parsed instanceof TagKey<?>
+                || parsed instanceof ResourceId
+                || parsed instanceof ScoreRange
+                || parsed instanceof DoubleRange
+                || parsed instanceof SelectorPlan
+                || parsed instanceof CoordExpr
+                || parsed instanceof RotExpr
+                || parsed instanceof CompiledPath
+                || parsed instanceof EntitySelector
+                || parsed instanceof NbtPathArgument.NbtPath
+                || parsed instanceof MinMaxBounds<?>
+                || parsed instanceof Coordinates
+                || parsed instanceof FunctionArgument.Result
+                || parsed instanceof ScoreHolderArgument.Result
+                || parsed instanceof GameProfileArgument.Result
+                || parsed instanceof BlockInput
+                || parsed instanceof BlockPredicateArgument.Result
+                || parsed instanceof ItemInput
+                || parsed instanceof ItemPredicateArgument.Result
+                || parsed instanceof ResourceOrTagArgument.Result<?>
+                //? if <26.4 {
+                //|| parsed instanceof ResourceOrTagKeyArgument.Result<?>
+                //? }
+                || parsed instanceof ParticleOptions
+                || parsed instanceof SlotRange
+                || parsed instanceof ObjectiveCriteria
+                || parsed instanceof Component
+                || parsed instanceof OperationArgument.Operation
+                || parsed instanceof MessageArgument.Message) {
+            return parsed;
         }
-        return parsed;
+        // Fail closed for unknown/modded argument types so mutable objects are never shared by reference!
+        return null;
     }
 
     @Override
@@ -1164,6 +1294,11 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
             return Set.copyOf(members);
         }
         return perms;
+    }
+
+    @Override
+    public Object packNbtValue(NbtValue value) {
+        return value != null ? NbtRuntimeOps.irNbtToMcTag(value) : null;
     }
 
     // ---- Lightweight ProbeScore & Cached Reflection Handles for Non-Mixin Unit Tests ----

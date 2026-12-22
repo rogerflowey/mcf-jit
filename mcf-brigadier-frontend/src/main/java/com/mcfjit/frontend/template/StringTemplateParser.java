@@ -194,8 +194,8 @@ public final class StringTemplateParser {
         }
 
         /**
-         * Partial substitution for {@link PolymorphicMacroCache}: substitutes ONLY variables present
-         * in {@code partialValues}, preserving {@code $(other)} placeholders for all remaining variables.
+         * Partial substitution: substitutes ONLY variables present in {@code partialValues},
+         * preserving {@code $(other)} placeholders for all remaining variables.
          */
         public String substitutePartial(Map<String, String> partialValues) {
             Objects.requireNonNull(partialValues, "partialValues");

@@ -6,9 +6,11 @@ tasks.withType<JavaCompile>().configureEach {
 
 dependencies {
     api(project(":mcf-ir"))
+    implementation("org.ow2.asm:asm:9.7.1")
     compileOnly("com.mojang:brigadier:1.3.10")
     compileOnly("com.google.code.gson:gson:2.11.0")
 
     testImplementation("com.mojang:brigadier:1.3.10")
     testImplementation("com.google.code.gson:gson:2.11.0")
+    testImplementation("org.ow2.asm:asm-util:9.7.1")
 }

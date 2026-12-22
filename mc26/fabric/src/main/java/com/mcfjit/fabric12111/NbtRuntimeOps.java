@@ -2,6 +2,8 @@ package com.mcfjit.fabric12111;
 
 import com.mcfjit.fabric12111.mixin.AccessorCustomData;
 import com.mcfjit.fabric12111.mixin.InvokerDisplay;
+import com.mcfjit.frontend.McArgUnpacker;
+import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.turbo.TurboConfig;
@@ -85,6 +87,7 @@ public final class NbtRuntimeOps {
     static Object linkConstPoolEntry(ServerRuntimeCaches caches, Object entry) {
         if (entry instanceof NbtValueExpr.Literal lit) {
             Tag cached = resolveCachedLiteralTag(caches, lit.value());
+            if (cached == null) return entry;
             return new LinkedNbtLiteral(lit, cached, isImmutableTag(cached));
         }
         return entry;
@@ -2066,6 +2069,22 @@ public final class NbtRuntimeOps {
                 yield ct;
             }
             case NbtValue.NbtList l -> {
+                if (l.isByteArray()) {
+                    List<NbtValue> elems = l.elements();
+                    byte[] arr = new byte[elems.size()];
+                    for (int i = 0; i < elems.size(); i++) {
+                        arr[i] = (byte) elems.get(i).asLong();
+                    }
+                    yield new ByteArrayTag(arr);
+                }
+                if (l.isLongArray()) {
+                    List<NbtValue> elems = l.elements();
+                    long[] arr = new long[elems.size()];
+                    for (int i = 0; i < elems.size(); i++) {
+                        arr[i] = elems.get(i).asLong();
+                    }
+                    yield new LongArrayTag(arr);
+                }
                 ListTag lt = new ListTag();
                 for (NbtValue el : l.elements()) {
                     // M23: NEVER use ListTag.addAndUnwrap — it corrupts [{"": "hello"}] into ["hello"]!
@@ -2222,5 +2241,89 @@ public final class NbtRuntimeOps {
         if (v instanceof NumericTag nt) return nt.intValue() != 0;
         if (v instanceof NbtValue nv) return nv.asBoolean();
         return Boolean.parseBoolean(String.valueOf(v));
+    }
+
+    // =========================================================================
+    // READ-ONLY NBT MICRO-OPS & PUBLIC NbtPath PARSING (MC 26.x, ZERO REFLECTION)
+    // =========================================================================
+
+    static NbtPathArgument.NbtPath parsedPathToMcNbtPath(
+            NbtPathPackratGrammar.ParsedNbtPath parsed, String rawOriginal
+    ) {
+        if (parsed == null || parsed.segments().isEmpty()) {
+            return null;
+        }
+        String orig = rawOriginal != null ? rawOriginal : parsed.format();
+        try {
+            StringReader reader = new StringReader(orig);
+            NbtPathArgument.NbtPath result = NbtPathArgument.nbtPath().parse(reader);
+            return reader.canRead() ? null : result;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    public static Object getStorageRoot(ServerLevel level, Object storageIdObj) {
+        if (level == null || level.getServer() == null) return null;
+        Identifier id = resolveDynamicStorageMcId(level, null, storageIdObj);
+        return id == null ? null : level.getServer().getCommandStorage().get(id);
+    }
+
+    public static Object getEntityRoot(ServerLevel level, Entity target) {
+        if (target == null) return null;
+        return EntityNbtFilterBridge.saveUnfiltered(target);
+    }
+
+    public static Object nbtGetKey(Object parentTag, String key) {
+        if (!(parentTag instanceof CompoundTag cmp) || key == null) return null;
+        return cmp.get(key);
+    }
+
+    public static Object nbtGetIndex(Object parentTag, int index) {
+        if (!(parentTag instanceof Tag tag)) return null;
+        return readIndexedTag(tag, index);
+    }
+
+    public static int nbtTagToScaledInt(JitExecState state, Object tagOrNull, double scale, boolean hasScale) {
+        if (!(tagOrNull instanceof Tag found) || found instanceof EndTag) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return 0;
+        }
+        if (hasScale) {
+            if (!(found instanceof NumericTag nt)) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return 0;
+            }
+            int res = Mth.floor(nt.doubleValue() * scale);
+            state.lastSuccess = true;
+            state.lastResult = res;
+            return res;
+        }
+        int res = mcTagDataGetResult(found, 1.0);
+        state.lastSuccess = true;
+        state.lastResult = res;
+        return res;
+    }
+
+    public static boolean nbtTagExists(Object tagOrNull) {
+        return tagOrNull instanceof Tag t && !(t instanceof EndTag);
+    }
+
+    private static Identifier resolveDynamicStorageMcId(
+            ServerLevel level, JitExecState state, Object idObj
+    ) {
+        if (idObj == null) return null;
+        if (idObj instanceof Identifier mcId) return mcId;
+        ServerRuntimeCaches caches = state != null
+                ? ServerRuntimeCaches.forState(state, level)
+                : ServerRuntimeCaches.forLevel(level);
+        if (idObj instanceof ResourceId rid) return caches.toMcId(rid);
+        if (idObj instanceof McArgUnpacker.ResourceRef ref) {
+            return ref.isTag() ? null : caches.toMcId(ref.id());
+        }
+        if (idObj instanceof String s) return caches.parseMcIdCached(s);
+        return null;
     }
 }

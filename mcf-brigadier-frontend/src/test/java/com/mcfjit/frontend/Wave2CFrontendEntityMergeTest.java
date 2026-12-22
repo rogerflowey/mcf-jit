@@ -2,14 +2,14 @@ package com.mcfjit.frontend;
 
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter.LiftOptions;
-import com.mcfjit.frontend.template.TemplateCommandParser;
-import com.mcfjit.frontend.template.TemplateContextChain;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
+import com.mcfjit.frontend.packrat.TestPackratArgumentBindings;
+import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor.ExtractedSpine;
 import com.mcfjit.ir.model.*;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -79,15 +79,18 @@ final class Wave2CFrontendEntityMergeTest {
                 "OpRegistry.ENTITY_TELEPORT must declare needsMacroContext(true)");
 
         TestBrigadierFixture.TestSource src = new TestBrigadierFixture.TestSource("compile", new java.util.ArrayList<>());
-        TemplateContextChain<TestBrigadierFixture.TestSource> tpl = new TemplateCommandParser()
-                .parse(fx.dispatcher, "tp $(target) 10 70 20", src, fx.unpacker)
-                .orElseThrow();
-        Map<String, MacroParamSchema.MacroParamType> params = new LinkedHashMap<>();
-        Region reg = lifter.liftTemplateCommand(tpl, 1, fx.unpacker, LiftOptions.DEFAULT, params);
+        BrigadierIncrementalMacroEngine<TestBrigadierFixture.TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        ExtractedSpine<TestBrigadierFixture.TestSource> extracted = TestPackratArgumentBindings.extractSampleSpine(
+                engine, "tp $(target) 10 70 20", Map.of("target", "@s"), src, 0);
+        BrigadierToIrLifter.LiftedSpineIr lifted = lifter.liftExtractedSpine(
+                ResourceId.of("wave2c", "tp_macro"), extracted, 1, fx.unpacker, LiftOptions.DEFAULT);
+        assertNotNull(lifted);
+        Region reg = lifted.irFunction().body();
         assertEquals(1, reg.ops().size());
         IrOp.Intrinsic tp = assertInstanceOf(IrOp.Intrinsic.class, reg.ops().get(0));
         assertEquals(OpRegistry.ENTITY_TELEPORT, tp.desc());
         Expr.Const targetArg = assertInstanceOf(Expr.Const.class, tp.args().get(0));
-        assertEquals(new EntityRef.MacroEntity("target"), targetArg.value());
+        assertEquals(new EntityRef.MacroEntity("__hole_0"), targetArg.value());
     }
 }

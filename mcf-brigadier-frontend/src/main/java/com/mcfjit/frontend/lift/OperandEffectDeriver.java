@@ -2,8 +2,7 @@ package com.mcfjit.frontend.lift;
 
 import com.mcfjit.frontend.ArgSpanKind;
 import com.mcfjit.frontend.McArgUnpacker;
-import com.mcfjit.frontend.template.ArgBinder;
-import com.mcfjit.frontend.template.TemplateContextChain;
+import com.mcfjit.frontend.packrat.fusion.SpineStageView;
 import com.mcfjit.ir.analysis.EffectAnalyzer;
 import com.mcfjit.ir.analysis.EffectSummary;
 import com.mcfjit.ir.analysis.EntityEffect;
@@ -22,7 +21,6 @@ import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.ir.model.StateLoc;
 import com.mcfjit.ir.model.VisualAudioKind;
 import com.mojang.brigadier.context.CommandContext;
-import com.mojang.brigadier.context.ParsedArgument;
 import com.mojang.brigadier.context.ParsedCommandNode;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
 import com.mojang.brigadier.tree.LiteralCommandNode;
@@ -100,35 +98,57 @@ public final class OperandEffectDeriver {
     }
 
     /**
-     * Derives an operand-informed {@link EffectSummary} for a parametric {@link TemplateContextChain}.
+     * Derives an operand-informed {@link EffectSummary} for a stabilized Packrat
+     * {@link SpineStageView} suffix bridged via {@code ParameterizedChainBlueprint}.
+     * Multi-stage non-alias suffixes strictly fail closed to {@link EffectSummary#OPAQUE_BARRIER}.
      */
-    public static <S> DerivedEffect deriveForTemplate(
-            TemplateContextChain<S> chain,
+    public static <S> DerivedEffect deriveForSpineSuffix(
+            List<SpineStageView<S>> suffixStages,
+            String rawSuffixCommand,
             McArgUnpacker unpacker,
             boolean selfGuaranteedNonPlayer
     ) {
-        return deriveForTemplate(chain, chain != null ? chain.rawTemplate() : "", unpacker, selfGuaranteedNonPlayer);
+        if (suffixStages == null || suffixStages.isEmpty()) {
+            return new DerivedEffect(EffectSummary.OPAQUE_BARRIER, true);
+        }
+        if (suffixStages.size() == 2 && isSimpleSpineAliasRedirect(suffixStages.get(0))) {
+            OperandScan scan = scanSpineStage(suffixStages.get(1), unpacker);
+            scan.rootLiteral = ((LiteralCommandNode<S>) suffixStages.get(0).nodes().get(0).getNode()).getLiteral();
+            return classifyRootCommand(scan, rawSuffixCommand, true, selfGuaranteedNonPlayer);
+        }
+        if (suffixStages.size() > 1) {
+            return new DerivedEffect(EffectSummary.OPAQUE_BARRIER, true);
+        }
+        OperandScan scan = scanSpineStage(suffixStages.get(0), unpacker);
+        return classifyRootCommand(scan, rawSuffixCommand, true, selfGuaranteedNonPlayer);
     }
 
-    public static <S> DerivedEffect deriveForTemplate(
-            TemplateContextChain<S> chain,
-            String rawLeafCommand,
-            McArgUnpacker unpacker,
-            boolean selfGuaranteedNonPlayer
-    ) {
-        if (chain == null) {
-            return new DerivedEffect(EffectSummary.OPAQUE_BARRIER, true);
+    private static <S> boolean isSimpleSpineAliasRedirect(SpineStageView<S> st) {
+        return st.redirectModifier() == null
+                && !st.forks()
+                && st.nodes().size() == 1
+                && st.nodes().get(0).getNode() instanceof LiteralCommandNode<S>;
+    }
+
+    private static <S> OperandScan scanSpineStage(SpineStageView<S> stage, McArgUnpacker unpacker) {
+        OperandScan scan = new OperandScan();
+        List<ParsedCommandNode<S>> nodes = stage.nodes();
+        for (int i = 0; i < nodes.size(); i++) {
+            ParsedCommandNode<S> pn = nodes.get(i);
+            if (pn.getNode() instanceof LiteralCommandNode<S> lit) {
+                String name = lit.getLiteral();
+                if (i == 0) scan.rootLiteral = name;
+                scan.literals.add(name);
+            } else if (pn.getNode() instanceof ArgumentCommandNode<S, ?> argNode) {
+                String argName = argNode.getName();
+                if (stage.isStaticArg(argName)) {
+                    inspectStaticArg(stage.staticArgValue(argName), argNode, unpacker, scan);
+                } else {
+                    inspectDynamicSpineArg(stage, argName, argNode, unpacker, scan);
+                }
+            }
         }
-        if (chain.modifierStages().size() == 1 && isSimpleTemplateAliasRedirect(chain.modifierStages().get(0))) {
-            OperandScan scan = scanTemplateStage(chain.executableStage(), unpacker);
-            scan.rootLiteral = ((LiteralCommandNode<S>) chain.modifierStages().get(0).nodes().get(0).getNode()).getLiteral();
-            return classifyRootCommand(scan, rawLeafCommand, true, selfGuaranteedNonPlayer);
-        }
-        if (!chain.modifierStages().isEmpty()) {
-            return new DerivedEffect(EffectSummary.OPAQUE_BARRIER, true);
-        }
-        OperandScan scan = scanTemplateStage(chain.executableStage(), unpacker);
-        return classifyRootCommand(scan, rawLeafCommand, true, selfGuaranteedNonPlayer);
+        return scan;
     }
 
     private static <S> boolean isSimpleAliasRedirect(CommandContext<S> ctx) {
@@ -136,13 +156,6 @@ public final class OperandEffectDeriver {
                 && !ctx.isForked()
                 && ctx.getNodes().size() == 1
                 && ctx.getNodes().get(0).getNode() instanceof LiteralCommandNode<S>;
-    }
-
-    private static <S> boolean isSimpleTemplateAliasRedirect(TemplateContextChain.TemplateStage<S> st) {
-        return st.redirectModifier() == null
-                && !st.forks()
-                && st.nodes().size() == 1
-                && st.nodes().get(0).getNode() instanceof LiteralCommandNode<S>;
     }
 
     private static final class OperandScan {
@@ -169,31 +182,6 @@ public final class OperandEffectDeriver {
             } else if (pn.getNode() instanceof ArgumentCommandNode<S, ?> argNode) {
                 Object val = safeGetArg(ctx, argNode.getName());
                 inspectStaticArg(val, argNode, unpacker, scan);
-            }
-        }
-        return scan;
-    }
-
-    private static <S> OperandScan scanTemplateStage(
-            TemplateContextChain.TemplateStage<S> stage,
-            McArgUnpacker unpacker
-    ) {
-        OperandScan scan = new OperandScan();
-        List<ParsedCommandNode<S>> nodes = stage.nodes();
-        for (int i = 0; i < nodes.size(); i++) {
-            ParsedCommandNode<S> pn = nodes.get(i);
-            if (pn.getNode() instanceof LiteralCommandNode<S> lit) {
-                String name = lit.getLiteral();
-                if (i == 0) scan.rootLiteral = name;
-                scan.literals.add(name);
-            } else if (pn.getNode() instanceof ArgumentCommandNode<S, ?> argNode) {
-                ParsedArgument<S, ?> staticArg = stage.staticArg(argNode.getName());
-                if (staticArg != null) {
-                    inspectStaticArg(staticArg.getResult(), argNode, unpacker, scan);
-                } else {
-                    ArgBinder<S> binder = stage.dynamicBinder(argNode.getName());
-                    inspectDynamicArg(binder, argNode, unpacker, scan);
-                }
             }
         }
         return scan;
@@ -269,26 +257,34 @@ public final class OperandEffectDeriver {
         }
     }
 
-    private static <S> void inspectDynamicArg(
-            ArgBinder<S> binder,
+    private static <S> void inspectDynamicSpineArg(
+            SpineStageView<S> stage,
+            String argName,
             ArgumentCommandNode<S, ?> argNode,
             McArgUnpacker unpacker,
             OperandScan scan
     ) {
-        if (binder instanceof ArgBinder.Vec3CoordsBinder<?> vb) {
-            int ctxMask = StateLoc.CTX_DIM_MASK | StateLoc.CTX_POS_MASK;
-            if (vb.local()) {
-                ctxMask |= StateLoc.CTX_ROT_MASK | StateLoc.CTX_ANCHOR_MASK | StateLoc.CTX_EXECUTOR_MASK;
-            }
+        CoordExpr coord = stage.dynamicCoordExpr(argName);
+        if (coord != null) {
+            int ctxMask = StateLoc.CTX_DIM_MASK;
+            if (coord.readsPosition()) ctxMask |= StateLoc.CTX_POS_MASK;
+            if (coord.readsRotation()) ctxMask |= StateLoc.CTX_ROT_MASK | StateLoc.CTX_ANCHOR_MASK | StateLoc.CTX_EXECUTOR_MASK;
             scan.readEffect = scan.readEffect.merge(
                     new EffectSummary(ctxMask, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                             false, false, false, false));
             return;
         }
-        if (binder instanceof ArgBinder.Vec2OrRotBinder<?>) {
-            scan.readEffect = scan.readEffect.merge(
-                    new EffectSummary(StateLoc.CTX_POS_MASK | StateLoc.CTX_ROT_MASK | StateLoc.CTX_DIM_MASK, 0,
-                            ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE, false, false, false, false));
+        RotExpr rot = stage.dynamicRotExpr(argName);
+        if (rot != null) {
+            if (rot.readsRotation()) {
+                scan.readEffect = scan.readEffect.merge(
+                        new EffectSummary(StateLoc.CTX_ROT_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                                false, false, false, false));
+            }
+            return;
+        }
+        if (stage.dynamicNbtExpr(argName) != null) {
+            scan.hasDynamicNbt = true;
             return;
         }
         ArgSpanKind kind = unpacker != null ? unpacker.classifyArgumentType(argNode.getType()) : ArgSpanKind.UNKNOWN;
@@ -301,6 +297,10 @@ public final class OperandEffectDeriver {
             scan.readEffect = scan.readEffect.merge(
                     new EffectSummary(StateLoc.CTX_POS_MASK | StateLoc.CTX_ROT_MASK | StateLoc.CTX_ANCHOR_MASK
                             | StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_DIM_MASK, 0,
+                            ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE, false, false, false, false));
+        } else if (kind == ArgSpanKind.VEC2_OR_ROT) {
+            scan.readEffect = scan.readEffect.merge(
+                    new EffectSummary(StateLoc.CTX_POS_MASK | StateLoc.CTX_ROT_MASK | StateLoc.CTX_DIM_MASK, 0,
                             ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE, false, false, false, false));
         } else if (kind == ArgSpanKind.SCALAR_SINGLE_WORD) {
             scan.hasDynamicResource = true;
@@ -419,6 +419,18 @@ public final class OperandEffectDeriver {
                         false, false, false, false);
                 yield new DerivedEffect(eff.merge(scan.readEffect), false);
             }
+            case "tag" -> {
+                boolean isList = scan.literals.contains("list");
+                long tMask = combinedTypeMask(scan.selectors, scan.hasDynamicUnknownSelector);
+                boolean nonSelf = scan.hasDynamicUnknownSelector || anyNonSelf(scan.selectors);
+                EntityEffect ee = isList
+                        ? EntityEffect.readSelector(tMask, Set.of(), true, 0L, nonSelf)
+                        : EntityEffect.writeFieldsAndAllTags(tMask, 0L, nonSelf);
+                EffectSummary eff = new EffectSummary(
+                        StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                        false, false, false, false);
+                yield new DerivedEffect(eff.merge(scan.readEffect), false);
+            }
             case "team" -> {
                 EntityEffect ee = EntityEffect.writeFields(-1L, EntityFieldId.TEAM.bitMask(), true);
                 EffectSummary eff = new EffectSummary(
@@ -457,7 +469,8 @@ public final class OperandEffectDeriver {
                 boolean canKill = !isClear && (scan.hasDynamicResource || scan.resourceIds.isEmpty()
                         || scan.resourceIds.stream().anyMatch(id ->
                                 id.path().contains("instant_damage") || id.path().contains("instant_health")));
-                boolean nonPlayer = !scan.hasDynamicUnknownSelector && allSelectorsNonPlayer(scan.selectors, selfGuaranteedNonPlayer);
+                boolean nonPlayer = !scan.hasDynamicUnknownSelector
+                        && allSelectorsNonPlayer(scan.selectors, selfGuaranteedNonPlayer);
                 int ctxMask = scan.readEffect.ctxReadMask() | StateLoc.CTX_EXECUTOR_MASK;
                 if (canKill || !nonPlayer) {
                     yield new DerivedEffect(EffectSummary.callbackCapable(ctxMask), true);
@@ -492,7 +505,8 @@ public final class OperandEffectDeriver {
                                     true, true, true);
                     yield new DerivedEffect(eff.merge(scan.readEffect), false);
                 }
-                boolean nonPlayer = !scan.hasDynamicUnknownSelector && allSelectorsNonPlayer(scan.selectors, selfGuaranteedNonPlayer);
+                boolean nonPlayer = !scan.hasDynamicUnknownSelector
+                        && allSelectorsNonPlayer(scan.selectors, selfGuaranteedNonPlayer);
                 int ctxMask = scan.readEffect.ctxReadMask() | StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK;
                 if (!nonPlayer) {
                     yield new DerivedEffect(EffectSummary.callbackCapable(ctxMask), true);
@@ -511,7 +525,8 @@ public final class OperandEffectDeriver {
             }
             case "ride" -> {
                 boolean isMount = scan.literals.contains("mount");
-                boolean nonPlayer = !scan.hasDynamicUnknownSelector && allSelectorsNonPlayer(scan.selectors, selfGuaranteedNonPlayer);
+                boolean nonPlayer = !scan.hasDynamicUnknownSelector
+                        && allSelectorsNonPlayer(scan.selectors, selfGuaranteedNonPlayer);
                 int ctxMask = scan.readEffect.ctxReadMask() | StateLoc.CTX_EXECUTOR_MASK;
                 if (isMount && !nonPlayer) {
                     yield new DerivedEffect(EffectSummary.callbackCapable(ctxMask), true);
@@ -552,7 +567,10 @@ public final class OperandEffectDeriver {
         return mask == 0L ? -1L : mask;
     }
 
-    private static boolean allSelectorsNonPlayer(List<SelectorPlan> selectors, boolean selfGuaranteedNonPlayer) {
+    private static boolean allSelectorsNonPlayer(
+            List<SelectorPlan> selectors,
+            boolean selfGuaranteedNonPlayer
+    ) {
         if (selectors.isEmpty()) {
             return selfGuaranteedNonPlayer;
         }

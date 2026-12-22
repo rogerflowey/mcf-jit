@@ -273,9 +273,20 @@ public final class RuntimeBridgeContract {
         m.put("score.reset_all", BridgeDomain.SCORE);
         m.put("query.score_matches_check", BridgeDomain.SCORE);
         m.put("query.score_compare_check", BridgeDomain.SCORE);
+        m.put("score.resolve_objective", BridgeDomain.SCORE);
+        m.put("score.resolve_holder", BridgeDomain.SCORE);
+        m.put("score.get_dyn", BridgeDomain.SCORE);
+        m.put("score.mutate_dyn", BridgeDomain.SCORE);
+        m.put("score.op_dyn", BridgeDomain.SCORE);
+        m.put("query.score_matches_dyn", BridgeDomain.SCORE);
+        m.put("query.score_compare_dyn", BridgeDomain.SCORE);
+        m.put("range.make_int", BridgeDomain.SCORE);
+        m.put("range.make_double", BridgeDomain.SCORE);
+        m.put("id.compose", BridgeDomain.SCORE);
 
         // SELECTOR
         m.put("entity.resolve", BridgeDomain.SELECTOR);
+        m.put("entity.resolve_name", BridgeDomain.SELECTOR);
         m.put("query.entity_count", BridgeDomain.SELECTOR);
 
         // ENTITY
@@ -298,6 +309,7 @@ public final class RuntimeBridgeContract {
         m.put("entity.data_count", BridgeDomain.ENTITY);
         m.put("query.entity_level", BridgeDomain.ENTITY);
         m.put("query.anchor_eye_offset", BridgeDomain.ENTITY);
+        m.put("entity.tag_modify_dyn", BridgeDomain.ENTITY);
 
         // BLOCK
         m.put("query.block_matches", BridgeDomain.BLOCK);
@@ -314,8 +326,10 @@ public final class RuntimeBridgeContract {
         m.put("query.blocks_match", BridgeDomain.BLOCK);
         m.put("query.block_data_exists", BridgeDomain.BLOCK);
         m.put("query.resolve_level", BridgeDomain.BLOCK);
+        m.put("query.resolve_level_dyn", BridgeDomain.BLOCK);
         m.put("query.dim_coord_scale", BridgeDomain.BLOCK);
         m.put("query.level_matches_dim", BridgeDomain.BLOCK);
+        m.put("query.level_matches_dim_dyn", BridgeDomain.BLOCK);
         m.put("world.random", BridgeDomain.BLOCK);
         m.put("world.time_query", BridgeDomain.BLOCK);
 
@@ -328,9 +342,19 @@ public final class RuntimeBridgeContract {
         m.put("block.data_get", BridgeDomain.NBT);
         m.put("block.data_modify", BridgeDomain.NBT);
         m.put("block.data_remove", BridgeDomain.NBT);
+        m.put("nbt.storage_root", BridgeDomain.NBT);
+        m.put("nbt.entity_root", BridgeDomain.NBT);
+        m.put("nbt.get_key", BridgeDomain.NBT);
+        m.put("nbt.get_index", BridgeDomain.NBT);
+        m.put("nbt.tag_to_scaled_int", BridgeDomain.NBT);
+        m.put("nbt.tag_exists", BridgeDomain.NBT);
 
         // COMMAND
         m.put("query.call_function", BridgeDomain.COMMAND);
+        m.put("fn.resolve", BridgeDomain.COMMAND);
+        m.put("fn.invoke_resolved", BridgeDomain.COMMAND);
+        m.put("fn.invoke_resolved_with_data", BridgeDomain.COMMAND);
+        m.put("query.call_function_dyn", BridgeDomain.COMMAND);
         m.put("visual.particle", BridgeDomain.COMMAND);
         m.put("visual.playsound", BridgeDomain.COMMAND);
         m.put("visual.tellraw", BridgeDomain.COMMAND);
@@ -424,7 +448,7 @@ public final class RuntimeBridgeContract {
                 case STRING -> "Ljava/lang/String;";
                 case ENTITY -> abi.entityDesc();
                 case LEVEL -> abi.levelDesc();
-                case CONST_OBJ -> "Ljava/lang/Object;";
+                case CONST_OBJ, OBJECT -> "Ljava/lang/Object;";
             });
         }
         if (desc.needsMacroContext()) {

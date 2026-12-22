@@ -8,7 +8,7 @@ import com.mcfjit.fabric12111.mixin.AccessorWorldCoordinate;
 import com.mcfjit.fabric12111.mixin.AccessorWorldCoordinates;
 import com.mcfjit.frontend.ArgSpanKind;
 import com.mcfjit.frontend.McArgUnpacker;
-import com.mcfjit.frontend.template.TemplateContextChain;
+import com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule;
 import com.mcfjit.ir.model.AnchorKind;
 import com.mcfjit.ir.model.BlockMatcher;
 import com.mcfjit.ir.model.CompiledPath;
@@ -42,12 +42,14 @@ import net.minecraft.commands.arguments.blocks.BlockStateArgument;
 import net.minecraft.commands.arguments.coordinates.*;
 import net.minecraft.commands.arguments.item.FunctionArgument;
 import net.minecraft.commands.arguments.item.ItemArgument;
+import net.minecraft.commands.arguments.item.ItemInput;
 import net.minecraft.commands.arguments.item.ItemPredicateArgument;
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.arguments.selector.EntitySelectorParser;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
+import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.*;
 import net.minecraft.network.chat.Component;
@@ -60,6 +62,7 @@ import net.minecraft.server.permissions.PermissionSetSupplier;
 import net.minecraft.server.permissions.PermissionSetUnion;
 //? }
 import net.minecraft.tags.TagKey;
+import net.minecraft.world.inventory.SlotRange;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
@@ -67,6 +70,7 @@ import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.storage.loot.predicates.LootItemCondition;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.scores.ScoreAccess;
+import net.minecraft.world.scores.criteria.ObjectiveCriteria;
 import org.jetbrains.annotations.Nullable;
 
 import java.lang.reflect.Field;
@@ -168,31 +172,6 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
                 }
             }
             cur = cur.nextStage();
-        }
-    }
-
-    /** Populates {@code out} with {@code staticArgValue -> rawSlice} from every stage of a {@link TemplateContextChain}. */
-    public static <S> void indexTemplateChainSlices(TemplateContextChain<S> chain, IdentityHashMap<Object, String> out) {
-        String raw = chain.rawTemplate();
-        for (TemplateContextChain.TemplateStage<S> mod : chain.modifierStages()) {
-            indexTemplateStageSlices(mod, raw, out);
-        }
-        indexTemplateStageSlices(chain.executableStage(), raw, out);
-    }
-
-    private static <S> void indexTemplateStageSlices(
-            TemplateContextChain.TemplateStage<S> stage, String raw, IdentityHashMap<Object, String> out
-    ) {
-        for (ParsedCommandNode<S> pn : stage.nodes()) {
-            if (pn.getNode() instanceof ArgumentCommandNode<S, ?> argNode) {
-                ParsedArgument<S, ?> pa = stage.staticArg(argNode.getName());
-                if (pa != null && pa.getResult() != null) {
-                    String slice = sliceRange(raw, pn.getRange());
-                    if (slice != null) {
-                        out.put(pa.getResult(), slice);
-                    }
-                }
-            }
         }
     }
 
@@ -325,6 +304,34 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     @Override
     public boolean isIntCoordsArgumentType(ArgumentType<?> type) {
         return type instanceof ColumnPosArgument || type instanceof BlockPosArgument;
+    }
+
+    @Override
+    public boolean isSingleEntityArgumentType(ArgumentType<?> type) {
+        if (!(type instanceof EntityArgument ea)) return false;
+        try {
+            ea.parse(new com.mojang.brigadier.StringReader("@a"));
+            return false;
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    @Override
+    public boolean isPlayersOnlyEntityArgumentType(ArgumentType<?> type) {
+        if (type instanceof GameProfileArgument) return true;
+        if (!(type instanceof EntityArgument ea)) return false;
+        try {
+            ea.parse(new com.mojang.brigadier.StringReader("@e[limit=1]"));
+            return false;
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    @Override
+    public boolean isScoreHolderArgumentType(ArgumentType<?> type) {
+        return type instanceof ScoreHolderArgument;
     }
 
     // ---- 2. Typed Argument Extractors ----
@@ -760,6 +767,11 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         return argValue instanceof BlockPredicateArgument.Result;
     }
 
+    @Override
+    public boolean isBlockPredicateArgumentType(ArgumentType<?> type) {
+        return type instanceof BlockPredicateArgument;
+    }
+
     @Nullable
     static BlockMatcher unpackBlockInput(BlockInput bi, @Nullable Field fallbackTagField) {
         if (bi instanceof AccessorBlockInput acc) {
@@ -1120,10 +1132,50 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
 
     @Override
     public Object safeCachedArgValue(Object parsed) {
-        if (parsed instanceof Tag t) {
-            return t.copy();
+        if (parsed == null) return null;
+        if (parsed instanceof Tag t) return t.copy();
+        if (parsed instanceof NbtValue nv) return nv.deepCopy();
+        if (parsed instanceof EnumSet<?> es) return es.clone();
+        if (parsed == OpaqueArgumentRule.NULL_PARSED_VALUE
+                || parsed instanceof String
+                || parsed instanceof Number
+                || parsed instanceof Boolean
+                || parsed instanceof Enum<?>
+                || parsed instanceof UUID
+                || parsed instanceof net.minecraft.resources.Identifier
+                || parsed instanceof ResourceKey<?>
+                || parsed instanceof Holder<?>
+                || parsed instanceof TagKey<?>
+                || parsed instanceof ResourceId
+                || parsed instanceof ScoreRange
+                || parsed instanceof DoubleRange
+                || parsed instanceof SelectorPlan
+                || parsed instanceof CoordExpr
+                || parsed instanceof RotExpr
+                || parsed instanceof CompiledPath
+                || parsed instanceof EntitySelector
+                || parsed instanceof NbtPathArgument.NbtPath
+                || parsed instanceof MinMaxBounds<?>
+                || parsed instanceof Coordinates
+                || parsed instanceof FunctionArgument.Result
+                || parsed instanceof ScoreHolderArgument.Result
+                || parsed instanceof GameProfileArgument.Result
+                || parsed instanceof BlockInput
+                || parsed instanceof BlockPredicateArgument.Result
+                || parsed instanceof ItemInput
+                || parsed instanceof ItemPredicateArgument.Result
+                || parsed instanceof ResourceOrTagArgument.Result<?>
+                || parsed instanceof ResourceOrTagKeyArgument.Result<?>
+                || parsed instanceof ParticleOptions
+                || parsed instanceof SlotRange
+                || parsed instanceof ObjectiveCriteria
+                || parsed instanceof Component
+                || parsed instanceof OperationArgument.Operation
+                || parsed instanceof MessageArgument.Message) {
+            return parsed;
         }
-        return parsed;
+        // Fail closed for unknown/modded argument types so mutable objects are never shared by reference!
+        return null;
     }
 
     @Override
@@ -1175,6 +1227,11 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         //        | (css.hasPermission(4) ? 16 : 0);
         //return Integer.valueOf(mask);
         //? }
+    }
+
+    @Override
+    public Object packNbtValue(NbtValue value) {
+        return value != null ? NbtRuntimeOps.irNbtToMcTag(value) : null;
     }
 
     //? if >=1.21.11 {

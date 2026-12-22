@@ -77,6 +77,67 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     }
 
     /**
+     * Optional interceptor for JIT-to-JIT macro calls ({@code Callee.ParamMacro} / macro
+     * {@link MutableCallSite}s), allowing whole-function Tier-4 fused macro controllers to
+     * handle warmup and hot execution before Tier-1 compilation.
+     *
+     * @param <L> world/level type
+     * @param <E> entity type
+     */
+    @FunctionalInterface
+    public interface MacroCallInterceptor<L, E> {
+        /**
+         * Returns {@link ExecOutcome#EXECUTED_OK} if handled, {@link ExecOutcome#PRE_EXEC_FALLBACK}
+         * to delegate directly to Tier-0 Vanilla fallback, or {@code null} to proceed with Tier-1.
+         */
+        ExecOutcome tryInvokeMacro(
+                ResourceId fnId,
+                JitExecState state,
+                L level,
+                E executor,
+                double x, double y, double z,
+                float yaw, float pitch,
+                int ctxFlags,
+                Object[] macroArgs
+        );
+
+        /**
+         * Returns {@code true} when this interceptor provides generation-scoped handle caching via
+         * {@link #resolveMacroHandle(ResourceId)} and {@link #tryInvokeMacroWithHandle}.
+         */
+        default boolean supportsHandleCaching() {
+            return false;
+        }
+
+        /**
+         * Optional fast-path resolver returning an opaque generation-scoped handle (e.g. a
+         * {@code Tier4FusedMacroFunction}) cached directly on {@link FunctionSlot} to avoid
+         * per-call map lookups on hot static macro call sites.
+         */
+        default Object resolveMacroHandle(ResourceId fnId) {
+            return null;
+        }
+
+        /**
+         * Optional fast-path invocation accepting the opaque handle previously returned by
+         * {@link #resolveMacroHandle(ResourceId)}.
+         */
+        default ExecOutcome tryInvokeMacroWithHandle(
+                ResourceId fnId,
+                Object cachedHandle,
+                JitExecState state,
+                L level,
+                E executor,
+                double x, double y, double z,
+                float yaw, float pitch,
+                int ctxFlags,
+                Object[] macroArgs
+        ) {
+            return tryInvokeMacro(fnId, state, level, executor, x, y, z, yaw, pitch, ctxFlags, macroArgs);
+        }
+    }
+
+    /**
      * Immutable atomic snapshot of a compiled function's generation, hidden class, macro parameter
      * schema, and pre-adapted erased {@link MethodHandle} for zero-allocation {@code invokeExact} dispatch.
      */
@@ -116,6 +177,8 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     private static final Tier0FallbackInvoker<Object, Object> CLOSED_FALLBACK =
             (fnId, isMacro, state, level, executor, x, y, z, yaw, pitch, ctxFlags, macroArgs) -> {};
 
+    private static final Object NO_INTERCEPTOR_HANDLE = new Object();
+
     /**
      * Lean runtime function slot (ADR-7): holds ONLY the {@link MutableCallSite}, tier/counters,
      * and a single atomic {@link CompiledSlotState} snapshot — NEVER retaining
@@ -131,6 +194,8 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         volatile long compilingGeneration = -1L;
         volatile long activeCompileToken = 0L;
         volatile CompiledSlotState compiledState;
+        volatile Object macroInterceptorHandle;
+        volatile long macroInterceptorGen = -1L;
 
         FunctionSlot(ResourceId id, boolean isMacro, MethodType type) {
             this.id = id;
@@ -187,6 +252,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             float.class, float.class, int.class, Object[].class);
     private static final MethodHandle MH_PLAIN_TRAMPOLINE;
     private static final MethodHandle MH_MACRO_TRAMPOLINE;
+    private static final MethodHandle MH_MACRO_INTERCEPTED;
     private static final MethodHandle MH_TAG_DISPATCH;
     private static final MethodHandle MH_CHECK_MACRO_ARGS;
     private static final MethodHandle MH_ON_CALLEE_EX;
@@ -200,7 +266,12 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                             double.class, double.class, double.class,
                             float.class, float.class, int.class));
             MH_MACRO_TRAMPOLINE = l.findVirtual(TieredCallSiteRuntime.class, "macroTrampoline",
-                    MethodType.methodType(void.class, ResourceId.class,
+                    MethodType.methodType(void.class, FunctionSlot.class,
+                            JitExecState.class, Object.class, Object.class,
+                            double.class, double.class, double.class,
+                            float.class, float.class, int.class, Object[].class));
+            MH_MACRO_INTERCEPTED = l.findVirtual(TieredCallSiteRuntime.class, "interceptedMacroDispatch",
+                    MethodType.methodType(void.class, FunctionSlot.class, CompilationGeneration.class, MethodHandle.class,
                             JitExecState.class, Object.class, Object.class,
                             double.class, double.class, double.class,
                             float.class, float.class, int.class, Object[].class));
@@ -261,6 +332,21 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     private volatile boolean enabled = true;
     private volatile boolean closed = false;
     private volatile int asyncCompileOpThreshold;
+    private volatile MacroCallInterceptor<L, E> macroCallInterceptor;
+
+    /** Installs or clears the optional whole-function JIT-to-JIT macro call interceptor. */
+    public void setMacroCallInterceptor(MacroCallInterceptor<L, E> interceptor) {
+        this.macroCallInterceptor = interceptor;
+        clearMacroInterceptorHandles();
+    }
+
+    /** Clears cached opaque macro interceptor handles on all macro slots (e.g. after scoreboard cache clear). */
+    public void clearMacroInterceptorHandles() {
+        for (FunctionSlot slot : macroSlots.values()) {
+            slot.macroInterceptorHandle = null;
+            slot.macroInterceptorGen = -1L;
+        }
+    }
 
     // Package-private deterministic concurrency test hooks
     private volatile Runnable asyncCompileTestHook;
@@ -467,7 +553,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             slot.compiledState = new CompiledSlotState(
                     gen.generationId(), objectiveChangeSeq.get(), loaded, paramsSnapshot, erased, Set.of());
             slot.tier.set(Tier.TIER_1_COMPILED);
-            MethodHandle fallback = isMacro ? boundMacroTrampoline(fnId) : boundPlainTrampoline(fnId);
+            MethodHandle fallback = isMacro ? boundMacroTrampoline(slot) : boundPlainTrampoline(fnId);
             MethodHandle guardedEntry = MethodHandles.catchException(
                     adapted, Throwable.class,
                     MethodHandles.insertArguments(MH_ON_CALLEE_EX, 0, this, slot, gen.generationId()));
@@ -584,8 +670,13 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
 
     private MutableCallSite ephemeralSlotCallSite(ResourceId id, boolean isMacro) {
         MethodType mt = isMacro ? abi.macroMethodType() : abi.plainMethodType();
+        if (isMacro) {
+            FunctionSlot detached = new FunctionSlot(id, true, mt);
+            detached.callSite.setTarget(boundMacroTrampoline(detached));
+            return detached.callSite;
+        }
         MutableCallSite mcs = new MutableCallSite(mt);
-        mcs.setTarget(isMacro ? boundMacroTrampoline(id) : boundPlainTrampoline(id));
+        mcs.setTarget(boundPlainTrampoline(id));
         return mcs;
     }
 
@@ -599,7 +690,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         if (closed) {
             MethodType mt = isMacro ? abi.macroMethodType() : abi.plainMethodType();
             FunctionSlot detached = new FunctionSlot(id, isMacro, mt);
-            detached.callSite.setTarget(isMacro ? boundMacroTrampoline(id) : boundPlainTrampoline(id));
+            detached.callSite.setTarget(isMacro ? boundMacroTrampoline(detached) : boundPlainTrampoline(id));
             return detached;
         }
         Map<ResourceId, FunctionSlot> map = isMacro ? macroSlots : plainSlots;
@@ -609,14 +700,14 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             if (closed) {
                 MethodType mt = isMacro ? abi.macroMethodType() : abi.plainMethodType();
                 FunctionSlot detached = new FunctionSlot(id, isMacro, mt);
-                detached.callSite.setTarget(isMacro ? boundMacroTrampoline(id) : boundPlainTrampoline(id));
+                detached.callSite.setTarget(isMacro ? boundMacroTrampoline(detached) : boundPlainTrampoline(id));
                 return detached;
             }
             existing = map.get(id);
             if (existing != null) return existing;
             MethodType mt = isMacro ? abi.macroMethodType() : abi.plainMethodType();
             FunctionSlot slot = new FunctionSlot(id, isMacro, mt);
-            MethodHandle tramp = isMacro ? boundMacroTrampoline(id) : boundPlainTrampoline(id);
+            MethodHandle tramp = isMacro ? boundMacroTrampoline(slot) : boundPlainTrampoline(id);
             slot.callSite.setTarget(activeGeneration.switchPoint().guardWithTest(tramp, tramp));
             map.put(id, slot);
             return slot;
@@ -644,7 +735,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             if (existing != null) return existing;
             MethodType mt = isMacro ? abi.macroMethodType() : abi.plainMethodType();
             FunctionSlot slot = new FunctionSlot(id, isMacro, mt);
-            MethodHandle tramp = isMacro ? boundMacroTrampoline(id) : boundPlainTrampoline(id);
+            MethodHandle tramp = isMacro ? boundMacroTrampoline(slot) : boundPlainTrampoline(id);
             slot.callSite.setTarget(gen.switchPoint().guardWithTest(tramp, tramp));
             map.put(id, slot);
             return slot;
@@ -655,8 +746,8 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         return MH_PLAIN_TRAMPOLINE.bindTo(this).bindTo(id).asType(abi.plainMethodType());
     }
 
-    private MethodHandle boundMacroTrampoline(ResourceId id) {
-        return MH_MACRO_TRAMPOLINE.bindTo(this).bindTo(id).asType(abi.macroMethodType());
+    private MethodHandle boundMacroTrampoline(FunctionSlot slot) {
+        return MH_MACRO_TRAMPOLINE.bindTo(this).bindTo(slot).asType(abi.macroMethodType());
     }
 
     private MethodHandle boundTagHandle(ResourceId tagId) {
@@ -1572,16 +1663,26 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 }
 
                 MethodHandle fallback = artifact.isMacro()
-                        ? boundMacroTrampoline(slot.id)
+                        ? boundMacroTrampoline(slot)
                         : boundPlainTrampoline(slot.id);
                 MethodHandle guardedEntry = MethodHandles.catchException(
                         loaded.entryHandle(), Throwable.class,
                         MethodHandles.insertArguments(MH_ON_CALLEE_EX, 0, this, slot, gen.generationId()));
-                MethodHandle targetHandle = artifact.isMacro()
-                        ? MethodHandles.guardWithTest(
-                                MethodHandles.insertArguments(adaptedCheckMacroArgsBase, 0, gen.provider(), paramsSnapshot),
-                                guardedEntry, fallback)
-                        : guardedEntry;
+                MethodHandle targetHandle;
+                if (artifact.isMacro()) {
+                    MethodHandle tier1Target = MethodHandles.guardWithTest(
+                            MethodHandles.insertArguments(adaptedCheckMacroArgsBase, 0, gen.provider(), paramsSnapshot),
+                            guardedEntry, fallback);
+                    if (this.macroCallInterceptor != null) {
+                        targetHandle = MethodHandles.insertArguments(
+                                        MH_MACRO_INTERCEPTED, 0, this, slot, gen, tier1Target.asType(ERASED_MACRO_MT))
+                                .asType(abi.macroMethodType());
+                    } else {
+                        targetHandle = tier1Target;
+                    }
+                } else {
+                    targetHandle = guardedEntry;
+                }
                 MethodHandle guarded = gen.switchPoint().guardWithTest(targetHandle, fallback);
 
                 slot.compiledState = newState;
@@ -1655,7 +1756,9 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             slot.failedGeneration = expectedGenId;
             slot.tier.set(Tier.FAILED_FALLBACK);
             slot.compiledState = null;
-            MethodHandle tramp = slot.isMacro ? boundMacroTrampoline(slot.id) : boundPlainTrampoline(slot.id);
+            slot.macroInterceptorHandle = null;
+            slot.macroInterceptorGen = -1L;
+            MethodHandle tramp = slot.isMacro ? boundMacroTrampoline(slot) : boundPlainTrampoline(slot.id);
             SwitchPoint sp = activeGeneration.switchPoint();
             slot.callSite.setTarget(sp.guardWithTest(tramp, tramp));
             MutableCallSite.syncAll(new MutableCallSite[]{slot.callSite});
@@ -1756,6 +1859,8 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 }
             }
             for (FunctionSlot slot : macroSlots.values()) {
+                slot.macroInterceptorHandle = null;
+                slot.macroInterceptorGen = -1L;
                 CompiledSlotState cs = slot.compiledState;
                 if (cs != null && cs.assumedDummyObjectives().contains(objectiveName)) {
                     slot.activeCompileToken = compileTokenSeq.incrementAndGet();
@@ -1764,7 +1869,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                     slot.compilingGeneration = -1L;
                     slot.tier.set(Tier.TIER_0_FALLBACK);
                     slot.invocations.set(0);
-                    MethodHandle tramp = boundMacroTrampoline(slot.id);
+                    MethodHandle tramp = boundMacroTrampoline(slot);
                     slot.callSite.setTarget(sp.guardWithTest(tramp, tramp));
                     if (toSync == null) toSync = new ArrayList<>();
                     toSync.add(slot.callSite);
@@ -1882,11 +1987,13 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             }
             slot.activeCompileToken = compileTokenSeq.incrementAndGet();
             slot.compiledState = null;
+            slot.macroInterceptorHandle = null;
+            slot.macroInterceptorGen = -1L;
             slot.failedGeneration = -1L;
             slot.compilingGeneration = -1L;
             slot.tier.set(Tier.TIER_0_FALLBACK);
             slot.invocations.set(0);
-            MethodHandle tramp = boundMacroTrampoline(slot.id);
+            MethodHandle tramp = boundMacroTrampoline(slot);
             if (pruneMissing && !provider.functionExists(slot.id)) {
                 slot.callSite.setTarget(tramp);
                 macroIt.remove();
@@ -2031,8 +2138,10 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             for (FunctionSlot slot : macroSlots.values()) {
                 slot.activeCompileToken = compileTokenSeq.incrementAndGet();
                 slot.compiledState = null;
+                slot.macroInterceptorHandle = null;
+                slot.macroInterceptorGen = -1L;
                 slot.tier.set(Tier.TIER_0_FALLBACK);
-                slot.callSite.setTarget(boundMacroTrampoline(slot.id));
+                slot.callSite.setTarget(boundMacroTrampoline(slot));
                 toSync.add(slot.callSite);
             }
             for (var entry : tagCallSites.entrySet()) {
@@ -2146,7 +2255,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
 
     @SuppressWarnings("unchecked")
     private void macroTrampoline(
-            ResourceId fnId,
+            FunctionSlot slot,
             JitExecState state,
             Object levelObj,
             Object execObj,
@@ -2155,6 +2264,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             int ctxFlags,
             Object[] macroArgs
     ) throws Throwable {
+        ResourceId fnId = slot.id;
         for (int attempt = 0; attempt < 8; attempt++) {
             CompilationGeneration<L, E> gen = this.activeGeneration;
             if (!enabled || closed) {
@@ -2168,13 +2278,51 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 }
                 continue;
             }
-            if (!gen.provider().functionExists(fnId)) {
+            MacroCallInterceptor<L, E> interceptor = this.macroCallInterceptor;
+            if (interceptor != null && macroArgs != null) {
+                ExecOutcome intercepted;
+                if (interceptor.supportsHandleCaching()) {
+                    long genId = gen.generationId();
+                    Object handle = slot.macroInterceptorHandle;
+                    if (handle == null || slot.macroInterceptorGen != genId) {
+                        if (!gen.provider().functionExists(fnId)) {
+                            gen.fallbackInvoker().invoke(fnId, true, state, (L) levelObj, (E) execObj,
+                                    x, y, z, yaw, pitch, ctxFlags, macroArgs);
+                            return;
+                        }
+                        Object resolved = interceptor.resolveMacroHandle(fnId);
+                        handle = (resolved != null) ? resolved : NO_INTERCEPTOR_HANDLE;
+                        slot.macroInterceptorHandle = handle;
+                        slot.macroInterceptorGen = genId;
+                    }
+                    intercepted = (handle != NO_INTERCEPTOR_HANDLE)
+                            ? interceptor.tryInvokeMacroWithHandle(
+                                    fnId, handle, state, (L) levelObj, (E) execObj, x, y, z, yaw, pitch, ctxFlags, macroArgs)
+                            : null;
+                } else {
+                    if (!gen.provider().functionExists(fnId)) {
+                        gen.fallbackInvoker().invoke(fnId, true, state, (L) levelObj, (E) execObj,
+                                x, y, z, yaw, pitch, ctxFlags, macroArgs);
+                        return;
+                    }
+                    intercepted = interceptor.tryInvokeMacro(
+                            fnId, state, (L) levelObj, (E) execObj, x, y, z, yaw, pitch, ctxFlags, macroArgs);
+                }
+                if (intercepted == ExecOutcome.EXECUTED_OK) {
+                    return;
+                }
+                if (intercepted == ExecOutcome.PRE_EXEC_FALLBACK) {
+                    gen.fallbackInvoker().invoke(fnId, true, state, (L) levelObj, (E) execObj,
+                            x, y, z, yaw, pitch, ctxFlags, macroArgs);
+                    return;
+                }
+            } else if (!gen.provider().functionExists(fnId)) {
                 gen.fallbackInvoker().invoke(fnId, true, state, (L) levelObj, (E) execObj,
                         x, y, z, yaw, pitch, ctxFlags, macroArgs);
                 return;
             }
-            FunctionSlot slot = getOrCreateSlotForGeneration(fnId, true, gen);
-            if (slot == null) {
+            FunctionSlot activeSlot = getOrCreateSlotForGeneration(fnId, true, gen);
+            if (activeSlot == null) {
                 continue;
             }
             CompiledSlotState fastState = null;
@@ -2184,9 +2332,9 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                         || gen.switchPoint().hasBeenInvalidated()) {
                     continue;
                 }
-                Tier cur = slot.tier.get();
+                Tier cur = activeSlot.tier.get();
                 if (cur == Tier.TIER_1_COMPILED || cur == Tier.TIER_2_SPECIALIZED) {
-                    CompiledSlotState cs = slot.compiledState;
+                    CompiledSlotState cs = activeSlot.compiledState;
                     if (cs != null && cs.generationId() == gen.generationId()
                             && !hasObjectiveChangedSince(cs.assumedDummyObjectives(), cs.objSnapStamp())) {
                         fastState = cs;
@@ -2201,21 +2349,21 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             if (fastState != null && macroArgs != null
                     && !hasObjectiveChangedSince(fastState.assumedDummyObjectives(), fastState.objSnapStamp())
                     && gen.provider().validateMacroArgs(fastState.macroParams(), macroArgs)) {
-                invokeCalleeCompiled(slot, gen.generationId(), fastState, state, levelObj, execObj,
+                invokeCalleeCompiled(activeSlot, gen.generationId(), fastState, state, levelObj, execObj,
                         x, y, z, yaw, pitch, ctxFlags, macroArgs);
                 return;
             }
 
-            Tier cur = slot.tier.get();
-            if (cur == Tier.TIER_0_FALLBACK && slot.failedGeneration != gen.generationId()) {
-                long count = slot.invocations.incrementAndGet();
+            Tier cur = activeSlot.tier.get();
+            if (cur == Tier.TIER_0_FALLBACK && activeSlot.failedGeneration != gen.generationId()) {
+                long count = activeSlot.invocations.incrementAndGet();
                 if (count >= config.tier1Threshold()) {
-                    CompiledSlotState compiled = promoteLazy(slot, gen);
+                    CompiledSlotState compiled = promoteLazy(activeSlot, gen);
                     if (compiled != null && compiled.generationId() == gen.generationId()
                             && !hasObjectiveChangedSince(compiled.assumedDummyObjectives(), compiled.objSnapStamp())
                             && macroArgs != null
                             && gen.provider().validateMacroArgs(compiled.macroParams(), macroArgs)) {
-                        invokeCalleeCompiled(slot, gen.generationId(), compiled, state, levelObj, execObj,
+                        invokeCalleeCompiled(activeSlot, gen.generationId(), compiled, state, levelObj, execObj,
                                 x, y, z, yaw, pitch, ctxFlags, macroArgs);
                         return;
                     }
@@ -2232,6 +2380,52 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         CompilationGeneration<L, E> gen = this.activeGeneration;
         gen.fallbackInvoker().invoke(fnId, true, state, (L) levelObj, (E) execObj,
                 x, y, z, yaw, pitch, ctxFlags, macroArgs);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void interceptedMacroDispatch(
+            FunctionSlot slot,
+            CompilationGeneration<L, E> gen,
+            MethodHandle erasedTier1Target,
+            JitExecState state,
+            Object levelObj,
+            Object execObj,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            Object[] macroArgs
+    ) throws Throwable {
+        ResourceId fnId = slot.id;
+        MacroCallInterceptor<L, E> interceptor = this.macroCallInterceptor;
+        if (interceptor != null && macroArgs != null) {
+            ExecOutcome intercepted;
+            if (interceptor.supportsHandleCaching()) {
+                long genId = gen.generationId();
+                Object handle = slot.macroInterceptorHandle;
+                if (handle == null || slot.macroInterceptorGen != genId) {
+                    Object resolved = interceptor.resolveMacroHandle(fnId);
+                    handle = (resolved != null) ? resolved : NO_INTERCEPTOR_HANDLE;
+                    slot.macroInterceptorHandle = handle;
+                    slot.macroInterceptorGen = genId;
+                }
+                intercepted = (handle != NO_INTERCEPTOR_HANDLE)
+                        ? interceptor.tryInvokeMacroWithHandle(
+                                fnId, handle, state, (L) levelObj, (E) execObj, x, y, z, yaw, pitch, ctxFlags, macroArgs)
+                        : null;
+            } else {
+                intercepted = interceptor.tryInvokeMacro(
+                        fnId, state, (L) levelObj, (E) execObj, x, y, z, yaw, pitch, ctxFlags, macroArgs);
+            }
+            if (intercepted == ExecOutcome.EXECUTED_OK) {
+                return;
+            }
+            if (intercepted == ExecOutcome.PRE_EXEC_FALLBACK) {
+                gen.fallbackInvoker().invoke(fnId, true, state, (L) levelObj, (E) execObj,
+                        x, y, z, yaw, pitch, ctxFlags, macroArgs);
+                return;
+            }
+        }
+        erasedTier1Target.invokeExact(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, macroArgs);
     }
 
     private void invokeCalleeCompiled(

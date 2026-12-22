@@ -6,8 +6,12 @@ import com.mcfjit.jit.abi.JitExecState;
 import com.mojang.brigadier.StringReader;
 import com.mojang.math.Transformation;
 import net.minecraft.commands.CommandBuildContext;
+import net.minecraft.commands.CommandResultCallback;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityAnchorArgument;
+import net.minecraft.commands.arguments.selector.EntitySelector;
+import net.minecraft.commands.arguments.selector.EntitySelectorParser;
 import net.minecraft.commands.arguments.item.ItemInput;
 import net.minecraft.commands.arguments.item.ItemParser;
 import net.minecraft.commands.arguments.item.ItemPredicateArgument;
@@ -1074,7 +1078,7 @@ public final class EntityRuntimeOps {
             target.forceSetRotation(yArg, yawRel, xArg, pitchRel);
         } else {
             float newYaw = yawRel ? (target.getYRot() + (yaw - target.getYRot())) : yaw;
-            float newPitch = pitchRel ? (target.getXRot() + (pitch - target.getXRot())) : pitch;
+            float newPitch = Mth.clamp(pitchRel ? (target.getXRot() + (pitch - target.getXRot())) : pitch, -90.0f, 90.0f);
             target.setYRot(newYaw);
             target.setYHeadRot(newYaw);
             target.setXRot(newPitch);
@@ -1179,6 +1183,107 @@ public final class EntityRuntimeOps {
             boolean add
     ) {
         List<Entity> targets = SelectorRuntimeOps.resolveEntitiesObj(targetRefObj, level, exec, x, y, z, null, List.of());
+        int changed = 0;
+        for (int i = 0; i < targets.size(); i++) {
+            Entity e = targets.get(i);
+            boolean ok = add ? e.addTag(tag) : e.removeTag(tag);
+            if (ok) changed++;
+        }
+        state.lastSuccess = changed > 0;
+        state.lastResult = changed;
+    }
+
+    @Nullable
+    static Entity findEntityByUuidAcrossLevels(ServerLevel level, String raw) {
+        if (level == null || raw == null || raw.length() != 36
+                || raw.charAt(8) != '-' || raw.charAt(13) != '-'
+                || raw.charAt(18) != '-' || raw.charAt(23) != '-') {
+            return null;
+        }
+        UUID uuid;
+        try {
+            uuid = UUID.fromString(raw);
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+        Entity found = level.getEntity(uuid);
+        if (found != null) return found;
+        var server = level.getServer();
+        if (server != null) {
+            for (ServerLevel sl : server.getAllLevels()) {
+                if (sl != level) {
+                    found = sl.getEntity(uuid);
+                    if (found != null) return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    public static void modifyTagDyn(
+            JitExecState state,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z,
+            Object targetObj,
+            String tag,
+            boolean add
+    ) {
+        if (level == null || targetObj == null || tag == null || tag.isEmpty()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        List<Entity> targets;
+        if (targetObj instanceof EntityRef || targetObj instanceof SelectorRuntimeOps.LinkedSingleSelectorRef) {
+            targets = SelectorRuntimeOps.resolveEntitiesObj(targetObj, level, exec, x, y, z, null, List.of());
+        } else if (targetObj instanceof SelectorPlan plan) {
+            targets = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, plan, true);
+        } else if (targetObj instanceof Entity e) {
+            targets = List.of(e);
+        } else if (targetObj instanceof EntitySelector es) {
+            try {
+                CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
+                        state, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
+                targets = new ArrayList<>(es.findEntities(css));
+            } catch (Exception ignored) {
+                targets = List.of();
+            }
+        } else if (targetObj instanceof String s) {
+            if (s.startsWith("@")) {
+                CommandSourceStack permSrc = CommandDispatchRuntimeOps.resolveEffectiveCommandParseSource(
+                        state, level.getServer());
+                boolean allowSel = permSrc == null || EntitySelectorParser.allowSelectors(permSrc);
+                if (!allowSel) {
+                    targets = List.of();
+                } else if ("@s".equals(s)) {
+                    targets = exec == null ? List.of() : List.of(exec);
+                } else {
+                    try {
+                        StringReader reader = new StringReader(s);
+                        EntitySelector es = new EntitySelectorParser(reader, true).parse();
+                        if (reader.canRead()) {
+                            targets = List.of();
+                        } else {
+                            CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
+                                    state, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
+                            targets = new ArrayList<>(es.findEntities(css));
+                        }
+                    } catch (Exception ignored) {
+                        targets = List.of();
+                    }
+                }
+            } else {
+                Entity found = level.getServer() != null
+                        ? level.getServer().getPlayerList().getPlayerByName(s) : null;
+                if (found == null) {
+                    found = findEntityByUuidAcrossLevels(level, s);
+                }
+                targets = found == null ? List.of() : List.of(found);
+            }
+        } else {
+            targets = List.of();
+        }
         int changed = 0;
         for (int i = 0; i < targets.size(); i++) {
             Entity e = targets.get(i);
@@ -1325,7 +1430,7 @@ public final class EntityRuntimeOps {
             JitExecState state, ServerLevel level, Entity exec, double x, double y, double z,
             Object refObj, boolean nonPlayer, int opMode, String slotSpec, String itemSpec, int count, Object rawCmdObj
     ) {
-        if (opMode == 0 && slotSpec != null && itemSpec != null && !itemSpec.isEmpty()) {
+        if (opMode == 0 && count >= 1 && slotSpec != null && itemSpec != null && !itemSpec.isEmpty()) {
             SlotRange slotRange = SlotRanges.nameToIds(slotSpec);
             Optional<ItemInput> optItem = parseItemCached(level, itemSpec);
             if (slotRange != null && slotRange.size() == 1 && optItem.isPresent()) {
@@ -1351,7 +1456,13 @@ public final class EntityRuntimeOps {
                 }
             }
         }
-        CommandDispatchRuntimeOps.executeCachedCommand(state, level, (String) rawCmdObj, false);
+        String rawCmd = (rawCmdObj instanceof String s) ? s : "";
+        if (rawCmd.isEmpty()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
+        CommandDispatchRuntimeOps.executeCachedCommand(state, level, rawCmd, false);
     }
 
     static Predicate<ItemStack> resolveItemPredicate(ServerLevel level, String raw) {

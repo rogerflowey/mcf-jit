@@ -843,7 +843,7 @@ public final class EffectAnalyzer {
      * / {@link ScoreHolder.MacroHolder}), which may expand at runtime to an arbitrary selector (e.g.
      * {@code @e[predicate=...,scores=...,sort=random]}).
      */
-    private static final EffectSummary MACRO_SELECTOR_READ_EFFECT = new EffectSummary(
+    public static final EffectSummary MACRO_SELECTOR_READ_EFFECT = new EffectSummary(
             StateLoc.CTX_ALL_MASK, 0,
             ScoreEffect.READ_ALL,
             StorageEffect.READ_ALL,

@@ -76,14 +76,48 @@ public final class HiddenClassLoader {
     }
 
     /**
+     * Defines an unloadable non-{@code STRONG} hidden class with {@code constPool} bound as
+     * {@code classData}, instantiates its public no-arg constructor, and returns it typed as
+     * {@code iface} (used by Wave R3 single-class fused Parse+IR HiddenClasses).
+     */
+    public static <T> T defineHiddenInstance(
+            byte[] bytecode,
+            ConstPool constPool,
+            Class<T> iface
+    ) {
+        try {
+            MethodHandles.Lookup hiddenLookup = LOOKUP.defineHiddenClassWithClassData(
+                    bytecode,
+                    constPool.asClassDataList(),
+                    false
+            );
+            Class<?> cls = hiddenLookup.lookupClass();
+            MethodHandle ctor = hiddenLookup.findConstructor(cls, MethodType.methodType(void.class));
+            return iface.cast(ctor.invoke());
+        } catch (VirtualMachineError vme) {
+            throw vme;
+        } catch (Throwable t) {
+            throw new IllegalStateException("Failed to define hidden JIT instance class", t);
+        }
+    }
+
+    /**
      * Runs OW2 ASM {@link CheckClassAdapter#verify} (full bytecode + stack-map + dataflow verifier).
      * Throws {@link AssertionError} if any bytecode verification error is detected.
      */
     public static void verifyBytecode(byte[] bytecode) {
+        verifyBytecode(bytecode, HiddenClassLoader.class.getClassLoader());
+    }
+
+    /**
+     * Runs OW2 ASM {@link CheckClassAdapter#verify} using an explicit {@link ClassLoader}
+     * (e.g. when verifying a fused HiddenClass implementing an interface from another module).
+     */
+    public static void verifyBytecode(byte[] bytecode, ClassLoader loader) {
         StringWriter sw = new StringWriter();
         PrintWriter pw = new PrintWriter(sw);
         ClassReader cr = new ClassReader(bytecode);
-        CheckClassAdapter.verify(cr, HiddenClassLoader.class.getClassLoader(), false, pw);
+        CheckClassAdapter.verify(cr, loader != null ? loader : HiddenClassLoader.class.getClassLoader(), false, pw);
         pw.flush();
         String output = sw.toString().trim();
         if (!output.isEmpty()) {

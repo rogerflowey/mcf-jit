@@ -2,8 +2,9 @@ package com.mcfjit.fabric12111;
 
 import com.mcfjit.frontend.FrontendOps;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
+import com.mcfjit.frontend.packrat.PackratEngineConfig;
 import com.mcfjit.frontend.predicate.JsonPredicateLowerer;
-import com.mcfjit.frontend.template.PolymorphicMacroCache;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.abi.RuntimeBridgeContract;
@@ -632,7 +633,7 @@ class CodexP1Mc26FabricRegressionTest {
         setField(mfWithCustomPlain, MacroFunction.class, "entries", List.of(validPlainEntry, customPlainEntry));
 
         assertNull(Mc26FunctionLifter.liftMacroFunction(
-                ResourceId.parse("demo:custom_macro"), mfWithCustomPlain, srv, Mc26ArgUnpacker.DEFAULT, opts, null),
+                ResourceId.parse("demo:custom_macro"), mfWithCustomPlain, srv, Mc26ArgUnpacker.DEFAULT, opts),
                 "liftMacroFunction MUST fail closed when any PlainTextEntry wraps a non-BuildContexts action");
 
         // 3. MacroFunction with an unrecognized custom MacroFunction.Entry -> MUST return null!
@@ -647,13 +648,13 @@ class CodexP1Mc26FabricRegressionTest {
         setField(mfWithUnknownEntry, MacroFunction.class, "entries", List.of(validMacroEntry, unknownEntry));
 
         assertNull(Mc26FunctionLifter.liftMacroFunction(
-                ResourceId.parse("demo:unknown_macro"), mfWithUnknownEntry, srv, Mc26ArgUnpacker.DEFAULT, opts, null),
+                ResourceId.parse("demo:unknown_macro"), mfWithUnknownEntry, srv, Mc26ArgUnpacker.DEFAULT, opts),
                 "liftMacroFunction MUST fail closed when any MacroFunction entry is unrecognized");
 
         // 4. liftCommandFunction MUST NOT bypass fail-closed by falling through to raw text lines!
         assertNull(Mc26FunctionLifter.liftCommandFunction(
                 ResourceId.parse("demo:custom_macro"), mfWithCustomPlain,
-                List.of("$say $(x)"), srv, Mc26ArgUnpacker.DEFAULT, Map.of(), null, null),
+                List.of("$say $(x)"), srv, Mc26ArgUnpacker.DEFAULT, Map.of(), null),
                 "liftCommandFunction MUST NOT fall through to capturedFallbackLines when MacroFunction fails closed");
     }
 
@@ -713,11 +714,11 @@ class CodexP1Mc26FabricRegressionTest {
 
     // =========================================================================
     // 5. A-P1-07: Mc26ArgUnpacker.permissionCacheKey prevents cross-permission
-    //    PolymorphicMacroCache poisoning across ALL MC 26.x versions
+    //    Packrat macro cache poisoning across ALL MC 26.x versions
     // =========================================================================
 
     @Test
-    void a_p1_07_permissionCacheKeyDistinguishesPermissionsAndIsolatesPolymorphicMacroCache() {
+    void a_p1_07_permissionCacheKeyDistinguishesPermissionsAndIsolatesPackratMacroCache() {
         StubServer srv = makeServerWithLevel();
         StubLevel level = levelOf(srv);
         Mc26ArgUnpacker unpacker = Mc26ArgUnpacker.DEFAULT;
@@ -769,7 +770,7 @@ class CodexP1Mc26FabricRegressionTest {
         assertNotEquals(unpacker.permissionCacheKey(pcAll), unpacker.permissionCacheKey(pcGm));
         //? }
 
-        // End-to-end PolymorphicMacroCache isolation test
+        // End-to-end Packrat macro isolation test
         CommandDispatcher<CommandSourceStack> dispatcher = new CommandDispatcher<>();
         dispatcher.register(LiteralArgumentBuilder.<CommandSourceStack>literal("admin_op")
                 .then(LiteralArgumentBuilder.<CommandSourceStack>literal("secret")
@@ -780,17 +781,17 @@ class CodexP1Mc26FabricRegressionTest {
                         .then(RequiredArgumentBuilder.<CommandSourceStack, Integer>argument("v", IntegerArgumentType.integer())
                                 .executes(c -> 2))));
 
-        PolymorphicMacroCache<CommandSourceStack> poly = PolymorphicMacroCache
-                .createAuto(dispatcher, "admin_op $(mode) $(val)", cssGm, unpacker)
-                .orElseThrow();
+        BrigadierIncrementalMacroEngine<CommandSourceStack> engine = BrigadierIncrementalMacroEngine.create(
+                dispatcher, McPackratArgumentBindings.createRegistry(), unpacker, PackratEngineConfig.DEFAULT);
+        var line = engine.compileLine("admin_op $(mode) $(val)");
 
         Map<String, Object> secretArgs = Map.of("mode", "secret", "val", 10);
         // Privileged GM populates cache entry for (GAMEMASTER, ["secret"])
-        assertNotNull(poly.instantiate(cssGm, secretArgs, unpacker),
+        assertTrue(line.instantiate(cssGm, secretArgs).succeeded(),
                 "GAMEMASTER must be allowed to instantiate privileged branch");
         // Unprivileged ALL source MUST NOT hit GAMEMASTER's cached entry!
-        assertNull(poly.instantiate(cssAll, secretArgs, unpacker),
-                "Unprivileged source MUST NOT poison/reuse privileged PolymorphicMacroCache entry");
+        assertFalse(line.instantiate(cssAll, secretArgs).succeeded(),
+                "Unprivileged source MUST NOT poison/reuse privileged Packrat macro entry");
     }
 
     // =========================================================================

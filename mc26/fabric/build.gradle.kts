@@ -41,6 +41,7 @@ dependencies {
     implementation(project(":mcf-brigadier-frontend")) {
         exclude(group = "com.mojang", module = "brigadier")
         exclude(group = "com.google.code.gson", module = "gson")
+        exclude(group = "org.ow2.asm")
     }
     implementation(project(":mcf-jit-codegen")) {
         exclude(group = "org.ow2.asm")

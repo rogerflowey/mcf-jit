@@ -3,8 +3,15 @@ package com.mcfjit.fabric12111;
 import com.google.gson.JsonElement;
 import com.mcfjit.frontend.FrontendOps;
 import com.mcfjit.frontend.VanillaCommandPayload;
-import com.mcfjit.frontend.template.TemplateCommandParser;
-import com.mcfjit.frontend.template.TemplateContextChain;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
+import com.mcfjit.frontend.packrat.PackratEngineConfig;
+import com.mcfjit.frontend.packrat.brigadier.CommandTrackedInput;
+import com.mcfjit.frontend.packrat.core.IncrementalParseState;
+import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
+import com.mcfjit.frontend.packrat.fusion.SpineStageExtractor;
+import com.mcfjit.frontend.packrat.jit.SpineIrBuilder;
+import com.mcfjit.frontend.packrat.macro.TemplateEditBuilder;
+import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.runtime.ExecOutcome;
@@ -163,7 +170,7 @@ class ArchV2FabricIntegrationTest {
                                         .then(Commands.argument("objective", ObjectiveArgument.objective())
                                                 .then(Commands.argument("score", IntegerArgumentType.integer(0))
                                                         .executes(ctx -> IntegerArgumentType.getInteger(ctx, "score"))))))));
-        // Register a custom modded command that exercises VanillaCommandPayload + TemplateContextChain!
+        // Register a custom modded command that exercises VanillaCommandPayload + ParameterizedChainBlueprint!
         d.register(Commands.literal("mymod_ping")
                 .then(Commands.argument("val", IntegerArgumentType.integer(0, 1000))
                         .then(Commands.argument("label", StringArgumentType.word())
@@ -355,11 +362,36 @@ class ArchV2FabricIntegrationTest {
                 liftedMacro.params().stream().map(MacroParamSchema::name).toList());
 
         IrOp.Intrinsic tplIntr = assertInstanceOf(IrOp.Intrinsic.class, liftedMacro.body().ops().get(1));
-        assertEquals(FrontendOps.TEMPLATE_ACTION, tplIntr.desc());
-        VanillaCommandPayload tplPayload = assertInstanceOf(
-                VanillaCommandPayload.class, ((Expr.Const) tplIntr.args().get(0)).value());
-        assertTrue(tplPayload.isTemplate());
-        assertInstanceOf(TemplateContextChain.class, tplPayload.contextChainOrTemplate());
+        assertEquals(OpRegistry.MACRO_TEMPLATE_LINE, tplIntr.desc());
+        String rawTpl = assertInstanceOf(
+                String.class, ((Expr.Const) tplIntr.args().get(0)).value());
+        assertEquals("mymod_ping $(n) $(tag)", rawTpl);
+    }
+
+    private static ParameterizedChainBlueprint<CommandSourceStack> buildBlueprint(
+            CommandDispatcher<CommandSourceStack> dispatcher,
+            String template,
+            Map<String, String> sample,
+            CommandSourceStack src
+    ) {
+        Mc121ArgUnpacker unpacker = new Mc121ArgUnpacker();
+        BrigadierIncrementalMacroEngine<CommandSourceStack> engine = BrigadierIncrementalMacroEngine.create(
+                dispatcher, McPackratArgumentBindings.createRegistry(), unpacker, PackratEngineConfig.DEFAULT);
+        var tpl = StringTemplateParser.parse(template);
+        var exp = TemplateEditBuilder.expandInitial(tpl, sample);
+        assertNotNull(exp);
+        var input = new CommandTrackedInput<>(
+                exp.expandedText(), src, unpacker.permissionCacheKey(src), engine.maxRedirectDepth());
+        var pstate = new IncrementalParseState<>(input, true);
+        assertNotNull(engine.projectedGrammar().grammar().parse(pstate));
+        var plan = SpineIrBuilder.build(
+                engine.projectedGrammar().grammar(), pstate.trace(), pstate.memoTable(), exp);
+        assertNotNull(plan);
+        var extracted = SpineStageExtractor.extract(plan, tpl, exp, unpacker, src);
+        assertNotNull(extracted);
+        var bp = ParameterizedChainBlueprint.tryCreate(extracted.stages());
+        assertNotNull(bp);
+        return bp;
     }
 
     // =========================================================================
@@ -405,7 +437,7 @@ class ArchV2FabricIntegrationTest {
         level.stubServer = srv;
         CommandSourceStack nonSilentBase = makeSource(level, srv, CommandSource.NULL, false);
 
-        // Build pre-parsed PlainTextFunction action & TemplateContextChain
+        // Build pre-parsed PlainTextFunction action & ParameterizedChainBlueprint
         var parsedPlain = dispatcher.parse("mymod_ping 123 alpha", nonSilentBase);
         ContextChain<CommandSourceStack> plainChain =
                 ContextChain.tryFlatten(parsedPlain.getContext().build("mymod_ping 123 alpha")).orElseThrow();
@@ -445,27 +477,20 @@ class ArchV2FabricIntegrationTest {
         assertFalse(capturedSrc.get().isSilent(), "state.baseSource non-silent flag MUST be preserved!");
         assertEquals("TestSender", capturedSrc.get().getTextName(), "state.baseSource textName MUST be preserved!");
 
-        // 2. invokeTemplateAction instantiates TemplateContextChain with zero-HashMap MacroArgMapView!
-        TemplateContextChain<CommandSourceStack> tplChain = new TemplateCommandParser()
-                .parse(dispatcher, "mymod_ping $(val) $(lbl)", nonSilentBase, new Mc121ArgUnpacker())
-                .orElseThrow();
-        VanillaCommandPayload tplPayload = VanillaCommandPayload.forTemplate(tplChain, "mymod_ping $(val) $(lbl)");
+        // 2. invokeTemplateAction instantiates Packrat ParameterizedChainBlueprint directly (zero re-parse)!
+        ParameterizedChainBlueprint<CommandSourceStack> tplBp = buildBlueprint(
+                dispatcher, "mymod_ping $(val) $(lbl)", Map.of("val", "1", "lbl", "init"), nonSilentBase);
 
         CommandDispatchRuntimeOps.invokeTemplateAction(
-                state, level, tplPayload, false, new Object[]{456, "beta"}, List.of("val", "lbl"));
+                state, level, tplBp, false, new Object[]{456, "beta"}, List.of("val", "lbl"));
         assertTrue(state.lastSuccess);
         assertEquals(456, state.lastResult);
         assertEquals("456:beta", lastArg.get());
         assertFalse(outerEntryRan.get());
 
-        // 3. Injection guard trip: pass "789 gamma" into $(val) (has whitespace -> ArgBinder rejects ->
-        //    single-call Vanilla StringTemplate fallback expands "mymod_ping 789 gamma" if valid or fails cleanly!)
-        TemplateContextChain<CommandSourceStack> singleVarTpl = new TemplateCommandParser()
-                .parse(dispatcher, "mymod_ping $(val) ok", nonSilentBase, new Mc121ArgUnpacker())
-                .orElseThrow();
-        // Passing an out-of-range int 9999 trips range validation -> returns null -> falls back to StringTemplate -> syntax fail cleanly!
+        // 3. Raw StringTemplate fallback: passing out-of-range int 9999 fails cleanly via Vanilla re-parse!
         CommandDispatchRuntimeOps.invokeTemplateAction(
-                state, level, VanillaCommandPayload.forTemplate(singleVarTpl, "mymod_ping $(val) ok"),
+                state, level, "mymod_ping $(val) ok",
                 false, new Object[]{9999}, List.of("val"));
         assertFalse(state.lastSuccess, "Out-of-range value must fail cleanly via StringTemplate fallback");
         assertEquals(0, state.lastResult);
@@ -764,11 +789,9 @@ class ArchV2FabricIntegrationTest {
         level.stubServer = srv;
         CommandSourceStack baseSrc = makeSource(level, srv, CommandSource.NULL, true);
 
-        TemplateContextChain<CommandSourceStack> tplChain = new TemplateCommandParser()
-                .parse(dispatcher, "mymod_ping $(val) $(lbl)", baseSrc, new Mc121ArgUnpacker())
-                .orElseThrow();
-        VanillaCommandPayload tplPayload = VanillaCommandPayload.forTemplate(tplChain, "mymod_ping $(val) $(lbl)");
-        Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(tplPayload);
+        ParameterizedChainBlueprint<CommandSourceStack> tplBp = buildBlueprint(
+                dispatcher, "mymod_ping $(val) $(lbl)", Map.of("val", "1", "lbl", "init"), baseSrc);
+        Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(tplBp);
 
         FabricAuditFixesRegressionTest.TestExecutionContext sharedCtx =
                 new FabricAuditFixesRegressionTest.TestExecutionContext(500, 100);

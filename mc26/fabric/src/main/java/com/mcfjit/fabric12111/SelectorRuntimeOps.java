@@ -3000,6 +3000,16 @@ public final class SelectorRuntimeOps {
         return NbtRuntimeOps.stringifyMacroArg(macroArgs[idx]);
     }
 
+    /**
+     * Unboxed direct single-entity target resolution for {@link com.mcfjit.ir.model.OpRegistry#RESOLVE_ENTITY_NAME},
+     * bypassing macro argument array boxing and linear {@code paramNames.indexOf(...)} scans.
+     */
+    public static Entity resolveEntityByName(
+            ServerLevel level, Entity exec, double x, double y, double z, String targetName
+    ) {
+        return resolveMacroSingleEntity(level, exec, x, y, z, targetName);
+    }
+
     private static Entity resolveMacroSingleEntity(
             ServerLevel level, Entity exec, double x, double y, double z, String targetName
     ) {

@@ -1,7 +1,11 @@
 package com.mcfjit.fabric12111;
 
 import com.mcfjit.frontend.VanillaCommandPayload;
-import com.mcfjit.frontend.template.PolymorphicMacroCache;
+import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
+import com.mcfjit.frontend.packrat.PackratEngineConfig;
+import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction;
+import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
+import com.mojang.brigadier.CommandDispatcher;
 import com.mcfjit.ir.model.BlockMatcher;
 import com.mcfjit.ir.model.CompiledPath;
 import com.mcfjit.ir.model.NbtValue;
@@ -23,6 +27,9 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.level.ServerLevel;
+//? if >=1.21.11 {
+import net.minecraft.server.permissions.PermissionSet;
+//? }
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.entity.Entity;
@@ -90,9 +97,60 @@ final class ServerRuntimeCaches {
     // Command Dispatch & Macro caches
     final BoundedReadCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> opaqueCommands = new BoundedReadCache<>(4096);
     final BoundedReadCache<String, CommandDispatchRuntimeOps.CachedCommandEntry> macroCommands = new BoundedReadCache<>(4096);
-    final BoundedReadCache<String, Optional<PolymorphicMacroCache<CommandSourceStack>>> polyMacroCaches = new BoundedReadCache<>(512);
-    final BoundedReadCache<Object, CommandDispatchRuntimeOps.LinkedTemplateAction> templateActionCache = new BoundedReadCache<>(2048);
+    final BoundedReadCache<Object, Tier4FusedMacroLine<CommandSourceStack>> packratTier4Lines = new BoundedReadCache<>(512);
+    final BoundedReadCache<ResourceId, Optional<Tier4FusedMacroFunction<CommandSourceStack>>> packratTier4Functions = new BoundedReadCache<>(256);
     final BoundedReadCache<VanillaCommandPayload, CommandDispatchRuntimeOps.LinkedVanillaAction> actionMetaCache = new BoundedReadCache<>(2048);
+
+    // Cached function-compilation CommandSourceStack matching server.properties function-permission-level
+    //? if >=1.21.11 {
+    record CachedFnComp(
+            @Nullable CommandSourceStack loopSender,
+            @Nullable PermissionSet fnPerms,
+            @Nullable CommandSourceStack compileSource
+    ) {}
+    //? } else {
+    //record CachedFnComp(
+    //        @Nullable CommandSourceStack loopSender,
+    //        int fnLevel,
+    //        @Nullable CommandSourceStack compileSource
+    //) {}
+    //? }
+    volatile CachedFnComp cachedFnComp;
+
+    // Reload-scoped Universal Incremental Packrat + ASM Spine engine
+    private volatile BrigadierIncrementalMacroEngine<CommandSourceStack> packratEngine;
+    private volatile CommandDispatcher<CommandSourceStack> packratEngineDispatcher;
+    private final Object packratEngineLock = new Object();
+
+    BrigadierIncrementalMacroEngine<CommandSourceStack> getOrCreatePackratEngine(
+            CommandDispatcher<CommandSourceStack> dispatcher,
+            Mc121ArgUnpacker unpacker
+    ) {
+        BrigadierIncrementalMacroEngine<CommandSourceStack> eng = this.packratEngine;
+        if (eng != null && this.packratEngineDispatcher == dispatcher) {
+            return eng;
+        }
+        synchronized (packratEngineLock) {
+            eng = this.packratEngine;
+            if (eng != null && this.packratEngineDispatcher == dispatcher) {
+                return eng;
+            }
+            boolean replacing = this.packratEngine != null;
+            eng = BrigadierIncrementalMacroEngine.create(
+                    dispatcher,
+                    McPackratArgumentBindings.createRegistry(),
+                    unpacker,
+                    PackratEngineConfig.PRODUCTION
+            );
+            this.packratEngine = eng;
+            this.packratEngineDispatcher = dispatcher;
+            if (replacing) {
+                this.packratTier4Lines.clear();
+                this.packratTier4Functions.clear();
+            }
+            return eng;
+        }
+    }
 
     // Predicate caches
     final BoundedReadCache<ResourceId, Optional<Holder.Reference<LootItemCondition>>> namedPredicates = new BoundedReadCache<>(2048);
@@ -128,12 +186,18 @@ final class ServerRuntimeCaches {
         return fastScoreThread != null || fastScoreCache != null;
     }
 
-    static ServerRuntimeCaches forServer(@Nullable MinecraftServer server) {
+    @Nullable
+    static ServerRuntimeCaches forServerOrNull(@Nullable MinecraftServer server) {
         if (server != null) {
             ServerJitManager mgr = ServerJitManager.get(server);
             if (mgr != null) return mgr.caches();
         }
-        return HEADLESS_FALLBACK;
+        return null;
+    }
+
+    static ServerRuntimeCaches forServer(@Nullable MinecraftServer server) {
+        ServerRuntimeCaches caches = forServerOrNull(server);
+        return caches != null ? caches : HEADLESS_FALLBACK;
     }
 
     @Nullable
@@ -201,6 +265,8 @@ final class ServerRuntimeCaches {
             tl.clearAll();
         }
         tlScoreCache.remove();
+        packratTier4Lines.clear();
+        packratTier4Functions.clear();
     }
 
     /** Clears all reload-sensitive caches on {@code /reload} while keeping bounded LRU instances alive. */
@@ -219,8 +285,13 @@ final class ServerRuntimeCaches {
         itemPredicates.clear();
         opaqueCommands.clear();
         macroCommands.clear();
-        polyMacroCaches.clear();
-        templateActionCache.clear();
+        packratTier4Lines.clear();
+        packratTier4Functions.clear();
+        cachedFnComp = null;
+        synchronized (packratEngineLock) {
+            packratEngine = null;
+            packratEngineDispatcher = null;
+        }
         actionMetaCache.clear();
         clearPredicateCaches();
     }
