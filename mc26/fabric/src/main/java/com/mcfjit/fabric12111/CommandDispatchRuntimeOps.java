@@ -6,10 +6,8 @@ import com.mcfjit.fabric12111.mixin.AccessorExecutionContext;
 import com.mcfjit.frontend.VanillaCommandPayload;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
 import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
-import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
 import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
 import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
-import com.mcfjit.frontend.packrat.macro.ExecutionTier;
 import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
@@ -54,12 +52,9 @@ import net.minecraft.commands.functions.CommandFunction;
 import net.minecraft.commands.functions.InstantiatedFunction;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.RegistryAccess;
-import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.*;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.ComponentUtils;
-import net.minecraft.resources.Identifier;
-import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerFunctionLibrary;
 import net.minecraft.server.level.ServerLevel;
@@ -438,10 +433,6 @@ public final class CommandDispatchRuntimeOps {
         final @Nullable Object permKey;
         final @Nullable CachedCommandEntry nextPerm;
 
-        CachedCommandEntry(String trimmedCmd, ContextChain<CommandSourceStack> chain) {
-            this(trimmedCmd, chain, null, null);
-        }
-
         CachedCommandEntry(
                 String trimmedCmd,
                 ContextChain<CommandSourceStack> chain,
@@ -674,11 +665,6 @@ public final class CommandDispatchRuntimeOps {
             return;
         }
         executeCachedCommand(state, execLevel, la.trimmedCmd, false);
-    }
-
-    private static boolean hasGamemasterPerm(CommandSourceStack css) {
-        var perms = css.permissions();
-        return perms != null && perms.hasPermission(Permissions.COMMANDS_GAMEMASTER);
     }
 
     private static int approximatePermLevel(CommandSourceStack css) {
@@ -2224,16 +2210,6 @@ public final class CommandDispatchRuntimeOps {
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private static boolean isTracerActive(JitExecState state) {
-        ThreadLocal<ExecutionContext<CommandSourceStack>> tl = getCurrentExecutionContextThreadLocal();
-        ExecutionContext<CommandSourceStack> mounted = tl != null ? tl.get() : null;
-        if (mounted == null && state.executionContext instanceof ExecutionContext<?> existing) {
-            mounted = (ExecutionContext<CommandSourceStack>) existing;
-        }
-        return mounted != null && mounted.tracer() != null;
-    }
-
     /**
      * Watermark-guarded direct-leaf execution (Battle C2) for single-stage non-{@link CustomCommandExecutor}
      * leaf commands outside {@link #DIRECT_LEAF_SAFE_ROOTS} (e.g. {@code effect}, {@code damage},
@@ -2975,24 +2951,6 @@ public final class CommandDispatchRuntimeOps {
         //? } else {
         //return css;
         //? }
-    }
-
-    @Nullable
-    private static ContextChain<CommandSourceStack> parseCommandChain(
-            MinecraftServer server,
-            String cmd,
-            @Nullable CommandSourceStack fallbackBase
-    ) {
-        try {
-            CommandSourceStack compSource = createFunctionCompileSource(server);
-            if (compSource == null) compSource = fallbackBase;
-            if (compSource == null) return null;
-            return parseCommandChainForSource(server, compSource, cmd);
-        } catch (VirtualMachineError vme) {
-            throw vme;
-        } catch (Throwable t) {
-            return null;
-        }
     }
 
     @Nullable

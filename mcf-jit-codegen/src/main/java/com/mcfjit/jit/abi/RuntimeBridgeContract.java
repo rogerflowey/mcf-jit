@@ -233,7 +233,7 @@ public final class RuntimeBridgeContract {
             abi -> "(" + abi.execStateDesc() + abi.levelDesc() + "Ljava/lang/Object;Z)V");
 
     /**
-     * ADR-2 pre-parsed parameterized {@code TemplateContextChain} execution hook:
+     * ADR-2 pre-parsed parameterized Packrat {@code ParameterizedChainBlueprint} execution hook:
      * {@code (JitExecState state, Level level, Object templateObj, boolean invalidatesBlockCache, Object[] macroArgs, Object fnParamNames) -> void}.
      */
     public static final MethodSpec INVOKE_TEMPLATE_ACTION = register(BridgeDomain.COMMAND, "invokeTemplateAction",

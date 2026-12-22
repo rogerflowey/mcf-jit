@@ -407,24 +407,6 @@ public final class Mc26FunctionLifter {
         //? }
     }
 
-    @Nullable
-    public static Object createCompileSource(@Nullable MinecraftServer server) {
-        if (server == null) return null;
-        try {
-            CommandSourceStack sender = CommandDispatchRuntimeOps.createFunctionCompileSource(server);
-            if (sender == null) return null;
-            //? if >=26.4 {
-            ServerJitManager mgr = ServerJitManager.getIfPresent(server);
-            return mgr != null ? mgr.cachedParseContext(sender) : ParseContext.of(sender);
-            //? } else {
-            //return sender;
-            //? }
-        } catch (Throwable t) {
-            if (t instanceof VirtualMachineError vme) throw vme;
-            return null;
-        }
-    }
-
     /** Penalty added to estimated op count when a function invokes sub-functions (triggering closure lifting). */
     static final int CLOSURE_CALL_COST_PENALTY = 256;
 

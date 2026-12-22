@@ -427,23 +427,6 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
     }
 
     @Override
-    public boolean isSingleEntityArgumentType(ArgumentType<?> type) {
-        if (type == null) return false;
-        Object unwrapped = unwrapArgumentType(type);
-        if (!(unwrapped instanceof EntityArgument ea)) return false;
-        try {
-            //? if >=26.4 {
-            ea.parse(new com.mojang.brigadier.StringReader("@a"), ALLOW_SELECTORS_PARSE_CTX);
-            //? } else {
-            //ea.parse(new com.mojang.brigadier.StringReader("@a"));
-            //? }
-            return false;
-        } catch (Exception ignored) {
-            return true;
-        }
-    }
-
-    @Override
     public boolean isPlayersOnlyEntityArgumentType(ArgumentType<?> type) {
         if (type == null) return false;
         Object unwrapped = unwrapArgumentType(type);

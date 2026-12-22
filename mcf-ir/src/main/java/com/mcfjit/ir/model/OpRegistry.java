@@ -83,21 +83,20 @@ public final class OpRegistry {
             .returnType(ValueType.VOID)
             .argKinds(ArgKind.ENTITY)
             .countsQuota(false).producesResult(false)
-            .effect(EffectSummary.PURE)
+            .pure()
             .build());
 
     // ---- 2. Entity Resolution & Actions ----
 
     /** Resolves an {@link EntityRef} ({@code SingleSelector} or {@code MacroEntity}) into an {@code Entity} local. */
-    public static final OpDesc RESOLVE_ENTITY = register(OpDesc.builder("entity.resolve", "resolveEntity")
-            .category(OpCategory.QUERY)
+    public static final OpDesc RESOLVE_ENTITY = register(OpDesc.query("entity.resolve", "resolveEntity")
             .returnType(ValueType.ENTITY)
             .argKinds(ArgKind.CONST_OBJ)
             .needsLevel(true).needsExecutor(true).needsPos(true).needsMacroContext(true)
-            .countsQuota(false).producesResult(false).queryCost(20)
+            .queryCost(20)
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
-                return ref == null ? EffectSummary.PURE : EffectAnalyzer.entityRefResolutionEffect(ref);
+                return ref == null ? EffectSummary.OPAQUE_BARRIER : EffectAnalyzer.entityRefResolutionEffect(ref);
             })
             .build());
 
@@ -415,17 +414,17 @@ public final class OpRegistry {
             .build());
 
     /** {@code execute if items entity <ref> <slotSpec> <itemPred>} -> int (match count!) */
-    public static final OpDesc ITEMS_MATCH_ENTITY = register(OpDesc.builder("query.items_match_entity", "checkEntityItems")
-            .category(OpCategory.QUERY)
+    public static final OpDesc ITEMS_MATCH_ENTITY = register(OpDesc.query("query.items_match_entity", "checkEntityItems")
             .returnType(ValueType.INT)
             .argKinds(ArgKind.CONST_OBJ, ArgKind.STRING, ArgKind.STRING)
-            .needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).queryCost(25)
+            .needsLevel(true).needsExecutor(true).needsPos(true).queryCost(25)
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
+                if (ref == null) return EffectSummary.OPAQUE_BARRIER;
                 EntityEffect ee = EntityEffect.readFields(
-                        ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L,
+                        EffectAnalyzer.entityRefTypeMask(ref),
                         -1L,
-                        ref == null || EffectAnalyzer.isNonSelf(ref));
+                        EffectAnalyzer.isNonSelf(ref));
                 return EffectAnalyzer.entityRefResolutionEffect(ref)
                         .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
                                 false, false, false, false));
@@ -804,7 +803,7 @@ public final class OpRegistry {
             .build());
 
     /**
-     * Parameterized Brigadier {@code TemplateContextChain} macro command handle with explicit compile-time
+     * Parameterized Packrat {@code ParameterizedChainBlueprint} macro command handle with explicit compile-time
      * {@link EffectSummary} metadata (ADR-1 / ADR-2):
      * {@code args = [templateHandle (CONST_OBJ), invalidatesBlockCache (BOOL), EffectSummary (IR metadata at idx 2)]}.
      * <p>
@@ -837,37 +836,45 @@ public final class OpRegistry {
                     ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE, false, false, false, false))
             .build());
 
-    /** {@code execute facing <x> <y> <z>} pitch component. */
-    public static final OpDesc FACING_POS_PITCH = register(OpDesc.builder("query.facing_pos_pitch", "computeFacingPosPitch")
-            .category(OpCategory.QUERY)
+    /** {@code execute facing <x> <y> <z>} pitch component (reads executor eye height when anchor == EYES). */
+    public static final OpDesc FACING_POS_PITCH = register(OpDesc.query("query.facing_pos_pitch", "computeFacingPosPitch")
             .returnType(ValueType.FLOAT)
             .argKinds(ArgKind.INT, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE)
-            .needsExecutor(true).needsPos(true).countsQuota(false).queryCost(2)
+            .needsExecutor(true).needsPos(true).queryCost(2)
             .effect(new EffectSummary(StateLoc.CTX_POS_MASK | StateLoc.CTX_ANCHOR_MASK | StateLoc.CTX_EXECUTOR_MASK, 0,
-                    ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE, false, false, false, false))
+                    ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L,
+                            EntityFieldId.ATTRIBUTES.bitMask()
+                                    | EntityFieldId.PASSENGERS.bitMask()
+                                    | EntityFieldId.ACTIVE_EFFECTS.bitMask(),
+                            false),
+                    false, false, false, false))
             .build());
 
     /** {@code execute facing entity <target> <anchor>} yaw component. */
-    public static final OpDesc FACING_ENTITY_YAW = register(OpDesc.builder("query.facing_entity_yaw", "computeFacingEntityYaw")
-            .category(OpCategory.QUERY)
+    public static final OpDesc FACING_ENTITY_YAW = register(OpDesc.query("query.facing_entity_yaw", "computeFacingEntityYaw")
             .returnType(ValueType.FLOAT)
             .argKinds(ArgKind.INT, ArgKind.ENTITY, ArgKind.INT)
-            .needsExecutor(true).needsPos(true).countsQuota(false).queryCost(3)
+            .needsExecutor(true).needsPos(true).queryCost(3)
             .effect(new EffectSummary(StateLoc.CTX_POS_MASK | StateLoc.CTX_ANCHOR_MASK | StateLoc.CTX_EXECUTOR_MASK, 0,
                     ScoreEffect.NONE, StorageEffect.NONE,
                     EntityEffect.readFields(-1L, EntityFieldId.ALL_POS_MASK, true),
                     false, false, false, false))
             .build());
 
-    /** {@code execute facing entity <target> <anchor>} pitch component. */
-    public static final OpDesc FACING_ENTITY_PITCH = register(OpDesc.builder("query.facing_entity_pitch", "computeFacingEntityPitch")
-            .category(OpCategory.QUERY)
+    /** {@code execute facing entity <target> <anchor>} pitch component (reads executor &amp; target eye heights). */
+    public static final OpDesc FACING_ENTITY_PITCH = register(OpDesc.query("query.facing_entity_pitch", "computeFacingEntityPitch")
             .returnType(ValueType.FLOAT)
             .argKinds(ArgKind.INT, ArgKind.ENTITY, ArgKind.INT)
-            .needsExecutor(true).needsPos(true).countsQuota(false).queryCost(3)
+            .needsExecutor(true).needsPos(true).queryCost(3)
             .effect(new EffectSummary(StateLoc.CTX_POS_MASK | StateLoc.CTX_ANCHOR_MASK | StateLoc.CTX_EXECUTOR_MASK, 0,
                     ScoreEffect.NONE, StorageEffect.NONE,
-                    EntityEffect.readFields(-1L, EntityFieldId.ALL_POS_MASK, true),
+                    EntityEffect.readFields(-1L,
+                            EntityFieldId.ALL_POS_MASK
+                                    | EntityFieldId.ATTRIBUTES.bitMask()
+                                    | EntityFieldId.PASSENGERS.bitMask()
+                                    | EntityFieldId.ACTIVE_EFFECTS.bitMask(),
+                            true),
                     false, false, false, false))
             .build());
 
@@ -1320,7 +1327,7 @@ public final class OpRegistry {
             .returnType(ValueType.INT)
             .argKinds(ArgKind.INT, ArgKind.FLOAT)
             .countsQuota(false).queryCost(1)
-            .effect(EffectSummary.PURE)
+            .pure()
             .build());
 
     /** Location biome check ({@code biomes} list/id/#tag) with Vanilla {@code isLoaded} guard on explicit level. */
@@ -1343,14 +1350,17 @@ public final class OpRegistry {
                     true, false, false, false))
             .build());
 
-    /** Location max local raw brightness ({@code 0..15}, or {@code -1} if unloaded) for {@code LightPredicate} on explicit level. */
-    public static final OpDesc PRED_LIGHT_LEVEL = register(OpDesc.builder("pred.light_level", "predLightLevel")
-            .category(OpCategory.QUERY)
+    /**
+     * Location max local raw brightness ({@code 0..15}, or {@code -1} if unloaded) for {@code LightPredicate}
+     * on explicit level. Sets {@code readsWorldGlobals = true} alongside {@code readsBlocks = true} because
+     * {@code Level.getMaxLocalRawBrightness} incorporates {@code skyDarken} (daytime &amp; weather).
+     */
+    public static final OpDesc PRED_LIGHT_LEVEL = register(OpDesc.query("pred.light_level", "predLightLevel")
             .returnType(ValueType.INT)
             .argKinds(ArgKind.LEVEL, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE)
-            .needsLevel(false).countsQuota(false).queryCost(12)
+            .needsLevel(false).queryCost(12)
             .effect(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
-                    true, false, false, false))
+                    true, false, false, false, true, false, false))
             .build());
 
     /** Location sky visibility ({@code level.canSeeSky(pos)}) for {@code LocationPredicate.can_see_sky} on explicit level. */
@@ -1497,7 +1507,7 @@ public final class OpRegistry {
             .returnType(ValueType.DOUBLE)
             .argKinds(ArgKind.LEVEL, ArgKind.LEVEL)
             .needsLevel(false).countsQuota(false).queryCost(2)
-            .effect(EffectSummary.PURE)
+            .pure()
             .build());
 
     /**
@@ -1530,7 +1540,7 @@ public final class OpRegistry {
             .returnType(ValueType.BOOL)
             .argKinds(ArgKind.LEVEL, ArgKind.STRING)
             .needsLevel(false).countsQuota(false).queryCost(1)
-            .effect(EffectSummary.PURE)
+            .pure()
             .build());
 
     /**
@@ -1555,8 +1565,11 @@ public final class OpRegistry {
             .build());
 
     private static EffectSummary scoreHolderCheckEffect(ScoreHolder holder, String obj, IrPack pack) {
+        if (holder == null) {
+            return EffectSummary.OPAQUE_BARRIER;
+        }
         ScoreEffect se;
-        if (holder != null && obj != null) {
+        if (obj != null) {
             if (pack != null) {
                 se = ScoreEffect.readSlot(new ScoreSlot(holder, obj, pack.isDummyObjective(obj)));
             } else {
@@ -1568,13 +1581,9 @@ public final class OpRegistry {
         } else {
             se = ScoreEffect.READ_ALL;
         }
-        int ctxRead = (holder instanceof ScoreHolder.SelfEntity) ? StateLoc.CTX_EXECUTOR_MASK : 0;
-        EffectSummary base = new EffectSummary(ctxRead, 0, se, StorageEffect.NONE, EntityEffect.NONE,
+        EffectSummary base = new EffectSummary(0, 0, se, StorageEffect.NONE, EntityEffect.NONE,
                 false, false, false, false);
-        if (holder instanceof ScoreHolder.Selected sel) {
-            return base.merge(EffectAnalyzer.selectorReadEffect(sel.selector()));
-        }
-        return base;
+        return base.merge(EffectAnalyzer.scoreHolderResolutionEffect(holder));
     }
 
     // ---- 11. Phase 2 Domain 1: Value-Oriented SSA Micro-Ops (Scoreboard, Function, Scalar, Tag, Dim) ----
@@ -1723,7 +1732,7 @@ public final class OpRegistry {
             .returnType(ValueType.OBJECT)
             .argKinds(ArgKind.INT, ArgKind.BOOL, ArgKind.INT, ArgKind.BOOL)
             .countsQuota(false).producesResult(false).queryCost(1)
-            .effect(EffectSummary.PURE)
+            .pure()
             .build());
 
     /**
@@ -1736,7 +1745,7 @@ public final class OpRegistry {
             .returnType(ValueType.OBJECT)
             .argKinds(ArgKind.DOUBLE, ArgKind.BOOL, ArgKind.DOUBLE, ArgKind.BOOL)
             .countsQuota(false).producesResult(false).queryCost(1)
-            .effect(EffectSummary.PURE)
+            .pure()
             .build());
 
     /**
@@ -1750,7 +1759,7 @@ public final class OpRegistry {
             .returnType(ValueType.OBJECT)
             .argKinds(ArgKind.STRING, ArgKind.STRING, ArgKind.BOOL)
             .countsQuota(false).producesResult(false).queryCost(2)
-            .effect(EffectSummary.PURE)
+            .pure()
             .build());
 
     /**
@@ -1859,7 +1868,7 @@ public final class OpRegistry {
             .returnType(ValueType.BOOL)
             .argKinds(ArgKind.LEVEL, ArgKind.OBJECT)
             .needsLevel(false).countsQuota(false).queryCost(1)
-            .effect(EffectSummary.PURE)
+            .pure()
             .build());
 
     // ---- 12. Phase 3 Domain-2 Micro-Ops (Read-Only NBT Prefix Navigation & CSE) ----
@@ -1946,7 +1955,7 @@ public final class OpRegistry {
             .returnType(ValueType.BOOL)
             .argKinds(ArgKind.OBJECT)
             .countsQuota(false).producesResult(false).queryCost(1)
-            .effect(EffectSummary.PURE)
+            .pure()
             .build());
 
     private static boolean scoreCheckUsesRandomSelector(List<Expr> args) {

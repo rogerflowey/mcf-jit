@@ -25,7 +25,6 @@ import com.mcfjit.ir.model.StateLoc;
 import com.mojang.brigadier.arguments.ArgumentType;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.context.ContextChain;
-import com.mojang.brigadier.context.ParsedArgument;
 import com.mojang.brigadier.context.ParsedCommandNode;
 import com.mojang.brigadier.context.StringRange;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
@@ -304,17 +303,6 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     @Override
     public boolean isIntCoordsArgumentType(ArgumentType<?> type) {
         return type instanceof ColumnPosArgument || type instanceof BlockPosArgument;
-    }
-
-    @Override
-    public boolean isSingleEntityArgumentType(ArgumentType<?> type) {
-        if (!(type instanceof EntityArgument ea)) return false;
-        try {
-            ea.parse(new com.mojang.brigadier.StringReader("@a"));
-            return false;
-        } catch (Exception ignored) {
-            return true;
-        }
     }
 
     @Override

@@ -1362,7 +1362,8 @@ public final class Mem2RegAndDsePass implements IrPass {
                 kept[i] = call;
             } else if (op instanceof IrOp.Intrinsic intr) {
                 if (intr.dstLocal() >= 0 && intr.desc().isPure() && !liveLocalsInOut.contains(intr.dstLocal())
-                        && (!strictQuota || !intr.desc().countsQuota())) {
+                        && (!strictQuota || !intr.desc().countsQuota())
+                        && effects.analyzeOp(intr).isSideEffectFree()) {
                     kept[i] = null;
                     changed[0] = true;
                     continue;

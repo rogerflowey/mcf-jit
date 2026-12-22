@@ -119,17 +119,6 @@ public final class ScoreRuntimeOps {
     }
 
     /**
-     * Convenience wrapper for {@link SelectorRuntimeOps} returning {@code null} when the entity has
-     * no scores on {@code sb} (caller MUST verify {@code sb instanceof TrackableScoreboard} first).
-     */
-    static TrackablePlayerScores resolveEntityPlayerScoresFast(ServerScoreboard sb, Entity entity) {
-        if (sb instanceof TrackableScoreboard tsb) {
-            return resolveEntityPlayerScores(sb, tsb, entity);
-        }
-        return null;
-    }
-
-    /**
      * Binds an entity's live {@link TrackablePlayerScores} after a Vanilla {@code getOrCreatePlayerScore}
      * creation path so subsequent reads and writes hit the direct entity cache immediately.
      */

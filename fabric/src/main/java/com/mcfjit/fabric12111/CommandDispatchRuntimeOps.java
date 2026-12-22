@@ -6,10 +6,8 @@ import com.mcfjit.fabric12111.mixin.AccessorExecutionContext;
 import com.mcfjit.frontend.VanillaCommandPayload;
 import com.mcfjit.frontend.lift.BrigadierToIrLifter;
 import com.mcfjit.frontend.packrat.BrigadierIncrementalMacroEngine;
-import com.mcfjit.frontend.packrat.fusion.IrPhase2Compiler;
 import com.mcfjit.frontend.packrat.fusion.ParameterizedChainBlueprint;
 import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
-import com.mcfjit.frontend.packrat.macro.ExecutionTier;
 import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
@@ -44,11 +42,9 @@ import net.minecraft.commands.execution.tasks.CallFunction;
 import net.minecraft.commands.functions.CommandFunction;
 import net.minecraft.commands.functions.InstantiatedFunction;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.*;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.ComponentUtils;
-import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerFunctionLibrary;
 import net.minecraft.server.level.ServerLevel;
@@ -361,10 +357,6 @@ public final class CommandDispatchRuntimeOps {
         final @Nullable Object permKey;
         final @Nullable CachedCommandEntry nextPerm;
 
-        CachedCommandEntry(String trimmedCmd, ContextChain<CommandSourceStack> chain) {
-            this(trimmedCmd, chain, null, null);
-        }
-
         CachedCommandEntry(
                 String trimmedCmd,
                 ContextChain<CommandSourceStack> chain,
@@ -645,15 +637,6 @@ public final class CommandDispatchRuntimeOps {
             return;
         }
         executeCachedCommand(state, execLevel, la.trimmedCmd, false);
-    }
-
-    private static boolean hasGamemasterPerm(CommandSourceStack css) {
-        //? if >=1.21.11 {
-        var perms = css.permissions();
-        return perms != null && perms.hasPermission(Permissions.COMMANDS_GAMEMASTER);
-        //? } else {
-        //return css.hasPermission(2);
-        //? }
     }
 
     private static int approximatePermLevel(CommandSourceStack css) {
@@ -2208,16 +2191,6 @@ public final class CommandDispatchRuntimeOps {
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private static boolean isTracerActive(JitExecState state) {
-        ThreadLocal<ExecutionContext<CommandSourceStack>> tl = getCurrentExecutionContextThreadLocal();
-        ExecutionContext<CommandSourceStack> mounted = tl != null ? tl.get() : null;
-        if (mounted == null && state.executionContext instanceof ExecutionContext<?> existing) {
-            mounted = (ExecutionContext<CommandSourceStack>) existing;
-        }
-        return mounted != null && mounted.tracer() != null;
-    }
-
     /**
      * Watermark-guarded direct-leaf execution (Battle C2) for single-stage non-{@link CustomCommandExecutor}
      * leaf commands outside {@link #DIRECT_LEAF_SAFE_ROOTS} (e.g. {@code effect}, {@code damage},
@@ -2714,44 +2687,6 @@ public final class CommandDispatchRuntimeOps {
     }
 
     /**
-     * Runs one Vanilla command step using the shared {@link ExecutionContext} and reusable
-     * {@link StepFrameState} with watermark queue draining (ADR-2):
-     * <ul>
-     *   <li>Zero per-command {@code new ExecutionContext}, zero 5-array/closure allocations!</li>
-     *   <li>Sets {@code stepDepth = Math.max(1, savedFrameDepth + 1)} so nested callbacks
-     *       calling {@code return} NEVER trigger {@code commandQueue::clear} on outer commands!</li>
-     *   <li>Drains ONLY entries pushed above the entry watermark (including advancement rewards
-     *       and sub-functions queued during this step) before returning to JIT bytecode!</li>
-     * </ul>
-     */
-    private static void runStepWithWatermarkDrain(
-            ServerLevel level,
-            JitExecState state,
-            StepFrameState step,
-            BiConsumer<ExecutionContext<CommandSourceStack>, Frame> enqueuer
-    ) {
-        if (state.remainingQuota <= 0) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
-        }
-        runOnSharedExecutionContext(level, state, (ctx, stepFrame) -> {
-            step.reset(ctx, stepFrame.depth());
-            Frame realFrame = new Frame(stepFrame.depth(), step.returnCallback, step.frameControl);
-            enqueuer.accept(ctx, realFrame);
-        });
-        step.clearActive();
-        state.invalidateCssCache();
-        state.lastSuccess = step.lastSuccess;
-        state.lastResult = step.lastResult;
-        if (step.didReturn) {
-            state.hasReturned = true;
-            state.returnSuccess = step.returnSuccess;
-            state.returnValue = step.returnValue;
-        }
-    }
-
-    /**
      * Executes {@code action} on the shared {@link ExecutionContext} using watermark draining when
      * Mixin {@link AccessorExecutionContext} is active, or falls back cleanly to a fresh context
      * in non-Mixin JUnit environments.
@@ -3051,21 +2986,6 @@ public final class CommandDispatchRuntimeOps {
         //}
         //return new ExecutionContext<>(maxSeq, maxForks, prof);
         //? }
-    }
-
-    private static ContextChain<CommandSourceStack> parseCommandChain(
-            CommandDispatcher<CommandSourceStack> dispatcher,
-            MinecraftServer server,
-            String cmd
-    ) {
-        try {
-            CommandSourceStack compSource = createFunctionCompileSource(server);
-            return compSource != null ? parseCommandChainForSource(dispatcher, compSource, cmd) : null;
-        } catch (VirtualMachineError vme) {
-            throw vme;
-        } catch (Throwable t) {
-            return null;
-        }
     }
 
     private static ContextChain<CommandSourceStack> parseCommandChainForSource(

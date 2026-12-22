@@ -154,7 +154,8 @@ public final class OpDesc {
     public EffectFn effectFn() { return effectFn; }
 
     public EffectSummary computeEffect(List<Expr> args, IrPack pack) {
-        return effectFn.compute(args, pack);
+        EffectSummary eff = effectFn.compute(args, pack);
+        return eff != null ? eff : EffectSummary.OPAQUE_BARRIER;
     }
 
     public boolean isPure() {
@@ -190,6 +191,21 @@ public final class OpDesc {
         return new Builder(name, abiMethodName);
     }
 
+    /**
+     * Convenience builder factory for {@link OpCategory#QUERY} micro-ops ({@code countsQuota = false},
+     * {@code producesResult = false}).
+     * <p>
+     * <b>Fail-closed default</b>: until {@link Builder#pure()}, {@link Builder#effect(EffectSummary)},
+     * or {@link Builder#effectFn(EffectFn)} is explicitly called, {@link Builder#build()} defaults to
+     * {@link EffectSummary#OPAQUE_BARRIER} so new queries can never be unsoundly CSE'd or LICM'd.
+     */
+    public static Builder query(String name, String abiMethodName) {
+        return new Builder(name, abiMethodName)
+                .category(OpCategory.QUERY)
+                .countsQuota(false)
+                .producesResult(false);
+    }
+
     public static final class Builder {
         private final String name;
         private final String abiMethodName;
@@ -206,15 +222,15 @@ public final class OpDesc {
         private boolean countsQuota = true;
         private boolean producesResult = false;
         private int queryCost = 10;
-        private EffectFn effectFn = (args, pack) -> EffectSummary.OPAQUE_BARRIER;
+        private EffectFn effectFn = null;
 
         private Builder(String name, String abiMethodName) {
             this.name = name;
             this.abiMethodName = abiMethodName;
         }
 
-        public Builder category(OpCategory c) { this.category = c; return this; }
-        public Builder returnType(ValueType t) { this.returnType = t; return this; }
+        public Builder category(OpCategory c) { this.category = Objects.requireNonNull(c, "category"); return this; }
+        public Builder returnType(ValueType t) { this.returnType = Objects.requireNonNull(t, "returnType"); return this; }
         public Builder argKinds(ArgKind... kinds) { this.argKinds = List.of(kinds); return this; }
         public Builder metadataArgCount(int count) { this.metadataArgCount = count; return this; }
         public Builder needsState(boolean v) { this.needsState = v; return this; }
@@ -226,13 +242,28 @@ public final class OpDesc {
         public Builder countsQuota(boolean v) { this.countsQuota = v; return this; }
         public Builder producesResult(boolean v) { this.producesResult = v; return this; }
         public Builder queryCost(int v) { this.queryCost = v; return this; }
-        public Builder effect(EffectSummary fixed) { this.effectFn = (args, pack) -> fixed; return this; }
-        public Builder effectFn(EffectFn fn) { this.effectFn = fn; return this; }
+        /** Explicitly marks this operation as {@link EffectSummary#PURE} (state-independent &amp; side-effect-free). */
+        public Builder pure() { this.effectFn = (args, pack) -> EffectSummary.PURE; return this; }
+        public Builder effect(EffectSummary fixed) {
+            Objects.requireNonNull(fixed, "fixed");
+            this.effectFn = (args, pack) -> fixed;
+            return this;
+        }
+        public Builder effectFn(EffectFn fn) {
+            this.effectFn = Objects.requireNonNull(fn, "fn");
+            return this;
+        }
 
         public OpDesc build() {
+            // Fail-closed default: any op (including QUERY / PURE_FUNC) built without explicit
+            // .pure(), .effect(...), or .effectFn(...) defaults to OPAQUE_BARRIER so future ops
+            // can never silently become unsoundly CSE'd, LICM'd, or DSE'd.
+            EffectFn resolvedEffect = this.effectFn != null
+                    ? this.effectFn
+                    : (args, pack) -> EffectSummary.OPAQUE_BARRIER;
             return new OpDesc(name, category, returnType, argKinds, metadataArgCount,
                     needsState, needsLevel, needsExecutor, needsPos, needsMacroContext,
-                    materializeCtx, countsQuota, producesResult, queryCost, abiMethodName, effectFn);
+                    materializeCtx, countsQuota, producesResult, queryCost, abiMethodName, resolvedEffect);
         }
     }
 }

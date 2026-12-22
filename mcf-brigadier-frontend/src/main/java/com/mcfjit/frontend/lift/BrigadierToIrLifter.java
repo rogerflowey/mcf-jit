@@ -518,7 +518,7 @@ public final class BrigadierToIrLifter {
      * ({@code $(cmd) ...}) or dynamic {@code execute $(...) ...} subcommands without structured ops
      * classify as {@link FunctionKind#DYNAMIC_MACRO}. Normal parameterized commands (e.g.
      * {@code $item ...}, {@code $function ...}, {@code $data ...}) compile as {@link FunctionKind#STRUCTURED_MACRO}
-     * and benefit from the 32-entry per-site {@code MacroSiteCache}.
+     * and benefit from Packrat Tier-4 single-class fusion and bimodal fallback.
      */
     private static boolean isTopLevelDynamicControlFlow(String rawLine) {
         if (rawLine == null) return true;
@@ -3101,11 +3101,6 @@ public final class BrigadierToIrLifter {
             return ofConst(new Expr.Const(value, type));
         }
 
-        public static LiftedArg ofExpr(Expr expr) {
-            Objects.requireNonNull(expr, "expr");
-            return new LiftedArg(List.of(), expr, expr instanceof Expr.Const);
-        }
-
         public static LiftedArg ofHole(SpineHoleSpec hole, ValueType valueType) {
             Objects.requireNonNull(hole, "hole");
             Objects.requireNonNull(valueType, "valueType");
@@ -3303,30 +3298,6 @@ public final class BrigadierToIrLifter {
         return null;
     }
 
-    private <S> ScoreHolder liftScoreHolderArg(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
-        ScoreHolder sh = unpackStaticScoreHolder(st, pn, ctx);
-        if (sh != null) return sh;
-        String varName = pureMacroVarName(st, pn);
-        if (varName != null) {
-            recordParamType(ctx, varName, MacroParamSchema.MacroParamType.STRING);
-            return new ScoreHolder.MacroHolder(varName);
-        }
-        return null;
-    }
-
-    private <S> ScoreSlot liftScoreSlotArg(StageView<S> st, ScoreHolder holder, ParsedCommandNode<S> objNode, LiftCtx<S> ctx) {
-        String staticObj = unpackStaticString(st, objNode);
-        if (staticObj != null) {
-            return makeSlot(holder, staticObj, ctx);
-        }
-        String objVar = pureMacroVarName(st, objNode);
-        if (objVar != null) {
-            recordParamType(ctx, objVar, MacroParamSchema.MacroParamType.STRING);
-            return ScoreSlot.dynamicObjective(holder, objVar);
-        }
-        return null;
-    }
-
     private static <S> SpineHoleSpec singleEntityDirectMacroHole(StageView<S> st, ParsedCommandNode<S> pn) {
         SpineHoleSpec hole = dynamicHoleOf(st, pn);
         if (hole != null
@@ -3424,10 +3395,6 @@ public final class BrigadierToIrLifter {
             }
         }
         return out.isEmpty() ? null : new CompiledPath(out, rawSb.toString());
-    }
-
-    private <S> Object liftStorageTargetArg(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
-        return unpackStaticResourceId(st, pn, ctx);
     }
 
     private <S> NbtValueExpr liftNbtValueArg(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
@@ -3565,11 +3532,6 @@ public final class BrigadierToIrLifter {
     private static <S> String unpackStaticString(StageView<S> st, ParsedCommandNode<S> pn) {
         Object sv = staticArgValue(st, pn);
         return sv instanceof String s ? s : null;
-    }
-
-    private static <S> Integer unpackStaticInt(StageView<S> st, ParsedCommandNode<S> pn) {
-        Object sv = staticArgValue(st, pn);
-        return sv instanceof Number n ? n.intValue() : null;
     }
 
     private static <S> Double unpackStaticDouble(StageView<S> st, ParsedCommandNode<S> pn) {

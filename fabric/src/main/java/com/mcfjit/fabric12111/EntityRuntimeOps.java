@@ -750,12 +750,6 @@ public final class EntityRuntimeOps {
     // 3. TELEPORT, FACING, SUMMON, ROTATE, KILL, TAGS, DATA EXISTS
     // =========================================================================
 
-    static boolean teleportEntityInternal(
-            Entity target, ServerLevel level, double tx, double ty, double tz, float yaw, float pitch
-    ) {
-        return teleportEntityReturningMoved(target, level, tx, ty, tz, yaw, pitch, false) != null;
-    }
-
     @Nullable
     static Entity teleportEntityReturningMoved(
             Entity target, ServerLevel level, double tx, double ty, double tz,

@@ -24,13 +24,11 @@ import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import com.mcfjit.jit.codegen.FusedMacroPrologueSpec;
 import com.mcfjit.jit.codegen.HiddenClassLoader;
 import com.mcfjit.jit.codegen.McfBytecodeCompiler;
-import com.mcfjit.jit.codegen.TieredJitEngine;
 import com.mcfjit.runtime.BoundedReadCache;
 import com.mcfjit.runtime.CompilationListener;
 import com.mcfjit.runtime.ExecOutcome;
 import com.mcfjit.runtime.LazyFunctionProvider;
 import com.mcfjit.runtime.RuntimeConfig;
-import com.mcfjit.runtime.Tier0FallbackInvoker;
 import com.mcfjit.runtime.TieredCallSiteRuntime;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.StringReader;
@@ -1168,12 +1166,6 @@ public final class ServerJitManager implements AutoCloseable {
         }
     }
 
-    @Nullable
-    ServerFunctionLibrary activeLibrary() {
-        ServerGeneration gen = this.activeGeneration;
-        return gen != null ? gen.library : null;
-    }
-
     private IrPack buildTier4ClosurePack(ServerGeneration gen, IrFunction irFn, Map<String, ObjectiveKind> objKinds) {
         IrPack rawPack = buildLazyClosurePack(gen, irFn.id(), irFn, objKinds);
         IrFunction relinked = relinkTier4ParamMacros(irFn, rawPack);
@@ -1521,30 +1513,6 @@ public final class ServerJitManager implements AutoCloseable {
             boundParams = params;
         }
         return new PreparedCall(fnId, isMacroCall, bound, boundParams);
-    }
-
-    /**
-     * Triggers non-blocking async compilation inside {@link TieredCallSiteRuntime} for a function
-     * whose estimated op count exceeds {@code asyncCompileOpThreshold}. Because {@code promoteLazy}
-     * submits the background task and immediately returns {@code null} without invoking bytecode,
-     * the probe call NEVER executes any commands.
-     */
-    private void triggerAsyncCompilation(ResourceId fnId, boolean isMacro) {
-        JitExecState probe = runtime.borrowState();
-        try {
-            probe.reset(0, 0, false);
-            for (int i = 0; i < T1_THRESHOLD; i++) {
-                TieredCallSiteRuntime.Tier t = runtime.tierOf(fnId, isMacro);
-                if (t != TieredCallSiteRuntime.Tier.TIER_0_FALLBACK) break;
-                if (isMacro) {
-                    runtime.tryExecuteMacro(fnId, probe, null, null, 0, 0, 0, 0f, 0f, 0, null);
-                } else {
-                    runtime.tryExecute(fnId, probe, null, null, 0, 0, 0, 0f, 0f, 0);
-                }
-            }
-        } finally {
-            runtime.releaseState(probe);
-        }
     }
 
     /**

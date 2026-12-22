@@ -6,9 +6,9 @@ import java.util.Objects;
 import java.util.function.Function;
 
 /**
- * Compile-time pre-split macro command template carrier with an inline epoch-validated
- * runtime cache slot. Eliminates per-call {@code String.replace}, {@code List.indexOf},
- * {@code String.trim}, and redundant {@code ConcurrentHashMap} lookups on hot macro lines.
+ * Immutable compile-time pre-split macro command template carrier.
+ * Eliminates per-call {@code String.replace}, {@code List.indexOf}, {@code String.trim},
+ * and redundant parsing on fallback macro lines.
  */
 public final class MacroTemplateSlot {
 
@@ -29,21 +29,6 @@ public final class MacroTemplateSlot {
     private final int baseLength;
     private final TemplateKind kind;
     private final boolean allParamsResolved;
-
-    /**
-     * Epoch-validated per-callsite runtime inline cache (excluded from equals/hashCode).
-     *
-     * @deprecated ADR-7: IR AST value objects must be pure/immutable; scheduled for removal in Wave 2
-     *             in favor of server/generation-scoped template caches.
-     */
-    @Deprecated(forRemoval = true)
-    public transient volatile Object runtimeCache;
-
-    /**
-     * @deprecated ADR-7: scheduled for removal in Wave 2 alongside {@link #runtimeCache}.
-     */
-    @Deprecated(forRemoval = true)
-    public transient volatile long runtimeCacheEpoch;
 
     public MacroTemplateSlot(String rawTemplate, List<String> fnParamNames) {
         this.rawTemplate = Objects.requireNonNull(rawTemplate, "rawTemplate");

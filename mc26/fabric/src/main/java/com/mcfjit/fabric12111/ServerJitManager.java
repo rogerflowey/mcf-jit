@@ -1,7 +1,6 @@
 package com.mcfjit.fabric12111;
 
 import com.google.gson.JsonElement;
-import com.mcfjit.fabric12111.mixin.AccessorExecutionContext;
 import com.mcfjit.fabric12111.mixin.AccessorMacroFunction;
 import com.mcfjit.frontend.FrontendOps;
 import com.mcfjit.frontend.McArgUnpacker;
@@ -1217,12 +1216,6 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         }
     }
 
-    @Nullable
-    ServerFunctionLibrary activeLibrary() {
-        ServerGeneration gen = this.activeGeneration;
-        return gen != null ? gen.library() : null;
-    }
-
     private IrPack buildTier4ClosurePack(ServerGeneration gen, IrFunction irFn, Map<String, ObjectiveKind> objKinds) {
         IrPack rawPack = buildLazyClosurePack(gen, irFn.id(), irFn, objKinds);
         IrFunction relinked = relinkTier4ParamMacros(irFn, rawPack);
@@ -1747,21 +1740,6 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         } finally {
             releaseState(state, effectiveCtx);
         }
-    }
-
-    /**
-     * Fast pre-check retained for diagnostics/tests.
-     * Returns {@code false} if JIT is disabled, stack depth cap is reached, or the slot is already
-     * known to be {@code FAILED_FALLBACK} / {@code TIER_1_COMPILING}.
-     */
-    public boolean canInterceptFunctionCommand(CommandFunction<CommandSourceStack> fn, boolean isMacroCall) {
-        if (!isEnabled() || isClosed() || fn == null || isAtSafeStackDepthCap()) {
-            return false;
-        }
-        ResourceId fnId = toResourceId(fn.id());
-        TieredCallSiteRuntime.Tier tier = runtime.tierOf(fnId, isMacroCall);
-        return tier != TieredCallSiteRuntime.Tier.FAILED_FALLBACK
-                && tier != TieredCallSiteRuntime.Tier.TIER_1_COMPILING;
     }
 
     /**

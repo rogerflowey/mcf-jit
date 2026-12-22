@@ -2819,13 +2819,6 @@ public final class McfBytecodeCompiler {
         }
     }
 
-    static boolean blockHasExternalCallOrAction(BasicBlock b) {
-        for (LoweredInst inst : b.instructions()) {
-            if (instHasExternalCallOrAction(inst)) return true;
-        }
-        return false;
-    }
-
     static boolean instHasExternalCallOrAction(LoweredInst inst) {
         if (inst instanceof LoweredInst.CallInst
                 || inst instanceof LoweredInst.IntrinsicInst

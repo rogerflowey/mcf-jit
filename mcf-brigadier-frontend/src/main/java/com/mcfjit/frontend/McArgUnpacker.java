@@ -310,14 +310,6 @@ public interface McArgUnpacker {
 
     /**
      * Returns {@code true} if an {@link ArgSpanKind#ENTITY_SELECTOR} argument type restricts targets
-     * to a single entity/player (e.g. {@code EntityArgument.entity()} / {@code EntityArgument.player()}).
-     */
-    default boolean isSingleEntityArgumentType(ArgumentType<?> type) {
-        return false;
-    }
-
-    /**
-     * Returns {@code true} if an {@link ArgSpanKind#ENTITY_SELECTOR} argument type restricts targets
      * to players only (e.g. {@code EntityArgument.player()} / {@code EntityArgument.players()} / {@code GameProfileArgument}).
      */
     default boolean isPlayersOnlyEntityArgumentType(ArgumentType<?> type) {
@@ -360,8 +352,8 @@ public interface McArgUnpacker {
     }
 
     /**
-     * Returns a caller-safe instance of a parsed Brigadier argument value for Stage 2 per-binder
-     * caching on {@code ArgBinder.SubTemplateArgBinder}.
+     * Returns a caller-safe instance of a parsed Brigadier argument value for Packrat per-hole
+     * caching on {@code LocalSpanSpec.LocalHoleCache}.
      * <ul>
      *   <li>Immutable parsed values (e.g. {@code EntitySelector}, {@code NbtPath}, {@code BlockInput},
      *       {@code ItemInput}, {@code String}, {@code Number}) are returned as-is with zero copy.</li>

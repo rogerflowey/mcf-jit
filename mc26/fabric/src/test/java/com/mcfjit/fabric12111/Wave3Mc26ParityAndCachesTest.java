@@ -725,7 +725,7 @@ class Wave3Mc26ParityAndCachesTest {
     }
 
     // =========================================================================
-    // 5. MC26-H2 — LinkedMacroSlot 32-Entry MacroInlineCache Before Packrat Tier-4 & Perms Isolation
+    // 5. MC26-H2 — LinkedMacroSlot Packrat Tier-4 Structural Fast Path & Perms Isolation
     // =========================================================================
 
     @Test
@@ -788,7 +788,7 @@ class Wave3Mc26ParityAndCachesTest {
         MacroTemplateSlot slot = new MacroTemplateSlot("scoreboard players set #x obj $(val)", List.of("val"));
         Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(slot);
 
-        // 1. Gamemaster hits structural CachedScoreOp fast path and populates 32-entry MacroInlineCache
+        // 1. Gamemaster hits Packrat Tier-4 structural fast path
         JitExecState gmState = new JitExecState();
         gmState.reset(100, 100, false);
         gmState.runtimeHost = mgr;
@@ -801,9 +801,9 @@ class Wave3Mc26ParityAndCachesTest {
         assertEquals(123, gmState.lastResult);
         assertEquals(123, ScoreRuntimeOps.getNamedScore(lvl, "#x", "obj"));
         assertTrue(mgr.macroTemplateFastDispatches() > fastBefore,
-                "MC26-H2: 1-arg structural macro MUST hit MacroInlineCache + CachedScoreOp fast path");
+                "MC26-H2: 1-arg structural macro MUST hit Packrat Tier-4 structural fast path");
 
-        // Second call hits 32-entry IC directly
+        // Second call hits compiled Packrat Tier-4 shape directly
         CommandDispatchRuntimeOps.invokeMacroTemplateLine(
                 gmState, lvl, linked, List.of("val"), new Object[]{123}, List.of("val"));
         assertTrue(gmState.lastSuccess);
@@ -819,7 +819,7 @@ class Wave3Mc26ParityAndCachesTest {
         CommandDispatchRuntimeOps.invokeMacroTemplateLine(
                 lowState, lvl, linked, List.of("val"), new Object[]{123}, List.of("val"));
         assertFalse(lowState.lastSuccess,
-                "Low-permission caller MUST NOT reuse gamemaster's CachedScoreOp from MacroInlineCache!");
+                "Low-permission caller MUST NOT reuse gamemaster's cached Packrat Tier-4 shape!");
         assertEquals(0, ScoreRuntimeOps.getNamedScore(lvl, "#x", "obj"),
                 "Low-permission caller MUST NOT mutate scoreboard via cached gamemaster entry!");
     }
