@@ -262,5 +262,39 @@ public final class SpineGuardSpec {
                     ? new LineGuardPlan(guards, updated, finalEndAnchor, requireFullConsumption, supportsZeroStringifyFastPath)
                     : this;
         }
+
+        /**
+         * Returns {@code true} iff Phase-1 bytecode for this line can ever touch {@code IncrementalParseState}.
+         * Pure Mode-1 direct-unbox / direct-affix lines return {@code false}, allowing Tier-4 callers
+         * to skip {@code ThreadLocal.get()} completely on the hot path.
+         */
+        public boolean needsGuardState() {
+            if (!supportsZeroStringifyFastPath) {
+                return true;
+            }
+            for (Guard g : guards) {
+                if (g instanceof LiteralWordGuard lwg && !lwg.supportsDirectCheck()) {
+                    return true;
+                }
+                if (g instanceof SiblingLiteralExclusionGuard sleg && !sleg.supportsDirectCheck()) {
+                    return true;
+                }
+                if (g instanceof NegativeRuleGuardEntry nge && !nge.supportsDirectFirstCharCheck()) {
+                    return true;
+                }
+                if (g instanceof StaticSliceGuardEntry sge && !sge.supportsDirectNotWhitespaceCheck()) {
+                    return true;
+                }
+                if (g instanceof EarlierUsableArgGuard || g instanceof DynamicIgnoredNodeGuard) {
+                    return true;
+                }
+            }
+            for (SpineHoleSpec h : holes) {
+                if (!h.usesDirectScalarUnbox() && !h.usesDirectAffixUnbox()) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 }

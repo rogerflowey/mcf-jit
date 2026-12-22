@@ -938,6 +938,7 @@ class PackratTier4FabricIntegrationTest {
             for (int w = 0; w < PackratEngineConfig.PRODUCTION.promotionThreshold(); w++) {
                 assertTrue(staticMacroCallLine.tryExecuteFused(adminParseSrc, new Object[]{w + 1}, state, level, null, 0, 64, 0, 0f, 0f, 0));
             }
+            assertTrue(mgr.awaitPendingAsyncTier4(5_000L), "Async Tier-4 promotion of p2:static_callee must complete");
             assertTrue(staticMacroCallLine.tryExecuteFused(adminParseSrc, new Object[]{123}, state, level, null, 0, 64, 0, 0f, 0f, 0));
             assertEquals(123, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#x_got"), staticOut).value());
             assertEquals(42, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#y_got"), staticOut).value());
@@ -1383,6 +1384,9 @@ class PackratTier4FabricIntegrationTest {
             int warmupCalls = PackratEngineConfig.PRODUCTION.promotionThreshold() + 3;
             for (int i = 0; i < warmupCalls; i++) {
                 assertTrue(withStorageLine.tryExecuteFused(adminParseSrc, new Object[]{"callee"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+                if (i + 1 == PackratEngineConfig.PRODUCTION.promotionThreshold()) {
+                    assertTrue(mgr.awaitPendingAsyncTier4(5_000L), "Async Tier-4 promotion of h:callee must complete");
+                }
             }
             assertEquals(11 * warmupCalls, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#sum"), outObj).value(),
                     "B1+B3: Every JIT->JIT call to h:callee must execute with exact Vanilla semantics!");
@@ -1906,6 +1910,10 @@ class PackratTier4FabricIntegrationTest {
                                                     .fork(execRoot, c -> List.of(c.getSource()))
                                                     .executes(c -> 1)))))
                     .then(LiteralArgumentBuilder.<Object>literal("if")
+                            .then(LiteralArgumentBuilder.<Object>literal("entity")
+                                    .then(RequiredArgumentBuilder.<Object, Object>argument("entities", (ArgumentType<Object>) (ArgumentType<?>) EntityArgument.entities())
+                                            .fork(execRoot, c -> List.of(c.getSource()))
+                                            .executes(c -> 1)))
                             .then(LiteralArgumentBuilder.<Object>literal("score")
                                     .then(RequiredArgumentBuilder.<Object, Object>argument("target", (ArgumentType<Object>) (ArgumentType<?>) ScoreHolderArgument.scoreHolder())
                                             .then(RequiredArgumentBuilder.<Object, String>argument("targetObjective", ObjectiveArgument.objective())
@@ -1913,6 +1921,9 @@ class PackratTier4FabricIntegrationTest {
                                                             .then(RequiredArgumentBuilder.<Object, Object>argument("range", (ArgumentType<Object>) (ArgumentType<?>) RangeArgument.intRange())
                                                                     .fork(execRoot, c -> List.of(c.getSource()))
                                                                     .executes(c -> 1)))))))
+                    .then(LiteralArgumentBuilder.<Object>literal("on")
+                            .then(LiteralArgumentBuilder.<Object>literal("passengers")
+                                    .fork(execRoot, c -> List.of(c.getSource()))))
                     .then(LiteralArgumentBuilder.<Object>literal("as")
                             .then(RequiredArgumentBuilder.<Object, Object>argument("targets", (ArgumentType<Object>) (ArgumentType<?>) EntityArgument.entities())
                                     .fork(execRoot, c -> List.of(c.getSource()))))
@@ -1922,12 +1933,19 @@ class PackratTier4FabricIntegrationTest {
                     .then(LiteralArgumentBuilder.<Object>literal("rotated")
                             .then(RequiredArgumentBuilder.<Object, Object>argument("rot", (ArgumentType<Object>) (ArgumentType<?>) RotationArgument.rotation())
                                     .redirect(execRoot))));
+            dispatcher.register(LiteralArgumentBuilder.<Object>literal("return")
+                    .then(LiteralArgumentBuilder.<Object>literal("run").redirect(dispatcher.getRoot())));
             dispatcher.register(LiteralArgumentBuilder.<Object>literal("function")
                     .then(RequiredArgumentBuilder.<Object, Object>argument("name", (ArgumentType<Object>) (ArgumentType<?>) FunctionArgument.functions())
                             .executes(c -> 1)
                             .then(LiteralArgumentBuilder.<Object>literal("with")
                                     .then(LiteralArgumentBuilder.<Object>literal("storage")
                                             .then(RequiredArgumentBuilder.<Object, Object>argument("source", (ArgumentType<Object>) (ArgumentType<?>) IdentifierArgument.id())
+                                                    .executes(c -> 1)
+                                                    .then(RequiredArgumentBuilder.<Object, Object>argument("path", (ArgumentType<Object>) (ArgumentType<?>) NbtPathArgument.nbtPath())
+                                                            .executes(c -> 1))))
+                                    .then(LiteralArgumentBuilder.<Object>literal("entity")
+                                            .then(RequiredArgumentBuilder.<Object, Object>argument("source", (ArgumentType<Object>) (ArgumentType<?>) EntityArgument.entity())
                                                     .executes(c -> 1)
                                                     .then(RequiredArgumentBuilder.<Object, Object>argument("path", (ArgumentType<Object>) (ArgumentType<?>) NbtPathArgument.nbtPath())
                                                             .executes(c -> 1)))))));
@@ -2135,6 +2153,227 @@ class PackratTier4FabricIntegrationTest {
             }
             assertFalse(mbFn.tryExecuteFused(adminParseSrc, new Object[]{"0\" evil", 1}, state, level, null, 0, 64, 0, 0f, 0f, 0));
             assertFalse(dmFn.tryExecuteFused(adminParseSrc, new Object[]{"a\\b"}, state, level, null, 0, 64, 0, 0f, 0f, 0));
+
+            // --- Stage 1b-1: Shingeki apply_frame + snc animate native lifting & Bookshelf static-path 0 $boxMacroArgs ---
+            String applyFrameLine = "execute on passengers if entity @s[tag=aj.global.data] run function animated_java:attack/animations/walk/zzz/frames/$(frame) with entity @s data.uuids_by_name";
+            var afEx = extractRealLineMc26(engine, unpacker, adminParseSrc, applyFrameLine, Map.of("frame", 1));
+            var afLifted = new BrigadierToIrLifter().liftExtractedSpine(
+                    ResourceId.of("animated_java", "apply_frame"), afEx, 1, unpacker, liftOpts);
+            assertNotNull(afLifted);
+            assertTrue(afLifted.fullyNative(), "MC 26 apply_frame MUST lift 100% natively!");
+            assertFalse(containsOpMc26(afLifted.irFunction().body(), com.mcfjit.ir.model.OpRegistry.TEMPLATE_ACTION_CMD));
+            var afOptPlan = afLifted.optimizeGuardPlan(afEx.guardPlan());
+            assertTrue(afOptPlan.supportsZeroStringifyFastPath());
+            assertFalse(afOptPlan.needsGuardState());
+            assertTrue(afOptPlan.holes().stream().noneMatch(com.mcfjit.frontend.packrat.fusion.SpineHoleSpec::needsLocalCacheSlot));
+
+            String bsXLine = "execute positioned ~$(sx) ~ ~ run return run function bs.raycast:check/block/any with storage bs:data raycast";
+            var bsXEx = extractRealLineMc26(engine, unpacker, adminParseSrc, bsXLine, Map.of("sx", 0.5));
+            var bsXLifted = new BrigadierToIrLifter().liftExtractedSpine(
+                    ResourceId.of("bs.raycast", "recurse_1_x"), bsXEx, 1, unpacker, liftOpts);
+            assertNotNull(bsXLifted);
+            assertTrue(bsXLifted.fullyNative());
+            var bsXOptPlan = bsXLifted.optimizeGuardPlan(bsXEx.guardPlan());
+            assertFalse(bsXOptPlan.needsGuardState());
+            var bsXSpec = com.mcfjit.frontend.packrat.fusion.FusedMacroGuardCompiler.LineSpec.identity(
+                    StringTemplateParser.parse(bsXLine), bsXOptPlan);
+            var bsXArt = mgr.compileTier4SingleClassArtifact(
+                    List.of(bsXSpec), bsXLifted.irFunction(), unpacker, engine.maxRedirectDepth());
+            assertNotNull(bsXArt);
+            assertTrue(bsXArt.unboxedHoles());
+            assertEquals(0, countObjectArrayAllocsMc26(bsXArt.bytecode()),
+                    "Static-path `with storage bs:data raycast` MUST emit ZERO $boxMacroArgs Object[] allocations!");
+        } finally {
+            ServerJitManager.shutdown(srv);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void stage1b1AsyncOffThreadTier4PromotionReloadDiscardAndCloseSafety() throws Exception {
+        ScoreStubServer srv = alloc(ScoreStubServer.class);
+        try {
+            ServerScoreboard sb = new ServerScoreboard(srv) {
+                @Override public void onPlayerRemoved(ScoreHolder holder) {}
+                @Override public void onPlayerScoreRemoved(ScoreHolder holder, Objective obj) {}
+            };
+            Objective ptsObj = sb.addObjective("pts", ObjectiveCriteria.DUMMY, Component.literal("pts"),
+                    ObjectiveCriteria.RenderType.INTEGER, false, null);
+            srv.sb = sb;
+
+            ScoreStubLevel level = alloc(ScoreStubLevel.class);
+            level.srv = srv;
+            level.sb = sb;
+            setField(level, ServerLevel.class, "server", srv);
+
+            CommandDispatcher<Object> dispatcher = new CommandDispatcher<>();
+            dispatcher.register(LiteralArgumentBuilder.<Object>literal("scoreboard")
+                    .requires(PackratTier4FabricIntegrationTest::hasPerm2)
+                    .then(LiteralArgumentBuilder.<Object>literal("players")
+                            .then(LiteralArgumentBuilder.<Object>literal("add")
+                                    .then(RequiredArgumentBuilder.<Object, ScoreHolderArgument.Result>argument(
+                                                    "targets", ScoreHolderArgument.scoreHolders())
+                                            .then(RequiredArgumentBuilder.<Object, String>argument(
+                                                            "objective", ObjectiveArgument.objective())
+                                                    .then(RequiredArgumentBuilder.<Object, Integer>argument(
+                                                                    "score", IntegerArgumentType.integer(0))
+                                                            .executes(ctx -> {
+                                                                int val = IntegerArgumentType.getInteger(ctx, "score");
+                                                                Objective obj = sb.getObjective(ctx.getArgument("objective", String.class));
+                                                                if (obj != null) {
+                                                                    ScoreHolderArgument.Result res = ctx.getArgument("targets", ScoreHolderArgument.Result.class);
+                                                                    CommandSourceStack src = (CommandSourceStack) ctx.getSource();
+                                                                    //? if >=26.4 {
+                                                                    for (ScoreHolder h : res.getNames(srv, src, s -> List.of())) {
+                                                                    //? } else {
+                                                                    //for (ScoreHolder h : res.getNames(src, List::of)) {
+                                                                    //? }
+                                                                        sb.getOrCreatePlayerScore(h, obj).add(val);
+                                                                    }
+                                                                }
+                                                                return val;
+                                                            })))))));
+            StubCommands fakeCommands = alloc(StubCommands.class);
+            //? if >=26.4 {
+            net.minecraft.commands.ParseBox box = alloc(net.minecraft.commands.ParseBox.class);
+            setField(box, net.minecraft.commands.CommandBox.class, "dispatcher", dispatcher);
+            fakeCommands.stubBox = box;
+            //? } else {
+            //fakeCommands.disp = (CommandDispatcher<CommandSourceStack>) (CommandDispatcher<?>) dispatcher;
+            //? }
+            srv.stubCommands = fakeCommands;
+
+            //? if >=26.3 {
+            CommandSourceStack admin = new CommandSourceStack(
+                    CommandSource.NULL, new Vec3(0.0, 64.0, 0.0), new Vec2(0.0f, 0.0f),
+                    level, LevelBasedPermissionSet.OWNER, Component.literal("Admin"), srv);
+            //? } else {
+            //CommandSourceStack admin = new CommandSourceStack(
+            //        CommandSource.NULL, new Vec3(0.0, 64.0, 0.0), new Vec2(0.0f, 0.0f),
+            //        level, LevelBasedPermissionSet.OWNER, "Admin", Component.literal("Admin"), srv, null);
+            //? }
+
+            Class<?> macroEntryCls = Class.forName("net.minecraft.commands.functions.MacroFunction$MacroEntry");
+            Identifier fnAId = Identifier.fromNamespaceAndPath("async_t4", "add_pts");
+            Identifier fnBId = Identifier.fromNamespaceAndPath("async_t4", "reload_race");
+            List<String> fnASrc = List.of("$scoreboard players add #async pts $(v)");
+            List<String> fnBSrc = List.of("$scoreboard players add #race pts $(v)");
+            FunctionSourceCapture.record(fnAId, fnASrc);
+            FunctionSourceCapture.record(fnBId, fnBSrc);
+
+            Object eA = alloc(macroEntryCls);
+            setField(eA, macroEntryCls, "template", net.minecraft.commands.functions.StringTemplate.fromString("scoreboard players add #async pts $(v)"));
+            net.minecraft.commands.functions.MacroFunction<CommandSourceStack> fnA = alloc(net.minecraft.commands.functions.MacroFunction.class);
+            setField(fnA, net.minecraft.commands.functions.MacroFunction.class, "id", fnAId);
+            setField(fnA, net.minecraft.commands.functions.MacroFunction.class, "parameters", List.of("v"));
+            setField(fnA, net.minecraft.commands.functions.MacroFunction.class, "entries", List.of(eA));
+
+            Object eB = alloc(macroEntryCls);
+            setField(eB, macroEntryCls, "template", net.minecraft.commands.functions.StringTemplate.fromString("scoreboard players add #race pts $(v)"));
+            net.minecraft.commands.functions.MacroFunction<CommandSourceStack> fnB = alloc(net.minecraft.commands.functions.MacroFunction.class);
+            setField(fnB, net.minecraft.commands.functions.MacroFunction.class, "id", fnBId);
+            setField(fnB, net.minecraft.commands.functions.MacroFunction.class, "parameters", List.of("v"));
+            setField(fnB, net.minecraft.commands.functions.MacroFunction.class, "entries", List.of(eB));
+
+            ServerFunctionLibrary fakeLib = alloc(ServerFunctionLibrary.class);
+            setField(fakeLib, ServerFunctionLibrary.class, "functions", Map.of(fnAId, fnA, fnBId, fnB));
+            setField(fakeLib, ServerFunctionLibrary.class, "tags", Map.of());
+            net.minecraft.server.ServerFunctionManager stubFnMgr = new net.minecraft.server.ServerFunctionManager(srv, fakeLib) {
+                @Override public CommandSourceStack getGameLoopSender() { return admin; }
+            };
+            srv.stubFunctions = stubFnMgr;
+
+            ServerJitManager mgr = ServerJitManager.getOrCreate(srv);
+            mgr.onReload(fakeLib);
+            assertTrue(mgr.isAsyncTier4Enabled());
+            mgr.runtime().compileNow(ResourceId.of("async_t4", "add_pts"), true);
+            mgr.runtime().compileNow(ResourceId.of("async_t4", "reload_race"), true);
+
+            java.util.concurrent.atomic.AtomicReference<String> compileThreadName = new java.util.concurrent.atomic.AtomicReference<>();
+            mgr.tier4AsyncCompileTestHook = () -> compileThreadName.set(Thread.currentThread().getName());
+
+            sb.getOrCreatePlayerScore(ScoreHolder.forNameOnly("#async"), ptsObj).set(0);
+            int thresh = PackratEngineConfig.PRODUCTION.promotionThreshold();
+            JitExecState st = new JitExecState();
+            st.runtimeHost = mgr;
+            st.baseSource = admin;
+            st.remainingQuota = 10_000;
+            for (int i = 1; i <= thresh; i++) {
+                CompoundTag args = new CompoundTag();
+                args.putInt("v", i);
+                assertEquals(com.mcfjit.runtime.ExecOutcome.EXECUTED_OK,
+                        mgr.tryInvokeFromRuntime(ResourceId.of("async_t4", "add_pts"), st, level, null,
+                                0, 64, 0, 0f, 0f, 0, args, null, null, false, false));
+            }
+            assertTrue(mgr.awaitPendingAsyncTier4(5_000L), "Async Tier-4 build must complete within timeout");
+            assertEquals("mcf-jit-tier4-compiler", compileThreadName.get(),
+                    "Tier-4 HiddenClass compilation MUST run off-thread on mcf-jit-tier4-compiler!");
+            assertEquals(0, mgr.pendingAsyncTier4());
+            assertTrue(mgr.formatTier4StatsSummary().contains("pendingAsync=0"));
+
+            long hitsBefore = mgr.packratTier4Hits();
+            int scoreBefore = sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#async"), ptsObj).value();
+            CompoundTag hotArgs = new CompoundTag();
+            hotArgs.putInt("v", 77);
+            assertEquals(com.mcfjit.runtime.ExecOutcome.EXECUTED_OK,
+                    mgr.tryInvokeFromRuntime(ResourceId.of("async_t4", "add_pts"), st, level, null,
+                            0, 64, 0, 0f, 0f, 0, hotArgs, null, null, false, false));
+            assertEquals(hitsBefore + 1, mgr.packratTier4Hits(), "Post-async call MUST hit published Tier-4 shape!");
+            assertEquals(scoreBefore + 77, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#async"), ptsObj).value());
+
+            // In-flight async Tier-4 compile MUST be cleanly discarded on /reload!
+            java.util.concurrent.CountDownLatch enteredWorker = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch releaseWorker = new java.util.concurrent.CountDownLatch(1);
+            mgr.tier4AsyncCompileTestHook = () -> {
+                enteredWorker.countDown();
+                try {
+                    releaseWorker.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            for (int i = 1; i <= thresh; i++) {
+                CompoundTag args = new CompoundTag();
+                args.putInt("v", i);
+                assertEquals(com.mcfjit.runtime.ExecOutcome.EXECUTED_OK,
+                        mgr.tryInvokeFromRuntime(ResourceId.of("async_t4", "reload_race"), st, level, null,
+                                0, 64, 0, 0f, 0f, 0, args, null, null, false, false));
+            }
+            assertTrue(enteredWorker.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertTrue(mgr.pendingAsyncTier4() >= 1);
+
+            Tier4FusedMacroFunction<Object> oldGenFnB =
+                    mgr.caches().packratTier4Functions.get(ResourceId.of("async_t4", "reload_race")).orElseThrow();
+            mgr.onReload(fakeLib);
+            releaseWorker.countDown();
+            assertTrue(mgr.awaitPendingAsyncTier4(5_000L));
+            assertEquals(0, mgr.pendingAsyncTier4());
+            assertEquals(0, oldGenFnB.stats().compiledShapes(),
+                    "Stale in-flight Tier-4 compile MUST be discarded without publishing after /reload!");
+
+            // close() mid-compile cleans up cleanly without leaking threads!
+            mgr.runtime().compileNow(ResourceId.of("async_t4", "reload_race"), true);
+            java.util.concurrent.CountDownLatch enteredClose = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch releaseClose = new java.util.concurrent.CountDownLatch(1);
+            mgr.tier4AsyncCompileTestHook = () -> {
+                enteredClose.countDown();
+                try {
+                    releaseClose.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            for (int i = 1; i <= thresh; i++) {
+                CompoundTag args = new CompoundTag();
+                args.putInt("v", i);
+                assertEquals(com.mcfjit.runtime.ExecOutcome.EXECUTED_OK,
+                        mgr.tryInvokeFromRuntime(ResourceId.of("async_t4", "reload_race"), st, level, null,
+                                0, 64, 0, 0f, 0f, 0, args, null, null, false, false));
+            }
+            assertTrue(enteredClose.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            releaseClose.countDown();
+            mgr.close();
+            assertEquals(0, mgr.pendingAsyncTier4());
         } finally {
             ServerJitManager.shutdown(srv);
         }

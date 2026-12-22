@@ -1,7 +1,9 @@
 package com.mcfjit.frontend.packrat.fusion;
 
+import com.mcfjit.frontend.ArgSpanKind;
 import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.frontend.packrat.brigadier.CommandTrackedInput;
+import com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule;
 import com.mcfjit.frontend.packrat.core.IncrementalParseState;
 import com.mcfjit.frontend.packrat.core.NamedRule;
 import com.mcfjit.frontend.packrat.core.TrackedInput;
@@ -13,6 +15,7 @@ import com.mcfjit.frontend.packrat.macro.TemplateEditBuilder;
 import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.NbtValue;
 import com.mcfjit.ir.model.ValueType;
+import com.mojang.brigadier.arguments.ArgumentType;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
 import com.mojang.brigadier.tree.CommandNode;
 import org.objectweb.asm.ClassWriter;
@@ -383,6 +386,238 @@ public final class FusedMacroGuardCompiler {
     }
 
     // =========================================================================
+    // Phase-1 Cross-Line Hole Dedup Key
+    // =========================================================================
+
+    /**
+     * Canonical deduplication key for immutable Phase-1 Mode-1 holes sharing identical caller
+     * input slot(s), validation rules, bounds/flags, and (for {@link LocalSpanSpec} holes)
+     * exact rule/ArgumentType identity and local span affixes.
+     */
+    private static final class HoleDedupKey {
+        private final SpineHoleSpec.HoleKind kind;
+        private final boolean usesDirectScalarUnbox;
+        private final boolean usesDirectAffixUnbox;
+        private final int callerSlotIdx;
+        private final int[] localSpanCallerSlots;
+        private final String[] localSpanPieces;
+        private final String localSpanSuffix;
+        private final boolean suffixEndsAtEof;
+        private final boolean directFastPath;
+        private final boolean directAllowUuid;
+        private final char staticPrefixChar;
+        private final boolean expectedRelative;
+        private final boolean expectedLocal;
+        private final boolean centerCorrect;
+        private final boolean intCoords;
+        private final long minIntOrLong;
+        private final long maxIntOrLong;
+        private final long minDoubleBits;
+        private final long maxDoubleBits;
+        private final Object ruleIdentity;
+        private final ArgumentType<?> argTypeIdentity;
+        private final int hash;
+
+        HoleDedupKey(
+                SpineHoleSpec.HoleKind kind,
+                boolean usesDirectScalarUnbox,
+                boolean usesDirectAffixUnbox,
+                int callerSlotIdx,
+                int[] localSpanCallerSlots,
+                String[] localSpanPieces,
+                String localSpanSuffix,
+                boolean suffixEndsAtEof,
+                boolean directFastPath,
+                boolean directAllowUuid,
+                char staticPrefixChar,
+                boolean expectedRelative,
+                boolean expectedLocal,
+                boolean centerCorrect,
+                boolean intCoords,
+                long minIntOrLong,
+                long maxIntOrLong,
+                double minDouble,
+                double maxDouble,
+                Object ruleIdentity,
+                ArgumentType<?> argTypeIdentity
+        ) {
+            this.kind = kind;
+            this.usesDirectScalarUnbox = usesDirectScalarUnbox;
+            this.usesDirectAffixUnbox = usesDirectAffixUnbox;
+            this.callerSlotIdx = callerSlotIdx;
+            this.localSpanCallerSlots = localSpanCallerSlots;
+            this.localSpanPieces = localSpanPieces;
+            this.localSpanSuffix = localSpanSuffix;
+            this.suffixEndsAtEof = suffixEndsAtEof;
+            this.directFastPath = directFastPath;
+            this.directAllowUuid = directAllowUuid;
+            this.staticPrefixChar = staticPrefixChar;
+            this.expectedRelative = expectedRelative;
+            this.expectedLocal = expectedLocal;
+            this.centerCorrect = centerCorrect;
+            this.intCoords = intCoords;
+            this.minIntOrLong = minIntOrLong;
+            this.maxIntOrLong = maxIntOrLong;
+            this.minDoubleBits = Double.doubleToLongBits(minDouble);
+            this.maxDoubleBits = Double.doubleToLongBits(maxDouble);
+            this.ruleIdentity = ruleIdentity;
+            this.argTypeIdentity = argTypeIdentity;
+
+            int h = Objects.hash(
+                    kind, usesDirectScalarUnbox, usesDirectAffixUnbox, callerSlotIdx,
+                    localSpanSuffix, suffixEndsAtEof, directFastPath, directAllowUuid,
+                    staticPrefixChar, expectedRelative, expectedLocal, centerCorrect, intCoords,
+                    minIntOrLong, maxIntOrLong, minDoubleBits, maxDoubleBits,
+                    System.identityHashCode(ruleIdentity), System.identityHashCode(argTypeIdentity)
+            );
+            h = 31 * h + Arrays.hashCode(localSpanCallerSlots);
+            h = 31 * h + Arrays.hashCode(localSpanPieces);
+            this.hash = h;
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof HoleDedupKey other)) return false;
+            return hash == other.hash
+                    && kind == other.kind
+                    && usesDirectScalarUnbox == other.usesDirectScalarUnbox
+                    && usesDirectAffixUnbox == other.usesDirectAffixUnbox
+                    && callerSlotIdx == other.callerSlotIdx
+                    && suffixEndsAtEof == other.suffixEndsAtEof
+                    && directFastPath == other.directFastPath
+                    && directAllowUuid == other.directAllowUuid
+                    && staticPrefixChar == other.staticPrefixChar
+                    && expectedRelative == other.expectedRelative
+                    && expectedLocal == other.expectedLocal
+                    && centerCorrect == other.centerCorrect
+                    && intCoords == other.intCoords
+                    && minIntOrLong == other.minIntOrLong
+                    && maxIntOrLong == other.maxIntOrLong
+                    && minDoubleBits == other.minDoubleBits
+                    && maxDoubleBits == other.maxDoubleBits
+                    && ruleIdentity == other.ruleIdentity
+                    && argTypeIdentity == other.argTypeIdentity
+                    && Objects.equals(localSpanSuffix, other.localSpanSuffix)
+                    && Arrays.equals(localSpanCallerSlots, other.localSpanCallerSlots)
+                    && Arrays.equals(localSpanPieces, other.localSpanPieces);
+        }
+    }
+
+    private record CanonicalHoleLoc(int holeIndex, ValueType targetType, int localSlot) {}
+
+    private static HoleDedupKey tryBuildHoleDedupKey(
+            SpineHoleSpec hole,
+            int[] varToSlot,
+            McArgUnpacker unpacker
+    ) {
+        if (hole == null || varToSlot == null) {
+            return null;
+        }
+        SpineHoleSpec.HoleKind kind = hole.kind();
+        // NEVER deduplicate potentially mutable NBT values/compounds across lines!
+        if (kind == SpineHoleSpec.HoleKind.NBT_VALUE || kind == SpineHoleSpec.HoleKind.NBT_COMPOUND) {
+            return null;
+        }
+
+        if (hole.usesDirectScalarUnbox()) {
+            int varIdx = hole.exactVarIndex();
+            if (varIdx < 0 || varIdx >= varToSlot.length) {
+                return null;
+            }
+            int callerSlot = varToSlot[varIdx];
+            if (callerSlot < 0) {
+                return null;
+            }
+            return new HoleDedupKey(
+                    kind, true, false, callerSlot,
+                    null, null, null, false,
+                    hole.directFastPath(), hole.directAllowUuid(), hole.staticPrefixChar(),
+                    hole.expectedRelative(), hole.expectedLocal(), hole.centerCorrect(), hole.intCoords(),
+                    hole.minIntOrLong(), hole.maxIntOrLong(), hole.minDouble(), hole.maxDouble(),
+                    null, null
+            );
+        }
+
+        if (hole.usesDirectAffixUnbox()) {
+            LocalSpanSpec ls = hole.localSpan();
+            if (ls == null || ls.varCount() != 1) {
+                return null;
+            }
+            int varIdx = ls.varIndicesRaw()[0];
+            if (varIdx < 0 || varIdx >= varToSlot.length) {
+                return null;
+            }
+            int callerSlot = varToSlot[varIdx];
+            if (callerSlot < 0) {
+                return null;
+            }
+            String[] pieces = ls.staticPiecesRaw();
+            return new HoleDedupKey(
+                    kind, false, true, callerSlot,
+                    null, pieces, null, false,
+                    hole.directFastPath(), hole.directAllowUuid(), hole.staticPrefixChar(),
+                    hole.expectedRelative(), hole.expectedLocal(), hole.centerCorrect(), hole.intCoords(),
+                    hole.minIntOrLong(), hole.maxIntOrLong(), hole.minDouble(), hole.maxDouble(),
+                    null, null
+            );
+        }
+
+        LocalSpanSpec ls = hole.localSpan();
+        if (ls == null) {
+            return null;
+        }
+        SpineIr.SpineNode srcNode = hole.sourceNode();
+        Object ruleIdentity;
+        ArgumentType<?> argTypeIdentity = null;
+        if (srcNode instanceof SpineIr.HoleLeaf hl) {
+            ruleIdentity = hl.rule();
+            if (hl.rule().value() instanceof OpaqueArgumentRule<?> oar) {
+                argTypeIdentity = oar.argumentType();
+            }
+        } else if (srcNode instanceof SpineIr.WrappedActionNode wa) {
+            ruleIdentity = wa.rule();
+        } else {
+            return null;
+        }
+
+        // For PARSED_VALUE, only deduplicate when backed by a known-immutable Vanilla ArgumentType
+        // (never UNKNOWN/modded types or mutable COMPOUND_OR_NBT!).
+        if (kind == SpineHoleSpec.HoleKind.PARSED_VALUE) {
+            if (argTypeIdentity == null || unpacker == null) {
+                return null;
+            }
+            ArgSpanKind spanKind = unpacker.classifyArgumentType(argTypeIdentity);
+            if (spanKind == ArgSpanKind.UNKNOWN || spanKind == ArgSpanKind.COMPOUND_OR_NBT) {
+                return null;
+            }
+        }
+
+        int[] varIndices = ls.varIndicesRaw();
+        int[] callerSlots = new int[varIndices.length];
+        for (int i = 0; i < varIndices.length; i++) {
+            int vi = varIndices[i];
+            if (vi < 0 || vi >= varToSlot.length || varToSlot[vi] < 0) {
+                return null;
+            }
+            callerSlots[i] = varToSlot[vi];
+        }
+        return new HoleDedupKey(
+                kind, false, false, callerSlots.length == 1 ? callerSlots[0] : -1,
+                callerSlots, ls.staticPiecesRaw(), ls.staticSuffix(), ls.suffixEndsAtEof(),
+                hole.directFastPath(), hole.directAllowUuid(), hole.staticPrefixChar(),
+                hole.expectedRelative(), hole.expectedLocal(), hole.centerCorrect(), hole.intCoords(),
+                hole.minIntOrLong(), hole.maxIntOrLong(), hole.minDouble(), hole.maxDouble(),
+                ruleIdentity, argTypeIdentity
+        );
+    }
+
+    // =========================================================================
     // OW2 ASM Bytecode Emitter
     // =========================================================================
 
@@ -424,15 +659,20 @@ public final class FusedMacroGuardCompiler {
             int holes = 0;
             int cacheSlots = 0;
             boolean allZero = true;
+            Set<HoleDedupKey> seenDedupCacheKeys = new HashSet<>();
             for (LineSpec line : lines) {
                 boolean lineZero = line.guardPlan().supportsZeroStringifyFastPath();
                 if (!lineZero) {
                     allZero = false;
                 }
+                int[] varToSlot = line.templateVarToCallerSlot();
                 for (SpineHoleSpec h : line.guardPlan().holes()) {
                     holes = Math.max(holes, h.holeIndex() + 1);
                     if (lineZero && h.needsLocalCacheSlot()) {
-                        cacheSlots++;
+                        HoleDedupKey dk = tryBuildHoleDedupKey(h, varToSlot, unpacker);
+                        if (dk == null || seenDedupCacheKeys.add(dk)) {
+                            cacheSlots++;
+                        }
                     }
                 }
             }
@@ -606,9 +846,14 @@ public final class FusedMacroGuardCompiler {
                 emitJump(mv, IF_ICMPLT, deoptLabel);
             }
 
+            boolean[] checkedNullCallerSlots = new boolean[Math.max(1, maxSlot + 1)];
+            Map<HoleDedupKey, CanonicalHoleLoc> emittedHoles = new LinkedHashMap<>();
+
             for (LineSpec line : lines) {
                 if (line.guardPlan().supportsZeroStringifyFastPath()) {
-                    emitLineMode1ZeroStringify(mv, line, localSource, localPermKey, localRawArgs, localHoleOut, localState, deoptLabel);
+                    emitLineMode1ZeroStringify(
+                            mv, line, localSource, localPermKey, localRawArgs, localHoleOut, localState,
+                            checkedNullCallerSlots, emittedHoles, deoptLabel);
                 } else {
                     emitLineMode2Anchored(mv, line, localSource, localPermKey, localRawArgs, localHoleOut, localState, deoptLabel);
                 }
@@ -625,16 +870,18 @@ public final class FusedMacroGuardCompiler {
                 int localRawArgs,
                 int localHoleOut,
                 int localState,
+                boolean[] checkedNullCallerSlots,
+                Map<HoleDedupKey, CanonicalHoleLoc> emittedHoles,
                 Label deoptLabel
         ) {
             SpineGuardSpec.LineGuardPlan gp = line.guardPlan();
             int[] varToSlot = line.templateVarToCallerSlot();
 
             // 1. Vanilla soundness: EVERY variable referenced by this template line MUST be non-null!
-            boolean[] checkedSlots = new boolean[Math.max(1, maxOf(varToSlot) + 1)];
+            //    Deduplicated across all Mode-1 lines (rawMacroArgs[] is immutable during Phase 1).
             for (int slot : varToSlot) {
-                if (!checkedSlots[slot]) {
-                    checkedSlots[slot] = true;
+                if (!checkedNullCallerSlots[slot]) {
+                    checkedNullCallerSlots[slot] = true;
                     mv.visitVarInsn(ALOAD, localRawArgs);
                     emitIntConst(mv, slot);
                     mv.visitInsn(AALOAD);
@@ -853,21 +1100,66 @@ public final class FusedMacroGuardCompiler {
             }
 
             // 4. Directly unbox OR localized-span parse every dynamic hole into unboxed local OR holeOut[]
+            //    Phase-1 Cross-Line Hole Dedup: reuse previously validated immutable holes via a single local copy!
             for (SpineHoleSpec hole : gp.holes()) {
+                HoleDedupKey dedupKey = tryBuildHoleDedupKey(hole, varToSlot, unpacker);
+                CanonicalHoleLoc canonical = (dedupKey != null) ? emittedHoles.get(dedupKey) : null;
                 if (unboxedHoleTypes != null && unboxedHoleLocals != null) {
-                    emitNoFullLineHoleIntoUnboxedLocal(
-                            mv, hole, varToSlot, localRawArgs, localSource, localPermKey, localState, deoptLabel);
+                    int hIdx = hole.holeIndex();
+                    ValueType targetType = unboxedHoleTypes[hIdx];
+                    int targetLocal = unboxedHoleLocals[hIdx];
+                    if (canonical != null && canonical.targetType() == targetType) {
+                        unboxedHoleWritten[hIdx] = true;
+                        if (targetLocal != canonical.localSlot()) {
+                            switch (targetType) {
+                                case INT, BOOL -> {
+                                    mv.visitVarInsn(ILOAD, canonical.localSlot());
+                                    mv.visitVarInsn(ISTORE, targetLocal);
+                                }
+                                case DOUBLE -> {
+                                    mv.visitVarInsn(DLOAD, canonical.localSlot());
+                                    mv.visitVarInsn(DSTORE, targetLocal);
+                                }
+                                case FLOAT -> {
+                                    mv.visitVarInsn(FLOAD, canonical.localSlot());
+                                    mv.visitVarInsn(FSTORE, targetLocal);
+                                }
+                                default -> {
+                                    mv.visitVarInsn(ALOAD, canonical.localSlot());
+                                    mv.visitVarInsn(ASTORE, targetLocal);
+                                }
+                            }
+                        }
+                    } else {
+                        emitNoFullLineHoleIntoUnboxedLocal(
+                                mv, hole, varToSlot, localRawArgs, localSource, localPermKey, localState, deoptLabel);
+                        if (dedupKey != null && canonical == null) {
+                            emittedHoles.put(dedupKey, new CanonicalHoleLoc(hIdx, targetType, targetLocal));
+                        }
+                    }
                 } else {
-                    emitNoFullLineHoleExtraction(
-                            mv, hole, varToSlot, localRawArgs, localSource, localPermKey, localState);
-                    int valLoc = allocLocal();
-                    mv.visitVarInsn(ASTORE, valLoc);
-                    mv.visitVarInsn(ALOAD, valLoc);
-                    emitJump(mv, IFNULL, deoptLabel);
-                    mv.visitVarInsn(ALOAD, localHoleOut);
-                    emitIntConst(mv, hole.holeIndex());
-                    mv.visitVarInsn(ALOAD, valLoc);
-                    mv.visitInsn(AASTORE);
+                    if (canonical != null) {
+                        mv.visitVarInsn(ALOAD, localHoleOut);
+                        emitIntConst(mv, hole.holeIndex());
+                        mv.visitVarInsn(ALOAD, localHoleOut);
+                        emitIntConst(mv, canonical.holeIndex());
+                        mv.visitInsn(AALOAD);
+                        mv.visitInsn(AASTORE);
+                    } else {
+                        emitNoFullLineHoleExtraction(
+                                mv, hole, varToSlot, localRawArgs, localSource, localPermKey, localState);
+                        int valLoc = allocLocal();
+                        mv.visitVarInsn(ASTORE, valLoc);
+                        mv.visitVarInsn(ALOAD, valLoc);
+                        emitJump(mv, IFNULL, deoptLabel);
+                        mv.visitVarInsn(ALOAD, localHoleOut);
+                        emitIntConst(mv, hole.holeIndex());
+                        mv.visitVarInsn(ALOAD, valLoc);
+                        mv.visitInsn(AASTORE);
+                        if (dedupKey != null) {
+                            emittedHoles.put(dedupKey, new CanonicalHoleLoc(hole.holeIndex(), null, -1));
+                        }
+                    }
                 }
             }
 

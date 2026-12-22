@@ -103,8 +103,21 @@ public interface McArgUnpacker {
     /** Unpacks Vanilla {@code EntitySelector} into {@link SelectorPlan}. */
     SelectorPlan unpackEntitySelector(Object argValue);
 
+    /**
+     * Slice-aware overload passing the exact Brigadier {@code ParsedCommandNode} source slice when
+     * available (e.g. Packrat Tier-4 lifting where {@code RawSelectorAccess} Mixin capture is off).
+     */
+    default SelectorPlan unpackEntitySelector(Object argValue, String rawSlice) {
+        return unpackEntitySelector(argValue);
+    }
+
     /** Unpacks Vanilla {@code ScoreHolderArgument.Result} (or single holder) into {@link ScoreHolder}. */
     ScoreHolder unpackScoreHolders(Object argValue);
+
+    /** Slice-aware overload for {@link #unpackScoreHolders(Object)}. */
+    default ScoreHolder unpackScoreHolders(Object argValue, String rawSlice) {
+        return unpackScoreHolders(argValue);
+    }
 
     /** Unpacks Vanilla {@code MinMaxBounds.Ints} into {@link ScoreRange}. */
     ScoreRange unpackIntRange(Object argValue);
@@ -123,6 +136,11 @@ public interface McArgUnpacker {
 
     /** Unpacks Vanilla {@code BlockPredicateArgument.Result} or {@code BlockInput} into {@link BlockMatcher}. */
     BlockMatcher unpackBlockMatcher(Object argValue);
+
+    /** Slice-aware overload for {@link #unpackBlockMatcher(Object)}. */
+    default BlockMatcher unpackBlockMatcher(Object argValue, String rawSlice) {
+        return unpackBlockMatcher(argValue);
+    }
 
     /**
      * Returns {@code true} if {@code argValue} is a pre-parsed Vanilla {@code BlockPredicateArgument.Result}
@@ -222,6 +240,11 @@ public interface McArgUnpacker {
         }
         ResourceId id = unpackResourceId(argValue);
         return id != null ? new ResourceRef(id, false) : null;
+    }
+
+    /** Slice-aware overload for {@link #unpackResourceOrTag(Object)}. */
+    default ResourceRef unpackResourceOrTag(Object argValue, String rawSlice) {
+        return unpackResourceOrTag(argValue);
     }
 
     /** Unpacks Vanilla {@code EntityAnchorArgument.Anchor} (or string/enum) into {@link AnchorKind}. */

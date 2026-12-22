@@ -22,13 +22,18 @@ import com.mcfjit.ir.model.ResourceId;
 
 import java.lang.invoke.MethodHandle;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 
 /**
  * Unified lock-free Tier-4 fused macro line controller combining:
@@ -75,6 +80,8 @@ public final class Tier4FusedMacroLine<S> {
     private final int[] templateVarToCallerSlot;
     private final BrigadierToIrLifter.LiftOptions liftOptions;
     private final IrPhase2Compiler phase2Compiler;
+    private final Executor asyncCompileExecutor;
+    private final BooleanSupplier generationValid;
     private final BrigadierIncrementalMacroEngine.CompiledMacroLine<S> fallbackLine;
 
     // Lock-free read state: monomorphic fast-path + bounded ConcurrentHashMap
@@ -85,6 +92,7 @@ public final class Tier4FusedMacroLine<S> {
 
     private final LongAdder tier4Hits = new LongAdder();
     private final LongAdder tier4Deopts = new LongAdder();
+    private final AtomicInteger pendingAsyncCompiles = new AtomicInteger(0);
 
     private static final class ScopeState<S> {
         final Object cacheKey;
@@ -97,6 +105,7 @@ public final class Tier4FusedMacroLine<S> {
         // Cold learning fields (mutated strictly under writeLock)
         final Map<Long, Integer> shapeObservations = new LinkedHashMap<>();
         final Map<Long, Boolean> declinedShapes = new LinkedHashMap<>();
+        final Set<Long> pendingShapes = new HashSet<>();
         int discoveryBudget;
         int declinedAttempts;
         long lastObservedFp;
@@ -117,7 +126,8 @@ public final class Tier4FusedMacroLine<S> {
             long fingerprint,
             FusedMacroInvoker<S> invoker,
             boolean zeroStringify,
-            boolean fullyNative
+            boolean fullyNative,
+            boolean needsGuardState
     ) {
     }
 
@@ -128,11 +138,25 @@ public final class Tier4FusedMacroLine<S> {
             BrigadierToIrLifter.LiftOptions liftOptions,
             IrPhase2Compiler phase2Compiler
     ) {
+        this(engine, template, callerParamNames, liftOptions, phase2Compiler, null, null);
+    }
+
+    public Tier4FusedMacroLine(
+            BrigadierIncrementalMacroEngine<S> engine,
+            StringTemplateParser.ParsedTemplate template,
+            List<String> callerParamNames,
+            BrigadierToIrLifter.LiftOptions liftOptions,
+            IrPhase2Compiler phase2Compiler,
+            Executor asyncCompileExecutor,
+            BooleanSupplier generationValid
+    ) {
         this.engine = Objects.requireNonNull(engine, "engine");
         this.template = Objects.requireNonNull(template, "template");
         this.callerParamNames = List.copyOf(Objects.requireNonNull(callerParamNames, "callerParamNames"));
         this.liftOptions = liftOptions != null ? liftOptions : BrigadierToIrLifter.LiftOptions.DEFAULT;
         this.phase2Compiler = phase2Compiler;
+        this.asyncCompileExecutor = asyncCompileExecutor;
+        this.generationValid = generationValid;
         this.fallbackLine = engine.compileLine(template.rawTemplate());
 
         List<String> vars = template.variables();
@@ -184,18 +208,12 @@ public final class Tier4FusedMacroLine<S> {
             this.fastScope = scope;
         }
 
-        CompiledShape<S>[] list = scope.shapes;
-        int n = list.length;
-        if (n == 0) {
-            return false;
-        }
-
-        IncrementalParseState<CommandTrackedInput<S>> guardState =
-                (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get();
-
         // 1. Try preferred zero-full-line shape first (monomorphic 1-check fast path!)
         CompiledShape<S> pref = scope.preferred;
         if (pref != null && pref.zeroStringify()) {
+            IncrementalParseState<CommandTrackedInput<S>> guardState = pref.needsGuardState()
+                    ? (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get()
+                    : null;
             if (pref.invoker().tryExecute(
                     source, permKey, rawMacroArgs, guardState,
                     execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
@@ -204,6 +222,32 @@ public final class Tier4FusedMacroLine<S> {
             }
             tier4Deopts.increment();
         }
+
+        return tryExecuteFusedMultiShape(
+                scope, pref, source, permKey, rawMacroArgs,
+                execState, level, executor, x, y, z, yaw, pitch, ctxFlags);
+    }
+
+    @SuppressWarnings("unchecked")
+    private boolean tryExecuteFusedMultiShape(
+            ScopeState<S> scope,
+            CompiledShape<S> pref,
+            S source,
+            Object permKey,
+            Object[] rawMacroArgs,
+            Object execState,
+            Object level,
+            Object executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags
+    ) {
+        CompiledShape<S>[] list = scope.shapes;
+        int n = list.length;
+        if (n == 0) {
+            return false;
+        }
+        IncrementalParseState<CommandTrackedInput<S>> guardState = null;
 
         // 2. Scan remaining zero-full-line shapes (kept at the front of the sorted CoW array)
         int i = 0;
@@ -215,8 +259,11 @@ public final class Tier4FusedMacroLine<S> {
             if (cand == pref) {
                 continue;
             }
+            if (cand.needsGuardState() && guardState == null) {
+                guardState = (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get();
+            }
             if (cand.invoker().tryExecute(
-                    source, permKey, rawMacroArgs, guardState,
+                    source, permKey, rawMacroArgs, cand.needsGuardState() ? guardState : null,
                     execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
                 scope.preferred = cand;
                 tier4Hits.increment();
@@ -227,8 +274,11 @@ public final class Tier4FusedMacroLine<S> {
 
         // 3. Try preferred full-line shape, then any remaining full-line shapes
         if (pref != null && !pref.zeroStringify()) {
+            if (pref.needsGuardState() && guardState == null) {
+                guardState = (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get();
+            }
             if (pref.invoker().tryExecute(
-                    source, permKey, rawMacroArgs, guardState,
+                    source, permKey, rawMacroArgs, pref.needsGuardState() ? guardState : null,
                     execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
                 tier4Hits.increment();
                 return true;
@@ -241,8 +291,11 @@ public final class Tier4FusedMacroLine<S> {
             if (cand == pref) {
                 continue;
             }
+            if (cand.needsGuardState() && guardState == null) {
+                guardState = (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get();
+            }
             if (cand.invoker().tryExecute(
-                    source, permKey, rawMacroArgs, guardState,
+                    source, permKey, rawMacroArgs, cand.needsGuardState() ? guardState : null,
                     execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
                 scope.preferred = cand;
                 tier4Hits.increment();
@@ -379,21 +432,24 @@ public final class Tier4FusedMacroLine<S> {
                 }
                 return;
             }
-            scope.discoveryBudget--;
-
             long fp = computeTier4ShapeFingerprint(trace, memo, exp, parsed);
             scope.lastObservedFp = fp;
             scope.hasLastObservedFp = true;
             scope.lastObservedText = exp.expandedText();
 
-            if (scope.declinedShapes.containsKey(fp)) {
-                scope.declinedAttempts++;
+            if (scope.pendingShapes.contains(fp)) {
                 return;
             }
             for (CompiledShape<S> existing : scope.shapes) {
                 if (existing.fingerprint() == fp) {
                     return;
                 }
+            }
+            scope.discoveryBudget--;
+
+            if (scope.declinedShapes.containsKey(fp)) {
+                scope.declinedAttempts++;
+                return;
             }
 
             int count = scope.shapeObservations.getOrDefault(fp, 0) + 1;
@@ -406,7 +462,7 @@ public final class Tier4FusedMacroLine<S> {
             scope.shapeObservations.remove(fp);
 
             compileAndPublishShapeLocked(source, scope, fp, trace, memo, exp);
-            if (!scope.needsDiscovery(cfg.maxShapesPerLine()) && !scope.fallbackReleased) {
+            if (!scope.needsDiscovery(cfg.maxShapesPerLine()) && scope.pendingShapes.isEmpty() && !scope.fallbackReleased) {
                 scope.fallbackReleased = true;
                 fallbackLine.releaseScope(source);
             }
@@ -430,6 +486,9 @@ public final class Tier4FusedMacroLine<S> {
                 return;
             }
             long fp = scope.lastObservedFp;
+            if (scope.pendingShapes.contains(fp)) {
+                return;
+            }
             if (scope.declinedShapes.containsKey(fp)) {
                 scope.declinedAttempts++;
                 return;
@@ -467,14 +526,13 @@ public final class Tier4FusedMacroLine<S> {
                 return;
             }
             compileAndPublishShapeLocked(source, scope, fp, trace, memo, exp);
-            if (!scope.needsDiscovery(cfg.maxShapesPerLine()) && !scope.fallbackReleased) {
+            if (!scope.needsDiscovery(cfg.maxShapesPerLine()) && scope.pendingShapes.isEmpty() && !scope.fallbackReleased) {
                 scope.fallbackReleased = true;
                 fallbackLine.releaseScope(source);
             }
         }
     }
 
-    @SuppressWarnings("unchecked")
     private void compileAndPublishShapeLocked(
             S source,
             ScopeState<S> scope,
@@ -487,6 +545,7 @@ public final class Tier4FusedMacroLine<S> {
         McArgUnpacker unpacker = engine.unpacker();
         Grammar<CommandTrackedInput<S>, ParsedChainResult<S>> grammar = engine.projectedGrammar().grammar();
 
+        // Phase A (calling thread under writeLock): extract immutable SpineIr + ExtractedSpine
         SpineIr.SpinePlan spinePlan = SpineIrBuilder.build(grammar, trace, memo, exp, cfg.maxSpineNodes());
         if (spinePlan == null) {
             scope.declinedShapes.put(fp, Boolean.TRUE);
@@ -502,19 +561,81 @@ public final class Tier4FusedMacroLine<S> {
             return;
         }
 
+        if (asyncCompileExecutor == null) {
+            CompiledShape<S> compiled = compileExtractedLineShape(fp, extracted, unpacker);
+            if (compiled == null) {
+                scope.declinedShapes.put(fp, Boolean.TRUE);
+                scope.declinedAttempts++;
+                return;
+            }
+            publishCompiledShapeLocked(scope, compiled);
+            return;
+        }
+
+        if (generationValid != null && !generationValid.getAsBoolean()) {
+            return;
+        }
+        scope.pendingShapes.add(fp);
+        pendingAsyncCompiles.incrementAndGet();
+        try {
+            asyncCompileExecutor.execute(() -> {
+                CompiledShape<S> compiled = null;
+                boolean rejectedByGen = false;
+                try {
+                    if (generationValid != null && !generationValid.getAsBoolean()) {
+                        rejectedByGen = true;
+                        return;
+                    }
+                    compiled = compileExtractedLineShape(fp, extracted, unpacker);
+                } catch (VirtualMachineError vme) {
+                    throw vme;
+                } catch (Throwable ignored) {
+                    compiled = null;
+                } finally {
+                    synchronized (writeLock) {
+                        scope.pendingShapes.remove(fp);
+                        pendingAsyncCompiles.decrementAndGet();
+                        boolean valid = !rejectedByGen
+                                && (generationValid == null || generationValid.getAsBoolean());
+                        if (valid) {
+                            if (compiled != null) {
+                                publishCompiledShapeLocked(scope, compiled);
+                            } else {
+                                scope.declinedShapes.put(fp, Boolean.TRUE);
+                                scope.declinedAttempts++;
+                            }
+                            if (!scope.needsDiscovery(cfg.maxShapesPerLine())
+                                    && scope.pendingShapes.isEmpty()
+                                    && !scope.fallbackReleased) {
+                                scope.fallbackReleased = true;
+                                fallbackLine.releaseScope(source);
+                            }
+                        }
+                    }
+                }
+            });
+        } catch (RuntimeException submitRejected) {
+            scope.pendingShapes.remove(fp);
+            pendingAsyncCompiles.decrementAndGet();
+        }
+    }
+
+    private CompiledShape<S> compileExtractedLineShape(
+            long fp,
+            SpineStageExtractor.ExtractedSpine<S> extracted,
+            McArgUnpacker unpacker
+    ) {
         ResourceId synthId = new ResourceId("mcfjit_tier4", "shape_" + SYNTHETIC_FN_SEQ.getAndIncrement());
         BrigadierToIrLifter.LiftedSpineIr lifted =
                 new BrigadierToIrLifter().liftExtractedSpine(synthId, extracted, 1, unpacker, liftOptions);
         if (lifted == null || !lifted.hasAnyLiftedOp()) {
-            scope.declinedShapes.put(fp, Boolean.TRUE);
-            scope.declinedAttempts++;
-            return;
+            return null;
         }
-
+        if (generationValid != null && !generationValid.getAsBoolean()) {
+            return null;
+        }
         if (!engine.tryReserveGlobalCompiledSpineSlot()) {
-            scope.declinedShapes.put(fp, Boolean.TRUE);
-            scope.declinedAttempts++;
-            return;
+            return null;
         }
 
         SpineGuardSpec.LineGuardPlan optimizedPlan = lifted.optimizeGuardPlan(extracted.guardPlan());
@@ -523,15 +644,21 @@ public final class Tier4FusedMacroLine<S> {
         FusedMacroInvoker<S> invoker = phase2Compiler.compileFused(
                 List.of(lineSpec), lifted.irFunction(), unpacker, engine.maxRedirectDepth(), true);
         if (invoker == null) {
-            scope.declinedShapes.put(fp, Boolean.TRUE);
-            scope.declinedAttempts++;
-            return;
+            return null;
         }
-        CompiledShape<S> compiled = new CompiledShape<>(
-                fp, invoker, optimizedPlan.supportsZeroStringifyFastPath(), lifted.fullyNative());
+        return new CompiledShape<>(
+                fp, invoker, optimizedPlan.supportsZeroStringifyFastPath(), lifted.fullyNative(),
+                optimizedPlan.needsGuardState());
+    }
 
-        // Publish into sorted CoW array (zero-full-line shapes first, full-line shapes after)
+    private void publishCompiledShapeLocked(ScopeState<S> scope, CompiledShape<S> compiled) {
         CompiledShape<S>[] prev = scope.shapes;
+        for (CompiledShape<S> existing : prev) {
+            if (existing.fingerprint() == compiled.fingerprint()) {
+                return;
+            }
+        }
+        // Publish into sorted CoW array (zero-full-line shapes first, full-line shapes after)
         CompiledShape<S>[] next = Arrays.copyOf(prev, prev.length + 1);
         if (compiled.zeroStringify()) {
             // Insert before first non-zeroStringify shape
@@ -605,6 +732,7 @@ public final class Tier4FusedMacroLine<S> {
 
     public BrigadierIncrementalMacroEngine.CompiledMacroLine<S> fallbackLine() { return fallbackLine; }
     public StringTemplateParser.ParsedTemplate template() { return template; }
+    public int pendingAsyncCompiles() { return pendingAsyncCompiles.get(); }
 
     public Tier4Stats stats() {
         int totalShapes = 0;

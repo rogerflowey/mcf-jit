@@ -2264,6 +2264,42 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             int ctxFlags,
             Object[] macroArgs
     ) throws Throwable {
+        // Ultra-compact C2-inlinable fast path for hot Tier-4 macro-to-macro recursion (zero loop overhead!).
+        CompilationGeneration<L, E> gen = this.activeGeneration;
+        if (enabled && !closed && macroArgs != null && !gen.switchPoint().hasBeenInvalidated()) {
+            MacroCallInterceptor<L, E> ic = this.macroCallInterceptor;
+            if (ic != null) {
+                Object handle = slot.macroInterceptorHandle;
+                if (handle != null && handle != NO_INTERCEPTOR_HANDLE
+                        && slot.macroInterceptorGen == gen.generationId()) {
+                    ExecOutcome out = ic.tryInvokeMacroWithHandle(
+                            slot.id, handle, state, (L) levelObj, (E) execObj,
+                            x, y, z, yaw, pitch, ctxFlags, macroArgs);
+                    if (out == ExecOutcome.EXECUTED_OK) {
+                        return;
+                    }
+                    if (out == ExecOutcome.PRE_EXEC_FALLBACK) {
+                        gen.fallbackInvoker().invoke(slot.id, true, state, (L) levelObj, (E) execObj,
+                                x, y, z, yaw, pitch, ctxFlags, macroArgs);
+                        return;
+                    }
+                }
+            }
+        }
+        macroTrampolineSlow(slot, state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, macroArgs);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void macroTrampolineSlow(
+            FunctionSlot slot,
+            JitExecState state,
+            Object levelObj,
+            Object execObj,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags,
+            Object[] macroArgs
+    ) throws Throwable {
         ResourceId fnId = slot.id;
         for (int attempt = 0; attempt < 8; attempt++) {
             CompilationGeneration<L, E> gen = this.activeGeneration;

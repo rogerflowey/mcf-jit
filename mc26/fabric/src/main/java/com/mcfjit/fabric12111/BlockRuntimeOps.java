@@ -475,8 +475,24 @@ public final class BlockRuntimeOps {
         return isPosLoaded(level, pos);
     }
 
-    public static int matchesBlockPredicate(ServerLevel level, double x, double y, double z, Object predObj) {
+    public static int matchesBlockPredicate(
+            JitExecState state, ServerLevel level, double x, double y, double z, Object predObj
+    ) {
         if (level == null || !(predObj instanceof BlockPredicateArgument.Result pred)) return -1;
+        if (level.getChunkSource() != null) {
+            ServerRuntimeCaches caches = ServerRuntimeCaches.forState(state, level);
+            Optional<ResolvedBlockMatcher> opt = caches.blockPredicateMatchers.get(pred);
+            if (opt == null) {
+                BlockMatcher bm = Mc26ArgUnpacker.unpackBlockPredicateResult(pred);
+                opt = (bm != null) ? Optional.of(resolveBlockMatcher(caches, bm)) : Optional.empty();
+                caches.blockPredicateMatchers.put(pred, opt);
+            }
+            if (opt.isPresent()) {
+                BlockState bs = getBlockStateCached(state, level, Mth.floor(x), Mth.floor(y), Mth.floor(z));
+                if (bs == null) return -1;
+                return matchesResolvedBlock(bs, opt.get()) ? 1 : 0;
+            }
+        }
         BlockPos pos = BlockPos.containing(x, y, z);
         if (!isPosLoaded(level, pos)) return -1;
         return pred.test(new BlockInWorld(level, pos, false)) ? 1 : 0;

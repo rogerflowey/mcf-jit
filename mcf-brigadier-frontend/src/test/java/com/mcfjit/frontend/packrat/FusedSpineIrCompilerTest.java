@@ -3505,6 +3505,182 @@ class FusedSpineIrCompilerTest {
         assertEquals(List.of("fresh"), m2);
     }
 
+    @Test
+    void phase1CrossLineHoleDedupEmitsSingleValidationCallAndPreservesMutableNbtIsolation() throws Exception {
+        TestBrigadierFixture fx = new TestBrigadierFixture();
+        BrigadierIncrementalMacroEngine<TestSource> engine = BrigadierIncrementalMacroEngine.create(
+                fx.dispatcher, TestPackratArgumentBindings.createFixtureRegistry(fx), fx.unpacker);
+        TestSource src = new TestSource("admin", new ArrayList<>());
+
+        // A. 3-line scoreboard macro sharing $(holder) and $(obj) across all 3 lines
+        List<String> sbParams = List.of("holder", "obj", "v1", "v2", "v3");
+        String sbL1 = "scoreboard players set $(holder) $(obj) $(v1)";
+        String sbL2 = "scoreboard players add $(holder) $(obj) $(v2)";
+        String sbL3 = "scoreboard players remove $(holder) $(obj) $(v3)";
+        ExtractedSpine<TestSource> sbEx1 = extractSampleSpine(engine, sbL1, Map.of("holder", "#p", "obj", "pts", "v1", "10"), src, 0);
+        int off2 = sbEx1.guardPlan().holes().size();
+        ExtractedSpine<TestSource> sbEx2 = extractSampleSpine(engine, sbL2, Map.of("holder", "#p", "obj", "pts", "v2", "5"), src, off2);
+        int off3 = off2 + sbEx2.guardPlan().holes().size();
+        ExtractedSpine<TestSource> sbEx3 = extractSampleSpine(engine, sbL3, Map.of("holder", "#p", "obj", "pts", "v3", "2"), src, off3);
+
+        assertFalse(sbEx1.guardPlan().needsGuardState(), "Pure Mode-1 direct-unbox scoreboard line needs NO guardState");
+        assertFalse(sbEx2.guardPlan().needsGuardState());
+        assertFalse(sbEx3.guardPlan().needsGuardState());
+
+        List<LineSpec> sbSpecs = List.of(
+                LineSpec.mappedToParams(sbEx1.template(), sbEx1.guardPlan(), sbParams),
+                LineSpec.mappedToParams(sbEx2.template(), sbEx2.guardPlan(), sbParams),
+                LineSpec.mappedToParams(sbEx3.template(), sbEx3.guardPlan(), sbParams)
+        );
+        CompiledGuardArtifact<TestSource> sbGuard = FusedMacroGuardCompiler.compileMultiLineGuard(
+                sbSpecs, fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(sbGuard.bytecode(), "Dedup 3-Line Scoreboard Guard");
+
+        Map<String, Integer> sbHelperCalls = countHelperInvocations(sbGuard.bytecode());
+        assertEquals(1, sbHelperCalls.getOrDefault("extractScoreHolderTextUnboxed", 0),
+                "Shared $(holder) across 3 lines MUST emit exactly 1 validation call, got: " + sbHelperCalls);
+        assertEquals(1, sbHelperCalls.getOrDefault("extractWordHole", 0),
+                "Shared $(obj) across 3 lines MUST emit exactly 1 validation call, got: " + sbHelperCalls);
+        assertEquals(3, sbHelperCalls.getOrDefault("extractIntHole", 0),
+                "3 distinct int args $(v1)/$(v2)/$(v3) must emit 3 int extractions, got: " + sbHelperCalls);
+
+        Object[] sbOut = new Object[sbGuard.totalHoles()];
+        assertTrue(sbGuard.guard().validateAndExtract(src, null, new Object[]{"#hero", "hp", 10, 5, 2}, sbOut, null),
+                "Pure Mode-1 guard MUST execute cleanly with null IncrementalParseState!");
+        assertEquals("#hero", sbOut[0]);
+        assertEquals("hp", sbOut[1]);
+        assertEquals(10, sbOut[2]);
+        assertEquals("#hero", sbOut[3]);
+        assertEquals("hp", sbOut[4]);
+        assertEquals(5, sbOut[5]);
+        assertEquals("#hero", sbOut[6]);
+        assertEquals("hp", sbOut[7]);
+        assertEquals(2, sbOut[8]);
+        assertFalse(sbGuard.guard().validateAndExtract(src, null, new Object[]{"#hero", "bad obj", 10, 5, 2}, sbOut, null));
+
+        // B. 3-line NBT path macro sharing $(uuid): players.$(uuid).hp / .mp / .atk
+        List<String> pathParams = List.of("uuid");
+        String pL1 = "data modify storage test:s players.$(uuid).hp set value 10";
+        String pL2 = "data modify storage test:s players.$(uuid).mp set value 20";
+        String pL3 = "data modify storage test:s players.$(uuid).atk set value 30";
+        ExtractedSpine<TestSource> pEx1 = extractSampleSpine(engine, pL1, Map.of("uuid", "abc123"), src, 0);
+        int pOff2 = pEx1.guardPlan().holes().size();
+        ExtractedSpine<TestSource> pEx2 = extractSampleSpine(engine, pL2, Map.of("uuid", "abc123"), src, pOff2);
+        int pOff3 = pOff2 + pEx2.guardPlan().holes().size();
+        ExtractedSpine<TestSource> pEx3 = extractSampleSpine(engine, pL3, Map.of("uuid", "abc123"), src, pOff3);
+
+        List<LineSpec> pathSpecs = List.of(
+                LineSpec.mappedToParams(pEx1.template(), pEx1.guardPlan(), pathParams),
+                LineSpec.mappedToParams(pEx2.template(), pEx2.guardPlan(), pathParams),
+                LineSpec.mappedToParams(pEx3.template(), pEx3.guardPlan(), pathParams)
+        );
+        CompiledGuardArtifact<TestSource> pathGuard = FusedMacroGuardCompiler.compileMultiLineGuard(
+                pathSpecs, fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(pathGuard.bytecode(), "Dedup 3-Line NBT Path Key Guard");
+
+        Map<String, Integer> pathHelperCalls = countHelperInvocations(pathGuard.bytecode());
+        assertEquals(1, pathHelperCalls.getOrDefault("extractNbtPathKeyHole", 0),
+                "Shared $(uuid) NBT path key across 3 lines MUST emit exactly 1 validation call, got: " + pathHelperCalls);
+
+        Object[] pOut = new Object[pathGuard.totalHoles()];
+        assertTrue(pathGuard.guard().validateAndExtract(src, null, new Object[]{"player_42"}, pOut, null));
+        assertArrayEquals(new Object[]{"player_42", "player_42", "player_42"}, pOut);
+        assertFalse(pathGuard.guard().validateAndExtract(src, null, new Object[]{"bad.key"}, pOut, null));
+
+        // C. Soundness: mutable NBT_COMPOUND holes MUST NEVER be deduplicated across lines!
+        List<String> nbtParams = List.of("tag");
+        String nL1 = "data merge storage test:a $(tag)";
+        String nL2 = "data merge storage test:b $(tag)";
+        ExtractedSpine<TestSource> nEx1 = extractSampleSpine(engine, nL1, Map.of("tag", "{k:1}"), src, 0);
+        int nOff2 = nEx1.guardPlan().holes().size();
+        ExtractedSpine<TestSource> nEx2 = extractSampleSpine(engine, nL2, Map.of("tag", "{k:1}"), src, nOff2);
+        assertTrue(nEx1.guardPlan().needsGuardState(), "NBT_COMPOUND hole with localSpan fallback requires guardState");
+        List<LineSpec> nbtSpecs = List.of(
+                LineSpec.mappedToParams(nEx1.template(), nEx1.guardPlan(), nbtParams),
+                LineSpec.mappedToParams(nEx2.template(), nEx2.guardPlan(), nbtParams)
+        );
+        CompiledGuardArtifact<TestSource> nbtGuard = FusedMacroGuardCompiler.compileMultiLineGuard(
+                nbtSpecs, fx.unpacker, engine.maxRedirectDepth());
+        verifyBytecode(nbtGuard.bytecode(), "Non-Dedup Mutable NBT Compound Guard");
+        Map<String, Integer> nbtHelperCalls = countHelperInvocations(nbtGuard.bytecode());
+        assertEquals(2, nbtHelperCalls.getOrDefault("extractNbtValueHole", 0),
+                "Mutable NBT_COMPOUND holes MUST NOT be deduplicated across lines, got: " + nbtHelperCalls);
+
+        // D. Async Tier4FusedMacroFunction: deduplicates pending shapes & discards stale builds on generation invalidation!
+        List<Runnable> queuedTasks = new ArrayList<>();
+        java.util.concurrent.atomic.AtomicBoolean genValid = new java.util.concurrent.atomic.AtomicBoolean(true);
+        Tier4FusedMacroFunction<TestSource> asyncFn = new Tier4FusedMacroFunction<>(
+                new ResourceId("test", "async_dedup"),
+                engine,
+                List.of(new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(
+                        StringTemplateParser.parse("scoreboard players set @s pts $(val)"),
+                        "scoreboard players set @s pts $(val)", 1)),
+                List.of("val"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT,
+                capturingPhase2Compiler(null),
+                queuedTasks::add,
+                genValid::get
+        );
+        // Promotion threshold is 2 -> call 2 queues 1 async task; calls 3..5 while pending MUST NOT re-submit!
+        for (int i = 1; i <= 5; i++) {
+            assertTrue(asyncFn.instantiateAndLearnFromRawArgs(src, new Object[]{i}).succeeded());
+        }
+        assertEquals(1, queuedTasks.size(), "Pending shape MUST NOT be re-submitted while async compile is in flight!");
+        assertEquals(1, asyncFn.pendingAsyncCompiles());
+        assertEquals(0, asyncFn.stats().compiledShapes());
+
+        // Invalidate generation BEFORE task runs -> task discards cleanly without publishing!
+        genValid.set(false);
+        queuedTasks.remove(0).run();
+        assertEquals(0, asyncFn.pendingAsyncCompiles(), "Pending count MUST return to 0 after stale discard");
+        assertEquals(0, asyncFn.stats().compiledShapes(), "Stale async compile MUST NOT publish after generation invalidation!");
+
+        // Now test valid async publish on fresh controller
+        genValid.set(true);
+        Tier4FusedMacroFunction<TestSource> asyncFn2 = new Tier4FusedMacroFunction<>(
+                new ResourceId("test", "async_publish"),
+                engine,
+                List.of(new Tier4FusedMacroFunction.FunctionLine.DynamicLine<>(
+                        StringTemplateParser.parse("scoreboard players set @s pts $(val)"),
+                        "scoreboard players set @s pts $(val)", 1)),
+                List.of("val"),
+                BrigadierToIrLifter.LiftOptions.DEFAULT,
+                capturingPhase2Compiler(null),
+                queuedTasks::add,
+                genValid::get
+        );
+        assertTrue(asyncFn2.instantiateAndLearnFromRawArgs(src, new Object[]{1}).succeeded());
+        assertTrue(asyncFn2.instantiateAndLearnFromRawArgs(src, new Object[]{2}).succeeded());
+        assertEquals(1, queuedTasks.size());
+        assertEquals(1, asyncFn2.pendingAsyncCompiles());
+        queuedTasks.remove(0).run();
+        assertEquals(0, asyncFn2.pendingAsyncCompiles());
+        assertEquals(1, asyncFn2.stats().compiledZeroStringifyShapes());
+        Phase2Capture cap = new Phase2Capture();
+        assertTrue(asyncFn2.tryExecuteFused(src, new Object[]{99}, cap, null, null, 0, 0, 0, 0, 0, 0));
+        assertEquals(1, cap.callCount);
+        assertEquals(99, cap.lastHoles[0]);
+    }
+
+    private static Map<String, Integer> countHelperInvocations(byte[] bytecode) {
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        String helperOwner = org.objectweb.asm.Type.getInternalName(FusedMacroRuntimeHelper.class);
+        new org.objectweb.asm.ClassReader(bytecode).accept(new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9) {
+            @Override
+            public org.objectweb.asm.MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9) {
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean itf) {
+                        if (helperOwner.equals(owner)) {
+                            counts.merge(mName, 1, Integer::sum);
+                        }
+                    }
+                };
+            }
+        }, 0);
+        return counts;
+    }
+
     private static boolean containsQuery(Expr expr, com.mcfjit.ir.model.OpDesc desc) {
         if (expr == null) return false;
         if (expr instanceof Expr.Query q) {

@@ -3491,12 +3491,12 @@ public final class BrigadierToIrLifter {
 
     private <S> SelectorPlan unpackStaticSelector(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
         Object sv = staticArgValue(st, pn);
-        return sv != null ? ctx.unpacker().unpackEntitySelector(sv) : null;
+        return sv != null ? ctx.unpacker().unpackEntitySelector(sv, st.sliceOf(pn)) : null;
     }
 
     private <S> ScoreHolder unpackStaticScoreHolder(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
         Object sv = staticArgValue(st, pn);
-        return sv != null ? ctx.unpacker().unpackScoreHolders(sv) : null;
+        return sv != null ? ctx.unpacker().unpackScoreHolders(sv, st.sliceOf(pn)) : null;
     }
 
     private <S> ScoreRange unpackStaticIntRange(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
@@ -3521,7 +3521,7 @@ public final class BrigadierToIrLifter {
 
     private <S> BlockMatcher unpackStaticBlockMatcher(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
         Object sv = staticArgValue(st, pn);
-        return sv != null ? ctx.unpacker().unpackBlockMatcher(sv) : null;
+        return sv != null ? ctx.unpacker().unpackBlockMatcher(sv, st.sliceOf(pn)) : null;
     }
 
     private <S> ResourceId unpackStaticResourceId(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
@@ -3531,7 +3531,7 @@ public final class BrigadierToIrLifter {
 
     private <S> McArgUnpacker.ResourceRef unpackStaticResourceOrTag(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {
         Object sv = staticArgValue(st, pn);
-        return sv != null ? ctx.unpacker().unpackResourceOrTag(sv) : null;
+        return sv != null ? ctx.unpacker().unpackResourceOrTag(sv, st.sliceOf(pn)) : null;
     }
 
     private <S> int unpackSwizzle(StageView<S> st, ParsedCommandNode<S> pn, LiftCtx<S> ctx) {

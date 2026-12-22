@@ -286,6 +286,20 @@ public final class Mc26FunctionLifter {
             BrigadierToIrLifter.LiftOptions liftOpts,
             IrPhase2Compiler phase2Compiler
     ) {
+        return buildTier4FusedMacroFunction(fnId, mf, engine, liftOpts, phase2Compiler, null, null);
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    @Nullable
+    public static Tier4FusedMacroFunction<Object> buildTier4FusedMacroFunction(
+            ResourceId fnId,
+            MacroFunction<CommandSourceStack> mf,
+            BrigadierIncrementalMacroEngine<Object> engine,
+            BrigadierToIrLifter.LiftOptions liftOpts,
+            IrPhase2Compiler phase2Compiler,
+            @Nullable java.util.concurrent.Executor asyncCompileExecutor,
+            @Nullable java.util.function.BooleanSupplier generationValid
+    ) {
         List<?> rawEntries = extractMacroEntries(mf);
         List<String> declaredParams = ServerJitManager.getMacroParameters(mf);
         if (rawEntries == null || rawEntries.isEmpty() || declaredParams == null) {
@@ -327,7 +341,9 @@ public final class Mc26FunctionLifter {
         if (dynamicCount == 0) {
             return null;
         }
-        return new Tier4FusedMacroFunction<>(fnId, engine, fnLines, declaredParams, liftOpts, phase2Compiler);
+        return new Tier4FusedMacroFunction<>(
+                fnId, engine, fnLines, declaredParams, liftOpts, phase2Compiler,
+                asyncCompileExecutor, generationValid);
     }
 
     @Nullable

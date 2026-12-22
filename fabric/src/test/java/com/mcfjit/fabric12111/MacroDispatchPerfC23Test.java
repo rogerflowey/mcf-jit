@@ -457,7 +457,7 @@ class MacroDispatchPerfC23Test {
     // ---- 4. Packrat Tier-4 1/2-Param Macros + No macroCommands Pollution on Megamorphic Lines ----
 
     @Test
-    void stage1Handles1And2ParamMacrosAndMegamorphicLinesNeverPolluteMacroCommands() {
+    void stage1Handles1And2ParamMacrosAndMegamorphicLinesNeverPolluteMacroCommands() throws Exception {
         StubServer srv = alloc(StubServer.class);
         serversToClean.add(srv);
         StubLevel lvl = alloc(StubLevel.class);
@@ -524,6 +524,9 @@ class MacroDispatchPerfC23Test {
                     st, lvl, sbLinked, List.of("op", "val"), new Object[]{"add", i}, List.of("op", "val"));
             assertTrue(st.lastSuccess);
             assertEquals(i, st.lastResult);
+            if (i == com.mcfjit.frontend.packrat.PackratEngineConfig.PRODUCTION.promotionThreshold()) {
+                assertTrue(mgr.awaitPendingAsyncTier4(5_000L), "Async Tier-4 line compilation must complete cleanly");
+            }
         }
         assertEquals(1275, sbSum.get());
         assertNotNull(sbLinked.tier4Line, "2-param structural scoreboard macro MUST bind Packrat Tier-4 line on LinkedMacroSlot");

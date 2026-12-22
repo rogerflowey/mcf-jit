@@ -834,16 +834,19 @@ public final class McfBytecodeCompiler {
             return exprNeedsLazyMacroArray(sw.scrutinee());
         }
         if (inst instanceof LoweredInst.CallInst ci) {
-            if (ci.target() instanceof Callee.DynamicMacro
-                    || ci.target() instanceof Callee.TagMacro
-                    || ci.target() instanceof Callee.DynamicTarget) {
+            if (ci.target() instanceof Callee.DynamicTarget) {
                 return true;
+            }
+            if (ci.target() instanceof Callee.DynamicMacro || ci.target() instanceof Callee.TagMacro) {
+                if (macroCallDescNeedsCallerArgs(ci.macroDesc(), ci.target())) {
+                    return true;
+                }
             }
             if (ci.target() instanceof Callee.ParamMacro pm) {
                 boolean directBound = ci.prepackedStaticMacroArgs() != null
                         || (pm.argStorageNs() == null && pm.argEntityTarget() == null
                                 && ci.macroDesc() != null && ci.macroDesc().argBlockPos() == null);
-                if (!directBound) {
+                if (!directBound && macroCallDescNeedsCallerArgs(ci.macroDesc(), pm)) {
                     return true;
                 }
             }
@@ -954,6 +957,9 @@ public final class McfBytecodeCompiler {
         if (payload instanceof CompiledPath cp) {
             return cp.hasDynamicSegments();
         }
+        if (payload instanceof CoordExpr ce) {
+            return ce.x().isMacro() || ce.y().isMacro() || ce.z().isMacro();
+        }
         if (payload instanceof ResourceIdTemplate
                 || payload instanceof EntityRef.MacroEntity
                 || payload instanceof ScoreHolder.MacroHolder
@@ -990,6 +996,41 @@ public final class McfBytecodeCompiler {
         }
         // Fail closed on any unrecognized payload type (e.g. ParameterizedChainBlueprint)
         return true;
+    }
+
+    static boolean macroCallDescNeedsCallerArgs(
+            SemanticToCfgLowerer.MacroCallDesc desc,
+            Callee callee
+    ) {
+        if (callee instanceof Callee.ParamMacro pm) {
+            if (payloadNeedsMacroArray(pm.argStoragePath())
+                    || payloadNeedsMacroArray(pm.argEntityTarget())
+                    || payloadNeedsMacroArray(pm.argEntityPath())) {
+                return true;
+            }
+        } else if (callee instanceof Callee.DynamicMacro dm) {
+            if (payloadNeedsMacroArray(dm.argStoragePath())
+                    || payloadNeedsMacroArray(dm.argEntityTarget())
+                    || payloadNeedsMacroArray(dm.argEntityPath())) {
+                return true;
+            }
+        } else if (callee instanceof Callee.TagMacro tm) {
+            if (payloadNeedsMacroArray(tm.argStoragePath())
+                    || payloadNeedsMacroArray(tm.argEntityTarget())
+                    || payloadNeedsMacroArray(tm.argEntityPath())
+                    || payloadNeedsMacroArray(tm.argBlockPos())
+                    || payloadNeedsMacroArray(tm.argBlockPath())) {
+                return true;
+            }
+        }
+        if (desc == null) {
+            return false;
+        }
+        return payloadNeedsMacroArray(desc.argStoragePath())
+                || payloadNeedsMacroArray(desc.argEntityTarget())
+                || payloadNeedsMacroArray(desc.argEntityPath())
+                || payloadNeedsMacroArray(desc.argBlockPos())
+                || payloadNeedsMacroArray(desc.argBlockPath());
     }
 
     private boolean allMethodsWithinBudget(CompiledArtifact art) {
@@ -3797,7 +3838,7 @@ public final class McfBytecodeCompiler {
                 mv.visitVarInsn(DLOAD, L_X); mv.visitVarInsn(DLOAD, L_Y); mv.visitVarInsn(DLOAD, L_Z);
                 ExprBytecodeEmitter.emitConst(c, c.pool.add(ci.macroDesc()), "Ljava/lang/Object;");
                 emitBoundArgValuesArray(c, ci.args());
-                ExprBytecodeEmitter.emitMacroArgsOrNull(c);
+                ExprBytecodeEmitter.emitMacroArgsOrNull(c, macroCallDescNeedsCallerArgs(ci.macroDesc(), pm));
                 ExprBytecodeEmitter.emitConst(c, c.paramNamesConstId, "Ljava/lang/Object;");
                 RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.EXTRACT_MACRO_ARGS);
                 mv.visitVarInsn(ASTORE, c.layout.scratchRef0);
@@ -3810,7 +3851,7 @@ public final class McfBytecodeCompiler {
             mv.visitVarInsn(ALOAD, L_LEVEL);
             ExprBytecodeEmitter.emitConst(c, c.pool.add(ci.macroDesc()), "Ljava/lang/Object;");
             emitBoundArgValuesArray(c, ci.args());
-            ExprBytecodeEmitter.emitMacroArgsOrNull(c);
+            ExprBytecodeEmitter.emitMacroArgsOrNull(c, macroCallDescNeedsCallerArgs(ci.macroDesc(), target));
             ExprBytecodeEmitter.emitConst(c, c.paramNamesConstId, "Ljava/lang/Object;");
             RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.INVOKE_DYNAMIC_MACRO);
         } else if (target instanceof Callee.TagMacro) {
@@ -3818,7 +3859,7 @@ public final class McfBytecodeCompiler {
             mv.visitVarInsn(ALOAD, L_LEVEL);
             ExprBytecodeEmitter.emitConst(c, c.pool.add(ci.macroDesc()), "Ljava/lang/Object;");
             emitBoundArgValuesArray(c, ci.args());
-            ExprBytecodeEmitter.emitMacroArgsOrNull(c);
+            ExprBytecodeEmitter.emitMacroArgsOrNull(c, macroCallDescNeedsCallerArgs(ci.macroDesc(), target));
             ExprBytecodeEmitter.emitConst(c, c.paramNamesConstId, "Ljava/lang/Object;");
             RuntimeBridgeContract.emitCall(mv, abi, RuntimeBridgeContract.INVOKE_TAG_MACRO);
         } else if (target instanceof Callee.DynamicTarget dt) {

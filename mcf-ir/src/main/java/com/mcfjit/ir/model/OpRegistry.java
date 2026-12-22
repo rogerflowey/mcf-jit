@@ -493,7 +493,7 @@ public final class OpRegistry {
             .category(OpCategory.QUERY)
             .returnType(ValueType.INT)
             .argKinds(ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.OBJECT)
-            .needsLevel(true).countsQuota(false).queryCost(25)
+            .needsState(true).needsLevel(true).countsQuota(false).queryCost(25)
             .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
                     true, false, false, false))
             .build());

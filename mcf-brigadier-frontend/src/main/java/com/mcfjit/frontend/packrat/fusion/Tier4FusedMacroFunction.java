@@ -28,8 +28,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 
 /**
  * Wave R4 Whole-Function Atomic Tier-4 Macro Function controller.
@@ -149,7 +152,8 @@ public final class Tier4FusedMacroFunction<S> {
             long fingerprint,
             FusedMacroInvoker<S> invoker,
             boolean zeroStringify,
-            boolean fullyNative
+            boolean fullyNative,
+            boolean needsGuardState
     ) {
     }
 
@@ -164,6 +168,7 @@ public final class Tier4FusedMacroFunction<S> {
         // Cold learning state guarded strictly by writeLock
         final Map<Long, Integer> fnShapeObservations = new LinkedHashMap<>();
         final Map<Long, Boolean> declinedFnShapes = new LinkedHashMap<>();
+        final Set<Long> pendingFnShapes = new HashSet<>();
         final Set<Long>[] distinctLineFps;
         final long[] lastObservedLineFp;
         final boolean[] hasLastObservedLineFp;
@@ -196,6 +201,8 @@ public final class Tier4FusedMacroFunction<S> {
     private final List<String> callerParamNames;
     private final BrigadierToIrLifter.LiftOptions liftOptions;
     private final IrPhase2Compiler phase2Compiler;
+    private final Executor asyncCompileExecutor;
+    private final BooleanSupplier generationValid;
     private final boolean canFuse;
 
     private volatile ScopeState<S> fastScope;
@@ -205,6 +212,7 @@ public final class Tier4FusedMacroFunction<S> {
 
     private final LongAdder tier4Hits = new LongAdder();
     private final LongAdder tier4Deopts = new LongAdder();
+    private final AtomicInteger pendingAsyncCompiles = new AtomicInteger(0);
 
     public Tier4FusedMacroFunction(
             ResourceId functionId,
@@ -214,12 +222,27 @@ public final class Tier4FusedMacroFunction<S> {
             BrigadierToIrLifter.LiftOptions liftOptions,
             IrPhase2Compiler phase2Compiler
     ) {
+        this(functionId, engine, lines, callerParamNames, liftOptions, phase2Compiler, null, null);
+    }
+
+    public Tier4FusedMacroFunction(
+            ResourceId functionId,
+            BrigadierIncrementalMacroEngine<S> engine,
+            List<FunctionLine<S>> lines,
+            List<String> callerParamNames,
+            BrigadierToIrLifter.LiftOptions liftOptions,
+            IrPhase2Compiler phase2Compiler,
+            Executor asyncCompileExecutor,
+            BooleanSupplier generationValid
+    ) {
         this.functionId = Objects.requireNonNull(functionId, "functionId");
         this.engine = Objects.requireNonNull(engine, "engine");
         this.lines = List.copyOf(Objects.requireNonNull(lines, "lines"));
         this.callerParamNames = List.copyOf(Objects.requireNonNull(callerParamNames, "callerParamNames"));
         this.liftOptions = liftOptions != null ? liftOptions : BrigadierToIrLifter.LiftOptions.DEFAULT;
         this.phase2Compiler = phase2Compiler;
+        this.asyncCompileExecutor = asyncCompileExecutor;
+        this.generationValid = generationValid;
 
         List<DynamicLineSlot<S>> dyn = new ArrayList<>();
         boolean allMapped = true;
@@ -308,18 +331,11 @@ public final class Tier4FusedMacroFunction<S> {
             this.fastScope = scope;
         }
 
-        CompiledShape<S>[] list = scope.shapes;
-        int n = list.length;
-        if (n == 0) {
-            return false;
-        }
-
-        IncrementalParseState<CommandTrackedInput<S>> guardState =
-                (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get();
-
-        // 1. Preferred zero-stringify shape first
         CompiledShape<S> pref = scope.preferred;
         if (pref != null && pref.zeroStringify()) {
+            IncrementalParseState<CommandTrackedInput<S>> guardState = pref.needsGuardState()
+                    ? (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get()
+                    : null;
             if (pref.invoker().tryExecute(
                     source, permKey, rawMacroArgs, guardState,
                     execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
@@ -328,6 +344,31 @@ public final class Tier4FusedMacroFunction<S> {
             }
             tier4Deopts.increment();
         }
+        return tryExecuteFusedMultiShape(
+                scope, pref, source, permKey, rawMacroArgs,
+                execState, level, executor, x, y, z, yaw, pitch, ctxFlags);
+    }
+
+    @SuppressWarnings("unchecked")
+    private boolean tryExecuteFusedMultiShape(
+            ScopeState<S> scope,
+            CompiledShape<S> pref,
+            S source,
+            Object permKey,
+            Object[] rawMacroArgs,
+            Object execState,
+            Object level,
+            Object executor,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int ctxFlags
+    ) {
+        CompiledShape<S>[] list = scope.shapes;
+        int n = list.length;
+        if (n == 0) {
+            return false;
+        }
+        IncrementalParseState<CommandTrackedInput<S>> guardState = null;
 
         // 2. Remaining zero-stringify shapes
         int i = 0;
@@ -339,8 +380,11 @@ public final class Tier4FusedMacroFunction<S> {
             if (cand == pref) {
                 continue;
             }
+            if (cand.needsGuardState() && guardState == null) {
+                guardState = (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get();
+            }
             if (cand.invoker().tryExecute(
-                    source, permKey, rawMacroArgs, guardState,
+                    source, permKey, rawMacroArgs, cand.needsGuardState() ? guardState : null,
                     execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
                 scope.preferred = cand;
                 tier4Hits.increment();
@@ -351,8 +395,11 @@ public final class Tier4FusedMacroFunction<S> {
 
         // 3. Preferred full-line shape, then any remaining full-line shapes
         if (pref != null && !pref.zeroStringify()) {
+            if (pref.needsGuardState() && guardState == null) {
+                guardState = (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get();
+            }
             if (pref.invoker().tryExecute(
-                    source, permKey, rawMacroArgs, guardState,
+                    source, permKey, rawMacroArgs, pref.needsGuardState() ? guardState : null,
                     execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
                 tier4Hits.increment();
                 return true;
@@ -365,8 +412,11 @@ public final class Tier4FusedMacroFunction<S> {
             if (cand == pref) {
                 continue;
             }
+            if (cand.needsGuardState() && guardState == null) {
+                guardState = (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get();
+            }
             if (cand.invoker().tryExecute(
-                    source, permKey, rawMacroArgs, guardState,
+                    source, permKey, rawMacroArgs, cand.needsGuardState() ? guardState : null,
                     execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
                 scope.preferred = cand;
                 tier4Hits.increment();
@@ -566,15 +616,19 @@ public final class Tier4FusedMacroFunction<S> {
                 fnFp *= FNV_PRIME;
             }
 
-            scope.discoveryBudget--;
-            if (scope.declinedFnShapes.containsKey(fnFp)) {
-                scope.declinedAttempts++;
+            if (scope.pendingFnShapes.contains(fnFp)) {
                 return;
             }
             for (CompiledShape<S> existing : scope.shapes) {
                 if (existing.fingerprint() == fnFp) {
                     return;
                 }
+            }
+
+            scope.discoveryBudget--;
+            if (scope.declinedFnShapes.containsKey(fnFp)) {
+                scope.declinedAttempts++;
+                return;
             }
 
             int count = scope.fnShapeObservations.getOrDefault(fnFp, 0) + 1;
@@ -587,7 +641,7 @@ public final class Tier4FusedMacroFunction<S> {
             scope.fnShapeObservations.remove(fnFp);
 
             compileAndPublishWholeFunctionLocked(source, permKey, scope, fnFp, rawMacroArgs, snapshots, expandedTexts);
-            if (!scope.needsDiscovery(cfg.maxShapesPerLine())) {
+            if (!scope.needsDiscovery(cfg.maxShapesPerLine()) && scope.pendingFnShapes.isEmpty()) {
                 releaseScopeLinesLocked(scope, source);
             }
         }
@@ -615,6 +669,9 @@ public final class Tier4FusedMacroFunction<S> {
         McArgUnpacker unpacker = engine.unpacker();
         Grammar<CommandTrackedInput<S>, ParsedChainResult<S>> grammar = engine.projectedGrammar().grammar();
 
+        // Phase A (calling thread under writeLock): extract immutable SpineIr + ExtractedSpine snapshots
+        // BEFORE offloading heavy IR lifting, pass pipeline, ASM codegen & HiddenClass define so
+        // mutable MemoTable / source state is NEVER accessed concurrently from a background thread!
         int dynCount = dynamicSlots.size();
         List<SpineStageExtractor.ExtractedSpine<S>> extractedLines = new ArrayList<>(dynCount);
         List<SpineHoleSpec> globalHoles = new ArrayList<>();
@@ -663,7 +720,7 @@ public final class Tier4FusedMacroFunction<S> {
             holeOffset += extracted.guardPlan().holes().size();
         }
 
-        // Assemble mixed static + dynamic entries in exact source order
+        // Assemble immutable mixed static + dynamic entries in exact source order
         List<BrigadierToIrLifter.MixedFunctionEntry<S>> mixedEntries = new ArrayList<>(lines.size());
         int dynCursor = 0;
         for (FunctionLine<S> fl : lines) {
@@ -675,7 +732,77 @@ public final class Tier4FusedMacroFunction<S> {
                         extractedLines.get(dynCursor++), fl.sourceLine()));
             }
         }
+        List<SpineStageExtractor.ExtractedSpine<S>> immutableExtracted = List.copyOf(extractedLines);
+        List<SpineHoleSpec> immutableHoles = List.copyOf(globalHoles);
+        List<BrigadierToIrLifter.MixedFunctionEntry<S>> immutableEntries = List.copyOf(mixedEntries);
 
+        if (asyncCompileExecutor == null) {
+            CompiledShape<S> compiled = compileExtractedWholeFunction(
+                    fnFp, immutableExtracted, immutableHoles, immutableEntries, unpacker);
+            if (compiled == null) {
+                declineFnShape(scope, fnFp);
+                return;
+            }
+            publishCompiledShapeLocked(scope, compiled);
+            return;
+        }
+
+        if (generationValid != null && !generationValid.getAsBoolean()) {
+            return;
+        }
+        scope.pendingFnShapes.add(fnFp);
+        pendingAsyncCompiles.incrementAndGet();
+        try {
+            asyncCompileExecutor.execute(() -> {
+                CompiledShape<S> compiled = null;
+                boolean rejectedByGen = false;
+                try {
+                    if (generationValid != null && !generationValid.getAsBoolean()) {
+                        rejectedByGen = true;
+                        return;
+                    }
+                    compiled = compileExtractedWholeFunction(
+                            fnFp, immutableExtracted, immutableHoles, immutableEntries, unpacker);
+                } catch (VirtualMachineError vme) {
+                    throw vme;
+                } catch (Throwable ignored) {
+                    compiled = null;
+                } finally {
+                    synchronized (writeLock) {
+                        scope.pendingFnShapes.remove(fnFp);
+                        pendingAsyncCompiles.decrementAndGet();
+                        boolean valid = !rejectedByGen
+                                && (generationValid == null || generationValid.getAsBoolean());
+                        if (valid) {
+                            if (compiled != null) {
+                                publishCompiledShapeLocked(scope, compiled);
+                            } else {
+                                declineFnShape(scope, fnFp);
+                            }
+                            if (!scope.needsDiscovery(cfg.maxShapesPerLine()) && scope.pendingFnShapes.isEmpty()) {
+                                releaseScopeLinesLocked(scope, source);
+                            }
+                        }
+                    }
+                }
+            });
+        } catch (RuntimeException submitRejected) {
+            scope.pendingFnShapes.remove(fnFp);
+            pendingAsyncCompiles.decrementAndGet();
+        }
+    }
+
+    /**
+     * Phase B (pure over immutable snapshots — safe to run off-thread): lifts mixed IR, runs
+     * Phase-2 IR pipeline + ASM single-class codegen + HiddenClass definition.
+     */
+    private CompiledShape<S> compileExtractedWholeFunction(
+            long fnFp,
+            List<SpineStageExtractor.ExtractedSpine<S>> extractedLines,
+            List<SpineHoleSpec> globalHoles,
+            List<BrigadierToIrLifter.MixedFunctionEntry<S>> mixedEntries,
+            McArgUnpacker unpacker
+    ) {
         ResourceId synthId = new ResourceId(
                 "mcfjit_tier4_fn",
                 functionId.namespace() + "_" + functionId.path().replace('/', '_') + "_" + SYNTHETIC_FN_SEQ.getAndIncrement()
@@ -683,22 +810,27 @@ public final class Tier4FusedMacroFunction<S> {
         BrigadierToIrLifter.LiftedSpineIr lifted = new BrigadierToIrLifter().liftMixedSpineFunction(
                 synthId, mixedEntries, globalHoles, unpacker, liftOptions);
         if (lifted == null || !lifted.hasAnyLiftedOp()) {
-            declineFnShape(scope, fnFp);
-            return;
+            return null;
         }
-
+        if (generationValid != null && !generationValid.getAsBoolean()) {
+            return null;
+        }
         if (!engine.tryReserveGlobalCompiledSpineSlot()) {
-            declineFnShape(scope, fnFp);
-            return;
+            return null;
         }
 
+        int dynCount = dynamicSlots.size();
         List<FusedMacroGuardCompiler.LineSpec> lineSpecs = new ArrayList<>(dynCount);
         boolean allZeroStringify = true;
+        boolean needsGuardState = false;
         for (int d = 0; d < dynCount; d++) {
             DynamicLineSlot<S> dSlot = dynamicSlots.get(d);
             SpineGuardSpec.LineGuardPlan optPlan = lifted.optimizeGuardPlan(extractedLines.get(d).guardPlan());
             if (!optPlan.supportsZeroStringifyFastPath()) {
                 allZeroStringify = false;
+            }
+            if (optPlan.needsGuardState()) {
+                needsGuardState = true;
             }
             lineSpecs.add(new FusedMacroGuardCompiler.LineSpec(
                     dSlot.line.template(), optPlan, dSlot.varToCallerSlot));
@@ -707,12 +839,18 @@ public final class Tier4FusedMacroFunction<S> {
         FusedMacroInvoker<S> invoker = phase2Compiler.compileFused(
                 lineSpecs, lifted.irFunction(), unpacker, engine.maxRedirectDepth(), false);
         if (invoker == null) {
-            declineFnShape(scope, fnFp);
-            return;
+            return null;
         }
+        return new CompiledShape<>(fnFp, invoker, allZeroStringify, lifted.fullyNative(), needsGuardState);
+    }
 
-        CompiledShape<S> compiled = new CompiledShape<>(fnFp, invoker, allZeroStringify, lifted.fullyNative());
+    private void publishCompiledShapeLocked(ScopeState<S> scope, CompiledShape<S> compiled) {
         CompiledShape<S>[] prev = scope.shapes;
+        for (CompiledShape<S> existing : prev) {
+            if (existing.fingerprint() == compiled.fingerprint()) {
+                return;
+            }
+        }
         CompiledShape<S>[] next = Arrays.copyOf(prev, prev.length + 1);
         if (compiled.zeroStringify()) {
             int insertAt = prev.length;
@@ -745,6 +883,7 @@ public final class Tier4FusedMacroFunction<S> {
     public ResourceId functionId() { return functionId; }
     public boolean canFuse() { return canFuse; }
     public List<FunctionLine<S>> lines() { return lines; }
+    public int pendingAsyncCompiles() { return pendingAsyncCompiles.get(); }
 
     public Tier4FunctionStats stats() {
         int totalShapes = 0;

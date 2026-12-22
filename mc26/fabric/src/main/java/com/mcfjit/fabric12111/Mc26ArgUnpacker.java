@@ -522,6 +522,11 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
 
     @Override
     public SelectorPlan unpackEntitySelector(Object argValue) {
+        return unpackEntitySelector(argValue, null);
+    }
+
+    @Override
+    public SelectorPlan unpackEntitySelector(Object argValue, @Nullable String rawSlice) {
         if (argValue instanceof SelectorPlan sp) return sp;
         if (!(argValue instanceof EntitySelector es)) return null;
 
@@ -533,6 +538,13 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
                 } catch (RuntimeException ignored) {
                     return null;
                 }
+            }
+        }
+        if (rawSlice != null && !rawSlice.isEmpty()) {
+            try {
+                return SelectorPlan.parse(rawSlice);
+            } catch (RuntimeException ignored) {
+                return null;
             }
         }
         IdentityHashMap<EntitySelector, String> scoped = TL_CAPTURED_SELECTORS.get();
@@ -684,16 +696,32 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
 
     @Override
     public ScoreHolder unpackScoreHolders(Object argValue) {
+        return unpackScoreHolders(argValue, null);
+    }
+
+    @Override
+    public ScoreHolder unpackScoreHolders(Object argValue, @Nullable String rawSlice) {
         if (argValue instanceof ScoreHolder sh) return sh;
         if (argValue instanceof ScoreHolderArgument.SelectorResult sr) {
-            EntitySelector es = extractSelectorFromScoreHolderResult(sr);
-            if (es == null) return null;
-            SelectorPlan plan = unpackEntitySelector(es);
+            SelectorPlan plan = (rawSlice != null && !rawSlice.isEmpty()) ? safeParseSelectorPlan(rawSlice) : null;
+            if (plan == null) {
+                EntitySelector es = extractSelectorFromScoreHolderResult(sr);
+                if (es == null) return null;
+                plan = unpackEntitySelector(es, rawSlice);
+            }
             if (plan == null) return null;
             if (plan.isSelfOnly()) {
                 return new ScoreHolder.SelfEntity();
             }
             return new ScoreHolder.Selected(plan);
+        }
+        if (rawSlice != null && !rawSlice.isEmpty()) {
+            if (rawSlice.startsWith("@")) {
+                SelectorPlan plan = safeParseSelectorPlan(rawSlice);
+                if (plan == null) return null;
+                return plan.isSelfOnly() ? new ScoreHolder.SelfEntity() : new ScoreHolder.Selected(plan);
+            }
+            return new ScoreHolder.Named(rawSlice);
         }
         if (argValue instanceof ScoreHolderArgument.Result res) {
             // Check captured fields first (zero-exception extraction for #name, UUID, and player names!)
@@ -804,6 +832,11 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
 
     @Override
     public BlockMatcher unpackBlockMatcher(Object argValue) {
+        return unpackBlockMatcher(argValue, null);
+    }
+
+    @Override
+    public BlockMatcher unpackBlockMatcher(Object argValue, @Nullable String rawSlice) {
         if (argValue instanceof BlockMatcher bm) return bm;
         if (argValue instanceof BlockInput bi) {
             CompoundTag tag = extractBlockInputTag(bi);
@@ -811,6 +844,8 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
             return buildBlockMatcherFromState(bi.getState(), bi.getDefinedProperties());
         }
         if (argValue instanceof BlockPredicateArgument.Result res) {
+            // Always unpack via unpackBlockPredicateResult first so block-entity NBT predicates
+            // fail closed cleanly across MC 26.1.2/26.3/26.4.1 (requiresNbt() was removed in 26.4).
             return unpackBlockPredicateResult(res);
         }
         return null;
@@ -936,9 +971,21 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
 
     @Override
     public ResourceRef unpackResourceOrTag(Object argValue) {
+        return unpackResourceOrTag(argValue, null);
+    }
+
+    @Override
+    public ResourceRef unpackResourceOrTag(Object argValue, @Nullable String rawSlice) {
         if (argValue == null) return null;
         if (argValue instanceof ResourceRef rr) return rr;
         if (argValue instanceof FunctionArgument.Result fnRes) {
+            if (rawSlice != null && !rawSlice.isEmpty()) {
+                boolean isTag = rawSlice.startsWith("#");
+                Identifier id = Identifier.tryParse(isTag ? rawSlice.substring(1) : rawSlice);
+                if (id != null) {
+                    return new ResourceRef(ResourceId.of(id.getNamespace(), id.getPath()), isTag);
+                }
+            }
             return unpackFunctionArgumentResult(fnRes);
         }
         if (argValue instanceof ResourceOrTagArgument.Result<?> r) {

@@ -86,6 +86,7 @@ final class ServerRuntimeCaches {
     // Block & Biome caches
     final BoundedReadCache<BlockMatcher, BlockRuntimeOps.ResolvedBlockMatcher> blockMatchers = new BoundedReadCache<>(2048);
     final BoundedReadCache<String, BlockRuntimeOps.ResolvedBlockMatcher> dynamicBlockMatchers = new BoundedReadCache<>(2048);
+    final BoundedIdentityCache<Object, Optional<BlockRuntimeOps.ResolvedBlockMatcher>> blockPredicateMatchers = new BoundedIdentityCache<>(2048);
     final BoundedReadCache<String, Optional<TagKey<Biome>>> biomeTags = new BoundedReadCache<>(512);
     final BoundedReadCache<String, Optional<ResourceKey<Biome>>> biomeKeys = new BoundedReadCache<>(512);
 
@@ -277,6 +278,7 @@ final class ServerRuntimeCaches {
         selectors.clear();
         blockMatchers.clear();
         dynamicBlockMatchers.clear();
+        blockPredicateMatchers.clear();
         biomeTags.clear();
         biomeKeys.clear();
         nbtPaths.clear();

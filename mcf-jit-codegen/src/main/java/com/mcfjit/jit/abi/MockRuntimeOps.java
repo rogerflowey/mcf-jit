@@ -2228,7 +2228,7 @@ public final class MockRuntimeOps {
     }
 
     @SuppressWarnings("unchecked")
-    public static int matchesBlockPredicate(MockWorld level, double x, double y, double z, Object predObj) {
+    public static int matchesBlockPredicate(JitExecState state, MockWorld level, double x, double y, double z, Object predObj) {
         if (!isPosLoaded(level, x, y, z)) return -1;
         if (predObj instanceof BlockMatcher bm) {
             return level.matchesBlock(x, y, z, bm) ? 1 : 0;

@@ -27,17 +27,29 @@ public final class LocalSpanSpec {
         public final String singleVarKey;
         public final String[] multiVarKeys;
         public final Object value;
+        /** True iff {@code safeCacheCopy(value)} returned {@code value} by identity (provably immutable!). */
+        public final boolean immutable;
 
         public LocalHoleCache(String singleVarKey, Object value) {
+            this(singleVarKey, value, false);
+        }
+
+        public LocalHoleCache(String singleVarKey, Object value, boolean immutable) {
             this.singleVarKey = singleVarKey;
             this.multiVarKeys = null;
             this.value = value;
+            this.immutable = immutable;
         }
 
         public LocalHoleCache(String[] multiVarKeys, Object value) {
+            this(multiVarKeys, value, false);
+        }
+
+        public LocalHoleCache(String[] multiVarKeys, Object value, boolean immutable) {
             this.singleVarKey = null;
             this.multiVarKeys = multiVarKeys;
             this.value = value;
+            this.immutable = immutable;
         }
     }
 

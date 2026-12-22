@@ -446,6 +446,11 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
 
     @Override
     public SelectorPlan unpackEntitySelector(Object argValue) {
+        return unpackEntitySelector(argValue, null);
+    }
+
+    @Override
+    public SelectorPlan unpackEntitySelector(Object argValue, @Nullable String rawSlice) {
         if (argValue instanceof SelectorPlan sp) return sp;
         if (!(argValue instanceof EntitySelector es)) return null;
 
@@ -456,12 +461,16 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
                 return safeParseSelectorPlan(raw);
             }
         }
-        // 2. Scoped Brigadier ParsedCommandNode slice index (zero-reflection fallback for JUnit / lifting)
+        // 2. Caller-provided exact Brigadier ParsedCommandNode slice (e.g. Packrat Tier-4 lifting)
+        if (rawSlice != null && !rawSlice.isEmpty()) {
+            return safeParseSelectorPlan(rawSlice);
+        }
+        // 3. Scoped Brigadier ParsedCommandNode slice index (zero-reflection fallback for JUnit / lifting)
         String slice = rawSliceOf(es);
         if (slice != null && !slice.isEmpty()) {
             return safeParseSelectorPlan(slice);
         }
-        // 3. Direct field reconstruction for simple selectors without opaque predicates
+        // 4. Direct field reconstruction for simple selectors without opaque predicates
         return reconstructSimpleSelector(es);
     }
 
@@ -591,9 +600,14 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
 
     @Override
     public ScoreHolder unpackScoreHolders(Object argValue) {
+        return unpackScoreHolders(argValue, null);
+    }
+
+    @Override
+    public ScoreHolder unpackScoreHolders(Object argValue, @Nullable String rawSlice) {
         if (argValue instanceof ScoreHolder sh) return sh;
         if (argValue instanceof ScoreHolderArgument.SelectorResult sr) {
-            String slice = rawSliceOf(sr);
+            String slice = (rawSlice != null && !rawSlice.isEmpty()) ? rawSlice : rawSliceOf(sr);
             SelectorPlan plan = (slice != null && !slice.isEmpty()) ? safeParseSelectorPlan(slice) : null;
             if (plan == null) {
                 EntitySelector sel = null;
@@ -603,13 +617,13 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
                     sel = (EntitySelector) readField(sr, F_SELECTOR_RESULT_SELECTOR);
                 }
                 if (sel != null) {
-                    plan = unpackEntitySelector(sel);
+                    plan = unpackEntitySelector(sel, rawSlice);
                 }
             }
             if (plan == null) return null;
             return plan.isSelfOnly() ? ScoreHolder.SELF : new ScoreHolder.Selected(plan);
         }
-        String slice = rawSliceOf(argValue);
+        String slice = (rawSlice != null && !rawSlice.isEmpty()) ? rawSlice : rawSliceOf(argValue);
         if (slice != null && !slice.isEmpty()) {
             if (slice.startsWith("@")) {
                 SelectorPlan plan = safeParseSelectorPlan(slice);
@@ -738,14 +752,19 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     }
 
     @Override
-    @SuppressWarnings("unchecked")
     public BlockMatcher unpackBlockMatcher(Object argValue) {
+        return unpackBlockMatcher(argValue, null);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public BlockMatcher unpackBlockMatcher(Object argValue, @Nullable String rawSlice) {
         if (argValue instanceof BlockMatcher bm) return bm;
         if (argValue instanceof BlockPredicateArgument.Result res) {
             if (res.requiresNbt()) {
                 return null; // Block-entity NBT predicates fail closed to Vanilla UnboundEntryAction!
             }
-            String slice = rawSliceOf(res);
+            String slice = (rawSlice != null && !rawSlice.isEmpty()) ? rawSlice : rawSliceOf(res);
             if (slice != null && !slice.isEmpty()) {
                 try {
                     return BlockMatcher.parse(slice);
@@ -790,7 +809,7 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
 
     @Nullable
     @SuppressWarnings("unchecked")
-    private static BlockMatcher unpackBlockPredicateReflective(BlockPredicateArgument.Result res) {
+    static BlockMatcher unpackBlockPredicateReflective(BlockPredicateArgument.Result res) {
         Class<?> cls = res.getClass();
         BlockState foundState = null;
         Set<Property<?>> foundProps = null;
@@ -869,6 +888,11 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
 
     @Override
     public ResourceRef unpackResourceOrTag(Object argValue) {
+        return unpackResourceOrTag(argValue, null);
+    }
+
+    @Override
+    public ResourceRef unpackResourceOrTag(Object argValue, @Nullable String rawSlice) {
         if (argValue == null) return null;
         if (argValue instanceof ResourceRef rr) return rr;
         if (argValue instanceof ResourceOrTagKeyArgument.Result<?> rtk) {
@@ -886,7 +910,7 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
             );
         }
         if (argValue instanceof FunctionArgument.Result fnRes) {
-            String slice = rawSliceOf(fnRes);
+            String slice = (rawSlice != null && !rawSlice.isEmpty()) ? rawSlice : rawSliceOf(fnRes);
             if (slice != null && !slice.isEmpty()) {
                 boolean isTag = slice.startsWith("#");
                 var id = McIds.tryParse(isTag ? slice.substring(1) : slice);

@@ -682,11 +682,18 @@ public final class CommandDispatchRuntimeOps {
      */
     @Nullable
     static CommandSourceStack createFunctionCompileSource(@Nullable MinecraftServer server) {
+        return createFunctionCompileSource(server, ServerRuntimeCaches.forServerOrNull(server));
+    }
+
+    @Nullable
+    static CommandSourceStack createFunctionCompileSource(
+            @Nullable MinecraftServer server,
+            @Nullable ServerRuntimeCaches caches
+    ) {
         if (server == null) return null;
         try {
             var fns = server.getFunctions();
             CommandSourceStack base = fns != null ? fns.getGameLoopSender() : null;
-            ServerRuntimeCaches caches = ServerRuntimeCaches.forServerOrNull(server);
             //? if >=1.21.11 {
             PermissionSet fnPerms = null;
             try {
@@ -697,7 +704,7 @@ public final class CommandDispatchRuntimeOps {
                 ServerRuntimeCaches.CachedFnComp cached = caches.cachedFnComp;
                 if (cached != null
                         && cached.loopSender() == base
-                        && Objects.equals(cached.fnPerms(), fnPerms)) {
+                        && (cached.fnPerms() == fnPerms || Objects.equals(cached.fnPerms(), fnPerms))) {
                     return cached.compileSource();
                 }
             }
@@ -751,7 +758,16 @@ public final class CommandDispatchRuntimeOps {
             @Nullable JitExecState state,
             @Nullable MinecraftServer server
     ) {
-        CommandSourceStack fnComp = createFunctionCompileSource(server);
+        return resolveEffectiveCommandParseSource(state, server, ServerRuntimeCaches.forServerOrNull(server));
+    }
+
+    @Nullable
+    static CommandSourceStack resolveEffectiveCommandParseSource(
+            @Nullable JitExecState state,
+            @Nullable MinecraftServer server,
+            @Nullable ServerRuntimeCaches caches
+    ) {
+        CommandSourceStack fnComp = createFunctionCompileSource(server, caches);
         CommandSourceStack base = (state != null && state.baseSource instanceof CommandSourceStack b) ? b : null;
         if (state != null
                 && state.cachedFnCompRef == fnComp
@@ -1906,19 +1922,16 @@ public final class CommandDispatchRuntimeOps {
                         caches.getOrCreatePackratEngine(dispatcher, DEFAULT_UNPACKER);
                 tier4Line = caches.packratTier4Lines.computeIfAbsent(lineKey, cacheKey -> {
                     try {
-                        BrigadierToIrLifter.LiftOptions liftOpts = mgr != null
-                                ? new BrigadierToIrLifter.LiftOptions(
-                                        mgr.snapshotObjectiveKinds(),
-                                        mgr::resolvePredicate,
-                                        com.mcfjit.frontend.predicate.JsonPredicateLowerer.DEFAULT)
-                                : BrigadierToIrLifter.LiftOptions.DEFAULT;
-                        IrPhase2Compiler phase2 = mgr != null ? mgr.tier4FusedCompiler() : null;
+                        StringTemplateParser.ParsedTemplate parsedTpl = StringTemplateParser.parse(finalNormalized);
+                        if (mgr != null) {
+                            return mgr.createTier4FusedMacroLine(engine, parsedTpl, safeFnParams);
+                        }
                         return new Tier4FusedMacroLine<>(
                                 engine,
-                                StringTemplateParser.parse(finalNormalized),
+                                parsedTpl,
                                 safeFnParams,
-                                liftOpts,
-                                phase2
+                                BrigadierToIrLifter.LiftOptions.DEFAULT,
+                                null
                         );
                     } catch (VirtualMachineError vme) {
                         throw vme;

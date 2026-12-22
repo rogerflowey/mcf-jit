@@ -1255,6 +1255,10 @@ public final class FusedMacroRuntimeHelper {
             if (cacheArr != null) {
                 LocalSpanSpec.LocalHoleCache cached = cacheArr[cacheIdx];
                 if (cached != null && v0.equals(cached.singleVarKey)) {
+                    if (cached.immutable) {
+                        LOCAL_HOLE_CACHE_HITS.increment();
+                        return cached.value;
+                    }
                     Object safe = safeCacheCopy(cached.value, unpacker);
                     if (safe != null) {
                         LOCAL_HOLE_CACHE_HITS.increment();
@@ -1292,6 +1296,10 @@ public final class FusedMacroRuntimeHelper {
             if (cacheArr != null) {
                 LocalSpanSpec.LocalHoleCache cached = cacheArr[cacheIdx];
                 if (cached != null && cached.multiVarKeys != null && Arrays.equals(vals, cached.multiVarKeys)) {
+                    if (cached.immutable) {
+                        LOCAL_HOLE_CACHE_HITS.increment();
+                        return cached.value;
+                    }
                     Object safe = safeCacheCopy(cached.value, unpacker);
                     if (safe != null) {
                         LOCAL_HOLE_CACHE_HITS.increment();
@@ -1341,11 +1349,14 @@ public final class FusedMacroRuntimeHelper {
         if (outVal != null && cacheArr != null) {
             // Store pristine outVal untouched in cache and hand caller safeCacheCopy(outVal, unpacker)
             // so downstream mutations to mutable MC Tags / NbtValues NEVER corrupt cached entries!
+            // When safeCacheCopy returns outVal by identity, the type is provably immutable so future
+            // hits skip safeCacheCopy completely!
             Object safeOut = safeCacheCopy(outVal, unpacker);
             if (safeOut != null) {
+                boolean immutable = (safeOut == outVal);
                 cacheArr[cacheIdx] = (k == 1)
-                        ? new LocalSpanSpec.LocalHoleCache(singleKey, outVal)
-                        : new LocalSpanSpec.LocalHoleCache(multiKeys, outVal);
+                        ? new LocalSpanSpec.LocalHoleCache(singleKey, outVal, immutable)
+                        : new LocalSpanSpec.LocalHoleCache(multiKeys, outVal, immutable);
                 return safeOut;
             }
         }
