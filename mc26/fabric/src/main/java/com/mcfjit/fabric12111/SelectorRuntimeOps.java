@@ -88,6 +88,66 @@ public final class SelectorRuntimeOps {
         }
     };
 
+    private static final ThreadLocal<MutableCssView> TL_SELECTOR_CSS_VIEW =
+            ThreadLocal.withInitial(MutableCssView::new);
+
+    static void clearThreadLocals() {
+        TL_SELECTOR_CSS_VIEW.remove();
+    }
+
+    static List<? extends Entity> findEntitiesWithView(
+            EntitySelector selector,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z
+    ) throws com.mojang.brigadier.exceptions.CommandSyntaxException {
+        MutableCssView view = TL_SELECTOR_CSS_VIEW.get();
+        if (view.isFrozen()) {
+            MutableCssView nested = new MutableCssView();
+            nested.update(null, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
+            nested.freeze();
+            try {
+                return selector.findEntities(nested);
+            } finally {
+                nested.scrub();
+            }
+        }
+        view.update(null, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
+        view.freeze();
+        try {
+            return selector.findEntities(view);
+        } finally {
+            view.scrub();
+        }
+    }
+
+    static Entity findSingleEntityWithView(
+            EntitySelector selector,
+            CommandSourceStack ambientBase,
+            ServerLevel level,
+            Entity exec,
+            double x, double y, double z
+    ) throws com.mojang.brigadier.exceptions.CommandSyntaxException {
+        MutableCssView view = TL_SELECTOR_CSS_VIEW.get();
+        if (view.isFrozen()) {
+            MutableCssView nested = new MutableCssView();
+            nested.update(ambientBase, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
+            nested.freeze();
+            try {
+                return selector.findSingleEntity(nested);
+            } finally {
+                nested.scrub();
+            }
+        }
+        view.update(ambientBase, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
+        view.freeze();
+        try {
+            return selector.findSingleEntity(view);
+        } finally {
+            view.scrub();
+        }
+    }
+
     private static EntityType<?> enderDragonType() {
         //? if >=26.3 {
         return EntityTypes.ENDER_DRAGON;
@@ -1336,9 +1396,7 @@ public final class SelectorRuntimeOps {
         if (!cs.fastPath) {
             if (cs.vanillaSelector == null) return List.of();
             try {
-                CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(level, exec, x, y, z, 0f, 0f, 0,
-                        CommandResultCallback.EMPTY);
-                List<? extends Entity> found = cs.vanillaSelector.findEntities(css);
+                List<? extends Entity> found = findEntitiesWithView(cs.vanillaSelector, level, exec, x, y, z);
                 if (found.isEmpty()) return List.of();
                 return snapshot ? new ArrayList<>(found) : Collections.unmodifiableList(found);
             } catch (Exception e) {
@@ -3024,9 +3082,7 @@ public final class SelectorRuntimeOps {
                 StringReader reader = new StringReader(targetName);
                 EntitySelector es = new EntitySelectorParser(reader, true).parse();
                 if (reader.canRead() || es.getMaxResults() > 1) return null;
-                CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
-                        level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
-                List<? extends Entity> found = es.findEntities(css);
+                List<? extends Entity> found = findEntitiesWithView(es, level, exec, x, y, z);
                 return found.size() == 1 ? found.get(0) : null;
             } catch (Exception ignored) {
                 return null;
@@ -3048,9 +3104,7 @@ public final class SelectorRuntimeOps {
                 StringReader reader = new StringReader(targetName);
                 EntitySelector es = new EntitySelectorParser(reader, true).parse();
                 if (reader.canRead()) return List.of();
-                CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
-                        level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
-                List<? extends Entity> found = es.findEntities(css);
+                List<? extends Entity> found = findEntitiesWithView(es, level, exec, x, y, z);
                 return found.isEmpty() ? List.of() : new ArrayList<>(found);
             } catch (Exception ignored) {
                 return List.of();
@@ -3097,9 +3151,7 @@ public final class SelectorRuntimeOps {
                 StringReader reader = new StringReader(nameOrUuid);
                 EntitySelector es = new EntitySelectorParser(reader, true).parse();
                 if (reader.canRead()) return null;
-                CommandSourceStack css = CommandDispatchRuntimeOps.materializeSource(
-                        level, null, 0, 0, 0, 0f, 0f, 0, CommandResultCallback.EMPTY);
-                List<? extends Entity> found = es.findEntities(css);
+                List<? extends Entity> found = findEntitiesWithView(es, level, null, 0, 0, 0);
                 return found.isEmpty() ? null : found.get(0);
             } catch (Exception ignored) {}
         }

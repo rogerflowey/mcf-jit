@@ -355,6 +355,7 @@ public final class ServerJitManager implements AutoCloseable {
             FunctionSourceCapture.clear();
             PredicateRuntimeBridge.clearThreadLocals();
             BlockRuntimeOps.clearThreadLocals();
+            SelectorRuntimeOps.clearThreadLocals();
             NbtRuntimeOps.clearThreadLocals();
             return;
         }
@@ -373,6 +374,7 @@ public final class ServerJitManager implements AutoCloseable {
         FunctionSourceCapture.clear();
         PredicateRuntimeBridge.clearThreadLocals();
         BlockRuntimeOps.clearThreadLocals();
+        SelectorRuntimeOps.clearThreadLocals();
         NbtRuntimeOps.clearThreadLocals();
     }
 

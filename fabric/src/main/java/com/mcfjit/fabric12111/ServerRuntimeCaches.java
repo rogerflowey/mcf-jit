@@ -25,6 +25,7 @@ import net.minecraft.core.Holder;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.ServerFunctionManager;
 import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.level.ServerLevel;
 //? if >=1.21.11 {
@@ -103,15 +104,16 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<VanillaCommandPayload, CommandDispatchRuntimeOps.LinkedVanillaAction> actionMetaCache = new BoundedReadCache<>(2048);
 
     // Cached function-compilation CommandSourceStack matching server.properties function-permission-level
+    // Keyed by ServerFunctionManager + permissions so real MC (where getGameLoopSender() allocates fresh) still hits!
     //? if >=1.21.11 {
     record CachedFnComp(
-            @Nullable CommandSourceStack loopSender,
+            @Nullable ServerFunctionManager fnManager,
             @Nullable PermissionSet fnPerms,
             @Nullable CommandSourceStack compileSource
     ) {}
     //? } else {
     //record CachedFnComp(
-    //        @Nullable CommandSourceStack loopSender,
+    //        @Nullable ServerFunctionManager fnManager,
     //        int fnLevel,
     //        @Nullable CommandSourceStack compileSource
     //) {}

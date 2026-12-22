@@ -409,6 +409,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             ServerRuntimeCaches.clearHeadlessCaches();
             PredicateRuntimeBridge.clearThreadLocals();
             BlockRuntimeOps.clearThreadLocals();
+            SelectorRuntimeOps.clearThreadLocals();
             EntityRuntimeOps.clearThreadLocals();
             NbtRuntimeOps.clearThreadLocals();
             return;
@@ -429,6 +430,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         FunctionSourceCapture.clear();
         PredicateRuntimeBridge.clearThreadLocals();
         BlockRuntimeOps.clearThreadLocals();
+        SelectorRuntimeOps.clearThreadLocals();
         EntityRuntimeOps.clearThreadLocals();
         NbtRuntimeOps.clearThreadLocals();
     }

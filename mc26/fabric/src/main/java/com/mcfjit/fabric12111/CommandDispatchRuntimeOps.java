@@ -95,6 +95,10 @@ public final class CommandDispatchRuntimeOps {
     static final int LEAF_NONE = 0;
     static final int LEAF_SAFE = 1;
     static final int LEAF_WATERMARK = 2;
+
+    /** Depth-indexed {@link MutableCssView} pool capacity for reentrant {@code LEAF_WATERMARK} commands. */
+    static final int MUTABLE_CSS_POOL_SIZE = 8;
+
     private static final Set<String> DIRECT_LEAF_SAFE_ROOTS = Set.of(
             "attribute", "bossbar", "clone", "data", "defaultgamemode", "difficulty",
             "experience", "fill", "fillbiome", "forceload", "gamemode", "gamerule", "list",
@@ -104,9 +108,31 @@ public final class CommandDispatchRuntimeOps {
             "tick", "time", "title", "tm", "trigger", "w", "waypoint", "weather", "worldborder", "xp"
     );
 
+    /**
+     * Explicit allowlist of synchronous Vanilla root commands safe to execute with a pooled
+     * {@link MutableCssView} (Stage 3A.3). Async/chat commands ({@code say}, {@code tellraw},
+     * {@code msg}, {@code tell}, {@code w}, {@code me}, {@code teammsg}, {@code tm}) and ALL
+     * unknown/modded root commands ALWAYS receive an immutable Vanilla snapshot.
+     */
+    private static final Set<String> MUTABLE_CSS_SAFE_ROOTS = Set.of(
+            "attribute", "bossbar", "clone", "data", "defaultgamemode", "difficulty",
+            "experience", "fill", "fillbiome", "forceload", "gamemode", "gamerule", "list",
+            "particle", "place", "playsound", "random", "rotate",
+            "schedule", "scoreboard", "seed", "setblock", "setworldspawn", "spawnpoint",
+            "spectate", "stopwatch", "stopsound", "tag", "team",
+            "tick", "time", "title", "trigger", "waypoint", "weather", "worldborder", "xp",
+            "advancement", "clear", "damage", "effect", "enchant", "give", "item",
+            "kill", "loot", "recipe", "ride", "spreadplayers", "summon", "teleport", "tp"
+    );
+
     private static final Set<String> DIRECT_LEAF_FORBIDDEN_ROOTS = Set.of(
             "execute", "return", "function", "debug"
     );
+
+    private interface PermCheckCache {
+        @Nullable CommandSourceStack getLastAllowedPermSrc();
+        void setLastAllowedPermSrc(@Nullable CommandSourceStack src);
+    }
 
     /**
      * Optional test hook mountable in {@link JitExecState#executionContext} for headless JUnit tests
@@ -260,6 +286,38 @@ public final class CommandDispatchRuntimeOps {
         return DIRECT_LEAF_SAFE_ROOTS.contains(firstCommandToken(trimmedCmd));
     }
 
+    static boolean isMutableCssSafeRoot(String root) {
+        return MUTABLE_CSS_SAFE_ROOTS.contains(root);
+    }
+
+    static boolean isInPlaceBlockMutatorRoot(String root) {
+        return "setblock".equals(root) || "fill".equals(root) || "clone".equals(root);
+    }
+
+    private static boolean preservesBlockSectionCache(@Nullable Object actionObj) {
+        if (actionObj instanceof LinkedVanillaAction la) {
+            return la.meta.preservesBlockSectionCache;
+        }
+        if (actionObj instanceof LinkedBlueprintAction lba) {
+            return lba.preservesBlockSectionCache;
+        }
+        if (actionObj instanceof VanillaCommandPayload vp) {
+            String raw = vp.rawCommand();
+            return raw != null && isInPlaceBlockMutatorRoot(firstCommandToken(trimOptionalPrefix(raw.trim())));
+        }
+        if (actionObj instanceof CommandCacheSlot slot) {
+            return isInPlaceBlockMutatorRoot(firstCommandToken(slot.trimmedCommand()));
+        }
+        if (actionObj instanceof ContextChain<?> cc) {
+            String input = cc.getTopContext() != null ? cc.getTopContext().getInput() : null;
+            return input != null && isInPlaceBlockMutatorRoot(firstCommandToken(trimOptionalPrefix(input.trim())));
+        }
+        if (actionObj instanceof String s) {
+            return isInPlaceBlockMutatorRoot(firstCommandToken(trimOptionalPrefix(s.trim())));
+        }
+        return false;
+    }
+
     static String trimOptionalPrefix(String s) {
         return s.startsWith("/") ? s.substring(1) : s;
     }
@@ -286,11 +344,15 @@ public final class CommandDispatchRuntimeOps {
         final int leafMode;
         final boolean isDirectLeaf;
         final boolean mayMutateCss;
+        final boolean allowMutableCss;
+        final boolean preservesBlockSectionCache;
 
         CachedActionMeta(String trimmedCmd, @Nullable ContextChain<CommandSourceStack> chain) {
             this.trimmedCmd = trimmedCmd;
             String root = firstCommandToken(trimmedCmd);
             this.mayMutateCss = "team".equals(root) || "data".equals(root);
+            this.allowMutableCss = isMutableCssSafeRoot(root);
+            this.preservesBlockSectionCache = isInPlaceBlockMutatorRoot(root);
             CommandContext<CommandSourceStack> top = (chain != null
                     && chain.getStage() == ContextChain.Stage.EXECUTE
                     && chain.nextStage() == null)
@@ -309,11 +371,14 @@ public final class CommandDispatchRuntimeOps {
     }
 
     /** Pre-linked compile-time metadata for plain {@link VanillaCommandPayload} (zero per-call trim/lookup!). */
-    static final class LinkedVanillaAction {
+    static final class LinkedVanillaAction implements PermCheckCache {
         final String trimmedCmd;
         @Nullable final UnboundEntryAction<CommandSourceStack> origUnboundAction;
         @Nullable final ContextChain<CommandSourceStack> chain;
         final CachedActionMeta meta;
+        volatile CommandSourceStack lastAllowedPermSrc;
+        volatile CommandSourceStack lastBoundCss;
+        volatile CommandContext<CommandSourceStack> cachedBoundCtx;
 
         @SuppressWarnings("unchecked")
         LinkedVanillaAction(VanillaCommandPayload payload) {
@@ -324,15 +389,28 @@ public final class CommandDispatchRuntimeOps {
                     ? (ContextChain<CommandSourceStack>) cc : null;
             this.meta = new CachedActionMeta(this.trimmedCmd, this.chain);
         }
+
+        @Override
+        public CommandSourceStack getLastAllowedPermSrc() {
+            return this.lastAllowedPermSrc;
+        }
+
+        @Override
+        public void setLastAllowedPermSrc(CommandSourceStack src) {
+            this.lastAllowedPermSrc = src;
+        }
     }
 
     /** Pre-linked compile-time metadata for {@link ParameterizedChainBlueprint} (Phase-C direct-leaf bypass). */
-    static final class LinkedBlueprintAction {
+    static final class LinkedBlueprintAction implements PermCheckCache {
         final ParameterizedChainBlueprint<Object> blueprint;
         final String trimmedCmd;
         final int leafMode;
         final boolean mayMutateCss;
+        final boolean allowMutableCss;
+        final boolean preservesBlockSectionCache;
         @Nullable final Command<CommandSourceStack> directLeafCmd;
+        volatile CommandSourceStack lastAllowedPermSrc;
 
         @SuppressWarnings({"unchecked", "rawtypes"})
         LinkedBlueprintAction(ParameterizedChainBlueprint<?> rawBlueprint) {
@@ -340,11 +418,23 @@ public final class CommandDispatchRuntimeOps {
             this.trimmedCmd = trimOptionalPrefix(this.blueprint.trimmedSampleInput().trim());
             String root = firstCommandToken(this.trimmedCmd);
             this.mayMutateCss = "team".equals(root) || "data".equals(root);
+            this.allowMutableCss = isMutableCssSafeRoot(root);
+            this.preservesBlockSectionCache = isInPlaceBlockMutatorRoot(root);
             boolean singleStage = this.blueprint.isSingleExecuteStage();
             Command<CommandSourceStack> cmd = singleStage
                     ? (Command<CommandSourceStack>) (Command) this.blueprint.singleStageCommand() : null;
             this.leafMode = classifyLeafMode(this.trimmedCmd, cmd, singleStage);
             this.directLeafCmd = this.leafMode != LEAF_NONE ? cmd : null;
+        }
+
+        @Override
+        public CommandSourceStack getLastAllowedPermSrc() {
+            return this.lastAllowedPermSrc;
+        }
+
+        @Override
+        public void setLastAllowedPermSrc(CommandSourceStack src) {
+            this.lastAllowedPermSrc = src;
         }
     }
 
@@ -426,12 +516,13 @@ public final class CommandDispatchRuntimeOps {
         return entry;
     }
 
-    static final class CachedCommandEntry {
+    static final class CachedCommandEntry implements PermCheckCache {
         final String trimmedCmd;
         final ContextChain<CommandSourceStack> chain;
         final CachedActionMeta meta;
         final @Nullable Object permKey;
         final @Nullable CachedCommandEntry nextPerm;
+        volatile CommandSourceStack lastAllowedPermSrc;
 
         CachedCommandEntry(
                 String trimmedCmd,
@@ -444,6 +535,16 @@ public final class CommandDispatchRuntimeOps {
             this.meta = new CachedActionMeta(trimmedCmd, chain);
             this.permKey = permKey;
             this.nextPerm = nextPerm;
+        }
+
+        @Override
+        public CommandSourceStack getLastAllowedPermSrc() {
+            return this.lastAllowedPermSrc;
+        }
+
+        @Override
+        public void setLastAllowedPermSrc(CommandSourceStack src) {
+            this.lastAllowedPermSrc = src;
         }
     }
 
@@ -638,7 +739,7 @@ public final class CommandDispatchRuntimeOps {
             state.lastSuccess = false;
             state.lastResult = 0;
         } finally {
-            if (invalidatesBlockCache) {
+            if (invalidatesBlockCache && !preservesBlockSectionCache(actionObj)) {
                 state.invalidateBlockCache();
             }
         }
@@ -648,12 +749,13 @@ public final class CommandDispatchRuntimeOps {
             JitExecState state, ServerLevel execLevel, LinkedVanillaAction la
     ) {
         if (la.meta.leafMode == LEAF_SAFE) {
-            executeDirectLeaf(state, execLevel, la.meta.directLeafCmd, la.meta.directTopCtx, la.meta.mayMutateCss, null);
+            executeDirectLeaf(state, execLevel, la.meta.directLeafCmd, la.meta.directTopCtx,
+                    la.meta.mayMutateCss, la.meta.allowMutableCss, la, la, false);
             return;
         }
         if (la.meta.leafMode == LEAF_WATERMARK) {
             executeWatermarkDirectLeaf(state, execLevel, la.meta.directLeafCmd, la.meta.directTopCtx,
-                    la.trimmedCmd, la.chain, la.origUnboundAction, null);
+                    la.trimmedCmd, la.chain, la.origUnboundAction, la.meta.allowMutableCss, la, false);
             return;
         }
         if (la.origUnboundAction != null) {
@@ -695,7 +797,6 @@ public final class CommandDispatchRuntimeOps {
         if (server == null) return null;
         try {
             var fns = server.getFunctions();
-            CommandSourceStack base = fns != null ? fns.getGameLoopSender() : null;
             PermissionSet fnPerms = null;
             try {
                 fnPerms = server.getFunctionCompilationPermissions();
@@ -704,22 +805,34 @@ public final class CommandDispatchRuntimeOps {
             if (caches != null) {
                 ServerRuntimeCaches.CachedFnComp cached = caches.cachedFnComp;
                 if (cached != null
-                        && cached.loopSender() == base
-                        && (cached.fnPerms() == fnPerms || Objects.equals(cached.fnPerms(), fnPerms))) {
+                        && cached.fnManager() == fns
+                        && (cached.fnPerms() == fnPerms || Objects.equals(cached.fnPerms(), fnPerms))
+                        && cached.compileSource() != null) {
                     return cached.compileSource();
                 }
             }
+            CommandSourceStack base = fns != null ? fns.getGameLoopSender() : null;
             CommandSourceStack compiled = null;
             if (base != null) {
                 compiled = fnPerms != null ? base.withPermission(fnPerms) : base;
             }
-            if (caches != null) {
-                caches.cachedFnComp = new ServerRuntimeCaches.CachedFnComp(base, fnPerms, compiled);
+            if (caches != null && compiled != null) {
+                caches.cachedFnComp = new ServerRuntimeCaches.CachedFnComp(fns, fnPerms, compiled);
             }
             return compiled;
         } catch (RuntimeException ignored) {
             return null;
         }
+    }
+
+    private static boolean isCachedFnCompSingleton(
+            @Nullable ServerRuntimeCaches caches, @Nullable CommandSourceStack permSrc
+    ) {
+        if (caches == null || permSrc == null) {
+            return false;
+        }
+        ServerRuntimeCaches.CachedFnComp cached = caches.cachedFnComp;
+        return cached != null && cached.compileSource() == permSrc;
     }
 
     /**
@@ -826,6 +939,7 @@ public final class CommandDispatchRuntimeOps {
             Object[] macroArgs,
             Object fnParamNamesObj
     ) {
+        boolean preservedBlockCache = false;
         try {
             if (templateObj == null) {
                 state.lastSuccess = false;
@@ -845,6 +959,7 @@ public final class CommandDispatchRuntimeOps {
                 }
             }
             if (lba != null) {
+                preservedBlockCache = lba.preservesBlockSectionCache;
                 executeLinkedBlueprintAction(state, execLevel, lba, macroArgs);
                 return;
             }
@@ -859,7 +974,7 @@ public final class CommandDispatchRuntimeOps {
             }
             executeStringTemplateFallback(state, execLevel, StringTemplateParser.parse(rawTemplate), macroArgs, fnParams);
         } finally {
-            if (invalidatesBlockCache) {
+            if (invalidatesBlockCache && !preservedBlockCache) {
                 state.invalidateBlockCache();
             }
         }
@@ -874,15 +989,28 @@ public final class CommandDispatchRuntimeOps {
     ) {
         ServerJitManager mgr = ServerJitManager.resolveFromState(state, execLevel);
         Mc26ArgUnpacker unpacker = mgr != null ? mgr.activeArgUnpacker() : Mc26ArgUnpacker.forLevel(execLevel);
-        Entity exec = (Entity) state.matExecutor;
-        CommandSourceStack css = getOrMaterializeDirectCss(state, execLevel, exec);
-        MinecraftServer srv = execLevel != null ? execLevel.getServer() : css.getServer();
-        CommandSourceStack permSrc = resolveEffectiveCommandParseSource(state, srv, css);
-        Object parseSource = toParseSource(mgr, execLevel, permSrc != null ? permSrc : css);
-        if (parseSource == null || !lba.blueprint.canUseAllNodes(parseSource)) {
+        MinecraftServer srv = execLevel != null ? execLevel.getServer()
+                : (state.baseSource instanceof CommandSourceStack b ? b.getServer() : null);
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forState(state, execLevel);
+        CommandSourceStack permSrc = resolveEffectiveCommandParseSource(state, srv, null, caches);
+        CommandSourceStack effPerm = permSrc != null
+                ? permSrc
+                : getOrMaterializeDirectCss(state, execLevel, (Entity) state.matExecutor);
+        Object parseSource = toParseSource(mgr, execLevel, effPerm);
+        if (parseSource == null) {
             state.lastSuccess = false;
             state.lastResult = 0;
             return;
+        }
+        if (lba.lastAllowedPermSrc != effPerm) {
+            if (!lba.blueprint.canUseAllNodes(parseSource)) {
+                state.lastSuccess = false;
+                state.lastResult = 0;
+                return;
+            }
+            if (isCachedFnCompSingleton(caches, effPerm)) {
+                lba.lastAllowedPermSrc = effPerm;
+            }
         }
         if (lba.leafMode == LEAF_SAFE && lba.directLeafCmd != null) {
             CommandContext<CommandSourceStack> leafCtx = (CommandContext<CommandSourceStack>) (CommandContext)
@@ -892,7 +1020,8 @@ public final class CommandDispatchRuntimeOps {
                 state.lastResult = 0;
                 return;
             }
-            executeDirectLeaf(state, execLevel, lba.directLeafCmd, leafCtx, lba.mayMutateCss, css);
+            executeDirectLeaf(state, execLevel, lba.directLeafCmd, leafCtx,
+                    lba.mayMutateCss, lba.allowMutableCss, null, lba, true);
             if (mgr != null) mgr.recordMacroTemplateFastDispatch();
             return;
         }
@@ -905,7 +1034,7 @@ public final class CommandDispatchRuntimeOps {
                 return;
             }
             executeWatermarkDirectLeaf(state, execLevel, lba.directLeafCmd, leafCtx,
-                    lba.trimmedCmd, null, null, css);
+                    lba.trimmedCmd, null, null, lba.allowMutableCss, lba, true);
             if (mgr != null) mgr.recordMacroTemplateFastDispatch();
             return;
         }
@@ -987,14 +1116,15 @@ public final class CommandDispatchRuntimeOps {
                 ? chain.getTopContext() : null;
         Command<CommandSourceStack> cmd = top != null ? top.getCommand() : null;
         int leafMode = classifyLeafMode(trimmedCmd, cmd, top != null);
+        String root = firstCommandToken(trimmedCmd);
+        boolean allowMutableCss = isMutableCssSafeRoot(root);
         if (leafMode == LEAF_SAFE) {
-            String root = firstCommandToken(trimmedCmd);
             boolean mayMutateCss = "team".equals(root) || "data".equals(root);
-            executeDirectLeaf(state, execLevel, cmd, top, mayMutateCss, null);
+            executeDirectLeaf(state, execLevel, cmd, top, mayMutateCss, allowMutableCss, null, null, false);
             return;
         }
         if (leafMode == LEAF_WATERMARK) {
-            executeWatermarkDirectLeaf(state, execLevel, cmd, top, trimmedCmd, chain, null, null);
+            executeWatermarkDirectLeaf(state, execLevel, cmd, top, trimmedCmd, chain, null, allowMutableCss, null, false);
             return;
         }
         executeChainOnSharedContext(state, execLevel, trimmedCmd, chain);
@@ -1182,7 +1312,7 @@ public final class CommandDispatchRuntimeOps {
         } else {
             executeCachedCommand(state, level, (String) cmdSlotOrStr, false);
         }
-        if (invalidatesBlockCache) {
+        if (invalidatesBlockCache && !preservesBlockSectionCache(cmdSlotOrStr)) {
             state.invalidateBlockCache();
         }
     }
@@ -1194,7 +1324,7 @@ public final class CommandDispatchRuntimeOps {
             boolean invalidatesBlockCache
     ) {
         executeCachedCommand(state, level, rawCmd, false);
-        if (invalidatesBlockCache) {
+        if (invalidatesBlockCache && !preservesBlockSectionCache(rawCmd)) {
             state.invalidateBlockCache();
         }
     }
@@ -1389,9 +1519,8 @@ public final class CommandDispatchRuntimeOps {
         }
         if (targetObj instanceof EntitySelector es) {
             try {
-                CommandSourceStack css = deriveSourceFromBase(
-                        state, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
-                return es.findSingleEntity(css);
+                CommandSourceStack base = state != null && state.baseSource instanceof CommandSourceStack b ? b : null;
+                return SelectorRuntimeOps.findSingleEntityWithView(es, base, level, exec, x, y, z);
             } catch (Exception ignored) {
                 return null;
             }
@@ -1404,9 +1533,8 @@ public final class CommandDispatchRuntimeOps {
                     StringReader reader = new StringReader(s);
                     EntitySelector es = new EntitySelectorParser(reader, true).parse();
                     if (reader.canRead()) return null;
-                    CommandSourceStack css = deriveSourceFromBase(
-                            state, level, exec, x, y, z, 0f, 0f, 0, CommandResultCallback.EMPTY);
-                    return es.findSingleEntity(css);
+                    CommandSourceStack base = state != null && state.baseSource instanceof CommandSourceStack b ? b : null;
+                    return SelectorRuntimeOps.findSingleEntityWithView(es, base, level, exec, x, y, z);
                 } catch (Exception ignored) {
                     return null;
                 }
@@ -2154,15 +2282,38 @@ public final class CommandDispatchRuntimeOps {
         }
         if (entry.meta.leafMode == LEAF_SAFE) {
             executeDirectLeaf(state, execLevel, entry.meta.directLeafCmd, entry.meta.directTopCtx,
-                    entry.meta.mayMutateCss, null);
+                    entry.meta.mayMutateCss, entry.meta.allowMutableCss, null, entry, false);
             return;
         }
         if (entry.meta.leafMode == LEAF_WATERMARK) {
             executeWatermarkDirectLeaf(state, execLevel, entry.meta.directLeafCmd, entry.meta.directTopCtx,
-                    entry.trimmedCmd, entry.chain, null, null);
+                    entry.trimmedCmd, entry.chain, null, entry.meta.allowMutableCss, entry, false);
             return;
         }
         executeChainOnSharedContext(state, execLevel, entry.trimmedCmd, entry.chain);
+    }
+
+    private static CommandSourceStack acquireLeafSafeCss(
+            JitExecState state, ServerLevel execLevel, @Nullable Entity exec, boolean allowMutableCss
+    ) {
+        if (!allowMutableCss) {
+            return getOrMaterializeDirectCss(state, execLevel, exec);
+        }
+        MutableCssView view;
+        if (state.mutableCssView instanceof MutableCssView existing && !existing.isFrozen()) {
+            view = existing;
+        } else {
+            view = new MutableCssView();
+            state.mutableCssView = view;
+        }
+        CommandSourceStack base = state.baseSource instanceof CommandSourceStack b ? b : null;
+        view.update(
+                base, execLevel, exec,
+                state.matX, state.matY, state.matZ,
+                state.matYaw, state.matPitch,
+                state.matAnchor,
+                CommandResultCallback.EMPTY);
+        return view;
     }
 
     private static void executeDirectLeaf(
@@ -2171,7 +2322,10 @@ public final class CommandDispatchRuntimeOps {
             Command<CommandSourceStack> leafCmd,
             CommandContext<CommandSourceStack> topCtx,
             boolean mayMutateCss,
-            @Nullable CommandSourceStack preMaterializedCss
+            boolean allowMutableCss,
+            @Nullable LinkedVanillaAction linkedAction,
+            @Nullable PermCheckCache permCache,
+            boolean permAlreadyChecked
     ) {
         if (!state.strictQuota) {
             if (state.remainingQuota <= 0) {
@@ -2181,19 +2335,45 @@ public final class CommandDispatchRuntimeOps {
             }
             state.remainingQuota--;
         }
-        CommandSourceStack css = preMaterializedCss != null
-                ? preMaterializedCss
-                : getOrMaterializeDirectCss(state, execLevel, (Entity) state.matExecutor);
-        MinecraftServer srv = execLevel != null ? execLevel.getServer() : css.getServer();
-        CommandSourceStack permSrc = resolveEffectiveCommandParseSource(state, srv, css);
-        ServerJitManager mgr = ServerJitManager.resolveFromState(state, execLevel);
-        if (!canUseAllNodes(mgr, execLevel, topCtx, permSrc != null ? permSrc : css)) {
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
+        CommandSourceStack css = acquireLeafSafeCss(state, execLevel, (Entity) state.matExecutor, allowMutableCss);
+        if (!permAlreadyChecked) {
+            MinecraftServer srv = execLevel != null ? execLevel.getServer() : css.getServer();
+            ServerRuntimeCaches caches = ServerRuntimeCaches.forState(state, execLevel);
+            CommandSourceStack fallbackBase = state.baseSource instanceof CommandSourceStack b ? b : null;
+            CommandSourceStack permSrc = resolveEffectiveCommandParseSource(state, srv, fallbackBase, caches);
+            CommandSourceStack effPerm = permSrc != null ? permSrc : css;
+            if (permCache == null || permCache.getLastAllowedPermSrc() != effPerm) {
+                ServerJitManager mgr = ServerJitManager.resolveFromState(state, execLevel);
+                if (!canUseAllNodes(mgr, execLevel, topCtx, effPerm)) {
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return;
+                }
+                if (permCache != null && isCachedFnCompSingleton(caches, effPerm)) {
+                    permCache.setLastAllowedPermSrc(effPerm);
+                }
+            }
+        }
+        MutableCssView mutableView = css instanceof MutableCssView mv ? mv : null;
+        if (mutableView != null) {
+            mutableView.freeze();
         }
         try {
-            CommandContext<CommandSourceStack> bound = topCtx.getSource() == css ? topCtx : topCtx.copyFor(css);
+            CommandContext<CommandSourceStack> bound;
+            if (linkedAction != null) {
+                CommandContext<CommandSourceStack> cached = linkedAction.cachedBoundCtx;
+                if (cached != null && linkedAction.lastBoundCss == css && cached.getSource() == css) {
+                    bound = cached;
+                } else {
+                    bound = topCtx.getSource() == css ? topCtx : topCtx.copyFor(css);
+                    if (mutableView != null && !mayMutateCss && linkedAction.meta.leafMode == LEAF_SAFE) {
+                        linkedAction.cachedBoundCtx = bound;
+                        linkedAction.lastBoundCss = css;
+                    }
+                }
+            } else {
+                bound = topCtx.getSource() == css ? topCtx : topCtx.copyFor(css);
+            }
             int result = leafCmd.run(bound);
             state.lastSuccess = true;
             state.lastResult = result;
@@ -2204,6 +2384,9 @@ public final class CommandDispatchRuntimeOps {
             state.lastSuccess = false;
             state.lastResult = 0;
         } finally {
+            if (mutableView != null) {
+                mutableView.unfreeze();
+            }
             if (mayMutateCss) {
                 state.invalidateCssCache();
             }
@@ -2232,7 +2415,9 @@ public final class CommandDispatchRuntimeOps {
             String trimmedCmd,
             @Nullable ContextChain<CommandSourceStack> chain,
             @Nullable UnboundEntryAction<CommandSourceStack> fallbackUnbound,
-            @Nullable CommandSourceStack preMaterializedCss
+            boolean allowMutableCss,
+            @Nullable PermCheckCache permCache,
+            boolean permAlreadyChecked
     ) {
         ThreadLocal<ExecutionContext<CommandSourceStack>> tl = getCurrentExecutionContextThreadLocal();
         ExecutionContext<CommandSourceStack> prevMounted = tl != null ? tl.get() : null;
@@ -2286,19 +2471,59 @@ public final class CommandDispatchRuntimeOps {
             state.remainingQuota--;
         }
 
-        CommandSourceStack css = preMaterializedCss != null
-                ? preMaterializedCss
-                : getOrMaterializeDirectCss(state, execLevel, (Entity) state.matExecutor);
-        MinecraftServer srv = execLevel != null ? execLevel.getServer() : css.getServer();
-        CommandSourceStack permSrc = resolveEffectiveCommandParseSource(state, srv, css);
-        ServerJitManager mgr = ServerJitManager.resolveFromState(state, execLevel);
-        if (!canUseAllNodes(mgr, execLevel, topCtx, permSrc != null ? permSrc : css)) {
-            if (mountedHere) {
-                tl.set(prevMounted);
+        if (!permAlreadyChecked) {
+            MinecraftServer srv = execLevel != null ? execLevel.getServer()
+                    : (state.baseSource instanceof CommandSourceStack b ? b.getServer() : null);
+            ServerRuntimeCaches caches = ServerRuntimeCaches.forState(state, execLevel);
+            CommandSourceStack fallbackPerm = state.baseSource instanceof CommandSourceStack b ? b : null;
+            CommandSourceStack permSrc = resolveEffectiveCommandParseSource(state, srv, fallbackPerm, caches);
+            CommandSourceStack effPerm = permSrc != null
+                    ? permSrc
+                    : getOrMaterializeDirectCss(state, execLevel, (Entity) state.matExecutor);
+            if (permCache == null || permCache.getLastAllowedPermSrc() != effPerm) {
+                ServerJitManager mgr = ServerJitManager.resolveFromState(state, execLevel);
+                if (!canUseAllNodes(mgr, execLevel, topCtx, effPerm)) {
+                    if (mountedHere) {
+                        tl.set(prevMounted);
+                    }
+                    state.lastSuccess = false;
+                    state.lastResult = 0;
+                    return;
+                }
+                if (permCache != null && isCachedFnCompSingleton(caches, effPerm)) {
+                    permCache.setLastAllowedPermSrc(effPerm);
+                }
             }
-            state.lastSuccess = false;
-            state.lastResult = 0;
-            return;
+        }
+
+        MutableCssView pooledView = null;
+        int savedViewDepth = state.mutableCssDepth;
+        CommandSourceStack css;
+        if (allowMutableCss && savedViewDepth >= 0 && savedViewDepth < MUTABLE_CSS_POOL_SIZE) {
+            Object[] pool = state.mutableCssPool;
+            if (pool == null) {
+                pool = new Object[MUTABLE_CSS_POOL_SIZE];
+                state.mutableCssPool = pool;
+            }
+            Object slot = pool[savedViewDepth];
+            if (slot instanceof MutableCssView existing && !existing.isFrozen()) {
+                pooledView = existing;
+            } else {
+                pooledView = new MutableCssView();
+                pool[savedViewDepth] = pooledView;
+            }
+            CommandSourceStack base = state.baseSource instanceof CommandSourceStack b ? b : null;
+            pooledView.update(
+                    base, execLevel, (Entity) state.matExecutor,
+                    state.matX, state.matY, state.matZ,
+                    state.matYaw, state.matPitch,
+                    state.matAnchor,
+                    CommandResultCallback.EMPTY);
+            pooledView.freeze();
+            state.mutableCssDepth = savedViewDepth + 1;
+            css = pooledView;
+        } else {
+            css = getOrMaterializeDirectCss(state, execLevel, (Entity) state.matExecutor);
         }
 
         Deque<CommandQueueEntry<CommandSourceStack>> queue = null;
@@ -2381,6 +2606,10 @@ public final class CommandDispatchRuntimeOps {
                     }
                 }
             } finally {
+                if (pooledView != null) {
+                    pooledView.scrub();
+                    state.mutableCssDepth = savedViewDepth;
+                }
                 if (mountedHere) {
                     tl.set(prevMounted);
                 }
@@ -2930,17 +3159,18 @@ public final class CommandDispatchRuntimeOps {
             @Nullable CommandSourceStack css
     ) {
         //? if >=26.4 {
-        if (css != null && css.getLevel() != null && css.getServer() != null
-                && css.getServer().reloadableRegistries() != null) {
+        CommandSourceStack safeCss = (css instanceof MutableCssView mv) ? mv.materializeImmutableSnapshot() : css;
+        if (safeCss != null && safeCss.getLevel() != null && safeCss.getServer() != null
+                && safeCss.getServer().reloadableRegistries() != null) {
             if (mgr != null) {
-                return mgr.cachedParseContext(css);
+                return mgr.cachedParseContext(safeCss);
             }
-            return ParseContext.of(css);
+            return ParseContext.of(safeCss);
         }
-        ServerLevel lvl = (css != null && css.getLevel() != null) ? css.getLevel() : execLevel;
-        if (lvl != null || css != null) {
-            var perms = (css != null && css.permissions() != null)
-                    ? css.permissions() : LevelBasedPermissionSet.GAMEMASTER;
+        ServerLevel lvl = (safeCss != null && safeCss.getLevel() != null) ? safeCss.getLevel() : execLevel;
+        if (lvl != null || safeCss != null) {
+            var perms = (safeCss != null && safeCss.permissions() != null)
+                    ? safeCss.permissions() : LevelBasedPermissionSet.GAMEMASTER;
             RegistryAccess regAccess = (lvl != null && lvl.registryAccess() != null)
                     ? lvl.registryAccess() : RegistryAccess.EMPTY;
             FeatureFlagSet features = (lvl != null && lvl.enabledFeatures() != null)
@@ -2949,7 +3179,7 @@ public final class CommandDispatchRuntimeOps {
         }
         return null;
         //? } else {
-        //return css;
+        //return (css instanceof MutableCssView mv) ? mv.materializeImmutableSnapshot() : css;
         //? }
     }
 
@@ -3029,7 +3259,21 @@ public final class CommandDispatchRuntimeOps {
             int anchorFlags,
             @Nullable CommandResultCallback callback
     ) {
-        if (state == null || !(state.baseSource instanceof CommandSourceStack base)) {
+        CommandSourceStack base = (state != null && state.baseSource instanceof CommandSourceStack b) ? b : null;
+        return deriveFromBaseOrMaterialize(base, level, exec, x, y, z, yaw, pitch, anchorFlags, callback);
+    }
+
+    static CommandSourceStack deriveFromBaseOrMaterialize(
+            @Nullable CommandSourceStack rawBase,
+            ServerLevel level,
+            @Nullable Entity exec,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int anchorFlags,
+            @Nullable CommandResultCallback callback
+    ) {
+        CommandSourceStack base = (rawBase instanceof MutableCssView mv) ? mv.materializeImmutableSnapshot() : rawBase;
+        if (base == null) {
             return materializeSource(level, exec, x, y, z, yaw, pitch, anchorFlags, callback);
         }
         ServerLevel actualLevel = level;
@@ -3232,6 +3476,18 @@ public final class CommandDispatchRuntimeOps {
     }
 
     private static final Field CSS_SOURCE_FIELD = declaredField(CommandSourceStack.class, "source");
+
+    @Nullable
+    static CommandSource readSourceReflective(CommandSourceStack css) {
+        Field f = CSS_SOURCE_FIELD;
+        if (f == null || css == null) return null;
+        try {
+            return (CommandSource) f.get(css);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError vme) throw vme;
+            return null;
+        }
+    }
     //? if >=26.3 {
     private static final Field CSS_NAMES_PROVIDER_FIELD = declaredField(CommandSourceStack.class, "namesProvider");
     //? }

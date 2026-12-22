@@ -21,6 +21,15 @@ public final class JitExecState {
     }
 
     /**
+     * Optional contract for adapter-owned mutable {@code CommandSourceStack} views stored in
+     * {@link #mutableCssView} so {@link #invalidateCssCache()} can invalidate cached entity
+     * display/text names without wiping the view object or disturbing active reentrant pool frames.
+     */
+    public interface NameInvalidatableCss {
+        void invalidateCachedNames();
+    }
+
+    /**
      * Default safe JVM call-stack depth before non-tail function calls trampoline onto
      * the shared heap-backed execution queue (ADR-3), eliminating {@link StackOverflowError}
      * up to the full 65,536 command quota.
@@ -94,6 +103,14 @@ public final class JitExecState {
     public Object cachedEffectivePermSource;
     public Object cachedEffectivePermKey;
 
+    // Adapter-owned pooled mutable CommandSourceStack views (Stage 3A.3, zero net.minecraft.* imports!)
+    /** Single non-reentrant mutable view for {@code LEAF_SAFE} Vanilla commands. */
+    public Object mutableCssView;
+    /** Depth-indexed pool of mutable views for reentrant {@code LEAF_WATERMARK} Vanilla commands. */
+    public Object[] mutableCssPool;
+    /** Current nesting depth inside {@link #mutableCssPool}. */
+    public int mutableCssDepth;
+
     public JitExecState() {
         reset(65536, 65536, false);
     }
@@ -129,6 +146,28 @@ public final class JitExecState {
         this.cachedCssLevel = null;
         this.cachedCssExec = null;
         this.cachedCssCustomName = null;
+        if (this.mutableCssView instanceof NameInvalidatableCss nic) {
+            nic.invalidateCachedNames();
+        }
+    }
+
+    private void scrubMutableCssViews() {
+        if (this.mutableCssView instanceof ResettableCallback rc) {
+            rc.resetForPool();
+        } else {
+            this.mutableCssView = null;
+        }
+        Object[] pool = this.mutableCssPool;
+        if (pool != null) {
+            for (int i = 0; i < pool.length; i++) {
+                if (pool[i] instanceof ResettableCallback rc) {
+                    rc.resetForPool();
+                } else {
+                    pool[i] = null;
+                }
+            }
+        }
+        this.mutableCssDepth = 0;
     }
 
     public void invalidatePermCache() {
@@ -163,6 +202,7 @@ public final class JitExecState {
         invalidateBlockCache();
         invalidateCssCache();
         invalidatePermCache();
+        scrubMutableCssViews();
     }
 
     /**
@@ -213,6 +253,7 @@ public final class JitExecState {
         invalidateBlockCache();
         invalidateCssCache();
         invalidatePermCache();
+        scrubMutableCssViews();
     }
 
     /**
@@ -252,6 +293,7 @@ public final class JitExecState {
         }
         invalidateCssCache();
         invalidatePermCache();
+        scrubMutableCssViews();
     }
 
     /**
@@ -262,5 +304,8 @@ public final class JitExecState {
         scrub();
         this.reusableResultCallback = null;
         this.reusableFrameControl = null;
+        this.mutableCssView = null;
+        this.mutableCssPool = null;
+        this.mutableCssDepth = 0;
     }
 }

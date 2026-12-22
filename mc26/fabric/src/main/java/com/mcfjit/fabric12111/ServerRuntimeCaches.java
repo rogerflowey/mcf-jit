@@ -27,6 +27,7 @@ import net.minecraft.nbt.Tag;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.ServerFunctionManager;
 import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.permissions.PermissionSet;
@@ -104,9 +105,10 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<VanillaCommandPayload, CommandDispatchRuntimeOps.LinkedVanillaAction> actionMetaCache = new BoundedReadCache<>(2048);
     final BoundedReadCache<CommandCacheSlot, CommandDispatchRuntimeOps.CachedCommandEntry> cmdSlotCache = new BoundedReadCache<>(2048);
 
-    // Cached function-compilation CommandSourceStack (zero per-call base.withPermission allocation!)
+    // Cached function-compilation CommandSourceStack (keyed by ServerFunctionManager + permissions
+    // so real MC, where getGameLoopSender() allocates fresh every call, hits with 0 allocations!)
     record CachedFnComp(
-            @Nullable CommandSourceStack loopSender,
+            @Nullable ServerFunctionManager fnManager,
             @Nullable PermissionSet fnPerms,
             @Nullable CommandSourceStack compileSource
     ) {}
