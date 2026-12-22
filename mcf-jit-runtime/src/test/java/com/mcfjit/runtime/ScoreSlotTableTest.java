@@ -286,4 +286,53 @@ class ScoreSlotTableTest {
         assertEquals(idxAgain, table.findObjectiveMetaSlot("tracked_rw"));
         assertFalse(table.isObjectiveTrackedAt(idxAgain));
     }
+
+    @Test
+    void fourWayObjectiveCacheAbsentObjectivesAndAbsentScoreSlots() {
+        ScoreSlotTable<FakeBoard, FakeHolder, FakeObjective, FakeScore> table = new ScoreSlotTable<>();
+        FakeBoard sb = new FakeBoard();
+        table.ensureValid(sb, 10L);
+
+        // 400 objectives in 2048-slot 4-way probed table must avoid direct-mapped thrashing
+        int hits = 0;
+        for (int i = 0; i < 400; i++) {
+            String name = "obj_stat_" + i;
+            FakeObjective obj = new FakeObjective(name, false);
+            table.putObjective(name, obj, false, false);
+        }
+        for (int i = 0; i < 400; i++) {
+            if (table.findObjectiveSlotOrAbsent("obj_stat_" + i) >= 0) hits++;
+        }
+        assertTrue(hits >= 390, "4-way 2048-slot objective table should retain >=390/400 objectives (got " + hits + ")");
+
+        // Absent objective caching + generation-bump invalidation
+        assertEquals(-1, table.findObjectiveSlotOrAbsent("missing_obj"));
+        table.putAbsentObjective("missing_obj");
+        assertEquals(ScoreSlotTable.OBJ_ABSENT, table.findObjectiveSlotOrAbsent("missing_obj"));
+        assertEquals(-1, table.findObjectiveMetaSlot("missing_obj"));
+        table.ensureValid(sb, 11L);
+        assertEquals(-1, table.findObjectiveSlotOrAbsent("missing_obj"),
+                "Generation bump must invalidate cached absent objectives");
+
+        // Absent fake-player score caching + nonUuidInsertEpoch invalidation + overwrite on put()
+        table.putAbsent("#ghost", "obj_stat_0", 100L);
+        assertEquals(ScoreSlotTable.SLOT_ABSENT, table.findSlotWithAbsent("#ghost", "obj_stat_0", 100L));
+        assertEquals(-1, table.findSlot("#ghost", "obj_stat_0"),
+                "Legacy findSlot must never report absent sentinel as present");
+        assertEquals(-1, table.findSlotWithAbsent("#ghost", "obj_stat_0", 101L),
+                "Bumping nonUuidInsertEpoch must invalidate absent score slot immediately");
+
+        // Putting a real score overwrites the absent sentinel cleanly without creating duplicates
+        FakeObjective o0 = new FakeObjective("obj_stat_0", false);
+        FakeScore sc = new FakeScore(99);
+        table.put("#ghost", "obj_stat_0", new FakeHolder("#ghost"), o0, sc, false, false);
+        int idx = table.findSlotWithAbsent("#ghost", "obj_stat_0", 100L);
+        assertTrue(idx >= 0);
+        assertSame(sc, table.scoreAt(idx));
+        assertEquals(idx, table.findSlot("#ghost", "obj_stat_0"));
+
+        // clearAll scrubs everything including absent slots
+        table.clearAll();
+        assertFalse(table.hasAnyRetainedRef());
+    }
 }

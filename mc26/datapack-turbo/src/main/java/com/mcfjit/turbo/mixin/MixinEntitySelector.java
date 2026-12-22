@@ -9,6 +9,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.level.entity.EntityTypeTest;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -20,6 +21,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.List;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 
 /**
@@ -33,6 +35,10 @@ public abstract class MixinEntitySelector implements IndexedEntitySelector {
     @Shadow
     @Final
     private EntityTypeTest<Entity, ?> type;
+
+    @Shadow
+    @Final
+    private BiConsumer<Vec3, List<? extends Entity>> order;
 
     @Shadow
     protected abstract int getResultLimit();
@@ -103,7 +109,8 @@ public abstract class MixinEntitySelector implements IndexedEntitySelector {
                 this.dpturbo$positiveTypeTags,
                 this.dpturbo$singlePositiveTag,
                 this.dpturbo$positiveTags,
-                this.getResultLimit()
+                this.getResultLimit(),
+                this.order == EntitySelector.ORDER_ARBITRARY
         )) {
             ci.cancel();
         }

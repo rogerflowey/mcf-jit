@@ -5,8 +5,13 @@ import it.unimi.dsi.fastutil.objects.Reference2LongOpenHashMap;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.scores.PlayerTeam;
+import net.minecraft.world.scores.ScoreHolder;
 import org.jetbrains.annotations.Nullable;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.AbstractCollection;
 import java.util.Arrays;
 import java.util.Collection;
@@ -30,6 +35,73 @@ import java.util.Set;
 public final class ServerLevelEntityIndex implements EntityIndexAccess {
 
     private static final TypeBucket[] EMPTY_TYPE_BUCKETS = new TypeBucket[0];
+
+    private static final @Nullable String GET_TEAM_METHOD_NAME = resolveUniqueZeroArgMethod(Entity.class, PlayerTeam.class);
+    private static final @Nullable String GET_SCOREBOARD_NAME_METHOD_NAME = resolveUniqueZeroArgMethod(ScoreHolder.class, String.class);
+
+    private static final ClassValue<Boolean> OVERRIDES_GET_TEAM = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            if (GET_TEAM_METHOD_NAME == null) {
+                return Boolean.TRUE; // Fail-closed if reflection ever couldn't resolve
+            }
+            try {
+                return type.getMethod(GET_TEAM_METHOD_NAME).getDeclaringClass() != Entity.class;
+            } catch (NoSuchMethodException e) {
+                return Boolean.TRUE;
+            }
+        }
+    };
+
+    private static final ClassValue<Boolean> OVERRIDES_NON_PLAYER_SCOREBOARD_NAME = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            if (Player.class.isAssignableFrom(type)) {
+                return Boolean.FALSE; // Players are handled directly via ServerLevel.players()
+            }
+            if (GET_SCOREBOARD_NAME_METHOD_NAME == null) {
+                return Boolean.TRUE;
+            }
+            try {
+                return type.getMethod(GET_SCOREBOARD_NAME_METHOD_NAME).getDeclaringClass() != Entity.class;
+            } catch (NoSuchMethodException e) {
+                return Boolean.TRUE;
+            }
+        }
+    };
+
+    @Nullable
+    private static String resolveUniqueZeroArgMethod(Class<?> owner, Class<?> returnType) {
+        String matched = null;
+        int count = 0;
+        for (Method m : owner.getDeclaredMethods()) {
+            int mods = m.getModifiers();
+            if (!Modifier.isPublic(mods) || Modifier.isStatic(mods) || m.isSynthetic() || m.isBridge()) {
+                continue;
+            }
+            if (m.getParameterCount() == 0 && m.getReturnType() == returnType) {
+                matched = m.getName();
+                count++;
+            }
+        }
+        return count == 1 ? matched : null;
+    }
+
+    /**
+     * Returns {@code true} iff {@code entityClass} overrides {@link Entity#getTeam()}
+     * (e.g. {@code TamableAnimal} or third-party modded entities).
+     */
+    public static boolean overridesGetTeam(Class<?> entityClass) {
+        return OVERRIDES_GET_TEAM.get(entityClass);
+    }
+
+    /**
+     * Returns {@code true} iff non-{@link Player} {@code entityClass} overrides
+     * {@link Entity#getScoreboardName()}.
+     */
+    public static boolean overridesNonPlayerScoreboardName(Class<?> entityClass) {
+        return OVERRIDES_NON_PLAYER_SCOREBOARD_NAME.get(entityClass);
+    }
 
     /**
      * Per-tag entity bucket tracking whether its {@link LinkedHashSet} is already in exact Vanilla
@@ -73,6 +145,10 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             return entities.isEmpty();
         }
 
+        LinkedHashSet<Entity> rawEntities() {
+            return entities;
+        }
+
         LinkedHashSet<Entity> orderedEntities(Reference2LongOpenHashMap<Entity> trackingOrder) {
             if (!inTrackingOrder && entities.size() > 1) {
                 Entity[] arr = entities.toArray(new Entity[0]);
@@ -91,6 +167,8 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
     private final Map<String, TagBucket> byTag = new HashMap<>();
     private final Map<EntityType<?>, LinkedHashSet<Entity>> byType = new IdentityHashMap<>();
     private final Reference2LongOpenHashMap<Entity> trackingOrder = new Reference2LongOpenHashMap<>();
+    private final LinkedHashSet<Entity> customTeamEntities = new LinkedHashSet<>();
+    private final LinkedHashSet<Entity> customScoreboardNameEntities = new LinkedHashSet<>();
     private long nextTrackingSeq = 0L;
     @Nullable
     private TypeBucket[] typeBucketsCache = null;
@@ -113,8 +191,19 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
      * Returns the strictly monotonic {@code onTrackingStart} sequence ordinal for {@code entity}
      * (matching Vanilla {@code EntityLookup} insertion order), or {@code -1L} if untracked.
      */
+    @Override
     public long trackingOrder(@Nullable Entity entity) {
         return entity == null ? -1L : trackingOrder.getLong(entity);
+    }
+
+    @Override
+    public Collection<Entity> customTeamEntities() {
+        return customTeamEntities;
+    }
+
+    @Override
+    public Collection<Entity> customScoreboardNameEntities() {
+        return customScoreboardNameEntities;
     }
 
     public void onEntityAdded(@Nullable Entity entity) {
@@ -123,6 +212,13 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         if (trackingOrder.containsKey(entity)) return;
         long seq = nextTrackingSeq++;
         trackingOrder.put(entity, seq);
+        Class<?> cls = entity.getClass();
+        if (OVERRIDES_GET_TEAM.get(cls)) {
+            customTeamEntities.add(entity);
+        }
+        if (OVERRIDES_NON_PLAYER_SCOREBOARD_NAME.get(cls)) {
+            customScoreboardNameEntities.add(entity);
+        }
         EntityType<?> type = entity.getType();
         LinkedHashSet<Entity> typeSet = byType.get(type);
         if (typeSet == null) {
@@ -147,6 +243,12 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
     public void onEntityRemoved(@Nullable Entity entity) {
         if (entity == null) return;
         if (trackingOrder.removeLong(entity) == -1L) return;
+        if (!customTeamEntities.isEmpty()) {
+            customTeamEntities.remove(entity);
+        }
+        if (!customScoreboardNameEntities.isEmpty()) {
+            customScoreboardNameEntities.remove(entity);
+        }
         EntityType<?> type = entity.getType();
         LinkedHashSet<Entity> typeSet = byType.get(type);
         if (typeSet != null) {
@@ -255,6 +357,15 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             @Nullable EntityType<?> positiveType,
             @Nullable String singleRequiredTag
     ) {
+        return smallestCandidateBucketSingleTag(positiveType, singleRequiredTag, true);
+    }
+
+    @Nullable
+    public Collection<Entity> smallestCandidateBucketSingleTag(
+            @Nullable EntityType<?> positiveType,
+            @Nullable String singleRequiredTag,
+            boolean requireTrackingOrder
+    ) {
         if (!active) return null;
         if (singleRequiredTag == null) {
             if (positiveType == null) return null;
@@ -266,13 +377,15 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             return Collections.emptyList();
         }
         if (positiveType == null) {
-            return tagBucket.orderedEntities(trackingOrder);
+            return requireTrackingOrder ? tagBucket.orderedEntities(trackingOrder) : tagBucket.rawEntities();
         }
         LinkedHashSet<Entity> typeSet = byType.get(positiveType);
         if (typeSet == null || typeSet.isEmpty()) {
             return Collections.emptyList();
         }
-        return typeSet.size() <= tagBucket.size() ? typeSet : tagBucket.orderedEntities(trackingOrder);
+        return typeSet.size() <= tagBucket.size()
+                ? typeSet
+                : (requireTrackingOrder ? tagBucket.orderedEntities(trackingOrder) : tagBucket.rawEntities());
     }
 
     @Override
@@ -280,6 +393,16 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
     public Collection<Entity> smallestCandidateBucket(
             @Nullable EntityType<?> positiveType,
             @Nullable Set<String> requiredTags
+    ) {
+        return smallestCandidateBucket(positiveType, requiredTags, true);
+    }
+
+    @Override
+    @Nullable
+    public Collection<Entity> smallestCandidateBucket(
+            @Nullable EntityType<?> positiveType,
+            @Nullable Set<String> requiredTags,
+            boolean requireTrackingOrder
     ) {
         if (!active) return null;
         LinkedHashSet<Entity> bestType = null;
@@ -308,7 +431,7 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             }
         }
         if (bestTag != null) {
-            return bestTag.orderedEntities(trackingOrder);
+            return requireTrackingOrder ? bestTag.orderedEntities(trackingOrder) : bestTag.rawEntities();
         }
         return bestType;
     }
@@ -334,15 +457,27 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
             @Nullable String singleRequiredTag,
             @Nullable Set<String> requiredTags
     ) {
+        return smallestTagBucket(singleRequiredTag, requiredTags, true);
+    }
+
+    @Nullable
+    public Collection<Entity> smallestTagBucket(
+            @Nullable String singleRequiredTag,
+            @Nullable Set<String> requiredTags,
+            boolean requireTrackingOrder
+    ) {
         if (!active) return null;
         if (requiredTags != null && !requiredTags.isEmpty()) {
-            return smallestTagBucket(requiredTags);
+            return smallestTagBucket(requiredTags, requireTrackingOrder);
         }
         if (singleRequiredTag == null) {
             return null;
         }
         TagBucket tb = byTag.get(singleRequiredTag);
-        return (tb == null || tb.isEmpty()) ? Collections.emptyList() : tb.orderedEntities(trackingOrder);
+        if (tb == null || tb.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return requireTrackingOrder ? tb.orderedEntities(trackingOrder) : tb.rawEntities();
     }
 
     @Override
@@ -538,6 +673,12 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
     @Override
     @Nullable
     public Collection<Entity> smallestTagBucket(@Nullable Set<String> requiredTags) {
+        return smallestTagBucket(requiredTags, true);
+    }
+
+    @Override
+    @Nullable
+    public Collection<Entity> smallestTagBucket(@Nullable Set<String> requiredTags, boolean requireTrackingOrder) {
         if (!active || requiredTags == null || requiredTags.isEmpty()) return null;
         TagBucket best = null;
         int bestSize = Integer.MAX_VALUE;
@@ -551,7 +692,8 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
                 bestSize = tb.size();
             }
         }
-        return best == null ? null : best.orderedEntities(trackingOrder);
+        if (best == null) return null;
+        return requireTrackingOrder ? best.orderedEntities(trackingOrder) : best.rawEntities();
     }
 
     @Override
@@ -686,6 +828,8 @@ public final class ServerLevelEntityIndex implements EntityIndexAccess {
         byTag.clear();
         byType.clear();
         trackingOrder.clear();
+        customTeamEntities.clear();
+        customScoreboardNameEntities.clear();
         nextTrackingSeq = 0L;
         typeBucketsCache = null;
         active = false;

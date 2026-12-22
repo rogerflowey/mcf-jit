@@ -6,6 +6,7 @@ import net.minecraft.world.entity.EntityType;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -37,6 +38,21 @@ public interface EntityIndexAccess {
     );
 
     /**
+     * Overload controlling whether a selected tag bucket must be lazily re-sorted into exact
+     * Vanilla {@code onTrackingStart} order ({@code requireTrackingOrder = true}) or returned
+     * raw without sorting ({@code requireTrackingOrder = false}, for size checks, {@code count},
+     * {@code exists}, or {@code sort=nearest/furthest/random}).
+     */
+    @Nullable
+    default Collection<Entity> smallestCandidateBucket(
+            @Nullable EntityType<?> positiveType,
+            @Nullable Set<String> requiredTags,
+            boolean requireTrackingOrder
+    ) {
+        return smallestCandidateBucket(positiveType, requiredTags);
+    }
+
+    /**
      * Extended candidate lookup supporting positive {@code type=#tag} entity type tags alongside
      * optional {@code positiveType} and {@code requiredTags}. Returns an empty collection when
      * any positive constraint has zero live entities, or {@code null} if inactive/unconstrained.
@@ -57,6 +73,42 @@ public interface EntityIndexAccess {
     @Nullable
     default Collection<Entity> smallestTagBucket(@Nullable Set<String> requiredTags) {
         return smallestCandidateBucket(null, requiredTags);
+    }
+
+    /**
+     * Overload of {@link #smallestTagBucket(Set)} allowing callers to skip lazy tracking-order
+     * re-sorting when exact {@code sort=arbitrary} order is not required.
+     */
+    @Nullable
+    default Collection<Entity> smallestTagBucket(
+            @Nullable Set<String> requiredTags,
+            boolean requireTrackingOrder
+    ) {
+        return smallestTagBucket(requiredTags);
+    }
+
+    /**
+     * Returns the monotonic {@code onTrackingStart} sequence ordinal for {@code entity}
+     * (matching Vanilla {@code EntityLookup} iteration order), or {@code -1L} if unavailable/untracked.
+     */
+    default long trackingOrder(@Nullable Entity entity) {
+        return -1L;
+    }
+
+    /**
+     * Returns live tracked entities whose runtime class overrides {@link Entity#getTeam()}
+     * (e.g. {@code TamableAnimal} or modded subclasses). Usually empty or tiny.
+     */
+    default Collection<Entity> customTeamEntities() {
+        return Collections.emptyList();
+    }
+
+    /**
+     * Returns live tracked non-{@code Player} entities whose runtime class overrides
+     * {@link Entity#getScoreboardName()} (always empty in Vanilla; guards third-party mods).
+     */
+    default Collection<Entity> customScoreboardNameEntities() {
+        return Collections.emptyList();
     }
 
     /**

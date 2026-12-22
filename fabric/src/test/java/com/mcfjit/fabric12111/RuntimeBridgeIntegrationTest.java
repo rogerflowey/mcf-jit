@@ -11,6 +11,9 @@ import com.mcfjit.jit.abi.RuntimeBridgeContract;
 import com.mcfjit.turbo.TurboStats;
 import com.mcfjit.turbo.api.EntityIndexRegistry;
 import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
+import net.minecraft.SharedConstants;
+import net.minecraft.server.Bootstrap;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Modifier;
@@ -24,6 +27,12 @@ import static org.junit.jupiter.api.Assertions.*;
  * caches (ADR-7), and {@code :datapack-turbo-common} delegation across all MC 1.21.x Stonecutter targets.
  */
 class RuntimeBridgeIntegrationTest {
+
+    @BeforeAll
+    static void bootstrap() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+    }
 
     @Test
     void compiledPathTopLevelKeyExtractionMatchesTurboBridge() {
@@ -182,15 +191,24 @@ class RuntimeBridgeIntegrationTest {
         assertInstanceOf(SelectorRuntimeOps.CompiledSelector.class,
                 SelectorRuntimeOps.linkConstPoolEntry(caches, plan));
 
-        // Cleanup #4b: ScoreSlot and Expr.Load must NEVER be wrapped in ConstPool
+        // Selected ScoreSlot and Expr.Load(StateLoc.Score(Selected)) pre-link their CompiledSelector once at link time
+        // so ScoreRuntimeOps.scoreOpComplex never re-hashes SelectorPlan through BoundedReadCache per tick.
         com.mcfjit.ir.model.ScoreSlot selSlot = new com.mcfjit.ir.model.ScoreSlot(
                 new com.mcfjit.ir.model.ScoreHolder.Selected(plan), "hp", true);
-        assertSame(selSlot, SelectorRuntimeOps.linkConstPoolEntry(caches, selSlot));
+        Object linkedSlot = SelectorRuntimeOps.linkConstPoolEntry(caches, selSlot);
+        SelectorRuntimeOps.LinkedScoreSlot lss = assertInstanceOf(SelectorRuntimeOps.LinkedScoreSlot.class, linkedSlot);
+        assertSame(selSlot, lss.raw());
+        assertNotNull(lss.compiled());
 
         com.mcfjit.ir.model.Expr.Load scoreLoad = new com.mcfjit.ir.model.Expr.Load(
                 new com.mcfjit.ir.model.StateLoc.Score(selSlot), com.mcfjit.ir.model.ValueType.INT);
-        assertSame(scoreLoad, SelectorRuntimeOps.linkConstPoolEntry(caches, scoreLoad));
+        Object linkedLoad = SelectorRuntimeOps.linkConstPoolEntry(caches, scoreLoad);
+        SelectorRuntimeOps.LinkedScoreLoadExpr lsl = assertInstanceOf(SelectorRuntimeOps.LinkedScoreLoadExpr.class, linkedLoad);
+        assertSame(scoreLoad, lsl.raw());
+        assertSame(selSlot, lsl.slot().raw());
+        assertSame(lss.compiled(), lsl.slot().compiled());
 
+        // Named ScoreSlot must remain untouched (zero extra wrapping)
         com.mcfjit.ir.model.ScoreSlot namedSlot = new com.mcfjit.ir.model.ScoreSlot(
                 new com.mcfjit.ir.model.ScoreHolder.Named("#x"), "hp", true);
         assertSame(namedSlot, SelectorRuntimeOps.linkConstPoolEntry(caches, namedSlot));

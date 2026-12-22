@@ -1,5 +1,6 @@
 package com.mcfjit.fabric12111.mixin;
 
+import com.mcfjit.fabric12111.HolderBucketIndex;
 import com.mcfjit.fabric12111.ScoreRuntimeOps;
 import com.mcfjit.fabric12111.ShadowSpillScoreboardAccess;
 import com.mcfjit.fabric12111.TrackablePlayerScores;
@@ -9,6 +10,7 @@ import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.PlayerScoreEntry;
+import net.minecraft.world.scores.PlayerTeam;
 import net.minecraft.world.scores.ReadOnlyScoreInfo;
 import net.minecraft.world.scores.Score;
 import net.minecraft.world.scores.ScoreAccess;
@@ -27,6 +29,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.Collection;
 import java.util.Map;
+import java.util.UUID;
 import java.util.function.Consumer;
 
 /**
@@ -51,6 +54,20 @@ public abstract class MixinScoreboard implements TrackableScoreboard, ShadowSpil
     private volatile long mcfjit$newHolderEpoch = 1L;
 
     @Unique
+    private volatile long mcfjit$nonUuidScoreInsertEpoch = 1L;
+
+    @Unique
+    private volatile long mcfjit$teamGeneration = 1L;
+
+    @Unique
+    private final Reference2ObjectOpenHashMap<Objective, HolderBucketIndex> mcfjit$holdersByObjective =
+            new Reference2ObjectOpenHashMap<>();
+
+    @Unique
+    private final Reference2ObjectOpenHashMap<PlayerTeam, HolderBucketIndex> mcfjit$teamMembers =
+            new Reference2ObjectOpenHashMap<>();
+
+    @Unique
     @Nullable
     private JitExecState mcfjit$activeSpillState;
 
@@ -68,6 +85,8 @@ public abstract class MixinScoreboard implements TrackableScoreboard, ShadowSpil
     @Inject(method = "<init>", at = @At("TAIL"))
     private void mcfjit$initHolderEpoch(CallbackInfo ci) {
         this.mcfjit$newHolderEpoch = ScoreRuntimeOps.nextInitialHolderEpoch();
+        this.mcfjit$nonUuidScoreInsertEpoch = ScoreRuntimeOps.nextInitialHolderEpoch();
+        this.mcfjit$teamGeneration = ScoreRuntimeOps.nextInitialHolderEpoch();
     }
 
     @Override
@@ -80,8 +99,8 @@ public abstract class MixinScoreboard implements TrackableScoreboard, ShadowSpil
         if (holderName == null) return null;
         Object raw = this.playerScores.get(holderName);
         if (raw instanceof TrackablePlayerScores ps) {
-            if (ps.mcfjit$getOwner() == null) {
-                ps.mcfjit$setOwner((Scoreboard) (Object) this);
+            if (ps.mcfjit$getOwner() == null || ps.mcfjit$getHolderName() == null) {
+                ps.mcfjit$setHolderIdentity((Scoreboard) (Object) this, holderName, HolderBucketIndex.tryParseUuid(holderName));
             }
             return ps;
         }
@@ -98,6 +117,90 @@ public abstract class MixinScoreboard implements TrackableScoreboard, ShadowSpil
         this.mcfjit$newHolderEpoch++;
     }
 
+    @Override
+    public long mcfjit$getNonUuidScoreInsertEpoch() {
+        return this.mcfjit$nonUuidScoreInsertEpoch;
+    }
+
+    @Override
+    public void mcfjit$bumpNonUuidScoreInsertEpoch() {
+        this.mcfjit$nonUuidScoreInsertEpoch++;
+    }
+
+    @Override
+    public long mcfjit$getTeamGeneration() {
+        return this.mcfjit$teamGeneration;
+    }
+
+    @Override
+    public void mcfjit$bumpTeamGeneration() {
+        this.mcfjit$teamGeneration++;
+    }
+
+    @Override
+    public void mcfjit$onScoreAdded(@Nullable String holderName, @Nullable UUID parsedUuid, @Nullable Objective objective) {
+        if (objective == null || holderName == null) return;
+        HolderBucketIndex bucket = this.mcfjit$holdersByObjective.get(objective);
+        if (bucket == null) {
+            bucket = new HolderBucketIndex();
+            this.mcfjit$holdersByObjective.put(objective, bucket);
+        }
+        if (bucket.add(holderName, parsedUuid) && parsedUuid == null) {
+            this.mcfjit$nonUuidScoreInsertEpoch++;
+        }
+    }
+
+    @Override
+    public void mcfjit$onScoreRemoved(@Nullable String holderName, @Nullable UUID parsedUuid, @Nullable Objective objective) {
+        if (objective == null || holderName == null) return;
+        HolderBucketIndex bucket = this.mcfjit$holdersByObjective.get(objective);
+        if (bucket != null) {
+            bucket.remove(holderName, parsedUuid);
+            if (bucket.isEmpty()) {
+                this.mcfjit$holdersByObjective.remove(objective);
+            }
+        }
+    }
+
+    @Override
+    public HolderBucketIndex mcfjit$getObjectiveHolderIndex(@Nullable Objective objective) {
+        if (objective == null) return HolderBucketIndex.EMPTY;
+        HolderBucketIndex bucket = this.mcfjit$holdersByObjective.get(objective);
+        return bucket != null ? bucket : HolderBucketIndex.EMPTY;
+    }
+
+    @Override
+    public HolderBucketIndex mcfjit$getTeamMemberIndex(@Nullable PlayerTeam team) {
+        if (team == null) return HolderBucketIndex.EMPTY;
+        Collection<String> players = team.getPlayers();
+        int liveSize = players.size();
+        if (liveSize == 0) {
+            if (!this.mcfjit$teamMembers.isEmpty()) {
+                HolderBucketIndex stale = this.mcfjit$teamMembers.remove(team);
+                if (stale != null && !stale.isEmpty()) {
+                    this.mcfjit$teamGeneration++;
+                }
+            }
+            return HolderBucketIndex.EMPTY;
+        }
+        HolderBucketIndex bucket = this.mcfjit$teamMembers.get(team);
+        if (bucket != null && bucket.totalCount() == liveSize) {
+            return bucket;
+        }
+        // Lazy initial build or self-healing rebuild if a third-party mod mutated team.getPlayers() directly
+        HolderBucketIndex rebuilt = new HolderBucketIndex();
+        for (String member : players) {
+            if (member != null) {
+                rebuilt.add(member, HolderBucketIndex.tryParseUuid(member));
+            }
+        }
+        this.mcfjit$teamMembers.put(team, rebuilt);
+        if (bucket != null) {
+            this.mcfjit$teamGeneration++;
+        }
+        return rebuilt;
+    }
+
     @Inject(
             method = "getOrCreatePlayerInfo(Ljava/lang/String;)Lnet/minecraft/world/scores/PlayerScores;",
             at = @At("RETURN")
@@ -105,8 +208,50 @@ public abstract class MixinScoreboard implements TrackableScoreboard, ShadowSpil
     private void mcfjit$afterGetOrCreatePlayerInfo(String name, CallbackInfoReturnable<Object> cir) {
         Object ret = cir.getReturnValue();
         if (ret instanceof TrackablePlayerScores ps && ps.mcfjit$getOwner() == null) {
-            ps.mcfjit$setOwner((Scoreboard) (Object) this);
+            ps.mcfjit$setHolderIdentity((Scoreboard) (Object) this, name, HolderBucketIndex.tryParseUuid(name));
             this.mcfjit$newHolderEpoch++;
+        }
+    }
+
+    @Inject(
+            method = "addPlayerToTeam(Ljava/lang/String;Lnet/minecraft/world/scores/PlayerTeam;)Z",
+            at = @At("RETURN")
+    )
+    private void mcfjit$afterAddPlayerToTeam(String playerName, PlayerTeam team, CallbackInfoReturnable<Boolean> cir) {
+        this.mcfjit$teamGeneration++;
+        if (team != null && playerName != null) {
+            HolderBucketIndex bucket = this.mcfjit$teamMembers.get(team);
+            if (bucket != null) {
+                bucket.add(playerName, HolderBucketIndex.tryParseUuid(playerName));
+            }
+        }
+    }
+
+    @Inject(
+            method = "removePlayerFromTeam(Ljava/lang/String;Lnet/minecraft/world/scores/PlayerTeam;)V",
+            at = @At("RETURN")
+    )
+    private void mcfjit$afterRemovePlayerFromTeam(String playerName, PlayerTeam team, CallbackInfo ci) {
+        this.mcfjit$teamGeneration++;
+        if (team != null && playerName != null) {
+            HolderBucketIndex bucket = this.mcfjit$teamMembers.get(team);
+            if (bucket != null) {
+                bucket.remove(playerName, HolderBucketIndex.tryParseUuid(playerName));
+                if (bucket.isEmpty()) {
+                    this.mcfjit$teamMembers.remove(team);
+                }
+            }
+        }
+    }
+
+    @Inject(
+            method = "removePlayerTeam(Lnet/minecraft/world/scores/PlayerTeam;)V",
+            at = @At("HEAD")
+    )
+    private void mcfjit$beforeRemovePlayerTeam(PlayerTeam team, CallbackInfo ci) {
+        this.mcfjit$teamGeneration++;
+        if (team != null) {
+            this.mcfjit$teamMembers.remove(team);
         }
     }
 
@@ -192,6 +337,9 @@ public abstract class MixinScoreboard implements TrackableScoreboard, ShadowSpil
         if (this.mcfjit$activeSpillState != null) {
             ScoreRuntimeOps.drainPendingSpills((Scoreboard) (Object) this);
         }
+        if (objective != null) {
+            this.mcfjit$holdersByObjective.remove(objective);
+        }
     }
 
     @Inject(
@@ -214,6 +362,16 @@ public abstract class MixinScoreboard implements TrackableScoreboard, ShadowSpil
         if (name == null) return;
         Object existing = this.playerScores.get(name);
         if (existing instanceof TrackablePlayerScores ps) {
+            Reference2ObjectOpenHashMap<Objective, Score> scores = ps.mcfjit$getScores();
+            if (!scores.isEmpty() && !this.mcfjit$holdersByObjective.isEmpty()) {
+                UUID parsed = ps.mcfjit$getParsedUuid();
+                if (parsed == null && ps.mcfjit$getHolderName() == null) {
+                    parsed = HolderBucketIndex.tryParseUuid(name);
+                }
+                for (Objective obj : scores.keySet()) {
+                    mcfjit$onScoreRemoved(name, parsed, obj);
+                }
+            }
             ps.mcfjit$markDetached();
         }
     }

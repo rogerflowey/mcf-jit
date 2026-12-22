@@ -120,6 +120,8 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
         ScoreRuntimeOps.drainIfActive((Scoreboard) (Object) this);
         this.mcfjit$objectiveGeneration++;
         this.mcfjit$bumpNewHolderEpoch();
+        this.mcfjit$bumpNonUuidScoreInsertEpoch();
+        this.mcfjit$bumpTeamGeneration();
         if (this.server != null) {
             ServerJitManager mgr = ServerJitManager.getIfPresent(this.server);
             if (mgr != null) {

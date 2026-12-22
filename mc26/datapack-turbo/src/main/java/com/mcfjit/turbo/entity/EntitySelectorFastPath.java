@@ -72,13 +72,6 @@ public final class EntitySelectorFastPath {
         return tryAddEntities(result, level, aabb, predicate, typeTest, null, singlePositiveTag, positiveTags, limit);
     }
 
-    /**
-     * Attempts to satisfy {@code EntitySelector.addEntities} using the live secondary index,
-     * supporting positive {@code type=}, {@code type=#tag}, and {@code tag=} constraints.
-     *
-     * @return {@code true} if handled (caller must cancel Vanilla method),
-     *         {@code false} if caller should fall through to Vanilla.
-     */
     public static boolean tryAddEntities(
             List<Entity> result,
             ServerLevel level,
@@ -89,6 +82,28 @@ public final class EntitySelectorFastPath {
             @Nullable String singlePositiveTag,
             @Nullable Set<String> positiveTags,
             int limit
+    ) {
+        return tryAddEntities(result, level, aabb, predicate, typeTest, positiveTypeTags,
+                singlePositiveTag, positiveTags, limit, true);
+    }
+
+    /**
+     * Attempts to satisfy {@code EntitySelector.addEntities} using the live secondary index,
+     * supporting positive {@code type=}, {@code type=#tag}, and {@code tag=} constraints.
+     * Avoids eager {@code TagBucket.orderedEntities()} TimSort when {@code requireTrackingOrder}
+     * is {@code false} (e.g. {@code sort=nearest/furthest/random}) or when spatial fallback wins.
+     */
+    public static boolean tryAddEntities(
+            List<Entity> result,
+            ServerLevel level,
+            @Nullable AABB aabb,
+            Predicate<Entity> predicate,
+            EntityTypeTest<Entity, ?> typeTest,
+            @Nullable List<TagKey<EntityType<?>>> positiveTypeTags,
+            @Nullable String singlePositiveTag,
+            @Nullable Set<String> positiveTags,
+            int limit,
+            boolean requireTrackingOrder
     ) {
         // Unconstrained selectors (@e, @e[distance=..10], @n, etc.) have no positive type/tag/typeTag
         // bucket — exit immediately before touching TurboConfig or the level index.
@@ -129,13 +144,14 @@ public final class EntitySelectorFastPath {
         // Zero-allocation type=#tag multi-bucket path: iterate disjoint per-type buckets directly
         // without allocating Set.of(singlePositiveTag), IdentityHashMap, or an ArrayList copy.
         if (hasPositiveTypeTags && positiveType == null) {
-            Collection<Entity> tagBucket = index.smallestTagBucket(singlePositiveTag, positiveTags);
-            if (tagBucket != null && tagBucket.isEmpty()) {
+            // Inspect size WITHOUT sorting first so spatial fallback never wastes TimSort!
+            Collection<Entity> rawTagBucket = index.smallestTagBucket(singlePositiveTag, positiveTags, false);
+            if (rawTagBucket != null && rawTagBucket.isEmpty()) {
                 TurboStats.recordEntityLookup(server);
                 TurboStats.recordEntityEmptyShortCircuit(server);
                 return true;
             }
-            int tagSize = tagBucket != null ? tagBucket.size() : Integer.MAX_VALUE;
+            int tagSize = rawTagBucket != null ? rawTagBucket.size() : Integer.MAX_VALUE;
 
             EntityIndexAccess.TypeBucket[] allTypeBuckets = index.rawTypeBuckets();
             if (allTypeBuckets == null || allTypeBuckets.length == 0) {
@@ -164,12 +180,22 @@ public final class EntitySelectorFastPath {
                 return true;
             }
 
-            Collection<Entity> chosenSingle = (tagBucket != null && tagSize <= typeGroupTotal)
-                    ? tagBucket
+            boolean choseTagBucket = rawTagBucket != null && tagSize <= typeGroupTotal;
+            Collection<Entity> chosenSingle = choseTagBucket
+                    ? rawTagBucket
                     : (matchingBucketCount == 1 ? singleTypeBucket : null);
 
             if (chosenSingle != null) {
-                return scanSingleBucket(result, server, aabb, predicate, null, hasPositiveTags, chosenSingle, limit);
+                if (wouldFallbackToSpatial(aabb, hasPositiveTags, chosenSingle.size(), limit)) {
+                    TurboStats.recordEntityLookup(server);
+                    TurboStats.recordEntitySpatialFallback(server);
+                    return false;
+                }
+                Collection<Entity> finalBucket = (choseTagBucket && requireTrackingOrder)
+                        ? index.smallestTagBucket(singlePositiveTag, positiveTags, true)
+                        : chosenSingle;
+                return scanSingleBucket(result, server, aabb, predicate, null, hasPositiveTags,
+                        finalBucket != null ? finalBucket : chosenSingle, limit);
             }
 
             TurboStats.recordEntityLookup(server);
@@ -180,22 +206,69 @@ public final class EntitySelectorFastPath {
             }
 
             TurboStats.recordEntityIndexHit(server, typeGroupTotal);
-            mergeTypeBucketsInTrackingOrder(
-                    index, allTypeBuckets, positiveTypeTags, matchingBucketCount, predicate, result, limit
-            );
+            if (requireTrackingOrder) {
+                mergeTypeBucketsInTrackingOrder(
+                        index, allTypeBuckets, positiveTypeTags, matchingBucketCount, predicate, result, limit
+                );
+            } else {
+                for (int i = 0; i < allTypeBuckets.length; i++) {
+                    EntityIndexAccess.TypeBucket tb = allTypeBuckets[i];
+                    if (!ServerLevelEntityIndex.matchesAllTypeTags(tb.type(), positiveTypeTags)) {
+                        continue;
+                    }
+                    for (Entity entity : tb.entities()) {
+                        if (predicate.test(entity)) {
+                            result.add(entity);
+                            if (result.size() >= limit) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
             return true;
         }
 
-        Collection<Entity> bucket;
+        // Inspect size WITHOUT sorting first so spatial fallback never wastes TimSort!
+        Collection<Entity> rawBucket;
         if (positiveTags != null && !positiveTags.isEmpty()) {
-            bucket = index.smallestCandidateBucket(positiveType, positiveTags);
+            rawBucket = index.smallestCandidateBucket(positiveType, positiveTags, false);
         } else {
-            bucket = index.smallestCandidateBucketSingleTag(positiveType, singlePositiveTag);
+            rawBucket = index.smallestCandidateBucketSingleTag(positiveType, singlePositiveTag, false);
         }
-        if (bucket == null) {
+        if (rawBucket == null) {
             return false;
         }
-        return scanSingleBucket(result, server, aabb, predicate, positiveType, hasPositiveTags, bucket, limit);
+        if (rawBucket.isEmpty()) {
+            TurboStats.recordEntityLookup(server);
+            TurboStats.recordEntityEmptyShortCircuit(server);
+            return true;
+        }
+        if (wouldFallbackToSpatial(aabb, hasPositiveTags, rawBucket.size(), limit)) {
+            TurboStats.recordEntityLookup(server);
+            TurboStats.recordEntitySpatialFallback(server);
+            return false;
+        }
+        Collection<Entity> finalBucket = rawBucket;
+        if (requireTrackingOrder && hasPositiveTags) {
+            if (positiveTags != null && !positiveTags.isEmpty()) {
+                finalBucket = index.smallestCandidateBucket(positiveType, positiveTags, true);
+            } else {
+                finalBucket = index.smallestCandidateBucketSingleTag(positiveType, singlePositiveTag, true);
+            }
+            if (finalBucket == null) finalBucket = rawBucket;
+        }
+        return scanSingleBucket(result, server, aabb, predicate, positiveType, hasPositiveTags, finalBucket, limit);
+    }
+
+    private static boolean wouldFallbackToSpatial(
+            @Nullable AABB aabb,
+            boolean hasPositiveTags,
+            int size,
+            int limit
+    ) {
+        return (aabb != null && limit < Integer.MAX_VALUE && size > 1)
+                || shouldFallbackToSpatial(aabb, hasPositiveTags, size);
     }
 
     @SuppressWarnings("unchecked")

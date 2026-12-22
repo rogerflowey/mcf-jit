@@ -849,10 +849,10 @@ class Stage3AMutableCssAndCacheTest {
             }
         };
 
-        // Compile a black-box selector plan (`level=0..` forces !cs.fastPath) and inject spySelector
-        SelectorPlan plan = SelectorPlan.parse("@e[level=0..]");
+        // Compile a black-box selector plan (`advancements=...` forces !cs.fastPath) and inject spySelector
+        SelectorPlan plan = SelectorPlan.parse("@e[advancements={minecraft:story/root=true}]");
         SelectorRuntimeOps.CompiledSelector cs = SelectorRuntimeOps.compileSelector(level, plan);
-        assertFalse(cs.fastPath, "@e[level=0..] must compile to black-box !fastPath selector");
+        assertFalse(cs.fastPath, "@e[advancements=...] must compile to black-box !fastPath selector");
         setField(cs, SelectorRuntimeOps.CompiledSelector.class, "vanillaSelector", spySelector);
 
         List<Entity> result = SelectorRuntimeOps.selectEntitiesCompiled(level, exec, 42.5, 71.0, -9.25, cs, true);

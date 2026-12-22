@@ -32,13 +32,22 @@ public final class ScoreSlotTable<SB, H, O, S> {
     private static final int MASK = CAPACITY - 1;
     private static final int MAX_PROBE = 4;
 
-    public static final int OBJECTIVE_CAPACITY = 256;
+    public static final int OBJECTIVE_CAPACITY = 2048;
     private static final int OBJ_MASK = OBJECTIVE_CAPACITY - 1;
+    private static final int OBJ_MAX_PROBE = 4;
     public static final int GEN_BUMPS_BEFORE_SCRUB = 2048;
+
+    /** Sentinel returned by {@link #findObjectiveSlotOrAbsent(String)} when objective is confirmed absent. */
+    public static final int OBJ_ABSENT = -2;
+    /** Sentinel returned by {@link #findSlotWithAbsent(String, String, long)} when score is confirmed absent. */
+    public static final int SLOT_ABSENT = -2;
+
+    private static final Object ABSENT_SCORE_SENTINEL = new Object();
 
     private static final byte OBJ_FLAG_META_VALID = 1;
     private static final byte OBJ_FLAG_TRACKED = 2;
     private static final byte OBJ_FLAG_READ_ONLY = 4;
+    private static final byte OBJ_FLAG_ABSENT = 8;
 
     private final AtomicLong cacheEpoch;
 
@@ -48,6 +57,7 @@ public final class ScoreSlotTable<SB, H, O, S> {
     private int genBumpsSinceScrub = 0;
 
     private final long[] slotGen = new long[CAPACITY];
+    private final long[] absentSlotEpoch = new long[CAPACITY];
     private final String[] holderStrs = new String[CAPACITY];
     private final String[] objStrs = new String[CAPACITY];
     private final Object[] holders = new Object[CAPACITY];
@@ -116,6 +126,7 @@ public final class ScoreSlotTable<SB, H, O, S> {
         Arrays.fill(objCacheVals, null);
         Arrays.fill(objCacheFlags, (byte) 0);
         Arrays.fill(slotGen, Long.MIN_VALUE);
+        Arrays.fill(absentSlotEpoch, 0L);
         Arrays.fill(objSlotGen, Long.MIN_VALUE);
         this.genBumpsSinceScrub = 0;
         this.lastSb = null;
@@ -126,14 +137,14 @@ public final class ScoreSlotTable<SB, H, O, S> {
     /** Looks up a generation-valid cached objective without invoking any loader. */
     @SuppressWarnings("unchecked")
     public O getCachedObjective(String objName) {
-        int idx = mix(objName.hashCode()) & OBJ_MASK;
-        if (objSlotGen[idx] == this.lastGen) {
-            Object cached = objCacheVals[idx];
-            if (cached != null) {
-                String k = objCacheNames[idx];
-                if (k == objName || k.equals(objName)) {
-                    return (O) cached;
-                }
+        int base = mix(objName.hashCode());
+        long curGen = this.lastGen;
+        for (int p = 0; p < OBJ_MAX_PROBE; p++) {
+            int idx = (base + p) & OBJ_MASK;
+            if (objSlotGen[idx] != curGen) continue;
+            String k = objCacheNames[idx];
+            if (k != null && (k == objName || k.equals(objName))) {
+                return (objCacheFlags[idx] & OBJ_FLAG_ABSENT) != 0 ? null : (O) objCacheVals[idx];
             }
         }
         return null;
@@ -142,44 +153,92 @@ public final class ScoreSlotTable<SB, H, O, S> {
     /** Caches a non-null objective at the current generation without tracked/readOnly metadata. */
     public void putObjective(String objName, O obj) {
         if (obj != null) {
-            int idx = mix(objName.hashCode()) & OBJ_MASK;
-            objCacheNames[idx] = objName;
-            objCacheVals[idx] = obj;
-            objCacheFlags[idx] = 0;
-            objSlotGen[idx] = this.lastGen;
+            int target = findObjectiveInsertSlot(objName);
+            objCacheNames[target] = objName;
+            objCacheVals[target] = obj;
+            objCacheFlags[target] = 0;
+            objSlotGen[target] = this.lastGen;
         }
     }
 
     /**
      * Caches a non-null objective together with its {@code tracked} and {@code readOnly} flags
-     * in the 256-slot direct-mapped objective table, returning its slot index (or {@code -1} if null).
+     * in the 4-way linear-probed objective table, returning its slot index (or {@code -1} if null).
      */
     public int putObjective(String objName, O obj, boolean isTracked, boolean isReadOnly) {
         if (obj == null) return -1;
-        int idx = mix(objName.hashCode()) & OBJ_MASK;
-        objCacheNames[idx] = objName;
-        objCacheVals[idx] = obj;
+        int target = findObjectiveInsertSlot(objName);
+        objCacheNames[target] = objName;
+        objCacheVals[target] = obj;
         byte flags = OBJ_FLAG_META_VALID;
         if (isTracked) flags |= OBJ_FLAG_TRACKED;
         if (isReadOnly) flags |= OBJ_FLAG_READ_ONLY;
-        objCacheFlags[idx] = flags;
-        objSlotGen[idx] = this.lastGen;
-        return idx;
+        objCacheFlags[target] = flags;
+        objSlotGen[target] = this.lastGen;
+        return target;
+    }
+
+    /**
+     * Caches a confirmed-absent objective name at the current {@code objectiveGeneration}.
+     * Automatically invalidated on any objective add/remove/load generation bump.
+     */
+    public void putAbsentObjective(String objName) {
+        if (objName == null) return;
+        int target = findObjectiveInsertSlot(objName);
+        objCacheNames[target] = objName;
+        objCacheVals[target] = null;
+        objCacheFlags[target] = OBJ_FLAG_ABSENT;
+        objSlotGen[target] = this.lastGen;
+    }
+
+    private int findObjectiveInsertSlot(String objName) {
+        int base = mix(objName.hashCode());
+        long curGen = this.lastGen;
+        int firstEmpty = -1;
+        for (int p = 0; p < OBJ_MAX_PROBE; p++) {
+            int idx = (base + p) & OBJ_MASK;
+            if (objSlotGen[idx] != curGen || objCacheNames[idx] == null) {
+                if (firstEmpty < 0) firstEmpty = idx;
+                continue;
+            }
+            String k = objCacheNames[idx];
+            if (k == objName || k.equals(objName)) {
+                return idx;
+            }
+        }
+        return firstEmpty >= 0 ? firstEmpty : (base & OBJ_MASK);
     }
 
     /**
      * Looks up a generation-valid cached objective WITH valid {@code tracked}/{@code readOnly}
-     * metadata, returning its 256-slot index or {@code -1} on miss.
+     * metadata, returning its slot index or {@code -1} on miss (or absent).
      */
     public int findObjectiveMetaSlot(String objName) {
-        int idx = mix(objName.hashCode()) & OBJ_MASK;
-        if (objSlotGen[idx] == this.lastGen && (objCacheFlags[idx] & OBJ_FLAG_META_VALID) != 0) {
-            Object cached = objCacheVals[idx];
-            if (cached != null) {
-                String k = objCacheNames[idx];
-                if (k == objName || k.equals(objName)) {
+        int r = findObjectiveSlotOrAbsent(objName);
+        return r >= 0 ? r : -1;
+    }
+
+    /**
+     * Looks up a generation-valid cached objective WITH valid metadata:
+     * returns {@code >= 0} on hit, {@link #OBJ_ABSENT} ({@code -2}) if confirmed absent at the
+     * current {@code objectiveGeneration}, or {@code -1} on cache miss.
+     */
+    public int findObjectiveSlotOrAbsent(String objName) {
+        int base = mix(objName.hashCode());
+        long curGen = this.lastGen;
+        for (int p = 0; p < OBJ_MAX_PROBE; p++) {
+            int idx = (base + p) & OBJ_MASK;
+            if (objSlotGen[idx] != curGen) continue;
+            String k = objCacheNames[idx];
+            if (k != null && (k == objName || k.equals(objName))) {
+                byte flags = objCacheFlags[idx];
+                if ((flags & OBJ_FLAG_ABSENT) != 0) {
+                    return OBJ_ABSENT;
+                }
+                if ((flags & OBJ_FLAG_META_VALID) != 0 && objCacheVals[idx] != null) {
                     return idx;
                 }
+                return -1;
             }
         }
         return -1;
@@ -199,34 +258,39 @@ public final class ScoreSlotTable<SB, H, O, S> {
     }
 
     /**
-     * Direct-mapped O(1) objective lookup using a non-capturing {@code loader}
+     * 4-way linear-probed O(1) objective lookup using a non-capturing {@code loader}
      * (e.g. {@code ServerScoreboard::getObjective}) on cache miss.
      */
     @SuppressWarnings("unchecked")
     public O getObjectiveFast(SB sb, String objName, BiFunction<SB, String, O> loader) {
-        int idx = mix(objName.hashCode()) & OBJ_MASK;
+        int base = mix(objName.hashCode());
         long curGen = this.lastGen;
-        if (objSlotGen[idx] == curGen) {
-            Object cached = objCacheVals[idx];
-            if (cached != null) {
-                String k = objCacheNames[idx];
-                if (k == objName || k.equals(objName)) {
+        for (int p = 0; p < OBJ_MAX_PROBE; p++) {
+            int idx = (base + p) & OBJ_MASK;
+            if (objSlotGen[idx] != curGen) continue;
+            String k = objCacheNames[idx];
+            if (k != null && (k == objName || k.equals(objName))) {
+                if ((objCacheFlags[idx] & OBJ_FLAG_ABSENT) != 0) {
+                    return null;
+                }
+                Object cached = objCacheVals[idx];
+                if (cached != null) {
                     return (O) cached;
                 }
+                break;
             }
         }
         O obj = loader.apply(sb, objName);
         if (obj != null) {
-            objCacheNames[idx] = objName;
-            objCacheVals[idx] = obj;
-            objCacheFlags[idx] = 0;
-            objSlotGen[idx] = curGen;
+            putObjective(objName, obj);
+        } else {
+            putAbsentObjective(objName);
         }
         return obj;
     }
 
     /**
-     * Returns the matching generation-valid slot index, or {@code -1} on miss.
+     * Returns the matching generation-valid slot index for a present score, or {@code -1} on miss.
      * Scans all {@value #MAX_PROBE} probe positions so single-slot invalidations via
      * {@link #invalidateSlotAt(int)} never break linear probe chains.
      */
@@ -235,7 +299,8 @@ public final class ScoreSlotTable<SB, H, O, S> {
         long curGen = this.lastGen;
         for (int p = 0; p < MAX_PROBE; p++) {
             int idx = (base + p) & MASK;
-            if (slotGen[idx] != curGen || scores[idx] == null) {
+            Object sc = scores[idx];
+            if (slotGen[idx] != curGen || sc == null || sc == ABSENT_SCORE_SENTINEL) {
                 continue;
             }
             String hs = holderStrs[idx];
@@ -248,11 +313,76 @@ public final class ScoreSlotTable<SB, H, O, S> {
     }
 
     /**
+     * Looks up a present or epoch-validated absent fake-player score slot:
+     * returns {@code >= 0} on a present score hit, {@link #SLOT_ABSENT} ({@code -2}) if confirmed
+     * absent at {@code nonUuidInsertEpoch}, or {@code -1} on cache miss.
+     */
+    public int findSlotWithAbsent(String holder, String obj, long nonUuidInsertEpoch) {
+        int base = mix(holder.hashCode() * 31 + obj.hashCode());
+        long curGen = this.lastGen;
+        for (int p = 0; p < MAX_PROBE; p++) {
+            int idx = (base + p) & MASK;
+            Object sc = scores[idx];
+            if (slotGen[idx] != curGen || sc == null) {
+                continue;
+            }
+            String hs = holderStrs[idx];
+            String os = objStrs[idx];
+            if ((hs == holder || hs.equals(holder)) && (os == obj || os.equals(obj))) {
+                if (sc == ABSENT_SCORE_SENTINEL) {
+                    return absentSlotEpoch[idx] == nonUuidInsertEpoch ? SLOT_ABSENT : -1;
+                }
+                return idx;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Records an epoch-validated negative (absent) fake-player score entry so repeated
+     * {@code hasNamedScore}/{@code getNamedScore} misses stay O(1) without penetrating into
+     * {@code Scoreboard.playerScores}.
+     */
+    public void putAbsent(String holderStr, String objStr, long nonUuidInsertEpoch) {
+        int base = mix(holderStr.hashCode() * 31 + objStr.hashCode());
+        int firstEmpty = -1;
+        int target = -1;
+        long curGen = this.lastGen;
+        for (int p = 0; p < MAX_PROBE; p++) {
+            int idx = (base + p) & MASK;
+            Object sc = scores[idx];
+            if (slotGen[idx] != curGen || sc == null) {
+                if (firstEmpty < 0) firstEmpty = idx;
+                continue;
+            }
+            String hs = holderStrs[idx];
+            String os = objStrs[idx];
+            if ((hs == holderStr || hs.equals(holderStr)) && (os == objStr || os.equals(objStr))) {
+                target = idx;
+                break;
+            }
+        }
+        if (target < 0) {
+            target = firstEmpty >= 0 ? firstEmpty : (base & MASK);
+        }
+        holderStrs[target] = holderStr;
+        objStrs[target] = objStr;
+        holders[target] = null;
+        objectives[target] = null;
+        scores[target] = ABSENT_SCORE_SENTINEL;
+        tracked[target] = false;
+        readOnly[target] = false;
+        slotGen[target] = curGen;
+        absentSlotEpoch[target] = nonUuidInsertEpoch;
+    }
+
+    /**
      * Invalidates and scrubs a single score slot without wiping unrelated entries or breaking
      * linear probe chains (used when an individual {@code Score} is removed).
      */
     public void invalidateSlotAt(int idx) {
         slotGen[idx] = Long.MIN_VALUE;
+        absentSlotEpoch[idx] = 0L;
         holderStrs[idx] = null;
         objStrs[idx] = null;
         holders[idx] = null;
@@ -278,7 +408,8 @@ public final class ScoreSlotTable<SB, H, O, S> {
         long curGen = this.lastGen;
         for (int p = 0; p < MAX_PROBE; p++) {
             int idx = (base + p) & MASK;
-            if (slotGen[idx] != curGen || scores[idx] == null) {
+            Object sc = scores[idx];
+            if (slotGen[idx] != curGen || sc == null) {
                 if (firstEmpty < 0) firstEmpty = idx;
                 continue;
             }
@@ -300,6 +431,7 @@ public final class ScoreSlotTable<SB, H, O, S> {
         tracked[target] = isTracked;
         readOnly[target] = isReadOnly;
         slotGen[target] = curGen;
+        absentSlotEpoch[target] = 0L;
     }
 
     @SuppressWarnings("unchecked")
@@ -372,6 +504,8 @@ public final class ScoreSlotTable<SB, H, O, S> {
 
     private static int mix(int h) {
         h ^= (h >>> 16);
+        h *= 0x85ebca6b;
+        h ^= (h >>> 13);
         return h;
     }
 }

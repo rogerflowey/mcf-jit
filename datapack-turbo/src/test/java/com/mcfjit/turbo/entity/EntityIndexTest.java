@@ -480,4 +480,37 @@ class EntityIndexTest {
         idx.clear();
         assertNull(idx.rawTypeBuckets());
     }
+
+    @Test
+    void testTagBucketLazyOrderingSkipsTimSortWhenUnorderedRequested() throws Exception {
+        ServerLevelEntityIndex idx = new ServerLevelEntityIndex();
+        Entity oldEnt = stubEntity(EntityType.MARKER);
+        Entity newEnt = stubEntity(EntityType.MARKER);
+        ENTITY_TAGS_FIELD.set(oldEnt, new ObservingTagSet(oldEnt, Set.of()));
+        ENTITY_TAGS_FIELD.set(newEnt, new ObservingTagSet(newEnt, Set.of("chest")));
+
+        idx.onEntityAdded(oldEnt); // seq 0
+        idx.onEntityAdded(newEnt); // seq 1
+
+        // Dynamically tag the OLDER entity -> TagBucket becomes out-of-order [newEnt, oldEnt]
+        oldEnt.getTags().add("chest");
+
+        // Unordered lookup (requireTrackingOrder=false) MUST NOT re-sort!
+        Collection<Entity> raw = idx.smallestTagBucket(Set.of("chest"), false);
+        assertNotNull(raw);
+        assertEquals(List.of(newEnt, oldEnt), new ArrayList<>(raw),
+                "Unordered lookup must skip TimSort and return raw insertion order");
+
+        // Ordered lookup (requireTrackingOrder=true) restores exact Vanilla onTrackingStart order [oldEnt, newEnt]
+        Collection<Entity> ordered = idx.smallestTagBucket(Set.of("chest"), true);
+        assertNotNull(ordered);
+        assertEquals(List.of(oldEnt, newEnt), new ArrayList<>(ordered),
+                "Ordered lookup must lazily sort into exact trackingOrder");
+
+        // Entity override traits
+        assertFalse(ServerLevelEntityIndex.overridesGetTeam(net.minecraft.world.entity.Marker.class));
+        assertTrue(ServerLevelEntityIndex.overridesGetTeam(net.minecraft.world.entity.TamableAnimal.class));
+        assertFalse(ServerLevelEntityIndex.overridesNonPlayerScoreboardName(net.minecraft.world.entity.Marker.class));
+        assertFalse(ServerLevelEntityIndex.overridesNonPlayerScoreboardName(net.minecraft.server.level.ServerPlayer.class));
+    }
 }

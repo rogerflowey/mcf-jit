@@ -363,8 +363,9 @@ public final class ScoreRuntimeOps {
     }
 
     /**
-     * Resolves an objective and its {@code tracked}/{@code readOnly} flags in ONE 256-slot cache
-     * lookup, populating metadata on miss. Returns the objective cache slot index or {@code -1} if absent.
+     * Resolves an objective and its {@code tracked}/{@code readOnly} flags in ONE 4-way probed
+     * cache lookup (with O(1) negative caching for missing objectives), populating metadata on miss.
+     * Returns the objective cache slot index or {@code -1} if absent.
      */
     static int resolveObjectiveSlot(
             ServerScoreboard sb,
@@ -372,10 +373,14 @@ public final class ScoreRuntimeOps {
             ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache,
             String objName
     ) {
-        int objIdx = cache.findObjectiveMetaSlot(objName);
+        int objIdx = cache.findObjectiveSlotOrAbsent(objName);
         if (objIdx >= 0) return objIdx;
+        if (objIdx == ScoreSlotTable.OBJ_ABSENT) return -1;
         Objective obj = sb.getObjective(objName);
-        if (obj == null) return -1;
+        if (obj == null) {
+            cache.putAbsentObjective(objName);
+            return -1;
+        }
         return cache.putObjective(objName, obj, csb.mcfjit$isTracked(obj), obj.getCriteria().isReadOnly());
     }
 
@@ -582,8 +587,8 @@ public final class ScoreRuntimeOps {
             case com.mcfjit.ir.model.ScoreHolder.Selected sel -> {
                 List<Entity> ents = SelectorRuntimeOps.selectEntitiesTyped(level, exec, x, y, z, sel.selector(), true);
                 if (ents.isEmpty()) yield List.of();
-                List<ScoreHolder> out = new ArrayList<>(ents.size());
-                out.addAll(ents);
+                @SuppressWarnings("unchecked")
+                List<ScoreHolder> out = (List<ScoreHolder>) (List<?>) ents;
                 yield out;
             }
             case com.mcfjit.ir.model.ScoreHolder.MacroHolder mh -> {
@@ -666,7 +671,13 @@ public final class ScoreRuntimeOps {
         if (sb instanceof CachedServerScoreboard csb) {
             ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache = caches.scoreCache();
             cache.ensureValid(sb, csb.mcfjit$getObjectiveGeneration());
-            int idx = cache.findSlot(holder, objective);
+            long absentEpoch = holder.length() != 36 ? csb.mcfjit$getNonUuidScoreInsertEpoch() : 0L;
+            int idx = absentEpoch != 0L
+                    ? cache.findSlotWithAbsent(holder, objective, absentEpoch)
+                    : cache.findSlot(holder, objective);
+            if (idx == ScoreSlotTable.SLOT_ABSENT) {
+                return 0;
+            }
             if (idx >= 0) {
                 Score s = cache.scoreAt(idx);
                 if (s instanceof TrackableScore ts && ts.mcfjit$isRemoved()) {
@@ -680,7 +691,12 @@ public final class ScoreRuntimeOps {
             Objective obj = cache.objectiveCacheAt(objIdx);
             ScoreHolder sh = caches.holderForName(holder);
             ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(sh, obj);
-            if (info == null) return 0;
+            if (info == null) {
+                if (absentEpoch != 0L) {
+                    cache.putAbsent(holder, objective, absentEpoch);
+                }
+                return 0;
+            }
             if (info instanceof Score score) {
                 cache.put(holder, objective, sh, obj, score,
                         cache.isObjectiveTrackedAt(objIdx), cache.isObjectiveReadOnlyAt(objIdx));
@@ -700,7 +716,13 @@ public final class ScoreRuntimeOps {
         if (sb instanceof CachedServerScoreboard csb) {
             ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache = caches.scoreCache();
             cache.ensureValid(sb, csb.mcfjit$getObjectiveGeneration());
-            int idx = cache.findSlot(holder, objective);
+            long absentEpoch = holder.length() != 36 ? csb.mcfjit$getNonUuidScoreInsertEpoch() : 0L;
+            int idx = absentEpoch != 0L
+                    ? cache.findSlotWithAbsent(holder, objective, absentEpoch)
+                    : cache.findSlot(holder, objective);
+            if (idx == ScoreSlotTable.SLOT_ABSENT) {
+                return false;
+            }
             if (idx >= 0) {
                 Score s = cache.scoreAt(idx);
                 if (s instanceof TrackableScore ts && ts.mcfjit$isRemoved()) {
@@ -714,7 +736,12 @@ public final class ScoreRuntimeOps {
             Objective obj = cache.objectiveCacheAt(objIdx);
             ScoreHolder sh = caches.holderForName(holder);
             ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(sh, obj);
-            if (info == null) return false;
+            if (info == null) {
+                if (absentEpoch != 0L) {
+                    cache.putAbsent(holder, objective, absentEpoch);
+                }
+                return false;
+            }
             if (info instanceof Score score) {
                 cache.put(holder, objective, sh, obj, score,
                         cache.isObjectiveTrackedAt(objIdx), cache.isObjectiveReadOnlyAt(objIdx));
@@ -732,7 +759,13 @@ public final class ScoreRuntimeOps {
         if (sb instanceof CachedServerScoreboard csb) {
             ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache = caches.scoreCache();
             cache.ensureValid(sb, csb.mcfjit$getObjectiveGeneration());
-            int idx = cache.findSlot(holder, objective);
+            long absentEpoch = holder.length() != 36 ? csb.mcfjit$getNonUuidScoreInsertEpoch() : 0L;
+            int idx = absentEpoch != 0L
+                    ? cache.findSlotWithAbsent(holder, objective, absentEpoch)
+                    : cache.findSlot(holder, objective);
+            if (idx == ScoreSlotTable.SLOT_ABSENT) {
+                return 0L;
+            }
             if (idx >= 0) {
                 Score s = cache.scoreAt(idx);
                 if (s instanceof TrackableScore ts && ts.mcfjit$isRemoved()) {
@@ -746,7 +779,12 @@ public final class ScoreRuntimeOps {
             Objective obj = cache.objectiveCacheAt(objIdx);
             ScoreHolder sh = caches.holderForName(holder);
             ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(sh, obj);
-            if (info == null) return 0L;
+            if (info == null) {
+                if (absentEpoch != 0L) {
+                    cache.putAbsent(holder, objective, absentEpoch);
+                }
+                return 0L;
+            }
             if (info instanceof Score score) {
                 cache.put(holder, objective, sh, obj, score,
                         cache.isObjectiveTrackedAt(objIdx), cache.isObjectiveReadOnlyAt(objIdx));
@@ -983,7 +1021,13 @@ public final class ScoreRuntimeOps {
             if (sb instanceof CachedServerScoreboard csb) {
                 ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> cache = caches.scoreCache();
                 cache.ensureValid(sb, csb.mcfjit$getObjectiveGeneration());
-                int idx = cache.findSlot(holder, objective);
+                long absentEpoch = holder.length() != 36 ? csb.mcfjit$getNonUuidScoreInsertEpoch() : 0L;
+                int idx = absentEpoch != 0L
+                        ? cache.findSlotWithAbsent(holder, objective, absentEpoch)
+                        : cache.findSlot(holder, objective);
+                if (idx == ScoreSlotTable.SLOT_ABSENT) {
+                    return SCORE_LOOKUP_ABSENT;
+                }
                 if (idx >= 0) {
                     Score s = cache.scoreAt(idx);
                     if (s instanceof TrackableScore ts && ts.mcfjit$isRemoved()) {
@@ -997,7 +1041,12 @@ public final class ScoreRuntimeOps {
                 Objective obj = cache.objectiveCacheAt(objIdx);
                 ScoreHolder sh = caches.holderForName(holder);
                 ReadOnlyScoreInfo info = sb.getPlayerScoreInfo(sh, obj);
-                if (info == null) return SCORE_LOOKUP_ABSENT;
+                if (info == null) {
+                    if (absentEpoch != 0L) {
+                        cache.putAbsent(holder, objective, absentEpoch);
+                    }
+                    return SCORE_LOOKUP_ABSENT;
+                }
                 if (info instanceof Score score) {
                     cache.put(holder, objective, sh, obj, score,
                             cache.isObjectiveTrackedAt(objIdx), cache.isObjectiveReadOnlyAt(objIdx));
@@ -1145,10 +1194,28 @@ public final class ScoreRuntimeOps {
             Object paramNamesObj
     ) {
         if (level != null) drainIfActive(level.getScoreboard());
-        ScoreSlot dst = (ScoreSlot) dstSlotObj;
+        final ScoreSlot dst;
+        final SelectorRuntimeOps.CompiledSelector dstCompiledSel;
+        if (dstSlotObj instanceof SelectorRuntimeOps.LinkedScoreSlot linkedDst) {
+            dst = linkedDst.raw();
+            dstCompiledSel = linkedDst.compiled();
+        } else {
+            dst = (ScoreSlot) dstSlotObj;
+            dstCompiledSel = null;
+        }
         ScoreArithKind kind = SCORE_ARITH_VALUES[opOrdinal];
-        Expr rhs = (Expr) rhsExprObj;
-        ScoreSlot rhsScoreSlot = (rhs instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sr) ? sr.slot() : null;
+        final Expr rhs;
+        final ScoreSlot rhsScoreSlot;
+        final SelectorRuntimeOps.CompiledSelector rhsCompiledSel;
+        if (rhsExprObj instanceof SelectorRuntimeOps.LinkedScoreLoadExpr linkedRhs) {
+            rhs = linkedRhs.raw();
+            rhsScoreSlot = linkedRhs.slot().raw();
+            rhsCompiledSel = linkedRhs.slot().compiled();
+        } else {
+            rhs = (Expr) rhsExprObj;
+            rhsScoreSlot = (rhs instanceof Expr.Load ld && ld.loc() instanceof StateLoc.Score sr) ? sr.slot() : null;
+            rhsCompiledSel = null;
+        }
         List<String> paramNames = paramNamesObj instanceof List<?> l ? (List<String>) l : List.of();
         ServerScoreboard sb = level.getScoreboard();
         String dstObjName = resolveSlotObjective(dst, macroArgs, paramNames);
@@ -1184,7 +1251,13 @@ public final class ScoreRuntimeOps {
             objTracked = false;
             objReadOnly = obj.getCriteria().isReadOnly();
         }
-        List<ScoreHolder> dstHolders = resolveScoreHolders(dst.holder(), level, exec, x, y, z, macroArgs, paramNames);
+        List<ScoreHolder> dstHolders;
+        if (dstCompiledSel != null) {
+            List<Entity> ents = SelectorRuntimeOps.selectEntitiesCompiled(level, exec, x, y, z, dstCompiledSel, true);
+            dstHolders = ents.isEmpty() ? List.of() : (List<ScoreHolder>) (List<?>) ents;
+        } else {
+            dstHolders = resolveScoreHolders(dst.holder(), level, exec, x, y, z, macroArgs, paramNames);
+        }
         if (dstHolders.isEmpty()) {
             state.lastSuccess = false;
             state.lastResult = 0;
@@ -1235,8 +1308,14 @@ public final class ScoreRuntimeOps {
                 state.lastResult = 0;
                 return;
             }
-            List<ScoreHolder> srcHolders = resolveScoreHolders(
-                    rhsScoreSlot.holder(), level, exec, x, y, z, macroArgs, paramNames);
+            List<ScoreHolder> srcHolders;
+            if (rhsCompiledSel != null) {
+                List<Entity> ents = SelectorRuntimeOps.selectEntitiesCompiled(level, exec, x, y, z, rhsCompiledSel, true);
+                srcHolders = ents.isEmpty() ? List.of() : (List<ScoreHolder>) (List<?>) ents;
+            } else {
+                srcHolders = resolveScoreHolders(
+                        rhsScoreSlot.holder(), level, exec, x, y, z, macroArgs, paramNames);
+            }
             if (srcHolders.isEmpty()) {
                 state.lastSuccess = false;
                 state.lastResult = 0;

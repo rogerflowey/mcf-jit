@@ -112,6 +112,8 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
         ScoreRuntimeOps.drainIfActive((Scoreboard) (Object) this);
         this.mcfjit$objectiveGeneration++;
         this.mcfjit$bumpNewHolderEpoch();
+        this.mcfjit$bumpNonUuidScoreInsertEpoch();
+        this.mcfjit$bumpTeamGeneration();
         ServerJitManager.invalidateScoreboardAssumptions(this.server, null);
     }
     //? } else if >=1.21.5 {
@@ -126,6 +128,8 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
     //    ScoreRuntimeOps.drainIfActive((Scoreboard) (Object) this);
     //    this.mcfjit$objectiveGeneration++;
     //    this.mcfjit$bumpNewHolderEpoch();
+    //    this.mcfjit$bumpNonUuidScoreInsertEpoch();
+    //    this.mcfjit$bumpTeamGeneration();
     //    ServerJitManager.invalidateScoreboardAssumptions(this.server, null);
     //}
     //? } else {
@@ -141,6 +145,8 @@ public abstract class MixinServerScoreboard implements CachedServerScoreboard {
     //    ScoreRuntimeOps.drainIfActive((Scoreboard) (Object) this);
     //    this.mcfjit$objectiveGeneration++;
     //    this.mcfjit$bumpNewHolderEpoch();
+    //    this.mcfjit$bumpNonUuidScoreInsertEpoch();
+    //    this.mcfjit$bumpTeamGeneration();
     //    ServerJitManager.invalidateScoreboardAssumptions(this.server, null);
     //}
     //? }
