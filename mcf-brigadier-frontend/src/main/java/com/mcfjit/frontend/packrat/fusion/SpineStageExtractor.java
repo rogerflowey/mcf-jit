@@ -359,7 +359,7 @@ public final class SpineStageExtractor {
                 currentStage.setRootNodeIfAbsent((CommandNode<S>) ba.nodeRule().parentNode());
                 currentStage.addNode(new ParsedCommandNode<>(argNode, new StringRange(s, e)));
 
-                if (!bindArgumentNode(argNode, ba.argValueNode(), s, e)) {
+                if (!bindArgumentNode(argNode, ba.argValueNode(), s, e, ba.nextNode() != null)) {
                     failed = true;
                     return;
                 }
@@ -417,12 +417,12 @@ public final class SpineStageExtractor {
                 if (isTerminal && stageIsFresh && first) {
                     // Entire leaf stage is template-invariant -> materialize a pre-parsed leaf CommandContext
                     // so even non-hot/modded leaf commands inside a structural `execute` can run as VANILLA_ACTION!
-                    ContextChain<S> mat = cur.materialize(sampleSource, sampleText.substring(curOffset));
+                    ContextChain<S> mat = cur.materialize(sampleSource, sampleText.substring(curOffset), unpacker);
                     CommandContext<S> leafCtx = mat != null ? mat.getTopContext() : null;
                     stages.add(currentStage.build(sampleText, leafCtx));
                     currentStage = new StageAcc<>();
                 } else if (isTerminal && !first) {
-                    ContextChain<S> mat = cur.materialize(sampleSource, sampleText.substring(curOffset));
+                    ContextChain<S> mat = cur.materialize(sampleSource, sampleText.substring(curOffset), unpacker);
                     CommandContext<S> leafCtx = mat != null ? mat.getTopContext() : null;
                     stages.add(currentStage.build(sampleText, leafCtx));
                     currentStage = new StageAcc<>();
@@ -440,7 +440,8 @@ public final class SpineStageExtractor {
                 ArgumentCommandNode<S, ?> argNode,
                 SpineNode argValueNode,
                 int argStart,
-                int argEnd
+                int argEnd,
+                boolean hasNextNode
         ) {
             String argName = argNode.getName();
 
@@ -466,20 +467,20 @@ public final class SpineStageExtractor {
                 }
                 // If it's a compound/NBT wrapped action that didn't decompose cleanly, fall back to whole-hole NBT
                 if (spanKind == ArgSpanKind.COMPOUND_OR_NBT) {
-                    return bindWholeNbtHole(argName, rawType, wa, argStart, argEnd);
+                    return bindWholeNbtHole(argName, rawType, wa, argStart, argEnd, hasNextNode);
                 }
                 // For entity selector / score holder wrapped nodes (e.g. `@e[tag=$(t)]`), pass validated text hole
                 if (spanKind == ArgSpanKind.ENTITY_SELECTOR) {
-                    return bindTextTargetHole(argName, argNode, wa, argStart, argEnd);
+                    return bindTextTargetHole(argName, argNode, wa, argStart, argEnd, hasNextNode);
                 }
                 // Universal type-erased fallback: ANY anchored WrappedActionNode (mc:identifier,
                 // mc:int_range, mc:column_pos, mc:vec2, mc:swizzle, or custom Packrat rule)!
-                return bindParsedValueHole(argName, wa, argStart, argEnd);
+                return bindParsedValueHole(argName, wa, argStart, argEnd, hasNextNode);
             }
 
             // 3. Atomic HoleLeaf argument
             if (argValueNode instanceof HoleLeaf hl) {
-                return bindHoleLeafArg(argName, rawType, unwrapped, spanKind, hl, argStart, argEnd);
+                return bindHoleLeafArg(argName, rawType, unwrapped, spanKind, hl, argStart, argEnd, hasNextNode);
             }
 
             return false;
@@ -492,14 +493,18 @@ public final class SpineStageExtractor {
                 ArgSpanKind spanKind,
                 HoleLeaf hl,
                 int argStart,
-                int argEnd
+                int argEnd,
+                boolean hasNextNode
         ) {
             if (hl.startAnchor() == null || hl.endAnchor() == null || hl.maxLookaheadAnchor() == null) {
                 return false;
             }
             addEmptyVarsGuard(hl.mustBeEmptyVars());
 
-            int exactVar = findExactVarSlot(hl.startAnchor(), hl.endAnchor());
+            int exactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
+            if (exactVar >= 0 && !isValidTopLevelArgDelimiterAfterVar(exactVar, hasNextNode)) {
+                exactVar = -1;
+            }
             String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
             StringRange sampleRange = new StringRange(argStart, argEnd);
 
@@ -573,12 +578,11 @@ public final class SpineStageExtractor {
             }
 
             if (spanKind == ArgSpanKind.COMPOUND_OR_NBT) {
-                return bindWholeNbtHole(argName, rawType, hl, argStart, argEnd);
+                return bindWholeNbtHole(argName, rawType, hl, argStart, argEnd, hasNextNode);
             }
             boolean isScoreHolder = unpacker.isScoreHolderArgumentType(rawType);
             if (spanKind == ArgSpanKind.ENTITY_SELECTOR || isScoreHolder) {
-                int safeExactVar = findSafeExactVarSlot(hl.startAnchor(), hl.endAnchor());
-                boolean spaceOrEofAfter = safeExactVar >= 0 && isSpaceOrEofDelimitedAfterVar(safeExactVar);
+                boolean spaceOrEofAfter = exactVar >= 0;
                 String sampleSlice = (argStart >= 0 && argEnd <= sampleLen && argEnd >= argStart)
                         ? sampleText.substring(argStart, argEnd) : "";
                 SpineHoleSpec.HoleKind hk = isScoreHolder
@@ -604,10 +608,12 @@ public final class SpineStageExtractor {
             }
 
             // Universal type-erased fallback: ANY Vanilla or modded ArgumentType!
-            return bindParsedValueHole(argName, hl, argStart, argEnd);
+            return bindParsedValueHole(argName, hl, argStart, argEnd, hasNextNode);
         }
 
-        private boolean bindParsedValueHole(String argName, SpineNode valueNode, int argStart, int argEnd) {
+        private boolean bindParsedValueHole(
+                String argName, SpineNode valueNode, int argStart, int argEnd, boolean hasNextNode
+        ) {
             PosAnchor start = startAnchorOf(valueNode);
             PosAnchor end = endAnchorOf(valueNode);
             if (start == null || end == null) {
@@ -624,7 +630,10 @@ public final class SpineStageExtractor {
                 return false;
             }
 
-            int exactVar = findExactVarSlot(start, end);
+            int exactVar = findSafeExactVarSlot(start, end);
+            if (exactVar >= 0 && !isValidTopLevelArgDelimiterAfterVar(exactVar, hasNextNode)) {
+                exactVar = -1;
+            }
             String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
 
             SpineHoleSpec hole = addHole(
@@ -647,7 +656,8 @@ public final class SpineStageExtractor {
         }
 
         private boolean bindWholeNbtHole(
-                String argName, ArgumentType<?> rawType, SpineNode nbtNode, int argStart, int argEnd
+                String argName, ArgumentType<?> rawType, SpineNode nbtNode,
+                int argStart, int argEnd, boolean hasNextNode
         ) {
             PosAnchor start = startAnchorOf(nbtNode);
             PosAnchor end = endAnchorOf(nbtNode);
@@ -662,7 +672,10 @@ public final class SpineStageExtractor {
                 addEmptyVarsGuard(wa.mustBeEmptyVars());
             }
             boolean compoundOnly = unpacker.isCompoundTagOnlyType(rawType);
-            int exactVar = findExactVarSlot(start, end);
+            int exactVar = findSafeExactVarSlot(start, end);
+            if (exactVar >= 0 && !isValidTopLevelArgDelimiterAfterVar(exactVar, hasNextNode)) {
+                exactVar = -1;
+            }
             String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
             SpineHoleSpec hole = addHole(
                     compoundOnly ? SpineHoleSpec.HoleKind.NBT_COMPOUND : SpineHoleSpec.HoleKind.NBT_VALUE,
@@ -685,13 +698,17 @@ public final class SpineStageExtractor {
                 ArgumentCommandNode<S, ?> argNode,
                 WrappedActionNode wa,
                 int argStart,
-                int argEnd
+                int argEnd,
+                boolean hasNextNode
         ) {
             if (wa.startAnchor() == null || wa.endAnchor() == null) {
                 return false;
             }
             addEmptyVarsGuard(wa.mustBeEmptyVars());
-            int exactVar = findExactVarSlot(wa.startAnchor(), wa.endAnchor());
+            int exactVar = findSafeExactVarSlot(wa.startAnchor(), wa.endAnchor());
+            if (exactVar >= 0 && !isValidTopLevelArgDelimiterAfterVar(exactVar, hasNextNode)) {
+                exactVar = -1;
+            }
             String exactVarName = exactVar >= 0 ? templateVars.get(exactVar) : null;
             SpineHoleSpec hole = addHole(
                     SpineHoleSpec.HoleKind.ENTITY_TARGET_TEXT, wa, exactVar, exactVarName, '\0',
@@ -959,7 +976,7 @@ public final class SpineStageExtractor {
                 boolean requireInt
         ) {
             if (axisNode instanceof FrozenConst fc && fc.value() instanceof CoordsPackratGrammar.SingleCoord sc) {
-                if (requireInt && !sc.isIntegerCoord()) {
+                if (requireInt && !sc.relative() && !sc.local() && !sc.isIntegerCoord()) {
                     return null;
                 }
                 return sc.toCoordComponent(centerThisAxis);
@@ -1007,6 +1024,9 @@ public final class SpineStageExtractor {
                     }
                 }
 
+                // Vanilla WorldCoordinate.parseInt only requires integers on absolute axes (not ~ or ^)
+                boolean requireIntAxis = requireInt && !observedRel && !observedLocal;
+
                 SpineHoleSpec hole = addHole(
                         SpineHoleSpec.HoleKind.COORD_AXIS,
                         hl,
@@ -1016,8 +1036,8 @@ public final class SpineStageExtractor {
                         0L, 0L, -Double.MAX_VALUE, Double.MAX_VALUE,
                         observedRel,
                         observedLocal,
-                        centerThisAxis,
-                        requireInt,
+                        centerThisAxis && !observedRel && !observedLocal,
+                        requireIntAxis,
                         hl.startAnchor(),
                         hl.endAnchor()
                 );
@@ -2069,6 +2089,20 @@ public final class SpineStageExtractor {
                 return false;
             }
             String nextSeg = templateSegments.get(v + 1);
+            if (nextSeg.isEmpty()) {
+                return v == templateVars.size() - 1;
+            }
+            return nextSeg.charAt(0) == ' ';
+        }
+
+        private boolean isValidTopLevelArgDelimiterAfterVar(int v, boolean hasNextNode) {
+            if (v < 0 || v >= templateVars.size()) {
+                return false;
+            }
+            String nextSeg = templateSegments.get(v + 1);
+            if (hasNextNode) {
+                return !nextSeg.isEmpty() && nextSeg.charAt(0) == ' ';
+            }
             if (nextSeg.isEmpty()) {
                 return v == templateVars.size() - 1;
             }

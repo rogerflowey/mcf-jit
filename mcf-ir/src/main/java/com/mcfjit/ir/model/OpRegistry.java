@@ -54,6 +54,10 @@ public final class OpRegistry {
         return null;
     }
 
+    private static final EffectSummary DIM_READ_EFFECT = new EffectSummary(
+            StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+            false, false, false, false);
+
     // ---- 1. Explicit Synchronization Fence (Replaces EntityFieldBatchWrite!) ----
 
     /**
@@ -70,6 +74,7 @@ public final class OpRegistry {
             .countsQuota(false).producesResult(false)
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
+                if (ref == null) return EffectSummary.OPAQUE_BARRIER;
                 return EffectAnalyzer.entityRefResolutionEffect(ref);
             })
             .build());
@@ -96,7 +101,8 @@ public final class OpRegistry {
             .queryCost(20)
             .effectFn((args, pack) -> {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
-                return ref == null ? EffectSummary.OPAQUE_BARRIER : EffectAnalyzer.entityRefResolutionEffect(ref);
+                return ref == null ? EffectSummary.OPAQUE_BARRIER
+                        : EffectAnalyzer.entityRefResolutionEffect(ref).merge(DIM_READ_EFFECT);
             })
             .build());
 
@@ -168,7 +174,7 @@ public final class OpRegistry {
                         EntityFieldId.ALL_ROT_MASK,
                         ref == null || EffectAnalyzer.isNonSelf(ref));
                 return EffectAnalyzer.entityRefResolutionEffect(ref)
-                        .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                        .merge(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
                                 false, false, false, false));
             })
             .build());
@@ -214,7 +220,7 @@ public final class OpRegistry {
                         ? EntityEffect.readSelector(tMask, java.util.Set.of(), true, fMask, nonSelf)
                         : EntityEffect.readFields(tMask, fMask, nonSelf);
                 return EffectAnalyzer.entityRefResolutionEffect(ref)
-                        .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                        .merge(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
                                 false, false, false, false));
             })
             .build());
@@ -230,7 +236,8 @@ public final class OpRegistry {
             .countsQuota(true).producesResult(true)
             .effectFn((args, pack) -> {
                 ScoreSlot slot = constArg(args, 0, ScoreSlot.class);
-                return slot != null ? new StateLoc.Score(slot).readEffect(pack) : EffectSummary.OPAQUE_BARRIER;
+                return slot != null ? new StateLoc.Score(slot).readEffect(pack).merge(DIM_READ_EFFECT)
+                        : EffectSummary.OPAQUE_BARRIER;
             })
             .build());
 
@@ -243,7 +250,8 @@ public final class OpRegistry {
             .countsQuota(true).producesResult(true)
             .effectFn((args, pack) -> {
                 ScoreSlot slot = constArg(args, 0, ScoreSlot.class);
-                return slot != null ? new StateLoc.Score(slot).writeEffect(pack) : EffectSummary.OPAQUE_BARRIER;
+                return slot != null ? new StateLoc.Score(slot).writeEffect(pack).merge(DIM_READ_EFFECT)
+                        : EffectSummary.OPAQUE_BARRIER;
             })
             .build());
 
@@ -256,7 +264,8 @@ public final class OpRegistry {
             .countsQuota(true).producesResult(true)
             .effectFn((args, pack) -> {
                 ScoreSlot slot = constArg(args, 0, ScoreSlot.class);
-                return slot != null ? new StateLoc.Score(slot).writeEffect(pack) : EffectSummary.OPAQUE_BARRIER;
+                return slot != null ? new StateLoc.Score(slot).writeEffect(pack).merge(DIM_READ_EFFECT)
+                        : EffectSummary.OPAQUE_BARRIER;
             })
             .build());
 
@@ -271,7 +280,7 @@ public final class OpRegistry {
                 ScoreSlot slot = constArg(args, 0, ScoreSlot.class);
                 if (slot == null) return EffectSummary.OPAQUE_BARRIER;
                 StateLoc loc = new StateLoc.Score(slot);
-                return loc.readEffect(pack).merge(loc.writeEffect(pack));
+                return loc.readEffect(pack).merge(loc.writeEffect(pack)).merge(DIM_READ_EFFECT);
             })
             .build());
 
@@ -286,7 +295,7 @@ public final class OpRegistry {
                 ScoreSlot slot = constArg(args, 0, ScoreSlot.class);
                 if (slot == null) return EffectSummary.OPAQUE_BARRIER;
                 StateLoc loc = new StateLoc.Score(slot);
-                return loc.readEffect(pack).merge(loc.writeEffect(pack));
+                return loc.readEffect(pack).merge(loc.writeEffect(pack)).merge(DIM_READ_EFFECT);
             })
             .build());
 
@@ -303,7 +312,8 @@ public final class OpRegistry {
                 if (a == null || b == null) return EffectSummary.OPAQUE_BARRIER;
                 StateLoc la = new StateLoc.Score(a);
                 StateLoc lb = new StateLoc.Score(b);
-                return la.readEffect(pack).merge(la.writeEffect(pack)).merge(lb.readEffect(pack)).merge(lb.writeEffect(pack));
+                return la.readEffect(pack).merge(la.writeEffect(pack))
+                        .merge(lb.readEffect(pack)).merge(lb.writeEffect(pack)).merge(DIM_READ_EFFECT);
             })
             .build());
 
@@ -332,7 +342,7 @@ public final class OpRegistry {
                         eff = eff.merge(sr.writeEffect(pack));
                     }
                 }
-                return eff;
+                return eff.merge(DIM_READ_EFFECT);
             })
             .build());
 
@@ -359,7 +369,8 @@ public final class OpRegistry {
                 } else {
                     ste = (kind == StorageOpKind.GET) ? StorageEffect.read(ns, path) : StorageEffect.write(ns, path);
                 }
-                EffectSummary acc = new EffectSummary(0, 0, ScoreEffect.NONE, ste, EntityEffect.NONE, false, false, false, false);
+                EffectSummary acc = new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, ste, EntityEffect.NONE,
+                        false, false, false, false);
                 if (val != null) acc = acc.merge(EffectAnalyzer.analyzeNbtExpr(val));
                 return acc;
             })
@@ -426,7 +437,7 @@ public final class OpRegistry {
                         -1L,
                         EffectAnalyzer.isNonSelf(ref));
                 return EffectAnalyzer.entityRefResolutionEffect(ref)
-                        .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                        .merge(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
                                 false, false, false, false));
             })
             .build());
@@ -943,7 +954,7 @@ public final class OpRegistry {
                 StorageEffect ste = (ns != null)
                         ? StorageEffect.read(ns, path != null ? path : CompiledPath.ROOT)
                         : StorageEffect.READ_ALL;
-                return new EffectSummary(0, 0, ScoreEffect.NONE, ste, EntityEffect.NONE,
+                return new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, ste, EntityEffect.NONE,
                         false, false, false, false);
             })
             .build());
@@ -958,7 +969,7 @@ public final class OpRegistry {
                 EntityRef ref = constArg(args, 0, EntityRef.class);
                 CompiledPath path = constArg(args, 1, CompiledPath.class);
                 if (ref != null && path != null) {
-                    return new StateLoc.EntityPath(ref, path).readEffect();
+                    return new StateLoc.EntityPath(ref, path).readEffect().merge(DIM_READ_EFFECT);
                 }
                 long tMask = ref != null ? EffectAnalyzer.entityRefTypeMask(ref) : -1L;
                 boolean nonSelf = ref == null || EffectAnalyzer.isNonSelf(ref);
@@ -968,7 +979,7 @@ public final class OpRegistry {
                         : EntityEffect.readFields(tMask, -1L, nonSelf);
                 int fallbackCtx = ref == null
                         ? (StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK)
-                        : 0;
+                        : StateLoc.CTX_DIM_MASK;
                 return EffectAnalyzer.entityRefResolutionEffect(ref)
                         .merge(new EffectSummary(fallbackCtx, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
                                 false, false, false, false));
@@ -1052,7 +1063,7 @@ public final class OpRegistry {
                             EntityFieldId.ALL_POS_MASK, true));
                 }
                 EffectSummary acc = EffectAnalyzer.entityRefResolutionEffect(ref)
-                        .merge(new EffectSummary(StateLoc.CTX_ANCHOR_MASK, 0,
+                        .merge(new EffectSummary(StateLoc.CTX_DIM_MASK | StateLoc.CTX_ANCHOR_MASK, 0,
                                 ScoreEffect.NONE, StorageEffect.NONE, ee, false, false, false, false));
                 if (faceRef != null) {
                     acc = acc.merge(EffectAnalyzer.entityRefResolutionEffect(faceRef));
@@ -1081,7 +1092,7 @@ public final class OpRegistry {
                             java.util.Set.of(), java.util.Set.of(), false, true);
                 }
                 return EffectAnalyzer.scoreHolderResolutionEffect(holder)
-                        .merge(new EffectSummary(0, 0, se, StorageEffect.NONE, EntityEffect.NONE,
+                        .merge(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, se, StorageEffect.NONE, EntityEffect.NONE,
                                 false, false, false, false));
             })
             .build());
@@ -1103,7 +1114,7 @@ public final class OpRegistry {
                         ? EntityEffect.readSelector(tMask, java.util.Set.of(), true, -1L, nonSelf)
                         : EntityEffect.readFields(tMask, -1L, nonSelf);
                 return EffectAnalyzer.entityRefResolutionEffect(ref)
-                        .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                        .merge(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
                                 false, false, false, false));
             })
             .build());
@@ -1126,7 +1137,7 @@ public final class OpRegistry {
                         ? EntityEffect.writeFieldsAndAllTags(tMask, -1L, nonSelf)
                         : EntityEffect.writeFields(tMask, -1L, nonSelf);
                 EffectSummary acc = EffectAnalyzer.entityRefResolutionEffect(ref)
-                        .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                        .merge(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
                                 false, false, false, false));
                 if (val != null) acc = acc.merge(EffectAnalyzer.analyzeNbtExpr(val));
                 return acc;
@@ -1150,7 +1161,7 @@ public final class OpRegistry {
                         ? EntityEffect.writeFieldsAndAllTags(tMask, -1L, nonSelf)
                         : EntityEffect.writeFields(tMask, -1L, nonSelf);
                 return EffectAnalyzer.entityRefResolutionEffect(ref)
-                        .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                        .merge(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
                                 false, false, false, false));
             })
             .build());
@@ -1389,7 +1400,7 @@ public final class OpRegistry {
             .returnType(ValueType.BOOL)
             .argKinds(ArgKind.CONST_OBJ)
             .needsLevel(true).needsExecutor(true).countsQuota(false).queryCost(2)
-            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
                     EntityEffect.readFields(-1L, 0L, false), false, false, false, false))
             .build());
 
@@ -1767,7 +1778,7 @@ public final class OpRegistry {
         } else {
             se = ScoreEffect.READ_ALL;
         }
-        EffectSummary base = new EffectSummary(0, 0, se, StorageEffect.NONE, EntityEffect.NONE,
+        EffectSummary base = new EffectSummary(StateLoc.CTX_DIM_MASK, 0, se, StorageEffect.NONE, EntityEffect.NONE,
                 false, false, false, false);
         return base.merge(EffectAnalyzer.scoreHolderResolutionEffect(holder));
     }
@@ -1791,8 +1802,8 @@ public final class OpRegistry {
             .build());
 
     private static final EffectSummary SCORE_READ_ALL_EFFECT = new EffectSummary(
-            0, 0, ScoreEffect.READ_ALL, StorageEffect.NONE, EntityEffect.NONE,
-            false, false, false, false);
+            StateLoc.CTX_DIM_MASK, 0, ScoreEffect.READ_ALL, StorageEffect.NONE, EntityEffect.NONE,
+            false, false, false, false, true, false, false);
 
     private static final EffectSummary SCORE_READ_CTX_EFFECT = new EffectSummary(
             StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK, 0,
@@ -1829,7 +1840,7 @@ public final class OpRegistry {
             .returnType(ValueType.OBJECT)
             .argKinds(ArgKind.OBJECT)
             .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).producesResult(false).queryCost(25)
-            .effectFn((args, pack) -> dynamicScoreHolderReadEffect(args, 0))
+            .effectFn((args, pack) -> dynamicScoreHolderReadEffect(args, 0).merge(DIM_READ_EFFECT))
             .build());
 
     /**
@@ -2025,7 +2036,7 @@ public final class OpRegistry {
                 EffectSummary res = ref != null
                         ? EffectAnalyzer.entityRefResolutionEffect(ref)
                         : EffectAnalyzer.MACRO_SELECTOR_READ_EFFECT;
-                return res.merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                return res.merge(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
                         false, false, false, false));
             })
             .build());
@@ -2075,7 +2086,7 @@ public final class OpRegistry {
             .effectFn((args, pack) -> {
                 ResourceId ns = constArg(args, 0, ResourceId.class);
                 StorageEffect ste = ns != null ? StorageEffect.read(ns, CompiledPath.ROOT) : StorageEffect.READ_ALL;
-                return new EffectSummary(0, 0, ScoreEffect.NONE, ste, EntityEffect.NONE,
+                return new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, ste, EntityEffect.NONE,
                         false, false, false, false);
             })
             .build());
@@ -2089,7 +2100,7 @@ public final class OpRegistry {
             .returnType(ValueType.OBJECT)
             .argKinds(ArgKind.ENTITY)
             .needsLevel(true).countsQuota(false).producesResult(false).queryCost(40)
-            .effect(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.READ_ALL,
+            .effect(new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.READ_ALL,
                     false, false, false, false))
             .build());
 

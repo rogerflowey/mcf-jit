@@ -5,6 +5,10 @@ import com.mcfjit.turbo.common.TurboServerContext;
 import net.minecraft.server.MinecraftServer;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.Collections;
+import java.util.Map;
+import java.util.WeakHashMap;
+
 /**
  * Facade over per-server {@link TurboConfigState} (ADR-7).
  * <p>
@@ -37,7 +41,16 @@ public final class TurboConfig {
     @Deprecated
     public static volatile boolean nbtFilterEnabled = true;
 
+    private static final Map<MinecraftServer, TurboServerContext> UNMIXED_SERVER_CONTEXTS =
+            Collections.synchronizedMap(new WeakHashMap<>());
+
     private TurboConfig() {
+    }
+
+    static TurboServerContext unmixedContextFor(MinecraftServer server) {
+        synchronized (UNMIXED_SERVER_CONTEXTS) {
+            return UNMIXED_SERVER_CONTEXTS.computeIfAbsent(server, k -> new TurboServerContext());
+        }
     }
 
     public static TurboConfigState activeState() {
@@ -46,7 +59,7 @@ public final class TurboConfig {
 
     /**
      * Resolves the {@link TurboConfigState} owned by {@code server}, falling back to
-     * {@link TurboServerContext#active()} ONLY when {@code server} is {@code null} or unmixed.
+     * {@link TurboServerContext#active()} ONLY when {@code server} is {@code null}.
      */
     public static TurboConfigState stateFor(@Nullable MinecraftServer server) {
         return TurboServerContext.configOf(TurboServerAccess.get(server));

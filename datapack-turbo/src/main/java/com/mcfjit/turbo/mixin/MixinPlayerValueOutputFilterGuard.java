@@ -30,7 +30,7 @@ import org.spongepowered.asm.mixin.injection.At;
 public abstract class MixinPlayerValueOutputFilterGuard {
 
     @Unique
-    private static Abilities.Packed dpturbo$emptyAbilities;
+    private static volatile Abilities.Packed dpturbo$emptyAbilities;
 
     @Unique
     private static Abilities.Packed dpturbo$getEmptyAbilities() {

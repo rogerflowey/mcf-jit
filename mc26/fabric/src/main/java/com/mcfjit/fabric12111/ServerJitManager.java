@@ -1032,8 +1032,8 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             return null;
         }
         try {
-            ConstPool linkedPool = linkTier4ConstPool(art.constPool());
-            if (isClosed() || this.activeGeneration != gen || this.tier4Generation.get() != t4Gen) {
+            ConstPool linkedPool = linkTier4ConstPool(gen, t4Gen, art.constPool());
+            if (linkedPool == null) {
                 return null;
             }
             @SuppressWarnings("unchecked")
@@ -1114,8 +1114,17 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         }
     }
 
-    private ConstPool linkTier4ConstPool(ConstPool pool) {
-        return pool.map(entry -> {
+    @Nullable
+    private ConstPool linkTier4ConstPool(ServerGeneration gen, long t4Gen, ConstPool pool) {
+        if (isClosed() || this.activeGeneration != gen || this.tier4Generation.get() != t4Gen) {
+            return null;
+        }
+        boolean[] aborted = new boolean[1];
+        ConstPool linkedPool = pool.map(entry -> {
+            if (aborted[0] || isClosed() || this.activeGeneration != gen || this.tier4Generation.get() != t4Gen) {
+                aborted[0] = true;
+                return entry;
+            }
             Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
             if (linked != entry) return linked;
             linked = ScoreRuntimeOps.linkConstPoolEntry(entry);
@@ -1128,6 +1137,10 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             if (linked != entry) return linked;
             return NbtRuntimeOps.linkConstPoolEntry(this.caches, entry);
         });
+        if (aborted[0] || isClosed() || this.activeGeneration != gen || this.tier4Generation.get() != t4Gen) {
+            return null;
+        }
+        return linkedPool;
     }
 
     static FusedMacroPrologueSpec adaptPhase1Emitter(FusedMacroGuardCompiler.Phase1Emitter p1) {
@@ -1206,10 +1219,10 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
                     new com.mcfjit.jit.codegen.McfBytecodeCompiler(ABI, com.mcfjit.jit.codegen.McfBytecodeCompiler.DEFAULT_SPLIT_BUDGET_BYTES);
             com.mcfjit.jit.codegen.McfBytecodeCompiler.CompiledArtifact art = compiler.compileFunction(
                     optFn, optPack, lowerer, effects, liveness, runtime);
-            if (isClosed() || this.activeGeneration != gen || this.tier4Generation.get() != t4Gen) {
+            ConstPool linkedPool = linkTier4ConstPool(gen, t4Gen, art.constPool());
+            if (linkedPool == null) {
                 return null;
             }
-            ConstPool linkedPool = linkTier4ConstPool(art.constPool());
             com.mcfjit.jit.codegen.HiddenClassLoader.LoadedClass loaded =
                     com.mcfjit.jit.codegen.HiddenClassLoader.defineHidden(
                             art.bytecode(), linkedPool, art.entryMethodName(), ABI.macroMethodType());
@@ -1608,22 +1621,35 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         if (parseSource == null) {
             return null;
         }
-        boolean hit = (permCss != null && permCss == state.cachedEffectivePermSource)
-                ? fnTier4.tryExecuteFusedWithPermKey(
-                        parseSource, state.cachedEffectivePermKey, boundArgs,
-                        state, level, executor, x, y, z, yaw, pitch, ctxFlags)
-                : fnTier4.tryExecuteFused(
-                        parseSource, boundArgs, state, level, executor, x, y, z, yaw, pitch, ctxFlags);
+        final int savedSpillDepth = state.spillDepth;
+        boolean hit;
+        try {
+            hit = (permCss != null && permCss == state.cachedEffectivePermSource)
+                    ? fnTier4.tryExecuteFusedWithPermKey(
+                            parseSource, state.cachedEffectivePermKey, boundArgs,
+                            state, level, executor, x, y, z, yaw, pitch, ctxFlags)
+                    : fnTier4.tryExecuteFused(
+                            parseSource, boundArgs, state, level, executor, x, y, z, yaw, pitch, ctxFlags);
+        } catch (VirtualMachineError vme) {
+            throw vme;
+        } catch (Throwable t) {
+            if (state.spillDepth > savedSpillDepth && state.spillDrainHook != null) {
+                state.spillDrainHook.drainPendingSpillsForState(state);
+            }
+            LOGGER.error("Tier-4 macro execution error in {}, isolating mid-exec failure", fnId, t);
+            return ExecOutcome.MID_EXEC_FAILED;
+        }
         if (hit) {
             packratTier4Hits.increment();
             return ExecOutcome.EXECUTED_OK;
         }
         return tryExecuteWholeFunctionTier4Slow(
-                fnTier4, parseSource, boundArgs, state, level, executor, x, y, z, yaw, pitch, ctxFlags);
+                fnId, fnTier4, parseSource, boundArgs, state, level, executor, x, y, z, yaw, pitch, ctxFlags);
     }
 
     @Nullable
     private ExecOutcome tryExecuteWholeFunctionTier4Slow(
+            ResourceId fnId,
             Tier4FusedMacroFunction<Object> fnTier4,
             Object parseSource,
             Object[] boundArgs,
@@ -1638,9 +1664,20 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             Tier4FusedMacroFunction.AtomicEvalResult<Object> res =
                     fnTier4.instantiateAndLearnFromRawArgs(parseSource, boundArgs);
             if (res.succeeded()) {
-                CommandDispatchRuntimeOps.executeLearnedTier4Chains(
-                        state, level, executor, x, y, z, yaw, pitch, ctxFlags, res.chains());
-                return ExecOutcome.EXECUTED_OK;
+                final int savedSpillDepth = state.spillDepth;
+                try {
+                    CommandDispatchRuntimeOps.executeLearnedTier4Chains(
+                            state, level, executor, x, y, z, yaw, pitch, ctxFlags, res.chains());
+                    return ExecOutcome.EXECUTED_OK;
+                } catch (VirtualMachineError vme) {
+                    throw vme;
+                } catch (Throwable t) {
+                    if (state.spillDepth > savedSpillDepth && state.spillDrainHook != null) {
+                        state.spillDrainHook.drainPendingSpillsForState(state);
+                    }
+                    LOGGER.error("Tier-4 warmup chain execution error in {}, isolating mid-exec failure", fnId, t);
+                    return ExecOutcome.MID_EXEC_FAILED;
+                }
             }
             return ExecOutcome.PRE_EXEC_FALLBACK;
         }
@@ -2314,6 +2351,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         boolean savedHasRet = state.hasReturned;
         boolean savedRetSucc = state.returnSuccess;
         int savedRetVal = state.returnValue;
+        final int savedSpillDepth = state.spillDepth;
         boolean matched = false;
         try {
             for (int i = 0; i < targets.size(); i++) {
@@ -2347,6 +2385,9 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             LOGGER.warn("JIT execute if function error on {}: {}", callee, t.toString());
             return matched;
         } finally {
+            if (state.spillDepth > savedSpillDepth && state.spillDrainHook != null) {
+                state.spillDrainHook.drainPendingSpillsForState(state);
+            }
             state.hasReturned = savedHasRet;
             state.returnSuccess = savedRetSucc;
             state.returnValue = savedRetVal;
@@ -2868,6 +2909,16 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
             if (af.state == state) return true;
         }
         return false;
+    }
+
+    void invalidateActiveCssCaches() {
+        ArrayDeque<ActiveFrame> stack = activeStack.get();
+        if (stack == null || stack.isEmpty()) return;
+        for (ActiveFrame af : stack) {
+            if (af.state != null) {
+                af.state.invalidateCssCache();
+            }
+        }
     }
 
     void releaseState(JitExecState state, @Nullable ExecutionContext<?> enclosingCtx) {

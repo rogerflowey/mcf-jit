@@ -40,7 +40,7 @@ public abstract class MixinServerPlayerFilterGuard {
 
     //? if >=1.21.6 {
     @Unique
-    private static ServerRecipeBook.Packed dpturbo$emptyRecipeBook;
+    private static volatile ServerRecipeBook.Packed dpturbo$emptyRecipeBook;
 
     @Unique
     private static ServerRecipeBook.Packed dpturbo$getEmptyRecipeBook() {

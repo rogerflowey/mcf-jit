@@ -88,6 +88,19 @@ public final class IsolatedSpanTrackedInput<S> extends CommandTrackedInput<S> {
         return crossedBoundary;
     }
 
+    /** Returns {@code true} iff the known static suffix reaches end-of-input. */
+    public boolean suffixEndsAtEof() {
+        return suffixEndsAtEof;
+    }
+
+    @Override
+    public void setCursor(int cursor) {
+        if (!suffixEndsAtEof && cursor > virtualLen) {
+            crossedBoundary = true;
+        }
+        super.setCursor(cursor);
+    }
+
     @Override
     public int rawLength() {
         return virtualLen;

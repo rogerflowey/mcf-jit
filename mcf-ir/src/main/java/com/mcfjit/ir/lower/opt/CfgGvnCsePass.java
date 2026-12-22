@@ -9,14 +9,13 @@ import com.mcfjit.ir.model.*;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 
 /**
  * Layer-2 Dominator-Tree Global Value Numbering &amp; Common Subexpression Elimination ({@code GVN/CSE}).
@@ -59,6 +58,26 @@ public final class CfgGvnCsePass {
         }
     }
 
+    private static final class BfsScratch {
+        final int[] visitEpoch;
+        final int[] bfsQueue;
+        int epoch;
+
+        BfsScratch(int blockCount) {
+            this.visitEpoch = new int[blockCount];
+            this.bfsQueue = new int[blockCount];
+        }
+
+        int nextEpoch() {
+            int e = ++epoch;
+            if (e == 0) {
+                Arrays.fill(visitEpoch, 0);
+                e = ++epoch;
+            }
+            return e;
+        }
+    }
+
     public static GvnResult run(
             LoweredFunction fn,
             IrPack pack,
@@ -97,12 +116,13 @@ public final class CfgGvnCsePass {
             blockEffs[b] = bAcc.build();
         }
 
-        // Single-def original locals -> their unique defining SsaValue (used for dominator-scoped alias propagation)
+        // Single-def original locals -> their unique defining instruction SsaValue (used for dominator-scoped alias propagation)
         Map<Integer, LocalSsaForm.SsaValue> singleDefLocalSsa = new HashMap<>();
-        for (LocalSsaForm.SsaValue sv : ssa.defSites().keySet()) {
-            if (sv.var() instanceof LocalSsaForm.SsaVar.LocalVar lv
+        for (var entry : ssa.defSites().entrySet()) {
+            if (entry.getValue() instanceof LocalSsaForm.DefSite.Inst
+                    && entry.getKey().var() instanceof LocalSsaForm.SsaVar.LocalVar lv
                     && localDefCounts.getOrDefault(lv.localId(), 0) == 1) {
-                singleDefLocalSsa.put(lv.localId(), sv);
+                singleDefLocalSsa.put(lv.localId(), entry.getKey());
             }
         }
 
@@ -125,6 +145,7 @@ public final class CfgGvnCsePass {
         // Scoped dominator-tree pre-order walk (iterative to prevent StackOverflow on huge CFGs)
         Map<Object, ExprOccurrence> activeTable = new HashMap<>();
         Map<LocalSsaForm.SsaValue, LocalSsaForm.SsaValue> ssaAlias = new HashMap<>();
+        BfsScratch bfsScratch = new BfsScratch(n);
         record WalkFrame(int blockId, List<Object> addedKeys, List<LocalSsaForm.SsaValue> addedAliases,
                          List<Integer> children, int childIdx) {}
         Deque<WalkFrame> stack = new ArrayDeque<>();
@@ -137,7 +158,7 @@ public final class CfgGvnCsePass {
                 processBlock(cur, fn, pack, cfg, dom, ssa, instEffs, blockEffs, localDefCounts,
                         singleDefLocalSsa, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
                         activeTable, addedKeys, ssaAlias, addedAliases,
-                        materializedLocals, insertions, eliminated);
+                        materializedLocals, insertions, eliminated, bfsScratch);
 
                 List<Integer> kids = dom.children(cur);
                 stack.push(new WalkFrame(cur, addedKeys, addedAliases, kids, 0));
@@ -215,7 +236,8 @@ public final class CfgGvnCsePass {
             List<LocalSsaForm.SsaValue> addedAliases,
             Map<MatSiteKey, StateLoc.Local> materializedLocals,
             Map<Long, List<PendingMaterialize>> insertions,
-            int[] eliminated
+            int[] eliminated,
+            BfsScratch bfsScratch
     ) {
         List<LoweredInst> insts = mutableBlocks.get(blockId);
         for (int j = 0; j < insts.size(); j++) {
@@ -229,7 +251,7 @@ public final class CfgGvnCsePass {
                 LoweredInst replaced = tryReplaceQueryIntrinsic(
                         ii, blockId, j, fn, pack, cfg, instEffs, blockEffs,
                         mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
-                        reads, activeTable, ssaAlias, materializedLocals, insertions, eliminated);
+                        reads, activeTable, ssaAlias, materializedLocals, insertions, eliminated, bfsScratch);
                 if (replaced != null) {
                     insts.set(j, replaced);
                     recordLocalCopyAlias(replaced, blockId, j, ssa, reads, singleDefLocalSsa, origMaxLocalId, ssaAlias, addedAliases);
@@ -255,7 +277,7 @@ public final class CfgGvnCsePass {
                     rewriteExprGvn(rootExpr, true, finalBoundLocalId, false, disallowEntityCountCse,
                             blockId, instIdx, inst.sourceLine(), intraEpoch,
                             fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
-                            reads, activeTable, addedKeys, ssaAlias, materializedLocals, insertions, eliminated));
+                            reads, activeTable, addedKeys, ssaAlias, materializedLocals, insertions, eliminated, bfsScratch));
             // Also apply any same-instruction materializations (in strict inner-before-outer topological order)
             List<PendingMaterialize> sameInstMats = insertions.get(siteKey(blockId, j));
             if (sameInstMats != null) {
@@ -276,7 +298,7 @@ public final class CfgGvnCsePass {
                     LoweredInst replaced = tryReplaceQueryIntrinsic(
                             rwii, blockId, j, fn, pack, cfg, instEffs, blockEffs,
                             mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
-                            reads, activeTable, ssaAlias, materializedLocals, insertions, eliminated);
+                            reads, activeTable, ssaAlias, materializedLocals, insertions, eliminated, bfsScratch);
                     if (replaced != null) {
                         rewritten = replaced;
                     }
@@ -389,7 +411,8 @@ public final class CfgGvnCsePass {
             Map<LocalSsaForm.SsaValue, LocalSsaForm.SsaValue> ssaAlias,
             Map<MatSiteKey, StateLoc.Local> materializedLocals,
             Map<Long, List<PendingMaterialize>> insertions,
-            int[] eliminated
+            int[] eliminated,
+            BfsScratch bfsScratch
     ) {
         Expr.Query synthetic = new Expr.Query(ii.desc(), ii.args());
         if (containsUnsafeDivMod(synthetic) || OpRegistry.containsImpureRng(synthetic)) {
@@ -409,7 +432,7 @@ public final class CfgGvnCsePass {
             return null;
         }
         if (readsNonSsa && hasConflictingPath(
-                prev.defBlock(), prev.defInstIdx(), blockId, instIdx, eff, cfg, instEffs, blockEffs)) {
+                prev.defBlock(), prev.defInstIdx(), blockId, instIdx, eff, cfg, instEffs, blockEffs, bfsScratch)) {
             return null;
         }
         StateLoc.Local reuseLocal = materializeOrGetLocal(
@@ -448,7 +471,8 @@ public final class CfgGvnCsePass {
             Map<LocalSsaForm.SsaValue, LocalSsaForm.SsaValue> ssaAlias,
             Map<MatSiteKey, StateLoc.Local> materializedLocals,
             Map<Long, List<PendingMaterialize>> insertions,
-            int[] eliminated
+            int[] eliminated,
+            BfsScratch bfsScratch
     ) {
         if (expr == null) return null;
 
@@ -471,7 +495,7 @@ public final class CfgGvnCsePass {
                             && readsNonSsa
                             && prev.defIntraEpoch() != intraEpoch[0];
                     if (prev != null && !sameInstEpochConflict && (!readsNonSsa || !hasConflictingPath(
-                            prev.defBlock(), prev.defInstIdx(), blockId, instIdx, eff, cfg, instEffs, blockEffs))) {
+                            prev.defBlock(), prev.defInstIdx(), blockId, instIdx, eff, cfg, instEffs, blockEffs, bfsScratch))) {
                         StateLoc.Local reuseLocal = materializeOrGetLocal(
                                 key, prev, blockId, instIdx, pack,
                                 mutableBlocks, localTypes, nextLocalId, materializedLocals, insertions, sourceLine);
@@ -484,7 +508,7 @@ public final class CfgGvnCsePass {
                     Expr mapped = mapChildrenGvn(expr, inConditionalRhs, disallowEntityCountCse,
                             blockId, instIdx, sourceLine, intraEpoch,
                             fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
-                            reads, activeTable, addedKeys, ssaAlias, materializedLocals, insertions, eliminated);
+                            reads, activeTable, addedKeys, ssaAlias, materializedLocals, insertions, eliminated, bfsScratch);
                     // NEVER record subexpressions from conditionally-evaluated short-circuit AND/OR RHS into activeTable,
                     // and NEVER record readsNonSsa expressions after an intra-instruction side effect (would hoist read above it)!
                     if (!inConditionalRhs && !blockedByIntraSideEffect && (!readsNonSsa || intraEpoch[0] == 0)) {
@@ -504,7 +528,7 @@ public final class CfgGvnCsePass {
         Expr mapped = mapChildrenGvn(expr, inConditionalRhs, disallowEntityCountCse,
                 blockId, instIdx, sourceLine, intraEpoch,
                 fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
-                reads, activeTable, addedKeys, ssaAlias, materializedLocals, insertions, eliminated);
+                reads, activeTable, addedKeys, ssaAlias, materializedLocals, insertions, eliminated, bfsScratch);
         if (hasOwnSideEffect(expr, pack)) {
             intraEpoch[0]++;
         }
@@ -534,24 +558,25 @@ public final class CfgGvnCsePass {
             Map<LocalSsaForm.SsaValue, LocalSsaForm.SsaValue> ssaAlias,
             Map<MatSiteKey, StateLoc.Local> materializedLocals,
             Map<Long, List<PendingMaterialize>> insertions,
-            int[] eliminated
+            int[] eliminated,
+            BfsScratch bfsScratch
     ) {
         if (expr instanceof Expr.Binary b && (b.op() == Expr.BinaryOp.AND || b.op() == Expr.BinaryOp.OR)) {
             Expr nl = rewriteExprGvn(b.lhs(), false, -1, inConditionalRhs, disallowEntityCountCse,
                     blockId, instIdx, sourceLine, intraEpoch,
                     fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
-                    reads, activeTable, addedKeys, ssaAlias, materializedLocals, insertions, eliminated);
+                    reads, activeTable, addedKeys, ssaAlias, materializedLocals, insertions, eliminated, bfsScratch);
             Expr nr = rewriteExprGvn(b.rhs(), false, -1, true, disallowEntityCountCse,
                     blockId, instIdx, sourceLine, intraEpoch,
                     fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
-                    reads, activeTable, addedKeys, ssaAlias, materializedLocals, insertions, eliminated);
+                    reads, activeTable, addedKeys, ssaAlias, materializedLocals, insertions, eliminated, bfsScratch);
             return (nl == b.lhs() && nr == b.rhs()) ? b : new Expr.Binary(b.op(), nl, nr, b.type());
         }
         return expr.mapChildren(child -> rewriteExprGvn(
                 child, false, -1, inConditionalRhs, disallowEntityCountCse,
                 blockId, instIdx, sourceLine, intraEpoch,
                 fn, pack, cfg, instEffs, blockEffs, mutableBlocks, localTypes, origMaxLocalId, nextLocalId,
-                reads, activeTable, addedKeys, ssaAlias, materializedLocals, insertions, eliminated));
+                reads, activeTable, addedKeys, ssaAlias, materializedLocals, insertions, eliminated, bfsScratch));
     }
 
     private static StateLoc.Local materializeOrGetLocal(
@@ -787,7 +812,8 @@ public final class CfgGvnCsePass {
             EffectSummary readEff,
             CfgGraph cfg,
             EffectSummary[][] instEffs,
-            EffectSummary[] blockEffs
+            EffectSummary[] blockEffs,
+            BfsScratch bfs
     ) {
         if (defBlock == useBlock) {
             for (int k = defInstIdx; k < useInstIdx; k++) {
@@ -806,20 +832,25 @@ public final class CfgGvnCsePass {
             if (useArr[k].conflictsWith(readEff)) return true;
         }
 
-        // Backward BFS from useBlock's reachable predecessors stopping at defBlock
-        Deque<Integer> queue = new ArrayDeque<>();
-        Set<Integer> visited = new HashSet<>();
+        // Zero-alloc backward BFS from useBlock's reachable predecessors stopping at defBlock
+        int ep = bfs.nextEpoch();
+        int[] vis = bfs.visitEpoch;
+        int[] q = bfs.bfsQueue;
+        int head = 0;
+        int tail = 0;
         for (int p : cfg.normalPredecessors(useBlock)) {
-            if (cfg.isReachable(p) && p != defBlock && visited.add(p)) {
-                queue.addLast(p);
+            if (cfg.isReachable(p) && p != defBlock && vis[p] != ep) {
+                vis[p] = ep;
+                q[tail++] = p;
             }
         }
-        while (!queue.isEmpty()) {
-            int m = queue.removeFirst();
+        while (head < tail) {
+            int m = q[head++];
             if (blockEffs[m].conflictsWith(readEff)) return true;
             for (int p : cfg.normalPredecessors(m)) {
-                if (cfg.isReachable(p) && p != defBlock && visited.add(p)) {
-                    queue.addLast(p);
+                if (cfg.isReachable(p) && p != defBlock && vis[p] != ep) {
+                    vis[p] = ep;
+                    q[tail++] = p;
                 }
             }
         }
@@ -962,9 +993,10 @@ public final class CfgGvnCsePass {
                 List<Object> parts = new ArrayList<>(q.args().size() + 3);
                 parts.add("Q");
                 parts.add(q.desc().name());
-                // Include Ctx SSA versions read by this query!
+                // Include Ctx SSA versions read by this query (plus ABI needsLevel/needsExecutor/needsPos defense-in-depth)!
                 int fineCtx = com.mcfjit.ir.analysis.ContextLivenessAnalysis.coarseToFineMask(
-                        q.desc().computeEffect(q.args(), pack).ctxReadMask());
+                        q.desc().computeEffect(q.args(), pack).ctxReadMask()
+                                | com.mcfjit.ir.analysis.ContextLivenessAnalysis.opDescImplicitCtxMask(q.desc(), q.args()));
                 if (fineCtx != 0) {
                     for (StateLoc.CtxSlot slot : LocalSsaForm.canonicalCtxSlots()) {
                         if ((fineCtx & com.mcfjit.ir.analysis.ContextLivenessAnalysis.slotBit(slot)) != 0) {

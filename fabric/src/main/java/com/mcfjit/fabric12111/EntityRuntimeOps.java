@@ -70,6 +70,10 @@ public final class EntityRuntimeOps {
 
     private EntityRuntimeOps() {}
 
+    public static void clearThreadLocals() {
+        TL_MUTABLE_POS.remove();
+    }
+
     // =========================================================================
     // 1. ENTITY POSITION / ROTATION / DIMENSION / EYE HEIGHT ACCESSORS
     // =========================================================================
@@ -427,7 +431,6 @@ public final class EntityRuntimeOps {
             case DISPLAY_START_INTERPOLATION -> {
                 if (!(target instanceof Display display)) yield false;
                 InvokerDisplay inv = (InvokerDisplay) display;
-                if (inv.mcfjit$getTransformationInterpolationDelay() == val) yield false;
                 inv.mcfjit$setTransformationInterpolationDelay(val);
                 yield true;
             }
@@ -694,12 +697,18 @@ public final class EntityRuntimeOps {
                 yield true;
             }
             case CUSTOM_MERGE -> {
+                boolean merged = false;
                 if (val instanceof NbtValue.NbtCompound cmp) {
-                    yield mergeEntityNbt(target, (CompoundTag) NbtRuntimeOps.irNbtToMcTag(cmp));
+                    merged = mergeEntityNbt(target, (CompoundTag) NbtRuntimeOps.irNbtToMcTag(cmp));
                 } else if (val instanceof CompoundTag mcCmp) {
-                    yield mergeEntityNbt(target, mcCmp);
+                    merged = mergeEntityNbt(target, mcCmp);
                 }
-                yield false;
+                if (merged) {
+                    ServerLevel effLvl = level != null ? level
+                            : (target.level() instanceof ServerLevel sl ? sl : null);
+                    ServerJitManager.invalidateActiveCssCaches(effLvl);
+                }
+                yield merged;
             }
             case TAGS -> {
                 Set<String> nextTags;
@@ -769,6 +778,7 @@ public final class EntityRuntimeOps {
                 level, new Vec3(tx, ty, tz), Vec3.ZERO, effYaw, effPitch, relatives, TeleportTransition.DO_NOTHING));
         //? } else {
         //boolean crossDim = target.level() != level;
+        //target.stopRiding();
         //if (!target.teleportTo(level, tx, ty, tz, Set.of(), yaw, pitch)) {
         //    return null;
         //}
@@ -828,7 +838,7 @@ public final class EntityRuntimeOps {
             float yaw = Mth.wrapDegrees(hasRot ? tyaw : target.getYRot());
             float pitch = Math.clamp(Mth.wrapDegrees(hasRot ? tpitch : target.getXRot()), -90.0f, 90.0f);
             Entity moved;
-            if (target instanceof ServerPlayer || target.level() != level || hasPassengersSafe(target)) {
+            if (target instanceof LivingEntity || target.level() != level || hasPassengersSafe(target)) {
                 moved = teleportEntityReturningMoved(target, level, tx, ty, tz, yaw, pitch, !hasRot);
                 if (moved == null) {
                     continue;
@@ -841,6 +851,7 @@ public final class EntityRuntimeOps {
                     target.setXRot(pitch);
                     target.setYHeadRot(yaw);
                 }
+                target.setOldPosAndRot();
                 moved = target;
             }
             applyPostTeleportState(moved);
@@ -876,7 +887,7 @@ public final class EntityRuntimeOps {
             Entity s = srcs.get(i);
             if (s == null || s.isRemoved()) continue;
             Entity moved;
-            if (s instanceof ServerPlayer || s.level() != dstLevel || hasPassengersSafe(s)) {
+            if (s instanceof LivingEntity || s.level() != dstLevel || hasPassengersSafe(s)) {
                 moved = teleportEntityReturningMoved(s, dstLevel, dx, dy, dz, yaw, pitch, false);
                 if (moved == null) continue;
             } else {
@@ -885,6 +896,7 @@ public final class EntityRuntimeOps {
                 s.setYRot(yaw);
                 s.setXRot(pitch);
                 s.setYHeadRot(yaw);
+                s.setOldPosAndRot();
                 moved = s;
             }
             applyPostTeleportState(moved);
@@ -928,7 +940,7 @@ public final class EntityRuntimeOps {
             Entity s = srcs.get(i);
             if (s == null || s.isRemoved()) continue;
             Entity moved;
-            if (s instanceof ServerPlayer || s.level() != level || hasPassengersSafe(s)) {
+            if (s instanceof LivingEntity || s.level() != level || hasPassengersSafe(s)) {
                 moved = teleportEntityReturningMoved(s, level, tx, ty, tz,
                         Mth.wrapDegrees(s.getYRot()),
                         Math.clamp(Mth.wrapDegrees(s.getXRot()), -90.0f, 90.0f),
@@ -939,6 +951,7 @@ public final class EntityRuntimeOps {
             } else {
                 s.stopRiding();
                 s.setPos(tx, ty, tz);
+                s.setOldPosAndRot();
                 moved = s;
             }
             // P1-36: Apply lookAt & post-teleport state to the NEW entity in `level` (never the discarded cross-dim entity!)
@@ -1071,34 +1084,31 @@ public final class EntityRuntimeOps {
             float xArg = pitchRel ? (pitch - target.getXRot()) : pitch;
             target.forceSetRotation(yArg, yawRel, xArg, pitchRel);
         } else {
-            float newYaw = yawRel ? (target.getYRot() + (yaw - target.getYRot())) : yaw;
-            float newPitch = Mth.clamp(pitchRel ? (target.getXRot() + (pitch - target.getXRot())) : pitch, -90.0f, 90.0f);
-            target.setYRot(newYaw);
-            target.setYHeadRot(newYaw);
+            float newPitch = Mth.clamp(pitch, -90.0f, 90.0f);
+            target.setYRot(yaw);
+            target.setYHeadRot(yaw);
             target.setXRot(newPitch);
             target.setOldRot();
         }
         //? } else if >=1.21.2 {
-        //float newYaw = yawRel ? (target.getYRot() + (yaw - target.getYRot())) : yaw;
-        //float newPitch = pitchRel ? (target.getXRot() + (pitch - target.getXRot())) : pitch;
+        //float newPitch = Mth.clamp(pitch, -90.0f, 90.0f);
         //if (target instanceof ServerPlayer) {
-        //    target.forceSetRotation(newYaw, newPitch);
+        //    target.forceSetRotation(yaw, newPitch);
         //} else {
-        //    target.setYRot(newYaw);
-        //    target.setYHeadRot(newYaw);
+        //    target.setYRot(yaw);
+        //    target.setYHeadRot(yaw);
         //    target.setXRot(newPitch);
         //    target.setOldRot();
         //}
         //? } else {
-        //float newYaw = yawRel ? (target.getYRot() + (yaw - target.getYRot())) : yaw;
-        //float newPitch = pitchRel ? (target.getXRot() + (pitch - target.getXRot())) : pitch;
+        //float newPitch = Mth.clamp(pitch, -90.0f, 90.0f);
         //if (target instanceof ServerPlayer) {
-        //    target.teleportTo(level, target.getX(), target.getY(), target.getZ(), Set.of(), newYaw, newPitch);
+        //    target.teleportTo(level, target.getX(), target.getY(), target.getZ(), Set.of(), yaw, newPitch);
         //} else {
-        //    target.setYRot(newYaw);
-        //    target.setYHeadRot(newYaw);
+        //    target.setYRot(yaw);
+        //    target.setYHeadRot(yaw);
         //    target.setXRot(newPitch);
-        //    target.yRotO = newYaw;
+        //    target.yRotO = yaw;
         //    target.xRotO = newPitch;
         //}
         //? }

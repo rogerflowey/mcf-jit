@@ -719,11 +719,12 @@ final class AuditP0P1IrRegressionTest {
         assertTrue(s2.hasNbtFilter());
         assertEquals(Set.of("boss"), s2.requiredTags());
 
-        // 5. Bonus parity check: PredicateLowerer can_see_sky: false includes POS_LOADED_IN_BOUNDS & honors AUTHORITATIVE_SNAPSHOT_KEY & saturates rounding!
+        // 5. Bonus parity check: PredicateLowerer can_see_sky: false matches Vanilla LocationPredicate (no POS_LOADED_IN_BOUNDS wrap)
+        //    & honors AUTHORITATIVE_SNAPSHOT_KEY & saturates rounding!
         var skyRes = PredicateLowerer.lowerInline(
                 "{\"condition\":\"minecraft:location_check\",\"predicate\":{\"can_see_sky\":false}}",
                 null, Map.of(), PredicateLowerer.ContextMode.COMMAND);
-        assertTrue(exprContainsQuery(skyRes.expr(), OpRegistry.POS_LOADED_IN_BOUNDS));
+        assertFalse(exprContainsQuery(skyRes.expr(), OpRegistry.POS_LOADED_IN_BOUNDS));
         assertTrue(exprContainsQuery(skyRes.expr(), OpRegistry.PRED_CAN_SEE_SKY));
 
         Map<String, ObjectiveKind> auth = Map.of(IrPack.AUTHORITATIVE_SNAPSHOT_KEY, ObjectiveKind.DUMMY);

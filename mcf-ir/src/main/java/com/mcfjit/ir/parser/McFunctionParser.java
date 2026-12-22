@@ -1569,7 +1569,7 @@ public final class McFunctionParser {
                     if (t.size() >= 5 && containsMacroVar(t.get(4))) yield List.of(makeFallback(raw, line, isMacroLine));
                     CompiledPath path = t.size() >= 5 ? CompiledPath.parse(t.get(4)) : CompiledPath.ROOT;
                     if (t.size() >= 6 && containsMacroVar(t.get(5))) yield List.of(makeFallback(raw, line, isMacroLine));
-                    double scale = t.size() >= 6 ? Double.parseDouble(t.get(5)) : 1.0;
+                    double scale = t.size() >= 6 ? Double.parseDouble(t.get(5)) : Double.NaN;
                     yield List.of(storageOp(ns, path, StorageOpKind.GET, NbtValueExpr.NONE, scale, line));
                 }
                 case "remove" -> {
@@ -2889,38 +2889,69 @@ public final class McFunctionParser {
                                 Expr.Const.ofInt(count), Expr.Const.ofString(raw)),
                         -1, line));
             }
-            if ((action.equals("replace") && t.get(5).equals("from") && t.size() >= 8)
-                    || (action.equals("modify") && t.size() == 6)) {
-                if (action.equals("replace") && t.get(6).equals("entity") && t.get(7).contains("scores=")) {
+            if (action.equals("modify") && t.size() >= 6) {
+                // Item modifiers may evaluate arbitrary loot conditions/functions (scores, storage, RNG, entities).
+                return annotatedCmd(raw, EffectSummary.OPAQUE_BARRIER, false, line);
+            }
+            if (action.equals("replace") && t.get(5).equals("from") && t.size() >= 8) {
+                String srcKind = t.get(6);
+                boolean hasModifier = (srcKind.equals("entity") && t.size() > 9)
+                        || (srcKind.equals("block") && t.size() > 11);
+                if (hasModifier) {
+                    return annotatedCmd(raw, EffectSummary.OPAQUE_BARRIER, false, line);
+                }
+                if (srcKind.equals("entity") && t.get(7).contains("scores=")) {
                     return List.of(makeFallback(raw, line, isMacroLine));
                 }
-                int ctx = EffectAnalyzer.entityRefCtxRead(ref) | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK;
+                EffectSummary dstRes = EffectAnalyzer.entityRefResolutionEffect(ref);
+                int ctx = dstRes.ctxReadMask() | StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK;
                 EffectSummary eff;
                 if (!nonPlayer && EffectAnalyzer.canBePlayer(ref)) {
-                    eff = EffectSummary.callbackCapable(ctx);
+                    eff = dstRes.merge(EffectSummary.callbackCapable(ctx));
                 } else {
-                    ScoreEffect se = EffectAnalyzer.entityRefScoreEffect(ref);
                     EntityEffect ee = EntityEffect.writeFields(
                             EffectAnalyzer.entityRefTypeMask(ref),
                             EntityFieldId.EQUIPMENT.bitMask(),
                             EffectAnalyzer.isNonSelf(ref));
-                    eff = new EffectSummary(ctx, 0, se, StorageEffect.NONE, ee, true, false, false, false);
+                    eff = dstRes.merge(new EffectSummary(ctx, 0, ScoreEffect.NONE, StorageEffect.NONE, ee,
+                            true, false, false, false));
+                }
+                if (srcKind.equals("entity")) {
+                    EntityRef srcRef = EntityRef.fromSelector(SelectorPlan.parse(t.get(7)));
+                    long srcTypeMask = EffectAnalyzer.entityRefTypeMask(srcRef);
+                    eff = eff.merge(EffectAnalyzer.entityRefResolutionEffect(srcRef))
+                            .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                                    EntityEffect.readFields(srcTypeMask, EntityFieldId.EQUIPMENT.bitMask(), true),
+                                    false, false, false, false));
                 }
                 return annotatedCmd(raw, eff, false, line);
             }
             return List.of(makeFallback(raw, line, isMacroLine));
         }
         if (targetKind.equals("block") && t.size() >= 8) {
-            boolean readsEntity = t.size() >= 9 && t.get(7).equals("from") && t.get(8).equals("entity");
-            if (readsEntity && t.size() >= 10 && t.get(9).contains("scores=")) {
+            if (action.equals("modify")) {
+                // Item modifiers may evaluate arbitrary loot conditions/functions (scores, storage, RNG, entities).
+                return annotatedCmd(raw, EffectSummary.OPAQUE_BARRIER, false, line);
+            }
+            boolean fromEntity = t.size() >= 10 && t.get(7).equals("from") && t.get(8).equals("entity");
+            boolean fromBlock = t.size() >= 12 && t.get(7).equals("from") && t.get(8).equals("block");
+            if ((fromEntity && t.size() > 11) || (fromBlock && t.size() > 13)) {
+                return annotatedCmd(raw, EffectSummary.OPAQUE_BARRIER, false, line);
+            }
+            if (fromEntity && t.get(9).contains("scores=")) {
                 return List.of(makeFallback(raw, line, isMacroLine));
             }
-            EntityEffect ee = readsEntity
-                    ? EntityEffect.readFields(-1L, EntityFieldId.EQUIPMENT.bitMask(), true)
-                    : EntityEffect.NONE;
             EffectSummary eff = new EffectSummary(
                     StateLoc.CTX_POS_MASK | StateLoc.CTX_DIM_MASK | StateLoc.CTX_EXECUTOR_MASK, 0,
-                    ScoreEffect.NONE, StorageEffect.NONE, ee, true, true, false, false);
+                    ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE, true, true, false, false);
+            if (fromEntity) {
+                EntityRef srcRef = EntityRef.fromSelector(SelectorPlan.parse(t.get(9)));
+                long srcTypeMask = EffectAnalyzer.entityRefTypeMask(srcRef);
+                eff = eff.merge(EffectAnalyzer.entityRefResolutionEffect(srcRef))
+                        .merge(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                                EntityEffect.readFields(srcTypeMask, EntityFieldId.EQUIPMENT.bitMask(), true),
+                                false, false, false, false));
+            }
             return annotatedCmd(raw, eff, false, line);
         }
         return List.of(makeFallback(raw, line, isMacroLine));

@@ -278,7 +278,7 @@ final class McPackratArgumentBindings {
                             Term.sequence(Term.named(coords.vec2Rule()), argDelimiter()),
                             scope -> {
                                 CoordsPackratGrammar.ParsedVec2 v = scope.getOrThrow(CoordsPackratGrammar.VEC2);
-                                if (!v.x().isIntegerCoord() || !v.z().isIntegerCoord()) {
+                                if (!v.isValidIntCoords()) {
                                     return null;
                                 }
                                 return unpacker.makeVec2Coordinates(
@@ -350,7 +350,7 @@ final class McPackratArgumentBindings {
                             scope -> {
                                 ScalarPackratGrammars.ParsedResourceId res =
                                         scope.getOrThrow(ScalarPackratGrammars.RESOURCE_ID);
-                                return McIds.tryBuild(res.id().namespace(), res.id().path());
+                                return McIds.tryBuild(res.namespace(), res.path());
                             }
                     );
                 });
@@ -375,7 +375,7 @@ final class McPackratArgumentBindings {
                             scope -> {
                                 ScalarPackratGrammars.ParsedResourceId res =
                                         scope.getOrThrow(ScalarPackratGrammars.RESOURCE_ID);
-                                return McIds.tryBuild(res.id().namespace(), res.id().path());
+                                return McIds.tryBuild(res.namespace(), res.path());
                             }
                     );
                 });

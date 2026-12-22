@@ -145,9 +145,15 @@ public final class CfgDsePass {
         // 1. Forward may-be-dirty dataflow for promoted slots (exact 64-bit long bitmask, bailout-inclusive!)
         //    Shadow-spill barrier SlotFlush/SlotLoad are conditional on callbackSeq drain -> MUST NOT clear mayDirty!
         boolean[][] shadowSlotInsts = hasPromoted ? new boolean[n][] : null;
+        long[][] shadowLoadFlushMasks = hasPromoted ? new long[n][] : null;
         if (hasPromoted) {
             for (int b : rpo) {
-                shadowSlotInsts[b] = ShadowSpillPolicy.markShadowSpillSlotInsts(fn.blocks().get(b).instructions());
+                List<LoweredInst> insts = fn.blocks().get(b).instructions();
+                boolean[] marked = ShadowSpillPolicy.markShadowSpillSlotInsts(insts);
+                shadowSlotInsts[b] = marked;
+                if (marked != null) {
+                    shadowLoadFlushMasks[b] = ShadowSpillPolicy.shadowSlotLoadWindowFlushMasks(insts);
+                }
             }
         }
         long[][] dirtyBeforeInst = null;
@@ -505,12 +511,16 @@ public final class CfgDsePass {
                 } else if (inst instanceof LoweredInst.SlotLoad sl) {
                     if (hasPromoted) {
                         long pbit = 1L << sl.promotedIdx();
-                        if ((liveProm & pbit) == 0L && (dirtyBeforeInst[b][j] & pbit) == 0L) {
+                        boolean isShadow = shadowSlotInsts[b] != null && shadowSlotInsts[b][j];
+                        boolean drainedByShadowFlush = isShadow
+                                && shadowLoadFlushMasks[b] != null
+                                && (shadowLoadFlushMasks[b][j] & pbit) != 0L;
+                        if ((liveProm & pbit) == 0L
+                                && ((dirtyBeforeInst[b][j] & pbit) == 0L || drainedByShadowFlush)) {
                             drop[j] = true;
                             blockDropped++;
                             continue;
                         }
-                        boolean isShadow = shadowSlotInsts[b] != null && shadowSlotInsts[b][j];
                         if (!isShadow) {
                             liveProm &= ~pbit;
                         }

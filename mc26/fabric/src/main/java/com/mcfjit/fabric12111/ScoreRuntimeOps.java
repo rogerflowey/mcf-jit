@@ -296,20 +296,97 @@ public final class ScoreRuntimeOps {
             return;
         }
 
+        // Stack-local zero-alloc fast path for the overwhelmingly common single-frame shadow spill case
+        if (savedDepth == 1) {
+            Object metaObj0 = st.spillSlotsMeta[0];
+            long dirty0 = st.spillDirtyMasks[0];
+            long present0 = st.spillPresentMasks[0];
+            int base0 = st.spillBases[0];
+            int count0 = st.spillCounts[0];
+            Object levelObj0 = st.spillLevels[0];
+            Object fallbackLevel = st.spillLevel;
+
+            st.spillSlotsMeta[0] = null;
+            st.spillDirtyMasks[0] = 0L;
+            st.spillPresentMasks[0] = 0L;
+            st.spillBases[0] = 0;
+            st.spillCounts[0] = 0;
+            st.spillPrevSentinels[0] = null;
+            st.spillLevels[0] = null;
+            st.spillHasNonDummy[0] = false;
+            st.spillLevel = null;
+
+            if (dirty0 == 0L || !(metaObj0 instanceof ShadowSpillMeta meta)) {
+                return;
+            }
+            ServerLevel level = (levelObj0 instanceof ServerLevel sl)
+                    ? sl
+                    : (fallbackLevel instanceof ServerLevel sl2 ? sl2 : null);
+            if (level == null) {
+                return;
+            }
+            int[] valsCopy = null;
+            if ((dirty0 & present0) != 0L && count0 > 0) {
+                valsCopy = new int[count0];
+                System.arraycopy(st.spillVals, base0, valsCopy, 0, count0);
+            }
+            PromotedSlot[] slots = meta.flushSlots();
+            int[] slotIndices = meta.flushSlotIndices();
+            for (int j = 0; j < slots.length; j++) {
+                long bit = 1L << slotIndices[j];
+                if ((dirty0 & bit) == 0L) continue;
+                PromotedSlot ps = slots[j];
+                if ((present0 & bit) != 0L) {
+                    int val = (valsCopy != null && j < valsCopy.length) ? valsCopy[j] : 0;
+                    setNamedScore(level, ps.holderName(), ps.objective(), val);
+                } else {
+                    resetNamedScore(level, ps.holderName(), ps.objective());
+                }
+            }
+            return;
+        }
+
+        // Skip all snapshot array allocations when every active nested frame is clean (dirty == 0L)
+        boolean anyDirty = false;
+        for (int d = 0; d < savedDepth; d++) {
+            if (st.spillDirtyMasks[d] != 0L) {
+                anyDirty = true;
+                break;
+            }
+        }
+        if (!anyDirty) {
+            for (int d = 0; d < savedDepth; d++) {
+                st.spillSlotsMeta[d] = null;
+                st.spillDirtyMasks[d] = 0L;
+                st.spillPresentMasks[d] = 0L;
+                st.spillBases[d] = 0;
+                st.spillCounts[d] = 0;
+                st.spillPrevSentinels[d] = null;
+                st.spillLevels[d] = null;
+                st.spillHasNonDummy[d] = false;
+            }
+            st.spillLevel = null;
+            return;
+        }
+
         Object[] metas = new Object[savedDepth];
         long[] dirtyMasks = new long[savedDepth];
         long[] presentMasks = new long[savedDepth];
         int[] bases = new int[savedDepth];
         Object[] levels = new Object[savedDepth];
         int maxValEnd = 0;
+        boolean anyPresentDirty = false;
         for (int d = 0; d < savedDepth; d++) {
             metas[d] = st.spillSlotsMeta[d];
             dirtyMasks[d] = st.spillDirtyMasks[d];
             presentMasks[d] = st.spillPresentMasks[d];
             bases[d] = st.spillBases[d];
             levels[d] = st.spillLevels[d];
-            int end = bases[d] + st.spillCounts[d];
-            if (end > maxValEnd) maxValEnd = end;
+            if ((dirtyMasks[d] & presentMasks[d]) != 0L) {
+                anyPresentDirty = true;
+                int end = bases[d] + st.spillCounts[d];
+                if (end > maxValEnd) maxValEnd = end;
+            }
 
             st.spillSlotsMeta[d] = null;
             st.spillDirtyMasks[d] = 0L;
@@ -324,7 +401,7 @@ public final class ScoreRuntimeOps {
         st.spillLevel = null;
 
         int[] valsCopy = null;
-        if (maxValEnd > 0) {
+        if (anyPresentDirty && maxValEnd > 0) {
             valsCopy = new int[maxValEnd];
             System.arraycopy(st.spillVals, 0, valsCopy, 0, maxValEnd);
         }
@@ -385,15 +462,24 @@ public final class ScoreRuntimeOps {
     }
 
     /**
-     * O(1) read-only entity-first {@link TrackablePlayerScores} lookup with epoch-validated negative
-     * caching for scoreless entities. Returns {@code null} when the entity has no scores on {@code sb}.
+     * O(1) read-only entity-first {@link TrackablePlayerScores} lookup assuming active shadow spills
+     * on {@code sb} have already been drained once at selector/loop entry (P2-4).
      */
-    static TrackablePlayerScores resolveEntityPlayerScores(
+    static TrackablePlayerScores resolveEntityPlayerScoresDrained(
+            ServerScoreboard sb,
+            Entity entity
+    ) {
+        if (!(sb instanceof TrackableScoreboard tsb)) {
+            return null;
+        }
+        return resolveEntityPlayerScoresDrained(sb, tsb, entity);
+    }
+
+    static TrackablePlayerScores resolveEntityPlayerScoresDrained(
             ServerScoreboard sb,
             TrackableScoreboard tsb,
             Entity entity
     ) {
-        drainIfActive(sb);
         if (entity instanceof CachedScoreEntity cse) {
             Object raw = cse.mcfjit$getCachedScores();
             if (raw instanceof TrackablePlayerScores ps) {
@@ -418,6 +504,19 @@ public final class ScoreRuntimeOps {
             return null;
         }
         return tsb.mcfjit$lookupPlayerScores(entity.getScoreboardName());
+    }
+
+    /**
+     * O(1) read-only entity-first {@link TrackablePlayerScores} lookup with epoch-validated negative
+     * caching for scoreless entities. Returns {@code null} when the entity has no scores on {@code sb}.
+     */
+    static TrackablePlayerScores resolveEntityPlayerScores(
+            ServerScoreboard sb,
+            TrackableScoreboard tsb,
+            Entity entity
+    ) {
+        drainIfActive(sb);
+        return resolveEntityPlayerScoresDrained(sb, tsb, entity);
     }
 
     /**
@@ -978,7 +1077,7 @@ public final class ScoreRuntimeOps {
                 || objective == null) {
             return false;
         }
-        List<Entity> entities = SelectorRuntimeOps.selectEntities(level, exec, x, y, z, selectorPlanObj, true);
+        List<Entity> entities = SelectorRuntimeOps.selectEntities(level, exec, x, y, z, selectorPlanObj, false);
         if (entities.size() != 1) {
             return false;
         }
@@ -999,7 +1098,7 @@ public final class ScoreRuntimeOps {
                 || objective == null) {
             return 0;
         }
-        List<Entity> entities = SelectorRuntimeOps.selectEntities(level, exec, x, y, z, selectorPlanObj, true);
+        List<Entity> entities = SelectorRuntimeOps.selectEntities(level, exec, x, y, z, selectorPlanObj, false);
         if (entities.size() != 1) {
             return 0;
         }
@@ -2055,13 +2154,17 @@ public final class ScoreRuntimeOps {
             return;
         }
         ScoreArithKind kind = SCORE_ARITH_VALUES[opOrd];
-        boolean forceSrcWritable = (kind == ScoreArithKind.SWAP);
+        if (kind == ScoreArithKind.SWAP && srcObj.getCriteria().isReadOnly()) {
+            state.lastSuccess = false;
+            state.lastResult = 0;
+            return;
+        }
         ServerScoreboard sb = level.getScoreboard();
         drainIfActive(sb);
         // Zero-allocation single-to-single fast path
         if (dstHolderHandle instanceof ScoreHolder dstH && srcHolderHandle instanceof ScoreHolder srcH) {
             ScoreAccess dstAcc = sb.getOrCreatePlayerScore(dstH, dstObj);
-            ScoreAccess srcAcc = sb.getOrCreatePlayerScore(srcH, srcObj, forceSrcWritable);
+            ScoreAccess srcAcc = sb.getOrCreatePlayerScore(srcH, srcObj, false);
             if (!applyScoreOpPair(kind, dstAcc, srcAcc)) {
                 state.lastSuccess = false;
                 state.lastResult = 0;
@@ -2082,7 +2185,7 @@ public final class ScoreRuntimeOps {
         for (int i = 0; i < dstHolders.size(); i++) {
             ScoreAccess dstAcc = sb.getOrCreatePlayerScore(dstHolders.get(i), dstObj);
             for (int j = 0; j < srcHolders.size(); j++) {
-                ScoreAccess srcAcc = sb.getOrCreatePlayerScore(srcHolders.get(j), srcObj, forceSrcWritable);
+                ScoreAccess srcAcc = sb.getOrCreatePlayerScore(srcHolders.get(j), srcObj, false);
                 if (!applyScoreOpPair(kind, dstAcc, srcAcc)) {
                     state.lastSuccess = false;
                     state.lastResult = 0;

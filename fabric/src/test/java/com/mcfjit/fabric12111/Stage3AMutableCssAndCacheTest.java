@@ -4,7 +4,6 @@ import com.mcfjit.frontend.VanillaCommandPayload;
 import com.mcfjit.ir.model.BlockMatcher;
 import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.jit.abi.JitExecState;
-import com.mcfjit.turbo.command.LazyCommandSourceNames;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.ParseResults;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
@@ -351,21 +350,6 @@ class Stage3AMutableCssAndCacheTest {
         ContextChain<CommandSourceStack> chain = ContextChain.tryFlatten(parsed.getContext().build(rawCmd)).orElseThrow();
         VanillaCommandPayload payload = VanillaCommandPayload.forPlain(null, chain, rawCmd);
         return new CommandDispatchRuntimeOps.LinkedVanillaAction(payload);
-    }
-
-    // =========================================================================
-    // 1. Lazy names helper parity check
-    // =========================================================================
-
-    @Test
-    void test1_lazyCommandSourceNamesSentinelAndNullParity() {
-        StubEntity e = newEntity("Scout");
-        assertNotSame("", LazyCommandSourceNames.LAZY_TEXT_SENTINEL);
-        assertEquals("Scout", LazyCommandSourceNames.computeTextName(e));
-        assertEquals(Component.literal("[Scout]"), LazyCommandSourceNames.computeDisplayName(e));
-        assertEquals(1, e.displayCalls.get());
-        assertEquals("", LazyCommandSourceNames.computeTextName(null));
-        assertEquals(Component.empty(), LazyCommandSourceNames.computeDisplayName(null));
     }
 
     // =========================================================================
@@ -775,17 +759,18 @@ class Stage3AMutableCssAndCacheTest {
         BlockMatcher stoneMatcher = BlockMatcher.parse("minecraft:stone");
         BlockMatcher diamondMatcher = BlockMatcher.parse("minecraft:diamond_block");
 
-        // 1. Initial `if block`: caches CachedSectionEntry (1 getChunkNow call)
+        // 1. Initial `if block`: caches flat chunk/section fields (1 getChunkNow call)
         assertTrue(BlockRuntimeOps.checkBlock(st, level, 5, 64, 7, stoneMatcher));
         assertEquals(1, chunkCache.getChunkNowCalls.get());
-        Object cachedEntryBefore = st.cachedChunkSection;
-        assertNotNull(cachedEntryBefore);
+        Object cachedSectionBefore = st.cachedBlockChunkSection;
+        assertNotNull(cachedSectionBefore);
+        assertNotNull(st.cachedBlockChunk);
 
-        // 2. Execute `setblock` with invalidatesBlockCache=true -> MUST NOT invalidate CachedSectionEntry!
+        // 2. Execute `setblock` with invalidatesBlockCache=true -> MUST NOT invalidate flat section cache!
         CommandDispatchRuntimeOps.LinkedVanillaAction setblockAct = linkCommand(disp, fns.loopSender, "setblock");
         CommandDispatchRuntimeOps.invokeVanillaAction(st, level, setblockAct, true);
         assertTrue(st.lastSuccess);
-        assertSame(cachedEntryBefore, st.cachedChunkSection,
+        assertSame(cachedSectionBefore, st.cachedBlockChunkSection,
                 "setblock MUST preserve live LevelChunkSection cache entry (0 invalidation / 0 reallocation)!");
 
         // 3. Immediate `if block` MUST observe the newly written DIAMOND_BLOCK with ZERO getChunkNow calls!
@@ -793,12 +778,13 @@ class Stage3AMutableCssAndCacheTest {
         assertTrue(BlockRuntimeOps.checkBlock(st, level, 5, 64, 7, diamondMatcher));
         assertEquals(1, chunkCache.getChunkNowCalls.get(),
                 "if block after setblock MUST hit cached LevelChunkSection with 0 chunk re-fetches!");
-        assertSame(cachedEntryBefore, st.cachedChunkSection);
+        assertSame(cachedSectionBefore, st.cachedBlockChunkSection);
 
         // 4. Non-block-mutator barrier with invalidatesBlockCache=true (e.g. forceload) STILL invalidates!
         CommandDispatchRuntimeOps.LinkedVanillaAction forceloadAct = linkCommand(disp, fns.loopSender, "forceload");
         CommandDispatchRuntimeOps.invokeVanillaAction(st, level, forceloadAct, true);
-        assertNull(st.cachedChunkSection, "forceload / opaque barrier with invalidatesBlockCache=true must still invalidate");
+        assertNull(st.cachedBlockChunkSection, "forceload / opaque barrier with invalidatesBlockCache=true must still invalidate");
+        assertNull(st.cachedBlockChunk);
 
         // 5. Re-populate and verify CHUNK_UNLOAD_EPOCH still invalidates mid-tick chunk unloads!
         assertTrue(BlockRuntimeOps.checkBlock(st, level, 5, 64, 7, diamondMatcher));

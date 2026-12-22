@@ -4,7 +4,6 @@ import com.mcfjit.frontend.VanillaCommandPayload;
 import com.mcfjit.ir.model.BlockMatcher;
 import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.jit.abi.JitExecState;
-import com.mcfjit.turbo.command.LazyCommandSourceNames;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.ParseResults;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
@@ -20,9 +19,6 @@ import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.execution.ExecutionContext;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
-//? if >=26.3 {
-import net.minecraft.network.chat.CommonComponents;
-//? }
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
@@ -338,26 +334,7 @@ class Stage3AMutableCssAndCacheTest {
     }
 
     // =========================================================================
-    // 1. Lazy names helper parity check
-    // =========================================================================
-
-    @Test
-    void test1_lazyCommandSourceNamesSentinelAndNullParity() {
-        StubEntity e = newEntity("Scout");
-        assertNotSame("", LazyCommandSourceNames.LAZY_TEXT_SENTINEL);
-        assertEquals("Scout", LazyCommandSourceNames.computeTextName(e));
-        assertEquals(Component.literal("[Scout]"), LazyCommandSourceNames.computeDisplayName(e));
-        assertEquals(1, e.displayCalls.get());
-        assertEquals("", LazyCommandSourceNames.computeTextName(null));
-        //? if >=26.3 {
-        assertEquals(CommonComponents.EMPTY, LazyCommandSourceNames.computeDisplayName(null));
-        //? } else {
-        //assertEquals(Component.empty(), LazyCommandSourceNames.computeDisplayName(null));
-        //? }
-    }
-
-    // =========================================================================
-    // 2. MutableCssView getter parity, Vec3/Vec2 immutability, Copy-on-Escape,
+    // 1. MutableCssView getter parity, Vec3/Vec2 immutability, Copy-on-Escape,
     //    chat/modded protection, reentrant watermark pool & scrub()
     // =========================================================================
 
@@ -722,22 +699,24 @@ class Stage3AMutableCssAndCacheTest {
 
         assertTrue(BlockRuntimeOps.checkBlock(st, level, 5, 64, 7, stoneMatcher));
         assertEquals(1, chunkCache.getChunkNowCalls.get());
-        Object cachedEntryBefore = st.cachedChunkSection;
-        assertNotNull(cachedEntryBefore);
+        Object cachedSecBefore = st.cachedBlockChunkSection;
+        assertSame(section, cachedSecBefore);
+        assertSame(chunk, st.cachedBlockChunk);
 
         CommandDispatchRuntimeOps.LinkedVanillaAction setblockAct = linkCommand(disp, fns.loopSender, "setblock");
         CommandDispatchRuntimeOps.invokeVanillaAction(st, level, setblockAct, true);
         assertTrue(st.lastSuccess);
-        assertSame(cachedEntryBefore, st.cachedChunkSection);
+        assertSame(cachedSecBefore, st.cachedBlockChunkSection);
 
         assertFalse(BlockRuntimeOps.checkBlock(st, level, 5, 64, 7, stoneMatcher));
         assertTrue(BlockRuntimeOps.checkBlock(st, level, 5, 64, 7, diamondMatcher));
         assertEquals(1, chunkCache.getChunkNowCalls.get());
-        assertSame(cachedEntryBefore, st.cachedChunkSection);
+        assertSame(cachedSecBefore, st.cachedBlockChunkSection);
 
         CommandDispatchRuntimeOps.LinkedVanillaAction forceloadAct = linkCommand(disp, fns.loopSender, "forceload");
         CommandDispatchRuntimeOps.invokeVanillaAction(st, level, forceloadAct, true);
-        assertNull(st.cachedChunkSection);
+        assertNull(st.cachedBlockChunkSection);
+        assertNull(st.cachedBlockChunk);
 
         assertTrue(BlockRuntimeOps.checkBlock(st, level, 5, 64, 7, diamondMatcher));
         assertEquals(2, chunkCache.getChunkNowCalls.get());

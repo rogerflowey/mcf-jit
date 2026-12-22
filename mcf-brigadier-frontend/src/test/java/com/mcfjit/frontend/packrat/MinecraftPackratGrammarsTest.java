@@ -225,7 +225,7 @@ class MinecraftPackratGrammarsTest {
                 new CoordExpr(CoordExpr.CoordComponent.relative(0.0), CoordExpr.CoordComponent.relative(1.5), CoordExpr.CoordComponent.relative(-2.0)),
                 rel.toCoordExpr(true, false)
         );
-        assertFalse(rel.isValidIntCoords()); // ~1.5 has decimal
+        assertTrue(rel.isValidIntCoords()); // Vanilla WorldCoordinate.parseInt allows decimals on relative (~1.5) axes!
 
         // Local coordinates (^): decimals ARE allowed even when intCoords=true!
         CoordsPackratGrammar.ParsedVec3 loc = parseOnce(vec3, "^ ^0.5 ^-2.25");
@@ -306,8 +306,12 @@ class MinecraftPackratGrammarsTest {
                 parseOnce(resAllowTag, "#minecraft:planks"));
         assertEquals(new ScalarPackratGrammars.ParsedResourceId(ResourceId.of("minecraft", "logs"), true),
                 parseOnce(resAllowTag, "#logs"));
-        assertNull(parseOnce(resAllowTag, "minecraft:"));
-        assertNull(parseOnce(resAllowTag, ":stone"));
+        // Vanilla Identifier.bySeparator accepts `ns:` (empty path) and `:path` (default minecraft namespace)
+        assertEquals(new ScalarPackratGrammars.ParsedResourceId("minecraft", "", false),
+                parseOnce(resAllowTag, "minecraft:"));
+        assertEquals(new ScalarPackratGrammars.ParsedResourceId("minecraft", "stone", false),
+                parseOnce(resAllowTag, ":stone"));
+        assertNull(parseOnce(resAllowTag, ""));
         assertNull(parseOnce(resAllowTag, "a:b:c"));
         assertNull(parseOnce(resAllowTag, "a/b:c"));
         assertNull(parseOnce(resAllowTag, "Bad:stone"));
@@ -537,12 +541,15 @@ class MinecraftPackratGrammarsTest {
         assertEquals(new ScalarPackratGrammars.ParsedResourceId(ResourceId.of("minecraft", "tick"), true),
                 parseOnce(tagG, "#tick"));
 
+        // Vanilla Identifier.bySeparator accepts `a:` (empty path) and `:b` (default minecraft namespace)
+        assertEquals(new ScalarPackratGrammars.ParsedResourceId("a", "", false), parseOnce(idG, "a:"));
+        assertEquals(new ScalarPackratGrammars.ParsedResourceId("minecraft", "b", false), parseOnce(idG, ":b"));
+
         // Exact Vanilla rejections
+        assertNull(parseOnce(idG, ""));
         assertNull(parseOnce(idG, "#myns:tag"));
         assertNull(parseOnce(idG, "a/b:c"));
         assertNull(parseOnce(idG, "a:b:c"));
-        assertNull(parseOnce(idG, "a:"));
-        assertNull(parseOnce(idG, ":b"));
         assertNull(parseOnce(idG, "MyNs:path"));
         assertNull(parseOnce(idG, "myns:Path"));
         assertNull(parseOnce(tagG, "#"));
@@ -702,8 +709,16 @@ class MinecraftPackratGrammarsTest {
         assertEquals(2, pLeadBracket.segments().size());
         assertEquals(new NbtPathPackratGrammar.PathSegment.IndexedElement(0), pLeadBracket.segments().get(0));
 
-        // 4. Reject invalid paths
-        for (String bad : List.of("", ".", "a.", ".a", "a..b", "a[", "a[abc]", "{a:1}{b:2}", "a[0]b", "a{x:1}b")) {
+        // Trailing dot `a.` and non-space whitespace `a\tb` are accepted in Vanilla NbtPathArgument
+        var pTrailingDot = parseOnce(pathG, "a.");
+        assertNotNull(pTrailingDot);
+        assertEquals(List.of(new NbtPathPackratGrammar.PathSegment.FieldKey("a", false)), pTrailingDot.segments());
+        var pTabKey = parseOnce(pathG, "a\tb");
+        assertNotNull(pTabKey);
+        assertEquals(List.of(new NbtPathPackratGrammar.PathSegment.FieldKey("a\tb", false)), pTabKey.segments());
+
+        // 4. Reject invalid paths (including empty quoted keys `""` and `''`)
+        for (String bad : List.of("", "\"\"", "''", "a.\"\"", ".", ".a", "a..", "a..b", "a[", "a[abc]", "{a:1}{b:2}", "a[0]b", "a{x:1}b")) {
             assertNull(parseOnce(pathG, bad), "Invalid NBT path MUST be rejected: '" + bad + "'");
         }
 

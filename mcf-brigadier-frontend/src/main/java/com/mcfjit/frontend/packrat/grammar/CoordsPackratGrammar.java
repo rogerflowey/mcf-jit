@@ -103,13 +103,15 @@ public final class CoordsPackratGrammar {
 
         /**
          * Returns {@code true} if all axes satisfy Vanilla {@code BlockPosArgument} integer rules
-         * (local {@code ^} coordinates always allow decimals; world coordinates require integers).
+         * (local {@code ^} and relative {@code ~} coordinates allow decimals; only absolute axes require integers).
          */
         public boolean isValidIntCoords() {
             if (local) {
                 return true;
             }
-            return x.isIntegerCoord() && y.isIntegerCoord() && z.isIntegerCoord();
+            return (x.relative() || x.isIntegerCoord())
+                    && (y.relative() || y.isIntegerCoord())
+                    && (z.relative() || z.isIntegerCoord());
         }
 
         /** Converts to {@link CoordExpr} with no center correction and no integer restriction. */
@@ -172,6 +174,15 @@ public final class CoordsPackratGrammar {
 
         public double resolvedZ(boolean centerCorrect) {
             return (!z.relative() && centerCorrect && !z.hasDecimal()) ? z.value() + 0.5 : z.value();
+        }
+
+        /**
+         * Returns {@code true} if both axes satisfy Vanilla {@code ColumnPosArgument} integer rules
+         * (relative {@code ~} coordinates allow decimals; only absolute axes require integers).
+         */
+        public boolean isValidIntCoords() {
+            return (x.relative() || x.isIntegerCoord())
+                    && (z.relative() || z.isIntegerCoord());
         }
     }
 

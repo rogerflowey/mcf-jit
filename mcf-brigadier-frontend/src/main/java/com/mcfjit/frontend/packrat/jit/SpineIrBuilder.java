@@ -37,6 +37,7 @@ import com.mojang.brigadier.tree.CommandNode;
 import com.mojang.brigadier.tree.LiteralCommandNode;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -276,7 +277,6 @@ public final class SpineIrBuilder {
         int checkEnd = Math.min(inputLength + 1, matchedEnd + 1);
         boolean literalTouchesVar = (startAnchor == null || endAnchor == null)
                 || PosAnchor.touchesAnyVar(matchedStart, checkEnd, varStarts, varEnds);
-        int[] mustBeEmptyVars = PosAnchor.emptyVarsInRange(matchedStart, checkEnd, varStarts, varEnds);
 
         nodeCount++;
         if (nodeCount > maxSpineNodes) {
@@ -288,6 +288,7 @@ public final class SpineIrBuilder {
             if (!children.isEmpty() || litNode.getCommand() == null) {
                 return null;
             }
+            int[] mustBeEmptyVars = PosAnchor.emptyVarsInRange(matchedStart, inputLength + 1, varStarts, varEnds);
             return new BrigadierLiteralStep(
                     nodeRule,
                     litNode,
@@ -302,6 +303,14 @@ public final class SpineIrBuilder {
             );
         }
 
+        // Guard space delimiter between adjacent Brigadier steps: [matchedEnd, matchedEnd + 1) MUST be
+        // a static ' ' not bridged/supplied by any non-empty macro variable!
+        if (matchedEnd + 1 > inputLength
+                || expandedText.charAt(matchedEnd) != ' '
+                || PosAnchor.touchesAnyNonEmptyVar(matchedEnd, matchedEnd + 1, varStarts, varEnds)) {
+            return null;
+        }
+
         if (branch.nextRule() == null || children.size() != 1) {
             return null;
         }
@@ -314,6 +323,10 @@ public final class SpineIrBuilder {
         boolean nextDynamic = (endAnchor == null);
         SpineNode nextNode = compileNode(nextTrace, nextDynamic);
         if (nextNode == null) {
+            return null;
+        }
+        int[] mustBeEmptyVars = collectStepMustBeEmptyVars(matchedStart, matchedEnd, endAnchor, nextNode);
+        if (mustBeEmptyVars == null) {
             return null;
         }
         return new BrigadierLiteralStep(
@@ -501,6 +514,13 @@ public final class SpineIrBuilder {
             }
             nextNode = null;
         } else {
+            // Guard space delimiter between adjacent Brigadier steps: [matchedEnd, matchedEnd + 1) MUST be
+            // a static ' ' not bridged/supplied by any non-empty macro variable!
+            if (matchedEnd + 1 > inputLength
+                    || expandedText.charAt(matchedEnd) != ' '
+                    || PosAnchor.touchesAnyNonEmptyVar(matchedEnd, matchedEnd + 1, varStarts, varEnds)) {
+                return null;
+            }
             if (chosen.nextRule() == null || ci >= children.size()) {
                 return null;
             }
@@ -517,8 +537,10 @@ public final class SpineIrBuilder {
             }
         }
 
-        int emptyCheckEnd = (nextNode == null) ? (inputLength + 1) : Math.min(inputLength + 1, matchedEnd + 1);
-        int[] mustBeEmptyVars = PosAnchor.emptyVarsInRange(matchedStart, emptyCheckEnd, varStarts, varEnds);
+        int[] mustBeEmptyVars = collectStepMustBeEmptyVars(matchedStart, matchedEnd, argEndAnchor, nextNode);
+        if (mustBeEmptyVars == null) {
+            return null;
+        }
 
         return new BrigadierArgStep(
                 nodeRule,
@@ -1389,6 +1411,57 @@ public final class SpineIrBuilder {
                 if (expandedText.charAt(p) == ' ') {
                     return true;
                 }
+            }
+        }
+        return false;
+    }
+
+    private int[] collectStepMustBeEmptyVars(
+            int matchedStart,
+            int matchedEnd,
+            PosAnchor endAnchor,
+            SpineNode nextNode
+    ) {
+        if (nextNode == null) {
+            return PosAnchor.emptyVarsInRange(matchedStart, inputLength + 1, varStarts, varEnds);
+        }
+        int[] base = PosAnchor.emptyVarsInRange(
+                matchedStart, Math.min(inputLength + 1, matchedEnd + 1), varStarts, varEnds);
+        PosAnchor nextStart = startAnchorOf(nextNode);
+        if (endAnchor == null || nextStart == null
+                || endAnchor.isEofPlusOne() || nextStart.isEofPlusOne()
+                || nextStart.segIdx() <= endAnchor.segIdx()) {
+            return base;
+        }
+        int lo = endAnchor.segIdx();
+        int hi = nextStart.segIdx();
+        int extraCount = 0;
+        for (int j = lo; j < hi; j++) {
+            if (varStarts[j] < varEnds[j]) {
+                return null;
+            }
+            if (!containsVar(base, j)) {
+                extraCount++;
+            }
+        }
+        if (extraCount == 0) {
+            return base;
+        }
+        int[] merged = Arrays.copyOf(base, base.length + extraCount);
+        int idx = base.length;
+        for (int j = lo; j < hi; j++) {
+            if (!containsVar(base, j)) {
+                merged[idx++] = j;
+            }
+        }
+        Arrays.sort(merged);
+        return merged;
+    }
+
+    private static boolean containsVar(int[] arr, int v) {
+        for (int x : arr) {
+            if (x == v) {
+                return true;
             }
         }
         return false;

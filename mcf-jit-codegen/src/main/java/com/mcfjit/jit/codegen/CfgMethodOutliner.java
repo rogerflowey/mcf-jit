@@ -439,7 +439,7 @@ final class CfgMethodOutliner {
         emitOutlinedDispatcher(
                 cw, compiler, lf, pool, classState, className, entryName, entryDesc, regionDesc, isMacro,
                 regions, regionEntries, u, varToPrimSpillIdx, varToRefSpillIdx,
-                primSpillVars, refSpillVars, splitBudgetBytes, writeBackLastResult);
+                primSpillVars, refSpillVars, splitBudgetBytes, writeBackLastResult, prologueSpec != null);
 
         compiler.emitPendingClassHelpers(cw, classState);
         cw.visitEnd();
@@ -637,7 +637,8 @@ final class CfgMethodOutliner {
             List<Integer> primSpillVars,
             List<Integer> refSpillVars,
             int splitBudgetBytes,
-            boolean writeBackLastResult
+            boolean writeBackLastResult,
+            boolean privateEntry
     ) {
         RuntimeAbiSpec abi = compiler.abi();
         int exitId = lf.exitBlockId();
@@ -677,7 +678,8 @@ final class CfgMethodOutliner {
             }
         }
 
-        MethodVisitor mv = cw.visitMethod(ACC_PUBLIC | ACC_STATIC, entryName, entryDesc, null, null);
+        int entryAccess = (privateEntry ? ACC_PRIVATE : ACC_PUBLIC) | ACC_STATIC;
+        MethodVisitor mv = cw.visitMethod(entryAccess, entryName, entryDesc, null, null);
         mv.visitCode();
 
         int nextLocal = isMacro ? (McfBytecodeCompiler.L_MACRO + 1) : (McfBytecodeCompiler.L_FLAGS + 1);
@@ -1542,6 +1544,8 @@ final class CfgMethodOutliner {
             collectLocReads(hs.loc(), u, r, true);
         } else if (expr instanceof Expr.Const con) {
             if (con.value() instanceof EntityRef ref) collectEntityRefReads(ref, u, r);
+            else if (con.value() instanceof Expr embedded) collectExprReads(embedded, u, r);
+            else if (con.value() instanceof NbtValueExpr nbt) collectNbtExprReads(nbt, u, r);
         } else if (expr instanceof Expr.Unary un) {
             collectExprReads(un.operand(), u, r);
         } else if (expr instanceof Expr.Binary b) {
@@ -1555,7 +1559,7 @@ final class CfgMethodOutliner {
             collectExprReads(v.x(), u, r); collectExprReads(v.y(), u, r); collectExprReads(v.z(), u, r);
         } else if (expr instanceof Expr.NbtTemplate nt) {
             r.set(u.ctxDim); r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
-            IrTraversal.forEachEntityRef(nt.template(), ref -> collectEntityRefReads(ref, u, r));
+            collectNbtExprReads(nt.template(), u, r);
         } else if (expr instanceof Expr.Query q) {
             OpDesc d = q.desc();
             if (d.needsLevel()) r.set(u.ctxDim);
@@ -1565,6 +1569,25 @@ final class CfgMethodOutliner {
                 r.set(u.ctxExec); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ); r.set(u.ctxDim);
             }
             for (Expr a : q.args()) collectExprReads(a, u, r);
+        }
+    }
+
+    private static void collectNbtExprReads(NbtValueExpr nbt, StateUniverse u, BitSet r) {
+        if (nbt == null) return;
+        if (nbt instanceof NbtValueExpr.FromEntity fe) {
+            collectEntityRefReads(fe.target(), u, r);
+        } else if (nbt instanceof NbtValueExpr.FromBlock) {
+            r.set(u.ctxDim); r.set(u.ctxX); r.set(u.ctxY); r.set(u.ctxZ);
+        } else if (nbt instanceof NbtValueExpr.FromStorage) {
+            r.set(u.ctxDim);
+        } else if (nbt instanceof NbtValueExpr.StringSlice ss) {
+            collectNbtExprReads(ss.source(), u, r);
+            collectExprReads(ss.start(), u, r);
+            collectExprReads(ss.end(), u, r);
+        } else if (nbt instanceof NbtValueExpr.MacroTemplateCompound c) {
+            for (NbtValueExpr v : c.entries().values()) collectNbtExprReads(v, u, r);
+        } else if (nbt instanceof NbtValueExpr.MacroTemplateList l) {
+            for (NbtValueExpr v : l.elements()) collectNbtExprReads(v, u, r);
         }
     }
 

@@ -1092,7 +1092,7 @@ public final class PredicateRuntimeBridge {
         if (state != null && state.lootContext instanceof LootContext passthrough) {
             return cond.test(passthrough);
         }
-        return evalLootCondition(state, level, exec, x, y, z, cond, false);
+        return evalLootCondition(state, level, exec, x, y, z, cond, !isNonRecursiveLeaf(cond));
     }
 
     public static boolean evalPredicateById(
@@ -1179,7 +1179,7 @@ public final class PredicateRuntimeBridge {
         if (state != null && state.lootContext instanceof LootContext passthrough) {
             return cond.test(passthrough);
         }
-        return evalLootCondition(state, level, exec, x, y, z, cond, false);
+        return evalLootCondition(state, level, exec, x, y, z, cond, !isNonRecursiveLeaf(cond));
     }
 
     static boolean isNonRecursiveLeaf(LootItemCondition cond) {

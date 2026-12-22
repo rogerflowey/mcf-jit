@@ -3,11 +3,19 @@ package com.mcfjit.frontend.packrat.fusion;
 import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule;
 import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
+import com.mcfjit.ir.model.BlockMatcher;
+import com.mcfjit.ir.model.CompiledPath;
 import com.mcfjit.ir.model.CoordExpr;
+import com.mcfjit.ir.model.DoubleRange;
+import com.mcfjit.ir.model.EntityRef;
 import com.mcfjit.ir.model.Expr;
 import com.mcfjit.ir.model.NbtValue;
 import com.mcfjit.ir.model.NbtValueExpr;
+import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.model.RotExpr;
+import com.mcfjit.ir.model.ScoreHolder;
+import com.mcfjit.ir.model.ScoreRange;
+import com.mcfjit.ir.model.SelectorPlan;
 import com.mojang.brigadier.Command;
 import com.mojang.brigadier.RedirectModifier;
 import com.mojang.brigadier.StringReader;
@@ -25,6 +33,7 @@ import java.util.AbstractMap;
 import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -32,6 +41,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 
 /**
  * Type-erased parameterized Brigadier {@link ContextChain} blueprint built from a stabilized
@@ -221,6 +231,13 @@ public final class ParameterizedChainBlueprint<S> {
         final Map<String, ParsedArgument<S, ?>> staticParsedArgs;
         final DynamicSlotAssembler<S>[] dynamicAssemblers;
         final String[] dynArgNames;
+        /**
+         * Pre-computed mutability classification of {@link #staticParsedArgs}:
+         * {@code 1} = all static args are confirmed immutable (zero-copy fast path);
+         * {@code 2} = at least one static arg is mutable and MUST be defensively cloned per invocation;
+         * {@code 0} = contains an unknown object type awaiting one-time classification with an unpacker.
+         */
+        private volatile int staticMutabilityState;
 
         @SuppressWarnings("unchecked")
         private StageBlueprint(
@@ -240,12 +257,76 @@ public final class ParameterizedChainBlueprint<S> {
             this.redirectModifier = redirectModifier;
             this.forks = forks;
             this.staticParsedArgs = staticParsedArgs.isEmpty() ? Map.of() : Map.copyOf(staticParsedArgs);
+            this.staticMutabilityState = classifyInitialStaticMutability(this.staticParsedArgs);
             this.dynamicAssemblers = dynamicAssemblers.toArray(DynamicSlotAssembler[]::new);
             String[] names = new String[this.dynamicAssemblers.length];
             for (int i = 0; i < names.length; i++) {
                 names[i] = this.dynamicAssemblers[i].argName();
             }
             this.dynArgNames = names;
+        }
+
+        private static <S> int classifyInitialStaticMutability(Map<String, ParsedArgument<S, ?>> staticArgs) {
+            if (staticArgs.isEmpty()) {
+                return 1;
+            }
+            boolean sawUnknown = false;
+            for (ParsedArgument<S, ?> pa : staticArgs.values()) {
+                Object v = pa.getResult();
+                if (v == null || isKnownImmutableStaticArg(v)) {
+                    continue;
+                }
+                if (isKnownMutableStaticArg(v)) {
+                    return 2;
+                }
+                sawUnknown = true;
+            }
+            return sawUnknown ? 0 : 1;
+        }
+
+        private Map<String, ParsedArgument<S, ?>> resolveStaticArgs(McArgUnpacker unpacker) {
+            int state = this.staticMutabilityState;
+            if (state == 1) {
+                return staticParsedArgs;
+            }
+            if (state == 0) {
+                if (unpacker == null) {
+                    return staticParsedArgs;
+                }
+                boolean anyMutable = false;
+                for (ParsedArgument<S, ?> pa : staticParsedArgs.values()) {
+                    Object v = pa.getResult();
+                    if (v != null && !isKnownImmutableStaticArg(v) && unpacker.isMutableArgValue(v)) {
+                        anyMutable = true;
+                        break;
+                    }
+                }
+                if (!anyMutable) {
+                    this.staticMutabilityState = 1;
+                    return staticParsedArgs;
+                }
+                this.staticMutabilityState = 2;
+            }
+            Map<String, ParsedArgument<S, ?>> cloned = new LinkedHashMap<>(staticParsedArgs.size() * 2);
+            for (Map.Entry<String, ParsedArgument<S, ?>> entry : staticParsedArgs.entrySet()) {
+                ParsedArgument<S, ?> pa = entry.getValue();
+                Object v = pa.getResult();
+                if (v == null || isKnownImmutableStaticArg(v)) {
+                    cloned.put(entry.getKey(), pa);
+                    continue;
+                }
+                Object safe = safeCacheForAssembler(v, unpacker);
+                if (safe == null) {
+                    return null;
+                }
+                if (safe == v) {
+                    cloned.put(entry.getKey(), pa);
+                } else {
+                    cloned.put(entry.getKey(), new ParsedArgument<>(
+                            pa.getRange().getStart(), pa.getRange().getEnd(), safe));
+                }
+            }
+            return cloned;
         }
 
         static <S> StageBlueprint<S> tryCreate(
@@ -300,10 +381,14 @@ public final class ParameterizedChainBlueprint<S> {
                 McArgUnpacker unpacker,
                 CommandContext<S> child
         ) {
+            Map<String, ParsedArgument<S, ?>> effectiveStaticArgs = resolveStaticArgs(unpacker);
+            if (effectiveStaticArgs == null) {
+                return null;
+            }
             Map<String, ParsedArgument<S, ?>> argsMap;
             int dynCount = dynamicAssemblers.length;
             if (dynCount == 0) {
-                argsMap = staticParsedArgs;
+                argsMap = effectiveStaticArgs;
             } else {
                 ParsedArgument<S, ?>[] dynArgs = new ParsedArgument[dynCount];
                 for (int i = 0; i < dynCount; i++) {
@@ -316,7 +401,7 @@ public final class ParameterizedChainBlueprint<S> {
                     dynArgs[i] = new ParsedArgument<>(
                             asm.sampleRange().getStart(), asm.sampleRange().getEnd(), unwrapped);
                 }
-                argsMap = new MergedArgsMap<>(staticParsedArgs, dynArgNames, dynArgs);
+                argsMap = new MergedArgsMap<>(effectiveStaticArgs, dynArgNames, dynArgs);
             }
 
             return new CommandContext<>(
@@ -461,8 +546,58 @@ public final class ParameterizedChainBlueprint<S> {
         }
     }
 
+    private static boolean isKnownImmutableStaticArg(Object v) {
+        return v instanceof String
+                || v instanceof Number
+                || v instanceof Boolean
+                || v instanceof Character
+                || v instanceof Enum<?>
+                || v instanceof UUID
+                || v instanceof ResourceId
+                || v instanceof CompiledPath
+                || v instanceof CoordExpr
+                || v instanceof RotExpr
+                || v instanceof ScoreRange
+                || v instanceof DoubleRange
+                || v instanceof EntityRef
+                || v instanceof SelectorPlan
+                || v instanceof ScoreHolder
+                || v instanceof BlockMatcher
+                || v instanceof NbtValue.NbtByte
+                || v instanceof NbtValue.NbtShort
+                || v instanceof NbtValue.NbtInt
+                || v instanceof NbtValue.NbtLong
+                || v instanceof NbtValue.NbtFloat
+                || v instanceof NbtValue.NbtDouble
+                || v instanceof NbtValue.NbtString;
+    }
+
+    private static boolean isKnownMutableStaticArg(Object v) {
+        return v instanceof NbtValue.NbtCompound
+                || v instanceof NbtValue.NbtList
+                || v instanceof NbtValue.NbtIntArray
+                || v instanceof NbtValue.NbtDoubleArray
+                || v instanceof EnumSet<?>;
+    }
+
+    private static Object safeCacheForAssembler(Object stored, McArgUnpacker unpacker) {
+        if (stored == null || stored == OpaqueArgumentRule.NULL_PARSED_VALUE || isKnownImmutableStaticArg(stored)) {
+            return stored;
+        }
+        if (unpacker != null) {
+            return unpacker.safeCachedArgValue(stored);
+        }
+        if (stored instanceof NbtValue nv) {
+            return nv.deepCopy();
+        }
+        if (stored instanceof EnumSet<?> es) {
+            return es.clone();
+        }
+        return stored;
+    }
+
     private static final class TextReparseAssembler<S> implements DynamicSlotAssembler<S> {
-        private record CacheEntry(String text, Object parsed) {}
+        private record CacheEntry(String text, Object parsed, boolean immutable) {}
 
         private final String argName;
         private final StringRange sampleRange;
@@ -497,7 +632,13 @@ public final class ParameterizedChainBlueprint<S> {
             }
             CacheEntry c = cache;
             if (c != null && text.equals(c.text())) {
-                return c.parsed();
+                if (c.immutable()) {
+                    return c.parsed();
+                }
+                Object safe = safeCacheForAssembler(c.parsed(), unpacker);
+                if (safe != null) {
+                    return safe;
+                }
             }
             try {
                 StringReader reader = new StringReader(text);
@@ -506,7 +647,16 @@ public final class ParameterizedChainBlueprint<S> {
                     return null;
                 }
                 Object stored = parsed != null ? parsed : OpaqueArgumentRule.NULL_PARSED_VALUE;
-                cache = new CacheEntry(text, stored);
+                if (stored == OpaqueArgumentRule.NULL_PARSED_VALUE || isKnownImmutableStaticArg(stored)) {
+                    cache = new CacheEntry(text, stored, true);
+                } else {
+                    Object safeToCache = safeCacheForAssembler(stored, unpacker);
+                    if (safeToCache != null) {
+                        boolean immutable = (safeToCache == stored)
+                                && (unpacker != null ? !unpacker.isMutableArgValue(stored) : !isKnownMutableStaticArg(stored));
+                        cache = new CacheEntry(text, safeToCache, immutable);
+                    }
+                }
                 return stored;
             } catch (CommandSyntaxException | RuntimeException e) {
                 return null;
@@ -605,7 +755,7 @@ public final class ParameterizedChainBlueprint<S> {
     }
 
     private record NbtLitNode(NbtValue value) implements CompiledNbt {
-        @Override public NbtValue evalToIr(Object[] holeValues, McArgUnpacker unpacker) { return value; }
+        @Override public NbtValue evalToIr(Object[] holeValues, McArgUnpacker unpacker) { return value.deepCopy(); }
     }
 
     private record NbtParamNode(int holeIndex) implements CompiledNbt {
@@ -614,7 +764,7 @@ public final class ParameterizedChainBlueprint<S> {
             if (holeValues == null || holeIndex < 0 || holeIndex >= holeValues.length) return null;
             Object raw = holeValues[holeIndex];
             if (raw == null) return null;
-            if (raw instanceof NbtValue nv) return nv;
+            if (raw instanceof NbtValue nv) return nv.deepCopy();
             return unpacker != null ? unpacker.unpackNbtTag(raw) : null;
         }
     }
@@ -774,7 +924,7 @@ public final class ParameterizedChainBlueprint<S> {
     }
 
     private static final class ResourceIdAssembler<S> implements DynamicSlotAssembler<S> {
-        private record CacheEntry(String text, Object parsed) {}
+        private record CacheEntry(String text, Object parsed, boolean immutable) {}
 
         private final String argName;
         private final StringRange sampleRange;
@@ -824,7 +974,13 @@ public final class ParameterizedChainBlueprint<S> {
             String formatted = (isTag ? "#" : "") + ns + ":" + path;
             CacheEntry c = cache;
             if (c != null && formatted.equals(c.text())) {
-                return c.parsed();
+                if (c.immutable()) {
+                    return c.parsed();
+                }
+                Object safe = safeCacheForAssembler(c.parsed(), unpacker);
+                if (safe != null) {
+                    return safe;
+                }
             }
             try {
                 StringReader reader = new StringReader(formatted);
@@ -833,7 +989,16 @@ public final class ParameterizedChainBlueprint<S> {
                     return null;
                 }
                 Object stored = parsed != null ? parsed : OpaqueArgumentRule.NULL_PARSED_VALUE;
-                cache = new CacheEntry(formatted, stored);
+                if (stored == OpaqueArgumentRule.NULL_PARSED_VALUE || isKnownImmutableStaticArg(stored)) {
+                    cache = new CacheEntry(formatted, stored, true);
+                } else {
+                    Object safeToCache = safeCacheForAssembler(stored, unpacker);
+                    if (safeToCache != null) {
+                        boolean immutable = (safeToCache == stored)
+                                && (unpacker != null ? !unpacker.isMutableArgValue(stored) : !isKnownMutableStaticArg(stored));
+                        cache = new CacheEntry(formatted, safeToCache, immutable);
+                    }
+                }
                 return stored;
             } catch (CommandSyntaxException | RuntimeException e) {
                 return null;
@@ -1002,7 +1167,7 @@ public final class ParameterizedChainBlueprint<S> {
         private static final int KIND_MATCH_ELEMENT = 4;
         private static final int KIND_ROOT_FILTER = 5;
 
-        private record CacheEntry(String text, Object parsed) {}
+        private record CacheEntry(String text, Object parsed, boolean immutable) {}
 
         private record CompiledSeg(
                 int kind,
@@ -1120,14 +1285,29 @@ public final class ParameterizedChainBlueprint<S> {
             String formatted = sb.toString();
             CacheEntry c = cache;
             if (c != null && formatted.equals(c.text())) {
-                return c.parsed();
+                if (c.immutable()) {
+                    return c.parsed();
+                }
+                Object safe = safeCacheForAssembler(c.parsed(), unpacker);
+                if (safe != null) {
+                    return safe;
+                }
             }
             try {
                 StringReader reader = new StringReader(formatted);
                 Object parsed = ((ArgumentType) argType).parse(reader, source);
                 if (reader.canRead()) return null;
                 Object stored = parsed != null ? parsed : OpaqueArgumentRule.NULL_PARSED_VALUE;
-                cache = new CacheEntry(formatted, stored);
+                if (stored == OpaqueArgumentRule.NULL_PARSED_VALUE || isKnownImmutableStaticArg(stored)) {
+                    cache = new CacheEntry(formatted, stored, true);
+                } else {
+                    Object safeToCache = safeCacheForAssembler(stored, unpacker);
+                    if (safeToCache != null) {
+                        boolean immutable = (safeToCache == stored)
+                                && (unpacker != null ? !unpacker.isMutableArgValue(stored) : !isKnownMutableStaticArg(stored));
+                        cache = new CacheEntry(formatted, safeToCache, immutable);
+                    }
+                }
                 return stored;
             } catch (CommandSyntaxException | RuntimeException e) {
                 return null;

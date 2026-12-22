@@ -1,5 +1,6 @@
 package com.mcfjit.frontend.packrat.brigadier;
 
+import com.mcfjit.frontend.McArgUnpacker;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.context.ContextChain;
 import com.mojang.brigadier.context.ParsedArgument;
@@ -145,7 +146,16 @@ public final class ParsedChainResult<S> {
      * terminal stage has no executable {@code Command}.
      */
     public ContextChain<S> materialize(S source, String fullInput) {
-        return materialize(source, fullInput, 0);
+        return materialize(source, fullInput, 0, null);
+    }
+
+    /**
+     * Materializes this relative-offset chain into a live Brigadier {@link ContextChain} starting
+     * at offset {@code 0} of {@code fullInput}, defensively cloning any mutable cached arguments
+     * via {@code unpacker} so downstream commands can never corrupt Packrat memo entries.
+     */
+    public ContextChain<S> materialize(S source, String fullInput, McArgUnpacker unpacker) {
+        return materialize(source, fullInput, 0, unpacker);
     }
 
     /**
@@ -153,6 +163,20 @@ public final class ParsedChainResult<S> {
      * at {@code initialOffset} within {@code fullInput}.
      */
     public ContextChain<S> materialize(S source, String fullInput, int initialOffset) {
+        return materialize(source, fullInput, initialOffset, null);
+    }
+
+    /**
+     * Materializes this relative-offset chain into a live Brigadier {@link ContextChain} starting
+     * at {@code initialOffset} within {@code fullInput}, defensively cloning any mutable cached
+     * arguments via {@code unpacker}.
+     */
+    public ContextChain<S> materialize(
+            S source,
+            String fullInput,
+            int initialOffset,
+            McArgUnpacker unpacker
+    ) {
         Objects.requireNonNull(fullInput, "fullInput");
         if (initialOffset < 0) {
             throw new IllegalArgumentException("initialOffset must be >= 0, got " + initialOffset);
@@ -183,7 +207,7 @@ public final class ParsedChainResult<S> {
             return null;
         }
 
-        CommandContext<S> execCtx = buildContext(terminal, starts[count - 1], source, fullInput, null);
+        CommandContext<S> execCtx = buildContext(terminal, starts[count - 1], source, fullInput, null, unpacker);
         if (count == 1) {
             return new ContextChain<>(List.of(), execCtx);
         }
@@ -192,7 +216,7 @@ public final class ParsedChainResult<S> {
         CommandContext<S>[] modifiers = new CommandContext[count - 1];
         CommandContext<S> child = execCtx;
         for (int i = count - 2; i >= 0; i--) {
-            CommandContext<S> modCtx = buildContext(stageArray[i], starts[i], source, fullInput, child);
+            CommandContext<S> modCtx = buildContext(stageArray[i], starts[i], source, fullInput, child, unpacker);
             modifiers[i] = modCtx;
             child = modCtx;
         }
@@ -204,7 +228,8 @@ public final class ParsedChainResult<S> {
             int absStart,
             S source,
             String fullInput,
-            CommandContext<S> child
+            CommandContext<S> child,
+            McArgUnpacker unpacker
     ) {
         List<RelativeParsedNode<S>> relNodes = stage.nodes();
         List<ParsedCommandNode<S>> absNodes = new ArrayList<>(relNodes.size());
@@ -216,7 +241,7 @@ public final class ParsedChainResult<S> {
         Map<String, ParsedArgument<S, ?>> absArgs = new LinkedHashMap<>(Math.max(4, relArgs.size() * 2));
         for (int i = 0, n = relArgs.size(); i < n; i++) {
             RelativeParsedArg<S> ra = relArgs.get(i);
-            absArgs.put(ra.name(), ra.materialize(absStart));
+            absArgs.put(ra.name(), ra.materialize(absStart, unpacker));
         }
 
         StringRange stageRange = StringRange.between(absStart, absStart + stage.relativeLength());

@@ -21,6 +21,7 @@ import com.mojang.brigadier.context.ContextChain;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -140,10 +141,8 @@ public final class Tier4FusedMacroFunction<S> {
     }
 
     private record TracedLineSnapshot<S>(
-            DerivationNode trace,
-            MemoTable memo,
             TemplateEditBuilder.ExpansionResult exp,
-            ParsedChainResult<S> parsed,
+            SpineIr.SpinePlan spinePlan,
             long lineFp
     ) {
     }
@@ -164,6 +163,7 @@ public final class Tier4FusedMacroFunction<S> {
         volatile CompiledShape<S> preferred;
         volatile boolean megamorphic;
         volatile boolean fallbackReleased;
+        volatile boolean evicted;
 
         // Cold learning state guarded strictly by writeLock
         final Map<Long, Integer> fnShapeObservations = new LinkedHashMap<>();
@@ -199,6 +199,7 @@ public final class Tier4FusedMacroFunction<S> {
     private final List<FunctionLine<S>> lines;
     private final List<DynamicLineSlot<S>> dynamicSlots;
     private final List<String> callerParamNames;
+    private final Map<String, Integer> callerParamIndex;
     private final BrigadierToIrLifter.LiftOptions liftOptions;
     private final IrPhase2Compiler phase2Compiler;
     private final Executor asyncCompileExecutor;
@@ -239,6 +240,15 @@ public final class Tier4FusedMacroFunction<S> {
         this.engine = Objects.requireNonNull(engine, "engine");
         this.lines = List.copyOf(Objects.requireNonNull(lines, "lines"));
         this.callerParamNames = List.copyOf(Objects.requireNonNull(callerParamNames, "callerParamNames"));
+        if (this.callerParamNames.size() > 4) {
+            Map<String, Integer> idxMap = new HashMap<>(this.callerParamNames.size() * 2);
+            for (int i = 0; i < this.callerParamNames.size(); i++) {
+                idxMap.putIfAbsent(this.callerParamNames.get(i), i);
+            }
+            this.callerParamIndex = Map.copyOf(idxMap);
+        } else {
+            this.callerParamIndex = null;
+        }
         this.liftOptions = liftOptions != null ? liftOptions : BrigadierToIrLifter.LiftOptions.DEFAULT;
         this.phase2Compiler = phase2Compiler;
         this.asyncCompileExecutor = asyncCompileExecutor;
@@ -323,12 +333,16 @@ public final class Tier4FusedMacroFunction<S> {
         Object cacheKey = permKey != null ? permKey : NULL_SCOPE_SENTINEL;
 
         ScopeState<S> scope = this.fastScope;
-        if (scope == null || (scope.cacheKey != cacheKey && !scope.cacheKey.equals(cacheKey))) {
+        if (scope == null || scope.evicted || (scope.cacheKey != cacheKey && !scope.cacheKey.equals(cacheKey))) {
             scope = scopes.get(cacheKey);
-            if (scope == null) {
+            if (scope == null || scope.evicted) {
                 return false;
             }
-            this.fastScope = scope;
+            synchronized (writeLock) {
+                if (!scope.evicted && scopes.get(cacheKey) == scope) {
+                    this.fastScope = scope;
+                }
+            }
         }
 
         CompiledShape<S> pref = scope.preferred;
@@ -442,12 +456,18 @@ public final class Tier4FusedMacroFunction<S> {
     public void releaseFallbackState(S source) {
         Object permKey = permissionKeyOf(source);
         Object cacheKey = permKey != null ? permKey : NULL_SCOPE_SENTINEL;
+        boolean shouldRelease = false;
         ScopeState<S> s = scopes.get(cacheKey);
-        if (s != null && !s.fallbackReleased) {
-            s.fallbackReleased = true;
-            for (DynamicLineSlot<S> slot : dynamicSlots) {
-                slot.packratLine.releaseScope(source);
+        if (s != null) {
+            synchronized (writeLock) {
+                if (!s.fallbackReleased) {
+                    s.fallbackReleased = true;
+                    shouldRelease = true;
+                }
             }
+        }
+        if (shouldRelease) {
+            releaseScopeLinesUnlocked(source);
         }
     }
 
@@ -461,7 +481,7 @@ public final class Tier4FusedMacroFunction<S> {
         if (rawMacroArgs == null) {
             return AtomicEvalResult.failed(0);
         }
-        Map<String, Object> view = new RawArgsMapView(callerParamNames, rawMacroArgs);
+        Map<String, Object> view = new RawArgsMapView(callerParamNames, callerParamIndex, rawMacroArgs);
         return instantiateAndLearnFallback(source, rawMacroArgs, view);
     }
 
@@ -514,14 +534,20 @@ public final class Tier4FusedMacroFunction<S> {
                         macroArgMap,
                         true,
                         (trace, memo, exp, parsed) -> {
-                            long fp = Tier4FusedMacroLine.computeTier4ShapeFingerprint(trace, memo, exp, parsed);
-                            snapshots[curDynIdx] = new TracedLineSnapshot<>(trace, memo, exp, parsed, fp);
+                            long fp = Tier4FusedMacroLine.computeTier4ShapeFingerprint(
+                                    trace, memo, exp, parsed, engine.unpacker());
+                            SpineIr.SpinePlan plan = SpineIrBuilder.build(
+                                    engine.projectedGrammar().grammar(), trace, memo, exp, engine.config().maxSpineNodes());
+                            snapshots[curDynIdx] = new TracedLineSnapshot<>(exp, plan, fp);
                         }
                 );
             } else {
                 res = dSlot.packratLine.instantiate(source, macroArgMap);
             }
             if (!res.succeeded() || res.chain() == null) {
+                if (discover) {
+                    observeDiscoveryFailure(source, cacheKey);
+                }
                 return AtomicEvalResult.failed(lineIdx);
             }
             if (discover) {
@@ -536,6 +562,26 @@ public final class Tier4FusedMacroFunction<S> {
             observeWholeFunctionPass(source, permKey, cacheKey, rawMacroArgs, snapshots, expandedTexts, wasExactCacheHit);
         }
         return new AtomicEvalResult<>(true, resolvedChains, -1);
+    }
+
+    private void observeDiscoveryFailure(S source, Object cacheKey) {
+        boolean shouldReleaseFallback = false;
+        synchronized (writeLock) {
+            PackratEngineConfig cfg = engine.config();
+            ScopeState<S> scope = getOrCreateScopeLocked(cacheKey);
+            if (scope.discoveryBudget > 0) {
+                scope.discoveryBudget--;
+            }
+            if (!scope.needsDiscovery(cfg.maxShapesPerLine())
+                    && scope.pendingFnShapes.isEmpty()
+                    && !scope.fallbackReleased) {
+                scope.fallbackReleased = true;
+                shouldReleaseFallback = true;
+            }
+        }
+        if (shouldReleaseFallback) {
+            releaseScopeLinesUnlocked(source);
+        }
     }
 
     private boolean checkNeedsDiscovery(Object cacheKey) {
@@ -555,8 +601,11 @@ public final class Tier4FusedMacroFunction<S> {
         scopes.put(cacheKey, scope);
         if (lruOrder.size() > cfg.maxScopesPerLine()) {
             Object eldestKey = lruOrder.keySet().iterator().next();
-            lruOrder.remove(eldestKey);
+            ScopeState<S> evictedScope = lruOrder.remove(eldestKey);
             scopes.remove(eldestKey);
+            if (evictedScope != null) {
+                evictedScope.evicted = true;
+            }
             ScopeState<S> curFast = this.fastScope;
             if (curFast != null && curFast.cacheKey.equals(eldestKey)) {
                 this.fastScope = null;
@@ -574,6 +623,7 @@ public final class Tier4FusedMacroFunction<S> {
             String[] expandedTexts,
             boolean[] wasExactCacheHit
     ) {
+        boolean shouldReleaseFallback = false;
         synchronized (writeLock) {
             PackratEngineConfig cfg = engine.config();
             ScopeState<S> scope = getOrCreateScopeLocked(cacheKey);
@@ -584,75 +634,87 @@ public final class Tier4FusedMacroFunction<S> {
                     && !scope.declinedFnShapes.isEmpty()
                     && scope.declinedAttempts >= cfg.maxShapesPerLine()) {
                 scope.discoveryBudget = 0;
-                releaseScopeLinesLocked(scope, source);
-                return;
-            }
-
-            int dynCount = dynamicSlots.size();
-            long fnFp = FNV_OFFSET_BASIS;
-            for (int d = 0; d < dynCount; d++) {
-                long lineFp;
-                if (snapshots[d] != null) {
-                    lineFp = snapshots[d].lineFp();
-                    scope.lastObservedLineFp[d] = lineFp;
-                    scope.hasLastObservedLineFp[d] = true;
-                    scope.lastObservedExpanded[d] = expandedTexts[d];
-                } else if (wasExactCacheHit[d]
-                        && scope.hasLastObservedLineFp[d]
-                        && Objects.equals(expandedTexts[d], scope.lastObservedExpanded[d])) {
-                    lineFp = scope.lastObservedLineFp[d];
-                } else {
-                    return;
+                if (!scope.fallbackReleased) {
+                    scope.fallbackReleased = true;
+                    shouldReleaseFallback = true;
                 }
-                // Megamorphic line isolation: if any single line exceeds maxShapesPerLine, stop whole-fn discovery!
-                scope.distinctLineFps[d].add(lineFp);
-                if (scope.distinctLineFps[d].size() > cfg.maxShapesPerLine()) {
-                    scope.megamorphic = true;
-                    scope.discoveryBudget = 0;
-                    releaseScopeLinesLocked(scope, source);
-                    return;
+            } else {
+                int dynCount = dynamicSlots.size();
+                long fnFp = FNV_OFFSET_BASIS;
+                boolean abortPass = false;
+                for (int d = 0; d < dynCount; d++) {
+                    long lineFp;
+                    if (snapshots[d] != null) {
+                        lineFp = snapshots[d].lineFp();
+                        scope.lastObservedLineFp[d] = lineFp;
+                        scope.hasLastObservedLineFp[d] = true;
+                        scope.lastObservedExpanded[d] = expandedTexts[d];
+                    } else if (wasExactCacheHit[d]
+                            && scope.hasLastObservedLineFp[d]
+                            && Objects.equals(expandedTexts[d], scope.lastObservedExpanded[d])) {
+                        lineFp = scope.lastObservedLineFp[d];
+                    } else {
+                        abortPass = true;
+                        break;
+                    }
+                    // Megamorphic line isolation: if any single line exceeds maxShapesPerLine, stop whole-fn discovery!
+                    scope.distinctLineFps[d].add(lineFp);
+                    if (scope.distinctLineFps[d].size() > cfg.maxShapesPerLine()) {
+                        scope.megamorphic = true;
+                        scope.discoveryBudget = 0;
+                        if (!scope.fallbackReleased) {
+                            scope.fallbackReleased = true;
+                            shouldReleaseFallback = true;
+                        }
+                        abortPass = true;
+                        break;
+                    }
+                    fnFp ^= lineFp;
+                    fnFp *= FNV_PRIME;
                 }
-                fnFp ^= lineFp;
-                fnFp *= FNV_PRIME;
-            }
 
-            if (scope.pendingFnShapes.contains(fnFp)) {
-                return;
-            }
-            for (CompiledShape<S> existing : scope.shapes) {
-                if (existing.fingerprint() == fnFp) {
-                    return;
+                if (!abortPass && !scope.pendingFnShapes.contains(fnFp)) {
+                    boolean alreadyCompiled = false;
+                    for (CompiledShape<S> existing : scope.shapes) {
+                        if (existing.fingerprint() == fnFp) {
+                            alreadyCompiled = true;
+                            break;
+                        }
+                    }
+                    if (!alreadyCompiled) {
+                        scope.discoveryBudget--;
+                        if (scope.declinedFnShapes.containsKey(fnFp)) {
+                            scope.declinedAttempts++;
+                        } else {
+                            int count = scope.fnShapeObservations.getOrDefault(fnFp, 0) + 1;
+                            if (count < cfg.promotionThreshold()) {
+                                if (scope.fnShapeObservations.size() < cfg.maxShapesPerLine() * 4) {
+                                    scope.fnShapeObservations.put(fnFp, count);
+                                }
+                            } else {
+                                scope.fnShapeObservations.remove(fnFp);
+                                compileAndPublishWholeFunctionLocked(
+                                        source, permKey, scope, fnFp, rawMacroArgs, snapshots, expandedTexts);
+                            }
+                        }
+                        if (!scope.needsDiscovery(cfg.maxShapesPerLine())
+                                && scope.pendingFnShapes.isEmpty()
+                                && !scope.fallbackReleased) {
+                            scope.fallbackReleased = true;
+                            shouldReleaseFallback = true;
+                        }
+                    }
                 }
             }
-
-            scope.discoveryBudget--;
-            if (scope.declinedFnShapes.containsKey(fnFp)) {
-                scope.declinedAttempts++;
-                return;
-            }
-
-            int count = scope.fnShapeObservations.getOrDefault(fnFp, 0) + 1;
-            if (count < cfg.promotionThreshold()) {
-                if (scope.fnShapeObservations.size() < cfg.maxShapesPerLine() * 4) {
-                    scope.fnShapeObservations.put(fnFp, count);
-                }
-                return;
-            }
-            scope.fnShapeObservations.remove(fnFp);
-
-            compileAndPublishWholeFunctionLocked(source, permKey, scope, fnFp, rawMacroArgs, snapshots, expandedTexts);
-            if (!scope.needsDiscovery(cfg.maxShapesPerLine()) && scope.pendingFnShapes.isEmpty()) {
-                releaseScopeLinesLocked(scope, source);
-            }
+        }
+        if (shouldReleaseFallback) {
+            releaseScopeLinesUnlocked(source);
         }
     }
 
-    private void releaseScopeLinesLocked(ScopeState<S> scope, S source) {
-        if (!scope.fallbackReleased) {
-            scope.fallbackReleased = true;
-            for (DynamicLineSlot<S> slot : dynamicSlots) {
-                slot.packratLine.releaseScope(source);
-            }
+    private void releaseScopeLinesUnlocked(S source) {
+        for (DynamicLineSlot<S> slot : dynamicSlots) {
+            slot.packratLine.releaseScope(source);
         }
     }
 
@@ -700,11 +762,11 @@ public final class Tier4FusedMacroFunction<S> {
                     declineFnShape(scope, fnFp);
                     return;
                 }
-                snap = new TracedLineSnapshot<>(trace, memo, exp, parsed, 0L);
+                SpineIr.SpinePlan plan = SpineIrBuilder.build(grammar, trace, memo, exp, cfg.maxSpineNodes());
+                snap = new TracedLineSnapshot<>(exp, plan, 0L);
             }
 
-            SpineIr.SpinePlan spinePlan = SpineIrBuilder.build(
-                    grammar, snap.trace(), snap.memo(), snap.exp(), cfg.maxSpineNodes());
+            SpineIr.SpinePlan spinePlan = snap.spinePlan();
             if (spinePlan == null) {
                 declineFnShape(scope, fnFp);
                 return;
@@ -743,7 +805,9 @@ public final class Tier4FusedMacroFunction<S> {
                 declineFnShape(scope, fnFp);
                 return;
             }
-            publishCompiledShapeLocked(scope, compiled);
+            if (!publishCompiledShapeLocked(scope, compiled)) {
+                engine.releaseGlobalCompiledSpineSlot();
+            }
             return;
         }
 
@@ -768,21 +832,34 @@ public final class Tier4FusedMacroFunction<S> {
                 } catch (Throwable ignored) {
                     compiled = null;
                 } finally {
+                    boolean publishedToScope = false;
+                    boolean shouldReleaseFallback = false;
                     synchronized (writeLock) {
                         scope.pendingFnShapes.remove(fnFp);
                         pendingAsyncCompiles.decrementAndGet();
                         boolean valid = !rejectedByGen
+                                && !scope.evicted
+                                && scopes.get(scope.cacheKey) == scope
                                 && (generationValid == null || generationValid.getAsBoolean());
                         if (valid) {
                             if (compiled != null) {
-                                publishCompiledShapeLocked(scope, compiled);
+                                publishedToScope = publishCompiledShapeLocked(scope, compiled);
                             } else {
                                 declineFnShape(scope, fnFp);
                             }
-                            if (!scope.needsDiscovery(cfg.maxShapesPerLine()) && scope.pendingFnShapes.isEmpty()) {
-                                releaseScopeLinesLocked(scope, source);
+                            if (!scope.needsDiscovery(cfg.maxShapesPerLine())
+                                    && scope.pendingFnShapes.isEmpty()
+                                    && !scope.fallbackReleased) {
+                                scope.fallbackReleased = true;
+                                shouldReleaseFallback = true;
                             }
                         }
+                    }
+                    if (compiled != null && !publishedToScope) {
+                        engine.releaseGlobalCompiledSpineSlot();
+                    }
+                    if (shouldReleaseFallback) {
+                        releaseScopeLinesUnlocked(source);
                     }
                 }
             });
@@ -819,36 +896,49 @@ public final class Tier4FusedMacroFunction<S> {
             return null;
         }
 
-        int dynCount = dynamicSlots.size();
-        List<FusedMacroGuardCompiler.LineSpec> lineSpecs = new ArrayList<>(dynCount);
-        boolean allZeroStringify = true;
-        boolean needsGuardState = false;
-        for (int d = 0; d < dynCount; d++) {
-            DynamicLineSlot<S> dSlot = dynamicSlots.get(d);
-            SpineGuardSpec.LineGuardPlan optPlan = lifted.optimizeGuardPlan(extractedLines.get(d).guardPlan());
-            if (!optPlan.supportsZeroStringifyFastPath()) {
-                allZeroStringify = false;
+        boolean slotCommitted = false;
+        try {
+            int dynCount = dynamicSlots.size();
+            List<FusedMacroGuardCompiler.LineSpec> lineSpecs = new ArrayList<>(dynCount);
+            boolean allZeroStringify = true;
+            boolean needsGuardState = false;
+            for (int d = 0; d < dynCount; d++) {
+                DynamicLineSlot<S> dSlot = dynamicSlots.get(d);
+                SpineGuardSpec.LineGuardPlan optPlan = lifted.optimizeGuardPlan(extractedLines.get(d).guardPlan());
+                if (!optPlan.supportsZeroStringifyFastPath()) {
+                    allZeroStringify = false;
+                }
+                if (optPlan.needsGuardState()) {
+                    needsGuardState = true;
+                }
+                lineSpecs.add(new FusedMacroGuardCompiler.LineSpec(
+                        dSlot.line.template(), optPlan, dSlot.varToCallerSlot));
             }
-            if (optPlan.needsGuardState()) {
-                needsGuardState = true;
-            }
-            lineSpecs.add(new FusedMacroGuardCompiler.LineSpec(
-                    dSlot.line.template(), optPlan, dSlot.varToCallerSlot));
-        }
 
-        FusedMacroInvoker<S> invoker = phase2Compiler.compileFused(
-                lineSpecs, lifted.irFunction(), unpacker, engine.maxRedirectDepth(), false);
-        if (invoker == null) {
-            return null;
+            FusedMacroInvoker<S> invoker = phase2Compiler.compileFused(
+                    lineSpecs, lifted.irFunction(), unpacker, engine.maxRedirectDepth(), false);
+            if (invoker == null) {
+                return null;
+            }
+            CompiledShape<S> compiled = new CompiledShape<>(
+                    fnFp, invoker, allZeroStringify, lifted.fullyNative(), needsGuardState);
+            slotCommitted = true;
+            return compiled;
+        } finally {
+            if (!slotCommitted) {
+                engine.releaseGlobalCompiledSpineSlot();
+            }
         }
-        return new CompiledShape<>(fnFp, invoker, allZeroStringify, lifted.fullyNative(), needsGuardState);
     }
 
-    private void publishCompiledShapeLocked(ScopeState<S> scope, CompiledShape<S> compiled) {
+    private boolean publishCompiledShapeLocked(ScopeState<S> scope, CompiledShape<S> compiled) {
+        if (scope.evicted || scopes.get(scope.cacheKey) != scope) {
+            return false;
+        }
         CompiledShape<S>[] prev = scope.shapes;
         for (CompiledShape<S> existing : prev) {
             if (existing.fingerprint() == compiled.fingerprint()) {
-                return;
+                return false;
             }
         }
         CompiledShape<S>[] next = Arrays.copyOf(prev, prev.length + 1);
@@ -868,6 +958,7 @@ public final class Tier4FusedMacroFunction<S> {
         scope.shapes = next;
         scope.preferred = compiled;
         this.fastScope = scope;
+        return true;
     }
 
     private static <S> void declineFnShape(ScopeState<S> scope, long fnFp) {
@@ -908,11 +999,26 @@ public final class Tier4FusedMacroFunction<S> {
     /** Zero-copy Map view over {@code (callerParamNames, rawMacroArgs)} avoiding HashMap allocation during warmup. */
     private static final class RawArgsMapView extends AbstractMap<String, Object> {
         private final List<String> names;
+        private final Map<String, Integer> nameIndex;
         private final Object[] values;
 
-        RawArgsMapView(List<String> names, Object[] values) {
+        RawArgsMapView(List<String> names, Map<String, Integer> nameIndex, Object[] values) {
             this.names = names;
+            this.nameIndex = nameIndex;
             this.values = values;
+        }
+
+        private int indexOfKey(String k) {
+            if (nameIndex != null) {
+                Integer boxed = nameIndex.get(k);
+                return boxed != null ? boxed.intValue() : -1;
+            }
+            for (int i = 0, n = names.size(); i < n; i++) {
+                if (names.get(i).equals(k)) {
+                    return i;
+                }
+            }
+            return -1;
         }
 
         @Override
@@ -920,7 +1026,7 @@ public final class Tier4FusedMacroFunction<S> {
             if (!(key instanceof String k)) {
                 return null;
             }
-            int idx = names.indexOf(k);
+            int idx = indexOfKey(k);
             return (idx >= 0 && idx < values.length) ? values[idx] : null;
         }
 
@@ -929,7 +1035,7 @@ public final class Tier4FusedMacroFunction<S> {
             if (!(key instanceof String k)) {
                 return false;
             }
-            int idx = names.indexOf(k);
+            int idx = indexOfKey(k);
             return idx >= 0 && idx < values.length && values[idx] != null;
         }
 

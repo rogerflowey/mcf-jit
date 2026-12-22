@@ -1104,7 +1104,7 @@ public final class PredicateRuntimeBridge {
         if (state != null && state.lootContext instanceof LootContext lc) {
             return cond.test(lc);
         }
-        return evalLootCondition(state, level, exec, x, y, z, cond, false);
+        return evalLootCondition(state, level, exec, x, y, z, cond, !isNonRecursiveLeaf(cond));
     }
 
     public static boolean evalPredicateById(
@@ -1123,10 +1123,15 @@ public final class PredicateRuntimeBridge {
             return false;
         }
         if (predId == null) return false;
-        ServerRuntimeCaches caches = ServerRuntimeCaches.forState(state, level);
-        Optional<Holder.Reference<LootItemCondition>> opt = caches.namedPredicates.get(predId);
-        if (opt == null) {
-            opt = caches.namedPredicates.computeIfAbsent(predId, id -> lookupNamedPredicate(level, id));
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forStateOrNull(state, level);
+        Optional<Holder.Reference<LootItemCondition>> opt;
+        if (caches != null) {
+            opt = caches.namedPredicates.get(predId);
+            if (opt == null) {
+                opt = caches.namedPredicates.computeIfAbsent(predId, id -> lookupNamedPredicate(level, id));
+            }
+        } else {
+            opt = lookupNamedPredicate(level, predId);
         }
         if (opt == null || opt.isEmpty()) return false;
         LootItemCondition cond = opt.get().value();
@@ -1161,10 +1166,7 @@ public final class PredicateRuntimeBridge {
         } else if (predRefOrStr instanceof String s) {
             leafJson = s;
         } else if (predRefOrStr instanceof LootItemCondition cond) {
-            if (state != null && state.lootContext instanceof LootContext lc) {
-                return cond.test(lc);
-            }
-            return evalLootCondition(state, level, exec, x, y, z, cond, false);
+            return evalDecodedPredicate(state, level, exec, x, y, z, cond);
         } else {
             return false;
         }
@@ -1189,7 +1191,7 @@ public final class PredicateRuntimeBridge {
         if (state != null && state.lootContext instanceof LootContext lc) {
             return cond.test(lc);
         }
-        return evalLootCondition(state, level, exec, x, y, z, cond, false);
+        return evalLootCondition(state, level, exec, x, y, z, cond, !isNonRecursiveLeaf(cond));
     }
 
     /**

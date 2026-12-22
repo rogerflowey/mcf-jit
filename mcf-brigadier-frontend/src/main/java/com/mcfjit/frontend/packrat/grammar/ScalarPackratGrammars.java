@@ -39,6 +39,7 @@ public final class ScalarPackratGrammars {
     public static final Atom<String> RES_NAMESPACE = Atom.of("scalar:res_namespace");
     public static final Atom<String> RES_PATH = Atom.of("scalar:res_path");
     public static final Atom<Boolean> RES_TAG_PREFIX = Atom.of("scalar:res_tag_prefix");
+    private static final Atom<Boolean> RES_END_BOUNDARY = Atom.of("scalar:res_end_boundary");
 
     public static final Atom<ScoreRange> SCORE_RANGE = Atom.of("scalar:score_range");
     public static final Atom<Integer> SCORE_RANGE_BOUND = Atom.of("scalar:score_range_bound");
@@ -72,20 +73,79 @@ public final class ScalarPackratGrammars {
 
     /**
      * Parsed Minecraft resource identifier together with its optional {@code #} tag marker.
+     * Supports Vanilla's empty-namespace ({@code :path -> minecraft:path}) and empty-path
+     * ({@code ns:}) forms cleanly even when {@link ResourceId} requires a non-empty path.
      */
-    public record ParsedResourceId(ResourceId id, boolean isTag) {
-        public ParsedResourceId {
+    public static final class ParsedResourceId {
+        private final String namespace;
+        private final String path;
+        private final ResourceId id;
+        private final boolean isTag;
+
+        public ParsedResourceId(ResourceId id, boolean isTag) {
             Objects.requireNonNull(id, "id");
+            this.namespace = id.namespace();
+            this.path = id.path();
+            this.id = id;
+            this.isTag = isTag;
         }
 
+        public ParsedResourceId(String namespace, String path, boolean isTag) {
+            Objects.requireNonNull(namespace, "namespace");
+            Objects.requireNonNull(path, "path");
+            if (namespace.isEmpty()) {
+                throw new IllegalArgumentException("namespace must not be empty");
+            }
+            this.namespace = namespace;
+            this.path = path;
+            this.isTag = isTag;
+            ResourceId built;
+            if (!path.isEmpty()) {
+                built = new ResourceId(namespace, path);
+            } else {
+                try {
+                    built = new ResourceId(namespace, path);
+                } catch (IllegalArgumentException ignored) {
+                    built = null;
+                }
+            }
+            this.id = built;
+        }
+
+        public String namespace() { return namespace; }
+        public String path() { return path; }
+        public ResourceId id() { return id; }
+        public boolean isTag() { return isTag; }
+
         public String formatted() {
-            return isTag ? "#" + id : id.toString();
+            return isTag ? ("#" + namespace + ":" + path) : (namespace + ":" + path);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof ParsedResourceId other)) return false;
+            return isTag == other.isTag
+                    && namespace.equals(other.namespace)
+                    && path.equals(other.path);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(namespace, path, isTag);
+        }
+
+        @Override
+        public String toString() {
+            return "ParsedResourceId[id=" + namespace + ":" + path + ", isTag=" + isTag + "]";
         }
     }
 
     /**
      * Registers (idempotently) and returns a composable {@link NamedRule} parsing a Minecraft
-     * resource ID ({@code #?([a-z0-9_.-]+:)?[a-z0-9_./-]+}).
+     * resource ID matching Vanilla {@code Identifier.read} / {@code Identifier.bySeparator}
+     * (supporting {@code path}, {@code ns:path}, {@code :path}, and {@code ns:}, with optional
+     * leading {@code #} when {@code allowTag} is true; rejecting empty tokens and bare {@code #}).
      */
     public static <S extends TrackedInput> NamedRule<S, ParsedResourceId> resourceId(
             Dictionary<S> dict,
@@ -99,13 +159,21 @@ public final class ScalarPackratGrammars {
 
         NamedRule<S, String> nsRule = resNamespaceRule(dict);
         NamedRule<S, String> pathRule = resPathRule(dict);
+        NamedRule<S, Boolean> endRule = resEndBoundaryRule(dict);
 
         Term<S> idBody = Term.alternative(
                 Term.sequence(
                         Term.named(nsRule, RES_NAMESPACE),
                         StringTerms.character(':'),
                         Term.cut(),
-                        Term.named(pathRule, RES_PATH)
+                        Term.optional(Term.named(pathRule, RES_PATH)),
+                        Term.ignore(endRule)
+                ),
+                Term.sequence(
+                        StringTerms.character(':'),
+                        Term.cut(),
+                        Term.optional(Term.named(pathRule, RES_PATH)),
+                        Term.ignore(endRule)
                 ),
                 Term.named(pathRule, RES_PATH)
         );
@@ -122,13 +190,10 @@ public final class ScalarPackratGrammars {
         }
 
         return dict.put(atom, fullTerm, scope -> {
-            String path = scope.get(RES_PATH);
-            if (path == null) {
-                return null;
-            }
             String ns = scope.getOrDefault(RES_NAMESPACE, "minecraft");
+            String path = scope.getOrDefault(RES_PATH, "");
             boolean isTag = allowTag && Boolean.TRUE.equals(scope.get(RES_TAG_PREFIX));
-            return new ParsedResourceId(new ResourceId(ns, path), isTag);
+            return new ParsedResourceId(ns, path, isTag);
         });
     }
 
@@ -404,6 +469,22 @@ public final class ScalarPackratGrammars {
                 }
             }
             return input.substring(start, end);
+        });
+    }
+
+    private static <S extends TrackedInput> NamedRule<S, Boolean> resEndBoundaryRule(Dictionary<S> dict) {
+        if (GrammarSupport.isBound(dict, RES_END_BOUNDARY)) {
+            return dict.getOrThrow(RES_END_BOUNDARY);
+        }
+        return dict.put(RES_END_BOUNDARY, state -> {
+            S input = state.input();
+            if (input.canRead()) {
+                char next = input.peek();
+                if (GrammarSupport.isResourcePathChar(next) || next == ':' || (next >= 'A' && next <= 'Z')) {
+                    return null;
+                }
+            }
+            return Boolean.TRUE;
         });
     }
 

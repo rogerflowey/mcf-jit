@@ -17,20 +17,24 @@ public interface TurboServerAccess {
     TurboServerContext dpturbo$getServerContext();
 
     /**
-     * Returns the {@link TurboServerContext} owned directly by {@code server}, or {@code null}
-     * if {@code server} is {@code null} or does not implement {@link TurboServerAccess}.
+     * Resolves the server-scoped {@link TurboServerContext} owned by {@code server}, or returns
+     * {@code null} when {@code server} is {@code null}. Uses a strictly weak fallback map for
+     * unmixed headless-test {@link MinecraftServer} stubs so distinct servers remain isolated.
      */
     @Nullable
     static TurboServerContext get(@Nullable MinecraftServer server) {
+        if (server == null) {
+            return null;
+        }
         if (server instanceof TurboServerAccess access) {
             return access.dpturbo$getServerContext();
         }
-        return null;
+        return TurboConfig.unmixedContextFor(server);
     }
 
     /**
-     * Resolves the {@link TurboServerContext} owned by {@code server}, or falls back to
-     * {@link TurboServerContext#active()} when {@code server} is {@code null} or unmixed.
+     * Resolves the {@link TurboServerContext} owned by {@code server}, falling back to
+     * {@link TurboServerContext#active()} ONLY when {@code server} is {@code null}.
      */
     static TurboServerContext of(@Nullable MinecraftServer server) {
         return TurboServerContext.forContext(get(server));
@@ -41,7 +45,14 @@ public interface TurboServerAccess {
      */
     @Nullable
     static MinecraftServer serverOf(@Nullable ServerLevel level) {
-        return level != null ? level.getServer() : null;
+        if (level == null) {
+            return null;
+        }
+        try {
+            return level.getServer();
+        } catch (NullPointerException ignored) {
+            return null;
+        }
     }
 
     /**
@@ -49,9 +60,15 @@ public interface TurboServerAccess {
      */
     @Nullable
     static MinecraftServer serverOf(@Nullable Entity entity) {
-        if (entity == null) return null;
-        Level lvl = entity.level();
-        return (lvl instanceof ServerLevel sl) ? sl.getServer() : null;
+        if (entity == null) {
+            return null;
+        }
+        try {
+            Level lvl = entity.level();
+            return (lvl instanceof ServerLevel sl) ? sl.getServer() : null;
+        } catch (NullPointerException ignored) {
+            return null;
+        }
     }
 
     /**

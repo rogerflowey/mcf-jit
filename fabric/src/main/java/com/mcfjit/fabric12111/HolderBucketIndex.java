@@ -30,9 +30,10 @@ public final class HolderBucketIndex {
     }
 
     /**
-     * Zero-substring fast UUID parser for canonical 36-char lowercase/uppercase hyphenated UUIDs
-     * ({@code xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}). Returns {@code null} immediately for fake
-     * players, player usernames, or any non-UUID string.
+     * Zero-substring fast UUID parser for canonical 36-char lowercase hyphenated UUIDs
+     * ({@code xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}, matching {@code Entity.getStringUUID()}).
+     * Returns {@code null} immediately for fake players, player usernames, uppercase hex,
+     * or any non-canonical UUID string.
      */
     @Nullable
     public static UUID tryParseUuid(@Nullable String s) {
@@ -58,7 +59,6 @@ public final class HolderBucketIndex {
             int d;
             if (ch >= '0' && ch <= '9') d = ch - '0';
             else if (ch >= 'a' && ch <= 'f') d = ch - 'a' + 10;
-            else if (ch >= 'A' && ch <= 'F') d = ch - 'A' + 10;
             else return -1L;
             v = (v << 4) | d;
         }

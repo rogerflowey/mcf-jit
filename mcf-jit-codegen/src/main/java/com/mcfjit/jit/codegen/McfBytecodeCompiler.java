@@ -709,33 +709,39 @@ public final class McfBytecodeCompiler {
 
     private static boolean instHasIncompatibleUnboxedMacroArg(LoweredInst inst, LoweredFunction lf, ValueType[] holeTypes) {
         if (inst instanceof LoweredInst.WriteStateInst ws) {
-            return exprHasIncompatibleUnboxedMacroArg(ws.value(), lf, holeTypes);
+            boolean expectStr = ws.target() instanceof StateLoc.Local l && l.type() == ValueType.STRING;
+            return exprHasIncompatibleUnboxedMacroArg(ws.value(), lf, holeTypes, expectStr);
         }
         if (inst instanceof LoweredInst.IntrinsicInst ii) {
-            for (Expr arg : ii.args()) {
-                if (exprHasIncompatibleUnboxedMacroArg(arg, lf, holeTypes)) return true;
+            List<OpDesc.ArgKind> kinds = ii.desc().argKinds();
+            List<Expr> args = ii.args();
+            for (int i = 0; i < args.size(); i++) {
+                boolean expectStr = i < kinds.size() && kinds.get(i) == OpDesc.ArgKind.STRING;
+                if (exprHasIncompatibleUnboxedMacroArg(args.get(i), lf, holeTypes, expectStr)) return true;
             }
             return false;
         }
         if (inst instanceof LoweredInst.CondBranch cb) {
-            return exprHasIncompatibleUnboxedMacroArg(cb.cond(), lf, holeTypes);
+            return exprHasIncompatibleUnboxedMacroArg(cb.cond(), lf, holeTypes, false);
         }
         if (inst instanceof LoweredInst.SwitchInst sw) {
-            return exprHasIncompatibleUnboxedMacroArg(sw.scrutinee(), lf, holeTypes);
+            return exprHasIncompatibleUnboxedMacroArg(sw.scrutinee(), lf, holeTypes, false);
         }
         if (inst instanceof LoweredInst.CallInst ci) {
             for (Expr a : ci.args()) {
-                if (exprHasIncompatibleUnboxedMacroArg(a, lf, holeTypes)) return true;
+                if (exprHasIncompatibleUnboxedMacroArg(a, lf, holeTypes, false)) return true;
             }
             return false;
         }
         if (inst instanceof LoweredInst.ReturnInst ri) {
-            return exprHasIncompatibleUnboxedMacroArg(ri.value(), lf, holeTypes);
+            return exprHasIncompatibleUnboxedMacroArg(ri.value(), lf, holeTypes, false);
         }
         return false;
     }
 
-    private static boolean exprHasIncompatibleUnboxedMacroArg(Expr e, LoweredFunction lf, ValueType[] holeTypes) {
+    private static boolean exprHasIncompatibleUnboxedMacroArg(
+            Expr e, LoweredFunction lf, ValueType[] holeTypes, boolean expectString
+    ) {
         if (e == null) return false;
         if (e instanceof Expr.MacroArg ma) {
             int idx = lf.paramIndex(ma.paramName());
@@ -744,35 +750,87 @@ public final class McfBytecodeCompiler {
             }
             ValueType storage = holeTypes[idx];
             if (storage == ValueType.OBJECT || storage == ValueType.STRING) {
-                return ma.type() == ValueType.INT
+                if (ma.type() == ValueType.INT
                         || ma.type() == ValueType.DOUBLE
                         || ma.type() == ValueType.FLOAT
-                        || ma.type() == ValueType.BOOL;
+                        || ma.type() == ValueType.BOOL) {
+                    return true;
+                }
+            }
+            if (expectString || ma.type() == ValueType.STRING) {
+                // Only STRING and INT preserve 100% Vanilla MacroFunction.stringify parity without runtime helper
+                // (DOUBLE/FLOAT need DecimalFormat trimming, BOOL may come from ByteTag, OBJECT may be StringTag/Tag).
+                return storage != ValueType.STRING && storage != ValueType.INT;
             }
             return false;
         }
-        if (e instanceof Expr.Unary u) return exprHasIncompatibleUnboxedMacroArg(u.operand(), lf, holeTypes);
-        if (e instanceof Expr.Binary b) {
-            return exprHasIncompatibleUnboxedMacroArg(b.lhs(), lf, holeTypes)
-                    || exprHasIncompatibleUnboxedMacroArg(b.rhs(), lf, holeTypes);
+        if (e instanceof Expr.Const con) {
+            if (con.value() instanceof Expr embedded) {
+                return exprHasIncompatibleUnboxedMacroArg(embedded, lf, holeTypes, false);
+            }
+            if (con.value() instanceof NbtValueExpr nbt) {
+                return nbtExprHasIncompatibleUnboxedMacroArg(nbt, lf, holeTypes);
+            }
+            return false;
         }
-        if (e instanceof Expr.InRange ir) return exprHasIncompatibleUnboxedMacroArg(ir.value(), lf, holeTypes);
+        if (e instanceof Expr.NbtTemplate nt) {
+            return nbtExprHasIncompatibleUnboxedMacroArg(nt.template(), lf, holeTypes);
+        }
+        if (e instanceof Expr.Unary u) {
+            return exprHasIncompatibleUnboxedMacroArg(u.operand(), lf, holeTypes, false);
+        }
+        if (e instanceof Expr.Binary b) {
+            boolean strCmp = b.op().isComparison()
+                    && (b.lhs().type() == ValueType.STRING || b.rhs().type() == ValueType.STRING);
+            return exprHasIncompatibleUnboxedMacroArg(b.lhs(), lf, holeTypes, strCmp)
+                    || exprHasIncompatibleUnboxedMacroArg(b.rhs(), lf, holeTypes, strCmp);
+        }
+        if (e instanceof Expr.InRange ir) {
+            return exprHasIncompatibleUnboxedMacroArg(ir.value(), lf, holeTypes, false);
+        }
         if (e instanceof Expr.LocalDir ld) {
-            return exprHasIncompatibleUnboxedMacroArg(ld.yaw(), lf, holeTypes)
-                    || exprHasIncompatibleUnboxedMacroArg(ld.pitch(), lf, holeTypes)
-                    || exprHasIncompatibleUnboxedMacroArg(ld.lx(), lf, holeTypes)
-                    || exprHasIncompatibleUnboxedMacroArg(ld.ly(), lf, holeTypes)
-                    || exprHasIncompatibleUnboxedMacroArg(ld.lz(), lf, holeTypes);
+            return exprHasIncompatibleUnboxedMacroArg(ld.yaw(), lf, holeTypes, false)
+                    || exprHasIncompatibleUnboxedMacroArg(ld.pitch(), lf, holeTypes, false)
+                    || exprHasIncompatibleUnboxedMacroArg(ld.lx(), lf, holeTypes, false)
+                    || exprHasIncompatibleUnboxedMacroArg(ld.ly(), lf, holeTypes, false)
+                    || exprHasIncompatibleUnboxedMacroArg(ld.lz(), lf, holeTypes, false);
         }
         if (e instanceof Expr.Vec3 v) {
-            return exprHasIncompatibleUnboxedMacroArg(v.x(), lf, holeTypes)
-                    || exprHasIncompatibleUnboxedMacroArg(v.y(), lf, holeTypes)
-                    || exprHasIncompatibleUnboxedMacroArg(v.z(), lf, holeTypes);
+            return exprHasIncompatibleUnboxedMacroArg(v.x(), lf, holeTypes, false)
+                    || exprHasIncompatibleUnboxedMacroArg(v.y(), lf, holeTypes, false)
+                    || exprHasIncompatibleUnboxedMacroArg(v.z(), lf, holeTypes, false);
         }
         if (e instanceof Expr.Query q) {
-            for (Expr a : q.args()) {
-                if (exprHasIncompatibleUnboxedMacroArg(a, lf, holeTypes)) return true;
+            List<OpDesc.ArgKind> kinds = q.desc().argKinds();
+            List<Expr> args = q.args();
+            for (int i = 0; i < args.size(); i++) {
+                boolean argStr = i < kinds.size() && kinds.get(i) == OpDesc.ArgKind.STRING;
+                if (exprHasIncompatibleUnboxedMacroArg(args.get(i), lf, holeTypes, argStr)) return true;
             }
+        }
+        return false;
+    }
+
+    private static boolean nbtExprHasIncompatibleUnboxedMacroArg(
+            NbtValueExpr nbt, LoweredFunction lf, ValueType[] holeTypes
+    ) {
+        if (nbt == null) return false;
+        if (nbt instanceof NbtValueExpr.StringSlice ss) {
+            return nbtExprHasIncompatibleUnboxedMacroArg(ss.source(), lf, holeTypes)
+                    || exprHasIncompatibleUnboxedMacroArg(ss.start(), lf, holeTypes, false)
+                    || exprHasIncompatibleUnboxedMacroArg(ss.end(), lf, holeTypes, false);
+        }
+        if (nbt instanceof NbtValueExpr.MacroTemplateCompound c) {
+            for (NbtValueExpr v : c.entries().values()) {
+                if (nbtExprHasIncompatibleUnboxedMacroArg(v, lf, holeTypes)) return true;
+            }
+            return false;
+        }
+        if (nbt instanceof NbtValueExpr.MacroTemplateList l) {
+            for (NbtValueExpr v : l.elements()) {
+                if (nbtExprHasIncompatibleUnboxedMacroArg(v, lf, holeTypes)) return true;
+            }
+            return false;
         }
         return false;
     }
@@ -4659,6 +4717,8 @@ public final class McfBytecodeCompiler {
             else collectLocLocals(hs.loc(), out);
         } else if (e instanceof Expr.Const con) {
             if (con.value() instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
+            else if (con.value() instanceof Expr embedded) collectExprLocals(embedded, out);
+            else if (con.value() instanceof NbtValueExpr nbt) collectNbtExprLocals(nbt, out);
         } else if (e instanceof Expr.Unary u) {
             collectExprLocals(u.operand(), out);
         } else if (e instanceof Expr.Binary b) {
@@ -4681,6 +4741,10 @@ public final class McfBytecodeCompiler {
         if (expr == null) return;
         if (expr instanceof NbtValueExpr.FromEntity fe) {
             if (fe.target() instanceof EntityRef.EntityLocal el) out.add(el.localIndex());
+        } else if (expr instanceof NbtValueExpr.StringSlice ss) {
+            collectNbtExprLocals(ss.source(), out);
+            collectExprLocals(ss.start(), out);
+            collectExprLocals(ss.end(), out);
         } else if (expr instanceof NbtValueExpr.MacroTemplateCompound c) {
             for (NbtValueExpr v : c.entries().values()) collectNbtExprLocals(v, out);
         } else if (expr instanceof NbtValueExpr.MacroTemplateList l) {

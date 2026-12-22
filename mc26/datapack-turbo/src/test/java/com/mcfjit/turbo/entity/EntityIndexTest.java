@@ -5,12 +5,19 @@ import com.mcfjit.turbo.api.EntityIndexAccess;
 import com.mcfjit.turbo.api.PredicateFastPathSpi;
 import com.mcfjit.turbo.common.TurboServerContext;
 import net.minecraft.SharedConstants;
+import net.minecraft.commands.arguments.selector.EntitySelector;
+import net.minecraft.commands.arguments.selector.EntitySelectorParser;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 //? if >=26.3 {
 import net.minecraft.world.entity.EntityTypes;
 //? }
+import net.minecraft.world.level.entity.EntityTypeTest;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import sun.misc.Unsafe;
@@ -34,6 +41,7 @@ class EntityIndexTest {
     private static Field ENTITY_TYPE_FIELD;
     private static Field ENTITY_TAGS_FIELD;
     private static Field ENTITY_ID_FIELD;
+    private static Field ENTITY_POSITION_FIELD;
     private static int nextEntityId = 100;
 
     @BeforeAll
@@ -51,6 +59,16 @@ class EntityIndexTest {
         ENTITY_TAGS_FIELD.setAccessible(true);
         ENTITY_ID_FIELD = Entity.class.getDeclaredField("id");
         ENTITY_ID_FIELD.setAccessible(true);
+        ENTITY_POSITION_FIELD = Entity.class.getDeclaredField("position");
+        ENTITY_POSITION_FIELD.setAccessible(true);
+    }
+
+    private static void setPos(Entity entity, double x, double y, double z) {
+        try {
+            ENTITY_POSITION_FIELD.set(entity, new Vec3(x, y, z));
+        } catch (Exception ex) {
+            throw new RuntimeException(ex);
+        }
     }
 
     private static Entity stubEntity(EntityType<?> type, String... initialTags) {
@@ -539,5 +557,113 @@ class EntityIndexTest {
         assertTrue(ServerLevelEntityIndex.overridesGetTeam(net.minecraft.world.entity.TamableAnimal.class));
         assertFalse(ServerLevelEntityIndex.overridesNonPlayerScoreboardName(net.minecraft.world.entity.Marker.class));
         assertFalse(ServerLevelEntityIndex.overridesNonPlayerScoreboardName(net.minecraft.server.level.ServerPlayer.class));
+    }
+
+    @Test
+    void testOrderNearestAndFurthestTieBreakingWithOutOfOrderTagBucket() throws Exception {
+        TurboServerContext.resetActiveForTests();
+        try {
+            assertTrue(EntitySelector.ORDER_ARBITRARY != EntitySelectorParser.ORDER_RANDOM);
+            assertTrue(EntitySelectorParser.ORDER_NEAREST != EntitySelectorParser.ORDER_RANDOM);
+            assertTrue(EntitySelectorParser.ORDER_FURTHEST != EntitySelectorParser.ORDER_RANDOM);
+
+            StubIndexedLevel level = (StubIndexedLevel) UNSAFE.allocateInstance(StubIndexedLevel.class);
+            ServerLevelEntityIndex idx = new ServerLevelEntityIndex();
+            level.entityIndex = idx;
+
+            EntityType<?> markerType = /*? if >=26.3 {*/ EntityTypes.MARKER /*?} else {*/ /*EntityType.MARKER*/ /*?}*/;
+            Entity e0 = stubEntity(markerType);
+            Entity e1 = stubEntity(markerType);
+            Entity e2 = stubEntity(markerType);
+            Entity far = stubEntity(markerType);
+            Entity near = stubEntity(markerType);
+
+            ENTITY_TAGS_FIELD.set(e0, new ObservingTagSet(e0, Set.of()));
+            ENTITY_TAGS_FIELD.set(e1, new ObservingTagSet(e1, Set.of()));
+            ENTITY_TAGS_FIELD.set(e2, new ObservingTagSet(e2, Set.of("tie_near", "tie_far", "tie_aabb")));
+            ENTITY_TAGS_FIELD.set(far, new ObservingTagSet(far, Set.of("tie_near", "tie_far", "tie_aabb")));
+            ENTITY_TAGS_FIELD.set(near, new ObservingTagSet(near, Set.of("tie_near", "tie_far", "tie_aabb")));
+
+            setPos(e0, 10.0, 64.0, 0.0);
+            setPos(e1, 10.0, 64.0, 0.0);
+            setPos(e2, 10.0, 64.0, 0.0);
+            setPos(far, 50.0, 64.0, 0.0);
+            setPos(near, 2.0, 64.0, 0.0);
+
+            idx.onEntityAdded(e0);   // seq 0
+            idx.onEntityAdded(e1);   // seq 1
+            idx.onEntityAdded(e2);   // seq 2
+            idx.onEntityAdded(far);  // seq 3
+            idx.onEntityAdded(near); // seq 4
+
+            // Dynamically tag older entities in reverse tracking order -> out-of-order TagBuckets [e2, far, near, e1, e0]
+            for (String tag : List.of("tie_near", "tie_far", "tie_aabb")) {
+                e1.entityTags().add(tag);
+                e0.entityTags().add(tag);
+            }
+
+            // 1. ORDER_RANDOM skips TimSort (requireTrackingOrder == false)
+            List<Entity> randomOut = new ArrayList<>();
+            assertTrue(EntitySelectorFastPath.tryAddEntities(
+                    randomOut, level, null, e -> true, EntityTypeTest.forClass(Entity.class),
+                    null, "tie_near", null, Integer.MAX_VALUE,
+                    EntitySelectorParser.ORDER_RANDOM != EntitySelectorParser.ORDER_RANDOM));
+            assertEquals(List.of(e2, far, near, e1, e0), randomOut,
+                    "ORDER_RANDOM must skip TagBucket TimSort and return raw order");
+
+            // 2. ORDER_NEAREST (aabb == null) preserves exact Vanilla tracking-order tie-breaking [e0, e1, e2]
+            List<Entity> nearestOut = new ArrayList<>();
+            assertTrue(EntitySelectorFastPath.tryAddEntities(
+                    nearestOut, level, null, e -> true, EntityTypeTest.forClass(Entity.class),
+                    null, "tie_near", null, Integer.MAX_VALUE,
+                    EntitySelectorParser.ORDER_NEAREST != EntitySelectorParser.ORDER_RANDOM));
+            EntitySelectorParser.ORDER_NEAREST.accept(Vec3.ZERO, nearestOut);
+            assertEquals(List.of(near, e0, e1, e2, far), nearestOut,
+                    "ORDER_NEAREST must break equal-distance ties in exact Vanilla onTrackingStart order");
+
+            // 3. ORDER_FURTHEST (aabb == null) preserves exact Vanilla tracking-order tie-breaking [e0, e1, e2]
+            List<Entity> furthestOut = new ArrayList<>();
+            assertTrue(EntitySelectorFastPath.tryAddEntities(
+                    furthestOut, level, null, e -> true, EntityTypeTest.forClass(Entity.class),
+                    null, "tie_far", null, Integer.MAX_VALUE,
+                    EntitySelectorParser.ORDER_FURTHEST != EntitySelectorParser.ORDER_RANDOM));
+            EntitySelectorParser.ORDER_FURTHEST.accept(Vec3.ZERO, furthestOut);
+            assertEquals(List.of(far, e0, e1, e2, near), furthestOut,
+                    "ORDER_FURTHEST must break equal-distance ties in exact Vanilla onTrackingStart order");
+
+            // 4. ORDER_NEAREST (aabb != null) also preserves exact Vanilla tracking-order tie-breaking [e0, e1, e2]
+            List<Entity> aabbOut = new ArrayList<>();
+            assertTrue(EntitySelectorFastPath.tryAddEntities(
+                    aabbOut, level, new AABB(-100, -100, -100, 100, 100, 100), e -> true,
+                    EntityTypeTest.forClass(Entity.class), null, "tie_aabb", null, Integer.MAX_VALUE,
+                    EntitySelectorParser.ORDER_NEAREST != EntitySelectorParser.ORDER_RANDOM));
+            EntitySelectorParser.ORDER_NEAREST.accept(Vec3.ZERO, aabbOut);
+            assertEquals(List.of(near, e0, e1, e2, far), aabbOut,
+                    "ORDER_NEAREST with aabb must break equal-distance ties in exact Vanilla onTrackingStart order");
+        } finally {
+            TurboServerContext.resetActiveForTests();
+        }
+    }
+
+    private static final class StubIndexedLevel extends ServerLevel implements IndexedServerLevel {
+        ServerLevelEntityIndex entityIndex;
+
+        StubIndexedLevel() {
+            //? if >=26.4 {
+            super(null, null, null, null, null, null, List.of(), false);
+            //? } else {
+            //super(null, null, null, null, null, null, false, 0L, List.of(), false);
+            //? }
+        }
+
+        @Override
+        public MinecraftServer getServer() {
+            return null;
+        }
+
+        @Override
+        public ServerLevelEntityIndex dpturbo$getEntityIndex() {
+            return entityIndex;
+        }
     }
 }

@@ -8,6 +8,8 @@ import com.mcfjit.fabric12111.TrackableScoreboard;
 import com.mcfjit.jit.abi.JitExecState;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.numbers.NumberFormat;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.PlayerScoreEntry;
 import net.minecraft.world.scores.PlayerTeam;
@@ -28,6 +30,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -164,6 +167,9 @@ public abstract class MixinScoreboard implements TrackableScoreboard, ShadowSpil
 
     @Override
     public HolderBucketIndex mcfjit$getObjectiveHolderIndex(@Nullable Objective objective) {
+        if (this.mcfjit$activeSpillState != null) {
+            ScoreRuntimeOps.drainPendingSpills((Scoreboard) (Object) this);
+        }
         if (objective == null) return HolderBucketIndex.EMPTY;
         HolderBucketIndex bucket = this.mcfjit$holdersByObjective.get(objective);
         return bucket != null ? bucket : HolderBucketIndex.EMPTY;
@@ -325,6 +331,28 @@ public abstract class MixinScoreboard implements TrackableScoreboard, ShadowSpil
         if (active != null && (active.nonDummyActiveCount > 0
                 || criteria == null
                 || criteria == ObjectiveCriteria.DUMMY)) {
+            ScoreRuntimeOps.drainPendingSpills((Scoreboard) (Object) this);
+        }
+    }
+
+    @Inject(method = "addObjective", at = @At("HEAD"))
+    private void mcfjit$beforeAddObjective(
+            String name,
+            ObjectiveCriteria criteria,
+            Component displayName,
+            ObjectiveCriteria.RenderType renderType,
+            boolean displayAutoUpdate,
+            @Nullable NumberFormat numberFormat,
+            CallbackInfoReturnable<Objective> cir
+    ) {
+        if (this.mcfjit$activeSpillState != null) {
+            ScoreRuntimeOps.drainPendingSpills((Scoreboard) (Object) this);
+        }
+    }
+
+    @Inject(method = "packPlayerScores", at = @At("HEAD"))
+    private void mcfjit$beforePackPlayerScores(CallbackInfoReturnable<List<Scoreboard.PackedScore>> cir) {
+        if (this.mcfjit$activeSpillState != null) {
             ScoreRuntimeOps.drainPendingSpills((Scoreboard) (Object) this);
         }
     }

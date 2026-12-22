@@ -13,7 +13,7 @@ import java.util.function.BiFunction;
  * <ul>
  *   <li>A 16,384-slot linear-probed (max probe 4) generation-tagged table mapping
  *       {@code (holderName, objectiveName)} to typed {@code (H, O, S, tracked, readOnly)}.</li>
- *   <li>A 256-slot direct-mapped generation-tagged objective lookup table mapping
+ *   <li>A 2048-slot 4-way linear-probed generation-tagged objective lookup table mapping
  *       {@code objectiveName} to {@code O}.</li>
  *   <li>O(1) scoreboard generation bumps without zeroing 330 KB of parallel arrays on every
  *       score reset / mob death, paired with periodic full scrubbing every
@@ -150,13 +150,20 @@ public final class ScoreSlotTable<SB, H, O, S> {
         return null;
     }
 
-    /** Caches a non-null objective at the current generation without tracked/readOnly metadata. */
+    /** Caches a non-null objective at the current generation, preserving valid metadata if identical. */
     public void putObjective(String objName, O obj) {
         if (obj != null) {
             int target = findObjectiveInsertSlot(objName);
+            String prevName = objCacheNames[target];
+            boolean preserveMeta = objSlotGen[target] == this.lastGen
+                    && objCacheVals[target] == obj
+                    && prevName != null && (prevName == objName || prevName.equals(objName))
+                    && (objCacheFlags[target] & OBJ_FLAG_META_VALID) != 0;
             objCacheNames[target] = objName;
             objCacheVals[target] = obj;
-            objCacheFlags[target] = 0;
+            if (!preserveMeta) {
+                objCacheFlags[target] = 0;
+            }
             objSlotGen[target] = this.lastGen;
         }
     }
@@ -346,6 +353,7 @@ public final class ScoreSlotTable<SB, H, O, S> {
     public void putAbsent(String holderStr, String objStr, long nonUuidInsertEpoch) {
         int base = mix(holderStr.hashCode() * 31 + objStr.hashCode());
         int firstEmpty = -1;
+        int firstAbsent = -1;
         int target = -1;
         long curGen = this.lastGen;
         for (int p = 0; p < MAX_PROBE; p++) {
@@ -361,9 +369,16 @@ public final class ScoreSlotTable<SB, H, O, S> {
                 target = idx;
                 break;
             }
+            if (sc == ABSENT_SCORE_SENTINEL) {
+                if (absentSlotEpoch[idx] != nonUuidInsertEpoch) {
+                    if (firstEmpty < 0) firstEmpty = idx;
+                } else if (firstAbsent < 0) {
+                    firstAbsent = idx;
+                }
+            }
         }
         if (target < 0) {
-            target = firstEmpty >= 0 ? firstEmpty : (base & MASK);
+            target = firstEmpty >= 0 ? firstEmpty : (firstAbsent >= 0 ? firstAbsent : (base & MASK));
         }
         holderStrs[target] = holderStr;
         objStrs[target] = objStr;
@@ -404,6 +419,7 @@ public final class ScoreSlotTable<SB, H, O, S> {
     ) {
         int base = mix(holderStr.hashCode() * 31 + objStr.hashCode());
         int firstEmpty = -1;
+        int firstAbsent = -1;
         int target = -1;
         long curGen = this.lastGen;
         for (int p = 0; p < MAX_PROBE; p++) {
@@ -419,9 +435,14 @@ public final class ScoreSlotTable<SB, H, O, S> {
                 target = idx;
                 break;
             }
+            if (sc == ABSENT_SCORE_SENTINEL) {
+                if (firstAbsent < 0 || absentSlotEpoch[idx] < absentSlotEpoch[firstAbsent]) {
+                    firstAbsent = idx;
+                }
+            }
         }
         if (target < 0) {
-            target = firstEmpty >= 0 ? firstEmpty : (base & MASK);
+            target = firstEmpty >= 0 ? firstEmpty : (firstAbsent >= 0 ? firstAbsent : (base & MASK));
         }
         holderStrs[target] = holderStr;
         objStrs[target] = objStr;
@@ -506,6 +527,8 @@ public final class ScoreSlotTable<SB, H, O, S> {
         h ^= (h >>> 16);
         h *= 0x85ebca6b;
         h ^= (h >>> 13);
+        h *= 0xc2b2ae35;
+        h ^= (h >>> 16);
         return h;
     }
 }

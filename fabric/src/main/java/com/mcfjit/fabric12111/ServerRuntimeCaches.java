@@ -221,7 +221,8 @@ final class ServerRuntimeCaches {
         return caches != null ? caches : HEADLESS_FALLBACK;
     }
 
-    static ServerRuntimeCaches forState(@Nullable JitExecState state, @Nullable ServerLevel level) {
+    @Nullable
+    static ServerRuntimeCaches forStateOrNull(@Nullable JitExecState state, @Nullable ServerLevel level) {
         if (state != null) {
             if (state.runtimeHost instanceof ServerJitManager mgr && !mgr.isClosed()) {
                 return mgr.caches();
@@ -230,8 +231,17 @@ final class ServerRuntimeCaches {
                 ServerJitManager mgr = ServerJitManager.forRuntime(rt);
                 if (mgr != null) return mgr.caches();
             }
+            if (state.baseSource instanceof CommandSourceStack base && base.getServer() != null) {
+                ServerJitManager mgr = ServerJitManager.get(base.getServer());
+                if (mgr != null) return mgr.caches();
+            }
         }
-        return forLevel(level);
+        return forLevelOrNull(level);
+    }
+
+    static ServerRuntimeCaches forState(@Nullable JitExecState state, @Nullable ServerLevel level) {
+        ServerRuntimeCaches caches = forStateOrNull(state, level);
+        return caches != null ? caches : HEADLESS_FALLBACK;
     }
 
     net.minecraft.resources.Identifier toMcId(ResourceId id) {

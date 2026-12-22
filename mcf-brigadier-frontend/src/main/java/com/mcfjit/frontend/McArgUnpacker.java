@@ -376,6 +376,39 @@ public interface McArgUnpacker {
         if (parsed instanceof NbtValue nv) {
             return nv.deepCopy();
         }
+        if (parsed instanceof java.util.EnumSet<?> es) {
+            return es.clone();
+        }
         return parsed;
+    }
+
+    /**
+     * Validates whether a live Minecraft {@code Tag} (or {@link NbtValue}) can be safely bound
+     * directly in Mode-1 macro unboxing matching Vanilla's {@code TagParser} constraints (e.g.
+     * nesting depth {@code <= 512}, valid compound keys, valid tag structure). Returning
+     * {@code false} causes Mode-1 direct tag binding to deopt cleanly to Vanilla parsing.
+     */
+    default boolean isValidMacroNbtTag(Object tag) {
+        return true;
+    }
+
+    /**
+     * Returns {@code true} if {@code value} is a mutable parsed Brigadier argument object (such as
+     * a live Minecraft {@code Tag}, {@link NbtValue} container, or {@link java.util.EnumSet}) that
+     * MUST be defensively cloned before sharing across invocations.
+     */
+    default boolean isMutableArgValue(Object value) {
+        if (value == null) {
+            return false;
+        }
+        if (value instanceof NbtValue.NbtCompound
+                || value instanceof NbtValue.NbtList
+                || value instanceof NbtValue.NbtIntArray
+                || value instanceof NbtValue.NbtDoubleArray
+                || value instanceof java.util.EnumSet<?>) {
+            return true;
+        }
+        Object safe = safeCachedArgValue(value);
+        return safe == null || safe != value;
     }
 }

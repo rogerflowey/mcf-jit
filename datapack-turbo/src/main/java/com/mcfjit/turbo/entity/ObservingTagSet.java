@@ -54,9 +54,14 @@ public final class ObservingTagSet extends HashSet<String> {
 
     /**
      * Attaches this tag set to the {@link ServerLevelEntityIndex} that currently tracks {@link #owner}.
+     * If a bulk load is already in progress, captures the current tags as the bulk snapshot so
+     * subsequent mutations before {@link #endBulkLoad()} or mid-load removal reconcile cleanly.
      */
     void attachIndex(ServerLevelEntityIndex index) {
         this.trackedIndex = index;
+        if (this.bulkDepth > 0) {
+            this.bulkSnapshot = super.isEmpty() ? EMPTY_SNAPSHOT : new ArrayList<>(this);
+        }
     }
 
     /**

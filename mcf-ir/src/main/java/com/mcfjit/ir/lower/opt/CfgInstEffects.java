@@ -277,8 +277,9 @@ final class CfgInstEffects {
                 yield targetRead | ContextLivenessAnalysis.exprFineCtxReadStatic(ws.value(), pack);
             }
             case LoweredInst.IntrinsicInst ii -> {
-                int m = ContextLivenessAnalysis.coarseToFineMask(ii.desc().computeEffect(ii.args(), pack).ctxReadMask());
-                if (ii.desc().needsLevel()) m |= ContextLivenessAnalysis.BIT_DIM;
+                int m = ContextLivenessAnalysis.coarseToFineMask(
+                        ii.desc().computeEffect(ii.args(), pack).ctxReadMask()
+                                | ContextLivenessAnalysis.opDescImplicitCtxMask(ii.desc(), ii.args()));
                 for (Expr a : ii.args()) m |= ContextLivenessAnalysis.exprFineCtxReadStatic(a, pack);
                 yield m;
             }

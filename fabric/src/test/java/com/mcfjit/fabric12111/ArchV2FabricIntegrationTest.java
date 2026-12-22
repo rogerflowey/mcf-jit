@@ -268,16 +268,20 @@ class ArchV2FabricIntegrationTest {
             assertEquals(e.getValue(), unpacker.unpackScoreOp(op), "Mismatch for score op: " + e.getKey());
         }
 
-        // NBT Tag unpacking + fail-closed on ByteArrayTag / LongArrayTag
+        // NBT Tag unpacking + ByteArrayTag / LongArrayTag support
         CompoundTag cmp = new CompoundTag();
         cmp.putInt("a", 7);
         cmp.putString("s", "hi");
         NbtValue unpackedCmp = unpacker.unpackNbtTag(cmp);
         assertInstanceOf(NbtValue.NbtCompound.class, unpackedCmp);
-        assertNull(unpacker.unpackNbtTag(new ByteArrayTag(new byte[]{1, 2})),
-                "ByteArrayTag must fail closed to Vanilla");
-        assertNull(unpacker.unpackNbtTag(new LongArrayTag(new long[]{1L})),
-                "LongArrayTag must fail closed to Vanilla");
+        NbtValue unpackedBytes = unpacker.unpackNbtTag(new ByteArrayTag(new byte[]{1, 2}));
+        NbtValue.NbtList byteList = assertInstanceOf(NbtValue.NbtList.class, unpackedBytes);
+        assertTrue(byteList.isByteArray());
+        assertEquals(2, byteList.elements().size());
+        NbtValue unpackedLongs = unpacker.unpackNbtTag(new LongArrayTag(new long[]{1L, -9L}));
+        NbtValue.NbtList longList = assertInstanceOf(NbtValue.NbtList.class, unpackedLongs);
+        assertTrue(longList.isLongArray());
+        assertEquals(2, longList.elements().size());
 
         // NbtPathArgument
         CompiledPath cp = unpacker.unpackNbtPath(NbtPathArgument.nbtPath().parse(new StringReader("Items[0].id")));
@@ -891,18 +895,22 @@ class ArchV2FabricIntegrationTest {
                 });
 
         JitExecState st = new JitExecState();
+        // P1-B5: Unknown/custom or composite LootItemCondition (!isNonRecursiveLeaf) MUST track visited
+        // in evalDecodedPredicate so cyclic ConditionReference graphs cannot stack-overflow!
         assertTrue(PredicateRuntimeBridge.evalDecodedPredicate(
                 st, level, null, 0, 64, 0, spyLeaf));
-        assertEquals(0, hashCodeCalls.get(),
-                "evalDecodedPredicate MUST NOT call LootContext.pushVisitedElement (which invokes expensive EntityPredicate.hashCode())");
+        assertTrue(hashCodeCalls.get() > 0,
+                "P1-B5: Non-leaf/custom LootItemCondition MUST track visited in evalDecodedPredicate");
 
-        // Standard Vanilla leaves are classified non-recursive, while composites / custom conditions stay tracked!
+        // Standard Vanilla leaves are classified non-recursive (skipping pushVisitedElement / EntityPredicate.hashCode()),
+        // while composites / custom conditions stay tracked!
         assertTrue(PredicateRuntimeBridge.isNonRecursiveLeaf(new WeatherCheck(Optional.of(true), Optional.empty())));
         assertTrue(PredicateRuntimeBridge.isNonRecursiveLeaf(LootItemRandomChanceCondition.randomChance(0.5f).build()));
+        assertFalse(PredicateRuntimeBridge.isNonRecursiveLeaf(spyLeaf));
         LootItemCondition composite = AllOfCondition.allOf(
                 () -> new WeatherCheck(Optional.of(true), Optional.empty())).build();
         assertFalse(PredicateRuntimeBridge.isNonRecursiveLeaf(composite),
-                "Composite conditions may contain ConditionReference and MUST remain visited-tracked in evalPredicateById");
+                "Composite conditions may contain ConditionReference and MUST remain visited-tracked");
         assertFalse(PredicateRuntimeBridge.isNonRecursiveLeaf(spyLeaf),
                 "Unknown/custom LootItemCondition subclasses must conservatively remain visited-tracked in evalPredicateById");
     }

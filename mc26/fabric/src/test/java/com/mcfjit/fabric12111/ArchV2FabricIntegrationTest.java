@@ -940,11 +940,12 @@ class ArchV2FabricIntegrationTest {
             assertEquals(fastBefore + 4, mgr.macroTemplateFastDispatches());
             fastCtx.close();
 
-            // Fix 5A: evalDecodedPredicate skips pushVisitedElement hashCode on leaf conditions
+            // P1-B5: evalDecodedPredicate tracks visited on non-leaf conditions (push + pop = 2 hashCode calls)
+            // while skipping pushVisitedElement only for proven isNonRecursiveLeaf conditions!
             StubLevel level = alloc(StubLevel.class);
             level.stubServer = alloc(RegistryStubServer.class);
             AtomicInteger hashCalls = new AtomicInteger(0);
-            LootItemCondition spyLeaf = (LootItemCondition) java.lang.reflect.Proxy.newProxyInstance(
+            LootItemCondition spyNonLeaf = (LootItemCondition) java.lang.reflect.Proxy.newProxyInstance(
                     LootItemCondition.class.getClassLoader(),
                     new Class<?>[]{LootItemCondition.class},
                     (proxy, method, args) -> {
@@ -957,12 +958,12 @@ class ArchV2FabricIntegrationTest {
                         return null;
                     });
             JitExecState st = new JitExecState();
+            assertFalse(PredicateRuntimeBridge.isNonRecursiveLeaf(spyNonLeaf));
             assertTrue(PredicateRuntimeBridge.evalDecodedPredicate(
-                    st, level, null, 0, 64, 0, spyLeaf));
-            assertEquals(0, hashCalls.get(),
-                    "evalDecodedPredicate MUST NOT invoke LootContext.pushVisitedElement / hashCode() on leaf conditions");
+                    st, level, null, 0, 64, 0, spyNonLeaf));
+            assertEquals(2, hashCalls.get(),
+                    "P1-B5: evalDecodedPredicate MUST call pushVisitedElement/popVisitedElement on non-leaf conditions");
             assertTrue(PredicateRuntimeBridge.isNonRecursiveLeaf(new WeatherCheck(Optional.of(true), Optional.empty())));
-            assertFalse(PredicateRuntimeBridge.isNonRecursiveLeaf(spyLeaf));
         } finally {
             ServerJitManager.shutdown(srv);
         }

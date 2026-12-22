@@ -88,7 +88,9 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     public interface MacroCallInterceptor<L, E> {
         /**
          * Returns {@link ExecOutcome#EXECUTED_OK} if handled, {@link ExecOutcome#PRE_EXEC_FALLBACK}
-         * to delegate directly to Tier-0 Vanilla fallback, or {@code null} to proceed with Tier-1.
+         * to delegate directly to Tier-0 Vanilla fallback, {@link ExecOutcome#MID_EXEC_FAILED}
+         * to abort immediately without Tier-0 fallback or double execution, or {@code null} to
+         * proceed with Tier-1.
          */
         ExecOutcome tryInvokeMacro(
                 ResourceId fnId,
@@ -157,7 +159,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
      * {@link FunctionSlot}, incremented {@code executionFailures}, and notified {@code listener},
      * so innocent outer callers return {@link ExecOutcome#MID_EXEC_FAILED} without getting blacklisted.
      */
-    private static final class CalleeExecutionFailure extends RuntimeException {
+    static final class CalleeExecutionFailure extends RuntimeException {
         final Throwable original;
 
         CalleeExecutionFailure(Throwable original) {
@@ -929,6 +931,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             state.runtimeHost = this;
         }
         int savedDepth = state.callDepth;
+        final int savedSpillDepth = state.spillDepth;
         try {
             if (slot.isMacro) {
                 compiled.erasedEntryHandle().invokeExact(
@@ -949,6 +952,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             return ExecOutcome.MID_EXEC_FAILED;
         } finally {
             state.callDepth = savedDepth;
+            unwindLeakedSpillFrames(state, savedSpillDepth);
         }
     }
 
@@ -1100,6 +1104,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 state.runtimeHost = this;
             }
             int savedDepth = state.callDepth;
+            final int savedSpillDepth = state.spillDepth;
             try {
                 if (isMacro) {
                     compiled.erasedEntryHandle().invokeExact(
@@ -1120,6 +1125,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 return ExecOutcome.MID_EXEC_FAILED;
             } finally {
                 state.callDepth = savedDepth;
+                unwindLeakedSpillFrames(state, savedSpillDepth);
             }
         }
         return ExecOutcome.PRE_EXEC_FALLBACK;
@@ -2283,6 +2289,9 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                                 x, y, z, yaw, pitch, ctxFlags, macroArgs);
                         return;
                     }
+                    if (out == ExecOutcome.MID_EXEC_FAILED) {
+                        throw new CalleeExecutionFailure(null);
+                    }
                 }
             }
         }
@@ -2351,6 +2360,9 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                     gen.fallbackInvoker().invoke(fnId, true, state, (L) levelObj, (E) execObj,
                             x, y, z, yaw, pitch, ctxFlags, macroArgs);
                     return;
+                }
+                if (intercepted == ExecOutcome.MID_EXEC_FAILED) {
+                    throw new CalleeExecutionFailure(null);
                 }
             } else if (!gen.provider().functionExists(fnId)) {
                 gen.fallbackInvoker().invoke(fnId, true, state, (L) levelObj, (E) execObj,
@@ -2460,6 +2472,9 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                         x, y, z, yaw, pitch, ctxFlags, macroArgs);
                 return;
             }
+            if (intercepted == ExecOutcome.MID_EXEC_FAILED) {
+                throw new CalleeExecutionFailure(null);
+            }
         }
         erasedTier1Target.invokeExact(state, levelObj, execObj, x, y, z, yaw, pitch, ctxFlags, macroArgs);
     }
@@ -2476,6 +2491,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             int ctxFlags,
             Object[] macroArgs
     ) throws Throwable {
+        final int savedSpillDepth = state != null ? state.spillDepth : 0;
         try {
             if (slot.isMacro) {
                 compiled.erasedEntryHandle().invokeExact(
@@ -2493,7 +2509,50 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             invalidateFailedSlot(slot, genId);
             listener.onExecutionFailed(slot.id, genId, t);
             throw new CalleeExecutionFailure(t);
+        } finally {
+            if (state != null) {
+                unwindLeakedSpillFrames(state, savedSpillDepth);
+            }
         }
+    }
+
+    private static void unwindLeakedSpillFrames(JitExecState state, int savedSpillDepth) {
+        if (state.spillDepth <= savedSpillDepth) {
+            return;
+        }
+        JitExecState.SpillDrainHook hook = state.spillDrainHook;
+        if (hook != null) {
+            try {
+                hook.drainPendingSpillsForState(state);
+            } finally {
+                if (state.spillDepth > savedSpillDepth) {
+                    clearLeakedSpillFrames(state, savedSpillDepth);
+                }
+            }
+        } else {
+            clearLeakedSpillFrames(state, savedSpillDepth);
+        }
+    }
+
+    private static void clearLeakedSpillFrames(JitExecState state, int savedSpillDepth) {
+        int cur = Math.min(state.spillDepth, JitExecState.MAX_SHADOW_SPILL_DEPTH);
+        int target = Math.max(0, savedSpillDepth);
+        for (int d = cur - 1; d >= target; d--) {
+            if (state.spillHasNonDummy[d]) {
+                state.nonDummyActiveCount = Math.max(0, state.nonDummyActiveCount - 1);
+            }
+            state.spillSlotsMeta[d] = null;
+            state.spillDirtyMasks[d] = 0L;
+            state.spillPresentMasks[d] = 0L;
+            state.spillBases[d] = 0;
+            state.spillCounts[d] = 0;
+            state.spillPrevSentinels[d] = null;
+            state.spillLevels[d] = null;
+            state.spillHasNonDummy[d] = false;
+        }
+        state.spillDepth = target;
+        state.spillLevel = (target > 0) ? state.spillLevels[target - 1] : null;
+        state.callbackSeq++;
     }
 
     @SuppressWarnings("unchecked")

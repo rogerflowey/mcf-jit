@@ -964,7 +964,7 @@ public final class VanillaReferenceInterpreter {
                 double scale = toDouble(evalExpr(args.get(3), world, ctx, macroArgs));
                 MockEntity e = resolveSingleEntity(ref, world, ctx, macroArgs);
                 NbtValue nv = e == null ? null : e.readEntityPath(path);
-                if (nv != null) {
+                if (nv != null && (!hasScale || nv.isNumeric())) {
                     int res = hasScale ? (int) Math.floor(nv.asDouble() * scale) : nv.dataGetResult(1.0);
                     if (ctx.callback != null) ctx.callback.onResult(true, res);
                 } else if (ctx.callback != null) {
@@ -1010,7 +1010,7 @@ public final class VanillaReferenceInterpreter {
                 double scale = toDouble(evalExpr(args.get(5), world, ctx, macroArgs));
                 NbtValue.NbtCompound cmp = world.getBlockData((int) Math.floor(bx), (int) Math.floor(by), (int) Math.floor(bz));
                 NbtValue nv = cmp == null ? null : (path.isEmpty() ? cmp : MockWorld.readPath(cmp, path));
-                if (nv != null) {
+                if (nv != null && (!hasScale || nv.isNumeric())) {
                     int res = hasScale ? (int) Math.floor(nv.asDouble() * scale) : nv.dataGetResult(1.0);
                     if (ctx.callback != null) ctx.callback.onResult(true, res);
                 } else if (ctx.callback != null) {
@@ -1375,7 +1375,7 @@ public final class VanillaReferenceInterpreter {
     ) {
         if (kind == StorageOpKind.GET) {
             NbtValue val = world.getStoragePath(ns, path);
-            if (val != null) {
+            if (val != null && (Double.isNaN(scale) || val.isNumeric())) {
                 if (ctx.callback != null) ctx.callback.onResult(true, val.dataGetResult(scale));
             } else if (ctx.callback != null) {
                 ctx.callback.onResult(false, 0);

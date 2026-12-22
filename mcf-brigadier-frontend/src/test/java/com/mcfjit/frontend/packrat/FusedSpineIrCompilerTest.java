@@ -969,9 +969,9 @@ class FusedSpineIrCompilerTest {
                 "10.5", '\0', false, false, false, true, customUnpacker));
         assertNull(FusedMacroRuntimeHelper.extractCoordAxisHole(
                 Double.valueOf(10.5), '\0', false, false, false, true, customUnpacker));
-        assertNull(FusedMacroRuntimeHelper.extractCoordAxisHole(
+        // Relative `~` and local `^` coords ALLOW decimals even when intCoords == true (Vanilla WorldCoordinate.parseInt)!
+        assertEquals(5.5, FusedMacroRuntimeHelper.extractCoordAxisHole(
                 "5.5", '~', true, false, false, true, customUnpacker));
-        // Local `^` coords ALLOW decimals even when intCoords == true!
         assertEquals(5.5, FusedMacroRuntimeHelper.extractCoordAxisHole(
                 "5.5", '^', false, true, false, true, customUnpacker));
         ExtractedSpine<TestSource> intLocalEx = extractSampleSpine(

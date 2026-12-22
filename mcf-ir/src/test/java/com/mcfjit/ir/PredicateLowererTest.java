@@ -59,17 +59,17 @@ class PredicateLowererTest {
         assertTrue(containsQuery(combo.expr(), OpRegistry.PRED_DAY_TIME));
         assertTrue(containsQuery(combo.expr(), OpRegistry.PRED_WEATHER_THUNDERING));
 
-        // Direct self-cycle -> safe PREDICATE_EVAL_REF fallback, zero StackOverflowError!
+        // Direct self-cycle inside inverted -> back-edge folds to Expr.FALSE, so inverted(FALSE) == Expr.TRUE matching Vanilla!
         PredicateLowerer.LowerResult selfCyc = PredicateLowerer.lowerNamed(ResourceId.parse("demo:self_cycle"), preds);
-        assertFalse(selfCyc.fullyNative());
-        assertEquals(1, selfCyc.fallbackLeafCount());
-        assertTrue(containsQuery(selfCyc.expr(), OpRegistry.PREDICATE_EVAL_REF));
+        assertTrue(selfCyc.fullyNative());
+        assertEquals(0, selfCyc.fallbackLeafCount());
+        assertEquals(Expr.TRUE, selfCyc.expr());
 
-        // Mutual cycle a -> b -> a -> safe PREDICATE_EVAL_REF fallback!
+        // Mutual cycle a -> b -> a -> folds back-edge directly to Expr.FALSE matching Vanilla ConditionReference!
         PredicateLowerer.LowerResult mutual = PredicateLowerer.lowerNamed(ResourceId.parse("demo:cyc_a"), preds);
-        assertFalse(mutual.fullyNative());
-        assertEquals(1, mutual.fallbackLeafCount());
-        assertTrue(containsQuery(mutual.expr(), OpRegistry.PREDICATE_EVAL_REF));
+        assertTrue(mutual.fullyNative());
+        assertEquals(0, mutual.fallbackLeafCount());
+        assertEquals(Expr.FALSE, mutual.expr());
 
         // Missing reference -> safe PREDICATE_EVAL_REF fallback!
         PredicateLowerer.LowerResult missing = PredicateLowerer.lowerNamed(ResourceId.parse("demo:does_not_exist"), preds);

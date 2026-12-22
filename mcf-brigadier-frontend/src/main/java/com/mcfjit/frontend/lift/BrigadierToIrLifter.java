@@ -2037,20 +2037,19 @@ public final class BrigadierToIrLifter {
             case "get" -> {
                 if (nodes.size() == 4) {
                     if (staticNs != null) {
-                        yield List.of(storageOp(staticNs, CompiledPath.ROOT, StorageOpKind.GET, NbtValueExpr.NONE, Expr.Const.ofDouble(1.0), line));
+                        yield List.of(storageOp(staticNs, CompiledPath.ROOT, StorageOpKind.GET, NbtValueExpr.NONE, Expr.Const.ofDouble(Double.NaN), line));
                     }
                     // No-path `data get storage $(ns)` returns constant 1 in Vanilla (NOT root.size()); fall back cleanly!
                     yield null;
                 }
                 if (nodes.size() == 5 || nodes.size() == 6) {
                     boolean hasScale = nodes.size() == 6;
-                    Expr scaleExpr = hasScale
-                            ? liftDoubleArg(st, nodes.get(5), ctx)
-                            : Expr.Const.ofDouble(1.0);
-                    if (scaleExpr == null) yield null;
+                    Expr explicitScaleExpr = hasScale ? liftDoubleArg(st, nodes.get(5), ctx) : null;
+                    if (hasScale && explicitScaleExpr == null) yield null;
+                    Expr storageScaleExpr = hasScale ? explicitScaleExpr : Expr.Const.ofDouble(Double.NaN);
                     CompiledPath staticPath = liftNbtPathArg(st, nodes.get(4), ctx);
                     if (staticNs != null && staticPath != null) {
-                        yield List.of(storageOp(staticNs, staticPath, StorageOpKind.GET, NbtValueExpr.NONE, scaleExpr, line));
+                        yield List.of(storageOp(staticNs, staticPath, StorageOpKind.GET, NbtValueExpr.NONE, storageScaleExpr, line));
                     }
                     Expr nsObj = liftResourceIdObjArg(st, nodes.get(3), false, ctx);
                     LiftedNbtPath dynPath = liftDynamicNbtPath(st, nodes.get(4), ctx);
@@ -2058,7 +2057,7 @@ public final class BrigadierToIrLifter {
                     Expr root = new Expr.Query(OpRegistry.NBT_STORAGE_ROOT, List.of(nsObj));
                     Expr leaf = buildSimpleNavExpr(root, dynPath, ctx);
                     yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_TAG_TO_SCALED_INT,
-                            List.of(leaf, scaleExpr, Expr.Const.ofBool(hasScale)), -1, line));
+                            List.of(leaf, hasScale ? explicitScaleExpr : Expr.Const.ofDouble(1.0), Expr.Const.ofBool(hasScale)), -1, line));
                 }
                 yield null;
             }
@@ -2103,12 +2102,13 @@ public final class BrigadierToIrLifter {
                 if (nodes.size() == 4) {
                     yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_GET,
                             List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(CompiledPath.ROOT),
-                                    Expr.FALSE, Expr.Const.ofDouble(1.0)), -1, line));
+                                    Expr.FALSE, Expr.Const.ofDouble(Double.NaN)), -1, line));
                 }
                 if (nodes.size() == 5 || nodes.size() == 6) {
                     boolean hasScale = nodes.size() == 6;
-                    Expr scaleExpr = hasScale ? liftDoubleArg(st, nodes.get(5), ctx) : Expr.Const.ofDouble(1.0);
-                    if (scaleExpr == null) yield null;
+                    Expr explicitScaleExpr = hasScale ? liftDoubleArg(st, nodes.get(5), ctx) : null;
+                    if (hasScale && explicitScaleExpr == null) yield null;
+                    Expr dataGetScaleExpr = hasScale ? explicitScaleExpr : Expr.Const.ofDouble(Double.NaN);
                     CompiledPath staticPath = liftNbtPathArg(st, nodes.get(4), ctx);
                     if (staticPath != null) {
                         if (!staticPath.hasDynamicSegments()) {
@@ -2117,13 +2117,14 @@ public final class BrigadierToIrLifter {
                                     && (isDirectScalarEntityField(field) || (!hasScale && isDirectListLengthEntityField(field)));
                             if (eligibleFastRead) {
                                 yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_FIELD_READ,
-                                        List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(field), scaleExpr),
+                                        List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(field),
+                                                hasScale ? explicitScaleExpr : Expr.Const.ofDouble(1.0)),
                                         localSeq.getAndIncrement(), line));
                             }
                         }
                         yield List.of(new IrOp.Intrinsic(OpRegistry.ENTITY_DATA_GET,
                                 List.of(Expr.Const.ofObj(ref), Expr.Const.ofObj(staticPath),
-                                        Expr.Const.ofBool(hasScale), scaleExpr), -1, line));
+                                        Expr.Const.ofBool(hasScale), dataGetScaleExpr), -1, line));
                     }
                     if (ref instanceof EntityRef.Self) {
                         LiftedNbtPath dynPath = liftDynamicNbtPath(st, nodes.get(4), ctx);
@@ -2132,7 +2133,8 @@ public final class BrigadierToIrLifter {
                                     List.of(new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY)));
                             Expr leaf = buildSimpleNavExpr(root, dynPath, ctx);
                             yield List.of(new IrOp.Intrinsic(OpRegistry.NBT_TAG_TO_SCALED_INT,
-                                    List.of(leaf, scaleExpr, Expr.Const.ofBool(hasScale)), -1, line));
+                                    List.of(leaf, hasScale ? explicitScaleExpr : Expr.Const.ofDouble(1.0),
+                                            Expr.Const.ofBool(hasScale)), -1, line));
                         }
                     }
                     yield null;
@@ -2375,11 +2377,11 @@ public final class BrigadierToIrLifter {
                 if (nodes.size() == 4) {
                     yield List.of(new IrOp.Intrinsic(OpRegistry.BLOCK_DATA_GET,
                             List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofObj(CompiledPath.ROOT),
-                                    Expr.FALSE, Expr.Const.ofDouble(1.0)), -1, line));
+                                    Expr.FALSE, Expr.Const.ofDouble(Double.NaN)), -1, line));
                 }
                 if (nodes.size() == 5 || nodes.size() == 6) {
                     boolean hasScale = nodes.size() == 6;
-                    Expr scaleExpr = hasScale ? liftDoubleArg(st, nodes.get(5), ctx) : Expr.Const.ofDouble(1.0);
+                    Expr scaleExpr = hasScale ? liftDoubleArg(st, nodes.get(5), ctx) : Expr.Const.ofDouble(Double.NaN);
                     if (scaleExpr == null) yield null;
                     CompiledPath staticPath = unpackStaticNbtPath(st, nodes.get(4), ctx);
                     if (staticPath == null) yield null;

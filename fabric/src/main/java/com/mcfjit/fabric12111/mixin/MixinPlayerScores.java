@@ -47,6 +47,9 @@ public abstract class MixinPlayerScores implements TrackablePlayerScores {
     @Nullable
     private UUID mcfjit$parsedUuid;
 
+    @Unique
+    private int mcfjit$preGetOrCreateSize;
+
     @Override
     public Reference2ObjectOpenHashMap<Objective, Score> mcfjit$getScores() {
         return this.scores;
@@ -100,12 +103,24 @@ public abstract class MixinPlayerScores implements TrackablePlayerScores {
 
     @Inject(
             method = "getOrCreate(Lnet/minecraft/world/scores/Objective;Ljava/util/function/Consumer;)Lnet/minecraft/world/scores/Score;",
+            at = @At("HEAD")
+    )
+    private void mcfjit$beforeGetOrCreate(
+            Objective objective, Consumer<Score> onCreate, CallbackInfoReturnable<Score> cir
+    ) {
+        this.mcfjit$preGetOrCreateSize = this.scores.size();
+    }
+
+    @Inject(
+            method = "getOrCreate(Lnet/minecraft/world/scores/Objective;Ljava/util/function/Consumer;)Lnet/minecraft/world/scores/Score;",
             at = @At("RETURN")
     )
     private void mcfjit$afterGetOrCreate(
             Objective objective, Consumer<Score> onCreate, CallbackInfoReturnable<Score> cir
     ) {
-        if (this.mcfjit$owner instanceof TrackableScoreboard tsb && this.mcfjit$holderName != null) {
+        if (this.scores.size() > this.mcfjit$preGetOrCreateSize
+                && this.mcfjit$owner instanceof TrackableScoreboard tsb
+                && this.mcfjit$holderName != null) {
             tsb.mcfjit$onScoreAdded(this.mcfjit$holderName, this.mcfjit$parsedUuid, objective);
         }
     }

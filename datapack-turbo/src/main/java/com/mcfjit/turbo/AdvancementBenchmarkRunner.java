@@ -2,6 +2,8 @@ package com.mcfjit.turbo;
 
 import com.mcfjit.turbo.advancement.AdvancementIndexRegistry;
 import com.mcfjit.turbo.common.IndexCoverageSnapshot;
+import com.mcfjit.turbo.common.TurboConfigState;
+import com.mcfjit.turbo.common.TurboServerContext;
 import com.mcfjit.turbo.mixin.AccessorPlayerAdvancements;
 import com.mcfjit.turbo.mixin.AccessorPlayerList;
 import com.mojang.authlib.GameProfile;
@@ -103,7 +105,10 @@ public final class AdvancementBenchmarkRunner {
 
     public static String run(MinecraftServer server, int iterations) {
         int iters = Math.max(100, Math.min(iterations, 50_000));
-        boolean prevAdvEnabled = TurboConfig.isAdvancementIndexEnabled(server);
+        TurboServerContext ctx = TurboServerAccess.of(server);
+        TurboConfigState cfg = ctx.config();
+        boolean prevEnabled = cfg.isEnabled();
+        boolean prevAdvEnabled = cfg.isRawAdvancementIndexEnabled();
 
         ServerLevel overworld = server.overworld();
         List<ItemStack> parityItems = buildParityItems(server);
@@ -241,7 +246,11 @@ public final class AdvancementBenchmarkRunner {
                 cleanupBenchPlayer(server, timingPlayer);
             }
         } finally {
-            TurboConfig.setAdvancementIndexEnabled(server, prevAdvEnabled);
+            cfg.setEnabled(prevEnabled);
+            cfg.setAdvancementIndexEnabled(prevAdvEnabled);
+            if (ctx.isActive()) {
+                TurboConfig.syncFieldsFromActive();
+            }
         }
         return report.toString();
     }

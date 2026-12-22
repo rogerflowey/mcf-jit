@@ -17,8 +17,12 @@ import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.model.NbtValue;
 import com.mojang.brigadier.tree.CommandNode;
 
+import java.text.DecimalFormat;
+import java.text.DecimalFormatSymbols;
 import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.LongAdder;
 
@@ -42,6 +46,12 @@ public final class FusedMacroRuntimeHelper {
 
     private static final LongAdder LOCAL_HOLE_CACHE_HITS = new LongAdder();
     private static final LongAdder LOCAL_HOLE_CACHE_MISSES = new LongAdder();
+
+    private static final ThreadLocal<DecimalFormat> TL_MACRO_DECIMAL_FORMAT = ThreadLocal.withInitial(() -> {
+        DecimalFormat df = new DecimalFormat("#", DecimalFormatSymbols.getInstance(Locale.ROOT));
+        df.setMaximumFractionDigits(15);
+        return df;
+    });
 
     private FusedMacroRuntimeHelper() {
     }
@@ -550,10 +560,29 @@ public final class FusedMacroRuntimeHelper {
                 return (v >= min && v <= max) ? (((int) v) & 0xFFFFFFFFL) : -1L;
             }
             double d = n.doubleValue();
-            // Vanilla DecimalFormat("#") formats positive whole doubles as integer digits; reject -0.0 & fractions
-            if (Double.isFinite(d) && !isNegativeZero(d) && d == (long) d) {
-                long v = (long) d;
-                return (v >= min && v <= max) ? (((int) v) & 0xFFFFFFFFL) : -1L;
+            if (!Double.isFinite(d)) {
+                return -1L;
+            }
+            if (d == Math.rint(d)) {
+                if (d >= min && d <= max) {
+                    int iv = (d == 0.0) ? 0 : (int) d;
+                    return iv & 0xFFFFFFFFL;
+                }
+                return -1L;
+            }
+            if (isDecimalFormatInvariantFraction(d)) {
+                return -1L;
+            }
+            if (Math.abs(d - Math.rint(d)) < 1e-13) {
+                String formatted = formatMacroDecimal(d);
+                if (formatted.indexOf('.') < 0 && isStrictBrigadierInt(formatted)) {
+                    try {
+                        long v = Long.parseLong(formatted);
+                        return (v >= min && v <= max) ? (((int) v) & 0xFFFFFFFFL) : -1L;
+                    } catch (NumberFormatException ignored) {
+                        return -1L;
+                    }
+                }
             }
             return -1L;
         }
@@ -608,20 +637,23 @@ public final class FusedMacroRuntimeHelper {
 
     /**
      * Unboxed Mode-1 double extractor (Wave R3): returns finite {@code double} in {@code [min, max]}
-     * on valid match, or {@code Double.NaN} on deopt — ZERO {@code Double} boxing!
+     * on valid match (matching Vanilla {@code MacroFunction.DECIMAL_FORMAT} 15-digit rounding),
+     * or {@code Double.NaN} on deopt — ZERO {@code Double} boxing!
      */
     public static double extractDoubleHoleUnboxed(Object raw, double min, double max, McArgUnpacker unpacker) {
         if (raw == null) {
             return Double.NaN;
         }
         if (raw instanceof Double dObj) {
-            double d = dObj;
-            return (Double.isFinite(d) && d >= min && d <= max) ? d : Double.NaN;
+            return normalizeMacroDouble(dObj.doubleValue(), min, max);
         }
         Number n = unwrapNumber(raw, unpacker);
         if (n != null) {
-            double d = n.doubleValue();
-            return (Double.isFinite(d) && d >= min && d <= max) ? d : Double.NaN;
+            if (n instanceof Byte || n instanceof Short || n instanceof Integer || n instanceof Long) {
+                double d = n.doubleValue();
+                return (Double.isFinite(d) && d >= min && d <= max) ? d : Double.NaN;
+            }
+            return normalizeMacroDouble(n.doubleValue(), min, max);
         }
         String s = unwrapString(raw, unpacker);
         if (s != null && isStrictBrigadierNumber(s) && s.charAt(s.length() - 1) != '.') {
@@ -636,30 +668,42 @@ public final class FusedMacroRuntimeHelper {
     }
 
     public static Double extractDoubleHole(Object raw, double min, double max, McArgUnpacker unpacker) {
-        if (raw instanceof Double dObj) {
-            double d = dObj;
-            return (Double.isFinite(d) && d >= min && d <= max) ? dObj : null;
-        }
         double d = extractDoubleHoleUnboxed(raw, min, max, unpacker);
-        return Double.isNaN(d) ? null : Double.valueOf(d);
+        if (Double.isNaN(d)) {
+            return null;
+        }
+        if (raw instanceof Double dObj && Double.doubleToRawLongBits(dObj) == Double.doubleToRawLongBits(d)) {
+            return dObj;
+        }
+        return Double.valueOf(d);
     }
 
     /**
      * Unboxed Mode-1 float extractor (Wave R3): returns finite {@code float} in {@code [min, max]}
-     * on valid match, or {@code Float.NaN} on deopt — ZERO {@code Float} boxing!
+     * on valid match (matching Vanilla {@code MacroFunction.DECIMAL_FORMAT} 15-digit rounding),
+     * or {@code Float.NaN} on deopt — ZERO {@code Float} boxing!
      */
     public static float extractFloatHoleUnboxed(Object raw, float min, float max, McArgUnpacker unpacker) {
         if (raw == null) {
             return Float.NaN;
         }
         if (raw instanceof Float fObj) {
-            float f = fObj;
-            return (Float.isFinite(f) && f >= min && f <= max) ? f : Float.NaN;
+            float f = fObj.floatValue();
+            if (Float.isFinite(f)) {
+                float af = Math.abs(f);
+                if (af == 0.0f || (af >= 1e-7f && af < 1e15f)) {
+                    return (f >= min && f <= max) ? f : Float.NaN;
+                }
+            }
+            return normalizeMacroFloat(f, min, max);
         }
         Number n = unwrapNumber(raw, unpacker);
         if (n != null) {
-            float f = n.floatValue();
-            return (Float.isFinite(f) && f >= min && f <= max) ? f : Float.NaN;
+            if (n instanceof Byte || n instanceof Short || n instanceof Integer || n instanceof Long) {
+                float f = n.floatValue();
+                return (Float.isFinite(f) && f >= min && f <= max) ? f : Float.NaN;
+            }
+            return normalizeMacroFloat(n.doubleValue(), min, max);
         }
         String s = unwrapString(raw, unpacker);
         if (s != null && isStrictBrigadierNumber(s)) {
@@ -674,12 +718,14 @@ public final class FusedMacroRuntimeHelper {
     }
 
     public static Float extractFloatHole(Object raw, float min, float max, McArgUnpacker unpacker) {
-        if (raw instanceof Float fObj) {
-            float f = fObj;
-            return (Float.isFinite(f) && f >= min && f <= max) ? fObj : null;
-        }
         float f = extractFloatHoleUnboxed(raw, min, max, unpacker);
-        return Float.isNaN(f) ? null : Float.valueOf(f);
+        if (Float.isNaN(f)) {
+            return null;
+        }
+        if (raw instanceof Float fObj && Float.floatToRawIntBits(fObj) == Float.floatToRawIntBits(f)) {
+            return fObj;
+        }
+        return Float.valueOf(f);
     }
 
     /**
@@ -874,13 +920,17 @@ public final class FusedMacroRuntimeHelper {
         if (s == null) {
             return null;
         }
+        if (s.isEmpty() && innerPrefix.isEmpty() && innerSuffix.isEmpty()) {
+            return null;
+        }
         for (int i = 0, n = s.length(); i < n; i++) {
             char c = s.charAt(i);
             if (c == '"' || c == '\'' || c == '\\' || c == '\n' || c == '\r' || c == '\0') {
                 return null;
             }
         }
-        return concatAffixes(innerPrefix, s, innerSuffix);
+        String combined = concatAffixes(innerPrefix, s, innerSuffix);
+        return combined.isEmpty() ? null : combined;
     }
 
     private static String concatAffixes(String prefix, String mid, String suffix) {
@@ -994,7 +1044,8 @@ public final class FusedMacroRuntimeHelper {
 
     /**
      * Unboxed Mode-1 coordinate-axis extractor (Wave R3): returns resolved finite {@code double}
-     * on valid match, or {@code Double.NaN} on deopt — ZERO {@code Double} boxing!
+     * on valid match (with exact Vanilla {@code MacroFunction.DECIMAL_FORMAT} rounding, {@code -0.0},
+     * block-centering, and relative/local decimal rules), or {@code Double.NaN} on deopt!
      */
     public static double extractCoordAxisHoleUnboxed(
             Object raw,
@@ -1009,13 +1060,15 @@ public final class FusedMacroRuntimeHelper {
             return Double.NaN;
         }
         // Case A: Template had static prefix '~' or '^' strictly before $(var)
+        // Vanilla WorldCoordinate.parseInt allows decimals whenever relative (~) or local (^)!
         if (staticPrefixChar == '~' || staticPrefixChar == '^') {
             Number n = unwrapNumber(raw, unpacker);
             if (n != null) {
-                double d = n.doubleValue();
-                if (!Double.isFinite(d)) return Double.NaN;
-                if (intCoords && !expectedLocal && !isValidIntCoordNumber(n, d)) return Double.NaN;
-                return d;
+                if (n instanceof Byte || n instanceof Short || n instanceof Integer || n instanceof Long) {
+                    double d = n.doubleValue();
+                    return Double.isFinite(d) ? d : Double.NaN;
+                }
+                return normalizeMacroDouble(n.doubleValue(), -Double.MAX_VALUE, Double.MAX_VALUE);
             }
             String s = unwrapString(raw, unpacker);
             if (s == null) return Double.NaN;
@@ -1023,14 +1076,9 @@ public final class FusedMacroRuntimeHelper {
                 return 0.0;
             }
             if (!isStrictBrigadierNumber(s)) return Double.NaN;
-            boolean hasDecimal = s.indexOf('.') >= 0;
             try {
                 double d = Double.parseDouble(s);
-                if (!Double.isFinite(d)) return Double.NaN;
-                if (intCoords && !expectedLocal && (hasDecimal || d < Integer.MIN_VALUE || d > Integer.MAX_VALUE || d != Math.rint(d))) {
-                    return Double.NaN;
-                }
-                return d;
+                return Double.isFinite(d) ? d : Double.NaN;
             } catch (NumberFormatException ignored) {
                 return Double.NaN;
             }
@@ -1042,11 +1090,44 @@ public final class FusedMacroRuntimeHelper {
             if (expectedRelative || expectedLocal) {
                 return Double.NaN; // Numeric tag produces bare digits, never '~' or '^'
             }
+            if (n instanceof Byte || n instanceof Short || n instanceof Integer || n instanceof Long) {
+                long lv = n.longValue();
+                if (intCoords) {
+                    return (lv >= Integer.MIN_VALUE && lv <= Integer.MAX_VALUE) ? (double) lv : Double.NaN;
+                }
+                double d = (double) lv;
+                return centerCorrect ? (d + 0.5) : d;
+            }
             double d = n.doubleValue();
             if (!Double.isFinite(d)) return Double.NaN;
-            boolean isIntNum = isIntegerOrWholeDouble(n, d);
-            if (intCoords && !isValidIntCoordNumber(n, d)) return Double.NaN;
-            return (centerCorrect && !intCoords && isIntNum) ? (d + 0.5) : d;
+            if (d == Math.rint(d) && Math.abs(d) < 1e15) {
+                // Dotless integer in DecimalFormat (including -0.0 -> "-0"!)
+                if (intCoords) {
+                    if (d < Integer.MIN_VALUE || d > Integer.MAX_VALUE) return Double.NaN;
+                    return (d == 0.0) ? 0.0 : d;
+                }
+                return centerCorrect ? (d + 0.5) : d;
+            }
+            if (isDecimalFormatInvariantFraction(d)) {
+                return intCoords ? Double.NaN : d;
+            }
+            String formatted = formatMacroDecimal(d);
+            boolean hasDot = formatted.indexOf('.') >= 0;
+            if (intCoords) {
+                if (hasDot || !isStrictBrigadierInt(formatted)) return Double.NaN;
+                try {
+                    return (double) Integer.parseInt(formatted);
+                } catch (NumberFormatException ignored) {
+                    return Double.NaN;
+                }
+            }
+            try {
+                double parsed = Double.parseDouble(formatted);
+                if (!Double.isFinite(parsed)) return Double.NaN;
+                return (centerCorrect && !hasDot) ? (parsed + 0.5) : parsed;
+            } catch (NumberFormatException ignored) {
+                return Double.NaN;
+            }
         }
         String s = unwrapString(raw, unpacker);
         if (s == null || s.isEmpty()) return Double.NaN;
@@ -1073,7 +1154,8 @@ public final class FusedMacroRuntimeHelper {
         try {
             double d = Double.parseDouble(numPart);
             if (!Double.isFinite(d)) return Double.NaN;
-            if (intCoords && !actualLocal && (hasDecimal || d < Integer.MIN_VALUE || d > Integer.MAX_VALUE || d != Math.rint(d))) {
+            if (intCoords && !actualRel && !actualLocal
+                    && (hasDecimal || d < Integer.MIN_VALUE || d > Integer.MAX_VALUE || d != Math.rint(d))) {
                 return Double.NaN;
             }
             return (!actualRel && !actualLocal && centerCorrect && !intCoords && !hasDecimal) ? (d + 0.5) : d;
@@ -1124,7 +1206,7 @@ public final class FusedMacroRuntimeHelper {
 
     /**
      * Mode-1 zero-stringify extractor for SNBT numeric/boolean literals matching exact Vanilla
-     * {@code MacroFunction.StringTemplate} formatting + SNBT parsing semantics.
+     * {@code MacroFunction.StringTemplate} ({@code DecimalFormat("#")} maxFrac=15) + SNBT parsing semantics.
      */
     public static NbtValue extractNbtNumberHole(Object raw, McArgUnpacker unpacker) {
         if (raw == null) {
@@ -1145,15 +1227,39 @@ public final class FusedMacroRuntimeHelper {
             }
             double d = n.doubleValue();
             if (!Double.isFinite(d)) return null;
-            // Vanilla DecimalFormat("#") formats whole numbers like 5.0d without '.', parsed as NbtInt!
-            if (!isNegativeZero(d) && d == (long) d) {
-                long lv = (long) d;
-                if (lv >= Integer.MIN_VALUE && lv <= Integer.MAX_VALUE) {
-                    return new NbtValue.NbtInt((int) lv);
+            if (d == 0.0) {
+                // Both +0.0 ("0") and -0.0 ("-0") parse as NbtInt(0) in Vanilla SNBT
+                return new NbtValue.NbtInt(0);
+            }
+            // Vanilla DecimalFormat("#") formats whole doubles without '.' (including |d| >= 2^52 like 1e20)
+            if (d == Math.rint(d)) {
+                if (d >= Integer.MIN_VALUE && d <= Integer.MAX_VALUE) {
+                    return new NbtValue.NbtInt((int) d);
                 }
                 return null;
             }
-            return new NbtValue.NbtDouble(d);
+            if (isDecimalFormatInvariantFraction(d)) {
+                return new NbtValue.NbtDouble(d);
+            }
+            String formatted = formatMacroDecimal(d);
+            if (formatted.indexOf('.') < 0) {
+                if (!isStrictBrigadierInt(formatted)) {
+                    return null;
+                }
+                try {
+                    long lv = Long.parseLong(formatted);
+                    return (lv >= Integer.MIN_VALUE && lv <= Integer.MAX_VALUE)
+                            ? new NbtValue.NbtInt((int) lv) : null;
+                } catch (NumberFormatException ignored) {
+                    return null;
+                }
+            }
+            try {
+                double parsed = Double.parseDouble(formatted);
+                return Double.isFinite(parsed) ? new NbtValue.NbtDouble(parsed) : null;
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
         }
         if (raw instanceof Boolean b) {
             return new NbtValue.NbtByte(b ? (byte) 1 : (byte) 0);
@@ -1184,9 +1290,24 @@ public final class FusedMacroRuntimeHelper {
             return null;
         }
         if (raw instanceof NbtValue.NbtCompound cmp) {
-            return cmp;
+            if (!isValidMacroNbtValue(cmp, 0) || (unpacker != null && !unpacker.isValidMacroNbtTag(cmp))) {
+                return null;
+            }
+            return cmp.deepCopy();
         }
-        if (unpacker != null) {
+        if (!compoundOnly && (raw instanceof NbtValue.NbtList
+                || raw instanceof NbtValue.NbtIntArray
+                || raw instanceof NbtValue.NbtDoubleArray)) {
+            NbtValue nv = (NbtValue) raw;
+            if (!isValidMacroNbtValue(nv, 0) || (unpacker != null && !unpacker.isValidMacroNbtTag(nv))) {
+                return null;
+            }
+            return nv.deepCopy();
+        }
+        if (unpacker != null && unwrapString(raw, unpacker) == null && unwrapNumber(raw, unpacker) == null) {
+            if (!unpacker.isValidMacroNbtTag(raw)) {
+                return null;
+            }
             Object copied = compoundOnly ? unpacker.copyCompoundTag(raw) : unpacker.copyNbtTag(raw);
             if (copied != null) {
                 return copied;
@@ -1360,7 +1481,7 @@ public final class FusedMacroRuntimeHelper {
                 return safeOut;
             }
         }
-        return outVal;
+        return defensiveCloneMutableValue(outVal, unpacker);
     }
 
     private static Object safeCacheCopy(Object val, McArgUnpacker unpacker) {
@@ -1368,7 +1489,20 @@ public final class FusedMacroRuntimeHelper {
         if (unpacker != null) {
             return unpacker.safeCachedArgValue(val);
         }
-        return (val instanceof NbtValue nv) ? nv.deepCopy() : val;
+        if (val instanceof NbtValue nv) return nv.deepCopy();
+        if (val instanceof EnumSet<?> es) return es.clone();
+        return val;
+    }
+
+    private static Object defensiveCloneMutableValue(Object val, McArgUnpacker unpacker) {
+        if (val == null) return null;
+        if (unpacker != null) {
+            Object safe = unpacker.safeCachedArgValue(val);
+            if (safe != null) return safe;
+        }
+        if (val instanceof NbtValue nv) return nv.deepCopy();
+        if (val instanceof EnumSet<?> es) return es.clone();
+        return val;
     }
 
     private static Object convertParsedHoleValue(
@@ -1389,7 +1523,7 @@ public final class FusedMacroRuntimeHelper {
             case COORD_AXIS -> {
                 if (!(rawParsed instanceof CoordsPackratGrammar.SingleCoord sc)) yield null;
                 if (sc.relative() != hole.expectedRelative() || sc.local() != hole.expectedLocal()) yield null;
-                if (hole.intCoords() && !sc.local() && !sc.isIntegerCoord()) yield null;
+                if (hole.intCoords() && !sc.relative() && !sc.local() && !sc.isIntegerCoord()) yield null;
                 double val = (!sc.relative() && !sc.local() && hole.centerCorrect() && !hole.intCoords() && !sc.hasDecimal())
                         ? (sc.value() + 0.5)
                         : sc.value();
@@ -1567,7 +1701,7 @@ public final class FusedMacroRuntimeHelper {
             case COORD_AXIS -> {
                 if (!(rawParsed instanceof CoordsPackratGrammar.SingleCoord sc)) yield null;
                 if (sc.relative() != hole.expectedRelative() || sc.local() != hole.expectedLocal()) yield null;
-                if (hole.intCoords() && !sc.local() && !sc.isIntegerCoord()) yield null;
+                if (hole.intCoords() && !sc.relative() && !sc.local() && !sc.isIntegerCoord()) yield null;
                 double val = (!sc.relative() && !sc.local() && hole.centerCorrect() && !hole.intCoords() && !sc.hasDecimal())
                         ? (sc.value() + 0.5)
                         : sc.value();
@@ -1584,7 +1718,7 @@ public final class FusedMacroRuntimeHelper {
                     if (hole.kind() == SpineHoleSpec.HoleKind.NBT_COMPOUND && !(nv instanceof NbtValue.NbtCompound)) {
                         yield null;
                     }
-                    yield nv;
+                    yield nv.deepCopy();
                 }
                 // Localized SNBT_QUOTED_STRING interpolation hole returns String -> wrap as NbtString so
                 // evalMcNbtExpr NEVER re-parses the already-unescaped string contents as SNBT!
@@ -1598,10 +1732,10 @@ public final class FusedMacroRuntimeHelper {
                                 && !(unpacked instanceof NbtValue.NbtCompound)) {
                             yield null;
                         }
-                        yield unpacked;
+                        yield unpacked.deepCopy();
                     }
                 }
-                yield rawParsed;
+                yield defensiveCloneMutableValue(rawParsed, unpacker);
             }
             case ENTITY_TARGET_TEXT, SCORE_HOLDER_TEXT -> {
                 PosAnchor sa = hole.startAnchor();
@@ -1612,7 +1746,7 @@ public final class FusedMacroRuntimeHelper {
                 if (s < 0 || e > rawLen || e < s) yield null;
                 yield input.rawText().substring(s, e);
             }
-            case PARSED_VALUE -> rawParsed;
+            case PARSED_VALUE -> defensiveCloneMutableValue(rawParsed, unpacker);
         };
     }
 
@@ -1756,27 +1890,96 @@ public final class FusedMacroRuntimeHelper {
         return String.valueOf(raw);
     }
 
-    private static boolean isNegativeZero(double d) {
-        return d == 0.0 && Double.doubleToRawLongBits(d) == Long.MIN_VALUE;
-    }
-
-    private static boolean isIntegerOrWholeDouble(Number n, double d) {
-        if (n instanceof Byte || n instanceof Short || n instanceof Integer || n instanceof Long) {
+    /**
+     * Fast zero-alloc proof that a non-integer finite {@code double} is strictly invariant under
+     * Vanilla {@code MacroFunction.DECIMAL_FORMAT} ({@code DecimalFormat("#", ROOT)}, maxFrac=15)
+     * — guaranteed to format with a decimal point {@code '.'} AND round-trip via
+     * {@code Double.parseDouble} bit-identically:
+     * <ul>
+     *   <li>{@code 16.0 <= |d| < 1e15}: half-ulp is {@code >= 8.88e-16 > 5e-16} (half of {@code 10^-15}),
+     *       so 15-fractional-digit rounding can neither hit an integer nor alter the double's bits.</li>
+     *   <li>{@code |d| < 16.0} and {@code |d - rint(d)| >= 1e-13}: exact dyadic {@code k/1024} OR exact
+     *       <=9-fractional-digit decimal ({@code rint(d * 1e9) / 1e9 == d}, covering 0.1, 0.001, etc.),
+     *       whose shortest {@code FloatingDecimal} string has <=10 fractional digits (<=15).</li>
+     * </ul>
+     */
+    private static boolean isDecimalFormatInvariantFraction(double d) {
+        if (d == Math.rint(d)) {
+            return false;
+        }
+        double ad = Math.abs(d);
+        if (ad >= 16.0 && ad < 1e15) {
             return true;
         }
-        return Double.isFinite(d) && !isNegativeZero(d) && d == (long) d;
+        if (ad < 16.0 && Math.abs(d - Math.rint(d)) >= 1e-13) {
+            return (d * 1024.0) == Math.rint(d * 1024.0)
+                    || (Math.rint(d * 1e9) / 1e9) == d;
+        }
+        return false;
     }
 
-    private static boolean isValidIntCoordNumber(Number n, double d) {
-        if (n instanceof Byte || n instanceof Short || n instanceof Integer) {
+    private static String formatMacroDecimal(double d) {
+        return TL_MACRO_DECIMAL_FORMAT.get().format(d);
+    }
+
+    private static double normalizeMacroDouble(double d, double min, double max) {
+        if (!Double.isFinite(d)) {
+            return Double.NaN;
+        }
+        if ((d == Math.rint(d) && Math.abs(d) < 1e15) || isDecimalFormatInvariantFraction(d)) {
+            return (d >= min && d <= max) ? d : Double.NaN;
+        }
+        String formatted = formatMacroDecimal(d);
+        try {
+            double parsed = Double.parseDouble(formatted);
+            return (Double.isFinite(parsed) && parsed >= min && parsed <= max) ? parsed : Double.NaN;
+        } catch (NumberFormatException ignored) {
+            return Double.NaN;
+        }
+    }
+
+    private static float normalizeMacroFloat(double d, float min, float max) {
+        if (!Double.isFinite(d)) {
+            return Float.NaN;
+        }
+        if ((d == Math.rint(d) && Math.abs(d) < 1e15) || isDecimalFormatInvariantFraction(d)) {
+            float f = (float) d;
+            return (Float.isFinite(f) && f >= min && f <= max) ? f : Float.NaN;
+        }
+        String formatted = formatMacroDecimal(d);
+        try {
+            float f = Float.parseFloat(formatted);
+            return (Float.isFinite(f) && f >= min && f <= max) ? f : Float.NaN;
+        } catch (NumberFormatException ignored) {
+            return Float.NaN;
+        }
+    }
+
+    private static boolean isValidMacroNbtValue(NbtValue v, int depth) {
+        if (v == null || depth > 512) {
+            return false;
+        }
+        if (v instanceof NbtValue.NbtCompound cmp) {
+            for (Map.Entry<String, NbtValue> e : cmp.entries().entrySet()) {
+                if (e.getKey().isEmpty()) {
+                    return false;
+                }
+                if (!isValidMacroNbtValue(e.getValue(), depth + 1)) {
+                    return false;
+                }
+            }
             return true;
         }
-        if (n instanceof Long l) {
-            long lv = l;
-            return lv >= Integer.MIN_VALUE && lv <= Integer.MAX_VALUE;
+        if (v instanceof NbtValue.NbtList list) {
+            List<NbtValue> elems = list.elements();
+            for (int i = 0, n = elems.size(); i < n; i++) {
+                if (!isValidMacroNbtValue(elems.get(i), depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
         }
-        return Double.isFinite(d) && !isNegativeZero(d)
-                && d >= Integer.MIN_VALUE && d <= Integer.MAX_VALUE && d == Math.rint(d);
+        return true;
     }
 
     private static boolean isStrictBrigadierInt(String s) {

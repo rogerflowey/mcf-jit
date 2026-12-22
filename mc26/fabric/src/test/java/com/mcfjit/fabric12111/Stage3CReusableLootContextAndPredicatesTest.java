@@ -820,22 +820,23 @@ class Stage3CReusableLootContextAndPredicatesTest {
         assertEquals(10.5, CommandDispatchRuntimeOps.vec3X(vAbs), 1e-6);
         assertEquals(64.0, CommandDispatchRuntimeOps.vec3Y(vAbs), 1e-6);
         assertEquals(10.5, CommandDispatchRuntimeOps.vec3Z(vAbs), 1e-6);
-        Object reusedView = st.mutableCssView;
-        assertInstanceOf(MutableCssView.class, reusedView);
+        assertNull(st.mutableCssView, "P2-1: WorldCoordinates fast-path must not allocate MutableCssView");
 
         Object vRel = CommandDispatchRuntimeOps.evalParsedPos(st, lvl, exec, 1.0, 2.0, 3.0, 0f, 0f, 0, relCoords);
-        assertSame(reusedView, st.mutableCssView);
+        assertNull(st.mutableCssView, "P2-1: Relative WorldCoordinates fast-path must not allocate MutableCssView");
         assertEquals(2.0, CommandDispatchRuntimeOps.vec3X(vRel), 1e-6);
         assertEquals(4.0, CommandDispatchRuntimeOps.vec3Y(vRel), 1e-6);
         assertEquals(6.0, CommandDispatchRuntimeOps.vec3Z(vRel), 1e-6);
 
         Object vLocEyes = CommandDispatchRuntimeOps.evalParsedPos(st, lvl, exec, 10.0, 64.0, 20.0, 0.0f, 0.0f, 1, locCoords);
-        assertSame(reusedView, st.mutableCssView);
+        Object reusedView = st.mutableCssView;
+        assertInstanceOf(MutableCssView.class, reusedView);
         assertEquals(10.0, CommandDispatchRuntimeOps.vec3X(vLocEyes), 1e-6);
         assertEquals(65.62, CommandDispatchRuntimeOps.vec3Y(vLocEyes), 1e-5);
         assertEquals(25.0, CommandDispatchRuntimeOps.vec3Z(vLocEyes), 1e-6);
 
         Object vLocFeet = CommandDispatchRuntimeOps.evalParsedPos(st, lvl, exec, 10.0, 64.0, 20.0, 0.0f, 0.0f, 0, locCoords);
+        assertSame(reusedView, st.mutableCssView);
         assertEquals(64.0, CommandDispatchRuntimeOps.vec3Y(vLocFeet), 1e-6);
 
         Object rAbs = CommandDispatchRuntimeOps.evalParsedRot(st, lvl, 45.0f, 20.0f, absRot);
@@ -849,6 +850,8 @@ class Stage3CReusableLootContextAndPredicatesTest {
         assertEquals(5.0f, CommandDispatchRuntimeOps.rotPitch(rRel), 1e-5f);
 
         MutableCssView mv = (MutableCssView) reusedView;
+        // P2-1: LocalCoordinates keeps MutableCssView warm until JitExecState.scrub()
+        st.scrub();
         assertNull(mv.getLevel());
         assertNull(mv.getEntity());
     }

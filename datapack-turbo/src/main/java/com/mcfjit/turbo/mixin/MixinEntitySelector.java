@@ -3,6 +3,7 @@ package com.mcfjit.turbo.mixin;
 import com.mcfjit.turbo.entity.EntitySelectorFastPath;
 import com.mcfjit.turbo.entity.IndexedEntitySelector;
 import net.minecraft.commands.arguments.selector.EntitySelector;
+import net.minecraft.commands.arguments.selector.EntitySelectorParser;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.Entity;
@@ -110,7 +111,7 @@ public abstract class MixinEntitySelector implements IndexedEntitySelector {
                 this.dpturbo$singlePositiveTag,
                 this.dpturbo$positiveTags,
                 this.getResultLimit(),
-                this.order == EntitySelector.ORDER_ARBITRARY
+                this.order != EntitySelectorParser.ORDER_RANDOM
         )) {
             ci.cancel();
         }

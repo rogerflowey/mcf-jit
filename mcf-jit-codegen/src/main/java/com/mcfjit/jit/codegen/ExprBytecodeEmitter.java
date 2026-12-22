@@ -889,21 +889,31 @@ public final class ExprBytecodeEmitter {
                         mv.visitVarInsn(ILOAD, unboxed.jvmSlot());
                         mv.visitMethodInsn(INVOKESTATIC, "java/lang/Integer", "toString", "(I)Ljava/lang/String;", false);
                     }
-                    case BOOL -> {
-                        mv.visitVarInsn(ILOAD, unboxed.jvmSlot());
-                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Boolean", "toString", "(Z)Ljava/lang/String;", false);
-                    }
-                    case DOUBLE -> {
-                        mv.visitVarInsn(DLOAD, unboxed.jvmSlot());
-                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Double", "toString", "(D)Ljava/lang/String;", false);
-                    }
-                    case FLOAT -> {
-                        mv.visitVarInsn(FLOAD, unboxed.jvmSlot());
-                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/Float", "toString", "(F)Ljava/lang/String;", false);
-                    }
                     default -> {
-                        mv.visitVarInsn(ALOAD, unboxed.jvmSlot());
-                        mv.visitMethodInsn(INVOKESTATIC, "java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;", false);
+                        // Defense-in-depth: route OBJECT/DOUBLE/FLOAT/BOOL through Vanilla MacroFunction.stringify
+                        // via RuntimeBridgeContract.MACRO_ARG_AS_STRING so StringTag/Double/Float/Byte parity is exact.
+                        mv.visitInsn(ICONST_1);
+                        mv.visitTypeInsn(ANEWARRAY, "java/lang/Object");
+                        mv.visitInsn(DUP);
+                        mv.visitInsn(ICONST_0);
+                        switch (unboxed.type()) {
+                            case BOOL -> {
+                                mv.visitVarInsn(ILOAD, unboxed.jvmSlot());
+                                mv.visitMethodInsn(INVOKESTATIC, "java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;", false);
+                            }
+                            case DOUBLE -> {
+                                mv.visitVarInsn(DLOAD, unboxed.jvmSlot());
+                                mv.visitMethodInsn(INVOKESTATIC, "java/lang/Double", "valueOf", "(D)Ljava/lang/Double;", false);
+                            }
+                            case FLOAT -> {
+                                mv.visitVarInsn(FLOAD, unboxed.jvmSlot());
+                                mv.visitMethodInsn(INVOKESTATIC, "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;", false);
+                            }
+                            default -> mv.visitVarInsn(ALOAD, unboxed.jvmSlot());
+                        }
+                        mv.visitInsn(AASTORE);
+                        mv.visitInsn(ICONST_0);
+                        RuntimeBridgeContract.emitCall(mv, c.abi(), RuntimeBridgeContract.MACRO_ARG_AS_STRING);
                     }
                 }
             } else {

@@ -295,11 +295,16 @@ public final class JsonPredicateLowerer {
             } catch (RuntimeException ex) {
                 return fallbackCondition(rawNode);
             }
+            if (visiting.contains(targetId)) {
+                // Exact Vanilla ConditionReference.test semantics: ctx.pushVisitedElement(target)
+                // returns false on any cyclic back-edge instead of re-entering with an empty visited set.
+                markNativeLeaf();
+                return Expr.FALSE;
+            }
             if (opts.refResolver() == null
                     || activeRefDepth >= owner.maxRefDepth
                     || activeNestDepth >= owner.maxNestingDepth
-                    || expandedNodes >= owner.maxExpandedNodes
-                    || visiting.contains(targetId)) {
+                    || expandedNodes >= owner.maxExpandedNodes) {
                 return fallbackNamedRef(targetId);
             }
             ResolvedPredicate resolved = opts.refResolver().apply(targetId);

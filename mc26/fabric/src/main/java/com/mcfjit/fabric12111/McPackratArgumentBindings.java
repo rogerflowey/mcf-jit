@@ -263,7 +263,7 @@ final class McPackratArgumentBindings {
                             Term.sequence(Term.named(coords.vec2Rule()), argDelimiter()),
                             scope -> {
                                 CoordsPackratGrammar.ParsedVec2 v = scope.getOrThrow(CoordsPackratGrammar.VEC2);
-                                if (!v.x().isIntegerCoord() || !v.z().isIntegerCoord()) {
+                                if (!v.isValidIntCoords()) {
                                     return null;
                                 }
                                 return unpacker.makeVec2Coordinates(
@@ -320,7 +320,9 @@ final class McPackratArgumentBindings {
                             scope -> {
                                 ScalarPackratGrammars.ParsedResourceId res =
                                         scope.getOrThrow(ScalarPackratGrammars.RESOURCE_OR_TAG);
-                                return parseFunctionViaVanilla(fa, res.formatted());
+                                String ns = res.namespace().isEmpty() ? "minecraft" : res.namespace();
+                                String formatted = res.isTag() ? ("#" + ns + ":" + res.path()) : (ns + ":" + res.path());
+                                return parseFunctionViaVanilla(fa, formatted);
                             }
                     );
                 });
@@ -335,7 +337,8 @@ final class McPackratArgumentBindings {
                             scope -> {
                                 ScalarPackratGrammars.ParsedResourceId res =
                                         scope.getOrThrow(ScalarPackratGrammars.RESOURCE_ID);
-                                Identifier id = Identifier.tryBuild(res.id().namespace(), res.id().path());
+                                String ns = res.namespace().isEmpty() ? "minecraft" : res.namespace();
+                                Identifier id = Identifier.tryBuild(ns, res.path());
                                 if (id == null) return null;
                                 //? if >=26.4 {
                                 return ResourceKey.create(Registries.DIMENSION, id);
@@ -366,7 +369,8 @@ final class McPackratArgumentBindings {
                             scope -> {
                                 ScalarPackratGrammars.ParsedResourceId res =
                                         scope.getOrThrow(ScalarPackratGrammars.RESOURCE_ID);
-                                return Identifier.tryBuild(res.id().namespace(), res.id().path());
+                                String ns = res.namespace().isEmpty() ? "minecraft" : res.namespace();
+                                return Identifier.tryBuild(ns, res.path());
                             }
                     );
                 });

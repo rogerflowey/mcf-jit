@@ -22,6 +22,7 @@ import com.mcfjit.ir.model.StateLoc;
 import com.mcfjit.ir.model.VisualAudioKind;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.context.ParsedCommandNode;
+import com.mojang.brigadier.context.StringRange;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
 import com.mojang.brigadier.tree.LiteralCommandNode;
 
@@ -132,6 +133,7 @@ public final class OperandEffectDeriver {
 
     private static <S> OperandScan scanSpineStage(SpineStageView<S> stage, McArgUnpacker unpacker) {
         OperandScan scan = new OperandScan();
+        String fullInput = stage.sampleExpandedInput();
         List<ParsedCommandNode<S>> nodes = stage.nodes();
         for (int i = 0; i < nodes.size(); i++) {
             ParsedCommandNode<S> pn = nodes.get(i);
@@ -142,7 +144,7 @@ public final class OperandEffectDeriver {
             } else if (pn.getNode() instanceof ArgumentCommandNode<S, ?> argNode) {
                 String argName = argNode.getName();
                 if (stage.isStaticArg(argName)) {
-                    inspectStaticArg(stage.staticArgValue(argName), argNode, unpacker, scan);
+                    inspectStaticArg(stage.staticArgValue(argName), sliceOf(fullInput, pn.getRange()), argNode, unpacker, scan);
                 } else {
                     inspectDynamicSpineArg(stage, argName, argNode, unpacker, scan);
                 }
@@ -172,6 +174,7 @@ public final class OperandEffectDeriver {
 
     private static <S> OperandScan scanPlainStage(CommandContext<S> ctx, McArgUnpacker unpacker) {
         OperandScan scan = new OperandScan();
+        String fullInput = ctx.getInput();
         List<ParsedCommandNode<S>> nodes = ctx.getNodes();
         for (int i = 0; i < nodes.size(); i++) {
             ParsedCommandNode<S> pn = nodes.get(i);
@@ -181,14 +184,22 @@ public final class OperandEffectDeriver {
                 scan.literals.add(name);
             } else if (pn.getNode() instanceof ArgumentCommandNode<S, ?> argNode) {
                 Object val = safeGetArg(ctx, argNode.getName());
-                inspectStaticArg(val, argNode, unpacker, scan);
+                inspectStaticArg(val, sliceOf(fullInput, pn.getRange()), argNode, unpacker, scan);
             }
         }
         return scan;
     }
 
+    private static String sliceOf(String input, StringRange range) {
+        if (input == null || range == null) return null;
+        int s = range.getStart();
+        int e = range.getEnd();
+        return (s >= 0 && e >= s && e <= input.length()) ? input.substring(s, e) : null;
+    }
+
     private static <S> void inspectStaticArg(
             Object val,
+            String rawSlice,
             ArgumentCommandNode<S, ?> argNode,
             McArgUnpacker unpacker,
             OperandScan scan
@@ -196,13 +207,13 @@ public final class OperandEffectDeriver {
         if (val == null || unpacker == null) return;
         ArgSpanKind kind = unpacker.classifyArgumentType(argNode.getType());
 
-        SelectorPlan sel = unpacker.unpackEntitySelector(val);
+        SelectorPlan sel = unpacker.unpackEntitySelector(val, rawSlice);
         if (sel != null) {
             scan.selectors.add(sel);
             scan.readEffect = scan.readEffect.merge(EffectAnalyzer.selectorReadEffect(sel));
             return;
         }
-        ScoreHolder sh = unpacker.unpackScoreHolders(val);
+        ScoreHolder sh = unpacker.unpackScoreHolders(val, rawSlice);
         if (sh != null) {
             if (sh instanceof ScoreHolder.Selected s) {
                 scan.selectors.add(s.selector());
@@ -239,7 +250,7 @@ public final class OperandEffectDeriver {
             scan.nbtValues.add(nbt);
             return;
         }
-        BlockMatcher bm = unpacker.unpackBlockMatcher(val);
+        BlockMatcher bm = unpacker.unpackBlockMatcher(val, rawSlice);
         if (bm != null) {
             scan.readEffect = scan.readEffect.merge(
                     new EffectSummary(StateLoc.CTX_DIM_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,

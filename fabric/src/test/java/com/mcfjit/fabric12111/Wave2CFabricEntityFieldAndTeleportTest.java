@@ -144,6 +144,36 @@ final class Wave2CFabricEntityFieldAndTeleportTest {
         @Override public void stopRiding() {
             if (stoppedRiding != null) stoppedRiding.set(true);
         }
+        //? if >=1.21.2 {
+        @Override
+        public Entity teleport(net.minecraft.world.level.portal.TeleportTransition transition) {
+            stopRiding();
+            Vec3 pos = transition.position();
+            setPos(pos.x, pos.y, pos.z);
+            if (!transition.relatives().contains(net.minecraft.world.entity.Relative.Y_ROT)) {
+                setYRot(transition.yRot());
+            }
+            if (!transition.relatives().contains(net.minecraft.world.entity.Relative.X_ROT)) {
+                setXRot(transition.xRot());
+            }
+            setOldPosAndRot();
+            return this;
+        }
+        //? } else {
+        //@Override
+        //public boolean teleportTo(ServerLevel level, double x, double y, double z,
+        //                          Set<net.minecraft.world.entity.RelativeMovement> rel, float yaw, float pitch) {
+        //    setPos(x, y, z);
+        //    if (!rel.contains(net.minecraft.world.entity.RelativeMovement.Y_ROT)) {
+        //        setYRot(yaw);
+        //    }
+        //    if (!rel.contains(net.minecraft.world.entity.RelativeMovement.X_ROT)) {
+        //        setXRot(pitch);
+        //    }
+        //    setOldPosAndRot();
+        //    return true;
+        //}
+        //? }
     }
 
     static class StubMarker extends Marker {
@@ -204,6 +234,8 @@ final class Wave2CFabricEntityFieldAndTeleportTest {
         setField(m, Entity.class, "deltaMovement", Vec3.ZERO);
         setField(m, Entity.class, "uuid", UUID.randomUUID());
         setField(m, Entity.class, "tags", new LinkedHashSet<>(Arrays.asList(tags)));
+        setField(m, Entity.class, "passengers", com.google.common.collect.ImmutableList.of());
+        setField(m, Entity.class, "blockPosition", net.minecraft.core.BlockPos.ZERO);
         setField(m, Entity.class, "removalReason", null);
         m.stubHealth = 20.0f;
         m.stubAir = 300;
@@ -219,6 +251,8 @@ final class Wave2CFabricEntityFieldAndTeleportTest {
         setField(m, Entity.class, "deltaMovement", Vec3.ZERO);
         setField(m, Entity.class, "uuid", UUID.randomUUID());
         setField(m, Entity.class, "tags", new LinkedHashSet<>(Arrays.asList(tags)));
+        setField(m, Entity.class, "passengers", com.google.common.collect.ImmutableList.of());
+        setField(m, Entity.class, "blockPosition", net.minecraft.core.BlockPos.ZERO);
         setField(m, Entity.class, "removalReason", null);
         return m;
     }

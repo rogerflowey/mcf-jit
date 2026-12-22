@@ -464,11 +464,15 @@ public final class PredicateLowerer {
         } catch (RuntimeException ex) {
             return st.fallbackInlineNode(rawNode, namedRoot);
         }
+        if (st.visiting.contains(targetId)) {
+            // Vanilla ConditionReference immediately returns false on cycle back-edge (pushVisitedElement == false)!
+            st.nativeLeaves++;
+            return Expr.FALSE;
+        }
         if (st.resolver == null || refDepth >= MAX_REF_DEPTH
                 || nestDepth >= MAX_NESTING_DEPTH
-                || st.expandedNodes >= MAX_EXPANDED_NODES
-                || st.visiting.contains(targetId)) {
-            // Cycle, depth limit, budget limit, or unresolved ref -> clean runtime ref fallback!
+                || st.expandedNodes >= MAX_EXPANDED_NODES) {
+            // Depth limit, budget limit, or unresolved ref -> clean runtime ref fallback!
             return st.fallbackRef(targetId);
         }
         String rawJson = st.resolver.apply(targetId.toString());
@@ -797,11 +801,8 @@ public final class PredicateLowerer {
                     if (want == null) {
                         residualLoc.put(key, val);
                     } else {
-                        Expr loaded = useCallerLevel
-                                ? new Expr.Query(OpRegistry.POS_LOADED_IN_BOUNDS, List.of(lx, ly, lz))
-                                : new Expr.Query(OpRegistry.LEVEL_CHUNK_LOADED, List.of(levelExpr, lx, ly, lz));
                         Expr q = new Expr.Query(OpRegistry.PRED_CAN_SEE_SKY, List.of(levelExpr, lx, ly, lz));
-                        acc = Expr.and(acc, Expr.and(loaded, want ? q : Expr.not(q)));
+                        acc = Expr.and(acc, want ? q : Expr.not(q));
                         st.nativeLeaves++;
                     }
                 }
@@ -1116,10 +1117,10 @@ public final class PredicateLowerer {
                     Expr ex = new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_X), ValueType.DOUBLE);
                     Expr ey = new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Y), ValueType.DOUBLE);
                     Expr ez = new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Z), ValueType.DOUBLE);
-                    Expr entLevel = new Expr.Query(OpRegistry.ENTITY_LEVEL,
-                            List.of(new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY)));
+                    // Matches Vanilla LootItemEntityPropertyCondition.test (passes context.getLevel(), same as stepping_on).
+                    Expr callerLevel = new Expr.Load(StateLoc.CTX_DIM, ValueType.LEVEL);
                     Map<String, Object> residualLoc = new LinkedHashMap<>();
-                    Expr locExpr = lowerLocationPredicate(locMap, entLevel, false, ex, ey, ez, residualLoc, st);
+                    Expr locExpr = lowerLocationPredicate(locMap, callerLevel, true, ex, ey, ez, residualLoc, st);
                     acc = Expr.and(acc, locExpr);
                     if (!residualLoc.isEmpty()) {
                         residualPred.put(key, residualLoc);
@@ -1427,9 +1428,8 @@ public final class PredicateLowerer {
             if (sd == null) return null;
             scale = sd.floatValue();
         }
-        if (scale == 1.0f) {
-            return rawScore;
-        }
+        // Always preserve Vanilla float rounding (Math.round((float) score * scale)) even for scale == 1.0f
+        // so |score| > 2^24 matches ScoreboardValue.getInt parity.
         return new Expr.Query(OpRegistry.PRED_ROUND_SCALED, List.of(rawScore, Expr.Const.ofFloat(scale)));
     }
 

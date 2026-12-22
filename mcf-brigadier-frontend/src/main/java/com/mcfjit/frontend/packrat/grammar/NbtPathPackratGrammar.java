@@ -44,10 +44,12 @@ public final class NbtPathPackratGrammar {
     public static final Atom<String> KEY_QUOTED = Atom.of("nbt_path:key_quoted");
     public static final Atom<String> KEY_UNQUOTED = Atom.of("nbt_path:key_unquoted");
     private static final Atom<String> NBT_PATH_QUOTED_KEY = Atom.of("nbt_path:quoted_key_rule");
+    private static final Atom<Boolean> NBT_PATH_TRAILING_DOT = Atom.of("nbt_path:trailing_dot");
 
     private static final Atom<ParsedNbtPath> TOP_NBT_PATH = Atom.of("nbt_path:top");
 
     private static final char[] CLOSE_BRACKET_FIRST = {']'};
+    private static final char[] DOT_FIRST = {'.'};
     private static final char[] INT_FIRST = {'-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'};
 
     private NbtPathPackratGrammar() {
@@ -227,9 +229,9 @@ public final class NbtPathPackratGrammar {
                 ),
                 scope -> {
                     String q = scope.get(KEY_QUOTED);
-                    if (q != null) return new ParsedKey(q, true);
+                    if (q != null) return q.isEmpty() ? null : new ParsedKey(q, true);
                     String u = scope.get(KEY_UNQUOTED);
-                    return u != null ? new ParsedKey(u, false) : null;
+                    return (u != null && !u.isEmpty()) ? new ParsedKey(u, false) : null;
                 }
         );
 
@@ -314,7 +316,6 @@ public final class NbtPathPackratGrammar {
                         Term.named(bracketRule, NBT_PATH_BRACKET),
                         Term.sequence(
                                 StringTerms.character('.'),
-                                Term.cut(),
                                 Term.alternative(
                                         Term.named(bracketRule, NBT_PATH_BRACKET),
                                         Term.named(fieldSegRule, NBT_PATH_FIELD_SEG)
@@ -327,11 +328,27 @@ public final class NbtPathPackratGrammar {
                 }
         );
 
+        NamedRule<S, Boolean> trailingDotRule = dict.put(
+                NBT_PATH_TRAILING_DOT,
+                Rule.startingWith(DOT_FIRST, false, state -> {
+                    S input = state.input();
+                    if (input.canRead() && input.peek() == '.') {
+                        if (input.canRead(2) && input.peek(1) != ' ') {
+                            return null;
+                        }
+                        input.skip();
+                        return Boolean.TRUE;
+                    }
+                    return null;
+                })
+        );
+
         NamedRule<S, ParsedNbtPath> pathRule = dict.put(
                 NBT_PATH,
                 Term.sequence(
                         Term.named(firstSegmentRule, NBT_PATH_FIRST_SEGMENT),
-                        Term.repeated(segmentRule, TAIL_SEGMENTS, 0)
+                        Term.repeated(segmentRule, TAIL_SEGMENTS, 0),
+                        Term.optional(Term.ignore(trailingDotRule))
                 ),
                 scope -> {
                     PathSegment first = scope.get(NBT_PATH_FIRST_SEGMENT);
@@ -437,6 +454,10 @@ public final class NbtPathPackratGrammar {
                         return null;
                     }
                 } else if (c == quote) {
+                    if (sb.isEmpty()) {
+                        input.setCursor(start);
+                        return null;
+                    }
                     return sb.toString();
                 } else {
                     sb.append(c);
@@ -447,10 +468,9 @@ public final class NbtPathPackratGrammar {
         });
     }
 
-    /** Vanilla NBT path unquoted field identifier character class: {@code [^\s"'.\[\]{}]} (commas allowed). */
+    /** Vanilla NBT path unquoted field identifier character class matching {@code NbtPathArgument.isAllowedInUnquotedName}. */
     public static boolean isUnquotedKeyChar(char c) {
-        return c > ' '
-                && !Character.isWhitespace(c)
+        return c != ' '
                 && c != '"'
                 && c != '\''
                 && c != '.'

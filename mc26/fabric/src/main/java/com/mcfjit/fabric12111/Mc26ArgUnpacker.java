@@ -45,6 +45,7 @@ import com.mcfjit.frontend.ArgSpanKind;
 import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.frontend.packrat.brigadier.OpaqueArgumentRule;
 import com.mcfjit.ir.model.*;
+import com.mcfjit.runtime.BoundedIdentityCache;
 import com.mojang.brigadier.arguments.ArgumentType;
 import com.mojang.serialization.DynamicOps;
 import com.mojang.serialization.JsonOps;
@@ -200,6 +201,12 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
         TL_CAPTURED_SELECTORS.remove();
     }
 
+    private static final int MAX_MACRO_NBT_DEPTH = 512;
+    private static final BoundedIdentityCache<Object, Boolean> CENTER_CORRECT_CACHE =
+            new BoundedIdentityCache<>(256);
+    private static final BoundedIdentityCache<Object, Boolean> PLAYERS_ONLY_CACHE =
+            new BoundedIdentityCache<>(256);
+
     private final DynamicOps<JsonElement> jsonOps;
 
     public Mc26ArgUnpacker(DynamicOps<JsonElement> jsonOps) {
@@ -262,20 +269,30 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
     }
     //? }
 
+    private static final ArgumentType<String> UNWRAPPED_WORD =
+            com.mojang.brigadier.arguments.StringArgumentType.word();
+
     @Override
     public ArgumentType<?> unwrapBrigadierArgumentType(ArgumentType<?> type) {
         if (type == null) return null;
         //? if >=26.4 {
         Object unwrapped = unwrapArgumentType(type);
+        if (unwrapped instanceof ObjectiveArgument) {
+            return UNWRAPPED_WORD;
+        }
         if (unwrapped instanceof BrigadierWrapperArgument<?, ?> bwa) {
             ArgumentType<?> orig = extractBrigadierWrapperOriginal(bwa);
             if (orig != null) {
-                return orig;
+                return orig instanceof ObjectiveArgument ? UNWRAPPED_WORD : orig;
             }
         }
         if (unwrapped instanceof ArgumentType<?> at) {
             return at;
         }
+        //? } else {
+        //if (type instanceof ObjectiveArgument) {
+        //    return UNWRAPPED_WORD;
+        //}
         //? }
         return type;
     }
@@ -407,23 +424,30 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
     public boolean requiresCenterCorrect(ArgumentType<?> type) {
         if (type == null) return false;
         Object unwrapped = unwrapArgumentType(type);
+        if (!(unwrapped instanceof Vec3Argument) && !(unwrapped instanceof Vec2Argument)) {
+            return false;
+        }
+        Boolean cached = CENTER_CORRECT_CACHE.get(unwrapped);
+        if (cached != null) return cached;
+        boolean result;
         if (unwrapped instanceof Vec3Argument v3) {
             try {
                 CoordExpr probe = unpackCoordinates(v3.parse(new com.mojang.brigadier.StringReader("0 0 0")));
-                return probe != null && probe.x().value() == 0.5;
+                result = probe != null && probe.x().value() == 0.5;
             } catch (Exception ignored) {
-                return true;
+                result = true;
             }
-        }
-        if (unwrapped instanceof Vec2Argument v2) {
+        } else {
+            Vec2Argument v2 = (Vec2Argument) unwrapped;
             try {
                 CoordExpr probe = unpackCoordinates(v2.parse(new com.mojang.brigadier.StringReader("0 0")));
-                return probe != null && probe.x().value() == 0.5;
+                result = probe != null && probe.x().value() == 0.5;
             } catch (Exception ignored) {
-                return true;
+                result = true;
             }
         }
-        return false;
+        CENTER_CORRECT_CACHE.put(unwrapped, result);
+        return result;
     }
 
     @Override
@@ -439,16 +463,21 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
         Object unwrapped = unwrapArgumentType(type);
         if (unwrapped instanceof GameProfileArgument) return true;
         if (!(unwrapped instanceof EntityArgument ea)) return false;
+        Boolean cached = PLAYERS_ONLY_CACHE.get(ea);
+        if (cached != null) return cached;
+        boolean result;
         try {
             //? if >=26.4 {
             ea.parse(new com.mojang.brigadier.StringReader("@e[limit=1]"), ALLOW_SELECTORS_PARSE_CTX);
             //? } else {
             //ea.parse(new com.mojang.brigadier.StringReader("@e[limit=1]"));
             //? }
-            return false;
+            result = false;
         } catch (Exception ignored) {
-            return true;
+            result = true;
         }
+        PLAYERS_ONLY_CACHE.put(ea, result);
+        return result;
     }
 
     @Override
@@ -588,7 +617,7 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
             }
             if (es.isSelfSelector()) {
                 if (!hasRange && !es.isWorldLimited() && es.getMaxResults() == 1
-                        && (typeTest == null || typeTest.getClass().getName().contains("EntitySelector$"))) {
+                        && (typeTest == null || typeTest.getClass().getEnclosingClass() == EntitySelector.class)) {
                     return SelectorPlan.SELF;
                 }
                 return null;
@@ -607,7 +636,7 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
             } else if (typeTest instanceof net.minecraft.world.entity.EntityType<?> et) {
                 Identifier id = BuiltInRegistries.ENTITY_TYPE.getKey(et);
                 typeClause = "type=" + id;
-            } else if (typeTest != null && !typeTest.getClass().getName().contains("EntitySelector$")) {
+            } else if (typeTest != null && typeTest.getClass().getEnclosingClass() != EntitySelector.class) {
                 return null;
             }
             int limit = es.getMaxResults();
@@ -1241,12 +1270,75 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
     }
 
     @Override
-    public Object safeCachedArgValue(Object parsed) {
-        if (parsed == null) return null;
-        if (parsed instanceof Tag t) return t.copy();
-        if (parsed instanceof NbtValue nv) return nv.deepCopy();
-        if (parsed instanceof EnumSet<?> es) return es.clone();
-        if (parsed == OpaqueArgumentRule.NULL_PARSED_VALUE
+    public boolean isValidMacroNbtTag(Object tag) {
+        if (tag == null) return false;
+        if (tag instanceof Tag mcTag) {
+            return isValidMcTagTree(mcTag, 0);
+        }
+        if (tag instanceof NbtValue nv) {
+            return isValidIrNbtTree(nv, 0);
+        }
+        return true;
+    }
+
+    private static boolean isValidMcTagTree(Tag tag, int depth) {
+        if (tag instanceof CompoundTag cmp) {
+            int nextDepth = depth + 1;
+            if (nextDepth > MAX_MACRO_NBT_DEPTH) return false;
+            for (String key : cmp.keySet()) {
+                if (key == null || key.isEmpty()) return false;
+                Tag child = cmp.get(key);
+                if (child != null && !isValidMcTagTree(child, nextDepth)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (tag instanceof ListTag list) {
+            int nextDepth = depth + 1;
+            if (nextDepth > MAX_MACRO_NBT_DEPTH) return false;
+            for (int i = 0, n = list.size(); i < n; i++) {
+                Tag child = list.get(i);
+                if (child != null && !isValidMcTagTree(child, nextDepth)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return true;
+    }
+
+    private static boolean isValidIrNbtTree(NbtValue val, int depth) {
+        if (val instanceof NbtValue.NbtCompound cmp) {
+            int nextDepth = depth + 1;
+            if (nextDepth > MAX_MACRO_NBT_DEPTH) return false;
+            for (Map.Entry<String, NbtValue> entry : cmp.entries().entrySet()) {
+                String key = entry.getKey();
+                if (key == null || key.isEmpty()) return false;
+                NbtValue child = entry.getValue();
+                if (child != null && !isValidIrNbtTree(child, nextDepth)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (val instanceof NbtValue.NbtList list) {
+            int nextDepth = depth + 1;
+            if (nextDepth > MAX_MACRO_NBT_DEPTH) return false;
+            List<NbtValue> elems = list.elements();
+            for (int i = 0, n = elems.size(); i < n; i++) {
+                NbtValue child = elems.get(i);
+                if (child != null && !isValidIrNbtTree(child, nextDepth)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return true;
+    }
+
+    private static boolean isKnownImmutableArgValue(Object parsed) {
+        return parsed == OpaqueArgumentRule.NULL_PARSED_VALUE
                 || parsed instanceof String
                 || parsed instanceof Number
                 || parsed instanceof Boolean
@@ -1283,7 +1375,33 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
                 || parsed instanceof ObjectiveCriteria
                 || parsed instanceof Component
                 || parsed instanceof OperationArgument.Operation
-                || parsed instanceof MessageArgument.Message) {
+                || parsed instanceof MessageArgument.Message;
+    }
+
+    @Override
+    public boolean isMutableArgValue(Object value) {
+        if (value == null) return false;
+        if (value instanceof Tag
+                || value instanceof NbtValue.NbtCompound
+                || value instanceof NbtValue.NbtList
+                || value instanceof NbtValue.NbtIntArray
+                || value instanceof NbtValue.NbtDoubleArray
+                || value instanceof EnumSet<?>) {
+            return true;
+        }
+        if (value instanceof NbtValue) {
+            return false;
+        }
+        return !isKnownImmutableArgValue(value);
+    }
+
+    @Override
+    public Object safeCachedArgValue(Object parsed) {
+        if (parsed == null) return null;
+        if (parsed instanceof Tag t) return t.copy();
+        if (parsed instanceof NbtValue nv) return nv.deepCopy();
+        if (parsed instanceof EnumSet<?> es) return es.clone();
+        if (isKnownImmutableArgValue(parsed)) {
             return parsed;
         }
         // Fail closed for unknown/modded argument types so mutable objects are never shared by reference!

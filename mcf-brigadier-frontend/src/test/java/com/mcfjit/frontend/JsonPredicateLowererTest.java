@@ -190,15 +190,15 @@ final class JsonPredicateLowererTest {
 
     @Test
     void cycleDepthAndNodeBudgetGuardsTerminateSafely() {
-        // 1. Mutual cycle: ns:a -> ns:b -> ns:a
+        // 1. Mutual cycle: ns:a -> ns:b -> ns:a folds natively to Expr.FALSE (matching Vanilla pushVisitedElement == false)
         Map<ResourceId, ResolvedPredicate> cyclic = Map.of(
                 ResourceId.of("ns", "a"), ResolvedPredicate.of(JsonParser.parseString("{\"condition\":\"minecraft:reference\",\"name\":\"ns:b\"}")),
                 ResourceId.of("ns", "b"), ResolvedPredicate.of(JsonParser.parseString("{\"condition\":\"minecraft:reference\",\"name\":\"ns:a\"}"))
         );
         var cycRes = lowerer.lowerNamed(ResourceId.of("ns", "a"),
                 new Options(cyclic::get, Map.of(), PredicateLowerer.ContextMode.COMMAND, null));
-        assertFalse(cycRes.fullyNative());
-        assertTrue(containsOp(cycRes.expr(), OpRegistry.PREDICATE_EVAL_REF));
+        assertTrue(cycRes.fullyNative());
+        assertEquals(Expr.FALSE, cycRes.expr());
 
         // 2. Deep nesting guard (exceeds custom maxNestingDepth=4)
         JsonPredicateLowerer tightLowerer = JsonPredicateLowerer.builder()

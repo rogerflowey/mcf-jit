@@ -1482,9 +1482,9 @@ class PackratTier4FabricIntegrationTest {
                     com.mcfjit.ir.model.ScoreHolder.parse("#a"), outObj,
                     com.mcfjit.ir.model.ScoreArithKind.SWAP.ordinal(),
                     com.mcfjit.ir.model.ScoreHolder.parse("#b"), roObj);
-            assertTrue(state.lastSuccess, "C6: SWAP (><) MUST allow read-only sourceObjective matching Vanilla!");
-            assertEquals(55, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#a"), outObj).value());
-            assertEquals(10, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#b"), roObj).value());
+            assertFalse(state.lastSuccess, "D-P1-3: SWAP (><) MUST reject read-only sourceObjective matching Vanilla!");
+            assertEquals(10, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#a"), outObj).value());
+            assertEquals(55, sb.getPlayerScoreInfo(ScoreHolder.forNameOnly("#b"), roObj).value());
 
             // --- C4: Mc26ArgUnpacker.safeCachedArgValue strict allowlist ---
             CompoundTag mutCmp = new CompoundTag();

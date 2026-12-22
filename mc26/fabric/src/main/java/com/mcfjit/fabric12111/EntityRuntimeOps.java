@@ -5,19 +5,17 @@ import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mojang.brigadier.StringReader;
 import com.mojang.math.Transformation;
-//? if >=26.4 {
 import net.minecraft.commands.CommandResultCallback;
 import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.server.MinecraftServer;
+//? if >=26.4 {
 import net.minecraft.commands.ParseContext;
 import net.minecraft.commands.arguments.ValidationWrapper;
-import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.permissions.LevelBasedPermissionSet;
 import net.minecraft.world.flag.FeatureFlagSet;
 import net.minecraft.world.flag.FeatureFlags;
 //? } else {
 //import net.minecraft.commands.CommandBuildContext;
-//import net.minecraft.commands.CommandResultCallback;
-//import net.minecraft.commands.CommandSourceStack;
 //import net.minecraft.commands.Commands;
 //? }
 import net.minecraft.commands.arguments.EntityAnchorArgument;
@@ -404,7 +402,6 @@ public final class EntityRuntimeOps {
             case DISPLAY_START_INTERPOLATION -> {
                 if (!(target instanceof Display display)) yield false;
                 InvokerDisplay inv = (InvokerDisplay) display;
-                if (inv.mcfjit$getTransformationInterpolationDelay() == val) yield false;
                 inv.mcfjit$setTransformationInterpolationDelay(val);
                 yield true;
             }
@@ -680,12 +677,18 @@ public final class EntityRuntimeOps {
                 yield true;
             }
             case CUSTOM_MERGE -> {
+                boolean changed;
                 if (val instanceof NbtValue.NbtCompound cmp) {
-                    yield mergeEntityNbt(target, (CompoundTag) NbtRuntimeOps.irNbtToMcTag(cmp));
+                    changed = mergeEntityNbt(target, (CompoundTag) NbtRuntimeOps.irNbtToMcTag(cmp));
                 } else if (val instanceof CompoundTag mcCmp) {
-                    yield mergeEntityNbt(target, mcCmp);
+                    changed = mergeEntityNbt(target, mcCmp);
+                } else {
+                    yield false;
                 }
-                yield false;
+                if (changed) {
+                    invalidateActiveCssCaches(level, target);
+                }
+                yield changed;
             }
             case TAGS -> {
                 Set<String> nextTags;
@@ -707,6 +710,15 @@ public final class EntityRuntimeOps {
             }
             default -> false;
         };
+    }
+
+    private static void invalidateActiveCssCaches(@Nullable ServerLevel level, @Nullable Entity target) {
+        MinecraftServer srv = level != null ? level.getServer()
+                : (target != null && target.level() instanceof ServerLevel sl ? sl.getServer() : null);
+        ServerJitManager mgr = ServerJitManager.getIfPresent(srv);
+        if (mgr != null) {
+            mgr.invalidateActiveCssCaches();
+        }
     }
 
     private static boolean mergeEntityNbt(Entity entity, CompoundTag patch) {
@@ -1002,7 +1014,7 @@ public final class EntityRuntimeOps {
             float yaw = Mth.wrapDegrees(hasRot ? tyaw : target.getYRot());
             float pitch = Math.clamp(Mth.wrapDegrees(hasRot ? tpitch : target.getXRot()), -90.0f, 90.0f);
             Entity moved;
-            if (target instanceof ServerPlayer || target.level() != level || hasPassengersSafe(target)) {
+            if (target instanceof LivingEntity || target.level() != level || hasPassengersSafe(target)) {
                 moved = teleportEntityReturningMoved(target, level, tx, ty, tz, yaw, pitch, !hasRot);
                 if (moved == null) {
                     continue;
@@ -1015,6 +1027,7 @@ public final class EntityRuntimeOps {
                     target.setXRot(pitch);
                     target.setYHeadRot(yaw);
                 }
+                target.setOldPosAndRot();
                 moved = target;
             }
             applyPostTeleportState(moved);
@@ -1050,7 +1063,7 @@ public final class EntityRuntimeOps {
             Entity s = srcs.get(i);
             if (s == null || s.isRemoved()) continue;
             Entity moved;
-            if (s instanceof ServerPlayer || s.level() != dstLevel || hasPassengersSafe(s)) {
+            if (s instanceof LivingEntity || s.level() != dstLevel || hasPassengersSafe(s)) {
                 moved = teleportEntityReturningMoved(s, dstLevel, dx, dy, dz, yaw, pitch, false);
                 if (moved == null) continue;
             } else {
@@ -1059,6 +1072,7 @@ public final class EntityRuntimeOps {
                 s.setYRot(yaw);
                 s.setXRot(pitch);
                 s.setYHeadRot(yaw);
+                s.setOldPosAndRot();
                 moved = s;
             }
             applyPostTeleportState(moved);
@@ -1102,7 +1116,7 @@ public final class EntityRuntimeOps {
             Entity s = srcs.get(i);
             if (s == null || s.isRemoved()) continue;
             Entity moved;
-            if (s instanceof ServerPlayer || s.level() != level || hasPassengersSafe(s)) {
+            if (s instanceof LivingEntity || s.level() != level || hasPassengersSafe(s)) {
                 moved = teleportEntityReturningMoved(s, level, tx, ty, tz,
                         Mth.wrapDegrees(s.getYRot()),
                         Math.clamp(Mth.wrapDegrees(s.getXRot()), -90.0f, 90.0f),
@@ -1113,6 +1127,7 @@ public final class EntityRuntimeOps {
             } else {
                 s.stopRiding();
                 s.setPos(tx, ty, tz);
+                s.setOldPosAndRot();
                 moved = s;
             }
             // P1-36: Apply lookAt & post-teleport state to the NEW entity in `level` (never the discarded cross-dim entity!)
@@ -1185,10 +1200,9 @@ public final class EntityRuntimeOps {
             float xArg = pitchRel ? (pitch - target.getXRot()) : pitch;
             target.forceSetRotation(yArg, yawRel, xArg, pitchRel);
         } else {
-            float newYaw = yawRel ? (target.getYRot() + (yaw - target.getYRot())) : yaw;
-            float newPitch = Math.clamp(pitchRel ? (target.getXRot() + (pitch - target.getXRot())) : pitch, -90.0f, 90.0f);
-            target.setYRot(newYaw);
-            target.setYHeadRot(newYaw);
+            float newPitch = Math.clamp(pitch, -90.0f, 90.0f);
+            target.setYRot(yaw);
+            target.setYHeadRot(yaw);
             target.setXRot(newPitch);
             target.setOldRot();
         }

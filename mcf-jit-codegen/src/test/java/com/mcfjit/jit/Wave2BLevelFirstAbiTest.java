@@ -24,7 +24,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * Wave 2B (Fundamental Fix #1A) end-to-end JIT &amp; bytecode regression suite:
  * verifies that {@code L_LEVEL} is the SOLE first-class dimension/world register in the JIT ABI,
  * fixing P0-1 ({@code execute in} / cross-dim {@code execute at}), P1-11
- * ({@code entity_properties.predicate.location} uses entity's level), and method-outliner spilling.
+ * ({@code entity_properties.predicate.location} uses caller's {@code CTX_DIM} matching Vanilla), and method-outliner spilling.
  */
 final class Wave2BLevelFirstAbiTest {
 
@@ -346,11 +346,11 @@ final class Wave2BLevelFirstAbiTest {
     }
 
     // =========================================================================
-    // 7. P1-11: entity_properties.predicate.location checks target entity's level, NOT caller's!
+    // 7. Vanilla parity: entity_properties.predicate.location checks caller's LootContext level (CTX_DIM)!
     // =========================================================================
 
     @Test
-    void p1_11_entityPropertiesLocationChecksTargetEntityLevelNotCallerLevel() throws Throwable {
+    void p1_11_entityPropertiesLocationUsesCallerLevelMatchingVanilla() throws Throwable {
         PredicateBytecodeCompiler compiler = new PredicateBytecodeCompiler(RuntimeAbiSpec.forMock());
 
         MockWorld overworld = new MockWorld();
@@ -387,7 +387,7 @@ final class Wave2BLevelFirstAbiTest {
                 }
                 """).expr();
 
-        Expr entityWrongCallerDim = PredicateLowerer.lowerInline("""
+        Expr entityCallerOwDim = PredicateLowerer.lowerInline("""
                 {
                   "condition": "minecraft:entity_properties",
                   "entity": "this",
@@ -413,13 +413,16 @@ final class Wave2BLevelFirstAbiTest {
                 }
                 """).expr();
 
-        // Compile & verify all three standalone predicates!
-        assertTrue(evalCompiledPredicate(compiler, "p1_11_nether_ok", entityInNetherLoc,
+        // Vanilla LootItemEntityPropertyCondition.test passes context.getLevel() (CTX_DIM) to EntityPredicate.matches!
+        assertFalse(evalCompiledPredicate(compiler, "p1_b5_nether_on_ow_caller", entityInNetherLoc,
                 overworld, netherEntity, 10.5, 64.0, 20.5),
-                "P1-11: entity_properties.predicate.location MUST evaluate against target entity's Nether level!");
-        assertFalse(evalCompiledPredicate(compiler, "p1_11_ow_reject", entityWrongCallerDim,
+                "P1-B5: entity_properties.predicate.location MUST evaluate against caller's CTX_DIM (Overworld), NOT entity.level()");
+        assertTrue(evalCompiledPredicate(compiler, "p1_b5_nether_on_nether_caller", entityInNetherLoc,
+                nether, netherEntity, 10.5, 64.0, 20.5),
+                "P1-B5: entity_properties.predicate.location MUST match Nether properties when caller CTX_DIM is Nether!");
+        assertTrue(evalCompiledPredicate(compiler, "p1_b5_ow_caller_match", entityCallerOwDim,
                 overworld, netherEntity, 10.5, 64.0, 20.5),
-                "P1-11: entity_properties.predicate.location MUST NOT match caller's Overworld dimension!");
+                "P1-B5: entity_properties.predicate.location MUST match caller's Overworld dimension (Vanilla parity)!");
         assertTrue(evalCompiledPredicate(compiler, "p1_11_caller_loc", callerLocationCheck,
                 overworld, netherEntity, 10.5, 64.0, 20.5),
                 "location_check MUST continue to evaluate against caller's Overworld level!");

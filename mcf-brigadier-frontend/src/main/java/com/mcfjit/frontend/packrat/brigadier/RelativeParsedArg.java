@@ -1,7 +1,10 @@
 package com.mcfjit.frontend.packrat.brigadier;
 
+import com.mcfjit.frontend.McArgUnpacker;
+import com.mcfjit.ir.model.NbtValue;
 import com.mojang.brigadier.context.ParsedArgument;
 
+import java.util.EnumSet;
 import java.util.Objects;
 
 /**
@@ -34,10 +37,35 @@ public record RelativeParsedArg<S>(String name, int relStart, int relEnd, Object
     }
 
     public ParsedArgument<S, Object> materialize(int stageAbsStart) {
+        return materialize(stageAbsStart, null);
+    }
+
+    public ParsedArgument<S, Object> materialize(int stageAbsStart, McArgUnpacker unpacker) {
+        Object unwrapped = OpaqueArgumentRule.unwrapNullSentinel(value);
+        Object safeVal = defensiveClone(unwrapped, unpacker);
         return new ParsedArgument<>(
                 stageAbsStart + relStart,
                 stageAbsStart + relEnd,
-                OpaqueArgumentRule.unwrapNullSentinel(value)
+                safeVal
         );
+    }
+
+    private static Object defensiveClone(Object val, McArgUnpacker unpacker) {
+        if (val == null) {
+            return null;
+        }
+        if (unpacker != null) {
+            Object safe = unpacker.safeCachedArgValue(val);
+            if (safe != null) {
+                return safe;
+            }
+        }
+        if (val instanceof NbtValue nv) {
+            return nv.deepCopy();
+        }
+        if (val instanceof EnumSet<?> es) {
+            return es.clone();
+        }
+        return val;
     }
 }

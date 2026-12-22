@@ -39,6 +39,7 @@ import net.minecraft.world.flag.FeatureFlags;
 import net.minecraft.commands.arguments.EntityAnchorArgument;
 import net.minecraft.commands.arguments.coordinates.Coordinates;
 import net.minecraft.commands.arguments.coordinates.LocalCoordinates;
+import net.minecraft.commands.arguments.coordinates.WorldCoordinates;
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.arguments.selector.EntitySelectorParser;
 import net.minecraft.commands.execution.CommandQueueEntry;
@@ -101,11 +102,11 @@ public final class CommandDispatchRuntimeOps {
     static final int MUTABLE_CSS_POOL_SIZE = 8;
 
     private static final Set<String> DIRECT_LEAF_SAFE_ROOTS = Set.of(
-            "attribute", "bossbar", "clone", "data", "defaultgamemode", "difficulty",
-            "experience", "fill", "fillbiome", "forceload", "gamemode", "gamerule", "list",
+            "attribute", "bossbar", "clone", "data", "difficulty",
+            "experience", "fill", "fillbiome", "forceload", "gamerule", "list",
             "me", "msg", "particle", "place", "playsound", "random", "rotate",
             "say", "schedule", "scoreboard", "seed", "setblock", "setworldspawn", "spawnpoint",
-            "spectate", "stopwatch", "stopsound", "tag", "team", "teammsg", "tell", "tellraw",
+            "stopwatch", "stopsound", "tag", "team", "teammsg", "tell", "tellraw",
             "tick", "time", "title", "tm", "trigger", "w", "waypoint", "weather", "worldborder", "xp"
     );
 
@@ -2039,7 +2040,7 @@ public final class CommandDispatchRuntimeOps {
 
         List<String> safeFnParams = fnParams != null ? fnParams : List.of();
         Tier4FusedMacroLine<Object> tier4Line = null;
-        long ep = caches.reloadEpoch.get();
+        long ep = caches.cacheEpoch.get();
         if (linked != null && linked.tier4Epoch == ep
                 && (linked.tier4FnParams == safeFnParams || safeFnParams.equals(linked.tier4FnParams))) {
             tier4Line = linked.tier4Line;
@@ -3586,14 +3587,13 @@ public final class CommandDispatchRuntimeOps {
         if (!(coordsObj instanceof Coordinates coords)) {
             return null;
         }
-        MutableCssView view = borrowEvalView(state);
-        try {
-            CommandSourceStack base = (state != null && state.baseSource instanceof CommandSourceStack b) ? b : null;
-            view.update(base, level, exec, x, y, z, yaw, pitch, anchor, CommandResultCallback.EMPTY);
-            return coords.getPosition(view);
-        } finally {
-            view.scrub();
+        if (coords instanceof WorldCoordinates wc) {
+            return new Vec3(wc.x().get(x), wc.y().get(y), wc.z().get(z));
         }
+        MutableCssView view = borrowEvalView(state);
+        CommandSourceStack base = (state != null && state.baseSource instanceof CommandSourceStack b) ? b : null;
+        view.update(base, level, exec, x, y, z, yaw, pitch, anchor, CommandResultCallback.EMPTY);
+        return coords.getPosition(view);
     }
 
     public static double vec3X(@Nullable Object vecObj) {
@@ -3618,14 +3618,13 @@ public final class CommandDispatchRuntimeOps {
         if (!(rotObj instanceof Coordinates coords)) {
             return null;
         }
-        MutableCssView view = borrowEvalView(state);
-        try {
-            CommandSourceStack base = (state != null && state.baseSource instanceof CommandSourceStack b) ? b : null;
-            view.update(base, level, null, 0.0, 0.0, 0.0, yaw, pitch, 0, CommandResultCallback.EMPTY);
-            return coords.getRotation(view);
-        } finally {
-            view.scrub();
+        if (coords instanceof WorldCoordinates wc) {
+            return new Vec2((float) wc.x().get(pitch), (float) wc.y().get(yaw));
         }
+        MutableCssView view = borrowEvalView(state);
+        CommandSourceStack base = (state != null && state.baseSource instanceof CommandSourceStack b) ? b : null;
+        view.update(base, level, null, 0.0, 0.0, 0.0, yaw, pitch, 0, CommandResultCallback.EMPTY);
+        return coords.getRotation(view);
     }
 
     public static float rotYaw(@Nullable Object rotObj) {

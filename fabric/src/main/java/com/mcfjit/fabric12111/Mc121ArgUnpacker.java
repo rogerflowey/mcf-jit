@@ -22,7 +22,9 @@ import com.mcfjit.ir.model.ScoreHolder;
 import com.mcfjit.ir.model.ScoreRange;
 import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.ir.model.StateLoc;
+import com.mcfjit.runtime.BoundedIdentityCache;
 import com.mojang.brigadier.arguments.ArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.context.ContextChain;
 import com.mojang.brigadier.context.ParsedCommandNode;
@@ -95,6 +97,9 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     private static final List<net.minecraft.world.scores.ScoreHolder> WILDCARD_SENTINEL =
             List.of(net.minecraft.world.scores.ScoreHolder.forNameOnly("\0__mcfjit_wildcard__\0"));
 
+    /** Shared word ArgumentType returned by {@link #unwrapBrigadierArgumentType} for {@link ObjectiveArgument}. */
+    private static final StringArgumentType UNWRAPPED_WORD = StringArgumentType.word();
+
     // Non-Mixin JUnit fallback reflection handles ONLY.
     // Production Fabric runtime uses Fabric-remapped @Accessor Mixins (AccessorBlockInput,
     // AccessorScoreHolderSelectorResult, AccessorWorldCoordinates, AccessorWorldCoordinate,
@@ -120,6 +125,11 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     private static final Field F_ES_ORDER = findField(EntitySelector.class, "order");
     private static final Vec3 PROBE_POS_A = new Vec3(1.0, 2.0, 3.0);
     private static final Vec3 PROBE_POS_B = new Vec3(4.0, 5.0, 6.0);
+    private static final int MAX_NBT_MACRO_DEPTH = 512;
+    private static final BoundedIdentityCache<ArgumentType<?>, Boolean> CENTER_CORRECT_CACHE =
+            new BoundedIdentityCache<>(256);
+    private static final BoundedIdentityCache<ArgumentType<?>, Boolean> PLAYERS_ONLY_CACHE =
+            new BoundedIdentityCache<>(256);
 
     private final DynamicOps<JsonElement> predicateJsonOps;
     @Nullable
@@ -270,6 +280,18 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     }
 
     @Override
+    public ArgumentType<?> unwrapBrigadierArgumentType(ArgumentType<?> type) {
+        // ObjectiveArgument.parse(StringReader) is literally reader.readUnquotedString(),
+        // identical to StringArgumentType.word(). Unwrapping it preserves Packrat's custom MC_OBJECTIVE
+        // rule while allowing SpineStageExtractor to bind HoleKind.SINGLE_WORD (ValueType.STRING) so
+        // dynamic objective holes stay in zero-alloc unboxed register mode (P1-B1 parity).
+        if (type instanceof ObjectiveArgument) {
+            return UNWRAPPED_WORD;
+        }
+        return type;
+    }
+
+    @Override
     public boolean isCoordinatesArgumentType(ArgumentType<?> type) {
         return type instanceof Vec3Argument || type instanceof BlockPosArgument;
     }
@@ -286,6 +308,19 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
 
     @Override
     public boolean requiresCenterCorrect(ArgumentType<?> type) {
+        if (!(type instanceof Vec3Argument || type instanceof Vec2Argument)) {
+            return false;
+        }
+        Boolean cached = CENTER_CORRECT_CACHE.get(type);
+        if (cached != null) {
+            return cached;
+        }
+        boolean result = computeRequiresCenterCorrect(type);
+        CENTER_CORRECT_CACHE.put(type, result);
+        return result;
+    }
+
+    private boolean computeRequiresCenterCorrect(ArgumentType<?> type) {
         if (type instanceof Vec3Argument v3) {
             try {
                 CoordExpr probe = unpackCoordinates(v3.parse(new com.mojang.brigadier.StringReader("0 0 0")));
@@ -314,12 +349,19 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     public boolean isPlayersOnlyEntityArgumentType(ArgumentType<?> type) {
         if (type instanceof GameProfileArgument) return true;
         if (!(type instanceof EntityArgument ea)) return false;
+        Boolean cached = PLAYERS_ONLY_CACHE.get(ea);
+        if (cached != null) {
+            return cached;
+        }
+        boolean result;
         try {
             ea.parse(new com.mojang.brigadier.StringReader("@e[limit=1]"));
-            return false;
+            result = false;
         } catch (Exception ignored) {
-            return true;
+            result = true;
         }
+        PLAYERS_ONLY_CACHE.put(ea, result);
+        return result;
     }
 
     @Override
@@ -391,7 +433,7 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     }
 
     @Nullable
-    private static WorldCoordinate getWorldCoordAxis(WorldCoordinates wc, int axis) {
+    static WorldCoordinate getWorldCoordAxis(WorldCoordinates wc, int axis) {
         if ((Object) wc instanceof AccessorWorldCoordinates acc) {
             return switch (axis) {
                 case 0 -> acc.mcfjit$getX();
@@ -514,7 +556,7 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         }
         if (es.isSelfSelector()) {
             if (!hasRange && !es.isWorldLimited() && es.getMaxResults() == 1
-                    && (typeTest == null || typeTest.getClass().getName().contains("EntitySelector$"))) {
+                    && (typeTest == null || typeTest.getClass().getEnclosingClass() == EntitySelector.class)) {
                 return SelectorPlan.SELF;
             }
             return null;
@@ -528,7 +570,7 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         } else if (typeTest instanceof net.minecraft.world.entity.EntityType<?> et) {
             var id = BuiltInRegistries.ENTITY_TYPE.getKey(et);
             typeClause = "type=" + id;
-        } else if (typeTest != null && !typeTest.getClass().getName().contains("EntitySelector$")) {
+        } else if (typeTest != null && typeTest.getClass().getEnclosingClass() != EntitySelector.class) {
             return null;
         }
         int limit = es.getMaxResults();
@@ -708,12 +750,14 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         if (tag instanceof FloatTag ft) return new NbtValue.NbtFloat(NbtRuntimeOps.tagFloat(ft));
         if (tag instanceof DoubleTag dt) return new NbtValue.NbtDouble(NbtRuntimeOps.tagDouble(dt));
         if (tag instanceof StringTag st) return new NbtValue.NbtString(NbtRuntimeOps.tagString(st));
+        if (tag instanceof ByteArrayTag ba) return NbtValue.NbtList.byteArray(ba.getAsByteArray());
         if (tag instanceof IntArrayTag ia) return new NbtValue.NbtIntArray(ia.getAsIntArray().clone());
+        if (tag instanceof LongArrayTag la) return NbtValue.NbtList.longArray(la.getAsLongArray());
         if (tag instanceof CompoundTag cmp) {
             Map<String, NbtValue> entries = new LinkedHashMap<>(cmp.size());
             for (String k : NbtRuntimeOps.compoundKeys(cmp)) {
                 NbtValue child = mcTagToIrNbt(cmp.get(k));
-                if (child == null) return null; // Fail closed on ByteArrayTag / LongArrayTag!
+                if (child == null) return null;
                 entries.put(k, child);
             }
             return new NbtValue.NbtCompound(entries);
@@ -727,7 +771,7 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
             }
             return new NbtValue.NbtList(elems);
         }
-        // ByteArrayTag, LongArrayTag, EndTag -> fail closed so exact NBT type is preserved by Vanilla!
+        // EndTag or unknown tag -> fail closed!
         return null;
     }
 
@@ -1148,12 +1192,91 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     }
 
     @Override
-    public Object safeCachedArgValue(Object parsed) {
-        if (parsed == null) return null;
-        if (parsed instanceof Tag t) return t.copy();
-        if (parsed instanceof NbtValue nv) return nv.deepCopy();
-        if (parsed instanceof EnumSet<?> es) return es.clone();
-        if (parsed == OpaqueArgumentRule.NULL_PARSED_VALUE
+    public boolean isValidMacroNbtTag(Object tag) {
+        if (tag == null) return false;
+        if (tag instanceof Tag t) {
+            return isValidMcTag(t, 0);
+        }
+        if (tag instanceof NbtValue nv) {
+            return isValidIrNbt(nv, 0);
+        }
+        return true;
+    }
+
+    private static boolean isValidMcTag(Tag tag, int depth) {
+        if (depth > MAX_NBT_MACRO_DEPTH) {
+            return false;
+        }
+        if (tag instanceof CompoundTag cmp) {
+            for (String key : NbtRuntimeOps.compoundKeys(cmp)) {
+                if (key == null || key.isEmpty()) {
+                    return false;
+                }
+                Tag child = cmp.get(key);
+                if (child != null && !isValidMcTag(child, depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (tag instanceof ListTag list) {
+            for (int i = 0, n = list.size(); i < n; i++) {
+                Tag child = list.get(i);
+                if (child != null && !isValidMcTag(child, depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return true;
+    }
+
+    private static boolean isValidIrNbt(NbtValue val, int depth) {
+        if (depth > MAX_NBT_MACRO_DEPTH) {
+            return false;
+        }
+        if (val instanceof NbtValue.NbtCompound cmp) {
+            for (var entry : cmp.entries().entrySet()) {
+                String key = entry.getKey();
+                if (key == null || key.isEmpty()) {
+                    return false;
+                }
+                NbtValue child = entry.getValue();
+                if (child != null && !isValidIrNbt(child, depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (val instanceof NbtValue.NbtList list) {
+            List<NbtValue> elems = list.elements();
+            for (int i = 0, n = elems.size(); i < n; i++) {
+                NbtValue child = elems.get(i);
+                if (child != null && !isValidIrNbt(child, depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return true;
+    }
+
+    @Override
+    public boolean isMutableArgValue(Object value) {
+        if (value == null) return false;
+        if (value instanceof Tag) return true;
+        if (value instanceof NbtValue.NbtCompound
+                || value instanceof NbtValue.NbtList
+                || value instanceof NbtValue.NbtIntArray
+                || value instanceof NbtValue.NbtDoubleArray
+                || value instanceof EnumSet<?>) {
+            return true;
+        }
+        return !isKnownImmutableArgValue(value);
+    }
+
+    private static boolean isKnownImmutableArgValue(Object parsed) {
+        return parsed == OpaqueArgumentRule.NULL_PARSED_VALUE
                 || parsed instanceof String
                 || parsed instanceof Number
                 || parsed instanceof Boolean
@@ -1188,7 +1311,23 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
                 || parsed instanceof ObjectiveCriteria
                 || parsed instanceof Component
                 || parsed instanceof OperationArgument.Operation
-                || parsed instanceof MessageArgument.Message) {
+                || parsed instanceof MessageArgument.Message
+                || parsed instanceof NbtValue.NbtByte
+                || parsed instanceof NbtValue.NbtShort
+                || parsed instanceof NbtValue.NbtInt
+                || parsed instanceof NbtValue.NbtLong
+                || parsed instanceof NbtValue.NbtFloat
+                || parsed instanceof NbtValue.NbtDouble
+                || parsed instanceof NbtValue.NbtString;
+    }
+
+    @Override
+    public Object safeCachedArgValue(Object parsed) {
+        if (parsed == null) return null;
+        if (parsed instanceof Tag t) return t.copy();
+        if (parsed instanceof NbtValue nv) return nv.deepCopy();
+        if (parsed instanceof EnumSet<?> es) return es.clone();
+        if (isKnownImmutableArgValue(parsed)) {
             return parsed;
         }
         // Fail closed for unknown/modded argument types so mutable objects are never shared by reference!

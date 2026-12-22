@@ -1,5 +1,7 @@
 package com.mcfjit.fabric12111.mixin;
 
+import com.llamalad7.mixinextras.sugar.Share;
+import com.llamalad7.mixinextras.sugar.ref.LocalIntRef;
 import com.mcfjit.fabric12111.TrackablePlayerScores;
 import com.mcfjit.fabric12111.TrackableScore;
 import com.mcfjit.fabric12111.TrackableScoreboard;
@@ -100,12 +102,30 @@ public abstract class MixinPlayerScores implements TrackablePlayerScores {
 
     @Inject(
             method = "getOrCreate(Lnet/minecraft/world/scores/Objective;Ljava/util/function/Consumer;)Lnet/minecraft/world/scores/Score;",
+            at = @At("HEAD")
+    )
+    private void mcfjit$beforeGetOrCreate(
+            Objective objective,
+            Consumer<Score> onCreate,
+            CallbackInfoReturnable<Score> cir,
+            @Share("mcfjitPrevSize") LocalIntRef prevSize
+    ) {
+        prevSize.set(this.scores.size());
+    }
+
+    @Inject(
+            method = "getOrCreate(Lnet/minecraft/world/scores/Objective;Ljava/util/function/Consumer;)Lnet/minecraft/world/scores/Score;",
             at = @At("RETURN")
     )
     private void mcfjit$afterGetOrCreate(
-            Objective objective, Consumer<Score> onCreate, CallbackInfoReturnable<Score> cir
+            Objective objective,
+            Consumer<Score> onCreate,
+            CallbackInfoReturnable<Score> cir,
+            @Share("mcfjitPrevSize") LocalIntRef prevSize
     ) {
-        if (this.mcfjit$owner instanceof TrackableScoreboard tsb && this.mcfjit$holderName != null) {
+        if (this.scores.size() > prevSize.get()
+                && this.mcfjit$owner instanceof TrackableScoreboard tsb
+                && this.mcfjit$holderName != null) {
             tsb.mcfjit$onScoreAdded(this.mcfjit$holderName, this.mcfjit$parsedUuid, objective);
         }
     }

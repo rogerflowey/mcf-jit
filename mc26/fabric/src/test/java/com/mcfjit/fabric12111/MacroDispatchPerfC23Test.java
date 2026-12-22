@@ -356,9 +356,13 @@ class MacroDispatchPerfC23Test {
 
     @Test
     void watermarkDirectLeafDrainsAdvancementRewardsAboveWatermarkAndPreservesQuotaAndErrors() throws Exception {
-        for (String safeRoot : List.of("schedule", "experience", "xp", "trigger", "spectate", "tick", "stopwatch", "place")) {
+        for (String safeRoot : List.of("schedule", "experience", "xp", "trigger", "tick", "stopwatch", "place")) {
             assertTrue(CommandDispatchRuntimeOps.isDirectLeafSafeRoot(safeRoot + " arg"),
                     safeRoot + " must be in expanded DIRECT_LEAF_SAFE_ROOTS");
+        }
+        for (String unsafeRoot : List.of("gamemode", "defaultgamemode", "spectate")) {
+            assertFalse(CommandDispatchRuntimeOps.isDirectLeafSafeRoot(unsafeRoot + " arg"),
+                    unsafeRoot + " must NOT be in DIRECT_LEAF_SAFE_ROOTS (triggers advancement rewards)");
         }
 
         Command<CommandSourceStack> noopCmd = c -> 1;

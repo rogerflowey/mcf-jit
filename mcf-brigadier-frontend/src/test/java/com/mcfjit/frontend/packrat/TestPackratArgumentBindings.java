@@ -252,6 +252,7 @@ public final class TestPackratArgumentBindings {
                             scope -> {
                                 ScalarPackratGrammars.ParsedResourceId res =
                                         scope.getOrThrow(ScalarPackratGrammars.RESOURCE_OR_TAG);
+                                if (res.id() == null) return null;
                                 return new TestResRef(res.id(), res.isTag());
                             }
                     );

@@ -30,6 +30,8 @@ import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityAnchorArgument;
 import net.minecraft.commands.arguments.coordinates.Coordinates;
 import net.minecraft.commands.arguments.coordinates.LocalCoordinates;
+import net.minecraft.commands.arguments.coordinates.WorldCoordinate;
+import net.minecraft.commands.arguments.coordinates.WorldCoordinates;
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.arguments.selector.EntitySelectorParser;
 import net.minecraft.commands.execution.CommandQueueEntry;
@@ -106,11 +108,11 @@ public final class CommandDispatchRuntimeOps {
      * {@link Command#run} execution without queueing onto {@link ExecutionContext}.
      */
     private static final Set<String> DIRECT_LEAF_SAFE_ROOTS = Set.of(
-            "attribute", "bossbar", "clone", "data", "defaultgamemode", "difficulty",
-            "experience", "fill", "fillbiome", "forceload", "gamemode", "gamerule", "list",
+            "attribute", "bossbar", "clone", "data", "difficulty",
+            "experience", "fill", "fillbiome", "forceload", "gamerule", "list",
             "me", "msg", "particle", "place", "playsound", "random", "rotate",
             "say", "schedule", "scoreboard", "seed", "setblock", "setworldspawn", "spawnpoint",
-            "spectate", "stopwatch", "stopsound", "tag", "team", "teammsg", "tell", "tellraw",
+            "stopwatch", "stopsound", "tag", "team", "teammsg", "tell", "tellraw",
             "tick", "time", "title", "tm", "trigger", "w", "waypoint", "weather", "worldborder", "xp"
     );
 
@@ -2026,7 +2028,7 @@ public final class CommandDispatchRuntimeOps {
 
         List<String> safeFnParams = fnParams != null ? fnParams : List.of();
         Tier4FusedMacroLine<CommandSourceStack> tier4Line = null;
-        long ep = caches.reloadEpoch.get();
+        long ep = caches.cacheEpoch.get();
         if (linked != null && linked.tier4Epoch == ep
                 && (linked.tier4FnParams == safeFnParams || safeFnParams.equals(linked.tier4FnParams))) {
             tier4Line = linked.tier4Line;
@@ -2040,8 +2042,9 @@ public final class CommandDispatchRuntimeOps {
             final String finalNormalized = normalized;
             tier4Line = caches.packratTier4Lines.get(lineKey);
             if (tier4Line == null) {
+                Mc121ArgUnpacker unpacker = mgr != null ? mgr.activeArgUnpacker() : DEFAULT_UNPACKER;
                 BrigadierIncrementalMacroEngine<CommandSourceStack> engine =
-                        caches.getOrCreatePackratEngine(dispatcher, DEFAULT_UNPACKER);
+                        caches.getOrCreatePackratEngine(dispatcher, unpacker);
                 tier4Line = caches.packratTier4Lines.computeIfAbsent(lineKey, cacheKey -> {
                     try {
                         StringTemplateParser.ParsedTemplate parsedTpl = StringTemplateParser.parse(finalNormalized);
@@ -3591,13 +3594,24 @@ public final class CommandDispatchRuntimeOps {
         if (!(coordsObj instanceof Coordinates coords)) {
             return null;
         }
+        if (coords instanceof WorldCoordinates wc) {
+            WorldCoordinate wx = Mc121ArgUnpacker.getWorldCoordAxis(wc, 0);
+            WorldCoordinate wy = Mc121ArgUnpacker.getWorldCoordAxis(wc, 1);
+            WorldCoordinate wz = Mc121ArgUnpacker.getWorldCoordAxis(wc, 2);
+            if (wx != null && wy != null && wz != null) {
+                return new Vec3(wx.get(x), wy.get(y), wz.get(z));
+            }
+        }
         MutableCssView view = borrowEvalView(state);
+        boolean temporary = (state == null || view != state.mutableCssView);
         try {
             CommandSourceStack base = (state != null && state.baseSource instanceof CommandSourceStack b) ? b : null;
             view.update(base, level, exec, x, y, z, yaw, pitch, anchor, CommandResultCallback.EMPTY);
             return coords.getPosition(view);
         } finally {
-            view.scrub();
+            if (temporary) {
+                view.scrub();
+            }
         }
     }
 
@@ -3623,13 +3637,23 @@ public final class CommandDispatchRuntimeOps {
         if (!(rotObj instanceof Coordinates coords)) {
             return null;
         }
+        if (coords instanceof WorldCoordinates wc) {
+            WorldCoordinate wpitch = Mc121ArgUnpacker.getWorldCoordAxis(wc, 0);
+            WorldCoordinate wyaw = Mc121ArgUnpacker.getWorldCoordAxis(wc, 1);
+            if (wpitch != null && wyaw != null) {
+                return new Vec2((float) wpitch.get(pitch), (float) wyaw.get(yaw));
+            }
+        }
         MutableCssView view = borrowEvalView(state);
+        boolean temporary = (state == null || view != state.mutableCssView);
         try {
             CommandSourceStack base = (state != null && state.baseSource instanceof CommandSourceStack b) ? b : null;
             view.update(base, level, null, 0.0, 0.0, 0.0, yaw, pitch, 0, CommandResultCallback.EMPTY);
             return coords.getRotation(view);
         } finally {
-            view.scrub();
+            if (temporary) {
+                view.scrub();
+            }
         }
     }
 

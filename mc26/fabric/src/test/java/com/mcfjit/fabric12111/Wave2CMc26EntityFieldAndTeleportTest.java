@@ -149,6 +149,20 @@ final class Wave2CMc26EntityFieldAndTeleportTest {
         @Override public void stopRiding() {
             if (stoppedRiding != null) stoppedRiding.set(true);
         }
+        @Override
+        public Entity teleport(net.minecraft.world.level.portal.TeleportTransition transition) {
+            stopRiding();
+            Vec3 pos = transition.position();
+            setPos(pos.x, pos.y, pos.z);
+            if (!transition.relatives().contains(net.minecraft.world.entity.Relative.Y_ROT)) {
+                setYRot(transition.yRot());
+                setYHeadRot(transition.yRot());
+            }
+            if (!transition.relatives().contains(net.minecraft.world.entity.Relative.X_ROT)) {
+                setXRot(transition.xRot());
+            }
+            return this;
+        }
     }
 
     static class StubMarker extends Marker {

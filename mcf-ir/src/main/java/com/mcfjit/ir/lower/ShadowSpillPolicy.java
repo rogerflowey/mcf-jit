@@ -122,4 +122,34 @@ public final class ShadowSpillPolicy {
         }
         return marked;
     }
+
+    /**
+     * For every instruction index in {@code insts} belonging to a matched {@link BarrierWindow}'s
+     * trailing {@code SlotLoad} span, returns that window's {@link BarrierWindow#flushMask()} (or
+     * {@code 0L} elsewhere). Returns {@code null} if no window has both flushes and reloads.
+     */
+    public static long[] shadowSlotLoadWindowFlushMasks(List<LoweredInst> insts) {
+        long[] masks = null;
+        int n = insts.size();
+        int i = 0;
+        while (i < n) {
+            BarrierWindow w = matchWindowAt(insts, i);
+            if (w != null) {
+                if (w.flushMask() != 0L && w.reloadMask() != 0L) {
+                    if (masks == null) {
+                        masks = new long[n];
+                    }
+                    for (int k = w.barrierIdx() + 1; k < w.endExclusive(); k++) {
+                        if (insts.get(k) instanceof LoweredInst.SlotLoad) {
+                            masks[k] = w.flushMask();
+                        }
+                    }
+                }
+                i = w.endExclusive;
+            } else {
+                i++;
+            }
+        }
+        return masks;
+    }
 }

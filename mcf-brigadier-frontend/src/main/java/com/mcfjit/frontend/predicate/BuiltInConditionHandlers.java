@@ -456,11 +456,8 @@ final class BuiltInConditionHandlers {
                     if (want == null) {
                         residualLoc.add(key, val.deepCopy());
                     } else {
-                        Expr loaded = useCallerLevel
-                                ? new Expr.Query(OpRegistry.POS_LOADED_IN_BOUNDS, List.of(lx, ly, lz))
-                                : new Expr.Query(OpRegistry.LEVEL_CHUNK_LOADED, List.of(levelExpr, lx, ly, lz));
                         Expr q = new Expr.Query(OpRegistry.PRED_CAN_SEE_SKY, List.of(levelExpr, lx, ly, lz));
-                        acc = Expr.and(acc, Expr.and(loaded, want ? q : Expr.not(q)));
+                        acc = Expr.and(acc, want ? q : Expr.not(q));
                         ctx.markNativeLeaf();
                     }
                 }
@@ -756,10 +753,9 @@ final class BuiltInConditionHandlers {
                     Expr ex = new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_X), ValueType.DOUBLE);
                     Expr ey = new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Y), ValueType.DOUBLE);
                     Expr ez = new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Z), ValueType.DOUBLE);
-                    Expr entLevel = new Expr.Query(OpRegistry.ENTITY_LEVEL,
-                            List.of(new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY)));
+                    Expr callerLevel = new Expr.Load(StateLoc.CTX_DIM, ValueType.LEVEL);
                     JsonObject residualLoc = new JsonObject();
-                    Expr locExpr = lowerLocationPredicate(locObj, entLevel, false, ex, ey, ez, residualLoc, ctx);
+                    Expr locExpr = lowerLocationPredicate(locObj, callerLevel, true, ex, ey, ez, residualLoc, ctx);
                     acc = Expr.and(acc, locExpr);
                     if (!residualLoc.isEmpty()) {
                         residualPred.add(key, residualLoc);
@@ -1099,9 +1095,6 @@ final class BuiltInConditionHandlers {
             Double sd = asDoubleOrNull(m.get("scale"));
             if (sd == null) return null;
             scale = sd.floatValue();
-        }
-        if (scale == 1.0f) {
-            return rawScore;
         }
         return new Expr.Query(OpRegistry.PRED_ROUND_SCALED, List.of(rawScore, Expr.Const.ofFloat(scale)));
     }

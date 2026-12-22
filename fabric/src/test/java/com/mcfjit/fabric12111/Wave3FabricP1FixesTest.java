@@ -333,7 +333,8 @@ final class Wave3FabricP1FixesTest {
         JitExecState st = new JitExecState();
         BlockState first = BlockRuntimeOps.getBlockStateCached(st, level, 4, 10, 4);
         assertEquals(Blocks.DIAMOND_BLOCK.defaultBlockState(), first);
-        assertNotNull(st.cachedChunkSection);
+        assertNotNull(st.cachedBlockChunkSection);
+        assertNotNull(st.cachedBlockChunk);
 
         // Simulate mid-tick chunk unload (forceload remove): mark chunk INACCESSIBLE and remove from chunkCache!
         StubChunk ch = (StubChunk) level.chunkCache.chunks.get(ChunkPos.asLong(0, 0));

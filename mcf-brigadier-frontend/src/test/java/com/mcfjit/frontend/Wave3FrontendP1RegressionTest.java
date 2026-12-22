@@ -74,22 +74,27 @@ final class Wave3FrontendP1RegressionTest {
                 new TestNumTag(2.0f), '~', true, false, true, false, fx.unpacker), 1e-12);
     }
 
-    // ---- P1-03: LocationPredicate.can_see_sky uses POS_LOADED_IN_BOUNDS / isPosLoaded ----
+    // ---- P1-03 / P1-B5: LocationPredicate.can_see_sky matches Vanilla without isLoaded guard ----
 
     @Test
     void p1_03_canSeeSkyUsesPosLoadedInBoundsInsteadOfChunkLoaded() {
         var callerLoc = JsonPredicateLowerer.DEFAULT.lower(JsonParser.parseString(
                 "{\"condition\":\"minecraft:location_check\",\"predicate\":{\"can_see_sky\":true}}"));
         assertTrue(callerLoc.fullyNative());
-        assertTrue(exprContainsOp(callerLoc.expr(), OpRegistry.POS_LOADED_IN_BOUNDS),
-                "location_check.can_see_sky MUST use POS_LOADED_IN_BOUNDS (level.isLoaded)");
+        assertTrue(exprContainsOp(callerLoc.expr(), OpRegistry.PRED_CAN_SEE_SKY));
+        assertFalse(exprContainsOp(callerLoc.expr(), OpRegistry.POS_LOADED_IN_BOUNDS),
+                "location_check.can_see_sky MUST NOT be gated by POS_LOADED_IN_BOUNDS (matching Vanilla)");
         assertFalse(exprContainsOp(callerLoc.expr(), OpRegistry.CHUNK_LOADED),
                 "location_check.can_see_sky MUST NOT use CHUNK_LOADED");
 
         var entityLoc = JsonPredicateLowerer.DEFAULT.lower(JsonParser.parseString(
                 "{\"condition\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"location\":{\"can_see_sky\":false}}}"));
         assertTrue(entityLoc.fullyNative());
-        assertTrue(exprContainsOp(entityLoc.expr(), OpRegistry.LEVEL_CHUNK_LOADED));
+        assertTrue(exprContainsOp(entityLoc.expr(), OpRegistry.PRED_CAN_SEE_SKY));
+        assertFalse(exprContainsOp(entityLoc.expr(), OpRegistry.LEVEL_CHUNK_LOADED),
+                "entity_properties.location.can_see_sky MUST NOT be gated by LEVEL_CHUNK_LOADED (matching Vanilla)");
+        assertFalse(exprContainsOp(entityLoc.expr(), OpRegistry.ENTITY_LEVEL),
+                "entity_properties.location MUST evaluate against caller CTX_DIM (matching Vanilla LootItemEntityPropertyCondition)");
         assertEquals("isPosLoaded", OpRegistry.LEVEL_CHUNK_LOADED.abiMethodName(),
                 "LEVEL_CHUNK_LOADED must invoke BlockRuntimeOps.isPosLoaded (enforcing build bounds & border chunks)");
     }

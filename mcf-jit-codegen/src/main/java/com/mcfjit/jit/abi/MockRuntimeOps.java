@@ -264,20 +264,97 @@ public final class MockRuntimeOps {
             return;
         }
 
+        // Zero-alloc fast path for the overwhelmingly common single-frame shadow spill case
+        if (savedDepth == 1) {
+            Object metaObj0 = st.spillSlotsMeta[0];
+            long dirty0 = st.spillDirtyMasks[0];
+            long present0 = st.spillPresentMasks[0];
+            int base0 = st.spillBases[0];
+            int count0 = st.spillCounts[0];
+            Object levelObj0 = st.spillLevels[0];
+            Object fallbackLevel = st.spillLevel;
+
+            st.spillSlotsMeta[0] = null;
+            st.spillDirtyMasks[0] = 0L;
+            st.spillPresentMasks[0] = 0L;
+            st.spillBases[0] = 0;
+            st.spillCounts[0] = 0;
+            st.spillPrevSentinels[0] = null;
+            st.spillLevels[0] = null;
+            st.spillHasNonDummy[0] = false;
+            st.spillLevel = null;
+
+            if (dirty0 == 0L || !(metaObj0 instanceof ShadowSpillMeta meta)) {
+                return;
+            }
+            MockWorld lvl = (levelObj0 instanceof MockWorld mw)
+                    ? mw
+                    : (fallbackLevel instanceof MockWorld mw2 ? mw2 : world);
+            if (lvl == null) {
+                return;
+            }
+            int[] valsCopy = null;
+            if ((dirty0 & present0) != 0L && count0 > 0) {
+                valsCopy = new int[count0];
+                System.arraycopy(st.spillVals, base0, valsCopy, 0, count0);
+            }
+            PromotedSlot[] slots = meta.flushSlots();
+            int[] slotIndices = meta.flushSlotIndices();
+            for (int j = 0; j < slots.length; j++) {
+                long bit = 1L << slotIndices[j];
+                if ((dirty0 & bit) == 0L) continue;
+                PromotedSlot ps = slots[j];
+                if ((present0 & bit) != 0L) {
+                    int val = (valsCopy != null && j < valsCopy.length) ? valsCopy[j] : 0;
+                    setNamedScore(lvl, ps.holderName(), ps.objective(), val);
+                } else {
+                    resetNamedScore(lvl, ps.holderName(), ps.objective());
+                }
+            }
+            return;
+        }
+
+        // Skip all snapshot array allocations when every active nested frame is clean (dirty == 0L)
+        boolean anyDirty = false;
+        for (int d = 0; d < savedDepth; d++) {
+            if (st.spillDirtyMasks[d] != 0L) {
+                anyDirty = true;
+                break;
+            }
+        }
+        if (!anyDirty) {
+            for (int d = 0; d < savedDepth; d++) {
+                st.spillSlotsMeta[d] = null;
+                st.spillDirtyMasks[d] = 0L;
+                st.spillPresentMasks[d] = 0L;
+                st.spillBases[d] = 0;
+                st.spillCounts[d] = 0;
+                st.spillPrevSentinels[d] = null;
+                st.spillLevels[d] = null;
+                st.spillHasNonDummy[d] = false;
+            }
+            st.spillLevel = null;
+            return;
+        }
+
         Object[] metas = new Object[savedDepth];
         long[] dirtyMasks = new long[savedDepth];
         long[] presentMasks = new long[savedDepth];
         int[] bases = new int[savedDepth];
         Object[] levels = new Object[savedDepth];
         int maxValEnd = 0;
+        boolean anyPresentDirty = false;
         for (int d = 0; d < savedDepth; d++) {
             metas[d] = st.spillSlotsMeta[d];
             dirtyMasks[d] = st.spillDirtyMasks[d];
             presentMasks[d] = st.spillPresentMasks[d];
             bases[d] = st.spillBases[d];
             levels[d] = st.spillLevels[d];
-            int end = bases[d] + st.spillCounts[d];
-            if (end > maxValEnd) maxValEnd = end;
+            if ((dirtyMasks[d] & presentMasks[d]) != 0L) {
+                anyPresentDirty = true;
+                int end = bases[d] + st.spillCounts[d];
+                if (end > maxValEnd) maxValEnd = end;
+            }
 
             st.spillSlotsMeta[d] = null;
             st.spillDirtyMasks[d] = 0L;
@@ -292,7 +369,7 @@ public final class MockRuntimeOps {
         st.spillLevel = null;
 
         int[] valsCopy = null;
-        if (maxValEnd > 0) {
+        if (anyPresentDirty && maxValEnd > 0) {
             valsCopy = new int[maxValEnd];
             System.arraycopy(st.spillVals, 0, valsCopy, 0, maxValEnd);
         }
@@ -1051,7 +1128,7 @@ public final class MockRuntimeOps {
         StorageOpKind op = StorageOpKind.values()[opOrdinal];
         if (op == StorageOpKind.GET) {
             NbtValue v = level.getStoragePath(ns, path);
-            if (v != null) {
+            if (v != null && (Double.isNaN(scale) || v.isNumeric())) {
                 state.lastSuccess = true;
                 state.lastResult = v.dataGetResult(scale);
             } else {
@@ -2151,7 +2228,7 @@ public final class MockRuntimeOps {
         MockEntity e = resolveEntityRef((EntityRef) refObj, level, exec, x, y, z, macroArgs, params);
         CompiledPath p = resolveCompiledPath((CompiledPath) pathObj, macroArgs, params);
         NbtValue nv = (e == null || p == null) ? null : e.readEntityPath(p);
-        if (nv != null) {
+        if (nv != null && (!hasScale || nv.isNumeric())) {
             state.lastSuccess = true;
             state.lastResult = hasScale ? (int) Math.floor(nv.asDouble() * scale) : nv.dataGetResult(1.0);
         } else {
@@ -2206,7 +2283,7 @@ public final class MockRuntimeOps {
         CompiledPath p = (CompiledPath) pathObj;
         NbtValue.NbtCompound cmp = level.getBlockData((int) Math.floor(bx), (int) Math.floor(by), (int) Math.floor(bz));
         NbtValue nv = cmp == null ? null : (p.isEmpty() ? cmp : MockWorld.readPath(cmp, p));
-        if (nv != null) {
+        if (nv != null && (!hasScale || nv.isNumeric())) {
             state.lastSuccess = true;
             state.lastResult = hasScale ? (int) Math.floor(nv.asDouble() * scale) : nv.dataGetResult(1.0);
         } else {

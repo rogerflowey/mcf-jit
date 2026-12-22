@@ -171,15 +171,17 @@ public sealed interface NbtValue permits
 
     /**
      * Vanilla {@code data get} integer result when scaling/reading an NBT tag.
+     * Treats {@link Double#NaN} as "no scale specified" (identity scale {@code 1.0}).
      */
     default int dataGetResult(double scale) {
+        double effScale = Double.isNaN(scale) ? 1.0 : scale;
         return switch (this) {
-            case NbtByte b -> (int) Math.floor(b.value() * scale);
-            case NbtShort s -> (int) Math.floor(s.value() * scale);
-            case NbtInt i -> (int) Math.floor(i.value() * scale);
-            case NbtLong l -> (int) Math.floor(l.value() * scale);
-            case NbtFloat f -> (int) Math.floor(f.value() * scale);
-            case NbtDouble d -> (int) Math.floor(d.value() * scale);
+            case NbtByte b -> (int) Math.floor(b.value() * effScale);
+            case NbtShort s -> (int) Math.floor(s.value() * effScale);
+            case NbtInt i -> (int) Math.floor(i.value() * effScale);
+            case NbtLong l -> (int) Math.floor(l.value() * effScale);
+            case NbtFloat f -> (int) Math.floor(f.value() * effScale);
+            case NbtDouble d -> (int) Math.floor(d.value() * effScale);
             case NbtString s -> s.value().length();
             case NbtList l -> l.elements().size();
             case NbtCompound c -> c.entries().size();

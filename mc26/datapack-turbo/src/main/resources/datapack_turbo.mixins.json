@@ -12,7 +12,6 @@
     "AccessorPlayerList",
     "InvokerRecipeCraftedInstance",
     "MixinAdvancementDonePredicate",
-    "MixinCommandSourceStack",
     "MixinConsumeItemTrigger",
     "MixinDataCommands",
     "MixinEntity",

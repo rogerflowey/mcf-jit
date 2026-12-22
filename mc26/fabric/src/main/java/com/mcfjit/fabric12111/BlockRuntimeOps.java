@@ -267,13 +267,12 @@ public final class BlockRuntimeOps {
         return CHUNK_UNLOAD_EPOCH.get();
     }
 
-    private record CachedSectionEntry(LevelChunk chunk, LevelChunkSection section, long unloadEpoch) {}
-
     /**
-     * Intra-{@link LevelChunkSection} 16&sup3; block state cache in {@link JitExecState}.
-     * Preserves exact Vanilla {@code Level.isLoaded} horizontal/vertical bounds, mid-tick chunk
-     * unload invalidation (P1-39), and exact air subtypes ({@code cave_air}/{@code void_air}).
-     * Returns {@code null} when out of bounds or chunk is unloaded.
+     * Intra-{@link LevelChunkSection} 16&sup3; block state cache in {@link JitExecState} (flat
+     * fields, zero wrapper allocation). Preserves exact Vanilla {@code Level.isLoaded}
+     * horizontal/vertical bounds, mid-tick chunk unload invalidation (P1-39), and exact air
+     * subtypes ({@code cave_air}/{@code void_air}). Returns {@code null} when out of bounds or
+     * chunk is unloaded.
      */
     static BlockState getBlockStateCached(JitExecState state, ServerLevel level, int bx, int by, int bz) {
         if (bx < -30000000 || bx >= 30000000 || bz < -30000000 || bz >= 30000000 || level.isOutsideBuildHeight(by)) {
@@ -284,17 +283,14 @@ public final class BlockRuntimeOps {
         int secZ = bz >> 4;
         long unloadEpoch = CHUNK_UNLOAD_EPOCH.get();
         if (state != null && state.cachedChunkLevel == level
-                && state.cachedSecX == secX && state.cachedSecY == secY && state.cachedSecZ == secZ) {
-            Object cached = state.cachedChunkSection;
-            if (cached instanceof CachedSectionEntry entry) {
-                if (entry.unloadEpoch == unloadEpoch
-                        && entry.chunk.getFullStatus() != FullChunkStatus.INACCESSIBLE) {
-                    return entry.section.getBlockState(bx & 15, by & 15, bz & 15);
-                }
-                state.invalidateBlockCache();
-            } else if (cached instanceof LevelChunkSection sec) {
-                return sec.getBlockState(bx & 15, by & 15, bz & 15);
+                && state.cachedSecX == secX && state.cachedSecY == secY && state.cachedSecZ == secZ
+                && state.cachedBlockChunk instanceof LevelChunk cachedChunk
+                && state.cachedBlockChunkSection instanceof LevelChunkSection cachedSec) {
+            if (state.cachedBlockUnloadEpoch == unloadEpoch
+                    && cachedChunk.getFullStatus() != FullChunkStatus.INACCESSIBLE) {
+                return cachedSec.getBlockState(bx & 15, by & 15, bz & 15);
             }
+            state.invalidateBlockCache();
         }
         var chunkSource = level.getChunkSource();
         if (chunkSource == null) return null;
@@ -318,7 +314,9 @@ public final class BlockRuntimeOps {
             state.cachedSecX = secX;
             state.cachedSecY = secY;
             state.cachedSecZ = secZ;
-            state.cachedChunkSection = new CachedSectionEntry(chunk, sec, unloadEpoch);
+            state.cachedBlockChunk = chunk;
+            state.cachedBlockChunkSection = sec;
+            state.cachedBlockUnloadEpoch = unloadEpoch;
         }
         return sec.getBlockState(bx & 15, by & 15, bz & 15);
     }

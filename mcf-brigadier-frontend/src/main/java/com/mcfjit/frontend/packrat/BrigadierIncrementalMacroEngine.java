@@ -172,6 +172,11 @@ public final class BrigadierIncrementalMacroEngine<S> {
         }
     }
 
+    /** Releases a previously reserved global compiled-HiddenClass slot when compilation is discarded or fails. */
+    public void releaseGlobalCompiledSpineSlot() {
+        globalCompiledSpines.updateAndGet(cur -> cur > 0 ? cur - 1 : 0);
+    }
+
     /**
      * Compiles a macro template body (without leading {@code $}) using
      * {@link StringTemplateParser#parse(String)}.
@@ -369,7 +374,7 @@ public final class BrigadierIncrementalMacroEngine<S> {
             }
 
             if (outcome.succeeded()) {
-                ContextChain<S> chain = outcome.value().materialize(source, outcome.expandedText());
+                ContextChain<S> chain = outcome.value().materialize(source, outcome.expandedText(), engine.unpacker);
                 if (chain != null) {
                     return new LineEvalResult<>(chain, outcome.expandedText(), outcome.tier(), outcome.stats(), false);
                 }
@@ -395,7 +400,7 @@ public final class BrigadierIncrementalMacroEngine<S> {
                     new CommandTrackedInput<>(expandedText, source, permKey, engine.maxRedirectDepth());
             ParseResult<ParsedChainResult<S>> fresh = engine.projectedGrammar.parse(freshInput);
             ContextChain<S> chain = fresh.succeeded()
-                    ? fresh.value().materialize(source, expandedText)
+                    ? fresh.value().materialize(source, expandedText, engine.unpacker)
                     : null;
             return new LineEvalResult<>(chain, expandedText, tier, fresh.stats(), false);
         }
@@ -658,7 +663,7 @@ public final class BrigadierIncrementalMacroEngine<S> {
                 if (cached.parsed() == null) {
                     return new StaticParseResult<>(null, 0);
                 }
-                ContextChain<S> chain = cached.parsed().materialize(source, rawCommand);
+                ContextChain<S> chain = cached.parsed().materialize(source, rawCommand, engine.unpacker);
                 if (chain != null) {
                     return new StaticParseResult<>(chain, 0);
                 }
@@ -673,7 +678,7 @@ public final class BrigadierIncrementalMacroEngine<S> {
             ParseResult<ParsedChainResult<S>> result = engine.projectedGrammar.parse(input);
             ParsedChainResult<S> parsed = result.succeeded() ? result.value() : null;
             cache.put(cacheKey, new CachedStaticEntry<>(parsed, input.sawPermissionDenial()));
-            ContextChain<S> chain = parsed != null ? parsed.materialize(source, rawCommand) : null;
+            ContextChain<S> chain = parsed != null ? parsed.materialize(source, rawCommand, engine.unpacker) : null;
             return new StaticParseResult<>(chain, result.stats().ruleExecutions());
         }
 
@@ -682,7 +687,7 @@ public final class BrigadierIncrementalMacroEngine<S> {
                     new CommandTrackedInput<>(rawCommand, source, permKey, engine.maxRedirectDepth());
             ParseResult<ParsedChainResult<S>> result = engine.projectedGrammar.parse(input);
             ContextChain<S> chain = result.succeeded()
-                    ? result.value().materialize(source, rawCommand)
+                    ? result.value().materialize(source, rawCommand, engine.unpacker)
                     : null;
             return new StaticParseResult<>(chain, result.stats().ruleExecutions());
         }

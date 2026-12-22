@@ -245,6 +245,7 @@ public final class ServerJitManager implements AutoCloseable {
         final Map<net.minecraft.resources.Identifier, List<String>> rawSources;
         final HolderGetter.Provider reloadableRegistries;
         final DynamicOps<JsonElement> predicateJsonOps;
+        final Mc121ArgUnpacker argUnpacker;
         final BoundedReadCache<ResourceId, Optional<JsonPredicateLowerer.ResolvedPredicate>> predicateCache;
         final BoundedReadCache<ResourceId, Optional<IrFunction>> rawIrCache;
         final BoundedReadCache<ResourceId, List<MacroParamSchema>> macroParamSchemas;
@@ -264,6 +265,7 @@ public final class ServerJitManager implements AutoCloseable {
             this.rawSources = rawSources;
             this.reloadableRegistries = reloadableRegistries;
             this.predicateJsonOps = predicateJsonOps != null ? predicateJsonOps : JsonOps.INSTANCE;
+            this.argUnpacker = new Mc121ArgUnpacker(this.predicateJsonOps);
             this.predicateCache = new BoundedReadCache<>(2048);
             this.rawIrCache = new BoundedReadCache<>(2048);
             this.macroParamSchemas = new BoundedReadCache<>(2048);
@@ -288,10 +290,10 @@ public final class ServerJitManager implements AutoCloseable {
     @Nullable
     public static ServerJitManager get(@Nullable MinecraftServer server) {
         if (server == null) return null;
-        if (server instanceof JitServerAccess access) {
-            return access.mcfjit$getJitManager();
-        }
-        return NON_MIXIN_SERVERS.get(server);
+        ServerJitManager mgr = (server instanceof JitServerAccess access)
+                ? access.mcfjit$getJitManager()
+                : NON_MIXIN_SERVERS.get(server);
+        return (mgr != null && !mgr.isClosed()) ? mgr : null;
     }
 
     public static ServerJitManager getOrCreate(MinecraftServer server) {
@@ -351,11 +353,20 @@ public final class ServerJitManager implements AutoCloseable {
 
     public static void shutdown(@Nullable MinecraftServer server) {
         if (server == null) {
+            List<ServerJitManager> toClose;
+            synchronized (NON_MIXIN_SERVERS) {
+                toClose = new ArrayList<>(NON_MIXIN_SERVERS.values());
+                NON_MIXIN_SERVERS.clear();
+            }
+            for (ServerJitManager mgr : toClose) {
+                mgr.close();
+            }
             ServerRuntimeCaches.clearHeadlessCaches();
             FunctionSourceCapture.clear();
             PredicateRuntimeBridge.clearThreadLocals();
             BlockRuntimeOps.clearThreadLocals();
             SelectorRuntimeOps.clearThreadLocals();
+            EntityRuntimeOps.clearThreadLocals();
             NbtRuntimeOps.clearThreadLocals();
             return;
         }
@@ -375,6 +386,7 @@ public final class ServerJitManager implements AutoCloseable {
         PredicateRuntimeBridge.clearThreadLocals();
         BlockRuntimeOps.clearThreadLocals();
         SelectorRuntimeOps.clearThreadLocals();
+        EntityRuntimeOps.clearThreadLocals();
         NbtRuntimeOps.clearThreadLocals();
     }
 
@@ -895,6 +907,11 @@ public final class ServerJitManager implements AutoCloseable {
         return tier4FusedCompiler;
     }
 
+    Mc121ArgUnpacker activeArgUnpacker() {
+        ServerGeneration gen = this.activeGeneration;
+        return (gen != null && gen.argUnpacker != null) ? gen.argUnpacker : new Mc121ArgUnpacker();
+    }
+
     /** Lazily builds and caches a Wave R4 whole-function atomic {@link Tier4FusedMacroFunction} for {@code fnId}. */
     @Nullable
     Tier4FusedMacroFunction<CommandSourceStack> getOrCreateTier4MacroFunction(ResourceId fnId) {
@@ -911,7 +928,7 @@ public final class ServerJitManager implements AutoCloseable {
             return null;
         }
         BrigadierIncrementalMacroEngine<CommandSourceStack> engine =
-                caches.getOrCreatePackratEngine(dispatcher, new Mc121ArgUnpacker());
+                caches.getOrCreatePackratEngine(dispatcher, activeArgUnpacker());
         Optional<Tier4FusedMacroFunction<CommandSourceStack>> built = caches.packratTier4Functions.computeIfAbsent(fnId, id -> {
             ServerGeneration gen = this.activeGeneration;
             if (gen == null || gen.library == null || server == null) {
@@ -980,8 +997,8 @@ public final class ServerJitManager implements AutoCloseable {
             return null;
         }
         try {
-            ConstPool linkedPool = linkTier4ConstPool(art.constPool());
-            if (isClosed() || this.activeGeneration != gen || this.tier4Generation.get() != t4Gen) {
+            ConstPool linkedPool = linkTier4ConstPool(art.constPool(), gen, t4Gen);
+            if (linkedPool == null || isClosed() || this.activeGeneration != gen || this.tier4Generation.get() != t4Gen) {
                 return null;
             }
             @SuppressWarnings("unchecked")
@@ -1062,8 +1079,15 @@ public final class ServerJitManager implements AutoCloseable {
         }
     }
 
-    private ConstPool linkTier4ConstPool(ConstPool pool) {
-        return pool.map(entry -> {
+    @Nullable
+    private ConstPool linkTier4ConstPool(ConstPool pool, ServerGeneration expectedGen, long expectedTier4Gen) {
+        if (isClosed() || this.activeGeneration != expectedGen || this.tier4Generation.get() != expectedTier4Gen) {
+            return null;
+        }
+        ConstPool mapped = pool.map(entry -> {
+            if (isClosed() || this.activeGeneration != expectedGen || this.tier4Generation.get() != expectedTier4Gen) {
+                return entry;
+            }
             Object linked = CommandDispatchRuntimeOps.linkConstPoolEntry(entry);
             if (linked != entry) return linked;
             linked = ScoreRuntimeOps.linkConstPoolEntry(entry);
@@ -1076,6 +1100,10 @@ public final class ServerJitManager implements AutoCloseable {
             if (linked != entry) return linked;
             return NbtRuntimeOps.linkConstPoolEntry(this.caches, entry);
         });
+        if (isClosed() || this.activeGeneration != expectedGen || this.tier4Generation.get() != expectedTier4Gen) {
+            return null;
+        }
+        return mapped;
     }
 
     static FusedMacroPrologueSpec adaptPhase1Emitter(FusedMacroGuardCompiler.Phase1Emitter p1) {
@@ -1160,7 +1188,10 @@ public final class ServerJitManager implements AutoCloseable {
             if (isClosed() || this.activeGeneration != gen || this.tier4Generation.get() != t4Gen) {
                 return null;
             }
-            ConstPool linkedPool = linkTier4ConstPool(art.constPool());
+            ConstPool linkedPool = linkTier4ConstPool(art.constPool(), gen, t4Gen);
+            if (linkedPool == null) {
+                return null;
+            }
             HiddenClassLoader.LoadedClass loaded = HiddenClassLoader.defineHidden(
                     art.bytecode(), linkedPool, art.entryMethodName(), ABI.macroMethodType());
             return loaded.entryHandle();
@@ -1563,12 +1594,28 @@ public final class ServerJitManager implements AutoCloseable {
         if (tier4Source == null) {
             return null;
         }
-        boolean hit = (tier4Source == state.cachedEffectivePermSource)
-                ? fnTier4.tryExecuteFusedWithPermKey(
-                        tier4Source, state.cachedEffectivePermKey, boundArgs,
-                        state, level, executor, x, y, z, yaw, pitch, ctxFlags)
-                : fnTier4.tryExecuteFused(
-                        tier4Source, boundArgs, state, level, executor, x, y, z, yaw, pitch, ctxFlags);
+        final int savedSpillDepth = state.spillDepth;
+        boolean hit;
+        try {
+            hit = (tier4Source == state.cachedEffectivePermSource)
+                    ? fnTier4.tryExecuteFusedWithPermKey(
+                            tier4Source, state.cachedEffectivePermKey, boundArgs,
+                            state, level, executor, x, y, z, yaw, pitch, ctxFlags)
+                    : fnTier4.tryExecuteFused(
+                            tier4Source, boundArgs, state, level, executor, x, y, z, yaw, pitch, ctxFlags);
+        } catch (VirtualMachineError vme) {
+            throw vme;
+        } catch (Throwable t) {
+            if (state.spillDepth > savedSpillDepth) {
+                if (state.spillDrainHook != null) {
+                    state.spillDrainHook.drainPendingSpillsForState(state);
+                } else {
+                    ScoreRuntimeOps.drainPendingSpillsForState(state);
+                }
+            }
+            LOGGER.error("Tier-4 fused macro execution error in {}", fnId, t);
+            return ExecOutcome.MID_EXEC_FAILED;
+        }
         if (hit) {
             packratTier4Hits.increment();
             return ExecOutcome.EXECUTED_OK;
@@ -2170,6 +2217,7 @@ public final class ServerJitManager implements AutoCloseable {
         boolean savedHasRet = state.hasReturned;
         boolean savedRetSucc = state.returnSuccess;
         int savedRetVal = state.returnValue;
+        final int savedSpillDepth = state.spillDepth;
         boolean matched = false;
         try {
             for (int i = 0; i < targets.size(); i++) {
@@ -2203,6 +2251,9 @@ public final class ServerJitManager implements AutoCloseable {
             LOGGER.warn("JIT execute if function error on {}: {}", callee, t.toString());
             return matched;
         } finally {
+            if (state.spillDepth > savedSpillDepth && state.spillDrainHook != null) {
+                state.spillDrainHook.drainPendingSpillsForState(state);
+            }
             restoreSavedReturn(state, savedHasRet, savedRetSucc, savedRetVal);
             state.invalidateBlockCache();
         }
@@ -2699,6 +2750,25 @@ public final class ServerJitManager implements AutoCloseable {
             if (f.state == state) return true;
         }
         return false;
+    }
+
+    void invalidateActiveCssCaches() {
+        ArrayDeque<ActiveFrame> stack = activeStack.get();
+        if (stack != null && !stack.isEmpty()) {
+            for (ActiveFrame f : stack) {
+                if (f.state != null) {
+                    f.state.invalidateCssCache();
+                }
+            }
+        }
+    }
+
+    static void invalidateActiveCssCaches(@Nullable ServerLevel level) {
+        if (level == null || level.getServer() == null) return;
+        ServerJitManager mgr = get(level.getServer());
+        if (mgr != null) {
+            mgr.invalidateActiveCssCaches();
+        }
     }
 
     /** Returns {@code true} when currently inside an ADR-3 stack-depth heap-queue trampoline. */

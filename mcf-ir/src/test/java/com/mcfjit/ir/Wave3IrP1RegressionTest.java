@@ -49,8 +49,9 @@ final class Wave3IrP1RegressionTest {
         var skyRes = PredicateLowerer.lowerInline(
                 "{\"condition\":\"minecraft:location_check\",\"predicate\":{\"can_see_sky\":true}}",
                 null, Map.of(), PredicateLowerer.ContextMode.COMMAND);
-        assertTrue(exprContainsQuery(skyRes.expr(), OpRegistry.POS_LOADED_IN_BOUNDS));
+        assertFalse(exprContainsQuery(skyRes.expr(), OpRegistry.POS_LOADED_IN_BOUNDS));
         assertFalse(exprContainsQuery(skyRes.expr(), OpRegistry.CHUNK_LOADED));
+        assertTrue(exprContainsQuery(skyRes.expr(), OpRegistry.PRED_CAN_SEE_SKY));
         assertEquals("isPosLoaded", OpRegistry.LEVEL_CHUNK_LOADED.abiMethodName());
     }
 

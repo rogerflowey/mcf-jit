@@ -728,7 +728,8 @@ class Stage3CReusableLootContextAndPredicatesTest {
             assertDoesNotThrow(() -> HiddenClassLoader.verifyBytecode(art.bytecode()));
         }
 
-        // Direct runtime bridge parity + 0-CommandSourceStack-alloc reuse via state.mutableCssView!
+        // Direct runtime bridge parity: WorldCoordinates takes zero-MutableCssView fast path,
+        // while LocalCoordinates borrows & reuses state.mutableCssView (scrubbed on st.scrub())!
         JitExecState st = new JitExecState();
         Coordinates absCoords = Vec3Argument.vec3().parse(new StringReader("10 64 10"));
         Coordinates relCoords = Vec3Argument.vec3().parse(new StringReader("~1 ~2 ~3"));
@@ -740,22 +741,23 @@ class Stage3CReusableLootContextAndPredicatesTest {
         assertEquals(10.5, CommandDispatchRuntimeOps.vec3X(vAbs), 1e-6);
         assertEquals(64.0, CommandDispatchRuntimeOps.vec3Y(vAbs), 1e-6);
         assertEquals(10.5, CommandDispatchRuntimeOps.vec3Z(vAbs), 1e-6);
-        Object reusedView = st.mutableCssView;
-        assertInstanceOf(MutableCssView.class, reusedView, "evalParsedPos MUST borrow state.mutableCssView!");
+        assertNull(st.mutableCssView, "WorldCoordinates fast path MUST NOT touch/allocate state.mutableCssView!");
 
         Object vRel = CommandDispatchRuntimeOps.evalParsedPos(st, lvl, exec, 1.0, 2.0, 3.0, 0f, 0f, 0, relCoords);
-        assertSame(reusedView, st.mutableCssView, "Subsequent calls MUST reuse the same MutableCssView (0 CSS alloc)");
+        assertNull(st.mutableCssView, "Relative WorldCoordinates fast path MUST NOT touch/allocate state.mutableCssView!");
         assertEquals(2.0, CommandDispatchRuntimeOps.vec3X(vRel), 1e-6);
         assertEquals(4.0, CommandDispatchRuntimeOps.vec3Y(vRel), 1e-6);
         assertEquals(6.0, CommandDispatchRuntimeOps.vec3Z(vRel), 1e-6);
 
         Object vLocEyes = CommandDispatchRuntimeOps.evalParsedPos(st, lvl, exec, 10.0, 64.0, 20.0, 0.0f, 0.0f, 1, locCoords);
-        assertSame(reusedView, st.mutableCssView);
+        Object reusedView = st.mutableCssView;
+        assertInstanceOf(MutableCssView.class, reusedView, "LocalCoordinates MUST borrow state.mutableCssView!");
         assertEquals(10.0, CommandDispatchRuntimeOps.vec3X(vLocEyes), 1e-6);
         assertEquals(65.62, CommandDispatchRuntimeOps.vec3Y(vLocEyes), 1e-5, "EYES anchor MUST add entity eyeHeight (+1.62)");
         assertEquals(25.0, CommandDispatchRuntimeOps.vec3Z(vLocEyes), 1e-6);
 
         Object vLocFeet = CommandDispatchRuntimeOps.evalParsedPos(st, lvl, exec, 10.0, 64.0, 20.0, 0.0f, 0.0f, 0, locCoords);
+        assertSame(reusedView, st.mutableCssView, "Subsequent LocalCoordinates calls MUST reuse the same MutableCssView");
         assertEquals(64.0, CommandDispatchRuntimeOps.vec3Y(vLocFeet), 1e-6, "FEET anchor MUST NOT add eyeHeight");
 
         Object rAbs = CommandDispatchRuntimeOps.evalParsedRot(st, lvl, 45.0f, 20.0f, absRot);
@@ -768,6 +770,7 @@ class Stage3CReusableLootContextAndPredicatesTest {
         assertEquals(135.0f, CommandDispatchRuntimeOps.rotYaw(rRel), 1e-5f);
         assertEquals(5.0f, CommandDispatchRuntimeOps.rotPitch(rRel), 1e-5f);
 
+        st.scrub();
         MutableCssView mv = (MutableCssView) reusedView;
         assertNull(mv.getLevel());
         assertNull(mv.getEntity());

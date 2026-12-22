@@ -57,6 +57,32 @@ public final class ContextLivenessAnalysis {
         return m;
     }
 
+    /**
+     * Defense-in-depth coarse {@code StateLoc.CTX_*_MASK} implied by {@code desc}'s ABI context flags
+     * ({@code needsLevel}/{@code needsExecutor}/{@code needsPos}), ensuring no under-declared
+     * {@code OpDesc.effect} can cause unsound dead-context elimination or cross-context GVN/CSE.
+     * <p>
+     * Preserves exact precision for {@link OpRegistry#ENTITY_SYNC} on {@link EntityRef.Self} /
+     * {@link EntityRef.EntityLocal}, whose runtime implementation only touches the target entity
+     * without consulting {@code level} or {@code pos}.
+     */
+    public static int opDescImplicitCtxMask(OpDesc desc, List<Expr> args) {
+        if (desc == OpRegistry.ENTITY_SYNC && args != null && !args.isEmpty()
+                && args.get(0) instanceof Expr.Const c) {
+            if (c.value() instanceof EntityRef.Self) {
+                return StateLoc.CTX_EXECUTOR_MASK;
+            }
+            if (c.value() instanceof EntityRef.EntityLocal) {
+                return 0;
+            }
+        }
+        int m = 0;
+        if (desc.needsLevel()) m |= StateLoc.CTX_DIM_MASK;
+        if (desc.needsExecutor()) m |= StateLoc.CTX_EXECUTOR_MASK;
+        if (desc.needsPos()) m |= StateLoc.CTX_POS_MASK;
+        return m;
+    }
+
     /** Compresses an 8-bit fine-grained {@code CtxSlot} mask to a coarse 5-bit {@code StateLoc.CTX_*_MASK} (ANY-OF semantics for reads). */
     public static int fineToCoarseMask(int fineMask) {
         int m = 0;
@@ -318,7 +344,9 @@ public final class ContextLivenessAnalysis {
                 yield liveAfter | callNeed;
             }
             case IrOp.Intrinsic intr -> {
-                int need = coarseToFineMask(intr.desc().computeEffect(intr.args(), pack).ctxReadMask());
+                int need = coarseToFineMask(
+                        intr.desc().computeEffect(intr.args(), pack).ctxReadMask()
+                                | opDescImplicitCtxMask(intr.desc(), intr.args()));
                 for (Expr a : intr.args()) need |= exprFineCtxRead(a, pack);
                 yield liveAfter | need;
             }
@@ -346,7 +374,9 @@ public final class ContextLivenessAnalysis {
             case Expr.Vec3 v -> exprFineCtxRead(v.x(), pack) | exprFineCtxRead(v.y(), pack) | exprFineCtxRead(v.z(), pack);
             case Expr.NbtTemplate nt -> coarseToFineMask(EffectAnalyzer.analyzeNbtExpr(nt.template()).ctxReadMask());
             case Expr.Query q -> {
-                int m = coarseToFineMask(q.desc().computeEffect(q.args(), pack).ctxReadMask());
+                int m = coarseToFineMask(
+                        q.desc().computeEffect(q.args(), pack).ctxReadMask()
+                                | opDescImplicitCtxMask(q.desc(), q.args()));
                 for (Expr a : q.args()) m |= exprFineCtxRead(a, pack);
                 yield m;
             }

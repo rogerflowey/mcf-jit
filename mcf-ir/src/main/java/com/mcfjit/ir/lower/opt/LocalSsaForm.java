@@ -422,7 +422,8 @@ public final class LocalSsaForm {
                     }
                 }
                 addCtxReads(ContextLivenessAnalysis.coarseToFineMask(
-                        ii.desc().computeEffect(ii.args(), null).ctxReadMask()), out);
+                        ii.desc().computeEffect(ii.args(), null).ctxReadMask()
+                                | ContextLivenessAnalysis.opDescImplicitCtxMask(ii.desc(), ii.args())), out);
             }
             case LoweredInst.CondBranch cb -> collectExprReadVars(cb.cond(), fn, out);
             case LoweredInst.SwitchInst sw -> collectExprReadVars(sw.scrutinee(), fn, out);
@@ -527,7 +528,8 @@ public final class LocalSsaForm {
                     });
                 }
                 case Expr.Query q -> addCtxReads(ContextLivenessAnalysis.coarseToFineMask(
-                        q.desc().computeEffect(q.args(), null).ctxReadMask()), out);
+                        q.desc().computeEffect(q.args(), null).ctxReadMask()
+                                | ContextLivenessAnalysis.opDescImplicitCtxMask(q.desc(), q.args())), out);
                 case Expr.MacroArg ignored -> {}
                 case Expr.Unary ignored -> {}
                 case Expr.Binary ignored -> {}

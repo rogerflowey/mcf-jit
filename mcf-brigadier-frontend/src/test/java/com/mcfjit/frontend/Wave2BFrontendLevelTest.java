@@ -91,14 +91,19 @@ final class Wave2BFrontendLevelTest {
         assertTrue(netherRes.fullyNative());
         assertTrue(wrongDimRes.fullyNative());
         assertTrue(callerRes.fullyNative());
-        assertTrue(containsOp(netherRes.expr(), OpRegistry.ENTITY_LEVEL),
-                "entity_properties.predicate.location MUST resolve entity level via ENTITY_LEVEL");
+        // Vanilla LootItemEntityPropertyCondition.test passes lootContext.getLevel() (caller's CTX_DIM),
+        // NOT entity.level() (P1-B5a).
+        assertFalse(containsOp(netherRes.expr(), OpRegistry.ENTITY_LEVEL),
+                "entity_properties.predicate.location MUST evaluate against caller CTX_DIM, NOT ENTITY_LEVEL");
         assertTrue(containsOp(netherRes.expr(), OpRegistry.LEVEL_MATCHES_DIM));
-        assertTrue(containsOp(netherRes.expr(), OpRegistry.LEVEL_CHUNK_LOADED));
+        assertTrue(containsOp(netherRes.expr(), OpRegistry.BLOCK_MATCHES));
+        assertTrue(containsOp(netherRes.expr(), OpRegistry.PRED_CAN_SEE_SKY));
+        assertFalse(containsOp(netherRes.expr(), OpRegistry.LEVEL_CHUNK_LOADED));
+        assertFalse(containsOp(netherRes.expr(), OpRegistry.POS_LOADED_IN_BOUNDS));
         assertFalse(containsOp(callerRes.expr(), OpRegistry.ENTITY_LEVEL),
                 "location_check MUST evaluate against caller level, NOT ENTITY_LEVEL");
 
-        // Verify runtime semantics via VanillaReferenceInterpreter with caller in Overworld and entity in Nether!
+        // Verify runtime semantics via VanillaReferenceInterpreter with caller in Overworld vs Nether!
         MockWorld overworld = new MockWorld();
         overworld.setBlock(10, 64, 20, "minecraft:stone");
         overworld.setBiome(10, 64, 20, "minecraft:plains");
@@ -115,10 +120,12 @@ final class Wave2BFrontendLevelTest {
 
         MockEntity netherEntity = nether.spawnEntity("minecraft:piglin", "Piggy", 10.5, 64.0, 20.5);
 
-        assertTrue(evalExprInInterpreter(netherRes.expr(), overworld, netherEntity, 10.5, 64.0, 20.5),
-                "P1-11: entity_properties.predicate.location MUST pass on entity's Nether world!");
-        assertFalse(evalExprInInterpreter(wrongDimRes.expr(), overworld, netherEntity, 10.5, 64.0, 20.5),
-                "P1-11: entity_properties.predicate.location MUST NOT match caller's Overworld!");
+        assertFalse(evalExprInInterpreter(netherRes.expr(), overworld, netherEntity, 10.5, 64.0, 20.5),
+                "P1-B5a: entity_properties.predicate.location evaluates against caller's Overworld (not entity's Nether)!");
+        assertTrue(evalExprInInterpreter(wrongDimRes.expr(), overworld, netherEntity, 10.5, 64.0, 20.5),
+                "P1-B5a: entity_properties.predicate.location MUST match caller's Overworld!");
+        assertTrue(evalExprInInterpreter(netherRes.expr(), nether, netherEntity, 10.5, 64.0, 20.5),
+                "P1-B5a: entity_properties.predicate.location passes when caller is in the Nether!");
         assertTrue(evalExprInInterpreter(callerRes.expr(), overworld, netherEntity, 10.5, 64.0, 20.5),
                 "location_check MUST pass on caller's Overworld!");
     }
