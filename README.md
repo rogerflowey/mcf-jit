@@ -26,7 +26,7 @@ Large RPG/CTM adventure maps, Animated Java rigs, massive advancement packs (lik
 - **100% Bit-Exact Vanilla Parity** — Verified across 40,000+ real-world functions and live multiplayer sessions. Zero semantic drift, safe `/reload`, and an instant in-game toggle.
 - **Server-Side Only** — Drop it on your Fabric server and vanilla clients can join with nothing to install (also works seamlessly in singleplayer).
 - **Drop-In Modpack Compatibility** — **Zero `@Overwrite` and zero `@Redirect` Mixins** across all active Minecraft versions; tested conflict-free alongside **Lithium** and **Moonrise**.
-- **Broad Version Coverage** — Active `v0.4.x` builds for **MC `1.21.1`, `1.21.4`, `1.21.8`, `1.21.11`** (Java 21+) and **`26.1.2`, `26.3`, `26.4.1`** (Java 25+), with **MC `1.20.1`** (Java 17) maintained on [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1) (`v0.3.0-alpha.1`).
+- **Broad Version Coverage** — Active `v0.5.x` builds for **MC `1.21.1`, `1.21.4`, `1.21.8`, `1.21.11`** (Java 21+) and **`26.1.2`, `26.3`, `26.4.1`** (Java 25+), with **MC `1.20.1`** (Java 17) maintained on [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1) (`v0.3.0-alpha.1`).
 
 ---
 

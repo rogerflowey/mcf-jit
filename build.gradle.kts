@@ -5,7 +5,7 @@ plugins {
 
 allprojects {
     group = "com.mcfjit"
-    version = findProperty("projectVersion")?.toString() ?: "0.4.0-alpha.5"
+    version = findProperty("projectVersion")?.toString() ?: "0.5.0"
 
     repositories {
         mavenCentral()
