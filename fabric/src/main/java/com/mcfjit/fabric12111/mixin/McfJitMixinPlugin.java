@@ -9,26 +9,30 @@ import java.util.Set;
 
 /**
  * Standard {@link IMixinConfigPlugin} gating MC {@code >=1.21.2} specific mixins cleanly
- * by runtime class resource presence without brittle JSON filtering (Stage 3C.1).
+ * by compiled mixin {@code .class} resource presence (never probing Mojmap {@code net/minecraft/...}
+ * paths that do not exist under Intermediary production jars! Stage 3C.1).
  * <p>
  * {@code InvokerContextMap} is omitted from static {@code mcf_jit.mixins.json} and returned
- * dynamically from {@link #getMixins()} ONLY when running on MC {@code >=1.21.2} (where
- * {@code net.minecraft.util.context.ContextMap} and the compiled mixin class both exist),
- * so MC 1.21.1 never attempts to load it.
+ * dynamically from {@link #getMixins()} ONLY when its Stonecutter-gated {@code .class} resource
+ * is packaged in the jar ({@code >=1.21.2}), so MC 1.21.1 never attempts to load it and MC
+ * 1.21.4/1.21.8/1.21.11 always register it under both Mojmap dev and Intermediary production!
  */
 public final class McfJitMixinPlugin implements IMixinConfigPlugin {
 
     private static final String MIXIN_PREFIX = "com.mcfjit.fabric12111.mixin.";
-    private static final String CONTEXT_MAP_RESOURCE = "net/minecraft/util/context/ContextMap.class";
     private static final String INVOKER_CONTEXT_MAP_SIMPLE = "InvokerContextMap";
     private static final String INVOKER_CONTEXT_MAP_FQN = MIXIN_PREFIX + INVOKER_CONTEXT_MAP_SIMPLE;
+    //? if >=1.21.2 {
+    private static final boolean COMPILED_POST_1212 = true;
+    //? } else {
+    //private static final boolean COMPILED_POST_1212 = false;
+    //? }
 
     private boolean hasContextMap;
 
     @Override
     public void onLoad(String mixinPackage) {
-        this.hasContextMap = hasResource(CONTEXT_MAP_RESOURCE)
-                && hasClassResource(INVOKER_CONTEXT_MAP_FQN);
+        this.hasContextMap = COMPILED_POST_1212 && hasClassResource(INVOKER_CONTEXT_MAP_FQN);
     }
 
     @Override
@@ -39,7 +43,7 @@ public final class McfJitMixinPlugin implements IMixinConfigPlugin {
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
         if (INVOKER_CONTEXT_MAP_FQN.equals(mixinClassName)) {
-            return this.hasContextMap && hasClassResource(targetClassName);
+            return this.hasContextMap && hasClassResource(mixinClassName);
         }
         return true;
     }
