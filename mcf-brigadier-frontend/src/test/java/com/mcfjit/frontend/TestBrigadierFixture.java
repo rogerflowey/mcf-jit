@@ -427,6 +427,11 @@ public final class TestBrigadierFixture {
         }
 
         @Override
+        public boolean isCoordinatesArgumentType(ArgumentType<?> type) {
+            return type instanceof TestCoordsArg;
+        }
+
+        @Override
         public boolean isRotationArgumentType(ArgumentType<?> type) {
             return type instanceof TestRotArg;
         }

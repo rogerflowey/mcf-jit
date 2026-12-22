@@ -338,7 +338,8 @@ final class BuiltInConditionHandlers {
             return ctx.fallbackCondition(obj);
         }
         JsonObject residualCheck = new JsonObject();
-        residualCheck.addProperty("condition", "minecraft:location_check");
+        String condKey = (obj.has("type") && !obj.has("condition")) ? "type" : "condition";
+        residualCheck.addProperty(condKey, "minecraft:location_check");
         if (ox != 0) residualCheck.addProperty("offsetX", ox);
         if (oy != 0) residualCheck.addProperty("offsetY", oy);
         if (oz != 0) residualCheck.addProperty("offsetZ", oz);
@@ -473,6 +474,15 @@ final class BuiltInConditionHandlers {
                         ctx.markNativeLeaf();
                     }
                 }
+                case "fluid" -> {
+                    Expr fluidExpr = lowerFluidPredicate(val, levelExpr, lx, ly, lz);
+                    if (fluidExpr == null) {
+                        residualLoc.add(key, val.deepCopy());
+                    } else {
+                        acc = Expr.and(acc, fluidExpr);
+                        ctx.markNativeLeaf();
+                    }
+                }
                 default -> residualLoc.add(key, val.deepCopy());
             }
         }
@@ -553,6 +563,47 @@ final class BuiltInConditionHandlers {
         return new Expr.Query(OpRegistry.PRED_BLOCK_MATCHES, List.of(levelExpr, lx, ly, lz, Expr.Const.ofObj(spec)));
     }
 
+    private static Expr lowerFluidPredicate(JsonElement val, Expr levelExpr, Expr lx, Expr ly, Expr lz) {
+        if (val == null || !val.isJsonObject()) return null;
+        JsonObject m = val.getAsJsonObject();
+        List<String> fluidIds = new ArrayList<>();
+        List<String> fluidTags = new ArrayList<>();
+        Map<String, String> exactStateProps = new LinkedHashMap<>();
+        boolean explicitEmptyFluids = false;
+
+        for (var e : m.entrySet()) {
+            String k = e.getKey();
+            JsonElement v = e.getValue();
+            switch (k) {
+                case "fluids" -> {
+                    List<String> specs = parseIdOrTagList(v);
+                    if (specs == null) return null;
+                    if (specs.isEmpty()) explicitEmptyFluids = true;
+                    for (String s : specs) {
+                        if (s.startsWith("#")) fluidTags.add(s.substring(1));
+                        else fluidIds.add(s);
+                    }
+                }
+                case "state" -> {
+                    if (v == null || !v.isJsonObject()) return null;
+                    for (var se : v.getAsJsonObject().entrySet()) {
+                        JsonElement sv = se.getValue();
+                        if (sv == null || !sv.isJsonPrimitive()) return null;
+                        exactStateProps.put(se.getKey(), sv.getAsJsonPrimitive().getAsString());
+                    }
+                }
+                default -> {
+                    return null;
+                }
+            }
+        }
+        if (explicitEmptyFluids && fluidIds.isEmpty() && fluidTags.isEmpty()) {
+            return Expr.FALSE;
+        }
+        PredicateLowerer.FluidSetSpec spec = new PredicateLowerer.FluidSetSpec(fluidIds, fluidTags, exactStateProps);
+        return new Expr.Query(OpRegistry.PRED_FLUID_MATCHES, List.of(levelExpr, lx, ly, lz, Expr.Const.ofObj(spec)));
+    }
+
     private static Expr lowerLightPredicate(JsonElement val, Expr levelExpr, Expr lx, Expr ly, Expr lz) {
         if (val == null || !val.isJsonObject()) return null;
         JsonObject m = val.getAsJsonObject();
@@ -611,9 +662,10 @@ final class BuiltInConditionHandlers {
 
         for (var entry : predObj.entrySet()) {
             String key = entry.getKey();
+            String normKey = key.startsWith("minecraft:") ? key.substring("minecraft:".length()) : key;
             JsonElement val = entry.getValue();
-            switch (key) {
-                case "type" -> {
+            switch (normKey) {
+                case "type", "entity_type" -> {
                     List<String> specs = parseIdOrTagList(val);
                     if (specs == null) {
                         residualPred.add(key, val.deepCopy());
@@ -824,6 +876,77 @@ final class BuiltInConditionHandlers {
                         residualPred.add(key, complexEffects);
                     }
                 }
+                case "team" -> {
+                    String teamName = asStringOrNull(val);
+                    if (teamName != null) {
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_TEAM,
+                                List.of(Expr.Const.ofString(teamName))));
+                        ctx.markNativeLeaf();
+                    } else {
+                        residualPred.add(key, val.deepCopy());
+                    }
+                }
+                case "stepping_on" -> {
+                    if (val == null || !val.isJsonObject()) {
+                        residualPred.add(key, val == null ? null : val.deepCopy());
+                        break;
+                    }
+                    JsonObject stepObj = val.getAsJsonObject();
+                    Expr readyExpr = new Expr.Query(OpRegistry.PRED_STEPPING_ON_READY, List.of());
+                    if (stepObj.isEmpty()) {
+                        acc = Expr.and(acc, readyExpr);
+                        ctx.markNativeLeaf();
+                        break;
+                    }
+                    Expr callerLevel = new Expr.Load(StateLoc.CTX_DIM, ValueType.LEVEL);
+                    Expr onX = new Expr.Query(OpRegistry.PRED_ENTITY_ON_POS_X, List.of());
+                    Expr onY = new Expr.Query(OpRegistry.PRED_ENTITY_ON_POS_Y, List.of());
+                    Expr onZ = new Expr.Query(OpRegistry.PRED_ENTITY_ON_POS_Z, List.of());
+                    JsonObject residualStep = new JsonObject();
+                    Expr stepLocExpr = lowerLocationPredicate(stepObj, callerLevel, true, onX, onY, onZ, residualStep, ctx);
+                    if (residualStep.size() == stepObj.size()) {
+                        residualPred.add(key, val.deepCopy());
+                    } else {
+                        acc = Expr.and(acc, Expr.and(readyExpr, stepLocExpr));
+                        if (!residualStep.isEmpty()) {
+                            residualPred.add(key, residualStep);
+                        }
+                    }
+                }
+                case "periodic_tick" -> {
+                    Integer period = asIntOrNull(val);
+                    if (period != null && period > 0) {
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_PERIODIC_TICK,
+                                List.of(Expr.Const.ofInt(period))));
+                        ctx.markNativeLeaf();
+                    } else {
+                        residualPred.add(key, val == null ? null : val.deepCopy());
+                    }
+                }
+                case "vehicle" -> {
+                    if (val != null && val.isJsonObject() && val.getAsJsonObject().isEmpty()) {
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_HAS_VEHICLE, List.of()));
+                        ctx.markNativeLeaf();
+                    } else {
+                        residualPred.add(key, val == null ? null : val.deepCopy());
+                    }
+                }
+                case "passenger" -> {
+                    if (val != null && val.isJsonObject() && val.getAsJsonObject().isEmpty()) {
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_HAS_PASSENGER, List.of()));
+                        ctx.markNativeLeaf();
+                    } else {
+                        residualPred.add(key, val == null ? null : val.deepCopy());
+                    }
+                }
+                case "targeted_entity" -> {
+                    if (val != null && val.isJsonObject() && val.getAsJsonObject().isEmpty()) {
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_HAS_TARGET, List.of()));
+                        ctx.markNativeLeaf();
+                    } else {
+                        residualPred.add(key, val == null ? null : val.deepCopy());
+                    }
+                }
                 default -> residualPred.add(key, val.deepCopy());
             }
         }
@@ -838,7 +961,8 @@ final class BuiltInConditionHandlers {
             return ctx.fallbackCondition(obj);
         }
         JsonObject residualCondition = new JsonObject();
-        residualCondition.addProperty("condition", "minecraft:entity_properties");
+        String condKey = (obj.has("type") && !obj.has("condition")) ? "type" : "condition";
+        residualCondition.addProperty(condKey, "minecraft:entity_properties");
         residualCondition.addProperty("entity", "this");
         residualCondition.add("predicate", residualPred);
         return Expr.and(acc, ctx.fallbackCondition(residualCondition));

@@ -270,6 +270,11 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
     }
 
     @Override
+    public boolean isCoordinatesArgumentType(ArgumentType<?> type) {
+        return type instanceof Vec3Argument || type instanceof BlockPosArgument;
+    }
+
+    @Override
     public boolean isRotationArgumentType(ArgumentType<?> type) {
         return type instanceof RotationArgument;
     }

@@ -109,6 +109,19 @@ public final class PredicateLowerer {
         }
     }
 
+    /** Pure-Java descriptor for {@code LocationPredicate.fluid} ({@code FluidPredicate}) checks. */
+    public record FluidSetSpec(
+            List<String> fluidIds,
+            List<String> fluidTags,
+            Map<String, String> exactStateProps
+    ) {
+        public FluidSetSpec {
+            fluidIds = List.copyOf(fluidIds == null ? List.of() : fluidIds);
+            fluidTags = List.copyOf(fluidTags == null ? List.of() : fluidTags);
+            exactStateProps = Map.copyOf(exactStateProps == null ? Map.of() : exactStateProps);
+        }
+    }
+
     /** Pure-Java descriptor for {@code EntityTypePredicate} (single type, {@code #tag}, or type list). */
     public record EntityTypeSpec(
             List<String> entityTypes,
@@ -666,7 +679,8 @@ public final class PredicateLowerer {
             return st.fallbackInlineNode(map, namedRoot);
         }
         Map<String, Object> residualCheck = new LinkedHashMap<>();
-        residualCheck.put("condition", "minecraft:location_check");
+        String condKey = (map.containsKey("type") && !map.containsKey("condition")) ? "type" : "condition";
+        residualCheck.put(condKey, "minecraft:location_check");
         if (ox != 0) residualCheck.put("offsetX", ox);
         if (oy != 0) residualCheck.put("offsetY", oy);
         if (oz != 0) residualCheck.put("offsetZ", oz);
@@ -801,8 +815,17 @@ public final class PredicateLowerer {
                         st.nativeLeaves++;
                     }
                 }
+                case "fluid" -> {
+                    Expr fluidExpr = lowerFluidPredicate(val, levelExpr, lx, ly, lz);
+                    if (fluidExpr == null) {
+                        residualLoc.put(key, val);
+                    } else {
+                        acc = Expr.and(acc, fluidExpr);
+                        st.nativeLeaves++;
+                    }
+                }
                 default -> {
-                    // structures, fluid, or any unknown/modded LocationPredicate field -> per-leaf fallback!
+                    // structures or any unknown/modded LocationPredicate field -> per-leaf fallback!
                     residualLoc.put(key, val);
                 }
             }
@@ -897,6 +920,52 @@ public final class PredicateLowerer {
     }
 
     @SuppressWarnings("unchecked")
+    private static Expr lowerFluidPredicate(Object val, Expr levelExpr, Expr lx, Expr ly, Expr lz) {
+        if (!(val instanceof Map<?, ?> rawMap)) return null;
+        Map<String, Object> m = (Map<String, Object>) rawMap;
+        List<String> fluidIds = new ArrayList<>();
+        List<String> fluidTags = new ArrayList<>();
+        Map<String, String> exactStateProps = new LinkedHashMap<>();
+        boolean explicitEmptyFluids = false;
+
+        for (var e : m.entrySet()) {
+            String k = e.getKey();
+            Object v = e.getValue();
+            switch (k) {
+                case "fluids" -> {
+                    List<String> specs = parseIdOrTagList(v);
+                    if (specs == null) return null;
+                    if (specs.isEmpty()) {
+                        explicitEmptyFluids = true;
+                    }
+                    for (String s : specs) {
+                        if (s.startsWith("#")) fluidTags.add(s.substring(1));
+                        else fluidIds.add(s);
+                    }
+                }
+                case "state" -> {
+                    if (!(v instanceof Map<?, ?> sm)) return null;
+                    for (var se : ((Map<String, Object>) sm).entrySet()) {
+                        Object sv = se.getValue();
+                        // Ranged state property `{min, max}` falls back cleanly per-leaf!
+                        if (sv instanceof Map<?, ?> || sv instanceof List<?> || sv == null) return null;
+                        exactStateProps.put(se.getKey(), String.valueOf(sv));
+                    }
+                }
+                default -> {
+                    return null;
+                }
+            }
+        }
+        // Explicitly empty `HolderSet<Fluid>` (`"fluids": []`) NEVER matches any fluid in Vanilla!
+        if (explicitEmptyFluids && fluidIds.isEmpty() && fluidTags.isEmpty()) {
+            return Expr.FALSE;
+        }
+        FluidSetSpec spec = new FluidSetSpec(fluidIds, fluidTags, exactStateProps);
+        return new Expr.Query(OpRegistry.PRED_FLUID_MATCHES, List.of(levelExpr, lx, ly, lz, Expr.Const.ofObj(spec)));
+    }
+
+    @SuppressWarnings("unchecked")
     private static Expr lowerLightPredicate(Object val, Expr levelExpr, Expr lx, Expr ly, Expr lz) {
         if (!(val instanceof Map<?, ?> rawMap)) return null;
         Map<String, Object> m = (Map<String, Object>) rawMap;
@@ -954,9 +1023,10 @@ public final class PredicateLowerer {
 
         for (var entry : predMap.entrySet()) {
             String key = entry.getKey();
+            String normKey = key.startsWith("minecraft:") ? key.substring("minecraft:".length()) : key;
             Object val = entry.getValue();
-            switch (key) {
-                case "type" -> {
+            switch (normKey) {
+                case "type", "entity_type" -> {
                     List<String> specs = parseIdOrTagList(val);
                     if (specs == null) {
                         residualPred.put(key, val);
@@ -1162,8 +1232,78 @@ public final class PredicateLowerer {
                         residualPred.put(key, complexEffects);
                     }
                 }
+                case "team" -> {
+                    if (val instanceof String teamName) {
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_TEAM,
+                                List.of(Expr.Const.ofString(teamName))));
+                        st.nativeLeaves++;
+                    } else {
+                        residualPred.put(key, val);
+                    }
+                }
+                case "stepping_on" -> {
+                    if (!(val instanceof Map<?, ?> stepRaw)) {
+                        residualPred.put(key, val);
+                        break;
+                    }
+                    Map<String, Object> stepMap = (Map<String, Object>) stepRaw;
+                    Expr readyExpr = new Expr.Query(OpRegistry.PRED_STEPPING_ON_READY, List.of());
+                    if (stepMap.isEmpty()) {
+                        acc = Expr.and(acc, readyExpr);
+                        st.nativeLeaves++;
+                        break;
+                    }
+                    Expr callerLevel = new Expr.Load(StateLoc.CTX_DIM, ValueType.LEVEL);
+                    Expr onX = new Expr.Query(OpRegistry.PRED_ENTITY_ON_POS_X, List.of());
+                    Expr onY = new Expr.Query(OpRegistry.PRED_ENTITY_ON_POS_Y, List.of());
+                    Expr onZ = new Expr.Query(OpRegistry.PRED_ENTITY_ON_POS_Z, List.of());
+                    Map<String, Object> residualStep = new LinkedHashMap<>();
+                    Expr stepLocExpr = lowerLocationPredicate(stepMap, callerLevel, true, onX, onY, onZ, residualStep, st);
+                    if (residualStep.size() == stepMap.size()) {
+                        residualPred.put(key, val);
+                    } else {
+                        acc = Expr.and(acc, Expr.and(readyExpr, stepLocExpr));
+                        if (!residualStep.isEmpty()) {
+                            residualPred.put(key, residualStep);
+                        }
+                    }
+                }
+                case "periodic_tick" -> {
+                    Integer period = asIntOrNull(val);
+                    if (period != null && period > 0) {
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_PERIODIC_TICK,
+                                List.of(Expr.Const.ofInt(period))));
+                        st.nativeLeaves++;
+                    } else {
+                        residualPred.put(key, val);
+                    }
+                }
+                case "vehicle" -> {
+                    if (val instanceof Map<?, ?> vm && vm.isEmpty()) {
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_HAS_VEHICLE, List.of()));
+                        st.nativeLeaves++;
+                    } else {
+                        residualPred.put(key, val);
+                    }
+                }
+                case "passenger" -> {
+                    if (val instanceof Map<?, ?> pm && pm.isEmpty()) {
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_HAS_PASSENGER, List.of()));
+                        st.nativeLeaves++;
+                    } else {
+                        residualPred.put(key, val);
+                    }
+                }
+                case "targeted_entity" -> {
+                    if (val instanceof Map<?, ?> tm && tm.isEmpty()) {
+                        acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_HAS_TARGET, List.of()));
+                        st.nativeLeaves++;
+                    } else {
+                        residualPred.put(key, val);
+                    }
+                }
                 default -> {
-                    // slots, equipment, passenger, vehicle, targeted_entity, movement, stepping_on, components, etc.
+                    // slots, equipment, movement, components, or non-empty nested vehicle/passenger/targeted_entity
                     residualPred.put(key, val);
                 }
             }
@@ -1179,7 +1319,8 @@ public final class PredicateLowerer {
             return st.fallbackInlineNode(map, namedRoot);
         }
         Map<String, Object> residualCondition = new LinkedHashMap<>();
-        residualCondition.put("condition", "minecraft:entity_properties");
+        String condKey = (map.containsKey("type") && !map.containsKey("condition")) ? "type" : "condition";
+        residualCondition.put(condKey, "minecraft:entity_properties");
         residualCondition.put("entity", "this");
         residualCondition.put("predicate", residualPred);
         return Expr.and(acc, st.fallbackInlineNode(residualCondition, null));

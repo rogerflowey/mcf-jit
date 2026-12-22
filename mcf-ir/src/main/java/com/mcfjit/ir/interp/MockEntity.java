@@ -83,6 +83,7 @@ public final class MockEntity {
     private int xpLevels = 0;
     private int gameMode = 0;
     private int clientInputMask = 0;
+    private int tickCount = 0;
     private String team = null;
     private final Map<String, Integer> enchantments = new LinkedHashMap<>();
 
@@ -221,6 +222,8 @@ public final class MockEntity {
     public void setGameMode(int gm) { this.gameMode = gm; }
     public String team() { return team; }
     public void setTeam(String t) { this.team = t; }
+    public int tickCount() { return tickCount; }
+    public void setTickCount(int t) { this.tickCount = t; }
     public Map<String, int[]> activeEffects() { return activeEffects; }
     public boolean addEffect(String effectId, int duration, int amplifier, boolean hideParticles) {
         String norm = com.mcfjit.ir.model.ResourceId.parse(effectId).toString();
@@ -881,6 +884,7 @@ public final class MockEntity {
         copy.xpLevels = xpLevels;
         copy.gameMode = gameMode;
         copy.clientInputMask = clientInputMask;
+        copy.tickCount = tickCount;
         copy.team = team;
         copy.enchantments.putAll(enchantments);
         return copy;
@@ -956,6 +960,7 @@ public final class MockEntity {
                 && xpLevels == o.xpLevels
                 && gameMode == o.gameMode
                 && clientInputMask == o.clientInputMask
+                && tickCount == o.tickCount
                 && Objects.equals(team, o.team)
                 && Objects.equals(enchantments, o.enchantments);
     }

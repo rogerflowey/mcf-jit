@@ -387,6 +387,13 @@ public final class RuntimeBridgeContract {
         m.put("vanilla.annotated_cmd", BridgeDomain.COMMAND);
         m.put("vanilla.action_cmd", BridgeDomain.COMMAND);
         m.put("vanilla.template_action_cmd", BridgeDomain.COMMAND);
+        m.put("ctx.eval_parsed_pos", BridgeDomain.COMMAND);
+        m.put("ctx.vec3_x", BridgeDomain.COMMAND);
+        m.put("ctx.vec3_y", BridgeDomain.COMMAND);
+        m.put("ctx.vec3_z", BridgeDomain.COMMAND);
+        m.put("ctx.eval_parsed_rot", BridgeDomain.COMMAND);
+        m.put("ctx.rot_yaw", BridgeDomain.COMMAND);
+        m.put("ctx.rot_pitch", BridgeDomain.COMMAND);
 
         // PREDICATE
         m.put("query.predicate_eval", BridgeDomain.PREDICATE);
@@ -409,6 +416,16 @@ public final class RuntimeBridgeContract {
         m.put("pred.player_gamemode", BridgeDomain.PREDICATE);
         m.put("pred.player_input", BridgeDomain.PREDICATE);
         m.put("pred.entity_effects", BridgeDomain.PREDICATE);
+        m.put("pred.fluid_matches", BridgeDomain.PREDICATE);
+        m.put("pred.entity_team", BridgeDomain.PREDICATE);
+        m.put("pred.stepping_on_ready", BridgeDomain.PREDICATE);
+        m.put("pred.entity_on_pos_x", BridgeDomain.PREDICATE);
+        m.put("pred.entity_on_pos_y", BridgeDomain.PREDICATE);
+        m.put("pred.entity_on_pos_z", BridgeDomain.PREDICATE);
+        m.put("pred.entity_periodic_tick", BridgeDomain.PREDICATE);
+        m.put("pred.entity_has_vehicle", BridgeDomain.PREDICATE);
+        m.put("pred.entity_has_passenger", BridgeDomain.PREDICATE);
+        m.put("pred.entity_has_target", BridgeDomain.PREDICATE);
 
         BUILTIN_OP_DOMAINS = Collections.unmodifiableMap(m);
     }

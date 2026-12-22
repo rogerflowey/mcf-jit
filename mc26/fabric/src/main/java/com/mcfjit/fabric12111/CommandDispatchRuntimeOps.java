@@ -37,6 +37,7 @@ import net.minecraft.world.flag.FeatureFlags;
 //import net.minecraft.commands.Commands;
 //? }
 import net.minecraft.commands.arguments.EntityAnchorArgument;
+import net.minecraft.commands.arguments.coordinates.Coordinates;
 import net.minecraft.commands.arguments.coordinates.LocalCoordinates;
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.arguments.selector.EntitySelectorParser;
@@ -3566,5 +3567,84 @@ public final class CommandDispatchRuntimeOps {
             return sl;
         }
         return fallback;
+    }
+
+    // =========================================================================
+    // Stage 3C.3: Dynamic `execute positioned $(pos)` / `rotated $(rot)` Bridge
+    // =========================================================================
+
+    @Nullable
+    public static Object evalParsedPos(
+            @Nullable JitExecState state,
+            ServerLevel level,
+            @Nullable Entity exec,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int anchor,
+            @Nullable Object coordsObj
+    ) {
+        if (!(coordsObj instanceof Coordinates coords)) {
+            return null;
+        }
+        MutableCssView view = borrowEvalView(state);
+        try {
+            CommandSourceStack base = (state != null && state.baseSource instanceof CommandSourceStack b) ? b : null;
+            view.update(base, level, exec, x, y, z, yaw, pitch, anchor, CommandResultCallback.EMPTY);
+            return coords.getPosition(view);
+        } finally {
+            view.scrub();
+        }
+    }
+
+    public static double vec3X(@Nullable Object vecObj) {
+        return vecObj instanceof Vec3 v ? v.x : 0.0;
+    }
+
+    public static double vec3Y(@Nullable Object vecObj) {
+        return vecObj instanceof Vec3 v ? v.y : 0.0;
+    }
+
+    public static double vec3Z(@Nullable Object vecObj) {
+        return vecObj instanceof Vec3 v ? v.z : 0.0;
+    }
+
+    @Nullable
+    public static Object evalParsedRot(
+            @Nullable JitExecState state,
+            ServerLevel level,
+            float yaw, float pitch,
+            @Nullable Object rotObj
+    ) {
+        if (!(rotObj instanceof Coordinates coords)) {
+            return null;
+        }
+        MutableCssView view = borrowEvalView(state);
+        try {
+            CommandSourceStack base = (state != null && state.baseSource instanceof CommandSourceStack b) ? b : null;
+            view.update(base, level, null, 0.0, 0.0, 0.0, yaw, pitch, 0, CommandResultCallback.EMPTY);
+            return coords.getRotation(view);
+        } finally {
+            view.scrub();
+        }
+    }
+
+    public static float rotYaw(@Nullable Object rotObj) {
+        return rotObj instanceof Vec2 v ? v.y : 0.0f;
+    }
+
+    public static float rotPitch(@Nullable Object rotObj) {
+        return rotObj instanceof Vec2 v ? v.x : 0.0f;
+    }
+
+    private static MutableCssView borrowEvalView(@Nullable JitExecState state) {
+        if (state != null) {
+            if (state.mutableCssView instanceof MutableCssView existing) {
+                return existing.isFrozen() ? new MutableCssView() : existing;
+            }
+            MutableCssView created = new MutableCssView();
+            state.mutableCssView = created;
+            return created;
+        }
+        return new MutableCssView();
     }
 }

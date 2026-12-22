@@ -89,6 +89,8 @@ public final class JitExecState {
     public Object executionContext;
     /** Optional {@code LootContext} passthrough for {@code PredicateFastPathSpi} mixed partial-native leaves. */
     public Object lootContext;
+    /** Adapter-owned depth-pooled zero-allocation {@code LootContext} pool (Stage 3C.1, zero {@code net.minecraft.*} imports). */
+    public Object reusableLootCtxPool;
     /** Adapter-owned reusable zero-allocation {@code CommandResultCallback} slot. */
     public Object reusableResultCallback;
     /** Adapter-owned reusable zero-allocation {@code Frame.FrameControl} slot. */
@@ -216,6 +218,14 @@ public final class JitExecState {
         this.mutableCssDepth = 0;
     }
 
+    private void scrubReusableLootCtxPool() {
+        if (this.reusableLootCtxPool instanceof ResettableCallback rc) {
+            rc.resetForPool();
+        } else {
+            this.reusableLootCtxPool = null;
+        }
+    }
+
     public void invalidatePermCache() {
         this.cachedPermBaseRef = null;
         this.cachedFnCompRef = null;
@@ -301,6 +311,7 @@ public final class JitExecState {
         invalidateCssCache();
         invalidatePermCache();
         scrubMutableCssViews();
+        scrubReusableLootCtxPool();
         drainAndClearShadowSpill();
     }
 
@@ -353,6 +364,7 @@ public final class JitExecState {
         invalidateCssCache();
         invalidatePermCache();
         scrubMutableCssViews();
+        scrubReusableLootCtxPool();
         drainAndClearShadowSpill();
     }
 
@@ -394,6 +406,7 @@ public final class JitExecState {
         invalidateCssCache();
         invalidatePermCache();
         scrubMutableCssViews();
+        scrubReusableLootCtxPool();
         if (this.spillDepth > 0 || this.spillLevel != null) {
             drainAndClearShadowSpill();
         }
@@ -407,6 +420,7 @@ public final class JitExecState {
         scrub();
         this.reusableResultCallback = null;
         this.reusableFrameControl = null;
+        this.reusableLootCtxPool = null;
         this.mutableCssView = null;
         this.mutableCssPool = null;
         this.mutableCssDepth = 0;

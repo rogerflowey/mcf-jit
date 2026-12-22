@@ -55,6 +55,7 @@ public final class MockWorld {
         final Map<String, List<MockEntity>> byTypeAndTag = new HashMap<>();
 
         final Map<String, Set<String>> blockTags = new HashMap<>();
+        final Map<String, Set<String>> fluidTags = new HashMap<>();
         final Map<String, Map<String, Integer>> scores = new LinkedHashMap<>();
         final Set<String> criterionObjectives = new LinkedHashSet<>();
         final Set<String> enabledTriggers = new LinkedHashSet<>();
@@ -103,6 +104,7 @@ public final class MockWorld {
     private final Map<String, List<MockEntity>> byTypeAndTag;
 
     private final Map<String, Set<String>> blockTags;
+    private final Map<String, Set<String>> fluidTags;
     private final Map<String, Map<String, Integer>> scores;
     private final Set<String> criterionObjectives;
     private final Set<String> enabledTriggers;
@@ -120,6 +122,8 @@ public final class MockWorld {
 
     // Per-dimension world state (distinct for each dimension subview!)
     private final Map<Long, String> blocks = new HashMap<>();
+    private final Map<Long, String> fluids = new HashMap<>();
+    private final Map<Long, Map<String, String>> fluidProps = new HashMap<>();
     private final Map<Long, Map<String, String>> blockItemSlots = new HashMap<>();
     private final Set<Long> unloadedChunks = new HashSet<>();
     private final Map<Long, NbtValue.NbtCompound> blockData = new HashMap<>();
@@ -142,6 +146,7 @@ public final class MockWorld {
         this.byTag = shared.byTag;
         this.byTypeAndTag = shared.byTypeAndTag;
         this.blockTags = shared.blockTags;
+        this.fluidTags = shared.fluidTags;
         this.scores = shared.scores;
         this.criterionObjectives = shared.criterionObjectives;
         this.enabledTriggers = shared.enabledTriggers;
@@ -290,6 +295,150 @@ public final class MockWorld {
             if (members != null && members.contains(actual)) return true;
         }
         return false;
+    }
+
+    public void setFluid(int x, int y, int z, String fluidId) {
+        setFluid(x, y, z, fluidId, Map.of());
+    }
+
+    public void setFluid(int x, int y, int z, String fluidId, Map<String, String> props) {
+        long key = packBlockPos(x, y, z);
+        String norm = ResourceId.parse(fluidId).toString();
+        if ("minecraft:empty".equals(norm)) {
+            fluids.remove(key);
+            fluidProps.remove(key);
+        } else {
+            fluids.put(key, norm);
+            if (props == null || props.isEmpty()) {
+                fluidProps.remove(key);
+            } else {
+                fluidProps.put(key, new LinkedHashMap<>(props));
+            }
+        }
+    }
+
+    public String getFluid(int x, int y, int z) {
+        return fluids.getOrDefault(packBlockPos(x, y, z), "minecraft:empty");
+    }
+
+    public void defineFluidTag(String tagId, String... memberFluids) {
+        Set<String> set = fluidTags.computeIfAbsent(ResourceId.parse(tagId).toString(), k -> new LinkedHashSet<>());
+        for (String f : memberFluids) set.add(ResourceId.parse(f).toString());
+    }
+
+    public boolean matchesFluidSet(double x, double y, double z, com.mcfjit.ir.parser.PredicateLowerer.FluidSetSpec spec) {
+        if (!isLoaded(x, y, z)) return false;
+        long key = packBlockPos((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
+        String actual = fluids.getOrDefault(key, "minecraft:empty");
+        if (!spec.fluidIds().isEmpty() || !spec.fluidTags().isEmpty()) {
+            boolean matched = false;
+            for (String id : spec.fluidIds()) {
+                if (actual.equals(ResourceId.parse(id).toString())) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                for (String tag : spec.fluidTags()) {
+                    Set<String> members = fluidTags.get(ResourceId.parse(tag).toString());
+                    if (members != null && members.contains(actual)) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched) return false;
+        }
+        if (!spec.exactStateProps().isEmpty()) {
+            Map<String, String> actualProps = fluidProps.get(key);
+            if (actualProps == null) return false;
+            for (var e : spec.exactStateProps().entrySet()) {
+                if (!Objects.equals(actualProps.get(e.getKey()), e.getValue())) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    public static double[] evalMockParsedPos(
+            MockEntity exec,
+            double x, double y, double z,
+            float yaw, float pitch,
+            int anchorBit,
+            Object coordsObj
+    ) {
+        if (coordsObj == null) return null;
+        if (coordsObj instanceof double[] arr) {
+            return arr.length >= 3 ? new double[]{arr[0], arr[1], arr[2]} : null;
+        }
+        AnchorKind anchor = AnchorKind.fromFlagBit(anchorBit);
+        if (coordsObj instanceof CoordExpr ce) {
+            if (ce.isPureLocal()) {
+                double lx = ce.x().value();
+                double ly = ce.y().value();
+                double lz = ce.z().value();
+                double eyeOffset = (anchor == AnchorKind.EYES && exec != null) ? exec.eyeHeight() : 0.0;
+                double yawRad = Math.toRadians(yaw + 90.0f);
+                double pitchRad = Math.toRadians(-pitch);
+                double pitchUpRad = Math.toRadians(-pitch + 90.0f);
+                double cosYaw = Math.cos(yawRad), sinYaw = Math.sin(yawRad);
+                double cosPitch = Math.cos(pitchRad), sinPitch = Math.sin(pitchRad);
+                double cosUp = Math.cos(pitchUpRad), sinUp = Math.sin(pitchUpRad);
+                double fx = cosYaw * cosPitch, fy = sinPitch, fz = sinYaw * cosPitch;
+                double ux = cosYaw * cosUp, uy = sinUp, uz = sinYaw * cosUp;
+                double rx = fy * uz - fz * uy;
+                double ry = fz * ux - fx * uz;
+                double rz = fx * uy - fy * ux;
+                return new double[]{
+                        x + fx * lz + ux * ly + rx * lx,
+                        y + eyeOffset + fy * lz + uy * ly + ry * lx,
+                        z + fz * lz + uz * ly + rz * lx
+                };
+            }
+            double nx = ce.x().kind() == CoordExpr.CoordKind.RELATIVE ? x + ce.x().value() : ce.x().value();
+            double ny = ce.y().kind() == CoordExpr.CoordKind.RELATIVE ? y + ce.y().value() : ce.y().value();
+            double nz = ce.z().kind() == CoordExpr.CoordKind.RELATIVE ? z + ce.z().value() : ce.z().value();
+            return new double[]{nx, ny, nz};
+        }
+        if (coordsObj instanceof String s) {
+            String[] parts = s.trim().split("\\s+");
+            if (parts.length != 3) return null;
+            try {
+                return resolveMockCmdPos(exec, x, y, z, yaw, pitch, anchor, parts[0], parts[1], parts[2]);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    public static float[] evalMockParsedRot(float yaw, float pitch, Object rotObj) {
+        if (rotObj == null) return null;
+        if (rotObj instanceof float[] arr) {
+            return arr.length >= 2 ? new float[]{arr[0], arr[1]} : null;
+        }
+        if (rotObj instanceof RotExpr re) {
+            float ny = re.yaw().relative() ? yaw + re.yaw().value() : re.yaw().value();
+            float np = re.pitch().relative() ? pitch + re.pitch().value() : re.pitch().value();
+            return new float[]{ny, np};
+        }
+        if (rotObj instanceof String s) {
+            String[] parts = s.trim().split("\\s+");
+            if (parts.length != 2) return null;
+            try {
+                float ny = parts[0].startsWith("~")
+                        ? yaw + (parts[0].length() > 1 ? Float.parseFloat(parts[0].substring(1)) : 0.0f)
+                        : Float.parseFloat(parts[0]);
+                float np = parts[1].startsWith("~")
+                        ? pitch + (parts[1].length() > 1 ? Float.parseFloat(parts[1].substring(1)) : 0.0f)
+                        : Float.parseFloat(parts[1]);
+                return new float[]{ny, np};
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
     }
     public void setLightLevel(int x, int y, int z, int level) {
         lightLevels.put(packBlockPos(x, y, z), level);
@@ -1407,6 +1556,9 @@ public final class MockWorld {
         for (var e : this.blockTags.entrySet()) {
             rootCopy.blockTags.put(e.getKey(), new LinkedHashSet<>(e.getValue()));
         }
+        for (var e : this.fluidTags.entrySet()) {
+            rootCopy.fluidTags.put(e.getKey(), new LinkedHashSet<>(e.getValue()));
+        }
         for (var e : this.scores.entrySet()) {
             rootCopy.scores.put(e.getKey(), new LinkedHashMap<>(e.getValue()));
         }
@@ -1439,6 +1591,10 @@ public final class MockWorld {
             MockWorld srcDim = dimEntry.getValue();
             MockWorld dstDim = rootCopy.inDimension(dimEntry.getKey());
             dstDim.blocks.putAll(srcDim.blocks);
+            dstDim.fluids.putAll(srcDim.fluids);
+            for (var e : srcDim.fluidProps.entrySet()) {
+                dstDim.fluidProps.put(e.getKey(), new LinkedHashMap<>(e.getValue()));
+            }
             for (var e : srcDim.blockItemSlots.entrySet()) {
                 dstDim.blockItemSlots.put(e.getKey(), new LinkedHashMap<>(e.getValue()));
             }

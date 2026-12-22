@@ -1897,6 +1897,83 @@ public final class MockRuntimeOps {
         return MockWorld.matchesEntityEffects(exec, (List<String>) effectIdsObj);
     }
 
+    // === STAGE 3C: BUCKET-A NATIVE PREDICATES & DYNAMIC EXECUTE POS/ROT BRIDGE ===
+
+    public static boolean predFluidMatches(
+            JitExecState state, MockWorld level, double x, double y, double z, Object specObj
+    ) {
+        return level != null && level.matchesFluidSet(x, y, z, (com.mcfjit.ir.parser.PredicateLowerer.FluidSetSpec) specObj);
+    }
+
+    public static boolean predEntityTeam(MockEntity exec, String expectedTeam) {
+        return exec != null && expectedTeam != null && expectedTeam.equals(exec.team());
+    }
+
+    public static boolean predSteppingOnReady(MockEntity exec) {
+        return exec != null && exec.onGround();
+    }
+
+    public static double predEntityOnPosX(MockEntity exec) {
+        return exec == null ? 0.0 : Math.floor(exec.x()) + 0.5;
+    }
+
+    public static double predEntityOnPosY(MockEntity exec) {
+        return exec == null ? 0.0 : Math.floor(exec.y() - 0.20000000298023224) + 0.5;
+    }
+
+    public static double predEntityOnPosZ(MockEntity exec) {
+        return exec == null ? 0.0 : Math.floor(exec.z()) + 0.5;
+    }
+
+    public static boolean predEntityPeriodicTick(MockEntity exec, int period) {
+        return exec != null && period > 0 && (exec.tickCount() % period == 0);
+    }
+
+    public static boolean predEntityHasVehicle(MockEntity exec) {
+        return exec != null && exec.vehicleId() >= 0;
+    }
+
+    public static boolean predEntityHasPassenger(MockEntity exec) {
+        return exec != null && !exec.passengerIds().isEmpty();
+    }
+
+    public static boolean predEntityHasTarget(MockEntity exec) {
+        return exec != null && exec.targetId() >= 0;
+    }
+
+    public static Object evalParsedPos(
+            JitExecState state, MockWorld level, MockEntity exec,
+            double x, double y, double z, float yaw, float pitch, int anchor, Object coordsObj
+    ) {
+        return MockWorld.evalMockParsedPos(exec, x, y, z, yaw, pitch, anchor, coordsObj);
+    }
+
+    public static double vec3X(Object vecObj) {
+        return vecObj instanceof double[] arr && arr.length >= 3 ? arr[0] : 0.0;
+    }
+
+    public static double vec3Y(Object vecObj) {
+        return vecObj instanceof double[] arr && arr.length >= 3 ? arr[1] : 0.0;
+    }
+
+    public static double vec3Z(Object vecObj) {
+        return vecObj instanceof double[] arr && arr.length >= 3 ? arr[2] : 0.0;
+    }
+
+    public static Object evalParsedRot(
+            JitExecState state, MockWorld level, float yaw, float pitch, Object rotObj
+    ) {
+        return MockWorld.evalMockParsedRot(yaw, pitch, rotObj);
+    }
+
+    public static float rotYaw(Object rotObj) {
+        return rotObj instanceof float[] arr && arr.length >= 2 ? arr[0] : 0.0f;
+    }
+
+    public static float rotPitch(Object rotObj) {
+        return rotObj instanceof float[] arr && arr.length >= 2 ? arr[1] : 0.0f;
+    }
+
     // === VANILLA COMMAND COVERAGE ===
 
     private static int[] evalCoordBlockPos(CoordExpr pos, double x, double y, double z) {

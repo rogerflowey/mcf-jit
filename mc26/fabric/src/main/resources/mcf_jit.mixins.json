@@ -13,6 +13,7 @@
     "AccessorExecutionContext",
     "AccessorMacroFunction",
     "AccessorScoreHolderSelectorResult",
+    "InvokerContextMap",
     "InvokerDisplay",
     "MixinCommandFunction",
     "MixinEntityScoreCache",

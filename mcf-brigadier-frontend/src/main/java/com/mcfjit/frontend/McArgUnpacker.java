@@ -276,6 +276,15 @@ public interface McArgUnpacker {
     }
 
     /**
+     * Returns {@code true} if {@code type} is a 3D coordinates {@link ArgumentType}
+     * ({@code Vec3Argument} or {@code BlockPosArgument}) whose {@code PARSED_VALUE} holes produce
+     * Vanilla {@code Coordinates} objects evaluable via {@link com.mcfjit.ir.model.OpRegistry#EVAL_PARSED_POS}.
+     */
+    default boolean isCoordinatesArgumentType(ArgumentType<?> type) {
+        return false;
+    }
+
+    /**
      * Returns {@code true} if a {@link ArgSpanKind#VEC2_OR_ROT} argument type specifically
      * represents a rotation ({@code RotationArgument}, calling {@link #makeRotation}) rather than
      * a 2D position ({@code Vec2Argument} / {@code ColumnPosArgument}, calling {@link #makeVec2Coordinates}).

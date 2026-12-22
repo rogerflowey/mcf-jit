@@ -1220,6 +1220,62 @@ public final class VanillaReferenceInterpreter {
                 List<String> ids = (List<String>) ((Expr.Const) args.get(0)).value();
                 yield MockWorld.matchesEntityEffects(ctx.executor, ids);
             }
+            case "pred.fluid_matches" -> {
+                MockWorld lvl = (MockWorld) evalExpr(args.get(0), world, ctx, macroArgs);
+                double bx = toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                double by = toDouble(evalExpr(args.get(2), world, ctx, macroArgs));
+                double bz = toDouble(evalExpr(args.get(3), world, ctx, macroArgs));
+                var spec = (com.mcfjit.ir.parser.PredicateLowerer.FluidSetSpec) ((Expr.Const) args.get(4)).value();
+                yield lvl != null && lvl.matchesFluidSet(bx, by, bz, spec);
+            }
+            case "pred.entity_team" -> {
+                String expected = String.valueOf(evalExpr(args.get(0), world, ctx, macroArgs));
+                yield ctx.executor != null && expected.equals(ctx.executor.team());
+            }
+            case "pred.stepping_on_ready" -> ctx.executor != null && ctx.executor.onGround();
+            case "pred.entity_on_pos_x" -> ctx.executor == null ? 0.0 : Math.floor(ctx.executor.x()) + 0.5;
+            case "pred.entity_on_pos_y" -> ctx.executor == null ? 0.0 : Math.floor(ctx.executor.y() - 0.20000000298023224) + 0.5;
+            case "pred.entity_on_pos_z" -> ctx.executor == null ? 0.0 : Math.floor(ctx.executor.z()) + 0.5;
+            case "pred.entity_periodic_tick" -> {
+                int period = toInt(evalExpr(args.get(0), world, ctx, macroArgs));
+                yield ctx.executor != null && period > 0 && (ctx.executor.tickCount() % period == 0);
+            }
+            case "pred.entity_has_vehicle" -> ctx.executor != null && ctx.executor.vehicleId() >= 0;
+            case "pred.entity_has_passenger" -> ctx.executor != null && !ctx.executor.passengerIds().isEmpty();
+            case "pred.entity_has_target" -> ctx.executor != null && ctx.executor.targetId() >= 0;
+            case "ctx.eval_parsed_pos" -> {
+                float yw = (float) toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
+                float pt = (float) toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                int anc = toInt(evalExpr(args.get(2), world, ctx, macroArgs));
+                Object coordsObj = evalExpr(args.get(3), world, ctx, macroArgs);
+                yield MockWorld.evalMockParsedPos(ctx.executor, ctx.x, ctx.y, ctx.z, yw, pt, anc, coordsObj);
+            }
+            case "ctx.vec3_x" -> {
+                double[] v = (double[]) evalExpr(args.get(0), world, ctx, macroArgs);
+                yield v != null ? v[0] : 0.0;
+            }
+            case "ctx.vec3_y" -> {
+                double[] v = (double[]) evalExpr(args.get(0), world, ctx, macroArgs);
+                yield v != null ? v[1] : 0.0;
+            }
+            case "ctx.vec3_z" -> {
+                double[] v = (double[]) evalExpr(args.get(0), world, ctx, macroArgs);
+                yield v != null ? v[2] : 0.0;
+            }
+            case "ctx.eval_parsed_rot" -> {
+                float yw = (float) toDouble(evalExpr(args.get(0), world, ctx, macroArgs));
+                float pt = (float) toDouble(evalExpr(args.get(1), world, ctx, macroArgs));
+                Object rotObj = evalExpr(args.get(2), world, ctx, macroArgs);
+                yield MockWorld.evalMockParsedRot(yw, pt, rotObj);
+            }
+            case "ctx.rot_yaw" -> {
+                float[] r = (float[]) evalExpr(args.get(0), world, ctx, macroArgs);
+                yield r != null ? r[0] : 0.0f;
+            }
+            case "ctx.rot_pitch" -> {
+                float[] r = (float[]) evalExpr(args.get(0), world, ctx, macroArgs);
+                yield r != null ? r[1] : 0.0f;
+            }
             default -> throw new UnsupportedOperationException("No interpreter handler for intrinsic: " + desc.name());
         };
     }

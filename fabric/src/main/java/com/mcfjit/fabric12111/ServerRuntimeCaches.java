@@ -159,6 +159,7 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<ResourceId, Optional<Holder.Reference<LootItemCondition>>> namedPredicates = new BoundedReadCache<>(2048);
     final BoundedReadCache<List<String>, PredicateRuntimeBridge.ResolvedBiomeSet> predBiomeSets = new BoundedReadCache<>(512);
     final BoundedReadCache<PredicateLowerer.BlockSetSpec, PredicateRuntimeBridge.ResolvedBlockSet> predBlockSets = new BoundedReadCache<>(1024);
+    final BoundedReadCache<PredicateLowerer.FluidSetSpec, PredicateRuntimeBridge.ResolvedFluidSet> predFluidSets = new BoundedReadCache<>(512);
     final BoundedReadCache<PredicateLowerer.EntityTypeSpec, PredicateRuntimeBridge.ResolvedEntityTypeSet> predEntityTypeSets = new BoundedReadCache<>(512);
     final BoundedReadCache<String, Predicate<Entity>> predEntityNbt = new BoundedReadCache<>(2048);
     final BoundedReadCache<List<String>, Optional<List<Holder<MobEffect>>>> predEffectLists = new BoundedReadCache<>(512);
@@ -305,6 +306,7 @@ final class ServerRuntimeCaches {
         namedPredicates.clear();
         predBiomeSets.clear();
         predBlockSets.clear();
+        predFluidSets.clear();
         predEntityTypeSets.clear();
         predEntityNbt.clear();
         predEffectLists.clear();

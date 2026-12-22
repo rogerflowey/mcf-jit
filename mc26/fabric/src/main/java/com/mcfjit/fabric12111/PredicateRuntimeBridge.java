@@ -30,6 +30,7 @@ import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.biome.Biome;
@@ -37,6 +38,9 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.CampfireBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.material.Fluid;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.scores.Team;
 import net.minecraft.world.level.storage.loot.LootContext;
 import net.minecraft.world.level.storage.loot.LootParams;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
@@ -119,6 +123,9 @@ public final class PredicateRuntimeBridge {
     static Object linkConstPoolEntry(ServerRuntimeCaches caches, Object entry) {
         if (entry instanceof PredicateLowerer.BlockSetSpec spec) {
             return resolveBlockSet(caches, spec);
+        }
+        if (entry instanceof PredicateLowerer.FluidSetSpec spec) {
+            return resolveFluidSet(caches, spec);
         }
         if (entry instanceof PredicateLowerer.EntityTypeSpec spec) {
             return resolveEntityTypeSet(caches, spec);
@@ -281,15 +288,8 @@ public final class PredicateRuntimeBridge {
         LootItemCondition cond = entry.vanillaCondition();
         if (cond == null) return false;
         SELECTOR_VANILLA_FALLBACKS.incrementAndGet();
-        LootParams params = new LootParams.Builder(entityLevel)
-                .withParameter(LootContextParams.THIS_ENTITY, entity)
-                .withParameter(LootContextParams.ORIGIN, entity.position())
-                .create(LootContextParamSets.SELECTOR);
-        LootContext ctx = new LootContext.Builder(params).create(Optional.empty());
-        if (!isNonRecursiveLeaf(cond)) {
-            ctx.pushVisitedElement(LootContext.createVisitedEntry(cond));
-        }
-        return filter.negated() != cond.test(ctx);
+        return filter.negated() != evalLootCondition(null, entityLevel, entity,
+                entity.getX(), entity.getY(), entity.getZ(), cond, !isNonRecursiveLeaf(cond));
     }
 
     private static CompiledNamedPredicate compileNamedPredicateForSelector(ServerLevel level, ResourceId predId) {
@@ -674,6 +674,208 @@ public final class PredicateRuntimeBridge {
         return loaded && (CampfireBlock.isSmokeyPos(level, bp) == expected);
     }
 
+    private record FluidPropBinding(
+            Fluid fluid,
+            Property<?>[] props,
+            Object[] values,
+            boolean impossible
+    ) {}
+
+    static final class ResolvedFluidSet {
+        final boolean matchAnyFluid;
+        final Fluid singleFluid;
+        final Set<Fluid> fluids;
+        final List<TagKey<Fluid>> tags;
+        final Property<?>[] preParsedProps;
+        final Object[] preParsedValues;
+        final boolean impossibleProps;
+        final String[] dynPropNames;
+        final String[] dynPropValues;
+        volatile FluidPropBinding lastPropBinding;
+
+        ResolvedFluidSet(
+                boolean matchAnyFluid,
+                Set<Fluid> fluids,
+                List<TagKey<Fluid>> tags,
+                Map<String, String> stateProps
+        ) {
+            this.matchAnyFluid = matchAnyFluid;
+            this.fluids = fluids;
+            this.tags = tags;
+            Map<String, String> sp = stateProps == null ? Map.of() : stateProps;
+            this.singleFluid = (!matchAnyFluid && fluids.size() == 1 && tags.isEmpty())
+                    ? fluids.iterator().next()
+                    : null;
+            if (sp.isEmpty()) {
+                this.preParsedProps = null;
+                this.preParsedValues = null;
+                this.impossibleProps = false;
+                this.dynPropNames = null;
+                this.dynPropValues = null;
+            } else if (this.singleFluid != null) {
+                int n = sp.size();
+                Property<?>[] props = new Property<?>[n];
+                Object[] vals = new Object[n];
+                boolean impossible = false;
+                int i = 0;
+                var stateDef = this.singleFluid.getStateDefinition();
+                for (Map.Entry<String, String> e : sp.entrySet()) {
+                    Property<?> prop = stateDef.getProperty(e.getKey());
+                    if (prop == null) {
+                        impossible = true;
+                        break;
+                    }
+                    Optional<?> parsed = prop.getValue(e.getValue());
+                    if (parsed.isEmpty()) {
+                        impossible = true;
+                        break;
+                    }
+                    props[i] = prop;
+                    vals[i] = parsed.get();
+                    i++;
+                }
+                this.preParsedProps = impossible ? null : props;
+                this.preParsedValues = impossible ? null : vals;
+                this.impossibleProps = impossible;
+                this.dynPropNames = null;
+                this.dynPropValues = null;
+            } else {
+                int n = sp.size();
+                String[] names = new String[n];
+                String[] vals = new String[n];
+                int i = 0;
+                for (Map.Entry<String, String> e : sp.entrySet()) {
+                    names[i] = e.getKey();
+                    vals[i] = e.getValue();
+                    i++;
+                }
+                this.preParsedProps = null;
+                this.preParsedValues = null;
+                this.impossibleProps = false;
+                this.dynPropNames = names;
+                this.dynPropValues = vals;
+            }
+        }
+    }
+
+    static ResolvedFluidSet resolveFluidSet(ServerRuntimeCaches caches, PredicateLowerer.FluidSetSpec spec) {
+        ResolvedFluidSet cached = caches.predFluidSets.get(spec);
+        if (cached != null) return cached;
+        return caches.predFluidSets.computeIfAbsent(spec, s -> {
+            boolean any = s.fluidIds().isEmpty() && s.fluidTags().isEmpty();
+            Set<Fluid> fluids = new HashSet<>();
+            for (String idStr : s.fluidIds()) {
+                if (idStr == null || idStr.isEmpty()) continue;
+                Identifier id = Identifier.tryParse(idStr);
+                if (id != null) {
+                    BuiltInRegistries.FLUID.getOptional(id).ifPresent(fluids::add);
+                }
+            }
+            List<TagKey<Fluid>> tags = new ArrayList<>(s.fluidTags().size());
+            for (String tagStr : s.fluidTags()) {
+                if (tagStr == null || tagStr.isEmpty()) continue;
+                Identifier id = Identifier.tryParse(tagStr);
+                if (id != null) tags.add(TagKey.create(Registries.FLUID, id));
+            }
+            return new ResolvedFluidSet(any, Set.copyOf(fluids), List.copyOf(tags), s.exactStateProps());
+        });
+    }
+
+    private static FluidPropBinding bindFluidProperties(Fluid fluid, String[] names, String[] valStrs) {
+        var stateDef = fluid.getStateDefinition();
+        int n = names.length;
+        Property<?>[] props = new Property<?>[n];
+        Object[] vals = new Object[n];
+        for (int i = 0; i < n; i++) {
+            Property<?> prop = stateDef.getProperty(names[i]);
+            if (prop == null) {
+                return new FluidPropBinding(fluid, null, null, true);
+            }
+            Optional<?> parsed = prop.getValue(valStrs[i]);
+            if (parsed.isEmpty()) {
+                return new FluidPropBinding(fluid, null, null, true);
+            }
+            props[i] = prop;
+            vals[i] = parsed.get();
+        }
+        return new FluidPropBinding(fluid, props, vals, false);
+    }
+
+    public static boolean predFluidMatches(
+            JitExecState state, ServerLevel level, double x, double y, double z, Object specObj
+    ) {
+        if (level == null) return false;
+        int bx = Mth.floor(x);
+        int by = Mth.floor(y);
+        int bz = Mth.floor(z);
+        FluidState fs;
+        if (level.getChunkSource() != null) {
+            BlockState bs = BlockRuntimeOps.getBlockStateCached(state, level, bx, by, bz);
+            if (bs == null) return false;
+            fs = bs.getFluidState();
+        } else {
+            BlockPos.MutableBlockPos bp = TL_POS.get();
+            bp.set(bx, by, bz);
+            if (!level.isLoaded(bp)) return false;
+            fs = level.getFluidState(bp);
+        }
+        if (fs == null) return false;
+        ResolvedFluidSet rfs = (specObj instanceof ResolvedFluidSet linked)
+                ? linked
+                : resolveFluidSet(ServerRuntimeCaches.forState(state, level), (PredicateLowerer.FluidSetSpec) specObj);
+        return matchesResolvedFluidSet(fs, rfs);
+    }
+
+    static boolean matchesResolvedFluidSet(FluidState fs, ResolvedFluidSet rfs) {
+        if (rfs.singleFluid != null) {
+            if (fs.getType() != rfs.singleFluid) return false;
+            if (rfs.impossibleProps) return false;
+            Property<?>[] props = rfs.preParsedProps;
+            if (props != null) {
+                Object[] expected = rfs.preParsedValues;
+                for (int i = 0; i < props.length; i++) {
+                    Object actual = fs.getValue(props[i]);
+                    if (actual != expected[i] && !expected[i].equals(actual)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        if (!rfs.matchAnyFluid) {
+            boolean matched = rfs.fluids.contains(fs.getType());
+            if (!matched) {
+                List<TagKey<Fluid>> tags = rfs.tags;
+                for (int i = 0; i < tags.size(); i++) {
+                    if (fs.is(tags.get(i))) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched) return false;
+        }
+        String[] names = rfs.dynPropNames;
+        if (names != null) {
+            Fluid fl = fs.getType();
+            FluidPropBinding binding = rfs.lastPropBinding;
+            if (binding == null || binding.fluid != fl) {
+                binding = bindFluidProperties(fl, names, rfs.dynPropValues);
+                rfs.lastPropBinding = binding;
+            }
+            if (binding.impossible) return false;
+            Property<?>[] props = binding.props;
+            Object[] expected = binding.values;
+            for (int i = 0; i < props.length; i++) {
+                Object actual = fs.getValue(props[i]);
+                if (actual != expected[i] && !expected[i].equals(actual)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     // =========================================================================
     // 4. ENTITY PROPERTY PREDICATE QUERIES (ZERO LootContext ALLOCATION!)
     // =========================================================================
@@ -833,6 +1035,46 @@ public final class PredicateRuntimeBridge {
         return true;
     }
 
+    // === STAGE 3C: BUCKET-A ENTITY PREDICATE QUERIES ===
+
+    public static boolean predEntityTeam(Entity exec, String expectedTeam) {
+        if (exec == null || expectedTeam == null) return false;
+        Team team = exec.getTeam();
+        return team != null && expectedTeam.equals(team.getName());
+    }
+
+    public static boolean predSteppingOnReady(Entity exec) {
+        return exec != null && exec.onGround();
+    }
+
+    public static double predEntityOnPosX(Entity exec) {
+        return exec == null ? 0.0 : exec.getOnPos().getX() + 0.5;
+    }
+
+    public static double predEntityOnPosY(Entity exec) {
+        return exec == null ? 0.0 : exec.getOnPos().getY() + 0.5;
+    }
+
+    public static double predEntityOnPosZ(Entity exec) {
+        return exec == null ? 0.0 : exec.getOnPos().getZ() + 0.5;
+    }
+
+    public static boolean predEntityPeriodicTick(Entity exec, int period) {
+        return exec != null && period > 0 && (exec.tickCount % period == 0);
+    }
+
+    public static boolean predEntityHasVehicle(Entity exec) {
+        return exec != null && exec.getVehicle() != null;
+    }
+
+    public static boolean predEntityHasPassenger(Entity exec) {
+        return exec != null && !exec.getPassengers().isEmpty();
+    }
+
+    public static boolean predEntityHasTarget(Entity exec) {
+        return exec instanceof Mob mob && mob.getTarget() != null;
+    }
+
     // =========================================================================
     // 5. ADR-8 ZERO-REPARSE DECODED RESIDUAL PREDICATE + NAMED/INLINE FALLBACKS
     // =========================================================================
@@ -850,7 +1092,7 @@ public final class PredicateRuntimeBridge {
         if (state != null && state.lootContext instanceof LootContext passthrough) {
             return cond.test(passthrough);
         }
-        return evalLootCondition(level, exec, x, y, z, cond, false);
+        return evalLootCondition(state, level, exec, x, y, z, cond, false);
     }
 
     public static boolean evalPredicateById(
@@ -896,7 +1138,7 @@ public final class PredicateRuntimeBridge {
             }
             return false;
         }
-        return evalLootCondition(level, exec, x, y, z, cond, trackVisited);
+        return evalLootCondition(state, level, exec, x, y, z, cond, trackVisited);
     }
 
     public static boolean evalPredicateInline(
@@ -937,7 +1179,7 @@ public final class PredicateRuntimeBridge {
         if (state != null && state.lootContext instanceof LootContext passthrough) {
             return cond.test(passthrough);
         }
-        return evalLootCondition(level, exec, x, y, z, cond, false);
+        return evalLootCondition(state, level, exec, x, y, z, cond, false);
     }
 
     static boolean isNonRecursiveLeaf(LootItemCondition cond) {
@@ -960,24 +1202,17 @@ public final class PredicateRuntimeBridge {
                 //? }
     }
 
-    private static boolean evalLootCondition(
+    static boolean evalLootCondition(
+            @Nullable JitExecState state,
             ServerLevel level, Entity exec, double x, double y, double z,
             LootItemCondition cond, boolean trackVisited
     ) {
-        if (level == null) return false;
-        LootParams params = new LootParams.Builder(level)
-                .withParameter(LootContextParams.ORIGIN, new Vec3(x, y, z))
-                .withOptionalParameter(LootContextParams.THIS_ENTITY, exec)
-                //? if >=26.4 {
-                .create(LootContextParamSets.COMMAND_PREDICATE);
-                //? } else {
-                //.create(LootContextParamSets.COMMAND);
-                //? }
-        LootContext ctx = new LootContext.Builder(params).create(Optional.empty());
-        if (trackVisited) {
-            ctx.pushVisitedElement(LootContext.createVisitedEntry(cond));
+        if (level == null || cond == null) return false;
+        if (state != null) {
+            return ReusableCommandLootContext.forState(state)
+                    .eval(level, exec, x, y, z, cond, trackVisited);
         }
-        return cond.test(ctx);
+        return ReusableCommandLootContext.evalFresh(level, exec, x, y, z, cond, trackVisited);
     }
 
     private static Optional<LootItemCondition> parseInlineCondition(ServerLevel level, String raw) {

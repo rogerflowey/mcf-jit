@@ -920,15 +920,48 @@ public final class BrigadierToIrLifter {
                     yield new ExecuteClauseResult(w, curSelfNonPlayer);
                 }
                 if (nodes.size() == nIdx + 2) {
-                    CoordExpr coord = liftCoordArg(st, nodes.get(nIdx + 1), ctx);
-                    if (coord == null) yield null;
-                    Expr[] xyz = coordToExprs(coord);
-                    // Vanilla ExecuteCommand: `positioned <pos>` resets anchor to FEET after evaluating <pos>
-                    // against the prior anchor (unlike `positioned as` / `positioned over`, which preserve anchor).
-                    FrameWrapper w = body -> wrapCtxWrites(
-                            List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z, StateLoc.CTX_ANCHOR),
-                            List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofInt(AnchorKind.FEET.flagBit())), body, line);
-                    yield new ExecuteClauseResult(w, curSelfNonPlayer);
+                    ParsedCommandNode<S> posNode = nodes.get(nIdx + 1);
+                    CoordExpr coord = liftCoordArg(st, posNode, ctx);
+                    if (coord != null) {
+                        Expr[] xyz = coordToExprs(coord);
+                        // Vanilla ExecuteCommand: `positioned <pos>` resets anchor to FEET after evaluating <pos>
+                        // against the prior anchor (unlike `positioned as` / `positioned over`, which preserve anchor).
+                        FrameWrapper w = body -> wrapCtxWrites(
+                                List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z, StateLoc.CTX_ANCHOR),
+                                List.of(xyz[0], xyz[1], xyz[2], Expr.Const.ofInt(AnchorKind.FEET.flagBit())), body, line);
+                        yield new ExecuteClauseResult(w, curSelfNonPlayer);
+                    }
+                    SpineHoleSpec posHole = dynamicHoleOf(st, posNode);
+                    if (posHole != null
+                            && posHole.kind() == SpineHoleSpec.HoleKind.PARSED_VALUE
+                            && posNode.getNode() instanceof ArgumentCommandNode<S, ?> posArg
+                            && ctx.unpacker().isCoordinatesArgumentType(posArg.getType())) {
+                        String holeName = canonicalHoleName(posHole.syntheticParamName(), ctx);
+                        recordParamType(ctx, posHole.syntheticParamName(), posHole.toMacroParamType());
+                        int vecLocal = localSeq.getAndIncrement();
+                        StateLoc.Local vecLoc = new StateLoc.Local(vecLocal, ValueType.OBJECT);
+                        Expr vecLoad = new Expr.Load(vecLoc, ValueType.OBJECT);
+                        Expr evalPos = new Expr.Query(OpRegistry.EVAL_PARSED_POS, List.of(
+                                new Expr.Load(StateLoc.CTX_YAW, ValueType.FLOAT),
+                                new Expr.Load(StateLoc.CTX_PITCH, ValueType.FLOAT),
+                                new Expr.Load(StateLoc.CTX_ANCHOR, ValueType.INT),
+                                new Expr.MacroArg(holeName, ValueType.OBJECT)));
+                        FrameWrapper w = body -> {
+                            IrOp computeVec = new IrOp.WriteState(vecLoc, evalPos, false, line);
+                            Region moved = wrapCtxWrites(
+                                    List.of(StateLoc.CTX_X, StateLoc.CTX_Y, StateLoc.CTX_Z, StateLoc.CTX_ANCHOR),
+                                    List.of(
+                                            new Expr.Query(OpRegistry.VEC3_X, List.of(vecLoad)),
+                                            new Expr.Query(OpRegistry.VEC3_Y, List.of(vecLoad)),
+                                            new Expr.Query(OpRegistry.VEC3_Z, List.of(vecLoad)),
+                                            Expr.Const.ofInt(AnchorKind.FEET.flagBit())
+                                    ), body, line);
+                            Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL, vecLoad, ValueType.BOOL);
+                            return Region.of(computeVec, new IrOp.If(notNull, moved, Region.EMPTY, false, line));
+                        };
+                        yield new ExecuteClauseResult(w, curSelfNonPlayer);
+                    }
+                    yield null;
                 }
                 yield null;
             }
@@ -962,13 +995,43 @@ public final class BrigadierToIrLifter {
                     yield null;
                 }
                 if (nodes.size() == nIdx + 2) {
-                    RotExpr rot = liftRotArg(st, nodes.get(nIdx + 1), ctx);
-                    if (rot == null) yield null;
-                    Expr[] yp = rotToExprs(rot);
-                    FrameWrapper w = body -> wrapCtxWrites(
-                            List.of(StateLoc.CTX_YAW, StateLoc.CTX_PITCH),
-                            List.of(yp[0], yp[1]), body, line);
-                    yield new ExecuteClauseResult(w, curSelfNonPlayer);
+                    ParsedCommandNode<S> rotNode = nodes.get(nIdx + 1);
+                    RotExpr rot = liftRotArg(st, rotNode, ctx);
+                    if (rot != null) {
+                        Expr[] yp = rotToExprs(rot);
+                        FrameWrapper w = body -> wrapCtxWrites(
+                                List.of(StateLoc.CTX_YAW, StateLoc.CTX_PITCH),
+                                List.of(yp[0], yp[1]), body, line);
+                        yield new ExecuteClauseResult(w, curSelfNonPlayer);
+                    }
+                    SpineHoleSpec rotHole = dynamicHoleOf(st, rotNode);
+                    if (rotHole != null
+                            && rotHole.kind() == SpineHoleSpec.HoleKind.PARSED_VALUE
+                            && rotNode.getNode() instanceof ArgumentCommandNode<S, ?> rotArg
+                            && ctx.unpacker().isRotationArgumentType(rotArg.getType())) {
+                        String holeName = canonicalHoleName(rotHole.syntheticParamName(), ctx);
+                        recordParamType(ctx, rotHole.syntheticParamName(), rotHole.toMacroParamType());
+                        int rotLocal = localSeq.getAndIncrement();
+                        StateLoc.Local rotLoc = new StateLoc.Local(rotLocal, ValueType.OBJECT);
+                        Expr rotLoad = new Expr.Load(rotLoc, ValueType.OBJECT);
+                        Expr evalRot = new Expr.Query(OpRegistry.EVAL_PARSED_ROT, List.of(
+                                new Expr.Load(StateLoc.CTX_YAW, ValueType.FLOAT),
+                                new Expr.Load(StateLoc.CTX_PITCH, ValueType.FLOAT),
+                                new Expr.MacroArg(holeName, ValueType.OBJECT)));
+                        FrameWrapper w = body -> {
+                            IrOp computeRot = new IrOp.WriteState(rotLoc, evalRot, false, line);
+                            Region rotated = wrapCtxWrites(
+                                    List.of(StateLoc.CTX_YAW, StateLoc.CTX_PITCH),
+                                    List.of(
+                                            new Expr.Query(OpRegistry.ROT_YAW, List.of(rotLoad)),
+                                            new Expr.Query(OpRegistry.ROT_PITCH, List.of(rotLoad))
+                                    ), body, line);
+                            Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL, rotLoad, ValueType.BOOL);
+                            return Region.of(computeRot, new IrOp.If(notNull, rotated, Region.EMPTY, false, line));
+                        };
+                        yield new ExecuteClauseResult(w, curSelfNonPlayer);
+                    }
+                    yield null;
                 }
                 yield null;
             }

@@ -387,6 +387,13 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
     }
 
     @Override
+    public boolean isCoordinatesArgumentType(ArgumentType<?> type) {
+        if (type == null) return false;
+        Object unwrapped = unwrapArgumentType(type);
+        return unwrapped instanceof Vec3Argument || unwrapped instanceof BlockPosArgument;
+    }
+
+    @Override
     public boolean isRotationArgumentType(ArgumentType<?> type) {
         return type != null && unwrapArgumentType(type) instanceof RotationArgument;
     }

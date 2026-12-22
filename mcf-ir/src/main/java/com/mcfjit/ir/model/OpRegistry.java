@@ -1453,6 +1453,192 @@ public final class OpRegistry {
                     EntityEffect.readFields(-1L, -1L, false), false, false, false, false))
             .build());
 
+    // === STAGE 3C: BUCKET-A LIGHTWEIGHT NATIVE PREDICATE OPS ===
+
+    /** Location fluid-set check (fluid IDs / {@code #tags} + optional exact fluid state props) on explicit level. */
+    public static final OpDesc PRED_FLUID_MATCHES = register(OpDesc.builder("pred.fluid_matches", "predFluidMatches")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.LEVEL, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.DOUBLE, ArgKind.CONST_OBJ)
+            .needsState(true).needsLevel(false).countsQuota(false).queryCost(15)
+            .effect(new EffectSummary(0, 0, ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE,
+                    true, false, false, false))
+            .build());
+
+    /** Entity scoreboard team name equality check ({@code entity.getTeam() != null && team.getName().equals(expected)}). */
+    public static final OpDesc PRED_ENTITY_TEAM = register(OpDesc.builder("pred.entity_team", "predEntityTeam")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.STRING)
+            .needsExecutor(true).countsQuota(false).queryCost(2)
+            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L, EntityFieldId.TEAM.bitMask(), false), false, false, false, false))
+            .build());
+
+    /**
+     * Exact version-parity {@code stepping_on} precondition ({@code entity.onGround()} on MC {@code >=1.21.5},
+     * unconditional {@code true} on MC {@code 1.21.1/1.21.4} matching Vanilla {@code EntityPredicate.matches}).
+     */
+    public static final OpDesc PRED_STEPPING_ON_READY = register(OpDesc.builder("pred.stepping_on_ready", "predSteppingOnReady")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .needsExecutor(true).countsQuota(false).queryCost(1)
+            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L, EntityFieldId.ON_GROUND.bitMask(), false), false, false, false, false))
+            .build());
+
+    /** {@code Vec3.atCenterOf(entity.getOnPos()).x()} for {@code entity_properties.stepping_on}. */
+    public static final OpDesc PRED_ENTITY_ON_POS_X = register(OpDesc.builder("pred.entity_on_pos_x", "predEntityOnPosX")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.DOUBLE)
+            .needsExecutor(true).countsQuota(false).queryCost(2)
+            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L, EntityFieldId.ALL_POS_MASK | EntityFieldId.ON_GROUND.bitMask(), false),
+                    true, false, false, false))
+            .build());
+
+    /** {@code Vec3.atCenterOf(entity.getOnPos()).y()} for {@code entity_properties.stepping_on}. */
+    public static final OpDesc PRED_ENTITY_ON_POS_Y = register(OpDesc.builder("pred.entity_on_pos_y", "predEntityOnPosY")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.DOUBLE)
+            .needsExecutor(true).countsQuota(false).queryCost(2)
+            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L, EntityFieldId.ALL_POS_MASK | EntityFieldId.ON_GROUND.bitMask(), false),
+                    true, false, false, false))
+            .build());
+
+    /** {@code Vec3.atCenterOf(entity.getOnPos()).z()} for {@code entity_properties.stepping_on}. */
+    public static final OpDesc PRED_ENTITY_ON_POS_Z = register(OpDesc.builder("pred.entity_on_pos_z", "predEntityOnPosZ")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.DOUBLE)
+            .needsExecutor(true).countsQuota(false).queryCost(2)
+            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L, EntityFieldId.ALL_POS_MASK | EntityFieldId.ON_GROUND.bitMask(), false),
+                    true, false, false, false))
+            .build());
+
+    /** {@code entity.tickCount % period == 0} for {@code entity_properties.periodic_tick}. */
+    public static final OpDesc PRED_ENTITY_PERIODIC_TICK = register(OpDesc.builder("pred.entity_periodic_tick", "predEntityPeriodicTick")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .argKinds(ArgKind.INT)
+            .needsExecutor(true).countsQuota(false).queryCost(1)
+            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L, -1L, false), false, false, false, false, true, false, false))
+            .build());
+
+    /** {@code entity.getVehicle() != null} fast path for empty {@code entity_properties.vehicle: {}}. */
+    public static final OpDesc PRED_ENTITY_HAS_VEHICLE = register(OpDesc.builder("pred.entity_has_vehicle", "predEntityHasVehicle")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .needsExecutor(true).countsQuota(false).queryCost(1)
+            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L, EntityFieldId.PASSENGERS.bitMask(), false), false, false, false, false))
+            .build());
+
+    /** {@code !entity.getPassengers().isEmpty()} fast path for empty {@code entity_properties.passenger: {}}. */
+    public static final OpDesc PRED_ENTITY_HAS_PASSENGER = register(OpDesc.builder("pred.entity_has_passenger", "predEntityHasPassenger")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .needsExecutor(true).countsQuota(false).queryCost(1)
+            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L, EntityFieldId.PASSENGERS.bitMask(), false), false, false, false, false))
+            .build());
+
+    /** {@code entity instanceof Mob m && m.getTarget() != null} fast path for empty {@code entity_properties.targeted_entity: {}}. */
+    public static final OpDesc PRED_ENTITY_HAS_TARGET = register(OpDesc.builder("pred.entity_has_target", "predEntityHasTarget")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.BOOL)
+            .needsExecutor(true).countsQuota(false).queryCost(2)
+            .effect(new EffectSummary(StateLoc.CTX_EXECUTOR_MASK, 0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L, -1L, false), false, false, false, false))
+            .build());
+
+    // === STAGE 3C: DYNAMIC EXECUTE POSITIONED $(pos) / ROTATED $(rot) PARSED_VALUE BRIDGE ===
+
+    /**
+     * Evaluates a dynamic Packrat {@code PARSED_VALUE} {@code Coordinates} object against the current
+     * 5D context via {@code MutableCssView} (zero {@code CommandSourceStack} allocation!), returning
+     * a {@code Vec3} (or {@code null} on invalid input).
+     * {@code args = [yaw (FLOAT), pitch (FLOAT), anchor (INT), coordsObj (OBJECT)] -> OBJECT}.
+     */
+    public static final OpDesc EVAL_PARSED_POS = register(OpDesc.builder("ctx.eval_parsed_pos", "evalParsedPos")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.OBJECT)
+            .argKinds(ArgKind.FLOAT, ArgKind.FLOAT, ArgKind.INT, ArgKind.OBJECT)
+            .needsState(true).needsLevel(true).needsExecutor(true).needsPos(true).countsQuota(false).queryCost(6)
+            .effect(new EffectSummary(
+                    StateLoc.CTX_POS_MASK | StateLoc.CTX_ROT_MASK | StateLoc.CTX_ANCHOR_MASK
+                            | StateLoc.CTX_EXECUTOR_MASK | StateLoc.CTX_DIM_MASK,
+                    0, ScoreEffect.NONE, StorageEffect.NONE,
+                    EntityEffect.readFields(-1L,
+                            EntityFieldId.ATTRIBUTES.bitMask()
+                                    | EntityFieldId.PASSENGERS.bitMask()
+                                    | EntityFieldId.ACTIVE_EFFECTS.bitMask(),
+                            false),
+                    false, false, false, false))
+            .build());
+
+    /** Pure X-coordinate extractor for {@link #EVAL_PARSED_POS} result. */
+    public static final OpDesc VEC3_X = register(OpDesc.builder("ctx.vec3_x", "vec3X")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.DOUBLE)
+            .argKinds(ArgKind.OBJECT)
+            .countsQuota(false).queryCost(1)
+            .pure()
+            .build());
+
+    /** Pure Y-coordinate extractor for {@link #EVAL_PARSED_POS} result. */
+    public static final OpDesc VEC3_Y = register(OpDesc.builder("ctx.vec3_y", "vec3Y")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.DOUBLE)
+            .argKinds(ArgKind.OBJECT)
+            .countsQuota(false).queryCost(1)
+            .pure()
+            .build());
+
+    /** Pure Z-coordinate extractor for {@link #EVAL_PARSED_POS} result. */
+    public static final OpDesc VEC3_Z = register(OpDesc.builder("ctx.vec3_z", "vec3Z")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.DOUBLE)
+            .argKinds(ArgKind.OBJECT)
+            .countsQuota(false).queryCost(1)
+            .pure()
+            .build());
+
+    /**
+     * Evaluates a dynamic Packrat {@code PARSED_VALUE} rotation {@code Coordinates} object against the
+     * current rotation via {@code MutableCssView} (zero {@code CommandSourceStack} allocation!),
+     * returning a {@code Vec2} ({@code x=pitch, y=yaw}) or {@code null} on invalid input.
+     * {@code args = [yaw (FLOAT), pitch (FLOAT), rotCoordsObj (OBJECT)] -> OBJECT}.
+     */
+    public static final OpDesc EVAL_PARSED_ROT = register(OpDesc.builder("ctx.eval_parsed_rot", "evalParsedRot")
+            .category(OpCategory.QUERY)
+            .returnType(ValueType.OBJECT)
+            .argKinds(ArgKind.FLOAT, ArgKind.FLOAT, ArgKind.OBJECT)
+            .needsState(true).needsLevel(true).countsQuota(false).queryCost(4)
+            .effect(new EffectSummary(StateLoc.CTX_ROT_MASK | StateLoc.CTX_DIM_MASK, 0,
+                    ScoreEffect.NONE, StorageEffect.NONE, EntityEffect.NONE, false, false, false, false))
+            .build());
+
+    /** Pure yaw extractor ({@code Vec2.y}) for {@link #EVAL_PARSED_ROT} result. */
+    public static final OpDesc ROT_YAW = register(OpDesc.builder("ctx.rot_yaw", "rotYaw")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.FLOAT)
+            .argKinds(ArgKind.OBJECT)
+            .countsQuota(false).queryCost(1)
+            .pure()
+            .build());
+
+    /** Pure pitch extractor ({@code Vec2.x}) for {@link #EVAL_PARSED_ROT} result. */
+    public static final OpDesc ROT_PITCH = register(OpDesc.builder("ctx.rot_pitch", "rotPitch")
+            .category(OpCategory.PURE_FUNC)
+            .returnType(ValueType.FLOAT)
+            .argKinds(ArgKind.OBJECT)
+            .countsQuota(false).queryCost(1)
+            .pure()
+            .build());
+
     /** Returns {@code true} iff {@code expr} contains any {@link OpCategory#IMPURE_RNG} query. */
     public static boolean containsImpureRng(Expr expr) {
         if (expr == null) return false;
