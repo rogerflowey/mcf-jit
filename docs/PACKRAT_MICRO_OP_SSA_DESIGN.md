@@ -256,8 +256,13 @@ All phases (Phases 0–5), 3-way deep audit consolidation/hardening (`645c19c`),
 | `more_mobs` | 3.78 | 2.28 / 2.18 | 2.14 | 2.12 | **2.21 / 2.06** (1.8× vs Van) | **-5.5%** | 100% / 0 |
 | `animated_doors` | 2.66 | 2.57 / 0.57 | 3.05 | 3.53 | **2.62 / 0.52** (5.1× vs Van) | **-8.8%** | 100% / 0 |
 
-### Stage 1b / Post-Merge Follow-ups (Tracked)
-1. **Async off-thread Tier-4 HiddenClass compilation** + Phase-1 cross-line hole dedup (eliminates `stellarity_aj` / `shingeki_titans` warmup spike).
-2. **Preserve real `fnId` / `TailRecToLoopPass` on recursive Tier-4 macros** (recovers the +0.34 mspt tail-recursion gap on `bookshelf_suite` `bs.raycast:recurse/1/next`).
-3. **SNBT pure structural splitter + `SnbtHostOps<Tag>` leaf freezing** (delegates all static SNBT leaves to Mojang's `TagParser`/`SnbtGrammar` once at compile time for zero future MC dialect drift).
-4. **`OpDesc.Builder` `QUERY` fail-closed default effect** & retiring legacy `3e80dbf` `macroArgs[]` remnants.
+### Stage 1b Follow-ups (ALL COMPLETED on `main`)
+1. **`f92fe45` — Async off-thread Tier-4 HiddenClass compilation + Phase-1 cross-line hole dedup + real-pack perf parity**:
+   - Dedicated bounded daemon compiler (`"mcf-jit-tier4-compiler"`) with monotonic `tier4Generation` discard on `/reload` & `close()`;
+   - Cross-line Phase-1 hole dedup in `FusedMacroGuardCompiler` (verified via ASM);
+   - Slice-aware `McArgUnpacker` (`shingeki_titans` `macroFast` `230k → 36.7k`, `jitEntries` `10.5k → 4.4k`), 16³ section-cached `BlockRuntimeOps.matchesBlockPredicate`, zero `$boxMacroArgs` on static-path `Callee.ParamMacro`, zero `ThreadLocal.get()` when `!needsGuardState`, `LongAdder` hot counters.
+2. **`e914730` — SNBT pure structural splitter + `SnbtHostOps` compile-time leaf freezing**:
+   - Zero-MC `SnbtHostOps` SPI in `:mcf-brigadier-frontend`, live Mojang `TagParser` `McSnbtHostOps` in `:fabric` & `mc26/:fabric`, 55+ cases bit-exact on `1.21.1`/`1.21.11`/`26.4.1`, 49/50 incremental reuse & 0 steady-state host calls.
+3. **`04baf2a` — `OpDesc.Builder` `QUERY` fail-closed default effect + dead `3e80dbf` legacy cleanup**:
+   - `OpDesc.Builder` defaults unset effects to fail-closed `EffectSummary.OPAQUE_BARRIER`, audited & tightened 6 `OpRegistry` queries, retired net `-284` lines of dead legacy remnants.
+4. **Stage 3 (`9287670`..`9805513`)**: See `docs/STAGE3_OBJECT_INFRA_DESIGN.md` (1,994/1,994 7-version tests PASS, 9/9 real packs 100% Bit-Exact, 0 errors, `1.006x` steady-state geomean vs `v0.4.0-alpha.5` & **8.43×** vs Vanilla).
