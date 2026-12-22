@@ -199,9 +199,8 @@ final class ReusableCommandLootContext implements JitExecState.ResettableCallbac
             this.map.thisEntity = exec;
 
             MinecraftServer srv = level.getServer();
-            Object resolver = (srv != null && srv.reloadableRegistries() != null)
-                    ? srv.reloadableRegistries().lookup()
-                    : null;
+            // Cache key on ReloadableServerRegistries.Holder itself (immutable per /reload across all MC versions).
+            Object resolver = srv != null ? srv.reloadableRegistries() : null;
 
             LootContext ctx = this.cachedCtx;
             if (ctx == null || this.cachedLevel != level || this.cachedResolver != resolver) {
