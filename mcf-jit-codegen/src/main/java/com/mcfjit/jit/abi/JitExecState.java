@@ -206,6 +206,14 @@ public final class JitExecState {
         if (this.mutableCssView instanceof NameInvalidatableCss nic) {
             nic.invalidateCachedNames();
         }
+        Object[] pool = this.mutableCssPool;
+        if (pool != null) {
+            for (int i = 0; i < pool.length; i++) {
+                if (pool[i] instanceof NameInvalidatableCss nic) {
+                    nic.invalidateCachedNames();
+                }
+            }
+        }
     }
 
     private void scrubMutableCssViews() {
@@ -268,12 +276,57 @@ public final class JitExecState {
         clearShadowSpillRefs();
     }
 
+    /**
+     * Unwinds any Shadow Spill frames leaked past {@code savedSpillDepth} during abnormal callee exit.
+     */
+    public void unwindLeakedSpillFrames(int savedSpillDepth) {
+        if (this.spillDepth <= savedSpillDepth) {
+            return;
+        }
+        SpillDrainHook hook = this.spillDrainHook;
+        if (hook != null) {
+            try {
+                hook.drainPendingSpillsForState(this);
+            } finally {
+                if (this.spillDepth > savedSpillDepth) {
+                    clearLeakedSpillFrames(savedSpillDepth);
+                }
+            }
+        } else {
+            clearLeakedSpillFrames(savedSpillDepth);
+        }
+    }
+
+    private void clearLeakedSpillFrames(int savedSpillDepth) {
+        int cur = Math.min(this.spillDepth, MAX_SHADOW_SPILL_DEPTH);
+        int target = Math.max(0, savedSpillDepth);
+        for (int d = cur - 1; d >= target; d--) {
+            if (this.spillHasNonDummy[d]) {
+                this.nonDummyActiveCount = Math.max(0, this.nonDummyActiveCount - 1);
+            }
+            this.spillSlotsMeta[d] = null;
+            this.spillDirtyMasks[d] = 0L;
+            this.spillPresentMasks[d] = 0L;
+            this.spillBases[d] = 0;
+            this.spillCounts[d] = 0;
+            this.spillPrevSentinels[d] = null;
+            this.spillLevels[d] = null;
+            this.spillHasNonDummy[d] = false;
+        }
+        this.spillDepth = target;
+        this.spillLevel = (target > 0) ? this.spillLevels[target - 1] : null;
+        this.callbackSeq++;
+    }
+
     private void clearShadowSpillRefs() {
         this.callbackSeq = 0;
         this.spillDepth = 0;
         this.nonDummyActiveCount = 0;
         this.spillLevel = null;
         this.spillDrainHook = null;
+        if (this.spillVals.length > DEFAULT_SPILL_VALS_CAP * 4) {
+            this.spillVals = new int[DEFAULT_SPILL_VALS_CAP];
+        }
         Object[] metas = this.spillSlotsMeta;
         Object[] prevs = this.spillPrevSentinels;
         Object[] lvls = this.spillLevels;

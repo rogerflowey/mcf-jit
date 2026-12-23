@@ -624,6 +624,10 @@ public final class Tier4FusedMacroFunction<S> {
             scopes.remove(eldestKey);
             if (evictedScope != null) {
                 evictedScope.evicted = true;
+                int released = evictedScope.shapes.length;
+                for (int i = 0; i < released; i++) {
+                    engine.releaseGlobalCompiledSpineSlot();
+                }
             }
             ScopeState<S> curFast = this.fastScope;
             if (curFast != null && curFast.cacheKey.equals(eldestKey)) {
@@ -1067,5 +1071,27 @@ public final class Tier4FusedMacroFunction<S> {
             }
             return set;
         }
+    }
+
+    public void clear() {
+        synchronized (writeLock) {
+            for (ScopeState<S> s : scopes.values()) {
+                s.evicted = true;
+                int released = s.shapes.length;
+                for (int i = 0; i < released; i++) {
+                    engine.releaseGlobalCompiledSpineSlot();
+                }
+            }
+            scopes.clear();
+            lruOrder.clear();
+            fastScope = null;
+        }
+        for (DynamicLineSlot<S> slot : dynamicSlots) {
+            if (slot != null && slot.packratLine != null) {
+                slot.packratLine.clear();
+            }
+        }
+        tier4Hits.reset();
+        tier4Deopts.reset();
     }
 }

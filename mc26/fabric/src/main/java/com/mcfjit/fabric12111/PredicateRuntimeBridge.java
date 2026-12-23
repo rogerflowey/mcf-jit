@@ -249,11 +249,12 @@ public final class PredicateRuntimeBridge {
             return false;
         }
         if (entry.state() == NamedPredState.COMPILED && entry.exactHandle() != null) {
+            MinecraftServer srv = entityLevel.getServer();
+            boolean onServerThread = srv != null && srv.isSameThread();
             SelectorPredThreadSlot tlSlot = TL_PRED_STATE.get();
             JitExecState st = tlSlot.state;
-            MinecraftServer srv = entityLevel.getServer();
             int tick = srv != null ? srv.getTickCount() : Integer.MIN_VALUE;
-            if (srv == null || tlSlot.depth > 0 || tlSlot.lastTick != tick
+            if (!onServerThread || tlSlot.depth > 0 || tlSlot.lastTick != tick
                     || tlSlot.lastReloadEpoch != epoch
                     || st.cachedChunkLevel != entityLevel) {
                 st.invalidateBlockCache();
@@ -275,10 +276,11 @@ public final class PredicateRuntimeBridge {
                 tlSlot.depth--;
                 if (tlSlot.depth <= 0) {
                     tlSlot.depth = 0;
-                    if (srv != null) {
+                    if (onServerThread) {
                         st.scrubPredicateKeepingBlockCache();
                     } else {
-                        st.scrub();
+                        st.releaseAll();
+                        TL_PRED_STATE.remove();
                     }
                 } else {
                     st.invalidateBlockCache();

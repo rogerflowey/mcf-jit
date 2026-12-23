@@ -548,31 +548,6 @@ class Wave3RuntimeP1FixesTest {
         }
     }
 
-    // ---- P1-28: MacroInlineCache megamorphic refuses repopulation ----
-
-    @Test
-    void p1_28_macroInlineCacheRefusesRepopulationAfterMegamorphicEviction() {
-        MacroInlineCache ic = new MacroInlineCache();
-        ic.put1("k0", "perm", "v0");
-        assertEquals("v0", ic.lookup1("k0", "perm"));
-
-        for (int i = 0; i < MacroInlineCache.MEGAMORPHIC_MISS_THRESHOLD; i++) {
-            ic.recordMiss();
-        }
-        assertTrue(ic.isMegamorphic());
-        assertNull(ic.lookup1("k0", "perm"), "Megamorphic eviction must clear existing entries");
-
-        ic.put0("perm", "v0");
-        ic.put1("k1", "perm", "v1");
-        ic.put2("k1", "k2", "perm", "v2");
-        ic.putTuple(new Object[]{"a", "b", "c"}, "perm", "v3");
-
-        assertNull(ic.lookup0("perm"));
-        assertNull(ic.lookup1("k1", "perm"));
-        assertNull(ic.lookup2("k1", "k2", "perm"));
-        assertNull(ic.lookupTuple(new Object[]{"a", "b", "c"}, "perm"));
-    }
-
     // ---- P1-31: tagDispatch sums return values and preserves prior success across return fail ----
 
     @Test

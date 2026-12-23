@@ -26,7 +26,6 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.invoke.MutableCallSite;
 import java.lang.invoke.SwitchPoint;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +34,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -349,8 +349,52 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
 
     /** Installs or clears the optional whole-function JIT-to-JIT macro call interceptor. */
     public void setMacroCallInterceptor(MacroCallInterceptor<L, E> interceptor) {
-        this.macroCallInterceptor = interceptor;
-        clearMacroInterceptorHandles();
+        synchronized (installLock) {
+            this.macroCallInterceptor = interceptor;
+            if (closed) return;
+            CompilationGeneration<L, E> gen = this.activeGeneration;
+            SwitchPoint sp = gen.switchPoint();
+            List<MutableCallSite> toSync = null;
+            for (FunctionSlot slot : macroSlots.values()) {
+                slot.macroInterceptorState = null;
+                CompiledSlotState cs = slot.compiledState;
+                Tier tier = slot.tier.get();
+                if (cs != null
+                        && cs.generationId() == gen.generationId()
+                        && (tier == Tier.TIER_1_COMPILED || tier == Tier.TIER_2_SPECIALIZED)
+                        && !sp.hasBeenInvalidated()) {
+                    MethodHandle target = buildMacroCallSiteTarget(slot, gen, cs.loadedClass(), cs.macroParams());
+                    MethodHandle fallback = boundMacroTrampoline(slot);
+                    slot.callSite.setTarget(sp.guardWithTest(target, fallback));
+                    if (toSync == null) toSync = new ArrayList<>();
+                    toSync.add(slot.callSite);
+                }
+            }
+            if (toSync != null) {
+                MutableCallSite.syncAll(toSync.toArray(new MutableCallSite[0]));
+            }
+        }
+    }
+
+    private MethodHandle buildMacroCallSiteTarget(
+            FunctionSlot slot,
+            CompilationGeneration<L, E> gen,
+            HiddenClassLoader.LoadedClass loaded,
+            List<MacroParamSchema> paramsSnapshot
+    ) {
+        MethodHandle fallback = boundMacroTrampoline(slot);
+        MethodHandle guardedEntry = MethodHandles.catchException(
+                loaded.entryHandle(), Throwable.class,
+                MethodHandles.insertArguments(MH_ON_CALLEE_EX, 0, this, slot, gen.generationId()));
+        MethodHandle tier1Target = MethodHandles.guardWithTest(
+                MethodHandles.insertArguments(adaptedCheckMacroArgsBase, 0, gen.provider(), paramsSnapshot),
+                guardedEntry, fallback);
+        if (this.macroCallInterceptor != null) {
+            return MethodHandles.insertArguments(
+                            MH_MACRO_INTERCEPTED, 0, this, slot, gen, tier1Target.asType(ERASED_MACRO_MT))
+                    .asType(abi.macroMethodType());
+        }
+        return tier1Target;
     }
 
     /** Clears cached opaque macro interceptor handles on all macro slots (e.g. after scoreboard cache clear). */
@@ -381,8 +425,9 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
     private final Map<ResourceId, FunctionSlot> macroSlots = new ConcurrentHashMap<>();
     private final Map<ResourceId, MutableCallSite> tagCallSites = new ConcurrentHashMap<>();
 
-    // Instance-scoped bounded per-thread JitExecState pool (always scrubbed on release!)
-    private final ThreadLocal<ArrayDeque<JitExecState>> statePool = ThreadLocal.withInitial(ArrayDeque::new);
+    // Instance-scoped bounded lock-free JitExecState pool (drained via releaseAll() on reload/close, ZERO ThreadLocal leaks!)
+    private final ConcurrentLinkedDeque<JitExecState> statePool = new ConcurrentLinkedDeque<>();
+    private final AtomicInteger statePoolSize = new AtomicInteger(0);
 
     // Instance-scoped telemetry
     private final AtomicInteger reloadCount = new AtomicInteger(0);
@@ -592,26 +637,41 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
         return slot;
     }
 
-    // ---- Pooled JitExecState Lifecycle (ADR-7: Mandatory scrub() on Release) ----
+    // ---- Pooled JitExecState Lifecycle (ADR-7: Mandatory scrub() on Release, Zero ThreadLocal Leaks) ----
 
     public JitExecState borrowState() {
-        ArrayDeque<JitExecState> pool = statePool.get();
-        JitExecState st = pool.pollFirst();
-        return st != null ? st : new JitExecState();
+        JitExecState st = statePool.pollFirst();
+        if (st != null) {
+            statePoolSize.decrementAndGet();
+            return st;
+        }
+        return new JitExecState();
     }
 
     public void releaseState(JitExecState state) {
         if (state == null) return;
-        if (closed || config.statePoolMaxSize() <= 0) {
+        int max = config.statePoolMaxSize();
+        if (closed || max <= 0) {
             state.releaseAll();
             return;
         }
-        ArrayDeque<JitExecState> pool = statePool.get();
-        if (pool.size() < config.statePoolMaxSize()) {
+        if (statePoolSize.incrementAndGet() <= max) {
             state.scrub();
-            pool.addFirst(state);
+            statePool.addFirst(state);
+            if (closed) {
+                drainStatePool();
+            }
         } else {
+            statePoolSize.decrementAndGet();
             state.releaseAll();
+        }
+    }
+
+    private void drainStatePool() {
+        JitExecState st;
+        while ((st = statePool.pollFirst()) != null) {
+            statePoolSize.decrementAndGet();
+            st.releaseAll();
         }
     }
 
@@ -977,7 +1037,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             return ExecOutcome.MID_EXEC_FAILED;
         } finally {
             state.callDepth = savedDepth;
-            unwindLeakedSpillFrames(state, savedSpillDepth);
+            state.unwindLeakedSpillFrames(savedSpillDepth);
         }
     }
 
@@ -1056,6 +1116,9 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             return ExecOutcome.PRE_EXEC_FALLBACK;
         }
         for (int attempt = 0; attempt < 4; attempt++) {
+            if (!enabled || closed) {
+                return ExecOutcome.PRE_EXEC_FALLBACK;
+            }
             CompilationGeneration<L, E> gen = this.activeGeneration;
             if (expectedGenerationId >= 0L && gen.generationId() != expectedGenerationId) {
                 return ExecOutcome.PRE_EXEC_FALLBACK;
@@ -1154,7 +1217,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 return ExecOutcome.MID_EXEC_FAILED;
             } finally {
                 state.callDepth = savedDepth;
-                unwindLeakedSpillFrames(state, savedSpillDepth);
+                state.unwindLeakedSpillFrames(savedSpillDepth);
             }
         }
         return ExecOutcome.PRE_EXEC_FALLBACK;
@@ -1711,26 +1774,18 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 MethodHandle fallback = artifact.isMacro()
                         ? boundMacroTrampoline(slot)
                         : boundPlainTrampoline(slot.id);
-                MethodHandle guardedEntry = MethodHandles.catchException(
-                        loaded.entryHandle(), Throwable.class,
-                        MethodHandles.insertArguments(MH_ON_CALLEE_EX, 0, this, slot, gen.generationId()));
                 MethodHandle targetHandle;
                 if (artifact.isMacro()) {
-                    MethodHandle tier1Target = MethodHandles.guardWithTest(
-                            MethodHandles.insertArguments(adaptedCheckMacroArgsBase, 0, gen.provider(), paramsSnapshot),
-                            guardedEntry, fallback);
-                    if (this.macroCallInterceptor != null) {
-                        targetHandle = MethodHandles.insertArguments(
-                                        MH_MACRO_INTERCEPTED, 0, this, slot, gen, tier1Target.asType(ERASED_MACRO_MT))
-                                .asType(abi.macroMethodType());
-                    } else {
-                        targetHandle = tier1Target;
-                    }
+                    targetHandle = buildMacroCallSiteTarget(slot, gen, loaded, paramsSnapshot);
                 } else {
-                    targetHandle = guardedEntry;
+                    targetHandle = MethodHandles.catchException(
+                            loaded.entryHandle(), Throwable.class,
+                            MethodHandles.insertArguments(MH_ON_CALLEE_EX, 0, this, slot, gen.generationId()));
                 }
                 MethodHandle guarded = gen.switchPoint().guardWithTest(targetHandle, fallback);
 
+                boolean wasAlreadyCompiled = existingValid
+                        && (cur == Tier.TIER_1_COMPILED || cur == Tier.TIER_2_SPECIALIZED);
                 slot.compiledState = newState;
                 slot.tier.set(targetTier);
                 slot.callSite.setTarget(guarded);
@@ -1738,7 +1793,9 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 installLock.notifyAll();
 
                 long elapsed = System.nanoTime() - t0;
-                compiledCount.incrementAndGet();
+                if (!wasAlreadyCompiled) {
+                    compiledCount.incrementAndGet();
+                }
                 totalCompileNanos.addAndGet(elapsed);
                 if (isAsync) asyncCompilesCompleted.incrementAndGet();
                 listener.onCompileSucceeded(slot.id, gen.generationId(), isAsync, elapsed,
@@ -1803,11 +1860,17 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             if (closed || activeGeneration.generationId() != expectedGenId) {
                 return;
             }
+            Tier prevTier = slot.tier.get();
+            boolean wasCompiled = slot.compiledState != null
+                    && (prevTier == Tier.TIER_1_COMPILED || prevTier == Tier.TIER_2_SPECIALIZED);
             slot.activeCompileToken = compileTokenSeq.incrementAndGet();
             slot.failedGeneration = expectedGenId;
             slot.tier.set(Tier.FAILED_FALLBACK);
             slot.compiledState = null;
             slot.macroInterceptorState = null;
+            if (wasCompiled) {
+                compiledCount.updateAndGet(c -> Math.max(0, c - 1));
+            }
             MethodHandle tramp = slot.isMacro ? boundMacroTrampoline(slot) : boundPlainTrampoline(slot.id);
             SwitchPoint sp = activeGeneration.switchPoint();
             slot.callSite.setTarget(sp.guardWithTest(tramp, tramp));
@@ -1859,7 +1922,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             drainStaleQueuedTasks(newGenId, "reload");
             installLock.notifyAll();
         }
-        statePool.remove();
+        drainStatePool();
         listener.onReload(oldGenId, newGenId);
     }
 
@@ -1886,8 +1949,10 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 ? ("scoreboard_objective:" + objectiveName) : reason;
         List<MutableCallSite> toSync = null;
         int invalidated = 0;
+        long genId;
         synchronized (installLock) {
             if (closed) return 0;
+            genId = activeGeneration.generationId();
             long changeStamp = objectiveChangeSeq.incrementAndGet();
             objectiveChangeStamp.put(objectiveName, changeStamp);
             SwitchPoint sp = activeGeneration.switchPoint();
@@ -1932,6 +1997,9 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                 MutableCallSite.syncAll(toSync.toArray(new MutableCallSite[0]));
             }
             installLock.notifyAll();
+        }
+        if (invalidated > 0) {
+            listener.onAssumptionInvalidated(genId, genId, effectiveReason);
         }
         return invalidated;
     }
@@ -2210,7 +2278,7 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
                     (Tier0FallbackInvoker<L, E>) CLOSED_FALLBACK);
             installLock.notifyAll();
         }
-        statePool.remove();
+        drainStatePool();
     }
 
     // ---- Internal Inter-Function Trampolines & #Tag Dispatcher ----
@@ -2559,48 +2627,9 @@ public final class TieredCallSiteRuntime<L, E> implements CallSiteResolver, Auto
             throw new CalleeExecutionFailure(t);
         } finally {
             if (state != null) {
-                unwindLeakedSpillFrames(state, savedSpillDepth);
+                state.unwindLeakedSpillFrames(savedSpillDepth);
             }
         }
-    }
-
-    private static void unwindLeakedSpillFrames(JitExecState state, int savedSpillDepth) {
-        if (state.spillDepth <= savedSpillDepth) {
-            return;
-        }
-        JitExecState.SpillDrainHook hook = state.spillDrainHook;
-        if (hook != null) {
-            try {
-                hook.drainPendingSpillsForState(state);
-            } finally {
-                if (state.spillDepth > savedSpillDepth) {
-                    clearLeakedSpillFrames(state, savedSpillDepth);
-                }
-            }
-        } else {
-            clearLeakedSpillFrames(state, savedSpillDepth);
-        }
-    }
-
-    private static void clearLeakedSpillFrames(JitExecState state, int savedSpillDepth) {
-        int cur = Math.min(state.spillDepth, JitExecState.MAX_SHADOW_SPILL_DEPTH);
-        int target = Math.max(0, savedSpillDepth);
-        for (int d = cur - 1; d >= target; d--) {
-            if (state.spillHasNonDummy[d]) {
-                state.nonDummyActiveCount = Math.max(0, state.nonDummyActiveCount - 1);
-            }
-            state.spillSlotsMeta[d] = null;
-            state.spillDirtyMasks[d] = 0L;
-            state.spillPresentMasks[d] = 0L;
-            state.spillBases[d] = 0;
-            state.spillCounts[d] = 0;
-            state.spillPrevSentinels[d] = null;
-            state.spillLevels[d] = null;
-            state.spillHasNonDummy[d] = false;
-        }
-        state.spillDepth = target;
-        state.spillLevel = (target > 0) ? state.spillLevels[target - 1] : null;
-        state.callbackSeq++;
     }
 
     @SuppressWarnings("unchecked")

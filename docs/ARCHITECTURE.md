@@ -35,7 +35,6 @@ MCF-JIT & Datapack Turbo is designed around two strict engineering principles:
                                                   │ Static ABI Bridge (reflection-verified)
                          ┌────────────────────────▼──────────────────────────┐
                          │  MC-Version Fabric Adapters (0 @Overwrite Mixins) │
-                         │   • :fabric-1.20.1 (Java 17)                      │
                          │   • :fabric via Stonecutter (1.21.1 / .4 / .8 /.11│
                          │   • mc26/:fabric (26.1.2 / 26.3 / 26.4.1, JDK 25) │
                          │   • ServerJitManager, ScoreSlotCache,             │
@@ -44,7 +43,6 @@ MCF-JIT & Datapack Turbo is designed around two strict engineering principles:
                                                   │ Project dep + Fabric JiJ
                          ┌────────────────────────▼──────────────────────────┐
                          │  Standalone Zero-JIT Datapack Turbo (0 JIT deps)  │
-                         │   • :datapack-turbo-1.20.1 (Java 17)              │
                          │   • :datapack-turbo via Stonecutter (1.21.1–.11)  │
                          │   • mc26/:datapack-turbo (26.1.2 / 26.3 / 26.4.1) │
                          │   • Live tag/type/type=#tag EntityIndex           │
@@ -83,7 +81,7 @@ MCF-JIT & Datapack Turbo is designed around two strict engineering principles:
 
 | Minecraft Version | Java Runtime | Build Architecture | Selective Entity NBT Engine | Standalone Zero-JIT JAR | Full JIT + Turbo JAR (JiJ) |
 |---|:---:|---|---|---|---|
-| **`1.20.1`** | **Java 17+** | Dedicated Java 17 modules (`:datapack-turbo-1.20.1`, `:fabric-1.20.1`) | `FilteringCompoundTag` | `datapack-turbo-1.20.1-*.jar` | `mcf-jit-fabric-1.20.1-*.jar` |
+| **`1.20.1`** *(legacy branch)* | **Java 17+** | Maintained on [`legacy/mc-1.20.1`](https://github.com/rogerflowey/mcf-jit/tree/legacy/mc-1.20.1) | `FilteringCompoundTag` | `datapack-turbo-1.20.1-*.jar` | `mcf-jit-fabric-1.20.1-*.jar` |
 | **`1.21.1`** *(>=1.21 <=1.21.1)* | **Java 21+** | Stonecutter `0.7.11` shared tree (`:datapack-turbo`, `:fabric`) | `FilteringCompoundTag` | `datapack-turbo-1.21.1-*.jar` | `mcf-jit-fabric-1.21.1-*.jar` |
 | **`1.21.4`** | **Java 21+** | Stonecutter `0.7.11` shared tree (`:datapack-turbo`, `:fabric`) | `FilteringCompoundTag` | `datapack-turbo-1.21.4-*.jar` | `mcf-jit-fabric-1.21.4-*.jar` |
 | **`1.21.8`** | **Java 21+** | Stonecutter `0.7.11` shared tree (`:datapack-turbo`, `:fabric`) | `FilteringValueOutput` | `datapack-turbo-1.21.8-*.jar` | `mcf-jit-fabric-1.21.8-*.jar` |

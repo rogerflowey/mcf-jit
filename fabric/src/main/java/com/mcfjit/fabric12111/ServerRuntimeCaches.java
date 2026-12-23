@@ -7,6 +7,7 @@ import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroFunction;
 import com.mcfjit.frontend.packrat.fusion.Tier4FusedMacroLine;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mcfjit.ir.model.BlockMatcher;
+import com.mcfjit.ir.model.CommandCacheSlot;
 import com.mcfjit.ir.model.CompiledPath;
 import com.mcfjit.ir.model.NbtValue;
 import com.mcfjit.ir.model.ResourceId;
@@ -102,6 +103,7 @@ final class ServerRuntimeCaches {
     final BoundedReadCache<Object, Tier4FusedMacroLine<CommandSourceStack>> packratTier4Lines = new BoundedReadCache<>(512);
     final BoundedReadCache<ResourceId, Optional<Tier4FusedMacroFunction<CommandSourceStack>>> packratTier4Functions = new BoundedReadCache<>(256);
     final BoundedReadCache<VanillaCommandPayload, CommandDispatchRuntimeOps.LinkedVanillaAction> actionMetaCache = new BoundedReadCache<>(2048);
+    final BoundedReadCache<CommandCacheSlot, CommandDispatchRuntimeOps.CachedCommandEntry> cmdSlotCache = new BoundedReadCache<>(2048);
 
     // Cached function-compilation CommandSourceStack matching server.properties function-permission-level
     // Keyed by ServerFunctionManager + permissions so real MC (where getGameLoopSender() allocates fresh) still hits!
@@ -169,8 +171,9 @@ final class ServerRuntimeCaches {
     // Server-scoped ScoreSlotTable (single-server-thread fast-path + ThreadLocal fallback, ZERO static strong refs!)
     private final ThreadLocal<ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score>> tlScoreCache =
             ThreadLocal.withInitial(() -> new ScoreSlotTable<>(cacheEpoch));
+    private final Object fastScoreLock = new Object();
     private volatile Thread fastScoreThread;
-    private ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> fastScoreCache;
+    private volatile ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> fastScoreCache;
 
     ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> scoreCache() {
         Thread cur = Thread.currentThread();
@@ -180,8 +183,12 @@ final class ServerRuntimeCaches {
         }
         ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> c = tlScoreCache.get();
         if (fastScoreThread == null) {
-            fastScoreCache = c;
-            fastScoreThread = cur;
+            synchronized (fastScoreLock) {
+                if (fastScoreThread == null) {
+                    fastScoreCache = c;
+                    fastScoreThread = cur;
+                }
+            }
         }
         return c;
     }
@@ -268,9 +275,12 @@ final class ServerRuntimeCaches {
 
     void clearScoreCache() {
         cacheEpoch.incrementAndGet();
-        fastScoreThread = null;
-        ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> fast = fastScoreCache;
-        fastScoreCache = null;
+        ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> fast;
+        synchronized (fastScoreLock) {
+            fastScoreThread = null;
+            fast = fastScoreCache;
+            fastScoreCache = null;
+        }
         if (fast != null) {
             fast.clearAll();
         }
@@ -308,6 +318,7 @@ final class ServerRuntimeCaches {
             packratEngineDispatcher = null;
         }
         actionMetaCache.clear();
+        cmdSlotCache.clear();
         clearPredicateCaches();
     }
 

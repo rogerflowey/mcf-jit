@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Comprehensive verification of {@link TieredCallSiteRuntime} and {@link BoundedLruCache} (ADR-4 &amp; ADR-7):
+ * Comprehensive verification of {@link TieredCallSiteRuntime} (ADR-4 &amp; ADR-7):
  * <ul>
  *   <li>Lazy promotion with ZERO eager {@code /reload} parsing/compilation + Tier-2 hot-swap</li>
  *   <li>Async mega-function compilation + immediate stale-queue draining on {@code /reload}</li>
@@ -42,7 +42,7 @@ import static org.junit.jupiter.api.Assertions.*;
  *   <li>3-state {@link ExecOutcome} semantics (mid-exec failure NEVER double-executes in Tier-0)</li>
  *   <li>{@link VirtualMachineError} transparency (NEVER swallowed!)</li>
  *   <li>Runtime assumption deoptimization ({@link TieredCallSiteRuntime#invalidateAssumption(String)})</li>
- *   <li>{@link BoundedLruCache} eviction, {@link JitExecState#scrub()} pooling, and deterministic {@link TieredCallSiteRuntime#close()}</li>
+ *   <li>{@link JitExecState#scrub()} pooling, and deterministic {@link TieredCallSiteRuntime#close()}</li>
  * </ul>
  */
 public class TieredCallSiteRuntimeTest {
@@ -491,29 +491,11 @@ public class TieredCallSiteRuntimeTest {
         }
     }
 
-    // ---- 6. BoundedLruCache, Scrubbed State Pool, Instance Isolation & Deterministic close() ----
+    // ---- 6. Scrubbed State Pool, Instance Isolation & Deterministic close() ----
 
     @Test
     void boundedLruCacheStatePoolScrubAndDeterministicCloseEnforceAdr7() throws Exception {
-        // 6a. Exact bounded LRU cache eviction
-        BoundedLruCache<String, Integer> cache = new BoundedLruCache<>(3);
-        cache.put("a", 1);
-        cache.put("b", 2);
-        cache.put("c", 3);
-        assertEquals(1, cache.get("a")); // touch "a" -> "b" is now LRU
-        cache.put("d", 4); // evicts "b"!
-        assertEquals(3, cache.size());
-        assertNull(cache.get("b"));
-        assertEquals(1, cache.get("a"));
-        assertEquals(3, cache.get("c"));
-        assertEquals(4, cache.get("d"));
-        assertEquals(1L, cache.evictions());
-        assertEquals(4L, cache.hits());
-        assertEquals(1L, cache.misses());
-        assertEquals(99, cache.computeIfAbsent("z", k -> 99));
-        assertEquals(3, cache.size());
-
-        // 6b. Two runtime instances are 100% isolated & close() shuts down daemon thread cleanly
+        // 6a. Two runtime instances are 100% isolated & close() shuts down daemon thread cleanly
         IrPack pack = new McFunctionParser.PackSourceBuilder()
                 .dummyObjective("mega")
                 .function("demo:big", buildMegaSource(210, 77))

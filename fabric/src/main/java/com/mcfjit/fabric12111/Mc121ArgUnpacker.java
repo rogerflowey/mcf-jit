@@ -87,12 +87,6 @@ import java.util.function.Function;
  */
 public final class Mc121ArgUnpacker implements McArgUnpacker {
 
-    private static final ThreadLocal<DecimalFormat> TL_DECIMAL_FORMAT = ThreadLocal.withInitial(() -> {
-        DecimalFormat df = new DecimalFormat("#", DecimalFormatSymbols.getInstance(Locale.ROOT));
-        df.setMaximumFractionDigits(15);
-        return df;
-    });
-
     /** Sentinel collection used to identify the wildcard {@code *} lambda in {@link ScoreHolderArgument}. */
     private static final List<net.minecraft.world.scores.ScoreHolder> WILDCARD_SENTINEL =
             List.of(net.minecraft.world.scores.ScoreHolder.forNameOnly("\0__mcfjit_wildcard__\0"));
@@ -489,23 +483,16 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
         if (argValue instanceof SelectorPlan sp) return sp;
         if (!(argValue instanceof EntitySelector es)) return null;
 
-        // 1. Mixin-captured exact raw selector text (primary path in Fabric runtime)
-        if (es instanceof RawSelectorAccess rsa) {
-            String raw = rsa.mcfjit$getRawSelector();
-            if (raw != null && !raw.isEmpty()) {
-                return safeParseSelectorPlan(raw);
-            }
-        }
-        // 2. Caller-provided exact Brigadier ParsedCommandNode slice (e.g. Packrat Tier-4 lifting)
+        // 1. Caller-provided exact Brigadier ParsedCommandNode slice (e.g. Packrat Tier-4 lifting)
         if (rawSlice != null && !rawSlice.isEmpty()) {
             return safeParseSelectorPlan(rawSlice);
         }
-        // 3. Scoped Brigadier ParsedCommandNode slice index (zero-reflection fallback for JUnit / lifting)
+        // 2. Scoped Brigadier ParsedCommandNode slice index (zero-reflection fallback for JUnit / lifting)
         String slice = rawSliceOf(es);
         if (slice != null && !slice.isEmpty()) {
             return safeParseSelectorPlan(slice);
         }
-        // 4. Direct field reconstruction for simple selectors without opaque predicates
+        // 3. Direct field reconstruction for simple selectors without opaque predicates
         return reconstructSimpleSelector(es);
     }
 
@@ -1367,23 +1354,7 @@ public final class Mc121ArgUnpacker implements McArgUnpacker {
 
     @Override
     public String stringifyVanillaTag(Object val) {
-        if (val == null) return "";
-        if (val instanceof String s) return s;
-        if (val instanceof Integer i) return Integer.toString(i);
-        if (val instanceof Long l) return Long.toString(l);
-        if (val instanceof Double d) return TL_DECIMAL_FORMAT.get().format(d);
-        if (val instanceof Float f) return TL_DECIMAL_FORMAT.get().format(f);
-        if (val instanceof Byte b) return Byte.toString(b);
-        if (val instanceof Short s) return Short.toString(s);
-        if (val instanceof StringTag st) return NbtRuntimeOps.tagString(st);
-        if (val instanceof FloatTag ft) return TL_DECIMAL_FORMAT.get().format(NbtRuntimeOps.tagFloat(ft));
-        if (val instanceof DoubleTag dt) return TL_DECIMAL_FORMAT.get().format(NbtRuntimeOps.tagDouble(dt));
-        if (val instanceof ByteTag bt) return Byte.toString(NbtRuntimeOps.tagByte(bt));
-        if (val instanceof ShortTag st) return Short.toString(NbtRuntimeOps.tagShort(st));
-        if (val instanceof IntTag it) return Integer.toString(NbtRuntimeOps.tagInt(it));
-        if (val instanceof LongTag lt) return Long.toString(NbtRuntimeOps.tagLong(lt));
-        if (val instanceof NbtValue nv) return nv.asString();
-        return String.valueOf(val);
+        return NbtRuntimeOps.stringifyMacroArg(val);
     }
 
     @Override

@@ -137,6 +137,7 @@ public final class EntitySelectorFastPath {
                 //? } else {
                 //&& (positiveType == null || positiveType == EntityType.ENDER_DRAGON)) {
                 //? }
+            TurboStats.recordEntityLookup(server);
             TurboStats.recordEntitySpatialFallback(server);
             return false;
         }

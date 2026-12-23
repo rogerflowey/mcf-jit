@@ -549,16 +549,6 @@ public final class Mc26ArgUnpacker implements McArgUnpacker {
         if (argValue instanceof SelectorPlan sp) return sp;
         if (!(argValue instanceof EntitySelector es)) return null;
 
-        if (es instanceof RawSelectorAccess rsa) {
-            String raw = rsa.mcfjit$getRawSelector();
-            if (raw != null && !raw.isEmpty()) {
-                try {
-                    return SelectorPlan.parse(raw);
-                } catch (RuntimeException ignored) {
-                    return null;
-                }
-            }
-        }
         if (rawSlice != null && !rawSlice.isEmpty()) {
             try {
                 return SelectorPlan.parse(rawSlice);

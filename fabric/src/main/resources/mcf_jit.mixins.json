@@ -22,8 +22,6 @@
     "InvokerDisplay",
     "MixinCommandFunction",
     "MixinEntityScoreCache",
-    "MixinEntitySelectorParserRaw",
-    "MixinEntitySelectorRaw",
     "MixinFunctionCommand",
     "MixinMinecraftServer",
     "MixinPlayerScores",

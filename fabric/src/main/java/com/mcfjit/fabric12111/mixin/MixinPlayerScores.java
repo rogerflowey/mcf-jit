@@ -1,5 +1,7 @@
 package com.mcfjit.fabric12111.mixin;
 
+import com.llamalad7.mixinextras.sugar.Share;
+import com.llamalad7.mixinextras.sugar.ref.LocalIntRef;
 import com.mcfjit.fabric12111.TrackablePlayerScores;
 import com.mcfjit.fabric12111.TrackableScore;
 import com.mcfjit.fabric12111.TrackableScoreboard;
@@ -46,9 +48,6 @@ public abstract class MixinPlayerScores implements TrackablePlayerScores {
     @Unique
     @Nullable
     private UUID mcfjit$parsedUuid;
-
-    @Unique
-    private int mcfjit$preGetOrCreateSize;
 
     @Override
     public Reference2ObjectOpenHashMap<Objective, Score> mcfjit$getScores() {
@@ -106,9 +105,12 @@ public abstract class MixinPlayerScores implements TrackablePlayerScores {
             at = @At("HEAD")
     )
     private void mcfjit$beforeGetOrCreate(
-            Objective objective, Consumer<Score> onCreate, CallbackInfoReturnable<Score> cir
+            Objective objective,
+            Consumer<Score> onCreate,
+            CallbackInfoReturnable<Score> cir,
+            @Share("mcfjitPrevSize") LocalIntRef prevSize
     ) {
-        this.mcfjit$preGetOrCreateSize = this.scores.size();
+        prevSize.set(this.scores.size());
     }
 
     @Inject(
@@ -116,9 +118,12 @@ public abstract class MixinPlayerScores implements TrackablePlayerScores {
             at = @At("RETURN")
     )
     private void mcfjit$afterGetOrCreate(
-            Objective objective, Consumer<Score> onCreate, CallbackInfoReturnable<Score> cir
+            Objective objective,
+            Consumer<Score> onCreate,
+            CallbackInfoReturnable<Score> cir,
+            @Share("mcfjitPrevSize") LocalIntRef prevSize
     ) {
-        if (this.scores.size() > this.mcfjit$preGetOrCreateSize
+        if (this.scores.size() > prevSize.get()
                 && this.mcfjit$owner instanceof TrackableScoreboard tsb
                 && this.mcfjit$holderName != null) {
             tsb.mcfjit$onScoreAdded(this.mcfjit$holderName, this.mcfjit$parsedUuid, objective);

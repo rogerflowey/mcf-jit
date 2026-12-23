@@ -2,10 +2,14 @@ package com.mcfjit.turbo;
 
 import com.mcfjit.turbo.advancement.AdvancementIndexBootstrap;
 import com.mcfjit.turbo.advancement.AdvancementIndexRegistry;
+import com.mcfjit.turbo.advancement.PredicateDeterminism;
 import com.mcfjit.turbo.common.TurboServerContext;
+import com.mcfjit.turbo.entity.IndexedServerLevel;
+import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.minecraft.server.level.ServerLevel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -30,8 +34,18 @@ public final class DatapackTurboMod implements ModInitializer {
             TurboServerContext ctx = TurboServerAccess.of(server);
             TurboServerContext.bindActive(ctx);
         });
+        ServerLifecycleEvents.END_DATA_PACK_RELOAD.register((server, resourceManager, success) -> {
+            PredicateDeterminism.clearCaches();
+            EntityNbtFilterBridge.clearCaches();
+        });
         ServerLifecycleEvents.SERVER_STOPPED.register(server -> {
             AdvancementIndexRegistry.onServerStopped(server);
+            EntityNbtFilterBridge.clearCaches();
+            for (ServerLevel level : server.getAllLevels()) {
+                if (level instanceof IndexedServerLevel indexed) {
+                    indexed.dpturbo$getEntityIndex().clear();
+                }
+            }
             TurboServerContext ctx = TurboServerAccess.get(server);
             if (ctx != null) {
                 ctx.close();

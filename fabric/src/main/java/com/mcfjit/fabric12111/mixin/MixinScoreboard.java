@@ -10,6 +10,7 @@ import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.numbers.NumberFormat;
+import net.minecraft.server.ServerScoreboard;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.PlayerScoreEntry;
 import net.minecraft.world.scores.PlayerTeam;
@@ -141,7 +142,7 @@ public abstract class MixinScoreboard implements TrackableScoreboard, ShadowSpil
 
     @Override
     public void mcfjit$onScoreAdded(@Nullable String holderName, @Nullable UUID parsedUuid, @Nullable Objective objective) {
-        if (objective == null || holderName == null) return;
+        if (!(((Object) this) instanceof ServerScoreboard) || objective == null || holderName == null) return;
         HolderBucketIndex bucket = this.mcfjit$holdersByObjective.get(objective);
         if (bucket == null) {
             bucket = new HolderBucketIndex();
@@ -211,6 +212,7 @@ public abstract class MixinScoreboard implements TrackableScoreboard, ShadowSpil
             at = @At("RETURN")
     )
     private void mcfjit$afterGetOrCreatePlayerInfo(String name, CallbackInfoReturnable<Object> cir) {
+        if (!(((Object) this) instanceof ServerScoreboard)) return;
         Object ret = cir.getReturnValue();
         if (ret instanceof TrackablePlayerScores ps && ps.mcfjit$getOwner() == null) {
             ps.mcfjit$setHolderIdentity((Scoreboard) (Object) this, name, HolderBucketIndex.tryParseUuid(name));
@@ -223,6 +225,7 @@ public abstract class MixinScoreboard implements TrackableScoreboard, ShadowSpil
             at = @At("RETURN")
     )
     private void mcfjit$afterAddPlayerToTeam(String playerName, PlayerTeam team, CallbackInfoReturnable<Boolean> cir) {
+        if (!(((Object) this) instanceof ServerScoreboard) || !Boolean.TRUE.equals(cir.getReturnValue())) return;
         this.mcfjit$teamGeneration++;
         if (team != null && playerName != null) {
             HolderBucketIndex bucket = this.mcfjit$teamMembers.get(team);

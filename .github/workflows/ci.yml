@@ -6,9 +6,14 @@ on:
   pull_request:
     branches: [ main ]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   mc121-jdk21:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -61,6 +66,7 @@ jobs:
               ]
               assert len(turbo) == 1 and len(fab) == 1, f"Expected 1 JAR each for {v}: {turbo} {fab}"
               t_path, f_path = turbo[0], fab[0]
+              t_sha = hashlib.sha256(open(t_path, "rb").read()).hexdigest()
               with zipfile.ZipFile(t_path) as zt:
                   jit_cls = [n for n in zt.namelist() if ("com/mcfjit/ir/" in n or "com/mcfjit/jit/" in n) and n.endswith(".class")]
                   assert not jit_cls, f"JIT classes found in standalone turbo JAR {t_path}: {jit_cls}"
@@ -72,6 +78,9 @@ jobs:
               with zipfile.ZipFile(f_path) as zf:
                   jij = [n for n in zf.namelist() if n.startswith("META-INF/jars/") and n.endswith(".jar")]
                   assert len(jij) == 5, f"Expected 5 JiJ jars in {f_path}, got {jij}"
+                  jij_name = f"META-INF/jars/{os.path.basename(t_path)}"
+                  assert jij_name in zf.namelist(), f"Missing JiJ {jij_name} in {f_path}"
+                  assert hashlib.sha256(zf.read(jij_name)).hexdigest() == t_sha, f"JiJ SHA mismatch in {f_path}"
                   for n in zf.namelist():
                       if n.endswith(".class"):
                           raw = zf.read(n)
@@ -100,6 +109,7 @@ jobs:
 
   mc26-jdk25:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4

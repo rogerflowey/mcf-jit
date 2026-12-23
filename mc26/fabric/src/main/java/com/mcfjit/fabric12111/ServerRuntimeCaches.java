@@ -165,8 +165,9 @@ final class ServerRuntimeCaches {
     // Server-scoped ScoreSlotTable (single-server-thread fast-path + ThreadLocal fallback, ZERO static strong refs!)
     private final ThreadLocal<ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score>> tlScoreCache =
             ThreadLocal.withInitial(() -> new ScoreSlotTable<>(cacheEpoch));
+    private final Object fastScoreLock = new Object();
     private volatile Thread fastScoreThread;
-    private ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> fastScoreCache;
+    private volatile ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> fastScoreCache;
 
     ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> scoreCache() {
         Thread cur = Thread.currentThread();
@@ -176,8 +177,12 @@ final class ServerRuntimeCaches {
         }
         ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> c = tlScoreCache.get();
         if (fastScoreThread == null) {
-            fastScoreCache = c;
-            fastScoreThread = cur;
+            synchronized (fastScoreLock) {
+                if (fastScoreThread == null) {
+                    fastScoreCache = c;
+                    fastScoreThread = cur;
+                }
+            }
         }
         return c;
     }
@@ -265,9 +270,12 @@ final class ServerRuntimeCaches {
     /** Clears only the generation-tagged ScoreSlotTable while keeping immutable ScoreHolder name wrappers alive. */
     void clearScoreCache() {
         cacheEpoch.incrementAndGet();
-        fastScoreThread = null;
-        ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> fast = fastScoreCache;
-        fastScoreCache = null;
+        ScoreSlotTable<ServerScoreboard, ScoreHolder, Objective, Score> fast;
+        synchronized (fastScoreLock) {
+            fastScoreThread = null;
+            fast = fastScoreCache;
+            fastScoreCache = null;
+        }
         if (fast != null) {
             fast.clearAll();
         }

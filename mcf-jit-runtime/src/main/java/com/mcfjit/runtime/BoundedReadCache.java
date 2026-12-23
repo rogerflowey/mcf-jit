@@ -11,8 +11,8 @@ import java.util.function.Function;
  * Lock-free, zero-write-barrier read-hot bounded cache (dual-generation {@link ConcurrentHashMap}
  * with atomic {@link Snapshot} publication and seqlock-guarded lazy hot-key promotion).
  * <p>
- * Unlike {@link BoundedLruCache} (which acquires a {@code ReentrantLock} and mutates four Old-Gen
- * {@code LinkedHashMap} pointers on every {@code get()}), {@link #get(Object)} on the active
+ * Unlike a lock-guarded {@code LinkedHashMap} LRU (which acquires a {@code ReentrantLock} and mutates four Old-Gen
+ * pointers on every {@code get()}), {@link #get(Object)} on the active
  * generation performs strictly lock-free, write-free reads with ZERO G1 SATB or card-table write barriers.
  * <p>
  * Hits in the {@code previous} generation lazily promote into {@code current} ONLY when

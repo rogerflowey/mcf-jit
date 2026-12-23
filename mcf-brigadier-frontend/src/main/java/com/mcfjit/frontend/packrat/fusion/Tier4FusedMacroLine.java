@@ -488,6 +488,10 @@ public final class Tier4FusedMacroLine<S> {
             scopes.remove(eldestKey);
             if (evictedScope != null) {
                 evictedScope.evicted = true;
+                int released = evictedScope.shapes.length;
+                for (int i = 0; i < released; i++) {
+                    engine.releaseGlobalCompiledSpineSlot();
+                }
             }
             ScopeState<S> curFast = this.fastScope;
             if (curFast != null && curFast.cacheKey.equals(eldestKey)) {
@@ -936,6 +940,10 @@ public final class Tier4FusedMacroLine<S> {
         synchronized (writeLock) {
             for (ScopeState<S> s : scopes.values()) {
                 s.evicted = true;
+                int released = s.shapes.length;
+                for (int i = 0; i < released; i++) {
+                    engine.releaseGlobalCompiledSpineSlot();
+                }
             }
             scopes.clear();
             lruOrder.clear();

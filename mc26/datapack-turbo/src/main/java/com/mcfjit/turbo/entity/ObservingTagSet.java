@@ -84,7 +84,7 @@ public final class ObservingTagSet extends HashSet<String> {
     List<String> detachIndexAndTakeBulkSnapshot(ServerLevelEntityIndex index) {
         if (this.trackedIndex == index) {
             this.trackedIndex = null;
-            List<String> snapshot = this.bulkSnapshot;
+            List<String> snapshot = this.bulkDepth > 0 ? this.bulkSnapshot : null;
             this.bulkSnapshot = null;
             return snapshot;
         }

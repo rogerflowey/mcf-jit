@@ -2898,64 +2898,6 @@ public final class McfBytecodeCompiler {
         }
     }
 
-    static boolean instHasExternalCallOrAction(LoweredInst inst) {
-        if (inst instanceof LoweredInst.CallInst
-                || inst instanceof LoweredInst.IntrinsicInst
-                || inst instanceof LoweredInst.ForkLoopBegin
-                || inst instanceof LoweredInst.ForkLoopNext) {
-            return true;
-        }
-        if (inst instanceof LoweredInst.StoreCommit sc && sc.promotedIdx() < 0) return true;
-        if (inst instanceof LoweredInst.WriteStateInst ws) {
-            if (!(ws.target() instanceof StateLoc.Local || ws.target() instanceof StateLoc.Ctx
-                    || (ws.target() instanceof StateLoc.Score && ws.targetPromotedIdx() >= 0))) {
-                return true;
-            }
-            if (exprMayThrowOrCall(ws.value(), null)) return true;
-        }
-        if (inst instanceof LoweredInst.CondBranch cb && exprMayThrowOrCall(cb.cond(), null)) return true;
-        if (inst instanceof LoweredInst.SwitchInst sw && exprMayThrowOrCall(sw.scrutinee(), null)) return true;
-        if (inst instanceof LoweredInst.ReturnInst ri && !ri.fromLastResult() && !ri.isFail()
-                && exprMayThrowOrCall(ri.value(), null)) {
-            return true;
-        }
-        return false;
-    }
-
-    private static boolean exprMayThrowOrCall(Expr e, LoweredFunction lf) {
-        if (e == null) return false;
-        if (e instanceof Expr.Query || e instanceof Expr.MacroArg || e instanceof Expr.NbtTemplate) return true;
-        if (e instanceof Expr.Load ld) {
-            if (ld.loc() instanceof StateLoc.Local || ld.loc() instanceof StateLoc.Ctx) return false;
-            if (lf != null && ld.loc() instanceof StateLoc.Score sc && lf.promotedIndexOf(sc.slot()) >= 0) return false;
-            return true;
-        }
-        if (e instanceof Expr.HasState hs) {
-            if (hs.loc() instanceof StateLoc.Local) return false;
-            if (lf != null && hs.loc() instanceof StateLoc.Score sc && lf.promotedIndexOf(sc.slot()) >= 0) return false;
-            return true;
-        }
-        if (e instanceof Expr.Unary u) return exprMayThrowOrCall(u.operand(), lf);
-        if (e instanceof Expr.Binary b) {
-            if ((b.op() == Expr.BinaryOp.FLOOR_DIV || b.op() == Expr.BinaryOp.FLOOR_MOD)
-                    && !(b.rhs() instanceof Expr.Const rc && rc.value() instanceof Number n && n.intValue() != 0)) {
-                return true;
-            }
-            return exprMayThrowOrCall(b.lhs(), lf) || exprMayThrowOrCall(b.rhs(), lf);
-        }
-        if (e instanceof Expr.InRange ir) return exprMayThrowOrCall(ir.value(), lf);
-        if (e instanceof Expr.LocalDir ld) {
-            return exprMayThrowOrCall(ld.yaw(), lf) || exprMayThrowOrCall(ld.pitch(), lf)
-                    || exprMayThrowOrCall(ld.lx(), lf) || exprMayThrowOrCall(ld.ly(), lf)
-                    || exprMayThrowOrCall(ld.lz(), lf);
-        }
-        if (e instanceof Expr.Vec3 v) {
-            return exprMayThrowOrCall(v.x(), lf) || exprMayThrowOrCall(v.y(), lf)
-                    || exprMayThrowOrCall(v.z(), lf);
-        }
-        return false;
-    }
-
     void emitInst(MethodEmitCtx c, LoweredInst inst) {
         MethodVisitor mv = c.mv;
         if (inst instanceof LoweredInst.SlotLoad sl) { emitSlotLoad(c, sl.promotedIdx()); }
@@ -3200,7 +3142,7 @@ public final class McfBytecodeCompiler {
             mv.visitJumpInsn(GOTO, storeLoop);
 
             mv.visitLabel(useZeroOff);
-            ExprBytecodeEmitter.pushInt(mv, -4);
+            ExprBytecodeEmitter.pushInt(mv, ShadowSpillMeta.STATUS_EAGER_FLUSH);
             mv.visitJumpInsn(IF_ICMPNE, afterSpillStore);
             mv.visitInsn(ICONST_0);
             mv.visitVarInsn(ISTORE, c.layout.scratchInt0);

@@ -138,6 +138,14 @@ public final class EntityNbtFilterBridge {
         TurboStats.resetNbt();
     }
 
+    /** Clears cached {@link RegistryOps} strong/weak references on reload or server stop. */
+    public static void clearCaches() {
+        lastRegistryOps = null;
+        synchronized (REGISTRY_OPS_CACHE) {
+            REGISTRY_OPS_CACHE.clear();
+        }
+    }
+
     // =========================================================================
     // 0. CACHED RegistryOps<Tag> & TagValueOutput CONSTRUCTION
     // =========================================================================

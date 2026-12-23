@@ -386,6 +386,9 @@ public final class ServerJitManager implements AutoCloseable {
         if (mgr != null) {
             mgr.close();
         }
+        if (BY_RUNTIME.isEmpty()) {
+            ServerRuntimeCaches.clearHeadlessCaches();
+        }
         FunctionSourceCapture.clear();
         PredicateRuntimeBridge.clearThreadLocals();
         BlockRuntimeOps.clearThreadLocals();
@@ -1343,6 +1346,7 @@ public final class ServerJitManager implements AutoCloseable {
         macroCmdWarmup.clear();
         caches.clearOnReload();
         predicateFastPath.clearCaches();
+        PredicateRuntimeBridge.clearThreadLocals();
     }
 
     /**

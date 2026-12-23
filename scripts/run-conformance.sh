@@ -102,10 +102,12 @@ server-port=0
 enable-status=false
 EOF
 
-echo "=== Booting Fabric Loom runServer (real Mixins + -Dmcfjit.verify=true + failFast) ==="
+CONFORMANCE_TIMEOUT_SEC="${CONFORMANCE_TIMEOUT_SEC:-600}"
+echo "=== Booting Fabric Loom runServer (real Mixins + -Dmcfjit.verify=true + failFast, timeout=${CONFORMANCE_TIMEOUT_SEC}s) ==="
 (
   cd "$GRADLE_ROOT"
-  ./gradlew ":fabric:${MC_VER}:runServer" \
+  timeout --foreground "${CONFORMANCE_TIMEOUT_SEC}" \
+    ./gradlew ":fabric:${MC_VER}:runServer" \
     --args="nogui" \
     -PconformanceJvmArgs="-Dmcfjit.conformance.run=true -Dmcfjit.verify=true -Dmcfjit.verify.failFast=true -Ddatapack_turbo.enableBenchAdv=true" \
     --console=plain

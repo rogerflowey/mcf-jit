@@ -440,15 +440,4 @@ public final class LicmPass implements IrPass {
         }
         return count;
     }
-
-    private static int findMaxLocalId(Region region) {
-        int max = 0;
-        for (IrOp op : region.ops()) {
-            if (op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Local l) max = Math.max(max, l.id());
-            if (op instanceof IrOp.Intrinsic intr && intr.dstLocal() >= 0) max = Math.max(max, intr.dstLocal());
-            if (op instanceof IrOp.ForEachEntity f) max = Math.max(max, f.elemLocal());
-            for (Region child : op.childRegions()) max = Math.max(max, findMaxLocalId(child));
-        }
-        return max;
-    }
 }

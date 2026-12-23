@@ -129,7 +129,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         DOMAIN_CLASSES = Collections.unmodifiableMap(domains);
 
         ABI = new RuntimeAbiSpec(
-                Type.getInternalName(Mc12111RuntimeOps.class),
+                Type.getInternalName(CommandDispatchRuntimeOps.class),
                 Type.getInternalName(JitExecState.class),
                 Type.getInternalName(ServerLevel.class),
                 Type.getInternalName(Entity.class),
@@ -426,6 +426,9 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         }
         if (detached != null) {
             detached.close();
+        }
+        if (BY_RUNTIME.isEmpty()) {
+            ServerRuntimeCaches.clearHeadlessCaches();
         }
         FunctionSourceCapture.clear();
         PredicateRuntimeBridge.clearThreadLocals();
@@ -1364,6 +1367,7 @@ public final class ServerJitManager implements CallSiteResolver, AutoCloseable {
         this.macroCmdWarmup.clear();
         this.caches.clearOnReload();
         this.predicateFastPathProvider.clearCaches();
+        PredicateRuntimeBridge.clearThreadLocals();
     }
 
     /**

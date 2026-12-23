@@ -55,31 +55,31 @@ case "$MC_VER" in
     GRADLE_ROOT="$ROOT_DIR"
     RUN_DIR="$ROOT_DIR/fabric/versions/$MC_VER/run"
     PACK_META='{"pack":{"pack_format":48,"description":"MCF-JIT Phase 3 Evaluation Suite"}}'
-    PREFERRED_JDK="/home/roger/.gradle/jdks/eclipse_adoptium-21-amd64-linux.2"
+    REQUIRED_JAVA_MAJOR=21
     ;;
   1.21.4)
     GRADLE_ROOT="$ROOT_DIR"
     RUN_DIR="$ROOT_DIR/fabric/versions/$MC_VER/run"
     PACK_META='{"pack":{"pack_format":61,"description":"MCF-JIT Phase 3 Evaluation Suite"}}'
-    PREFERRED_JDK="/home/roger/.gradle/jdks/eclipse_adoptium-21-amd64-linux.2"
+    REQUIRED_JAVA_MAJOR=21
     ;;
   1.21.8)
     GRADLE_ROOT="$ROOT_DIR"
     RUN_DIR="$ROOT_DIR/fabric/versions/$MC_VER/run"
     PACK_META='{"pack":{"pack_format":81,"description":"MCF-JIT Phase 3 Evaluation Suite"}}'
-    PREFERRED_JDK="/home/roger/.gradle/jdks/eclipse_adoptium-21-amd64-linux.2"
+    REQUIRED_JAVA_MAJOR=21
     ;;
   1.21.11)
     GRADLE_ROOT="$ROOT_DIR"
     RUN_DIR="$ROOT_DIR/fabric/versions/$MC_VER/run"
     PACK_META='{"pack":{"pack_format":94,"min_format":94,"max_format":94,"description":"MCF-JIT Phase 3 Evaluation Suite"}}'
-    PREFERRED_JDK="/home/roger/.gradle/jdks/eclipse_adoptium-21-amd64-linux.2"
+    REQUIRED_JAVA_MAJOR=21
     ;;
   26.1.2|26.3|26.4.1)
     GRADLE_ROOT="$ROOT_DIR/mc26"
     RUN_DIR="$ROOT_DIR/mc26/fabric/versions/$MC_VER/run"
     PACK_META='{"pack":{"pack_format":101,"min_format":94,"max_format":999,"description":"MCF-JIT Phase 3 Evaluation Suite"}}'
-    PREFERRED_JDK="/home/roger/.gradle/jdks/temurin-25"
+    REQUIRED_JAVA_MAJOR=25
     ;;
   *)
     echo "Unsupported MC version: $MC_VER" >&2
@@ -87,8 +87,16 @@ case "$MC_VER" in
     ;;
 esac
 
-if [[ -z "${JAVA_HOME:-}" && -d "$PREFERRED_JDK" ]]; then
-  export JAVA_HOME="$PREFERRED_JDK"
+if [[ -z "${JAVA_HOME:-}" ]]; then
+  for cand in "${GRADLE_USER_HOME:-$HOME/.gradle}"/jdks/*; do
+    if [[ -x "$cand/bin/java" ]]; then
+      ver=$("$cand/bin/java" -version 2>&1 | head -n1 | sed -nE 's/.*"([0-9]+).*/\1/p')
+      if [[ "$ver" == "$REQUIRED_JAVA_MAJOR" ]]; then
+        export JAVA_HOME="$cand"
+        break
+      fi
+    fi
+  done
 fi
 
 if [[ "$QUICK" -eq 1 ]]; then

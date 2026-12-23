@@ -112,6 +112,7 @@ public final class EntitySelectorFastPath {
         // Preserve exact EnderDragonPart sub-entity lookup when spatial AABB is used and a dragon exists.
         if (aabb != null && index.hasEnderDragons()
                 && (positiveType == null || positiveType == EntityType.ENDER_DRAGON)) {
+            TurboStats.recordEntityLookup(server);
             TurboStats.recordEntitySpatialFallback(server);
             return false;
         }

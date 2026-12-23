@@ -135,14 +135,10 @@ public final class MockRuntimeOps {
             long presentMask
     ) {
         if (state == null || level == null || !(spillMetaObj instanceof ShadowSpillMeta meta)) {
-            if (state != null && spillMetaObj instanceof ShadowSpillMeta m && dirtyMaskF != 0L) {
-                state.ensureSpillValsCapacity(m.flushSlotCount());
-                return -4;
-            }
-            return -2;
+            return ShadowSpillMeta.STATUS_FALLBACK_NO_FLUSH;
         }
         if (dirtyMaskF == 0L && !meta.hasReloads()) {
-            return -3;
+            return ShadowSpillMeta.STATUS_NOOP;
         }
         Object prevRaw = level.getActiveSpillState();
         if (prevRaw != null && prevRaw != state) {
@@ -154,9 +150,9 @@ public final class MockRuntimeOps {
             drainPendingSpills(level);
             if (dirtyMaskF != 0L) {
                 state.ensureSpillValsCapacity(meta.flushSlotCount());
-                return -4;
+                return ShadowSpillMeta.STATUS_EAGER_FLUSH;
             }
-            return -2;
+            return ShadowSpillMeta.STATUS_FALLBACK_NO_FLUSH;
         }
         int k = (dirtyMaskF != 0L) ? meta.flushSlotCount() : 0;
         int base = (d == 0) ? 0 : (state.spillBases[d - 1] + state.spillCounts[d - 1]);

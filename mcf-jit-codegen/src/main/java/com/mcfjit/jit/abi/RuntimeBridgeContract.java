@@ -109,9 +109,12 @@ public final class RuntimeBridgeContract {
     /**
      * Stage 3B Shadow Spill Frame prologue: pushes a zero-allocation shadow spill frame onto
      * {@code state} and attaches {@code activeSpillState} on the scoreboard.
-     * Returns {@code >= 0} (base index in {@code state.spillVals} to populate), {@code -1}
-     * (frame pushed with 0 dirty slots, reload guard active), {@code -2} (depth overflow or
-     * non-mixin scoreboard eager-flush fallback), or {@code -3} (fast no-op: 0 dirty &amp; 0 reloads).
+     * Return-code protocol (formalized in {@link ShadowSpillMeta}):
+     * {@code >= 0} (base index in {@code state.spillVals} to populate),
+     * {@link ShadowSpillMeta#STATUS_PUSHED_NO_DIRTY} ({@code -1}, frame pushed with 0 dirty slots, reload guard active),
+     * {@link ShadowSpillMeta#STATUS_FALLBACK_NO_FLUSH} ({@code -2}, fallback with no flush needed/possible),
+     * {@link ShadowSpillMeta#STATUS_NOOP} ({@code -3}, fast no-op: 0 dirty &amp; 0 reloads), or
+     * {@link ShadowSpillMeta#STATUS_EAGER_FLUSH} ({@code -4}, depth overflow or non-mixin scoreboard eager flush via {@code spill$eager}).
      */
     public static final MethodSpec BEGIN_SHADOW_SPILL = register(BridgeDomain.SCORE, "beginShadowSpill",
             abi -> "(" + abi.execStateDesc() + abi.levelDesc() + "Ljava/lang/Object;JJ)I");

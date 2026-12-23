@@ -80,7 +80,7 @@ public final class TailRecToLoopPass implements IrPass {
     private static IrFunction tryConvert(IrFunction fn) {
         List<IrOp> ops = fn.body().ops();
         if (ops.isEmpty()) return fn;
-        if (countOps(fn.body()) > MAX_LOOP_BODY_OPS) return fn;
+        if (fn.body().totalOpCount() > MAX_LOOP_BODY_OPS) return fn;
 
         // Case 1: last op is a tail self-call (optionally guarded by Ifs and Ctx mutations)
         int tailIdx = ops.size() - 1;
@@ -109,7 +109,7 @@ public final class TailRecToLoopPass implements IrPass {
         StateLoc.Local didReturnRunFlag = null;
         List<IrOp> tailOps = tr.rewrittenTailOps();
         if (tr.propagateReturn() && trailingReturn == null) {
-            int flagId = findMaxLocalId(fn.body()) + 1;
+            int flagId = IrTraversal.maxLocalId(fn.body()) + 1;
             didReturnRunFlag = new StateLoc.Local(flagId, ValueType.BOOL);
             tailOps = markFlagBeforeContinue(tailOps, didReturnRunFlag);
         }
@@ -152,28 +152,6 @@ public final class TailRecToLoopPass implements IrPass {
             }
         }
         return out;
-    }
-
-    private static int countOps(Region region) {
-        int count = 0;
-        for (IrOp op : region.ops()) {
-            count++;
-            for (Region child : op.childRegions()) {
-                count += countOps(child);
-            }
-        }
-        return count;
-    }
-
-    private static int findMaxLocalId(Region region) {
-        int max = 0;
-        for (IrOp op : region.ops()) {
-            if (op instanceof IrOp.WriteState ws && ws.target() instanceof StateLoc.Local l) max = Math.max(max, l.id());
-            if (op instanceof IrOp.Intrinsic intr && intr.dstLocal() >= 0) max = Math.max(max, intr.dstLocal());
-            if (op instanceof IrOp.ForEachEntity f) max = Math.max(max, f.elemLocal());
-            for (Region child : op.childRegions()) max = Math.max(max, findMaxLocalId(child));
-        }
-        return max;
     }
 
     private record TailResult(

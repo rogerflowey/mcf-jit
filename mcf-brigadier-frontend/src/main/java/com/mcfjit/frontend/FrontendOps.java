@@ -20,15 +20,6 @@ public final class FrontendOps {
 
     private FrontendOps() {}
 
-    @SuppressWarnings("unchecked")
-    private static <T> T constArg(List<Expr> args, int idx, Class<T> type) {
-        if (idx >= args.size()) return null;
-        if (args.get(idx) instanceof Expr.Const c && type.isInstance(c.value())) {
-            return type.cast(c.value());
-        }
-        return null;
-    }
-
     /**
      * Plain Vanilla or modded command delegated directly to its pre-parsed {@code ContextChain} /
      * {@code UnboundEntryAction} with operand-derived {@link EffectSummary} (ADR-2):

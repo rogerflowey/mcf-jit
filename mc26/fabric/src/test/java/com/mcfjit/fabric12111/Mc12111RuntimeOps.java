@@ -41,6 +41,7 @@ public final class Mc12111RuntimeOps {
         BlockRuntimeOps.clearThreadLocals();
         EntityRuntimeOps.clearThreadLocals();
         NbtRuntimeOps.clearThreadLocals();
+        SelectorRuntimeOps.clearThreadLocals();
     }
 
     // ---- Thin Facade Helpers Retained for Existing Integration/Regression Tests ----

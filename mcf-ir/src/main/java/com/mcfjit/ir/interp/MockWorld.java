@@ -122,6 +122,7 @@ public final class MockWorld {
 
     // Per-dimension world state (distinct for each dimension subview!)
     private final Map<Long, String> blocks = new HashMap<>();
+    private final Map<Long, Map<String, String>> blockProps = new HashMap<>();
     private final Map<Long, String> fluids = new HashMap<>();
     private final Map<Long, Map<String, String>> fluidProps = new HashMap<>();
     private final Map<Long, Map<String, String>> blockItemSlots = new HashMap<>();
@@ -283,18 +284,37 @@ public final class MockWorld {
     }
     public boolean matchesBlockSet(double x, double y, double z, com.mcfjit.ir.parser.PredicateLowerer.BlockSetSpec spec) {
         if (!isLoaded(x, y, z)) return false;
-        String actual = getBlock((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
-        if (spec.blockIds().isEmpty() && spec.blockTags().isEmpty()) {
-            return true;
+        long key = packBlockPos((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
+        String actual = blocks.getOrDefault(key, "minecraft:air");
+        if (!spec.blockIds().isEmpty() || !spec.blockTags().isEmpty()) {
+            boolean matched = false;
+            for (String id : spec.blockIds()) {
+                if (actual.equals(ResourceId.parse(id).toString())) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                for (String tag : spec.blockTags()) {
+                    Set<String> members = blockTags.get(ResourceId.parse(tag).toString());
+                    if (members != null && members.contains(actual)) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched) return false;
         }
-        for (String id : spec.blockIds()) {
-            if (actual.equals(ResourceId.parse(id).toString())) return true;
+        if (!spec.exactStateProps().isEmpty()) {
+            Map<String, String> actualProps = blockProps.get(key);
+            if (actualProps == null) return false;
+            for (var e : spec.exactStateProps().entrySet()) {
+                if (!Objects.equals(actualProps.get(e.getKey()), e.getValue())) {
+                    return false;
+                }
+            }
         }
-        for (String tag : spec.blockTags()) {
-            Set<String> members = blockTags.get(ResourceId.parse(tag).toString());
-            if (members != null && members.contains(actual)) return true;
-        }
-        return false;
+        return true;
     }
 
     public void setFluid(int x, int y, int z, String fluidId) {
@@ -773,11 +793,22 @@ public final class MockWorld {
     }
 
     public void setBlock(int x, int y, int z, String blockId) {
+        setBlock(x, y, z, blockId, Map.of());
+    }
+
+    public void setBlock(int x, int y, int z, String blockId, Map<String, String> props) {
+        long key = packBlockPos(x, y, z);
         String norm = ResourceId.parse(blockId).toString();
         if (norm.equals("minecraft:air")) {
-            blocks.remove(packBlockPos(x, y, z));
+            blocks.remove(key);
+            blockProps.remove(key);
         } else {
-            blocks.put(packBlockPos(x, y, z), norm);
+            blocks.put(key, norm);
+            if (props == null || props.isEmpty()) {
+                blockProps.remove(key);
+            } else {
+                blockProps.put(key, new LinkedHashMap<>(props));
+            }
         }
     }
 

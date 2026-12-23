@@ -2214,7 +2214,16 @@ public final class CommandDispatchRuntimeOps {
         ServerLevel execLevel = resolveMaterializedLevel(state, fallbackLevel);
         MinecraftServer server = execLevel != null ? execLevel.getServer()
                 : (state != null && state.baseSource instanceof CommandSourceStack b ? b.getServer() : null);
-        CachedCommandEntry entry = lookupOrParseCommand(state, server, cmd, false);
+        CommandSourceStack parseSrc = server != null ? resolveEffectiveCommandParseSource(state, server) : null;
+        Object permKey = parseSrc != null ? DEFAULT_UNPACKER.permissionCacheKey(parseSrc) : null;
+        ServerRuntimeCaches caches = ServerRuntimeCaches.forState(state, execLevel);
+        CachedCommandEntry entry = caches.cmdSlotCache.get(slot);
+        if (entry == null || !Objects.equals(entry.permKey, permKey)) {
+            entry = lookupOrParseCommand(state, server, cmd, false);
+            if (entry != null && caches.cmdSlotCache.get(slot) == null) {
+                caches.cmdSlotCache.put(slot, entry);
+            }
+        }
         executeCachedEntry(state, execLevel, entry);
     }
 

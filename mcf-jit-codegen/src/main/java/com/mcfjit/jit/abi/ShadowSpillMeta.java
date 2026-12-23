@@ -18,6 +18,21 @@ import java.util.Set;
  */
 public final class ShadowSpillMeta {
 
+    /**
+     * Formal return-code protocol for {@link RuntimeBridgeContract#BEGIN_SHADOW_SPILL}:
+     * <ul>
+     *   <li>{@code >= 0}: frame pushed; base offset in {@code state.spillVals[]} to populate dirty slots</li>
+     *   <li>{@link #STATUS_PUSHED_NO_DIRTY} ({@code -1}): frame pushed with 0 dirty slots (reload guard active)</li>
+     *   <li>{@link #STATUS_FALLBACK_NO_FLUSH} ({@code -2}): fallback path with no dirty flush needed/possible (e.g. {@code level == null})</li>
+     *   <li>{@link #STATUS_NOOP} ({@code -3}): fast no-op (0 dirty &amp; 0 reloads)</li>
+     *   <li>{@link #STATUS_EAGER_FLUSH} ({@code -4}): depth overflow or non-mixin scoreboard with dirty slots; caller populates {@code spillVals[0..k)} and invokes {@code spill$eager}</li>
+     * </ul>
+     */
+    public static final int STATUS_PUSHED_NO_DIRTY = -1;
+    public static final int STATUS_FALLBACK_NO_FLUSH = -2;
+    public static final int STATUS_NOOP = -3;
+    public static final int STATUS_EAGER_FLUSH = -4;
+
     private final PromotedSlot[] flushSlots;
     private final int[] flushSlotIndices;
     private final String[] allObjectives;

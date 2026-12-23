@@ -6,26 +6,28 @@ import java.util.Arrays;
  * Compact primitive {@code int[]} posting list of dense criterion IDs preserving deterministic
  * insertion order with ZERO boxing and ZERO iterator allocation on hot-path dispatch.
  * <p>
- * Publishes an immutable, exact-sized {@code volatile int[]} snapshot on every write
- * (copy-on-write) so lock-free readers calling {@link #rawArray()} observe a consistent snapshot
- * that is never shifted or mutated in place.
+ * Uses an amortized geometrically growing backing array on writes (eliminating O(N^2) copy churn
+ * during bulk criterion registration) and lazily publishes an immutable, exact-sized
+ * {@code volatile int[]} snapshot for lock-free readers calling {@link #rawArray()}.
  */
 public final class DenseIdList {
 
     private static final int[] EMPTY = new int[0];
 
-    private volatile int[] data = EMPTY;
+    private int[] backing = EMPTY;
+    private volatile int logicalSize = 0;
+    private volatile int[] snapshot = EMPTY;
 
     public int size() {
-        return this.data.length;
+        return this.logicalSize;
     }
 
     public boolean isEmpty() {
-        return this.data.length == 0;
+        return this.logicalSize == 0;
     }
 
     public int get(int index) {
-        int[] arr = this.data;
+        int[] arr = rawArray();
         if (index < 0 || index >= arr.length) {
             throw new IndexOutOfBoundsException("Index " + index + " out of bounds for length " + arr.length);
         }
@@ -37,11 +39,26 @@ public final class DenseIdList {
      * Callers MUST NOT mutate the returned array; its {@code length} is the exact logical size.
      */
     public int[] rawArray() {
-        return this.data;
+        int[] snap = this.snapshot;
+        if (snap != null) {
+            return snap;
+        }
+        return materializeSnapshot();
+    }
+
+    private synchronized int[] materializeSnapshot() {
+        int[] snap = this.snapshot;
+        if (snap != null) {
+            return snap;
+        }
+        int n = this.logicalSize;
+        snap = (n == 0) ? EMPTY : Arrays.copyOf(this.backing, n);
+        this.snapshot = snap;
+        return snap;
     }
 
     public boolean contains(int id) {
-        int[] arr = this.data;
+        int[] arr = rawArray();
         for (int i = 0, n = arr.length; i < n; i++) {
             if (arr[i] == id) {
                 return true;
@@ -51,44 +68,54 @@ public final class DenseIdList {
     }
 
     public synchronized boolean add(int id) {
-        int[] arr = this.data;
-        int n = arr.length;
+        int[] arr = this.backing;
+        int n = this.logicalSize;
         for (int i = 0; i < n; i++) {
             if (arr[i] == id) {
                 return false;
             }
         }
-        int[] next = Arrays.copyOf(arr, n + 1);
-        next[n] = id;
-        this.data = next;
+        appendLocked(id);
         return true;
     }
 
     public synchronized void addUnchecked(int id) {
-        int[] arr = this.data;
-        int n = arr.length;
-        int[] next = Arrays.copyOf(arr, n + 1);
-        next[n] = id;
-        this.data = next;
+        appendLocked(id);
+    }
+
+    private void appendLocked(int id) {
+        int n = this.logicalSize;
+        int[] arr = this.backing;
+        if (n == arr.length) {
+            int newCap = (n == 0) ? 4 : Math.max(n + 1, n + (n >>> 1));
+            arr = Arrays.copyOf(arr, newCap);
+            this.backing = arr;
+        }
+        arr[n] = id;
+        this.logicalSize = n + 1;
+        this.snapshot = null;
     }
 
     public synchronized boolean remove(int id) {
-        int[] arr = this.data;
-        int n = arr.length;
+        int[] arr = this.backing;
+        int n = this.logicalSize;
         for (int i = 0; i < n; i++) {
             if (arr[i] == id) {
-                if (n == 1) {
-                    this.data = EMPTY;
+                int newSize = n - 1;
+                if (newSize == 0) {
+                    this.backing = EMPTY;
+                    this.logicalSize = 0;
+                    this.snapshot = EMPTY;
                 } else {
-                    int[] next = new int[n - 1];
-                    if (i > 0) {
-                        System.arraycopy(arr, 0, next, 0, i);
-                    }
-                    int tail = n - i - 1;
+                    int tail = newSize - i;
                     if (tail > 0) {
-                        System.arraycopy(arr, i + 1, next, i, tail);
+                        System.arraycopy(arr, i + 1, arr, i, tail);
                     }
-                    this.data = next;
+                    if (arr.length >= 16 && newSize <= (arr.length >>> 2)) {
+                        this.backing = Arrays.copyOf(arr, Math.max(4, newSize << 1));
+                    }
+                    this.logicalSize = newSize;
+                    this.snapshot = null;
                 }
                 return true;
             }
@@ -97,6 +124,8 @@ public final class DenseIdList {
     }
 
     public synchronized void clear() {
-        this.data = EMPTY;
+        this.backing = EMPTY;
+        this.logicalSize = 0;
+        this.snapshot = EMPTY;
     }
 }

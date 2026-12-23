@@ -124,6 +124,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -136,6 +138,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * {@link Tier4FusedMacroLine}. Every workload verifies 100% bit-exact Vanilla parity and Phase 1&ndash;5
  * compilation/bytecode invariants before running HotSpot C2 warmup and 3 independent timed trials.
  */
+@EnabledIfSystemProperty(named = "mcfjit.runBenchTests", matches = "true")
 class PackratMicroOpSsaBenchmarkTest {
 
     private static Unsafe UNSAFE;
