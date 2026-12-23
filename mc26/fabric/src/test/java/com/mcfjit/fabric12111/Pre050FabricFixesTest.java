@@ -10,6 +10,7 @@ import com.mcfjit.frontend.packrat.core.IncrementalParseState;
 import com.mcfjit.frontend.packrat.core.NamedRule;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroInvoker;
 import com.mcfjit.jit.macro.Tier4FusedMacroFunction;
+import com.mcfjit.runtime.HolderBucketIndex;
 import com.mcfjit.jit.macro.Tier4FusedMacroLine;
 import com.mcfjit.ir.lower.PromotedSlot;
 import com.mcfjit.ir.model.*;
@@ -672,9 +673,11 @@ final class Pre050FabricFixesTest {
 
     /** Installs a single zero-stringify preferred FusedMacroInvoker inside a Tier4FusedMacroFunction or Tier4FusedMacroLine. */
     private static void installPreferredInvoker(Object tier4Holder, Class<?> holderCls, Object permKey, FusedMacroInvoker<Object> invoker) throws Exception {
+        Class<?> baseCls = holderCls.getSuperclass();
         Class<?> scopeCls = Arrays.stream(holderCls.getDeclaredClasses())
-                .filter(c -> c.getSimpleName().equals("ScopeState")).findFirst().orElseThrow();
-        Class<?> shapeCls = Arrays.stream(holderCls.getDeclaredClasses())
+                .filter(c -> c.getSimpleName().endsWith("ScopeState")).findFirst().orElseThrow();
+        Class<?> baseScopeCls = scopeCls.getSuperclass();
+        Class<?> shapeCls = Arrays.stream(baseCls.getDeclaredClasses())
                 .filter(c -> c.getSimpleName().equals("CompiledShape")).findFirst().orElseThrow();
 
         Constructor<?> shapeCtor = shapeCls.getDeclaredConstructor(
@@ -683,13 +686,13 @@ final class Pre050FabricFixesTest {
         Object shape = shapeCtor.newInstance(0L, invoker, true, true, false);
 
         Object scope = alloc(scopeCls);
-        setField(scope, scopeCls, "cacheKey", permKey);
-        setField(scope, scopeCls, "preferred", shape);
+        setField(scope, baseScopeCls, "cacheKey", permKey);
+        setField(scope, baseScopeCls, "preferred", shape);
         Object shapeArr = java.lang.reflect.Array.newInstance(shapeCls, 1);
         java.lang.reflect.Array.set(shapeArr, 0, shape);
-        setField(scope, scopeCls, "shapes", shapeArr);
+        setField(scope, baseScopeCls, "shapes", shapeArr);
 
-        setField(tier4Holder, holderCls, "fastScope", scope);
+        setField(tier4Holder, baseCls, "fastScope", scope);
     }
 
     // =========================================================================

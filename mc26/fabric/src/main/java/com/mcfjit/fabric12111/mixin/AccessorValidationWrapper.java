@@ -1,3 +1,4 @@
+//? if >=26.4 {
 package com.mcfjit.fabric12111.mixin;
 
 import net.minecraft.commands.arguments.ValidationWrapper;
@@ -15,3 +16,4 @@ public interface AccessorValidationWrapper {
     @Accessor("result")
     Holder<?> mcfjit$getResult();
 }
+//? }

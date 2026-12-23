@@ -56,11 +56,21 @@ public final class CfgDsePass {
             EffectAnalyzer ea,
             ContextLivenessAnalysis ctxLiveness
     ) {
+        return run(fn, pack, ea, ctxLiveness, null);
+    }
+
+    public static DseResult run(
+            LoweredFunction fn,
+            IrPack pack,
+            EffectAnalyzer ea,
+            ContextLivenessAnalysis ctxLiveness,
+            CfgGraph initialCfg
+    ) {
         LoweredFunction current = fn;
         int totalEliminated = 0;
 
         for (int iter = 0; iter < 4; iter++) {
-            CfgGraph cfg = CfgGraph.build(current);
+            CfgGraph cfg = (iter == 0 && initialCfg != null) ? initialCfg : CfgGraph.build(current);
             int[] elimThisRound = new int[1];
             LoweredFunction next = runSingleIteration(current, pack, ea, ctxLiveness, cfg, elimThisRound);
             totalEliminated += elimThisRound[0];

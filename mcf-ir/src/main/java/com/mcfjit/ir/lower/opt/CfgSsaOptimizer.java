@@ -111,7 +111,8 @@ public final class CfgSsaOptimizer {
 
         // Stage 3: CFG Natural-Loop LICM (Loop + ForEachEntity!)
         if (options.enableCfgLicm()) {
-            CfgLicmPass.LicmResult lr = CfgLicmPass.run(current, pack, ea);
+            CfgLicmPass.LicmResult lr = CfgLicmPass.run(
+                    current, pack, ea, am.cfg(current), am.dominatorTree(current), am.naturalLoops(current));
             current = lr.function();
             licmHoisted = lr.hoistedCount();
             if (options.verifyIr()) IrVerifier.assertValid(current);
@@ -128,7 +129,7 @@ public final class CfgSsaOptimizer {
 
         // Stage 5: Fixed-Point Backward DSE
         if (options.enableDse()) {
-            CfgDsePass.DseResult dr = CfgDsePass.run(current, pack, ea, ctxLive);
+            CfgDsePass.DseResult dr = CfgDsePass.run(current, pack, ea, ctxLive, am.cfg(current));
             current = dr.function();
             dseElim = dr.eliminatedInsts();
             if (options.verifyIr()) IrVerifier.assertValid(current);

@@ -3,6 +3,7 @@ package com.mcfjit.ir.pass;
 import com.mcfjit.ir.analysis.AnalysisManager;
 import com.mcfjit.ir.analysis.CallGraph;
 import com.mcfjit.ir.analysis.EffectSummary;
+import com.mcfjit.ir.analysis.RegionFlowUtils;
 import com.mcfjit.ir.model.*;
 
 import java.util.ArrayDeque;
@@ -405,7 +406,7 @@ public final class FunctionInlinePass implements IrPass {
         Region rewritten = rewriteReturnsToBreak(remapped);
         List<IrOp> loopOps = new ArrayList<>(rewritten.ops().size() + 1);
         loopOps.addAll(rewritten.ops());
-        if (!Mem2RegAndDsePass.regionAlwaysTerminates(rewritten)) {
+        if (!RegionFlowUtils.regionAlwaysTerminates(rewritten)) {
             loopOps.add(new IrOp.LoopControl(IrOp.ControlKind.BREAK, false, call.sourceLine()));
         }
         Region loopBody = new Region(loopOps);
@@ -980,7 +981,7 @@ public final class FunctionInlinePass implements IrPass {
                 rebuilt = op;
             }
             out.add(rebuilt);
-            if (Mem2RegAndDsePass.alwaysTerminates(rebuilt)) {
+            if (RegionFlowUtils.alwaysTerminates(rebuilt)) {
                 break;
             }
         }

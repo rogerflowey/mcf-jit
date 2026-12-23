@@ -1,6 +1,6 @@
 package com.mcfjit.fabric12111.mixin;
 
-import com.mcfjit.fabric12111.HolderBucketIndex;
+import com.mcfjit.runtime.HolderBucketIndex;
 import com.mcfjit.fabric12111.ScoreRuntimeOps;
 import com.mcfjit.fabric12111.ShadowSpillScoreboardAccess;
 import com.mcfjit.fabric12111.TrackablePlayerScores;

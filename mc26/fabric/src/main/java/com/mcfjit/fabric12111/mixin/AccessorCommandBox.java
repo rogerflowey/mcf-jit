@@ -1,3 +1,4 @@
+//? if >=26.4 {
 package com.mcfjit.fabric12111.mixin;
 
 import com.mojang.brigadier.CommandDispatcher;
@@ -16,3 +17,4 @@ public interface AccessorCommandBox {
     @Accessor("dispatcher")
     CommandDispatcher<ParseContext> mcfjit$getDispatcher();
 }
+//? }

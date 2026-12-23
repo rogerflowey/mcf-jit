@@ -6,6 +6,7 @@ import com.mcfjit.frontend.McArgUnpacker;
 import com.mcfjit.frontend.packrat.grammar.NbtPathPackratGrammar;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.runtime.MacroFormatUtil;
 import com.mcfjit.turbo.TurboConfig;
 import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
 import com.mojang.brigadier.StringReader;
@@ -41,8 +42,6 @@ import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.ReadOnlyScoreInfo;
 import net.minecraft.world.scores.ScoreHolder;
 
-import java.text.DecimalFormat;
-import java.text.DecimalFormatSymbols;
 import java.util.*;
 
 /**
@@ -58,12 +57,6 @@ public final class NbtRuntimeOps {
     private static final StorageOpKind[] STORAGE_OP_VALUES = StorageOpKind.values();
     private static final TagParser<Tag> NBT_TAG_PARSER = TagParser.create(NbtOps.INSTANCE);
 
-    private static final ThreadLocal<DecimalFormat> TL_DECIMAL_FORMAT = ThreadLocal.withInitial(() -> {
-        DecimalFormat df = new DecimalFormat("#", DecimalFormatSymbols.getInstance(Locale.ROOT));
-        df.setMaximumFractionDigits(15);
-        return df;
-    });
-
     private static final ThreadLocal<BlockPos.MutableBlockPos> TL_MUTABLE_POS =
             ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
 
@@ -73,7 +66,7 @@ public final class NbtRuntimeOps {
     private NbtRuntimeOps() {}
 
     static void clearThreadLocals() {
-        TL_DECIMAL_FORMAT.remove();
+        MacroFormatUtil.clearThreadLocals();
         TL_MUTABLE_POS.remove();
     }
 
@@ -2192,22 +2185,6 @@ public final class NbtRuntimeOps {
         return StringTag.valueOf(String.valueOf(v));
     }
 
-    private static String formatMacroDouble(double d) {
-        if (d >= -9007199254740992.0 && d <= 9007199254740992.0) {
-            long lv = (long) d;
-            if ((double) lv == d) {
-                if (lv == 0L) {
-                    return Double.doubleToRawLongBits(d) < 0L ? "-0" : "0";
-                }
-                if (lv >= Integer.MIN_VALUE && lv <= Integer.MAX_VALUE) {
-                    return Integer.toString((int) lv);
-                }
-                return Long.toString(lv);
-            }
-        }
-        return TL_DECIMAL_FORMAT.get().format(d);
-    }
-
     public static String stringifyMacroArg(Object val) {
         if (val == null) return "";
         if (val instanceof String s) return s;
@@ -2215,11 +2192,11 @@ public final class NbtRuntimeOps {
         if (val instanceof Long l) return Long.toString(l);
         if (val instanceof Byte b) return Byte.toString(b);
         if (val instanceof Short s) return Short.toString(s);
-        if (val instanceof Double d) return formatMacroDouble(d);
-        if (val instanceof Float f) return formatMacroDouble(f);
+        if (val instanceof Double d) return MacroFormatUtil.formatMacroDouble(d);
+        if (val instanceof Float f) return MacroFormatUtil.formatMacroDouble(f);
         if (val instanceof StringTag st) return st.value();
-        if (val instanceof FloatTag ft) return formatMacroDouble(ft.floatValue());
-        if (val instanceof DoubleTag dt) return formatMacroDouble(dt.doubleValue());
+        if (val instanceof FloatTag ft) return MacroFormatUtil.formatMacroDouble(ft.floatValue());
+        if (val instanceof DoubleTag dt) return MacroFormatUtil.formatMacroDouble(dt.doubleValue());
         if (val instanceof ByteTag bt) return Integer.toString(bt.byteValue());
         if (val instanceof ShortTag st) return Integer.toString(st.shortValue());
         if (val instanceof LongTag lt) return Long.toString(lt.longValue());

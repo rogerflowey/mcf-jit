@@ -8,6 +8,7 @@ import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.ir.model.StateLoc;
 import com.mcfjit.ir.model.ValueType;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.runtime.HolderBucketIndex;
 import com.mcfjit.runtime.ScoreSlotTable;
 import com.mcfjit.turbo.TurboConfig;
 import com.mcfjit.turbo.entity.IndexedServerLevel;

@@ -33,15 +33,26 @@ public final class CfgLicmPass {
     public record LicmResult(LoweredFunction function, int hoistedCount) {}
 
     public static LicmResult run(LoweredFunction fn, IrPack pack, EffectAnalyzer ea) {
+        return run(fn, pack, ea, null, null, null);
+    }
+
+    public static LicmResult run(
+            LoweredFunction fn,
+            IrPack pack,
+            EffectAnalyzer ea,
+            CfgGraph initialCfg,
+            DominatorTree initialDom,
+            NaturalLoops initialLoops
+    ) {
         LoweredFunction current = fn;
         int totalHoisted = 0;
 
         // Repeat up to 4 rounds so expressions hoisted out of an inner loop into an outer loop's body
         // can cascade further out of the outer loop!
         for (int round = 0; round < 4; round++) {
-            CfgGraph cfg = CfgGraph.build(current);
-            DominatorTree dom = DominatorTree.compute(cfg);
-            NaturalLoops loops = NaturalLoops.compute(cfg, dom);
+            CfgGraph cfg = (round == 0 && initialCfg != null) ? initialCfg : CfgGraph.build(current);
+            DominatorTree dom = (round == 0 && initialDom != null) ? initialDom : DominatorTree.compute(cfg);
+            NaturalLoops loops = (round == 0 && initialLoops != null) ? initialLoops : NaturalLoops.compute(cfg, dom);
             if (loops.isEmpty()) break;
 
             int[] roundHoisted = new int[1];

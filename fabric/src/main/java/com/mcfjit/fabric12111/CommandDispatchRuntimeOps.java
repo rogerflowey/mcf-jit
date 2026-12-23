@@ -12,6 +12,7 @@ import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.lower.SemanticToCfgLowerer;
 import com.mcfjit.ir.model.*;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.runtime.DirectLeafCommandPolicy;
 import com.mcfjit.runtime.ExecOutcome;
 import com.mcfjit.turbo.nbt.EntityNbtFilterBridge;
 import com.mojang.brigadier.Command;
@@ -96,52 +97,12 @@ public final class CommandDispatchRuntimeOps {
 
     private static final Mc121ArgUnpacker DEFAULT_UNPACKER = new Mc121ArgUnpacker();
 
-    static final int LEAF_NONE = 0;
-    static final int LEAF_SAFE = 1;
-    static final int LEAF_WATERMARK = 2;
+    static final int LEAF_NONE = DirectLeafCommandPolicy.LEAF_NONE;
+    static final int LEAF_SAFE = DirectLeafCommandPolicy.LEAF_SAFE;
+    static final int LEAF_WATERMARK = DirectLeafCommandPolicy.LEAF_WATERMARK;
 
     /** Depth-indexed {@link MutableCssView} pool capacity for reentrant {@code LEAF_WATERMARK} commands. */
-    static final int MUTABLE_CSS_POOL_SIZE = 8;
-
-    /**
-     * Explicit allowlist of provably non-reentrant Vanilla leaf command roots safe for direct
-     * {@link Command#run} execution without queueing onto {@link ExecutionContext}.
-     */
-    private static final Set<String> DIRECT_LEAF_SAFE_ROOTS = Set.of(
-            "attribute", "bossbar", "clone", "data", "difficulty",
-            "experience", "fill", "fillbiome", "forceload", "gamerule", "list",
-            "me", "msg", "particle", "place", "playsound", "random", "rotate",
-            "say", "schedule", "scoreboard", "seed", "setblock", "setworldspawn", "spawnpoint",
-            "stopwatch", "stopsound", "tag", "team", "teammsg", "tell", "tellraw",
-            "tick", "time", "title", "tm", "trigger", "w", "waypoint", "weather", "worldborder", "xp"
-    );
-
-    /**
-     * Explicit allowlist of synchronous Vanilla root commands safe to execute with a pooled
-     * {@link MutableCssView} (Stage 3A.3).
-     * <p>
-     * Async/chat commands ({@code say}, {@code tellraw}, {@code msg}, {@code tell}, {@code w},
-     * {@code me}, {@code teammsg}, {@code tm}) and ALL unknown/modded root commands are strictly
-     * excluded so they ALWAYS receive a clean immutable Vanilla {@link CommandSourceStack} snapshot
-     * (protecting against async escape and third-party {@code @Accessor} Mixins).
-     */
-    private static final Set<String> MUTABLE_CSS_SAFE_ROOTS = Set.of(
-            // Non-chat LEAF_SAFE Vanilla roots
-            "attribute", "bossbar", "clone", "data", "defaultgamemode", "difficulty",
-            "experience", "fill", "fillbiome", "forceload", "gamemode", "gamerule", "list",
-            "particle", "place", "playsound", "random", "rotate",
-            "schedule", "scoreboard", "seed", "setblock", "setworldspawn", "spawnpoint",
-            "spectate", "stopwatch", "stopsound", "tag", "team",
-            "tick", "time", "title", "trigger", "waypoint", "weather", "worldborder", "xp",
-            // Synchronous Vanilla LEAF_WATERMARK roots (pooled by nesting depth)
-            "advancement", "clear", "damage", "effect", "enchant", "give", "item",
-            "kill", "loot", "recipe", "ride", "spreadplayers", "summon", "teleport", "tp"
-    );
-
-    /** Control-flow / meta roots that MUST ALWAYS execute via {@link ExecutionContext}. */
-    private static final Set<String> DIRECT_LEAF_FORBIDDEN_ROOTS = Set.of(
-            "execute", "return", "function", "debug"
-    );
+    static final int MUTABLE_CSS_POOL_SIZE = DirectLeafCommandPolicy.MUTABLE_CSS_POOL_SIZE;
 
     /** 1-slot permission-reference cache carrier (Stage 3A.2). */
     private interface PermCheckCache {
@@ -470,25 +431,19 @@ public final class CommandDispatchRuntimeOps {
     private CommandDispatchRuntimeOps() {}
 
     static String firstCommandToken(String trimmedCmd) {
-        if (trimmedCmd == null || trimmedCmd.isEmpty()) return "";
-        int sp = trimmedCmd.indexOf(' ');
-        return sp < 0 ? trimmedCmd : trimmedCmd.substring(0, sp);
+        return DirectLeafCommandPolicy.firstCommandToken(trimmedCmd);
     }
 
     static boolean isDirectLeafSafeRoot(String trimmedCmd) {
-        return DIRECT_LEAF_SAFE_ROOTS.contains(firstCommandToken(trimmedCmd));
+        return DirectLeafCommandPolicy.isDirectLeafSafeRoot(trimmedCmd);
     }
 
     static boolean isMutableCssSafeRoot(String root) {
-        return MUTABLE_CSS_SAFE_ROOTS.contains(root);
+        return DirectLeafCommandPolicy.isMutableCssSafeRoot(root);
     }
 
-    /**
-     * Pure in-place {@code LevelChunkSection.PalettedContainer} mutators that NEVER unload chunks
-     * or swap {@code LevelChunkSection} references (Stage 3A.4).
-     */
     static boolean isInPlaceBlockMutatorRoot(String root) {
-        return "setblock".equals(root) || "fill".equals(root) || "clone".equals(root);
+        return DirectLeafCommandPolicy.isInPlaceBlockMutatorRoot(root);
     }
 
     private static boolean preservesBlockSectionCache(@Nullable Object actionObj) {
@@ -516,22 +471,18 @@ public final class CommandDispatchRuntimeOps {
     }
 
     static String trimOptionalPrefix(String s) {
-        return s.startsWith("/") ? s.substring(1) : s;
+        return DirectLeafCommandPolicy.trimOptionalPrefix(s);
     }
 
     static int classifyLeafMode(String trimmedCmd, @Nullable Command<?> cmd, boolean singleStage) {
         if (!singleStage || cmd == null || cmd instanceof CustomCommandExecutor<?>) {
             return LEAF_NONE;
         }
-        String root = firstCommandToken(trimmedCmd);
-        if (root.isEmpty() || DIRECT_LEAF_FORBIDDEN_ROOTS.contains(root)) {
-            return LEAF_NONE;
-        }
-        return DIRECT_LEAF_SAFE_ROOTS.contains(root) ? LEAF_SAFE : LEAF_WATERMARK;
+        return DirectLeafCommandPolicy.classifyLeafRoot(trimmedCmd);
     }
 
     private static boolean isSingleBareMacroVar(String trimmed) {
-        return trimmed.startsWith("$(") && trimmed.endsWith(")") && trimmed.indexOf(')') == trimmed.length() - 1;
+        return DirectLeafCommandPolicy.isSingleBareMacroVar(trimmed);
     }
 
     // =========================================================================

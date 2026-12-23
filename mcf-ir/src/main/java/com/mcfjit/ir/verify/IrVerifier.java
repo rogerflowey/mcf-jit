@@ -1,5 +1,6 @@
 package com.mcfjit.ir.verify;
 
+import com.mcfjit.ir.analysis.RegionFlowUtils;
 import com.mcfjit.ir.lower.BasicBlock;
 import com.mcfjit.ir.lower.LoweredFunction;
 import com.mcfjit.ir.lower.LoweredInst;
@@ -8,7 +9,6 @@ import com.mcfjit.ir.lower.opt.CfgGraph;
 import com.mcfjit.ir.lower.opt.DominatorTree;
 import com.mcfjit.ir.lower.opt.LocalSsaForm;
 import com.mcfjit.ir.model.*;
-import com.mcfjit.ir.pass.Mem2RegAndDsePass;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -181,8 +181,8 @@ public final class IrVerifier {
                             localTypes, currentEntityLocals, violations);
                     Set<Integer> elseOut = verifyRegion(g.elseBody(), scope, inDirectLoopScope,
                             localTypes, currentEntityLocals, violations);
-                    boolean thenTerms = Mem2RegAndDsePass.regionAlwaysTerminates(g.thenBody());
-                    boolean elseTerms = !g.elseBody().isEmpty() && Mem2RegAndDsePass.regionAlwaysTerminates(g.elseBody());
+                    boolean thenTerms = RegionFlowUtils.regionAlwaysTerminates(g.thenBody());
+                    boolean elseTerms = !g.elseBody().isEmpty() && RegionFlowUtils.regionAlwaysTerminates(g.elseBody());
                     if (thenTerms && !elseTerms) {
                         currentEntityLocals = elseOut;
                     } else if (!thenTerms && elseTerms) {
@@ -211,14 +211,14 @@ public final class IrVerifier {
                     for (IrOp.SwitchCase sc : cases) {
                         Set<Integer> branchOut = verifyRegion(sc.body(), scope, inDirectLoopScope,
                                 localTypes, currentEntityLocals, violations);
-                        if (!Mem2RegAndDsePass.regionAlwaysTerminates(sc.body())) {
+                        if (!RegionFlowUtils.regionAlwaysTerminates(sc.body())) {
                             if (mergedOut == null) mergedOut = new HashSet<>(branchOut);
                             else mergedOut.retainAll(branchOut);
                         }
                     }
                     Set<Integer> defOut = verifyRegion(sw.defaultBody(), scope, inDirectLoopScope,
                             localTypes, currentEntityLocals, violations);
-                    if (sw.defaultBody().isEmpty() || !Mem2RegAndDsePass.regionAlwaysTerminates(sw.defaultBody())) {
+                    if (sw.defaultBody().isEmpty() || !RegionFlowUtils.regionAlwaysTerminates(sw.defaultBody())) {
                         if (mergedOut == null) mergedOut = new HashSet<>(defOut);
                         else mergedOut.retainAll(defOut);
                     }

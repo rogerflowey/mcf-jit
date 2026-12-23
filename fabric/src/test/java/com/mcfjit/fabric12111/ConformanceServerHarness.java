@@ -94,7 +94,7 @@ final class ConformanceServerHarness {
                     if (ticks == 1) {
                         CommandSourceStack src = server.createCommandSourceStack().withSuppressedOutput();
                         server.getCommands().performPrefixedCommand(src, "forceload add -16 -16 16 16");
-                    } else if (ticks >= 5) {
+                    } else if (ticks >= 5 && (areForceloadedChunksEntityTicking(server.overworld()) || ticks >= 200)) {
                         stage = Stage.PHASE_A_BASELINE;
                     }
                 }
@@ -426,5 +426,17 @@ final class ConformanceServerHarness {
             }
         }
         server.halt(false);
+    }
+
+    private static boolean areForceloadedChunksEntityTicking(ServerLevel overworld) {
+        if (overworld == null) return false;
+        for (int cx = -1; cx <= 1; cx++) {
+            for (int cz = -1; cz <= 1; cz++) {
+                if (!overworld.isPositionEntityTicking(new net.minecraft.core.BlockPos(cx * 16, 64, cz * 16))) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 }

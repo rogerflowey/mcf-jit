@@ -1,10 +1,10 @@
 package com.mcfjit.ir.lower.opt;
 
+import com.mcfjit.ir.analysis.ExprFolder;
 import com.mcfjit.ir.lower.BasicBlock;
 import com.mcfjit.ir.lower.LoweredFunction;
 import com.mcfjit.ir.lower.LoweredInst;
 import com.mcfjit.ir.model.*;
-import com.mcfjit.ir.pass.Mem2RegAndDsePass;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -125,7 +125,7 @@ public final class CfgSccpPass {
         computeCopyAndAffine(fn, cfg, ssa, execBlock, execEdges, lattice, canonical, affines, localCopyHolders);
 
         // Rewrite phase in dominator-tree pre-order so reaching SSA versions of all vars are known at every site:
-        // - Always runs Mem2RegAndDsePass.foldExpr even with 0 constant substitutions (H5!)
+        // - Always runs ExprFolder.foldExpr even with 0 constant substitutions (H5!)
         // - Constant-folds score.div / score.mod when both operands are constant and divisor != 0
         // - Composes SSA affine offsets `(x + c1) + c2 -> x + (c1 + c2)` when a live holder of `x` exists
         // - Eliminates identical self-writes (`Ctx.X = Ctx.X`, unmodified save/restore copies)
@@ -170,7 +170,7 @@ public final class CfgSccpPass {
                     LoweredInst subInst = CfgInstEffects.mapInstExprs(inst, expr -> {
                         Expr sub = substituteConstantsAndAffine(
                                 expr, fn, reads, lattice, canonical, affines, localCopyHolders, stacks, stats);
-                        return Mem2RegAndDsePass.foldExpr(sub);
+                        return ExprFolder.foldExpr(sub);
                     });
                     if (subInst != inst) {
                         blockModified = true;
@@ -498,7 +498,7 @@ public final class CfgSccpPass {
                 LatticeVal opv = evalExpr(u.operand(), fn, reads, lattice);
                 if (opv instanceof LatticeVal.Top) yield LatticeVal.TOP;
                 if (opv instanceof LatticeVal.Const c) {
-                    Expr folded = Mem2RegAndDsePass.foldExpr(new Expr.Unary(u.op(), c.value(), u.factor(), u.type()));
+                    Expr folded = ExprFolder.foldExpr(new Expr.Unary(u.op(), c.value(), u.factor(), u.type()));
                     yield folded instanceof Expr.Const fc ? new LatticeVal.Const(fc) : LatticeVal.BOTTOM;
                 }
                 yield LatticeVal.BOTTOM;
@@ -514,7 +514,7 @@ public final class CfgSccpPass {
                 }
                 LatticeVal rv = evalExpr(b.rhs(), fn, reads, lattice);
                 if (lv instanceof LatticeVal.Const cl && rv instanceof LatticeVal.Const cr) {
-                    Expr folded = Mem2RegAndDsePass.foldExpr(new Expr.Binary(b.op(), cl.value(), cr.value(), b.type()));
+                    Expr folded = ExprFolder.foldExpr(new Expr.Binary(b.op(), cl.value(), cr.value(), b.type()));
                     yield folded instanceof Expr.Const fc ? new LatticeVal.Const(fc) : LatticeVal.BOTTOM;
                 }
                 if (b.op() == Expr.BinaryOp.AND && rv instanceof LatticeVal.Const cr && !cr.value().asBool()
@@ -624,7 +624,7 @@ public final class CfgSccpPass {
                 if (lattice.get(defVal) instanceof LatticeVal.Const) continue;
 
                 Map<LocalSsaForm.SsaVar, LocalSsaForm.SsaValue> reads = ssa.reachingReadsAt(b, idx);
-                Expr foldedVal = Mem2RegAndDsePass.foldExpr(substituteConstantsNoStats(ws.value(), fn, reads, lattice));
+                Expr foldedVal = ExprFolder.foldExpr(substituteConstantsNoStats(ws.value(), fn, reads, lattice));
 
                 if (foldedVal instanceof Expr.Load ld && sameExactType(ws.target(), ld.loc())) {
                     LocalSsaForm.SsaVar srcVar = LocalSsaForm.varForStateLoc(ld.loc(), fn);
@@ -662,7 +662,7 @@ public final class CfgSccpPass {
                             if (srcVal != null) {
                                 AffineVal prevAff = affines.get(srcVal);
                                 if (prevAff != null && prevAff.type() == bin.type()) {
-                                    Expr.Const combined = Mem2RegAndDsePass.combineAffineConsts(
+                                    Expr.Const combined = ExprFolder.combineAffineConsts(
                                             Expr.BinaryOp.ADD, prevAff.offset(), op, c, bin.type());
                                     if (combined != null) {
                                         if (isZeroConst(combined)) {
@@ -908,7 +908,7 @@ public final class CfgSccpPass {
         AffineVal aff = affines.get(srcVal);
         if (aff == null || aff.type() != type) return null;
 
-        Expr.Const combined = Mem2RegAndDsePass.combineAffineConsts(
+        Expr.Const combined = ExprFolder.combineAffineConsts(
                 Expr.BinaryOp.ADD, aff.offset(), op, c2, type);
         if (combined == null) return null;
         // For IEEE-754 float/double, do NOT fold (x + c) - c -> x (mantissa rounding); only allow non-zero combined or exact INT

@@ -4,7 +4,6 @@ plugins {
 }
 
 val mcVersion = stonecutter.current.version
-val is264Plus = stonecutter.eval(mcVersion, ">=26.4")
 group = "com.mcfjit.fabric"
 
 val fabricApiVersion = when (mcVersion) {
@@ -23,13 +22,6 @@ val minecraftDependency = when (mcVersion) {
 
 base {
     archivesName.set("mcf-jit-fabric-$mcVersion")
-}
-
-if (!is264Plus) {
-    tasks.named<JavaCompile>("compileJava") {
-        exclude("com/mcfjit/fabric12111/mixin/AccessorCommandBox.java")
-        exclude("com/mcfjit/fabric12111/mixin/AccessorValidationWrapper.java")
-    }
 }
 
 dependencies {

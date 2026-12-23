@@ -1,8 +1,7 @@
-package com.mcfjit.fabric12111;
+package com.mcfjit.runtime;
 
-import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
-import org.jetbrains.annotations.Nullable;
-
+import java.util.HashSet;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -12,14 +11,15 @@ import java.util.UUID;
  *       ({@code Entity.getScoreboardName() == entity.getStringUUID()}). Immune to fake-player bloat.</li>
  *   <li>{@link #nonUuidHolders}: player names, fake players ({@code #...}), or custom-named holders.</li>
  * </ul>
+ * Pure JDK implementation in {@code :mcf-jit-runtime} shared across MC 1.21.x and 26.x.
  */
 public final class HolderBucketIndex {
 
     public static final HolderBucketIndex EMPTY = new HolderBucketIndex(true);
 
     private final boolean readOnlyEmpty;
-    private @Nullable ObjectOpenHashSet<UUID> entityUuids;
-    private @Nullable ObjectOpenHashSet<String> nonUuidHolders;
+    private HashSet<UUID> entityUuids;
+    private HashSet<String> nonUuidHolders;
 
     public HolderBucketIndex() {
         this(false);
@@ -32,11 +32,10 @@ public final class HolderBucketIndex {
     /**
      * Zero-substring fast UUID parser for canonical 36-char lowercase hyphenated UUIDs
      * ({@code xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}, matching {@code Entity.getStringUUID()}).
-     * Returns {@code null} immediately for fake players, player usernames, uppercase UUIDs,
-     * or any non-UUID string.
+     * Returns {@code null} immediately for fake players, player usernames, uppercase hex,
+     * or any non-canonical UUID string.
      */
-    @Nullable
-    public static UUID tryParseUuid(@Nullable String s) {
+    public static UUID tryParseUuid(String s) {
         if (s == null || s.length() != 36) return null;
         if (s.charAt(8) != '-' || s.charAt(13) != '-' || s.charAt(18) != '-' || s.charAt(23) != '-') {
             return null;
@@ -66,34 +65,34 @@ public final class HolderBucketIndex {
     }
 
     /** Adds a holder entry; returns {@code true} iff this holder was not already present. */
-    public boolean add(@Nullable String holderName, @Nullable UUID parsedUuid) {
+    public boolean add(String holderName, UUID parsedUuid) {
         if (readOnlyEmpty) return false;
         if (parsedUuid != null) {
-            ObjectOpenHashSet<UUID> set = this.entityUuids;
+            HashSet<UUID> set = this.entityUuids;
             if (set == null) {
-                set = new ObjectOpenHashSet<>(4);
+                set = new HashSet<>(4);
                 this.entityUuids = set;
             }
             return set.add(parsedUuid);
         }
         if (holderName == null) return false;
-        ObjectOpenHashSet<String> set = this.nonUuidHolders;
+        HashSet<String> set = this.nonUuidHolders;
         if (set == null) {
-            set = new ObjectOpenHashSet<>(4);
+            set = new HashSet<>(4);
             this.nonUuidHolders = set;
         }
         return set.add(holderName);
     }
 
     /** Removes a holder entry; returns {@code true} iff the holder was present. */
-    public boolean remove(@Nullable String holderName, @Nullable UUID parsedUuid) {
+    public boolean remove(String holderName, UUID parsedUuid) {
         if (readOnlyEmpty) return false;
         if (parsedUuid != null) {
-            ObjectOpenHashSet<UUID> set = this.entityUuids;
+            HashSet<UUID> set = this.entityUuids;
             return set != null && set.remove(parsedUuid);
         }
         if (holderName == null) return false;
-        ObjectOpenHashSet<String> set = this.nonUuidHolders;
+        HashSet<String> set = this.nonUuidHolders;
         return set != null && set.remove(holderName);
     }
 
@@ -117,8 +116,7 @@ public final class HolderBucketIndex {
         return nonUuidHolders != null && !nonUuidHolders.isEmpty();
     }
 
-    @Nullable
-    public ObjectOpenHashSet<UUID> entityUuids() {
+    public Set<UUID> entityUuids() {
         return entityUuids;
     }
 

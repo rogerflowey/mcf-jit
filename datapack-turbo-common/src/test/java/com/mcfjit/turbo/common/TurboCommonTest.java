@@ -212,7 +212,8 @@ class TurboCommonTest {
             if (b == null) return List.of();
             List<String> out = new ArrayList<>();
             b.keys.collectInto(key, out);
-            out.addAll(b.wildcardListeners);
+            var wild = b.wildcardListenersOrNull();
+            if (wild != null) out.addAll(wild);
             return out;
         }
 
@@ -222,17 +223,17 @@ class TurboCommonTest {
             @Override
             public boolean add(String listener) {
                 if (listener.startsWith("wild:")) {
-                    return wildcardListeners.add(listener);
+                    return addWildcardListener(listener);
                 }
                 return keys.addDirectKey(listener, listener.split(":")[0]) == HolderSetBucket.AddResult.BOUND;
             }
 
             @Override
             public boolean remove(String listener) {
-                return keys.remove(listener) || wildcardListeners.remove(listener);
+                return keys.remove(listener) || removeWildcardListener(listener);
             }
 
-            @Override public int totalCount() { return keys.totalCount() + wildcardListeners.size(); }
+            @Override public int totalCount() { return keys.totalCount() + wildcardCount(); }
             @Override public int indexedCount() { return keys.indexedCount(); }
 
             @Override
@@ -330,7 +331,8 @@ class TurboCommonTest {
             if (b == null) return List.of();
             List<String> out = new ArrayList<>();
             b.keys.collectInto(key, out);
-            out.addAll(b.wildcardListeners);
+            var wild = b.wildcardListenersOrNull();
+            if (wild != null) out.addAll(wild);
             return out;
         }
     }

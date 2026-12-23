@@ -1,7 +1,7 @@
 package com.mcfjit.jit.codegen;
 
+import com.mcfjit.ir.analysis.ExprFolder;
 import com.mcfjit.ir.model.*;
-import com.mcfjit.ir.pass.Mem2RegAndDsePass;
 import com.mcfjit.jit.abi.JitExecState;
 import com.mcfjit.jit.abi.RuntimeAbiSpec;
 import org.objectweb.asm.ClassWriter;
@@ -137,7 +137,7 @@ public final class PredicateBytecodeCompiler {
             Function<String, Object> residualLeafDecoder
     ) {
         Objects.requireNonNull(predicateExpr, "predicateExpr");
-        Expr folded = Mem2RegAndDsePass.foldExpr(predicateExpr);
+        Expr folded = ExprFolder.foldExpr(predicateExpr);
         String name = (debugName == null || debugName.isEmpty()) ? "pred" : debugName;
         String className = HiddenClassLoader.GENERATED_PACKAGE_PREFIX
                 + "McfPred$" + sanitize(name) + "$" + PRED_CLASS_SEQ.getAndIncrement();

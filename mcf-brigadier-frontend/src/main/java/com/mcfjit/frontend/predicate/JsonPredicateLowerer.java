@@ -2,20 +2,22 @@ package com.mcfjit.frontend.predicate;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 import com.mcfjit.frontend.FrontendOps;
 import com.mcfjit.ir.model.Expr;
-import com.mcfjit.ir.model.IrPack;
 import com.mcfjit.ir.model.ObjectiveKind;
 import com.mcfjit.ir.model.OpRegistry;
-import com.mcfjit.ir.model.ResourceId;
 import com.mcfjit.ir.model.PredicateSpecs;
+import com.mcfjit.ir.model.ResourceId;
+import com.mcfjit.ir.predicate.PredConditionHandler;
+import com.mcfjit.ir.predicate.PredJsonNode;
+import com.mcfjit.ir.predicate.PredicateTreeLowerer;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -24,24 +26,11 @@ import java.util.Set;
 import java.util.function.Function;
 
 /**
- * Unified Gson-native predicate lowerer (ADR-8).
+ * Gson-native adapter over the unified {@link PredicateTreeLowerer} in {@code :mcf-ir} (ADR-8).
  * <p>
- * Architecture invariants:
- * <ul>
- *   <li><b>ZERO {@code MiniJson} / ZERO {@code JsonSnbtParser} / ZERO {@code net.minecraft.*}</b>:
- *       consumes canonical Gson {@link JsonElement}s encoded directly by Vanilla's
- *       {@code LootItemCondition.DIRECT_CODEC + JsonOps}.</li>
- *   <li><b>Modular {@link ConditionHandler} registry</b>: extensible per-condition-ID dispatch;
- *       every built-in handler validates all top-level keys and fails closed on unknown keys or
- *       unknown conditions.</li>
- *   <li><b>Zero-reparse compile-time residual decoding</b>: whole-tree fallback preserves the
- *       original live Vanilla {@code LootItemCondition} object directly inside
- *       {@link FrontendOps#PRED_RESIDUAL_COND}; partial leaf fallback invokes
- *       {@code decodeResidualCondition} ONCE at compile time and embeds the decoded live object
- *       into {@code Expr.Const.ofObj(residualCondition)}.</li>
- *   <li><b>Cycle, nesting depth, and node-budget guards</b>: bounded reference expansion prevents
- *       cyclic or diamond DAG blowups while falling back cleanly per residual subtree.</li>
- * </ul>
+ * Wraps Gson {@link JsonElement}s in lightweight {@link PredJsonNode} views and supplies
+ * compile-time residual {@code LootItemCondition} decoding via {@link FrontendOps#PRED_RESIDUAL_COND},
+ * guaranteeing a single source of truth for all Minecraft predicate lowering rules.
  */
 public final class JsonPredicateLowerer {
 
@@ -52,6 +41,9 @@ public final class JsonPredicateLowerer {
     static {
         FrontendOps.ensureRegistered();
     }
+
+    private static final Function<Object, Expr> RESIDUAL_EXPR_FACTORY =
+            condObj -> new Expr.Query(FrontendOps.PRED_RESIDUAL_COND, List.of(Expr.Const.ofObj(condObj)));
 
     /** Resolved named predicate target returned by reference resolvers. */
     public record ResolvedPredicate(JsonElement json, Object originalCondition) {
@@ -82,21 +74,12 @@ public final class JsonPredicateLowerer {
 
     public static final JsonPredicateLowerer DEFAULT = builder().build();
 
-    private final Map<String, ConditionHandler> handlers;
-    private final int maxRefDepth;
-    private final int maxExpandedNodes;
-    private final int maxNestingDepth;
+    private final PredicateTreeLowerer delegate;
+    private final Map<String, ConditionHandler> exposedHandlers;
 
-    private JsonPredicateLowerer(
-            Map<String, ConditionHandler> handlers,
-            int maxRefDepth,
-            int maxExpandedNodes,
-            int maxNestingDepth
-    ) {
-        this.handlers = Collections.unmodifiableMap(new LinkedHashMap<>(handlers));
-        this.maxRefDepth = maxRefDepth;
-        this.maxExpandedNodes = maxExpandedNodes;
-        this.maxNestingDepth = maxNestingDepth;
+    private JsonPredicateLowerer(PredicateTreeLowerer delegate, Map<String, ConditionHandler> exposedHandlers) {
+        this.delegate = delegate;
+        this.exposedHandlers = Collections.unmodifiableMap(exposedHandlers);
     }
 
     public static Builder builder() {
@@ -104,56 +87,46 @@ public final class JsonPredicateLowerer {
     }
 
     public Map<String, ConditionHandler> handlers() {
-        return handlers;
+        return exposedHandlers;
     }
 
-    public int maxRefDepth() { return maxRefDepth; }
-    public int maxExpandedNodes() { return maxExpandedNodes; }
-    public int maxNestingDepth() { return maxNestingDepth; }
+    public int maxRefDepth() { return delegate.maxRefDepth(); }
+    public int maxExpandedNodes() { return delegate.maxExpandedNodes(); }
+    public int maxNestingDepth() { return delegate.maxNestingDepth(); }
 
     public static final class Builder {
-        private final Map<String, ConditionHandler> handlers = BuiltInConditionHandlers.defaultHandlers();
-        private int maxRefDepth = DEFAULT_MAX_REF_DEPTH;
-        private int maxExpandedNodes = DEFAULT_MAX_EXPANDED_NODES;
-        private int maxNestingDepth = DEFAULT_MAX_NESTING_DEPTH;
+        private final PredicateTreeLowerer.Builder core = PredicateTreeLowerer.builder();
+        private final Map<String, ConditionHandler> customHandlers = new LinkedHashMap<>();
 
         public Builder register(String conditionId, ConditionHandler handler) {
             Objects.requireNonNull(conditionId, "conditionId");
             Objects.requireNonNull(handler, "handler");
-            handlers.put(ConditionHandler.LoweringContext.normalizeId(conditionId), handler);
+            String norm = ConditionHandler.LoweringContext.normalizeId(conditionId);
+            customHandlers.put(norm, handler);
+            core.register(norm, (node, ctx) -> handler.lower(toGsonElement(node).getAsJsonObject(), wrapContext(ctx)));
             return this;
         }
 
-        public Builder maxRefDepth(int v) {
-            if (v < 1) throw new IllegalArgumentException("maxRefDepth must be >= 1");
-            this.maxRefDepth = v;
-            return this;
-        }
-
-        public Builder maxExpandedNodes(int v) {
-            if (v < 1) throw new IllegalArgumentException("maxExpandedNodes must be >= 1");
-            this.maxExpandedNodes = v;
-            return this;
-        }
-
-        public Builder maxNestingDepth(int v) {
-            if (v < 1) throw new IllegalArgumentException("maxNestingDepth must be >= 1");
-            this.maxNestingDepth = v;
-            return this;
-        }
+        public Builder maxRefDepth(int v) { core.maxRefDepth(v); return this; }
+        public Builder maxExpandedNodes(int v) { core.maxExpandedNodes(v); return this; }
+        public Builder maxNestingDepth(int v) { core.maxNestingDepth(v); return this; }
 
         public JsonPredicateLowerer build() {
-            return new JsonPredicateLowerer(handlers, maxRefDepth, maxExpandedNodes, maxNestingDepth);
+            PredicateTreeLowerer built = core.build();
+            Map<String, ConditionHandler> exposed = new LinkedHashMap<>();
+            for (var e : built.handlers().entrySet()) {
+                ConditionHandler custom = customHandlers.get(e.getKey());
+                if (custom != null) {
+                    exposed.put(e.getKey(), custom);
+                } else {
+                    PredConditionHandler h = e.getValue();
+                    exposed.put(e.getKey(), (obj, ctx) -> h.lower(wrapGson(obj), unwrapContext(ctx)));
+                }
+            }
+            return new JsonPredicateLowerer(built, exposed);
         }
     }
 
-    // ---- Public Entry Points ----
-
-    /**
-     * Lowers a Gson {@link JsonElement} predicate, preserving {@code originalCondition} directly
-     * on whole-tree fallback and using {@code options.decodeResidualCondition()} to pre-decode
-     * any partial residual leaves once at compile time.
-     */
     public PredicateSpecs.LowerResult lower(
             JsonElement rootElement,
             Object originalCondition,
@@ -161,413 +134,192 @@ public final class JsonPredicateLowerer {
             Options options
     ) {
         Options opts = options == null ? Options.DEFAULT_COMMAND : options;
-        State st = new State(this, opts, rootElement, originalCondition, namedRoot);
-        if (rootElement == null || rootElement.isJsonNull()) {
-            return st.finish(st.fallbackCondition(rootElement));
-        }
-        if (namedRoot != null) {
-            st.visiting.add(namedRoot);
-        }
-        try {
-            Expr expr = st.lowerNode(rootElement, namedRoot, originalCondition, 0, 0);
-            return st.finish(expr);
-        } catch (RuntimeException ex) {
-            return st.finish(st.fallbackWholeRoot(rootElement));
-        } finally {
-            if (namedRoot != null) {
-                st.visiting.remove(namedRoot);
-            }
-        }
+        return delegate.lower(wrapGson(rootElement), originalCondition, namedRoot, toCoreOptions(opts));
     }
 
-    /** Convenience overload for inline Gson {@link JsonElement} lowering with optional original live condition. */
     public PredicateSpecs.LowerResult lower(JsonElement rootElement, Object originalCondition, Options options) {
         return lower(rootElement, originalCondition, null, options);
     }
 
-    /** Convenience overload for inline Gson {@link JsonElement} lowering in {@code COMMAND} mode. */
     public PredicateSpecs.LowerResult lower(JsonElement rootElement) {
         return lower(rootElement, null, null, Options.DEFAULT_COMMAND);
     }
 
-    /** Convenience overload parsing RFC-8259 JSON via Gson {@link JsonParser#parseString(String)}. */
     public PredicateSpecs.LowerResult lowerJsonString(String json, Object originalCondition, Options options) {
         Objects.requireNonNull(json, "json");
         JsonElement el;
         try {
             el = JsonParser.parseString(json);
         } catch (JsonParseException ex) {
-            Options opts = options == null ? Options.DEFAULT_COMMAND : options;
-            State st = new State(this, opts, null, originalCondition, null);
             if (originalCondition != null) {
-                return st.finish(st.residualObjectExpr(originalCondition));
+                return new PredicateSpecs.LowerResult(
+                        RESIDUAL_EXPR_FACTORY.apply(originalCondition),
+                        0, 1, false, true, true, false);
             }
-            return st.finish(st.inlineJsonFallbackExpr(json));
+            return new PredicateSpecs.LowerResult(
+                    new Expr.Query(OpRegistry.PREDICATE_EVAL_INLINE, List.of(Expr.Const.ofString(json))),
+                    0, 1, false, true, true, false);
         }
         return lower(el, originalCondition, null, options);
     }
 
-    /** Lowers a named predicate resolved via {@code options.refResolver()}. */
     public PredicateSpecs.LowerResult lowerNamed(ResourceId predId, Options options) {
         Objects.requireNonNull(predId, "predId");
         Options opts = options == null ? Options.DEFAULT_COMMAND : options;
-        if (opts.refResolver() == null) {
-            State st = new State(this, opts, null, null, predId);
-            return st.finish(st.fallbackNamedRef(predId));
-        }
-        ResolvedPredicate resolved = opts.refResolver().apply(predId);
-        if (resolved == null || resolved.json() == null) {
-            State st = new State(this, opts, null, resolved != null ? resolved.originalCondition() : null, predId);
-            if (resolved != null && resolved.originalCondition() != null) {
-                return st.finish(st.residualObjectExpr(resolved.originalCondition()));
-            }
-            return st.finish(st.fallbackNamedRef(predId));
-        }
-        return lower(resolved.json(), resolved.originalCondition(), predId, opts);
+        return delegate.lowerNamed(predId, toCoreOptions(opts));
     }
 
-    // ---- Internal Lowering State & LoweringContext Implementation ----
+    private static PredicateTreeLowerer.Options toCoreOptions(Options opts) {
+        Function<ResourceId, PredicateTreeLowerer.ResolvedTree> refResolver = (opts.refResolver() == null) ? null : id -> {
+            ResolvedPredicate rp = opts.refResolver().apply(id);
+            if (rp == null) return null;
+            return new PredicateTreeLowerer.ResolvedTree(wrapGson(rp.json()), rp.originalCondition());
+        };
+        Function<PredJsonNode, Object> decoder = (opts.decodeResidualCondition() == null) ? null
+                : node -> opts.decodeResidualCondition().apply(toGsonElement(node));
+        return new PredicateTreeLowerer.Options(
+                refResolver, opts.objectiveKinds(), opts.mode(), decoder, RESIDUAL_EXPR_FACTORY, null);
+    }
 
-    private static final class State implements ConditionHandler.LoweringContext {
-        final JsonPredicateLowerer owner;
-        final Options opts;
-        final JsonElement rootElement;
-        final Object originalRootCondition;
-        final ResourceId namedRoot;
-        final Set<ResourceId> visiting = new HashSet<>();
+    private static PredJsonNode wrapGson(JsonElement el) {
+        return (el == null || el.isJsonNull()) ? GsonNode.NULL : new GsonNode(el);
+    }
 
-        // Active frame tracking so handler callbacks know the exact current node/depth/ref metadata
-        int activeRefDepth = 0;
-        int activeNestDepth = 0;
-        ResourceId activeNamedId = null;
-        JsonElement activeNamedElement = null;
-        Object activeOriginalCondition = null;
+    private static JsonElement toGsonElement(PredJsonNode node) {
+        if (node == null || node.isNull()) return JsonNull.INSTANCE;
+        if (node instanceof GsonNode gn) return gn.element;
+        return JsonParser.parseString(node.toJsonString());
+    }
 
-        int expandedNodes = 0;
-        int nativeLeaves = 0;
-        int fallbackLeaves = 0;
-        boolean usesRng = false;
-        boolean usesOrigin = false;
-        boolean usesThisEntity = false;
-        boolean usesNonThisEntity = false;
-        boolean seenTypeKey = false;
+    private static ConditionHandler.LoweringContext wrapContext(PredConditionHandler.LoweringContext ctx) {
+        return new ConditionHandler.LoweringContext() {
+            @Override public PredicateSpecs.ContextMode mode() { return ctx.mode(); }
+            @Override public boolean isDummyObjective(String objective) { return ctx.isDummyObjective(objective); }
+            @Override public boolean exactIntSchema() { return ctx.exactIntSchema(); }
+            @Override public void markNativeLeaf() { ctx.markNativeLeaf(); }
+            @Override public void markUsesRng() { ctx.markUsesRng(); }
+            @Override public void markUsesOrigin() { ctx.markUsesOrigin(); }
+            @Override public void markUsesThisEntity() { ctx.markUsesThisEntity(); }
+            @Override public void markUsesNonThisEntity() { ctx.markUsesNonThisEntity(); }
+            @Override public Expr lowerChild(JsonElement element) { return ctx.lowerChild(wrapGson(element)); }
+            @Override public Expr lowerReference(String refName, JsonElement rawNode) { return ctx.lowerReference(refName, wrapGson(rawNode)); }
+            @Override public Expr lowerTermList(List<JsonElement> terms, boolean isAnd, JsonElement wholeNode) {
+                List<PredJsonNode> wrapped = new ArrayList<>(terms.size());
+                for (JsonElement t : terms) wrapped.add(wrapGson(t));
+                return ctx.lowerTermList(wrapped, isAnd, wrapGson(wholeNode));
+            }
+            @Override public Expr fallbackCondition(JsonElement node) { return ctx.fallbackCondition(wrapGson(node)); }
+            @Override public Expr fallbackNamedRef(ResourceId predId) { return ctx.fallbackNamedRef(predId); }
+        };
+    }
 
-        State(
-                JsonPredicateLowerer owner,
-                Options opts,
-                JsonElement rootElement,
-                Object originalRootCondition,
-                ResourceId namedRoot
-        ) {
-            this.owner = owner;
-            this.opts = opts;
-            this.rootElement = rootElement;
-            this.originalRootCondition = originalRootCondition;
-            this.namedRoot = namedRoot;
-            this.seenTypeKey = detectTypeKey(rootElement);
+    private static PredConditionHandler.LoweringContext unwrapContext(ConditionHandler.LoweringContext ctx) {
+        return new PredConditionHandler.LoweringContext() {
+            @Override public PredicateSpecs.ContextMode mode() { return ctx.mode(); }
+            @Override public boolean isDummyObjective(String objective) { return ctx.isDummyObjective(objective); }
+            @Override public boolean exactIntSchema() { return ctx.exactIntSchema(); }
+            @Override public void markNativeLeaf() { ctx.markNativeLeaf(); }
+            @Override public void markUsesRng() { ctx.markUsesRng(); }
+            @Override public void markUsesOrigin() { ctx.markUsesOrigin(); }
+            @Override public void markUsesThisEntity() { ctx.markUsesThisEntity(); }
+            @Override public void markUsesNonThisEntity() { ctx.markUsesNonThisEntity(); }
+            @Override public Expr lowerChild(PredJsonNode element) { return ctx.lowerChild(toGsonElement(element)); }
+            @Override public Expr lowerReference(String refName, PredJsonNode rawNode) { return ctx.lowerReference(refName, toGsonElement(rawNode)); }
+            @Override public Expr lowerTermList(List<PredJsonNode> terms, boolean isAnd, PredJsonNode wholeNode) {
+                List<JsonElement> unwrapped = new ArrayList<>(terms.size());
+                for (PredJsonNode t : terms) unwrapped.add(toGsonElement(t));
+                return ctx.lowerTermList(unwrapped, isAnd, toGsonElement(wholeNode));
+            }
+            @Override public Expr fallbackCondition(PredJsonNode node) { return ctx.fallbackCondition(toGsonElement(node)); }
+            @Override public Expr fallbackNamedRef(ResourceId predId) { return ctx.fallbackNamedRef(predId); }
+        };
+    }
+
+    private static final class GsonNode implements PredJsonNode {
+        static final GsonNode NULL = new GsonNode(JsonNull.INSTANCE);
+
+        final JsonElement element;
+
+        GsonNode(JsonElement element) {
+            this.element = element;
         }
 
-        private static boolean detectTypeKey(JsonElement el) {
-            if (el == null || el.isJsonNull()) return false;
-            if (el.isJsonObject()) {
-                JsonObject o = el.getAsJsonObject();
-                if (o.has("type") && !o.has("condition")) return true;
-                if (o.has("condition")) return false;
-                return false;
-            }
-            if (el.isJsonArray()) {
-                for (JsonElement item : el.getAsJsonArray()) {
-                    if (detectTypeKey(item)) return true;
-                }
-            }
-            return false;
-        }
+        @Override public boolean isNull() { return element == null || element.isJsonNull(); }
+        @Override public boolean isObject() { return element != null && element.isJsonObject(); }
+        @Override public boolean isArray() { return element != null && element.isJsonArray(); }
+        @Override public boolean isPrimitive() { return element != null && element.isJsonPrimitive(); }
 
-        @Override public PredicateSpecs.ContextMode mode() { return opts.mode(); }
+        @Override public boolean isString() { return isPrimitive() && element.getAsJsonPrimitive().isString(); }
+        @Override public boolean isBoolean() { return isPrimitive() && element.getAsJsonPrimitive().isBoolean(); }
+        @Override public boolean isNumber() { return isPrimitive() && element.getAsJsonPrimitive().isNumber(); }
 
-        @Override public boolean exactIntSchema() { return seenTypeKey; }
+        @Override public String asString() { return element.getAsString(); }
+        @Override public boolean asBoolean() { return element.getAsBoolean(); }
+        @Override public Number asNumber() { return element.getAsNumber(); }
+
+        @Override public boolean has(String key) { return isObject() && element.getAsJsonObject().has(key); }
 
         @Override
-        public boolean isDummyObjective(String objective) {
-            ObjectiveKind kind = opts.objectiveKinds().get(objective);
-            if (kind != null) {
-                return kind == ObjectiveKind.DUMMY;
-            }
-            return !opts.objectiveKinds().containsKey(IrPack.AUTHORITATIVE_SNAPSHOT_KEY);
+        public PredJsonNode get(String key) {
+            if (!isObject()) return null;
+            JsonElement v = element.getAsJsonObject().get(key);
+            return v == null ? null : wrapGson(v);
         }
 
-        @Override public void markNativeLeaf() { nativeLeaves++; }
-        @Override public void markUsesRng() { usesRng = true; }
-        @Override public void markUsesOrigin() { usesOrigin = true; }
-        @Override public void markUsesThisEntity() { usesThisEntity = true; }
-        @Override public void markUsesNonThisEntity() { usesNonThisEntity = true; }
+        @Override public Set<String> keySet() { return isObject() ? element.getAsJsonObject().keySet() : Set.of(); }
 
         @Override
-        public Expr lowerChild(JsonElement element) {
-            return lowerNode(element, null, null, activeRefDepth, activeNestDepth + 1);
-        }
-
-        @Override
-        public Expr lowerReference(String refName, JsonElement rawNode) {
-            ResourceId targetId;
-            try {
-                targetId = ResourceId.parse(refName);
-            } catch (RuntimeException ex) {
-                return fallbackCondition(rawNode);
+        public Set<Map.Entry<String, PredJsonNode>> entrySet() {
+            if (!isObject()) return Set.of();
+            JsonObject obj = element.getAsJsonObject();
+            Map<String, PredJsonNode> out = new LinkedHashMap<>(obj.size());
+            for (var e : obj.entrySet()) {
+                out.put(e.getKey(), wrapGson(e.getValue()));
             }
-            if (visiting.contains(targetId)) {
-                // Exact Vanilla ConditionReference.test semantics: ctx.pushVisitedElement(target)
-                // returns false on any cyclic back-edge instead of re-entering with an empty visited set.
-                markNativeLeaf();
-                return Expr.FALSE;
-            }
-            if (opts.refResolver() == null
-                    || activeRefDepth >= owner.maxRefDepth
-                    || activeNestDepth >= owner.maxNestingDepth
-                    || expandedNodes >= owner.maxExpandedNodes) {
-                return fallbackNamedRef(targetId);
-            }
-            ResolvedPredicate resolved = opts.refResolver().apply(targetId);
-            if (resolved == null || resolved.json() == null) {
-                if (resolved != null && resolved.originalCondition() != null) {
-                    return residualObjectExpr(resolved.originalCondition());
-                }
-                return fallbackNamedRef(targetId);
-            }
-            visiting.add(targetId);
-            try {
-                return lowerNode(resolved.json(), targetId, resolved.originalCondition(),
-                        activeRefDepth + 1, activeNestDepth + 1);
-            } finally {
-                visiting.remove(targetId);
-            }
+            return out.entrySet();
         }
 
         @Override
-        public Expr lowerTermList(List<JsonElement> terms, boolean isAnd, JsonElement wholeNode) {
-            if (terms.isEmpty()) {
-                return isAnd ? Expr.TRUE : Expr.FALSE;
-            }
-            if (expandedNodes + terms.size() > owner.maxExpandedNodes) {
-                return fallbackCondition(wholeNode);
-            }
-            Expr shortCircuitConst = isAnd ? Expr.FALSE : Expr.TRUE;
-            Expr identityConst = isAnd ? Expr.TRUE : Expr.FALSE;
-            List<Expr> lowered = new ArrayList<>(terms.size());
-            for (int i = 0; i < terms.size(); i++) {
-                if (expandedNodes >= owner.maxExpandedNodes) {
-                    List<JsonElement> remaining = terms.subList(i, terms.size());
-                    JsonElement remNode;
-                    if (remaining.size() == 1) {
-                        remNode = remaining.get(0);
-                    } else {
-                        boolean useType = seenTypeKey || detectTypeKey(wholeNode);
-                        if (!useType) {
-                            for (JsonElement r : remaining) {
-                                if (detectTypeKey(r)) {
-                                    useType = true;
-                                    break;
-                                }
-                            }
-                        }
-                        String condKey = useType ? "type" : "condition";
-                        JsonObject wrapper = new JsonObject();
-                        wrapper.addProperty(condKey, isAnd ? "minecraft:all_of" : "minecraft:any_of");
-                        JsonArray remArr = new JsonArray(remaining.size());
-                        for (JsonElement r : remaining) remArr.add(r.deepCopy());
-                        wrapper.add("terms", remArr);
-                        remNode = wrapper;
-                    }
-                    lowered.add(fallbackSubNode(remNode));
-                    break;
-                }
-                Expr e = lowerChild(terms.get(i));
-                if (e.equals(identityConst)) {
-                    continue;
-                }
-                lowered.add(e);
-                if (e.equals(shortCircuitConst)) {
-                    break;
-                }
-            }
-            if (lowered.isEmpty()) {
-                return identityConst;
-            }
-            return reduceBalanced(lowered, 0, lowered.size(), isAnd);
-        }
-
-        private static Expr reduceBalanced(List<Expr> items, int lo, int hi, boolean isAnd) {
-            int len = hi - lo;
-            if (len == 1) return items.get(lo);
-            int mid = lo + (len >>> 1);
-            Expr left = reduceBalanced(items, lo, mid, isAnd);
-            Expr right = reduceBalanced(items, mid, hi, isAnd);
-            return isAnd ? Expr.and(left, right) : Expr.or(left, right);
-        }
-
-        Expr lowerNode(
-                JsonElement node,
-                ResourceId nodeNamedId,
-                Object nodeOriginalCond,
-                int refDepth,
-                int nestDepth
-        ) {
-            int prevRef = activeRefDepth;
-            int prevNest = activeNestDepth;
-            ResourceId prevNamedId = activeNamedId;
-            JsonElement prevNamedEl = activeNamedElement;
-            Object prevOrig = activeOriginalCondition;
-
-            activeRefDepth = refDepth;
-            activeNestDepth = nestDepth;
-            activeNamedId = nodeNamedId;
-            activeNamedElement = nodeNamedId != null ? node : null;
-            activeOriginalCondition = nodeOriginalCond;
-
-            try {
-                if (node == null || node.isJsonNull()) {
-                    return fallbackCondition(node);
-                }
-                if (nestDepth >= owner.maxNestingDepth || ++expandedNodes > owner.maxExpandedNodes) {
-                    return fallbackCondition(node);
-                }
-                // JSON array shorthand `[term1, term2, ...]` == `minecraft:all_of`
-                if (node.isJsonArray()) {
-                    JsonArray arr = node.getAsJsonArray();
-                    List<JsonElement> items = new ArrayList<>(arr.size());
-                    for (JsonElement el : arr) items.add(el);
-                    return lowerTermList(items, true, node);
-                }
-                // MC 26.3+ inline named predicate reference `"namespace:path"`
-                if (BuiltInConditionHandlers.isNonEmptyNonTagString(node)) {
-                    return lowerReference(node.getAsString(), node);
-                }
-                if (!node.isJsonObject()) {
-                    return fallbackCondition(node);
-                }
-                JsonObject obj = node.getAsJsonObject();
-                if (obj.has("type") && !obj.has("condition")) {
-                    seenTypeKey = true;
-                }
-                String condRaw = obj.has("condition")
-                        ? BuiltInConditionHandlers.asStringOrNull(obj.get("condition"))
-                        : BuiltInConditionHandlers.asStringOrNull(obj.get("type"));
-                if (condRaw == null || condRaw.isEmpty()) {
-                    return fallbackCondition(obj);
-                }
-                String condId = ConditionHandler.LoweringContext.normalizeId(condRaw);
-                ConditionHandler handler = owner.handlers.get(condId);
-                if (handler == null) {
-                    return fallbackCondition(obj);
-                }
-                return handler.lower(obj, this);
-            } finally {
-                activeRefDepth = prevRef;
-                activeNestDepth = prevNest;
-                activeNamedId = prevNamedId;
-                activeNamedElement = prevNamedEl;
-                activeOriginalCondition = prevOrig;
-            }
+        public int size() {
+            if (isObject()) return element.getAsJsonObject().size();
+            if (isArray()) return element.getAsJsonArray().size();
+            return 0;
         }
 
         @Override
-        public Expr fallbackCondition(JsonElement node) {
-            // 1. Whole-tree fallback preserves the exact live Vanilla LootItemCondition (ZERO re-decoding!)
-            if (node != null && node == rootElement && originalRootCondition != null) {
-                return residualObjectExpr(originalRootCondition);
+        public List<PredJsonNode> elements() {
+            if (!isArray()) return List.of();
+            JsonArray arr = element.getAsJsonArray();
+            List<PredJsonNode> out = new ArrayList<>(arr.size());
+            for (JsonElement item : arr) {
+                out.add(wrapGson(item));
             }
-            if (node != null && activeOriginalCondition != null && node == activeNamedElement) {
-                return residualObjectExpr(activeOriginalCondition);
-            }
-            if (node != null && activeNamedId != null && node == activeNamedElement) {
-                return fallbackNamedRef(activeNamedId);
-            }
-            return fallbackSubNode(node);
+            return out;
         }
 
-        Expr fallbackWholeRoot(JsonElement node) {
-            if (originalRootCondition != null) {
-                return residualObjectExpr(originalRootCondition);
-            }
-            if (namedRoot != null) {
-                return fallbackNamedRef(namedRoot);
-            }
-            return fallbackSubNode(node);
-        }
+        @Override public String toJsonString() { return element == null ? "null" : element.toString(); }
+        @Override public Object unwrapRaw() { return element; }
 
-        private Expr fallbackSubNode(JsonElement node) {
-            // MC 26.3+ bare string predicate reference ("ns:pred") cannot be fed to DIRECT_CODEC:
-            // emit a named-predicate ref query directly!
-            if (BuiltInConditionHandlers.isNonEmptyNonTagString(node)) {
-                try {
-                    return fallbackNamedRef(ResourceId.parse(node.getAsString()));
-                } catch (IllegalArgumentException ignored) {
-                    // Fall through to generic fail-closed residual handling.
-                }
+        @Override
+        public PredJsonNode wrapTermsObject(String condKey, String condValue, List<PredJsonNode> terms) {
+            JsonObject wrapper = new JsonObject();
+            wrapper.addProperty(condKey, condValue);
+            JsonArray remArr = new JsonArray(terms.size());
+            for (PredJsonNode r : terms) {
+                remArr.add(toGsonElement(r).deepCopy());
             }
-            // JSON array shorthand `[term1, term2, ...]` cannot be fed directly to DIRECT_CODEC:
-            // wrap into an `all_of` object using the active schema key.
-            if (node != null && node.isJsonArray()) {
-                JsonObject wrapper = new JsonObject();
-                String condKey = (seenTypeKey || detectTypeKey(node)) ? "type" : "condition";
-                wrapper.addProperty(condKey, "minecraft:all_of");
-                wrapper.add("terms", node.deepCopy());
-                node = wrapper;
-            }
-            if (node != null && opts.decodeResidualCondition() != null) {
-                Object decoded = safeDecode(opts.decodeResidualCondition(), node);
-                if (decoded == null && node instanceof JsonObject jo && jo.has("condition") && !jo.has("type")) {
-                    // Retry with MC 26.3+ "type" discriminator if synthetic wrapper defaulted to "condition".
-                    JsonObject retry = jo.deepCopy();
-                    retry.add("type", retry.remove("condition"));
-                    decoded = safeDecode(opts.decodeResidualCondition(), retry);
-                    if (decoded != null) {
-                        seenTypeKey = true;
-                    }
-                }
-                if (decoded != null) {
-                    return residualObjectExpr(decoded);
-                }
-            }
-            if (node == null && namedRoot != null) {
-                return fallbackNamedRef(namedRoot);
-            }
-            return inlineJsonFallbackExpr(node == null ? "{}" : node.toString());
+            wrapper.add("terms", remArr);
+            return new GsonNode(wrapper);
         }
 
         @Override
-        public Expr fallbackNamedRef(ResourceId predId) {
-            fallbackLeaves++;
-            usesOrigin = true;
-            usesThisEntity = true;
-            return new Expr.Query(OpRegistry.PREDICATE_EVAL_REF, List.of(Expr.Const.ofObj(predId)));
-        }
-
-        Expr residualObjectExpr(Object conditionObj) {
-            fallbackLeaves++;
-            usesOrigin = true;
-            usesThisEntity = true;
-            return new Expr.Query(FrontendOps.PRED_RESIDUAL_COND, List.of(Expr.Const.ofObj(conditionObj)));
-        }
-
-        Expr inlineJsonFallbackExpr(String json) {
-            fallbackLeaves++;
-            usesOrigin = true;
-            usesThisEntity = true;
-            return new Expr.Query(OpRegistry.PREDICATE_EVAL_INLINE, List.of(Expr.Const.ofString(json)));
-        }
-
-        private static Object safeDecode(Function<JsonElement, Object> decoder, JsonElement el) {
-            try {
-                return decoder.apply(el);
-            } catch (RuntimeException ignored) {
-                return null;
+        public PredJsonNode withTypeKeyInsteadOfCondition() {
+            if (!isObject()) return this;
+            JsonObject retry = element.getAsJsonObject().deepCopy();
+            if (retry.has("condition") && !retry.has("type")) {
+                retry.add("type", retry.remove("condition"));
             }
-        }
-
-        PredicateSpecs.LowerResult finish(Expr expr) {
-            return new PredicateSpecs.LowerResult(
-                    expr, nativeLeaves, fallbackLeaves, usesRng, usesOrigin, usesThisEntity, usesNonThisEntity);
+            return new GsonNode(retry);
         }
     }
 }

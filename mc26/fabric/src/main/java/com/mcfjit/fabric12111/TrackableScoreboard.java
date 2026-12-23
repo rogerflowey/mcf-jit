@@ -1,5 +1,6 @@
 package com.mcfjit.fabric12111;
 
+import com.mcfjit.runtime.HolderBucketIndex;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.PlayerTeam;
 import org.jetbrains.annotations.Nullable;

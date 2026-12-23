@@ -21,7 +21,6 @@ import com.mojang.brigadier.context.ContextChain;
 
 import java.util.AbstractMap;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -29,11 +28,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -58,19 +54,12 @@ import java.util.function.BooleanSupplier;
  *
  * @param <S> Brigadier command source type
  */
-public final class Tier4FusedMacroFunction<S> {
+public final class Tier4FusedMacroFunction<S>
+        extends AbstractTier4MacroController<S, Tier4FusedMacroFunction.FnScopeState<S>> {
 
     private static final AtomicLong SYNTHETIC_FN_SEQ = new AtomicLong(1);
-    private static final Object NULL_SCOPE_SENTINEL = new Object();
     private static final long FNV_OFFSET_BASIS = 0xcbf29ce484222325L;
     private static final long FNV_PRIME = 0x100000001b3L;
-
-    @SuppressWarnings("rawtypes")
-    private static final ThreadLocal<IncrementalParseState> THREAD_GUARD_STATE =
-            ThreadLocal.withInitial(IncrementalParseState::createReusable);
-
-    @SuppressWarnings("rawtypes")
-    private static final CompiledShape[] EMPTY_SHAPES = new CompiledShape[0];
 
     /** Ordered entry of a mixed static + dynamic macro function. */
     public sealed interface FunctionLine<S> permits FunctionLine.PlainLine, FunctionLine.DynamicLine {
@@ -148,24 +137,8 @@ public final class Tier4FusedMacroFunction<S> {
     ) {
     }
 
-    private record CompiledShape<S>(
-            long fingerprint,
-            FusedMacroInvoker<S> invoker,
-            boolean zeroStringify,
-            boolean fullyNative,
-            boolean needsGuardState
-    ) {
-    }
-
-    private static final class ScopeState<S> {
-        final Object cacheKey;
-        @SuppressWarnings("unchecked")
-        volatile CompiledShape<S>[] shapes = EMPTY_SHAPES;
-        volatile CompiledShape<S> preferred;
-        CompiledShape<S> lastFallbackHit;
+    static final class FnScopeState<S> extends BaseScopeState<S> {
         volatile boolean megamorphic;
-        volatile boolean fallbackReleased;
-        volatile boolean evicted;
 
         // Cold learning state guarded strictly by writeLock
         final Map<Long, Integer> fnShapeObservations = new LinkedHashMap<>();
@@ -175,13 +148,10 @@ public final class Tier4FusedMacroFunction<S> {
         final long[] lastObservedLineFp;
         final boolean[] hasLastObservedLineFp;
         final String[] lastObservedExpanded;
-        int discoveryBudget;
-        int declinedAttempts;
 
         @SuppressWarnings("unchecked")
-        ScopeState(Object cacheKey, int dynamicLineCount, int initialBudget) {
-            this.cacheKey = cacheKey;
-            this.discoveryBudget = initialBudget;
+        FnScopeState(Object cacheKey, int dynamicLineCount, int initialBudget) {
+            super(cacheKey, initialBudget);
             this.distinctLineFps = new Set[dynamicLineCount];
             for (int i = 0; i < dynamicLineCount; i++) {
                 this.distinctLineFps[i] = new HashSet<>();
@@ -191,31 +161,17 @@ public final class Tier4FusedMacroFunction<S> {
             this.lastObservedExpanded = new String[dynamicLineCount];
         }
 
+        @Override
         boolean needsDiscovery(int maxShapes) {
-            return !megamorphic && shapes.length < maxShapes && discoveryBudget > 0;
+            return !megamorphic && super.needsDiscovery(maxShapes);
         }
     }
 
     private final ResourceId functionId;
-    private final BrigadierIncrementalMacroEngine<S> engine;
     private final List<FunctionLine<S>> lines;
     private final List<DynamicLineSlot<S>> dynamicSlots;
-    private final List<String> callerParamNames;
     private final Map<String, Integer> callerParamIndex;
-    private final BrigadierToIrLifter.LiftOptions liftOptions;
-    private final IrPhase2Compiler phase2Compiler;
-    private final Executor asyncCompileExecutor;
-    private final BooleanSupplier generationValid;
     private final boolean canFuse;
-
-    private volatile ScopeState<S> fastScope;
-    private final ConcurrentHashMap<Object, ScopeState<S>> scopes = new ConcurrentHashMap<>();
-    private final Object writeLock = new Object();
-    private final LinkedHashMap<Object, ScopeState<S>> lruOrder;
-
-    private final LongAdder tier4Hits = new LongAdder();
-    private final LongAdder tier4Deopts = new LongAdder();
-    private final AtomicInteger pendingAsyncCompiles = new AtomicInteger(0);
 
     public Tier4FusedMacroFunction(
             ResourceId functionId,
@@ -238,10 +194,10 @@ public final class Tier4FusedMacroFunction<S> {
             Executor asyncCompileExecutor,
             BooleanSupplier generationValid
     ) {
+        super(engine, callerParamNames, liftOptions, phase2Compiler, asyncCompileExecutor, generationValid,
+                Math.max(4, engine.config().maxScopesPerLine() + 1));
         this.functionId = Objects.requireNonNull(functionId, "functionId");
-        this.engine = Objects.requireNonNull(engine, "engine");
         this.lines = List.copyOf(Objects.requireNonNull(lines, "lines"));
-        this.callerParamNames = List.copyOf(Objects.requireNonNull(callerParamNames, "callerParamNames"));
         if (this.callerParamNames.size() > 4) {
             Map<String, Integer> idxMap = new HashMap<>(this.callerParamNames.size() * 2);
             for (int i = 0; i < this.callerParamNames.size(); i++) {
@@ -251,10 +207,6 @@ public final class Tier4FusedMacroFunction<S> {
         } else {
             this.callerParamIndex = null;
         }
-        this.liftOptions = liftOptions != null ? liftOptions : BrigadierToIrLifter.LiftOptions.DEFAULT;
-        this.phase2Compiler = phase2Compiler;
-        this.asyncCompileExecutor = asyncCompileExecutor;
-        this.generationValid = generationValid;
 
         List<DynamicLineSlot<S>> dyn = new ArrayList<>();
         boolean allMapped = true;
@@ -271,8 +223,11 @@ public final class Tier4FusedMacroFunction<S> {
         }
         this.dynamicSlots = List.copyOf(dyn);
         this.canFuse = allMapped && !dyn.isEmpty() && phase2Compiler != null && engine.unpacker() != null;
-        int maxScopes = engine.config().maxScopesPerLine();
-        this.lruOrder = new LinkedHashMap<>(Math.max(4, maxScopes + 1), 0.75f, true);
+    }
+
+    @Override
+    protected FnScopeState<S> createScope(Object cacheKey, int initialBudget) {
+        return new FnScopeState<>(cacheKey, dynamicSlots.size(), initialBudget);
     }
 
     private static int[] buildVarToCallerSlot(List<String> templateVars, List<String> callerParams) {
@@ -294,7 +249,6 @@ public final class Tier4FusedMacroFunction<S> {
      * @return {@code true} iff ALL lines passed Phase 1 and the whole function executed natively;
      *         {@code false} on clean zero-side-effect deopt
      */
-    @SuppressWarnings("unchecked")
     public boolean tryExecuteFused(
             S source,
             Object[] rawMacroArgs,
@@ -308,7 +262,7 @@ public final class Tier4FusedMacroFunction<S> {
         if (!canFuse || rawMacroArgs == null) {
             return false;
         }
-        return tryExecuteFusedWithPermKey(
+        return executeFusedHotPath(
                 source, permissionKeyOf(source), rawMacroArgs,
                 execState, level, executor, x, y, z, yaw, pitch, ctxFlags);
     }
@@ -317,7 +271,6 @@ public final class Tier4FusedMacroFunction<S> {
      * Same as {@link #tryExecuteFused}, accepting an already-computed permission cache key
      * (eliminating per-call {@code permissionCacheKey(source)} normalization on hot callers).
      */
-    @SuppressWarnings("unchecked")
     public boolean tryExecuteFusedWithPermKey(
             S source,
             Object permKey,
@@ -332,133 +285,9 @@ public final class Tier4FusedMacroFunction<S> {
         if (!canFuse || rawMacroArgs == null) {
             return false;
         }
-        Object cacheKey = permKey != null ? permKey : NULL_SCOPE_SENTINEL;
-
-        ScopeState<S> scope = this.fastScope;
-        if (scope == null || scope.evicted || (scope.cacheKey != cacheKey && !scope.cacheKey.equals(cacheKey))) {
-            scope = scopes.get(cacheKey);
-            if (scope == null || scope.evicted) {
-                return false;
-            }
-            synchronized (writeLock) {
-                if (!scope.evicted && scopes.get(cacheKey) == scope) {
-                    this.fastScope = scope;
-                }
-            }
-        }
-
-        CompiledShape<S> pref = scope.preferred;
-        if (pref != null && pref.zeroStringify()) {
-            IncrementalParseState<CommandTrackedInput<S>> guardState = pref.needsGuardState()
-                    ? (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get()
-                    : null;
-            if (pref.invoker().tryExecute(
-                    source, permKey, rawMacroArgs, guardState,
-                    execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
-                if (scope.lastFallbackHit != null) {
-                    scope.lastFallbackHit = null;
-                }
-                tier4Hits.increment();
-                return true;
-            }
-            tier4Deopts.increment();
-        }
-        return tryExecuteFusedMultiShape(
-                scope, pref, source, permKey, rawMacroArgs,
+        return executeFusedHotPath(
+                source, permKey, rawMacroArgs,
                 execState, level, executor, x, y, z, yaw, pitch, ctxFlags);
-    }
-
-    @SuppressWarnings("unchecked")
-    private boolean tryExecuteFusedMultiShape(
-            ScopeState<S> scope,
-            CompiledShape<S> pref,
-            S source,
-            Object permKey,
-            Object[] rawMacroArgs,
-            Object execState,
-            Object level,
-            Object executor,
-            double x, double y, double z,
-            float yaw, float pitch,
-            int ctxFlags
-    ) {
-        CompiledShape<S>[] list = scope.shapes;
-        int n = list.length;
-        if (n == 0) {
-            return false;
-        }
-        IncrementalParseState<CommandTrackedInput<S>> guardState = null;
-
-        // 2. Remaining zero-stringify shapes
-        int i = 0;
-        for (; i < n; i++) {
-            CompiledShape<S> cand = list[i];
-            if (!cand.zeroStringify()) {
-                break;
-            }
-            if (cand == pref) {
-                continue;
-            }
-            if (cand.needsGuardState() && guardState == null) {
-                guardState = (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get();
-            }
-            if (cand.invoker().tryExecute(
-                    source, permKey, rawMacroArgs, cand.needsGuardState() ? guardState : null,
-                    execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
-                promotePreferredWithHysteresis(scope, pref, cand);
-                tier4Hits.increment();
-                return true;
-            }
-            tier4Deopts.increment();
-        }
-
-        // 3. Preferred full-line shape, then any remaining full-line shapes
-        if (pref != null && !pref.zeroStringify()) {
-            if (pref.needsGuardState() && guardState == null) {
-                guardState = (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get();
-            }
-            if (pref.invoker().tryExecute(
-                    source, permKey, rawMacroArgs, pref.needsGuardState() ? guardState : null,
-                    execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
-                if (scope.lastFallbackHit != null) {
-                    scope.lastFallbackHit = null;
-                }
-                tier4Hits.increment();
-                return true;
-            }
-            tier4Deopts.increment();
-        }
-
-        for (; i < n; i++) {
-            CompiledShape<S> cand = list[i];
-            if (cand == pref) {
-                continue;
-            }
-            if (cand.needsGuardState() && guardState == null) {
-                guardState = (IncrementalParseState<CommandTrackedInput<S>>) THREAD_GUARD_STATE.get();
-            }
-            if (cand.invoker().tryExecute(
-                    source, permKey, rawMacroArgs, cand.needsGuardState() ? guardState : null,
-                    execState, level, executor, x, y, z, yaw, pitch, ctxFlags)) {
-                promotePreferredWithHysteresis(scope, pref, cand);
-                tier4Hits.increment();
-                return true;
-            }
-            tier4Deopts.increment();
-        }
-        return false;
-    }
-
-    /** 2-strike hysteresis preventing preferred-shape ping-pong on interleaved polymorphic calls. */
-    private static <S> void promotePreferredWithHysteresis(
-            ScopeState<S> scope, CompiledShape<S> pref, CompiledShape<S> cand
-    ) {
-        if (pref == null || scope.lastFallbackHit == cand) {
-            scope.preferred = cand;
-            scope.lastFallbackHit = null;
-        } else {
-            scope.lastFallbackHit = cand;
-        }
     }
 
     /** Fast lock-free check whether {@code source}'s permission scope is still learning shapes. */
@@ -466,18 +295,14 @@ public final class Tier4FusedMacroFunction<S> {
         if (!canFuse) {
             return false;
         }
-        Object permKey = permissionKeyOf(source);
-        Object cacheKey = permKey != null ? permKey : NULL_SCOPE_SENTINEL;
-        ScopeState<S> s = scopes.get(cacheKey);
-        return s == null || s.needsDiscovery(engine.config().maxShapesPerLine());
+        return checkNeedsDiscovery(cacheKeyOf(permissionKeyOf(source)));
     }
 
     /** Releases retained per-line Packrat {@code MemoTable} state for {@code source}'s scope (idempotent). */
     public void releaseFallbackState(S source) {
-        Object permKey = permissionKeyOf(source);
-        Object cacheKey = permKey != null ? permKey : NULL_SCOPE_SENTINEL;
+        Object cacheKey = cacheKeyOf(permissionKeyOf(source));
         boolean shouldRelease = false;
-        ScopeState<S> s = scopes.get(cacheKey);
+        FnScopeState<S> s = scopes.get(cacheKey);
         if (s != null) {
             synchronized (writeLock) {
                 if (!s.fallbackReleased) {
@@ -588,7 +413,7 @@ public final class Tier4FusedMacroFunction<S> {
         boolean shouldReleaseFallback = false;
         synchronized (writeLock) {
             PackratEngineConfig cfg = engine.config();
-            ScopeState<S> scope = getOrCreateScopeLocked(cacheKey);
+            FnScopeState<S> scope = getOrCreateScopeLocked(cacheKey);
             if (scope.discoveryBudget > 0) {
                 scope.discoveryBudget--;
             }
@@ -604,40 +429,6 @@ public final class Tier4FusedMacroFunction<S> {
         }
     }
 
-    private boolean checkNeedsDiscovery(Object cacheKey) {
-        ScopeState<S> s = scopes.get(cacheKey);
-        return s == null || s.needsDiscovery(engine.config().maxShapesPerLine());
-    }
-
-    private ScopeState<S> getOrCreateScopeLocked(Object cacheKey) {
-        ScopeState<S> scope = lruOrder.get(cacheKey);
-        if (scope != null) {
-            return scope;
-        }
-        PackratEngineConfig cfg = engine.config();
-        int initialBudget = Math.max(32, cfg.maxShapesPerLine() * (cfg.promotionThreshold() + 2));
-        scope = new ScopeState<>(cacheKey, dynamicSlots.size(), initialBudget);
-        lruOrder.put(cacheKey, scope);
-        scopes.put(cacheKey, scope);
-        if (lruOrder.size() > cfg.maxScopesPerLine()) {
-            Object eldestKey = lruOrder.keySet().iterator().next();
-            ScopeState<S> evictedScope = lruOrder.remove(eldestKey);
-            scopes.remove(eldestKey);
-            if (evictedScope != null) {
-                evictedScope.evicted = true;
-                int released = evictedScope.shapes.length;
-                for (int i = 0; i < released; i++) {
-                    engine.releaseGlobalCompiledSpineSlot();
-                }
-            }
-            ScopeState<S> curFast = this.fastScope;
-            if (curFast != null && curFast.cacheKey.equals(eldestKey)) {
-                this.fastScope = null;
-            }
-        }
-        return scope;
-    }
-
     private void observeWholeFunctionPass(
             S source,
             Object permKey,
@@ -650,7 +441,7 @@ public final class Tier4FusedMacroFunction<S> {
         boolean shouldReleaseFallback = false;
         synchronized (writeLock) {
             PackratEngineConfig cfg = engine.config();
-            ScopeState<S> scope = getOrCreateScopeLocked(cacheKey);
+            FnScopeState<S> scope = getOrCreateScopeLocked(cacheKey);
             if (!scope.needsDiscovery(cfg.maxShapesPerLine())) {
                 return;
             }
@@ -697,36 +488,27 @@ public final class Tier4FusedMacroFunction<S> {
                     fnFp *= FNV_PRIME;
                 }
 
-                if (!abortPass && !scope.pendingFnShapes.contains(fnFp)) {
-                    boolean alreadyCompiled = false;
-                    for (CompiledShape<S> existing : scope.shapes) {
-                        if (existing.fingerprint() == fnFp) {
-                            alreadyCompiled = true;
-                            break;
+                if (!abortPass && !scope.pendingFnShapes.contains(fnFp) && !hasCompiledFingerprint(scope, fnFp)) {
+                    scope.discoveryBudget--;
+                    if (scope.declinedFnShapes.containsKey(fnFp)) {
+                        scope.declinedAttempts++;
+                    } else {
+                        int count = scope.fnShapeObservations.getOrDefault(fnFp, 0) + 1;
+                        if (count < cfg.promotionThreshold()) {
+                            if (scope.fnShapeObservations.size() < cfg.maxShapesPerLine() * 4) {
+                                scope.fnShapeObservations.put(fnFp, count);
+                            }
+                        } else {
+                            scope.fnShapeObservations.remove(fnFp);
+                            compileAndPublishWholeFunctionLocked(
+                                    source, permKey, scope, fnFp, rawMacroArgs, snapshots, expandedTexts);
                         }
                     }
-                    if (!alreadyCompiled) {
-                        scope.discoveryBudget--;
-                        if (scope.declinedFnShapes.containsKey(fnFp)) {
-                            scope.declinedAttempts++;
-                        } else {
-                            int count = scope.fnShapeObservations.getOrDefault(fnFp, 0) + 1;
-                            if (count < cfg.promotionThreshold()) {
-                                if (scope.fnShapeObservations.size() < cfg.maxShapesPerLine() * 4) {
-                                    scope.fnShapeObservations.put(fnFp, count);
-                                }
-                            } else {
-                                scope.fnShapeObservations.remove(fnFp);
-                                compileAndPublishWholeFunctionLocked(
-                                        source, permKey, scope, fnFp, rawMacroArgs, snapshots, expandedTexts);
-                            }
-                        }
-                        if (!scope.needsDiscovery(cfg.maxShapesPerLine())
-                                && scope.pendingFnShapes.isEmpty()
-                                && !scope.fallbackReleased) {
-                            scope.fallbackReleased = true;
-                            shouldReleaseFallback = true;
-                        }
+                    if (!scope.needsDiscovery(cfg.maxShapesPerLine())
+                            && scope.pendingFnShapes.isEmpty()
+                            && !scope.fallbackReleased) {
+                        scope.fallbackReleased = true;
+                        shouldReleaseFallback = true;
                     }
                 }
             }
@@ -745,7 +527,7 @@ public final class Tier4FusedMacroFunction<S> {
     private void compileAndPublishWholeFunctionLocked(
             S source,
             Object permKey,
-            ScopeState<S> scope,
+            FnScopeState<S> scope,
             long fnFp,
             Object[] rawMacroArgs,
             TracedLineSnapshot<S>[] snapshots,
@@ -955,57 +737,21 @@ public final class Tier4FusedMacroFunction<S> {
         }
     }
 
-    private boolean publishCompiledShapeLocked(ScopeState<S> scope, CompiledShape<S> compiled) {
-        if (scope.evicted || scopes.get(scope.cacheKey) != scope) {
-            return false;
-        }
-        CompiledShape<S>[] prev = scope.shapes;
-        for (CompiledShape<S> existing : prev) {
-            if (existing.fingerprint() == compiled.fingerprint()) {
-                return false;
-            }
-        }
-        CompiledShape<S>[] next = Arrays.copyOf(prev, prev.length + 1);
-        if (compiled.zeroStringify()) {
-            int insertAt = prev.length;
-            for (int i = 0; i < prev.length; i++) {
-                if (!prev[i].zeroStringify()) {
-                    insertAt = i;
-                    break;
-                }
-            }
-            System.arraycopy(prev, insertAt, next, insertAt + 1, prev.length - insertAt);
-            next[insertAt] = compiled;
-        } else {
-            next[prev.length] = compiled;
-        }
-        scope.shapes = next;
-        scope.preferred = compiled;
-        this.fastScope = scope;
-        return true;
-    }
-
-    private static <S> void declineFnShape(ScopeState<S> scope, long fnFp) {
+    private static <S> void declineFnShape(FnScopeState<S> scope, long fnFp) {
         scope.declinedFnShapes.put(fnFp, Boolean.TRUE);
         scope.declinedAttempts++;
-    }
-
-    private Object permissionKeyOf(S source) {
-        McArgUnpacker u = engine.unpacker();
-        return (u != null && source != null) ? u.permissionCacheKey(source) : null;
     }
 
     public ResourceId functionId() { return functionId; }
     public boolean canFuse() { return canFuse; }
     public List<FunctionLine<S>> lines() { return lines; }
-    public int pendingAsyncCompiles() { return pendingAsyncCompiles.get(); }
 
     public Tier4FunctionStats stats() {
         int totalShapes = 0;
         int zeroStrShapes = 0;
         int scopeCount = 0;
         boolean anyMega = false;
-        for (ScopeState<S> s : scopes.values()) {
+        for (FnScopeState<S> s : scopes.values()) {
             scopeCount++;
             if (s.megamorphic) {
                 anyMega = true;
@@ -1075,24 +821,11 @@ public final class Tier4FusedMacroFunction<S> {
     }
 
     public void clear() {
-        synchronized (writeLock) {
-            for (ScopeState<S> s : scopes.values()) {
-                s.evicted = true;
-                int released = s.shapes.length;
-                for (int i = 0; i < released; i++) {
-                    engine.releaseGlobalCompiledSpineSlot();
-                }
-            }
-            scopes.clear();
-            lruOrder.clear();
-            fastScope = null;
-        }
+        clearScopesAndStats();
         for (DynamicLineSlot<S> slot : dynamicSlots) {
             if (slot != null && slot.packratLine != null) {
                 slot.packratLine.clear();
             }
         }
-        tier4Hits.reset();
-        tier4Deopts.reset();
     }
 }

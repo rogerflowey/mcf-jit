@@ -83,10 +83,34 @@ public abstract class AbstractTriggerIndex<T, P, L> {
     }
 
     /**
-     * Base per-player bucket exposing common listener counts, wildcard list, and {@link #clear()}.
+     * Base per-player bucket exposing common listener counts, lazy wildcard set, and {@link #clear()}.
+     * <p>
+     * {@link #wildcardListeners} is allocated lazily on first wildcard insertion so trigger indices
+     * that maintain shared or specialized wildcard storage incur zero per-player set allocation.
      */
     public abstract static class PlayerBucketBase<L> {
-        protected final LinkedHashSet<L> wildcardListeners = new LinkedHashSet<>();
+        private LinkedHashSet<L> wildcardListeners;
+
+        protected final LinkedHashSet<L> wildcardListeners() {
+            LinkedHashSet<L> set = this.wildcardListeners;
+            if (set == null) {
+                set = new LinkedHashSet<>(4);
+                this.wildcardListeners = set;
+            }
+            return set;
+        }
+
+        protected final Set<L> wildcardListenersOrNull() {
+            return this.wildcardListeners;
+        }
+
+        protected final boolean addWildcardListener(L listener) {
+            return wildcardListeners().add(listener);
+        }
+
+        protected final boolean removeWildcardListener(L listener) {
+            return this.wildcardListeners != null && this.wildcardListeners.remove(listener);
+        }
 
         public abstract boolean add(L listener);
 
@@ -105,7 +129,7 @@ public abstract class AbstractTriggerIndex<T, P, L> {
         }
 
         public int wildcardCount() {
-            return wildcardListeners.size();
+            return wildcardListeners == null ? 0 : wildcardListeners.size();
         }
 
         public int pendingTagCount() {
@@ -117,7 +141,9 @@ public abstract class AbstractTriggerIndex<T, P, L> {
         }
 
         public void clear() {
-            wildcardListeners.clear();
+            if (wildcardListeners != null) {
+                wildcardListeners.clear();
+            }
         }
     }
 

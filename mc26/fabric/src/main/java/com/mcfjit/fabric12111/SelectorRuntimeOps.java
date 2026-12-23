@@ -7,6 +7,7 @@ import com.mcfjit.ir.model.ScoreRange;
 import com.mcfjit.ir.model.ScoreSlot;
 import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.ir.model.StateLoc;
+import com.mcfjit.runtime.HolderBucketIndex;
 import com.mcfjit.turbo.TurboConfig;
 import com.mcfjit.turbo.api.EntityIndexAccess;
 import com.mcfjit.turbo.api.EntityIndexRegistry;
@@ -1250,7 +1251,7 @@ public final class SelectorRuntimeOps {
         ArrayList<Entity> orderedMatches = null;
         boolean stubLevel = searchLevel.getClass() != ServerLevel.class;
 
-        ObjectOpenHashSet<UUID> uuids = bucket.entityUuids();
+        Set<UUID> uuids = bucket.entityUuids();
         if (uuids != null && !uuids.isEmpty()) {
             boolean probedStub = !stubLevel;
             for (UUID uuid : uuids) {
@@ -1390,7 +1391,7 @@ public final class SelectorRuntimeOps {
         int found = 0;
         boolean reqAlive = cs.requiresAlive;
         boolean stubLevel = searchLevel.getClass() != ServerLevel.class;
-        ObjectOpenHashSet<UUID> uuids = bucket.entityUuids();
+        Set<UUID> uuids = bucket.entityUuids();
         if (uuids != null && !uuids.isEmpty()) {
             boolean probedStub = !stubLevel;
             for (UUID uuid : uuids) {
@@ -1477,7 +1478,7 @@ public final class SelectorRuntimeOps {
         long minOrderSeq = Long.MAX_VALUE;
         boolean stubLevel = searchLevel.getClass() != ServerLevel.class;
 
-        ObjectOpenHashSet<UUID> uuids = bucket.entityUuids();
+        Set<UUID> uuids = bucket.entityUuids();
         if (uuids != null && !uuids.isEmpty()) {
             boolean probedStub = !stubLevel;
             for (UUID uuid : uuids) {

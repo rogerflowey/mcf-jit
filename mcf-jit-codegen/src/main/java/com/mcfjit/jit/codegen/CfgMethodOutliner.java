@@ -2224,24 +2224,56 @@ final class CfgMethodOutliner {
         throw new IllegalStateException("CfgMethodOutliner failed to outline predicate " + debugName);
     }
 
+    private record PredLowerFrame(Expr lhs, int altTarget, boolean isAnd) {}
+
     private static int lowerPredicateToCfg(Expr expr, int onTrue, int onFalse, List<PredBlock> blocks) {
-        if (expr instanceof Expr.Const con) {
-            return con.asBool() ? onTrue : onFalse;
+        Deque<PredLowerFrame> stack = new ArrayDeque<>();
+        Expr curExpr = expr;
+        int curTrue = onTrue;
+        int curFalse = onFalse;
+
+        while (true) {
+            // Tail-strip NOT and descend right-hand side of AND/OR iteratively (zero JVM stack recursion!)
+            int result;
+            while (true) {
+                if (curExpr instanceof Expr.Const con) {
+                    result = con.asBool() ? curTrue : curFalse;
+                    break;
+                }
+                if (curExpr instanceof Expr.Unary u && u.op() == Expr.UnaryOp.NOT) {
+                    int tmp = curTrue;
+                    curTrue = curFalse;
+                    curFalse = tmp;
+                    curExpr = u.operand();
+                    continue;
+                }
+                if (curExpr instanceof Expr.Binary b && b.op() == Expr.BinaryOp.AND) {
+                    stack.push(new PredLowerFrame(b.lhs(), curFalse, true));
+                    curExpr = b.rhs();
+                    continue;
+                }
+                if (curExpr instanceof Expr.Binary b && b.op() == Expr.BinaryOp.OR) {
+                    stack.push(new PredLowerFrame(b.lhs(), curTrue, false));
+                    curExpr = b.rhs();
+                    continue;
+                }
+                result = blocks.size();
+                blocks.add(new PredBlock(result, curExpr, curTrue, curFalse));
+                break;
+            }
+            if (stack.isEmpty()) {
+                return result;
+            }
+            PredLowerFrame frame = stack.pop();
+            curExpr = frame.lhs();
+            if (frame.isAnd()) {
+                curTrue = result;
+                curFalse = frame.altTarget();
+            } else {
+                curTrue = frame.altTarget();
+                curFalse = result;
+            }
         }
-        if (expr instanceof Expr.Unary u && u.op() == Expr.UnaryOp.NOT) {
-            return lowerPredicateToCfg(u.operand(), onFalse, onTrue, blocks);
-        }
-        if (expr instanceof Expr.Binary b && b.op() == Expr.BinaryOp.AND) {
-            int rhsEntry = lowerPredicateToCfg(b.rhs(), onTrue, onFalse, blocks);
-            return lowerPredicateToCfg(b.lhs(), rhsEntry, onFalse, blocks);
-        }
-        if (expr instanceof Expr.Binary b && b.op() == Expr.BinaryOp.OR) {
-            int rhsEntry = lowerPredicateToCfg(b.rhs(), onTrue, onFalse, blocks);
-            return lowerPredicateToCfg(b.lhs(), onTrue, rhsEntry, blocks);
-        }
-        int id = blocks.size();
-        blocks.add(new PredBlock(id, expr, onTrue, onFalse));
-        return id;
     }
 
     private static List<Integer> computePredRpo(List<PredBlock> blocks, int entryId) {

@@ -2,6 +2,7 @@ package com.mcfjit.fabric12111;
 
 import com.mcfjit.ir.model.SelectorPlan;
 import com.mcfjit.jit.abi.JitExecState;
+import com.mcfjit.runtime.HolderBucketIndex;
 import com.mcfjit.turbo.entity.ServerLevelEntityIndex;
 import com.mojang.brigadier.StringReader;
 import net.minecraft.commands.CommandSourceStack;

@@ -1,10 +1,6 @@
-package com.mcfjit.frontend.predicate;
+package com.mcfjit.ir.predicate;
 
-import com.google.gson.JsonArray;
-import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonPrimitive;
-import com.mcfjit.frontend.predicate.ConditionHandler.LoweringContext;
+import com.mcfjit.ir.predicate.PredConditionHandler.LoweringContext;
 import com.mcfjit.ir.model.BlockMatcher;
 import com.mcfjit.ir.model.EntityFieldId;
 import com.mcfjit.ir.model.EntityRef;
@@ -25,10 +21,10 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Modular built-in {@link ConditionHandler} implementations consuming Gson {@link JsonObject}s
+ * Modular built-in {@link PredConditionHandler} implementations consuming {@link PredJsonNode}s
  * directly with strict fail-closed unknown-key checks on every condition object (ADR-8).
  */
-final class BuiltInConditionHandlers {
+final class BuiltInPredicateHandlers {
 
     private static final Set<String> KEYS_TERMS        = Set.of("condition", "type", "terms");
     private static final Set<String> KEYS_INVERTED     = Set.of("condition", "type", "term");
@@ -43,74 +39,73 @@ final class BuiltInConditionHandlers {
     private static final Set<String> KEYS_DAMAGE_SRC   = Set.of("condition", "type", "predicate");
     private static final Set<String> KEYS_KILLED_BY    = Set.of("condition", "type");
 
-    private BuiltInConditionHandlers() {}
+    private BuiltInPredicateHandlers() {}
 
-    static Map<String, ConditionHandler> defaultHandlers() {
-        Map<String, ConditionHandler> map = new LinkedHashMap<>();
-        map.put("minecraft:all_of", BuiltInConditionHandlers::lowerAllOf);
-        map.put("minecraft:any_of", BuiltInConditionHandlers::lowerAnyOf);
-        map.put("minecraft:alternative", BuiltInConditionHandlers::lowerAnyOf);
-        map.put("minecraft:inverted", BuiltInConditionHandlers::lowerInverted);
-        map.put("minecraft:reference", BuiltInConditionHandlers::lowerReference);
-        map.put("minecraft:time_check", BuiltInConditionHandlers::lowerTimeCheck);
-        map.put("minecraft:weather_check", BuiltInConditionHandlers::lowerWeatherCheck);
-        map.put("minecraft:random_chance", BuiltInConditionHandlers::lowerRandomChance);
-        map.put("minecraft:entity_scores", BuiltInConditionHandlers::lowerEntityScores);
-        map.put("minecraft:value_check", BuiltInConditionHandlers::lowerValueCheck);
-        map.put("minecraft:location_check", BuiltInConditionHandlers::lowerLocationCheck);
-        map.put("minecraft:entity_properties", BuiltInConditionHandlers::lowerEntityProperties);
-        map.put("minecraft:damage_source_properties", BuiltInConditionHandlers::lowerDamageSourceProperties);
-        map.put("minecraft:killed_by_player", BuiltInConditionHandlers::lowerKilledByPlayer);
+    static Map<String, PredConditionHandler> defaultHandlers() {
+        Map<String, PredConditionHandler> map = new LinkedHashMap<>();
+        map.put("minecraft:all_of", BuiltInPredicateHandlers::lowerAllOf);
+        map.put("minecraft:any_of", BuiltInPredicateHandlers::lowerAnyOf);
+        map.put("minecraft:alternative", BuiltInPredicateHandlers::lowerAnyOf);
+        map.put("minecraft:inverted", BuiltInPredicateHandlers::lowerInverted);
+        map.put("minecraft:reference", BuiltInPredicateHandlers::lowerReference);
+        map.put("minecraft:time_check", BuiltInPredicateHandlers::lowerTimeCheck);
+        map.put("minecraft:weather_check", BuiltInPredicateHandlers::lowerWeatherCheck);
+        map.put("minecraft:random_chance", BuiltInPredicateHandlers::lowerRandomChance);
+        map.put("minecraft:entity_scores", BuiltInPredicateHandlers::lowerEntityScores);
+        map.put("minecraft:value_check", BuiltInPredicateHandlers::lowerValueCheck);
+        map.put("minecraft:location_check", BuiltInPredicateHandlers::lowerLocationCheck);
+        map.put("minecraft:entity_properties", BuiltInPredicateHandlers::lowerEntityProperties);
+        map.put("minecraft:damage_source_properties", BuiltInPredicateHandlers::lowerDamageSourceProperties);
+        map.put("minecraft:killed_by_player", BuiltInPredicateHandlers::lowerKilledByPlayer);
         return map;
     }
 
     // ---- Logical Combinators & References ----
 
-    private static Expr lowerAllOf(JsonObject obj, LoweringContext ctx) {
+    private static Expr lowerAllOf(PredJsonNode obj, LoweringContext ctx) {
         if (!LoweringContext.hasOnlyAllowedKeys(obj, KEYS_TERMS)) {
             return ctx.fallbackCondition(obj);
         }
         return lowerCombinatorTerms(obj, true, ctx);
     }
 
-    private static Expr lowerAnyOf(JsonObject obj, LoweringContext ctx) {
+    private static Expr lowerAnyOf(PredJsonNode obj, LoweringContext ctx) {
         if (!LoweringContext.hasOnlyAllowedKeys(obj, KEYS_TERMS)) {
             return ctx.fallbackCondition(obj);
         }
         return lowerCombinatorTerms(obj, false, ctx);
     }
 
-    private static Expr lowerCombinatorTerms(JsonObject obj, boolean isAnd, LoweringContext ctx) {
-        JsonElement termsEl = obj.get("terms");
-        if (termsEl == null || termsEl.isJsonNull()) {
+    private static Expr lowerCombinatorTerms(PredJsonNode obj, boolean isAnd, LoweringContext ctx) {
+        PredJsonNode termsEl = obj.get("terms");
+        if (termsEl == null || termsEl.isNull()) {
             return ctx.fallbackCondition(obj);
         }
-        if (termsEl.isJsonArray()) {
-            JsonArray arr = termsEl.getAsJsonArray();
-            List<JsonElement> list = new ArrayList<>(arr.size());
-            for (JsonElement item : arr) {
+        if (termsEl.isArray()) {
+            List<PredJsonNode> list = new ArrayList<>(termsEl.size());
+            for (PredJsonNode item : termsEl.elements()) {
                 list.add(item);
             }
             return ctx.lowerTermList(list, isAnd, obj);
         }
-        if (termsEl.isJsonObject() || isNonEmptyNonTagString(termsEl)) {
+        if (termsEl.isObject() || isNonEmptyNonTagString(termsEl)) {
             return ctx.lowerTermList(List.of(termsEl), isAnd, obj);
         }
         return ctx.fallbackCondition(obj);
     }
 
-    private static Expr lowerInverted(JsonObject obj, LoweringContext ctx) {
+    private static Expr lowerInverted(PredJsonNode obj, LoweringContext ctx) {
         if (!LoweringContext.hasOnlyAllowedKeys(obj, KEYS_INVERTED)) {
             return ctx.fallbackCondition(obj);
         }
-        JsonElement term = obj.get("term");
-        if (term == null || term.isJsonNull()) {
+        PredJsonNode term = obj.get("term");
+        if (term == null || term.isNull()) {
             return ctx.fallbackCondition(obj);
         }
         return Expr.not(ctx.lowerChild(term));
     }
 
-    private static Expr lowerReference(JsonObject obj, LoweringContext ctx) {
+    private static Expr lowerReference(PredJsonNode obj, LoweringContext ctx) {
         if (!LoweringContext.hasOnlyAllowedKeys(obj, KEYS_REFERENCE)) {
             return ctx.fallbackCondition(obj);
         }
@@ -123,7 +118,7 @@ final class BuiltInConditionHandlers {
 
     // ---- Pure World / Global Checks (LICM-Hoistable) ----
 
-    private static Expr lowerTimeCheck(JsonObject obj, LoweringContext ctx) {
+    private static Expr lowerTimeCheck(PredJsonNode obj, LoweringContext ctx) {
         if (!LoweringContext.hasOnlyAllowedKeys(obj, KEYS_TIME_CHECK)) {
             return ctx.fallbackCondition(obj);
         }
@@ -133,8 +128,8 @@ final class BuiltInConditionHandlers {
                 return ctx.fallbackCondition(obj);
             }
         }
-        JsonElement valEl = obj.get("value");
-        if (valEl == null || valEl.isJsonNull()) {
+        PredJsonNode valEl = obj.get("value");
+        if (valEl == null || valEl.isNull()) {
             return ctx.fallbackCondition(obj);
         }
         long period = 0L;
@@ -154,7 +149,7 @@ final class BuiltInConditionHandlers {
         return rangeCheck;
     }
 
-    private static Expr lowerWeatherCheck(JsonObject obj, LoweringContext ctx) {
+    private static Expr lowerWeatherCheck(PredJsonNode obj, LoweringContext ctx) {
         if (!LoweringContext.hasOnlyAllowedKeys(obj, KEYS_WEATHER)) {
             return ctx.fallbackCondition(obj);
         }
@@ -183,12 +178,12 @@ final class BuiltInConditionHandlers {
 
     // ---- Impure RNG (ADR-8: LOOT_CONTEXT preserves custom LootContext RNG via residual leaf!) ----
 
-    private static Expr lowerRandomChance(JsonObject obj, LoweringContext ctx) {
+    private static Expr lowerRandomChance(PredJsonNode obj, LoweringContext ctx) {
         if (!LoweringContext.hasOnlyAllowedKeys(obj, KEYS_RANDOM)) {
             return ctx.fallbackCondition(obj);
         }
-        JsonElement chanceEl = obj.get("chance");
-        if (chanceEl == null || chanceEl.isJsonNull()) {
+        PredJsonNode chanceEl = obj.get("chance");
+        if (chanceEl == null || chanceEl.isNull()) {
             return ctx.fallbackCondition(obj);
         }
         if (ctx.mode() == PredicateSpecs.ContextMode.LOOT_CONTEXT) {
@@ -206,13 +201,13 @@ final class BuiltInConditionHandlers {
 
     // ---- Score & Value Checks ----
 
-    private static Expr lowerEntityScores(JsonObject obj, LoweringContext ctx) {
+    private static Expr lowerEntityScores(PredJsonNode obj, LoweringContext ctx) {
         if (!LoweringContext.hasOnlyAllowedKeys(obj, KEYS_SCORES)) {
             return ctx.fallbackCondition(obj);
         }
         String target = asStringOrNull(obj.get("entity"));
-        JsonElement scoresEl = obj.get("scores");
-        if (target == null || target.isEmpty() || scoresEl == null || !scoresEl.isJsonObject()) {
+        PredJsonNode scoresEl = obj.get("scores");
+        if (target == null || target.isEmpty() || scoresEl == null || !scoresEl.isObject()) {
             return ctx.fallbackCondition(obj);
         }
         if (!"this".equals(target)) {
@@ -226,8 +221,8 @@ final class BuiltInConditionHandlers {
         ctx.markUsesThisEntity();
         Expr acc = new Expr.Unary(Expr.UnaryOp.NOT_NULL,
                 new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY), ValueType.BOOL);
-        JsonObject scoresObj = scoresEl.getAsJsonObject();
-        JsonObject residualScores = null;
+        PredJsonNode scoresObj = scoresEl;
+        Map<String, Object> residualScores = null;
         int residualCount = 0;
 
         for (var e : scoresObj.entrySet()) {
@@ -237,8 +232,8 @@ final class BuiltInConditionHandlers {
             Expr loadScore = new Expr.Load(scoreLoc, ValueType.INT);
             Expr rangeCheck = lowerIntRange(loadScore, e.getValue(), ctx);
             if (rangeCheck == null) {
-                if (residualScores == null) residualScores = new JsonObject();
-                residualScores.add(objective, e.getValue().deepCopy());
+                if (residualScores == null) residualScores = new LinkedHashMap<>();
+                residualScores.put(objective, PredJsonNode.toJavaObject(e.getValue()));
                 residualCount++;
             } else {
                 acc = Expr.and(acc, Expr.and(new Expr.HasState(scoreLoc), rangeCheck));
@@ -250,24 +245,24 @@ final class BuiltInConditionHandlers {
                 return ctx.fallbackCondition(obj);
             }
             String condKey = (obj.has("type") && !obj.has("condition")) ? "type" : "condition";
-            JsonObject residual = new JsonObject();
-            residual.addProperty(condKey, "minecraft:entity_scores");
-            residual.addProperty("entity", "this");
-            residual.add("scores", residualScores);
-            acc = Expr.and(acc, ctx.fallbackCondition(residual));
+            Map<String, Object> residual = new LinkedHashMap<>();
+            residual.put(condKey, "minecraft:entity_scores");
+            residual.put("entity", "this");
+            residual.put("scores", residualScores);
+            acc = Expr.and(acc, ctx.fallbackCondition(PredJsonNode.ofJavaTree(residual)));
         } else if (scoresObj.isEmpty()) {
             ctx.markNativeLeaf();
         }
         return acc;
     }
 
-    private static Expr lowerValueCheck(JsonObject obj, LoweringContext ctx) {
+    private static Expr lowerValueCheck(PredJsonNode obj, LoweringContext ctx) {
         if (!LoweringContext.hasOnlyAllowedKeys(obj, KEYS_VALUE_CHECK)) {
             return ctx.fallbackCondition(obj);
         }
-        JsonElement valEl = obj.get("value");
-        JsonElement rangeEl = obj.get("range");
-        if (valEl == null || valEl.isJsonNull() || rangeEl == null || rangeEl.isJsonNull()) {
+        PredJsonNode valEl = obj.get("value");
+        PredJsonNode rangeEl = obj.get("range");
+        if (valEl == null || valEl.isNull() || rangeEl == null || rangeEl.isNull()) {
             return ctx.fallbackCondition(obj);
         }
         Expr valExpr = lowerIntNumberProvider(valEl, ctx);
@@ -284,7 +279,7 @@ final class BuiltInConditionHandlers {
 
     // ---- Location Check ----
 
-    private static Expr lowerLocationCheck(JsonObject obj, LoweringContext ctx) {
+    private static Expr lowerLocationCheck(PredJsonNode obj, LoweringContext ctx) {
         if (!LoweringContext.hasOnlyAllowedKeys(obj, KEYS_LOCATION)) {
             return ctx.fallbackCondition(obj);
         }
@@ -305,15 +300,15 @@ final class BuiltInConditionHandlers {
             if (v == null) return ctx.fallbackCondition(obj);
             oz = v;
         }
-        JsonElement predEl = obj.get("predicate");
-        if (predEl == null || predEl.isJsonNull()) {
+        PredJsonNode predEl = obj.get("predicate");
+        if (predEl == null || predEl.isNull()) {
             ctx.markNativeLeaf();
             return ctx.mode() == PredicateSpecs.ContextMode.LOOT_CONTEXT ? lootOriginGuard() : Expr.TRUE;
         }
-        if (!predEl.isJsonObject()) {
+        if (!predEl.isObject()) {
             return ctx.fallbackCondition(obj);
         }
-        JsonObject predObj = predEl.getAsJsonObject();
+        PredJsonNode predObj = predEl;
         if (predObj.isEmpty()) {
             ctx.markNativeLeaf();
             return ctx.mode() == PredicateSpecs.ContextMode.LOOT_CONTEXT ? lootOriginGuard() : Expr.TRUE;
@@ -323,7 +318,7 @@ final class BuiltInConditionHandlers {
         Expr ly = offsetCoord(StateLoc.CTX_Y, oy);
         Expr lz = offsetCoord(StateLoc.CTX_Z, oz);
 
-        JsonObject residualLoc = new JsonObject();
+        Map<String, Object> residualLoc = new LinkedHashMap<>();
         Expr callerLevel = new Expr.Load(StateLoc.CTX_DIM, ValueType.LEVEL);
         Expr nativeExpr = lowerLocationPredicate(predObj, callerLevel, true, lx, ly, lz, residualLoc, ctx);
 
@@ -338,14 +333,14 @@ final class BuiltInConditionHandlers {
         if (residualLoc.size() == predObj.size()) {
             return ctx.fallbackCondition(obj);
         }
-        JsonObject residualCheck = new JsonObject();
+        Map<String, Object> residualCheck = new LinkedHashMap<>();
         String condKey = (obj.has("type") && !obj.has("condition")) ? "type" : "condition";
-        residualCheck.addProperty(condKey, "minecraft:location_check");
-        if (ox != 0) residualCheck.addProperty("offsetX", ox);
-        if (oy != 0) residualCheck.addProperty("offsetY", oy);
-        if (oz != 0) residualCheck.addProperty("offsetZ", oz);
-        residualCheck.add("predicate", residualLoc);
-        return Expr.and(nativeExpr, ctx.fallbackCondition(residualCheck));
+        residualCheck.put(condKey, "minecraft:location_check");
+        if (ox != 0) residualCheck.put("offsetX", ox);
+        if (oy != 0) residualCheck.put("offsetY", oy);
+        if (oz != 0) residualCheck.put("offsetZ", oz);
+        residualCheck.put("predicate", residualLoc);
+        return Expr.and(nativeExpr, ctx.fallbackCondition(PredJsonNode.ofJavaTree(residualCheck)));
     }
 
     private static Expr offsetCoord(StateLoc.Ctx ctxSlot, int offset) {
@@ -389,22 +384,22 @@ final class BuiltInConditionHandlers {
     }
 
     private static Expr lowerLocationPredicate(
-            JsonObject predObj,
+            PredJsonNode predObj,
             Expr levelExpr,
             boolean useCallerLevel,
             Expr lx, Expr ly, Expr lz,
-            JsonObject residualLoc,
+            Map<String, Object> residualLoc,
             LoweringContext ctx
     ) {
         Expr acc = Expr.TRUE;
         for (var entry : predObj.entrySet()) {
             String key = entry.getKey();
-            JsonElement val = entry.getValue();
+            PredJsonNode val = entry.getValue();
             switch (key) {
                 case "position" -> {
                     Expr posExpr = lowerPositionPredicate(val, lx, ly, lz);
                     if (posExpr == null) {
-                        residualLoc.add(key, val.deepCopy());
+                        residualLoc.put(key, PredJsonNode.toJavaObject(val));
                     } else {
                         acc = Expr.and(acc, posExpr);
                         ctx.markNativeLeaf();
@@ -418,13 +413,13 @@ final class BuiltInConditionHandlers {
                                 List.of(levelExpr, Expr.Const.ofString(normDim))));
                         ctx.markNativeLeaf();
                     } else {
-                        residualLoc.add(key, val.deepCopy());
+                        residualLoc.put(key, PredJsonNode.toJavaObject(val));
                     }
                 }
                 case "biomes", "biome" -> {
                     List<String> biomes = parseIdOrTagList(val);
                     if (biomes == null) {
-                        residualLoc.add(key, val.deepCopy());
+                        residualLoc.put(key, PredJsonNode.toJavaObject(val));
                     } else if (biomes.isEmpty()) {
                         acc = Expr.and(acc, Expr.FALSE);
                         ctx.markNativeLeaf();
@@ -437,7 +432,7 @@ final class BuiltInConditionHandlers {
                 case "block" -> {
                     Expr blkExpr = lowerBlockPredicate(val, levelExpr, useCallerLevel, lx, ly, lz);
                     if (blkExpr == null) {
-                        residualLoc.add(key, val.deepCopy());
+                        residualLoc.put(key, PredJsonNode.toJavaObject(val));
                     } else {
                         acc = Expr.and(acc, blkExpr);
                         ctx.markNativeLeaf();
@@ -446,7 +441,7 @@ final class BuiltInConditionHandlers {
                 case "light" -> {
                     Expr lightExpr = lowerLightPredicate(val, levelExpr, lx, ly, lz);
                     if (lightExpr == null) {
-                        residualLoc.add(key, val.deepCopy());
+                        residualLoc.put(key, PredJsonNode.toJavaObject(val));
                     } else {
                         acc = Expr.and(acc, lightExpr);
                         ctx.markNativeLeaf();
@@ -455,7 +450,7 @@ final class BuiltInConditionHandlers {
                 case "can_see_sky" -> {
                     Boolean want = asBoolOrNull(val);
                     if (want == null) {
-                        residualLoc.add(key, val.deepCopy());
+                        residualLoc.put(key, PredJsonNode.toJavaObject(val));
                     } else {
                         Expr q = new Expr.Query(OpRegistry.PRED_CAN_SEE_SKY, List.of(levelExpr, lx, ly, lz));
                         acc = Expr.and(acc, want ? q : Expr.not(q));
@@ -465,7 +460,7 @@ final class BuiltInConditionHandlers {
                 case "smokey", "smoky" -> {
                     Boolean want = asBoolOrNull(val);
                     if (want == null) {
-                        residualLoc.add(key, val.deepCopy());
+                        residualLoc.put(key, PredJsonNode.toJavaObject(val));
                     } else {
                         acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_IS_SMOKEY,
                                 List.of(levelExpr, lx, ly, lz, Expr.Const.ofBool(want))));
@@ -475,21 +470,21 @@ final class BuiltInConditionHandlers {
                 case "fluid" -> {
                     Expr fluidExpr = lowerFluidPredicate(val, levelExpr, lx, ly, lz);
                     if (fluidExpr == null) {
-                        residualLoc.add(key, val.deepCopy());
+                        residualLoc.put(key, PredJsonNode.toJavaObject(val));
                     } else {
                         acc = Expr.and(acc, fluidExpr);
                         ctx.markNativeLeaf();
                     }
                 }
-                default -> residualLoc.add(key, val.deepCopy());
+                default -> residualLoc.put(key, PredJsonNode.toJavaObject(val));
             }
         }
         return acc;
     }
 
-    private static Expr lowerPositionPredicate(JsonElement val, Expr lx, Expr ly, Expr lz) {
-        if (val == null || !val.isJsonObject()) return null;
-        JsonObject m = val.getAsJsonObject();
+    private static Expr lowerPositionPredicate(PredJsonNode val, Expr lx, Expr ly, Expr lz) {
+        if (val == null || !val.isObject()) return null;
+        PredJsonNode m = val;
         Expr acc = Expr.TRUE;
         for (var e : m.entrySet()) {
             Expr axis = switch (e.getKey()) {
@@ -506,9 +501,9 @@ final class BuiltInConditionHandlers {
         return acc;
     }
 
-    private static Expr lowerBlockPredicate(JsonElement val, Expr levelExpr, boolean useCallerLevel, Expr lx, Expr ly, Expr lz) {
-        if (val == null || !val.isJsonObject()) return null;
-        JsonObject m = val.getAsJsonObject();
+    private static Expr lowerBlockPredicate(PredJsonNode val, Expr levelExpr, boolean useCallerLevel, Expr lx, Expr ly, Expr lz) {
+        if (val == null || !val.isObject()) return null;
+        PredJsonNode m = val;
         List<String> blockIds = new ArrayList<>();
         List<String> blockTags = new ArrayList<>();
         Map<String, String> exactStateProps = new LinkedHashMap<>();
@@ -516,7 +511,7 @@ final class BuiltInConditionHandlers {
 
         for (var e : m.entrySet()) {
             String k = e.getKey();
-            JsonElement v = e.getValue();
+            PredJsonNode v = e.getValue();
             switch (k) {
                 case "blocks" -> {
                     List<String> specs = parseIdOrTagList(v);
@@ -534,11 +529,11 @@ final class BuiltInConditionHandlers {
                     blockTags.add(norm);
                 }
                 case "state" -> {
-                    if (v == null || !v.isJsonObject()) return null;
-                    for (var se : v.getAsJsonObject().entrySet()) {
-                        JsonElement sv = se.getValue();
-                        if (sv == null || !sv.isJsonPrimitive()) return null;
-                        exactStateProps.put(se.getKey(), sv.getAsJsonPrimitive().getAsString());
+                    if (v == null || !v.isObject()) return null;
+                    for (var se : v.entrySet()) {
+                        PredJsonNode sv = se.getValue();
+                        if (sv == null || !sv.isPrimitive()) return null;
+                        exactStateProps.put(se.getKey(), sv.asString());
                     }
                 }
                 default -> {
@@ -561,9 +556,9 @@ final class BuiltInConditionHandlers {
         return new Expr.Query(OpRegistry.PRED_BLOCK_MATCHES, List.of(levelExpr, lx, ly, lz, Expr.Const.ofObj(spec)));
     }
 
-    private static Expr lowerFluidPredicate(JsonElement val, Expr levelExpr, Expr lx, Expr ly, Expr lz) {
-        if (val == null || !val.isJsonObject()) return null;
-        JsonObject m = val.getAsJsonObject();
+    private static Expr lowerFluidPredicate(PredJsonNode val, Expr levelExpr, Expr lx, Expr ly, Expr lz) {
+        if (val == null || !val.isObject()) return null;
+        PredJsonNode m = val;
         List<String> fluidIds = new ArrayList<>();
         List<String> fluidTags = new ArrayList<>();
         Map<String, String> exactStateProps = new LinkedHashMap<>();
@@ -571,7 +566,7 @@ final class BuiltInConditionHandlers {
 
         for (var e : m.entrySet()) {
             String k = e.getKey();
-            JsonElement v = e.getValue();
+            PredJsonNode v = e.getValue();
             switch (k) {
                 case "fluids" -> {
                     List<String> specs = parseIdOrTagList(v);
@@ -583,11 +578,11 @@ final class BuiltInConditionHandlers {
                     }
                 }
                 case "state" -> {
-                    if (v == null || !v.isJsonObject()) return null;
-                    for (var se : v.getAsJsonObject().entrySet()) {
-                        JsonElement sv = se.getValue();
-                        if (sv == null || !sv.isJsonPrimitive()) return null;
-                        exactStateProps.put(se.getKey(), sv.getAsJsonPrimitive().getAsString());
+                    if (v == null || !v.isObject()) return null;
+                    for (var se : v.entrySet()) {
+                        PredJsonNode sv = se.getValue();
+                        if (sv == null || !sv.isPrimitive()) return null;
+                        exactStateProps.put(se.getKey(), sv.asString());
                     }
                 }
                 default -> {
@@ -602,9 +597,9 @@ final class BuiltInConditionHandlers {
         return new Expr.Query(OpRegistry.PRED_FLUID_MATCHES, List.of(levelExpr, lx, ly, lz, Expr.Const.ofObj(spec)));
     }
 
-    private static Expr lowerLightPredicate(JsonElement val, Expr levelExpr, Expr lx, Expr ly, Expr lz) {
-        if (val == null || !val.isJsonObject()) return null;
-        JsonObject m = val.getAsJsonObject();
+    private static Expr lowerLightPredicate(PredJsonNode val, Expr levelExpr, Expr lx, Expr ly, Expr lz) {
+        if (val == null || !val.isObject()) return null;
+        PredJsonNode m = val;
         for (String k : m.keySet()) {
             if (!"light".equals(k)) return null;
         }
@@ -621,7 +616,7 @@ final class BuiltInConditionHandlers {
 
     // ---- Entity Properties ----
 
-    private static Expr lowerEntityProperties(JsonObject obj, LoweringContext ctx) {
+    private static Expr lowerEntityProperties(PredJsonNode obj, LoweringContext ctx) {
         if (!LoweringContext.hasOnlyAllowedKeys(obj, KEYS_ENTITY_PROPS)) {
             return ctx.fallbackCondition(obj);
         }
@@ -641,32 +636,32 @@ final class BuiltInConditionHandlers {
         Expr notNull = new Expr.Unary(Expr.UnaryOp.NOT_NULL,
                 new Expr.Load(StateLoc.CTX_EXECUTOR, ValueType.ENTITY), ValueType.BOOL);
 
-        JsonElement predEl = obj.get("predicate");
-        if (predEl == null || predEl.isJsonNull()) {
+        PredJsonNode predEl = obj.get("predicate");
+        if (predEl == null || predEl.isNull()) {
             ctx.markNativeLeaf();
             return notNull;
         }
-        if (!predEl.isJsonObject()) {
+        if (!predEl.isObject()) {
             return ctx.fallbackCondition(obj);
         }
-        JsonObject predObj = predEl.getAsJsonObject();
+        PredJsonNode predObj = predEl;
         if (predObj.isEmpty()) {
             ctx.markNativeLeaf();
             return notNull;
         }
 
         Expr acc = notNull;
-        JsonObject residualPred = new JsonObject();
+        Map<String, Object> residualPred = new LinkedHashMap<>();
 
         for (var entry : predObj.entrySet()) {
             String key = entry.getKey();
             String normKey = key.startsWith("minecraft:") ? key.substring("minecraft:".length()) : key;
-            JsonElement val = entry.getValue();
+            PredJsonNode val = entry.getValue();
             switch (normKey) {
                 case "type", "entity_type" -> {
                     List<String> specs = parseIdOrTagList(val);
                     if (specs == null) {
-                        residualPred.add(key, val.deepCopy());
+                        residualPred.put(key, PredJsonNode.toJavaObject(val));
                     } else if (specs.isEmpty()) {
                         acc = Expr.and(acc, Expr.FALSE);
                         ctx.markNativeLeaf();
@@ -683,22 +678,22 @@ final class BuiltInConditionHandlers {
                     }
                 }
                 case "flags" -> {
-                    if (val == null || !val.isJsonObject()) {
-                        residualPred.add(key, val.deepCopy());
+                    if (val == null || !val.isObject()) {
+                        residualPred.put(key, PredJsonNode.toJavaObject(val));
                         break;
                     }
                     int reqMask = 0;
                     int expMask = 0;
-                    JsonObject residualFlags = null;
-                    for (var fe : val.getAsJsonObject().entrySet()) {
+                    Map<String, Object> residualFlags = null;
+                    for (var fe : val.entrySet()) {
                         int bit = PredicateSpecs.flagBitForName(fe.getKey());
                         Boolean want = asBoolOrNull(fe.getValue());
                         if (bit != 0 && want != null) {
                             reqMask |= bit;
                             if (want) expMask |= bit;
                         } else {
-                            if (residualFlags == null) residualFlags = new JsonObject();
-                            residualFlags.add(fe.getKey(), fe.getValue().deepCopy());
+                            if (residualFlags == null) residualFlags = new LinkedHashMap<>();
+                            residualFlags.put(fe.getKey(), PredJsonNode.toJavaObject(fe.getValue()));
                         }
                     }
                     if (reqMask != 0) {
@@ -709,7 +704,7 @@ final class BuiltInConditionHandlers {
                         ctx.markNativeLeaf();
                     }
                     if (residualFlags != null) {
-                        residualPred.add(key, residualFlags);
+                        residualPred.put(key, residualFlags);
                     }
                 }
                 case "nbt" -> {
@@ -719,14 +714,14 @@ final class BuiltInConditionHandlers {
                                 List.of(Expr.Const.ofString(snbt))));
                         ctx.markNativeLeaf();
                     } else {
-                        residualPred.add(key, val.deepCopy());
+                        residualPred.put(key, PredJsonNode.toJavaObject(val));
                     }
                 }
                 case "distance" -> {
                     ctx.markUsesOrigin();
                     DistanceParseResult dpr = parseDistanceSpec(val);
                     if (dpr == null) {
-                        residualPred.add(key, val.deepCopy());
+                        residualPred.put(key, PredJsonNode.toJavaObject(val));
                     } else if (dpr.alwaysFalse) {
                         acc = Expr.FALSE;
                         ctx.markNativeLeaf();
@@ -742,11 +737,11 @@ final class BuiltInConditionHandlers {
                     }
                 }
                 case "location" -> {
-                    if (val == null || !val.isJsonObject()) {
-                        residualPred.add(key, val.deepCopy());
+                    if (val == null || !val.isObject()) {
+                        residualPred.put(key, PredJsonNode.toJavaObject(val));
                         break;
                     }
-                    JsonObject locObj = val.getAsJsonObject();
+                    PredJsonNode locObj = val;
                     if (locObj.isEmpty()) {
                         ctx.markNativeLeaf();
                         break;
@@ -755,22 +750,22 @@ final class BuiltInConditionHandlers {
                     Expr ey = new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Y), ValueType.DOUBLE);
                     Expr ez = new Expr.Load(new StateLoc.EntityField(EntityRef.SELF, EntityFieldId.POS_Z), ValueType.DOUBLE);
                     Expr callerLevel = new Expr.Load(StateLoc.CTX_DIM, ValueType.LEVEL);
-                    JsonObject residualLoc = new JsonObject();
+                    Map<String, Object> residualLoc = new LinkedHashMap<>();
                     Expr locExpr = lowerLocationPredicate(locObj, callerLevel, true, ex, ey, ez, residualLoc, ctx);
                     acc = Expr.and(acc, locExpr);
                     if (!residualLoc.isEmpty()) {
-                        residualPred.add(key, residualLoc);
+                        residualPred.put(key, residualLoc);
                     }
                 }
                 case "type_specific" -> {
-                    if (val == null || !val.isJsonObject()) {
-                        residualPred.add(key, val.deepCopy());
+                    if (val == null || !val.isObject()) {
+                        residualPred.put(key, PredJsonNode.toJavaObject(val));
                         break;
                     }
-                    JsonObject tsObj = val.getAsJsonObject();
+                    PredJsonNode tsObj = val;
                     String tsType = asStringOrNull(tsObj.get("type"));
                     if (tsType != null && "minecraft:player".equals(LoweringContext.normalizeId(tsType))) {
-                        JsonObject residualTs = null;
+                        Map<String, Object> residualTs = null;
                         int gmMask = PredicateSpecs.GAMEMODE_ALL;
                         boolean hasGm = false;
                         boolean gmValid = true;
@@ -788,16 +783,16 @@ final class BuiltInConditionHandlers {
                                     gmMask = parsedGm;
                                 } else {
                                     gmValid = false;
-                                    if (residualTs == null) residualTs = new JsonObject();
-                                    residualTs.add(tk, tse.getValue().deepCopy());
+                                    if (residualTs == null) residualTs = new LinkedHashMap<>();
+                                    residualTs.put(tk, PredJsonNode.toJavaObject(tse.getValue()));
                                 }
                             } else if ("input".equals(tk)) {
-                                if (tse.getValue() == null || !tse.getValue().isJsonObject()) {
-                                    if (residualTs == null) residualTs = new JsonObject();
-                                    residualTs.add(tk, tse.getValue().deepCopy());
+                                if (tse.getValue() == null || !tse.getValue().isObject()) {
+                                    if (residualTs == null) residualTs = new LinkedHashMap<>();
+                                    residualTs.put(tk, PredJsonNode.toJavaObject(tse.getValue()));
                                 } else {
-                                    JsonObject inObj = tse.getValue().getAsJsonObject();
-                                    JsonObject residualInput = null;
+                                    PredJsonNode inObj = tse.getValue();
+                                    Map<String, Object> residualInput = null;
                                     for (var ie : inObj.entrySet()) {
                                         int bit = PredicateSpecs.inputBitForName(ie.getKey());
                                         Boolean want = asBoolOrNull(ie.getValue());
@@ -806,21 +801,21 @@ final class BuiltInConditionHandlers {
                                             if (want) inputExpMask |= bit;
                                             hasInput = true;
                                         } else {
-                                            if (residualInput == null) residualInput = new JsonObject();
-                                            residualInput.add(ie.getKey(), ie.getValue().deepCopy());
+                                            if (residualInput == null) residualInput = new LinkedHashMap<>();
+                                            residualInput.put(ie.getKey(), PredJsonNode.toJavaObject(ie.getValue()));
                                         }
                                     }
                                     if (inObj.isEmpty()) {
                                         hasInput = true;
                                     }
                                     if (residualInput != null) {
-                                        if (residualTs == null) residualTs = new JsonObject();
-                                        residualTs.add(tk, residualInput);
+                                        if (residualTs == null) residualTs = new LinkedHashMap<>();
+                                        residualTs.put(tk, residualInput);
                                     }
                                 }
                             } else {
-                                if (residualTs == null) residualTs = new JsonObject();
-                                residualTs.add(tk, tse.getValue().deepCopy());
+                                if (residualTs == null) residualTs = new LinkedHashMap<>();
+                                residualTs.put(tk, PredJsonNode.toJavaObject(tse.getValue()));
                             }
                         }
                         if (hasInput) {
@@ -834,32 +829,30 @@ final class BuiltInConditionHandlers {
                             ctx.markNativeLeaf();
                         }
                         if (residualTs != null) {
-                            JsonObject wrapped = new JsonObject();
-                            wrapped.addProperty("type", "minecraft:player");
-                            for (var re : residualTs.entrySet()) {
-                                wrapped.add(re.getKey(), re.getValue());
-                            }
-                            residualPred.add(key, wrapped);
+                            Map<String, Object> wrapped = new LinkedHashMap<>();
+                            wrapped.put("type", "minecraft:player");
+                            wrapped.putAll(residualTs);
+                            residualPred.put(key, wrapped);
                         }
                     } else {
-                        residualPred.add(key, val.deepCopy());
+                        residualPred.put(key, PredJsonNode.toJavaObject(val));
                     }
                 }
                 case "effects" -> {
-                    if (val == null || !val.isJsonObject()) {
-                        residualPred.add(key, val.deepCopy());
+                    if (val == null || !val.isObject()) {
+                        residualPred.put(key, PredJsonNode.toJavaObject(val));
                         break;
                     }
                     List<String> simpleEffects = new ArrayList<>();
-                    JsonObject complexEffects = null;
-                    for (var ee : val.getAsJsonObject().entrySet()) {
+                    Map<String, Object> complexEffects = null;
+                    for (var ee : val.entrySet()) {
                         String effId = LoweringContext.normalizeId(ee.getKey());
-                        JsonElement effCrit = ee.getValue();
-                        if (effCrit != null && effCrit.isJsonObject() && effCrit.getAsJsonObject().isEmpty()) {
+                        PredJsonNode effCrit = ee.getValue();
+                        if (effCrit != null && effCrit.isObject() && effCrit.isEmpty()) {
                             simpleEffects.add(effId);
                         } else {
-                            if (complexEffects == null) complexEffects = new JsonObject();
-                            complexEffects.add(ee.getKey(), effCrit == null ? null : effCrit.deepCopy());
+                            if (complexEffects == null) complexEffects = new LinkedHashMap<>();
+                            complexEffects.put(ee.getKey(), PredJsonNode.toJavaObject(effCrit));
                         }
                     }
                     if (!simpleEffects.isEmpty()) {
@@ -870,7 +863,7 @@ final class BuiltInConditionHandlers {
                         ctx.markNativeLeaf();
                     }
                     if (complexEffects != null) {
-                        residualPred.add(key, complexEffects);
+                        residualPred.put(key, complexEffects);
                     }
                 }
                 case "team" -> {
@@ -880,15 +873,15 @@ final class BuiltInConditionHandlers {
                                 List.of(Expr.Const.ofString(teamName))));
                         ctx.markNativeLeaf();
                     } else {
-                        residualPred.add(key, val.deepCopy());
+                        residualPred.put(key, PredJsonNode.toJavaObject(val));
                     }
                 }
                 case "stepping_on" -> {
-                    if (val == null || !val.isJsonObject()) {
-                        residualPred.add(key, val == null ? null : val.deepCopy());
+                    if (val == null || !val.isObject()) {
+                        residualPred.put(key, PredJsonNode.toJavaObject(val));
                         break;
                     }
-                    JsonObject stepObj = val.getAsJsonObject();
+                    PredJsonNode stepObj = val;
                     Expr readyExpr = new Expr.Query(OpRegistry.PRED_STEPPING_ON_READY, List.of());
                     if (stepObj.isEmpty()) {
                         acc = Expr.and(acc, readyExpr);
@@ -899,14 +892,14 @@ final class BuiltInConditionHandlers {
                     Expr onX = new Expr.Query(OpRegistry.PRED_ENTITY_ON_POS_X, List.of());
                     Expr onY = new Expr.Query(OpRegistry.PRED_ENTITY_ON_POS_Y, List.of());
                     Expr onZ = new Expr.Query(OpRegistry.PRED_ENTITY_ON_POS_Z, List.of());
-                    JsonObject residualStep = new JsonObject();
+                    Map<String, Object> residualStep = new LinkedHashMap<>();
                     Expr stepLocExpr = lowerLocationPredicate(stepObj, callerLevel, true, onX, onY, onZ, residualStep, ctx);
                     if (residualStep.size() == stepObj.size()) {
-                        residualPred.add(key, val.deepCopy());
+                        residualPred.put(key, PredJsonNode.toJavaObject(val));
                     } else {
                         acc = Expr.and(acc, Expr.and(readyExpr, stepLocExpr));
                         if (!residualStep.isEmpty()) {
-                            residualPred.add(key, residualStep);
+                            residualPred.put(key, residualStep);
                         }
                     }
                 }
@@ -917,34 +910,34 @@ final class BuiltInConditionHandlers {
                                 List.of(Expr.Const.ofInt(period))));
                         ctx.markNativeLeaf();
                     } else {
-                        residualPred.add(key, val == null ? null : val.deepCopy());
+                        residualPred.put(key, PredJsonNode.toJavaObject(val));
                     }
                 }
                 case "vehicle" -> {
-                    if (val != null && val.isJsonObject() && val.getAsJsonObject().isEmpty()) {
+                    if (val != null && val.isObject() && val.isEmpty()) {
                         acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_HAS_VEHICLE, List.of()));
                         ctx.markNativeLeaf();
                     } else {
-                        residualPred.add(key, val == null ? null : val.deepCopy());
+                        residualPred.put(key, PredJsonNode.toJavaObject(val));
                     }
                 }
                 case "passenger" -> {
-                    if (val != null && val.isJsonObject() && val.getAsJsonObject().isEmpty()) {
+                    if (val != null && val.isObject() && val.isEmpty()) {
                         acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_HAS_PASSENGER, List.of()));
                         ctx.markNativeLeaf();
                     } else {
-                        residualPred.add(key, val == null ? null : val.deepCopy());
+                        residualPred.put(key, PredJsonNode.toJavaObject(val));
                     }
                 }
                 case "targeted_entity" -> {
-                    if (val != null && val.isJsonObject() && val.getAsJsonObject().isEmpty()) {
+                    if (val != null && val.isObject() && val.isEmpty()) {
                         acc = Expr.and(acc, new Expr.Query(OpRegistry.PRED_ENTITY_HAS_TARGET, List.of()));
                         ctx.markNativeLeaf();
                     } else {
-                        residualPred.add(key, val == null ? null : val.deepCopy());
+                        residualPred.put(key, PredJsonNode.toJavaObject(val));
                     }
                 }
-                default -> residualPred.add(key, val.deepCopy());
+                default -> residualPred.put(key, PredJsonNode.toJavaObject(val));
             }
         }
 
@@ -957,17 +950,17 @@ final class BuiltInConditionHandlers {
         if (residualPred.size() == predObj.size() && acc.equals(notNull)) {
             return ctx.fallbackCondition(obj);
         }
-        JsonObject residualCondition = new JsonObject();
+        Map<String, Object> residualCondition = new LinkedHashMap<>();
         String condKey = (obj.has("type") && !obj.has("condition")) ? "type" : "condition";
-        residualCondition.addProperty(condKey, "minecraft:entity_properties");
-        residualCondition.addProperty("entity", "this");
-        residualCondition.add("predicate", residualPred);
-        return Expr.and(acc, ctx.fallbackCondition(residualCondition));
+        residualCondition.put(condKey, "minecraft:entity_properties");
+        residualCondition.put("entity", "this");
+        residualCondition.put("predicate", residualPred);
+        return Expr.and(acc, ctx.fallbackCondition(PredJsonNode.ofJavaTree(residualCondition)));
     }
 
     // ---- Combat / Loot-Only Conditions ----
 
-    private static Expr lowerDamageSourceProperties(JsonObject obj, LoweringContext ctx) {
+    private static Expr lowerDamageSourceProperties(PredJsonNode obj, LoweringContext ctx) {
         if (!LoweringContext.hasOnlyAllowedKeys(obj, KEYS_DAMAGE_SRC)) {
             return ctx.fallbackCondition(obj);
         }
@@ -978,7 +971,7 @@ final class BuiltInConditionHandlers {
         return ctx.fallbackCondition(obj);
     }
 
-    private static Expr lowerKilledByPlayer(JsonObject obj, LoweringContext ctx) {
+    private static Expr lowerKilledByPlayer(PredJsonNode obj, LoweringContext ctx) {
         if (!LoweringContext.hasOnlyAllowedKeys(obj, KEYS_KILLED_BY)) {
             return ctx.fallbackCondition(obj);
         }
@@ -991,8 +984,8 @@ final class BuiltInConditionHandlers {
 
     // ---- NumberProvider, IntRange, DoubleBounds & Gson Extraction Helpers ----
 
-    private static Expr lowerIntRange(Expr valueExpr, JsonElement rangeEl, LoweringContext ctx) {
-        if (rangeEl == null || rangeEl.isJsonNull()) return null;
+    private static Expr lowerIntRange(Expr valueExpr, PredJsonNode rangeEl, LoweringContext ctx) {
+        if (rangeEl == null || rangeEl.isNull()) return null;
         boolean exactInt = ctx.exactIntSchema();
         Number exactNum = asNumberOrNull(rangeEl);
         if (exactNum != null) {
@@ -1004,13 +997,13 @@ final class BuiltInConditionHandlers {
             if (!Double.isFinite(d)) return null;
             return Expr.eq(valueExpr, Expr.Const.ofInt(Math.round((float) d)));
         }
-        if (!rangeEl.isJsonObject()) return null;
-        JsonObject m = rangeEl.getAsJsonObject();
+        if (!rangeEl.isObject()) return null;
+        PredJsonNode m = rangeEl;
         for (String k : m.keySet()) {
             if (!"min".equals(k) && !"max".equals(k)) return null;
         }
-        JsonElement minEl = m.get("min");
-        JsonElement maxEl = m.get("max");
+        PredJsonNode minEl = m.get("min");
+        PredJsonNode maxEl = m.get("max");
         if (minEl == null && maxEl == null) {
             return Expr.TRUE;
         }
@@ -1036,8 +1029,8 @@ final class BuiltInConditionHandlers {
         return acc;
     }
 
-    private static Expr lowerIntNumberProvider(JsonElement el, LoweringContext ctx) {
-        if (el == null || el.isJsonNull()) return null;
+    private static Expr lowerIntNumberProvider(PredJsonNode el, LoweringContext ctx) {
+        if (el == null || el.isNull()) return null;
         boolean exactInt = ctx.exactIntSchema();
         Number n = asNumberOrNull(el);
         if (n != null) {
@@ -1048,8 +1041,8 @@ final class BuiltInConditionHandlers {
             double d = n.doubleValue();
             return Double.isFinite(d) ? Expr.Const.ofInt(Math.round((float) d)) : null;
         }
-        if (!el.isJsonObject()) return null;
-        JsonObject m = el.getAsJsonObject();
+        if (!el.isObject()) return null;
+        PredJsonNode m = el;
         String typeRaw = asStringOrNull(m.get("type"));
         if (typeRaw == null) return null;
         String type = LoweringContext.normalizeId(typeRaw);
@@ -1068,15 +1061,15 @@ final class BuiltInConditionHandlers {
         };
     }
 
-    private static Expr lowerFloatNumberProvider(JsonElement el, LoweringContext ctx) {
-        if (el == null || el.isJsonNull()) return null;
+    private static Expr lowerFloatNumberProvider(PredJsonNode el, LoweringContext ctx) {
+        if (el == null || el.isNull()) return null;
         Number n = asNumberOrNull(el);
         if (n != null) {
             float f = n.floatValue();
             return Float.isFinite(f) ? Expr.Const.ofFloat(f) : null;
         }
-        if (!el.isJsonObject()) return null;
-        JsonObject m = el.getAsJsonObject();
+        if (!el.isObject()) return null;
+        PredJsonNode m = el;
         String typeRaw = asStringOrNull(m.get("type"));
         if (typeRaw == null) return null;
         String type = LoweringContext.normalizeId(typeRaw);
@@ -1102,7 +1095,7 @@ final class BuiltInConditionHandlers {
         };
     }
 
-    private static Expr lowerScoreboardValueInt(JsonObject m, LoweringContext ctx) {
+    private static Expr lowerScoreboardValueInt(PredJsonNode m, LoweringContext ctx) {
         Expr rawScore = lowerScoreboardRawLoad(m, ctx);
         if (rawScore == null) return null;
         if (ctx.exactIntSchema()) {
@@ -1119,13 +1112,13 @@ final class BuiltInConditionHandlers {
         return new Expr.Query(OpRegistry.PRED_ROUND_SCALED, List.of(rawScore, Expr.Const.ofFloat(scale)));
     }
 
-    private static Expr lowerScoreboardRawLoad(JsonObject m, LoweringContext ctx) {
+    private static Expr lowerScoreboardRawLoad(PredJsonNode m, LoweringContext ctx) {
         if (!LoweringContext.hasOnlyAllowedKeys(m, Set.of("type", "target", "score", "scale"))) {
             return null;
         }
         String objective = asStringOrNull(m.get("score"));
         if (objective == null || objective.isEmpty()) return null;
-        JsonElement targetEl = m.get("target");
+        PredJsonNode targetEl = m.get("target");
         ScoreHolder holder;
         String targetStr = asStringOrNull(targetEl);
         if (targetStr != null) {
@@ -1137,8 +1130,8 @@ final class BuiltInConditionHandlers {
                 if (ctx.mode() == PredicateSpecs.ContextMode.COMMAND) return Expr.ZERO_INT;
                 return null;
             }
-        } else if (targetEl != null && targetEl.isJsonObject()) {
-            JsonObject tm = targetEl.getAsJsonObject();
+        } else if (targetEl != null && targetEl.isObject()) {
+            PredJsonNode tm = targetEl;
             String tTypeRaw = asStringOrNull(tm.get("type"));
             String tType = tTypeRaw == null ? "" : LoweringContext.normalizeId(tTypeRaw);
             if ("minecraft:fixed".equals(tType)) {
@@ -1168,7 +1161,7 @@ final class BuiltInConditionHandlers {
         return new Expr.Load(new StateLoc.Score(slot), ValueType.INT);
     }
 
-    private static Integer extractConstantInt(JsonElement el, boolean exactInt) {
+    private static Integer extractConstantInt(PredJsonNode el, boolean exactInt) {
         Number n = asNumberOrNull(el);
         if (n != null) {
             if (exactInt) {
@@ -1177,8 +1170,8 @@ final class BuiltInConditionHandlers {
             double d = n.doubleValue();
             return Double.isFinite(d) ? Math.round((float) d) : null;
         }
-        if (el != null && el.isJsonObject()) {
-            JsonObject m = el.getAsJsonObject();
+        if (el != null && el.isObject()) {
+            PredJsonNode m = el;
             String type = asStringOrNull(m.get("type"));
             if (type != null && "minecraft:constant".equals(LoweringContext.normalizeId(type))
                     && LoweringContext.hasOnlyAllowedKeys(m, Set.of("type", "value"))) {
@@ -1192,14 +1185,14 @@ final class BuiltInConditionHandlers {
         return null;
     }
 
-    private static ScoreRange parseConstantIntRange(JsonElement el) {
+    private static ScoreRange parseConstantIntRange(PredJsonNode el) {
         Number n = asNumberOrNull(el);
         if (n != null) {
             double d = n.doubleValue();
             return Double.isFinite(d) ? ScoreRange.exact(Math.round((float) d)) : null;
         }
-        if (el == null || !el.isJsonObject()) return null;
-        JsonObject m = el.getAsJsonObject();
+        if (el == null || !el.isObject()) return null;
+        PredJsonNode m = el;
         for (String k : m.keySet()) {
             if (!"min".equals(k) && !"max".equals(k)) return null;
         }
@@ -1210,7 +1203,7 @@ final class BuiltInConditionHandlers {
         return new ScoreRange(min, max);
     }
 
-    private static Expr lowerDoubleBounds(Expr valueExpr, JsonElement boundsEl) {
+    private static Expr lowerDoubleBounds(Expr valueExpr, PredJsonNode boundsEl) {
         Number n = asNumberOrNull(boundsEl);
         if (n != null) {
             double v = n.doubleValue();
@@ -1219,8 +1212,8 @@ final class BuiltInConditionHandlers {
                     new Expr.Binary(Expr.BinaryOp.GE, valueExpr, Expr.Const.ofDouble(v), ValueType.BOOL),
                     new Expr.Binary(Expr.BinaryOp.LE, valueExpr, Expr.Const.ofDouble(v), ValueType.BOOL));
         }
-        if (boundsEl == null || !boundsEl.isJsonObject()) return null;
-        JsonObject m = boundsEl.getAsJsonObject();
+        if (boundsEl == null || !boundsEl.isObject()) return null;
+        PredJsonNode m = boundsEl;
         for (String k : m.keySet()) {
             if (!"min".equals(k) && !"max".equals(k)) return null;
         }
@@ -1240,9 +1233,9 @@ final class BuiltInConditionHandlers {
 
     private record DistanceParseResult(PredicateSpecs.DistanceSpec spec, boolean alwaysTrue, boolean alwaysFalse) {}
 
-    private static DistanceParseResult parseDistanceSpec(JsonElement val) {
-        if (val == null || !val.isJsonObject()) return null;
-        JsonObject m = val.getAsJsonObject();
+    private static DistanceParseResult parseDistanceSpec(PredJsonNode val) {
+        if (val == null || !val.isObject()) return null;
+        PredJsonNode m = val;
         double minX = Double.NaN, maxX = Double.NaN;
         double minY = Double.NaN, maxY = Double.NaN;
         double minZ = Double.NaN, maxZ = Double.NaN;
@@ -1288,14 +1281,14 @@ final class BuiltInConditionHandlers {
                 false, false);
     }
 
-    private static double[] parseDoubleMinMax(JsonElement el) {
+    private static double[] parseDoubleMinMax(PredJsonNode el) {
         Number n = asNumberOrNull(el);
         if (n != null) {
             double v = n.doubleValue();
             return Double.isFinite(v) ? new double[]{v, v} : null;
         }
-        if (el == null || !el.isJsonObject()) return null;
-        JsonObject m = el.getAsJsonObject();
+        if (el == null || !el.isObject()) return null;
+        PredJsonNode m = el;
         for (String k : m.keySet()) {
             if (!"min".equals(k) && !"max".equals(k)) return null;
         }
@@ -1313,15 +1306,15 @@ final class BuiltInConditionHandlers {
         return new double[]{lo, hi};
     }
 
-    private static List<String> parseIdOrTagList(JsonElement val) {
+    private static List<String> parseIdOrTagList(PredJsonNode val) {
         String single = asStringOrNull(val);
         if (single != null && !single.isEmpty()) {
             return List.of(LoweringContext.normalizeIdOrTag(single));
         }
-        if (val != null && val.isJsonArray()) {
-            JsonArray arr = val.getAsJsonArray();
+        if (val != null && val.isArray()) {
+            PredJsonNode arr = val;
             List<String> out = new ArrayList<>(arr.size());
-            for (JsonElement item : arr) {
+            for (PredJsonNode item : arr.elements()) {
                 String s = asStringOrNull(item);
                 if (s == null || s.isEmpty()) return null;
                 out.add(LoweringContext.normalizeIdOrTag(s));
@@ -1331,15 +1324,15 @@ final class BuiltInConditionHandlers {
         return null;
     }
 
-    private static Integer parseGameModeMask(JsonElement val) {
+    private static Integer parseGameModeMask(PredJsonNode val) {
         String single = asStringOrNull(val);
         if (single != null) {
             int bit = PredicateSpecs.gameModeBit(single);
             return bit == 0 ? null : bit;
         }
-        if (val != null && val.isJsonArray()) {
+        if (val != null && val.isArray()) {
             int mask = 0;
-            for (JsonElement item : val.getAsJsonArray()) {
+            for (PredJsonNode item : val.elements()) {
                 String s = asStringOrNull(item);
                 if (s == null) return null;
                 int bit = PredicateSpecs.gameModeBit(s);
@@ -1351,38 +1344,35 @@ final class BuiltInConditionHandlers {
         return null;
     }
 
-    // ---- Strict Gson Primitive Helpers (No Silent String-to-Number Coercion!) ----
+    // ---- Strict Primitive Helpers (No Silent String-to-Number Coercion!) ----
 
-    static String asStringOrNull(JsonElement el) {
-        if (el != null && el.isJsonPrimitive()) {
-            JsonPrimitive p = el.getAsJsonPrimitive();
-            if (p.isString()) return p.getAsString();
+    static String asStringOrNull(PredJsonNode el) {
+        if (el != null && el.isPrimitive() && el.isString()) {
+            return el.asString();
         }
         return null;
     }
 
-    static boolean isNonEmptyNonTagString(JsonElement el) {
+    static boolean isNonEmptyNonTagString(PredJsonNode el) {
         String s = asStringOrNull(el);
         return s != null && !s.isEmpty() && !s.startsWith("#");
     }
 
-    static Boolean asBoolOrNull(JsonElement el) {
-        if (el != null && el.isJsonPrimitive()) {
-            JsonPrimitive p = el.getAsJsonPrimitive();
-            if (p.isBoolean()) return p.getAsBoolean();
+    static Boolean asBoolOrNull(PredJsonNode el) {
+        if (el != null && el.isPrimitive() && el.isBoolean()) {
+            return el.asBoolean();
         }
         return null;
     }
 
-    static Number asNumberOrNull(JsonElement el) {
-        if (el != null && el.isJsonPrimitive()) {
-            JsonPrimitive p = el.getAsJsonPrimitive();
-            if (p.isNumber()) return p.getAsNumber();
+    static Number asNumberOrNull(PredJsonNode el) {
+        if (el != null && el.isPrimitive() && el.isNumber()) {
+            return el.asNumber();
         }
         return null;
     }
 
-    static Integer asIntOrNull(JsonElement el) {
+    static Integer asIntOrNull(PredJsonNode el) {
         Number n = asNumberOrNull(el);
         if (n == null) return null;
         double d = n.doubleValue();
@@ -1392,7 +1382,7 @@ final class BuiltInConditionHandlers {
         return null;
     }
 
-    static Long asLongOrNull(JsonElement el) {
+    static Long asLongOrNull(PredJsonNode el) {
         Number n = asNumberOrNull(el);
         if (n == null) return null;
         if (n instanceof Long l) return l;
@@ -1404,7 +1394,7 @@ final class BuiltInConditionHandlers {
         return null;
     }
 
-    static Double asDoubleOrNull(JsonElement el) {
+    static Double asDoubleOrNull(PredJsonNode el) {
         Number n = asNumberOrNull(el);
         if (n == null) return null;
         double d = n.doubleValue();

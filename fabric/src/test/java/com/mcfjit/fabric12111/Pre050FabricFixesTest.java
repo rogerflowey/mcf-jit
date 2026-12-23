@@ -10,6 +10,7 @@ import com.mcfjit.frontend.packrat.brigadier.ProjectedCommandGrammar;
 import com.mcfjit.jit.macro.FusedMacroGuardCompiler;
 import com.mcfjit.frontend.packrat.fusion.FusedMacroInvoker;
 import com.mcfjit.jit.macro.IrPhase2Compiler;
+import com.mcfjit.runtime.HolderBucketIndex;
 import com.mcfjit.jit.macro.Tier4FusedMacroFunction;
 import com.mcfjit.frontend.template.StringTemplateParser;
 import com.mcfjit.ir.lower.PromotedSlot;

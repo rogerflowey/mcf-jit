@@ -8,7 +8,6 @@ import com.mcfjit.ir.analysis.SelectorAliasAnalysis;
 import com.mcfjit.ir.lower.opt.CfgGraph;
 import com.mcfjit.ir.lower.opt.CfgSsaOptimizer;
 import com.mcfjit.ir.model.*;
-import com.mcfjit.ir.pass.Mem2RegAndDsePass;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -275,7 +274,7 @@ public final class SemanticToCfgLowerer {
         List<PromotedSlot> promoted = new ArrayList<>();
         Map<ScoreSlot, Integer> promotedMap = new LinkedHashMap<>();
         if (enableSlotPromotion && fn.kind() != FunctionKind.DYNAMIC_MACRO) {
-            List<ScoreSlot> candidates = Mem2RegAndDsePass.analyzePromotableSlots(fn, pack);
+            List<ScoreSlot> candidates = PromotedSlotAnalyzer.analyzePromotableSlots(fn, pack);
             for (ScoreSlot slot : candidates) {
                 if (promoted.size() >= 64) break;
                 int idx = promoted.size();
